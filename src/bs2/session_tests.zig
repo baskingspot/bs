@@ -6,6 +6,7 @@ test {
     _ = @import("bit_count_tests.zig");
     _ = @import("bool_comparison_tests.zig");
     _ = @import("comptime_tests.zig");
+    _ = @import("DeclLocator.zig");
     _ = @import("entry_tests.zig");
     _ = @import("enum_tests.zig");
     _ = @import("error_tests.zig");
@@ -14,6 +15,7 @@ test {
     _ = @import("import_tests.zig");
     _ = @import("in_comptime_tests.zig");
     _ = @import("layout_query_tests.zig");
+    _ = @import("LibraryReplay.zig");
     _ = @import("linux_calls.zig");
     _ = @import("local_namespace_tests.zig");
     _ = @import("min_max_tests.zig");

@@ -153,7 +153,7 @@ type_ids: std.array_hash_map.Auto(TypeIdentity, void) = .empty,
 active_layouts: std.ArrayList([]const u8),
 overflow_sites: std.ArrayList(Sema.OverflowSite),
 // Nested error-set queries share the root declaration's scratch cache.
-frame_errors: std.StringHashMapUnmanaged(Program.ErrorSet),
+frame_errors: std.StringHashMapUnmanaged(Files.FrameErrors),
 frame_parent: ?*Comptime = null,
 retry: ?*Sema.Initializers = null,
 memo: std.array_hash_map.String(Memo) = .empty,

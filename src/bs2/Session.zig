@@ -33,6 +33,7 @@ const Comptime = @import("Comptime.zig");
 const comptime_reference = @import("comptime_reference.zig");
 const constant_data = @import("constant_data.zig");
 const Files = @import("Files.zig");
+const LibraryReplay = @import("LibraryReplay.zig");
 const math_symbols = @import("math_symbols.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
@@ -138,6 +139,7 @@ const Unit = struct {
     panic_use: Sema.PanicUse,
     state: Scheduler.State,
     may_io: bool = true,
+    saved: ?LibraryReplay.Saved = null,
 
     fn saveCode(u: *Unit, arena: Allocator, code: x86.Code) !void {
         u.state = .{ .done = try arena.dupe(u8, code.bytes) };
@@ -176,6 +178,7 @@ const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     pending: std.heap.ArenaAllocator,
     restored: declaration_cache.Index = .empty,
+    prefix: ?LibraryReplay.Prefix = null,
     files: Files = .empty,
     units: std.array_hash_map.String(Unit) = .empty,
     data: std.array_hash_map.String(Data) = .empty,
@@ -246,6 +249,7 @@ const Snapshot = struct {
         needs_error_table: bool = false,
         needs_error_names: bool = false,
         panic_use: Sema.PanicUse = .{},
+        recording: ?LibraryReplay.Recorder = null,
 
         fn startEvaluation(q: *Queue, scratch: Allocator, symbols: Allocator) Comptime {
             var evaluation = Comptime.init(q.gpa, scratch, symbols);
@@ -360,6 +364,7 @@ const Snapshot = struct {
         }
 
         fn reach(q: *Queue, s: *Snapshot, index: usize, container: frontend.Zir.Inst.Index, name: ?[]const u8) !void {
+            if (q.recording) |*r| r.visit(index, container, name);
             // File indices stay dense as discovery resumes. Only nested
             // namespaces need a lookup by both file and ZIR instruction.
             if (container == .main_struct_inst) {
@@ -507,6 +512,7 @@ const Snapshot = struct {
 
         fn demand(q: *Queue, decl: Files.Decl, quota: u32) !void {
             if (decl.decl.linkage == .@"extern") return;
+            if (q.recording) |*r| r.demand(decl, quota);
             // Consecutive callers often demand the same callee.
             const keys = q.work.keys();
             if (quota == 0 and keys.len != 0 and std.mem.eql(u8, keys[keys.len - 1], decl.symbol)) return;
@@ -518,6 +524,75 @@ const Snapshot = struct {
             }
             slot.value_ptr.* = .{ .function = .{ .decl = decl, .quota = quota } };
             if (q.selection != null) try q.functions.append(q.scratch, slot.index);
+        }
+
+        fn restore(q: *Queue, s: *Snapshot, scratch: Allocator, caller: Files.Decl, quota: u32, id: std.Build.Cache.BinDigest, is_library: bool) !bool {
+            const hit = s.restored.get(id) orelse return false;
+            if (is_library != (hit.transcript.len != 0)) return false;
+            const a = s.arena.allocator();
+            var relocations: []TextReloc = &.{};
+            var saved: ?LibraryReplay.Saved = null;
+            if (is_library) {
+                const bytes = try a.dupe(u8, hit.transcript);
+                const trace = LibraryReplay.Transcript.read(scratch, bytes, &s.files, hit.code.len) orelse return false;
+                // A specialization with snapshot-local arguments can only be
+                // replayed if a fresh caller already supplied the declaration.
+                for (trace.demands) |d| {
+                    if (d.locator != null) continue;
+                    const current = q.work.getPtr(d.symbol) orelse return false;
+                    if (current.function.decl.file != s.files.by_path.get(d.file).?) return false;
+                }
+                for (trace.visits) |v| try q.reach(s, s.files.by_path.getIndex(v.file).?, @fromBackingInt(v.container), v.name);
+                for (trace.demands) |d| {
+                    const target = if (d.locator) |locator| locator.resolve(s.files.by_path.get(d.file).?, d.symbol).? else q.work.getPtr(d.symbol).?.function.decl;
+                    try q.demand(target, d.quota);
+                }
+                relocations = try a.alloc(TextReloc, trace.references.len);
+                for (trace.references, relocations, 0..) |r, *rel, i| {
+                    rel.* = .call(r.value, r.offset);
+                    switch (r.kind) {
+                        .call => {},
+                        .address => rel.kind = .code_address,
+                        .literal => {
+                            const slot = try q.literals.getOrPut(q.scratch, r.value);
+                            if (!slot.found_existing) {
+                                const name = try a.print(":str:{d}:{s}:{d}", .{ caller.symbol.len, caller.symbol, i });
+                                const storage = try a.dupeSentinel(u8, r.value, 0);
+                                try s.data.put(a, name, .rodata(name, storage[0 .. storage.len + 1], 1));
+                                slot.value_ptr.* = .{ .symbol = name };
+                            }
+                            rel.* = .data(slot.value_ptr.symbol, r.offset, slot.value_ptr.offset, 0);
+                        },
+                    }
+                }
+                saved = .{ .id = id, .bytes = bytes };
+            }
+            try q.addUnit(s, caller.symbol, .{
+                .file = caller.file.path,
+                .source = caller.source(),
+                .line = caller.decl.src_line + 1,
+                .alignment = if (try caller.file.program.declAlignment(caller.decl)) |alignment| @intCast(alignment.toByteUnits()) else null,
+                .instance_quota = quota,
+                .observed_column = null,
+                .rows = try a.dupe(Atom.Row, hit.rows),
+                .undefined_rip = hit.undefined_rip,
+                .reads = &.{},
+                .scalars = &.{},
+                .imports = &.{},
+                .dependencies = &.{},
+                .relocations = relocations,
+                .output_facts = .empty,
+                .evaluated = is_library,
+                .reads_error_codes = false,
+                .reads_output_mode = false,
+                .plain_function = !is_library,
+                .panic_use = @bitCast(hit.panic_use),
+                .state = .{ .done = try a.dupe(u8, hit.code) },
+                .saved = saved,
+            });
+            q.initializers = .{};
+            s.reused += 1;
+            return true;
         }
 
         // A row can point at a table with relocations of its own. Materialize
@@ -915,6 +990,7 @@ const Snapshot = struct {
                 if (table.symbol) |symbol| try queue.table(s, symbol, literal, sema.queries.items);
                 continue;
             }
+            const retry = queue.retry != null;
             const i = queue.next(s.units.count()) orelse {
                 if (queue.demandPanic(s, session, scratch) catch |err| {
                     if (err == error.MissingFile) return s.files.missing.?;
@@ -948,6 +1024,7 @@ const Snapshot = struct {
                 continue;
             };
             s.files.reads_output_mode = false;
+            if (!retry) s.files.observations = .{};
             const key = queue.work.keys()[i];
             const work = queue.work.values()[i];
             const quota = if (work == .function) work.function.quota else 0;
@@ -960,33 +1037,10 @@ const Snapshot = struct {
             const source = caller.source();
             const plain = work == .function and caller.enclosing == null and caller.instance.len == 0 and quota == 0 and
                 (s.entry == null or !std.mem.eql(u8, key, s.entry.?));
-            if (plain and s.restored.count() != 0) {
-                if (s.restored.get(declaration_cache.key(file.path, key, source))) |hit| {
-                    try queue.addUnit(s, key, .{
-                        .file = file.path,
-                        .source = source,
-                        .line = decl.src_line + 1,
-                        .alignment = if (try file.program.declAlignment(decl)) |alignment| @intCast(alignment.toByteUnits()) else null,
-                        .instance_quota = 0,
-                        .observed_column = null,
-                        .rows = try a.dupe(Atom.Row, hit.rows),
-                        .undefined_rip = hit.undefined_rip,
-                        .reads = &.{},
-                        .scalars = &.{},
-                        .imports = &.{},
-                        .dependencies = &.{},
-                        .relocations = &.{},
-                        .output_facts = .empty,
-                        .evaluated = false,
-                        .reads_error_codes = false,
-                        .reads_output_mode = false,
-                        .plain_function = true,
-                        .panic_use = @bitCast(hit.panic_use),
-                        .state = .{ .done = try a.dupe(u8, hit.code) },
-                    });
-                    s.reused += 1;
-                    continue;
-                }
+            const library_id = if (s.prefix) |*prefix| prefix.key(&s.files, caller, quota) else null;
+            if (s.restored.count() != 0) {
+                if (plain and try queue.restore(s, scratch, caller, quota, declaration_cache.key(file.path, key, source), false)) continue;
+                if (library_id) |id| if (try queue.restore(s, scratch, caller, quota, id, true)) continue;
             }
             const old = if (session.committed) |*prev| blk: {
                 // Changing just a type alias can move main between the four
@@ -1084,6 +1138,10 @@ const Snapshot = struct {
                 try queue.follow(s, &writer, &targets);
             }
             if (reuse) s.reused += 1;
+            if (library_id) |id| if (emission == .synchronous) {
+                queue.recording = LibraryReplay.Recorder.start(id, &sema);
+            };
+            defer queue.recording = null;
             try queue.follow(s, &sema, &targets);
             // Unit.valid never replays a body that evaluated another body.
             // Follow its demands now, but keep only the link inputs once
@@ -1270,6 +1328,7 @@ const Snapshot = struct {
                     // emitted atom in the candidate snapshot until finish.
                     unit.may_io = hasSyscall(lowered);
                     try unit.saveCode(a, try x86.emit(scratch, lowered));
+                    if (queue.recording) |*r| unit.saved = r.save(a, &sema, relocations, &s.prefix.?.remaining);
                 },
             }
             try queue.addUnit(s, key, unit);
@@ -1370,6 +1429,8 @@ const Snapshot = struct {
             if (u.output_facts.joined) |proof| {
                 if (!s.joinedThread(u)) return u.uninitialized(session, proof.output);
             }
+            // A disk transcript admits no per-call output obligations.
+            if (u.dependencies.len == 0) continue;
             for (u.bindings(), u.relocations) |*dep, edge| {
                 for (dep.require_outputs) |proof| {
                     if (!s.writesOutput(edge, proof.slot, proof.width, proof.all_returns)) return u.uninitialized(session, proof.site);
@@ -1506,25 +1567,29 @@ pub fn setModules(s: *Session, modules: import_path.Modules) void {
 pub fn restoreDeclarations(s: *Session, bytes: []const u8) void {
     const snapshot = &s.state.discovering.snapshot;
     assert(snapshot.files.observed == 0);
-    if (bytes.len == 0 or s.committed != null) return;
+    if (s.committed != null) return;
+    snapshot.prefix = .{};
+    if (bytes.len == 0) return;
     snapshot.restored = declaration_cache.decode(snapshot.pending.allocator(), bytes) catch return;
 }
 
-/// Store only results whose complete proof fits the leaf format. In particular
-/// an evaluated unit has already discarded its temporary dependency list.
+/// Evaluated units can outlive their temporary dependencies only with a
+/// complete transcript. Prefer the smaller, independent proof for leaves.
 pub fn saveDeclarations(s: *const Session, arena: Allocator, limit: usize) ![]const u8 {
     const snapshot = &s.committed.?;
     var out: Io.Writer.Allocating = .init(arena);
     for (snapshot.units.keys(), snapshot.units.values()) |name, *u| {
-        if (!u.plain_function or !u.leaf() or u.reads_error_codes or u.reads_output_mode or u.observed_column != null or
-            !std.meta.eql(u.output_facts, Sema.OutputFacts.empty)) continue;
-        const result: declaration_cache.Leaf = .{
+        const leaf = u.plain_function and u.leaf() and !u.reads_error_codes and !u.reads_output_mode and u.observed_column == null and
+            std.meta.eql(u.output_facts, Sema.OutputFacts.empty);
+        if (!leaf and u.saved == null) continue;
+        const result: declaration_cache.Entry = .{
             .code = u.state.done,
             .rows = u.rows,
             .undefined_rip = u.undefined_rip,
             .panic_use = @bitCast(u.panic_use),
+            .transcript = if (leaf) &.{} else u.saved.?.bytes,
         };
-        try result.append(&out, limit, declaration_cache.key(u.file, name, u.source));
+        try result.append(&out, limit, if (leaf) declaration_cache.key(u.file, name, u.source) else u.saved.?.id);
     }
     return out.written();
 }

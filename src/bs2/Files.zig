@@ -37,6 +37,7 @@ cpu: *const std.Target.Cpu,
 is_test: bool,
 output_mode: std.lang.OutputMode,
 reads_output_mode: bool = false,
+observations: Observations = .{},
 observed: usize,
 /// Module index, or null for the implicit std module.
 owners: std.StringHashMapUnmanaged(?usize),
@@ -57,22 +58,81 @@ coded_files: usize,
 factory_pointees: std.AutoHashMapUnmanaged(FactoryKey, *const Inst.Data),
 discovery: ?struct {
     arena: Allocator,
-    frame_errors: std.AutoHashMapUnmanaged(struct { *const File, Ast.Node.Index }, Program.ErrorSet) = .empty,
+    frame_errors: std.AutoHashMapUnmanaged(struct { *const File, Ast.Node.Index }, FrameErrors) = .empty,
     enum_bodies: std.AutoHashMapUnmanaged(struct { *const File, Inst.Index, usize }, struct {
+        observations: Observations,
         value: union(enum) { backing: Int, tag: Int.Literal },
         branches: u32,
         reached: []const Namespace,
     }) = .empty,
     bindings: std.StringHashMapUnmanaged(struct {
+        observations: Observations,
         result: union(enum) { scalar: ScalarDecl, alias: ?Namespace },
         reached: []const Namespace,
         origin: Origin,
     }) = .empty,
     arms: std.AutoHashMapUnmanaged(struct { *const Program, Inst.Index }, struct {
+        observations: Observations,
         body: []const Inst.Index,
         reached: []const Namespace,
     }) = .empty,
 } = null,
+
+pub const FrameErrors = struct { set: Program.ErrorSet, observations: Observations };
+
+pub const Observations = struct {
+    root: bool = false,
+    /// Borrows the literal from the querying file's ZIR. A broad root read wins.
+    membership: ?struct { name: []const u8, present: bool } = null,
+    error_codes: bool = false,
+
+    // A memo must record even reads already made by its first caller.
+    pub fn take(o: *Observations) Observations {
+        const outer = o.*;
+        o.* = .{};
+        return outer;
+    }
+
+    pub fn merge(o: *Observations, other: Observations) void {
+        o.root = o.root or other.root;
+        o.error_codes = o.error_codes or other.error_codes;
+        if (other.membership) |incoming| {
+            if (o.membership) |prior| {
+                if (prior.present != incoming.present or !std.mem.eql(u8, prior.name, incoming.name)) o.root = true;
+            } else o.membership = incoming;
+        }
+        if (o.root) o.membership = null;
+    }
+
+    /// Check only the root dependency. The caller validates the other inputs.
+    pub fn validRoot(o: Observations, files: *const Files) bool {
+        if (o.root) return false;
+        const read = o.membership orelse return true;
+        if (files.is_test or files.observed == 0) return false;
+        const p = &files.by_path.values()[0].program;
+        const present = names.hasDecl(&p.zir, &p.decls, .main_struct_inst, read.name) catch return false;
+        return present == read.present;
+    }
+};
+
+/// Narrow only the isolated owner lookup after @hasDecl succeeds. A visit to
+/// file zero alone is insufficient: root.Self could currently be @This().
+pub fn rootMembership(files: *Files, p: *const Program, scope: ?names.Container, ref: Inst.Ref, visits: []const Namespace, name: []const u8, present: bool) void {
+    if (!files.observations.root or files.is_test or import_path.stdRelative(p.file_path) == null) return;
+    if (visits.len != 1 or visits[0].file != 0 or visits[0].container != .main_struct_inst) return;
+    // No field selectors, including @This().name. After the first file
+    // binding the remaining aliases all resolve at file scope.
+    const path = names.read(&p.zir, ref, null, &.{}) catch return;
+    switch (path.start) {
+        .import => |literal| if (!std.mem.eql(u8, literal, "root")) return,
+        .decl => |alias| {
+            if (scope != null and (names.lookup(&p.zir, &p.decls, scope, alias) catch return) != .file) return;
+            if (!p.isImport(alias, "root")) return;
+        },
+    }
+    files.observations.root = false;
+    files.observations.membership = .{ .name = name, .present = present };
+}
 
 const FactoryKey = struct { *const Inst.Data, ?*const File, Inst.Ref };
 
@@ -99,6 +159,7 @@ pub fn factoryPointee(files: *Files, arena: Allocator, factory: *const Inst.Data
 /// A lazy import may arrive after a caller has folded an error integer.
 /// Append names in observation order so existing codes never move.
 pub fn errorCodes(files: *Files, arena: Allocator) !*const error_flow.Codes {
+    files.observations.error_codes = true;
     const codes = &files.codes;
     for (files.by_path.values()[files.coded_files..files.observed]) |file| {
         const p = &file.program;
@@ -813,10 +874,16 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Sel
     switch (p.tag(i)) {
         .has_decl => {
             const args = try p.memberArgs(i);
+            const outer = files.observations.take();
+            defer files.observations.merge(outer);
+            const start = budget.reached.items.len;
             const ty = try files.predicateDecl(.member_type, p, args.owner, budget);
             const owner = &ty.file.program;
             const container = namespace.containerIndex(&owner.zir, ty.ref) orelse return error.ExpectedNamespace;
-            return names.hasDecl(&owner.zir, &owner.decls, container, args.literal orelse return error.UnsupportedExpression);
+            const name = args.literal orelse return error.UnsupportedExpression;
+            const present = try names.hasDecl(&owner.zir, &owner.decls, container, name);
+            files.rootMembership(p, null, args.owner, budget.reached.items[start..], name, present);
+            return present;
         },
         .bool_not => return !try files.condition(p, p.data(i).un_node.operand, budget),
         .bool_br_and, .bool_br_or => |tag| {
@@ -1001,14 +1068,17 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
         const cache = &files.discovery.?;
         const key = .{ p, i };
         if (cache.arms.get(key)) |arm| {
+            files.observations.merge(arm.observations);
             try reached.appendSlice(scratch, arm.reached);
             body = arm.body;
             continue;
         }
         const start = reached.items.len;
+        const outer = files.observations.take();
+        defer files.observations.merge(outer);
         body = try files.selectedArm(p, i, &budget);
         const visits = try Namespace.saveVisits(cache.arena, reached.items[start..]);
-        try cache.arms.put(cache.arena, key, .{ .body = body, .reached = visits });
+        try cache.arms.put(cache.arena, key, .{ .body = body, .reached = visits, .observations = files.observations });
     }
     return error.NameTooDeep;
 }
@@ -1422,15 +1492,19 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
         var buf: [128]u8 = undefined;
         const key = bindingKey(&buf, kind, caller, target) orelse break :cacheable;
         if (cache.bindings.get(key)) |hit| {
+            files.observations.merge(hit.observations);
             try reached.appendSlice(scratch, hit.reached);
             origin.* = hit.origin;
             return @field(hit.result, @tagName(kind));
         }
         if (cache.bindings.count() >= 1024) break :cacheable;
         const start = reached.items.len;
+        const outer = files.observations.take();
+        defer files.observations.merge(outer);
         const result = try files.bindTarget(kind, scratch, caller, null, target, reached, origin);
         const value = if (kind == .scalar) result else if (result == .ns) result.ns else null;
         try cache.bindings.put(cache.arena, try cache.arena.dupe(u8, key), .{
+            .observations = files.observations,
             .result = if (kind == .scalar) .{ .scalar = value } else .{ .alias = if (value) |ns| try ns.clone(cache.arena) else null },
             .reached = try Namespace.saveVisits(cache.arena, reached.items[start..]),
             .origin = origin.*,
@@ -1471,11 +1545,12 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
             else if (std.mem.eql(u8, literal, "builtin") and rest < fields.len and
                 (std.mem.eql(u8, fields[rest], "zig_version") or std.mem.eql(u8, fields[rest], "zig_version_string")))
                 import_path.builtin
-            else if (std.mem.eql(u8, literal, "root"))
+            else if (std.mem.eql(u8, literal, "root")) blk: {
                 // File zero owns test discovery, but the runner owns the root namespace.
-                (if (files.is_test) import_path.test_runner else files.by_path.keys()[0])
-            else
-                file.named.get(literal) orelse file.imports.get(literal) orelse return error.UnsupportedImport;
+                files.observations.root = true;
+                break :blk if (files.is_test) import_path.test_runner else files.by_path.keys()[0];
+            } else file.named.get(literal) orelse file.imports.get(literal) orelse return error.UnsupportedImport;
+            if (import_path.isMain(path)) files.observations.root = true;
             if (import_path.isZon(path)) return error.ExpectedNamespace;
             const index = files.by_path.getIndex(path) orelse {
                 files.missing = .{ .path = path, .kind = .source };
@@ -1747,6 +1822,7 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
 }
 
 pub fn checkMainParameter(files: *Files, scratch: Allocator, ref: Inst.Ref, reached: *std.ArrayList(Namespace)) !enum { minimal, full } {
+    files.observations.root = true;
     const root_file = files.by_path.values()[0];
     var file: *const File = root_file;
     var fields: [names.max_fields][]const u8 = undefined;
@@ -1802,9 +1878,10 @@ pub fn nextZon(files: *Files, gpa: Allocator, failure: *?Diagnostic) !?[]const u
     return null;
 }
 
-pub fn zonInput(files: *const Files, file: *const File, literal: []const u8) !struct { zoir: *const Zoir, bytes: [:0]const u8, path: []const u8 } {
+pub fn zonInput(files: *Files, file: *const File, literal: []const u8) !struct { zoir: *const Zoir, bytes: [:0]const u8, path: []const u8 } {
     const path = file.named.get(literal) orelse file.imports.get(literal) orelse return error.UnsupportedExpression;
     const zoir = files.zon.getPtr(path) orelse return error.UnsupportedExpression;
+    if (import_path.isMain(path)) files.observations.root = true;
     return .{ .zoir = zoir, .bytes = files.embeds.get(path).?, .path = path };
 }
 
@@ -1813,6 +1890,7 @@ pub fn embed(files: *Files, arena: Allocator, importer: []const u8, literal: []c
     if (specialModule(literal)) return error.UnsupportedImport;
     const named = import_path.lookup(&files.modules, importer, literal);
     const path = named orelse try import_path.embed(arena, importer, literal);
+    if (import_path.isMain(path)) files.observations.root = true;
     if (files.embeds.get(path)) |bytes| return bytes;
     if (files.by_path.get(path)) |file| {
         try files.embeds.put(arena, file.path, file.program.tree.source);

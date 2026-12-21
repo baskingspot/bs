@@ -44,6 +44,85 @@ test "a fresh session reuses only demanded independent leaves after a source edi
     }
 }
 
+fn diskRevision(arena: std.mem.Allocator, previous: []const u8, inputs: []const Session.Source, expected: u8, reused: usize) ![]const u8 {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var request: ?[]const u8 = try s.request("root.zig", "start");
+    {
+        const bytes = try testing.allocator.dupe(u8, previous);
+        defer testing.allocator.free(bytes);
+        s.restoreDeclarations(bytes);
+        for (inputs) |file| {
+            try testing.expectEqualStrings(file.path, request.?);
+            request = try s.supplyAndGenerate(file.bytes);
+        }
+        try testing.expect(request == null);
+    }
+    const image = try s.finish();
+    defer s.gpa.free(image);
+    try tests.checkImage(inputs, "start", expected, image);
+    try testing.expectEqual(reused, s.committed.?.reused);
+    return s.saveDeclarations(arena, 4096);
+}
+
+test "library replay follows method calls and rebinds literals after application edits" {
+    const lib =
+        \\const Box = struct {
+        \\    fn read(s: []const u8, i: usize) u8 { return s[i]; }
+        \\};
+        \\pub fn letter(i: usize) u8 { return Box.read("ab", i); }
+        \\pub fn extra() u8 { return if (@hasDecl(@import("root"), "flag")) 9 else 3; }
+        \\pub fn count() u8 { return @import("root").n; }
+    ;
+    const root = "const std = @import(\"std\"); export fn start() u8 { return std.letter(1) + std.extra() + std.count(); }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, [:0]const u8, u8, usize }{
+        .{ root ++ "pub const n: u8 = 2;", lib, 103, 0 },
+        .{ root ++ "pub const n: u8 = 6;", lib, 107, 3 },
+        .{ root ++ "pub const n: u8 = 7; pub const flag = false;", lib, 114, 2 },
+        .{ root ++ "pub const n: u8 = 8; pub const flag = true;", lib, 115, 3 },
+        .{ root ++ "pub const n: u8 = 8;", "\n" ++ lib, 109, 0 },
+    }) |step| {
+        const source, const library, const expected, const reused = step;
+        const inputs = [_]Session.Source{ .{ .path = "root.zig", .bytes = source }, .{ .path = "std:std.zig", .bytes = library } };
+        saved = try diskRevision(pool.allocator(), saved, &inputs, expected, reused);
+    }
+    _ = try diskRevision(pool.allocator(), saved, &.{
+        .{ .path = "root.zig", .bytes = "const num = @import(\"num.zig\");" ++ root ++ "pub const n = num.n;" },
+        .{ .path = "num.zig", .bytes = "pub const n: u8 = 10;" },
+        .{ .path = "std:std.zig", .bytes = "\n" ++ lib },
+    }, 111, 3);
+}
+
+test "library replay remembers root reads before lazy imports restart analysis" {
+    const read =
+        \\const root = @import("root");
+        \\pub fn read() u8 {
+        \\    const E = @Enum(u8, .exhaustive, labels: {
+        \\        var names: [2][]const u8 = undefined;
+        \\        names[0] = if (root.flip) "b" else "a";
+        \\        names[1] = if (root.flip) "a" else "b";
+        \\        break :labels &names;
+        \\    }, &.{ 9, 33 });
+        \\    return @backingInt(E.a) + @import("a.zig").n + @import("b.zig").n;
+        \\}
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    inline for (.{ true, false }) |flip| {
+        const flag = if (flip) "true" else "false";
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = "pub const flip = " ++ flag ++ "; export fn start() u8 { return @import(\"std\").read(); }" },
+            .{ .path = "std:std.zig", .bytes = read },
+            .{ .path = "std:a.zig", .bytes = "pub const n: u8 = 2;" },
+            .{ .path = "std:b.zig", .bytes = "pub const n: u8 = 3;" },
+        }, if (flip) 38 else 14, 0);
+    }
+}
+
 test "an evaluated caller keeps its relocations across callee pointer stores" {
     const caller =
         \\const Sink = struct { saved: []const u8 };

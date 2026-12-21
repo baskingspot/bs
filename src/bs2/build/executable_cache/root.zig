@@ -7,7 +7,9 @@ const Cache = std.Build.Cache;
 const Digest = Cache.BinDigest;
 const testing = std.testing;
 
-pub const max_size = 1 << 20;
+// Include the emitted code, line tables and discovery records. A small
+// executable using std.process.Init already needs more than one MiB.
+pub const max_size = 8 << 20;
 pub const cwd_prefix = @backingInt(std.zig.Server.Message.PathPrefix.cwd) + 1;
 
 pub const Invocation = struct {

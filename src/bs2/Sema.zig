@@ -12399,7 +12399,14 @@ const LayoutQuery = struct {
             break :blk if (nodes.len == 2) nodes[0..2] else null;
         };
         if (path != null or names.isThis(&p.zir, ref)) {
-            const result = try s.lookupMember(q.file, path, query, walk, params, depth);
+            const result = if (query.kind == .declaration and args.literal != null) blk: {
+                const outer = s.files.observations.take();
+                defer s.files.observations.merge(outer);
+                const start = walk.reached.items.len;
+                const value = try s.lookupMember(q.file, path, query, walk, params, depth);
+                s.files.rootMembership(p, walk.container, ref, walk.reached.items[start..], query.name, value.present);
+                break :blk value;
+            } else try s.lookupMember(q.file, path, query, walk, params, depth);
             if (q.scalar != null) return result;
             if (result == .nominal or result == .resolved) {
                 try s.visit(walk.reached.items);
@@ -27257,6 +27264,7 @@ fn enumBody(s: *Sema, key: Enum.Key, enum_name: ?[]const u8, body: []const Inst.
         // Let the interpreter report the exact site on exhaustion.
         if (ctx.budget.branches.left < hit.branches or ctx.budget.graph.remaining == 0)
             return s.evaluate(owner, root, decl.src_node);
+        s.files.observations.merge(hit.observations);
         try ctx.budget.chargeLowering();
         ctx.budget.branches.left -= hit.branches;
         try s.visit(hit.reached);
@@ -27265,6 +27273,8 @@ fn enumBody(s: *Sema, key: Enum.Key, enum_name: ?[]const u8, body: []const Inst.
             .tag => |n| .{ .literal = .{ .small = n } },
         } };
     }
+    const outer = s.files.observations.take();
+    defer s.files.observations.merge(outer);
     const before = ctx.budget;
     const start = s.evaluations.items.len;
     const val = try s.evaluate(owner, root, decl.src_node);
@@ -27276,6 +27286,7 @@ fn enumBody(s: *Sema, key: Enum.Key, enum_name: ?[]const u8, body: []const Inst.
     const reached = s.evaluations.items[start].reached;
     for (reached) |ns| if (ns.test_scope != null) return val;
     try cache.enum_bodies.put(cache.arena, id, .{
+        .observations = s.files.observations,
         .value = switch (val.result) {
             .type_value => |ty| .{ .backing = if (ty == .layout_int) ty.layout_int else ty.integer() catch return val },
             .literal => |n| if (n == .small) .{ .tag = n.small } else return val,
@@ -37188,7 +37199,10 @@ fn registerErrors(s: *Sema, set: error_sets.Set) !void {
 // the global table in analysis order. Reusable runtime bodies must instead
 // see the same mapping whether their predecessors were lowered or replayed.
 fn availableErrors(s: *Sema) !*const error_flow.Codes {
-    if (s.caller.decl.kind == .@"comptime") return &s.files.codes;
+    if (s.caller.decl.kind == .@"comptime") {
+        s.files.observations.error_codes = true;
+        return &s.files.codes;
+    }
     return s.errorCodes();
 }
 
@@ -91575,9 +91589,10 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
     // The call binding observes only the signature. Recheck callers after
     // edits because even a helper can change which exits are reachable.
     try s.visit(&.{});
-    if (cache.get(decl.symbol)) |set| {
-        if (!ranked and set.members.len > 1) return error.UnsupportedSignature;
-        return set;
+    if (cache.get(decl.symbol)) |hit| {
+        s.files.observations.merge(hit.observations);
+        if (!ranked and hit.set.members.len > 1) return error.UnsupportedSignature;
+        return hit.set;
     }
 
     // A file function has neither captures nor instance arguments. Share
@@ -91589,14 +91604,17 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
         null;
     const key = .{ decl.file, decl.decl.src_node };
     if (depth == 0) if (shared) |d| {
-        if (d.frame_errors.get(key)) |set| {
-            if (!ranked and set.members.len > 1) return error.UnsupportedSignature;
-            return set;
+        if (d.frame_errors.get(key)) |hit| {
+            s.files.observations.merge(hit.observations);
+            if (!ranked and hit.set.members.len > 1) return error.UnsupportedSignature;
+            return hit.set;
         }
     };
 
     // Analyze with runtime parameters and a private quota, never the
     // caller's arguments or capture order. Only the names escape.
+    const outer = s.files.observations.take();
+    defer s.files.observations.merge(outer);
     const scratch = s.evaluation.scratch;
     var evaluation = Comptime.init(s.evaluation.gpa, scratch, s.symbols);
     if (decl.instance.len != 0) evaluation.budget.branches.raise(s.evaluation.budget.branches.quota);
@@ -91612,12 +91630,15 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
     // attribute that status to one of several possible names.
     if ((inferred.count() orelse return null) > 1 and !ranked) return error.UnsupportedSignature;
     const set: Program.ErrorSet = .{ .members = inferred.names.keys(), .owners = &.{} };
-    try cache.put(scratch, decl.symbol, set);
+    try cache.put(scratch, decl.symbol, .{ .set = set, .observations = s.files.observations });
     if (shared) |d| {
         if (!d.frame_errors.contains(key)) {
             const members = try d.arena.alloc([]const u8, set.members.len);
             for (members, set.members) |*out, name| out.* = try d.arena.dupe(u8, name);
-            try d.frame_errors.putNoClobber(d.arena, key, .{ .members = members, .owners = &.{} });
+            try d.frame_errors.putNoClobber(d.arena, key, .{
+                .set = .{ .members = members, .owners = &.{} },
+                .observations = s.files.observations,
+            });
         }
     }
     return set;
@@ -96830,6 +96851,7 @@ fn storeSourceLocation(s: *Sema, dest: ir.Ref, ty: *const Program.Record, ref: I
 
 fn sourceLocation(s: *Sema, loc: Inst.Src) !*const Program.SourceLocation {
     const path = s.file.path;
+    if (import_path.isMain(path)) s.files.observations.root = true;
     const owner: import_path.Named = import_path.named(path) orelse if (import_path.library(path)) |lib|
         .{ .module = lib.directory, .relative = lib.relative }
     else

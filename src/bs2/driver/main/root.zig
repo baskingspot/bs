@@ -374,7 +374,7 @@ const Revision = struct {
         };
         r.graph = opts.graph;
         session.setModules(r.graph.modules);
-        session.restoreDeclarations(r.declarations);
+        if (r.input_hash != null) session.restoreDeclarations(r.declarations);
         if (opts.listen != null and opts.listen.?.docs != null and r.zig_lib_dir == null)
             r.zig_lib_dir = try host.library(r, opts.zig_lib_dir);
         // Startup diagnostics can refer to std even for a self-contained root.

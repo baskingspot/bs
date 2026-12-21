@@ -14289,7 +14289,7 @@ pub fn checkSelector(p: *const Program, body: []const Inst.Index, selected: Inst
 
 // Only a chain of plain const bindings can stand in for an imported
 // namespace. Do not discard an initializer's effects or an explicit type.
-fn isImport(p: *const Program, name: []const u8, module: []const u8) bool {
+pub fn isImport(p: *const Program, name: []const u8, module: []const u8) bool {
     var current = name;
     for (0..64) |_| {
         const decl = p.decls.get(current) orelse return false;

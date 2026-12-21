@@ -6867,6 +6867,134 @@ fn analysisRoot(files: *Files, a: std.mem.Allocator, source: [:0]const u8) !*con
     return files.by_path.get(Files.root).?;
 }
 
+fn observeFunction(files: *Files, a: std.mem.Allocator, file: *const Files.File, name: []const u8) !Files.Observations {
+    files.observations = .{};
+    const decl = file.declaration(file.program.decls.getIndex(name).?);
+    var evaluation = Comptime.init(gpa, a, a);
+    var sema = Sema.init(a, a, files, decl, &evaluation);
+    _ = try sema.analyze(null);
+    return files.observations.take();
+}
+
+test "discovery observations follow nested reads and memo hits across callers" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    _ = try analysisRoot(&files, a, "pub const enabled = true; pub const width = u8;");
+    try files.enqueue(a, "std:reader.zig");
+    var diagnostic: ?Diagnostic = null;
+    try files.observe(gpa, a, .{ .bytes =
+        \\const root = @import("root");
+        \\fn probe() bool { return @hasDecl(root, "missing"); }
+        \\fn absent() bool { return comptime probe(); }
+        \\fn clean() u8 { return 42; }
+        \\fn match(x: anyerror) bool { return x == error.Sample; }
+        \\fn identity() bool { return comptime match(error.Sample); }
+        \\fn encode() u16 { return @intFromError(error.Sample); }
+        \\fn code() u16 { return comptime encode(); }
+        \\const E = enum(root.width) { a, b };
+        \\fn size() usize { return @sizeOf(E); }
+        \\fn leaf(n: u8) !?u8 { if (n == 0 and root.enabled) return error.Z; return n; }
+        \\fn frame(n: u8) u8 {
+        \\    const v = leaf(n) catch |err| switch (err) { error.Z => return 1 };
+        \\    return v orelse 2;
+        \\}
+        \\const Selected = if (root.enabled) struct {} else struct {};
+    }, &.empty, .{ .first = &diagnostic });
+    try testing.expect(diagnostic == null);
+    const file = files.by_path.get("std:reader.zig").?;
+    files.discovery = .{ .arena = a };
+    const cases = [_]struct { []const u8, Files.Observations }{
+        .{ "absent", .{ .membership = .{ .name = "missing", .present = false } } },
+        .{ "clean", .{} },
+        .{ "identity", .{ .error_codes = true } },
+        .{ "code", .{ .error_codes = true } },
+        .{ "size", .{ .root = true } },
+        .{ "frame", .{ .root = true } },
+    };
+    for (cases) |case| {
+        const name, const expected = case;
+        errdefer std.debug.print("reading {s}\n", .{name});
+        for (0..2) |_| try testing.expectEqualDeep(expected, try observeFunction(&files, a, file, name));
+    }
+    try testing.expect(files.discovery.?.enum_bodies.count() != 0);
+    try testing.expect(files.discovery.?.frame_errors.count() != 0);
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    for (0..3) |pass| {
+        // Prime with both bits set, then hit the binding and finally just the arm.
+        files.observations = .{ .root = pass == 0, .error_codes = pass == 0 };
+        if (pass == 2) files.discovery.?.bindings.clearRetainingCapacity();
+        _ = try files.bind(.alias, a, file, .init(.{ .decl = "Selected" }, &.{}), &reached, &origin);
+        try testing.expect(files.observations.root);
+        try testing.expectEqual(pass == 0, files.observations.error_codes);
+    }
+    try testing.expect(files.discovery.?.arms.count() != 0);
+}
+
+test "root membership checks visibility and keeps other root reads broad" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    _ = try analysisRoot(&files, a, "pub const Self = @This(); pub const flag = false;");
+    try files.enqueue(a, "std:reader.zig");
+    var diagnostic: ?Diagnostic = null;
+    try files.observe(gpa, a, .{ .bytes =
+        \\const root = @import("root");
+        \\const alias = root;
+        \\const Choice = if (@hasDecl(alias, "flag")) struct {} else struct {};
+        \\const Broken = if (@hasDecl(root.Missing, "flag")) struct {} else struct {};
+        \\fn absent() bool { return @hasDecl(@import("root"), "extra"); }
+        \\fn indirect() bool { return @hasDecl(root.Self, "flag"); }
+        \\const Shadow = struct {
+        \\    const alias = root.Self;
+        \\    pub const result = @hasDecl(@This().alias, "flag");
+        \\};
+        \\fn shadow() bool { return Shadow.result; }
+        \\fn mixed() bool { return root.flag == @hasDecl(alias, "flag"); }
+    }, &.empty, .{ .first = &diagnostic });
+    try testing.expect(diagnostic == null);
+    const file = files.by_path.get("std:reader.zig").?;
+    files.discovery = .{ .arena = a };
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    for (0..3) |pass| {
+        if (pass == 2) files.discovery.?.bindings.clearRetainingCapacity();
+        _ = try files.bind(.alias, a, file, .decl("Choice"), &reached, &origin);
+        try testing.expectEqualDeep(Files.Observations{ .membership = .{ .name = "flag", .present = true } }, files.observations);
+        if (pass == 0) files.observations = .{};
+    }
+    const positive = files.observations.take();
+    for ([_][]const u8{ "indirect", "shadow", "mixed" }) |name| {
+        errdefer std.debug.print("reading {s}\n", .{name});
+        try testing.expect((try observeFunction(&files, a, file, name)).root);
+    }
+    const negative = try observeFunction(&files, a, file, "absent");
+    try testing.expectEqualDeep(Files.Observations{ .membership = .{ .name = "extra", .present = false } }, negative);
+    try testing.expect(!negative.validRoot(&.empty));
+    files.observations = negative;
+    files.observations.merge(positive);
+    try testing.expect(!files.observations.validRoot(&files));
+    files.observations = positive;
+    try testing.expectError(error.UnknownFunction, files.bind(.alias, a, file, .decl("Broken"), &reached, &origin));
+    try testing.expect(!files.observations.validRoot(&files));
+    for ([_]struct { [:0]const u8, bool, bool }{
+        .{ "pub const unrelated = 4; pub const flag = 42;", true, true },
+        .{ "const flag = false; const extra = true;", false, true },
+        .{ "pub const extra = false;", false, false },
+    }) |case| {
+        var fresh = Files.empty;
+        defer fresh.releaseExcept(gpa, &.empty);
+        _ = try analysisRoot(&fresh, a, case[0]);
+        try testing.expectEqual(case[1], positive.validRoot(&fresh));
+        try testing.expectEqual(case[2], negative.validRoot(&fresh));
+    }
+}
+
 fn checkLowerings(source: [:0]const u8, expected: usize, branches: u32) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
