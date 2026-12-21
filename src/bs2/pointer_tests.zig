@@ -14347,6 +14347,54 @@ test "a fallible group launch needs completion even when a later submission fail
     files[3].bytes = pool;
     files[0].bytes = safe;
     try tests.checkFiles(&s, &files, "start", 42);
+
+    const select_io = io ++
+        \\var saved: usize = 0;
+        \\pub fn Select(comptime U: type) type {
+        \\    return struct {
+        \\        io: Io, group: Group, buffer: []U,
+        \\        const S = @This();
+        \\        pub fn init(handle: Io, buffer: []U) S {
+        \\            return .{ .io = handle, .group = .{ .token = 0, .pad = 0 }, .buffer = buffer };
+        \\        }
+        \\        pub fn async(s: *S, function: anytype, args: Params(@TypeOf(function))) void {
+        \\            const Context = struct {
+        \\                select: *S,
+        \\                args: @TypeOf(args),
+        \\                fn start(ptr: *const anyopaque) void {
+        \\                    const ctx: *const @This() = @ptrCast(@alignCast(ptr));
+        \\                    ctx.select.buffer[0] = @call(.auto, function, ctx.args);
+    ;
+    const select_tail =
+        \\                }
+        \\            };
+        \\            const ctx: Context = .{ .select = s, .args = args };
+        \\            s.io.vtable.groupAsync(s.io.userdata, &s.group, @ptrCast(&ctx), .eight, Context.start);
+        \\        }
+        \\        pub fn await(s: *S) void { _ = s; }
+        \\        pub fn cancelDiscard(s: *S) void { s.io.vtable.groupCancel(s.io.userdata, &s.group); }
+        \\    };
+        \\}
+    ;
+    files[2].bytes = select_io ++ select_tail;
+    const select =
+        \\const Io = @import("std").Io;
+        \\const U = u32;
+        \\fn get() u32 { return 42; }
+        \\export fn start() u32 { return run(Io.instance()); }
+        \\fn run(io: Io) u32 {
+        \\    var buffer = [_]U{0};
+        \\    var sel: Io.Select(U) = .init(io, &buffer);
+        \\    sel.async(get, .{});
+    ;
+    const cancel = "sel.cancelDiscard(); return buffer[0]; }";
+    files[0].bytes = select ++ cancel;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = select ++ "sel.await(); if (@returnAddress() != 0) return 1;" ++ cancel;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = select ++ cancel;
+    files[2].bytes = select_io ++ "saved = @intFromPtr(ctx.select);" ++ select_tail;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
 }
 
 test "a scoped future rechecks completion and task publication on replay" {

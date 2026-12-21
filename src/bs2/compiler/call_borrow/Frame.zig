@@ -309,6 +309,9 @@ pub const Future = struct {
     completions: u32,
     method: Method,
     capture: ?Ref = null,
+    select: bool = false,
+
+    pub const select_prefix = ":generic:17:std:Io.zig:Select";
 
     const Method = enum {
         async,
@@ -332,11 +335,82 @@ pub const Future = struct {
         start: usize,
         end: usize,
         method: Method = .async,
+        select: bool = false,
+
+        // Select owns its group inline. Only its submission expansions may
+        // project the group or copy the receiver into a task context. Await
+        // consumes one result, so only cancellation ends the group's loans.
+        pub fn proveSelect(scratch: Allocator, f: ir.Function, bindings: anytype, launches: []const Launch, tasks: []Future) !bool {
+            const slot = launches[0].slot;
+            if (slot == 0 or slot >= f.values.len or f.values[slot].kind != .call) return false;
+            const init = f.values[slot].kind.call;
+            const name = bindings[borrow.bindingIndex(bindings, slot) orelse return false].decl.symbol;
+            if (!std.mem.startsWith(u8, name, select_prefix) or !std.mem.endsWith(u8, name, ":init")) return false;
+            const owner = name[0 .. name.len - "init".len];
+            const storage = slot - 1;
+            if (init.len != 4 or f.arguments[init.start + 3] != storage or f.values[storage].kind != .alloc) return false;
+            if (std.mem.countScalar(Ref, f.arguments, storage) != 1 or !privateSlot(f, storage, slot, false, null)) return false;
+            var uses: usize = 0;
+            var completions: u32 = 0;
+            for (f.values[slot + 1 ..], slot + 1..) |v, i| {
+                if (v.kind != .call) continue;
+                const c = v.kind.call;
+                if (c.len == 0 or f.arguments[c.start] != slot) continue;
+                const target = bindings[borrow.bindingIndex(bindings, @intCast(i)) orelse return false].decl.symbol;
+                if (!std.mem.startsWith(u8, target, owner)) return false;
+                const method = target[owner.len..];
+                if (isCancel(method)) {
+                    completions += 1;
+                } else if (!std.mem.eql(u8, method, "await") and !std.mem.eql(u8, method, "awaitMany")) return false;
+                uses += 1;
+            }
+            if (completions == 0 or uses != std.mem.countScalar(Ref, f.arguments, slot)) return false;
+            var start: usize = slot + 1;
+            for (launches, tasks) |l, *task| {
+                if (!l.select or l.slot != slot or l.start < start or l.end > f.values.len or l.start >= l.end) return false;
+                if (!privateValues(f.values[start..l.start], slot, false, null)) return false;
+                start = l.end;
+                const producer: Ref = for (f.values[l.start..l.end], l.start..) |v, i| {
+                    if (v.kind == .call) break @intCast(i);
+                } else return false;
+                const m = borrow.Handles.methodCall(f, producer) orelse return false;
+                const call = f.values[producer].kind.call;
+                if (m.handle != slot or m.offset != l.method.offset() or call.len != 6) return false;
+                const args = f.arguments[call.start..][0..6];
+                const group: FieldAddress = .read(f.values, args[1], 0);
+                if (group.base != slot or group.offset != @sizeOf(std.Io) or f.values[args[2]].kind != .alloc or f.values[args[5]].kind != .data) return false;
+                const block: Ref = for (f.blocks, 0..) |b, i| {
+                    if (producer < b.end) break @intCast(i);
+                } else return false;
+                const scope: Scope = .{ .receiver = slot, .success = block, .after = producer, .kind = .select };
+                if (!try scope.released(scratch, f, bindings)) return false;
+                task.* = .{ .producer = producer, .entry = f.values[args[5]].kind.data, .slot = slot, .stable_end = slot, .completions = completions, .method = l.method, .select = true };
+            }
+            for (f.blocks) |b| switch (b.exit) {
+                .ret => |r| if (r == slot or r == storage) return false,
+                .branch => |br| if (br.lhs == slot or br.rhs == slot) return false,
+                .jump => |j| if (j.len == 1 and j.value == slot) return false,
+                .repeat => |r| for (tasks) |task| {
+                    if (b.end > task.producer and f.blocks[r.target - 1].end <= task.producer) return false;
+                },
+                else => {},
+            };
+            return privateValues(f.values[start..], slot, false, null);
+        }
+
+        fn isCancel(method: []const u8) bool {
+            return std.mem.eql(u8, method, "cancel") or std.mem.eql(u8, method, "cancelDiscard");
+        }
 
         // Check call arguments separately. Only the Io permits field reads:
         // the scheduler must stay the same through completion.
         fn privateSlot(f: ir.Function, ref: Ref, start: usize, allow_load: bool, capture: ?Ref) bool {
-            for (f.values[start..]) |v| switch (v.kind) {
+            for (f.blocks) |b| if (b.exit == .jump and b.exit.jump.len == 1 and b.exit.jump.value == ref) return false;
+            return privateValues(f.values[start..], ref, allow_load, capture);
+        }
+
+        fn privateValues(values: []const ir.Value, ref: Ref, allow_load: bool, capture: ?Ref) bool {
+            for (values) |v| switch (v.kind) {
                 .alloc, .data, .constant, .merge, .loop_param, .trace_save, .return_address => {},
                 .bounds => |a| if (a.index == ref or a.len == ref) return false,
                 .load => |a| if (!allow_load and a.ptr == ref) return false,
@@ -351,7 +425,6 @@ pub const Future = struct {
                 .call => |c| if (c.target == ref or c.abi.extended_result != null) return false,
                 else => return false,
             };
-            for (f.blocks) |b| if (b.exit == .jump and b.exit.jump.len == 1 and b.exit.jump.value == ref) return false;
             return true;
         }
 
@@ -700,7 +773,7 @@ pub const Scope = struct {
     receiver: ?Ref,
     success: Ref,
     after: ?Ref = null,
-    kind: enum { stderr, future, group } = .stderr,
+    kind: enum { stderr, future, group, select } = .stderr,
     link: ?*Link = null,
 
     // An inline return runs its defers before carrying a flag through the
@@ -738,6 +811,13 @@ pub const Scope = struct {
                     .unknown => return false,
                 };
                 if (v.kind != .call or v.kind.call.target != null) continue;
+                if (scope.kind == .select) {
+                    const c = v.kind.call;
+                    if (c.len == 0 or f.arguments[c.start] != scope.receiver) continue;
+                    const name = bindings[borrow.bindingIndex(bindings, @intCast(ref)) orelse return false].decl.symbol;
+                    if (Future.Launch.isCancel(name[(std.mem.findScalarLast(u8, name, ':') orelse return false) + 1 ..])) continue :next;
+                    continue;
+                }
                 if (scope.kind != .stderr) {
                     const c = v.kind.call;
                     if (completionArity(scope.kind == .future, c.len) and f.arguments[c.start] == scope.receiver) continue :next;

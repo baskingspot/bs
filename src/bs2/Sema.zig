@@ -70315,8 +70315,10 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
             break :group;
         }
         const tasks = try s.symbols.alloc(call_borrow.Frame.Future, launches.len);
-        for (launches, tasks, 0..) |launch, *task, index| {
-            if (launch.slot != launches[0].slot) break :group;
+        if (launches[0].select) {
+            if (!try call_borrow.Frame.Future.Launch.proveSelect(s.arena, f, s.bindings.items, launches, tasks)) break :group;
+        } else for (launches, tasks, 0..) |launch, *task, index| {
+            if (launch.select or launch.slot != launches[0].slot) break :group;
             task.* = try launch.prove(s.arena, f, s.bindings.items, launches.len) orelse break :group;
             if (index != 0 and tasks[index - 1].producer >= task.producer) break :group;
         }
@@ -85807,9 +85809,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         return failure;
     };
     if (s.query_depth == 0 and s.evaluation.depth == 0 and frame.words().len != 0) {
-        const concurrent = std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:Group:concurrent");
-        if (concurrent or std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:Group:async")) {
-            try s.group_loans.append(s.arena, .{ .slot = frame.inputs[0], .start = body_start, .end = s.values.items.len, .method = if (concurrent) .groupConcurrent else .groupAsync });
+        const name = pending.decl.symbol;
+        const select = std.mem.startsWith(u8, name, call_borrow.Frame.Future.select_prefix);
+        const concurrent = if (select) std.mem.endsWith(u8, name, ":concurrent") else std.mem.eql(u8, name, "std:Io.zig:Group:concurrent");
+        const async_launch = if (select) std.mem.endsWith(u8, name, ":async") else std.mem.eql(u8, name, "std:Io.zig:Group:async");
+        if (concurrent or async_launch) {
+            try s.group_loans.append(s.arena, .{ .slot = frame.inputs[0], .start = body_start, .end = s.values.items.len, .select = select, .method = if (concurrent) .groupConcurrent else .groupAsync });
         }
     }
     if (budget) |saved| s.evaluation.budget.restore(saved);

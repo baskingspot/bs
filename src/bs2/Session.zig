@@ -1964,6 +1964,33 @@ const Snapshot = struct {
                 const dep = u.bindings()[call.binding orelse return];
                 if (dep.kind != .call) return;
                 const name = names[choices[0]];
+                if (future.select) {
+                    if (!std.mem.startsWith(u8, name, call_borrow.Frame.Future.select_prefix)) return;
+                    if (std.mem.endsWith(u8, name, ":await") or std.mem.endsWith(u8, name, ":awaitMany")) continue;
+                    const discard = std.mem.endsWith(u8, name, ":cancelDiscard");
+                    if (!discard and !std.mem.endsWith(u8, name, ":cancel")) return;
+                    var canceled = false;
+                    for (nodes[choices[0]].targets) |targets| {
+                        if (targets.len != 1) return;
+                        const callee = names[targets[0]];
+                        if (std.mem.eql(u8, callee, "std:debug.zig:assert")) continue;
+                        if (std.mem.startsWith(u8, callee, ":generic:16:std:Io.zig:Queue") and
+                            (std.mem.endsWith(u8, callee, ":close") or std.mem.endsWith(u8, callee, ":getOneUncancelable"))) continue;
+                        if (canceled) return;
+                        if (discard) {
+                            if (!std.mem.eql(u8, callee, cancel_task)) return;
+                        } else {
+                            if (!std.mem.eql(u8, callee, "std:Io.zig:Group:cancel")) return;
+                            const wrapper = nodes[targets[0]].targets;
+                            if (wrapper.len == 0 or wrapper[0].len != 1 or !std.mem.eql(u8, names[wrapper[0][0]], cancel_task)) return;
+                            for (wrapper[1..]) |other| if (other.len != 1 or !std.mem.eql(u8, names[other[0]], "std:debug.zig:assert")) return;
+                        }
+                        canceled = true;
+                    }
+                    if (!canceled) return;
+                    count += 1;
+                    continue;
+                }
                 const prefix = ":generic:17:std:Io.zig:Future";
                 switch (dep.kind.call.result) {
                     .error_scalar => |result| {
@@ -2044,7 +2071,8 @@ const Snapshot = struct {
             // publish that storage even if the task only borrows the tuple.
             const future = futures[0];
             if (future.capture != capture) return;
-            node.loan_roots = try std.mem.concat(scratch, call_borrow.Frame.Loan, &.{ node.loan_roots, &.{.{ .storage = future.slot }} });
+            const storage = if (future.select) future.slot - 1 else future.slot;
+            node.loan_roots = try std.mem.concat(scratch, call_borrow.Frame.Loan, &.{ node.loan_roots, &.{.{ .storage = storage }} });
             node.group_context = .{ .tuples = tuples, .slot = future.slot, .stable_end = future.stable_end, .capture = capture };
         }
         copy.calls = calls;
