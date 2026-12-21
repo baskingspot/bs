@@ -6938,8 +6938,18 @@ fn blockField(s: *Sema, i: Inst.Index, field: Inst.Field) anyerror!?Local {
         if (capture != .decl_ref) return null;
         scope = parent.*;
         break :blk p.zir.nullTerminatedString(capture.decl_ref);
+    } else if (p.tag(base) == .field_ptr) blk: {
+        // Self.initial.field projects through the same constant as initial.field.
+        const owner = scope orelse return null;
+        if (owner.factory == null) return null;
+        const member = p.zir.extraData(Inst.Field, p.data(base).pl_node.payload_index).data;
+        if (p.tag(member.lhs.toIndex() orelse return null) != .decl_ref) return null;
+        const alias = try s.caller.lookup(try p.declName(member.lhs));
+        if (alias != .sibling or !try p.isThisAlias(alias.sibling)) return null;
+        break :blk p.zir.nullTerminatedString(member.field_name_start);
     } else if (p.tag(base) == .decl_ref) try p.declName(field.lhs) else return null;
     const binding = try names.lookup(&p.zir, &p.decls, if (scope) |e| e.container() else null, base_name);
+    if (p.tag(base) == .field_ptr and binding != .sibling) return null;
     const decl = switch (binding) {
         .file => |index| p.decls.values()[index],
         .sibling => |index| p.zir.getDeclaration(index),
@@ -6947,7 +6957,7 @@ fn blockField(s: *Sema, i: Inst.Index, field: Inst.Field) anyerror!?Local {
     };
     const name = p.zir.nullTerminatedString(field.field_name_start);
     if (binding == .sibling and scope.?.factory != null) {
-        if (try s.factoryRecordBlock(scope.?, decl)) |value| {
+        if (try s.factoryRecordConstant(scope.?, decl)) |value| {
             const member = try s.recordMember(value.record, name, field.lhs, i.toRef());
             return member;
         }
@@ -17971,7 +17981,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     // Resolve siblings in the same specialization as qualified member reads.
     if (s.caller.enclosing) |scope| {
         if (scope.factory != null and bound.file == s.file and bound.owner == scope.owner and bound.factory == null and bound.field == null) {
-            if (try s.factoryRecordBlock(scope, bound.decl) orelse try s.capturedMember(i, scope, bound.decl)) |value| {
+            if (try s.factoryRecordConstant(scope, bound.decl) orelse try s.capturedMember(i, scope, bound.decl)) |value| {
                 try s.visit(walk.reached.items);
                 return value;
             }
@@ -94451,12 +94461,21 @@ fn optionMember(s: *Sema, i: Inst.Index, fields: []const Program.Option, name: [
     return error.MissingMember;
 }
 
-fn factoryRecordBlock(s: *Sema, scope: Program.Enclosing, decl: Program.Decl) !?Local {
+fn factoryRecordConstant(s: *Sema, scope: Program.Enclosing, decl: Program.Decl) !?Local {
     const file = scope.factory_file orelse s.file;
     const p = &file.program;
     const body = decl.value_body orelse return null;
-    if (decl.kind != .@"const" or body.len != 2 or p.tag(body[0]) != .block) return null;
-    const ty = if (decl.type_body) |annotation| try p.result(annotation) else blockLocalType(p, body[0]) orelse return null;
+    if (decl.kind != .@"const") return null;
+    const init_inst = (try p.result(body)).toIndex() orelse return null;
+    switch (p.tag(init_inst)) {
+        .block => if (body.len != 2 or body[0] != init_inst) return null,
+        .struct_init, .struct_init_empty, .struct_init_empty_result => {},
+        else => return null,
+    }
+    const ty = if (decl.type_body) |annotation| try p.result(annotation) else if (p.tag(init_inst) == .block)
+        blockLocalType(p, init_inst) orelse return null
+    else
+        (try s.readStruct(p, init_inst)).ty;
     if (!try scope.factory.?.isSelf(p, ty)) return null;
     const value = try s.factoryLiteral(&s.file.program, scope, p.zir.nullTerminatedString(decl.name), 0);
     return value;
@@ -94992,7 +95011,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
                 return .{ .anonymous = .{ .ty = ty, .values = values, .inferred = true } };
             },
             .struct_init, .struct_init_empty, .struct_init_empty_result => return s.factoryLiteral(&s.file.program, scope, name, 0),
-            .block => if (try s.factoryRecordBlock(scope, decl)) |value| return value,
+            .block => if (try s.factoryRecordConstant(scope, decl)) |value| return value,
             .call => if (decl.type_body) |annotation| {
                 if (try f.isSelf(owner, try owner.result(annotation))) return s.factoryLiteral(&s.file.program, scope, name, 0);
             },

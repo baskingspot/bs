@@ -5473,6 +5473,42 @@ test "factory constant blocks infer the record from a mutable local across edits
     try tests.checkSource(&s, source ++ " 16; } };", "start", 19);
 }
 
+test "factory methods copy a qualified record constant field into an inferred array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime Writer: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        data: [2]u8,
+        \\        const offset: Self = Self{ .data = @splat(5) };
+        \\        pub const initial = init: {
+        \\            var b: Self = undefined;
+        \\            Writer.fill(&b.data);
+        \\            break :init b;
+        \\        };
+        \\        pub fn read() u8 {
+        \\            var copy = Self.initial.
+    ;
+    const suffix =
+        \\;
+        \\            var delta = Self.offset.data;
+        \\            delta[1] = 0;
+        \\            copy[0] += delta[0] + delta[1];
+        \\            return copy[0] + copy[1] + initial.data[0];
+        \\        }
+        \\    };
+        \\}
+        \\const B = Box(Ops);
+        \\export fn start() u8 { return B.read(); }
+        \\const Ops = struct {
+        \\    fn fill(out: *[2]u8) void { out[0] = 3; out[1] =
+    ;
+    try tests.checkSource(&s, prefix ++ "data" ++ suffix ++ " 31; } };", "start", 42);
+    try testing.expectError(error.MissingMember, s.compile(prefix ++ "absent" ++ suffix ++ " 31; } };", "start"));
+    try tests.checkSource(&s, prefix ++ "data" ++ suffix ++ " 8; } };", "start", 19);
+}
+
 test "factory methods return sibling record blocks with inferred and declared types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
