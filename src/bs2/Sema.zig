@@ -32130,7 +32130,13 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (!value.sequence.array) return error.TypeMismatch;
             return arrayAddress(value.sequence);
         },
-        .alloc_mut => return .{ .pointer = try s.scalarBorrow(ref, depth) orelse return error.UnsupportedExpression },
+        .alloc_mut => {
+            if (s.variables.get(ref)) |v| if (v.ty == .float or v.ty == .boolean) {
+                if (v.ref == null and !v.byte_view_passed) return error.Uninitialized;
+                if (v.uninitialized_slot) |ptr| return .{ .scalar_ptr = .{ .ptr = ptr, .ty = v.ty } };
+            };
+            return .{ .pointer = try s.scalarBorrow(ref, depth) orelse return error.UnsupportedExpression };
+        },
         .ref, .decl_ref => {
             if (p.tag(i) == .ref) {
                 // Program.conditional skips the capture's debug binding. An
@@ -40784,7 +40790,7 @@ fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
         // A comptime alias can initialize an integer one byte at a time.
         if (v.ref != null or (s.evaluation.depth != 0 and v.ty == .integer)) return s.borrowVariable(ref, v);
         if (v.ty == .optional) return s.bindWideOptional(ref, v.ty.optional, .undef);
-        if (v.plainInteger())
+        if (v.plainInteger() or v.ty == .float or v.ty == .boolean)
             v.uninitialized_slot = try s.stackScalar(v.ty, null, v.ty.layout().alignment);
     } else if ((v.ty == .float or (s.inline_depth != 0 and (v.plainInteger() or v.ty == .boolean))) and v.ref == null and v.comptime_depth == null and s.evaluation.depth == 0) {
         // An unreadable edge still needs a dominating, correctly sized transfer.
@@ -40806,13 +40812,14 @@ fn bindEnumSlot(s: *Sema, ref: Inst.Ref, ty: *const Enum, rhs: Inst.Ref, aligned
 fn borrowVariable(s: *Sema, ref: Inst.Ref, value: Variable) !void {
     if (value.comptime_depth != null) return error.UnsupportedBody;
     if (value.ty == .optional) return s.bindOptionalSlot(ref, .{ .ty = value.ty.optional, .ref = value.ref.? });
+    if ((value.ty != .integer and value.ty != .float and value.ty != .boolean) or value.packed_type != null) return error.UnsupportedBody;
+    const ptr = value.uninitialized_slot orelse try s.stackScalar(value.ty, value.ref, value.ty.layout().alignment);
+    if (value.uninitialized_slot != null and !value.ty.zeroBit()) if (value.ref) |initial| {
+        _ = try s.add(.{ .width = value.ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = initial } } });
+    };
     if (value.ty == .float or value.ty == .boolean) {
-        const ptr = try s.stackScalar(value.ty, value.ref, value.ty.layout().alignment);
         return s.locals.put(s.arena, ref, .{ .scalar_ptr = .{ .ptr = ptr, .ty = value.ty } });
     }
-    if (value.ty != .integer or value.packed_type != null) return error.UnsupportedBody;
-    const ptr = value.uninitialized_slot orelse try s.stackScalar(value.ty, value.ref, value.ty.layout().alignment);
-    if (value.uninitialized_slot != null and !value.ty.zeroBit()) _ = try s.add(.{ .width = value.ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value.ref.? } } });
     if (value.enum_type) |ty| return s.locals.put(s.arena, ref, .{ .enum_slot = .{ .ty = ty, .ptr = ptr } });
     try s.locals.put(s.arena, ref, .{ .pointer = .{ .ty = value.ty.integer, .ptr = ptr, .writable = true, .local_storage = true } });
 }
@@ -41374,7 +41381,7 @@ fn pointerSource(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
 fn scalarBorrow(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Pointer {
     if (s.pointerAt(ref)) |ptr| return ptr;
     if (s.integerSlot(ref)) |slot| if (slot.ty.isWordPair()) return .{ .ty = slot.ty, .ptr = slot.ptr, .writable = true, .local_storage = true };
-    if (s.variables.get(ref)) |v| if (v.uninitialized_slot) |ptr| return .{ .ty = v.ty.integer, .ptr = ptr, .writable = true, .local_storage = true };
+    if (s.variables.get(ref)) |v| if (v.ty == .integer) if (v.uninitialized_slot) |ptr| return .{ .ty = v.ty.integer, .ptr = ptr, .writable = true, .local_storage = true };
     if (s.elementTarget(ref)) |target| {
         const addr = try s.checkedElement(ref, target, depth, .borrow);
         if (addr == .lane) s.rejected = .{ .ref = ref, .value = .{ .lane_ptr = addr.lane } };
@@ -57704,6 +57711,7 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         }
         if (current.uninitialized_slot) |slot| {
             if (current.byte_view_passed) return s.loadScalar(slot, current.ty);
+            if (current.ty != .integer) return error.Uninitialized;
             if (try s.callOutput(slot)) |output| {
                 const required = &output.binding.dependency.require_outputs;
                 for (required.*) |proof| {
@@ -66283,7 +66291,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         const other = if (cond.fallback) |rhs|
             try current.operand(s, rhs)
         else if (current.uninitialized_slot != null and current.ref != null)
-            (try s.loadVariable(lhs)).integer.value.ref
+            (try s.localWord(try s.loadVariable(lhs)))[1]
         else
             current.ref orelse current.skippedValue(s, cond.split) orelse return error.UnsupportedBody;
         const no = try s.endArm(other);
@@ -90050,6 +90058,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
 // are distinct local integer slots, not aliases or projections.
 fn copyOutput(s: *Sema, p: *const Program, f: Program.Function, refs: []const Inst.Ref, words: []const ir.Ref, call: ir.Ref) ?*Variable {
     const out = s.variables.getPtr(refs[1]) orelse return null;
+    if (out.ty != .integer) return null;
     const dst = out.uninitialized_slot orelse return null;
     const src = s.pointerAt(refs[0]) orelse return null;
     if (words.len != 2 or words[0] != src.ptr or words[1] != dst or src.ptr == dst or

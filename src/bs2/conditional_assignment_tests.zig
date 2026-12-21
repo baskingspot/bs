@@ -7,6 +7,24 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "addressed float locals keep one slot across nested first stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn shift(x: *f64, y: *f64) void { x.* = x.* + 5; y.* = y.* + 7; }
+        \\fn run(a: bool, b: bool) u8 {
+        \\    var x: f64 = undefined;
+        \\    var y: f64 = undefined;
+        \\    if (a) {
+        \\        if (b) { x = 1; y = 2; } else { x = 3; y = 4; }
+        \\        shift(&x, &y);
+        \\    } else { x = 5; y = 3; }
+        \\    return @intFromFloat(x + y);
+        \\}
+        \\export fn start() u8 { return run(true, true) + run(true, false) + run(false, false); }
+    , "start", 42);
+}
+
 test "nested record initializer skips the join on early return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
