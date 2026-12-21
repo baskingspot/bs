@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "namespace alias constructs a qualified factory result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Shapes = struct {
+        \\    pub fn Row(comptime n: usize) type {
+        \\        return struct { data: [n]u8 };
+        \\    }
+        \\    pub fn read(row: anytype) u8 { return row.data[2]; }
+        \\};
+        \\const width = 3;
+        \\const Table = struct {
+        \\    const Entry = Shapes.Row(width);
+        \\    fn get() u8 { return Shapes.read(Entry{ .data = "abc".* }); }
+        \\};
+        \\export fn start() u8 { return Table.get(); }
+    ;
+    try tests.checkSource(&s, source, "start", 'c');
+}
+
 test "nested namespace call sizes a generic array result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

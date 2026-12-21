@@ -46285,7 +46285,10 @@ fn literalElement(s: *Sema, ty: Inst.Ref) !Program.Element {
         }
         const owner = s.methodOwnerName() catch return err;
         const path = try names.Path.init(.{ .decl = owner }, &.{name}).clone(s.arena);
-        return (try s.recordFromPath(path) orelse return err).elem;
+        if (try s.recordFromPath(path)) |record| return record.elem;
+        const value = try s.memberTypeCall(s.file, s.caller.enclosing.?, p.zir.getDeclaration(binding.sibling)) orelse return err;
+        if (value != .factory) return err;
+        return .{ .record = try s.factoryLayout(value.factory) };
     };
 }
 
