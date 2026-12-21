@@ -581,6 +581,29 @@ test "comptime record arrays preserve overlapping string views" {
     , "start", 42);
 }
 
+test "comptime slice length guards reuse code but execute writes in call order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn update(items: []u8) void {
+        \\    if (items.len == 1) {
+        \\        items[0] *= 2;
+        \\        return;
+        \\    }
+        \\    items[0] += items[1];
+        \\}
+        \\fn compute() u8 {
+        \\    var a = [2]u8{ 4, 5 };
+        \\    update(a[0..1]);
+        \\    update(a[1..2]);
+        \\    update(&a);
+        \\    update(a[0..1]);
+        \\    return a[0];
+        \\}
+        \\export fn start() u8 { return comptime compute(); }
+    , "start", 36);
+}
+
 test "comptime guard defers a locally bound diagnostic until the branch executes" {
     var s = Session.init(gpa);
     defer s.deinit();

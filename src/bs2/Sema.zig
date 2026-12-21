@@ -9182,6 +9182,10 @@ fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.
 }
 
 fn bindKnown(s: *Sema, local: *Local, words: Comptime.Inputs) !void {
+    if (local.* == .sequence and !local.sequence.array and !local.sequence.array_ptr) {
+        if (s.inputs.?.slice_lengths) |*slots| slots.set(local.sequence.len);
+        return;
+    }
     if (local.* == .enum_value) {
         const ref = local.enum_value.ref;
         local.enum_value.ref = try s.add(.{ .width = s.values.items[ref].width, .kind = .{ .constant = words.word(ref) } });
@@ -57527,7 +57531,7 @@ fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerr
     try s.arguments.append(s.arena, if (reverse) seq.len else zero);
     const index = try s.add(.{ .width = .qword, .kind = .{ .loop_param = .{ .entry = header - 1, .guard = 0, .back = 0 } } });
     try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = index, .exit = .{ .enter = .carry(header, initial, 1) } });
-    const guard = (try s.compare(if (reverse) .gt else .lt, index, if (reverse) zero else seq.len, usize_type)).runtime;
+    const guard = (try s.runtimeCompare(if (reverse) .gt else .lt, index, if (reverse) zero else seq.len, usize_type)).runtime;
     const at = if (reverse) (try s.binary(.sub, usize_type, .typed(usize_type, index), .{ .literal = 1 })).value.ref else index;
     const ptr = try s.elementPtr(seq, at);
     if (s.evaluation.depth != 0 and input == .copy) {
@@ -69097,7 +69101,7 @@ const LoopValue = struct {
         if (fallback != null and fallback != .null_value) {
             const operand = fallback.?;
             const zero = try s.coerce(.{ .literal = 0 }, byte);
-            const split = (try s.compare(.neq, active, zero, byte)).runtime;
+            const split = (try s.runtimeCompare(.neq, active, zero, byte)).runtime;
             if (operand == .unreachable_value) {
                 try s.endTrap();
                 try s.beginElse(split);
@@ -69155,7 +69159,7 @@ const LoopValue = struct {
                 // Both exhaustion and an explicit null leave the descriptor
                 // address zero. Never load either word through that address.
                 const zero = try s.coerce(.{ .literal = 0 }, usize_type);
-                const absent = (try s.compare(.eq, param, zero, usize_type)).runtime;
+                const absent = (try s.runtimeCompare(.eq, param, zero, usize_type)).runtime;
                 const empty = try s.stackSpace(.{ .size = 16, .alignment = 8 });
                 try s.storePair(empty, 0, zero, zero);
                 const yes = try s.endArm(empty);
@@ -77860,6 +77864,14 @@ fn compare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, 
     const l = s.values.items[left].kind;
     const r = s.values.items[right].kind;
     if (l == .constant and r == .constant) return .{ .known = std.math.compare(decode(ty, l.constant), op, decode(ty, r.constant)) };
+    // Fold small-input guards without rewriting the slice descriptor. Loads,
+    // stores and their bounds checks still execute in the machine, in order.
+    if (s.inputs) |args| if (args.slice_lengths) |slots| {
+        if (l == .parameter and r == .constant and slots.isSet(l.parameter))
+            return .{ .known = std.math.compare(decode(ty, args.word(l.parameter)), op, decode(ty, r.constant)) };
+        if (r == .parameter and l == .constant and slots.isSet(r.parameter))
+            return .{ .known = std.math.compare(decode(ty, l.constant), op, decode(ty, args.word(r.parameter))) };
+    };
     if (s.borrowedLoop()) {
         const a = if (l == .constant) l.constant else try s.evaluation.prefixWord(s, left);
         const b = if (r == .constant) r.constant else try s.evaluation.prefixWord(s, right);
@@ -101645,7 +101657,7 @@ const WideDispatch = struct {
         for (cases, 0..) |case, index| {
             const ranges = try d.resolve(s, owner, ty, case.ranges, depth);
             const match = if (ranges.len == 0) null else try matches(s, owner, key, ranges);
-            const split = if (match) |hit| (try s.compare(.neq, hit, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime else null;
+            const split = if (match) |hit| (try s.runtimeCompare(.neq, hit, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime else null;
             if (invert and index + 2 == cases.len) s.invertBranch(split.?);
             const target = try switch_cases.statement(case.arm.index, p.tree, node);
             if (try s.statementArm(owner, target, case.arm.body, s.body_result orelse .plain_void, depth, null) != null) return error.UnsupportedBody;
@@ -101902,7 +101914,7 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     len += 1;
     const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
     const first = try s.enterLoop(header, carried[0..len]);
-    const guard = (try s.compare(.neq, active, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
+    const guard = (try s.runtimeCompare(.neq, active, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
     var loop: SwitchLoop = .{
         .parent = s.switch_loop,
         .dispatch = dispatch,
@@ -103631,7 +103643,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
 fn switchBranch(s: *Sema, key: Typed, ranges: []const switch_cases.Range) !ir.Ref {
     if (ranges.len == 1) return s.switchRange(key, ranges[0]);
     const value = try s.switchList(key, ranges);
-    return (try s.compare(.neq, value, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
+    return (try s.runtimeCompare(.neq, value, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
 }
 
 fn switchList(s: *Sema, key: Typed, ranges: []const switch_cases.Range) !ir.Ref {
@@ -103649,7 +103661,7 @@ fn switchList(s: *Sema, key: Typed, ranges: []const switch_cases.Range) !ir.Ref 
 
 fn switchRange(s: *Sema, key: Typed, range: switch_cases.Range) !ir.Ref {
     const first: Operand = .{ .literal = range.first };
-    if (range.first == range.last) return (try s.compare(.eq, key.ref, try s.coerce(first, key.ty), key.ty)).runtime;
+    if (range.first == range.last) return (try s.runtimeCompare(.eq, key.ref, try s.coerce(first, key.ty), key.ty)).runtime;
     // A range crossing zero may span more than the signed logical maximum.
     // Subtract in the carrier so the distance never acquires sign padding.
     const width = Program.storageWidth(key.ty);
@@ -103657,7 +103669,7 @@ fn switchRange(s: *Sema, key: Typed, range: switch_cases.Range) !ir.Ref {
     const carrier = if (key.ty.signedness() == .signed) width.signedInteger() else unsigned;
     const distance = try s.binary(.sub_wrap, carrier, .{ .value = key }, first);
     const span = try s.coerce(.{ .literal = range.last - range.first }, unsigned);
-    return (try s.compare(.lte, distance.value.ref, span, unsigned)).runtime;
+    return (try s.runtimeCompare(.lte, distance.value.ref, span, unsigned)).runtime;
 }
 
 // A break to a returned label inherits the return coercion inside the

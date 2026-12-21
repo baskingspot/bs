@@ -110,6 +110,7 @@ pub const Inputs = struct {
     strings: *const std.AutoHashMapUnmanaged(u64, []const u8),
     observed: *Slots,
     keep_integers: bool = false,
+    slice_lengths: ?Slots = null,
 
     pub fn word(inputs: Inputs, slot: usize) u64 {
         inputs.observed.set(slot);
@@ -1208,6 +1209,9 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 slot.key_ptr.words = try a.dupe(u64, call.arguments);
                 var observed: Inputs.Slots = .empty;
                 var inputs: Inputs = .{ .words = call.arguments, .strings = &graph.strings, .observed = &observed };
+                // A loop can pass a different subslice on every iteration.
+                // After the first mismatch lower a length-independent body.
+                if (shared == null) inputs.slice_lengths = .empty;
                 if (shared) |entry| if (entry.probe) {
                     entry.probe = false;
                     inputs.keep_integers = try graph.canShare(parent, decl, inputs);
