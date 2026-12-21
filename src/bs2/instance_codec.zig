@@ -60,6 +60,7 @@ fn write(w: *Writer, args: []const Argument, files: *const Files) !void {
             },
             .inferred => |ty| try writeScalar(w, ty),
             .inferred_pointer => |ptr| try writePointer(w, ptr),
+            .inferred_array => |array| try writeByteArray(w, array),
             .value_arg => |v| {
                 if (v.value != .bits) return error.Unsupported;
                 try writeScalar(w, v.ty);
@@ -75,6 +76,7 @@ fn write(w: *Writer, args: []const Argument, files: *const Files) !void {
                         .void_value => {},
                         .literal => |n| try w.writeInt(i136, n, .little),
                         .runtime => |ty| try writeScalar(w, ty),
+                        .array_ptr => |array| try writeByteArray(w, array),
                         .slice => |ptr| {
                             if (ptr.size != .slice) return error.Unsupported;
                             try writePointer(w, ptr);
@@ -152,6 +154,30 @@ fn writeScalar(w: *Writer, ty: Program.Scalar) !void {
     }
 }
 
+// A string literal passed in a tuple becomes a separate anytype argument
+// when the formatter dispatches the field. Both carry the type, not bytes.
+fn writeByteArray(w: *Writer, array: Program.ArrayInfo) !void {
+    if (array.mode != .read_only or array.alignment != null or array.allow_zero or
+        array.ty.elem != .integer or array.ty.elem.integer != ir.Width.byte.integer() or
+        (array.sentinel orelse 0) != 0) return error.Unsupported;
+    try w.writeInt(u32, array.ty.len, .little);
+    try w.writeByte(@intFromBool(array.sentinel != null));
+}
+
+fn readByteArray(r: *Reader) !Program.ArrayInfo {
+    return .{
+        .ty = try Program.FixedArray.init(ir.Width.byte.integer(), try r.takeInt(u32, .little)),
+        .mode = .read_only,
+        .sentinel = switch (try r.takeByte()) {
+            0 => null,
+            1 => 0,
+            else => return error.InvalidRecord,
+        },
+        .alignment = null,
+        .allow_zero = false,
+    };
+}
+
 fn writePointer(w: *Writer, ptr: pointer.Info) !void {
     try writeInt(w, ptr.child);
     if (ptr.size == .slice and ptr.attrs.allow_zero and ptr.sentinel != null) return error.Unsupported;
@@ -205,6 +231,7 @@ fn read(arena: std.mem.Allocator, r: *Reader, files: *const Files) ![]const Argu
         .inferred_record => .{ .inferred_record = .{ .ty = try readRecord(r, files), .passing = .value, .optional = false } },
         .inferred => .{ .inferred = try readScalar(r) },
         .inferred_pointer => .{ .inferred_pointer = try readPointer(r) },
+        .inferred_array => .{ .inferred_array = try readByteArray(r) },
         .value_arg => .{ .value_arg = .{ .ty = try readScalar(r), .value = .{ .bits = try r.takeInt(u64, .little) } } },
         .tuple => blk: {
             const fields = try arena.alloc(Argument.Field, try count(r, &fields_left));
@@ -212,6 +239,7 @@ fn read(arena: std.mem.Allocator, r: *Reader, files: *const Files) ![]const Argu
                 .void_value => .void_value,
                 .literal => .{ .literal = try literal(r) },
                 .runtime => .{ .runtime = try readScalar(r) },
+                .array_ptr => .{ .array_ptr = try readByteArray(r) },
                 .slice => slice: {
                     const ptr = try readPointer(r);
                     if (ptr.size != .slice) return error.InvalidRecord;
@@ -279,10 +307,12 @@ test "instance codec owns sliced strings, error codes and tuple fields" {
         .{ .tuple = &.{
             .{ .captured_error = .{ .members = &.{ "Unexpected", "OutOfMemory" }, .owners = &.{} } },
             .{ .slice = ptr },
+            .{ .array_ptr = .{ .ty = try Program.FixedArray.init(ir.Width.byte.integer(), 875), .mode = .read_only, .sentinel = 0, .alignment = null, .allow_zero = false } },
             .{ .runtime = .{ .float = .dword } },
             .{ .literal = std.math.minInt(Int.Literal) },
         } },
         .{ .inferred_pointer = ptr },
+        .{ .inferred_array = .{ .ty = try Program.FixedArray.init(ir.Width.byte.integer(), 1), .mode = .read_only, .sentinel = null, .alignment = null, .allow_zero = false } },
         .{ .inferred = .{ .integer = .isize } },
         .{ .type_arg = .{ .small = try Int.init(.unsigned, 31) } },
     };

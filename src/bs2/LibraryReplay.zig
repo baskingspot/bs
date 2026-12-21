@@ -21,6 +21,7 @@ pub const Prefix = struct {
     hash: Cache.HashHelper = .{},
     inputs: std.ArrayList(Cache.BinDigest) = .empty,
     modules: []Cache.HashHelper = &.{},
+    root: ?Cache.BinDigest = null,
     count: usize = 0,
     // Stop accumulating optional transcripts long before a large application
     // could retain a whole lowering arena's worth of them per declaration.
@@ -28,6 +29,29 @@ pub const Prefix = struct {
 
     fn order(a: Cache.BinDigest, b: Cache.BinDigest) std.math.Order {
         return std.mem.order(u8, &a, &b);
+    }
+
+    // A library can read a root option whose initializer uses any named
+    // dependency. Guard those inputs only for bodies that read root values.
+    // Relative application imports still veto recording.
+    pub fn rootKey(p: *Prefix, files: *const Files) ?[]const u8 {
+        if (files.observed != p.count or files.zon.count() != 0 or files.embeds.count() != 0) return null;
+        if (p.root == null) {
+            var h: Cache.HashHelper = .{};
+            const file = files.by_path.values()[0];
+            h.addBytes(files.root_module);
+            h.addBytes(file.path);
+            h.addBytes(file.program.tree.source);
+            h.addListOfBytes(files.modules.keys());
+            for (files.modules.values(), p.modules) |module, inputs| {
+                h.addBytes(module.root);
+                h.addListOfBytes(module.deps.keys());
+                h.addListOfBytes(module.deps.values());
+                h.addBytes(&inputs.peekBin());
+            }
+            p.root = h.peekBin();
+        }
+        return &p.root.?;
     }
 
     pub fn key(p: *Prefix, scratch: Allocator, files: *const Files, decl: Files.Decl, quota: u32) ?Cache.BinDigest {
@@ -62,6 +86,7 @@ pub const Prefix = struct {
                 p.inputs.insertAssumeCapacity(index, digest);
             }
             p.count = files.observed;
+            p.root = null;
             p.hash = .{};
             p.hash.addBytes(std.mem.sliceAsBytes(p.inputs.items));
         }
@@ -124,6 +149,7 @@ const Reference = struct {
 const SlotKind = enum { interior, descriptor, callback, named };
 
 pub const Transcript = struct {
+    root: ?[]const u8 = null,
     membership: @FieldType(Files.Observations, "membership"),
     visits: []const Visit,
     demands: []const Demand,
@@ -192,7 +218,7 @@ pub const Recorder = struct {
 
     pub fn start(id: Cache.BinDigest, sema: *const Sema) ?Recorder {
         const o = sema.files.observations;
-        if (sema.files.embeds.count() != 0 or o.root or o.error_codes or sema.evaluation.reads_error_codes or sema.export_aliases.count() != 0 or
+        if (sema.files.embeds.count() != 0 or o.sibling or o.error_codes or sema.evaluation.reads_error_codes or sema.export_aliases.count() != 0 or
             sema.bindings.items.len > Writer.limit / @sizeOf(Reference) or
             !std.meta.eql(sema.output_facts, Sema.OutputFacts.empty)) return null;
         for (sema.bindings.items) |b| {
@@ -256,8 +282,8 @@ pub const Recorder = struct {
         };
     }
 
-    pub fn save(r: *const Recorder, arena: Allocator, sema: *const Sema, relocations: []const TextReloc, remaining: *usize) ?Saved {
-        if (r.failed or r.files.observations.root or r.files.observations.error_codes) return null;
+    pub fn save(r: *const Recorder, arena: Allocator, sema: *const Sema, relocations: []const TextReloc, prefix: *Prefix) ?Saved {
+        if (r.failed or r.files.observations.sibling or r.files.observations.error_codes) return null;
         const references = r.arena.alloc(Reference, relocations.len) catch return null;
         for (references, relocations, sema.bindings.items) |*ref, rel, *b| {
             const kind = &b.dependency.kind;
@@ -281,6 +307,7 @@ pub const Recorder = struct {
             };
         }
         const trace: Transcript = .{
+            .root = if (r.files.observations.root) prefix.rootKey(r.files) orelse return null else null,
             .membership = r.files.observations.membership,
             .visits = r.visits.items,
             .demands = r.demands.items,
@@ -288,9 +315,9 @@ pub const Recorder = struct {
         };
         var w: Writer = .{ .out = .init(r.arena), .queries = sema.queries.items, .demands = trace.demands };
         w.put(trace) catch return null;
-        if (w.out.written().len > @min(Writer.limit, remaining.*)) return null;
+        if (w.out.written().len > @min(Writer.limit, prefix.remaining)) return null;
         const bytes = arena.dupe(u8, w.out.written()) catch return null;
-        remaining.* -= bytes.len;
+        prefix.remaining -= bytes.len;
         return .{ .id = r.id, .bytes = bytes };
     }
 };

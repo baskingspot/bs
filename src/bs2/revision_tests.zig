@@ -1226,6 +1226,30 @@ test "library replay checks each public root name and keeps value reads broad" {
     }
 }
 
+test "library replay guards root options for generic calls with byte string tuples" {
+    const lib =
+        \\pub fn format(comptime fmt: []const u8, args: anytype) u8 {
+        \\    return @import("root").depth + @as(u8, @intCast(fmt.len + args[0].len));
+        \\}
+    ;
+    const root = "export fn start() u8 { return @import(\"app.zig\").run(); } pub const depth: u8 = ";
+    const app = "pub fn run() u8 { return @import(\"std\").format(\"{s}\", .{\"abc\"}) + ";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, [:0]const u8, u8, usize }{
+        .{ root ++ "7;", app ++ "1; }", 14, 0 },
+        .{ root ++ "7;", app ++ "2; }", 15, 1 },
+        .{ root ++ "9;", app ++ "2; }", 17, 0 },
+    }) |step| {
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "app.zig", .bytes = step[1] },
+            .{ .path = "std:std.zig", .bytes = lib },
+        }, step[2], step[3]);
+    }
+}
+
 test "library replay restores aggregate literals and private callbacks in binding order" {
     const lib =
         \\const T = struct { a: *const fn() u8 = left, b: *const fn() u8, n: u8 };

@@ -319,7 +319,9 @@ test "library input compares tuple array shape even with an unchanged symbol" {
     var fields = [_]Program.Argument.Field{.{ .array_ptr = array }};
     const args = [_]Program.Argument{ .{ .string = .whole("{s}") }, .{ .tuple = &fields } };
     try d.instantiate(a, &args);
-    try testing.expect(Locator.Target.capture(a, &files, d) == null);
+    const saved = Locator.Target.capture(a, &files, d).?;
+    const restored = saved.resolve(a, &files, file, d.symbol).?;
+    try testing.expectEqual(array, restored.instance[1].tuple[0].array_ptr);
     const original = key(&files, d, a).?;
     var variants: [6]Program.ArrayInfo = @splat(array);
     variants[0].ty.len += 1;
@@ -332,6 +334,11 @@ test "library input compares tuple array shape even with an unchanged symbol" {
         fields[0].array_ptr = variant;
         try testing.expect(!std.meta.eql(original, key(&files, d, a).?));
     }
+    // Non-default pointers still use the comparison-only key.
+    try testing.expect(Locator.Target.capture(a, &files, d) == null);
+    const fallback = key(&files, d, a).?;
+    fields[0].array_ptr.ty.len += 1;
+    try testing.expect(!std.meta.eql(fallback, key(&files, d, a).?));
     fields[0] = .{ .indirect = .{ .ref = .none } };
     try testing.expect(key(&files, d, a) == null);
 }

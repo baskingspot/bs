@@ -646,6 +646,10 @@ const Snapshot = struct {
             if (traced) {
                 const bytes = try a.dupe(u8, hit.transcript);
                 const trace = LibraryReplay.Transcript.read(scratch, bytes, &s.files, hit.code.len) orelse return false;
+                if (trace.root) |root| {
+                    const current = s.prefix.?.rootKey(&s.files) orelse return false;
+                    if (!std.mem.eql(u8, root, current)) return false;
+                }
                 // Resolve the whole batch before touching reachability. A
                 // snapshot-local instance still needs a fresh caller.
                 const targets = try scratch.alloc(Files.Decl, trace.demands.len);
@@ -673,6 +677,7 @@ const Snapshot = struct {
                 }
                 // The decoded list dies with this unit's scratch. The names
                 // borrow the saved bytes, which live through serialization.
+                if (trace.root != null) s.files.mergeObservations(.{ .root = true });
                 if (s.boundary != null) if (trace.membership) |reads| {
                     const owned = q.scratch.dupe(atom_cache.Membership, reads) catch return false;
                     s.files.mergeObservations(.{ .membership = owned });
@@ -1829,7 +1834,7 @@ const Snapshot = struct {
                     // emitted atom in the candidate snapshot until finish.
                     unit.may_io = hasSyscall(lowered);
                     try unit.saveCode(a, try x86.emit(scratch, lowered));
-                    if (queue.recording) |*r| unit.saved = r.save(a, &sema, relocations, &s.prefix.?.remaining);
+                    if (queue.recording) |*r| unit.saved = r.save(a, &sema, relocations, &s.prefix.?);
                 },
             }
             try queue.addUnit(s, key, unit);
