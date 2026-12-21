@@ -14940,6 +14940,30 @@ test "a nested method initializes a sibling record by its local name" {
     , "start", 42);
 }
 
+test "a qualified record local receives the success of a terminating catch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = @This();
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn init(n: u8) error{Negative}!Item {
+        \\        if (n == 0) return error.Negative;
+        \\        return .{ .n = n };
+        \\    }
+        \\};
+        \\fn read(n: u8) u8 {
+        \\    var x: Box.Item = Box.Item.init(n) catch |err| {
+        \\        _ = @errorName(err);
+        \\        return 2;
+        \\    };
+        \\    x.n += 1;
+        \\    return x.n;
+        \\}
+        \\export fn start() u8 { return read(0) + read(39); }
+    , "start", 42);
+}
+
 test "destructuring a labeled block projects its array after the loop" {
     var s = Session.init(gpa);
     defer s.deinit();

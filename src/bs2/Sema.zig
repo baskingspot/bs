@@ -49083,13 +49083,14 @@ fn recordCast(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, site: Ast.Node.Index, dep
     const p = &s.file.program;
     const op = rhs.toIndex() orelse return null;
     const local = s.locals.get(rhs);
+    const caught = p.tag(op) == .block and p.tree.nodeTag(site) == .@"catch";
     if (local) |v| {
         if (v != .record and v != .tuple) return null;
     } else if (p.comptimeBody(rhs)) |body| {
         if (body.len != 2 or p.tag(body[0]) != .field_ptr_named_load) return null;
-    } else if (p.tag(op) != .array_init and p.tag(op) != .field_ptr_named_load) return null;
+    } else if (!caught and p.tag(op) != .array_init and p.tag(op) != .field_ptr_named_load) return null;
     const target = try p.typeOperand(dest);
-    if (local == null and p.tag(op) != .array_init) {
+    if (local == null and !caught and p.tag(op) != .array_init) {
         // A comptime constructor may be the first use of this record. Check
         // its declaration without asking for a separate runtime layout.
         const ty = try s.nominalLocal(target) orelse return null;
@@ -49102,7 +49103,8 @@ fn recordCast(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, site: Ast.Node.Index, dep
         if (source.record.writer == null) copy.record.frozen = source.record.frozen;
         return copy;
     }
-    if (p.tag(target.toIndex() orelse return null) != .decl_val) return null;
+    const tag = p.tag(target.toIndex() orelse return null);
+    if (tag != .decl_val and !(tag == .field_ptr_load and caught)) return null;
     const ty = try s.contextRecordType(target) orelse return null;
     if (ty.kind == .tuple) return null;
     const source = local orelse try s.infer(rhs, depth + 1, null);
