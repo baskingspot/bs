@@ -1032,6 +1032,20 @@ test "record copies preserve high payload bits and recheck named tag numbering" 
     }
 }
 
+test "@TypeOf record literals follow defaults across edits and rollback" {
+    const body =
+        \\fn read(c: C) u8 { return @field(@TypeOf(c){}, "limit"); }
+        \\export fn main() u8 { return read(.{ .limit = 42 }); }
+    ;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try checkSource(&s, "const C = struct { limit: u8 = 17 };\n" ++ body, "main", 17);
+    try testing.expectError(error.MissingMember, s.compile("const C = struct { limit: u8 };\n" ++ body, "main"));
+    try checkSource(&s, "const C = struct { limit: u8 = 29 };\n" ++ body, "main", 29);
+}
+
 test "only omitted record fields depend on defaults across edits and rollback" {
     const body =
         \\fn explicit() u32 {

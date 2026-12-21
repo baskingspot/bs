@@ -44797,8 +44797,7 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
         const nested = try s.unionRecord(parent.file, parent.index, child);
         return nested;
     }
-    if (s.locals.get(owner.toRef())) |local| if (local == .record_type) {
-        const record = local.record_type.record;
+    if (s.locals.get(owner.toRef())) |local| if (recordIdentity(local)) |record| {
         _ = try s.observeRecord(record);
         return record;
     };
@@ -45737,7 +45736,7 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
             return .{ .optional_record = value.record };
         };
     };
-    if (type_ref.toIndex()) |idx| if (error_flow.isCall(p.tag(idx))) try s.bindLocal(type_ref);
+    if (type_ref.toIndex()) |idx| if (error_flow.isCall(p.tag(idx)) or p.tag(idx) == .typeof_builtin) try s.bindLocal(type_ref);
     const params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
     if (try params.parentSelfScope(type_ref)) |parent| if (isPacked(p, parent.owner.toRef())) {
         if (declared) |dest| if (try p.typeOperand(dest) != type_ref) return error.TypeMismatch;
