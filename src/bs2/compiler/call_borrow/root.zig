@@ -1304,8 +1304,12 @@ pub const Output = struct {
     slot: u8,
     source: union(enum) { store: ir.Width, forward: struct { binding: u32, slot: u8 } },
 
-    pub fn analyze(scratch: Allocator, arena: Allocator, f: ir.Function, bindings: anytype, writable: Inputs, error_void: bool) ![]const Output {
-        var candidates = writable.intersectWith(scanInputs(f, .output, null));
+    pub fn analyze(scratch: Allocator, arena: Allocator, f: ir.Function, bindings: anytype, writable: Inputs, arrays: Inputs, error_void: bool) ![]const Output {
+        const safe = scanInputs(f, .output, null);
+        // A mutable array may accompany the word only as a destination.
+        // Reading or forwarding it could supply an undefined word.
+        if (!error_void and arrays.differenceWith(safe).count() != 0) return &.{};
+        var candidates = writable.intersectWith(safe);
         // A second writable parameter may actually supply the first one's
         // value. Never certify a copy from a potentially undefined input.
         if (!error_void and candidates.count() != writable.count()) return &.{};
@@ -1330,6 +1334,7 @@ pub const Output = struct {
                 },
                 .call => |c| for (f.arguments[c.start..][0..c.len], 0..) |arg, dest| {
                     const ptr = f.values[arg].kind;
+                    if (!error_void and ptr == .parameter and arrays.isSet(ptr.parameter)) return &.{};
                     if (ptr != .parameter or !candidates.isSet(ptr.parameter)) continue;
                     const slot = ptr.parameter;
                     const binding = bindingIndex(bindings, @intCast(index));
@@ -1835,7 +1840,7 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
     var scan = if (expanded)
         ExpandedScan{ .inputs = f.inputs, .unused = f.required, .first = f.first, .values = if (mode == .address) f.values else &.{} }
     else
-        InputScan{ .values = f.values, .mode = mode };
+        InputScan{ .values = f.values, .mode = if (purpose == .output) .output else mode };
     if (expanded) if (f.result) |ref| scan.use(ref);
     for (f.values, 0..) |v, index| switch (v.kind) {
         .parameter => |slot| if (mode == .receiver) continue else if (expanded) return .empty else scan.unused.set(slot),
@@ -1921,7 +1926,7 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
             if (!expanded and mode == .address and (b.op == .sub_sat or b.op == .bit_or)) continue;
             if (expanded) {
                 if (mode != .address or b.op != .add or b.lhs >= f.first) scan.use(b.lhs);
-            } else if (purpose == .output or scan.derivedInput(v) == null) scan.use(b.lhs);
+            } else if (scan.derivedInput(v) == null) scan.use(b.lhs);
             scan.use(b.rhs);
         },
         // The preceding binary already accounted for both inputs to this flag.
@@ -2018,7 +2023,7 @@ const InputScan = struct {
         if (v.kind != .binary) return null;
         const b = v.kind.binary;
         if (s.mode == .context and b.op == .add and Handles.contextArg(s.values, b.lhs) and s.values[b.rhs].kind == .constant) return 0;
-        if (b.op != (if (s.mode == .bytes or s.mode == .address) ir.Op.add else ir.Op.bit_and)) return null;
+        if (b.op != (if (s.mode == .bytes or s.mode == .address or s.mode == .output) ir.Op.add else ir.Op.bit_and)) return null;
         if (s.values[b.rhs].kind != .constant and !((s.mode == .bytes or s.mode == .address) and b.pointer_check == .offset)) return null;
         // An inline array can have a field offset, slice start and index.
         // A fourth addition charges the first three at its definition.

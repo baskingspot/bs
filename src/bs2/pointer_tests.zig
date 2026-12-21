@@ -18766,6 +18766,34 @@ test "two scalar outputs require independent full stores across edits" {
     try tests.checkSource(&s, good, "start", 42);
 }
 
+test "a loop consumes a word and array written earlier in the same iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn step(out: *u64, dest: *[2]u64, x: u64, a: [2]u64) void { ";
+    const tail =
+        \\    dest[0] = a[1];
+        \\    dest[1] = a[0] + 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u64 = 10;
+        \\    var a: [2]u64 = .{ 3, 5 };
+        \\    var y: u64 = undefined;
+        \\    var b: [2]u64 = undefined;
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        step(&y, &b, x, a);
+        \\        step(&x, &a, y, b);
+        \\    }
+        \\    return @intCast(x + a[0] + a[1]);
+        \\}
+    ;
+    const good = head ++ "out.* = x + 1;" ++ tail;
+    try tests.checkSource(&s, good, "start", 30);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "if (x == 0) out.* = x + 1;" ++ tail, "start"));
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "out.* = dest[0] + x;" ++ tail, "start"));
+    try tests.checkSource(&s, good, "start", 30);
+}
+
 test "a by-value array input still requires a definite word output across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

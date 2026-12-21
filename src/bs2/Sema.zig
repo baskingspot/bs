@@ -8526,6 +8526,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     var allocators: call_borrow.Inputs = .empty;
     var loans: call_borrow.Inputs = .empty;
     var writable_outputs: call_borrow.Inputs = .empty;
+    var array_outputs: call_borrow.Inputs = .empty;
     var context_receiver = false;
     var private_role: ?call_borrow.PrivateCopy.Role = null;
     var tables: call_borrow.Inputs = .empty;
@@ -8592,6 +8593,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
             continue;
         }
         if (ty.passing == .writable and ty.elem == .scalar) writable_outputs.set(slot);
+        if (ty.passing == .mutable_array) array_outputs.set(slot);
         if (ty.elem == .record or ty.elem == .incomplete) check_unused = true;
         if (slot == 0 and ty.passing.isSingle()) {
             context_receiver = true;
@@ -8770,7 +8772,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     }
     if (inputs == null and !info.signature.variadic and !info.signature.c_abi) {
         if (writable_outputs.count() != 0 and (result == .error_void or result == .scalar or result == .plain_void))
-            s.retention.outputs = try call_borrow.Output.analyze(s.arena, s.symbols, input, s.bindings.items, writable_outputs, result == .error_void);
+            s.retention.outputs = try call_borrow.Output.analyze(s.arena, s.symbols, input, s.bindings.items, writable_outputs, array_outputs, result == .error_void);
         s.retention.callback_shape = s.callbackShape(&info.signature, layout.count);
         if (check_unused or loans.count() != 0) s.retention.loans = try call_borrow.Loans.analyze(s.symbols, input, s.bindings.items, loans, check_unused);
         if (handles.isSet(1)) s.retention.receiver_dispatch = call_borrow.receiverDispatch(input, layout.count);
@@ -55473,7 +55475,7 @@ fn inlineVariable(s: *Sema, ptr: Inst.Index, rhs: Inst.Ref) !?Variable {
 // Demand a store at the read, not when taking an address. An ordinary
 // call must dominate the read in this block; a try must enter it on success.
 fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8 } {
-    if (s.evaluation.depth != 0 or s.query_depth != 0 or s.in_loop) return null;
+    if (s.evaluation.depth != 0 or s.query_depth != 0) return null;
     const start = if (s.blocks.getLastOrNull()) |block| block.end else 0;
     if (s.word_outputs == null) {
         s.word_outputs = try s.arena.create(call_borrow.WordOutputs);
@@ -55487,6 +55489,7 @@ fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8 } {
     const args = s.arguments.items[c.start..][0..c.len];
     const sig = &binding.dependency.kind.call;
     if (binding.try_split) |split| {
+        if (s.in_loop) return null;
         if (sig.result != .error_void or s.blocks.items[split].exit.branch.no != s.blocks.items.len) return null;
         if (std.mem.countScalar(ir.Ref, args, slot) != 1) return null;
     } else {
@@ -55496,6 +55499,7 @@ fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8 } {
         var writer = false;
         for (sig.passing, 0..) |passing, i| {
             if (!sig.runtime(i) or passing == .value or passing == .array_value) continue;
+            if (passing == .mutable_array and sig.parameter(i).elem == .scalar) continue;
             if (passing != .writable or sig.parameter(i).elem != .scalar) return null;
             writer = true;
         }
