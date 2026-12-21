@@ -8464,7 +8464,7 @@ pub const Signature = struct {
                     const param = p.data(owner).un_tok.operand.toIndex() orelse return error.UnsupportedSignature;
                     const slot = std.mem.findScalar(Inst.Index, params, param) orelse return error.UnsupportedSignature;
                     const arg = instance[slot];
-                    if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_local) return resolver.inlineArrayLength(slot);
+                    if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_local) return resolver.inlineArrayLength(slot, p.tag(param) == .param_comptime);
                     if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_tuple and arg.inline_tuple == null) return resolver.inlineTupleLength(slot);
                     if (arg == .tuple) return arg.tuple.len;
                     if (arg == .string) return arg.string.len;

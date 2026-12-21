@@ -8875,6 +8875,47 @@ test "nested comptime calls read array length without capturing tuple storage" {
     , "start", 2);
 }
 
+test "contextual comptime string lists retain order and edited bytes through forwarding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn code(comptime names: []const []const u8) u8 {
+        \\    if (names.len == 0) return 0;
+        \\    return @intCast(names[0].len * 10 + names[1].len + names[1][1]);
+        \\}
+        \\fn forward(comptime names: []const []const u8) u8 { return code(names); }
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 { return forward(&.{ "x", "abc" }); }
+    , "start", 111);
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 { return forward(&.{ "x", "azc" }); }
+    , "start", 135);
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 { return forward(&.{}); }
+    , "start", 0);
+    try testing.expectError(error.RuntimeArgument, s.compile(source ++
+        \\fn read(name: []const u8) u8 { return forward(&.{ name, "abc" }); }
+        \\export fn start() u8 { return read("x"); }
+    , "start"));
+}
+
+test "comptime string list length sizes the result array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn lengths(comptime names: []const []const u8) [names.len]u8 {
+        \\    var out: [names.len]u8 = undefined;
+        \\    inline for (names, 0..) |name, i| out[i] = @intCast(name.len);
+        \\    return out;
+        \\}
+        \\export fn start() u8 {
+        \\    const lens = lengths(&.{ "one", "", "seven" });
+        \\    return lens[0] * 10 + lens[1] + lens[2];
+        \\}
+    , "start", 35);
+}
+
 test "comptime record slices keep distinct type fields across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

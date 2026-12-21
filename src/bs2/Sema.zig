@@ -22043,9 +22043,9 @@ pub const NamedParams = struct {
         return (params.dimension_tuples[slot] orelse return error.UnsupportedSignature).len;
     }
 
-    pub fn inlineArrayLength(params: *NamedParams, slot: usize) !u64 {
+    pub fn inlineArrayLength(params: *NamedParams, slot: usize, is_comptime: bool) !u64 {
         const value = params.inline_locals[slot].*;
-        if (value != .sequence or (!value.sequence.array and !value.sequence.array_ptr)) return error.UnsupportedSignature;
+        if (value != .sequence or (!is_comptime and !value.sequence.array and !value.sequence.array_ptr)) return error.UnsupportedSignature;
         const len = try value.sequence.fixedLen(params.sema);
         return len;
     }
@@ -35158,7 +35158,11 @@ fn sequenceBlock(s: *Sema, index: usize, root: Inst.Index, depth: u32) !?Local {
     try s.reads.appendSlice(s.arena, child.reads.items);
     const local = child.locals.get(p.data(result).un_node.operand) orelse return error.UnsupportedBody;
     if (local != .comptime_strings) return error.UnsupportedBody;
-    const strings = local.comptime_strings.value.items;
+    const descriptors = try s.stringDescriptors(local.comptime_strings.value.items);
+    return descriptors;
+}
+
+fn stringDescriptors(s: *Sema, strings: []const []const u8) !Local {
     var tree: LiteralTree = .{};
     _ = try tree.reserve(s.arena, @max(1, strings.len * 16), 8);
     for (strings, 0..) |str, i| try tree.stringDescriptor(s.arena, @intCast(i * 16), str);
@@ -87093,6 +87097,15 @@ const ArgumentBinding = struct {
         return ctx.named.inlineLocal(index, .{ .wide_enum = e });
     }
 
+    // Inline with the caller's relocation. No IR reference escapes into a
+    // persistent specialization, and byte edits rebind it.
+    fn staticSequence(ctx: ArgumentBinding, index: usize, seq: Sequence) !Program.Argument {
+        const s = ctx.named.sema;
+        const addr = try s.staticAddress(seq.ptr) orelse return error.RuntimeArgument;
+        if (s.values.items[addr.base].kind != .data) return error.RuntimeArgument;
+        return ctx.named.inlineLocal(index, .{ .sequence = seq });
+    }
+
     fn typed(ctx: ArgumentBinding, op: *const CallOperand, param: Program.generic.Parameter, depth: u32, call_context: CallContext, returns_names: bool) anyerror!?Program.Argument {
         const s = ctx.named.sema;
         const p = &s.file.program;
@@ -87321,6 +87334,19 @@ const ArgumentBinding = struct {
             break :blk .{ .string = str };
         } else if (param.is_comptime and param.ty == .slice and param.ty.slice.namedChild()) blk: {
             const child = param.ty.slice.elem.toIndex().?;
+            if (try pointer.decode(&callee.zir, param.ty.slice.elem)) |inner| {
+                const slice = param.ty.slice;
+                if (param.optional or slice.writable or slice.is_volatile or slice.sentinel != null or inner.passing != .slice or inner.elem != .u8_type) return error.UnsupportedSignature;
+                if (try aggregate.referenceOperands(&p.zir, arg.toIndex() orelse return error.TypeMismatch)) |refs| {
+                    if (refs.len > Comptime.max_values) return error.NoSpaceLeft;
+                    const strings = try s.arena.alloc([]const u8, refs.len);
+                    for (refs, strings) |ref, *str| str.* = try s.stringArgument(ref, depth + 1);
+                    break :blk try named.inlineLocal(index, try s.stringDescriptors(strings));
+                }
+                const seq = try s.sequenceArgument(arg, string_element, .slice, depth + 1);
+                _ = try seq.fixedLen(s);
+                break :blk try ctx.staticSequence(index, seq);
+            }
             if (callee.tag(child) == .extended and callee.data(child).extended.opcode == .union_decl) {
                 if (param.optional or param.ty.slice.writable) return error.UnsupportedSignature;
                 const owner = try s.namedUnion(decl.file, child);
@@ -87347,8 +87373,6 @@ const ArgumentBinding = struct {
             break :blk .{ .record_slice = value.record_array_address };
         } else if (param.is_comptime and (param.ty == .slice or param.ty == .array)) blk: {
             if (param.optional) return error.UnsupportedSignature;
-            // Inline with the caller's relocation. No IR reference escapes
-            // into a persistent specialization, and byte edits rebind it.
             const target: Program.Result.Slice = if (param.ty == .array) array: {
                 const a = param.ty.array;
                 if (a.mode != .read_only or a.sentinel == null) return error.UnsupportedSignature;
@@ -87365,9 +87389,7 @@ const ArgumentBinding = struct {
                 const root = param.ty.array.computed orelse return error.UnsupportedSignature;
                 if (len != try named.resultDimension(decl.decl, root, instance[0..index])) return error.TypeMismatch;
             }
-            const addr = try s.staticAddress(seq.ptr) orelse return error.RuntimeArgument;
-            if (s.values.items[addr.base].kind != .data) return error.RuntimeArgument;
-            break :blk try named.inlineLocal(index, .{ .sequence = seq });
+            break :blk try ctx.staticSequence(index, seq);
         } else if (param.is_comptime and param.ty == .pointer and param.ty.pointer.child == .ref and param.ty.pointer.child.ref == .type_type) blk: {
             const ptr = param.ty.pointer;
             if (param.optional or ptr.writable or ptr.aligned != null or ptr.many_sentinel != null) return error.UnsupportedSignature;
