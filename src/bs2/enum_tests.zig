@@ -931,6 +931,38 @@ test "borrowed loop tuple preserves non-byte enum tags" {
     , "start", 1);
 }
 
+test "an enum passes @This() to an imported factory across caller edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib =
+        \\pub fn Table(comptime Key: type) type {
+        \\    return struct {
+        \\        pub fn init(n: u8) u8 { return @intCast(n + @typeInfo(Key).@"enum".field_names.len); }
+        \\    };
+        \\}
+    ;
+    const root =
+        \\const keys = @import("keys.zig");
+        \\export fn start() u8 { return keys.Key.count; }
+    ;
+    const head = "const lib = @import(\"lib.zig\");\npub const Key = enum {\n    ";
+    const call = "\n    pub const count = lib.Table(@This()).init(";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+        .{ .path = "keys.zig", .bytes = head ++ "first, last," ++ call ++ "7); };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 9);
+    // Keep the factory, initializer and its byte offset unchanged.
+    files[2].bytes = head ++ "one, two, x," ++ call ++ "7); };";
+    try tests.checkFiles(&s, &files, "start", 10);
+    files[2].bytes = head ++ "one, two, x," ++ call ++ "false); };";
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    try testing.expectEqual(47, s.diagnostic.?.location.column);
+    files[2].bytes = head ++ "one, two, x," ++ call ++ "4); };";
+    try tests.checkFiles(&s, &files, "start", 7);
+}
+
 test "nested enum index count specializes a sibling field factory" {
     var s = Session.init(gpa);
     defer s.deinit();

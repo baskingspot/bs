@@ -77460,6 +77460,8 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: 
         const owner = if (s.caller.enclosing) |scope| scope.owner else .main_struct_inst;
         if (namespace.structIndex(&p.zir, owner.toRef()) != null)
             return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = owner } } };
+        if (p.data(owner).extended.opcode == .enum_decl)
+            return .{ .inline_enum = try s.fileEnum(s.file, owner, null) };
     }
     if (namespace.ownerIndex(&p.zir, ref)) |owner| {
         // An empty union has a namespace even though it has no value layout.
