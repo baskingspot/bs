@@ -8802,6 +8802,10 @@ pub const Signature = struct {
     fn fixedArrayLen(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype) !FixedArray {
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
             const elem = try resolver.capturedSliceElement(slot);
+            if (elem == .scalar and elem.scalar == .float) {
+                _ = try elem.layout().array(len);
+                return .{ .elem = elem.scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
+            }
             if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedSignature;
             return .initMode(elem.scalar.integer, len, array.mode);
         };

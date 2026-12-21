@@ -10,6 +10,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory array pointer parameter has a captured float child" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Reader(comptime T: type) type {
+        \\    return struct {
+        \\        fn last(data: *const [3]T) T { return data[2]; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const data = [3]f32{ 1, 2, 42 };
+        \\    return @intFromFloat(Reader(f32).last(&data));
+        \\}
+    , "start", 42);
+}
+
 test "a dereferenced record pointer argument retains const and can forward a local address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
