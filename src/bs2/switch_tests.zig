@@ -8,6 +8,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "loop switch destructure copies a mutable record and preserves its enum peer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct {
+        \\    n: u8,
+        \\    fn add(r: *R, x: u8) void { r.n += x; }
+        \\};
+        \\const Kind = enum(u8) { a = 3, b = 4 };
+        \\fn run(k: u8) u8 {
+        \\    var original = R{ .n = 15 };
+        \\    original.add(1);
+        \\    const a: Kind = @fromBackingInt(@as(u8, 3));
+        \\    while (true) {
+        \\        var item, const extra = out: switch (k) {
+        \\            0 => .{ original, a },
+        \\            else => {
+        \\                const b: Kind = @fromBackingInt(@as(u8, 4));
+        \\                break :out .{ R{ .n = 19 }, b };
+        \\            },
+        \\        };
+        \\        item.add(@intFromEnum(extra));
+        \\        if (original.n == 16) return item.n;
+        \\        break;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != 19) return 0;
+        \\    return run(1) + 19;
+        \\}
+    , "start", 42);
+}
+
 test "loop switch captures the payload and tag of a grouped union slice element" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -52180,8 +52180,21 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             try s.locals.put(s.arena, field.lhs, .{ .cursor = try s.newCursor(child, ptr.passing, false) });
             continue;
         };
+        if (p.tag(alloc) == .alloc_inferred_mut) if (s.locals.get(s.recordSource(field.rhs))) |value| {
+            if (value == .record and value.record.borrow == .none) {
+                const ty = value.record.ty;
+                // Each live arm initializes the same fresh slot. The resolved
+                // binding, never the source record, owns subsequent writes.
+                try s.locals.put(s.arena, field.lhs, .{ .record = .{ .ty = ty, .ptr = try s.stackSpace(ty.layout), .writer = field.binding } });
+                continue;
+            }
+        };
         if (p.addresses.contains(field.binding)) return error.UnsupportedBody;
         if (operand == .none) if (s.locals.get(field.rhs)) |value| switch (value) {
+            .enum_value => |v| {
+                try s.variables.put(s.arena, field.lhs, try .fromEnum(v.ty, null, false));
+                continue;
+            },
             .float => |ref| {
                 try s.variables.put(s.arena, field.lhs, .{ .ty = .{ .float = s.values.items[ref].width }, .ref = null });
                 continue;
@@ -52261,6 +52274,11 @@ fn publishDestructure(s: *Sema, fields: []const Destructure.FieldStore) !void {
         // The arms store through the allocation, but subsequent mutations
         // name the resolved pointer. Keep the joined variable writable.
         if (s.file.program.tag(field.lhs.toIndex().?) == .alloc_inferred_mut) {
+            if (s.locals.get(field.lhs)) |dest| if (dest == .record) {
+                _ = s.locals.swapRemove(field.lhs);
+                try s.locals.put(s.arena, field.binding, dest);
+                continue;
+            };
             const variable = s.variables.get(field.lhs) orelse return error.UnsupportedBody;
             _ = s.variables.orderedRemove(field.lhs);
             try s.variables.put(s.arena, field.binding, variable);
@@ -52393,6 +52411,12 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
 
 fn storeDestructureArm(s: *Sema, fields: []const Destructure.FieldStore) !void {
     for (fields) |field| {
+        if (s.locals.get(field.lhs)) |dest| if (dest == .record) {
+            const value = try s.recordOperand(field.rhs, dest.record.ty, 0);
+            try s.copyRecordFields(dest.record.ptr, value);
+            if (value.borrows_local) s.locals.getPtr(field.lhs).?.record.borrows_local = true;
+            continue;
+        };
         if (s.locals.get(field.lhs)) |dest| if (dest == .sequence) {
             const seq = dest.sequence;
             try s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, field.rhs, 0);
