@@ -3441,11 +3441,14 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                             value.* = try s.tupleDefault(field);
                             continue;
                         }
-                        // A []const u8 can be known without being a type default.
-                        if (input != .sequence or field.ty != .pointer) return error.RuntimeArgument;
+                        if (input != .sequence) return error.RuntimeArgument;
                         const seq = input.sequence;
-                        if (seq.writer != .none or seq.sentinel != null or seq.allow_zero or seq.alignment != null or
-                            !seq.elem.same(.{ .scalar = .{ .integer = byte } })) return error.RuntimeArgument;
+                        if (field.ty == .array_pointer) {
+                            value.* = try s.captureByteArrayPointer(parent, seq);
+                            continue;
+                        }
+                        if (field.ty != .pointer or seq.writer != .none or seq.sentinel != null or seq.allow_zero or
+                            seq.alignment != null or !seq.elem.same(.byte)) return error.RuntimeArgument;
                         value.* = try s.comptimeBytes(try parent.knownBytes(seq));
                     }
                     try s.locals.put(s.arena, info.param_body[index].toRef(), .{ .tuple = .{ .values = values, .fields = fields, .inferred = true } });
@@ -5452,6 +5455,10 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
             field.* = captured;
             continue;
         }
+        if (field.* == .sequence and field.sequence.array_ptr and field.sequence.local_storage) {
+            field.* = try s.captureByteArrayPointer(outer, field.sequence);
+            continue;
+        }
         if (field.* == .sequence and field.sequence.writer == .none and field.sequence.sentinel == null and !field.sequence.array and !field.sequence.array_ptr) {
             field.* = try s.comptimeBytes(try outer.knownBytes(field.sequence));
             continue;
@@ -5476,6 +5483,16 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
     if (local == .record_list) return .{ .record_list = .{ .values = values, .owner = local.record_list.owner, .array = local.record_list.array } };
     if (local == .anonymous) return .{ .anonymous = .{ .values = values, .ty = local.anonymous.ty, .inferred = local.anonymous.inferred } };
     return .{ .tuple = .{ .values = values, .fields = local.tuple.fields, .types_only = local.tuple.types_only } };
+}
+
+// Snapshot only the subarray visible at the call, never the uninitialized
+// tail of the caller's buffer. The nested graph cannot write the original.
+fn captureByteArrayPointer(s: *Sema, outer: *Sema, seq: Sequence) !Local {
+    if (s.evaluation.depth <= 1 or outer.query_depth != 0 or !seq.local_storage or
+        seq.sentinel != null or seq.allow_zero or seq.alignment != null or !seq.elem.same(.byte)) return error.RuntimeArgument;
+    const len = try seq.fixedLen(outer);
+    const bytes = try s.evaluation.prefixBytes(outer, seq.ptr, len);
+    return arrayAddress((try s.frozenArray(.byte, len, bytes)).sequence);
 }
 
 fn captureLiteral(s: *Sema, base: ir.Ref, kind: Dependency.Kind) !ir.Ref {

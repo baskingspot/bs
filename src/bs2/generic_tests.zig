@@ -5066,6 +5066,31 @@ test "type factory captures a comptime record with a string slice across edits" 
     try tests.checkSource(&s, source ++ ".{ .name = \"cx\", .width = 7 }" ++ tail, "start", 107);
 }
 
+test "a return dimension reads a local byte array pointer from a tuple" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(args: anytype) usize { return args[0][1] + args[0].len; }
+        \\inline fn label(args: anytype) *const [count(args):0]u8 {
+        \\    comptime {
+        \\        var buf: [count(args):0]u8 = @splat('x');
+        \\        buf[0] = args[0][0];
+        \\        const final = buf;
+        \\        return &final;
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    return comptime b: {
+        \\        var bytes: [4]u8 = undefined;
+        \\        bytes[1] = 9;
+        \\        bytes[2] = 3;
+        \\        const text = label(.{bytes[1..3]});
+        \\        break :b text.len + text[0];
+        \\    };
+        \\}
+    , "start", 14);
+}
+
 test "a return dimension reads a comptime byte slice from a tuple" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
