@@ -21580,6 +21580,20 @@ pub const NamedParams = struct {
         return if (value.* == .optional_single) value.optional_single.ty else null;
     }
 
+    fn inlineArrayParam(params: *const NamedParams, sig: *const Program.Signature, param: Program.generic.Parameter) !?InlineArrayType {
+        if (param.optional or param.is_comptime) return null;
+        const slot = switch (param.ty) {
+            .parameter, .type_of => |slot| slot,
+            else => return null,
+        };
+        if (sig.instance[slot] != .inline_local) return null;
+        const value = params.inline_locals[slot];
+        if (param.ty == .parameter) return if (value.* == .inline_array_type) value.inline_array_type else null;
+        if (!InlineArrayType.accepts(value.*)) return null;
+        const ty = try InlineArrayType.fromSequence(params.sema, value.sequence);
+        return ty;
+    }
+
     fn inlineArray(params: *NamedParams, index: usize, arg: Inst.Ref, value: Local, frame: *CallArguments) !Program.Argument {
         const s = params.sema;
         if (value.sequence.array_ptr) {
@@ -75576,6 +75590,10 @@ const InlineArrayType = struct {
         };
     }
 
+    fn fromSequence(s: *Sema, seq: Sequence) !InlineArrayType {
+        return .{ .elem = seq.elem, .len = try seq.fixedLen(s), .attrs = attributes(seq) };
+    }
+
     fn matches(ty: InlineArrayType, elem: Program.Element) bool {
         if (ty.elem == .record) return elem == .record and ty.elem.record.sameType(elem.record);
         return ty.elem.same(elem);
@@ -76486,7 +76504,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             return (try s.localShape(local)).?;
         }
         if (index == 0 and InlineArrayType.accepts(local)) {
-            const ty: InlineArrayType = .{ .elem = local.sequence.elem, .len = try local.sequence.fixedLen(s), .attrs = InlineArrayType.attributes(local.sequence) };
+            const ty = try InlineArrayType.fromSequence(s, local.sequence);
             for (args[1..]) |other| try ty.check(s, try s.queryOperand(other));
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .inline_array_type = ty };
@@ -86322,6 +86340,10 @@ const ArgumentBinding = struct {
             const ptr = try s.optionalSingleValue(ty, arg, depth + 1);
             if (ptr.local_storage) frame.local.data = true;
             break :blk try named.inlineLocal(index, .{ .optional_single = ptr });
+        } else if (try named.inlineArrayParam(sig, param)) |ty| blk: {
+            const value = try s.inferArgument(i, arg, depth + 1);
+            try ty.check(s, value);
+            break :blk try named.inlineArray(index, arg, value, frame);
         } else if (!param.optional and switch (param.ty) {
             .parameter => |slot| instance[slot] == .type_arg and instance[slot].type_arg.is(.enum_literal_type),
             .type_of => |slot| instance[slot] == .inline_local and named.inline_locals[slot].* == .enum_literal,
@@ -88215,12 +88237,6 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     if (!ty.matches(s, value)) return error.TypeMismatch;
                     if (IndirectType.borrowsLocal(value)) frame.local.data = true;
                     instance[index] = try named.inlineLocal(index, value);
-                    continue;
-                }
-                if (binding == .inline_array_type) {
-                    const value = try s.inferArgument(i, arg, depth + 1);
-                    try binding.inline_array_type.check(s, value);
-                    instance[index] = try named.inlineArray(index, arg, value, &frame);
                     continue;
                 }
                 if (binding == .reflected_pointer) {

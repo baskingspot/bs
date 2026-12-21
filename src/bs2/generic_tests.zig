@@ -13160,6 +13160,20 @@ test "a generic pointer to rows reflects its array child and dereferences withou
     , "start", 42);
 }
 
+test "type of an anytype nested array binds the second argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn pick(a: anytype, b: @TypeOf(a)) u8 { return a[0][1] + b[1][0]; }
+        \\export fn start() u8 {
+        \\    const a = [2][2]u8{ .{1,10}, .{3,4} };
+        \\    const b = [2][2]
+    ;
+    const tail = "{ .{5,6}, .{32,8} }; return pick(a,b); }";
+    try tests.checkSource(&s, head ++ "u8" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u16" ++ tail, "start"));
+}
+
 test "type of an anytype optional pointer binds the second argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
