@@ -12221,8 +12221,9 @@ const LayoutQuery = struct {
             }
             // A reflected factory field's declaration alone has lost the
             // captured slice child. Its specialized layout still knows it.
-            if (query.kind == .field_type and local == .struct_type and local.struct_type == .record and local.struct_type.record.ty.factory != null) {
-                const record = local.struct_type.record.ty;
+            const specialized = recordIdentity(local);
+            if (query.kind == .field_type and specialized != null and specialized.?.factory != null) {
+                const record = specialized.?;
                 const field = record.fields[try record.fieldIndex(query.name)].ty;
                 if (field == .slice and !field.slice.optional) {
                     const elem = field.slice.elem;

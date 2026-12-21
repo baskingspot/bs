@@ -2316,6 +2316,32 @@ test "field reflection preserves a packed struct captured by a factory" {
     , "start", 42);
 }
 
+test "nested field queries retain a factory slice child" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { list: lib.List(u32) };
+        \\export fn start() usize {
+        \\    const Field = @FieldType(Row, "list");
+        \\    const Child = @typeInfo(@FieldType(Field, "items")).pointer.child;
+        \\    return @sizeOf(Child);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const Mode = enum { special };
+        \\pub fn List(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\    };
+        \\}
+        },
+    }, "start", 4);
+}
+
 test "reflected field types retain factory arguments across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
