@@ -11,6 +11,33 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a frozen union capture binds a typed comptime argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { first = 3, last = 45 };
+        \\const Inner = union(enum) { empty, kind: Kind };
+        \\const Choice = union(enum) { empty, nested: Inner, T: type };
+        \\const Row = struct { choice: Choice };
+        \\fn make(comptime c: Choice) Row { return Row{ .choice = c }; }
+        \\const Table = struct { pub const rows = .{ .x = make(.{ .nested = .{ .kind = .last } }) }; };
+        \\fn tag(comptime v: Inner, n: u8) u8 {
+        \\    switch (comptime v) {
+        \\        .kind => |k| return @backingInt(k) - n,
+        \\        else => return 1,
+        \\    }
+        \\}
+        \\fn read(comptime T: type, comptime name: []const u8, n: u8) u8 {
+        \\    const row: Row = @field(T.rows, name);
+        \\    switch (comptime row.choice) {
+        \\        .nested => |inner| return tag(inner, n),
+        \\        else => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 { return read(Table, "x", 3); }
+    , "start", 42);
+}
+
 test "comptime complement uses the width of a runtime operand's type" {
     var s = Session.init(gpa);
     defer s.deinit();

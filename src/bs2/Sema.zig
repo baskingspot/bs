@@ -82474,6 +82474,7 @@ fn comptimeUnion(s: *Sema, call: Inst.Index, arg: Inst.Ref, expected: *const Uni
     defer s.comptime_argument = previous;
     s.comptime_argument = true;
     const input = try s.unionArgument(call, arg, expected, depth, false);
+    if (input == .tagged_field and input.tagged_field.frozen != null) return named.inlineLocal(index, input);
     if (input != .union_value) return error.RuntimeArgument;
     return s.comptimeUnionValue(call, input.union_value, start, named, index);
 }
