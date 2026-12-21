@@ -381,6 +381,23 @@ test "optional array initializer dereferences a constant record field across edi
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "\"ab\" };", "start"));
 }
 
+test "optional pointer parameter borrows a factory record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn add(n: usize, box: ?*Box(usize)) void {
+        \\    if (box) |b| b.value += n;
+        \\}
+        \\export fn start() usize {
+        \\    var box = Box(usize){ .value = 37 };
+        \\    add(11, null);
+        \\    add(5, &box);
+        \\    return box.value;
+        \\}
+    , "start", 42);
+}
+
 test "optional factory parameter carries null and array payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

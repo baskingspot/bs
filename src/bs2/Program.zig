@@ -11167,6 +11167,13 @@ fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: 
     };
 }
 
+fn optionalFactoryPointer(p: *const Program, decl: Decl, body: []const Inst.Index, child: Inst.Ref, resolver: anytype) !?Result {
+    if (body.len < 6 or child != body[body.len - 3].toRef()) return null;
+    const ptr = try p.factoryPointerResult(decl, body[0 .. body.len - 2], resolver) orelse return null;
+    if (ptr.single.child != .record) return error.UnsupportedSignature;
+    return .{ .optional_single = .recordPointer(ptr.single.child.record, ptr.single.writable) };
+}
+
 fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index, resolver: anytype) !?Result {
     var prefix = expr;
     var levels: [2]pointer.Passing = undefined;
@@ -11696,12 +11703,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 3 and p.data(last).un_node.operand == body[0].toRef() and p.isTupleDecl(body[0]))
                 return .{ .optional_record = try resolver.tupleResult(body[0], &.{}, &.{}) };
-            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and body.len >= 6 and p.data(last).un_node.operand == body[body.len - 3].toRef()) {
-                if (try p.factoryPointerResult(decl, body[0 .. body.len - 2], resolver)) |ptr| {
-                    if (ptr.single.child != .record) return error.UnsupportedSignature;
-                    return .{ .optional_single = .recordPointer(ptr.single.child.record, ptr.single.writable) };
-                }
-            }
+            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi)
+                if (try p.optionalFactoryPointer(decl, body, p.data(last).un_node.operand, resolver)) |ptr| return ptr;
             const ty = try p.optionalResult(last, resolver, context);
             if (ty == .optional_single or ty == .optional_slice) {
                 var prefix = body[0 .. body.len - 2];
@@ -12685,7 +12688,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 continue;
             }
         }
-        var alias_pointer: ?Result = null;
+        var optional_pointer: ?Result = null;
         if (decl.linkage == .normal) if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
             const child = try p.typeOperand(p.data(i).un_node.operand);
             // An optional pointer uses a nullable address. A by-value snapshot
@@ -12719,12 +12722,14 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             } else if (@TypeOf(resolver) != @TypeOf(null) and try p.optionalName(ref) != null) {
                 nested = resolver.optionalParameter(index, child) catch |err| blk: {
                     if (err != error.UnsupportedSignature) return err;
-                    alias_pointer = try resolver.optionalPointerAlias(child) orelse return err;
+                    optional_pointer = try resolver.optionalPointerAlias(child) orelse return err;
                     break :blk null;
                 };
+            } else if (@TypeOf(resolver) != @TypeOf(null) and !c_abi) {
+                optional_pointer = try p.optionalFactoryPointer(decl, param_body, child, resolver);
             }
         };
-        if (alias_pointer orelse try p.decodeOptionalPointer(ref, resolver, index, &.{})) |opt| {
+        if (optional_pointer orelse try p.decodeOptionalPointer(ref, resolver, index, &.{})) |opt| {
             // Only a nullable address fits the external ABI's single pointer slot.
             if (decl.linkage != .normal and (opt != .optional_single or opt.optional_single.tagged() or
                 !opt.optional_single.passing.isSingle())) return error.UnsupportedSignature;
