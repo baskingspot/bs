@@ -4426,6 +4426,23 @@ test "a labeled break skips the guarded tail of a buffer scan" {
     , "main", 10);
 }
 
+test "for exhaustion breaks the enclosing statement without using the loop value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn pick(xs: []const u8) u8 {
+        \\    found: {
+        \\        const value = for (xs) |x| {
+        \\            if (x == 42) break x;
+        \\        } else break :found;
+        \\        return value;
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn main() u8 { return pick("a*b") + 2 * pick("ab") + 4 * pick(""); }
+    , "main", 48);
+}
+
 test "terminal break supplies the value and only exhaustion returns from the function" {
     const body = " { if (i < skip) continue; break i; } else return n + 99;";
     inline for (.{

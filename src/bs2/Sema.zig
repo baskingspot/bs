@@ -70045,13 +70045,19 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         loop.ast.else_expr.unwrap()
     else
         p.tree.fullWhile(stmt).?.ast.else_expr.unwrap();
+    var exhausted_label: ?*CatchLabel = null;
     if (handler) |node| {
         if (outer_block != null) return error.UnsupportedBody;
         if (s.folded_return != null) {
             if (each == null or value != null) return error.UnsupportedBody;
             captures.unroll = true;
         }
-        if (value != null and !iteration.continuesOuter(p.tree, node) and (s.body_result == null or !iteration.returnsOnExhaustion(p.tree, node))) return error.UnsupportedExpression;
+        if (value != null and !iteration.continuesOuter(p.tree, node) and (s.body_result == null or !iteration.returnsOnExhaustion(p.tree, node))) {
+            const label = s.catch_label orelse return error.UnsupportedExpression;
+            if (p.tree.nodeTag(node) != .@"break" or label.loop != s.loop_continue or label.errors_only or label.record_exit != null or
+                try p.voidTarget(updates.exhaustion[updates.exhaustion.len - 1]) != label.target) return error.UnsupportedExpression;
+            exhausted_label = label;
+        }
     }
     var flow: iteration.Flow = .{
         .kind = if (transfer != null) .transfer else if (each != null) .counter else .poll,
@@ -70920,7 +70926,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             return false;
         }
         const split = (try s.runtimeCompare(.eq, active, try s.coerce(.{ .literal = 1 }, byte), byte)).runtime;
-        if (field) |f| {
+        if (exhausted_label) |label| {
+            // Only a successful iteration supplies a value to the label's tail.
+            try label.exit(s, split, updates.exhaustion, label.trace);
+        } else if (field) |f| {
             try f.emit(s, updates.exhaustion);
             const yes = try s.endArm(active);
             try s.beginElse(split);
