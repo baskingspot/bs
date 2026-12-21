@@ -24648,9 +24648,9 @@ pub const NamedParams = struct {
             if (params.enclosing) |e| if (namespace.structIndex(&p.zir, owner.toRef()) != null and !isPacked(p, owner.toRef())) {
                 if (e.source == null) {
                     if (try packedOrMember(p, e, i.toRef())) |member| if (try p.isThisAlias(member)) return params.aliasRecord(member);
-                } else if (params.file == params.sema.file) {
+                } else {
                     const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), try p.declName(i.toRef()));
-                    if (member != null and try p.isThisAlias(member.?)) return params.sema.bodyRecord(owner);
+                    if (member != null and try p.isThisAlias(member.?)) return params.thisRecord(owner);
                 }
             };
             if (params.enclosing != null) if (try p.recordType(owner)) |r| {
@@ -24661,11 +24661,15 @@ pub const NamedParams = struct {
             return if (record.inst == owner) record else null;
         }
         if (p.tag(i) != .extended or p.data(i).extended.opcode != .this) return null;
+        return params.thisRecord(owner);
+    }
+
+    fn thisRecord(params: *NamedParams, owner: Inst.Index) !?*const Program.Record {
         if (params.enclosing) |scope| if (scope.source != null) {
             if (scope.local_record) |record| return record;
             if (params.file == params.sema.file) return params.sema.bodyRecord(owner);
         };
-        return p.recordType(owner);
+        return params.file.program.recordType(owner);
     }
 
     // Callers replay the signature. The callee must also recheck its own

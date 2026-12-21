@@ -7326,6 +7326,34 @@ test "a local callback reflects its inferred error union through a self pointer"
     , "start", 42);
 }
 
+test "a local callback binds its self alias when invoked from another file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 {
+        \\    const Runner = struct {
+        \\        const Runner = @This();
+        \\        count: @import("invoke.zig").Count,
+        \\        fn reader(run: *Runner, index: usize) !void {
+        \\            if (index >= run.count) return error.Invalid;
+        \\            run.count += index;
+        \\        }
+        \\    };
+        \\    var run = Runner{ .count = 37 };
+        \\    @import("invoke.zig").invoke(Runner.reader, &run) catch return 1;
+        \\    return @intCast(run.count);
+        \\}
+        },
+        .{ .path = "invoke.zig", .bytes =
+        \\pub const Count = usize;
+        \\pub fn invoke(comptime f: anytype, ptr: anytype) !void {
+        \\    try f(ptr, 5);
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "error reflection preserves merge order and distinguishes empty from open" {
     var s = Session.init(gpa);
     defer s.deinit();
