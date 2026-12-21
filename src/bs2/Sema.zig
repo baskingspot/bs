@@ -92325,6 +92325,7 @@ fn arrayOperand(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Elemen
             return base.sequence;
         },
         .decl_val, .field_ptr_load, .field_ptr_named_load, .as_node, .array_cat, .call, .field_call, .builtin_call, .switch_block => try s.infer(arg, depth, null),
+        .min, .max, .add, .sub, .mul, .div => try s.infer(arg, depth, null),
         .negate, .negate_wrap, .bit_not, .bool_not, .bit_and, .bit_or, .xor => try s.infer(arg, depth, null),
         .bitcast => blk: {
             const cast = p.storeOperands(i);

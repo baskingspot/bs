@@ -6,6 +6,26 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "vector extrema initialize an array field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    data: [3]f32,
+        \\    fn maximum(x: @This(), y: @This()) @This() {
+        \\        const a: @Vector(3, f32) = x.data;
+        \\        const b: @Vector(3, f32) = y.data;
+        \\        return .{ .data = @max(a, b) };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const row = Row{ .data = .{ 3, 4, 40 } };
+        \\    const r = row.maximum(.{ .data = .{ 2, 5, 42 } });
+        \\    return @intFromFloat(r.data[2]);
+        \\}
+    , "start", 42);
+}
+
 test "extended float extrema fold constants before comparing runtime peers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
