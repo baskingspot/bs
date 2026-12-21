@@ -5247,7 +5247,8 @@ test "reflected defaults and sibling values have distinct const byte views" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\const R = struct { x: u16 = 0x1234 };
+        \\const Kind = enum { a, b };
+        \\const R = struct { kind: Kind, x: u16 = 0x1234 };
         \\fn highByte(p: anytype) u8 {
         \\    const bytes: *align(2) const [2]u8 = @ptrCast(p);
         \\    return bytes[1];
@@ -5262,7 +5263,7 @@ test "reflected defaults and sibling values have distinct const byte views" {
         \\    }
         \\    return 0;
         \\}
-        \\export fn start() u8 { return compare(.{ .x = 0x1834 }); }
+        \\export fn start() u8 { return compare(.{ .kind = .b, .x = 0x1834 }); }
     , "start", 42);
 }
 

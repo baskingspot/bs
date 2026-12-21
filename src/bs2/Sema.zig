@@ -20126,6 +20126,9 @@ fn borrowParameters(s: *Sema, params: []const Inst.Index) !void {
 fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
     const use = s.file.program.addresses.get(ref) orelse return;
     const local = s.locals.getPtr(ref) orelse return;
+    // Inline iterations reuse the ref. The new value can carry its own
+    // address instead of needing the previous iteration's side-table slot.
+    _ = s.const_addresses.remove(ref);
     if (use == .implicit and (local.* == .tuple or local.* == .anonymous or local.* == .packed_value)) return;
     // A switch payload projection can share the result ref. Its implicit
     // borrow does not require stack storage for a folded scalar result.
