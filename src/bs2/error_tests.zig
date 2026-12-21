@@ -577,6 +577,43 @@ test "catch on a labeled block joins error breaks but skips a successful return"
     try tests.checkSource(&s, "inline " ++ source, "start", 9);
 }
 
+test "array rotation copies a try payload into independent mutable storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\const seed: [32]u8 = @splat(1);
+        \\fn transform(x: [32]u8, y: [32]u8) error{Bad}![32]u8 {
+        \\    if (x[0] == 5) return error.Bad;
+        \\    var out = x;
+        \\    out[0] += y[0];
+        \\    out[31] += 2;
+        \\    return out;
+        \\}
+        \\fn rotate(n: u8) error{Bad}!u8 {
+        \\    var a = seed;
+        \\    var b = seed;
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        const result = try transform(a, b);
+        \\        b = a;
+        \\        a = result;
+        \\    }
+        \\    return a[0] * 10 + b[0] + a[31] + b[31];
+        \\}
+        \\export fn start() u8 {
+        \\    if ((rotate(3) catch return 1) != 65) return 2;
+        \\    _ = rotate(6) catch return 42;
+        \\    return 3;
+        \\}
+    , "start");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [1024]u64 = undefined;
+    var cells: [4096]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "start", &mem);
+    try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 512 }, &mem));
+}
+
 test "plain array call fills an error union success payload" {
     var s = Session.init(gpa);
     defer s.deinit();
