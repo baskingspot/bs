@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method returns an optional captured scalar or a dynamic failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        closed: ?anyerror,
+        \\        fn pop(self: *@This(), empty: bool) !?T {
+        \\            if (empty) return if (self.closed) |err| err else null;
+        \\            return 42;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var q = Box(u8){ .closed = null };
+        \\    if ((q.pop(true) catch return 1) != null) return 2;
+        \\    const n = (q.pop(false) catch return 3).?;
+        \\    q.closed = error.Closed;
+        \\    _ = q.pop(true) catch |err| return if (err == error.Closed) n else 4;
+        \\    return 5;
+        \\}
+    , "start", 42);
+}
+
 test "slice literal copies checked optional record payloads" {
     var s = Session.init(gpa);
     defer s.deinit();
