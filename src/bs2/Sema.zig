@@ -96599,7 +96599,14 @@ fn stringView(s: *Sema, arg: Inst.Ref, depth: u32) !Program.Argument.String {
         return s.stringView(result, depth + 1);
     }
     if (p.tag(i) == .decl_val) {
-        var binding = try s.bindData(.decl(try p.declName(arg)), s.next_order) orelse return error.TypeMismatch;
+        const name = try p.declName(arg);
+        var binding = try s.bindData(.decl(name), s.next_order) orelse {
+            // A pointer to an immutable array can have literal storage rather
+            // than a named string binding. Its initializer is a source read.
+            const value = try s.declaredSequence(try s.caller.lookup(name), depth) orelse return error.TypeMismatch;
+            if (value != .sequence or !value.sequence.array_ptr) return error.TypeMismatch;
+            return s.storageView(try s.coerceSequence(arg, value.sequence, .{ .elem = .byte, .passing = .slice }));
+        };
         if (binding.dependency.kind != .string or binding.dependency.sequence_form == .array) return error.TypeMismatch;
         binding.dependency.observed = .string_bytes;
         try s.queries.append(s.arena, binding);

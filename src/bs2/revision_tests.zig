@@ -188,6 +188,37 @@ test "library closure leaves private array storage to the current caller" {
     }
 }
 
+test "library closure distinguishes equal length array pointers passed as comptime slices" {
+    const first = "const a: *const [64]u8 = &@splat(";
+    const second = "); const b: *const [64]u8 = &@splat(";
+    const call = "); export fn start() u8 { const lib = @import(\"std\"); return lib.read(a) + 2 * lib.read(b); }";
+    const lib =
+        \\pub fn read(comptime data: []const u8) u8 {
+        \\    return data[0] + data[63] + @as(u8, @intCast(data.len)) + tail();
+        \\}
+        \\fn tail() u8 { return @import("leaf.zig").n; }
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8 }{
+        .{ first ++ "2" ++ second ++ "9" ++ call, 235 },
+        .{ first ++ "7" ++ second ++ "9" ++ call, 245 },
+        .{ first ++ "7" ++ second ++ "0" ++ call, 209 },
+        .{ first ++ "0" ++ second ++ "7" ++ call, 223 },
+    }, 0..) |step, i| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 1;" },
+        }, step[1]);
+        try testing.expectEqual(i != 0, s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
 test "library closure survives reordered application calls without reordering execution" {
     const lib =
         \\pub fn first() u8 { return @import("leaf.zig").n; }
