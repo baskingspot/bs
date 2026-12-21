@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic fallible slice results preserve array stride and constness" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn select(comptime T: type, rows: []T, n: usize) error{Short}![]";
+    const tail =
+        \\T {
+        \\    if (n > rows.len) return error.Short;
+        \\    return rows[0..n];
+        \\}
+        \\export fn start() u8 {
+        \\    var rows = [2][3]u8{ .{ 1, 2, 3 }, .{ 4, 5, 6 } };
+        \\    const part: [][3]u8 = select([3]u8, &rows, 2) catch return 1;
+        \\    part[1][2] = 42;
+        \\    return rows[1][2];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "generic array length uses enum tag bits in parameter order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

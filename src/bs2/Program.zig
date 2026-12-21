@@ -9460,6 +9460,10 @@ pub const Signature = struct {
             .elem = .{ .record = record },
             .passing = .forSlice(!slice.writable, false),
         };
+        if (slice.sentinel == null and elem == .type_arg and elem.type_arg == .array) return .{
+            .elem = elem.type_arg.array.asRow(),
+            .passing = .forSlice(!slice.writable, false),
+        };
         if (slice.sentinel == null and elem == .type_arg and elem.type_arg == .pointer) return .{
             .elem = .{ .slice = try .fromInfo(elem.type_arg.pointer) },
             .passing = .forSlice(!slice.writable, false),
