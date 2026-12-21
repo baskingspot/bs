@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed field widths switch on the factory's captured enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { small, large, invalid };
+        \\fn Box(comptime mode: Mode) type {
+        \\    return packed struct {
+        \\        const bits: usize = switch (mode) {
+        \\            .small => 2,
+        \\            .large => 8,
+        \\            else => @compileError("invalid mode"),
+        \\        };
+        \\        pub const Value = @Int(.unsigned, bits);
+        \\        x: Value,
+        \\    };
+        \\}
+        \\const A = Box(.small);
+        \\const B = Box(.large);
+        \\export fn start() u8 { return @bitSizeOf(A) * 10 + @bitSizeOf(B); }
+    , "start", 28);
+}
+
 test "nested packed constants name their own type in annotations and literals" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

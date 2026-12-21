@@ -16271,7 +16271,13 @@ fn scalarOperandExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *Sc
             return s.scalarExpr(file, try s.selectedScalar(file, i, walk, depth, baseline), walk, depth + 1, baseline);
         },
         .switch_block => {
-            const subject = p.zir.getSwitchBlock(i).main_operand;
+            const block = p.zir.getSwitchBlock(i);
+            const subject = block.main_operand;
+            if (walk.factory(file)) |factory| if (subject.toIndex()) |idx| if (Program.generic.captureSlot(p.zir, idx)) |slot| {
+                if (block.has_continue or switch_cases.hasCapture(block)) return error.UnsupportedExpression;
+                const selected = try factory.enumArm(p, s.arena, block, slot) orelse return error.UnsupportedExpression;
+                return s.scalarExpr(file, try p.scalarBody(selected.body), walk, depth + 1, baseline);
+            };
             const operand = p.unalias(subject, null) catch |err| switch (err) {
                 error.UnsupportedExpression => subject,
                 else => return err,

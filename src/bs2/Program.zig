@@ -6822,7 +6822,7 @@ pub const Factory = struct {
         return r;
     }
 
-    fn enumArm(f: *const Factory, p: *const Program, arena: Allocator, block: Zir.UnwrappedSwitchBlock, slot: u16) !?switch_cases.Selection {
+    pub fn enumArm(f: *const Factory, p: *const Program, arena: Allocator, block: Zir.UnwrappedSwitchBlock, slot: u16) !?switch_cases.Selection {
         const binding = try f.captureBinding(p, slot);
         if (binding.arg != .enum_arg) return null;
         const ref = try p.parameterType(binding.param);
