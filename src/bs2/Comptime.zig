@@ -164,6 +164,10 @@ member_initializers: std.array_hash_map.Auto(struct { *const Files.File, Inst.Re
 fixed_structs: std.ArrayList(*const Program.StructFields) = .empty,
 type_ids: std.array_hash_map.Auto(TypeIdentity, void) = .empty,
 metadata_rows: std.ArrayList(Metadata) = .empty,
+// Frozen tables can contain indices into metadata_rows. Keep them with
+// those rows, never across declaration retries or revisions.
+receiver_tables: Sema.ReceiverTables = .empty,
+probing: bool = false,
 active_layouts: std.ArrayList([]const u8),
 overflow_sites: std.ArrayList(Sema.OverflowSite),
 // Nested error-set queries share the root declaration's scratch cache.
@@ -910,6 +914,12 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     return ctx.runPrefix(s, s, result, .word);
 }
 
+pub fn prefixPair(ctx: *Comptime, s: *Sema, left: ir.Ref, right: ir.Ref) anyerror!struct { u64, u64 } {
+    var rhs: u64 = undefined;
+    const lhs = try ctx.runPrefix(s, s, left, .{ .pair = .{ .right = right, .out = &rhs } });
+    return .{ lhs, rhs };
+}
+
 pub fn prefixBytes(ctx: *Comptime, s: *Sema, ptr: ir.Ref, size: usize) anyerror![]const u8 {
     if (size > max_values) return error.NoSpaceLeft;
     const bytes = try s.symbols.alloc(u8, size);
@@ -982,6 +992,7 @@ pub fn prefixSliceLen(ctx: *Comptime, s: *Sema, slot: ir.Ref) anyerror!u64 {
 
 const Prefix = union(enum) {
     word,
+    pair: struct { right: ir.Ref, out: *u64 },
     slice_len,
     labels: struct { len: ir.Ref, out: *[]const []const u8 },
     metadata: struct { status: ir.Ref, site: Program.StructFields.Declaration, out: *?Metadata },
@@ -1040,7 +1051,10 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     const snapshots = ctx.snapshots.items.len;
     const memo = ctx.memo.count();
     graph.prefix = s == parent;
+    const probing = ctx.probing;
+    ctx.probing = true;
     defer {
+        ctx.probing = probing;
         ctx.memo.shrinkRetainingCapacity(memo);
         ctx.checked_namespaces = checked;
         if (ctx.namespace_errors) |batch| batch.entries.shrinkRetainingCapacity(failures);
@@ -1051,6 +1065,7 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     }
     const wrapper = try graph.bind(s, body);
     const run = try execute(a, &graph, parent, wrapper, null);
+    if (mode == .pair) mode.pair.out.* = run.slots[mode.pair.right];
     // The pointer belongs to this execution. Copy before the arena is released.
     if (mode == .bytes) try readInto(&graph.mem, run.bits, mode.bytes);
     if (mode == .labels) mode.labels.out.* = try readLabels(s.arena, &graph.mem, run.bits, run.slots[mode.labels.len]);

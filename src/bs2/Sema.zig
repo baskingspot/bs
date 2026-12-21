@@ -6013,6 +6013,70 @@ fn resolveMethod(s: *Sema, file: *const Files.File, enclosing: ?Files.Decl.Enclo
 
 const Receivers = std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, *const Comptime.RecordOutput);
 
+pub const ReceiverTables = std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index, usize }, struct {
+    words: []const Comptime.RecordOutput.Word,
+    storage: constant_data.Table,
+    reached: Target,
+    contains_types: bool,
+    observations: Files.Observations,
+});
+
+// Only a complete file initializer with its own graph can outlive a call.
+// Rebind the caller's layout, never a factory or pointer from the old graph.
+fn receiverTable(s: *Sema, root: Files.Decl, value: Inst.Index, ty: *const Program.Record) !*const Comptime.RecordOutput {
+    const c = s.evaluation;
+    const key = .{ root.file, value, c.depth };
+    if (c.receiver_tables.get(key)) |hit| {
+        s.files.mergeObservations(hit.observations);
+        try s.visit(hit.reached);
+        const out = try s.arena.create(Comptime.RecordOutput);
+        out.* = .{
+            .ty = ty,
+            .words = .fromOwnedSlice(try s.arena.dupe(Comptime.RecordOutput.Word, hit.words)),
+            .storage = hit.storage,
+            .contains_types = hit.contains_types,
+        };
+        return out;
+    }
+    const start = s.evaluations.items.len;
+    const queries = c.queries.items.len;
+    const templates = c.templates.items.len;
+    const log = c.log.text.items.len;
+    const outer = s.files.observations.take();
+    defer s.files.mergeObservations(outer);
+    const result = try c.evaluate(s, root, value, .{ .record = .{ .ty = ty, .local = false, .static_slices = root.file.program.tag(value) == .block } });
+    const out = result.result.record;
+    const table = out.storage orelse return out;
+    if (out.ty != ty or out.contains_loans or !table.selfContained() or table.symbol != null or table.public != null or
+        c.queries.items.len != queries or c.templates.items.len != templates or c.log.text.items.len != log or
+        !s.receiverQuiet() or s.evaluations.items.len != start + 1 or c.receiver_tables.count() >= 16) return out;
+    for (out.words.items) |w| if (w.global != null or w.bytes != null) return out;
+    const reached = s.evaluations.items[start].reached;
+    // Bound the copied storage and dependency log even for generated inputs.
+    if (out.words.items.len > 128 or table.slots.len > 1024 or table.bytes.len > Comptime.max_values or reached.len > 4096) return out;
+    var remaining: usize = Comptime.max_values;
+    for (reached) |ns| {
+        if (ns.test_scope != null) return out;
+        if (ns.name) |name| remaining = std.math.sub(usize, remaining, name.len) catch return out;
+    }
+    const a = c.scratch;
+    try c.receiver_tables.put(a, key, .{
+        .contains_types = out.contains_types,
+        .words = try a.dupe(Comptime.RecordOutput.Word, out.words.items),
+        .storage = .{ .alignment = table.alignment, .bytes = try a.dupe(u8, table.bytes), .slots = try a.dupe(constant_data.Table.Slot, table.slots) },
+        .reached = try Files.Namespace.saveVisits(a, reached),
+        .observations = s.files.observations,
+    });
+    return out;
+}
+
+fn receiverQuiet(s: *const Sema) bool {
+    const c = s.evaluation;
+    for (c.active_receivers[0..c.depth]) |receiver| if (receiver != null) return false;
+    return !c.probing and c.function_exports == null and
+        (c.namespace_errors == null or c.namespace_errors.?.first() == null);
+}
+
 // Share only frozen words: an earlier address may belong to a sibling block.
 fn frozenReceiver(s: *Sema, root: Files.Decl, value: Inst.Index, ty: ?*const Program.Record) !*const Comptime.RecordOutput {
     const key = .{ root.file, value };
@@ -6025,14 +6089,19 @@ fn frozenReceiver(s: *Sema, root: Files.Decl, value: Inst.Index, ty: ?*const Pro
     else
         null;
     errdefer if (saved) |state| s.evaluation.budget.endInitializer(state, .failure);
-    const init_value = try s.evaluation.evaluate(s, root, value, .{ .record = .{
-        .ty = ty,
-        .local = false,
-        .static_slices = root.file.program.tag(value) == .block,
-    } });
-    try receivers.put(s.arena, key, init_value.result.record);
+    const block = root.file.program.tag(value) == .block;
+    const frozen = if (ty != null and saved != null and saved.?.graph != null and s.evaluation.depth != 0 and
+        root.enclosing == null and root.instance.len == 0 and s.receiverQuiet())
+        try s.receiverTable(root, value, ty.?)
+    else
+        (try s.evaluation.evaluate(s, root, value, .{ .record = .{
+            .ty = ty,
+            .local = false,
+            .static_slices = block,
+        } })).result.record;
+    try receivers.put(s.arena, key, frozen);
     if (saved) |state| s.evaluation.budget.endInitializer(state, .success);
-    return init_value.result.record;
+    return frozen;
 }
 
 fn receiverFactory(s: *Sema, file: *const Files.File, body: []const Inst.Index) !?*const Program.Record {
@@ -83462,8 +83531,14 @@ fn compare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, 
     // A guard around an unrolled loop must select its path before the
     // loop can read or update the helper's borrowed comptime slots.
     if (s.borrowedLoop() or s.borrowedPrefix()) {
-        const a = if (l == .constant) l.constant else try s.evaluation.prefixWord(s, left);
-        const b = if (r == .constant) r.constant else try s.evaluation.prefixWord(s, right);
+        // Both operands are live at this guard. Read them from one run of
+        // the prefix, including any writes in earlier unrolled iterations.
+        const a, const b = if (l == .constant)
+            .{ l.constant, try s.evaluation.prefixWord(s, right) }
+        else if (r == .constant)
+            .{ try s.evaluation.prefixWord(s, left), r.constant }
+        else
+            try s.evaluation.prefixPair(s, left, right);
         return .{ .known = std.math.compare(decode(ty, a), op, decode(ty, b)) };
     }
     return s.runtimeCompare(op, left, right, ty);

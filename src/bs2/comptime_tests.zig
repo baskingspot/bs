@@ -880,6 +880,57 @@ test "inline helpers share a frozen file receiver but materialize their own addr
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "comptime calls reuse a frozen table and replay its observations" {
+    const source =
+        \\const Table = struct {
+        \\    keys: [*]const []const u8,
+        \\    fn read(self: Table, i: usize) u8 { return self.keys[i][0]; }
+        \\};
+        \\const table: Table = blk: {
+        \\    var tmp: [2][]const u8 = undefined;
+        \\    tmp[0] = "!";
+        \\    tmp[1] = "\t";
+        \\    const keys = tmp;
+        \\    break :blk .{ .keys = &keys };
+        \\};
+        \\fn read(i: usize) u8 { return table.read(i); }
+        \\export fn start() u8 { return comptime read(0) + read(1); }
+    ;
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session, source, "start", 42);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try analysisRoot(&files, a, source);
+    const start = file.declaration(file.program.decls.getIndex("start").?);
+    var evaluation = Comptime.init(gpa, a, a);
+    var first = Sema.init(a, a, &files, start, &evaluation);
+    _ = try first.analyze(null);
+    try testing.expect(!files.observations.error_codes);
+    const spent = evaluation.budget.branches.quota - evaluation.budget.branches.left;
+    try testing.expect(spent > 0);
+    var expected: std.ArrayList(Sema.Target) = .empty;
+    try first.orderedTargets(&expected);
+    const cache = &evaluation.receiver_tables;
+    try testing.expectEqual(1, cache.count());
+    // Mark only the saved observation to distinguish reuse from rebuilding.
+    var entries = cache.valueIterator();
+    entries.next().?.observations.error_codes = true;
+    var second = Sema.init(a, a, &files, start, &evaluation);
+    _ = try second.analyze(null);
+    try testing.expect(files.observations.error_codes);
+    try testing.expectEqual(2 * spent, evaluation.budget.branches.quota - evaluation.budget.branches.left);
+    var actual: std.ArrayList(Sema.Target) = .empty;
+    try second.orderedTargets(&actual);
+    try expectVisits(expected.items, actual.items);
+    evaluation.budget.branches.left = spent - 1;
+    var short = Sema.init(a, a, &files, start, &evaluation);
+    try testing.expectError(error.BranchQuotaExceeded, short.analyze(null));
+}
+
 test "repeated frozen receivers do not expand every array element per use" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -7483,6 +7534,19 @@ fn analysisRoot(files: *Files, a: std.mem.Allocator, source: [:0]const u8) !*con
     return files.by_path.get(Files.root).?;
 }
 
+fn expectVisits(expected_visits: []const Sema.Target, targets: []const Sema.Target) !void {
+    try testing.expectEqual(expected_visits.len, targets.len);
+    for (expected_visits, targets) |expected, actual| {
+        try testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |x, y| {
+            try testing.expectEqual(x.file, y.file);
+            try testing.expectEqual(x.container, y.container);
+            try testing.expectEqual(x.parent, y.parent);
+            try testing.expectEqualDeep(x.name, y.name);
+        }
+    }
+}
+
 fn observeFunction(files: *Files, a: std.mem.Allocator, file: *const Files.File, name: []const u8) !Files.Observations {
     files.observations = .{};
     const decl = file.declaration(file.program.decls.getIndex(name).?);
@@ -7750,16 +7814,7 @@ test "closed type calls replay across lowering arenas but not revisions" {
             for (visits, targets.items) |*out, target| out.* = try Files.Namespace.saveVisits(a, target);
             expected_visits = visits;
         } else {
-            try testing.expectEqual(expected_visits.len, targets.items.len);
-            for (expected_visits, targets.items) |expected, actual| {
-                try testing.expectEqual(expected.len, actual.len);
-                for (expected, actual) |x, y| {
-                    try testing.expectEqual(x.file, y.file);
-                    try testing.expectEqual(x.container, y.container);
-                    try testing.expectEqual(x.parent, y.parent);
-                    try testing.expectEqualDeep(x.name, y.name);
-                }
-            }
+            try expectVisits(expected_visits, targets.items);
         }
         // Mark the memo, not the producer, to distinguish a hit from a rebuild.
         var entries = files.discovery.?.type_calls.valueIterator();
