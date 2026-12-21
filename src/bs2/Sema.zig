@@ -6161,14 +6161,8 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             return err;
         },
         error.UnsupportedExpression, error.ExpectedNamespace => retry: {
-            // A sibling alias of a captured type needs the specialization
-            // before we can follow its namespace selectors, even on replay.
-            if (target.fields.len > 1) captured: {
-                const factory = walk.factory(s.file) orelse break :captured;
-                const index = try namespace.siblingDecl(&p.zir, walk.container, target) orelse break :captured;
-                const arg = try aliasCapture(p, factory, index) orelse break :captured;
+            if (try s.capturedAliasOwner(&walk, target, reached)) |owner| {
                 const last = target.fields.len - 1;
-                const owner = try s.capturedTypeOwner(s.file, arg, target.fields[0..last], reached);
                 origin.* = .empty;
                 if (owner.factory) |f| {
                     const e = try s.factoryScope(owner.file, f.*);
@@ -15632,6 +15626,18 @@ fn factoryAliasProjection(s: *Sema, file: *const Files.File, factory: *const Pro
     return scalar;
 }
 
+// A sibling alias of a captured type needs the specialization before we
+// can follow its namespace selectors, even on replay.
+fn capturedAliasOwner(s: *Sema, walk: *const ScalarWalk, target: names.Path, reached: *std.ArrayList(Files.Namespace)) !?NominalType {
+    if (target.fields.len < 2) return null;
+    const factory = walk.factory(s.file) orelse return null;
+    const p = &s.file.program;
+    const index = try namespace.siblingDecl(&p.zir, walk.container, target) orelse return null;
+    const arg = try aliasCapture(p, factory, index) orelse return null;
+    const owner = try s.capturedTypeOwner(s.file, arg, target.fields[0 .. target.fields.len - 1], reached);
+    return owner;
+}
+
 fn capturedTypeMember(s: *Sema, file: *const Files.File, arg: Program.Argument, selectors: []const []const u8, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !Files.ScalarDecl {
     return nominalDeclaration(file, try s.capturedTypeOwner(file, arg, selectors, reached), name);
 }
@@ -18213,6 +18219,14 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     };
     if (target.start == .decl and target.fields.len != 0) {
         const last = target.fields.len - 1;
+        if (try s.capturedAliasOwner(&walk, target, &walk.reached)) |owner| {
+            try s.visit(walk.reached.items);
+            if (owner.factory) |f| {
+                const scope = try s.factoryScope(owner.file, f.*);
+                return s.loadLocalMember(i, base, .{ .factory = &scope }, target.fields[last]);
+            }
+            return s.nominalMember(i, owner, target.fields[last]);
+        }
         const binding = if (last == 0) try s.caller.lookup(target.start.decl) else null;
         if (binding != null and binding.? == .sibling) if (walk.factory(s.file)) |outer| {
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };

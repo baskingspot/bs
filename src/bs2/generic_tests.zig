@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array bounds follow nested declarations on a captured type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const B = struct { const scalar = struct { const encoded_length = 7; }; };
+        \\fn Buffer(comptime T: type) type {
+        \\    return struct {
+        \\        const Format = T;
+        \\        fn size(h: [3]u8) usize {
+        \\            const bytes: [h.len + Format.scalar.encoded_length]u8 = @splat(0);
+        \\            return bytes.len;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize { return Buffer(A).size(@splat(0)) * 10 + Buffer(B).size(@splat(0)); }
+    ;
+    try tests.checkSource(&s, "const A = struct { const scalar = struct { const encoded_length = 2; }; };\n" ++ body, "start", 60);
+    try tests.checkSource(&s, "const A = struct { const scalar = struct { const encoded_length = 4; }; };\n" ++ body, "start", 80);
+}
+
 test "inferred error union returns a slice of specialized records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
