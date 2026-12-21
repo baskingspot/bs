@@ -9,6 +9,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested conditional destructures union snapshots and optional peers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { a: []const u8, b: []const u8 };
+        \\const R = struct { prefix: []const u8 = "hello", x: U, y: ?U = null };
+        \\fn change(b: []const u8) U { return .{ .a = b }; }
+        \\fn checked(b: []const u8) error{Bad}!U { if (b.len == 0) return error.Bad; return change(b); }
+        \\fn pick(n: u8, a: R, b: R) error{Bad}!R {
+    ;
+    const tail =
+        \\    const x, const y = if (n == 0) .{ a.x, b.y orelse a.y } else if (n == 1) .{ change(b.x.b), b.y } else .{ try checked(bytes), b.y };
+        \\    return .{ .x = x, .y = y };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = R{ .x = .{ .a = "*" }, .y = .{ .a = "Y" } };
+        \\    const b = R{ .x = .{ .b = "B" } };
+        \\    const p = pick(0, a, b) catch return 1;
+        \\    if (p.x.a[0] != '*' or p.y.?.a[0] != 'Y') return 2;
+        \\    const q = pick(1, a, b) catch return 3;
+        \\    if (q.x.a[0] != 'B' or q.y != null) return 4;
+        \\    const r = pick(2, a, b) catch return 5;
+        \\    _ = pick(2, .{ .x = .{ .a = "" } }, b) catch return r.x.a[0];
+        \\    return 6;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const bytes = a.x.a;" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var buf: [1]u8 = .{42}; buf[0] = n; const bytes: []const u8 = &buf;" ++ tail, "start"));
+}
+
 test "record return copies an optional union alongside a union call" {
     var s = Session.init(gpa);
     defer s.deinit();

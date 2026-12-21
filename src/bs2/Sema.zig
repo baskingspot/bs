@@ -53340,6 +53340,15 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
         }
         if (edge == .runtime or edge.known) try split.bindSuccess(s);
         const first = try s.tupleStores(block, if (edge == .known and !edge.known) cond.no else cond.yes, ds.variables);
+        if (edge == .runtime and selection.error_token == null and first.block == null and first.inferredConstants(p) and
+            p.tree.fullIf(ungroup(p.tree, selection.ast.else_expr.unwrap() orelse return error.UnsupportedBody)) != null)
+        {
+            const next = try Destructure.bindings(&p.zir, p.tree, ds.variables, suffix, first.fields, .function);
+            const values = try s.joinTupleSnapshots(block, edge.runtime, first.fields, cond.no, ds.variables, depth);
+            for (first.fields, values) |field, value| try s.bindConst(field.binding, value);
+            if (saved) |index| try s.restoreTrace(index, null);
+            return next;
+        }
         const alternative = if (edge == .runtime) try s.tupleStores(block, cond.no, ds.variables) else null;
         const peers: ?TuplePeers = if (alternative) |other| blk: {
             for (first.fields, other.fields) |a, b| if (a.lhs != b.lhs) return error.UnsupportedBody;
@@ -53511,6 +53520,93 @@ fn tupleSwitchExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
     while (tuple.label.pending.items.len != 0) try tuple.label.joinLast(s);
     try s.publishDestructure(fields);
     return next;
+}
+
+// Normalize each projection before evaluating the next tuple element.
+fn tupleSnapshots(s: *Sema, fields: []const Destructure.FieldStore, depth: u32) ![]Local {
+    const values = try s.arena.alloc(Local, fields.len);
+    for (fields, values) |field, *value| {
+        value.* = try s.infer(field.rhs, depth + 1, null);
+        switch (value.*) {
+            .tagged_field => |*v| {
+                if (v.by_ref or v.frozen != null) return error.UnsupportedBody;
+                v.ptr = try s.snapshotUnion(try s.fieldPtr(v.ptr, v.offset), v.ty.layout, v.ty.tag_offset != null);
+                v.offset = 0;
+                v.writable = false;
+            },
+            .optional_union_slot => |v| if (v.writable or v.alignment != null or v.outer_factory != null or v.tagged != null) return error.UnsupportedBody,
+            else => return error.UnsupportedBody,
+        }
+    }
+    return values;
+}
+
+// Each else-if joins its own snapshots before passing their addresses to
+// the enclosing branch. A null address still means an absent optional.
+fn joinTupleSnapshots(s: *Sema, block: Inst.Index, split: ir.Ref, first: []const Destructure.FieldStore, fallback: []const Inst.Index, nodes: []const Ast.Node.Index, depth: u32) anyerror![]Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    if (first.len > ir.max_join_values) return error.UnsupportedBody;
+    const p = &s.file.program;
+    const pending = s.early_returns.items.len;
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
+    const left = try s.tupleSnapshots(first, depth);
+    const yes = try s.endArm(s.blocks.items[split].exit.branch.lhs);
+    try s.beginElse(split);
+    var owner = block;
+    var body = fallback;
+    var nested: ?ir.Ref = null;
+    var rest: []const Inst.Index = &.{};
+    if (fallback.len == 2 and p.tag(fallback[0]) == .block and try p.result(fallback) == fallback[0].toRef()) {
+        if (try p.breakTarget(fallback[1]) != block) return error.UnsupportedBody;
+        owner = fallback[0];
+        const selection = p.tree.fullIf(p.data(owner).pl_node.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedBody;
+        if (selection.payload_token != null) return error.UnsupportedBody;
+        const cond = try p.conditional(owner);
+        const edge = try s.conditionBranch(owner, cond.condition, depth + 1);
+        body = if (edge == .known and !edge.known) cond.no else cond.yes;
+        if (edge == .runtime) nested = edge.runtime;
+        rest = cond.no;
+    }
+    const arm = try s.tupleStores(owner, body, nodes);
+    if (arm.block != null) return error.UnsupportedBody;
+    for (first, arm.fields) |a, b| if (a.lhs != b.lhs) return error.UnsupportedBody;
+    const right = if (nested) |edge|
+        try s.joinTupleSnapshots(owner, edge, arm.fields, rest, nodes, depth + 1)
+    else
+        try s.tupleSnapshots(arm.fields, depth + 1);
+    if (pending != s.early_returns.items.len) return error.UnsupportedBody;
+    var a: [ir.max_join_values]ir.Ref = undefined;
+    var b: [ir.max_join_values]ir.Ref = undefined;
+    for (left, right, 0..) |*lhs, rhs, i| {
+        if (std.meta.activeTag(lhs.*) != std.meta.activeTag(rhs)) return error.TypeMismatch;
+        switch (lhs.*) {
+            .tagged_field => |*v| {
+                const other = rhs.tagged_field;
+                if (!v.ty.sameType(other.ty)) return error.TypeMismatch;
+                a[i] = v.ptr;
+                b[i] = other.ptr;
+                v.borrows_local = v.borrows_local or other.borrows_local;
+                v.input_snapshot = v.input_snapshot and other.input_snapshot;
+                v.address_only = v.address_only and other.address_only;
+            },
+            .optional_union_slot => |*v| {
+                const other = rhs.optional_union_slot;
+                if (v.ty != other.ty or !std.meta.eql(v.storage, other.storage)) return error.TypeMismatch;
+                a[i] = v.ptr;
+                b[i] = other.ptr;
+                v.* = .{ .ty = v.ty, .storage = v.storage, .ptr = v.ptr, .borrows_local = v.borrows_local or other.borrows_local };
+            },
+            else => unreachable,
+        }
+    }
+    const no = try s.endArm(b[0]);
+    try s.joinOperands(yes, no, a[0..first.len], b[0..first.len]);
+    for (left) |*v| {
+        const ptr = try s.merge(split, yes, no, .qword);
+        if (v.* == .tagged_field) v.tagged_field.ptr = ptr else v.optional_union_slot.ptr = ptr;
+    }
+    return left;
 }
 
 // Each field has its own peer type. Reserve numeric conversions in the
@@ -106432,6 +106528,14 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const taken = if (width != null) try s.coerce(.{ .literal = 1 }, byte) else undefined;
         const unused = if (width != null) try s.coerce(.{ .literal = 0 }, usize_type) else undefined;
         const other = if (else_ref == .undef) Local.undefined_value else try s.conditionalOperand(else_ref, depth + 1, null, null);
+        if (other == .optional_union_slot) {
+            const rhs = other.optional_union_slot;
+            if (rhs.ty != ty or !std.meta.eql(rhs.storage, slot.storage)) return error.TypeMismatch;
+            if (rhs.writable or rhs.alignment != null or pending != s.early_returns.items.len) return error.UnsupportedBody;
+            slot.ptr = try s.merge(split, yes, try s.endArm(rhs.ptr), .qword);
+            slot.borrows_local = rhs.borrows_local;
+            return .{ .optional_union_slot = slot };
+        }
         const ptr = if (other == .tagged_field) blk: {
             const field = other.tagged_field;
             if (!field.ty.declaredBy(ty.file.path, ty.owner)) return error.TypeMismatch;

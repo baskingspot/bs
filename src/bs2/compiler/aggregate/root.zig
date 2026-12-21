@@ -489,7 +489,14 @@ pub const Destructure = struct {
                 // control-flow boundary or swallow another statement.
                 while (pos < body.len) : (pos += 1) switch (zir.instructions.items(.tag)[@backingInt(body[pos])]) {
                     .store_node, .store_to_inferred_ptr, .ensure_result_non_error => break,
-                    .block, .switch_block, .loop, .@"break", .ensure_result_used, .dbg_var_val, .dbg_var_ptr, .validate_destructure, .validate_ptr_array_init, .validate_ptr_struct_init => return error.UnsupportedBody,
+                    .block => {
+                        // A fallback expression can be the value of this store.
+                        if (pos + 1 >= body.len) return error.UnsupportedBody;
+                        const next = zir.instructions.get(@backingInt(body[pos + 1]));
+                        if (next.tag != .store_node and next.tag != .store_to_inferred_ptr) return error.UnsupportedBody;
+                        if (zir.extraData(Inst.Bin, next.data.pl_node.payload_index).data.rhs != body[pos].toRef()) return error.UnsupportedBody;
+                    },
+                    .switch_block, .loop, .@"break", .ensure_result_used, .dbg_var_val, .dbg_var_ptr, .validate_destructure, .validate_ptr_array_init, .validate_ptr_struct_init => return error.UnsupportedBody,
                     else => {},
                 };
             }
