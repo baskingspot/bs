@@ -14207,6 +14207,8 @@ const LayoutQuery = struct {
         }
         if (q.scalar == null) if (ref.toIndex()) |i| {
             if (error_flow.isCall(p.tag(i)) or p.tag(i) == .decl_val) try q.sema.bindLocal(ref);
+            if (q.sema.locals.get(ref)) |local| if (local == .struct_type and local.struct_type == .reified and local.struct_type.reified.storage == .record)
+                return q.recordLayout(local.struct_type.reified.storage.record);
             if (try q.sema.findLocal(ref)) |local| if (local == .struct_type and local.struct_type == .declared) {
                 if (error_flow.isCall(p.tag(i))) if (try q.sema.localRecord(operand)) |record| return q.recordLayout(record);
                 const t = local.struct_type.declared;
@@ -35314,6 +35316,77 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
     const ref = p.result(body) catch return null;
     const root = ref.toIndex() orelse return null;
     const slice = arrayViewBody(p, body, root);
+    if (found == .file and p.tag(root) == .array_init_ref and decl.type_body != null and decl.align_body != null) {
+        if (decl.linksection_body != null or decl.addrspace_body != null or decl.lib_name != .empty) return error.UnsupportedDeclaration;
+        const ptr = try pointer.decode(&p.zir, try p.result(decl.type_body.?)) orelse return null;
+        if (ptr.passing != .slice) return null;
+        const refs = try aggregate.referenceOperands(&p.zir, root) orelse return null;
+        // The descriptor is aligned, not the backing array. Only replay
+        // literal initializers: calls and blocks need comptime evaluation.
+        for (decl.type_body.?) |i| switch (p.tag(i)) {
+            .decl_val, .ptr_type, .int_type, .break_inline => {},
+            else => return null,
+        };
+        for (decl.align_body.?) |i| switch (p.tag(i)) {
+            .decl_ref, .field_ptr, .field_ptr_load, .decl_val, .align_of, .max, .int, .break_inline => {},
+            else => return null,
+        };
+        for (body) |i| switch (p.tag(i)) {
+            .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .validate_struct_init_result_ty, .struct_init_field_type, .decl_literal, .struct_init, .int, .negate, .float, .array_init_ref, .break_inline => {},
+            else => return null,
+        };
+        const baseline = s.baseline;
+        defer s.baseline = baseline;
+        s.baseline = decl.src_node;
+        try s.checkDeclAttributes(s.file, decl);
+        try s.reads.append(s.arena, .declSource(p, found.file));
+        const alignment = try p.result(decl.align_body.?);
+        _ = try s.explicitAlignment(alignment);
+        const binding = try s.typeBinding(ptr.elem);
+        const elem: Program.Element = switch (binding) {
+            .type_value => |t| .{ .scalar = try t.scalar() },
+            .struct_type => |t| if (t == .reified and t.reified.storage == .record) .{ .record = t.reified.storage.record } else return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        };
+        const layout = elem.layout();
+        if (elem == .scalar and layout.size > 8) return error.UnsupportedSignature;
+        if (elem == .record) for (elem.record.fields) |field| switch (field.ty) {
+            .scalar => |ty| if (ty.layout().size > 8) return error.UnsupportedSignature,
+            .tag => |tag| if (tag.ty.bits() > 64) return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        };
+        const bytes = try s.symbols.alloc(u8, (try layout.array(@intCast(refs.len))).size);
+        @memset(bytes, 0);
+        const fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
+        for (refs, 0..) |ref_item, n| {
+            const lane = bytes[n * layout.size ..][0..layout.size];
+            if (elem == .scalar) {
+                try constant_data.write(p, lane, elem.scalar, ref_item);
+                continue;
+            }
+            const row = try aggregate.structInit(&p.zir, ref_item.toIndex() orelse return error.TypeMismatch, fields);
+            if (p.tag(row.ty.toIndexAllowNone() orelse return error.TypeMismatch) != .array_init_elem_type) return error.TypeMismatch;
+            if (row.fields.len != fields.len) return error.MissingMember;
+            for (row.fields, 0..) |item, j| {
+                const field = try elem.record.initField(row.fields, j);
+                switch (field.ty) {
+                    .scalar => |ty| try constant_data.write(p, lane[field.offset..], ty, item.operand),
+                    .tag => |tag| {
+                        const e = try s.fieldEnum(elem.record, field.ty);
+                        const name = try literalName(p, item.operand);
+                        const number = try s.tagMember(s.file, e, name) orelse return error.MissingMember;
+                        const bits = (try s.constant(number, tag.ty)).kind.constant;
+                        const size = (Program.Scalar{ .integer = tag.ty }).layout().size;
+                        constant_data.writeBits(lane[field.offset..][0..size], bits);
+                    },
+                    else => return error.UnsupportedSignature,
+                }
+            }
+        }
+        var seq = (try s.frozenArray(elem, @intCast(refs.len), bytes)).sequence;
+        seq.array = false;
+        return .{ .sequence = seq };
+    }
     if (found == .file and decl.type_body == null and body.len == 2 and p.tag(root) == .block) return s.sequenceBlock(found.file, root, depth);
     if (found == .file and p.tag(root) == .ref) {
         const base = referenceBase(p, ref).toIndex() orelse return null;

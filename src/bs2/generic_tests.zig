@@ -1234,7 +1234,7 @@ test "anonymous method result captures factory records through a nested builder"
 test "reified field arrays retain enum types and alignment through a factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkFiles(&s, &.{
+    const files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
         \\const std = @import("std");
         \\const E = enum(u16) { a, b };
@@ -1252,6 +1252,9 @@ test "reified field arrays retain enum types and alignment through a factory" {
         \\    return struct { pub fn size() u8 { return @sizeOf(T) * 10 + @alignOf(T); } };
         \\}
         \\export fn start() u8 { return Box(Row(true)).size(); }
+        \\const Item = Row(true);
+        \\const rows: []const Item align(@max(32, @alignOf(Item))) = &.{ .{ .a = .a, .b = 3 }, .{ .b = 38, .a = .b } };
+        \\export fn read() u8 { return rows[0].b + rows[1].b + @as(u8, @intCast(@intFromEnum(rows[1].a))); }
         },
         .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
         .{ .path = "std:lang.zig", .bytes =
@@ -1259,7 +1262,9 @@ test "reified field arrays retain enum types and alignment through a factory" {
         \\    pub const Struct = struct { pub const FieldAttributes = struct { @"comptime": bool = false, @"align": ?u29 = null }; };
         \\};
         },
-    }, "start", 42);
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    try tests.checkFiles(&s, &files, "read", 42);
 }
 
 test "reified field arrays freeze optional defaults before the next iteration" {
@@ -1876,6 +1881,19 @@ test "return type selects a declaration on each comptime type argument" {
         \\    return if (!read(Flag) and read(Text) == null) 37 else 0;
         \\}
     , "start", 37);
+}
+
+test "aligned comptime slice keeps scalar values across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Item = u16;
+        \\fn read(items: []const Item) u8 { return @intCast(items[0] + items[1]); }
+        \\export fn start() u8 { return read(data); }
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "const data: []const Item align(32) = &.{ 7, 34 };", "start", 41);
+    try tests.checkSource(&s, source ++ "const data: []const Item align(32) = &.{ 8, 3 };", "start", 11);
 }
 
 test "dependent overflow tuples pass multiword vectors at runtime" {
