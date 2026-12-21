@@ -26502,7 +26502,19 @@ pub const NamedParams = struct {
                     child.parent = parent;
                     var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = v.enclosing };
                     const record = try child.resolveLayout(arena, p, &params);
-                    if (record.publishesBorrow() and !record.readOnlyBytes()) return error.UnsupportedSignature;
+                    if (record.publishesBorrow() and !record.readOnlyBytes()) {
+                        // A reified field checks its own payload loans at the store.
+                        // Do not advertise its opaque descriptors as byte views.
+                        var reified = false;
+                        for (record.fields) |field| switch (field.ty) {
+                            .reified_union => |u| reified = reified or u.borrows,
+                            .scalar => {},
+                            .slice => |slice| if (slice.writable or !slice.elem.same(.byte)) return error.UnsupportedSignature,
+                            .tagged => |t| if (!t.read_only_bytes) return error.UnsupportedSignature,
+                            else => return error.UnsupportedSignature,
+                        };
+                        if (!reified) return error.UnsupportedSignature;
+                    }
                     return .{ .record = record };
                 }
                 const record = try p.recordType(inst) orelse blk: {
@@ -26632,11 +26644,16 @@ pub const NamedParams = struct {
 
     pub fn reifiedUnionField(params: *NamedParams, schema: *const Program.UnionInfo.Frozen) anyerror!Program.Record.FieldType {
         if (schema.comptime_payload) return error.UnsupportedSignature;
+        var borrowed = false;
         for (schema.info.types, 0..) |ref, i| {
             const owner = Program.UnionInfo.PayloadOwner.at(schema.info.payload_owners, i);
             if (owner == .declared) {
                 const record = try params.declaredRecord(owner.declared);
-                if (record.publishesBorrow()) return error.UnsupportedSignature;
+                if (record.publishesBorrow()) {
+                    if (record.hasBorrow(.writable) or record.hasBorrow(.record_address) or record.hasBorrow(.context) or
+                        record.hasBorrow(.scalar_pointer) or record.hasBorrow(.table)) return error.UnsupportedSignature;
+                    borrowed = true;
+                }
                 continue;
             }
             if (ref == .void_type or ref == .noreturn_type) continue;
@@ -26644,7 +26661,7 @@ pub const NamedParams = struct {
         }
         const s = params.sema;
         const ty = (try s.thawUnion(schema)).union_type;
-        return .{ .reified_union = .{ .schema = schema, .storage = try s.unionStorage(ty) } };
+        return .{ .reified_union = .{ .schema = schema, .storage = try s.unionStorage(ty), .borrows = borrowed } };
     }
 
     pub fn declaredTagged(params: *NamedParams, file: *const Files.File, name: []const u8, inst: Inst.Index) !*const Program.Record.Tagged {
@@ -69226,6 +69243,11 @@ fn initUnionFieldSlot(s: *Sema, slot: UnionSlot, kind: UnionFieldKind, field: ag
         };
         break :blk try s.infer(operand, depth + 1, null);
     };
+    if (slot.ty.reified()) switch (value) {
+        .union_slot => |src| if (src.borrows_local) return error.UnsupportedUnionType,
+        .union_value => |v| if (v.payload.* == .record and v.payload.record.borrows_local) return error.UnsupportedUnionType,
+        else => {},
+    };
     if (kind == .optional) {
         if (value == .null_value) return s.storePresence(ptr, slot.storage.layout, .{ .known = false });
         // An optional snapshot uses a null pointer for absence. Only the
@@ -104252,7 +104274,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .reified_union => |u| blk: {
             if (record.field_alignment != null or f.alignment != null) return error.UnsupportedUnionAlignment;
             const ty = (try s.thawUnion(u.schema)).union_type;
-            const slot: UnionSlot = .{ .ty = ty, .storage = u.storage, .ptr = try s.fieldPtr(record.ptr, f.offset) };
+            const slot: UnionSlot = .{ .ty = ty, .storage = u.storage, .ptr = try s.fieldPtr(record.ptr, f.offset), .borrows_local = u.borrows and record.borrows_local };
             if (record.writer != null or record.borrow != .none) break :blk try s.unionCopy(slot);
             break :blk .{ .union_slot = slot };
         },

@@ -11,6 +11,34 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a reified payload can carry an immutable slice through a fallible return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { value: []const u8 };
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        none,
+        \\        pub const Request = struct { n: T };
+        \\        pub fn get() error{Bad}!@This() {
+        \\            return .{ .request = .{ .n = .{ .row = .{ .value = "*" } } } };
+        \\        }
+        \\    };
+        \\}
+        \\fn make() type {
+        \\    var fields: [2]type = undefined;
+        \\    fields[0] = Row;
+        \\    fields[1] = void;
+        \\    return @Union(.auto, enum { row, other }, &.{"row", "other"}, &fields, &@splat(.{}));
+        \\}
+        \\export fn start() u8 {
+        \\    const msg = Message(make()).get() catch return 1;
+        \\    return msg.request.n.row.value[0];
+        \\}
+    , "start", 42);
+}
+
 test "a reified payload lays out optional file and sibling slice aliases" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -2463,7 +2463,7 @@ pub const Record = struct {
 
     pub const FieldType = union(enum) {
         tagged: *const Tagged,
-        reified_union: struct { schema: *const UnionInfo.Frozen, storage: Layout.Union },
+        reified_union: struct { schema: *const UnionInfo.Frozen, storage: Layout.Union, borrows: bool },
         record: *const Record,
         packed_record: PackedRecord,
         indirect_optional: Element,
@@ -2595,7 +2595,7 @@ pub const Record = struct {
 
         fn same(a: FieldType, b: FieldType) bool {
             if (a == .type_fields) return b == .type_fields and (a.type_fields.sameType(b.type_fields.*) catch false);
-            if (a == .reified_union) return b == .reified_union and std.meta.eql(a.reified_union.storage, b.reified_union.storage) and
+            if (a == .reified_union) return b == .reified_union and a.reified_union.borrows == b.reified_union.borrows and std.meta.eql(a.reified_union.storage, b.reified_union.storage) and
                 std.mem.eql(u8, a.reified_union.schema.symbol, b.reified_union.schema.symbol);
             if (a == .tagged) {
                 return b == .tagged and std.mem.eql(u8, a.tagged.file, b.tagged.file) and
@@ -2700,6 +2700,7 @@ pub const Record = struct {
                 if ((access == .any or access == .slice) and t.has_slice) return true;
                 if ((access == .scalar_pointer or access == .record_address) and t.mayBorrowPointer()) return true;
             },
+            .reified_union => |u| if (u.borrows and (access == .any or access == .slice or access == .descriptor)) return true,
             .record, .record_storage, .optional_record => |child| if (child.hasBorrow(access)) return true,
             .optional_records => |a| if (a.payload.hasBorrow(access)) return true,
             .array_storage => |a| if (a.copy == .byte_views and (access == .any or access == .slice or access == .descriptor)) return true,
@@ -2761,7 +2762,7 @@ pub const Record = struct {
         var found = false;
         for (r.fields) |field| switch (field.ty) {
             .scalar => {},
-            .reified_union => if (use != .read_only) return false,
+            .reified_union => |u| if (use != .read_only or u.borrows) return false,
             .anyerror_value => if (use != .relocate) return false,
             .void_value => if (use != .many) return false,
             // An optional scalar moves with the record and carries no loan.
