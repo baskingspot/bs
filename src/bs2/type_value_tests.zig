@@ -11,6 +11,26 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested union resolves its payload alias and runs its comptime check" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Inst = struct {
+        \\    const Data = union {
+        \\        x: Word,
+        \\        y: u64,
+        \\        comptime { if (@sizeOf(Word) != 4) @compileError("bad word"); }
+        \\        const Word =
+    ;
+    const tail =
+        \\    };
+        \\};
+        \\export fn start() usize { return @sizeOf(Inst.Data); }
+    ;
+    try tests.checkSource(&s, head ++ " u32;" ++ tail, "start", 16);
+    try testing.expectError(error.ComptimeError, s.compile(head ++ " u16;" ++ tail, "start"));
+}
+
 test "a conditional method result checks the returned field for local storage" {
     var s = Session.init(gpa);
     defer s.deinit();

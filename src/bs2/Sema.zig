@@ -27109,7 +27109,18 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
             else => return error.UnsupportedUnionType,
         }
         const name = try p.declName(ty);
-        const decl = switch (try names.lookup(&p.zir, &p.decls, ns, name)) {
+        const binding = names.lookup(&p.zir, &p.decls, ns, name) catch |err| blk: {
+            if (err != error.UnsupportedDeclaration or ns == null or ns.?.scope != .local) return err;
+            // Only a named file namespace can defer its comptime blocks and
+            // exports to Queue.reach. Local unions still need local checks.
+            var stack: [64]Inst.Index = undefined;
+            _ = namespace.ancestry(&p.zir, .main_struct_inst, owner, &stack, .named) orelse return err;
+            const index = s.files.by_path.getIndex(file.path).?;
+            try s.visit(try s.arena.dupe(Files.Namespace, &.{.init(index, owner, null)}));
+            ns.?.scope = .file;
+            break :blk try names.lookup(&p.zir, &p.decls, ns, name);
+        };
+        const decl = switch (binding) {
             .missing => blk: {
                 const scope = ns orelse return error.MissingMember;
                 ns = try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, .decl(name)) orelse return error.MissingMember;
