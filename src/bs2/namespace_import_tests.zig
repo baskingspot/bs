@@ -115,6 +115,36 @@ test "an imported factory re-exports a captured integer wider than the scalar re
     }
 }
 
+test "a comptime call captures a local alias of an imported options factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Catalog = struct { pub const Item = @import("items.zig").Item; };
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\fn read(comptime T: type) u8 {
+        \\    const Item = T.Item;
+        \\    comptime check(Item.size == 42);
+        \\    return Item.size;
+        \\}
+        \\export fn start() u8 { return read(Catalog); }
+        },
+        .{ .path = "items.zig", .bytes =
+        \\const Make = @import("maker.zig").Make;
+        \\pub const Item = Make(.{ .Schema = @import("schema.zig"), .size = 42 });
+        },
+        .{ .path = "schema.zig", .bytes = "pub const Data = u8;" },
+        .{ .path = "maker.zig", .bytes =
+        \\const Options = struct { Schema: type, size: comptime_int };
+        \\pub fn Make(comptime opts: Options) type {
+        \\    const Schema = opts.Schema;
+        \\    return struct { item: Schema.Data, pub const size = opts.size; };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a nested field alias selects a namespace by switch then if" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

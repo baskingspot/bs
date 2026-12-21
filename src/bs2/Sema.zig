@@ -4946,6 +4946,11 @@ fn capturedFactory(source: *const Program.Factory) ?Program.Factory {
     if (source.origin != .file or source.parent != null or source.field_scope != null or source.scratch_receiver) return null;
     for (source.args) |arg| switch (arg) {
         .type_arg, .record_type, .function, .literal => {},
+        .inline_struct => |fields| if (fields != .declared) return null,
+        .options => |options| {
+            // A nested factory would also need its layout caches reset.
+            for (options.fields) |field| if (field.value == .factory_type) return null;
+        },
         else => return null,
     };
     var factory = source.*;
