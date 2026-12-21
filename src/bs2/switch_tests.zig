@@ -7747,6 +7747,32 @@ test "ordinary enum captures keep the enum and only single labels specialize" {
     , "answer", 42);
 }
 
+test "inline named items of a nonexhaustive enum specialize independently of unnamed tags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const E = enum(u8) { a = 19, b = 3, c = 71, _ };
+        \\fn score(comptime tag: E) u8 { return @backingInt(tag) + 1; }
+        \\fn pick(x: E) u8 {
+        \\    var n: u8 = 0;
+        \\    switch (x) {
+        \\        inline .a, .b => |tag| { n = score(tag); },
+        \\        else => return 9,
+        \\    }
+        \\    return n;
+        \\}
+        \\fn split(x: E) u8 {
+        \\    return switch (x) { _ => 7, inline .b, .a => |tag| score(tag), else => 5 };
+        \\}
+        \\export fn answer() u8 {
+        \\    if (pick(.a) != 20 or pick(.b) != 4 or pick(.c) != 9 or pick(@enumFromInt(8)) != 9) return 1;
+        \\    if (split(.a) != 20 or split(.b) != 4 or split(.c) != 5 or split(@enumFromInt(8)) != 7) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "answer", 42);
+}
+
 test "inline else captures sparse enum tags and the signed gaps at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

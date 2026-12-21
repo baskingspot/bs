@@ -680,8 +680,10 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     const closed_tags: ?[]const i130 = if (named and !catching) labels.closedTags() else null;
     const value_operand = scalar or closed_tags != null or (named and labels.openTags() != null);
     const by_value = mode == .dispatch or (value_operand and mode != .inline_loop);
-    const specialize = (scalar or closed_tags != null) and mode != .dispatch;
-    const inline_else = (specialize or (open_tags != null and mode != .dispatch)) and block.else_case != null and block.else_case.?.is_inline;
+    const specialize = value_operand and mode != .dispatch;
+    // Explicit items are finite even when an open enum's unnamed values
+    // prevent enumerating `else`. Only `_` takes those values out of `else`.
+    const inline_else = specialize and (scalar or closed_tags != null or open_tags != null) and block.else_case != null and block.else_case.?.is_inline;
     // Record bindings keep the strict label checks of .returns, even
     // when their handler contributes a value instead of returning.
     const recovery = tag == .switch_block_err_union and (mode == .catch_return or mode == .catch_label or mode == .catch_loop);
@@ -707,7 +709,8 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     // An explicit unnamed tag occupies a slot without covering a named tag.
     const capacity = if (open_tags) |tags| @min(max_items, count + tags.len) else if (named and residual) @max(count, labels.count().?) else count;
     if (capacity > max_items) return error.ExpressionTooDeep;
-    const storage = try arena.alloc(Case, if (errors or (open_tags != null and inline_else)) capacity else block.prong_infos.len);
+    const case_count = if (errors or (open_tags != null and inline_else)) capacity else if (open_tags != null) count else block.prong_infos.len;
+    const storage = try arena.alloc(Case, case_count);
     const ranges = try arena.alloc(Range, capacity);
     var n_cases: usize = 0;
     var used: usize = 0;
@@ -787,6 +790,8 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         if (has_under) continue;
         if (named and capture) {
             n_cases += try reader.errorCases(arena, storage[n_cases..], arm, labels.errorNames(), items, info.is_inline);
+        } else if (open_tags != null and info.is_inline) {
+            n_cases += specializeItems(storage[n_cases..], items, arm);
         } else {
             storage[n_cases] = .{ .ranges = items, .arm = arm };
             if (by_ref) storage[n_cases].arm.storage_capture = info.capture;
@@ -959,16 +964,16 @@ fn expandInline(arena: Allocator, cases: []const Case, infos: []const Inst.Switc
             }
         }
     }
-    if (missing.len != 0) n += specializeElse(result[n..], missing, other.?);
+    if (missing.len != 0) n += specializeItems(result[n..], missing, other.?);
     return result[0..n];
 }
 
-fn specializeElse(out: []Case, missing: []const Range, arm: Arm) usize {
-    for (missing, 0..) |*item, index| {
-        out[index] = .{ .ranges = missing[index..][0..1], .arm = arm };
+fn specializeItems(out: []Case, items: []const Range, arm: Arm) usize {
+    for (items, 0..) |*item, index| {
+        out[index] = .{ .ranges = items[index..][0..1], .arm = arm };
         out[index].arm.capture_item = item;
     }
-    return missing.len;
+    return items.len;
 }
 
 // Keep wide endpoints as ZIR references: even one unsigned endpoint can
