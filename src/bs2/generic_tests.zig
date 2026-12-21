@@ -80,6 +80,56 @@ test "generic factory method returns a captured local record across edits" {
     try tests.checkSource(&s, head ++ " 17" ++ tail, "start", 17);
 }
 
+test "a local result captures an enum factory alias across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Key = enum { a, b };
+        \\fn Entry(comptime E: type, comptime T: type) type {
+        \\    return struct { key: E, value: T };
+        \\}
+        \\fn Table(comptime E: type, comptime T: type) type {
+        \\    const Cell = Entry(E, T);
+        \\    const Result = struct { cell: Cell };
+        \\    return struct {
+        \\        pub fn make(comptime n: anytype) Result {
+        \\            return .{ .cell = .{ .key = .b, .value = n } };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return
+    ;
+    try tests.checkSource(&s, head ++ " Table(Key, u8).make(42).cell.value; }", "start", 42);
+    try testing.expectError(error.UnsupportedExpression, s.compile(head ++ " Table(Key, u8).make(false).cell.value; }", "start"));
+    try testing.expect(s.diagnostic.?.reason == .found_bool);
+    try tests.checkSource(&s, head ++ " @truncate(Table(Key, u16).make(299).cell.value); }", "start", 43);
+}
+
+test "a local result captures an enum factory with an array of slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = enum { a, b };
+        \\fn Entries(comptime E: type, comptime V: type) type {
+        \\    return struct {
+        \\        const Value = V;
+        \\        values: [@typeInfo(E).@"enum".field_names.len]Value,
+        \\    };
+        \\}
+        \\fn Table(comptime E: type) type {
+        \\    const Cells = Entries(E, []const u8);
+        \\    const Result = struct { cells: Cells };
+        \\    return struct {
+        \\        pub fn make() Result { return .{ .cells = .{ .values = undefined } }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const table = Table(Key).make();
+        \\    return @sizeOf(@TypeOf(table));
+        \\}
+    , "start", 32);
+}
+
 test "a local result field forwards its captured type through an imported factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -22952,6 +22952,7 @@ pub const NamedParams = struct {
             }
             if (element_type == .layout_int and element_type.layout_int.bits() == 128)
                 break :blk query.wideElement(element_type.layout_int);
+            if (element_type == .pointer) break :blk .{ .slice = try .fromInfo(element_type.pointer) };
             const scalar = try element_type.scalar();
             if (scalar != .integer or scalar.integer.bits() != @backingInt(scalar.storage())) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
@@ -90128,7 +90129,29 @@ fn freezeNominal(s: *Sema, factory: *Program.Factory) !void {
 
 fn freezeFactoryScope(s: *Sema, e: *const Program.Enclosing) !?*const Program.Enclosing {
     const factory = e.factory orelse return null;
-    if (e.factory_parent != null or factory.origin != .file or borrowsScope(factory)) return null;
+    if (e.factory_parent != null or factory.origin != .file) return null;
+    if (borrowsScope(factory)) {
+        // An enum specialization borrows both the enum and its lookup scope.
+        // Rebuild its identity from owned arguments, without the scratch layout.
+        if (factory.parent != null or factory.field_scope != null or factory.scratch_receiver or e.element_owner != null) return null;
+        for (factory.args) |arg| switch (arg) {
+            .inline_enum => {},
+            .type_arg => checkFactoryArgs(&.{arg}) catch return null,
+            else => return null,
+        };
+        const args = Program.Argument.forCall(s.symbols, factory.args) catch |err| switch (err) {
+            error.UnsupportedSignature => return null,
+            else => return err,
+        };
+        const saved = try s.symbols.create(Program.Factory);
+        saved.* = .init(factory.origin, factory.owner, try s.symbols.dupe(Inst.Index, factory.params), args);
+        saved.scope = factory.scope;
+        var decl = e.factory_file.?.declaration(factory.origin.file);
+        try decl.instantiate(s.symbols, args);
+        const scope = try s.symbols.create(Program.Enclosing);
+        scope.* = .{ .source = decl.source(), .prefix = decl.symbol, .factory_file = e.factory_file, .owner = factory.owner, .factory = saved };
+        return scope;
+    }
     // The factory lives in symbols, but the lookup can lend us its enclosing scope.
     const scope = try s.symbols.create(Program.Enclosing);
     scope.* = e.*;
