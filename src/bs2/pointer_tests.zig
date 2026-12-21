@@ -16887,6 +16887,29 @@ test "a reused callback may save local bytes without modifying the original arra
     }
 }
 
+test "packed array iteration snapshots values but not a pointer to the array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Slot = packed struct { x: u8, y: u8 };
+        \\fn set(a: []Slot) void { a[1].x = 9; }
+        \\fn run(comptime T: type) u8 {
+        \\    var a: [2]T = undefined;
+        \\    a[0] = .{ .x = 1, .y = 3 };
+        \\    a[1] = .{ .x = 2, .y = 4 };
+        \\    var n: u8 = 0;
+        \\    for (
+    ;
+    const tail =
+        \\) |b| { n += b.x; set(&a); }
+        \\    return n + a[1].x;
+        \\}
+        \\export fn start() u8 { return run(Slot); }
+    ;
+    try tests.checkSource(&s, head ++ "a" ++ tail, "start", 12);
+    try tests.checkSource(&s, head ++ "&a" ++ tail, "start", 19);
+}
+
 test "indirect writes cannot invalidate a by-value array iteration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -69786,9 +69786,9 @@ const ForInputs = struct {
                         }
                     }
                     if (base != elem.iterable and seq.array and seq.writer != .none and item.capture != .none) {
-                        // A call on the captured record can write through a field
-                        // alias. Snapshot the array, leaving its pointees shared.
-                        if (seq.elem == .record and seq.elem.record.hasBorrow(.writable)) {
+                        // Calls can mutate the original through an element pointer
+                        // or a record field. Keep the iteration's own storage.
+                        if (seq.elem == .packed_record or (seq.elem == .record and seq.elem.record.hasBorrow(.writable))) {
                             item.value.sequence = try s.copyArrayStorage(seq, null);
                         } else if (defer_copy) f.snapshot = seq.writer else item.value.sequence = (try s.arrayCopy(seq)).sequence;
                     }
