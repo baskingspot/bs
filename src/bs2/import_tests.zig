@@ -28,6 +28,31 @@ test "constant array with an imported element type" {
     try helpers.checkFiles(&s, &files, "start", 42);
 }
 
+test "imported rows relocate slices of records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = struct { n: u32 };
+        \\pub const Row = struct { items: []const Item };
+        \\export fn start() u32 {
+        \\    var sum: u32 = 0;
+        \\    for (@import("data.zig").rows) |row| {
+        \\        for (row.items) |item| sum += item.n;
+        \\    }
+        \\    return sum;
+        \\}
+        },
+        .{ .path = "data.zig", .bytes =
+        \\pub const rows = [_]@import("root.zig").Row{
+        \\    .{ .items = &.{ .{ .n = 30 }, .{ .n = 5 } } },
+        \\    .{ .items = &.{ .{ .n = 7 } } },
+        \\};
+        },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+}
+
 test "a result factory captures a computed record slice and function table" {
     var s = Session.init(gpa);
     defer s.deinit();

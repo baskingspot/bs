@@ -479,6 +479,7 @@ pub const RecordOutput = struct {
                 if (ty == .void_value) continue;
                 base += tagged.payloadOffset();
             }
+            if (ty == .record_slice) ty = try parent.fieldValueType(record, ty, .access);
             if (rows_base != null) switch (ty) {
                 .scalar => if (ty.scalar == .optional_context) return error.UnsupportedBody,
                 .array => if (ty.array.elem != .wide_integer and ty.array.elem != .packed_record and try ty.array.scalar() == .optional_context) return error.UnsupportedBody,
@@ -576,7 +577,6 @@ pub const RecordOutput = struct {
                 continue;
             }
             if (sentinel) ty = .{ .slice = .{ .elem = .byte, .writable = false } };
-            if (ty == .record_slice) ty = try parent.fieldValueType(record, ty, .access);
             if (ty == .slice) {
                 // A canonical empty slice owns no storage. Never freeze an
                 // arbitrary zero-length view's interpreter address as bits.
@@ -587,12 +587,20 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .scalar(base + 8, .qword, 0));
                     continue;
                 }
-                if (graph.file_initializer != null and rows_base == null and !ty.slice.writable and !ty.slice.optional and ty.slice.elem == .record) {
+                // Child rows start past the outer table's reserved bytes.
+                // Only the outer table may add another level of rows.
+                const outer = if (rows_base) |offset| graph.outputs.result == .records and offset == 0 else graph.file_initializer != null;
+                if (outer and !ty.slice.writable and !ty.slice.optional and ty.slice.elem == .record) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
                     const elem = ty.slice.elem.record;
                     var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(elem.layout.alignment) else 0);
-                    if (len != 0) word.interior = try readRows(storage, parent, graph, ptr, elem, len, remaining);
+                    if (len != 0) {
+                        const target = try readRows(storage, parent, graph, ptr, elem, len, remaining);
+                        if (rows_base) |offset| {
+                            try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .interior = target } });
+                        } else word.interior = target;
+                    }
                     try out.words.append(arena, word);
                     try out.words.append(arena, .scalar(base + 8, .qword, len));
                     continue;
@@ -1482,7 +1490,7 @@ const Graph = struct {
         var remaining: usize = max_values;
         _ = try RecordOutput.readRows(&storage, parent, g, ptr, ty, count, &remaining);
         return .{
-            .alignment = ty.layout.alignment,
+            .alignment = storage.alignment,
             .bytes = try parent.symbols.dupe(u8, storage.bytes.items),
             .slots = try parent.symbols.dupe(constant_data.Table.Slot, storage.slots.items),
         };
