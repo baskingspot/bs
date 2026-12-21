@@ -681,7 +681,11 @@ test "embedFile tracks concatenated paths per specialization across edits" {
         \\fn get(comptime name: []const u8) []const u8 {
         \\    return @embedFile("docs/" ++ name ++ ".md");
         \\}
-        \\export fn main() u8 { return get("a")[0] - get("b")[0]; }
+        \\const Key = enum { a, b };
+        \\fn lookup(key: Key) []const u8 {
+        \\    return switch (key) { inline else => |k| get(@tagName(k)) };
+        \\}
+        \\export fn main() u8 { return lookup(.a)[0] - lookup(.b)[0]; }
     };
     for ([_][:0]const u8{ "8", "3" }) |b| {
         try tests.checkFiles(&s, &.{

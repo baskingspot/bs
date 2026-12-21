@@ -73804,11 +73804,12 @@ fn returnSwitch(s: *Sema, i: Inst.Index, key: Operand, sw: switch_cases.Switch, 
             try s.endTrap();
             fallback = case.arm;
         } else {
-            // Union dispatch expands a shared prong once per field. A call
-            // bound by orelse in one arm cannot dominate the next copy.
+            // Expanded prongs share ZIR references, but a call bound in
+            // one arm cannot dominate the next copy.
+            const isolate = captured != null or case.arm.capture_item != null;
             const locals = s.locals;
-            if (captured != null) s.locals = try locals.clone(s.arena);
-            defer if (captured != null) s.restoreLocals(locals);
+            if (isolate) s.locals = try locals.clone(s.arena);
+            defer if (isolate) s.restoreLocals(locals);
             if (original) |value| try s.locals.put(s.arena, capture, value);
             if (captured) |u| try u.bind(s, sw, case.arm) else try s.bindSwitchCapture(key, sw, case.arm);
             // A failed try and the prong's own return share this edge.
