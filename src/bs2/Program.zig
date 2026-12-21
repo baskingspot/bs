@@ -7046,6 +7046,10 @@ pub const Factory = struct {
             }
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
+                if (@TypeOf(resolver) != @TypeOf(null) and field.ty == body[0].toRef() and arg == .inline_struct and arg.inline_struct == .declared) {
+                    const child = arg.inline_struct.declared;
+                    if (child.schema().layout == .@"packed") return resolver.packedFieldIn(child.file, child.inst);
+                }
                 if (field.ty == body[0].toRef()) if (try Factory.resultRecord(arg, resolver)) |record| return .{ .record = record };
                 if (field.ty == body[0].toRef() and field.default_body == null)
                     if (try arg.errorField(arena)) |eu| return .{ .error_union = eu };

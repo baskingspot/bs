@@ -11,6 +11,26 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a forwarded factory field preserves a declared packed key alongside an enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Tag = enum(u32) { _ };
+        \\const Key = packed struct(u32) { x: u3, y: u29 };
+        \\const Scope = struct { captures: lib.Auto(Key, Tag) };
+        \\export fn start() usize { return @sizeOf(Scope); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Auto(comptime K: type, comptime V: type) type { return Custom(K, V, true); }
+        \\fn Custom(comptime K: type, comptime V: type, comptime active: bool) type {
+        \\    return struct { key: K, value: V, const enabled = active; };
+        \\}
+        },
+    }, "start", 8);
+}
+
 test "an empty slice of qualified packed elements initializes a record field" {
     var s = Session.init(gpa);
     defer s.deinit();

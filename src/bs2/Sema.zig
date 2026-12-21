@@ -23151,7 +23151,7 @@ pub const NamedParams = struct {
         return params.packedFieldIn(params.file, inst);
     }
 
-    fn packedFieldIn(params: *NamedParams, file: *const Files.File, inst: Inst.Index) anyerror!Program.Record.FieldType {
+    pub fn packedFieldIn(params: *NamedParams, file: *const Files.File, inst: Inst.Index) anyerror!Program.Record.FieldType {
         var walk: ScalarWalk = .{};
         const ty = try params.sema.packedType(.{ .file = file, .ref = inst.toRef() }, &walk);
         if (ty.carrier.bits() == 0 or ty.carrier.bits() > 64) return error.UnsupportedSignature;
@@ -92179,6 +92179,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             // here, without instantiating a persistent linkage symbol.
             for (instance, 0..) |*arg, n| switch (arg.*) {
                 .type_arg, .record_type, .inline_enum, .function, .value_arg => {},
+                .inline_struct => |fields| if (fields != .declared) return error.UnsupportedSignature,
                 .inline_local => {
                     const local = named.inline_locals[n].*;
                     arg.* = if (local == .enum_value) try s.comptimeEnum(i, local.enum_value.ty, local) else try s.factoryUnionArg(local);
