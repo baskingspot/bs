@@ -9,6 +9,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an optional record pointer field borrows the unwrapped payload or null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "pen.zig", .bytes = "n: u8," },
+        .{ .path = "root.zig", .bytes =
+        \\const Pen = @import("pen.zig");
+        \\const View = struct { pen: ?*const Pen };
+        \\const State = struct { pen: ?Pen, view: View };
+        \\fn set(s: *State) void {
+        \\    s.view = .{ .pen = if (s.pen == null) null else &s.pen.? };
+        \\}
+        \\export fn start() u8 {
+        \\    var s: State = .{ .pen = .{ .n = 11 }, .view = .{ .pen = null } };
+        \\    set(&s);
+        \\    s.pen.?.n = 42;
+        \\    const n = s.view.pen.?.n;
+        \\    s.pen = null;
+        \\    set(&s);
+        \\    return if (s.view.pen == null) n else 0;
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a tuple snapshots an optional sentinel slice beside a pointer to its owner" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -50016,7 +50016,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
         const tag = p.tag(operand.toIndex() orelse return error.TypeMismatch);
         const bound = if (field.optional) s.locals.get(operand) else null;
         const optional = bound != null and bound.? == .optional_single;
-        if (field.optional and (tag == .field_ptr_load or tag == .load or tag == .call or tag == .field_call or optional)) {
+        if (field.optional and (tag == .field_ptr_load or tag == .load or tag == .call or tag == .field_call or tag == .block or optional)) {
             const owner: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
             const ty = try s.optionalRecordPointerType(owner, field);
             const value = if (optional)
@@ -104605,14 +104605,13 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
     var arm_value = peer_value;
-    const else_ref = if (peer_value == .record and s.armOperand(second.ref) == .null_value) Inst.Ref.null_value else second.ref;
+    const else_ref = if ((peer_value == .record or peer_value == .incomplete_pointer) and s.armOperand(second.ref) == .null_value) Inst.Ref.null_value else second.ref;
     // A borrowed record peers with null as an address. The record value
     // join below would snapshot the pointee and lose its identity.
-    if (else_ref == .null_value and arm_value == .record) {
-        if (arm_value.record.borrow != .none) {
-            const address = try OptionalSingle.fromLocal(arm_value);
-            arm_value = .{ .optional_single = address };
-        }
+    if (else_ref == .null_value and (arm_value == .incomplete_pointer or (arm_value == .record and arm_value.record.borrow != .none))) {
+        if (arm_value == .incomplete_pointer and (arm_value.incomplete_pointer.captured != null or arm_value.incomplete_pointer.union_slot != null)) return error.UnsupportedExpression;
+        const address = try OptionalSingle.fromLocal(arm_value);
+        arm_value = .{ .optional_single = address };
     }
     if (else_ref == .null_value and arm_value == .slice_ptr and !arm_value.slice_ptr.is_c) {
         const ptr = arm_value.slice_ptr;
