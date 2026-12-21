@@ -26055,7 +26055,9 @@ pub const NamedParams = struct {
 
         pub fn variantType(v: Variants, arena: Allocator, owner: Inst.Index, ref: Inst.Ref) anyerror!Program.Record.FieldType {
             const p = &v.file.program;
-            if (v.slice_element and p.typeValue(ref) == .layout_int) return error.UnsupportedSignature;
+            // Array bounds and wide integers need the storage resolver, not
+            // a lookup of the payload as a declaration name.
+            if (v.slice_element and (p.tag(ref.toIndex().?) == .array_type or p.typeValue(ref) == .layout_int)) return error.UnsupportedSignature;
             if (v.slice_element and v.file == v.sema.file) {
                 if (p.tag(ref.toIndex().?) == .vector_type) {
                     const vector = try p.literalVector(ref.toIndex().?);
@@ -27575,7 +27577,10 @@ pub const NamedParams = struct {
     // payload types, not just the same tag offset and stride.
     pub fn capturedUnionSlice(params: *NamedParams, file: *const Files.File, inst: Inst.Index) !Program.Element {
         if (file.program.zir.getUnionDecl(inst).kind == .auto) return params.unionElement(file, inst);
-        return params.unionElementType(file, inst);
+        return params.unionElementType(file, inst) catch |err| switch (err) {
+            error.UnsupportedSignature => params.unionElement(file, inst),
+            else => err,
+        };
     }
 
     pub fn capturedSliceElement(params: *NamedParams, slot: u16) !Program.Element {

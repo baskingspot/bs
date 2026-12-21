@@ -553,6 +553,24 @@ test "a factory slice field and a generic parameter share a nested union payload
     , "start", 42);
 }
 
+test "a captured slice of local unions keeps its array payload stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn View(comptime T: type) type {
+        \\    return struct { items: []const T };
+        \\}
+        \\fn read(comptime T: type, items: []const T) u8 {
+        \\    const view = View(T){ .items = items };
+        \\    return switch (view.items[1]) { .bytes => |a| a[2], .other => 0 };
+        \\}
+        \\export fn start() u8 {
+        \\    const U = union(enum) { bytes: [3]u8, other };
+        \\    return read(U, &.{ .other, .{ .bytes = .{ 11, 22, 42 } } });
+        \\}
+    , "start", 42);
+}
+
 test "a factory pointer default resolves the union captured by its nested record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
