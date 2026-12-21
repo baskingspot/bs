@@ -277,6 +277,7 @@ const Revision = struct {
     input_hash: ?std.Build.Cache.HashHelper = null,
     first_input: ?std.Build.Cache.BinDigest = null,
     declarations: []const u8 = &.{},
+    previous_inputs: []const u8 = &.{},
     cc_errors: Io.Writer.Allocating,
     objects: []const Session.LinkInput = &.{},
     archives: []const Session.LinkInput = &.{},
@@ -379,6 +380,8 @@ const Revision = struct {
         const listen = opts.listen != null;
         if (listen) for (opts.c_sources) |source| try r.watch(source.path);
         var slots: Session.SyntaxCache.Slots = .{};
+        var batch: Session.Candidates = .{};
+        defer session.candidates = null;
         // Supply borrows raw bytes only for the call. Keep storage for the
         // next read, but don't pin a large embed through the whole revision.
         var scratch = std.heap.ArenaAllocator.init(session.gpa);
@@ -399,13 +402,31 @@ const Revision = struct {
                 if (command.checkOnly()) hash.addBytes(bytes) else hashSource(hash, bytes);
                 if (r.first_input == null) r.first_input = hash.peekBin();
             }
-            if (r.syntax) |store| if (session.wantsPrefixSyntax()) {
-                if (slots.take(name, bytes.len)) |slot| {
-                    requested = try store.supply(session, name, bytes, slot);
-                    continue;
-                }
-            };
-            requested = if (command.checkOnly()) try session.supply(bytes) else try session.supplyAndGenerate(bytes);
+            const slot = if (r.syntax != null and session.wantsPrefixSyntax()) slots.take(name, bytes.len) else null;
+            if (r.previous_inputs.len != 0 and r.syntax != null and r.zig_lib_dir != null and session.wantsCandidates()) {
+                r.syntax.?.prefetch(r, input, slots, &batch) catch {
+                    batch.len = 0;
+                };
+                r.previous_inputs = &.{};
+                if (batch.len != 0) session.candidates = &batch;
+            }
+            const before = batch.consumed;
+            const next = if (slot) |entry|
+                r.syntax.?.supply(session, name, bytes, entry)
+            else if (command.checkOnly()) session.supply(bytes) else session.supplyAndGenerate(bytes);
+            // A failed analysis must report its actual watches too.
+            for (batch.items[before..batch.consumed]) |item| {
+                const consumed = try r.path(item.path);
+                const source = switch (item.input) {
+                    .bytes => |raw| raw,
+                    .syntax => |parsed| parsed.tree.source,
+                };
+                try r.watch(consumed);
+                r.input_hash.?.addBytes(consumed);
+                hashSource(&r.input_hash.?, source);
+                _ = slots.take(item.path, source.len);
+            }
+            requested = try next;
         }
         if (opts.objects.len + opts.archives.len + opts.c_sources.len != 0) try host.linkInputs(r, opts);
     }
@@ -719,6 +740,7 @@ const Host = struct {
         var hit = false;
         defer if (!hit and end < total) {
             r.declarations = h.readDeclarations(r.arena, file, path, index, total) catch &.{};
+            if (r.declarations.len != 0) r.previous_inputs = entry.inputs;
         };
         const output = try h.validate(r, opts, entry) orelse return null;
         if (opts.listen != null) {
@@ -834,6 +856,42 @@ const SyntaxStore = struct {
     compiler: std.Build.Cache.BinDigest,
     // The process arena outlives the session, including any failed updates.
     remaining: usize = 64 << 20,
+
+    // The old watch list predicts paths only. Read a bounded window of
+    // regular files under today's std, without reserving real syntax slots.
+    fn prefetch(store: *SyntaxStore, r: *Revision, current: []const u8, used: Session.SyntaxCache.Slots, batch: *Session.Candidates) !void {
+        var paths = std.mem.splitScalar(u8, r.previous_inputs, 0);
+        while (paths.next()) |p| {
+            if (std.mem.eql(u8, p[1..], current)) break;
+        } else return;
+        const prefix = try Dir.path.join(r.arena, &.{ r.zig_lib_dir.?, "std/" });
+        var slots = used;
+        var budget: usize = 1 << 20;
+        for (0..batch.items.len) |_| {
+            const input = (paths.next() orelse break)[1..];
+            const relative = std.mem.cutPrefix(u8, input, prefix) orelse continue;
+            if (!std.mem.endsWith(u8, relative, ".zig") or std.mem.find(u8, relative, "..") != null) continue;
+            const stat = Dir.cwd().statFile(store.io, input, .{ .follow_symlinks = false }) catch continue;
+            if (stat.kind != .file or stat.size >= budget) continue;
+            const n: usize = @intCast(stat.size);
+            budget -= n + 1;
+            const buf = try r.arena.alloc(u8, n + 1);
+            const source = Dir.cwd().readFile(store.io, input, buf) catch continue;
+            if (source.len != n) continue;
+            buf[n] = 0;
+            const name = try r.arena.print("std:{s}", .{relative});
+            const item = &batch.items[batch.len];
+            item.path = name;
+            if (slots.take(name, n)) |slot| {
+                const path = try r.arena.print("{s}/bs2/syntax/{d}", .{ store.dir, slot.index });
+                const parsed = (store.read(path, source, slot.limit) catch null) orelse continue;
+                const syntax = try r.arena.create(Session.Syntax);
+                syntax.* = parsed;
+                item.input = .{ .syntax = syntax };
+            } else item.input = .{ .bytes = buf[0..n :0] };
+            batch.len += 1;
+        }
+    }
 
     fn read(store: *SyntaxStore, path: []const u8, bytes: []const u8, limit: usize) !?Session.Syntax {
         const cwd = Dir.cwd();
@@ -969,8 +1027,15 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
     process.environ_map.* = try testing.environ.createMap(arena);
     const host: Host = .{ .process = process };
     try tmp.dir.createDir(io, "std", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data = "pub const n = @import(\"value.zig\").n + @import(\"other.zig\").m;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/other.zig", .data = "pub const m = 3;" });
+    const watches = try arena.print("\x01{s}\x00\x01{s}/std/std.zig\x00\x01{s}/std/value.zig\x00\x01{s}/std/other.zig", .{ root, dir, dir, dir });
+    // The old order is reversed and includes a broken and a missing file.
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/stale.zig", .data = "pub const n = ;" });
+    const stale = try arena.print("\x01{s}\x00\x01{s}/std/std.zig\x00\x01{s}/std/stale.zig\x00\x01{s}/std/other.zig\x00\x01{s}/std/gone.zig\x00\x01{s}/std/value.zig", .{ root, dir, dir, dir, dir, dir });
+    var declarations: []const u8 = &.{};
     const padding = "//" ++ @as([8192]u8, @splat('x')) ++ "\n";
-    const path = "std:std.zig";
+    const path = "std:value.zig";
     var slots: Session.SyntaxCache.Slots = .{};
     const entry = try arena.print("bs2/syntax/{d}", .{slots.take(path, padding.len).?.index});
     const Step = enum { cold, edit_root, damage, repaired, edit_std, hit, compiler, budget };
@@ -978,7 +1043,7 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
         const changed = @backingInt(step) >= @backingInt(Step.edit_std);
         const lib = if (changed) padding ++ "pub const n = 27;" else padding ++ "pub const n = 26;";
         const app: []const u8 = if (step == .cold) "pub fn main() u8 { return @import(\"std\").n; }" else "pub fn main() u8 { return @import(\"std\").n + 1; }";
-        try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data = lib });
+        try tmp.dir.writeFile(io, .{ .sub_path = "std/value.zig", .data = lib });
         try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = app });
         if (step == .damage) {
             const data = try tmp.dir.readFileAlloc(io, entry, arena, .limited(1 << 20));
@@ -991,9 +1056,14 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
         defer session.deinit();
         var revision: Revision = .init(arena, root);
         revision.syntax = &store;
+        revision.input_hash = .{};
+        revision.declarations = declarations;
+        if (step != .cold) revision.previous_inputs = stale;
         try revision.analyze(host, &session, command);
+        try testing.expectEqualStrings(watches, revision.inputs.items);
         const image = try revision.emit(&session);
         defer testing.allocator.free(image);
+        declarations = revision.declarations;
         const p = &session.committed.?.files.by_path.get(path).?.program;
         try testing.expectEqual(step == .edit_root or step == .repaired or step == .hit, p.syntax_allocator == null);
         try testing.expectEqualStrings(lib, p.tree.source);
@@ -1001,7 +1071,9 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
         var clean = Session.init(testing.allocator);
         defer clean.deinit();
         var fresh: Revision = .init(arena, root);
+        fresh.input_hash = .{};
         try fresh.analyze(host, &clean, command);
+        try testing.expectEqual(fresh.input_hash.?.peekBin(), revision.input_hash.?.peekBin());
         const expected = try fresh.emit(&clean);
         defer testing.allocator.free(expected);
         try testing.expectEqualSlices(u8, expected, image);

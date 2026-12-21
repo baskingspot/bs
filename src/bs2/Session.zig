@@ -95,6 +95,8 @@ diagnostic: ?Diagnostic,
 /// Object drivers can collect ordinary errors and independent specialized
 /// namespace failures, bounded by Program.Diagnostics.limit and NamespaceErrors.limit.
 collect_object_errors: bool = false,
+/// Borrowed during supply only. Syntax retains the supplySyntax lifetime.
+candidates: ?*Candidates = null,
 extra_diagnostics: std.ArrayList(Diagnostic) = .empty,
 /// Leading diagnostics in frontend order, before Sema demand order.
 frontend_count: usize = 0,
@@ -103,6 +105,8 @@ frontend_count: usize = 0,
 /// The result borrows this buffer until the next request or cancellation.
 failure_path: []u8,
 failed_decl: ?struct { file: []const u8, location: Location },
+
+pub const Candidates = Files.Candidates;
 
 pub fn init(gpa: Allocator) Session {
     return .{
@@ -1350,6 +1354,14 @@ const Snapshot = struct {
                     queue.retry = i;
                     return s.files.missing.?;
                 };
+                // Startup records its own requests. Library transcripts are
+                // keyed before analysis, so never grow their inputs in place.
+                if (!startup and queue.applications_first and s.prefix != null and library_id == null and
+                    queue.buffered.count() == 0 and s.files.overlap == null) if (session.candidates) |batch|
+                {
+                    s.files.candidates = .{ .batch = batch, .gpa = session.gpa, .arena = a };
+                };
+                defer s.files.candidates = null;
                 lowered = (switch (work) {
                     .function => if (queue.main != null and std.mem.eql(u8, key, s.entry.?)) sema.analyzeMain(queue.main.?) else sema.analyze(null),
                     .test_root => |root| sema.analyzeTest(decl, root.name),
@@ -1985,6 +1997,17 @@ pub fn supplySyntax(s: *Session, parsed: *const Syntax) !?[]const u8 {
 /// Same lifetime as supplySyntax, with the driver's synchronous emission.
 pub fn supplySyntaxAndGenerate(s: *Session, parsed: *const Syntax) !?[]const u8 {
     return s.supplyInput(.{ .syntax = parsed }, .synchronous);
+}
+
+/// Startup has its own exact transcript. Wait until an application body
+/// first suspends before considering speculative library inputs.
+pub fn wantsCandidates(s: *const Session) bool {
+    const d = &s.state.discovering;
+    const q = if (d.queue) |*queue| queue else return false;
+    const i = q.retry orelse return false;
+    if (!q.applications_first or s.wantsBytes()) return false;
+    return i != 0 or d.snapshot.output != .implicit or
+        !std.mem.eql(u8, q.work.values()[i].function.decl.file.path, import_path.process_start);
 }
 
 /// Borrow a successfully supplied file until the next session operation.

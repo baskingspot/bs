@@ -69,6 +69,34 @@ fn diskRevision(arena: std.mem.Allocator, previous: []const u8, inputs: []const 
     return s.saveDeclarations(arena, 4096);
 }
 
+test "application imports resume only for unavailable library inputs" {
+    const inputs = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"std\").a + @import(\"std\").b; }" },
+        .{ .path = "std:std.zig", .bytes = "pub const a = @import(\"a.zig\").n; pub const b = @import(\"b.zig\").n;" },
+        .{ .path = "std:a.zig", .bytes = "pub const n = 17;" },
+        .{ .path = "std:b.zig", .bytes = "pub const n = 25;" },
+    };
+    var batch: Session.Candidates = .{ .len = 3 };
+    batch.items[0] = .{ .path = inputs[3].path, .input = .{ .bytes = "pub const n = ;" } };
+    batch.items[1] = .{ .path = "std:obsolete.zig", .input = .{ .bytes = "@compileError(\"stale\");" } };
+    batch.items[2] = .{ .path = inputs[2].path, .input = .{ .bytes = inputs[2].bytes } };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", "start");
+    s.restoreDeclarations(&.{});
+    try testing.expectEqualStrings(inputs[1].path, (try s.supplyAndGenerate(inputs[0].bytes)).?);
+    try testing.expect(s.wantsCandidates());
+    s.candidates = &batch;
+    try testing.expectEqualStrings(inputs[3].path, (try s.supplyAndGenerate(inputs[1].bytes)).?);
+    try testing.expectEqual(1, batch.consumed);
+    try testing.expectEqualStrings(inputs[2].path, batch.items[0].path);
+    try testing.expect(s.diagnostic == null);
+    try testing.expect(try s.supplyAndGenerate(inputs[3].bytes) == null);
+    const image = try s.finish();
+    defer s.gpa.free(image);
+    try tests.checkImage(&inputs, "start", 42, image);
+}
+
 test "library closure skips lazy parsing only while the ordered reads still match" {
     const root = "export fn start() u8 { return @import(\"std\").sum() + ";
     const lib = "pub fn sum() u8 { return @import(\"a.zig\").read() + @import(\"b.zig\").read(); }";

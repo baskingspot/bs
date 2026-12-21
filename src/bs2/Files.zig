@@ -58,6 +58,7 @@ embeds: Inputs,
 zon: std.array_hash_map.String(Zoir),
 zon_observed: usize,
 missing: ?Need,
+candidates: ?struct { batch: *Candidates, gpa: Allocator, arena: Allocator } = null,
 codes: error_flow.Codes,
 coded_files: usize,
 factory_pointees: std.AutoHashMapUnmanaged(FactoryKey, *const Inst.Data),
@@ -198,6 +199,9 @@ pub fn factoryPointee(files: *Files, arena: Allocator, factory: *const Inst.Data
 }
 
 pub fn errorCodes(files: *Files, arena: Allocator) !*const error_flow.Codes {
+    // A folded query can depend on the entire table. Restart this body
+    // if a later import could add names that the query has not seen.
+    files.candidates = null;
     files.observations.error_codes = true;
     return files.relocationCodes(arena);
 }
@@ -1619,7 +1623,10 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
             };
             if (import_path.isMain(path)) files.observations.root = true;
             if (import_path.isZon(path)) return error.ExpectedNamespace;
-            const index = files.by_path.getIndex(path) orelse {
+            const index = files.by_path.getIndex(path) orelse missing: {
+                if (files.candidates) |c| if (import_path.stdRelative(path) != null and
+                    files.missing == null and !files.embeds.contains(path) and c.batch.take(files, path))
+                    break :missing files.observed - 1;
                 files.missing = .{ .path = path, .kind = .source };
                 return error.MissingFile;
             };
@@ -2003,6 +2010,47 @@ fn claim(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, fail
 
 pub fn enqueue(files: *Files, arena: Allocator, path: []const u8) !void {
     _ = try files.by_path.getOrPut(arena, path);
+}
+
+/// The driver owns the batch. Only the consumed prefix is observable, in
+/// actual demand order, including on a failed supply or cancellation.
+pub const Candidates = struct {
+    pub const Item = struct { path: []const u8, input: Input };
+    items: [16]Item = undefined,
+    len: usize = 0,
+    consumed: usize = 0,
+
+    fn take(batch: *Candidates, files: *Files, path: []const u8) bool {
+        for (batch.items[batch.consumed..batch.len]) |*item| {
+            if (!std.mem.eql(u8, path, item.path)) continue;
+            files.supplyLibrary(path, item.input) catch return false;
+            const next = &batch.items[batch.consumed];
+            if (item != next) std.mem.swap(Item, item, next);
+            batch.consumed += 1;
+            return true;
+        }
+        return false;
+    }
+};
+
+/// A lazy std import can join the observed prefix without unwinding the
+/// caller. Leave diagnostics and any additional ZON demands to observe.
+fn supplyLibrary(files: *Files, path: []const u8, input: Input) !void {
+    const gpa = files.candidates.?.gpa;
+    assert(files.overlap == null);
+    assert(files.observed == files.by_path.count());
+    assert(import_path.stdRelative(path) != null);
+    assert(!files.by_path.contains(path));
+    var failure: ?Diagnostic = null;
+    defer if (failure) |d| d.deinit(gpa);
+    const file = try File.parse(gpa, path, input, files, .{ .first = &failure });
+    errdefer file.destroy();
+    if (failure != null) return error.Lowering;
+    for (file.imports.values()) |dep| if (import_path.isZon(dep)) return error.MissingFile;
+    for (file.named.values()) |dep| if (import_path.isZon(dep)) return error.MissingFile;
+    try files.by_path.putNoClobber(files.candidates.?.arena, file.path, file);
+    files.observed += 1;
+    files.parsed += 1;
 }
 
 /// Body edits usually preserve discovery order. A changed import can
