@@ -71830,8 +71830,10 @@ fn scopedEffect(tree: Ast, action: Ast.Node.Index, scope: enum { restricted, cle
 
 fn scopedStore(tree: Ast, action: Ast.Node.Index) bool {
     if (!iteration.assignment(tree, action)) return false;
-    const lhs = tree.nodeTag(tree.nodeData(action).node_and_node[0]);
-    return lhs == .field_access or lhs == .array_access;
+    const lhs = tree.nodeData(action).node_and_node[0];
+    const token = tree.nodeMainToken(lhs);
+    return tree.nodeTag(lhs) == .field_access or tree.nodeTag(lhs) == .array_access or
+        (tree.tokenTag(token) == .builtin and std.mem.eql(u8, tree.tokenSlice(token), "@field"));
 }
 
 fn leaveScope(s: *Sema, base: usize) !void {

@@ -32,6 +32,27 @@ test "forward a captured optional error from a fallible tagged union function" {
     , "start", 42);
 }
 
+test "scoped errdefer writes through a comptime field name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { x: u32 };
+        \\fn update(p: *Row, fail: bool, comptime name: []const u8) !void {
+        \\    if (fail) {
+        \\        errdefer if (comptime @hasField(Row, name)) {
+        \\            @field(p, name) = 42;
+        \\        };
+        \\        return error.Bad;
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    var r: Row = .{ .x = 1 };
+        \\    update(&r, true, "x") catch {};
+        \\    return r.x;
+        \\}
+    , "start", 42);
+}
+
 test "forward an optional anyerror pointer to a generic writer" {
     var s = Session.init(gpa);
     defer s.deinit();
