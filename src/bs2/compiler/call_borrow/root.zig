@@ -1072,7 +1072,7 @@ pub fn constructorHandles(f: ir.Function, output: ir.Ref, handles: Inputs) Stora
     var nested = false;
     var private_outputs = true;
     for (f.values) |v| switch (v.kind) {
-        .parameter, .constant, .alloc, .load => {},
+        .parameter, .constant, .data, .alloc, .load => {},
         .binary => |b| if (b.op != .add or f.values[b.rhs].kind != .constant) return .unknown,
         .store => |st| {
             var ptr = st.ptr;

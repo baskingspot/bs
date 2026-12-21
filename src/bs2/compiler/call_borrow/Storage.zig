@@ -12,16 +12,21 @@ const borrow = @import("root.zig");
 pub const Source = union(enum) { unknown, managed, constructor: borrow.Inputs, nested: borrow.Inputs, forward: u32 };
 
 // A record wrapper inherits the destination proof only when it forwards
-// every input and the hidden output in the same slots, with no other uses.
+// every input in the same slot. Extra constants before the trailing
+// result pointer cannot alias a forwarded input or shift its proof bit.
 pub fn record(f: ir.Function, bindings: anytype, output: ir.Ref, handles: borrow.Inputs) Source {
     if (f.blocks.len != 1 or f.blocks[0].exit != .ret or f.blocks[0].exit.ret != output) return .unknown;
     const last = f.values.len - 1;
-    if (last == output + 1 and f.values[last].kind == .call) {
+    if (last > output and f.values[last].kind == .call) {
         const c = f.values[last].kind.call;
-        if (c.target != null or c.variadic or c.abi.extended_result != null or c.len != last) return .unknown;
-        for (f.arguments[c.start..][0..c.len], 0..) |arg, i| {
-            if (arg != i or f.values[arg].kind != .parameter or f.values[arg].kind.parameter != i) return .unknown;
+        if (c.target != null or c.variadic or c.abi.extended_result != null or c.len <= output) return .unknown;
+        const args = f.arguments[c.start..][0..c.len];
+        if (args[args.len - 1] != output) return .unknown;
+        for (f.values[0 .. output + 1], 0..) |v, i| {
+            if (v.kind != .parameter or v.kind.parameter != i or (i != output and args[i] != i)) return .unknown;
         }
+        for (f.values[output + 1 .. last]) |v| if (v.kind != .constant and v.kind != .data) return .unknown;
+        for (args[output .. args.len - 1]) |arg| if (f.values[arg].kind != .constant) return .unknown;
         return .{ .forward = borrow.bindingIndex(bindings, @intCast(last)) orelse return .unknown };
     }
     return borrow.constructorHandles(f, output, handles);

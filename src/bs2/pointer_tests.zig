@@ -13191,6 +13191,30 @@ test "a forwarded constructor copies a local record alongside an incoming handle
     try tests.checkSource(&s, source ++ tail, "start", 42);
 }
 
+test "a forwarded constructor adds an empty slice and returns static data beside a loan" {
+    const source =
+        \\const Handle = struct { ptr: ?*anyopaque, tag: usize };
+        \\const Reader = struct { handle: Handle, bytes: []u8, more: []u8, name: []const u8 };
+        \\fn reader(h: Handle, bytes: []u8) Reader { return init(h, bytes, &.{}); }
+        \\export fn start() u8 { return read(.{ .ptr = null, .tag = 1 }); }
+        \\fn read(h: Handle) u8 {
+        \\    var bytes = [_]u8{ 7, 42 };
+        \\    const r = reader(h, &bytes);
+        \\    const offset = @intFromPtr(r.bytes.ptr) - @intFromPtr(&bytes);
+        \\    return r.bytes[r.handle.tag] + @as(u8, @truncate(offset));
+        \\}
+        \\fn init(h: Handle, bytes: []u8, more: []u8) Reader {
+    ;
+    const tail = "return .{ .handle = h, .bytes = bytes, .more = more, .name = \"a\" }; }";
+    const store = "const dst: *Reader = @ptrCast(@alignCast(h.ptr.?)); dst.bytes = bytes; ";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ store ++ tail, "start"));
+    try testing.expectEqual(7, s.diagnostic.?.location.line);
+    try tests.checkSource(&s, source ++ tail, "start", 42);
+}
+
 test "a record constructor may pair a copied handle with a local slice only for this frame" {
     const types =
         \\const Handle = struct { ptr: *anyopaque, tag: usize };
