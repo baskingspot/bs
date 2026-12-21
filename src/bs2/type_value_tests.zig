@@ -11,6 +11,40 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a conditional method result checks the returned field for local storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Input = struct { n: u8 };
+        \\const View = struct { bytes: []const u8 };
+        \\const Builder = struct {
+        \\    ptr: *const Input,
+        \\    bytes: []const u8,
+        \\    fn view(self: *const Builder) View { return .{ .bytes = self.bytes }; }
+        \\};
+        \\const State = struct { data: View };
+        \\fn make(flag: bool) error{Oops}!State {
+        \\    const input: Input = .{ .n = 4 };
+        \\    const other: View = .{ .bytes = "" };
+    ;
+    const tail =
+        \\    return .{ .data = if (flag) other else builder.view() };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(true) catch return 1;
+        \\    const b = make(false) catch return 2;
+        \\    return @intCast(a.data.bytes.len + b.data.bytes[0]);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\    const builder: Builder = .{ .ptr = &input, .bytes = "*" };
+    ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++
+        \\    var buf = [1]u8{42};
+        \\    const builder: Builder = .{ .ptr = &input, .bytes = &buf };
+    ++ tail, "start"));
+}
+
 test "conditional field literal resolves in the imported nested factory" {
     var s = Session.init(gpa);
     defer s.deinit();

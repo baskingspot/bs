@@ -51219,7 +51219,17 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
 // writes to the hidden result slot against the resolved bodies on replay.
 fn checkReturnedMethod(s: *Sema, ptr: ir.Ref, operand: Inst.Ref) bool {
     if (ptr != s.return_ptr or s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0) return false;
-    if (s.file.program.tag(operand.toIndex() orelse return false) != .field_call) return false;
+    const p = &s.file.program;
+    const inst = operand.toIndex() orelse return false;
+    if (p.tag(inst) == .block) {
+        // Check the whole returned frame, including both arms of a method
+        // result joined with another value before the field store.
+        const cond = p.conditional(inst) catch return false;
+        for ([_][]const Inst.Index{ cond.yes, cond.no }) |arm| {
+            const result = p.result(arm) catch continue;
+            if (p.tag(s.armOperand(result).toIndex() orelse continue) == .field_call) break;
+        } else return false;
+    } else if (p.tag(inst) != .field_call) return false;
     if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
     return true;
 }
