@@ -45,6 +45,7 @@ pub const TypeIdentity = union(enum) {
     builtin: Inst.Ref,
     small: Int,
     nominal: struct { file: *const Files.File, index: Inst.Index },
+    reified: *const Program.StructFields.Reified,
 };
 pub const Aggregate = struct {
     pub const Output = struct { shape: Aggregate, refs: []const ?ir.Ref };

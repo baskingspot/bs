@@ -13494,6 +13494,25 @@ test "slice reflection preserves the specialized record child" {
     , "start", 4);
 }
 
+test "comptime type arrays preserve reified struct identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime T: type) type {
+        \\    return @Struct(.auto, null, &.{"v"}, &.{T}, &@splat(.{}));
+        \\}
+        \\fn check() bool {
+        \\    var types = [_]type{ u8, i8 };
+        \\    for (0..2) |i| {
+        \\        const T = Row(u8);
+        \\        types[i] = T;
+        \\    }
+        \\    return types[0] == Row(u8) and types[1] != Row(i8);
+        \\}
+        \\export fn start() u8 { return if (comptime check()) 42 else 0; }
+    , "start", 42);
+}
+
 test "an undefined by-value record can be passed but not read at comptime" {
     var s = Session.init(gpa);
     defer s.deinit();

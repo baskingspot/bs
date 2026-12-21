@@ -20336,6 +20336,7 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
             .builtin => |ref| .{ .type_value = .{ .ref = ref } },
             .small => |int| .{ .type_value = .{ .small = int } },
             .nominal => |t| .{ .nominal_type = .{ .file = t.file, .index = t.index } },
+            .reified => |r| .{ .struct_type = .{ .reified = r } },
         } else null;
         return .{ .inline_optional = try s.wrapWide(.{ .ref = .type_type }, payload) };
     }
@@ -76374,6 +76375,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             if (left.record.borrow == .none or right.record.borrow == .none or !left.record.ty.sameType(right.record.ty)) return error.TypeMismatch;
             return s.compare(op, left.record.ptr, right.record.ptr, usize_type);
         }
+        if (left == .type_id or right == .type_id) return s.compare(op, try s.typeIdentity(left), try s.typeIdentity(right), usize_type);
         if (left == .struct_type and right == .struct_type and (left.struct_type == .tuple or right.struct_type == .tuple)) {
             const a = try s.structSchema(left.struct_type);
             const b = try s.structSchema(right.struct_type);
@@ -76475,7 +76477,6 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
                 return s.scalarComparison(cmp, op, try s.schemaChild(left.type_value.optional_schema), try s.schemaChild(right.type_value.optional_schema));
             return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
         }
-        if (left == .type_id or right == .type_id) return s.compare(op, try s.typeIdentity(left), try s.typeIdentity(right), usize_type);
         if (left == .enum_type and right == .enum_type) return .{ .known = (left.enum_type == right.enum_type) == (op == .eq) };
         if (left == .union_type and right == .union_type) return .{ .known = (left.union_type == right.union_type) == (op == .eq) };
         if ((left == .union_value or right == .union_value or left == .union_slot or right == .union_slot or left == .tagged_field or right == .tagged_field) and enumOfValue(left) == null and enumOfValue(right) == null) {
@@ -78485,6 +78486,14 @@ fn typeIdentity(s: *Sema, value: Local) !ir.Ref {
     const key: Comptime.TypeIdentity = switch (value) {
         .type_id => |id| return id,
         .nominal_type => |t| if (t.pointer_mutable == null) .{ .nominal = .{ .file = t.file, .index = t.index } } else return error.TypeMismatch,
+        .struct_type => |t| blk: {
+            if (t != .reified) return error.TypeMismatch;
+            // Repeated calls to the same @Struct site can allocate fresh descriptors.
+            for (ctx.type_ids.keys()) |prior| {
+                if (prior == .reified and prior.reified.sameType(t.reified)) break :blk prior;
+            }
+            break :blk .{ .reified = t.reified };
+        },
         .type_value => |ty| switch (ty) {
             .ref => |ref| blk: {
                 try ty.checkBuiltin();
