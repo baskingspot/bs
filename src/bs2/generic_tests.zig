@@ -8,6 +8,38 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anytype row slices retain their byte length through a reflected view" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn View(comptime P: type) type {
+        \\    const info = @typeInfo(P).pointer;
+        \\    return @Pointer(.slice, info.attrs, info.child, null);
+        \\}
+        \\fn view(memory: anytype) View(@TypeOf(memory)) { return memory; }
+        \\fn release(memory: anytype) usize {
+        \\    const bytes: []u8 = @ptrCast(view(memory));
+        \\    return bytes.len;
+        \\}
+        \\fn check(comptime T: type, storage: [*]align(2) u8, count: usize) u8 {
+        \\    const ptr: [*]align(@alignOf(T))
+    ;
+    const tail =
+        \\ T = @ptrCast(storage);
+        \\    const rows = ptr[0..count];
+        \\    const bytes = release(rows);
+        \\    if (bytes != count * @sizeOf(T)) return 1;
+        \\    return @intCast(bytes);
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [42]u8 align(2) = undefined;
+        \\    return check([3]u16, &buf, 7);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " const" ++ tail, "start"));
+}
+
 test "generic fallible slice results preserve array stride and constness" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -24973,7 +24973,7 @@ pub const NamedParams = struct {
                 } };
             }
             if (ptr.size != .slice or ptr.attrs.is_volatile or ptr.attrs.allow_zero) return error.UnsupportedSignature;
-            if ((ptr.child == .tuple_record or ptr.child == .pointer or ptr.child == .single_pointer) and ptr.sentinel == null) {
+            if ((ptr.child == .tuple_record or ptr.child == .pointer or ptr.child == .single_pointer or ptr.child == .array) and ptr.sentinel == null) {
                 for (params.record_slices) |entry| {
                     const src = entry orelse continue;
                     if (!std.meta.eql(try aggregateChild(src.elem), ptr.child)) continue;
@@ -32356,6 +32356,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         if (s.locals.get(try p.typeOperand(aligned.child))) |child| {
                             const elem: ?Program.Element = if (child == .tagged_type) .{ .union_storage = child.tagged_type } else aggregate_elem: {
                                 if (child == .enum_type) break :aggregate_elem .{ .enumeration = child.enum_type };
+                                if (child == .type_value and child.type_value == .array) break :aggregate_elem child.type_value.array.asRow();
                                 if (child == .type_value and child.type_value.is(.void_type)) break :aggregate_elem .{ .scalar = .void_value };
                                 if (child == .type_value and child.type_value.is(.bool_type)) break :aggregate_elem .{ .scalar = .boolean };
                                 if (child == .type_value and child.type_value.extendedFloat()) break :aggregate_elem .{ .extended = child.type_value.ref };
@@ -40139,6 +40140,7 @@ fn aggregateSliceElement(elem: Program.Element) bool {
 }
 
 fn aggregateChild(elem: Program.Element) !Program.TypeValue {
+    if (elem == .row) return .{ .array = .{ .ty = elem.row.leaf, .sentinel = elem.row.sentinel } };
     if (elem == .address) return Program.Result.Single.init(elem.address.pointee(), elem.address.passing).typeValue();
     if (elem == .slice) return .{ .pointer = try elem.slice.info() };
     if (elem == .packed_record) {
@@ -75894,7 +75896,7 @@ const PointerPeer = struct {
             if (peer.facts.size() != .many or peer.facts.len != null) return error.UnsupportedSignature;
             break :blk try aggregateChild(peer.elem);
         } else if (row and peer.facts.len == null and !peer.facts.optional) blk: {
-            break :blk .{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = peer.elem.row.sentinel } };
+            break :blk try aggregateChild(peer.elem);
         } else blk: {
             if (peer.elem != .scalar) return error.UnsupportedSignature;
             if (peer.elem.scalar == .optional and (peer.facts.size() != .slice or peer.facts.sentinel != null)) return error.UnsupportedSignature;
@@ -87159,7 +87161,8 @@ const ArgumentBinding = struct {
             {
                 return named.inlineArray(index, arg, value, frame);
             }
-            if (aggregateSliceElement(seq.elem) and !seq.array_ptr and !seq.array) {
+            const row = seq.elem == .row and seq.elem.row.rows == null;
+            if ((row or aggregateSliceElement(seq.elem)) and !seq.array_ptr and !seq.array) {
                 // Expansion borrows the typed slice. It does not
                 // reconstruct elements from untyped storage.
                 if (seq.recordLiteral(s)) return named.inlineLocal(index, value);
@@ -88300,7 +88303,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 inline_only = true;
                 sig.passing[index] = slice.passing;
                 sig.alignments[index] = slice.alignment;
-                sig.setElement(index, slice.elem);
+                try sig.sliceElement(index, callee, slice.elem);
             } else if (op.inferred == .record and instance[index] == .fixed) {
                 // A local record may have no linkage name in this file.
                 // Expand the call with the same passing mode as a named one.

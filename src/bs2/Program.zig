@@ -4589,7 +4589,7 @@ pub const ArrayType = struct {
         return .{ .array = .{ .elem = a.ty.element(), .len = a.ty.len, .sentinel = a.sentinel } };
     }
 
-    fn asRow(a: ArrayType) Element {
+    pub fn asRow(a: ArrayType) Element {
         return .{ .row = .{ .leaf = a.ty, .rows = null, .sentinel = a.sentinel } };
     }
 
@@ -10036,7 +10036,7 @@ pub const Signature = struct {
         }
     }
 
-    fn sliceElement(sig: *Signature, index: usize, p: *const Program, elem: Element) !void {
+    pub fn sliceElement(sig: *Signature, index: usize, p: *const Program, elem: Element) !void {
         if (elem != .row and elem != .packed_record and elem != .vector) return sig.setElement(index, elem);
         const shape: NestedArray = .{ .len = 0, .elem = elem };
         sig.nested_arrays.set(index);
