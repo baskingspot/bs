@@ -1396,6 +1396,32 @@ test "orelse with a final conditional exit has no void peer" {
     , "start", 42);
 }
 
+test "word-sized optional array elements keep a separate presence byte" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(a: [32]?usize, i: usize) usize { return a[i] orelse 1; }
+        \\fn check(i: usize) u8 {
+        \\    if (@sizeOf(?usize) != 16 or @alignOf(?usize) != 8) return 2;
+        \\    if (@sizeOf([32]?usize) != 512 or @alignOf([32]?usize) != 8) return 3;
+        \\    var a: [32]?usize = @splat(null);
+        \\    a[i] = 0xffffffffffffffff;
+        \\    a[i + 1] = 0;
+        \\    const bytes: *const [512]u8 = @ptrCast(&a);
+        \\    if (bytes[472] != 0 or bytes[488] != 1 or bytes[504] != 1) return 4;
+        \\    if (a[i - 1] != null or a[i + 1].? != 0) return 5;
+        \\    if (a[i]) |*v| {
+        \\        if (v.* != 0xffffffffffffffff) return 6;
+        \\        v.* = 42;
+        \\    } else return 7;
+        \\    a[i + 1] = null;
+        \\    if (read(a, i + 1) != 1 or bytes[480] != 42) return 8;
+        \\    return @intCast(read(a, i));
+        \\}
+        \\export fn start() u8 { return check(30); }
+    , "start", 42);
+}
+
 test "indexed writes preserve presence in an array of optional qualified scalars" {
     var s = Session.init(gpa);
     defer s.deinit();

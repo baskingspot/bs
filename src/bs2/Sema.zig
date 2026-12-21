@@ -8939,6 +8939,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
+            .wide_optional => return error.UnsupportedSignature,
             .type_value, .slice, .incomplete, .row, .wide_row, .record_row, .packed_row, .vector_row, .vector, .optional_vector, .error_vector, .error_record, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .union_storage => |u| .{ .tagged_field = .{ .ptr = try s.parameter(slot, .qword), .ty = u.tagged orelse return error.UnsupportedSignature, .borrows_local = false } },
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
@@ -12553,7 +12554,7 @@ const LayoutQuery = struct {
                 const child = try p.typeOperand(p.data(i).un_node.operand);
                 if (child.toIndex()) |idx| if (p.tag(idx) == .field_ptr_load or p.tag(idx) == .decl_val) {
                     const ty = try q.resolveType(child, 0);
-                    return Program.optionalScalarElement(try .fromScalar(try ty.scalar()));
+                    return Program.optionalStorageElement(try .fromScalar(try ty.scalar()));
                 };
             };
             if (try p.optionalElement(ref)) |elem| return elem;
@@ -41213,6 +41214,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         }
         return .{ .slice = slot };
     }
+    if (seq.elem == .wide_optional) return .{ .field = try s.optionalElementAddress(seq, target.lhs, index) };
     if (use == .borrow and seq.elem == .scalar and seq.elem.scalar == .optional and !seq.elem.scalar.wideOptional()) {
         const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
         if (proof.allow_zero) return error.UnsupportedExpression;
@@ -42356,7 +42358,9 @@ const PointerCast = struct {
             } else blk: {
                 const seq = source.sequence;
                 const elem = if (seq.elem == .row) seq.elem.row.element() else seq.elem;
-                if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedExpression;
+                if (elem == .wide_optional) {
+                    if (s.evaluation.depth != 0 or dst.mode == .writable) return error.UnsupportedExpression;
+                } else if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedExpression;
                 if (dst.alignment != null) try checkAlignment(seq.elem, seq.alignment, dst.alignment);
                 const count = try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel);
                 break :blk .{ seq.ptr, count * seq.elem.layout().size, seq.writer != .none, seq.local_storage };
@@ -44304,6 +44308,7 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
     }
     const fill = switch (seq.elem) {
         .scalar => |scalar| try s.scalarValue(scalar, operand, depth + 1),
+        .wide_optional => |payload| try s.stackOptional(try s.wideOptionalValue(payload, operand, depth + 1)),
         .slice => |child| blk: {
             if (child.optional) return error.UnsupportedBody;
             const value = try s.sequenceAs(operand, child.sequenceType(), depth + 1);
@@ -49108,6 +49113,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
                 try s.storeErrorRecord(try s.fieldPtr(ptr, offset), .{ .error_record = .{ .payload = r.payload, .errors = r.errors } }, r.storage, operand);
             },
             .record_address, .const_indirect, .packed_record, .optional_vector, .error_vector => return error.UnsupportedBody,
+            .wide_optional => |payload| try s.storeOptional(ptr, offset, try s.wideOptionalValue(payload, operand, depth + 1)),
             .named_address => try s.storeNamedAddress(ptr, offset, elem, operand, depth + 1),
             .optional_address, .optional_record_address => {
                 const value = if (elem == .optional_record_address)
@@ -52586,6 +52592,11 @@ fn incompleteElementLayout(s: *Sema, seq: Sequence) !struct { ns: Files.Namespac
     return .{ .ns = ns, .layout = layout };
 }
 
+fn optionalElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !FieldAddress {
+    if (seq.allow_zero or underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
+    return .{ .ptr = try s.elementPtr(seq, index), .elem = seq.elem, .writable = writableElement(seq, base), .local = seq.local_storage };
+}
+
 fn incompleteElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !FieldAddress {
     const stride = if (try s.sliceUnionElement(seq.elem.incomplete)) |elem| blk: {
         if (underaligned(elem, seq.alignment)) return error.TypeMismatch;
@@ -52762,6 +52773,7 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
         },
         .enumeration => |ty| s.loadTag(ptr, 0, ty),
         .vector => |v| s.loadLanes(ptr, try vectorScalar(v), v.len, false),
+        .wide_optional => |payload| s.loadOptional(ptr, 0, payload),
         .optional_vector => |v| blk: {
             const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = (try v.layout()).size } } });
             break :blk s.runtimeOptionalVector(v, ptr, present);
@@ -55322,6 +55334,8 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         if (seq.elem == .incomplete and op == .elem_ptr_node)
             return (try s.incompleteElementAddress(seq, lhs, start)).value();
+        if (seq.elem == .wide_optional and op == .elem_ptr_node)
+            return (try s.optionalElementAddress(seq, lhs, start)).value();
         if (seq.elem == .record and (!seq.array or seq.elem.record.kind != .tuple) and op == .elem_ptr_node) {
             if (try s.recordElementAddress(seq, lhs, start)) |address| return address.value();
             // A field load may read a caller's pointer without exposing a
@@ -58937,7 +58951,7 @@ fn arrayCopy(s: *Sema, seq: Sequence) !Local {
 fn arrayCopyFrom(s: *Sema, seq: Sequence, variant: ?u8) !Local {
     switch (seq.elem) {
         .type_value => if (s.evaluation.depth == 0) return error.RuntimeArgument,
-        .scalar, .wide_integer, .enumeration, .slice, .row, .wide_row, .record_row, .packed_record, .packed_row, .vector_row, .vector, .address, .optional_record_address => {},
+        .scalar, .wide_integer, .wide_optional, .enumeration, .slice, .row, .wide_row, .record_row, .packed_record, .packed_row, .vector_row, .vector, .address, .optional_record_address => {},
         .named_address => |ptr| if (ptr.writable or !seq.local_storage) return error.UnsupportedBody,
         // Only an immutable array still has the descriptors checked at initialization.
         .record => |record| if (record.hasBorrow(.any) and
@@ -65429,6 +65443,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             const t = addr.tuple_slice.storage;
             const index = addr.tuple_slice.index;
             return t.write(s, index, try s.tupleOperand(t.fields[index].ty, store.rhs, 0));
+        }
+        if (addr == .field and addr.field.elem == .wide_optional) {
+            if (!addr.field.writable) return error.TypeMismatch;
+            if (store.rhs == .undef) return s.poisonElement(addr.field.ptr, addr.field.elem);
+            return s.storeOptional(addr.field.ptr, 0, try s.wideOptionalValue(addr.field.elem.wide_optional, store.rhs, 0));
         }
         if (addr == .field and addr.field.elem == .error_record) {
             const elem = addr.field.elem.error_record;
@@ -76551,7 +76570,10 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             }
             if (slot == .optional_array) return s.optionalCompare(.neq, slot);
             if (slot == .optional_record_slot) return s.optionalCompare(.neq, try slot.optional_record_slot.load(s));
-            if (slot == .optional_slot) return slot.optional_slot.present(s);
+            if (slot == .optional_slot) {
+                try s.locals.put(s.arena, ptr, slot);
+                return slot.optional_slot.present(s);
+            }
             if (slot != .optional_noreturn) return error.UnsupportedCondition;
             return .{ .known = false };
         },
@@ -84210,6 +84232,7 @@ const FieldAddress = struct {
     }
 
     fn value(a: FieldAddress) Local {
+        if (a.elem == .wide_optional) return .{ .optional_slot = .{ .ptr = a.ptr, .ty = a.elem.wide_optional, .writable = a.writable, .local_storage = a.local, .alignment = a.alignment } };
         if (a.elem == .address or a.elem == .union_storage or a.elem == .vector) return .{ .field_address = a };
         if (a.elem == .incomplete) return .{ .incomplete_pointer = .{ .identity = a.elem.incomplete, .ptr = a.ptr, .writable = a.writable, .alignment = a.alignment, .local = a.local, .base = a.writer } };
         if (a.elem == .record) return .{ .record = .{

@@ -2917,6 +2917,7 @@ pub const Element = union(enum) {
     record_row: struct { record: *const Record, len: u32 },
     vector: Vector,
     optional_vector: Vector,
+    wide_optional: Payload,
     error_vector: *const ErrorVector,
     error_record: *const ErrorRecord,
     record: *const Record,
@@ -3217,6 +3218,7 @@ pub const Element = union(enum) {
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .error_vector) return e.error_vector.storage.layout;
         if (e == .error_record) return e.error_record.storage.layout;
+        if (e == .wide_optional) return e.wide_optional.optionalLayout() catch unreachable;
         if (e == .optional_vector) {
             const payload = e.optional_vector.layout() catch unreachable;
             return .{ .size = payload.size + payload.alignment, .alignment = payload.alignment };
@@ -8809,6 +8811,15 @@ pub const Signature = struct {
         if (array.mode == .value) if (try pointer.decode(&p.zir, array.elem)) |ptr| {
             return sig.addressArrayParameter(index, p, .{ .len = len, .elem = try .decode(ptr) }, .value);
         };
+        if (array.mode == .value) if (array.elem.toIndex()) |i| if (p.tag(i) == .optional_type) {
+            const elem = try p.optionalElement(array.elem) orelse return error.UnsupportedSignature;
+            if (elem != .wide_optional) return error.UnsupportedSignature;
+            const shape: NestedArray = .{ .len = len, .elem = elem };
+            sig.arrayParameter(index, .{ .len = len, .elem = elem.wide_optional.scalar() }, .value);
+            sig.nested_arrays.set(index);
+            sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
+            return;
+        };
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
             const ty = try resolver.signatureType(array.elem);
             if (ty == .record or ty == .file_record) {
@@ -10794,8 +10805,14 @@ pub fn optionalElement(p: *const Program, ref: Inst.Ref) !?Element {
         }
     };
     const payload = try p.optionalPayload(ref) orelse return null;
-    const elem = try optionalScalarElement(payload);
+    const elem = try optionalStorageElement(payload);
     return elem;
+}
+
+pub fn optionalStorageElement(payload: Payload) !Element {
+    if (payload == .integer and payload.integer.bits() > 64) return error.UnsupportedSignature;
+    if (payload == .integer and payload.scalar().storage() == .qword) return .{ .wide_optional = payload };
+    return optionalScalarElement(payload);
 }
 
 pub fn optionalScalarElement(payload: Payload) !Element {
