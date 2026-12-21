@@ -6320,7 +6320,11 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
     var walk: ScalarWalk = .lexical(s);
     if (!target.explicit_container and target.start == .decl and target.fields.len != 0) {
         if (s.caller.enclosing) |e| {
-            if (e.source == null and e.factory == null and try names.lookup(&p.zir, &p.decls, walk.container, target.start.decl) == .missing) {
+            if (e.factory) |f| {
+                // A returned struct can qualify calls with a sibling of its factory.
+                if (f.origin == .local and f.origin.local.method != null and try s.caller.lookup(target.start.decl) == .missing)
+                    walk = .scoped(s.file, f.origin.local.enclosing.?.*);
+            } else if (e.source == null and try names.lookup(&p.zir, &p.decls, walk.container, target.start.decl) == .missing) {
                 if (e.parent) |parent| walk.container = .{ .owner = parent, .scope = .file };
                 walk.container = try walk.projectionScope(p, target);
             }

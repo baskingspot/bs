@@ -1255,6 +1255,28 @@ test "nested method reads and calls through a sibling factory alias" {
     , "start", 7);
 }
 
+test "nested factory method calls a sibling of the factory across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Text = Outer.Buffer(2);
+        \\export fn start() u8 { return Text.measure("hello"); }
+        \\const Outer = struct {
+        \\    fn Buffer(comptime extra: u8) type {
+        \\        return struct {
+        \\            fn measure(input: []const u8) u8 {
+        \\                return Codec.size(input.len) + extra;
+        \\            }
+        \\        };
+        \\    }
+        \\    const Codec = struct {
+        \\        fn size(n: usize) u8 { return @as(u8, @intCast(n)) *
+    ;
+    try tests.checkSource(&s, source ++ " 2; } }; };", "start", 12);
+    try tests.checkSource(&s, source ++ " 3; } }; };", "start", 17);
+    try testing.expect(s.committed.?.reused != 0);
+}
+
 test "nested factory method uses its own record and a sibling namespace" {
     var s = Session.init(gpa);
     defer s.deinit();
