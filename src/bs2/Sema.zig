@@ -31386,14 +31386,15 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 if (record.borrows_local and !record.ty.publishesBorrow()) record.borrows_local = false;
                 return s.recordCopy(record);
             }
-            if (base == .incomplete_pointer and !base.incomplete_pointer.optional) {
+            if (base == .incomplete_pointer) if (try s.pointedRecord(base.incomplete_pointer)) |ty| {
                 const ptr = base.incomplete_pointer;
-                const elem: Program.Element = .{ .incomplete = ptr.identity };
-                if (elem.isExternStruct()) if (s.incomplete_types.get(ptr.identity.?)) |ns| {
-                    try s.validateExternFields(s.files.by_path.values()[ns.file], ns.container);
-                    return s.recordCopy(.{ .ty = try s.resolveValueRecord(ns), .ptr = ptr.ptr, .field_alignment = ptr.alignment });
-                };
-            }
+                return s.recordCopy(.{
+                    .ty = ty,
+                    .ptr = ptr.ptr,
+                    .field_alignment = ptr.alignment,
+                    .borrows_local = ptr.local and ty.publishesBorrow(),
+                });
+            };
             if (base == .incomplete_pointer) if (try s.pointedUnion(base.incomplete_pointer)) |source| {
                 var slot = source;
                 slot.borrows_local = slot.borrows_local or base.incomplete_pointer.local;
@@ -53847,6 +53848,23 @@ fn arrayOutput(s: *Sema, outputs: *Comptime.Outputs, elem: Program.Element, len:
     outputs.result = .{ .records = .{ .ty = ty, .size = layout.size } };
 }
 
+// A pointer signature can carry only the declaration identity. A whole-value
+// load or store needs the same field layout as a by-value parameter.
+fn pointedRecord(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?*const Program.Record {
+    if (ptr.optional or ptr.captured != null) return null;
+    const key = ptr.identity orelse return null;
+    const ns = s.incomplete_types.get(key) orelse return null;
+    if (key.extended.opcode != .struct_decl) return null;
+    const file = s.files.by_path.values()[ns.file];
+    switch (file.program.zir.getStructDecl(ns.container).layout) {
+        .@"packed" => return null,
+        .@"extern" => try s.validateExternFields(file, ns.container),
+        .auto => {},
+    }
+    const record = try s.resolveValueRecord(ns);
+    return record;
+}
+
 fn resolveValueRecord(s: *Sema, ns: Files.Namespace) !*const Program.Record {
     const p = &s.files.by_path.values()[ns.file].program;
     var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -56407,18 +56425,16 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
             return true;
         }
         if (ptr.captured != null) return error.UnsupportedBody;
-        const key = ptr.identity orelse return error.UnsupportedBody;
-        const ns = s.incomplete_types.get(key) orelse return error.UnsupportedBody;
         if (store.rhs == .undef) {
             // Invalidating the whole record needs only its padded size.
+            const ns = s.incomplete_types.get(ptr.identity orelse return error.UnsupportedBody) orelse return error.UnsupportedBody;
             const layout = try PointerLayout.resolve(s, ns, 0);
             try s.visit(layout.reached);
             if (layout.layout.size != 0) try s.poison(ptr.ptr, try s.coerce(.{ .literal = layout.layout.size }, usize_type));
             return true;
         }
-        const rhs = store.rhs.toIndex() orelse return error.UnsupportedBody;
-        if (ptr.alignment != null or key.extended.opcode != .struct_decl or p.tag(rhs) != .decl_literal) return error.UnsupportedBody;
-        const ty = try s.resolveValueRecord(ns);
+        if (ptr.alignment != null) return error.UnsupportedBody;
+        const ty = try s.pointedRecord(ptr) orelse return error.UnsupportedBody;
         target = .{ .record = .{ .ty = ty, .ptr = ptr.ptr, .borrow = .writable, .local_projection = ptr.local } };
     }
     if (p.tag(lhs) == .ref_deref and target == .record) {

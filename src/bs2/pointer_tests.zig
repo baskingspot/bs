@@ -2906,6 +2906,34 @@ test "optional many pointers erase to opaque without losing null or access" {
     , "start", error.ReachedUnreachable);
 }
 
+test "a dereferenced record snapshots and restores rows with a computed bound" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const depth = 2;
+        \\const Page = struct { rows: [depth + 1][3]u8, value: u8 };
+        \\const Other = struct { rows: [depth + 1][3]u8, value: u8 };
+        \\fn edit(p: *Page) u8 {
+        \\    const saved = p.*;
+        \\    p.value = 9;
+        \\    p.rows[1][2] = 4;
+        \\    const result = saved.value + p.value + saved.rows[1][2];
+        \\    p.* =
+    ;
+    const tail =
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    var page = Page{ .rows = undefined, .value = 16 };
+        \\    page.rows[1][2] = 7;
+        \\    const n = edit(&page);
+        \\    return n + page.value + page.rows[1][2];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "saved;" ++ tail, "start", 55);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "Other{ .rows = undefined, .value = saved.value };" ++ tail, "start"));
+}
+
 test "an inferred record snapshots the pointee before either local changes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
