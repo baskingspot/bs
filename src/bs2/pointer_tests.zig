@@ -7646,6 +7646,7 @@ test "projected receivers and record slices can lend bytes in a loop but cannot 
     defer s.deinit();
     inline for (.{
         .{ "const top = &buffers[i]; top.buf.add(handle);", "fn add(self: *Buffer, handle: Handle) void {" },
+        .{ "const w = &buffers[i].buf; Buffer.add(handle, w);", "fn add(handle: Handle, self: anytype) void {" },
         .{ "Buffer.add(handle, buffers[i..]);", "fn add(handle: Handle, items: []Wrapper) void { const self = &items[0].buf;" },
     }) |case| {
         const source = head ++ "\n" ++ case[0] ++ tail ++ case[1] ++ "const dest: *Dest = @ptrCast(@alignCast(handle.ctx));";

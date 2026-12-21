@@ -19340,6 +19340,22 @@ test "file comptime loops freeze concatenated strings for runtime iteration" {
     , "start", 59);
 }
 
+test "named anytype field keeps a runtime choice of equal length strings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(args: anytype) u8 {
+        \\    if (@TypeOf(args.op) != *const [3:0]u8) return 0;
+        \\    return args.op[1];
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    const op = switch (n) { 1 => "add", else => "orr" };
+        \\    return read(.{ .op = op });
+        \\}
+        \\export fn start() u8 { return run(2) - run(1); }
+    , "start", 14);
+}
+
 test "nested tuple switch keeps the selected string length and sentinel" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

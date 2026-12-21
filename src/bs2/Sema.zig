@@ -80545,16 +80545,14 @@ fn inferFields(s: *Sema, elements: []const Local, parent: ?*Sema) !?[]const Tupl
                     field.* = .{ .ty = .{ .pointer = try seq.sliceInfo(s) } };
                     continue;
                 }
-                if (!seq.constStringPointer()) {
-                    if (!seq.array_ptr or seq.elem != .scalar or seq.elem.scalar == .optional) return null;
-                    field.* = .{ .ty = .{ .array_pointer = try seq.arrayInfo(s) } };
-                    continue;
-                }
+                if (!seq.array_ptr or seq.elem != .scalar or seq.elem.scalar == .optional) return null;
+                field.* = .{ .ty = .{ .array_pointer = try seq.arrayInfo(s) } };
+                if (!seq.constStringPointer()) continue;
                 const bytes = s.knownBytes(seq) catch |err| switch (err) {
-                    error.RuntimeArgument, error.TypeMismatch => return null,
+                    error.RuntimeArgument, error.TypeMismatch => continue,
                     else => return err,
                 };
-                field.* = .{ .ty = .{ .array_pointer = try seq.arrayInfo(s) }, .fixed = .{ .bytes = bytes } };
+                field.fixed = .{ .bytes = bytes };
                 continue;
             },
             .integer => |n| if (n == .literal) .{ .ref = .comptime_int_type } else try scalarTypeValue(.{ .integer = n.value.ty }),
@@ -90505,15 +90503,16 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         } else {
             // An explicit &record need not be first. Match the actual ABI
             // word, since generic arguments can occupy zero or many slots.
-            var local_snapshot = frame.local_array_value;
+            var local_input = frame.local_array_value;
             owner = for (frame.records.items) |arg| {
-                if (arg.local and arg.value_slot != null and arg.address_slot == null) local_snapshot = true;
+                if (arg.local and arg.value_slot != null and arg.address_slot == null) local_input = true;
+                if (arg.local_address and arg.ty != null and arg.address_slot != null) local_input = true;
                 if (!arg.local_address or !arg.owned) continue;
                 const slot = arg.address_slot orelse continue;
                 const ptr = s.locals.get(arg.base orelse continue).?.record.ptr;
                 if (frame.inputs[slot] == ptr) break slot;
             } else {
-                if (!local_snapshot and !frame.local.table and !frame.temporary_table and frame.local_bytes.count() == 0 and frame.local_record_slices.count() == 0) return error.UnsupportedBody;
+                if (!local_input and !frame.local.table and !frame.temporary_table and frame.local_bytes.count() == 0 and frame.local_record_slices.count() == 0) return error.UnsupportedBody;
                 // Without a private receiver, check the whole loop, including
                 // aliases carried from an earlier iteration.
                 if (s.retention.check_frame == null) s.retention.check_frame = result_borrow.check.?;
