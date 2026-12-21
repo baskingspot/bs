@@ -37679,7 +37679,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         if (ptr.is_c and ptr.alignment != null) return error.UnsupportedSignature;
         const passing: pointer.Passing = if (ptr.is_c)
             (if (ptr.writable) .mutable_c else .c)
-        else if (ptr.elem == .packed_record and ptr.sentinel == null)
+        else if ((ptr.elem == .packed_record or ptr.elem == .address) and ptr.sentinel == null)
             try pointer.Passing.forMany(!ptr.writable, false).qualified(ptr.allow_zero)
         else
             (try ptr.info()).passing();

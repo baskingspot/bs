@@ -3267,6 +3267,26 @@ test "nested union slice field follows enclosing payload declarations across edi
     try tests.checkFiles(&s, &files, "start", 24);
 }
 
+test "many pointer cursors preserve the stride and writability of pointer slots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\[*]const u8) void {
+        \\    var p = slots.ptr;
+        \\    p += 1;
+        \\    p[0] = slots[0];
+        \\}
+        \\export fn start() u8 {
+        \\    var slots = [2][*]const u8{ "ab", "cd" };
+        \\    replace(&slots);
+        \\    return slots[1][1];
+        \\}
+    ;
+    try tests.checkSource(&s, "fn replace(slots: []" ++ body, "start", 'b');
+    try testing.expectError(error.TypeMismatch, s.begin("fn replace(slots: []const " ++ body, "start"));
+    try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
+}
+
 test "generic many pointers retain nonzero sentinel arguments" {
     var s = Session.init(gpa);
     defer s.deinit();
