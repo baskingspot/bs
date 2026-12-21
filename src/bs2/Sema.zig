@@ -64530,6 +64530,12 @@ const PointerLayout = struct {
         return .{ .set = set, .child = bin.rhs, .storage = try Layout.errorUnion(layout, Program.ErrorSet.layout) };
     }
 
+    fn scalarSliceAlias(ptr: pointer.Type, field: ?*Field, optional: bool) !Layout {
+        const elem = try Program.Scalar.fromElementRef(ptr.elem);
+        if (field) |f| f.value = .{ .slice = .{ .elem = .{ .scalar = elem }, .writable = ptr.passing.isMutableSlice(), .optional = optional } };
+        return (try LayoutQuery.pointerShape(true, false)).layout;
+    }
+
     fn optionalPointer(ptr: pointer.Type, field: ?*Field) ?Layout {
         if ((!ptr.passing.isSingle() and !ptr.passing.isMany()) or ptr.passing.acceptsZero()) return null;
         const word = (Program.Scalar{ .integer = usize_type }).layout();
@@ -64918,6 +64924,9 @@ const PointerLayout = struct {
                 const container: ?names.Container = if (member.parent == .main_struct_inst) null else .{ .owner = member.parent, .scope = .file };
                 return namedArray(s, .{ .file = member.file, .ref = member.ref, .baseline = member.baseline }, container, field, depth, reached);
             }
+            if (try pointer.decode(&member.file.program.zir, member.ref)) |ptr| {
+                if (ptr.passing == .slice or ptr.passing == .mutable_slice) return scalarSliceAlias(ptr, field, child != ref);
+            }
             const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
             switch (member.file.program.data(index).extended.opcode) {
                 .struct_decl => break :blk member.container(s.files, index),
@@ -64979,6 +64988,7 @@ const PointerLayout = struct {
                     return optionalEnumStorage(s, e, name, field);
                 }
                 if (try pointer.decode(&member.file.program.zir, member.ref)) |ptr| {
+                    if (ptr.passing == .slice or ptr.passing == .mutable_slice) return scalarSliceAlias(ptr, field, true);
                     if (field != null and member.file == file and member.parent == .main_struct_inst) field.?.pointer_alias = ptr;
                     return optionalPointer(ptr, field) orelse error.UnsupportedSignature;
                 }

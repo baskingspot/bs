@@ -11,6 +11,26 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a reified payload lays out optional file and sibling slice aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Uri = []const u8;
+        \\const Row = struct {
+        \\    uri: ?Uri = null,
+        \\    engine: EngineKind,
+        \\    pub const EngineKind = []const u8;
+        \\};
+        \\fn make() type {
+        \\    var fields: [2]type = undefined;
+        \\    fields[0] = Row;
+        \\    fields[1] = void;
+        \\    return @Union(.auto, enum { row, other }, &.{"row", "other"}, &fields, &@splat(.{}));
+        \\}
+        \\export fn start() u8 { return @sizeOf(make()); }
+    , "start", 40);
+}
+
 test "a reified factory field reads its payload from the declaring file" {
     var s = Session.init(gpa);
     defer s.deinit();
