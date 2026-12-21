@@ -3916,6 +3916,26 @@ pub fn testWrapper(code: Code, callee: usize) ![]align(std.heap.page_size_min) u
     return page;
 }
 
+test "scalar accesses use register homes as bases without copying the pointers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .byte, .line = 1, .kind = .{ .load = .{ .ptr = 0, .offset = 127 } } },
+            .{ .width = .byte, .line = 2, .kind = .{ .store = .{ .ptr = 1, .offset = 128, .value = 2 } } },
+        },
+        .arguments = &.{},
+        .blocks = &.{.{ .end = 4, .exit = .{ .ret = 3 } }},
+        .result = .byte,
+    };
+    try input.validate();
+    const code = try emit(arena.allocator(), input);
+    // movzbl 127(%rdi), %eax; movb %al, 128(%rsi)
+    try std.testing.expectEqualSlices(u8, "\x0f\xb6\x47\x7f\x88\x86\x80\x00\x00\x00", code.bytes[code.rows[0].offset..][0..10]);
+}
+
 test "a spilled address feeds the next load directly but survives a call" {
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     const Probe = struct {
