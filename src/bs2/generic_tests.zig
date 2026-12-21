@@ -4586,6 +4586,29 @@ test "factory vector fields preserve lane values across record returns" {
     , "start", 42);
 }
 
+test "a pointer field follows an imported factory alias across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { ptr: *const lib.Item };
+        \\export fn start() u8 {
+        \\    const item: lib.Byte = .{ .n = 42 };
+        \\    const state: State = .{ .ptr = &item };
+        \\    return state.ptr.n;
+        \\}
+    };
+    const head =
+        \\fn Box(comptime T: type) type { return struct { n: T }; }
+        \\pub const Byte = Box(u8);
+        \\pub const Item = Box(
+    ;
+    var lib: Session.Source = .{ .path = "lib.zig", .bytes = head ++ "u8);" };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 42);
+    lib.bytes = head ++ "u16);";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ root, lib }, "start"));
+}
+
 test "extended float fields survive assignment and a record return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -42323,13 +42323,20 @@ fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Re
         if (try factory.memberRecord(s.symbols, &file.program, path.start.decl, null)) |child| return .{ .record = child };
     };
     return s.fieldRecord(record, path, use) catch |err| {
-        // A union has no record layout. A pointer load needs only the same
-        // declaration identity as the receiving function's parameter.
-        if (err != error.ExpectedNamespace or use != .pointer or field.is_volatile) return err;
+        if (err != error.ExpectedNamespace or use == .identity or field.is_volatile) return err;
         const file = s.files.by_path.get(record.file).?;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
-        const def = try s.files.memberType(s.arena, file, .{ .owner = record.inst, .scope = .file }, path, &reached, &origin);
+        const resolved = try s.files.memberTypeOrCall(s.arena, file, .{ .owner = record.inst, .scope = .file }, path, &reached, &origin);
+        if (resolved == .call) {
+            const child = try s.factoryRecordAt(resolved.call.file, resolved.call.index, &reached) orelse return err;
+            try s.visit(reached.items);
+            return .{ .record = child };
+        }
+        // A union has no record layout. A pointer load needs only the same
+        // declaration identity as the receiving function's parameter.
+        if (use != .pointer) return err;
+        const def = resolved.ty;
         const owner = namespace.containerIndex(&def.file.program.zir, def.ref) orelse return err;
         if (def.file.program.data(owner).extended.opcode != .union_decl) return err;
         try s.visit(reached.items);
