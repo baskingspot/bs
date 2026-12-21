@@ -505,6 +505,7 @@ pub const Decl = struct {
 
     fn writeAddress(writer: *Io.Writer, a: Program.Element.Address) !void {
         if (a.identity != null) return error.UnsupportedSignature;
+        if (a.sequence != .vector) try writer.print("Q{d}:", .{@backingInt(a.sequence)});
         try writer.print("A{d}:{d}:{d}:{?d}", .{ @backingInt(a.passing), @intFromBool(a.optional), a.layers, if (a.child) |int| @backingInt(int) else null });
         if (a.len != 0) try writer.print(":{d}", .{a.len});
     }
@@ -531,6 +532,7 @@ pub const Decl = struct {
                 switch (ptr.child) {
                     .scalar => |child| try writeScalar(writer, child),
                     .vector => |child| try writeType(writer, .{ .vector = child.expand() }),
+                    .array => |a| try writeType(writer, .{ .array = .{ .ty = a, .sentinel = null } }),
                     .pointer => |child| try writeType(writer, .{ .pointer = child }),
                     .address => |a| try writeAddress(writer, a),
                     .empty_tuple => try writer.writeAll("()"),

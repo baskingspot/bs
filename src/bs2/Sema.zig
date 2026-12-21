@@ -632,6 +632,12 @@ const Cursor = struct {
         return switch (cursor.elem) {
             .address => |a| a.wrap(cursor.passing, cursor.optional),
             .vector => |v| .fromVector(v, cursor.passing, cursor.optional),
+            .row, .slice => blk: {
+                const shape = try optionalPointerShape(cursor.singleType()) orelse return error.UnsupportedSignature;
+                var ptr = shape.type_value.single_pointer;
+                ptr.optional = cursor.optional;
+                break :blk ptr.addressElement();
+            },
             .incomplete => |id| .{ .child = null, .identity = id, .passing = cursor.passing, .optional = cursor.optional },
             .scalar => |ty| .fromScalar(ty, cursor.passing, cursor.optional),
             else => error.UnsupportedSignature,
@@ -12650,6 +12656,11 @@ const LayoutQuery = struct {
                 if (local != .type_value) return error.TypeMismatch;
                 break :blk local.type_value;
             };
+            if (ty == .array_pointer) {
+                const a = ty.array_pointer;
+                if (a.sentinel != null or a.allow_zero or a.alignment != null) return error.UnsupportedExpression;
+                return .{ .single_pointer = .{ .child = .{ .array = a.ty }, .writable = a.mode == .writable, .is_volatile = false, .alignment = null, .optional = true } };
+            }
             if (ty != .single_pointer) return try optionalScalarType(ty) orelse return error.UnsupportedExpression;
             if (ty.single_pointer.optional) return error.UnsupportedExpression;
             ty.single_pointer.optional = true;
@@ -35750,6 +35761,8 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
                 .scalar => |scalar| try s.typeSpelling(try scalarTypeValue(scalar)),
                 .address => |a| try s.typeSpelling(singleAddressType(a)),
                 .vector => |v| try s.typeSpelling(.{ .vector = v.expand() }),
+                .array => |a| try s.typeSpelling(.{ .array = .{ .ty = a, .sentinel = null } }),
+                .pointer => |p| try s.typeSpelling(.{ .pointer = p }),
                 .incomplete => |id| blk: {
                     if (ptr.allow_zero) return error.UnsupportedExpression;
                     break :blk if (id) |identity| try s.incompleteName(identity) else "anyopaque";
@@ -78184,6 +78197,8 @@ fn singleAddressType(a: Program.Element.Address) Program.TypeValue {
         .child = switch (a.pointee()) {
             .address => |child| .{ .address = child },
             .vector => .{ .vector = .{ .len = a.len, .lane = a.child.? } },
+            .row => |row| .{ .array = row.leaf },
+            .slice => |slice| .{ .pointer = pointer.Info.fromPassing(slice.child.integer, .forSlice(!slice.writable, false), null) catch unreachable },
             .scalar => |child| .{ .scalar = child },
             .incomplete => |id| .{ .incomplete = id },
             else => unreachable,
@@ -78218,6 +78233,11 @@ fn optionalPointerShape(ty: Program.Result.OptionalSingle) !?Local {
         .child = switch (ty.child) {
             .scalar => |child| .{ .scalar = child },
             .address => |child| .{ .address = child },
+            .row => |r| if (r.rows == null and r.sentinel == null) .{ .array = r.leaf } else return null,
+            .slice => |slice| if (slice.child == .integer and !slice.optional and slice.sentinel == null)
+                .{ .pointer = try pointer.Info.fromPassing(slice.child.integer, .forSlice(!slice.writable, false), slice.alignment) }
+            else
+                return null,
             .incomplete => |id| .{ .incomplete = id },
             else => return null,
         },
@@ -78336,7 +78356,10 @@ fn localShape(s: *Sema, local: Local) !?Local {
         ptr.alignment = slot.alignment;
         return .{ .type_value = ptr.typeValue() };
     }
-    if (local == .address_slot and (local.address_slot.cursor.elem == .scalar or local.address_slot.cursor.elem == .address or local.address_slot.cursor.elem == .vector or local.address_slot.cursor.elem == .incomplete)) {
+    if (local == .address_slot and switch (local.address_slot.cursor.elem) {
+        .scalar, .address, .vector, .incomplete, .row, .slice => true,
+        else => false,
+    }) {
         const slot = local.address_slot;
         const ptr = Program.Result.Single.init(.{ .address = try slot.cursor.addressType() }, .forSingle(slot.writable, false));
         return .{ .type_value = ptr.typeValue() };
@@ -95266,6 +95289,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
         } },
         .single_pointer => |ptr| blk: {
             if (ptr.optional) {
+                if (ptr.child == .array) return .{ .optional_info = Program.Result.arrayPointer(ptr.child.array, if (ptr.writable) .writable else .read_only).typeValue() };
                 var child = binding.type_value;
                 child.single_pointer.optional = false;
                 break :blk .{ .optional_info = child };
@@ -95286,6 +95310,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
                     .scalar => |scalar| try scalarTypeValue(scalar),
                     .address => |a| singleAddressType(a),
                     .vector => |v| .{ .vector = v.expand() },
+                    .array => |a| .{ .array = .{ .ty = a, .sentinel = null } },
                     .pointer => |child| .{ .pointer = child },
                     .empty_tuple => .{ .ref = .empty_tuple_type },
                     .incomplete => |id| if (id == null) .{ .ref = .anyopaque_type } else return error.UnsupportedExpression,

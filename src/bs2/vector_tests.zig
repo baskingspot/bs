@@ -54,7 +54,7 @@ test "fallible generic pointer slots preserve success, error and lifetime" {
         \\    return 4;
         \\}}
     ;
-    inline for (.{ "@Vector(5, u16)", "struct { a: u8 }", "struct { u8 }" }) |leaf| {
+    inline for (.{ "@Vector(5, u16)", "struct { a: u8 }", "struct { u8 }", "[3]u8", "[]u8", "[]const u8" }) |leaf| {
         const body = std.fmt.comptimePrint(tail, .{ leaf, leaf });
         try tests.checkSource(&s, head ++ " out.* = @ptrFromInt(@intFromPtr(&saved));" ++ body, "start", 42);
         try testing.expectError(error.UnsupportedBody, s.begin(head ++ " var local: usize = 0; out.* = @ptrFromInt(@intFromPtr(&local));" ++ body, "start"));
