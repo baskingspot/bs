@@ -2147,6 +2147,27 @@ test "computed array length uses the width of a factory member" {
     , "start", 47);
 }
 
+test "array results round up a projected type member per specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { const bits: usize = 17; };
+        \\const B = struct { const bits = 65; };
+        \\const C = struct { const bits = 24; };
+        \\fn bytes(comptime T: type) [@divCeil(T.bits, 8)]u8 {
+        \\    const buf: [@divCeil(T.bits, 8)]u8 = @splat(7);
+        \\    return buf;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = bytes(A);
+        \\    const b = bytes(B);
+        \\    const c = bytes(C);
+        \\    if (a.len != 3 or b.len != 9 or c.len != 3) return 1;
+        \\    return b[8];
+        \\}
+    , "start", 7);
+}
+
 test "generic method returns a float and a named enum in a runtime tuple" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

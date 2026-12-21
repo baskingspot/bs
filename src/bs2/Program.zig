@@ -8350,13 +8350,14 @@ pub const Signature = struct {
                 const shift = try resolvedDimension(instance, p, params, count, depth + 1, resolver);
                 return std.math.shlExact(u64, lhs, std.math.cast(u6, shift) orelse return error.Overflow);
             },
-            .div, .div_exact, .add, .mul => {
+            .div, .div_exact, .div_ceil, .add, .mul => {
                 const bin = p.storeOperands(i);
                 const lhs = try resolvedDimension(instance, p, params, bin.lhs, depth + 1, resolver);
                 const rhs = try resolvedDimension(instance, p, params, bin.rhs, depth + 1, resolver);
                 if (p.tag(i) == .add) return std.math.add(u64, lhs, rhs);
                 if (p.tag(i) == .mul) return std.math.mul(u64, lhs, rhs);
                 if (rhs == 0 or (p.tag(i) == .div_exact and lhs % rhs != 0)) return error.UnsupportedSignature;
+                if (p.tag(i) == .div_ceil) return @divCeil(lhs, rhs);
                 return lhs / rhs;
             },
             .field_ptr_load => {
