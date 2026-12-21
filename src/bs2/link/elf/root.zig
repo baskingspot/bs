@@ -73,6 +73,7 @@ const names = "\x00_start\x00.text\x00.symtab\x00.strtab\x00.debug_abbrev\x00.de
 const data_names = names ++ ".rodata\x00.data\x00.bss\x00";
 const all_names = data_names ++ ".tdata\x00.tbss\x00";
 const frame_names = all_names ++ ".eh_frame\x00.eh_frame_hdr\x00";
+const pie_names = frame_names ++ ".dynamic\x00.dynstr\x00.dynsym\x00.hash\x00";
 const Kind = enum {
     rodata,
     data,
@@ -169,13 +170,30 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     if (ro.alignment != 0) phnum += 1;
     if (writable) phnum += 1;
     if (tls) phnum += 1;
+    if (startup.pie) phnum += 1;
     const phsize = @as(usize, phnum) * @sizeOf(Elf.Phdr);
-    const text = @sizeOf(Elf.Ehdr) + phsize;
+    // ET_DYN alone also describes shared libraries. Mark the executable for
+    // ELF tools without an interpreter or dependencies. ldd and ldd -r
+    // read the string and symbol tables even with no dynamic references.
+    const dynstr = @sizeOf(Elf.Ehdr) + phsize;
+    const dynsym = dynstr + 8;
+    const hash = dynsym + @sizeOf(Elf.Sym);
+    const dynamic = hash + 4 * @sizeOf(u32);
+    const pie_tags = [_]std.elf.Elf64_Dyn{
+        .{ .d_tag = std.elf.DT_STRTAB, .d_val = dynstr },
+        .{ .d_tag = std.elf.DT_STRSZ, .d_val = 1 },
+        .{ .d_tag = std.elf.DT_SYMTAB, .d_val = dynsym },
+        .{ .d_tag = std.elf.DT_SYMENT, .d_val = @sizeOf(Elf.Sym) },
+        .{ .d_tag = std.elf.DT_HASH, .d_val = hash },
+        .{ .d_tag = std.elf.DT_FLAGS_1, .d_val = std.elf.DF_1_PIE },
+        .{ .d_tag = std.elf.DT_NULL, .d_val = 0 },
+    };
+    const text = if (startup.pie) dynamic + @sizeOf(@TypeOf(pie_tags)) else dynstr;
     const tls_size: usize = if (!tls) 0 else if (startup.pie) tls_start.pie_len else tls_start.len;
     const fixups = if (slots == 0) 0 else 7 + slots * 7;
     const prefix = fixups + tls_size + @as(usize, if (seal) 7 + 5 + protect.len else 0);
     const first = text + prefix + start.len;
-    const table_names: []const u8 = if (frames != 0) frame_names else if (tls) all_names else if (data.len == 0) names else data_names;
+    const table_names: []const u8 = if (startup.pie) pie_names else if (frames != 0) frame_names else if (tls) all_names else if (data.len == 0) names else data_names;
     // Only the image escapes this call. Keep small symbol and file indexes
     // on the stack and return larger tables to the caller's allocator.
     var buffer: [2048]u8 = undefined;
@@ -211,6 +229,8 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         if (atom.weak == .shadowed) shadowed += 1;
     }
     var sections: u16 = 7;
+    const dynstr_index = sections;
+    if (startup.pie) sections += 4;
     var loaded = end;
     const frame = if (frames == 0) end else try reserve(&loaded, base, 8, Frames.cie.len + frames * Frames.stride + 4);
     const header = loaded;
@@ -222,6 +242,9 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     var file_end = rx_end;
     var writable_at: usize = 0;
     var template: usize = 0;
+    // strip reconstructs PT_LOAD from sections. The initial thread's copy
+    // and self pointer need ordinary zero-fill storage beyond the template.
+    if (tls and bss.alignment == 0) bss.alignment = tls_align;
     for (kinds) |kind| {
         const part = parts.getPtr(kind);
         if (part.alignment == 0) continue;
@@ -252,6 +275,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     const memsz = @max(tdata.end, tbss.end) - template;
     const span = std.mem.alignForward(usize, memsz, tls_align);
     const block = if (tls) try reserve(&loaded, base, tls_align, span + 8) else 0;
+    if (tls) bss.end = loaded;
     const entry_offset = (offsets.get(entry) orelse return error.MissingSymbol).start;
     const cu_name = entry_file orelse return error.WrongSymbolKind;
     const low = base + @as(usize, @intCast(offsets.get(atoms[0].name).?.start));
@@ -327,6 +351,16 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
             .@"align" = 4096,
         }, .little);
     }
+    if (startup.pie) try w.writeStruct(Elf.Phdr{
+        .type = .DYNAMIC,
+        .flags = .{ .R = true },
+        .offset = dynamic,
+        .vaddr = dynamic,
+        .paddr = dynamic,
+        .filesz = text - dynamic,
+        .memsz = text - dynamic,
+        .@"align" = 8,
+    }, .little);
     if (tls) try w.writeStruct(Elf.Phdr{
         .type = .TLS,
         .flags = .{ .R = true },
@@ -352,6 +386,13 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         .flags = std.elf.PF{ .R = true, .W = true },
         .@"align" = 16,
     }), .little);
+
+    if (startup.pie) {
+        try w.splatByteAll(0, hash - dynstr); // Empty string and null symbol.
+        // SysV hash: one empty bucket and one chain for STN_UNDEF.
+        for ([_]u32{ 1, 1, 0, 0 }) |word| try w.writeInt(u32, word, .little);
+        for (pie_tags) |tag| try w.writeStruct(tag, .little);
+    }
 
     // One RIP-relative add per absolute pointer. Fill the reserved instructions
     // alongside their data below, before TLS copies the relocated template.
@@ -494,6 +535,38 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     try w.writeStruct(section(".debug_abbrev", abbrev, info), .little);
     try w.writeStruct(section(".debug_info", info, line), .little);
     try w.writeStruct(section(".debug_line", line, image.len), .little);
+    if (startup.pie) {
+        var strings_section = section(".dynstr", dynstr, dynstr + 1);
+        strings_section.type = .STRTAB;
+        strings_section.flags.shf = .{ .ALLOC = true };
+        strings_section.addr = dynstr;
+        try w.writeStruct(strings_section, .little);
+        var syms = section(".dynsym", dynsym, hash);
+        syms.type = .DYNSYM;
+        syms.link = dynstr_index;
+        syms.info = 1;
+        syms.flags.shf = .{ .ALLOC = true };
+        syms.addr = dynsym;
+        syms.addralign = 8;
+        syms.entsize = @sizeOf(Elf.Sym);
+        try w.writeStruct(syms, .little);
+        var buckets = section(".hash", hash, dynamic);
+        buckets.type = .HASH;
+        buckets.link = dynstr_index + 1;
+        buckets.flags.shf = .{ .ALLOC = true };
+        buckets.addr = hash;
+        buckets.addralign = 4;
+        buckets.entsize = 4;
+        try w.writeStruct(buckets, .little);
+        var tags = section(".dynamic", dynamic, text);
+        tags.type = .DYNAMIC;
+        tags.link = dynstr_index;
+        tags.flags.shf = .{ .ALLOC = true };
+        tags.addr = dynamic;
+        tags.addralign = 8;
+        tags.entsize = @sizeOf(std.elf.Elf64_Dyn);
+        try w.writeStruct(tags, .little);
+    }
     if (frames != 0) {
         var eh = section(".eh_frame", frame, header);
         eh.type = std.elf.SHT.X86_64_UNWIND;
@@ -575,7 +648,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
 
 fn section(comptime name: []const u8, offset: usize, end: usize) Elf.Shdr {
     return std.mem.zeroInit(Elf.Shdr, .{
-        .name = comptime std.mem.find(u8, frame_names, name).?,
+        .name = comptime std.mem.find(u8, pie_names, name).?,
         .type = .PROGBITS,
         .offset = offset,
         .size = end - offset,
@@ -955,8 +1028,32 @@ test "Linux PIE rebases pointers before copying TLS and leaves weak addresses ab
     }, "main", .{ .args = false, .result = .status, .pie = true });
     const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..64]);
     try testing.expectEqual(std.elf.ET.DYN, h.type);
+    var marked = false;
+    var strtab: ?u64 = null;
+    var symtab: ?u64 = null;
+    for (std.mem.bytesAsSlice(Elf.Phdr, image[h.phoff..][0 .. h.phnum * h.phentsize])) |ph| {
+        try testing.expect(ph.type != .INTERP);
+        if (ph.type != .DYNAMIC) continue;
+        const tags = std.mem.bytesAsSlice(std.elf.Elf64_Dyn, image[ph.offset..][0..ph.filesz]);
+        try testing.expectEqual(std.elf.DT_NULL, tags[tags.len - 1].d_tag);
+        for (tags) |tag| switch (tag.d_tag) {
+            std.elf.DT_NULL => break,
+            std.elf.DT_NEEDED => return error.UnexpectedDependency,
+            std.elf.DT_STRTAB => strtab = tag.d_val,
+            std.elf.DT_SYMTAB => symtab = tag.d_val,
+            std.elf.DT_FLAGS_1 => marked = tag.d_val & std.elf.DF_1_PIE != 0,
+            else => {},
+        };
+    }
+    try testing.expect(marked);
     const main = std.mem.find(u8, image, probe.code[40..]).? - 40;
     const sections = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. h.shnum * h.shentsize]);
+    for (sections) |sh| {
+        if (sh.type != .DYNSYM) continue;
+        try testing.expectEqual(symtab, sh.addr);
+        try testing.expectEqual(strtab, sections[sh.link].addr);
+        break;
+    } else return error.MissingDynamicSymbols;
     const lines = image[sections[6].offset..][0..sections[6].size];
     const address = std.mem.find(u8, lines, "\x00\x09\x02").? + 3; // DW_LNE_set_address
     try testing.expectEqual(main, std.mem.readInt(u64, lines[address..][0..8], .little));
@@ -1231,6 +1328,11 @@ test "Linux reads and writes TLS after argument setup with and without a templat
         const tp = std.mem.readInt(u64, result.stdout[0..8], .little);
         try testing.expectEqual(ph[2].vaddr + 2 * alignment, tp);
         try testing.expectEqual(ph[1].vaddr + ph[1].memsz, tp + 8);
+        const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..64]);
+        const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. h.shnum * h.shentsize]);
+        const bss = sh[sh.len - 1];
+        try testing.expect(bss.type == .NOBITS and bss.flags.shf.WRITE and !bss.flags.shf.TLS);
+        try testing.expectEqual(tp + 8, bss.addr + bss.size);
     }
 }
 
