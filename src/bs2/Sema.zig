@@ -83442,7 +83442,10 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
         break :blk .{ child, field.offset, alignmentBytes(elem, dest.alignment), parent.fieldPointer(null, field) };
     };
     var address = source_address orelse return error.TypeMismatch;
-    const incoming = !address.local and !address.borrows_local and s.values.items[address.ptr].kind == .parameter;
+    // An external field pointer can also arrive through a load or loop
+    // capture. Only the first-field layout check needs a direct parameter.
+    const external = !address.local and !address.borrows_local;
+    const incoming = external and s.values.items[address.ptr].kind == .parameter;
     const start = s.values.items.len;
     address.ptr = s.recoverParent(address, .{ .elem = expected, .alignment = field_alignment, .writable = dest.writable }, offset, alignment, ext.small != 0) catch |err| {
         if (err == error.OutOfBounds) {
@@ -83474,7 +83477,7 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
     address.elem = elem;
     address.writable = dest.writable;
     var result = address.value();
-    if (incoming and result == .record and address.borrows_local) result.record.recovered_input = address.ptr;
+    if (external and result == .record and address.borrows_local) result.record.recovered_input = address.ptr;
     return result;
 }
 
@@ -84088,7 +84091,7 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
             arg.ty = r.ty;
             arg.local = r.borrows_local;
             arg.owned = r.borrow == .none;
-            // A parent recovered from a parameter predates this frame. Its
+            // A parent recovered from an external pointer predates this frame. Its
             // sibling pointers still require a non-retaining call and must
             // not escape through the result.
             if (r.recovered_input == r.ptr and s.evaluation.depth == 0 and s.query_depth == 0) {

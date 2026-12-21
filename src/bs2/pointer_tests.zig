@@ -22152,6 +22152,44 @@ test "the first borrow can occur on a skipped path and stores respect the branch
     if (tests.native) try tests.execute(image, .{ .exited = 39 });
 }
 
+test "an intrusive list lends each recovered parent without publishing it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { next: ?*Node };
+        \\const List = struct { first: ?*Node };
+        \\var saved: usize = 0;
+        \\const Item = struct {
+        \\    context: *anyopaque,
+        \\    bytes: []const u8,
+        \\    node: Node,
+        \\    fn visit(item: *Item) void {
+    ;
+    const tail =
+        \\    }
+        \\};
+        \\fn walk(list: *List) void {
+        \\    var next = list.first;
+        \\    while (next) |node| {
+        \\        const item: *Item = @alignCast(@fieldParentPtr("node", node));
+        \\        next = node.next;
+        \\        item.visit();
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var context: usize = 0;
+        \\    var b: Item = .{ .context = &context, .bytes = "2", .node = .{ .next = null } };
+        \\    var a: Item = .{ .context = &context, .bytes = "4", .node = .{ .next = &b.node } };
+        \\    var list: List = .{ .first = &a.node };
+        \\    walk(&list);
+        \\    return saved;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "saved = saved * 10 + (item.bytes[0] - '0');" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "saved = @intFromPtr(item);" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "saved = @intFromPtr(item.context);" ++ tail, "start"));
+}
+
 test "a recovered parent's enum field carries a number unless written with an address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
