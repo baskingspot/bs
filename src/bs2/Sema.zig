@@ -50413,13 +50413,19 @@ fn namedTable(s: *Sema, operand: Inst.Ref, member: ?[]const u8) !?Local {
     const found = try s.caller.lookup(name);
     const decl = switch (found) {
         .missing => return null,
-        .file => |index| if (s.caller.enclosing == null) p.decls.values()[index] else return null,
+        .file => |index| p.decls.values()[index],
         .sibling => |index| p.zir.getDeclaration(index),
     };
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const body = decl.value_body orelse return null;
     const value = (try p.result(body)).toIndex() orelse return null;
     if (p.tag(value) != .struct_init and p.tag(value) != .struct_init_empty and p.tag(value) != .struct_init_empty_result) return null;
+    const enclosing = s.caller.enclosing;
+    defer s.caller.enclosing = enclosing;
+    if (found == .file) s.caller.enclosing = null;
+    const baseline = s.baseline;
+    defer s.baseline = baseline;
+    s.baseline = decl.src_node;
     const literal = try s.readStruct(p, value);
     const ty = if (decl.type_body) |annotation| blk: {
         if (p.tag(literal.ty.toIndex() orelse return null) != .declaration) return null;
@@ -50972,6 +50978,10 @@ fn recordTableRow(s: *Sema, p: *const Program, child: *const Program.Record, lit
             // the callback signature below, just as for a direct initializer.
             operand = try p.scalarResult(sel.body, try sel.expression(p.zir, i));
         };
+        if (operand == .undef) {
+            @memset(bytes[field.offset..][0..8], 0xaa);
+            continue;
+        }
         const binding = try s.functionBinding(operand, try s.fieldSignature(child, field.ty.callback)) orelse return error.TypeMismatch;
         try slots.append(s.arena, .{ .offset = base + field.offset, .target = .{ .callback = try s.functionQuery(binding) } });
     }

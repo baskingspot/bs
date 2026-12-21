@@ -31,6 +31,34 @@ test "small slice copies after a large inline expansion" {
     , "start"));
 }
 
+test "undefined callback leaves the neighboring table entry callable" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct { unused: *const fn () void, apply: *const fn (u8) u8 };
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\const table = Table{ .unused = undefined, .apply = inc };
+        \\const Handle = struct { v: *const Table };
+        \\fn get() Handle { return .{ .v = &table }; }
+        \\export fn start() u8 { const h = get(); return h.v.apply(41); }
+    , "start", 42);
+}
+
+test "method returns a pointer to a file callback table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct { apply: *const fn (u8) u8 };
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\const table = Table{ .apply = inc };
+        \\const Handle = struct { v: *const Table };
+        \\const S = struct {
+        \\    fn get() Handle { return .{ .v = &table }; }
+        \\};
+        \\export fn start() u8 { const h = S.get(); return h.v.apply(41); }
+    , "start", 42);
+}
+
 test "mutable copies of a file record constant are independent" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
