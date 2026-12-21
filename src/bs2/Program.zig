@@ -7391,6 +7391,11 @@ pub const Factory = struct {
             .tuple_layout => |tuple| .{ .record = tuple.record orelse return error.UnsupportedSignature },
             .type_arg => |ty| if (ty == .array and field.default_body == null) ty.array.asField() else error.UnsupportedSignature,
             .record_type => |ty| .{ .record = ty.record },
+            .inferred_record => |slice| .{ .slice = .{
+                .elem = .{ .record = slice.ty.record },
+                .writable = slice.passing == .mutable_slice,
+                .alignment = slice.alignment,
+            } },
             .inferred_pointer => |ptr| blk: {
                 const slice = try Element.Slice.fromInfo(ptr);
                 break :blk .{ .slice = .{ .elem = slice.element(), .writable = slice.writable, .alignment = slice.alignment } };

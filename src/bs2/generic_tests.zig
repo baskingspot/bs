@@ -218,8 +218,12 @@ test "a generic callback reads a mutable record slice context through a const sl
         \\const Item = struct { n: u8 };
         \\fn read(ctx: []const Item) u8 { return ctx[0].n; }
         \\fn apply(ctx: anytype, comptime f: fn (@TypeOf(ctx)) u8) u8 {
-        \\    const W = struct { fn call(c: @TypeOf(ctx)) u8 { return f(c); } };
-        \\    return W.call(ctx);
+        \\    const W = struct {
+        \\        data: @TypeOf(ctx),
+        \\        fn call(c: @TypeOf(ctx)) u8 { return f(c); }
+        \\    };
+        \\    const w = W{ .data = ctx };
+        \\    return W.call(w.data);
         \\}
         \\fn use(ctx: []Item) u8 { return apply(ctx, read); }
         \\export fn start() u8 {
