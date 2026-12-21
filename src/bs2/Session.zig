@@ -513,8 +513,13 @@ const Snapshot = struct {
             const a = s.arena.allocator();
             var addresses: std.ArrayList(constant_data.Address) = .empty;
             var data = try constant_data.linkedArray(writer, &addresses, &q.tables, array);
-            const pointers = try a.alloc(Pointer, addresses.items.len);
-            for (addresses.items, pointers) |address, *ptr| {
+            if (addresses.items.len == 0) {
+                try data.validate();
+                return s.data.put(a, writer.caller.symbol, data);
+            }
+            const pointers = try a.alloc(Pointer, data.pointers.len + addresses.items.len);
+            @memcpy(pointers[0..data.pointers.len], data.pointers);
+            for (addresses.items, pointers[data.pointers.len..]) |address, *ptr| {
                 if (address != .evaluated) return error.UnsupportedSignature;
                 const binding = address.evaluated.binding;
                 const target = switch (binding.dependency.kind) {
@@ -1018,7 +1023,7 @@ const Snapshot = struct {
                     .data => |array| {
                         if (binding.dependency.target == null or array.elem != .record or array.storage != .operands) continue;
                         for (array.elem.record.fields) |field| {
-                            if (field.ty == .record_pointer) break;
+                            if (field.ty == .record_pointer or field.ty == .tag) break;
                         } else continue;
                     },
                     else => continue,

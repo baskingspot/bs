@@ -2899,6 +2899,35 @@ test "a returned view resolves its slice element in the enclosing record" {
     , "start", 3);
 }
 
+test "record array keeps enum defaults and nested string slices across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Row = struct {
+        \\    name: []const u8,
+        \\    kind: enum(u8) { a = 2, b = 7 } = .a,
+        \\    args: []const []const u8,
+        \\};
+        \\const rows = [_]Row{
+        \\    .{ .name = "a", .args = &.{} },
+        \\    .{ .name = "xyz", .kind = .b, .args = &.{ "one",
+    ;
+    const tail =
+        \\    } },
+        \\};
+        \\export fn start() usize {
+        \\    var n: usize = 0;
+        \\    for (rows) |row| {
+        \\        n += @backingInt(row.kind) * row.name.len;
+        \\        for (row.args) |arg| n += arg[0] + arg.len;
+        \\    }
+        \\    return n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "\"two\"" ++ tail, "start", 256);
+    try tests.checkSource(&s, head ++ "\"a\"" ++ tail, "start", 235);
+}
+
 test "iteration projects a constant record slice with fixed string pointers across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

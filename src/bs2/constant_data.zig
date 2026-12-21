@@ -464,24 +464,46 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
                 var context = writer;
                 if (context) |*w| w.offset = @intCast(i * stride.size);
                 const start = strings.items.len;
-                try writeRecordRow(scratch, p, p, row, record, init, context, if (kind == .rodata and writer == null) &strings else null);
+                try writeRecordRow(scratch, p, p, row, record, init, context, if (kind == .rodata) &strings else null);
                 for (strings.items[start..]) |*str| str.offset += @intCast(i * stride.size);
             },
         }
     }
     if (array.sentinel) |bits| writeBits(bytes[layout.size - stride.size ..], bits);
     if (strings.items.len != 0) {
-        // Keep the row stride fixed. Both the linker and the comptime graph
-        // relocate pointers to the terminated strings following the array.
-        var size = layout.size;
-        for (strings.items) |str| size = std.math.cast(u32, size + str.bytes.len + 1) orelse return error.OutOfRange;
+        // Keep the row stride fixed. Place aligned slice descriptors after
+        // the records, before the variable-length terminated strings.
+        var descriptors = layout.size;
+        for (0..strings.items.len) |index| {
+            const field = &strings.items[index];
+            if (field.target != .items) continue;
+            const items = field.target.items;
+            field.target = .{ .interior = if (items.len == 0) 0 else descriptors };
+            for (items) |operand| {
+                const i = operand.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(i) != .str) return error.UnsupportedExpression;
+                try strings.append(scratch, .{ .offset = descriptors, .target = .{ .bytes = p.data(i).str.get(p.zir) } });
+                descriptors = std.math.add(u32, descriptors, 16) catch return error.OutOfRange;
+            }
+        }
+        var size = descriptors;
+        for (strings.items) |str| if (str.target == .bytes) {
+            size = std.math.cast(u32, size + str.target.bytes.len + 1) orelse return error.OutOfRange;
+        };
         const image = try arena.realloc(bytes, size);
+        @memset(image[layout.size..descriptors], 0);
         const pointers = try arena.alloc(Pointer, strings.items.len);
-        var cursor = layout.size;
+        var cursor = descriptors;
         for (strings.items, pointers) |str, *ptr| {
             ptr.* = .{ .offset = str.offset, .target = symbol, .target_offset = cursor, .encoding = .abs64 };
-            @memcpy(image[cursor..][0..str.bytes.len], str.bytes);
-            cursor += @intCast(str.bytes.len);
+            if (str.target == .interior) {
+                ptr.target_offset = str.target.interior;
+                continue;
+            }
+            const text = str.target.bytes;
+            if (str.offset >= layout.size) writeBits(image[str.offset + 8 ..][0..8], text.len);
+            @memcpy(image[cursor..][0..text.len], text);
+            cursor += @intCast(text.len);
             image[cursor] = 0;
             cursor += 1;
         }
@@ -1200,7 +1222,10 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
     return writeRecordRow(scratch, p, defaults, row, record, init, global, null);
 }
 
-const RecordString = struct { offset: u32, bytes: []const u8 };
+const RecordString = struct {
+    offset: u32,
+    target: union(enum) { bytes: []const u8, items: []const Ref, interior: u32 },
+};
 
 fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField, global: ?GlobalWriter, strings: ?*std.ArrayList(RecordString)) !void {
     // Zig checks defaults even when the initializer overrides them.
@@ -1356,13 +1381,20 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
                 const bytes = p.data(i).str.get(p.zir);
                 writeBits(row[field.offset + 8 ..][0..8], bytes.len);
                 if (strings) |list| {
-                    try list.append(scratch, .{ .offset = field.offset, .bytes = bytes });
+                    try list.append(scratch, .{ .offset = field.offset, .target = .{ .bytes = bytes } });
                     continue;
                 }
                 const writer = global.?;
                 var slot = field;
                 slot.offset += writer.offset;
                 try writer.addresses.append(scratch, .{ .named = .{ .field = slot, .name = "", .string = bytes } });
+                continue;
+            }
+            if (strings != null and field.ty == .slice and field.ty.slice.elem.same(Sema.string_element)) {
+                if (field.ty.slice.writable or field.ty.slice.alignment != null) return error.TypeMismatch;
+                const items = try aggregate.referenceOperands(&p.zir, i) orelse return error.UnsupportedExpression;
+                writeBits(row[field.offset + 8 ..][0..8], items.len);
+                try strings.?.append(scratch, .{ .offset = field.offset, .target = .{ .items = items } });
                 continue;
             }
             const writer = global orelse return error.UnsupportedSignature;
@@ -1402,12 +1434,12 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
             @memset(row[field.offset..][0..8], 0xaa);
         } else if (item.operand == .null_value) {
             if (field.ty != .optional_context and !(field.ty == .record_pointer and field.ty.record_pointer.optional)) return error.TypeMismatch;
-        } else if (field.ty == .record_pointer and strings != null) {
+        } else if (field.ty == .record_pointer and global == null) {
             const i = item.operand.toIndex() orelse return error.TypeMismatch;
             if (p.tag(i) != .str) return error.UnsupportedExpression;
             const bytes = p.data(i).str.get(p.zir);
             if (bytes.len != field.ty.record_pointer.array_len.?) return error.TypeMismatch;
-            try strings.?.append(scratch, .{ .offset = field.offset, .bytes = bytes });
+            try strings.?.append(scratch, .{ .offset = field.offset, .target = .{ .bytes = bytes } });
         } else {
             const writer = global orelse return error.UnsupportedSignature;
             const addresses = writer.addresses;
