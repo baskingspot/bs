@@ -11,6 +11,26 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a reflected null slice default is present across comptime expressions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { a: ?[]const u8, b: ?[]const u8 = null };
+        \\fn check(comptime T: type) u8 {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    const Field = @FieldType(T, "b");
+        \\    const missing = info.field_attrs[0];
+        \\    const present = info.field_attrs[1];
+        \\    if (comptime missing.defaultValue(Field)) |_| return 1;
+        \\    if (comptime present.defaultValue(Field)) |v| {
+        \\        if (comptime v == null) return 42;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return check(Row); }
+    , "start", 42);
+}
+
 test "a comptime type field preserves an optional slice" {
     var s = Session.init(gpa);
     defer s.deinit();

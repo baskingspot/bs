@@ -3958,6 +3958,14 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                 },
                 .vector => |v| .{ .vector = try v.clone(parent.arena) },
                 .inline_vector => |v| .{ .vector = try Comptime.Vector.clone(.{ .numbers = v.vector_arg }, parent.arena) },
+                .inline_optional => |v| blk: {
+                    // An explicit null default is present in the outer optional.
+                    if (v == .null_value) break :blk .null_value;
+                    if (v != .optional_present or v.optional_present.* != .optional_slice) return error.UnsupportedSignature;
+                    const seq = v.optional_present.optional_slice;
+                    if (seq.elem != .scalar or seq.allow_zero or s.knownInt(.typed(usize_type, seq.ptr)) != 0) return error.UnsupportedSignature;
+                    break :blk .{ .present_null_slice = try seq.sliceType(s) };
+                },
                 else => return error.UnsupportedSignature,
             },
         };
@@ -5048,6 +5056,11 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     // A ?type parameter wraps a type binding, never a caller IR operand.
     if (local == .optional_present) if (ref.toIndex()) |i| {
         if (try outer.file.program.optionalTypeParameter(i)) return local;
+        if (local.optional_present.* == .optional_slice) {
+            const seq = local.optional_present.optional_slice;
+            if (!seq.allow_zero and outer.knownInt(.typed(usize_type, seq.ptr)) == 0)
+                return s.presentValue(.{ .optional_slice = try s.nullSlice(try seq.sliceType(outer), ref) });
+        }
     };
     if (local == .type_record) {
         const output = local.type_record;
@@ -15592,7 +15605,7 @@ fn scalarFromBits(scalar: Program.Scalar, bits: u64) !ScalarValue {
 
 fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
     return switch (evaluated.result) {
-        .function, .optional_type, .metadata => return error.UnsupportedExpression,
+        .function, .optional_type, .metadata, .present_null_slice => return error.UnsupportedExpression,
         .float_literal => |x| .literal(x),
         .literal => |n| if (n == .small) .{ .integer = .{ .number = n.small, .ty = null } } else return error.UnsupportedExpression,
         .word => |word| if (word != .scalar) return error.UnsupportedExpression else try scalarFromBits(word.scalar, evaluated.bits),
@@ -20612,6 +20625,10 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         return .{ .frozen_slice = local.sequence };
     }
     if (value.result == .optional_bytes) return .{ .inline_optional = .{ .optional_bytes = value.result.optional_bytes } };
+    if (value.result == .present_null_slice) {
+        const seq = try s.nullSlice(value.result.present_null_slice, i.toRef());
+        return .{ .inline_optional = try s.presentValue(.{ .optional_slice = seq }) };
+    }
     if (value.result == .optional_literal) return .{ .optional_literal = value.result.optional_literal };
     if (value.result == .literal) return .{ .literal = value.result.literal };
     if (value.result == .float_literal) return .{ .float_literal = value.result.float_literal };

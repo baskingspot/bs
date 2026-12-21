@@ -70,6 +70,7 @@ pub const Result = union(enum) {
     optional_int: OptionalInt,
     optional_type: ?TypeIdentity,
     optional_bytes: ?[]const u8,
+    present_null_slice: Program.Result.Slice,
     string: Program.Argument.String,
     type_value: Program.TypeValue,
     reflected_pointer: pointer.Reflection,
