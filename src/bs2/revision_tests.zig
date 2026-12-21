@@ -8,6 +8,46 @@ const relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "borrowed syntax indexes survive rollback and a later successful edit" {
+    const root =
+        \\export fn start() u8 {
+        \\    var n: u8 = @import("leaf.zig").n;
+        \\    const p = &n;
+        \\    p.* += 1;
+        \\    return n;
+        \\}
+    ;
+    const compiler: std.Build.Cache.BinDigest = @splat(7);
+    const bytes = blk: {
+        var seed = Session.init(testing.allocator);
+        defer seed.deinit();
+        _ = try seed.request("root.zig", "start");
+        try testing.expectEqualStrings("leaf.zig", (try seed.supplyAndGenerate(root)).?);
+        const parsed = seed.suppliedSyntax("root.zig").?;
+        break :blk (try Session.SyntaxCache.encode(testing.allocator, compiler, parsed, 8192)).?;
+    };
+    defer testing.allocator.free(bytes);
+    const syntax = Session.SyntaxCache.decode(compiler, root, bytes).?;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]?u8{ null, 42, null, 18 }) |result| {
+        _ = try s.request("root.zig", "start");
+        try testing.expectEqualStrings("leaf.zig", (try s.supplySyntaxAndGenerate(&syntax)).?);
+        const expected = result orelse {
+            try testing.expectError(error.Syntax, s.supplyAndGenerate("pub const n = ;"));
+            continue;
+        };
+        const leaf = if (expected == 42) "pub const n = 41;" else "pub const n = 17;";
+        try testing.expectEqual(null, try s.supplyAndGenerate(leaf));
+        const image = try s.finish();
+        defer testing.allocator.free(image);
+        const program = &s.committed.?.files.by_path.get("root.zig").?.program;
+        try testing.expect(program.lines.newlines.ptr == syntax.indexes.?.lines.newlines.ptr);
+        try testing.expect(program.addresses.uses.ptr == syntax.indexes.?.addresses.uses.ptr);
+        try tests.checkImage(&.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "leaf.zig", .bytes = leaf } }, "start", expected, image);
+    }
+}
+
 test "a fresh session reuses only demanded independent leaves after a source edit" {
     const keep = "fn keep(n: u8) u8 {\nreturn n + 3;\n}\n";
     const change = "fn change() u8 { return 7; }\n";

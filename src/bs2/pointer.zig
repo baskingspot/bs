@@ -244,14 +244,31 @@ pub fn plainChild(zir: *const Zir, ptr: @FieldType(Inst.Data, "ptr_type")) !Inst
     return zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
 }
 
-const AddressUse = enum { implicit, explicit, whole, field, as_integer };
-pub const Addresses = std.AutoHashMapUnmanaged(Inst.Ref, AddressUse);
+pub const AddressUse = enum(u8) { absent, implicit, explicit, whole, field, as_integer };
+
+// One byte per ZIR ref, including the static refs. The syntax cache can
+// borrow this column without rebuilding a hash table or walking the ZIR.
+pub const Addresses = struct {
+    uses: []const AddressUse,
+
+    pub const empty: Addresses = .{ .uses = &.{} };
+
+    pub fn get(a: Addresses, ref: Inst.Ref) ?AddressUse {
+        const i = @backingInt(ref);
+        if (i >= a.uses.len or a.uses[i] == .absent) return null;
+        return a.uses[i];
+    }
+
+    pub fn contains(a: Addresses, ref: Inst.Ref) bool {
+        return a.get(ref) != null;
+    }
+};
 
 // Keep the strongest use. Borrowing a slice field needs the descriptor's
 // address, but borrowing an element only needs the backing array.
-fn markRef(result: *Addresses, arena: Allocator, ref: Inst.Ref, use: AddressUse) !void {
-    const entry = try result.getOrPut(arena, ref);
-    if (!entry.found_existing or @backingInt(entry.value_ptr.*) < @backingInt(use)) entry.value_ptr.* = use;
+fn markRef(uses: []AddressUse, ref: Inst.Ref, use: AddressUse) void {
+    const entry = &uses[@backingInt(ref)];
+    if (@backingInt(entry.*) < @backingInt(use)) entry.* = use;
 }
 
 /// AstGen uses the allocation itself for `&x`. Index its uses as a value
@@ -259,9 +276,10 @@ fn markRef(result: *Addresses, arena: Allocator, ref: Inst.Ref, use: AddressUse)
 /// even when the first borrow occurs inside a branch or loop. Unborrowed
 /// scalars stay in SSA.
 pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
-    var result: Addresses = .empty;
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
+    const uses = try arena.alloc(AddressUse, Inst.Ref.static_len + tags.len);
+    @memset(uses, .absent);
     for (tags, 0..) |tag, i| {
         var stride: usize = 1;
         const refs: []const Inst.Ref = switch (tag) {
@@ -280,12 +298,11 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             .switch_block_ref, .switch_block_err_union => {
                 const block = zir.getSwitchBlock(@fromBackingInt(@intCast(i)));
                 if (tag == .switch_block_err_union and !block.non_err_case.?.operand_is_ref) continue;
-                try markRef(&result, arena, block.main_operand, .explicit);
+                markRef(uses, block.main_operand, .explicit);
                 continue;
             },
             .ref => {
-                const entry = try result.getOrPut(arena, data[i].un_tok.operand);
-                if (!entry.found_existing) entry.value_ptr.* = .implicit;
+                markRef(uses, data[i].un_tok.operand, .implicit);
                 continue;
             },
             // AstGen also forms a ref for a plain indexed read. Only a
@@ -295,8 +312,8 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 const lhs = if (tag == .elem_ptr_node) zir.extraData(Inst.Bin, payload).data.lhs else zir.extraData(Inst.Field, payload).data.lhs;
                 const base = lhs.toIndex() orelse continue;
                 switch (tags[@backingInt(base)]) {
-                    .ref => try markRef(&result, arena, data[@backingInt(base)].un_tok.operand, if (tag == .field_ptr) .field else .explicit),
-                    .make_ptr_const => try result.put(arena, lhs, .explicit),
+                    .ref => markRef(uses, data[@backingInt(base)].un_tok.operand, if (tag == .field_ptr) .field else .explicit),
+                    .make_ptr_const => uses[@backingInt(lhs)] = .explicit,
                     else => {},
                 }
                 continue;
@@ -328,20 +345,22 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             const ref = refs[pos];
             const alloc = ref.toIndexAllowNone() orelse continue;
             switch (tags[@backingInt(alloc)]) {
-                .ref => try markRef(&result, arena, data[@backingInt(alloc)].un_tok.operand, if (tag == .int_from_ptr) .as_integer else .explicit),
+                .ref => markRef(uses, data[@backingInt(alloc)].un_tok.operand, if (tag == .int_from_ptr) .as_integer else .explicit),
                 // Passing &x as a value can replace the whole union, unlike
                 // a switch capture or a projection of its active payload.
-                .alloc_mut, .resolve_inferred_alloc => try markRef(&result, arena, ref, if (tag == .field_call) .explicit else .whole),
-                .alloc_comptime_mut, .make_ptr_const => try result.put(arena, ref, .explicit),
-                .extended => if (data[@backingInt(alloc)].extended.opcode == .alloc) try result.put(arena, ref, .explicit),
+                .alloc_mut, .resolve_inferred_alloc => markRef(uses, ref, if (tag == .field_call) .explicit else .whole),
+                .alloc_comptime_mut, .make_ptr_const => uses[@backingInt(ref)] = .explicit,
+                .extended => if (data[@backingInt(alloc)].extended.opcode == .alloc) {
+                    uses[@backingInt(ref)] = .explicit;
+                },
                 .field_ptr => {
                     // A nested field borrows the root allocation too.
                     var parent = alloc;
                     while (tags[@backingInt(parent)] == .field_ptr) {
                         const field = zir.extraData(Inst.Field, data[@backingInt(parent)].pl_node.payload_index).data;
-                        const entry = try result.getOrPut(arena, field.lhs);
-                        if (entry.found_existing and (entry.value_ptr.* == .explicit or entry.value_ptr.* == .whole)) break;
-                        entry.value_ptr.* = .explicit;
+                        const entry = &uses[@backingInt(field.lhs)];
+                        if (entry.* == .explicit or entry.* == .whole) break;
+                        entry.* = .explicit;
                         parent = field.lhs.toIndex() orelse break;
                     }
                 },
@@ -349,5 +368,5 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             }
         }
     }
-    return result;
+    return .{ .uses = uses };
 }

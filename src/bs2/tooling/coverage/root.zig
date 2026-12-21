@@ -918,7 +918,9 @@ test "a failed retry preserves syntax; exact selection keeps imported code witho
     const program = &session.committed.?.files.by_path.get("a.zig").?.program;
     const indexes = syntax.indexes.?;
     try testing.expect(program.lines.newlines.ptr == indexes.lines.newlines.ptr);
-    try testing.expect(program.addresses.count() != 0 and program.addresses.metadata == indexes.addresses.metadata);
+    const uses = program.addresses.uses;
+    try testing.expect(!std.mem.allEqual(@TypeOf(uses[0]), uses, .absent));
+    try testing.expect(uses.ptr == indexes.addresses.uses.ptr);
     try testing.expectEqual(error.TestNotFound, (try root.link(2, .{ .root_decl = .main_struct_inst })).blocked);
 }
 

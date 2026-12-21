@@ -901,7 +901,7 @@ const SyntaxStore = struct {
         store.remaining -= buf.len;
         const entry = try cwd.readFile(store.io, path, buf);
         if (entry.len != stat.size) return null;
-        return Session.SyntaxCache.decode(store.compiler, bytes, @alignCast(entry), store.arena, &store.remaining);
+        return Session.SyntaxCache.decode(store.compiler, bytes, @alignCast(entry));
     }
 
     fn supply(store: *SyntaxStore, session: *Session, name: []const u8, bytes: [:0]const u8, slot: Session.SyntaxCache.Slot) !?[]const u8 {

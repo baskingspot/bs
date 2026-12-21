@@ -2021,7 +2021,7 @@ pub fn suppliedSyntax(s: *const Session, path: []const u8) ?Syntax {
     const i = files.by_path.getIndex(path) orelse return null;
     if (i >= files.observed) return null;
     const p = &files.by_path.values()[i].program;
-    return .{ .tree = p.tree, .zir = p.zir };
+    return .{ .tree = p.tree, .zir = p.zir, .indexes = .{ .lines = p.lines, .addresses = p.addresses } };
 }
 
 const Emission = enum { scheduled, synchronous };

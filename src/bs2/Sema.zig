@@ -21053,7 +21053,6 @@ fn bindConst(s: *Sema, ref: Inst.Ref, local: Local) !void {
 
 // Emit storage after the last parameter, before any branch can borrow it.
 fn borrowParameters(s: *Sema, params: []const Inst.Index) !void {
-    if (s.file.program.addresses.count() == 0) return;
     for (params) |param| try s.borrowConst(param.toRef());
 }
 

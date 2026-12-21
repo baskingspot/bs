@@ -45,6 +45,8 @@ const Counts = extern struct {
     instructions: u32,
     zir_extra: u32,
     strings: u32,
+    newlines: u32,
+    reserved: u32 = 0,
 };
 
 const Header = extern struct {
@@ -54,49 +56,47 @@ const Header = extern struct {
     counts: Counts,
 };
 
-// Borrow ZIR and both extra arrays directly. The tail holds token start
-// deltas (255 escapes to an absolute u32) and only the used node payloads.
-// Expanding those two columns costs less space on disk than saving the
-// native lists, where even an identifier occupies eight payload bytes.
+// Keep the native columns and the two source-only indexes together. A hit
+// borrows all of them for the same lifetime without a second allocation.
 const Layout = struct {
+    nodes: usize,
+    tokens: usize,
     ast_extra: usize,
     zir_extra: usize,
+    newlines: usize,
+    uses: usize,
     strings: usize,
     source: usize,
-    tags: usize,
-    nodes: usize,
-    main: usize,
-    tail: usize,
-    expanded: usize,
+    end: usize,
 
     // On the 64-bit host even maximal u32 counts fit in usize. Check the
     // complete extent before turning any bytes into typed views.
     fn init(n: Counts, len: usize) Layout {
-        const ast_extra = mem.alignForward(usize, @sizeOf(Header) + Instructions.capacityInBytes(n.instructions), 4);
+        const nodes = mem.alignForward(usize, @sizeOf(Header) + Instructions.capacityInBytes(n.instructions), 4);
+        const tokens = mem.alignForward(usize, nodes + Ast.NodeList.capacityInBytes(n.nodes), 4);
+        const ast_extra = mem.alignForward(usize, tokens + Ast.TokenList.capacityInBytes(n.tokens), 4);
         const zir_extra = ast_extra + @as(usize, n.ast_extra) * 4;
-        const strings = zir_extra + @as(usize, n.zir_extra) * 4;
+        const newlines = zir_extra + @as(usize, n.zir_extra) * 4;
+        const uses = newlines + @as(usize, n.newlines) * 4;
+        const strings = uses + Zir.Inst.Ref.static_len + n.instructions;
         const source = strings + n.strings;
-        const tags = source + len + 1;
-        const nodes = tags + n.tokens;
-        const main = nodes + n.nodes;
-        const tail = main + @as(usize, n.nodes) * 4;
         return .{
+            .nodes = nodes,
+            .tokens = tokens,
             .ast_extra = ast_extra,
             .zir_extra = zir_extra,
+            .newlines = newlines,
+            .uses = uses,
             .strings = strings,
             .source = source,
-            .tags = tags,
-            .nodes = nodes,
-            .main = main,
-            .tail = tail,
-            .expanded = Ast.TokenList.capacityInBytes(n.tokens) + mem.alignForward(usize, Ast.NodeList.capacityInBytes(n.nodes), 4),
+            .end = source + len + 1,
         };
     }
 
     fn zir(l: Layout, n: Counts, bytes: []align(8) u8) Zir {
         return .{
             .instructions = columns(Instructions, bytes[@sizeOf(Header)..], n.instructions),
-            .extra = @ptrCast(@alignCast(bytes[l.zir_extra..l.strings])),
+            .extra = @ptrCast(@alignCast(bytes[l.zir_extra..l.newlines])),
             .string_bytes = bytes[l.strings..l.source],
         };
     }
@@ -164,6 +164,7 @@ pub fn encode(gpa: mem.Allocator, compiler: Digest, syntax: Syntax, limit: usize
     const tree = syntax.tree;
     const zir = syntax.zir;
     if (tree.errors.len != 0 or zir.hasCompileErrors()) return null;
+    const indexes = syntax.indexes orelse return null;
     const n: Counts = .{
         .tokens = @intCast(tree.tokens.len),
         .nodes = @intCast(tree.nodes.len),
@@ -171,17 +172,11 @@ pub fn encode(gpa: mem.Allocator, compiler: Digest, syntax: Syntax, limit: usize
         .instructions = @intCast(zir.instructions.len),
         .zir_extra = @intCast(zir.extra.len),
         .strings = @intCast(zir.string_bytes.len),
+        .newlines = @intCast(indexes.lines.newlines.len),
     };
     const l: Layout = .init(n, tree.source.len);
-    var len = l.tail + n.tokens;
-    var previous: u32 = 0;
-    for (tree.tokens.items(.start)) |start| {
-        if (start - previous >= 255) len += 4;
-        previous = start;
-    }
-    for (tree.nodes.items(.tag)) |tag| len += nodeBytes(tag) + safety;
-    if (len > limit) return null;
-    const bytes = try gpa.alignedAlloc(u8, .@"8", len);
+    if (l.end > limit) return null;
+    const bytes = try gpa.alignedAlloc(u8, .@"8", l.end);
     @memset(bytes[0..l.ast_extra], 0);
     const header: *Header = @ptrCast(bytes.ptr);
     header.source_len = tree.source.len;
@@ -193,27 +188,17 @@ pub fn encode(gpa: mem.Allocator, compiler: Digest, syntax: Syntax, limit: usize
     @memcpy(bytes[l.ast_extra..l.zir_extra], mem.sliceAsBytes(tree.extra_data));
     @memcpy(out.extra, zir.extra);
     @memcpy(out.string_bytes, zir.string_bytes);
-    @memcpy(bytes[l.source..l.tags], tree.source[0 .. tree.source.len + 1]);
-    @memcpy(bytes[l.tags..l.nodes], mem.sliceAsBytes(tree.tokens.items(.tag)));
-    @memcpy(bytes[l.nodes..l.main], mem.sliceAsBytes(tree.nodes.items(.tag)));
-    @memcpy(bytes[l.main..l.tail], mem.sliceAsBytes(tree.nodes.items(.main_token)));
-    var tail = bytes[l.tail..];
-    previous = 0;
-    for (tree.tokens.items(.start)) |start| {
-        const delta = start - previous;
-        tail[0] = @intCast(@min(delta, 255));
-        tail = tail[1..];
-        if (delta >= 255) {
-            tail[0..4].* = @bitCast(start);
-            tail = tail[4..];
-        }
-        previous = start;
-    }
-    for (tree.nodes.items(.tag), tree.nodes.items(.data)) |tag, *data| {
+    @memcpy(bytes[l.newlines..l.uses], mem.sliceAsBytes(indexes.lines.newlines));
+    @memcpy(bytes[l.uses..l.strings], mem.sliceAsBytes(indexes.addresses.uses));
+    @memcpy(bytes[l.source..], tree.source[0 .. tree.source.len + 1]);
+    const tokens = columns(Ast.TokenList, bytes[l.tokens..], n.tokens);
+    const nodes = columns(Ast.NodeList, bytes[l.nodes..], n.nodes);
+    inline for (.{ .tag, .start }) |f| @memcpy(tokens.items(f), tree.tokens.items(f));
+    inline for (.{ .tag, .main_token }) |f| @memcpy(nodes.items(f), tree.nodes.items(f));
+    for (tree.nodes.items(.tag), tree.nodes.items(.data), nodes.items(.data)) |tag, *data, *dst| {
         const size = nodeBytes(tag);
-        @memcpy(tail[0..size], mem.asBytes(data)[0..size]);
-        if (safety != 0) tail[size] = if (size == 0) 0 else mem.asBytes(data)[8];
-        tail = tail[size + safety ..];
+        @memcpy(mem.asBytes(dst)[0..size], mem.asBytes(data)[0..size]);
+        if (safety != 0 and size != 0) mem.asBytes(dst)[8] = mem.asBytes(data)[8];
     }
     header.checksum = checksum(bytes);
     return bytes;
@@ -221,52 +206,27 @@ pub fn encode(gpa: mem.Allocator, compiler: Digest, syntax: Syntax, limit: usize
 
 /// The caller owns the entire buffer, including the sentinel-terminated
 /// source. Only the current bytes can authorize reuse, never a stat match.
-pub fn decode(compiler: Digest, source: []const u8, bytes: []align(8) u8, arena: mem.Allocator, remaining: *usize) ?Syntax {
+pub fn decode(compiler: Digest, source: []const u8, bytes: []align(8) u8) ?Syntax {
     if (bytes.len < @sizeOf(Header)) return null;
     const header: *const Header = @ptrCast(bytes.ptr);
     if (header.source_len != source.len or !mem.eql(u8, &header.compiler, &compiler)) return null;
     const n = header.counts;
     const l: Layout = .init(n, source.len);
-    if (l.tail > bytes.len or l.expanded > remaining.* or bytes[l.tags - 1] != 0 or !mem.eql(u8, bytes[l.source .. l.tags - 1], source)) return null;
+    if (l.end != bytes.len or bytes[l.end - 1] != 0 or !mem.eql(u8, bytes[l.source .. l.end - 1], source)) return null;
     if (checksum(bytes) != header.checksum) return null;
-    const storage = arena.alignedAlloc(u8, .@"4", l.expanded) catch return null;
-    remaining.* -= storage.len;
-    const nodes = columns(Ast.NodeList, storage, n.nodes);
-    const tokens = columns(Ast.TokenList, storage[l.expanded - Ast.TokenList.capacityInBytes(n.tokens) ..], n.tokens);
-    @memcpy(mem.sliceAsBytes(tokens.items(.tag)), bytes[l.tags..l.nodes]);
-    @memcpy(mem.sliceAsBytes(nodes.items(.tag)), bytes[l.nodes..l.main]);
-    @memcpy(mem.sliceAsBytes(nodes.items(.main_token)), bytes[l.main..l.tail]);
-    var tail = bytes[l.tail..];
-    var previous: u32 = 0;
-    for (tokens.items(.start)) |*start| {
-        if (tail.len == 0) return null;
-        const delta = tail[0];
-        tail = tail[1..];
-        if (delta == 255) {
-            if (tail.len < 4) return null;
-            previous = @bitCast(tail[0..4].*);
-            tail = tail[4..];
-        } else previous += delta;
-        start.* = previous;
-    }
-    for (nodes.items(.tag), nodes.items(.data)) |tag, *data| {
-        const size = nodeBytes(tag);
-        if (tail.len < size + safety) return null;
-        @memset(mem.asBytes(data), 0);
-        @memcpy(mem.asBytes(data)[0..size], tail[0..size]);
-        if (safety != 0) mem.asBytes(data)[8] = tail[size];
-        tail = tail[size + safety ..];
-    }
-    if (tail.len != 0) return null;
     return .{
         .tree = .{
-            .source = bytes[l.source .. l.tags - 1 :0],
-            .tokens = tokens,
-            .nodes = nodes,
+            .source = bytes[l.source .. l.end - 1 :0],
+            .tokens = columns(Ast.TokenList, bytes[l.tokens..], n.tokens),
+            .nodes = columns(Ast.NodeList, bytes[l.nodes..], n.nodes),
             .extra_data = @ptrCast(@alignCast(bytes[l.ast_extra..l.zir_extra])),
             .errors = &.{},
         },
         .zir = l.zir(n, bytes),
+        .indexes = .{
+            .lines = .{ .len = @intCast(source.len), .newlines = @ptrCast(@alignCast(bytes[l.newlines..l.uses])) },
+            .addresses = .{ .uses = @ptrCast(bytes[l.uses..l.strings]) },
+        },
     };
 }
 
@@ -277,23 +237,22 @@ test "syntax records reject every truncation and single-byte damage" {
     const source = "//" ++ @as([260]u8, @splat('x')) ++ "\npub fn add(x: *u19) u19 { return x.* + 3; }";
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
-    var remaining: usize = 8192;
     var tree = try Ast.parse(gpa, source, .{});
     defer tree.deinit(gpa);
     var zir = try frontend.AstGen.generateWithoutSourceHashes(gpa, tree);
     defer zir.deinit(gpa);
-    const parsed: Syntax = .{ .tree = tree, .zir = zir };
+    const parsed = try Syntax.indexed(tree, zir, pool.allocator());
     const bytes = (try encode(gpa, compiler, parsed, 8192)).?;
     defer gpa.free(bytes);
     try testing.expect(try encode(gpa, compiler, parsed, bytes.len - 1) == null);
-    try testing.expect(decode(compiler, source ++ "\x00", bytes, pool.allocator(), &remaining) == null);
+    try testing.expect(decode(compiler, source ++ "\x00", bytes) == null);
     for (bytes, 0..) |*byte, i| {
-        try testing.expect(decode(compiler, source, bytes[0..i], pool.allocator(), &remaining) == null);
+        try testing.expect(decode(compiler, source, bytes[0..i]) == null);
         byte.* ^= 1;
-        try testing.expect(decode(compiler, source, bytes, pool.allocator(), &remaining) == null);
+        try testing.expect(decode(compiler, source, bytes) == null);
         byte.* ^= 1;
     }
-    const restored = decode(compiler, source, bytes, pool.allocator(), &remaining).?;
+    const restored = decode(compiler, source, bytes).?;
     try testing.expectEqualStrings(source, restored.tree.source);
     try testing.expectEqualSlices(u32, tree.extra_data, restored.tree.extra_data);
     try testing.expectEqualSlices(u32, zir.extra, restored.zir.extra);
