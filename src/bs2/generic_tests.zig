@@ -21224,6 +21224,23 @@ test "local arrays use a generic packed element's stride" {
     , "start", 42);
 }
 
+test "a local context captures a mutable slice of packed elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Slot = packed struct { x: u8, y: u8 };
+        \\fn edit(ctx: anytype) void { ctx.items[1].x += 3; }
+        \\fn run(comptime T: type) u8 {
+        \\    const Context = struct { items: []T };
+        \\    var slots: [2]T = undefined;
+        \\    slots[1] = .{ .x = 39, .y = 7 };
+        \\    edit(Context{ .items = &slots });
+        \\    return slots[1].x;
+        \\}
+        \\export fn start() u8 { return run(Slot); }
+    , "start", 42);
+}
+
 test "generic callbacks compare packed value declarations rather than carriers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

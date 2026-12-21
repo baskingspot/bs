@@ -7252,7 +7252,10 @@ pub const Factory = struct {
                         return f.sliceField(p, body[0], field.ty);
                     },
                     .inline_union => |u| if (@TypeOf(resolver) != @TypeOf(null)) try resolver.unionElement(u.file, u.index) else return error.UnsupportedSignature,
-                    .inline_struct => .{ .record = try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature },
+                    .inline_struct => |t| if (@TypeOf(resolver) != @TypeOf(null) and arg.packedDeclaration())
+                        try resolver.capturedPackedElement(t.declared)
+                    else
+                        .{ .record = try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature },
                     else => return error.UnsupportedSignature,
                 };
                 if (many) return .{ .many = .{ .elem = elem, .passing = ptr.passing } };
