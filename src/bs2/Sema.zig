@@ -11427,6 +11427,7 @@ const ScalarWalk = struct {
     layout_depth: u32 = 0,
     tag_owner: ?*const Enum = null,
     payload: ?struct { file: *const Files.File, capture: Inst.Ref, value: ScalarValue } = null,
+    arguments: ?struct { file: *const Files.File, params: []const Inst.Index, instance: []const Program.Argument } = null,
     local: ?Inst.Index = null,
     default_record: ?*const Program.Record = null,
     packed_default: ?Inst.Index = null,
@@ -15821,6 +15822,12 @@ fn scalarOperandExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *Sc
     };
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .enum_literal => return .{ .enum_literal = p.data(i).str_tok.get(p.zir) },
+        .param_comptime => {
+            const args = walk.arguments orelse return error.UnsupportedExpression;
+            if (args.file != file) return error.UnsupportedExpression;
+            const slot = std.mem.findScalar(Inst.Index, args.params, i) orelse return error.UnsupportedSignature;
+            return scalarArgumentValue(args.instance[slot]);
+        },
         .extended => if (Program.generic.captureSlot(p.zir, i)) |slot| {
             if (walk.local) |owner| if (file == s.file and walk.owner() == owner) {
                 if (s.replaying) return error.UnsupportedCapture;
@@ -15844,16 +15851,7 @@ fn scalarOperandExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *Sc
                     return s.factoryScalar(file, parent, decl, walk, depth);
                 }
             }
-            return switch (try f.capture(p, slot)) {
-                .type_arg => |ty| .{ .type_value = ty },
-                .value_arg => |v| switch (v.ty) {
-                    .integer => .{ .integer = .{ .number = decode(v.ty.integer, try v.integerBits()), .ty = v.ty.integer } },
-                    .boolean => if (v.value == .bits) .{ .boolean = v.value.bits != 0 } else error.Uninitialized,
-                    else => error.TypeMismatch,
-                },
-                .literal => |n| .{ .integer = .{ .number = n, .ty = null } },
-                else => error.UnsupportedCapture,
-            };
+            return scalarArgumentValue(try f.capture(p, slot));
         },
         .reify_int => {
             const bin = p.storeOperands(i);
@@ -16147,6 +16145,19 @@ fn scalarOperandExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *Sc
     const n = try p.integerLiteral(s.arena, ref);
     if (n != .small) return error.UnsupportedExpression;
     return .{ .integer = .{ .number = n.small, .ty = ty } };
+}
+
+fn scalarArgumentValue(arg: Program.Argument) !ScalarValue {
+    return switch (arg) {
+        .type_arg => |ty| .{ .type_value = ty },
+        .value_arg => |v| switch (v.ty) {
+            .integer => .{ .integer = .{ .number = decode(v.ty.integer, try v.integerBits()), .ty = v.ty.integer } },
+            .boolean => if (v.value == .bits) .{ .boolean = v.value.bits != 0 } else error.Uninitialized,
+            else => error.TypeMismatch,
+        },
+        .literal => |n| .{ .integer = .{ .number = n, .ty = null } },
+        else => error.UnsupportedCapture,
+    };
 }
 
 fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
@@ -21902,8 +21913,13 @@ pub const NamedParams = struct {
     }
 
     pub fn namedDimension(params: *NamedParams, ref: Inst.Ref) !u64 {
+        return params.signatureDimension(ref, &.{}, &.{});
+    }
+
+    pub fn signatureDimension(params: *NamedParams, ref: Inst.Ref, slots: []const Inst.Index, instance: []const Program.Argument) !u64 {
         const s = params.sema;
         var walk: ScalarWalk = .scoped(params.file, params.enclosing);
+        if (slots.len != 0) walk.arguments = .{ .file = params.file, .params = slots, .instance = instance };
         var fields: [names.max_fields][]const u8 = undefined;
         var target: ?names.Path = null;
         const value = value: {

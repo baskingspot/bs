@@ -166,6 +166,23 @@ test "a local result field forwards its captured type through an imported factor
     try tests.checkFiles(&s, &files, "start", 43);
 }
 
+test "array pointer length combines a comptime argument and a namespace constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Row = struct { const width = 3; };
+        \\fn mark(comptime n: comptime_int, out: *[n * Row.width]u8) void {
+        \\    out[out.len - 1] = 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [6]u8 = undefined;
+        \\    mark(
+    ;
+    const end = ", &bytes); return bytes[5]; }";
+    try tests.checkSource(&s, source ++ "2" ++ end, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "3" ++ end, "start"));
+}
+
 test "generic array length uses enum tag bits in parameter order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

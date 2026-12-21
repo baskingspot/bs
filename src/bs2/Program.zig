@@ -8522,7 +8522,10 @@ pub const Signature = struct {
     }
 
     fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
-        const count = try arrayDimension(sig.instance, p, array, resolver);
+        const count = if (@TypeOf(resolver) != @TypeOf(null) and array.named_len)
+            try resolver.signatureDimension(array.len, array.params, sig.instance)
+        else
+            try arrayDimension(sig.instance, p, array, resolver);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
         if (array.mode == .value) if (try pointer.decode(&p.zir, array.elem)) |ptr| {
