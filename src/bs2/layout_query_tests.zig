@@ -1249,6 +1249,28 @@ test "recursive union runtime specializations follow the reflected slice child" 
     , "start", 42);
 }
 
+test "a factory method stores a recursive union through a returned pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = union(enum) { n: usize, children: []const Node };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn first(self: *@This()) *T { return &self.items[0]; }
+        \\        fn put(self: *@This(), item: T) void { self.first().* = item; }
+        \\    };
+        \\}
+        \\fn make(n: usize) error{Bad}!Node { return .{ .n = n }; }
+        \\export fn start() usize {
+        \\    var storage: [1]Node = undefined;
+        \\    var list = List(Node){ .items = &storage };
+        \\    list.put(make(42) catch return 1);
+        \\    return storage[0].n;
+        \\}
+    , "start", 42);
+}
+
 test "layout query returns empty slice of recursive union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

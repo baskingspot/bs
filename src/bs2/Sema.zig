@@ -64966,8 +64966,15 @@ fn storeCapturedUnion(s: *Sema, ptr: ir.Ref, tagged: *const Program.Record.Tagge
     if (tagged.mayBorrowPointer()) {
         // Expansion snapshots by-value arguments. A slot carries a borrow
         // for the whole union; a known variant carries it on the payload.
-        const value = s.locals.get(rhs) orelse return error.UnsupportedBody;
+        var value = s.locals.get(rhs) orelse return error.UnsupportedBody;
         if (tagged.factory != null or tagged.captured) return error.UnsupportedBody;
+        if (value == .tagged_field) {
+            const src = value.tagged_field;
+            if (src.writable or src.by_ref or src.address_only or src.borrows_local) return error.UnsupportedBody;
+            if (!src.ty.sameType(tagged)) return error.TypeMismatch;
+            const ty = try s.unionShapeOf(value) orelse return error.UnsupportedBody;
+            value = .{ .union_slot = try s.taggedSlot(ty, src) };
+        }
         const dest: UnionSlot = switch (value) {
             .union_slot => |slot| blk: {
                 if (slot.writable) return error.UnsupportedBody;
