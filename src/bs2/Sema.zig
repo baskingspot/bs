@@ -367,6 +367,13 @@ const Sequence = struct {
         return std.math.cast(u32, len) orelse error.Overflow;
     }
 
+    // A sentinel-free [0]T uses an aligned constant instead of a relocation.
+    fn emptyLiteral(seq: Sequence, s: *const Sema) bool {
+        const ptr = s.values.items[seq.ptr].kind;
+        return ptr == .constant and seq.sentinel == null and s.knownInt(.typed(usize_type, seq.len)) == 0 and
+            ptr.constant == zeroSizeAddress(alignmentBytes(seq.elem, seq.alignment));
+    }
+
     fn recordLiteral(seq: Sequence, s: *const Sema) bool {
         if (seq.elem != .record or seq.array_ptr or seq.writer != .none) return false;
         const ptr = s.values.items[seq.ptr].kind;
@@ -4798,7 +4805,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             },
             .frozen_records => |r| .{ .sequence = .{
                 .elem = .{ .record = r.ty.record },
-                .ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = r.table })),
+                .ptr = if (r.len == 0) try s.frozenArrayAddress(.{ .record = r.ty.record }, &.{}) else try s.dataAddress(s.inlineData(.{ .literal_aggregate = r.table })),
                 .len = try s.coerce(.{ .literal = r.len }, usize_type),
                 .array = false,
             } },
@@ -24999,6 +25006,7 @@ pub const NamedParams = struct {
                 if (local != .sequence) break;
                 const seq = local.sequence;
                 if (seq.writer != .none or seq.present != null or seq.backing != null or seq.borrow != null or seq.sentinel_binding != null or seq.table != null) break;
+                if (seq.emptyLiteral(s)) continue;
                 const ptr = s.values.items[seq.ptr].kind;
                 if (ptr != .data or s.values.items[seq.len].kind != .constant) break;
                 const kind = s.bindings.items[ptr.data].dependency.kind;
@@ -86295,7 +86303,7 @@ const ArgumentBinding = struct {
     fn staticSequence(ctx: ArgumentBinding, index: usize, seq: Sequence) !Program.Argument {
         const s = ctx.named.sema;
         const addr = try s.staticAddress(seq.ptr) orelse return error.RuntimeArgument;
-        if (s.values.items[addr.base].kind != .data) return error.RuntimeArgument;
+        if (s.values.items[addr.base].kind != .data and !seq.emptyLiteral(s)) return error.RuntimeArgument;
         return ctx.named.inlineLocal(index, .{ .sequence = seq });
     }
 
@@ -90034,9 +90042,12 @@ fn freezeFactoryScope(s: *Sema, e: *const Program.Enclosing) !?*const Program.En
 fn factoryRecords(s: *Sema, seq: Sequence) !Program.Argument {
     if (seq.elem != .record or seq.writer != .none or seq.sentinel != null) return error.UnsupportedSignature;
     const ptr = s.values.items[seq.ptr].kind;
-    if (ptr != .data) return error.UnsupportedSignature;
-    const dep = s.bindings.items[ptr.data].dependency;
-    const table = dep.kind.frozenTable() orelse return error.UnsupportedSignature;
+    const table: constant_data.Table = if (seq.emptyLiteral(s))
+        .{ .bytes = &.{}, .alignment = seq.elem.layout().alignment, .slots = &.{} }
+    else if (ptr == .data)
+        s.bindings.items[ptr.data].dependency.kind.frozenTable() orelse return error.UnsupportedSignature
+    else
+        return error.UnsupportedSignature;
     if (!table.selfContained()) return error.UnsupportedSignature;
     const r = try s.symbols.create(Program.Argument.FrozenRecords);
     r.* = .{

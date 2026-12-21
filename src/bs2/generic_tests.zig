@@ -216,6 +216,18 @@ test "comptime slice parameter computes its record element from an earlier argum
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "return read(i8, &slots); }", "start"));
 }
 
+test "empty record array pointer binds a dependent comptime slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Slot(comptime T: type) type { return struct { n: T }; }
+        \\fn View(comptime T: type, comptime slots: []const Slot(T)) type {
+        \\    return struct { fn count() usize { return slots.len; } };
+        \\}
+        \\export fn start() usize { return View(u32, &[_]Slot(u32){}).count(); }
+    , "start", 0);
+}
+
 test "declared and forced inline leaves share the last expansion frame" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
