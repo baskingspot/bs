@@ -54207,7 +54207,7 @@ fn sliceBound(s: *Sema, i: Inst.Index, ref: Inst.Ref, depth: u32, part: enum { s
         const site = if (part == .start) slice.ast.start else slice.ast.end.unwrap() orelse return err;
         return s.undefinedRead(site, "use of undefined value here causes illegal behavior");
     };
-    return s.coerce(value, usize_type);
+    return s.foldLoopWord(try s.coerce(value, usize_type));
 }
 
 fn undefinedManyBase(s: *const Sema, source: Inst.Ref) bool {
@@ -58418,7 +58418,12 @@ fn arrayCat(s: *Sema, inst: Inst.Index, depth: u32) !Local {
         var bytes: [2][]const u8 = undefined;
         for (parts, &bytes) |part, *out| {
             out.* = s.knownBytes(part.sequence) catch |err| switch (err) {
-                error.RuntimeArgument, error.TypeMismatch => break :fold,
+                // A captured slice may point into the interpreter's memory rather than static data.
+                error.RuntimeArgument => if (s.borrowedLoop())
+                    try s.evaluation.prefixBytes(s, part.sequence.ptr, try part.sequence.fixedLen(s))
+                else
+                    break :fold,
+                error.TypeMismatch => break :fold,
                 else => return err,
             };
         }
@@ -77200,6 +77205,12 @@ fn compare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, 
 
 fn borrowedLoop(s: *const Sema) bool {
     return (s.borrows_comptime_record or (s.type_result and s.evaluation.depth != 0)) and s.inline_loop != null and s.runtime_depth == 0 and s.query_depth == 0 and !s.replaying;
+}
+
+fn foldLoopWord(s: *Sema, ref: ir.Ref) !ir.Ref {
+    if (!s.borrowedLoop() or s.values.items[ref].kind == .constant) return ref;
+    const bits = try s.evaluation.prefixWord(s, ref);
+    return s.add(.{ .width = s.values.items[ref].width, .kind = .{ .constant = bits } });
 }
 
 fn runtimeCompare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, ty: Int) !Edge {
@@ -102522,10 +102533,7 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, inp
         else => return error.UnsupportedExpression,
     };
     // A borrowed loop folds comparisons. Select the prong before emitting branches.
-    if (address == null and key == .value and s.borrowedLoop() and s.knownInt(key) == null) {
-        const bits = try s.evaluation.prefixWord(s, key.value.ref);
-        key.value.ref = try s.add(.{ .width = Program.storageWidth(key.value.ty), .kind = .{ .constant = bits } });
-    }
+    if (address == null and key == .value) key.value.ref = try s.foldLoopWord(key.value.ref);
     const known_statement = (mode == .returns or mode == .statement) and s.knownInt(key) != null;
     if (key != .value and mode != .expression and mode != .initializer and mode != .inferred and mode != .return_expression and mode != .break_operand and mode != .inline_loop and !known_statement) return error.UnsupportedExpression;
     const arm_mode = if (known_statement) switch_cases.Mode.known_statement else mode;

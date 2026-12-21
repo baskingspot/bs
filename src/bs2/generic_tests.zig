@@ -17954,6 +17954,31 @@ test "local record type arguments retain integer slice sentinels" {
     try tests.checkSource(&s, head ++ "[]" ++ tail, "start", error.OutOfBounds);
 }
 
+test "a type factory concatenates slices with loop-dependent bounds" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct { value: T, name: []const u8 };
+        \\}
+        \\fn Select(comptime T: type) type {
+        \\    const boxes = [_]Box(T){ .{ .value = 1, .name = "cat" }, .{ .value = 7, .name = "planet" } };
+        \\    var count: usize = 0;
+        \\    for (boxes) |_| count += 1;
+        \\    var names: [count][]const u8 = undefined;
+        \\    var n: usize = 0;
+        \\    for (boxes) |box| {
+        \\        const name = box.name[n..box.name.len] ++ "!";
+        \\        names[n] = name;
+        \\        if (box.value == 7) return [name.len + name[0]]u8;
+        \\        n += 1;
+        \\    }
+        \\    return [n]u8;
+        \\}
+        \\export fn start() u8 { return @sizeOf(Select(u8)); }
+    , "start", 'l' + 6);
+}
+
 test "factory sentinel slices keep the bound across a method call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
