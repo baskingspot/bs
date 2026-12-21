@@ -11,6 +11,46 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record fields and nested options share factory capture names across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Cell(comptime base: u8) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        pub const Options = struct { offset: u8 = base };
+        \\        pub fn init(o: Options) @This() { return .{ .n = base + o.offset }; }
+        \\    };
+        \\}
+        \\fn Pair(comptime A: type, comptime B: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        A: A, B: B,
+        \\        pub const Options = struct { A: A.Options = .{}, B: B.Options = .{} };
+        \\        pub fn init(options: Options) Self {
+        \\            return Self{ .A = A.init(options.A), .B = B.init(options.
+    ;
+    const body =
+        \\) };
+        \\        }
+        \\    };
+        \\}
+        \\const P = Pair(
+    ;
+    const tail =
+        \\);
+        \\export fn start() u8 {
+        \\    const p = P.init(.{ .B = .{ .offset = 3 } });
+        \\    return 10 * p.A.n + p.B.n;
+        \\}
+    ;
+    const valid = head ++ "B" ++ body;
+    try tests.checkSource(&s, valid ++ "Cell(2), Cell(2)" ++ tail, "start", 45);
+    try tests.checkSource(&s, valid ++ "Cell(2), Cell(5)" ++ tail, "start", 48);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "A" ++ body ++ "Cell(2), Cell(5)" ++ tail, "start"));
+    try tests.checkSource(&s, valid ++ "Cell(5), Cell(2)" ++ tail, "start", 105);
+}
+
 test "tagged union payloads preserve captured records through nested factory aliases" {
     var s = Session.init(gpa);
     defer s.deinit();
