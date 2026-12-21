@@ -72926,7 +72926,9 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
                     const pair = try s.mergeReturns(edge.runtime, yes, try s.endArm(operand), &plan, a, .{ other_flag.?, value });
                     try s.resumeGuardedReturn(pair[0], pair[1]);
                 } else {
-                    if (flag != null) return unsupported;
+                    // A noreturn fallback leaves only the first arm live.
+                    // Resuming it directly would lose a guarded inline return.
+                    if (guarded) return unsupported;
                     try s.resumeJump(yes);
                     for (s.variables.keys(), s.variables.values()) |key, *v| v.* = left.get(key).?;
                 }

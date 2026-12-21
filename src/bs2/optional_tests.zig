@@ -7723,6 +7723,23 @@ test "optional while joins wide break values with the exhaustion result" {
     }
 }
 
+test "inline optional assignment survives a noreturn fallback" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn stop() noreturn { unreachable; }
+        \\inline fn choose(x: u8) u8 {
+        \\    var n: ?u8 = null;
+        \\    if (x == 0) { n = 10; } else if (x == 1) { n = 32; } else { stop(); }
+        \\    return n orelse 1;
+        \\}
+        \\fn run(x: u8) u8 { return choose(x); }
+        \\export fn start() u8 { return run(0) + run(1); }
+    , "start", 42);
+}
+
 test "optional while copies the payload before the body clears its source" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
