@@ -832,6 +832,27 @@ test "switch arms coerce factory aliases and nested declarations to type" {
     , "start", 38);
 }
 
+test "a generic local uses its selected declaration for a dot initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Lib = struct {
+        \\    const Counter = struct {
+        \\        const Options = struct {};
+        \\        value: u8,
+        \\        pub fn init(_: Options) Counter { return .{ .value = 41 }; }
+        \\    };
+        \\};
+        \\fn read(comptime T: type) u8 {
+        \\    var counter: T = .init(.{});
+        \\    counter.value += 1;
+        \\    return counter.value;
+        \\}
+        \\fn Select(comptime flag: bool) type { return switch (flag) { true => Lib.Counter, false => u8 }; }
+        \\export fn start() u8 { const T = Select(true); return read(T); }
+    , "start", 42);
+}
+
 test "local array length reads a constant from a file factory alias" {
     var s = Session.init(gpa);
     defer s.deinit();

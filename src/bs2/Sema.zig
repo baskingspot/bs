@@ -45251,6 +45251,12 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             }
             const local = try s.contextRecordType(type_ref);
             const record = local orelse try s.tryImportRecord(target.toRef()) orelse blk: {
+                if (s.locals.get(type_ref)) |binding| if (binding == .struct_type and binding.struct_type == .declared) {
+                    const decl = binding.struct_type.declared;
+                    if (decl.schema().layout != .auto) return null;
+                    var params: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = s.caller.enclosing };
+                    break :blk try params.declaredRecord(decl);
+                };
                 if (p.tag(target) != .field_ptr_load) return null;
                 const path = try s.importPath(type_ref) orelse return null;
                 const elem = try PointerLayout.factoryAliasElement(s, s.file, null, path, .local) orelse return null;
