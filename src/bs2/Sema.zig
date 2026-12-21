@@ -22253,6 +22253,11 @@ pub const NamedParams = struct {
     }
 
     fn comptimeRowType(params: *NamedParams, ref: Inst.Ref) !?NominalType {
+        const ty = try params.rowDeclaration(ref) orelse return null;
+        return if (comptimeField(&ty.file.program, ty.index.toRef())) ty else null;
+    }
+
+    fn rowDeclaration(params: *NamedParams, ref: Inst.Ref) !?NominalType {
         const s = params.sema;
         var fields: [names.max_fields][]const u8 = undefined;
         const p = &params.file.program;
@@ -22265,7 +22270,7 @@ pub const NamedParams = struct {
             else => return null,
         } orelse return null;
         const file = s.files.by_path.values()[ns.file];
-        if (namespace.structIndex(&file.program.zir, ns.container.toRef()) == null or !comptimeField(&file.program, ns.container.toRef())) return null;
+        if (namespace.structIndex(&file.program.zir, ns.container.toRef()) == null) return null;
         try s.visit(reached.items);
         return .{ .file = file, .index = ns.container };
     }
@@ -87924,11 +87929,21 @@ const ArgumentBinding = struct {
                 break :blk try named.inlineLocal(index, .{ .packed_value = .{ .ty = ty, .ref = bits } });
             }
             if (!param.optional and (expected == .record or expected == .file_record)) {
-                if (expected == .file_record) if (try named.comptimeRowType(param.ty.ref)) |ty| {
-                    const row = if (op.value) |v| v.* else try s.inferArgument(i, arg, depth + 1);
-                    const site: Program.StructFields.Declaration = .{ .file = ty.file, .inst = ty.index };
-                    if (row != .anonymous or !std.meta.eql(row.anonymous.ty.site, site)) return error.TypeMismatch;
-                    break :blk try named.inlineLocal(index, row);
+                if (expected == .file_record) if (try named.rowDeclaration(param.ty.ref)) |ty| {
+                    if (comptimeField(&ty.file.program, ty.index.toRef())) {
+                        const row = if (op.value) |v| v.* else try s.inferArgument(i, arg, depth + 1);
+                        const site: Program.StructFields.Declaration = .{ .file = ty.file, .inst = ty.index };
+                        if (row != .anonymous or !std.meta.eql(row.anonymous.ty.site, site)) return error.TypeMismatch;
+                        break :blk try named.inlineLocal(index, row);
+                    }
+                    // A frozen field can carry a comptime-only union with no runtime layout.
+                    if (arg.toIndex()) |field| if (p.tag(field) == .field_ptr_named_load) {
+                        const row = try s.inferArgument(i, arg, depth + 1);
+                        if (row != .record or row.record.borrow != .none) return error.TypeMismatch;
+                        const actual = s.recordOwner(row.record.ty) orelse return error.TypeMismatch;
+                        if (actual.file != ty.file or actual.index != ty.index) return error.TypeMismatch;
+                        break :blk try named.comptimeRecord(index, row.record);
+                    };
                 };
                 const ty = if (expected == .record) expected.record else try named.fileRecord(param.ty.ref, .value) orelse return error.UnsupportedSignature;
                 const operand, const level = try s.comptimeIfOperand(arg, depth + 1);

@@ -174,10 +174,10 @@ test "comptime switch captures a union from a record parameter" {
         \\}
         \\fn read(comptime T: type, comptime name: []const u8, n: u8) u8 {
         \\    const row: Row = @field(T.rows, name);
-        \\    return add(row, n);
+        \\    return add(row, n) + add(@field(T.rows, name), n + 1);
         \\}
         \\export fn start() u8 { return read(Table, "x", 2); }
-    , "start", 42);
+    , "start", 85);
 }
 
 test "selected expression switches on the runtime operand's type" {
