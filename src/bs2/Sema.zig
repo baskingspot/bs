@@ -353,6 +353,10 @@ const Sequence = struct {
         return s.evaluation.depth != 0 or try s.staticAddress(seq.ptr) != null;
     }
 
+    fn immutableRecordArray(seq: Sequence) bool {
+        return seq.array and seq.writer == .none and seq.elem == .record;
+    }
+
     // Check the coerced stores, including values folded from layout queries.
     fn knownArrayStores(seq: Sequence, s: *const Sema) !bool {
         if (seq.ptr >= seq.len or s.values.items[seq.ptr].kind != .alloc) return false;
@@ -365,6 +369,7 @@ const Sequence = struct {
                     .scalar => |ty| if (ty.zeroBit() or ty.layout().size > 8) return false else @as(usize, 1),
                     .tag => 1,
                     .slice => |slice| if (slice.writable or slice.optional or !slice.elem.same(.byte)) return false else @as(usize, 2),
+                    .sentinel_slice => |slice| if (slice.passing.isMutableSlice() or slice.optional or slice.end != .zero_byte) return false else @as(usize, 2),
                     else => return false,
                 };
             }
@@ -68790,7 +68795,12 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
             };
         };
     }
-    if (s.locals.get(ref)) |local| if (local == .record_list or (local.arrayValue() and s.return_aggregate != null)) return local;
+    if (s.locals.get(ref)) |local| {
+        if (local == .record_list or (local.arrayValue() and s.return_aggregate != null)) return local;
+        // A typed local can arrive through a load. Copying the array here
+        // would hide the initializer stores needed to bind each inline row.
+        if (unroll and !elem.by_ref and local == .sequence and local.sequence.immutableRecordArray()) return local;
+    }
     if (unroll and s.evaluation.depth != 0 and !elem.by_ref) {
         if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i))) {
             // Unrolling needs the returned elements before the loop body is lowered.
@@ -68968,6 +68978,7 @@ const ForInput = struct {
         many: Many,
         strings: struct { ptr: ir.Ref, nullable: bool },
         integers: struct { bytes: []const u8, ty: Int },
+        records: struct { ptr: ir.Ref, rows: []const Comptime.RecordOutput },
         reflected: ReflectedList,
         literal_view: LiteralView,
         union_slice: []const UnionValue,
@@ -69113,6 +69124,9 @@ const ForInputs = struct {
                         const prefix: ir.Function = .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = .byte };
                         if (call_borrow.initialTable(prefix, seq.ptr, s.bindings.items)) |ptr| item.value.sequence.ptr = ptr;
                     }
+                    if (f.unroll and !elem.by_ref and item.capture != .none and seq.immutableRecordArray()) {
+                        if (try literalRecords(s, seq)) |rows| item.value = .{ .records = .{ .ptr = seq.ptr, .rows = rows } };
+                    }
                     if (f.unroll and !elem.by_ref and item.capture != .none and seq.elem == .scalar and seq.elem.scalar == .integer) {
                         if (seq.array and seq.writer == .none) if (base.toIndex()) |i| if (p.tag(i) == .array_init) {
                             item.initializer = (try p.arrayInit(i)).operands;
@@ -69257,6 +69271,32 @@ const ForInputs = struct {
         return count;
     }
 
+    // Keep the coerced words of immutable rows without replaying the initializer.
+    // The original array still supplies the address when the body borrows a row.
+    fn literalRecords(s: *Sema, seq: Sequence) !?[]const Comptime.RecordOutput {
+        const ty = seq.elem.record;
+        if (ty.kind == .tuple or ty.layout.size == 0 or seq.sentinel != null or !try seq.knownArrayStores(s)) return null;
+        const outputs = try s.arena.alloc(Comptime.RecordOutput, try seq.fixedLen(s));
+        for (outputs) |*out| out.* = .{ .ty = ty, .words = .empty };
+        for (s.values.items[seq.ptr..seq.len], seq.ptr..) |v, i| {
+            if (v.kind != .store or v.kind.store.ptr != seq.ptr) continue;
+            const store = v.kind.store;
+            const offset = store.offset % ty.layout.size;
+            const input = s.values.items[store.value].kind;
+            var word = Comptime.RecordOutput.Word.scalar(offset, v.width, 0);
+            if (input == .data) {
+                const bytes = s.bindings.items[input.data].dependency.kind.string.literal;
+                const next = s.values.items[i + 1].kind;
+                if (next != .store or next.store.ptr != seq.ptr or next.store.offset != store.offset + 8) return null;
+                const len = s.values.items[next.store.value].kind;
+                if (len != .constant or len.constant != bytes.len) return null;
+                word.bytes = bytes;
+            } else word.bits = input.constant;
+            try outputs[store.offset / ty.layout.size].words.append(s.arena, word);
+        }
+        return outputs;
+    }
+
     // LiteralTree stores the descriptors first, with one interior relocation
     // per string. Keep the original address even when the input is a subslice.
     fn literalString(s: *Sema, seq: Sequence, index: usize) !?Local {
@@ -69371,6 +69411,12 @@ const ForInputs = struct {
                     const raw: Number = .{ .small = std.mem.readVarInt(u64, a.bytes[offset..][0..stride], .little) };
                     const n = (try raw.truncated(s.arena, a.ty)).small;
                     break :blk .{ .integer = .typed(a.ty, try s.coerce(.{ .literal = n }, a.ty)) };
+                },
+                .records => |a| blk: {
+                    const i: usize = @intCast(position.literal);
+                    const row = &a.rows[i];
+                    const ptr = try s.fieldPtr(a.ptr, @intCast(i * row.ty.layout.size));
+                    break :blk .{ .record = .{ .ty = row.ty, .ptr = ptr, .frozen = row } };
                 },
                 .reflected => |list| try list.at(s, @intCast(position.literal)),
                 .literal_view => |view| try (try view.at(@intCast(position.literal))).load(),

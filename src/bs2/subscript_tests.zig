@@ -9640,6 +9640,75 @@ test "inline for passes frozen narrow integers to comptime parameters" {
     , "start", 26);
 }
 
+test "inline for sizes buffers from constant record fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { len: usize, label: [:0]const u8 };
+        \\export fn start() usize {
+        \\    const rows = [_]Row{
+        \\        .{ .len = 3, .label = "a" },
+        \\        .{ .len = 0, .label = "bc" },
+        \\        .{ .len = 7, .label = "d" },
+        \\    };
+        \\    var result: usize = 0;
+        \\    inline for (rows) |row| {
+        \\        var buffer: [row.len]u8 = undefined;
+        \\        _ = &buffer;
+        \\        result = result * 10 + buffer.len;
+        \\    }
+        \\    return result;
+        \\}
+    , "start", 307);
+}
+
+test "inline for sizes buffers from constant record slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { bytes: []const u8 };
+        \\export fn start() usize {
+        \\    const rows: [3]Row = .{ .{ .bytes = "ab" }, .{ .bytes = "" }, .{ .bytes = "cdef" } };
+        \\    var result: usize = 0;
+        \\    inline for (rows) |row| {
+        \\        var buffer: [row.bytes.len]u8 = undefined;
+        \\        _ = &buffer;
+        \\        result = result * 10 + buffer.len;
+        \\    }
+        \\    return result;
+        \\}
+    , "start", 204);
+}
+
+test "inline for rejects runtime record lengths in buffer types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\const Row = struct { len: usize, label: [:0]const u8 };
+        \\export fn start() usize { return size(2); }
+        \\fn size(n: usize) usize {
+        \\    const rows = [_]Row{ .{ .len = n, .label = "a" } };
+        \\    inline for (rows) |row| {
+        \\        var buffer: [row.len]u8 = undefined;
+        \\        _ = &buffer;
+        \\    }
+        \\    return n;
+        \\}
+    , "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\const Row = struct { bytes: []const u8 };
+        \\export fn start() usize { return size(2); }
+        \\fn size(n: usize) usize {
+        \\    const rows = [_]Row{ .{ .bytes = "abc"[0..n] } };
+        \\    inline for (rows) |row| {
+        \\        var buffer: [row.bytes.len]u8 = undefined;
+        \\        _ = &buffer;
+        \\    }
+        \\    return n;
+        \\}
+    , "start"));
+}
+
 test "an inline loop can allocate aligned scratch space inside a runtime loop" {
     var s = Session.init(gpa);
     defer s.deinit();
