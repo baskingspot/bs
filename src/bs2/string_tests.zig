@@ -7,6 +7,34 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "sibling string passed as a generic slice argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, a: []const T, b: []const T) T { return a[0] + b[1]; }
+        \\const Table = struct {
+        \\    const text = "xy";
+        \\    fn get() u8 { return read(u8, "ab", text); }
+        \\};
+        \\export fn start() u8 { return Table.get(); }
+    , "start", 'a' + 'y');
+}
+
+test "constant rows concatenate in a slice argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(bytes: []const u8) usize { return bytes.len + bytes[5] + bytes[6]; }
+        \\export fn start() usize {
+        \\    const text: []const u8 = rows: {
+        \\        const buf: [2][3]u8 = @splat("abc".*);
+        \\        break :rows @ptrCast(&buf);
+        \\    };
+        \\    return read(text ++ "xy");
+        \\}
+    , "start", 8 + 'c' + 'x');
+}
+
 test "constant byte splat concatenation tracks sibling length edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

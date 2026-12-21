@@ -6181,7 +6181,13 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             var field_origin: Files.Origin = .empty;
             const bound = s.files.bindScoped(.projection, s.arena, s.file, walk.container, target, &walk.reached, &field_origin) catch |failure| switch (failure) {
                 error.OutOfMemory, error.MissingFile => return failure,
-                else => return err,
+                else => {
+                    const out = receiver orelse return err;
+                    const record = try s.projectedReceiver(target, walk.container) orelse return err;
+                    out.* = record;
+                    origin.* = .empty;
+                    return s.resolve(.decl(target.fields[target.fields.len - 1]), try s.constantMethodScope(record.ty), reached, origin, null);
+                },
             };
             const name = bound.field orelse return err;
             if (try s.projectedFactoryScope(bound, &walk)) |e| {
@@ -6197,9 +6203,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
                     base.field = null;
                     break :literal try s.recordConstant(base, &walk) orelse return err;
                 } else call: {
-                    const enclosing: Program.Enclosing = .{ .owner = container, .prefix = try s.symbols.print("{s}:{d}", .{ bound.file.path, @backingInt(container) }), .factory = null, .source = null };
-                    var root: Files.Decl = .init(bound.file, bound.decl, try enclosing.memberSymbol(s.symbols, owner.zir.nullTerminatedString(bound.decl.name)));
-                    root.enclosing = enclosing;
+                    const root = try s.receiverDecl(bound, container);
                     const result = try s.callInitializer(root) orelse return err;
                     try s.visit(walk.reached.items);
                     break :call result;
@@ -6397,7 +6401,8 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
             const p = &s.file.program;
             const decl = p.zir.getDeclaration(index);
             const value = if (decl.value_body) |body| (try p.result(body)).toIndex() else null;
-            const literal = (e.source != null and (try p.constantString(decl) != null or (value != null and p.tag(value.?) == .splat))) or
+            const literal = try p.constantString(decl) != null or
+                (e.source != null and value != null and p.tag(value.?) == .splat) or
                 ((e.source != null or decl.kind == .@"const") and try p.constantArray(decl) != null);
             if (!literal and !isConcat(p, decl) and p.arrayBlock(decl, e.container()) == null) return null;
             var member: Files.Decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ e.prefix, name }));
@@ -18188,6 +18193,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
             try s.visit(walk.reached.items);
             return s.anonymousField(bound, name);
         }
+        if (try s.constructedField(bound, &walk.reached)) |record| return .{ .record = record };
         // In `const defaults = T{ ... }` the literal supplies the record type.
         // Evaluate it in its declaring namespace before selecting the field.
         var whole = bound;
@@ -61772,6 +61778,53 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
     return scope;
 }
 
+fn receiverDecl(s: *Sema, bound: Files.ScalarDecl, container: Inst.Index) !Files.Decl {
+    const enclosing: Program.Enclosing = .{ .owner = container, .prefix = try s.symbols.print("{s}:{d}", .{ bound.file.path, @backingInt(container) }), .factory = null, .source = null };
+    const name = bound.file.program.zir.nullTerminatedString(bound.decl.name);
+    var root: Files.Decl = .init(bound.file, bound.decl, try enclosing.memberSymbol(s.symbols, name));
+    root.enclosing = enclosing;
+    return root;
+}
+
+// Bind the path before the method as a value. Only the selected constructor
+// needs a runtime layout; its arguments belong to the declaring namespace.
+fn projectedReceiver(s: *Sema, target: names.Path, scope: ?names.Container) !?RecordValue {
+    if (target.fields.len < 2) return null;
+    var path = target;
+    path.fields = target.fields[0 .. target.fields.len - 1];
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    const bound = s.files.bindScoped(.projection, s.arena, s.file, scope, path, &reached, &origin) catch |err| switch (err) {
+        error.OutOfMemory, error.MissingFile => return err,
+        else => return null,
+    };
+    return s.constructedField(bound, &reached);
+}
+
+fn constructedField(s: *Sema, bound: Files.ScalarDecl, reached: *std.ArrayList(Files.Namespace)) !?RecordValue {
+    const name = bound.field orelse return null;
+    const container = bound.owner orelse return null;
+    const p = &bound.file.program;
+    const initializer = (try p.result(bound.decl.value_body orelse return null)).toIndex() orelse return null;
+    if (p.tag(initializer) != .struct_init) return null;
+    const literal = try s.readStruct(p, initializer);
+    const owner = namespace.structIndex(&p.zir, literal.ty) orelse return null;
+    const fields = try aggregate.fields(&p.zir, owner, try s.arena.alloc(aggregate.Field, p.zir.getStructDecl(owner).field_names.len));
+    const ty = for (fields) |field| {
+        if (std.mem.eql(u8, field.name, name)) break field.ty;
+    } else return error.MissingMember;
+    const value = for (literal.fields) |field| {
+        if (std.mem.eql(u8, field.name, name)) break field.operand.toIndex() orelse return null;
+    } else return null;
+    if (p.tag(value) != .field_call and p.tag(value) != .call) return null;
+    const root = try s.receiverDecl(bound, container);
+    var params: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = root.enclosing, .call = reached };
+    const record = try params.nestedRecord(ty) orelse try params.fileRecord(ty, .value) orelse return null;
+    try s.visit(reached.items);
+    const frozen = try s.frozenReceiver(root, value, record);
+    return .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty, .backing = frozen };
+}
+
 fn siblingReceiver(s: *Sema, name: []const u8, index: Inst.Index) !?RecordValue {
     const e = s.caller.enclosing.?;
     if (e.source != null or e.factory != null) return null;
@@ -91533,6 +91586,7 @@ fn immutableByteRow(s: *Sema, i: Inst.Index, temporary: *?Inst.Ref) !?[]const u8
     const value = s.locals.get(source) orelse blk: {
         const sub = source.toIndex() orelse return null;
         switch (p.tag(sub)) {
+            .str => return p.data(sub).str.get(p.zir),
             .slice_start, .slice_end, .slice_length, .slice_sentinel => {},
             else => return null,
         }

@@ -5,6 +5,34 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "constant rows select a constructed method receiver through a namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    n: u8,
+        \\    fn init(bytes: [2]u8) Row { return .{ .n = bytes[1] }; }
+        \\    fn read(self: Row) u8 { return self.n; }
+        \\    fn size(self: *const Row, extra: usize) usize { return self.n + extra; }
+        \\};
+        \\const Table = struct {
+        \\    const pair = "a*".*;
+        \\    const rows = struct { first: Row, last: Row }{
+        \\        .first = Row.init("xy".*), .last = Row.init(pair),
+        \\    };
+        \\    fn first() u8 { return rows.first.read(); }
+        \\};
+        \\export fn start() usize {
+        \\    const last = Table.rows.last;
+        \\    var input: [3]u8 = undefined;
+        \\    var output: [last.size(input.len)]u8 = undefined;
+        \\    _ = &input;
+        \\    _ = &output;
+        \\    return output.len + Table.rows.last.read() + Table.first() + last.read();
+        \\}
+    , "start", 45 + 42 + 'y' + 42);
+}
+
 test "a container re-exports an imported factory specialization and its constants" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

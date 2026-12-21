@@ -1364,6 +1364,10 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                 }
                 const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
                 const ref = try p.result(body);
+                if (kind == .projection and rest + 1 == fields.len) {
+                    if (ref.toIndex()) |value| if (p.tag(value) == .struct_init)
+                        return .{ .file = file, .decl = decl, .index = null, .owner = ns.owner, .field = fields[rest] };
+                }
                 try checkAlias(p, body[0 .. body.len - 1], ref);
                 const alias = try names.read(&p.zir, ref, null, fields[0..rest]);
                 start = alias.start;
