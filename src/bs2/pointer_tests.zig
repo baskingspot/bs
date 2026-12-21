@@ -15049,6 +15049,26 @@ test "futures support edits to completion and task bodies on replay" {
     s.gpa.free(try s.compileFiles(&files, "start"));
 }
 
+test "fieldParentPtr recovers an intrusive node's parent from the result type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { prev: ?*Node = null, next: ?*Node = null };
+        \\const Item = struct { n: f64, node: Node = .{} };
+        \\fn parent(n: *
+    ;
+    const tail =
+        \\Node) *Item { return @alignCast(@fieldParentPtr("node", n)); }
+        \\export fn start() u8 {
+        \\    var item: Item = .{ .n = 17 };
+        \\    parent(&item.node).n = 42;
+        \\    return @intFromFloat(item.n);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "intrusive list edits change the unlink path" {
     const head =
         \\const List = @import("std").DoublyLinkedList;

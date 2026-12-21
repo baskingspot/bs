@@ -83821,16 +83821,20 @@ fn embeddedParent(s: *Sema, ty: Inst.Ref, name: []const u8, address: FieldAddres
         try params.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature
     else
         try params.nestedSelfPointer(ref) orelse try params.pointerIdentity(ref);
+    return s.recoverEmbeddedParent(parent, one.writable, name, address, checked);
+}
+
+fn recoverEmbeddedParent(s: *Sema, parent: Program.Element, writable: bool, name: []const u8, address: FieldAddress, checked: bool) !Local {
     if (parent != .incomplete) return error.UnsupportedSignature;
-    const ns = s.incomplete_types.get(parent.incomplete.?).?;
+    const ns = s.incomplete_types.get(parent.incomplete orelse return error.TypeMismatch) orelse return error.TypeMismatch;
     const layout = try PointerLayout.resolve(s, ns, 0);
     try s.visit(layout.reached);
     for (layout.fields, 0..) |field, index| {
         if (!std.mem.eql(u8, field.raw.name, name)) continue;
         if (field.raw.align_body != null) return error.UnsupportedSignature;
         const child = field.value.addressElement() orelse try field.embeddedElement(s, s.files.by_path.values()[ns.file]) orelse return error.TypeMismatch;
-        const base = try s.recoverParent(address, .{ .elem = child, .writable = one.writable }, layout.offsets[index], layout.layout.alignment, checked);
-        return recordBorrow(parent, base, one.writable, address.local);
+        const base = try s.recoverParent(address, .{ .elem = child, .writable = writable }, layout.offsets[index], layout.layout.alignment, checked);
+        return recordBorrow(parent, base, writable, address.local or address.borrows_local);
     }
     return error.MissingMember;
 }
@@ -83977,6 +83981,10 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
     };
     const dest: AddressType = if (returning) blk: {
         const single = (s.body_result orelse return error.TypeMismatch).singlePayload() orelse return error.TypeMismatch;
+        if (single.child == .incomplete and single.alignment == null and array == null) {
+            if (s.localProjection(args.field_ptr) != null) return error.TypeMismatch;
+            return s.recoverEmbeddedParent(single.child, single.writable, name, source_address orelse return error.TypeMismatch, ext.small != 0);
+        }
         break :blk .{ .elem = single.child, .writable = single.writable, .alignment = single.alignment };
     } else (s.addressType(args.parent_ptr_type) catch |err| {
         if (err != error.UnsupportedSignature or array != null) return err;
