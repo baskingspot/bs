@@ -11,6 +11,33 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible generic optional array output separates present, null and error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(T: type, mode: u8) error{Missing}!T {
+        \\    var result: T = undefined;
+        \\    try fill(T, &result, mode);
+        \\    return result;
+        \\}
+        \\fn fill(T: type, out: *T, mode: u8) error{Missing}!void {
+        \\    if (mode == 2) return error.Missing;
+        \\    if (mode == 1) { out.* = null; return; }
+        \\    const a: [3]u8 = .{ 4, 7, 31 };
+        \\    out.* = a;
+        \\}
+        \\export fn start() u8 {
+        \\    const v = get(?[3]u8, 0) catch return 1;
+        \\    const a = v orelse return 2;
+        \\    if (a[1] != 7) return 3;
+        \\    const n = get(?[3]u8, 1) catch return 4;
+        \\    if (n != null) return 5;
+        \\    _ = get(?[3]u8, 2) catch |e| { if (e == error.Missing) return a[0] + a[1] + a[2]; return 6; };
+        \\    return 7;
+        \\}
+    , "start", 42);
+}
+
 test "inline for reads a local table of type and slice fields" {
     var s = Session.init(gpa);
     defer s.deinit();

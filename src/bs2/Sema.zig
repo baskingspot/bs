@@ -31858,6 +31858,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (base == .borrowed_single_slot) return s.loadOptionalSingle(base.borrowed_single_slot.slot);
             if (base == .single_payload) return (try s.loadOptionalSingle(base.single_payload.*)).optional_single.payload();
             if (base == .address_slot) return s.loadCursor(ref, &base.address_slot.cursor);
+            if (base == .optional_array_slot) return base.optional_array_slot.load(s, null);
             if (base == .empty_tuple_ptr) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
             if (base == .captured_tuple_ptr) return base.captured_tuple_ptr.snapshot(s);
             if (base == .tuple_storage) return base.tuple_storage.snapshot(s);
@@ -39293,6 +39294,14 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             try s.locals.put(s.arena, store.lhs, try s.undefinedVector(bound.vector));
             return null;
         }
+        if (bound == .optional_wide and bound.optional_wide == .array and store.rhs == .undef) {
+            const a = bound.optional_wide.array.ty;
+            const payload = try s.arrayStorage(a.element(), a.len, null);
+            const tag = try s.stackSpace(.{ .size = 1, .alignment = 1 });
+            try s.poison(tag, try s.coerce(.{ .literal = 1 }, usize_type));
+            try s.locals.put(s.arena, store.lhs, .{ .optional_array_slot = .{ .ty = .none, .payload = payload, .tag = tag } });
+            return null;
+        }
         const address_slot = bound == .array_pointer or (bound == .single_pointer and switch (bound.single_pointer.child) {
             .scalar, .address => true,
             .incomplete => |id| id != null and !bound.single_pointer.optional,
@@ -44084,9 +44093,20 @@ const OptionalArray = struct { ty: Inst.Ref, payload: Sequence, present: ir.Ref 
 // A value load freezes both parts. Only a checked lvalue can write through
 // to the original array, and its stores never change the presence byte.
 const OptionalArraySlot = struct {
-    ty: Inst.Ref,
+    ty: Inst.Ref, // .none when the caller resolved a generic array type
     payload: Sequence,
     tag: ir.Ref,
+
+    fn returnPayload(slot: OptionalArraySlot, s: *Sema, result: Program.Result) !void {
+        const array = result.error_array.payload;
+        if (array.elem != .scalar or !std.meta.eql(slot.payload.elem, array.elem) or try slot.payload.fixedLen(s) != array.len or array.sentinel != null) return error.TypeMismatch;
+        const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot.tag, .offset = 0 } } });
+        const absent = try s.compare(.eq, present, try s.coerce(.{ .literal = 0 }, byte), byte);
+        const status = try s.packPayload(try s.edgeValue(absent));
+        // The payload is uninitialized on the null edge.
+        try s.copyPresentPayload(s.return_ptr.?, .{ .value = status, .ty = result, .result_ptr = slot.payload.ptr }, .owned);
+        return s.endReturn(status);
+    }
 
     fn load(slot: OptionalArraySlot, s: *Sema, writer: ?Inst.Ref) !Local {
         const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot.tag, .offset = 0 } } });
@@ -44101,6 +44121,10 @@ const OptionalArraySlot = struct {
 
     fn store(slot: OptionalArraySlot, s: *Sema, rhs: Inst.Ref) !void {
         if (rhs == .null_value) return slot.setPresent(s, try s.coerce(.{ .literal = 0 }, byte));
+        if (slot.ty == .none) {
+            try s.copyArray(slot.payload.ptr, slot.payload.elem, try slot.payload.fixedLen(s), null, rhs, 0);
+            return slot.setPresent(s, try s.coerce(.{ .literal = 1 }, byte));
+        }
         const value = (try s.optionalArrayValue(slot.ty, rhs, null)).optional_array;
         const layout = try slot.payload.elem.layout().array(try slot.payload.fixedLen(s));
         try s.copyToFreshArray(slot.payload.ptr, value.payload.ptr, layout.size);
@@ -63761,6 +63785,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         },
         .pointer_word => return error.TypeMismatch,
         .address_slot => |slot| return s.storeAddressElement(slot, store.rhs),
+        .optional_array_slot => |slot| return slot.store(s, store.rhs),
         inline .scalar_ptr, .lane_ptr => |address_ptr, tag| {
             const ptr = if (tag == .lane_ptr) address_ptr.slot else address_ptr;
             if (!ptr.writable) return error.TypeMismatch;
@@ -74565,6 +74590,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result.arrayPayload()) |array| {
         if (result == .error_array and result.error_array.wrapper == .optional_union and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 1 }, usize_type));
+        if (result == .error_array and result.error_array.wrapper == .optional) {
+            if (ref.toIndex()) |idx| if (p.tag(idx) == .load) {
+                if (s.locals.get(p.data(idx).un_node.operand)) |value| if (value == .optional_array_slot)
+                    return value.optional_array_slot.returnPayload(s, result);
+            };
+        }
         try s.copyArray(s.return_ptr.?, array.elem, array.len, array.sentinel, ref, depth + 1);
         return s.endAggregateReturn(result);
     }
@@ -76689,6 +76720,10 @@ fn optionalBinding(s: *const Sema, ref: Inst.Ref) ?Program.Payload {
 // Resolve length and sentinel in the owning frame. Only the type crosses
 // into the query, never a pointer or a lane from mutable storage.
 fn aggregateLoadType(s: *Sema, local: Local) !?Program.TypeValue {
+    if (local == .optional_array_slot) {
+        const a = try local.optional_array_slot.payload.arrayInfo(s);
+        return .{ .optional_wide = .{ .array = .{ .ty = a.ty, .sentinel = a.sentinel } } };
+    }
     if (local == .optional_vector_slot) return .{ .optional_wide = .{ .vector = local.optional_vector_slot.ty } };
     if (local == .indirect_vector_slot) return .{ .vector = local.indirect_vector_slot.ty };
     if (local == .sequence and local.sequence.array) {
@@ -78405,6 +78440,11 @@ fn unionShapeOf(s: *Sema, local: Local) !?*const UnionType {
 }
 
 fn localShape(s: *Sema, local: Local) !?Local {
+    if (local == .optional_union and local.optional_union.ty == .error_array) {
+        const a = local.optional_union.ty.error_array;
+        if (a.wrapper != .optional or a.payload.elem != .scalar) return null;
+        return .{ .type_value = .{ .optional_wide = .{ .array = .{ .ty = .{ .elem = a.payload.elem.scalar, .len = a.payload.len }, .sentinel = a.payload.sentinel } } } };
+    }
     if (local == .optional_slot) {
         const slot = local.optional_slot;
         var ptr = Program.Result.Single.scalar(.{ .optional = slot.ty }, .forSingle(slot.writable, false));
@@ -78948,6 +78988,12 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: 
         }
     }
     const ty = try s.typeBinding(arg);
+    if (ty == .optional_array_type) {
+        const spec = try (LayoutQuery{ .sema = s, .file = s.file }).arraySpec(ty.optional_array_type);
+        if (spec.elem != .scalar or spec.sentinel != null) return error.UnsupportedSignature;
+        const len = std.math.cast(u32, spec.len) orelse return error.UnsupportedSignature;
+        return .{ .type_arg = .{ .optional_wide = .{ .array = .{ .ty = .{ .elem = spec.elem.scalar, .len = len }, .sentinel = null } } } };
+    }
     if (ty == .indirect_type and !ty.indirect_type.writable and ty.indirect_type.layer != .slot and ty.indirect_type.elem == .record) {
         if (s.forwardedRecord(ty.indirect_type.elem)) |r| return .{ .record_pointer_type = .{ .ty = r, .passing = .read_only, .optional = ty.indirect_type.layer == .optional } };
     }
@@ -80806,7 +80852,7 @@ fn inferFields(s: *Sema, elements: []const Local, parent: ?*Sema) !?[]const Tupl
                 field.* = .{ .ty = .{ .single_pointer = .{ .child = .{ .incomplete = ptr.identity }, .writable = ptr.writable, .is_volatile = false, .optional = false, .alignment = null } } };
                 continue;
             },
-            .empty_vector, .indirect_vector, .pointer, .address_slot, .scalar_ptr, .optional_single, .slice_ptr => {
+            .empty_vector, .indirect_vector, .pointer, .address_slot, .scalar_ptr, .optional_single, .slice_ptr, .optional_union => {
                 // Keep the address and its borrow in the value, never in a type default.
                 if (element == .slice_ptr and (element.slice_ptr.elem != .scalar or element.slice_ptr.elem.scalar != .integer)) return null;
                 field.* = .{ .ty = if (element == .slice_ptr)
@@ -80931,6 +80977,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
             .address_slot => if (use != .argument) return error.UnsupportedExpression,
+            .optional_union => |u| if (use != .argument or u.ty != .error_array or u.ty.error_array.wrapper != .optional or u.ty.error_array.payload.elem != .scalar) return error.UnsupportedExpression,
             .incomplete_pointer => |ptr| if (ptr.optional or ptr.base != null) return error.UnsupportedExpression,
             .scalar_ptr, .enum_slot, .slice_ptr, .optional_single, .optional, .function_pointer => {},
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .extended_pair, .extended_float, .type_value, .nominal_type, .source_location, .enum_value, .wide_enum, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
@@ -81103,6 +81150,10 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
     var needs_expansion = false;
     for (elements) |element| switch (element) {
         .empty_vector => needs_expansion = true,
+        .optional_union => {
+            if (is_comptime) return error.RuntimeArgument;
+            needs_expansion = true;
+        },
         .indirect_vector => |v| {
             if (is_comptime) return error.RuntimeArgument;
             if (v.ty.lane.isPointer()) {
@@ -88593,7 +88644,9 @@ const ArgumentBinding = struct {
             value.enum_slot.local_storage = false;
             return named.inlineLocal(index, value);
         }
-        if (value == .extended_slot or value == .tuple_storage or value == .vector_out or value == .address_slot) {
+        if (value == .optional_union and value.optional_union.ty == .error_array and value.optional_union.ty.error_array.payload.elem == .scalar and !param.is_comptime)
+            return named.inlineLocal(index, value);
+        if (value == .extended_slot or value == .tuple_storage or value == .vector_out or value == .address_slot or value == .optional_array_slot) {
             frame.local.data = true;
             return named.inlineLocal(index, value);
         }
@@ -89518,6 +89571,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (param.ty == .pointer and param.ty.pointer.child == .parameter) pointer_param: {
                 const ptr = param.ty.pointer;
                 const child = instance[ptr.child.parameter];
+                if (child == .type_arg and child.type_arg == .optional_wide and child.type_arg.optional_wide == .array) {
+                    if (!ptr.writable or param.optional or ptr.many or ptr.aligned != null or op.value != null) return error.UnsupportedSignature;
+                    const value = s.locals.get(arg) orelse return error.TypeMismatch;
+                    if (value != .optional_array_slot or !std.meta.eql(child.type_arg, (try s.aggregateLoadType(value)).?)) return error.TypeMismatch;
+                    frame.local.data = true;
+                    instance[index] = try named.inlineLocal(index, value);
+                    inline_only = true;
+                    continue;
+                }
                 if (s.locals.get(arg)) |value| if (value == .address_slot and value.address_slot.writable and ptr.writable and !param.optional and !ptr.many and ptr.aligned == null and op.value == null) {
                     const slot = value.address_slot.cursor;
                     if (child != .type_arg or (child.type_arg != .single_pointer and child.type_arg != .array_pointer)) break :pointer_param;

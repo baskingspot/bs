@@ -5284,6 +5284,7 @@ pub const TypeValue = union(enum) {
         layout_int: Int,
         ref: Inst.Ref,
         vector: Vector,
+        array: ArrayType,
 
         pub fn child(ty: WideChild) TypeValue {
             return switch (ty) {
@@ -9943,11 +9944,12 @@ pub const Signature = struct {
                     sig.result = try Result.errorVector(v, set);
                     sig.result.error_vector.optional = spec.optional_payload;
                 },
-                .array => |a| {
+                .array, .optional_wide => {
+                    const a = if (ty == .array) ty.array else if (ty.optional_wide == .array and !spec.optional_payload) ty.optional_wide.array else break :payload;
                     sig.result = .{ .error_array = .{
                         .payload = .{ .elem = a.ty.element(), .len = a.ty.len, .sentinel = a.sentinel },
                         .errors = set,
-                        .wrapper = if (spec.optional_payload) .optional else .plain,
+                        .wrapper = if (spec.optional_payload or ty == .optional_wide) .optional else .plain,
                     } };
                 },
                 else => break :payload,
