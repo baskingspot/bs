@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     // ThreadSanitizer intercepts; std's SafeAllocator hands memory between
     // threads in ways it cannot see, and every reuse then looks like a race.
     const sanitize_thread = b.option(bool, "sanitize-thread", "Build bs with ThreadSanitizer (use with -Doptimize=fast)") orelse false;
-    const strip = b.option(bool, "strip", "Omit debug info in bs or the focused bs2 session test binary");
+    const strip = b.option(bool, "strip", "Omit debug info in bs or the bs2 session test binaries");
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -323,6 +323,7 @@ pub fn build(b: *std.Build) void {
     // Both hosts exercise the same compiler as the session fixtures. Give
     // them this root's Session so the test binary compiles it only once.
     const session_tests = domains.group("session_tests");
+    session_tests.strip = strip;
     for (bs2.import_table.keys(), bs2.import_table.values()) |name, dep| session_tests.addImport(name, dep);
     for (driver.import_table.keys(), driver.import_table.values()) |name, dep| {
         session_tests.addImport(name, if (dep == bs2) session_tests else dep);
