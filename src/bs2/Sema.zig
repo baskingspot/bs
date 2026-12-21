@@ -2958,6 +2958,7 @@ const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: Scalar
 const_arrays: std.AutoHashMapUnmanaged(Inst.Ref, []const Inst.Ref),
 scratch_tables: std.AutoHashMapUnmanaged(Table, call_borrow.ScratchTable),
 file_structs: std.AutoHashMapUnmanaged(Program.StructFields.Declaration, Program.StructFields) = .empty,
+member_enums: std.AutoHashMapUnmanaged(Program.StructFields.Declaration, *const Enum) = .empty,
 graph_parent: ?*const Sema = null,
 resolved_enums: std.AutoHashMapUnmanaged(Enum.Key, *const Enum),
 resolved_unions: std.AutoHashMapUnmanaged(UnionType.Key, *const UnionType),
@@ -7088,6 +7089,10 @@ fn computedTypeAlias(s: *Sema, target: Files.ScalarDecl, depth: u32) !?Local {
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
     const call = (try program.scalarBody(decl.value_body orelse return null)).toIndex() orelse return null;
     if (program.tag(call) != .call and program.tag(call) != .field_call) return null;
+    // A named container's alias has no specialization. Repeated layout
+    // queries must not lower the same enum initializer again.
+    const key: Program.StructFields.Declaration = .{ .file = target.file, .inst = call };
+    if (s.member_enums.get(key)) |ty| return .{ .enum_type = ty };
     var parts: [64][]const u8 = undefined;
     const container = try namespace.containerPath(&program.zir, owner, &parts);
     const alias_scope: Program.Enclosing = .{
@@ -7097,7 +7102,9 @@ fn computedTypeAlias(s: *Sema, target: Files.ScalarDecl, depth: u32) !?Local {
         .factory = null,
         .prefix = try std.mem.join(s.arena, ":", container.names),
     };
-    return s.scopedTypeCall(target.file, alias_scope, decl, call, depth);
+    const value = try s.scopedTypeCall(target.file, alias_scope, decl, call, depth) orelse return null;
+    if (value == .enum_type) try s.member_enums.put(s.arena, key, value.enum_type);
+    return value;
 }
 
 fn localVector(s: *Sema, lane: ?Program.TypeValue, value: Local) !Local {
@@ -92983,6 +92990,7 @@ fn resumeOutput(s: *Sema, from: *Sema) void {
 
 fn resumeAnalysis(s: *Sema, from: *Sema) void {
     s.file_structs = from.file_structs;
+    s.member_enums = from.member_enums;
     s.graph_parent = from.graph_parent;
     s.resolved_enums = from.resolved_enums;
     s.resolved_unions = from.resolved_unions;

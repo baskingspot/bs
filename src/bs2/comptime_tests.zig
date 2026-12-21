@@ -6211,6 +6211,25 @@ test "nested comptime queries reuse a closed file type initializer" {
     try tests.checkSource(&s, source, "start", 8);
 }
 
+test "packed layout queries lower a named enum initializer once" {
+    const source =
+        \\fn width() usize { return 2; }
+        \\fn Kind(comptime n: usize) type {
+        \\    if (n != 2) @compileError("wrong width");
+        \\    return enum(u2) { a, b, c };
+        \\}
+        \\const Box = packed struct {
+        \\    item: Item,
+        \\    const Item = packed struct { tag: Item.Tag, bits: u5, const Tag = Kind(width()); };
+        \\};
+        \\export fn start() usize { return @bitSizeOf(Box) + @sizeOf(Box); }
+    ;
+    try checkLowerings(source, 2, 0);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 8);
+}
+
 test "reified labels release temporary graphs but share branch charges" {
     const source =
         \\fn size(args: anytype) usize { return 1 + @as(usize, @intFromBool(args[0] > 0)); }
