@@ -32718,10 +32718,14 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     },
                     else => {},
                 };
-                if (try s.fieldTarget(ptr, false)) |field| if (field.ty == .tag and field.record != null) {
-                    const ty = try s.fieldEnum(field.record.?, field.ty);
-                    return .{ .enum_value = .{ .ty = ty, .ref = try s.enumFieldValue(ty, cast.operand, depth + 1) } };
-                };
+                if (try s.fieldTarget(ptr, false)) |field| {
+                    if (field.ty == .slice and !field.ty.slice.optional)
+                        return .{ .sequence = try s.sequenceAs(cast.operand, sliceFieldType(field.ty), depth + 1) };
+                    if (field.ty == .tag and field.record != null) {
+                        const ty = try s.fieldEnum(field.record.?, field.ty);
+                        return .{ .enum_value = .{ .ty = ty, .ref = try s.enumFieldValue(ty, cast.operand, depth + 1) } };
+                    }
+                }
                 const ty = try s.resultLocationType(index, expected);
                 if (ty == .optional) return .{ .optional = try s.optionalValue(ty.optional, cast.operand, depth + 1) };
                 return .typed(ty, try s.scalarValue(ty, cast.operand, depth + 1));
@@ -47948,6 +47952,14 @@ fn stringVector(s: *Sema, operand: Inst.Ref, depth: u32) !struct { ptr: ir.Ref, 
     return .{ .ptr = value.process.ptr, .len = value.process.len };
 }
 
+fn sliceFieldType(ty: Program.Record.FieldType) Program.Result.Slice {
+    return .{
+        .elem = ty.slice.elem,
+        .passing = if (ty.slice.writable) .mutable_slice else .slice,
+        .alignment = ty.slice.alignment,
+    };
+}
+
 fn storeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
     if (ty.slice.elem == .incomplete and !ty.slice.optional and
         s.file.program.tag(operand.toIndex() orelse return error.UnsupportedBody) == .struct_init_empty_ref_result)
@@ -47958,11 +47970,7 @@ fn storeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Record.FieldT
         try s.storePair(ptr, offset, addr, try s.coerce(.{ .literal = 0 }, usize_type));
         return false;
     }
-    const slice: Program.Result.Slice = .{
-        .elem = ty.slice.elem,
-        .passing = if (ty.slice.writable) .mutable_slice else .slice,
-        .alignment = ty.slice.alignment,
-    };
+    const slice = sliceFieldType(ty);
     if (!ty.slice.optional) if (operand.toIndex()) |i| if (s.file.program.tag(i) == .array_init and !s.locals.contains(operand)) {
         const to = try s.conversionType(slice.elem, viewFacts(slice, null));
         const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
@@ -67719,9 +67727,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     }
     if (transfer != null and (writes.local_break or value != null)) return error.UnsupportedBody;
     const breaks = writes.local_break or writes.outer_break or transfer != null;
-    // A known switch can select a return as the loop's final edge.
+    // A known switch or if can select a return as the loop's final edge.
     // Save it like a terminal return so the last block still repeats.
-    const returns = (labeled and value != null) or ends_return or writes.switch_return or ((s.inline_depth != 0 or s.loop_return != null) and writes.has_return);
+    const returns = (labeled and value != null) or ends_return or writes.arm_return or ((s.inline_depth != 0 or s.loop_return != null) and writes.has_return);
     const has_break = breaks or returns;
     // Reserve even nested declarations before taking pointers into the
     // variable table. Only definitions live on entry cross this header.
@@ -73002,8 +73010,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             if (p.tag(addr) != .ref) return error.UnsupportedBody;
             const base = s.locals.get(p.data(addr).un_tok.operand) orelse return error.UnsupportedBody;
             if (!base.arrayValue() or base.sequence.writer != .none or base.sequence.ptr != seq.ptr) return error.UnsupportedBody;
-        } else if (seq.local_storage and result == .error_slice and s.inline_parent != null and slice.elem.same(.byte) and s.values.items[seq.ptr].kind == .call) {
-            s.inline_borrows_local = true;
+        } else if (seq.local_storage and result == .error_slice and slice.elem.same(.byte) and s.values.items[seq.ptr].kind == .call) {
+            // A helper can read a local input but return the caller's buffer.
+            // Check the pointer stored to the success slot against its body.
+            if (s.inline_parent != null) s.inline_borrows_local = true else try s.requireFrameCheck();
         } else if (seq.local_storage) {
             try s.checkReturnedSlice(seq.ptr, slice.elem, result == .error_slice);
         }
@@ -93929,6 +93939,8 @@ const RecordAttributes = struct {
             const ty = record.fields[a.index].ty;
             if (ty == .array and ty.array.elem == .record_address)
                 return .{ .inline_array_type = .{ .elem = ty.array.elem, .len = ty.array.len } };
+            if (ty == .record and ty.record.factory != null)
+                return .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(ty.record.file).?, .ty = ty.record } } };
             const inst = a.field().type_body[0];
             if (ty == .record and ty.record.inst == inst and namespace.structIndex(&p.zir, inst.toRef()) != null and p.zir.getStructDecl(inst).captures.len != 0)
                 return .{ .struct_type = .{ .record = .{ .file = a.owner.file, .ty = ty.record } } };

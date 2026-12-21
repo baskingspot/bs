@@ -1512,6 +1512,7 @@ const Reader = struct {
             .typeof_log2_int_type, .field_ptr, .field_ptr_load, .field_ptr_named_load, .ref, .int_from_bool, .int_from_ptr, .enum_literal, .decl_literal, .decl_literal_no_coerce, .backing_int, .int_from_enum => {},
             .from_backing_int_arg_ty, .from_backing_int => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_node, .elem_ptr_load => {},
+            .typeof_builtin => if (i.toRef() != value) return error.UnsupportedExpression,
             .type_info => if (i.toRef() != value) {
                 const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
                 const user = r.zir.instructions.get(@backingInt(result_inst));

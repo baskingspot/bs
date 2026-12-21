@@ -9,6 +9,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "iterator slice assignment leaves the field intact on orelse return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Items = struct {
+        \\    calls: u8,
+        \\    bytes: []const u8,
+        \\    fn next(self: *Items) ?[]const u8 {
+        \\        self.calls += 1;
+        \\        if (self.calls == 1) return "(ab";
+        \\        return null;
+        \\    }
+        \\};
+        \\fn advance(it: *Items) error{End}!void {
+        \\    it.bytes = it.next() orelse return error.End;
+        \\}
+        \\export fn start() u8 {
+        \\    var it = Items{ .calls = 0, .bytes = "" };
+        \\    advance(&it) catch return 1;
+        \\    if (it.calls != 1 or it.bytes.len != 3) return 2;
+        \\    if (advance(&it)) return 3 else |err| if (err != error.End) return 4;
+        \\    if (it.bytes.len != 3) return 5;
+        \\    return it.bytes[0] + it.calls;
+        \\}
+    , "start", 42);
+}
+
 test "iterator length condition unwraps an optional slice exactly once" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -171,6 +171,46 @@ test "imported tagged union sizes record factory payloads in the declaring file"
     try testing.expectError(error.ArrayLengthMismatch, s.compileFiles(&files, "start"));
 }
 
+test "field types retain the specialized record returned by a field factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Block(comptime n: usize) type {
+        \\    return struct { bytes: [n]u8 };
+        \\}
+        \\fn make(comptime T: type) error{Bad}!T {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    inline for (info.field_types, 0..) |F, i| {
+        \\        if (@sizeOf(F) != i + 2) return error.Bad;
+        \\    }
+        \\    return .{ .a = .{ .bytes = .{ 1, 2 } }, .b = .{ .bytes = .{ 3, 4, 40 } } };
+        \\}
+        \\export fn start() u8 {
+        \\    const out = make(struct { a: Block(2), b: Block(3) }) catch return 1;
+        \\    return out.a.bytes[1] + out.b.bytes[2];
+        \\}
+    , "start", 42);
+}
+
+test "type switch extracts the child of an optional field or keeps its type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(comptime T: type) u8 {
+        \\    var out: T = undefined;
+        \\    const Value = switch (@typeInfo(@TypeOf(out.value))) {
+        \\        .optional => |opt| opt.child,
+        \\        else => @TypeOf(out.value),
+        \\    };
+        \\    out.value = @as(Value, 1);
+        \\    return @bitSizeOf(Value);
+        \\}
+        \\export fn start() u8 {
+        \\    return width(struct { value: ?u8 }) + width(struct { value: u16 }) + 18;
+        \\}
+    , "start", 42);
+}
+
 test "tagged parameter carries a slice of records" {
     var s = Session.init(gpa);
     defer s.deinit();

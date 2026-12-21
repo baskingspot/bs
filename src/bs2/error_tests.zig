@@ -135,6 +135,56 @@ test "fallible methods resolve file error aliases and sibling payload aliases in
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "a fallible wrapper can return the caller slice but not a local input" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn wrap(dst: []u8) error{Empty}![]const u8 {
+        \\    if (dst.len == 0) return error.Empty;
+        \\    var src = [_]u8{ 41, 1 };
+        \\    return copy(dst, &src);
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{0};
+        \\    const bytes = wrap(&buf) catch return 1;
+        \\    return bytes[0] + 1;
+        \\}
+        \\fn copy(dst: []u8, src: []const u8) []const u8 {
+        \\    dst[0] = src[0];
+    ;
+    const good = head ++ "return dst; }";
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return src; }", "start"));
+    try tests.checkSource(&s, good, "start", 42);
+}
+
+test "a selected return closes the loop body after a runtime break" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first(comptime T: type, stop: bool) error{Absent}!u8 {
+        \\    var n: u8 = 0;
+        \\    while (true) {
+        \\        n += 1;
+        \\        if (stop) break;
+        \\        if (@hasField(T, "value")) {
+        \\            n += 10;
+        \\        } else {
+        \\            return error.Absent;
+        \\        }
+        \\        break;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    const T = struct { other: u8 };
+        \\    const n = first(T, true) catch return 2;
+        \\    _ = first(T, false) catch return n + 41;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "fallible type parameters preserve inline record identity" {
     var s = Session.init(gpa);
     defer s.deinit();

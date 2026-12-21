@@ -21,7 +21,7 @@ scratch: Keys,
 cursors: Keys,
 locals: usize,
 has_return: bool,
-switch_return: bool,
+arm_return: bool,
 has_continue: bool,
 local_break: bool,
 outer_break: bool,
@@ -118,7 +118,7 @@ fn summarize(input: Input, updates: Body, bindings: anytype) !LoopWrites {
         .cursors = .{},
         .locals = 0,
         .has_return = false,
-        .switch_return = false,
+        .arm_return = false,
         .has_continue = false,
         .local_break = false,
         .outer_break = false,
@@ -267,14 +267,14 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                     offset += pair[1].bodyLen() orelse 0;
                 }
                 arms.parts = .{ body, &.{} };
-                if (returnsFromArm(p, body)) w.switch_return = true;
+                if (returnsFromArm(p, body)) w.arm_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             }
             // A fused error switch stores its success body separately from
             // both the named error cases and the default error arm.
             inline for (.{ sw.non_err_case, sw.else_case }) |extra| if (extra) |arm| {
                 arms.parts = .{ arm.body, &.{} };
-                if (returnsFromArm(p, arm.body)) w.switch_return = true;
+                if (returnsFromArm(p, arm.body)) w.arm_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             };
         },
@@ -320,6 +320,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             } else {
                 const cond = try p.conditional(inst);
                 arms.parts = .{ cond.yes, cond.no };
+                if (!iteration.simpleIf(p.tree, node, false) and (returnsFromArm(p, cond.yes) or returnsFromArm(p, cond.no))) w.arm_return = true;
             }
             if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
         },
