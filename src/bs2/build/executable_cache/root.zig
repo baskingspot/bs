@@ -10,8 +10,8 @@ const testing = std.testing;
 // Include the emitted code, line tables and discovery records. A small
 // executable using std.process.Init already needs more than one MiB.
 pub const max_size = 8 << 20;
-// One replaceable edit index per invocation, even across racing writers.
-pub const edit_limit = 16 << 10;
+// One replaceable index and specialization per invocation, even across racing writers.
+pub const edit_limit = 64 << 10;
 pub const base_limit = max_size - edit_limit;
 pub const cwd_prefix = @backingInt(std.zig.Server.Message.PathPrefix.cwd) + 1;
 
@@ -86,17 +86,59 @@ pub const Entry = struct {
 
     /// The driver keeps these bytes immutable in its revision arena. A group
     /// hit can return that exact slice, even when the index has changed.
-    pub const Verified = struct { bytes: []const u8, digest: Digest, base: Digest };
+    pub const Verified = struct {
+        original: []const u8,
+        bytes: []const u8,
+        patch: []const u8 = &.{},
+        digest: Digest,
+        base: Digest,
+    };
 
     fn reused(e: Entry, previous: ?Verified) ?Verified {
         const old = previous orelse return null;
-        if (old.bytes.ptr != e.declarations.ptr or old.bytes.len != e.declarations.len) return null;
+        if (old.original.ptr != e.declarations.ptr or old.original.len != e.declarations.len) return null;
         return old;
     }
 
-    pub fn editBase(e: Entry, previous: ?Verified) ?Digest {
-        if (e.inputs.len > edit_limit - header or e.declarations.len == 0) return null;
-        return (e.reused(previous) orelse return null).base;
+    // A specialization changes length fields at the front and inserts or
+    // replaces one run in the middle. Compare whole blocks so the cache
+    // doesn't need to understand the session's declaration format.
+    const block = 1024;
+    const prefix = 32;
+    const metadata = 8 + prefix;
+
+    fn makePatch(e: Entry, arena: std.mem.Allocator, old: Verified, budget: usize) !?[]const u8 {
+        const next = e.declarations;
+        if (next.ptr == old.bytes.ptr and next.len == old.bytes.len) return old.patch;
+        const raw = old.original;
+        const common = @min(raw.len, next.len);
+        if (common < prefix or budget < metadata) return null;
+        var start: usize = prefix;
+        while (start + block <= common and std.mem.eql(u8, raw[start..][0..block], next[start..][0..block])) start += block;
+        var tail: usize = 0;
+        while (tail + block <= common - start and std.mem.eql(u8, raw[raw.len - tail - block ..][0..block], next[next.len - tail - block ..][0..block])) tail += block;
+        const changed = next[start .. next.len - tail];
+        if (changed.len > budget - metadata or metadata + changed.len >= next.len) return null;
+        const patch = try arena.alloc(u8, metadata + changed.len);
+        std.mem.writeInt(u32, patch[0..4], @intCast(start), .little);
+        std.mem.writeInt(u32, patch[4..8], @intCast(tail), .little);
+        @memcpy(patch[8..metadata], next[0..prefix]);
+        @memcpy(patch[metadata..], changed);
+        return patch;
+    }
+
+    pub fn encodeEdit(e: Entry, arena: std.mem.Allocator, previous: ?Verified) !?[]u8 {
+        const old = previous orelse return null;
+        if (e.inputs.len > edit_limit - header or e.declarations.len == 0 or e.declarations.len > remaining(e.inputs)) return null;
+        const budget = edit_limit - header - e.inputs.len;
+        const patch = try e.makePatch(arena, old, budget) orelse return null;
+        if (patch.len > budget) return null;
+        var edit = e;
+        edit.declarations = patch;
+        const index = try edit.encodeIndex(arena, &old.base, null);
+        if (patch.len == 0) return index;
+        const bytes = try std.mem.concat(arena, u8, &.{ index, patch });
+        return bytes;
     }
 
     pub fn encodeIndex(e: Entry, gpa: std.mem.Allocator, path: []const u8, previous: ?Verified) ![]u8 {
@@ -135,19 +177,59 @@ pub const Entry = struct {
         return entry;
     }
 
+    fn editKey(index: *const [header]u8, len: usize) Digest {
+        var hash: Cache.HashHelper = .{};
+        hash.add(index[3 * size ..][0..size].*);
+        hash.add(len);
+        return hash.peekBin();
+    }
+
     /// An edit is keyed by the checked base checksum instead of the path.
     /// A late writer for a different base can at worst lose an image hit.
-    pub fn decodeEdit(base: *const [header]u8, bytes: []const u8, payload_len: usize) ?Entry {
+    pub fn decodeEdit(base: *const [header]u8, bytes: []const u8, payload_len: usize) ?Edit {
         if (bytes.len < header or bytes.len > edit_limit) return null;
-        if (!std.mem.eql(u8, base[4 * size .. 5 * size], bytes[4 * size .. 5 * size])) return null;
-        return decodeIndex(base[3 * size .. 4 * size], bytes, bytes.len + payload_len);
+        const key = editKey(base, payload_len);
+        const entry = decode(&key, bytes) orelse return null;
+        const patch = entry.declarations;
+        var edit: Edit = .{ .entry = entry, .patch = patch, .base = key };
+        edit.entry.declarations = &.{};
+        const limit = remaining(entry.inputs);
+        if (patch.len == 0) return if (payload_len <= limit) edit else null;
+        if (patch.len < metadata) return null;
+        edit.start = std.mem.readInt(u32, patch[0..4], .little);
+        edit.tail = std.mem.readInt(u32, patch[4..8], .little);
+        if (edit.start < prefix or edit.start > payload_len or edit.tail > payload_len - edit.start) return null;
+        if (edit.start + edit.tail + (patch.len - metadata) > limit) return null;
+        return edit;
     }
+
+    pub const Edit = struct {
+        entry: Entry,
+        patch: []const u8,
+        base: Digest,
+        start: usize = 0,
+        tail: usize = 0,
+
+        /// Always splice into the verified original, never a previous edit.
+        pub fn apply(edit: Edit, arena: std.mem.Allocator, old: Verified) !Verified {
+            if (!std.mem.eql(u8, &edit.base, &old.base)) return error.WrongBase;
+            var result = old;
+            result.patch = edit.patch;
+            result.bytes = old.original;
+            if (edit.patch.len == 0) return result;
+            result.bytes = try std.mem.concat(arena, u8, &.{
+                edit.patch[8..metadata], old.original[prefix..edit.start],
+                edit.patch[metadata..],  old.original[old.original.len - edit.tail ..],
+            });
+            return result;
+        }
+    };
 
     /// Use the same header checked by decodeIndex, never a reopened file.
     pub fn verify(index: *const [header]u8, bytes: []const u8) ?Verified {
         const digest = payloadDigest(bytes);
         if (!std.mem.eql(u8, &digest, index[4 * size .. 5 * size])) return null;
-        return .{ .bytes = bytes, .digest = digest, .base = index[3 * size ..][0..size].* };
+        return .{ .original = bytes, .bytes = bytes, .digest = digest, .base = editKey(index, bytes.len) };
     }
 
     fn decode(path: []const u8, bytes: []const u8) ?Entry {
@@ -221,7 +303,9 @@ test "only the complete verified slice can keep its digest across an edit" {
     entry.output = @splat(4);
     for ([_][]const u8{ old.bytes, old.bytes[0..4], "other", "" }) |bytes| {
         entry.declarations = bytes;
-        try testing.expectEqual(std.mem.eql(u8, bytes, "first"), entry.editBase(old) != null);
+        const edit = try entry.encodeEdit(testing.allocator, old);
+        defer if (edit) |data| testing.allocator.free(data);
+        try testing.expectEqual(std.mem.eql(u8, bytes, "first"), edit != null);
         const next = try entry.encodeIndex(testing.allocator, "key", old);
         defer testing.allocator.free(next);
         const decoded = Entry.decodeIndex("key", next, next.len + bytes.len).?;
@@ -237,7 +321,7 @@ test "a late edit only applies to its own base, even with identical declarations
     const old = Entry.verify(base[0..Entry.header], entry.declarations).?;
     entry.output = @splat(4);
     entry.inputs = "\x01app\x00\x01import";
-    const edit = try entry.encodeIndex(testing.allocator, &entry.editBase(old).?, old);
+    const edit = (try entry.encodeEdit(testing.allocator, old)).?;
     defer testing.allocator.free(edit);
     const other = try entry.encodeIndex(testing.allocator, "path", null);
     defer testing.allocator.free(other);
@@ -249,13 +333,84 @@ test "a late edit only applies to its own base, even with identical declarations
         try testing.expect(Entry.decodeEdit(base[0..Entry.header], edit, 4) == null);
         b.* ^= 1;
     }
-    const decoded = Entry.decodeEdit(base[0..Entry.header], edit, 4).?;
+    const decoded = Entry.decodeEdit(base[0..Entry.header], edit, 4).?.entry;
     try testing.expectEqual(entry.output, decoded.output);
     try testing.expectEqualStrings(entry.inputs, decoded.inputs);
     const paths: [edit_limit - Entry.header + 1]u8 = @splat('x');
     entry.inputs = &paths;
-    try testing.expect(entry.editBase(old) == null);
+    try testing.expect(try entry.encodeEdit(testing.allocator, old) == null);
     entry.inputs = paths[1..];
-    try testing.expect(entry.editBase(old) != null);
+    const full = (try entry.encodeEdit(testing.allocator, old)).?;
+    defer testing.allocator.free(full);
+    try testing.expectEqual(edit_limit, full.len);
     try testing.expectEqual(8 << 20, Entry.remaining(entry.inputs) + Entry.header + entry.inputs.len + edit_limit);
+}
+
+test "partial and full hits replace one edit against the original verified bytes" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const left: [4096]u8 = @splat('a');
+    const right: [4096]u8 = @splat('b');
+    const original = try std.mem.concat(a, u8, &.{ &@as([32]u8, @splat('h')), &left, "old", &right });
+    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .first = @splat(3), .inputs = "\x01app", .declarations = original };
+    const base = (try entry.encodeIndex(a, "path", null))[0..Entry.header];
+    const other = (try entry.encodeIndex(a, "elsewhere", null))[0..Entry.header];
+    const raw = Entry.verify(base, original).?;
+    var previous = raw;
+    for ([_][]const u8{ "longer", "", "new" }, 0..) |middle, i| {
+        entry.output[0] += 1;
+        const expected = try std.mem.concat(a, u8, &.{ &@as([32]u8, @splat('x')), &left, middle, &right });
+        entry.declarations = expected;
+        const bytes = try entry.encodeEdit(a, previous) orelse return error.ExpectedPartialHit;
+        try testing.expect(bytes.len < 512);
+        try testing.expect(Entry.decodeEdit(other, bytes, original.len) == null);
+        const edit = Entry.decodeEdit(base, bytes, original.len).?;
+        try testing.expectError(error.WrongBase, edit.apply(a, Entry.verify(other, original).?));
+        try testing.expectError(error.OutOfMemory, edit.apply(testing.failing_allocator, raw));
+        previous = try edit.apply(a, raw);
+        try testing.expectEqualSlices(u8, expected, previous.bytes);
+        entry.declarations = previous.bytes;
+        entry.output[0] += 1;
+        const full = (try entry.encodeEdit(a, previous)).?;
+        const replay = Entry.decodeEdit(base, full, original.len).?;
+        try testing.expectEqual(entry.output, replay.entry.output);
+        try testing.expectEqualSlices(u8, expected, (try replay.apply(a, raw)).bytes);
+        if (i == 0) for (bytes, 0..) |*b, end| {
+            try testing.expect(Entry.decodeEdit(base, bytes[0..end], original.len) == null);
+            b.* ^= 1;
+            try testing.expect(Entry.decodeEdit(base, bytes, original.len) == null);
+            b.* ^= 1;
+        };
+    }
+    // The watch list and patch share the same allowance, even if a full
+    // hit reuses the patch and only the watch list grows.
+    const paths: [edit_limit]u8 = @splat('a');
+    const room = edit_limit - Entry.header - previous.patch.len;
+    entry.inputs = paths[0..room];
+    try testing.expectEqual(edit_limit, (try entry.encodeEdit(a, previous)).?.len);
+    entry.inputs = paths[0 .. room + 1];
+    try testing.expect(try entry.encodeEdit(a, previous) == null);
+    entry.inputs = "\x01app";
+    entry.declarations = try std.mem.concat(a, u8, &.{ &paths, original });
+    try testing.expect(try entry.encodeEdit(a, previous) == null);
+}
+
+test "even a checksummed edit cannot copy outside its base" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const raw: [100]u8 = @splat(0);
+    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .first = @splat(3), .inputs = "\x01app", .declarations = &raw };
+    const base = (try entry.encodeIndex(a, "path", null))[0..Entry.header];
+    const old = Entry.verify(base, &raw).?;
+    var patch: [Entry.metadata]u8 = @splat(0);
+    entry.declarations = &patch;
+    for ([_][2]u32{ .{ 31, 0 }, .{ 101, 0 }, .{ 40, 61 }, .{ 32, 0xffffffff } }) |bounds| {
+        std.mem.writeInt(u32, patch[0..4], bounds[0], .little);
+        std.mem.writeInt(u32, patch[4..8], bounds[1], .little);
+        const index = try entry.encodeIndex(a, &old.base, null);
+        const bytes = try std.mem.concat(a, u8, &.{ index, &patch });
+        try testing.expect(Entry.decodeEdit(base, bytes, raw.len) == null);
+    }
 }

@@ -746,10 +746,13 @@ const Host = struct {
         if (try file.readPositionalAll(io, inputs, header.len) != inputs.len) return null;
         const base = Entry.decodeIndex(path, index, total) orelse return null;
         const edit = h.readEdit(r.arena, path, &header, total - end) catch null;
-        const entry = edit orelse base;
+        const entry = if (edit) |updated| updated.entry else base;
         var hit = false;
         defer if (!hit and end < total) {
             r.restored = h.readDeclarations(r.arena, file, &header, end, total) catch null;
+            if (r.restored) |old| if (edit) |updated| {
+                r.restored = updated.apply(r.arena, old) catch old;
+            };
             r.declarations = if (r.restored) |old| old.bytes else &.{};
             if (r.declarations.len != 0) r.previous_inputs = entry.inputs;
         };
@@ -770,7 +773,7 @@ const Host = struct {
         return null;
     }
 
-    fn readEdit(h: Host, arena: Allocator, path: []const u8, header: *const [executable_cache.Entry.header]u8, payload_len: usize) !?executable_cache.Entry {
+    fn readEdit(h: Host, arena: Allocator, path: []const u8, header: *const [executable_cache.Entry.header]u8, payload_len: usize) !?executable_cache.Entry.Edit {
         const io = h.process.io;
         const name = try arena.print("{s}.edit", .{path});
         const stat = try Dir.cwd().statFile(io, name, .{ .follow_symlinks = false });
@@ -815,9 +818,8 @@ const Host = struct {
             .inputs = r.inputs.items,
             .declarations = r.declarations,
         };
-        if (entry.editBase(r.restored)) |base| {
-            const index = try entry.encodeIndex(r.arena, &base, r.restored);
-            return publish(h.process.io, try r.arena.print("{s}.edit", .{path}), &.{index}, .cache, .Obj);
+        if (try entry.encodeEdit(r.arena, r.restored)) |edit| {
+            return publish(h.process.io, try r.arena.print("{s}.edit", .{path}), &.{edit}, .cache, .Obj);
         }
         const index = try entry.encodeIndex(r.arena, path, r.restored);
         try publish(h.process.io, path, &.{ index, entry.declarations }, .cache, .Obj);
@@ -1190,7 +1192,7 @@ test "direct hits verify the selected library and return only the original bytes
     try revision.analyze(host, &session, command);
     const image = try revision.emit(&session);
     defer testing.allocator.free(image);
-    revision.declarations = "saved declarations";
+    revision.declarations = &@as([8192]u8, @splat('d'));
     host.storeDirect(&revision, &command.run, manifest, image);
 
     var fresh: Revision = .init(arena, root);
@@ -1231,12 +1233,18 @@ test "direct hits verify the selected library and return only the original bytes
     fresh.input_hash.?.addBytes(root);
     executable_cache.hashContent(&fresh.input_hash.?, edited);
     fresh.first_input = fresh.input_hash.?.peekBin();
+    const specialized = try std.mem.concat(arena, u8, &.{ fresh.declarations[0..4096], "recent", fresh.declarations[4096..] });
+    fresh.declarations = specialized;
     host.storeDirect(&fresh, &command.run, manifest, "edited image");
     try testing.expectEqual(before.inode, (try tmp.dir.statFile(io, "manifest", .{})).inode);
     fresh = .init(arena, root);
     const changed = try host.reuse(&fresh, &command.run, manifest) orelse return error.ExpectedHit;
     defer testing.allocator.free(changed.image);
     try testing.expectEqualStrings("edited image", changed.image);
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = edited ++ "\n" });
+    fresh = .init(arena, root);
+    try testing.expect(try host.reuse(&fresh, &command.run, manifest) == null);
+    try testing.expectEqualStrings(specialized, fresh.declarations);
     try tmp.dir.writeFile(io, .{ .sub_path = "manifest.edit", .data = "partial" });
     fresh = .init(arena, root);
     try testing.expect(try host.reuse(&fresh, &command.run, manifest) == null);
