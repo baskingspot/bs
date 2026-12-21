@@ -96352,6 +96352,11 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         }
         if (try f.field.loadFunction(s, f.file, ptr.ptr, f.offset, ptr.writable, i.toRef())) |value| return value;
         if (f.value == .void_value) return if (ptr.optional) error.TypeMismatch else .void_value;
+        if (f.value == .context) {
+            if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
+            const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
+            return recordBorrow(.{ .incomplete = null }, addr, f.value.context, ptr.local);
+        }
         if (f.value == .record_pointer) return s.loadRecordLink(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .many) return s.loadCursor(i.toRef(), &.manyField(try s.fieldPtr(ptr.ptr, f.offset), f.value.many, ptr.local));
         if (f.value == .optional_single and f.value.optional_single.passing.isMany()) return s.loadOptionalSingle(.{

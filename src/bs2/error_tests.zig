@@ -64,7 +64,6 @@ test "a borrowed callback table writes a qualified optional error into the calle
         \\}
     ;
     const table =
-        \\pub const Error = error{ First, Bad };
         \\const Item = @import("item.zig");
         \\ptr: *anyopaque,
         \\call: *const fn (*anyopaque, *?Error, Item) void,
@@ -75,11 +74,13 @@ test "a borrowed callback table writes a qualified optional error into the calle
         \\    return 0;
         \\}
     ;
-    try tests.checkFiles(&s, &.{
-        .{ .path = "root.zig", .bytes = root },
-        .{ .path = "table.zig", .bytes = table },
-        .{ .path = "item.zig", .bytes = "x: u8," },
-    }, "start", 42);
+    inline for (.{ "error{ First, Bad }", "error{ First, Bad } || @import(\"item.zig\").Error" }) |set| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "table.zig", .bytes = "pub const Error = " ++ set ++ ";" ++ table },
+            .{ .path = "item.zig", .bytes = "x: u8, pub const Error = error{OutOfMemory};" },
+        }, "start", 42);
+    }
     try testing.expectError(error.TypeMismatch, s.begin(
         \\fn write(out: *?error{Bad}) void { out.* = error.Bad; }
         \\export fn start() u8 { var err: ?error{Other} = null; write(&err); return 0; }
