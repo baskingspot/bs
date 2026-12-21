@@ -1382,6 +1382,27 @@ test "nested write follows a pointer in a shallow record" {
     , "start", 42);
 }
 
+test "reflected optional fields preserve a nested record's identity across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const R = struct {\n    g: ?";
+    const tail =
+        \\,
+        \\    const Other = struct { inner: Inner, const Inner = struct { a: u8 }; };
+        \\    const Nested = struct { inner: Inner, const Inner = struct { a: u8 }; };
+        \\};
+        \\export fn start() u8 {
+        \\    const F = @typeInfo(R).@"struct".field_types[0];
+        \\    const Child = @typeInfo(F).optional.child;
+        \\    return if (Child == R.Nested) 41 else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Nested" ++ tail, "start", 41);
+    try testing.expectError(error.Lowering, s.begin(head ++ "Missing" ++ tail, "start"));
+    try testing.expectEqual(9, s.diagnostic.?.location.column);
+    try tests.checkSource(&s, head ++ "Other" ++ tail, "start", 0);
+}
+
 test "reflected dispatch receives optional and defaulted slice fields" {
     var s = Session.init(gpa);
     defer s.deinit();

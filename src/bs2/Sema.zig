@@ -11558,11 +11558,13 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
         local.* = .{ .optional_pointer_type = slice };
         return .{ .resolved = local };
     }
-    if (ref.toIndex()) |i| if (p.tag(i) == .array_type) {
-        const array = try p.arrayType(ref);
-        if (try s.nominalType(def.file, try p.typeOperand(array.elem_type), walk)) |t| {
+    if (ref.toIndex()) |i| if (p.tag(i) == .array_type or p.tag(i) == .optional_type) {
+        const array = if (p.tag(i) == .array_type) try p.arrayType(ref) else null;
+        const child = if (array) |a| a.elem_type else p.data(i).un_node.operand;
+        if (try s.nominalType(def.file, try p.typeOperand(child), walk)) |t| {
             if (t.structDeclaration()) |d| if (d.schema().captures.len == 0) {
-                const len = std.math.cast(u32, try types.length(array.len, depth + 1)) orelse return error.Overflow;
+                const a = array orelse return .{ .ty = .{ .optional_schema = .{ .file = t.file, .owner = null, .child = t.index.toRef() } } };
+                const len = std.math.cast(u32, try types.length(a.len, depth + 1)) orelse return error.Overflow;
                 return .{ .ty = .{ .record_array = .{ .file = t.file.path, .inst = t.index, .len = len } } };
             };
         }
