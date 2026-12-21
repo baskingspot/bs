@@ -3741,7 +3741,7 @@ test "borrowed slice projections read the live descriptor even with a default" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, head ++ tail, "main", 41);
-    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var buf = [_]u8{result}; r.extra.ptr = &buf;" ++ tail, "main"));
+    try tests.checkSource(&s, head ++ "var buf = [_]u8{ result + 3, result + 10 }; r.extra.ptr = &buf;" ++ tail, "main", 33);
 }
 
 test "loop captures replace records with pointers to iteration locals" {
@@ -3769,9 +3769,9 @@ test "loop captures replace records with pointers to iteration locals" {
     defer s.deinit();
     try tests.checkSource(&s, head ++ tail, "main", 17);
     const local = head ++ "const tmp: u8 = r.n; ";
-    try testing.expectError(error.TypeMismatch, s.begin(local ++ "r.a = &tmp;" ++ tail, "main"));
+    try tests.checkSource(&s, local ++ "r.a = &tmp;" ++ tail, "main", 8);
     try tests.checkSource(&s, local ++ "r.* = .{ .a = &tmp, .n = 1 };" ++ tail, "main", 7);
-    try testing.expectError(error.TypeMismatch, s.begin(local ++ "save(r, &tmp);" ++ tail, "main"));
+    try tests.checkSource(&s, local ++ "save(r, &tmp);" ++ tail, "main", 8);
 }
 
 test "a writable loop capture accepts a record with a fallible tagged field" {
@@ -3805,7 +3805,7 @@ test "a writable loop capture accepts a record with a fallible tagged field" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ loop ++ "34" ++ tail, "start"));
 }
 
-test "borrowed loop captures update scalar fields without exposing descriptor slots" {
+test "writable loop captures update scalar fields and slice descriptors" {
     const head =
         \\const Item = struct { link: ?*const u8, count: usize, bytes: []const u8 };
         \\fn update(items: []
@@ -3833,7 +3833,9 @@ test "borrowed loop captures update scalar fields without exposing descriptor sl
     defer s.deinit();
     try tests.checkSource(&s, head ++ loop ++ store ++ tail, "start", 68);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ loop ++ store ++ tail, "start"));
-    try testing.expectError(error.TypeMismatch, s.begin(head ++ loop ++ "_ = size; item.bytes = \"x\";" ++ tail, "start"));
+    const replace = "_ = size; item.bytes = \"x\"; item.count = item.bytes.len + item.bytes[0];";
+    try tests.checkSource(&s, head ++ loop ++ replace ++ tail, "start", 484);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ loop ++ replace ++ tail, "start"));
     try tests.checkCompileOnly(&s, head ++ loop ++ "var tmp = [_]u32{size}; item.count = @intFromPtr(tmp[0..].ptr);" ++ tail, "start");
 }
 
@@ -4201,6 +4203,40 @@ test "whole initializers through array fields preserve packed state beside point
     try tests.checkSource(&s, put ++ clear, "start", 42);
     try tests.checkSource(&s, put ++ "var local = [_]u8{1}; t.entries[i] = .{ .data = local[0..].ptr" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.compile(head ++ "fn put(t: *const Table, i: usize, n: u6) void {" ++ clear, "start"));
+}
+
+test "record slice element aliases can replace a pointer without changing its old target" {
+    const head =
+        \\const Entry = struct { p: *u8, n: u8 };
+        \\const Other = struct { p: *u8, n: u8 };
+        \\fn edit(rows: []
+    ;
+    const indexed = "Entry, i: usize, replacement: *u8) void { set(&rows[i], replacement); }";
+    const captured = "Entry, i: usize, replacement: *u8) void { for (rows, 0..) |*row, j| { if (i == j) set(row, replacement); } }";
+    const setter = "fn set(row: *";
+    const tail =
+        \\, replacement: *u8) void {
+        \\    row.p = replacement;
+        \\    row.n += 3;
+        \\    row.p.* += 7;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: u8 = 2;
+        \\    var b: u8 = 11;
+        \\    var rows = [_]Entry{ .{ .p = &a, .n = 4 }, .{ .p = &a, .n = 15 } };
+        \\    edit(&rows, 1, &b);
+        \\    if (rows[0].p != &a or rows[1].p != &b or rows[0].n != 4 or a != 2) return 1;
+        \\    return rows[1].n + b;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ indexed, captured }) |edit| {
+        try tests.checkSource(&s, head ++ edit ++ setter ++ "align(8) Entry" ++ tail, "start", 36);
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ edit ++ setter ++ "Entry" ++ tail, "start"));
+        inline for (.{ "Other", "align(16) Entry" }) |ty|
+            try testing.expectError(error.TypeMismatch, s.begin(head ++ edit ++ setter ++ ty ++ tail, "start"));
+    }
 }
 
 test "borrowed record slices preserve pointer identity across whole element copies" {

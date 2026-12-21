@@ -2036,9 +2036,6 @@ const Local = union(enum) {
     overflow: struct { wrapped: union(enum) { scalar: Typed, wide: Wide, words: IntegerSlot }, flag: ir.Ref },
     mutable_overflow: [2]Pointer,
     record: RecordValue,
-    // A loop can update scalars or reinitialize the whole record without
-    // exposing the caller's descriptor slots.
-    record_reader: struct { record: RecordValue, writable: bool },
     cast_record: CastRecord,
     // A cast across an auto layout can name a field, but cannot read it.
     symbolic_field: struct { base: ir.Ref, ty: *const Program.Record, index: usize },
@@ -38091,21 +38088,6 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                 // is coerced. The field offset can precede trailing padding.
                 return try s.recordField(view.borrow(), member, field.lhs, base);
             }
-            if (obj == .record_reader) {
-                // AstGen addresses the intermediate field in r.slice.ptr and
-                // r.slice.len. Load the descriptor, never expose its slot.
-                const r = obj.record_reader.record;
-                const index = try r.ty.fieldIndex(name);
-                var member = r.ty.fields[index];
-                if (member.ty == .layout_only and r.ty.factory == null) {
-                    // A default can hide the declared slice in a shallow layout.
-                    const f = try PointerLayout.recordMember(s, r.ty, index);
-                    if (f.underaligned or f.value != .slice or f.value.slice.writable or f.value.slice.elem != .scalar) return null;
-                    member.ty = f.value;
-                }
-                if (member.ty != .slice and member.ty != .descriptor_ptr) return null;
-                return try s.recordField(r, member, field.lhs, base);
-            }
             if (obj == .record) {
                 const ty = obj.record.ty;
                 const index = try ty.fieldIndex(name);
@@ -40607,7 +40589,7 @@ const ElementAddress = union(enum) {
 };
 
 // A store can use an unaligned address. A *T borrow promises natural alignment.
-const ElementUse = enum { store, field_store, borrow, return_address, init_record, switch_capture };
+const ElementUse = enum { store, field_store, borrow, init_record, switch_capture };
 
 fn unionElement(s: *Sema, array: @FieldType(Local, "union_array"), ref: Inst.Ref, depth: u32) !UnionSlot {
     const index = try s.coerce(try s.expression(ref, depth + 1, usize_type), usize_type);
@@ -40685,7 +40667,6 @@ fn volatileElement(s: *Sema, addr: @FieldType(Local, "qualified_address"), rhs: 
 fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purpose: ElementUse) !ElementAddress {
     const use: ElementUse = switch (purpose) {
         .field_store => .store,
-        .return_address => .borrow,
         else => purpose,
     };
     if (use == .store) if (try s.recordProjection(target.lhs)) |proj| {
@@ -40904,27 +40885,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
             };
             return .{ .record = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.record, .borrow = .writable } };
         }
-        const address = try s.recordElementAddress(seq, target.lhs, index) orelse {
-            // A store can check the incoming borrows at the write site.
-            // A writable alias could replace a pointer field elsewhere.
-            if (base == .sequence and !seq.array) {
-                const writable = writableElement(seq, target.lhs);
-                if (underaligned(seq.elem, seq.alignment) or (use == .store and !writable)) return error.TypeMismatch;
-                // A direct return gives the caller its own storage back,
-                // without creating a writable alias in this frame.
-                if (use == .store or (use == .borrow and !writable) or purpose == .return_address)
-                    return .{ .field = .{ .ptr = try s.elementPtr(seq, index), .elem = seq.elem, .writable = writable, .local = false } };
-            }
-            // Taking the address of a named array field's element does not
-            // copy any of its pointer fields. Keep the pointee nominal.
-            if (use != .borrow or !seq.array or s.file.program.tag(target.lhs.toIndex() orelse return error.UnsupportedBody) != .field_ptr) return error.UnsupportedBody;
-            const record = seq.elem.record;
-            const file = s.files.by_path.get(record.file) orelse return error.UnsupportedBody;
-            const id = &file.program.zir.instructions.items(.data)[@backingInt(record.inst)];
-            var view = seq;
-            view.elem = .{ .incomplete = id };
-            return .{ .field = try s.incompleteElementAddress(view, target.lhs, index) };
-        };
+        const address = try s.recordElementAddress(seq, target.lhs, index);
         if (use == .borrow) return .{ .field = address };
         if (!address.writable) return error.TypeMismatch;
         return .{ .record = .{
@@ -52273,10 +52234,7 @@ fn descriptorElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !De
     };
 }
 
-fn recordElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !?FieldAddress {
-    // Scalar and opaque pointer borrows still need their own lifetime proof.
-    // Slice descriptors are checked at the call that can retain them.
-    if (!seq.local_storage and (seq.elem.record.hasBorrow(.scalar_pointer) or seq.elem.record.hasBorrow(.record_address) or seq.elem.record.hasBorrow(.context))) return null;
+fn recordElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !FieldAddress {
     var address: FieldAddress = .{
         .elem = seq.elem,
         .ptr = try s.elementPtr(seq, index),
@@ -55001,13 +54959,8 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             return (try s.incompleteElementAddress(seq, lhs, start)).value();
         if (seq.elem == .wide_optional and op == .elem_ptr_node)
             return (try s.optionalElementAddress(seq, lhs, start)).value();
-        if (seq.elem == .record and (!seq.array or seq.elem.record.kind != .tuple) and op == .elem_ptr_node) {
-            if (try s.recordElementAddress(seq, lhs, start)) |address| return address.value();
-            // A field load may read a caller's pointer without exposing a
-            // writable alias to the slot that holds it.
-            if (seq.array or underaligned(seq.elem, seq.alignment)) return error.UnsupportedBody;
-            return .{ .record = .{ .ptr = try s.elementPtr(seq, start), .ty = seq.elem.record, .borrow = .read_only } };
-        }
+        if (seq.elem == .record and (!seq.array or seq.elem.record.kind != .tuple) and op == .elem_ptr_node)
+            return (try s.recordElementAddress(seq, lhs, start)).value();
         if (seq.elem == .packed_record and op == .elem_ptr_node) return .{ .packed_ptr = try s.packedElement(seq, lhs, start) };
         if (seq.elem == .union_storage and seq.elem.union_storage.ordinary_file != null and op == .elem_ptr_node) {
             var slot = try s.sequenceUnionSlot(seq);
@@ -63280,13 +63233,6 @@ fn writableAggregate(s: *Sema, ref: Inst.Ref, use: ElementUse) !?Local {
             if (view.child != .record or !view.child.record.scalarFields()) return error.UnsupportedBody;
             return .{ .record = view.borrow() };
         }
-        if (use == .init_record and value == .record_reader) {
-            const capture = value.record_reader;
-            if (!capture.writable) return error.TypeMismatch;
-            var dest = capture.record;
-            dest.borrow = .writable;
-            return .{ .record = dest };
-        }
         if (value != .record) return null;
         if (value.record.borrow != .writable) return error.TypeMismatch;
         return value;
@@ -64125,16 +64071,6 @@ fn storeCapturedUnion(s: *Sema, ptr: ir.Ref, tagged: *const Program.Record.Tagge
 
 fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (try s.assignOptionalRecordElement(store.lhs, store.rhs, null)) return;
-    if (s.localProjection(store.lhs)) |proj| if (proj.obj == .record_reader) {
-        const capture = proj.obj.record_reader;
-        const r = capture.record;
-        const field = r.ty.fields[try r.ty.fieldIndex(proj.name)];
-        if (!capture.writable or field.fixed or field.ty != .scalar) return error.TypeMismatch;
-        const scalar = field.ty.scalar;
-        if (scalar != .integer and scalar != .boolean and scalar != .float) return error.TypeMismatch;
-        if (underaligned(.{ .scalar = scalar }, field.alignment)) return error.TypeMismatch;
-        return s.storeScalar(r.ptr, field.offset, scalar, store.rhs, 0);
-    };
     if (s.sliceDestination(store.lhs)) |addr| return addr.store(s, store.rhs);
     if (try s.packedTarget(store.lhs, 0)) |dest| return dest.store(s, store.rhs, null);
     if (s.pointerLocal(store.lhs)) |dest| if (dest == .error_union_address) {
@@ -69038,14 +68974,7 @@ const ForInputs = struct {
                         if (seq.elem == .incomplete) break :blk (try s.incompleteElementAddress(seq, item.borrow, index)).value();
                         if (seq.elem == .enumeration) break :blk .{ .enum_slot = try s.enumElement(seq, item.borrow, index) };
                         if (seq.elem == .packed_record) break :blk .{ .packed_ptr = try s.packedElement(seq, item.borrow, index) };
-                        if (seq.elem == .record) {
-                            if (try s.recordElementAddress(seq, item.borrow, index)) |address| break :blk address.value();
-                            if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
-                            break :blk .{ .record_reader = .{
-                                .record = .{ .ty = seq.elem.record, .ptr = try s.elementPtr(seq, index), .borrow = .read_only },
-                                .writable = writableElement(seq, item.borrow),
-                            } };
-                        }
+                        if (seq.elem == .record) break :blk (try s.recordElementAddress(seq, item.borrow, index)).value();
                         if (seq.elem == .slice) {
                             if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
                             break :blk .{ .descriptor = try s.descriptorElement(seq, item.borrow, index) };
@@ -74899,7 +74828,7 @@ fn returnConverted(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.No
         const ty = if (result == .optional_single) result.optional_single else result.error_optional_single.payload;
         const ptr = ptr: {
             if (ty.child == .record and ty.passing.isSingle() and !ty.tagged() and !s.locals.contains(ref)) if (s.elementTarget(ref)) |target| {
-                const addr = try s.checkedElement(ref, target, depth, .return_address);
+                const addr = try s.checkedElement(ref, target, depth, .borrow);
                 if (addr != .field) return error.TypeMismatch;
                 break :ptr try s.coerceOptionalPointer(ty, addr.field.value(), false);
             };
@@ -83849,26 +83778,6 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         try checkAlignment(.{ .record = record }, value.record.field_alignment, alignment);
         return .{ .ptr = value.record.ptr, .local = true };
     };
-    // A record_reader is a capture from nonlocal storage. Lend a const
-    // address of the embedded union without exposing the record's other
-    // pointer fields or taking a snapshot of the active payload.
-    if (!writable and elem == .incomplete and elem.incomplete != null and p.tag(address) == .field_ptr) {
-        if (s.localProjection(arg)) |proj| if (proj.obj == .record_reader) {
-            const r = proj.obj.record_reader.record;
-            if (r.ty.factory != null or r.ty.reified != null) return error.TypeMismatch;
-            const index = try r.ty.fieldIndex(proj.name);
-            const field = try PointerLayout.recordMember(s, r.ty, index);
-            const u = field.tagged_union orelse return error.TypeMismatch;
-            if (field.raw.fixed or field.underaligned or (field.value != .tagged and field.value != .layout_only)) return error.TypeMismatch;
-            const ty = try s.namedUnion(u.file, u.owner);
-            return s.incompleteRecordAddress(.{
-                .ptr = try s.fieldPtr(r.ptr, r.ty.fields[index].offset),
-                .identity = ty.identity(),
-                .writable = false,
-                .local = false,
-            }, elem, writable, optional, alignment);
-        };
-    }
     const projected = switch (p.tag(address)) {
         .elem_ptr => if (s.locals.get(arg)) |v| v == .incomplete_pointer and v.incomplete_pointer.union_slot != null else false,
         .elem_ptr_node => true,
@@ -95785,7 +95694,6 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     }
     return switch (obj) {
         .record => |r| s.recordMember(r, name, lhs, i.toRef()),
-        .record_reader => |r| s.recordMember(r.record, name, lhs, i.toRef()),
         else => {
             try s.checkSliceMember(i, obj, name);
             return error.UnsupportedExpression;
