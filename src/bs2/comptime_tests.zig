@@ -1497,6 +1497,28 @@ test "a file constant rebinds its factory receiver after comptime initialization
     , "start", 42);
 }
 
+test "a file initializer preserves a factory local result's captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime T: type) type { return struct { n: u8, const Tag = T; }; }
+        \\fn Builder(comptime T: type) type {
+        \\    const Payload = Box(T);
+        \\    const Result = struct {
+        \\        payload: Payload,
+        \\        fn add(self: @This(), other: @This()) u8 { return self.payload.n + other.payload.n; }
+        \\    };
+        \\    return struct {
+        \\        fn make(comptime n: u8) Result { return Result{ .payload = Payload{ .n = n } }; }
+        \\    };
+        \\}
+        \\const a = Builder(u8).make(17);
+    ;
+    const tail = "export fn start() u8 { return a.add(b); }";
+    try tests.checkSource(&s, head ++ "const b = Builder(u8).make(25);" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const b = Builder(i8).make(25);" ++ tail, "start"));
+}
+
 test "a file receiver forwards a nested comptime record and its array snapshots" {
     var s = Session.init(gpa);
     defer s.deinit();

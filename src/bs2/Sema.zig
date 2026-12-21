@@ -5872,6 +5872,42 @@ fn factoryRecordAt(s: *Sema, file: *const Files.File, index: usize, reached: *st
     };
 }
 
+// A local result can capture another specialized type. Keep its identity,
+// but rebuild both layouts without pointers into the initializer graph.
+fn cloneResultFactory(s: *Sema, f: *const Program.Factory, depth: u32) anyerror!*Program.Factory {
+    if (depth >= 16) return error.DepthExceeded;
+    if (f.parent != null or f.field_scope != null or f.pointee != null or f.optional_element != null or f.scratch_receiver) return error.UnsupportedSignature;
+    var origin = f.origin;
+    if (origin == .local) {
+        if (origin.local.enclosing != null or origin.local.signature_slot != null) return error.UnsupportedSignature;
+        origin.local.prefix = try s.symbols.dupe(u8, origin.local.prefix);
+    }
+    const args = try s.symbols.alloc(Program.Argument, f.args.len);
+    for (f.args, args) |*arg, *dest| switch (arg.*) {
+        .inline_enum => |e| {
+            const p = &e.key.file.program;
+            if (e.key.capture != null or p.tag(e.key.index) != .extended or p.data(e.key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+            dest.* = .{ .inline_enum = try s.fileEnum(e.key.file, e.key.index, null) };
+        },
+        .factory_type => |scope| {
+            if (scope.factory_parent != null or scope.element_owner != null or scope.local_record != null) return error.UnsupportedSignature;
+            const nested = try s.cloneResultFactory(scope.factory orelse return error.UnsupportedSignature, depth + 1);
+            const owned = try s.symbols.create(Program.Enclosing);
+            owned.* = scope.*;
+            owned.prefix = try s.symbols.dupe(u8, scope.prefix);
+            owned.factory = nested;
+            dest.* = .{ .factory_type = owned };
+        },
+        else => dest.* = (try Program.Argument.clone(s.symbols, arg[0..1]))[0],
+    };
+    const factory = try s.symbols.create(Program.Factory);
+    factory.* = .init(origin, f.owner, try s.symbols.dupe(Inst.Index, f.params), args);
+    factory.scope = f.scope;
+    factory.nominal = f.nominal;
+    factory.selected = f.selected;
+    return factory;
+}
+
 pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Comptime.Initializer, outputs: *Comptime.Outputs) !ir.Function {
     const p = &s.file.program;
     const expected = initializer.ty;
@@ -5939,25 +5975,17 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
         var rec = result.record;
         // The factory's layout belongs to this graph even for a file initializer.
         if (ty.factory) |f| layout: {
-            if (f.origin != .file or f.parent != null) return error.UnsupportedSignature;
+            if (f.parent != null or (initializer.local and f.origin != .file)) return error.UnsupportedSignature;
             const file = s.files.by_path.get(ty.file) orelse return error.UnsupportedSignature;
-            const params = try parent.symbols.dupe(Inst.Index, f.params);
-            const scope = if (!initializer.local and borrowsEnum(f.args)) borrowed: {
-                const args = try parent.symbols.alloc(Program.Argument, f.args.len);
-                for (f.args, args) |*arg, *dest| {
-                    if (arg.* != .inline_enum) {
-                        dest.* = (try Program.Argument.clone(parent.symbols, arg[0..1]))[0];
-                        continue;
-                    }
-                    const e = arg.inline_enum;
-                    const p_enum = &e.key.file.program;
-                    if (e.key.capture != null or p_enum.tag(e.key.index) != .extended or p_enum.data(e.key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
-                    dest.* = .{ .inline_enum = try parent.fileEnum(e.key.file, e.key.index, null) };
-                }
-                const factory = try parent.symbols.create(Program.Factory);
-                factory.* = .init(f.origin, f.owner, params, args);
+            const scope: Program.Enclosing = if (f.origin == .local) local: {
+                const factory = try parent.cloneResultFactory(f, 0);
+                const origin = factory.origin.local;
+                break :local .{ .source = origin.source, .prefix = origin.prefix, .owner = f.owner, .factory = factory, .factory_file = file };
+            } else if (!initializer.local and borrowsEnum(f.args)) borrowed: {
+                const factory = try parent.cloneResultFactory(f, 0);
                 break :borrowed (try parent.borrowedMethod(file, factory, value)).factory.*;
             } else cloned: {
+                const params = try parent.symbols.dupe(Inst.Index, f.params);
                 const args = Program.Argument.clone(parent.symbols, f.args) catch |err| {
                     // Type-valued options cannot be cloned out of the graph.
                     // Rebind the imported alias only if it names the payload.
