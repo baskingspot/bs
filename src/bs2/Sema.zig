@@ -29611,23 +29611,30 @@ fn capturedContainerIn(s: *Sema, owner: Inst.Index, name: []const u8) !Inst.Inde
 
 // A selected branch can still carry AstGen's coercion to type.
 fn selectedTypeOperand(s: *Sema, file: *const Files.File, operand: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) !Inst.Ref {
+    return (try s.selectedTypeArm(file, .{ .operand = operand, .body = &.{} }, walk, depth, baseline)).operand;
+}
+
+fn selectedTypeArm(s: *Sema, file: *const Files.File, initial: LayoutQuery.SelectedArm, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) !LayoutQuery.SelectedArm {
     const p = &file.program;
-    var ref = operand;
+    var arm = initial;
     var level = depth;
-    while (ref.toIndex()) |idx| : (level += 1) {
+    while (arm.operand.toIndex()) |idx| : (level += 1) {
         if (level >= 64) return error.ExpressionTooDeep;
-        ref = switch (p.tag(idx)) {
-            .block => try s.selectedScalar(file, idx, walk, level, baseline),
-            .switch_block => try p.scalarBody(try p.targetArm(s.files.platform(), idx)),
-            .as_node => blk: {
+        switch (p.tag(idx)) {
+            .block => arm = try s.selectScalarArm(file, idx, walk, level, baseline, null),
+            .switch_block => {
+                arm.body = try p.targetArm(s.files.platform(), idx);
+                arm.operand = try p.scalarBody(arm.body);
+            },
+            .as_node => {
                 const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
                 if (cast.dest_type != .type_type) return error.TypeMismatch;
-                break :blk cast.operand;
+                arm.operand = cast.operand;
             },
             else => break,
-        };
+        }
     }
-    return ref;
+    return arm;
 }
 
 // Resolve simple sibling and file aliases without building an aggregate
@@ -66968,7 +66975,12 @@ const PointerLayout = struct {
             } else if (tag != .struct_init and tag != .struct_init_empty_result and tag != .field_call) return null;
             break :blk .{ argument, ref.toIndex().? };
         } else if (c.data.flags.args_len >= 2) null else return null;
-        const end = if (output == .member and body.len >= 6 and p.tag(body[body.len - 2]) == .field_ptr_load) body.len - 2 else body.len;
+        var end = body.len;
+        if (output == .member and end >= 6 and p.tag(body[end - 2]) == .field_ptr_load) end -= 2;
+        if (end >= 5 and p.tag(body[end - 2]) == .as_node) {
+            const cast = p.zir.extraData(Inst.As, p.data(body[end - 2]).pl_node.payload_index).data;
+            if (cast.dest_type == .type_type and cast.operand == i.toRef()) end -= 1;
+        }
         if (end < 4 or body[end - 2] != i or p.tag(body[end - 3]) != .dbg_stmt or
             c.data.flags.packed_modifier != 0 or c.data.flags.ensure_result_used) return error.UnsupportedSignature;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -67509,7 +67521,7 @@ const PointerLayout = struct {
 
     // Evaluate the selector, not the selected type. A named arm must still
     // go through storage in the declaring file, including on replay.
-    fn fieldType(q: *LayoutQuery, f: aggregate.Field, depth: u32) !Inst.Ref {
+    fn fieldType(q: *LayoutQuery, f: *aggregate.Field, depth: u32) !Inst.Ref {
         const p = &q.file.program;
         const root = f.ty.toIndex() orelse return f.ty;
         if (p.tag(root) == .typeof_builtin) {
@@ -67541,11 +67553,15 @@ const PointerLayout = struct {
         }
         if (p.tag(root) != .block and p.tag(root) != .switch_block) return f.ty;
         const ctx = q.scalar.?;
-        var operand = try p.scalarBody(f.type_body);
+        var body = f.type_body;
         if (p.tag(root) == .switch_block) if (try unionArm(q.*, root, depth)) |arm| {
-            operand = try p.scalarBody(arm);
+            body = arm;
         };
-        return q.sema.selectedTypeOperand(q.file, operand, ctx.walk, depth, ctx.baseline);
+        const selected = try q.sema.selectedTypeArm(q.file, .{ .body = body, .operand = try p.scalarBody(body) }, ctx.walk, depth, ctx.baseline);
+        if (selected.operand.toIndex()) |i| if (p.tag(i) == .field_call) {
+            f.type_body = selected.body;
+        };
+        return selected.operand;
     }
 
     fn externPacked(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, field: ?*Field, depth: u32) !Layout {
@@ -67784,7 +67800,7 @@ const PointerLayout = struct {
                     }
                 };
             };
-            f.ty = try fieldType(&q, f.*, depth);
+            f.ty = try fieldType(&q, f, depth);
             field.* = .{ .raw = f };
             if (f.fixed) {
                 if (order != .auto) return error.UnsupportedDeclaration;

@@ -5,6 +5,24 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a conditional field uses the selected factory call body" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct { value: u32 };
+        \\const Holder = struct { data: if (enabled) lib.Box(Item) else void, flag: u8 };
+        \\export fn start() usize { return @sizeOf(Holder); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const enabled = true;" ++ body },
+        .{ .path = "lib.zig", .bytes = "pub fn Box(comptime T: type) type { return struct { item: T }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[0].bytes = "const enabled = false;" ++ body;
+    try tests.checkFiles(&s, &files, "start", 1);
+}
+
 test "a sibling array literal sets the field dimension without its sentinel" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
