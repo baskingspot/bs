@@ -4230,6 +4230,13 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
             try s.checkCounter(p.storeOperands(i));
             continue;
         }
+        if (p.tag(i) == .store_node) if (tree.fullVarDecl(stmt)) |decl| {
+            const initializer = decl.ast.init_node.unwrap() orelse return error.UnsupportedBody;
+            if (p.data(i).pl_node.src_node.toAbsolute(s.baseline) == initializer and tree.fullFor(initializer) != null) {
+                try s.checkCounter(p.storeOperands(i));
+                continue;
+            }
+        };
         count += 1;
         s.location = p.lines.location(tree.tokenStart(tree.firstToken(stmt))).?;
         if (tree.nodeTag(stmt) == .simple_var_decl or tree.nodeTag(stmt) == .local_var_decl) {
@@ -80795,7 +80802,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, expected: ?Program.Scalar) !Pr
     if (try s.globalBinding(ptr)) |binding| return binding.dependency.kind.global.scalar();
     const alloc = ptr.toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(alloc) == .array_init_elem_ptr or p.tag(alloc) == .struct_init_field_ptr) return expected orelse error.UnsupportedExpression;
-    if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) return error.UnsupportedExpression;
+    if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc_comptime_mut and p.tag(alloc) != .alloc) return error.UnsupportedExpression;
     return s.variableType(try s.boundType(p.data(alloc).un_node.operand));
 }
 

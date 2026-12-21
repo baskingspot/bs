@@ -8,6 +8,38 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime packed parameter supplies bits to a local variable" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u3) { bytes = 2 };
+        \\const Header = packed struct(u32) {
+        \\    kind: Kind, field: u29,
+        \\    inline fn bits(comptime self: Header) u32 {
+        \\        const result = comptime b: {
+        \\            var raw: u32 = @bitCast(self);
+        \\            var buf: [5]u8 = undefined;
+        \\            const len: u3 = for (0..5) |i| {
+        \\                if (raw < 128) {
+        \\                    buf[i] = @intCast(raw);
+        \\                    break i + 1;
+        \\                } else {
+        \\                    buf[i] = 128 | @as(u8, @intCast(raw & 127));
+        \\                }
+        \\                raw >>= 7;
+        \\            } else unreachable;
+        \\            break :b len;
+        \\        };
+        \\        return result;
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    const h: Header = .{ .kind = .bytes, .field = 37 };
+        \\    return h.bits();
+        \\}
+    , "start", 2);
+}
+
 test "packed field widths switch on the factory's captured enum" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
