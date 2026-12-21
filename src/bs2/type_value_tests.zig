@@ -60,6 +60,42 @@ test "type array preserves namespace aliases to an imported struct and its file"
     }, "start", 42);
 }
 
+test "record type parameters expose nested types and re-exported factory instances" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Box = struct {
+        \\    value: u8,
+        \\    pub const Header = struct { pub const size = 2; };
+        \\    pub const Item = @import("item.zig").Item;
+        \\    pub const data = @import("item.zig");
+        \\};
+        \\fn read(comptime T: type) u8 {
+        \\    const H = T.Header;
+        \\    const I = T.Item;
+        \\    const size = T.data.size;
+        \\    if (size != I.size) return 0;
+        \\    return H.size + I.size;
+        \\}
+        \\export fn start() u8 { return read(Box); }
+    ;
+    const make =
+        \\fn Make(comptime n: u8) type {
+        \\    return struct { value: u8, pub const size = n; };
+        \\}
+        \\pub const size = Item.size;
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "item.zig", .bytes = make ++ "pub const Item = Make(40);" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = make ++ "pub const Item = Make(15);";
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[1].bytes = make ++ "const Item = Make(15);";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "pointer parameter preserves an imported factory's array and enum arguments" {
     var s = Session.init(gpa);
     defer s.deinit();

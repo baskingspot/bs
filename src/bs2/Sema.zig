@@ -15522,8 +15522,13 @@ fn nominalDeclaration(file: *const Files.File, owner: NominalType, name: []const
     const decl = target.zir.getDeclaration(member);
     if (owner.file != file and !decl.is_pub) return error.PrivateFunction;
     try target.checkDecl(decl);
+    return nominalBinding(owner, decl);
+}
+
+fn nominalBinding(owner: NominalType, decl: Program.Decl) Files.ScalarDecl {
+    const target = &owner.file.program;
     const root = owner.index == .main_struct_inst;
-    return .{ .file = owner.file, .decl = decl, .index = if (root) target.decls.getIndex(name) else null, .owner = if (root) null else owner.index, .factory = owner.factory };
+    return .{ .file = owner.file, .decl = decl, .index = if (root) target.decls.getIndex(target.zir.nullTerminatedString(decl.name)) else null, .owner = if (root) null else owner.index, .factory = owner.factory };
 }
 
 fn factoryScalar(s: *Sema, file: *const Files.File, factory: *const Program.Factory, decl: Program.Decl, walk: *ScalarWalk, depth: u32) !ScalarValue {
@@ -94689,9 +94694,18 @@ fn scalarMember(s: *Sema, t: NominalType, decl: Program.Decl) !Local {
             return .{ .optional_pointer_type = slice };
         }
     };
-    const value = try s.resolveScalar(.{ .file = t.file, .decl = decl, .index = null, .owner = t.index }, &walk, 0);
+    const value = try s.resolveScalar(nominalBinding(t, decl), &walk, 0);
     try s.visit(walk.reached.items);
     return s.scalarLocal(value);
+}
+
+// A type parameter can expose both types and values through the same alias
+// syntax. Resolve the namespace before interpreting the initializer as data.
+fn memberAlias(s: *Sema, t: NominalType, name: []const u8, decl: Program.Decl) !Local {
+    return s.nestedNamespace(s.file, t, name) catch |err| switch (err) {
+        error.ExpectedNamespace => s.scalarMember(t, decl),
+        else => err,
+    };
 }
 
 fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
@@ -94707,6 +94721,8 @@ fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const ref = try p.result(body);
     if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .field_ptr_load, .decl_val, .import => return s.memberAlias(t, name, decl),
+        .extended => if (t.file != s.file and namespace.containerIndex(&p.zir, ref) != null) return s.nestedNamespace(s.file, t, name),
         .array_type, .array_type_sentinel => return s.scalarMember(t, decl),
         .block => if (decl.type_body == null and p.tree.fullIf(p.data(i).pl_node.src_node.toAbsolute(decl.src_node)) != null) return s.scalarMember(t, decl),
         .abs, .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (decl.type_body == null) return s.scalarMember(t, decl),
@@ -95278,10 +95294,16 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             try s.visit(walk.reached.items);
             return .{ .function = .{ .returned = try s.fileCallback(method) } };
         }
-        if (record.inst != .main_struct_inst) {
-            if (try s.nominalRecordMember(.{ .file = file, .decl = decl, .index = null, .owner = record.inst })) |value| return value;
-        }
-        return s.scalarMember(.{ .file = file, .index = record.inst }, decl);
+        const t: NominalType = .{ .file = file, .index = record.inst };
+        if (decl.value_body) |body| if ((try file.program.result(body)).toIndex()) |ref| switch (file.program.tag(ref)) {
+            .struct_init, .struct_init_empty => if (record.inst != .main_struct_inst) {
+                if (try s.nominalRecordMember(nominalBinding(t, decl))) |value| return value;
+            },
+            .field_ptr_load, .decl_val, .import => return s.memberAlias(t, name, decl),
+            .extended => if (namespace.containerIndex(zir, ref.toRef()) != null) return s.nestedNamespace(s.file, t, name),
+            else => {},
+        };
+        return s.scalarMember(t, decl);
     }
     if (obj == .struct_type and obj.struct_type == .declared) {
         const d = obj.struct_type.declared;
