@@ -28651,6 +28651,9 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
                 if (isUnionFieldType(p, items[0], literal.ty))
                     break :init try s.recordInit(.{ .record = record }, literal.fields, stores, depth + 1);
             }
+            const previous = s.contextual_record;
+            defer s.contextual_record = previous;
+            if (items[0].result_location != .none) s.contextual_record = .{ .target = items[0].result_location, .ty = record };
             break :init .{ .record = try s.recordOperand(operand, record, depth + 1) };
         };
         if (factory != null and payload.record.borrows_local and !owner.runtimeTagged(s)) return error.UnsupportedUnionType;
@@ -46096,9 +46099,14 @@ fn unionInitField(s: *Sema, i: Inst.Index, depth: u32) !struct { ty: *const Unio
 fn isUnionFieldType(p: *const Program, item: aggregate.InitField, ref: Inst.Ref) bool {
     const t = ref.toIndexAllowNone() orelse return false;
     if (p.tag(t) == .struct_init_field_type) return true;
+    return implicitUnionFieldType(p, item.result_location, ref);
+}
+
+fn implicitUnionFieldType(p: *const Program, target: Inst.Ref, ref: Inst.Ref) bool {
     // Only AstGen's implicit field type shares the @unionInit node. An
     // explicit @FieldType must still pass the ordinary record type check.
-    const site = item.result_location.toIndexAllowNone() orelse return false;
+    const site = target.toIndexAllowNone() orelse return false;
+    const t = ref.toIndexAllowNone() orelse return false;
     return p.tag(t) == .field_type_ref and p.tag(site) == .union_init and
         p.data(t).pl_node.src_node == p.data(site).pl_node.src_node;
 }
@@ -46522,7 +46530,7 @@ fn readStructOrRef(s: *Sema, p: *const Program, i: Inst.Index) !aggregate.Struct
 // A literal needs a value layout. Pointer casts to the same sibling can
 // keep their incomplete identity without materializing a local record.
 fn literalElement(s: *Sema, ty: Inst.Ref) !Program.Element {
-    if (s.contextual_record) |ctx| if (ty == ctx.target) return .{ .record = ctx.ty };
+    if (s.contextual_record) |ctx| if (ty == ctx.target or implicitUnionFieldType(&s.file.program, ctx.target, ty)) return .{ .record = ctx.ty };
     return s.recordElement(ty) catch |err| {
         if (err != error.UnsupportedSignature and err != error.ExpectedName) return err;
         const p = &s.file.program;

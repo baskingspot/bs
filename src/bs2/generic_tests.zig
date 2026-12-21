@@ -322,6 +322,23 @@ test "a comptime call reflects the payload captured from an optional type" {
     , "start", 'b');
 }
 
+test "imported generic initializes a conditional anonymous union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Choice = union(enum) { a: void, b: struct { n: u8 = 42 } };
+        \\export fn start() u8 { return @import("lib.zig").read(Choice); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn read(comptime T: type) u8 {
+        \\    const v = @unionInit(T, "b", if (T != void) .{} else {});
+        \\    return v.b.n;
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "optional union type comparison preserves nominal identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
