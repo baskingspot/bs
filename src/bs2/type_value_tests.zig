@@ -14613,6 +14613,30 @@ test "inline pointer captures update distinct reified tuple fields" {
     , "start", 41);
 }
 
+test "reified tuples keep optional slices beside optional integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Fields(comptime T: type) type {
+        \\    var fields: [3]type = undefined;
+        \\    fields[0] = ?u8;
+        \\    fields[1] = ?u8;
+        \\    fields[2] = ?T;
+        \\    return @Tuple(&fields);
+        \\}
+        \\export fn start() u8 {
+        \\    var row: Fields([]const u8) = undefined;
+        \\    row[0] = 2;
+        \\    row[1] = null;
+        \\    row[2] = null;
+        \\    if (row[2] != null) return 1;
+        \\    row[2] = "(";
+        \\    if (row[1] != null) return 3;
+        \\    return row[0].? + row[2].?[0];
+        \\}
+    , "start", 42);
+}
+
 test "inline pointer captures write nested slices into a local tuple" {
     var s = Session.init(gpa);
     defer s.deinit();

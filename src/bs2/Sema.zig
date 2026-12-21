@@ -80722,9 +80722,11 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
                 }
                 return .{ .struct_type = .{ .tuple = .{ .count = schema.len, .fields = schema } } };
             },
-            .reified, .optional_slice => return error.UnsupportedSignature,
-            .slice => |ptr| blk: {
-                const slice = try s.reifiedSliceField(ptr, false);
+            .reified => return error.UnsupportedSignature,
+            .slice, .optional_slice => |ptr| blk: {
+                const optional = slot.? == .optional_slice;
+                const slice = try s.reifiedSliceField(ptr, optional);
+                if (optional) try name.writer.writeByte('?');
                 try name.writer.print("{s};", .{try s.functionSlotName(.{ .reflected_pointer = ptr })});
                 layout.* = .{ .size = 16, .alignment = 8 };
                 break :blk slice;
