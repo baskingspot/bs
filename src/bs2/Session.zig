@@ -1561,15 +1561,18 @@ const Snapshot = struct {
                 evaluation.retry = &queue.initializers;
                 const startup = i == 0 and s.prefix != null and s.output == .implicit and
                     std.mem.eql(u8, file.path, import_path.process_start) and std.mem.eql(u8, key, s.entry.?);
-                if (startup) if (queue.startup.next(&s.files, &s.seed.startup)) |path| {
+                const requests = startup or (library_id != null and caller.instance.len == 0 and
+                    import_path.named(file.path) != null and queue.applications_first);
+                if (requests) if (queue.startup.next(&s.files, library_id, &s.seed.startup)) |path| {
                     s.files.missing = .{ .path = path, .kind = .source };
-                    try queue.startup.record(a, &s.files);
+                    try queue.startup.record(a, &s.files, library_id);
                     queue.retry = i;
                     return s.files.missing.?;
                 };
                 // Startup records its own requests. Library transcripts are
                 // keyed before analysis, so never grow their inputs in place.
-                if (!startup and queue.applications_first and s.prefix != null and library_id == null and
+                if (!startup and (queue.applications_first or (queue.specializing and s.boundary == null)) and
+                    s.prefix != null and library_id == null and
                     queue.buffered.count() == 0 and s.files.overlap == null) if (session.candidates) |batch|
                 {
                     s.files.candidates = .{ .batch = batch, .gpa = session.gpa, .arena = a };
@@ -1582,7 +1585,7 @@ const Snapshot = struct {
                     if (err == error.MissingFile) {
                         // Commit work only at a declaration boundary. Supply
                         // resumes this one without repeating earlier units.
-                        if (startup) try queue.startup.record(a, &s.files);
+                        if (requests) try queue.startup.record(a, &s.files, library_id);
                         queue.initializers.ready = queue.initializers.entries.count();
                         queue.retry = i;
                         return s.files.missing.?;
@@ -2239,7 +2242,8 @@ pub fn wantsCandidates(s: *const Session) bool {
     const d = &s.state.discovering;
     const q = if (d.queue) |*queue| queue else return false;
     const i = q.retry orelse return false;
-    if (!q.applications_first or s.wantsBytes()) return false;
+    if (s.wantsBytes()) return false;
+    if (!q.applications_first) return q.specializing and d.snapshot.boundary == null;
     return i != 0 or d.snapshot.output != .implicit or
         !std.mem.eql(u8, q.work.values()[i].function.decl.file.path, import_path.process_start);
 }

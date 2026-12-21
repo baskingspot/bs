@@ -2734,6 +2734,56 @@ test "disk replay guards named dependencies but ignores edits in sibling modules
     }
 }
 
+test "disk requests stop at a changed named import before a later demand" {
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var modules: paths.Modules = .empty;
+    try modules.put(a, "main", .{ .root = "main.zig", .deps = .empty });
+    try modules.put(a, "api", .{ .root = "mod:api:api.zig", .deps = .empty });
+    try modules.getPtr("main").?.deps.put(a, "api", "api");
+    try modules.put(a, "left", .{ .root = "mod:left:first.zig", .deps = .empty });
+    try modules.put(a, "right", .{ .root = "mod:right:first.zig", .deps = .empty });
+    const api = "pub fn value() u8 { return @import(\"cfg\").n + @import(\"last.zig\").n; }";
+    const root = "export fn start() u8 { return @import(\"api\").value() + ";
+    var saved: []const u8 = &.{};
+    const Step = enum { cold, edit, earlier_error, redirect };
+    for (std.enums.values(Step)) |step| {
+        try modules.getPtr("api").?.deps.put(a, "cfg", if (step == .redirect) "right" else "left");
+        const source = if (step == .cold) root ++ "1; }" else root ++ "2; }";
+        var clean: []const u8 = undefined;
+        for ([_]bool{ false, true }) |disk| {
+            var s = Session.init(gpa);
+            defer s.deinit();
+            _ = try s.request("main.zig", "start");
+            s.setModules(modules);
+            if (disk) s.restoreDeclarations(saved);
+            try testing.expectEqualStrings("mod:api:api.zig", (try s.supplyAndGenerate(source)).?);
+            const before = s.state.discovering.snapshot.seed.startup.len;
+            const first = if (step == .redirect) "mod:right:first.zig" else "mod:left:first.zig";
+            try testing.expectEqualStrings(first, (try s.supplyAndGenerate(api)).?);
+            const after = s.state.discovering.snapshot.seed.startup.len;
+            if (disk and (step == .edit or step == .earlier_error)) try testing.expect(before > after and after != 0);
+            if (step == .earlier_error) {
+                try testing.expectError(error.ComptimeError, s.supplyAndGenerate("pub const n = @compileError(\"first changed\");"));
+                continue;
+            }
+            try testing.expectEqualStrings("mod:api:last.zig", (try s.supplyAndGenerate("pub const n = 10;")).?);
+            if (step == .edit) try testing.expectEqual(0, s.state.discovering.snapshot.seed.startup.len);
+            try testing.expectEqual(null, try s.supplyAndGenerate("pub const n = 30;"));
+            const image = try s.finish();
+            defer gpa.free(image);
+            if (!disk) {
+                clean = try a.dupe(u8, image);
+                continue;
+            }
+            try testing.expectEqualSlices(u8, clean, image);
+            try testing.expectEqual(@as(usize, @intFromBool(step == .edit)), s.committed.?.reused);
+            saved = try s.saveDeclarations(a, 4096);
+        }
+    }
+}
+
 test "prefetched named imports still claim unused files before the next demand" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();

@@ -391,6 +391,7 @@ const Revision = struct {
         const listen = opts.listen != null;
         if (listen) for (opts.c_sources) |source| try r.watch(source.path);
         var slots: Session.SyntaxCache.Slots = .{};
+        var prefetched_prefix = false;
         var batch: Session.Candidates = .{};
         defer session.candidates = null;
         // Supply borrows raw bytes only for the call. Keep storage for the
@@ -413,12 +414,18 @@ const Revision = struct {
                 if (command.checkOnly()) hash.addBytes(bytes) else executable_cache.hashContent(hash, bytes);
                 if (r.first_input == null) r.first_input = hash.peekBin();
             }
-            const slot = if (r.syntax != null and session.wantsPrefixSyntax()) slots.take(name, bytes.len) else null;
-            if (r.previous_inputs.len != 0 and r.syntax != null and r.zig_lib_dir != null and session.wantsCandidates()) {
-                r.syntax.?.prefetch(r, input, slots, &batch) catch {
+            const prefix = r.syntax != null and session.wantsPrefixSyntax();
+            const slot = if (prefix) slots.take(name, bytes.len) else null;
+            // Captured methods can suspend well after the application window.
+            // They use raw inputs, so don't require a prefix syntax cache hit.
+            if (r.previous_inputs.len != 0 and r.syntax != null and r.zig_lib_dir != null and
+                (!prefix or !prefetched_prefix) and session.wantsCandidates())
+            {
+                batch = .{};
+                r.syntax.?.prefetch(r, input, if (prefix) slots else null, &batch) catch {
                     batch.len = 0;
                 };
-                r.previous_inputs = &.{};
+                if (prefix) prefetched_prefix = true else r.previous_inputs = &.{};
                 if (batch.len != 0) session.candidates = &batch;
             }
             const before = batch.consumed;
@@ -914,7 +921,7 @@ const SyntaxStore = struct {
 
     // The old watch list predicts paths only. Read a bounded window of
     // regular files without reserving real syntax slots.
-    fn prefetch(store: *SyntaxStore, r: *Revision, current: []const u8, used: Session.SyntaxCache.Slots, batch: *Session.Candidates) !void {
+    fn prefetch(store: *SyntaxStore, r: *Revision, current: []const u8, used: ?Session.SyntaxCache.Slots, batch: *Session.Candidates) !void {
         var paths = std.mem.splitScalar(u8, r.previous_inputs, 0);
         while (paths.next()) |p| {
             if (std.mem.eql(u8, p[1..], current)) break;
@@ -922,7 +929,8 @@ const SyntaxStore = struct {
         const prefix = try Dir.path.join(r.arena, &.{ r.zig_lib_dir.?, "std/" });
         var slots = used;
         var budget: usize = 1 << 20;
-        for (0..batch.items.len) |_| {
+        const window: usize = if (used == null) 4 else batch.items.len;
+        for (0..window) |_| {
             const input = (paths.next() orelse break)[1..];
             const name = try candidateName(r, prefix, input) orelse continue;
             const stat = Dir.cwd().statFile(store.io, input, .{ .follow_symlinks = false }) catch continue;
@@ -935,7 +943,8 @@ const SyntaxStore = struct {
             buf[n] = 0;
             const item = &batch.items[batch.len];
             item.path = name;
-            if (slots.take(name, n)) |slot| {
+            const predicted = if (slots) |*s| s.take(name, n) else null;
+            if (predicted) |slot| {
                 const path = try r.arena.print("{s}/bs2/syntax/{d}", .{ store.dir, slot.index });
                 const parsed = (store.read(path, source, slot.limit) catch null) orelse continue;
                 const syntax = try r.arena.create(Session.Syntax);
