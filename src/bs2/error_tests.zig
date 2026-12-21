@@ -654,6 +654,27 @@ test "a scoped deferred pointer store rechecks the caller's loan after edits" {
     try tests.checkSource(&s, safe, "start", 1);
 }
 
+test "an expanded loop errdefer cannot publish a local address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\var saved: usize = 0;
+        \\inline fn scan(bytes: []const u8, out: *usize) error{Bad}!void {
+        \\    for (bytes) |c| {
+        \\        errdefer out.* = @intFromPtr(bytes.ptr);
+        \\        if (c == 42) return error.Bad;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    run();
+        \\    return @intFromBool(saved != 0);
+        \\}
+        \\fn run() void {
+    ;
+    try tests.checkSource(&s, source ++ "scan(\"*\", &saved) catch {}; }", "start", 1);
+    try testing.expectError(error.UnsupportedBody, s.compile(source ++ "var buf = [_]u8{42}; scan(&buf, &saved) catch {}; }", "start"));
+}
+
 test "returned catch switch checks a scratch loan inside the expanded call" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1477,6 +1498,37 @@ test "loop return runs errdefer only on the failing iteration" {
         \\    return hits * 100 + a + b + c;
         \\}
     , "start", 118);
+}
+
+test "loop errdefer stores the failing index through a pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn scan(text: []const u8, end: *usize) error{Bad}!void {
+        \\    for (text, 0..) |c, i| {
+        \\        errdefer end.* = i;
+        \\        switch (c) {
+        \\            '!' => return error.Bad,
+        \\            '.' => break,
+        \\            else => {},
+        \\        }
+        \\    } else {
+        \\        defer end.* = text.len;
+        \\        if (end.* == 2) return error.Bad;
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var end: usize = 99;
+        \\    scan("ok.", &end) catch return 0;
+        \\    if (end != 99) return 1;
+        \\    scan("ok", &end) catch return 4;
+        \\    if (end != 2) return 5;
+        \\    if (scan("some", &end)) |_| return 7 else |_| {}
+        \\    if (end != 4) return 6;
+        \\    scan("abc!d", &end) catch return end;
+        \\    return 2;
+        \\}
+    , "start", 3);
 }
 
 test "an expanded try in a nested slice break skips both tails on failure" {

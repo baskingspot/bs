@@ -9844,14 +9844,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (tag != .@"defer" and tag != .@"errdefer") break;
             errdefer s.statementFailure(stmt);
             if (s.folded_return != null) return unsupported;
-            if (depth != 0 and !scopedAction(p.tree, stmt)) {
-                const action = p.tree.nodeData(stmt).node;
-                if (!iteration.assignment(p.tree, action) or p.tree.nodeTag(p.tree.nodeData(action).node_and_node[0]) != .deref) return unsupported;
-                // A deferred store through an alias can outlive both local
-                // storage and loans from the caller, even via @intFromPtr.
-                try s.requireFrameCheck();
-                s.retention.lent_inputs = .full;
-            }
+            if (depth != 0 and !scopedAction(p.tree, stmt) and !try s.deferredPointerStore(stmt)) return unsupported;
             try s.deferred.append(s.arena, stmt);
         }
         if (count < statements.len and (p.tag(inst) == .block or p.tag(inst) == .loop)) {
@@ -68725,12 +68718,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         while (count < statements.len) : (count += 1) {
             const tag = p.tree.nodeTag(statements[count]);
             if (tag != .@"defer" and tag != .@"errdefer") break;
-            // An assignment immediately before return cannot change the
-            // next iteration's inputs. Other exits need a visible effect.
+            // Neither an error exit nor an unconditional return can
+            // carry the assignment into the next iteration.
             const registration = statements[count];
             if (!scopedAction(p.tree, registration)) {
-                if (!ends_return or count + 2 != statements.len) return error.UnsupportedBody;
-                if (!iteration.assignment(p.tree, p.tree.nodeData(registration).node)) return error.UnsupportedBody;
+                if (ends_return and count + 2 == statements.len) {
+                    if (!iteration.assignment(p.tree, p.tree.nodeData(registration).node)) return error.UnsupportedBody;
+                } else if (tag != .@"errdefer" or !try s.deferredPointerStore(registration)) return error.UnsupportedBody;
             }
             try s.deferred.append(s.arena, registration);
         }
@@ -69210,11 +69204,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             const yes = try s.endArm(active);
             try s.beginElse(split);
             _ = try s.merge(split, yes, try s.endArm(active), .byte);
-        } else if (try s.statementArm(block, node, updates.exhaustion, result, 0, null)) |left| {
-            const yes = try s.endArm(active);
-            try s.beginElse(split);
-            try s.joinAssignments(split, yes, try s.endArm(active), left, s.variables);
-        } else try s.afterGuard(split);
+        } else if (try s.guardedStatements(block, split, .{ .node = node }, updates.exhaustion, result, 0)) return true;
     }
     if (value) |v| {
         // A comptime loop may return on exhaustion. Query the closed loop
@@ -69926,6 +69916,18 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
     const body_end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = body_end, .exit = .{ .repeat = .{ .target = header, .start = next, .len = @intCast(carried.len), .exits = exits } } });
     return back;
+}
+
+fn deferredPointerStore(s: *Sema, stmt: Ast.Node.Index) !bool {
+    const tree = s.file.program.tree;
+    const action = tree.nodeData(stmt).node;
+    if (!iteration.assignment(tree, action) or tree.nodeTag(tree.nodeData(action).node_and_node[0]) != .deref) return false;
+    // Even @intFromPtr can publish local storage or a caller's loan.
+    // Expanded bodies share the enclosing frame and its retention checks.
+    if (s.query_depth != 0 or s.evaluation.depth != 0) return error.UnsupportedBody;
+    if (s.retention.check_frame == null) s.retention.check_frame = s.debugSite() orelse return error.UnsupportedBody;
+    s.retention.lent_inputs = .full;
+    return true;
 }
 
 fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
