@@ -8,6 +8,77 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a captured packed array supplies a union slice of the same factory type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Alpha(comptime T: type) type { return packed struct { a: T }; }
+        \\const A = Alpha(u8);
+        \\const U = union(enum) { alpha: []A, other: u8 };
+        \\const V = union(enum) { alpha: A, other: u8 };
+        \\fn read(v: V) u8 { switch (v) { inline .alpha => |px| {
+        \\    const T = @TypeOf(px);
+        \\    var arr: [2]T = @splat(px);
+        \\    const u: U = @unionInit(U, "alpha", &arr);
+        \\    return u.alpha[1].a;
+        \\}, else => return 0 } }
+        \\export fn probe() u8 { return read(.{ .alpha = .{ .a = 42 } }); }
+    , "probe", 42);
+}
+
+test "reflected slice retains the packed element's factory arguments" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Alpha(comptime T: type) type { return packed struct { a: T }; }
+        \\const A = Alpha(u8);
+        \\fn check(comptime T: type, a: T) u8 { return a[0].a; }
+        \\inline fn forward(a: anytype) u8 { return check(@TypeOf(a), a); }
+        \\export fn probe() u8 { var data: [2]A = .{.{.a=7},.{.a=42}}; const a: []A = &data; return forward(a); }
+    , "probe", 7);
+}
+
+test "anonymous slice field captures a local record containing packed union payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { r: u8, g: u8 };
+        \\const U = union(enum) { a: P, b: u8 };
+        \\export fn probe() u8 {
+        \\    const Pair = struct { x: U, y: U };
+        \\    const rows = [_]struct { name: []const u8, pairs: []const Pair }{
+        \\        .{.name="a",.pairs=&.{.{.x=.{.a=.{.r=2,.g=0}},.y=.{.b=40}}}},
+        \\    };
+        \\    return rows[0].pairs[0].x.a.r + rows[0].pairs[0].y.b;
+        \\}
+    , "probe", 42);
+}
+
+test "inline switch tag names select packed flags across loop iterations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b, c };
+        \\const P = packed struct(u8) { a: bool = false, b: bool = false, _: u6 = 0 };
+        \\fn set(items: []const E) u8 {
+        \\    var flags: P = .{};
+        \\    for (items) |item| {
+        \\        switch (item) {
+        \\            inline .a, .b => |tag| {
+        \\                if (@field(flags, @tagName(tag))) return 9;
+        \\                @field(flags, @tagName(tag)) = true;
+        \\            },
+        \\            else => break,
+        \\        }
+        \\    }
+        \\    return @bitCast(flags);
+        \\}
+        \\export fn start() u8 { return set(&.{.a,.b}) + set(&.{.b,.b}) + 30; }
+    , "start", 42);
+}
+
 test "a generated packed record differs from a declared packed type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

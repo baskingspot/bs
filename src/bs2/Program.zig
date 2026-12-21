@@ -851,6 +851,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                 }
                 if (@TypeOf(resolver) != @TypeOf(null) and p == &resolver.file.program and resolver.file == resolver.sema.file) if (generic.captureSlot(p.zir, elem)) |slot| {
                     const capture = p.zir.getStructDecl(container).captures[slot].unwrap();
+                    if (capture == .instruction and namespace.structIndex(&p.zir, capture.instruction.toRef()) != null) {
+                        const record = try resolver.sema.bodyRecord(capture.instruction) orelse return error.UnsupportedSignature;
+                        return .{ .slice = .{ .elem = .{ .record = record }, .writable = ptr.passing == .mutable_slice } };
+                    }
                     if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .enum_decl) {
                         const e = try resolver.sema.fileEnum(resolver.file, capture.instruction, null);
                         // The layout outlives this lowering's enum table.
@@ -2747,6 +2751,10 @@ pub const Record = struct {
             .tag => if (use == .read_only) return false,
             .packed_record => if (!moving) return false,
             .optional_record => |child| if (!moving or !child.scalarFields()) return false,
+            .optional_single => |ptr| {
+                if (use != .many or ptr.nested or ptr.child != .scalar or ptr.passing.isVolatile()) return false;
+                found = true;
+            },
             .optional_many => {
                 if (use != .relocate) return false;
                 found = true;

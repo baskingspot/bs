@@ -8,6 +8,17 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a type parameter exposes a constant with a qualified enum annotation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct { const Tag = enum(u8) { a = 4, b = 9 }; };
+        \\const R = struct { const base_tag: Scope.Tag = .b; };
+        \\fn is(x: Scope.Tag, comptime T: type) bool { return x == T.base_tag; }
+        \\export fn start() u8 { return if (is(.b, R) and !is(.a, R)) 42 else 0; }
+    , "start", 42);
+}
+
 test "a switch label names a type in the enclosing namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -10,6 +10,71 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fieldParentPtr resolves the enclosing type of an embedded base in a generic cast" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct {
+        \\    tag: Tag,
+        \\    const Tag = enum { a, b };
+        \\    const R = struct { base: Scope = .{ .tag = .a }, n: u32, parent: *Scope };
+        \\    fn cast(b: *Scope, comptime T: type) ?*T {
+        \\        if (b.tag == .b) return null;
+        \\        return @alignCast(@fieldParentPtr("base", b));
+        \\    }
+        \\};
+        \\fn read(b: *Scope) u8 {
+        \\    const p = b.cast(Scope.R) orelse return 0;
+        \\    return @intCast(p.n);
+        \\}
+        \\export fn start() u8 {
+        \\    var r: Scope.R = .{ .n = 42, .parent = undefined };
+        \\    return read(&r.base);
+        \\}
+    , "start", 42);
+}
+
+test "fieldParentPtr recovers a writable parent for an optional pointer return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Base = struct { x: u8 };
+        \\const R = struct { n: u32, base: Base };
+        \\fn cast(b: *Base) ?*R {
+        \\    if (b.x == 0) return null;
+        \\    return @alignCast(@fieldParentPtr("base", b));
+        \\}
+        \\export fn start() u8 {
+        \\    var r: R = .{ .n = 42, .base = .{ .x = 1 } };
+        \\    const p = cast(&r.base) orelse return 0;
+        \\    p.base.x = 0;
+        \\    if (cast(&r.base) != null) return 1;
+        \\    return @intCast(p.n);
+        \\}
+    , "start", 42);
+}
+
+test "a many byte pointer strides over records containing optional scalar pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const R = struct { n: u32, opt: ?*bool = null };
+        \\fn distance(bytes: [*]align(8)
+    ;
+    const tail =
+        \\ u8, n: usize) usize {
+        \\    const ptr: [*]R = @ptrCast(bytes);
+        \\    return @intFromPtr(&ptr[n]) - @intFromPtr(bytes);
+        \\}
+        \\export fn start() usize {
+        \\    var bytes: [48]u8 align(8) = undefined;
+        \\    return distance(&bytes, 2);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 32);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " const" ++ tail, "start"));
+}
+
 test "a byte slice can relocate a tagged record with nested const views" {
     var s: Session = .init(testing.allocator);
     defer s.deinit();

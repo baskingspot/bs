@@ -178,6 +178,12 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         },
         .store_node => {
             const store = p.storeOperands(inst);
+            // A packed field assignment replaces the SSA carrier. Its name
+            // may depend on an inline capture that is not bound yet.
+            if (try bindings.loopPackedRoot(store.lhs)) |root| {
+                try w.record(root, .scalar);
+                continue;
+            }
             try w.record(store.lhs, try bindings.loopStore(input.snapshot, store));
         },
         .@"defer" => {

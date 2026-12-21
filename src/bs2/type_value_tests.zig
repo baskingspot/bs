@@ -11,6 +11,37 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a metadata tuple retains a union and the slice of its imported alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("lib.zig").Value;
+        \\const Meta = struct { T: type };
+        \\fn check(comptime rows: anytype) bool {
+        \\    return rows[0].T == Item and rows[1].T == []const Item;
+        \\}
+        \\export fn start() u8 {
+        \\    return if (comptime check(&.{ Meta{ .T = Item }, Meta{ .T = []const Item } })) 42 else 0;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Value = union(enum) { a: u8, b: bool };
+        },
+    }, "start", 42);
+}
+
+test "a projected optional record type includes the presence flag in its size" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ns = struct { const Result = struct { n: u8 }; };
+        \\const Meta = struct { T: type };
+        \\fn read(comptime m: Meta) usize { return @sizeOf(m.T); }
+        \\export fn start() u8 { return comptime 40 + read(Meta{ .T = ?Ns.Result }); }
+    , "start", 42);
+}
+
 test "parallel comptime iteration pairs functions with writable type cells" {
     var s = Session.init(gpa);
     defer s.deinit();

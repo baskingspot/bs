@@ -7,6 +7,39 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an unreachable tuple arm contributes no fields to the inner label join" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(n: u8, hits: *u8) u8 {
+        \\    const a: u8, const b: u8 = pair: {
+        \\        inner: {
+        \\            if (n == 1) break :inner;
+        \\            if (n > 2) {
+        \\                if (n == 3) {
+        \\                    break :pair .{ n, 5 };
+        \\                } else unreachable;
+        \\            }
+        \\            hits.* += 9;
+        \\        }
+        \\        hits.* += 1;
+        \\        break :pair .{ n, 7 };
+        \\    };
+        \\    return a * 10 + b;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 {
+        \\    var hits: u8 = 0;
+        \\    if (pick(3, &hits) != 35 or hits != 0) return 1;
+        \\    if (pick(1, &hits) != 17 or hits != 1) return 2;
+        \\    if (pick(2, &hits) != 27) return 3;
+        \\    return hits;
+        \\}
+    , "start", 11);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { var hits: u8 = 0; return pick(4, &hits); }", "start", error.ReachedUnreachable);
+}
+
 test "a destructured break initializes a union inside a record after scalar stores" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
