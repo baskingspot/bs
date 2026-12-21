@@ -21185,6 +21185,31 @@ test "a direct tuple call preserves single and many pointer union payloads" {
     , "start", 42);
 }
 
+test "generic slices preserve packed element identity and mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Slot = packed struct { x: u8, y: u8 };
+        \\const Other = packed struct { x: u8, y: u8 };
+        \\const Format = struct { slots: [2]Slot };
+        \\fn bump(comptime T: type, items: []T) void { items[0].x += 5; }
+        \\fn read(format: *const Format) u8 {
+        \\    var slots = format.slots;
+        \\    bump(
+    ;
+    const tail =
+        \\, &slots);
+        \\    return slots[0].x + format.slots[1].x;
+        \\}
+        \\export fn start() u8 {
+        \\    const f: Format = .{ .slots = .{ .{ .x = 3, .y = 4 }, .{ .x = 9, .y = 6 } } };
+        \\    return read(&f);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Slot" ++ tail, "start", 17);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "a direct tuple call reflects many pointers in a fallible record capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

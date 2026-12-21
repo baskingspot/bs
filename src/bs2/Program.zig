@@ -9352,6 +9352,10 @@ pub const Signature = struct {
             if (param.ty.slice.parameter) |i| {
                 const ty = sig.instance[i];
                 if (@TypeOf(resolver) != @TypeOf(null) and param.ty.slice.sentinel == null) {
+                    if (ty.packedDeclaration()) {
+                        sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                        return sig.sliceElement(index, p, try resolver.capturedPackedElement(ty.inline_struct.declared));
+                    }
                     if (try resolver.taggedArgument(i, ty)) |tagged| {
                         sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                         return sig.setElement(index, try resolver.taggedElement(tagged));

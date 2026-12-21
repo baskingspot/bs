@@ -23582,7 +23582,7 @@ pub const NamedParams = struct {
             }
             if (i) |inst| if (Program.generic.captureSlot(p.zir, inst)) |slot| {
                 const arg = try f.capture(p, slot);
-                if (arg.packedDeclaration()) break :blk try params.packedStorage(try params.capturedPacked(arg.inline_struct.declared));
+                if (arg.packedDeclaration()) break :blk try params.capturedPackedElement(arg.inline_struct.declared);
             };
             if (i != null and p.tag(i.?) == .array_type) break :blk try query.element(array.elem_type);
             const element_type = try query.resolveType(array.elem_type, 0);
@@ -26011,6 +26011,10 @@ pub const NamedParams = struct {
     fn capturedPacked(params: *NamedParams, decl: Program.StructFields.Declaration) !PackedType {
         var walk: ScalarWalk = .{};
         return params.sema.packedType(.{ .file = decl.file, .ref = decl.inst.toRef() }, &walk);
+    }
+
+    pub fn capturedPackedElement(params: *NamedParams, decl: Program.StructFields.Declaration) !Program.Element {
+        return params.packedStorage(try params.capturedPacked(decl));
     }
 
     pub fn capturedPackedResult(params: *NamedParams, decl: Program.StructFields.Declaration) !Program.Result {
