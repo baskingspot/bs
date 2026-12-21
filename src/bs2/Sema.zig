@@ -97455,7 +97455,7 @@ fn variantPointer(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) 
     if (!tagged.has_pointer or v.layout_only == null) return null;
     const file = s.files.by_path.get(tagged.file).?;
     const ptr = try variantPointerType(&file.program, v.ty) orelse return null;
-    if (ptr.passing == .slice) return null;
+    if (ptr.passing == .slice or ptr.passing == .mutable_slice) return null;
     if (ptr.passing == .many or ptr.passing == .mutable_many) {
         const child = try s.variantElement(file, tagged.inst, ptr.elem);
         if (child != .scalar or child.scalar != .integer) return error.UnsupportedUnionType;
@@ -97494,9 +97494,9 @@ fn variantType(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) !Pr
     if (v.resolved == null) if (v.ty.toIndex()) |i| {
         const file = s.files.by_path.get(tagged.file).?;
         if (v.layout_only != null) if (try pointer.decode(&file.program.zir, v.ty)) |ptr| {
-            if (ptr.passing == .slice) {
+            if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
                 const elem = try s.variantElement(file, tagged.inst, ptr.elem);
-                return .{ .slice = .{ .elem = try s.sliceElement(elem), .writable = false } };
+                return .{ .slice = .{ .elem = try s.sliceElement(elem), .writable = ptr.passing == .mutable_slice } };
             }
         };
         if (v.layout_only != null) if (namespace.structIndex(&file.program.zir, v.ty)) |inst| {

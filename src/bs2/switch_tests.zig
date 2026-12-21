@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline switch captures a mutable slice in a tagged record field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = union(enum) { small: []u8, large: []u32 };
+        \\const Box = struct {
+        \\    data: Data,
+        \\    fn set(self: *Box) void {
+        \\        switch (self.data) {
+        \\            inline else => |items| items[0] = 42,
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var buf = [1]u32{0};
+        \\    var b = Box{ .data = .{ .large = &buf } };
+        \\    b.set();
+        \\    return @intCast(buf[0]);
+        \\}
+    , "start", 42);
+}
+
 test "runtime loop switches on payloads in a tagged union literal slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
