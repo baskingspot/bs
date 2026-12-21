@@ -11,6 +11,120 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "live union factory payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return Storage(T, u8); }
+        \\fn Storage(comptime T: type, comptime N: type) type {
+        \\    return struct { bytes: [*]const N, pub const Element = T; };
+        \\}
+        \\const Byte = Box(U);
+        \\const U = union(enum) { data: Byte, none };
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 11, 21 };
+        \\    const u = U{ .data = .{ .bytes = &a } };
+        \\    a[1] = 42;
+        \\    return u.data.bytes[1];
+        \\}
+    , "start", 42);
+}
+
+test "live union slice payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { data: []const u8, none };
+        \\export fn start() u8 {
+        \\    var a = [_]u8{11};
+        \\    const u = U{ .data = &a };
+        \\    a[0] = 42;
+        \\    return u.data[0];
+        \\}
+    , "start", 42);
+}
+
+test "live union optional pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { data: ?*@This(), n: u8 };
+        \\export fn start() u8 {
+        \\    var a = U{ .n = 11 };
+        \\    const u = U{ .data = &a };
+        \\    a.n = 42;
+        \\    return u.data.?.n;
+        \\}
+    , "start", 42);
+}
+
+test "live union tuple slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\const U = union(enum) { data: *R, none };
+        \\fn touch(p: *U) void { _ = p; }
+        \\fn Tuple() type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = U;
+        \\    types[1] = u8;
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = R{ .n = 11 };
+        \\    var u = U{ .data = &a };
+        \\    touch(&u);
+        \\    const T = Tuple();
+        \\    var t = T{ u, 1 };
+        \\    t[1] = 2;
+        \\    u = .none;
+        \\    a.n = 40;
+        \\    return t[0].data.n + t[1];
+        \\}
+    , "start", 42);
+}
+
+test "live union generic return snapshots the tag and retains the pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\const U = union(enum) { data: *R, none };
+        \\fn touch(p: *U) void { _ = p; }
+        \\fn id(comptime T: type, v: T) T { return v; }
+        \\export fn start() u8 {
+        \\    var a = R{ .n = 11 };
+        \\    var u = U{ .data = &a };
+        \\    touch(&u);
+        \\    const t = id(U, u);
+        \\    u = .none;
+        \\    a.n = 42;
+        \\    return t.data.n;
+        \\}
+    , "start", 42);
+}
+
+test "live union optional slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\const U = union(enum) { data: *R, none };
+        \\const T = struct { value: ?U };
+        \\fn touch(p: *U) void { _ = p; }
+        \\export fn start() u8 {
+        \\    var a = R{ .n = 11 };
+        \\    var u = U{ .data = &a };
+        \\    touch(&u);
+        \\    const t = T{ .value = u };
+        \\    u = .none;
+        \\    a.n = 42;
+        \\    return t.value.?.data.n;
+        \\}
+    , "start", 42);
+}
+
 test "a sibling factory reflects a record from a borrowed enum specialization" {
     var s = Session.init(gpa);
     defer s.deinit();

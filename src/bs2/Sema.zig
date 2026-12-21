@@ -938,6 +938,11 @@ const UnionType = struct {
         return ty.file.program.data(ty.owner).extended.opcode == .reify_union;
     }
 
+    // Runtime copies snapshot the tag and payload, not the pointed-to storage.
+    fn runtimeTagged(ty: *const UnionType, s: *Sema) bool {
+        return ty.kind == .tagged and !ty.comptime_payload and !s.comptime_argument and !s.interpretedReturn();
+    }
+
     fn declarationSpan(ty: *const UnionType) Ast.Span {
         const p = &ty.file.program;
         const node = if (ty.reified()) ty.info().origin.reified.node else p.zir.getUnionDecl(ty.owner).src_node;
@@ -1667,7 +1672,7 @@ const TupleStorage = struct {
         if (borrowsLocal(value)) try markBorrow(s, &t.local_slices[index]);
         const scalar, const ref = switch (value) {
             .union_slot => |slot| {
-                if (slot.borrows_local) return error.UnsupportedBody;
+                if (slot.borrows_local and !slot.ty.runtimeTagged(s)) return error.UnsupportedBody;
                 return s.copyToFreshArray(try s.fieldPtr(t.ptr, offset), slot.ptr, slot.storage.layout.size);
             },
             .record => |r| if (t.fields[index].ty == .tuple_pointer) .{ Program.Scalar{ .integer = usize_type }, r.ptr } else return s.copyRecordFields(try s.fieldPtr(t.ptr, offset), r),
@@ -28285,7 +28290,7 @@ fn unionLiteral(s: *Sema, i: Inst.Index, owner: *const UnionType, items: []const
 
 fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
     const value = try s.unionLiteralValue(owner, items, stores, depth);
-    if (value.union_value.localSlice()) return error.UnsupportedUnionType;
+    if (value.union_value.localSlice() and !owner.runtimeTagged(s)) return error.UnsupportedUnionType;
     // Even an inactive field can require the whole union to be comptime-known.
     if (owner.comptime_payload and s.evaluation.depth == 0 and s.query_depth == 0) s.checkUnionConstant(value.union_value) catch |err| {
         if (err == error.RuntimeArgument and !owner.reified()) try s.runtimeInitializer(owner.file, owner.owner, items[0]);
@@ -28385,9 +28390,12 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
     }
     if (try owner.optionalRecord(s, ty)) |dest| {
         const value = try s.optionalSingleValue(dest, operand, depth + 1);
-        // An expanded call keeps the pointer's borrow. storeUnion rejects
-        // copying it into storage that would lose that information.
-        if (value.local_storage and owner.kind != .@"extern") return error.UnsupportedUnionType;
+        if (value.local_storage and owner.kind != .@"extern") {
+            if (!owner.runtimeTagged(s)) return error.UnsupportedUnionType;
+            // Unwrapping the self pointer recovers its union through the declaration.
+            if (!s.incomplete_types.contains(owner.identity()))
+                try s.incomplete_types.put(s.arena, owner.identity(), .init(s.files.by_path.getIndex(owner.file.path).?, owner.owner, null));
+        }
         payload.* = .{ .optional_single = value };
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
     }
@@ -28454,7 +28462,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
             }
             break :init .{ .record = try s.recordOperand(operand, record, depth + 1) };
         };
-        if (factory != null and payload.record.borrows_local) return error.UnsupportedUnionType;
+        if (factory != null and payload.record.borrows_local and !owner.runtimeTagged(s)) return error.UnsupportedUnionType;
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
     }
     const value_type = owner.file.program.typeValue(ty);
@@ -28710,7 +28718,7 @@ fn initUnionSlot(s: *Sema, slot: UnionSlot, value: Local) !void {
     if (value != .union_slot) return s.storeUnion(slot, value);
     const src = value.union_slot;
     if (src.ty != slot.ty) return error.TypeMismatch;
-    if (src.borrows_local) return error.UnsupportedBody;
+    if (src.borrows_local and !src.ty.runtimeTagged(s)) return error.UnsupportedBody;
     if (!std.meta.eql(src.storage, slot.storage)) return error.UnsupportedUnionLayout;
     // A whole arm may be undefined. Transfer its bytes without reading a tag.
     try s.copyToFreshArray(slot.ptr, src.ptr, slot.storage.layout.size);
@@ -90361,7 +90369,7 @@ fn expand(s: *Sema, call: ?Inst.Index, decl: Files.Decl, info: frontend.Zir.FnIn
         const copy_slot = result_type == .named or ty.kind == .tagged;
         if (value == .union_slot and (ty.kind == .@"extern" or copy_slot)) {
             if (value.union_slot.ty != ty) return error.TypeMismatch;
-            if (copy_slot and value.union_slot.borrows_local) return error.UnsupportedBody;
+            if (copy_slot and value.union_slot.borrows_local and !ty.runtimeTagged(&child)) return error.UnsupportedBody;
             return .{ .union_slot = (try child.unionCopy(value.union_slot)).union_slot };
         }
         if (value != .union_value or value.union_value.ty != ty) return error.TypeMismatch;
