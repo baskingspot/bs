@@ -89821,7 +89821,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             else if (sig.passing[index] == .slice) slice: {
                 // Recursive union literals have no backing storage. Existing
                 // slices borrow their descriptor like other sequence arguments.
-                if (arg.toIndex()) |addr| if (p.tag(addr) == .ref) {
+                if (arg.toIndex()) |addr| if (p.tag(addr) == .ref and !u.fields.runtimeTagged(s)) {
                     if (referenceBase(p, arg).toIndex()) |base| if (p.tag(base) == .array_init)
                         break :slice try s.unionSlice(u.fields, arg, null, depth + 1);
                 };

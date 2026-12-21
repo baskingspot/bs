@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "runtime loop switches on payloads in a tagged union literal slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = union(enum) { a: u8, b: u8 };
+        \\fn sum(nodes: []const Node) u8 {
+        \\    var total: u8 = 0;
+        \\    for (nodes) |node| switch (node) {
+        \\        .a => |v| total += v,
+        \\        .b => |v| total -= v,
+        \\    };
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    const nodes = [_]Node{.{ .a = 45 }, .{ .b = 3 }};
+        \\    return sum(&nodes);
+        \\}
+    , "start", 42);
+}
+
 test "type switch distinguishes optional records and both pointer qualifiers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
