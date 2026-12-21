@@ -632,6 +632,7 @@ const Cursor = struct {
         return switch (cursor.elem) {
             .address => |a| a.wrap(cursor.passing, cursor.optional),
             .vector => |v| .fromVector(v, cursor.passing, cursor.optional),
+            .incomplete => |id| .{ .child = null, .identity = id, .passing = cursor.passing, .optional = cursor.optional },
             .scalar => |ty| .fromScalar(ty, cursor.passing, cursor.optional),
             else => error.UnsupportedSignature,
         };
@@ -12671,7 +12672,7 @@ const LayoutQuery = struct {
         return (try q.singleReflection(one, depth)).runtimeType() orelse error.UnsupportedSignature;
     }
 
-    // Resolve the vector in its declaring scope before a generic result or
+    // Resolve the leaf in its declaring scope before a generic result or
     // output parameter needs the slot's runtime type in another function.
     fn optionalPointee(q: LayoutQuery, schema: Program.TypeValue, depth: u32) !Program.TypeValue {
         const p = &q.file.program;
@@ -12681,6 +12682,10 @@ const LayoutQuery = struct {
         if (ptr.size != .one or ptr.flags.is_volatile or ptr.flags.is_allowzero) return schema;
         const elem = pointer.plainChild(&p.zir, ptr) catch return schema;
         const child = (try p.typeOperand(elem)).toIndex() orelse return schema;
+        if (namespace.containerIndex(&p.zir, child.toRef()) != null or p.isTupleDecl(child)) {
+            const id = &p.zir.instructions.items(.data)[@backingInt(child)];
+            return singleAddressType(.{ .child = null, .identity = id, .passing = .forSingle(ptr.flags.is_mutable, false), .optional = true });
+        }
         if (p.tag(child) != .vector_type) return schema;
         const v = (try q.vectorType(child, depth + 1)).vector;
         const address = Program.Element.Address.fromVector(v, .forSingle(ptr.flags.is_mutable, false), true) catch return schema;
@@ -35467,6 +35472,13 @@ pub fn containerName(s: *Sema, file: *const Files.File, owner: Inst.Index) ![]co
                 const parent = try namespace.localName(&p.zir, s.arena, prefix, decl, func, local.owner);
                 return s.arena.print("{s}.{s}", .{ parent, p.zir.nullTerminatedString(member) });
             }
+            // Anonymous arguments have no local binding. Find their enclosing
+            // declaration even when the caller is in another file.
+            if (containerSite(p, owner)) |site| {
+                const pos = p.tree.nodeMainToken(site[0]);
+                if (p.tree.firstToken(decl.src_node) <= pos and pos <= p.tree.lastToken(decl.src_node))
+                    return namespace.localName(&p.zir, s.arena, prefix, decl, func, owner);
+            }
         }
         if (file != s.file) return error.UnsupportedExpression;
         return s.localTypeName(owner);
@@ -35658,19 +35670,27 @@ fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
 }
 
 fn incompleteName(s: *Sema, identity: *const Inst.Data) ![]const u8 {
+    if (s.instructionOwner(identity)) |t| if (t.file.program.isTupleDecl(t.index)) {
+        const record = try t.file.program.tupleRecord(t.index, .main_struct_inst);
+        return s.tupleName(try s.parameterFields(record), null);
+    };
     if (s.incomplete_types.get(identity)) |ns| return s.containerName(s.files.by_path.values()[ns.file], ns.container);
     if (s.factory_pointers.get(identity)) |factory| {
         const scope = try factory.scope(s);
         return s.factoryName(factory.file, scope.factory.?, try factory.file.typePrefix(s.arena));
     }
-    // A callback decoded before Sema retains only the declaring ZIR instruction.
+    const t = s.instructionOwner(identity) orelse return error.UnsupportedExpression;
+    return s.containerName(t.file, t.index);
+}
+
+fn instructionOwner(s: *const Sema, identity: *const Inst.Data) ?NominalType {
     for (s.files.by_path.values()) |file| {
         const data = file.program.zir.instructions.items(.data);
         const offset = @intFromPtr(identity) -% @intFromPtr(data.ptr);
         if (offset < data.len * @sizeOf(Inst.Data))
-            return s.containerName(file, @fromBackingInt(@intCast(@divExact(offset, @sizeOf(Inst.Data)))));
+            return .{ .file = file, .index = @fromBackingInt(@intCast(@divExact(offset, @sizeOf(Inst.Data)))) };
     }
-    return error.UnsupportedExpression;
+    return null;
 }
 
 pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
@@ -39209,7 +39229,11 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             try s.locals.put(s.arena, store.lhs, try s.undefinedVector(bound.vector));
             return null;
         }
-        const address_slot = bound == .array_pointer or (bound == .single_pointer and (bound.single_pointer.child == .scalar or bound.single_pointer.child == .address));
+        const address_slot = bound == .array_pointer or (bound == .single_pointer and switch (bound.single_pointer.child) {
+            .scalar, .address => true,
+            .incomplete => |id| id != null and !bound.single_pointer.optional,
+            else => false,
+        });
         if (address_slot and store.rhs == .undef) {
             const ptr = try s.stackSpace(.{ .size = 8, .alignment = 8 });
             try s.poison(ptr, try s.coerce(.{ .literal = 8 }, usize_type));
@@ -54450,6 +54474,10 @@ fn arrayOutput(s: *Sema, outputs: *Comptime.Outputs, elem: Program.Element, len:
 fn pointedRecord(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?*const Program.Record {
     if (ptr.optional or ptr.captured != null) return null;
     const key = ptr.identity orelse return null;
+    if (key.extended.opcode == .tuple_decl) if (s.instructionOwner(key)) |t| {
+        const tuple = try t.file.program.tupleRecord(t.index, .main_struct_inst);
+        return tuple;
+    };
     const ns = s.incomplete_types.get(key) orelse return null;
     if (key.extended.opcode != .struct_decl) return null;
     const file = s.files.by_path.values()[ns.file];
@@ -78088,7 +78116,8 @@ fn singleAddressType(a: Program.Element.Address) Program.TypeValue {
             .address => |child| .{ .address = child },
             .vector => .{ .vector = .{ .len = a.len, .lane = a.child.? } },
             .scalar => |child| .{ .scalar = child },
-            else => .{ .incomplete = null },
+            .incomplete => |id| .{ .incomplete = id },
+            else => unreachable,
         },
         .writable = a.passing.writableSingle(),
         .is_volatile = a.passing.isVolatile(),
@@ -78238,7 +78267,7 @@ fn localShape(s: *Sema, local: Local) !?Local {
         ptr.alignment = slot.alignment;
         return .{ .type_value = ptr.typeValue() };
     }
-    if (local == .address_slot and (local.address_slot.cursor.elem == .scalar or local.address_slot.cursor.elem == .address or local.address_slot.cursor.elem == .vector)) {
+    if (local == .address_slot and (local.address_slot.cursor.elem == .scalar or local.address_slot.cursor.elem == .address or local.address_slot.cursor.elem == .vector or local.address_slot.cursor.elem == .incomplete)) {
         const slot = local.address_slot;
         const ptr = Program.Result.Single.init(.{ .address = try slot.cursor.addressType() }, .forSingle(slot.writable, false));
         return .{ .type_value = ptr.typeValue() };
@@ -78286,7 +78315,9 @@ fn localShape(s: *Sema, local: Local) !?Local {
         return pointerTypeValue(try .init(child.type_value, word.size, .{ .is_const = true, .is_volatile = false, .allow_zero = false }, null));
     }
     if (local == .optional_single) return optionalPointerShape(local.optional_single.ty);
-    if (opaquePointerShape(local)) |ptr| if (ptr.child.incomplete == null) return .{ .type_value = .{ .single_pointer = ptr } };
+    if (opaquePointerShape(local)) |ptr| {
+        if (ptr.child.incomplete == null or s.instructionOwner(ptr.child.incomplete.?) != null) return .{ .type_value = .{ .single_pointer = ptr } };
+    }
     if (local == .pointer) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = .{ .integer = local.pointer.ty } }, .writable = local.pointer.writable, .is_volatile = local.pointer.is_volatile, .allow_zero = local.pointer.allow_zero, .optional = false, .alignment = local.pointer.field_alignment } } };
     if (local == .scalar_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = local.scalar_ptr.ty }, .writable = local.scalar_ptr.writable, .is_volatile = false, .optional = false, .alignment = local.scalar_ptr.alignment } } };
     if (local == .extended_slot) {
@@ -78898,7 +78929,7 @@ fn optionalSchema(file: *const Files.File, owner: ?Inst.Index, ref: Inst.Ref) !?
             const ptr = p.data(idx).ptr_type;
             const elem = try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type);
             if (ptr.size != .c and !names.isThis(&p.zir, elem) and p.tag(elem.toIndex() orelse return null) != .optional_type and
-                !(ptr.size == .one and (p.tag(elem.toIndex().?) == .vector_type or LayoutQuery.prototypeInst(p, elem) != null or namespace.structIndex(&p.zir, elem) != null)))
+                !(ptr.size == .one and (p.tag(elem.toIndex().?) == .vector_type or LayoutQuery.prototypeInst(p, elem) != null or namespace.containerIndex(&p.zir, elem) != null or p.isTupleDecl(elem.toIndex().?))))
             {
                 if (ptr.size != .one or ptr.flags.has_align or ptr.flags.is_allowzero or ptr.flags.is_volatile) return null;
                 const slot = Program.generic.captureSlot(p.zir, elem.toIndex().?) orelse return null;
@@ -89459,6 +89490,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             // The element's declaration index is valid only in this revision.
             if (instance[index] == .type_arg and instance[index].type_arg == .record_array) inline_only = true;
+            if (instance[index] == .type_arg and instance[index].type_arg == .single_pointer) {
+                const child = instance[index].type_arg.single_pointer.child;
+                if ((child == .address and child.address.identity != null) or (child == .incomplete and child.incomplete != null)) inline_only = true;
+            }
             // A record passed as a type can still point into its caller's factory scope.
             if (instance[index] == .record_type) {
                 var factory: ?*const Program.Factory = instance[index].record_type.record.factory;
@@ -95127,6 +95162,17 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
                 child.single_pointer.optional = false;
                 break :blk .{ .optional_info = child };
             }
+            if (ptr.child == .incomplete) if (ptr.child.incomplete) |id| {
+                var t = s.instructionOwner(id) orelse return error.UnsupportedExpression;
+                if (t.file.program.isTupleDecl(t.index)) return .{ .pointer_info = .{
+                    .child = try s.tupleRecordType(try t.file.program.tupleRecord(t.index, .main_struct_inst)),
+                    .size = .one,
+                    .attrs = .{ .is_const = !ptr.writable, .is_volatile = ptr.is_volatile, .allow_zero = ptr.allow_zero, .alignment = ptr.alignment },
+                } };
+                t.pointer_mutable = ptr.writable;
+                t.alignment = ptr.alignment;
+                return .{ .nominal_type = t };
+            };
             break :blk .{ .pointer_info = .{
                 .child = switch (ptr.child) {
                     .scalar => |scalar| try scalarTypeValue(scalar),
@@ -96544,6 +96590,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             const ptr = info.pointer_info;
             if (std.mem.eql(u8, name, "child")) {
                 if (ptr.child == .tuple_error_set) return .{ .error_set = ptr.child.tuple_error_set };
+                if (ptr.child == .nested_struct) return .{ .struct_type = ptr.child.nested_struct.* };
                 if (ptr.child == .ref) if (namespace.containerIndex(&p.zir, ptr.child.ref)) |owner|
                     return .{ .nominal_type = .{ .file = s.file, .index = owner } };
                 if (ptr.child == .tuple_record) {

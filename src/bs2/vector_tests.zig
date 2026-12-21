@@ -28,7 +28,7 @@ test "generic pointer to an optional vector pointer preserves both children" {
     , "start", 7);
 }
 
-test "fallible generic vector pointer slots preserve success, error and lifetime" {
+test "fallible generic pointer slots preserve success, error and lifetime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const head =
@@ -42,20 +42,23 @@ test "fallible generic vector pointer slots preserve success, error and lifetime
         \\    if (fail) return error.Missing;
     ;
     const tail =
-        \\}
-        \\export fn start() u8 {
-        \\    const p = get(*const ?*const @Vector(5, u16), false) catch return 1;
+        \\}}
+        \\export fn start() u8 {{
+        \\    const p = get(*const ?*const {s}, false) catch return 1;
         \\    if (@intFromPtr(p) != @intFromPtr(&saved)) return 2;
         \\    if (p.* != null) return 5;
-        \\    _ = get(*const ?*const @Vector(5, u16), true) catch |err| {
+        \\    _ = get(*const ?*const {s}, true) catch |err| {{
         \\        if (err == error.Missing) return 42;
         \\        return 3;
-        \\    };
+        \\    }};
         \\    return 4;
-        \\}
+        \\}}
     ;
-    try tests.checkSource(&s, head ++ " out.* = @ptrFromInt(@intFromPtr(&saved));" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " var local: usize = 0; out.* = @ptrFromInt(@intFromPtr(&local));" ++ tail, "start"));
+    inline for (.{ "@Vector(5, u16)", "struct { a: u8 }", "struct { u8 }" }) |leaf| {
+        const body = std.fmt.comptimePrint(tail, .{ leaf, leaf });
+        try tests.checkSource(&s, head ++ " out.* = @ptrFromInt(@intFromPtr(&saved));" ++ body, "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ " var local: usize = 0; out.* = @ptrFromInt(@intFromPtr(&local));" ++ body, "start"));
+    }
 }
 
 test "vector peers use the explicit cast type without evaluating the other arm" {

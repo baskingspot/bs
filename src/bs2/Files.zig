@@ -504,6 +504,7 @@ pub const Decl = struct {
     }
 
     fn writeAddress(writer: *Io.Writer, a: Program.Element.Address) !void {
+        if (a.identity != null) return error.UnsupportedSignature;
         try writer.print("A{d}:{d}:{d}:{?d}", .{ @backingInt(a.passing), @intFromBool(a.optional), a.layers, if (a.child) |int| @backingInt(int) else null });
         if (a.len != 0) try writer.print(":{d}", .{a.len});
     }
