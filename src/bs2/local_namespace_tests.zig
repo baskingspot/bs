@@ -5,6 +5,30 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "sibling alias forwards a record type and a fixed null to a list factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("frames.zig");
+        \\export fn start() u8 { _ = lib.read() catch return 42; return 1; }
+        },
+        .{ .path = "frames.zig", .bytes =
+        \\const lists = @import("forward.zig");
+        \\const Frame = struct { width: u32 };
+        \\pub const R = struct { frames: List, const List = lists.List(Frame); };
+        \\pub fn read() error{Bad}!R { return error.Bad; }
+        },
+        .{ .path = "forward.zig", .bytes =
+        \\const Alignment = enum { natural };
+        \\pub fn List(comptime T: type) type { return Aligned(T, null); }
+        \\fn Aligned(comptime T: type, comptime a: ?Alignment) type {
+        \\    return struct { items: []T, capacity: usize, pub const alignment = a; };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "method through a sibling local record field follows edits" {
     var s = Session.init(gpa);
     defer s.deinit();

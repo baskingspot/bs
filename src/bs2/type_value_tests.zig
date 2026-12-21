@@ -10365,6 +10365,28 @@ test "record union projections snapshot mutable storage and guard inactive reads
     try tests.checkSource(&session, source ++ "_ = saved; return read(r.state); }", "start", error.ReachedUnreachable);
 }
 
+test "imported union layout resolves an alias to a scalar type factory" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("factory.zig");
+        \\export fn start() u8 {
+        \\    const r = lib.read() catch return 1;
+        \\    return if (r.u == .empty) 42 else 2;
+        \\}
+        },
+        .{ .path = "factory.zig", .bytes =
+        \\fn Buffer(comptime T: type) type { return struct { indices: []T }; }
+        \\const Data = Buffer(u1);
+        \\const Other = Buffer(u2);
+        \\const U = union(enum) { empty, data: Data, other: Other, list: []Data };
+        \\pub const R = struct { u: U };
+        \\pub fn read() error{Bad}!R { return .{ .u = .empty }; }
+        },
+    }, "start", 42);
+}
+
 test "imported error record switches on a sparse wide union tag" {
     var session = Session.init(gpa);
     defer session.deinit();

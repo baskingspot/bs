@@ -61803,7 +61803,13 @@ const PointerLayout = struct {
                         var fields: [names.max_fields][]const u8 = undefined;
                         const path = try names.readLexical(&p.zir, ptr.elem, null, &fields);
                         var origin: Files.Origin = .empty;
-                        _ = try s.files.memberType(s.arena, file, try namespace.lexicalScope(&p.zir, &p.decls, owner, path), path, reached, &origin);
+                        const scope = try namespace.lexicalScope(&p.zir, &p.decls, owner, path);
+                        const member = try s.files.memberTypeOrCall(s.arena, file, scope, path, reached, &origin);
+                        if (member == .call) {
+                            const alias = member.call.file.declaration(member.call.index);
+                            const call = (try alias.file.program.result(alias.decl.value_body.?)).toIndex() orelse return error.ExpectedNamespace;
+                            _ = try s.fileTypeCall(alias, call) orelse return error.ExpectedNamespace;
+                        }
                     };
                     const item = &items[seen.count() - 1];
                     if (bytes) {
@@ -62550,12 +62556,20 @@ const PointerLayout = struct {
 
     fn forwardedUnionScope(s: *Sema, file: *const Files.File, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Program.Enclosing {
         const call = try names.setCall(&file.program.zir, i);
-        const ty = try BoundFactory.elementType(call.argument, s, file, null, i, reached);
+        const body = call.argument;
+        const ref = try Program.generic.operand(file.program.zir, i, body[body.len - 1]);
+        var origin: Files.Origin = .empty;
+        const wrapper = try s.files.bind(.factory, s.arena, file, .decl(try file.program.declName(call.callee)), reached, &origin);
+        // A scalar argument can be a builtin ref or an int_type instruction.
+        if ((body.len == 1 and ref.toIndex() == null) or (body.len == 2 and body[0].toRef() == ref and file.program.countType(ref) != null)) {
+            const arg: Program.Argument = .{ .type_arg = file.program.typeValue(ref) };
+            _ = try arg.type_arg.scalar();
+            return s.factoryScope(wrapper.file, try typeFactory(s, wrapper.file, wrapper.index, &.{arg}));
+        }
+        const ty = try BoundFactory.elementType(body, s, file, null, i, reached);
         const inst = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.UnsupportedUnionType;
         if (ty.file.program.data(inst).extended.opcode != .union_decl) return error.UnsupportedUnionType;
         try checkFactory(&ty.file.program.zir, inst);
-        var origin: Files.Origin = .empty;
-        const wrapper = try s.files.bind(.factory, s.arena, file, .decl(try file.program.declName(call.callee)), reached, &origin);
         const p = &wrapper.file.program;
         const info = try typeFactoryInfo(s, p, wrapper.index);
         const inner = try tailCall(p, info);
@@ -62727,6 +62741,14 @@ const PointerLayout = struct {
                 defer s.rewindValues(mark);
                 break :blk try layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, instance);
             } else try callee.returnedStruct(target.index, instance) orelse {
+                if (output == .sibling) {
+                    const info = try typeFactoryInfo(s, callee, target.index);
+                    const pair = try forwarded(s, target.file, info, (try names.setCall(&p.zir, i)).argument, reached);
+                    try checkFactory(&pair.file.program.zir, pair.owner);
+                    const enclosing = try s.factoryScope(pair.file, try pair.specialize(s, element.?));
+                    const ns: Files.Namespace = .init(s.files.by_path.getIndex(pair.file.path).?, pair.owner, null);
+                    return try siblingLayout(s, ns, enclosing, output.sibling, reached);
+                }
                 if (destination == null) return null;
                 const info = try typeFactoryInfo(s, callee, target.index);
                 const inner = tailCall(callee, info) catch |err| {
