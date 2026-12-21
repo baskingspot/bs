@@ -9,6 +9,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "for writes an optional record on break and null on exhaustion" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Item(comptime T: type) type { return struct { value: T, index: usize }; }
+        \\fn Search(comptime T: type) type {
+        \\    return struct {
+        \\        const Match = Item(T);
+        \\        fn find(bytes: []const T) u8 {
+        \\            const result: ?Match = for (bytes, 0..) |b, i| {
+        \\                if (b > 10) break .{ .value = b, .index = i };
+        \\            } else null;
+        \\            if (result) |m| return m.value + @as(u8, @intCast(m.index));
+        \\            return 3;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Search(u8).find("\x00\x26\x33") + Search(u8).find("\x01"); }
+    , "start", 42);
+}
+
 test "an indirect call returns a present or absent optional usize" {
     var s: Session = .init(gpa);
     defer s.deinit();

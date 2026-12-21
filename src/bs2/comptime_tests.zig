@@ -3161,6 +3161,37 @@ test "comptime arrays store records with string and arbitrary precision fields" 
     , "start", 42);
 }
 
+test "a sibling context borrows both string descriptors and comptime record slots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Meta = struct { T: type, n: u8 };
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        const Context = struct { keys: [][]const u8, vals: []V };
+        \\        fn put(keys: [][]const u8, vals: []V, item: anytype) void {
+        \\            keys[0] = "ab";
+        \\            vals[0] = item;
+        \\            update(Context{ .keys = keys, .vals = vals });
+        \\        }
+        \\        fn update(ctx: anytype) void {
+        \\            if (ctx.vals[0].n != 40) @compileError("bad row");
+        \\            ctx.keys[1] = ctx.keys[0];
+        \\        }
+        \\        inline fn run(comptime item: anytype) u8 {
+        \\            comptime {
+        \\                var keys: [2][]const u8 = undefined;
+        \\                var vals: [2]V = undefined;
+        \\                put(&keys, &vals, item);
+        \\                return @intCast(vals[0].n + keys[1].len);
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Map(Meta).run(Meta{ .T = u16, .n = 40 }); }
+    , "start", 42);
+}
+
 test "a comptime switch lends records to a comparator and swaps whole rows across files" {
     var s = Session.init(gpa);
     defer s.deinit();

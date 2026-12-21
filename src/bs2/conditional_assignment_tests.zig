@@ -3785,6 +3785,31 @@ test "a later enum supplies the type of an earlier undefined tuple field" {
     }
 }
 
+test "a switch arm infers a tuple field after a local labeled exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: u8) u8 {
+        \\    var obj = struct { n: u8 }{ .n = 3 };
+        \\    const p = &obj;
+        \\    const a, const b: u32 = switch (x) {
+        \\        1, 2 => pair: {
+        \\            inner: {
+        \\                if (x == 1) break :inner;
+        \\                p.n = 15;
+        \\                if (x == 2) break :inner;
+        \\            }
+        \\            const m: usize = 4;
+        \\            break :pair .{ p.n, @intCast(m) };
+        \\        },
+        \\        else => .{ @as(u8, 7), 9 },
+        \\    };
+        \\    return a + @as(u8, @intCast(b));
+        \\}
+        \\export fn start() u8 { return read(0) + read(1) + read(2); }
+    , "start", 42);
+}
+
 test "a nested label distinguishes local exits from outer tuple breaks" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

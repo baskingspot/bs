@@ -31,14 +31,14 @@ test "a forwarded factory result points to the caller's optional record" {
     try tests.checkFiles(&s, &.{
         .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");
-        \\const Match = struct { n: u8 };
+        \\const Match = struct { name: []const u8, n: u8 };
         \\fn use(map: *lib.Map(?Match)) !u8 {
         \\    var value: ?Match = null;
         \\    var result = try map.find();
         \\    result.value_ptr = &value;
         \\    result.value_ptr.* = null;
-        \\    result.value_ptr.* = .{ .n = 42 };
-        \\    return value.?.n;
+        \\    result.value_ptr.* = .{ .name = "hello", .n = 37 };
+        \\    return value.?.n + @as(u8, @intCast(value.?.name.len));
         \\}
         \\const Mode = union(enum) { given: u8, search: lib.Map(?Match) };
         \\fn run(mode: *Mode) !u8 {

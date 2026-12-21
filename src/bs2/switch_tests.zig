@@ -462,6 +462,63 @@ test "assigning a tuple union slot to a slice preserves the tag and checks decla
     try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ bad, data }, "start"));
 }
 
+test "leading switch tag literals share storage with a payload union peer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a, b, data: u8 };
+        \\fn run(x: u8) u8 {
+        \\    const y = switch (x) { 0 => .a, 1 => .b, else => U{ .data = x } };
+        \\    return switch (y) { .a => 1, .b => 3, .data => |v| v };
+        \\}
+        \\export fn start() u8 { return run(0) + run(1) + run(38); }
+    , "start", 42);
+}
+
+test "a switch result can contain a nested record initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u8, b: u8 };
+        \\const Value = union(enum) { one: u8, two: Pair };
+        \\fn run(x: u8) u8 {
+        \\    const v = switch (x) { 0 => Value{ .one = 2 }, else => Value{ .two = Pair{ .a = x, .b = 3 } } };
+        \\    return switch (v) { .one => |a| a, .two => |p| p.a + p.b };
+        \\}
+        \\export fn start() u8 { return run(0) + run(37); }
+    , "start", 42);
+}
+
+test "a failed try exits an inline union-valued switch before reading its payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { one: u8, two: u8 };
+        \\fn read(x: u8) error{Bad}!u8 { if (x == 0) return error.Bad; return x; }
+        \\inline fn run(first: bool, x: u8) error{Bad}!u8 {
+        \\    const v = switch (first) { true => Value{ .one = try read(x) }, false => Value{ .two = try read(x) } };
+        \\    return switch (v) { .one => |a| a, .two => |b| b + 1 };
+        \\}
+        \\fn call(first: bool, x: u8) u8 { return run(first, x) catch 3; }
+        \\export fn start() u8 { return call(true, 10) + call(false, 25) + call(true, 0) + call(false, 0); }
+    , "start", 42);
+}
+
+test "returning a tagged field switch propagates try in expression and block prongs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8, c: u8 };
+        \\fn check(n: u8) error{Bad}!void { if (n == 0) return error.Bad; }
+        \\const Wrap = struct { u: U };
+        \\inline fn run(w: Wrap) error{Bad}!void {
+        \\    return switch (w.u) { .a => |n| try check(n), .b, .c => |n| { try check(n); try check(n); } };
+        \\}
+        \\fn score(u: U) u8 { run(.{ .u = u }) catch return 2; return 19; }
+        \\export fn start() u8 { return score(.{ .a = 0 }) + score(.{ .a = 1 }) + score(.{ .b = 0 }) + score(.{ .b = 1 }); }
+    , "start", 42);
+}
+
 test "a switch over a union snapshot initializes the return slot from a capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

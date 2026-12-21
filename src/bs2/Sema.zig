@@ -25499,6 +25499,10 @@ pub const NamedParams = struct {
                     } else if (namespace.container(&p.zir, decl)) |child| {
                         if (p.data(child).extended.opcode == .enum_decl)
                             return .{ .enum_type = try s.factoryEnum(params.file, scope, decl) orelse return error.UnsupportedSignature };
+                        if (p.data(child).extended.opcode == .union_decl and taggedUnionDecl(p, child) and namespace.captures(&p.zir, child).len == 0) {
+                            try p.checkDecl(decl);
+                            return .{ .union_type = try s.namedUnion(params.file, child) };
+                        }
                     }
                 }
             };
@@ -27372,6 +27376,10 @@ pub const NamedParams = struct {
                 .reflected_pointer => |ptr| if (ptr.size == .slice) .{ .reflected_pointer = ptr } else return null,
                 .optional_pointer_type => |ptr| .{ .optional_pointer_type = ptr },
                 .optional_record_type => |record| return .{ .optional_record = record },
+                .optional_enum_type => |e| {
+                    if (Program.storageWidth(try e.runtimeTag()) == .qword) return error.UnsupportedEnum;
+                    return try params.enumResult(e, true);
+                },
                 else => return null,
             },
             else => return null,
@@ -27551,6 +27559,7 @@ pub const NamedParams = struct {
             const ty = try s.resolvedType(params.file, path, params.call, def, reached);
             if (ty == .packed_type) return params.packedStorage(ty.packed_type);
             if (ty == .record) return .{ .record = ty.record };
+            if (ty == .file_record) return try params.fileRecord(ref, .field) orelse error.UnsupportedSignature;
             return scalarSliceElement(ty) orelse error.UnsupportedSignature;
         }
         const owner = def.extended().?;
@@ -29917,15 +29926,16 @@ fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
     };
     const local = s.locals.get(ref) orelse blk: {
         const name = p.declName(ref) catch return null;
-        if (s.caller.enclosing) |scope| if (scope.source == null and scope.factory == null) {
+        if (s.caller.enclosing) |scope| {
             if (try namespace.siblingDecl(&p.zir, scope.container(), .decl(name))) |member| {
                 const child = taggedSibling(p, member) orelse return null;
+                if ((scope.source != null or scope.factory != null) and namespace.captures(&p.zir, child).len != 0) return null;
                 try p.checkDecl(p.zir.getDeclaration(member));
                 try s.visit(&.{});
                 const union_type = try s.namedUnion(s.file, child);
                 return union_type;
             }
-        };
+        }
         break :blk try s.rootContainer(name) orelse return null;
     };
     if (local == .nominal_type and local.nominal_type.isTaggedUnion()) {
@@ -47507,8 +47517,9 @@ fn loadOptionalStorage(s: *Sema, storage: RecordValue) !Local {
 }
 
 fn assignOptionalLocal(s: *Sema, storage: RecordValue, rhs: Inst.Ref, stores: ?*aggregate.Stores) !void {
-    if (storage.borrow != .writable or (!storage.local_projection and storage.ty.publishesBorrow())) return error.UnsupportedBody;
+    if (storage.borrow != .writable) return error.UnsupportedBody;
     const value = try s.optionalRecordValue(storage.ty, rhs, stores);
+    if (!storage.local_projection and value.borrows_local and storage.ty.publishesBorrow()) return error.UnsupportedBody;
     const present = try s.optionalCompare(.neq, .{ .optional_record = value });
     if (s.evaluation.depth == 0 and !value.borrows_local and value.ty.fields.len == 1 and
         value.ty.fields[0].ty == .slice and !value.ty.fields[0].fixed and (present == .runtime or present.known))
@@ -48209,11 +48220,19 @@ fn containerMethodScope(s: *Sema, path: []const u8, inst: Inst.Index) !CallScope
     var frame = s.inline_parent;
     while (frame) |parent| : (frame = parent.inline_parent) {
         if (parent.file != file) continue;
-        if (parent.caller.enclosing) |scope| if (scope.owner == inst and scope.source != null) {
-            const enclosing = try s.symbols.create(Program.Enclosing);
-            enclosing.* = scope;
-            enclosing.factory_file = file;
-            return .{ .factory = enclosing };
+        if (parent.caller.enclosing) |scope| if (scope.source != null) {
+            if (scope.owner == inst) {
+                const enclosing = try s.symbols.create(Program.Enclosing);
+                enclosing.* = scope;
+                enclosing.factory_file = file;
+                return .{ .factory = enclosing };
+            }
+            const z = &file.program.zir;
+            if (namespace.declaringName(z, z.typeDecls(scope.owner), inst) != null and namespace.captures(z, inst).len == 0) {
+                const enclosing = try s.symbols.create(Program.Enclosing);
+                enclosing.* = try parent.childMethodScope(scope, inst);
+                return .{ .factory = enclosing };
+            }
         };
         for (parent.namespaces.items, 0..) |ns, ordinal| {
             if (ns.owner != inst) continue;
@@ -49090,6 +49109,13 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
             var walk: ScalarWalk = .{};
             if (type_ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
                 const binding = try s.caller.lookup(try p.declName(type_ref));
+                // A sibling may borrow comptime slots alongside ordinary slices.
+                // Its fields live in the inline frame, not a runtime record.
+                if (binding == .sibling and declared == null and stores == null and s.evaluation.depth != 0 and s.caller.enclosing.?.factory != null) {
+                    if (try Program.Factory.structDecl(p, p.zir.getDeclaration(binding.sibling), .probe)) |owner| {
+                        if (p.zir.getStructDecl(owner).captures.len != 0) return s.typeRecord(p, owner, literal.fields, depth);
+                    }
+                }
                 if (binding == .file) if (try s.packedFactoryAlias(s.file.declaration(binding.file))) |layout| {
                     if (declared) |dest| if (try p.typeOperand(dest) != type_ref) return error.TypeMismatch;
                     return s.packedLiteral(site, layout, literal, stores, &walk, depth);
@@ -57555,7 +57581,9 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
             try s.variables.put(s.arena, flag, .{ .ty = .{ .integer = byte }, .ref = zero });
             for (fields) |field| {
                 const dest = s.variables.getPtr(field.lhs) orelse return error.UnsupportedBody;
-                if (field.binding == .none or dest.ty == .void_value) return error.UnsupportedBody;
+                if (field.binding == .none) return error.UnsupportedBody;
+                // Only an exit to the outer tuple needs a width before the tail.
+                if (dest.ty == .void_value) continue;
                 if (dest.ref == null) dest.ref = try s.add(undefinedWord(dest.ty));
             }
             {
@@ -57566,6 +57594,7 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
             }
             const taken = s.variables.get(flag).?.ref.?;
             _ = s.variables.orderedRemove(flag);
+            if (taken == zero) return s.destructureExits(block, stmts[1..], body[pos + 1 ..], nodes, stores, result, depth + 1);
             const split = (try s.runtimeCompare(.neq, taken, zero, byte)).runtime;
             const yes = try s.endArm(taken);
             try s.beginElse(split);
@@ -61120,6 +61149,21 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
     while (iter.next()) |i| {
         if (p.tag(i) == .make_ptr_const or p.tag(i) == .save_err_ret_index) continue;
         if (p.tag(i) == .dbg_stmt or p.tag(i) == .load or p.tag(i) == .restore_err_ret_index_fn_entry) continue;
+        if (p.tag(i) == .loop and runtime_type != null and p.tree.fullFor(node) != null and p.data(i).pl_node.src_node.toAbsolute(s.baseline) == node) {
+            if (p.tag(dest.toIndex() orelse return error.UnsupportedExpression) != .alloc) return error.UnsupportedExpression;
+            const t = (try p.typeOperand(runtime_type.?)).toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(t) != .optional_type) return error.UnsupportedExpression;
+            const child = try p.typeOperand(p.data(t).un_node.operand);
+            const record = try s.contextRecordType(child) orelse blk: {
+                const e = s.caller.enclosing orelse return error.UnsupportedExpression;
+                var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = e };
+                break :blk try params.siblingFieldRecord(e.factory orelse return error.UnsupportedExpression, try p.declName(child)) orelse return error.UnsupportedExpression;
+            };
+            const ptr = try s.stackSpace(try record.layout.withPresence(true));
+            var field: ForField = .{ .block = i, .dest = dest, .ptr = ptr, .record = record, .depth = depth, .label = null, .optional = true };
+            if (try s.lowerLoop(node, i, s.body_result orelse .plain_void, .{ .field = &field })) return .terminated;
+            return .{ .local = try s.loadOptionalStorage(.{ .ty = record, .ptr = ptr, .borrows_local = field.borrows_local }) };
+        }
         const catching = p.tag(i) == .switch_block_err_union and p.tree.nodeTag(node) == .@"catch" and runtime_type != null;
         if (!catching and p.tag(i) != .switch_block and p.tag(i) != .block) break;
         if (!catching and p.data(i).pl_node.src_node.toAbsolute(s.baseline) != node) break;
@@ -73846,6 +73890,8 @@ const ForField = struct {
     depth: u32,
     label: ?*CatchLabel,
     label_exit: ?ir.Ref = null,
+    optional: bool = false,
+    borrows_local: bool = false,
 
     // The counter stops on either break. The active byte distinguishes
     // exhaustion (1), a filled field (0), and a skipped initializer (2).
@@ -73897,12 +73943,24 @@ const ForField = struct {
         return error.UnsupportedExpression;
     }
 
-    fn emit(f: ForField, s: *Sema, body: []const Inst.Index) !void {
+    fn emit(f: *ForField, s: *Sema, body: []const Inst.Index) !void {
         const p = &s.file.program;
+        if (f.optional and body.len >= 2 and p.tag(body[0]) == .store_node and try p.voidTarget(body[body.len - 1]) == f.block) {
+            for (body[1 .. body.len - 1]) |i| if (p.tag(i) != .restore_err_ret_index_unconditional) return error.UnsupportedBody;
+            const store = p.storeOperands(body[0]);
+            if (store.lhs != f.dest or store.rhs != .null_value) return error.UnsupportedBody;
+            return s.storePresence(f.ptr, f.record.layout, .{ .known = false });
+        }
         const first = try f.start(p, body);
         var stores: aggregate.Stores = .empty;
         try s.collectComponents(&stores, body[first..]);
         const validation = (try stores.take(f.dest)).toIndex() orelse return error.TypeMismatch;
+        if (f.optional) {
+            const borrowed = try s.initOptionalRecordValue(f.ptr, f.record, validation.toRef(), &stores);
+            f.borrows_local = f.borrows_local or borrowed;
+            if (stores.values.count() != 0) return error.UnsupportedBody;
+            return;
+        }
         if (p.tag(validation) != .validate_ptr_array_init) return error.TypeMismatch;
         const fields = try s.tupleFields(p, f.record, validation, &stores);
         if (try s.initRecord(f.ptr, 0, f.record, fields, &stores, f.depth) or stores.values.count() != 0) return error.UnsupportedBody;
@@ -76528,7 +76586,10 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
             };
             var stores = try s.switchTupleStores(block, tuple.owner, selection.arm, tuple.nodes);
             stores.peers = tuple.peers;
-            for (stores.fields, tuple.fields) |store, dest| if (store.lhs != dest.lhs) return error.UnsupportedBody;
+            for (stores.fields, tuple.fields) |*store, dest| {
+                if (store.lhs != dest.lhs) return error.UnsupportedBody;
+                store.binding = dest.binding;
+            }
             const parent = s.inline_loop;
             var dest: InlineLoop = undefined;
             if (tuple.target) |target| {
@@ -77492,6 +77553,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         if (arm.len == 0 or p.tree.nodeTag(arm[arm.len - 1]) != .@"break") return error.UnsupportedBody;
         if (label.nested_exit) |exit| {
             if (s.catch_label == null or s.catch_label.?.target.toRef() != exit.flag) return error.UnsupportedBody;
+            for (label.fields) |field| if (s.variables.get(field.lhs).?.ty == .void_value) return error.UnsupportedBody;
             s.variables.getPtr(exit.flag).?.ref = try s.coerce(.{ .literal = 1 }, byte);
         }
         // A fused catch forwards the destination pointers into its success
@@ -98843,6 +98905,15 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
     const scope: ?*Program.Enclosing = if (folded or s.return_aggregate == owner.toRef() or comptimeField(p, owner.toRef()) or p.hasComptimeField(owner)) null else blk: {
         if (p != &s.file.program or (s.evaluation.depth == 0 and !s.comptime_argument) or decl.captures.len == 0) return error.UnsupportedDeclaration;
         const e = try s.arena.create(Program.Enclosing);
+        if (s.caller.enclosing) |parent| if (parent.factory) |factory| {
+            if (namespace.declaringName(&p.zir, p.zir.typeDecls(parent.owner), owner)) |name| {
+                const child = try s.symbols.create(Program.Factory);
+                child.* = .init(factory.origin, owner, &.{}, &.{});
+                child.parent = factory;
+                e.* = .{ .owner = owner, .prefix = try parent.memberSymbol(s.symbols, p.zir.nullTerminatedString(name)), .source = parent.source, .factory = child, .factory_file = s.file };
+                break :blk e;
+            }
+        };
         e.* = try s.localScope(s.localOrdinal(owner) catch return error.UnsupportedDeclaration);
         if (e.factory == null) return error.UnsupportedDeclaration;
         break :blk e;
@@ -98907,7 +98978,11 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
             if (field.type_body.len == 3) {
                 const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedDeclaration;
                 if (ptr.elem != field.type_body[0].toRef() or (ptr.passing != .slice and ptr.passing != .mutable_slice)) return error.UnsupportedDeclaration;
-                const slot = Program.generic.captureSlot(p.zir, field.type_body[0]) orelse return error.UnsupportedDeclaration;
+                const slot = Program.generic.captureSlot(p.zir, field.type_body[0]) orelse {
+                    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+                    value.* = .{ .sequence = try s.sequenceArgument(ref, try query.viewElement(ptr), ptr.passing, depth + 1) };
+                    continue;
+                };
                 const arg = try e.factory.?.capture(p, slot);
                 const record = InlineArray.recordType(arg);
                 if (record == null and (arg != .type_arg or !arg.type_arg.is(.comptime_int_type))) return error.UnsupportedDeclaration;
@@ -108229,6 +108304,7 @@ const RecordPeers = struct {
 };
 
 fn initUnionArm(s: *Sema, slot: UnionSlot, value: Local) !void {
+    if (value == .enum_literal) return s.initUnionSlot(slot, try s.unionFromTag(slot.ty, value, 0, null));
     const source: Local = if (value == .tagged_field)
         .{ .union_slot = try s.taggedSlot(slot.ty, value.tagged_field) }
     else
@@ -108389,17 +108465,33 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             return s.statusPeers(block, key, sw, depth, .{ .split = split, .call = input.fallible, .codes = codes });
         }
         const value = if (float) |target| try s.floatArm(target, input) else if (has_null) try s.nullPeer(input) else input;
-        if (value == .enum_literal) {
+        if (index == 0) {
+            union_peer = if (value == .tagged_field) try s.unionShapeOf(value) else unionValueType(value);
+            // A void tag needs the union's storage before closing this arm.
+            // Inspect the peer's type without evaluating its payload here.
+            if (value == .enum_literal) for (1..arms.len + 1) |n| {
+                const ref = if (n == arms.len) sw.fallback.result else sw.cases[n].arm.result;
+                const root = s.armOperand(ref).toIndex() orelse continue;
+                if (p.tag(root) != .struct_init) continue;
+                union_peer = try s.localUnion((try s.readStruct(p, root)).ty);
+                break;
+            };
+        }
+        if (value == .enum_literal and union_peer == null) {
             // The fallback may supply the enum, including through a nested switch.
             arm.* = .{ .split = split, .yes = try s.endArm(try s.add(undefined)), .enum_literal = value.enum_literal };
             try s.beginElse(split);
             continue;
         }
-        if (index == 0) union_peer = if (value == .tagged_field) try s.unionShapeOf(value) else unionValueType(value);
         if (union_peer) |ty| {
             const slot = try s.unionSlot(ty, null);
             try s.initUnionArm(slot, value);
-            arm.* = .{ .split = split, .yes = try s.endArm(slot.ptr) };
+            if (guarded and s.early_returns.items.len > pending) {
+                exits = true;
+                s.values.items[unused].width = .qword;
+                const words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused }, .{ active, empty, slot.ptr }, s.variables);
+                arm.* = .{ .split = split, .yes = try s.endArm(words[2]), .exits = words[0..2].* };
+            } else arm.* = .{ .split = split, .yes = try s.endArm(slot.ptr) };
             try s.beginElse(split);
             continue;
         }
@@ -108577,13 +108669,26 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     }
     if (union_peer) |ty| {
         const other = try context.value(s, sw.fallback.result, depth + 1);
-        if (s.early_returns.items.len != pending) return error.UnsupportedExpression;
+        if (!guarded and s.early_returns.items.len != pending) return error.UnsupportedExpression;
         var slot = try s.unionSlot(ty, null);
         try s.initUnionArm(slot, other);
+        var words: ?[3]ir.Ref = null;
+        if (guarded and (exits or s.early_returns.items.len > pending)) {
+            s.values.items[unused_tail].width = .qword;
+            words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused_tail }, .{ active, empty, slot.ptr }, s.variables);
+        }
         var it = std.mem.reverseIterator(arms);
         while (it.next()) |arm| {
             if (arm.undef or arm.is_null) return error.UnsupportedExpression;
-            slot.ptr = try s.merge(arm.split, arm.yes, try s.endArm(slot.ptr), .qword);
+            if (words) |rhs| {
+                const status = arm.exits orelse [2]ir.Ref{ active, empty };
+                const ptr = s.blocks.items[arm.yes].exit.jump.value;
+                words = try s.mergeWords(arm.split, arm.yes, try s.endArm(rhs[0]), 3, .{ status[0], status[1], ptr }, rhs);
+            } else slot.ptr = try s.merge(arm.split, arm.yes, try s.endArm(slot.ptr), .qword);
+        }
+        if (words) |joined| {
+            try s.resumeGuardedReturn(joined[0], joined[1]);
+            slot.ptr = joined[2];
         }
         return .{ .union_slot = slot };
     }

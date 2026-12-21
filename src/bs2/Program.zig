@@ -7220,6 +7220,10 @@ pub const Factory = struct {
         const optional_ptr = body.len == 6 and p.tag(body[4]) == .optional_type and field.ty == body[4].toRef() and p.data(body[4]).un_node.operand == body[3].toRef();
         if (optional_ptr or (body.len == 5 and field.ty == body[3].toRef() and p.tag(body[3]) == .ptr_type)) {
             const ptr = try pointer.decode(&p.zir, body[3].toRef()) orelse return error.UnsupportedSignature;
+            if (@TypeOf(resolver) != @TypeOf(null) and !optional_ptr and ptr.passing == .mutable_slice and ptr.elem == body[2].toRef() and p.tag(body[2]) == .field_ptr_load) {
+                try Files.checkAlias(p, body[0..3], ptr.elem);
+                return .{ .slice = .{ .elem = try resolver.mutableSliceElement(ptr.elem), .writable = true } };
+            }
             if (ptr.passing == .read_only or ptr.passing == .writable) {
                 if (!optional_ptr and ptr.elem == body[2].toRef() and p.tag(body[2]) == .field_ptr_load) {
                     try Files.checkAlias(p, body[0..3], ptr.elem);
@@ -10604,6 +10608,7 @@ pub const Signature = struct {
             sig.result = switch (spec.wrapper) {
                 .plain => payload,
                 .fallible => switch (payload) {
+                    .scalar => |ty| if (bound_payload != null and ty == .optional and !spec.optional_payload) .{ .error_scalar = .{ .payload = ty, .errors = set } } else return error.UnsupportedSignature,
                     .single => |ptr| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_single = .{ .payload = ptr, .errors = set } },
                     .optional_single => |ptr| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_optional_single = .{ .payload = ptr, .errors = set } },
                     .array => |a| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_array = .{ .payload = a, .errors = set, .wrapper = .plain } },

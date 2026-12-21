@@ -35,6 +35,74 @@ test "a switch label names a type in the enclosing namespace" {
     , "start", 42);
 }
 
+test "a factory method initializes a closed sibling tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime n: usize) type {
+        \\    return struct {
+        \\        const Kind = union(enum) { empty, data: []const u8 };
+        \\        fn get(text: []const u8) u8 {
+        \\            const item = Kind{ .data = text };
+        \\            return read(item);
+        \\        }
+        \\        fn read(item: Kind) u8 {
+        \\            return item.data[n];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return make(1).get("!*"); }
+    , "start", 42);
+}
+
+test "an anytype receiver keeps its method scope inside a factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(value: anytype) u8 { return value.read(); }
+        \\fn make(comptime n: usize) type {
+        \\    return struct {
+        \\        const Kind = union(enum) {
+        \\            empty, data: []const u8,
+        \\            pub fn read(self: @This()) u8 { return self.data[1]; }
+        \\        };
+        \\        fn get(text: []const u8) u8 {
+        \\            const item = Kind{ .data = text[n..] };
+        \\            return read(item);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return make(1).get(".!*"); }
+    , "start", 42);
+}
+
+test "a nested factory record holds a mutable slice of imported member records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "complex.zig", .bytes =
+        \\pub const Group = struct {
+        \\    pub const Item = struct { x: u8, tags: []const Tag };
+        \\    pub const Tag = union(enum) { first, other: u8 };
+        \\};
+        },
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("complex.zig");
+        \\fn Make(comptime n: usize) type {
+        \\    return struct {
+        \\        const View = struct { items: []lib.Group.Item };
+        \\        fn get(items: []lib.Group.Item) error{Bad}!View { return .{ .items = items[n..] }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [_]lib.Group.Item{.{ .x = 1, .tags = &.{} }, .{ .x = 42, .tags = &.{} }};
+        \\    const v = Make(1).get(&items) catch return 0;
+        \\    return v.items[0].x;
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a generic function returns a file callback alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

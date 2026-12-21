@@ -93,6 +93,26 @@ test "a sentinel slice catch can continue or call a noreturn handler" {
     , "start", 42);
 }
 
+test "forwarding a factory error slice resolves the destination record" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = extern struct { x: u8 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn get(self: @This()) error{Bad}![]T { return self.items; }
+        \\    };
+        \\}
+        \\fn get(b: Box(Point)) error{Bad}![]Point { return b.get(); }
+        \\export fn start() u8 {
+        \\    var pts = [_]Point{.{ .x = 42 }};
+        \\    const s = get(.{ .items = &pts }) catch return 1;
+        \\    return s[0].x;
+        \\}
+    , "start", 42);
+}
+
 test "an embedded tagged union preserves its active anyerror identity" {
     var s: Session = .init(gpa);
     defer s.deinit();
@@ -16326,5 +16346,25 @@ test "a fallible slice result retains its qualified enum element" {
         \\    const x = [_]S.E{ .a, .b };
         \\    return read(&x, true) + read(&x, false);
         \\}
+    , "start", 42);
+}
+
+test "a generic fallible result preserves an optional enum through recursive try" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b };
+        \\fn read(comptime T: type, n: u8) !T {
+        \\    switch (@typeInfo(T)) {
+        \\        .optional => |o| return try read(o.child, n),
+        \\        .@"enum" => return if (n == 0) error.Bad else .b,
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\fn score(n: u8) u8 {
+        \\    const x = read(?E, n) catch return 2;
+        \\    return if (x == .b) 40 else 1;
+        \\}
+        \\export fn start() u8 { return score(1) + score(0); }
     , "start", 42);
 }
