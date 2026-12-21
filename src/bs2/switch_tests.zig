@@ -1516,6 +1516,29 @@ test "a boolean guard and terminal switch break to the same label" {
     , "start", 6);
 }
 
+test "a selected imported function reflects its error union through a type helper" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn ReturnType(comptime P: type) type { return @typeInfo(P).@"fn".return_type.?; }
+        \\fn Payload(comptime P: type) type {
+        \\    return @typeInfo(ReturnType(P)).error_union.payload;
+        \\}
+        \\fn Select(comptime n: u8) type {
+        \\    const parser = switch (n) { 0 => lib.string, else => lib.number };
+        \\    return Payload(@TypeOf(parser));
+        \\}
+        \\export fn start() u8 { return @sizeOf(Select(0)) + 2 * @sizeOf(Select(1)); }
+    };
+    const lib =
+        \\pub fn string(in: []const u8) error{}![]const u8 { return in; }
+        \\pub fn number(_: []const u8) error{}!
+    ;
+    try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = lib ++ "u32 { return 1; }" } }, "start", 24);
+    try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = lib ++ "u16 { return 1; }" } }, "start", 20);
+}
+
 test "a type switch selects imported function aliases with different signatures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

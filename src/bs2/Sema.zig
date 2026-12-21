@@ -78221,6 +78221,7 @@ fn functionOperandType(s: *Sema, arg: Inst.Ref, value: Local) !?Local {
         .undef_function => |ty| .{ .function_type = ty },
         .undef_callback => |ptr| .{ .function_pointer_type = ptr },
         .function_pointer => |fp| .{ .function_pointer_type = .{ .callback = fp.signature } },
+        .function_ref => |ref| .{ .function_type = try s.functionType(.{ .returned = try s.functionArgument(ref, 0) }) },
         .function => |f| if (isAddress(&s.file.program, arg.toIndex().?))
             .{ .function_pointer_type = .{ .callback = try s.queryCallbackSignature(try s.callbackBinding(f, .infer)) } }
         else
@@ -80831,6 +80832,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .optional_scalar) return s.optionalScalarConstant(result.optional_scalar.ty, result.optional_scalar.bits);
     if (result == .function) return .{ .function = .{ .returned = result.function } };
     if (result == .type_value) return .{ .type_value = result.type_value };
+    if (result == .error_union_type) return .{ .error_union_type = result.error_union_type };
     if (result == .inline_array_type) return .{ .inline_array_type = .{ .elem = result.inline_array_type.elem, .len = result.inline_array_type.len } };
     if (result == .reflected_pointer) return .{ .reflected_pointer = result.reflected_pointer };
     if (result == .optional_pointer_type) return .{ .optional_pointer_type = result.optional_pointer_type };
@@ -82626,6 +82628,7 @@ const CallResult = union(enum) {
     optional_scalar: struct { ty: Program.Payload, bits: ?u64 },
     optional_literal_string: ?[]const u8,
     type_value: Program.TypeValue,
+    error_union_type: ErrorUnionType,
     inline_array_type: @FieldType(Program.Record.FieldType, "array"),
     reflected_pointer: pointer.Reflection,
     optional_pointer_type: pointer.Reflection,
@@ -93322,6 +93325,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         // Resolve the pointee while the callee's type parameters are bound.
         if (operand.toIndex()) |inst| if (p.tag(inst) == .ptr_type) try child.bindLocal(operand);
         const local = try child.typeBinding(operand);
+        if (local == .error_union_type) break :blk .{ .error_union_type = local.error_union_type };
         if (local == .reflected_pointer) break :blk .{ .reflected_pointer = local.reflected_pointer };
         if (local == .optional_pointer_type) break :blk .{ .optional_pointer_type = local.optional_pointer_type };
         if (local == .inline_array_type) {
