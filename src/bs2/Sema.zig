@@ -12200,6 +12200,7 @@ const LayoutQuery = struct {
                             .optional_enum => |e| .{ .optional_enum_type = e },
                             .scalar => |ty| if (ty == .tuple_enum) .{ .enum_type = ty.tuple_enum } else return .{ .ty = ty },
                             .slice => |ptr| .{ .reflected_pointer = ptr },
+                            .optional_slice => |ptr| .{ .optional_pointer_type = ptr },
                             .type_fields => return error.UnsupportedExpression,
                             .record => |rec| return .{ .nominal = .{ .file = s.files.by_path.get(rec.file).?, .index = rec.inst } },
                         };
@@ -51556,6 +51557,10 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         if (reified_default) |n| {
             if (overridden) continue;
             initialized += 1;
+            if (field.ty == .slice) {
+                _ = try s.storeSliceField(ptr, offset + field.offset, field.ty, .null_value, depth);
+                continue;
+            }
             if (field.ty.scalarOptional()) |payload| {
                 const ref = try s.coerce(.{ .literal = n }, usize_type);
                 try s.storeOptional(ptr, offset + field.offset, .{ .ty = payload, .ref = ref });
@@ -56093,6 +56098,7 @@ const InlineArray = struct {
         optional_enum: *const Enum,
         reified: *const Reified,
         slice: pointer.Reflection,
+        optional_slice: pointer.Reflection,
         value: Program.TypeValue,
     };
     const Attributes = struct {
@@ -56103,6 +56109,7 @@ const InlineArray = struct {
             scalar: struct { ty: Program.TypeValue, bits: Literal },
             optional_enum: struct { ty: *const Enum, bits: Literal },
             empty_slice: Program.Element.Slice,
+            null_slice: pointer.Reflection,
             record: struct { ty: *const Program.Record, bytes: []const u8 },
         };
 
@@ -56162,6 +56169,12 @@ const InlineArray = struct {
                 return .{ .record = .{ .ty = r.ty, .bytes = bytes } };
             }
             if (source != .ref) return error.UnsupportedExpression;
+            if (value == .optional_slice) {
+                const seq = value.optional_slice;
+                if (s.knownInt(.typed(usize_type, seq.present orelse seq.ptr)) != 0) return error.UnsupportedSignature;
+                const peer = try PointerPeer.from(s, value);
+                return .{ .null_slice = (try peer.typeValue()).optional_pointer_type };
+            }
             if (value == .sequence and value.sequence.elem == .slice) {
                 const seq = value.sequence;
                 if (seq.array or seq.array_ptr or seq.writer != .none or seq.sentinel != null or seq.allow_zero or seq.alignment != null or try seq.fixedLen(s) != 0) return error.UnsupportedSignature;
@@ -65570,6 +65583,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                     if (store.rhs == .undef) return error.Uninitialized;
                     items[elem.index] = switch (try s.infer(store.rhs, 0, null)) {
                         .reflected_pointer => |ptr| if (ptr.size == .slice) .{ .slice = ptr } else return error.UnsupportedSignature,
+                        .optional_pointer_type => |ptr| if (ptr.size == .slice) .{ .optional_slice = ptr } else return error.UnsupportedSignature,
                         .record_pointer_type => |ptr| blk: {
                             if (ptr.optional or !ptr.passing.isSingle()) return error.UnsupportedSignature;
                             const ty = try s.symbols.create(Program.Argument.RecordType);
@@ -80590,10 +80604,13 @@ fn pathSite(file: *const Files.File, expr: ?Ast.Node.Index, origin: Files.Origin
 
 const isTupleDecl = Program.isTupleDecl;
 
-fn reifiedSliceField(s: *Sema, ptr: pointer.Reflection) !Program.Record.FieldType {
-    if (ptr.child != .pointer or ptr.sentinel != null or ptr.attrs.allow_zero or ptr.child.pointer.attrs.is_volatile) return error.UnsupportedSignature;
+fn reifiedSliceField(s: *Sema, ptr: pointer.Reflection, optional: bool) !Program.Record.FieldType {
+    if (ptr.sentinel != null or ptr.attrs.allow_zero) return error.UnsupportedSignature;
+    if (ptr.child == .pointer) {
+        if (ptr.child.pointer.attrs.is_volatile) return error.UnsupportedSignature;
+    } else if (!optional) return error.UnsupportedSignature;
     const slice = try s.reflectedSliceType(ptr);
-    return .{ .slice = .{ .elem = slice.elem, .writable = !ptr.attrs.is_const, .alignment = ptr.attrs.alignment } };
+    return .{ .slice = .{ .elem = slice.elem, .writable = !ptr.attrs.is_const, .alignment = ptr.attrs.alignment, .optional = optional } };
 }
 
 // A factory can outlive the loop that assembled its tuple. Freeze the fields
@@ -80615,14 +80632,14 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
                     f.* = .{ .ty = switch (entry orelse return error.Uninitialized) {
                         .value => |value| value,
                         .operand => |item| if (item.scope == null) .{ .ref = item.ref } else return error.UnsupportedSignature,
-                        .record, .optional_record, .optional_enum, .reified, .slice => return error.UnsupportedSignature,
+                        .record, .optional_record, .optional_enum, .reified, .slice, .optional_slice => return error.UnsupportedSignature,
                     } };
                 }
                 return .{ .struct_type = .{ .tuple = .{ .count = schema.len, .fields = schema } } };
             },
-            .reified => return error.UnsupportedSignature,
+            .reified, .optional_slice => return error.UnsupportedSignature,
             .slice => |ptr| blk: {
-                const slice = try s.reifiedSliceField(ptr);
+                const slice = try s.reifiedSliceField(ptr, false);
                 try name.writer.print("{s};", .{try s.functionSlotName(.{ .reflected_pointer = ptr })});
                 layout.* = .{ .size = 16, .alignment = 8 };
                 break :blk slice;
@@ -93157,6 +93174,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             .operand => |op| if (op.scope == null) try s.typeBinding(op.ref) else return error.UnsupportedSignature,
             .reified => |r| .{ .struct_type = .{ .reified = r } },
             .slice => |ptr| .{ .reflected_pointer = ptr },
+            .optional_slice => |ptr| .{ .optional_pointer_type = ptr },
             .record => |r| .{ .record_type = r },
             .optional_enum => |e| .{ .optional_enum_type = e },
             .optional_record => return error.UnsupportedSignature,
@@ -93165,6 +93183,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             .type_value => |t| .{ .scalar = t },
             .optional_enum_type => |e| if (layout == .auto) .{ .optional_enum = e } else return error.UnsupportedSignature,
             .reflected_pointer => |ptr| if (layout == .auto and ptr.size == .slice) .{ .slice = ptr } else return error.UnsupportedSignature,
+            .optional_pointer_type => |ptr| if (layout == .auto and ptr.size == .slice) .{ .optional_slice = ptr } else return error.UnsupportedSignature,
             .record_type => |t| if (layout == .auto) .{ .record = t.record } else return error.UnsupportedSignature,
             .nominal_type => |t| if (t.pointer_mutable == null and layout == .auto) .{ .record = try t.file.program.recordType(t.index) orelse return error.UnsupportedSignature } else return error.UnsupportedSignature,
             .struct_type => |st| blk: {
@@ -93190,7 +93209,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
                 .{ .slice = .{ .elem = .byte, .writable = false } }
             else
                 .{ .scalar = try t.scalar() },
-            .slice => |ptr| try s.reifiedSliceField(ptr),
+            .slice, .optional_slice => |ptr| try s.reifiedSliceField(ptr, field.ty == .optional_slice),
             .record => |r| .{ .record = r },
             .type_fields => |a| .{ .type_fields = a },
         };
@@ -93204,8 +93223,12 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             const item = attr_array.?.slots.attrs[index] orelse return error.Uninitialized;
             field.alignment = item.alignment;
             if (item.default) |d| switch (d) {
+                .null_slice => |ptr| {
+                    if (field.ty != .optional_slice or !std.meta.eql(ptr, field.ty.optional_slice)) return error.TypeMismatch;
+                    field.default = 0;
+                },
                 .empty_slice => |elem| {
-                    if (runtime != .slice or runtime.slice.writable or runtime.slice.alignment != null or !runtime.slice.elem.same(.{ .slice = elem })) return error.TypeMismatch;
+                    if (runtime != .slice or runtime.slice.optional or runtime.slice.writable or runtime.slice.alignment != null or !runtime.slice.elem.same(.{ .slice = elem })) return error.TypeMismatch;
                     field.bytes_default = "";
                 },
                 .scalar => |v| {
@@ -93957,6 +93980,7 @@ const ReflectedList = union(enum) {
                 .optional_enum => |e| .{ .optional_enum_type = e },
                 .type_fields => |a| .{ .struct_type = .{ .anonymous = a.* } },
                 .slice => |ptr| .{ .reflected_pointer = ptr },
+                .optional_slice => |ptr| .{ .optional_pointer_type = ptr },
                 .scalar => |ty| if (ty == .tuple_enum) .{ .enum_type = ty.tuple_enum } else .{ .type_value = ty },
                 .record => |rec| if (rec.reified) |nested|
                     .{ .struct_type = .{ .reified = nested } }

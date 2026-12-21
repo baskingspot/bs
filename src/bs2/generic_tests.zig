@@ -1552,6 +1552,37 @@ test "reified field arrays freeze optional defaults before the next iteration" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "probe"));
 }
 
+test "reified optional slice keeps its null default and accepts an explicit value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\fn Options() type {
+        \\    var types: [1]type = undefined;
+        \\    var attrs: [1]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    const d = @as(?[]const u8, null);
+        \\    types[0] = @TypeOf(d);
+        \\    attrs[0] = .{ .default_value_ptr = @ptrCast(&d) };
+        \\    return @Struct(.auto, null, &.{"text"}, &types, &attrs);
+        \\}
+        \\export fn probe() u8 {
+        \\    const T = Options();
+        \\    const empty: T = .{};
+        \\    const full: T = .{ .text = "abc" };
+        \\    if (empty.text != null) return 1;
+        \\    return @intCast((full.text orelse return 2).len);
+        \\}
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    }, "probe", 3);
+}
+
 test "nested reified defaults keep each iteration's flag and reflected field layout" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
