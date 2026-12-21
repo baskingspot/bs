@@ -7432,9 +7432,9 @@ test "volatile scalar accesses retain order and discarded reads through x86" {
     // This leaf has no other indirect accesses. Inspect the actual MOVs,
     // since final memory alone can't distinguish a missing discarded read.
     const code = (try job.run()).code.bytes;
-    const byte_read = "\x0f\xb6\x00";
-    const read = "\x8b\x00";
-    const write = "\x89\x01";
+    const byte_read = "\x0f\xb6\x06"; // q in RSI
+    const read = "\x8b\x07"; // p in RDI
+    const write = "\x89\x07";
     try testing.expectEqual(2, std.mem.count(u8, code, byte_read));
     try testing.expectEqual(3, std.mem.count(u8, code, read));
     try testing.expectEqual(2, std.mem.count(u8, code, write));

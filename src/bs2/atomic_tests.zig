@@ -1220,8 +1220,8 @@ fn floatFetch(comptime F: type, comptime op: std.lang.AtomicRmwOp) !void {
         try testing.expectEqual(1, std.mem.count(u8, page, cas));
         // Simulate a competing writer deterministically: replace only the first
         // load with xor eax,eax, leaving the CAS and its retry path untouched.
-        const load = if (F == f32) "\x8b\x00" else "\x48\x8b\x00";
-        const at = (std.mem.find(u8, page, "\x48\x89\xc8" ++ load) orelse return error.MissingLoad) + 3;
+        const load = if (F == f32) "\x8b\x01" else "\x48\x8b\x01";
+        const at = std.mem.find(u8, page, load ++ "\x49\x89\xc2") orelse return error.MissingLoad;
         try std.process.protectMemory(page, .{ .read = true, .write = true });
         @memcpy(page[at..][0..load.len], if (F == f32) "\x31\xc0" else "\x31\xc0\x90");
         try std.process.protectMemory(page, .{ .read = true, .execute = true });

@@ -3,29 +3,27 @@
 const std = @import("std");
 const testing = std.testing;
 
+pub const Address = struct { base: u4, displacement: i32 };
+
 pub const Instruction = union(enum) {
     lea_rax_rbp: i32,
     lea_reg_rbp: struct { reg: u4, displacement: i32 },
     store_reg_rbp: struct { reg: u4, displacement: i32, wide: bool },
     extend_arg: struct { dst: u4, src: union(enum) { reg: u4, rbp: i32 }, word: bool, signed: bool },
-    movzx_eax_byte_rbp: i32,
-    movzx_eax_word_rbp: i32,
-    store_al_rbp: i32,
-    store_ax_rbp: i32,
     lea_rax_rip: i32,
     load_rax_fs_zero,
     lea_rax_rax_disp32: i32,
-    movzx_eax_byte_rax: i32,
-    movzx_eax_word_rax: i32,
-    load_eax_rax: i32,
-    load_rax_rax: i32,
+    movzx_eax_byte: Address,
+    movzx_eax_word: Address,
+    load_eax: Address,
+    load_rax: Address,
     movups_xmm0_rcx: i32,
     movups_rax_xmm0: i32,
     add_rax_m64_rcx: i32,
-    store_al_rcx: i32,
-    store_ax_rcx: i32,
-    store_eax_rcx: i32,
-    store_rax_rcx: i32,
+    store_al: Address,
+    store_ax: Address,
+    store_eax: Address,
+    store_rax: Address,
 };
 
 /// Writes one instruction, leaving a short buffer unchanged. RIP-relative
@@ -51,24 +49,20 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
                 },
             }
         },
-        .movzx_eax_byte_rbp => |d| based(out, "\x0f\xb6", 5, d),
-        .movzx_eax_word_rbp => |d| based(out, "\x0f\xb7", 5, d),
-        .store_al_rbp => |d| based(out, "\x88", 5, d),
-        .store_ax_rbp => |d| based(out, "\x66\x89", 5, d),
         .lea_rax_rip => |d| put(out, "\x48\x8d\x05" ++ std.mem.toBytes(std.mem.nativeToLittle(i32, d))),
         .load_rax_fs_zero => put(out, "\x64\x48\x8b\x04\x25\x00\x00\x00\x00"),
         .lea_rax_rax_disp32 => |d| put(out, "\x48\x8d\x80" ++ std.mem.toBytes(std.mem.nativeToLittle(i32, d))),
-        .movzx_eax_byte_rax => |d| based(out, "\x0f\xb6", 0, d),
-        .movzx_eax_word_rax => |d| based(out, "\x0f\xb7", 0, d),
-        .load_eax_rax => |d| based(out, "\x8b", 0, d),
-        .load_rax_rax => |d| based(out, "\x48\x8b", 0, d),
+        .movzx_eax_byte => |a| based(out, "\x0f\xb6", a.base, a.displacement),
+        .movzx_eax_word => |a| based(out, "\x0f\xb7", a.base, a.displacement),
+        .load_eax => |a| based(out, "\x8b", a.base, a.displacement),
+        .load_rax => |a| based(out, "\x48\x8b", a.base, a.displacement),
         .movups_xmm0_rcx => |d| based(out, "\x0f\x10", 1, d),
         .movups_rax_xmm0 => |d| based(out, "\x0f\x11", 0, d),
         .add_rax_m64_rcx => |d| based(out, "\x48\x03", 1, d),
-        .store_al_rcx => |d| based(out, "\x88", 1, d),
-        .store_ax_rcx => |d| based(out, "\x66\x89", 1, d),
-        .store_eax_rcx => |d| based(out, "\x89", 1, d),
-        .store_rax_rcx => |d| based(out, "\x48\x89", 1, d),
+        .store_al => |a| based(out, "\x88", a.base, a.displacement),
+        .store_ax => |a| based(out, "\x66\x89", a.base, a.displacement),
+        .store_eax => |a| based(out, "\x89", a.base, a.displacement),
+        .store_rax => |a| based(out, "\x48\x89", a.base, a.displacement),
     };
 }
 
@@ -86,11 +80,25 @@ fn frame(out: []u8, comptime opcode: []const u8, reg: u4, d: i32, wide: bool) !u
     return n + start;
 }
 
-fn based(out: []u8, comptime opcode: []const u8, comptime base: u8, d: i32) !usize {
-    // ModR/M with no displacement and base 5 selects RIP instead of RBP.
-    if (base != 5 and d == 0) return put(out, opcode ++ [_]u8{base});
-    if (std.math.cast(i8, d)) |byte| return put(out, opcode ++ [_]u8{ 0x40 | base, @bitCast(byte) });
-    return put(out, opcode ++ [_]u8{0x80 | base} ++ std.mem.toBytes(std.mem.nativeToLittle(i32, d)));
+fn based(out: []u8, comptime opcode: []const u8, reg: u4, d: i32) !usize {
+    // REX.B follows the operand-size prefix and shares REX.W for qwords.
+    const op = if (reg < 8) opcode else switch (opcode[0]) {
+        0x66 => "\x66\x41" ++ opcode[1..],
+        0x48 => "\x49" ++ opcode[1..],
+        else => "\x41" ++ opcode,
+    };
+    const base: u8 = reg & 7;
+    // RBP/R13 need a displacement even at zero. RSP/R12 need a SIB.
+    const mode: u8 = if (d == 0 and base != 5) 0 else if (std.math.cast(i8, d) != null) 0x40 else 0x80;
+    const n = op.len + 1 + @as(usize, @intFromBool(base == 4));
+    const len = n + @as(usize, if (mode == 0) 0 else if (mode == 0x40) 1 else 4);
+    if (out.len < len) return error.NoSpace;
+    @memcpy(out[0..op.len], op);
+    out[op.len] = mode | base;
+    if (base == 4) out[op.len + 1] = 0x24;
+    if (mode == 0x40) out[n] = @bitCast(@as(i8, @intCast(d)));
+    if (mode == 0x80) std.mem.writeInt(i32, out[n..][0..4], d, .little);
+    return len;
 }
 
 fn put(out: []u8, bytes: []const u8) !usize {
@@ -111,27 +119,27 @@ test "GNU as --64 memory encodings and exact buffer bounds" {
         .{ .{ .extend_arg = .{ .dst = 8, .src = .{ .reg = 6 }, .word = false, .signed = true } }, "\x4c\x0f\xbe\xc6" },
         .{ .{ .extend_arg = .{ .dst = 9, .src = .{ .rbp = -129 }, .word = true, .signed = true } }, "\x4c\x0f\xbf\x8d\x7f\xff\xff\xff" },
         .{ .{ .extend_arg = .{ .dst = 2, .src = .{ .rbp = 16 }, .word = false, .signed = false } }, "\x0f\xb6\x55\x10" },
-        .{ .{ .movzx_eax_byte_rbp = -1 }, "\x0f\xb6\x45\xff" },
-        .{ .{ .movzx_eax_word_rbp = -2 }, "\x0f\xb7\x45\xfe" },
-        .{ .{ .store_al_rbp = -1 }, "\x88\x45\xff" },
-        .{ .{ .store_ax_rbp = -2 }, "\x66\x89\x45\xfe" },
+        .{ .{ .movzx_eax_byte = .{ .base = 5, .displacement = -1 } }, "\x0f\xb6\x45\xff" },
+        .{ .{ .movzx_eax_word = .{ .base = 5, .displacement = -2 } }, "\x0f\xb7\x45\xfe" },
+        .{ .{ .store_al = .{ .base = 5, .displacement = -1 } }, "\x88\x45\xff" },
+        .{ .{ .store_ax = .{ .base = 5, .displacement = -2 } }, "\x66\x89\x45\xfe" },
         .{ .{ .lea_rax_rip = 0 }, "\x48\x8d\x05\x00\x00\x00\x00" },
         .{ .{ .lea_rax_rip = -7 }, "\x48\x8d\x05\xf9\xff\xff\xff" },
         .{ .{ .lea_rax_rip = 0x12345678 }, "\x48\x8d\x05\x78\x56\x34\x12" },
         .{ .load_rax_fs_zero, "\x64\x48\x8b\x04\x25\x00\x00\x00\x00" },
         .{ .{ .lea_rax_rax_disp32 = 0 }, "\x48\x8d\x80\x00\x00\x00\x00" },
         .{ .{ .lea_rax_rax_disp32 = -2147483648 }, "\x48\x8d\x80\x00\x00\x00\x80" },
-        .{ .{ .movzx_eax_byte_rax = 0 }, "\x0f\xb6\x00" },
-        .{ .{ .movzx_eax_word_rax = 127 }, "\x0f\xb7\x40\x7f" },
-        .{ .{ .load_eax_rax = 128 }, "\x8b\x80\x80\x00\x00\x00" },
-        .{ .{ .load_rax_rax = -2147483648 }, "\x48\x8b\x80\x00\x00\x00\x80" },
+        .{ .{ .movzx_eax_byte = .{ .base = 9, .displacement = 0 } }, "\x41\x0f\xb6\x01" },
+        .{ .{ .movzx_eax_word = .{ .base = 0, .displacement = 127 } }, "\x0f\xb7\x40\x7f" },
+        .{ .{ .load_eax = .{ .base = 0, .displacement = 128 } }, "\x8b\x80\x80\x00\x00\x00" },
+        .{ .{ .load_rax = .{ .base = 12, .displacement = -2147483648 } }, "\x49\x8b\x84\x24\x00\x00\x00\x80" },
         .{ .{ .movups_xmm0_rcx = 0 }, "\x0f\x10\x01" },
         .{ .{ .movups_rax_xmm0 = 127 }, "\x0f\x11\x40\x7f" },
         .{ .{ .add_rax_m64_rcx = 16 }, "\x48\x03\x41\x10" },
-        .{ .{ .store_al_rcx = 0 }, "\x88\x01" },
-        .{ .{ .store_ax_rcx = -128 }, "\x66\x89\x41\x80" },
-        .{ .{ .store_eax_rcx = -129 }, "\x89\x81\x7f\xff\xff\xff" },
-        .{ .{ .store_rax_rcx = 2147483647 }, "\x48\x89\x81\xff\xff\xff\x7f" },
+        .{ .{ .store_al = .{ .base = 13, .displacement = 0 } }, "\x41\x88\x45\x00" },
+        .{ .{ .store_ax = .{ .base = 10, .displacement = -128 } }, "\x66\x41\x89\x42\x80" },
+        .{ .{ .store_eax = .{ .base = 1, .displacement = -129 } }, "\x89\x81\x7f\xff\xff\xff" },
+        .{ .{ .store_rax = .{ .base = 1, .displacement = 2147483647 } }, "\x48\x89\x81\xff\xff\xff\x7f" },
     };
     for (cases) |case| {
         const inst, const expected = case;

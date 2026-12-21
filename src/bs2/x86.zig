@@ -254,6 +254,18 @@ const Frame = struct {
         return if (k == .alloc and k.alloc.alignment <= 16) f.slots[ref] else null;
     }
 
+    fn address(f: *const Frame, ref: ir.Ref, offset: i32) ?x86.memory.Address {
+        if (f.object(ref)) |d| return .{ .base = 5, .displacement = d + offset };
+        if (register(f.slots[ref])) |reg| return .{ .base = reg, .displacement = offset };
+        // A slotless GP parameter still lives in its incoming register.
+        const k = f.values[ref].kind;
+        if (f.slots[ref] == 0 and k == .parameter) switch (f.incoming[k.parameter]) {
+            .gp => |index| return .{ .base = gp[index], .displacement = offset },
+            else => {},
+        };
+        return null;
+    }
+
     fn reserve(f: *Frame, ref: ir.Ref) !void {
         if (f.slots[ref] != 0) {
             if (!f.local) return;
@@ -802,21 +814,21 @@ const Emitter = struct {
         try e.put(.{ .jnz_rel8 = -@as(i8, @intCast(e.bytes.items.len + 2 - retry)) });
     }
 
-    fn loadScalar(e: *Emitter, width: ir.Width, offset: i32) !void {
+    fn loadScalar(e: *Emitter, width: ir.Width, address: x86.memory.Address) !void {
         try e.memory(switch (width) {
-            .byte => .{ .movzx_eax_byte_rax = offset },
-            .word => .{ .movzx_eax_word_rax = offset },
-            .dword => .{ .load_eax_rax = offset },
-            .qword => .{ .load_rax_rax = offset },
+            .byte => .{ .movzx_eax_byte = address },
+            .word => .{ .movzx_eax_word = address },
+            .dword => .{ .load_eax = address },
+            .qword => .{ .load_rax = address },
         });
     }
 
-    fn storeScalar(e: *Emitter, width: ir.Width, offset: i32) !void {
+    fn storeScalar(e: *Emitter, width: ir.Width, address: x86.memory.Address) !void {
         try e.memory(switch (width) {
-            .byte => .{ .store_al_rcx = offset },
-            .word => .{ .store_ax_rcx = offset },
-            .dword => .{ .store_eax_rcx = offset },
-            .qword => .{ .store_rax_rcx = offset },
+            .byte => .{ .store_al = address },
+            .word => .{ .store_ax = address },
+            .dword => .{ .store_eax = address },
+            .qword => .{ .store_rax = address },
         });
     }
 
@@ -1887,8 +1899,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(cursor);
                     try e.put(.mov_rcx_rax);
                     inline for (.{ 0, 8, 16 }) |offset| {
-                        if (offset != 0) try e.put(.mov_rax_rcx);
-                        try e.loadScalar(.qword, offset);
+                        try e.loadScalar(.qword, .{ .base = 1, .displacement = offset });
                         try e.put(.{ .store_rax_rbp = slot + 8 + offset });
                     }
                     try e.memory(.{ .lea_rax_rbp = slot + 8 });
@@ -1898,24 +1909,23 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     const field = if (fp) 4 else 0;
                     try e.load(cursor);
                     try e.put(.mov_rcx_rax);
-                    try e.loadScalar(.dword, field);
+                    try e.loadScalar(.dword, .{ .base = 1, .displacement = field });
                     try e.put(.{ .cmp_eax = if (fp) sysv.save_size else sysv.fp_base });
                     try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
                     const stack = e.bytes.items.len;
                     try e.put(.{ .add_rax_imm8 = if (fp) 16 else 8 });
-                    try e.storeScalar(.dword, field);
+                    try e.storeScalar(.dword, .{ .base = 1, .displacement = field });
                     // Both paths join with RAX one eightbyte past the value.
                     if (fp) try e.put(.{ .add_rax_imm8 = -8 });
                     try e.memory(.{ .add_rax_m64_rcx = 16 });
                     try e.put(.{ .jmp_rel32 = 0 });
                     const next = e.bytes.items.len;
                     try e.bind(stack, next);
-                    try e.put(.mov_rax_rcx);
-                    try e.loadScalar(.qword, 8);
+                    try e.loadScalar(.qword, .{ .base = 1, .displacement = 8 });
                     try e.put(.{ .add_rax_imm8 = 8 });
-                    try e.storeScalar(.qword, 8);
+                    try e.storeScalar(.qword, .{ .base = 1, .displacement = 8 });
                     try e.bind(next, e.bytes.items.len);
-                    try e.loadScalar(v.width, -8);
+                    try e.loadScalar(v.width, .{ .base = 0, .displacement = -8 });
                 },
                 .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) continue,
                 .loop_param => |loop| if (input.blocks[loop.entry].exit.enter.len > 1) continue,
@@ -1955,25 +1965,18 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     } else {
                         const ptr = if (tag == .load) l.ptr else l;
                         const offset: i32 = if (tag == .load) @intCast(l.offset) else 0;
-                        if (e.frame.object(ptr)) |base| {
-                            const d = base + offset;
-                            switch (v.width) {
-                                .byte => try e.memory(.{ .movzx_eax_byte_rbp = d }),
-                                .word => try e.memory(.{ .movzx_eax_word_rbp = d }),
-                                .dword => try e.put(.{ .load_eax_rbp = d }),
-                                .qword => try e.put(.{ .load_rax_rbp = d }),
-                            }
-                        } else {
+                        const address = e.frame.address(ptr, offset) orelse blk: {
                             try e.load(ptr);
-                            try e.loadScalar(v.width, offset);
-                        }
+                            break :blk x86.memory.Address{ .base = 0, .displacement = offset };
+                        };
+                        try e.loadScalar(v.width, address);
                     }
                 },
                 .poison => |r| if (poisonWidth(input.values[r.bytes])) |width| {
                     try e.load(r.dst);
                     try e.put(.mov_rcx_rax);
                     try e.put(if (width == .qword) .{ .mov_rax = 0xaaaaaaaaaaaaaaaa } else .{ .mov_eax = 0xaaaaaaaa });
-                    try e.storeScalar(width, 0);
+                    try e.storeScalar(width, .{ .base = 1, .displacement = 0 });
                     try e.put(.mov_rax_rcx);
                 } else {
                     try e.load(r.dst);
@@ -1989,9 +1992,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         1, 2, 4 => {
                             const width: ir.Width = @fromBackingInt(@as(u8, @intCast(bytes * 8)));
                             try e.load(r.src);
-                            try e.loadScalar(width, 0);
+                            try e.loadScalar(width, .{ .base = 0, .displacement = 0 });
                             try e.loadRcx(r.dst);
-                            try e.storeScalar(width, 0);
+                            try e.storeScalar(width, .{ .base = 1, .displacement = 0 });
                             try e.load(r.dst);
                         },
                         8, 16 => {
@@ -2121,22 +2124,16 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
                 inline .store, .atomic_store => |s, tag| {
                     const offset: i32 = if (tag == .store) @intCast(s.offset) else 0;
-                    if (e.frame.object(s.ptr)) |base| {
+                    if (e.frame.address(s.ptr, offset)) |address| {
                         try e.load(s.value);
-                        const d = base + offset;
-                        switch (v.width) {
-                            .byte => try e.memory(.{ .store_al_rbp = d }),
-                            .word => try e.memory(.{ .store_ax_rbp = d }),
-                            .dword => try e.put(.{ .store_eax_rbp = d }),
-                            .qword => try e.put(.{ .store_rax_rbp = d }),
-                        }
+                        try e.storeScalar(v.width, address);
                     } else {
                         // Preserve a just-computed address before loading the value.
                         const live_ptr = e.frame.slots[s.ptr] == 0;
                         if (live_ptr) try e.put(.mov_rcx_rax);
                         try e.load(s.value);
                         if (!live_ptr) try e.loadRcx(s.ptr);
-                        try e.storeScalar(v.width, offset);
+                        try e.storeScalar(v.width, .{ .base = 1, .displacement = offset });
                     }
                     // Aligned MOV suffices on TSO except for StoreLoad ordering.
                     if (tag == .atomic_store and s.seq_cst) try e.put(.mfence);
@@ -2173,8 +2170,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             // Keep the operand in XMM1 across retries. CMPXCHG
                             // compares raw bits, even for NaNs and signed zero.
                             try e.toXmm(v.width, .xmm1);
-                            try e.put(.mov_rax_rcx);
-                            try e.loadScalar(v.width, 0);
+                            try e.loadScalar(v.width, .{ .base = 1, .displacement = 0 });
                             const retry = e.bytes.items.len;
                             try e.put(.mov_r10_rax);
                             try e.toXmm(v.width, .xmm0);
@@ -2197,8 +2193,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             // CMPXCHG leaves the observed old value in RAX. On failure
                             // recompute from that observation and the original operand.
                             try e.put(.mov_r10_rax);
-                            try e.put(.mov_rax_rcx);
-                            try e.loadScalar(v.width, 0);
+                            try e.loadScalar(v.width, .{ .base = 1, .displacement = 0 });
                             const retry = e.bytes.items.len;
                             try e.put(.mov_rdx_r10);
                             switch (a.op) {
@@ -2333,7 +2328,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                                     // Copy through RAX without disturbing live XMM arguments.
                                     for ([_]i32{ 0, 8 }) |half| {
                                         try e.load(ref);
-                                        try e.memory(.{ .load_rax_rax = half });
+                                        try e.loadScalar(.qword, .{ .base = 0, .displacement = half });
                                         try e.put(.{ .store_rax_rbp = half - offset });
                                     }
                                     continue;
@@ -2398,7 +2393,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             try e.fromXmm(.qword, .xmm0);
                         } else {
                             try e.put(.fstp_m80_rax);
-                            try e.memory(.{ .load_rax_rax = 0 });
+                            try e.loadScalar(.qword, .{ .base = 0, .displacement = 0 });
                         }
                     } else if (args.abi.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
@@ -3168,6 +3163,9 @@ test "a forwarded load preserves the line of a synthetic bounds trap" {
     };
     try input.validate();
     const code = try emit(arena.allocator(), input);
+    // The first line starts on MOV (%rdi),%rax, without a pointer copy.
+    try testing.expectEqual(3, code.rows[0].line_delta);
+    try testing.expectEqualSlices(u8, "\x48\x8b\x07", code.bytes[code.rows[0].offset..][0..3]);
     const trap = std.mem.find(u8, code.bytes, "\x0f\x0b").?;
     var line: u32 = 0;
     for (code.rows) |row| {
