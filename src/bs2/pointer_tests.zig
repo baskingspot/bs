@@ -4441,7 +4441,14 @@ test "forwarded factory fields bind the caller's recursive pointer and the wrapp
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes = root ++ "const Node = struct { children: lib.Table(*Node), marker: u8 };" ++ body },
         .{ .path = "lib.zig", .bytes = lib ++ " count: usize, }; }" },
+        .{ .path = "api.zig", .bytes = "pub const maps = @import(\"lib.zig\");" },
+        .{ .path = "wrapper.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\pub fn Table(comptime V: type) type { return api.maps.Custom([]const u8, V, true); }
+        },
     };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = "const lib = @import(\"wrapper.zig\"); const Node = struct { children: lib.Table(*Node), marker: u8 };" ++ body;
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = root ++ "const Flag = enum { a, b }; const Node = struct { children: lib.Table(Flag), marker: u8 };" ++ body;
     try tests.checkFiles(&s, &files, "start", 42);

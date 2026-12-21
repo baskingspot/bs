@@ -66190,26 +66190,28 @@ const PointerLayout = struct {
 
     fn tailCall(p: *const Program, info: frontend.Zir.FnInfo) !Program.generic.Call {
         const b = info.body;
-        if (info.ret_ty_ref != .type_type or info.inferred_error_set or b.len != 7 or p.tag(b[0]) != .dbg_stmt or
-            p.tag(b[2]) != .dbg_stmt or p.tag(b[4]) != .dbg_stmt or
-            p.tag(b[5]) != .restore_err_ret_index_fn_entry or p.tag(b[6]) != .ret_node or p.data(b[6]).un_node.operand != b[3].toRef()) return error.UnsupportedSignature;
-        if (p.tag(b[3]) == .call) return Program.generic.directCall(p.zir, b[1..4], b[3].toRef(), &.{});
-        if (p.tag(b[3]) != .field_call or p.tag(b[1]) != .decl_ref) return error.UnsupportedSignature;
-        const c = p.zir.extraData(Inst.FieldCall, p.data(b[3]).pl_node.payload_index);
-        if (c.data.obj_ptr != b[1].toRef()) return error.UnsupportedSignature;
-        return .{ .name = p.zir.nullTerminatedString(c.data.field_name_start), .inst = b[3], .start = c.end, .count = c.data.flags.args_len, .params = &.{} };
+        if (info.ret_ty_ref != .type_type or info.inferred_error_set or b.len < 7 or p.tag(b[0]) != .dbg_stmt) return error.UnsupportedSignature;
+        const end = b.len - 3;
+        if (p.tag(b[end]) != .dbg_stmt or p.tag(b[end + 1]) != .restore_err_ret_index_fn_entry or p.tag(b[end + 2]) != .ret_node) return error.UnsupportedSignature;
+        return Program.generic.factoryCall(p.zir, b[1..end], p.data(b[end + 2]).un_node.operand);
+    }
+
+    fn tailPath(p: *const Program, call: Program.generic.Call, fields: [][]const u8) !names.Path {
+        const payload = p.data(call.inst).pl_node.payload_index;
+        if (p.tag(call.inst) == .call) return names.read(&p.zir, p.zir.extraData(Inst.Call, payload).data.callee, null, fields);
+        const c = p.zir.extraData(Inst.FieldCall, payload);
+        return names.read(&p.zir, c.data.obj_ptr, call.name, fields);
     }
 
     // The type comes from the caller, the fixed argument from the wrapper.
     fn forwarded(s: *Sema, file: *const Files.File, info: frontend.Zir.FnInfo, argument: []const Inst.Index, reached: *std.ArrayList(Files.Namespace)) !BoundFactory {
         const p = &file.program;
-        const b = info.body;
         const call = try tailCall(p, info);
         if (call.count != 2) return error.UnsupportedSignature;
         const first = call.argument(p.zir, 0);
-        if (first.len != 1 or try Program.generic.operand(p.zir, b[3], first[0]) != info.param_body[0].toRef()) return error.UnsupportedSignature;
+        if (first.len != 1 or try Program.generic.operand(p.zir, call.inst, first[0]) != info.param_body[0].toRef()) return error.UnsupportedSignature;
         var fields: [names.max_fields][]const u8 = undefined;
-        const path = try names.read(&p.zir, b[1].toRef(), if (p.tag(call.inst) == .field_call) call.name else null, &fields);
+        const path = try tailPath(p, call, &fields);
         return bindPair(s, file, path, call, argument, reached);
     }
 
@@ -66828,7 +66830,7 @@ const PointerLayout = struct {
         const p = &wrapper.file.program;
         var origin: Files.Origin = .empty;
         var fields: [names.max_fields][]const u8 = undefined;
-        const path = try names.read(&p.zir, info.body[1].toRef(), if (p.tag(inner.inst) == .field_call) inner.name else null, &fields);
+        const path = try tailPath(p, inner, &fields);
         const target = try s.files.bind(.factory, s.arena, wrapper.file, path, reached, &origin);
         // Only the forwarded type belongs to the caller. Resolve the fixed
         // arguments in the wrapper, and the fields in the returned struct.

@@ -706,7 +706,7 @@ pub fn factoryCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref) Error!C
 }
 
 // Sema evaluates the call, so its receiver must account for every
-// preceding instruction other than the call's debug location.
+// preceding instruction other than field and call debug locations.
 fn qualifiedCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Call {
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
@@ -714,6 +714,7 @@ fn qualifiedCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: [
     if (body.len < 3 or result != last.toRef() or tags[@backingInt(body[body.len - 2])] != .dbg_stmt or tags[@backingInt(body[0])] != .decl_ref) return error.UnsupportedSignature;
     var receiver = body[0].toRef();
     for (body[1 .. body.len - 2]) |step| {
+        if (tags[@backingInt(step)] == .dbg_stmt) continue;
         if (tags[@backingInt(step)] != .field_ptr or zir.extraData(Inst.Field, data[@backingInt(step)].pl_node.payload_index).data.lhs != receiver) return error.UnsupportedSignature;
         receiver = step.toRef();
     }
