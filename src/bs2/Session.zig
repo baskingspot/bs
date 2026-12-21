@@ -77,6 +77,7 @@ abi: std.Target.Abi,
 linux_range: std.SemanticVersion.Range,
 cpu: *const std.Target.Cpu.Model,
 single_threaded: bool = false,
+pie: bool = false,
 jobs: Scheduler,
 committed: ?Snapshot,
 retry: Files.Retry,
@@ -1942,6 +1943,8 @@ fn startRequest(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     d.snapshot.files.linux_range = s.linux_range;
     d.snapshot.files.cpu = cpu;
     d.snapshot.files.single_threaded = s.single_threaded;
+    d.snapshot.files.pie = s.pie;
+    d.snapshot.startup.pie = s.pie;
     const arena = try Snapshot.reserve(&d.snapshot.arena);
     if (entry) |name| d.snapshot.entry = try arena.dupe(u8, name);
     const first = try arena.dupe(u8, root);
@@ -1976,7 +1979,7 @@ pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelect
     const path = try s.startRequest(root, ":tests");
     errdefer s.cancel();
     const d = &s.state.discovering;
-    d.snapshot.startup = .with_args;
+    d.snapshot.startup.args = true;
     d.snapshot.files.is_test = true;
     d.snapshot.files.retry = &s.retry;
     d.selection = selection;

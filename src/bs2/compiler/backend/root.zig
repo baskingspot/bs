@@ -49,6 +49,7 @@ pub const Platform = struct {
     abi: std.Target.Abi,
     is_test: bool,
     single_threaded: bool = false,
+    pie: bool = false,
     output_mode: std.lang.OutputMode,
     reads_output_mode: *bool,
 };
@@ -152,6 +153,7 @@ pub const Query = struct {
             const path = names.read(zir, q.subject, null, &scratch) catch return null;
             if (pathIs(path.fields, &.{"is_test"})) return Comparison.boolean(path.start, (platform orelse return null).is_test);
             if (pathIs(path.fields, &.{"single_threaded"})) return Comparison.boolean(path.start, (platform orelse return null).single_threaded);
+            if (pathIs(path.fields, &.{"position_independent_executable"}) or pathIs(path.fields, &.{"position_independent_code"})) return Comparison.boolean(path.start, (platform orelse return null).pie);
             if (pathIs(path.fields, &.{"have_error_return_tracing"})) return Comparison.boolean(path.start, true);
             // Zig enables client requests for unstripped Debug on x86_64-linux
             // except for the ILP32 ABIs, independently of CPU extensions.

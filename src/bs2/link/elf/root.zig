@@ -20,6 +20,7 @@ const tls_start = @import("tls_start.zig");
 
 pub const Startup = struct {
     result: enum { status, error_void, error_status },
+    pie: bool = false,
     /// Pass Args.Vector (RDI, RSI) and Environ.PosixBlock.slice (RDX, RCX).
     /// Both slices borrow Linux's initial stack until process exit.
     args: bool,
@@ -114,11 +115,40 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
     return linkExecutable(gpa, atoms, data, entry, .plain);
 }
 
+const descriptor = "std:os/linux/tls.zig:area_desc";
+const protect = "\xba\x01\x00\x00\x00" ++ // mov edx, PROT_READ
+    "\xb8\x0a\x00\x00\x00\x0f\x05" ++ // mprotect
+    "\x85\xc0\x74" ++ .{tls_start.fail.len} ++ tls_start.fail;
+
+// An absent weak address is absolute even in PIE. Replace lea reg,[rip+disp32]
+// with the equally long mov reg,imm32, moving REX.R to REX.B.
+fn weakAddress(code: []u8, ref: TextReloc, value: i64) !void {
+    if (ref.offset < 3 or ref.trailing != 0 or ref.kind == .call) return error.UnsupportedRelocation;
+    const op = code[ref.offset - 3 ..][0..7];
+    if (op[0] & 0xfb != 0x48 or op[1] != 0x8d or op[2] & 0xc7 != 5) return error.UnsupportedRelocation;
+    op[0] = 0x48 | ((op[0] & 4) >> 2);
+    op[1] = 0xc7;
+    op[2] = 0xc0 | ((op[2] >> 3) & 7);
+    std.mem.writeInt(i32, op[3..7], std.math.cast(i32, value) orelse return error.UnsupportedRelocation, .little);
+}
+
 pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, entry: []const u8, startup: Startup) ![]u8 {
     const start = startup.bytes();
+    var slots: usize = 0;
+    var seal = false;
     var parts: std.enums.EnumArray(Kind, Part) = .initFill(.{});
     for (data) |d| {
         try d.validate();
+        if (startup.pie) {
+            // Linux can place a static ET_DYN at any page boundary.
+            if (d.alignment > 4096) return error.UnsupportedAlignment;
+            if (std.mem.eql(u8, d.name, descriptor)) slots += 1;
+            for (d.pointers) |p| {
+                if (p.encoding == .pc32) continue;
+                slots += 1;
+                if (d.kind == .rodata) seal = true;
+            }
+        }
         if (d.alignment > std.math.maxInt(i32)) return error.ImageTooLarge;
         const part = parts.getPtr(Kind.of(d));
         part.alignment = @max(part.alignment, d.alignment);
@@ -131,7 +161,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     const tls = tdata.alignment != 0 or tbss.alignment != 0;
     const tls_align = @max(8, tdata.alignment, tbss.alignment);
     // PT_TLS needs congruent file and virtual addresses even above 4 MiB.
-    const base: u32 = @intCast(@max(0x400000, tls_align));
+    const base: u32 = if (startup.pie) 0 else @intCast(@max(0x400000, tls_align));
     const writable = rw.alignment != 0 or bss.alignment != 0 or tls;
     const frames = Frames.count(atoms);
     var phnum: u16 = 3; // PHDR, RX LOAD and GNU_STACK
@@ -141,7 +171,9 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     if (tls) phnum += 1;
     const phsize = @as(usize, phnum) * @sizeOf(Elf.Phdr);
     const text = @sizeOf(Elf.Ehdr) + phsize;
-    const prefix: usize = if (tls) tls_start.len else 0;
+    const tls_size: usize = if (!tls) 0 else if (startup.pie) tls_start.pie_len else tls_start.len;
+    const fixups = if (slots == 0) 0 else 7 + slots * 7;
+    const prefix = fixups + tls_size + @as(usize, if (seal) 7 + 5 + protect.len else 0);
     const first = text + prefix + start.len;
     const table_names: []const u8 = if (frames != 0) frame_names else if (tls) all_names else if (data.len == 0) names else data_names;
     // Only the image escapes this call. Keep small symbol and file indexes
@@ -162,6 +194,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     var shadowed: usize = 0;
     for (atoms) |atom| {
         try atom.validate();
+        if (startup.pie and (atom.alignment orelse 1) > 4096) return error.UnsupportedAlignment;
         end = try atom.place(base + end, base + std.math.maxInt(i32)) - base;
         const aliases = atom.aliases orelse &.{};
         for (0..aliases.len + 1) |i| {
@@ -235,7 +268,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     var w = Writer.fixed(image);
     try w.writeStruct(Elf.Ehdr{
         .ident = .{ .class = .@"64", .data = .@"2LSB", .version = 1, .osabi = .NONE, .abiversion = 0 },
-        .type = .EXEC,
+        .type = if (startup.pie) .DYN else .EXEC,
         .machine = .X86_64,
         .version = 1,
         .entry = base + text,
@@ -273,7 +306,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     }, .little);
     if (ro.index != 0) try w.writeStruct(Elf.Phdr{
         .type = .LOAD,
-        .flags = .{ .R = true },
+        .flags = .{ .R = true, .W = seal },
         .offset = ro.start,
         .vaddr = base + ro.start,
         .paddr = base + ro.start,
@@ -320,7 +353,24 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         .@"align" = 16,
     }), .little);
 
-    if (tls) tls_start.write(try w.writableSlice(prefix), base + template, filesz, base + block, base + block + span);
+    // One RIP-relative add per absolute pointer. Fill the reserved instructions
+    // alongside their data below, before TLS copies the relocated template.
+    var relocate = Writer.fixed(image[0 .. text + fixups]);
+    relocate.end = text;
+    if (slots != 0) try tls_start.relative(&relocate, "\x48\x8d\x05", 0); // lea rax, [image]
+    w.end += fixups;
+    if (seal) {
+        try tls_start.relative(&w, "\x48\x8d\x3d", ro.start);
+        try w.writeByte(0xbe); // mov esi, length
+        try w.writeInt(u32, @intCast(ro.end - ro.start), .little);
+        try w.writeAll(protect);
+    }
+    if (tls) {
+        if (startup.pie) {
+            try tls_start.writePie(&w, template, filesz, block, block + span);
+        } else tls_start.write(try w.writableSlice(tls_size), base + template, filesz, base + block, base + block + span);
+    }
+    assert(w.end == text + prefix);
     try w.writeAll(start);
     if (startup.auxv) |symbol| {
         const dest = offsets.get(symbol) orelse return error.MissingSymbol;
@@ -336,13 +386,19 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         try w.writeAll(atom.code);
         for (atom.calls) |ref| {
             const field = image[at + ref.offset ..];
+            if (startup.pie and ref.absolute()) return error.UnsupportedRelocation;
             const address: i64 = if (offsets.get(ref.target)) |dest| addr: {
                 if (dest.is_tls != (ref.kind == .tpoff32)) return error.WrongSymbolKind;
                 if (!ref.absolute() and (dest.start < end) != ref.targetsCode()) return error.WrongSymbolKind;
                 if (ref.target_offset >= dest.size) return error.InvalidCall;
                 if (dest.is_tls) break :addr try tpoff(@as(usize, @intCast(dest.start)) - template, ref.target_offset, span);
                 break :addr base + @as(i64, dest.start) + ref.target_offset;
-            } else ref.weak_addend orelse return error.MissingSymbol;
+            } else weak: {
+                const value = ref.weak_addend orelse return error.MissingSymbol;
+                if (!startup.pie) break :weak value;
+                try weakAddress(image[at..][0..atom.code.len], ref, value);
+                continue;
+            };
             switch (ref.kind) {
                 .call, .code_address, .data => {
                     const next: i64 = @intCast(base + at + ref.offset + 4 + ref.trailing);
@@ -380,13 +436,14 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         // Our entry stub installs FS instead of running std.start. Supply
         // initStatic's process-wide descriptor for subsequent prepareArea
         // calls from Thread.spawn, using the same PT_TLS as the initial TP.
-        if (std.mem.eql(u8, d.name, "std:os/linux/tls.zig:area_desc")) {
+        if (std.mem.eql(u8, d.name, descriptor)) {
             if (kind != .data or d.bytes.len != 9 * 8 or d.pointers.len != 0) return error.InvalidAtom;
             // Variant II: block, self pointer, ZigTcb, then two DTV words.
             try w.writeInt(u64, span + 32, .little);
             try w.writeInt(u64, tls_align, .little);
             try w.writeInt(u64, span + 16, .little);
             try w.writeInt(u64, span, .little);
+            if (startup.pie) try tls_start.relative(&relocate, "\x48\x01\x05", w.end);
             try w.writeInt(u64, base + template, .little);
             try w.writeInt(u64, filesz, .little);
             try w.writeInt(u64, 0, .little);
@@ -398,6 +455,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         for (d.pointers) |p| {
             const dest = offsets.get(p.target) orelse {
                 if (p.encoding != .abs64) return error.MissingSymbol;
+                if (startup.pie) try relocate.splatByteAll(0x90, 7); // unresolved weak: no bias
                 std.mem.writeInt(i64, image[at + p.offset ..][0..8], p.weak_addend orelse return error.MissingSymbol, .little);
                 continue;
             };
@@ -412,9 +470,11 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
             if (p.encoding == .callback64 and dest.start >= end) return error.WrongSymbolKind;
             if (p.target_offset > dest.size or (p.target_offset == dest.size and dest.start < end)) return error.InvalidAtom;
             const address = base + @as(u64, @intCast(dest.start)) + p.target_offset;
+            if (startup.pie) try tls_start.relative(&relocate, "\x48\x01\x05", at + p.offset);
             std.mem.writeInt(u64, image[at + p.offset ..][0..8], address, .little);
         }
     };
+    assert(relocate.end == text + fixups);
     try w.splatByteAll(0, shoff - file_end);
     try w.splatByteAll(0, @sizeOf(Elf.Shdr));
     var code = section(".text", text, end);
@@ -830,6 +890,8 @@ test "signed absolute data addresses include the load base before checking range
     var ref = TextReloc.data("answer", 3, last, 0);
     ref.kind = .abs32s;
     load.calls = (&ref)[0..1];
+    const pie: Startup = .{ .result = .status, .args = false, .pie = true };
+    try testing.expectError(error.UnsupportedRelocation, linkExecutable(testing.allocator, &.{load}, &data, "main", pie));
     const code = 64 + 4 * 56 + Startup.plain.bytes().len;
     const image = try linkWithData(testing.allocator, &.{load}, &data, "main");
     defer testing.allocator.free(image);
@@ -840,6 +902,7 @@ test "signed absolute data addresses include the load base before checking range
     try testing.expectError(error.InvalidCall, load.validate());
     ref.offset = 2;
     load.code = "\x48\xb8........\xc3";
+    try testing.expectError(error.UnsupportedRelocation, linkExecutable(testing.allocator, &.{load}, &data, "main", pie));
     const wide = try linkWithData(testing.allocator, &.{load}, &data, "main");
     defer testing.allocator.free(wide);
     try testing.expectEqualSlices(u8, "\x00\x00\x00\x80\x00\x00\x00\x00\xc3", wide[code + 2 .. code + 11]);
@@ -857,6 +920,73 @@ test "jump table offsets from a nonzero table base reach the case labels" {
     try testing.expectEqualStrings("keep", image[0x1000..0x1004]);
     try testing.expectEqual(main + 6, 0x1004 + std.mem.readInt(i32, image[0x1004..0x1008], .little));
     try testing.expectEqual(main, 0x1004 + std.mem.readInt(i32, image[0x1008..0x100c], .little));
+}
+
+test "Linux PIE rebases pointers before copying TLS and leaves weak addresses absolute" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var probe = load_atom;
+    probe.code = "\x4c\x8d\x15....\x41\x52" ++ // lea r10, [rip + weak]; push r10
+        "\x64\xff\x34\x25\xf8\xff\xff\xff" ++ // push fs:[-8]
+        "\x48\x8d\x35....\x56" ++ // lea rsi, [rip + table]; push rsi
+        "\xff\x76\x01\xff\x76\x09\xff\x76\x11" ++ // push three unaligned slots
+        "\xff\x35...." ++ // push [rip + ptr]
+        "\x48\x89\xe6\xba\x38\x00\x00\x00\xbf\x01\x00\x00\x00\x89\xf8\x0f\x05" ++ // write(1,rsp,56)
+        "\x48\x83\xc4\x38\x31\xc0\xc3";
+    probe.calls = &.{
+        .{ .kind = .data, .target = "weak", .weak_addend = -5, .offset = 3, .trailing = 0, .target_offset = 0 },
+        .data("table", 20, 0, 0),
+        .data("ptr", 36, 0, 0),
+    };
+    var tls = Data.initialized("tls", .data, "........", 8, &.{.{ .offset = 0, .target = "table", .encoding = .abs64, .target_offset = 3 }});
+    tls.is_tls = true;
+    const image = try linkExecutable(a, &.{probe}, &.{
+        tls,                                                                                                                         .bss("zero", 8, 32),
+        .initialized("table", .rodata, "!........................", 1, &.{
+            .{ .offset = 1, .target = "main", .encoding = .callback64, .target_offset = 0 },
+            .{ .offset = 9, .target = "zero", .encoding = .abs64, .target_offset = 8 },
+            .{ .offset = 17, .target = "weak", .encoding = .abs64, .target_offset = 0, .weak_addend = 0 },
+        }),
+        .initialized("ptr", .data, "........", 8, &.{.{ .offset = 0, .target = "table", .encoding = .abs64, .target_offset = 12 }}),
+    }, "main", .{ .args = false, .result = .status, .pie = true });
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..64]);
+    try testing.expectEqual(std.elf.ET.DYN, h.type);
+    const main = std.mem.find(u8, image, probe.code[40..]).? - 40;
+    const sections = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. h.shnum * h.shentsize]);
+    const lines = image[sections[6].offset..][0..sections[6].size];
+    const address = std.mem.find(u8, lines, "\x00\x09\x02").? + 3; // DW_LNE_set_address
+    try testing.expectEqual(main, std.mem.readInt(u64, lines[address..][0..8], .little));
+    try testing.expectEqual(main, std.mem.readInt(u64, image[sections[5].offset + sections[5].size - 16 ..][0..8], .little));
+    // First let Linux choose. Then change only loader metadata to force
+    // two unrelated placements, leaving all program bytes untouched.
+    for ([_]u64{ 0, 0x13000000, 0x432100000000 }) |placement| {
+        const bytes = try a.dupe(u8, image);
+        if (placement != 0) {
+            const header = std.mem.bytesAsValue(Elf.Ehdr, bytes[0..64]);
+            header.type = .EXEC;
+            header.entry += placement;
+            for (std.mem.bytesAsSlice(Elf.Phdr, bytes[64..][0 .. h.phnum * 56])) |*ph| {
+                if (ph.type == .LOAD or ph.type == .PHDR or ph.type == .TLS) ph.vaddr += placement;
+            }
+        }
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = bytes, .flags = .{ .permissions = .executable_file } });
+        const result = try std.process.run(a, testing.io, .{ .argv = &.{"./app"}, .cwd = .{ .dir = tmp.dir } });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+        try testing.expectEqual(56, result.stdout.len);
+        const words = std.mem.bytesAsSlice(u64, result.stdout);
+        const bias = words[4] - 4096;
+        if (placement != 0) try testing.expectEqual(placement, bias);
+        try testing.expectEqual(bias + 4108, words[0]);
+        try testing.expectEqual(0, words[1]);
+        try testing.expectEqual(bias + 8192 + 32 + 8, words[2]);
+        try testing.expectEqual(bias + main, words[3]);
+        try testing.expectEqual(bias + 4099, words[5]);
+        try testing.expectEqual(-5, @as(i64, @bitCast(words[6])));
+    }
 }
 
 test "absolute slots use final virtual addresses across RX, R, RW and zero fill" {

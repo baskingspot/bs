@@ -420,6 +420,7 @@ fn checkTargetImage(target: ?*const Session, files: []const Session.Source, entr
         fresh.abi = s.abi;
         fresh.cpu = s.cpu;
         fresh.single_threaded = s.single_threaded;
+        fresh.pie = s.pie;
         fresh.linux_range = s.linux_range;
         try beginFresh(&fresh, s, files, entry);
     } else try fresh.beginFiles(files, entry);

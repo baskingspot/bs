@@ -5,19 +5,36 @@ const Io = std.Io;
 const testing = std.testing;
 const builtin = @import("builtin");
 
-const fail = "\xbf\x01\x00\x00\x00" ++ // mov edi, 1
+pub const fail = "\xbf\x01\x00\x00\x00" ++ // mov edi, 1
     "\xb8\x3c\x00\x00\x00\x0f\x05"; // exit(1)
 const code = "\x48\xbe........" ++ // movabs rsi, template
     "\x48\xbf........" ++ // movabs rdi, block
     "\x48\xb9........" ++ // movabs rcx, filesz
     "\xf3\xa4" ++ // rep movsb (DF is clear at process entry)
-    "\x48\xbe........" ++ // movabs rsi, tp
-    "\x48\x89\x36" ++ // mov [rsi], rsi
+    "\x48\xbe........" ++ install; // movabs rsi, tp
+const install = "\x48\x89\x36" ++ // mov [rsi], rsi
     "\xbf\x02\x10\x00\x00" ++ // mov edi, ARCH_SET_FS
     "\xb8\x9e\x00\x00\x00\x0f\x05" ++ // arch_prctl
     "\x48\x85\xc0\x74" ++ .{fail.len} ++ fail; // test rax, rax; jz Startup
 
 pub const len: usize = code.len;
+
+pub const pie_len = 3 * 7 + 5 + 2 + install.len;
+
+pub fn relative(w: *Io.Writer, opcode: *const [3]u8, dest: usize) !void {
+    try w.writeAll(opcode);
+    try w.writeInt(i32, @as(i32, @intCast(dest)) - @as(i32, @intCast(w.end + 4)), .little);
+}
+
+pub fn writePie(w: *Io.Writer, template: usize, filesz: usize, block: usize, tp: usize) !void {
+    try relative(w, "\x48\x8d\x35", template); // lea rsi, [rip + template]
+    try relative(w, "\x48\x8d\x3d", block); // lea rdi, [rip + block]
+    try w.writeByte(0xb9); // mov ecx, filesz
+    try w.writeInt(u32, @intCast(filesz), .little);
+    try w.writeAll("\xf3\xa4"); // rep movsb
+    try relative(w, "\x48\x8d\x35", tp);
+    try w.writeAll(install);
+}
 
 /// The linker reserves a separate zero-filled block through tp + 8.
 /// Only the initialized bytes come from the template, never its file padding.

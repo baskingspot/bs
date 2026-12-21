@@ -96,6 +96,7 @@ pub const Seed = struct {
         h.add(files.is_test);
         h.add(files.output_mode);
         h.add(files.single_threaded);
+        h.add(files.pie);
         h.addListOfBytes(files.thread_overrides.keys());
         return h.peekBin();
     }

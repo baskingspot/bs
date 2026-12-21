@@ -38,6 +38,7 @@ active_selector: ?*Selector,
 cpu: *const std.Target.Cpu,
 is_test: bool,
 single_threaded: bool = false,
+pie: bool = false,
 /// Snapshot-owned names of modules whose mode differs from the root's.
 thread_overrides: std.array_hash_map.String(void) = .empty,
 output_mode: std.lang.OutputMode,
@@ -254,7 +255,7 @@ pub const Need = struct {
 pub fn sameTarget(files: *const Files, other: *const Files) bool {
     if (files.single_threaded != other.single_threaded or files.thread_overrides.count() != other.thread_overrides.count()) return false;
     for (files.thread_overrides.keys()) |name| if (!other.thread_overrides.contains(name)) return false;
-    return files.abi == other.abi and files.cpu == other.cpu and files.is_test == other.is_test and
+    return files.abi == other.abi and files.cpu == other.cpu and files.is_test == other.is_test and files.pie == other.pie and
         files.linux_range.min.order(other.linux_range.min) == .eq and files.linux_range.max.order(other.linux_range.max) == .eq;
 }
 
@@ -871,7 +872,7 @@ pub fn usesTls(files: *const Files, is_threadlocal: bool) bool {
 }
 
 pub fn platform(files: *Files) backend.Platform {
-    return .{ .abi = files.abi, .is_test = files.is_test, .single_threaded = files.single_threaded, .output_mode = files.output_mode, .reads_output_mode = &files.reads_output_mode };
+    return .{ .abi = files.abi, .is_test = files.is_test, .single_threaded = files.single_threaded, .pie = files.pie, .output_mode = files.output_mode, .reads_output_mode = &files.reads_output_mode };
 }
 
 pub fn platformComparison(files: *Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {

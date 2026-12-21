@@ -165,6 +165,7 @@ pub const Build = struct {
     target: []const u8,
     cpu: ?*const std.Target.Cpu.Model,
     single_threaded: bool,
+    pie: bool,
     listen: ?Listen,
     run_args: []const []const u8,
 
@@ -256,6 +257,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var root: ?[]const u8 = null;
     var entry: ?[]const u8 = null;
     var emit: Emit = .default;
+    var pie = false;
     var docs = false;
     var no_exec = false;
     var run_args: []const []const u8 = &.{};
@@ -283,7 +285,10 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         }
         // Maker can spell out the Debug defaults for each module.
         if (!translate and (std.mem.eql(u8, arg, "-fno-llvm") or std.mem.eql(u8, arg, "-fno-strip"))) continue;
-        if (executable and std.mem.eql(u8, arg, "-fno-PIE")) continue;
+        if (executable and (std.mem.eql(u8, arg, "-fPIE") or std.mem.eql(u8, arg, "-fno-PIE"))) {
+            pie = std.mem.eql(u8, arg, "-fPIE");
+            continue;
+        }
         if (!translate and std.mem.eql(u8, arg, "-fno-sanitize-c")) {
             no_sanitize_c = true;
         } else if (!translate and std.mem.eql(u8, arg, "-fsingle-threaded")) {
@@ -500,6 +505,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .target = triple,
         .cpu = platform.cpu,
         .single_threaded = platform.single_threaded orelse false,
+        .pie = pie,
         .listen = listener,
     };
     if (is_test) return .{ .@"test" = build };
@@ -898,13 +904,16 @@ test "Maker can explicitly select threaded and unstripped modules" {
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "-fstrip", "app.zig" }));
 }
 
-test "Maker can explicitly request a fixed-address executable" {
+test "Maker can select PIE for executables only" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const cmd = try parse(a, &.{ "build-exe", "-Mroot=app.zig", "-fno-PIE", "--listen=-" });
     try testing.expectEqualStrings("app.zig", cmd.build_exe.root);
-    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "-fPIE", "app.zig" }));
+    try testing.expect(!cmd.build_exe.pie);
+    try testing.expect((try parse(a, &.{ "build-exe", "-fPIE", "app.zig" })).build_exe.pie);
+    try testing.expect(!(try parse(a, &.{ "run", "-fPIE", "-fno-PIE", "app.zig" })).run.pie);
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-obj", "-fPIE", "app.zig" }));
 }
 
 test "Maker can explicitly select the non-LLVM backend" {

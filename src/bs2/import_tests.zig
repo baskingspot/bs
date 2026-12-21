@@ -3013,6 +3013,23 @@ test "builtin output and test modes follow the request in unchanged source" {
     try testing.expectError(error.MissingMember, s.begin("const platform = struct {}; export fn answer() u8 { return if (platform.output_mode == .Exe) 1 else 0; }", "answer"));
 }
 
+test "changing PIE invalidates builtin decisions but repeated requests reuse them" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const b = @import("builtin");
+        \\export fn answer() u8 {
+        \\    if (b.position_independent_executable) return if (b.position_independent_code) 42 else 1;
+        \\    return if (b.position_independent_code) 2 else 17;
+        \\}
+    ;
+    for ([_]bool{ false, true, true, false }, [_]usize{ 0, 0, 1, 0 }) |pie, reused| {
+        s.pie = pie;
+        try helpers.checkSource(&s, source, "answer", if (pie) 42 else 17);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
 test "single_threaded follows the builtin import through aliases, not its name" {
     var s = Session.init(gpa);
     defer s.deinit();

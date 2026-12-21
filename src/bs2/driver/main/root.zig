@@ -168,6 +168,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     session.linux_range = platform.os.version_range.linux.range;
     session.cpu = opts.cpu orelse platform.cpu.model;
     session.single_threaded = opts.single_threaded;
+    session.pie = opts.pie;
     defer session.deinit();
     if (command.listener() != null) {
         try serve(init, &session, command, root);
@@ -465,6 +466,7 @@ const Revision = struct {
             hash.addBytes(opts.name);
             hash.addBytes(session.cpu.name);
             hash.add(session.single_threaded);
+            hash.add(session.pie);
             const options = switch (command) {
                 .build_exe, .build_obj, .build_lib, .@"test" => |*b| b,
                 else => unreachable,
@@ -972,7 +974,7 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
         .link_libc = false,
         .link_libcpp = false,
         .link_libunwind = false,
-        .pie = false,
+        .pie = session.pie,
     } }, &buf));
     const host: Host = .{ .process = init, .history = &history };
     var cache = caches(init, session, command) catch null;
