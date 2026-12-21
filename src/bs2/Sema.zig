@@ -24888,6 +24888,8 @@ pub const NamedParams = struct {
             return if (optional) .{ .optional_tagged = tagged } else .{ .tagged = tagged };
         }
         if (value == .enum_type) return params.enumResult(value.enum_type, optional);
+        if (wrapper == .plain and value == .parameter_scalar and (value.parameter_scalar == .float or value.parameter_scalar == .boolean))
+            return .{ .scalar = value.parameter_scalar };
         if (value != .integer) return error.UnsupportedSignature;
         const int = value.integer;
         if (int.bits() > 64) {

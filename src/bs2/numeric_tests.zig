@@ -8,6 +8,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "method result preserves a floating point alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Float = f64;
+        \\const Edge = struct {
+        \\    y: Float,
+        \\    fn top(self: *const Edge) Float { return self.y; }
+        \\};
+        \\export fn start() u8 {
+        \\    const e: Edge = .{ .y = 42.5 };
+        \\    return if (e.top() == 42.5) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "wide file integers preserve high words across edits and reject overflow" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
