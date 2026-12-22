@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 
 const Row = @import("atom").Atom.Row;
 const byte_loop = @import("byte_loop");
+const constant_joins = @import("constant_joins");
 const cursor_window = @import("cursor_window");
 const IntegerFacts = @import("integer_facts");
 const ir = @import("ir");
@@ -739,9 +740,25 @@ const Emitter = struct {
         const invert = b.yes == next;
         const condition = try e.compare(b, invert, live);
         try e.put(.{ .jcc_rel32 = .{ .condition = condition, .displacement = 0 } });
-        patches[if (invert) b.no else b.yes] = e.bytes.items.len;
+        e.link(&patches[if (invert) b.no else b.yes], e.bytes.items.len);
         const other = if (invert) b.yes else b.no;
-        patches[other] = try e.jump(other, next);
+        e.link(&patches[other], try e.jump(other, next));
+    }
+
+    // Unbound jumps to one block form a list through their displacements.
+    fn link(e: *Emitter, head: *usize, after: usize) void {
+        if (after == 0) return;
+        std.mem.writeInt(u32, e.bytes.items[after - 4 ..][0..4], @intCast(head.*), .little);
+        head.* = after;
+    }
+
+    fn bindAll(e: *Emitter, head: usize, target: usize) !void {
+        var after = head;
+        while (after != 0) {
+            const rest = std.mem.readInt(u32, e.bytes.items[after - 4 ..][0..4], .little);
+            try e.bind(after, target);
+            after = rest;
+        }
     }
 
     fn jump(e: *Emitter, target: ir.Ref, next: usize) !usize {
@@ -2058,6 +2075,40 @@ fn booleanMerge(input: ir.Function, index: usize, b: ir.Branch) ?bool {
     return bits[0] == 0;
 }
 
+// Where a branch edge really leads once constants decide the joins after it.
+fn threadEdge(input: ir.Function, slots: []const i32, line: ?u32, target: ir.Ref) ir.Ref {
+    var result = target;
+    var at = target;
+    for (0..8) |_| {
+        const next = constant_joins.outcome(input, slots, line, at) orelse break;
+        at = next.arm;
+        // SETcc replaces both arms, so only a later outcome is a target.
+        if (booleanMerge(input, next.join, input.blocks[next.join].exit.branch) == null) result = at;
+    }
+    return result;
+}
+
+// Neither a bypassed arm nor a join that lost both arms emits any code.
+const bypassed = std.math.maxInt(usize);
+
+fn bypass(input: ir.Function, patches: []usize, arm: usize) void {
+    var from = arm;
+    while (true) {
+        patches[from] = bypassed;
+        if (input.blocks[from].exit != .jump) return;
+        const target = input.blocks[from].exit.jump.target;
+        const m = input.values[input.blocks[target - 1].end].kind.merge;
+        if (patches[if (m.yes == from) m.no else m.yes] != bypassed) return;
+        from = target;
+    }
+}
+
+fn nextBlock(patches: []const usize, index: usize) usize {
+    var next = index + 1;
+    while (patches[next] == bypassed) next += 1;
+    return next;
+}
+
 pub fn emit(arena: Allocator, input: ir.Function) !Code {
     var e: Emitter = .{ .arena = arena, .frame = .{
         .values = input.values,
@@ -2130,24 +2181,28 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     }
 
     var relocation: usize = 0;
-    // Branches record the jump end at the destination, zero for fallthrough.
+    // Branches list their jump ends at the destination, zero for fallthrough.
     // A merge's predecessors record their outgoing jumps instead, and a
     // loop header records its own offset for the backward jump.
     const patches: []usize = if (input.blocks.len == 1) &.{} else try arena.alloc(usize, input.blocks.len);
+    @memset(patches, 0);
     var start: usize = 0;
     var guarded: ?usize = null;
     var index: usize = 0;
     while (index < input.blocks.len) : (index += 1) {
         const block = input.blocks[index];
+        if (patches.len != 0 and patches[index] == bypassed) {
+            start = block.end;
+            continue;
+        }
         const here = e.bytes.items.len;
         e.spill_end = 0;
         if (start < block.end and input.values[start].kind == .merge) {
             const m = input.values[start].kind.merge;
-            try e.bind(patches[m.yes], here);
-            try e.bind(patches[m.no], here);
+            for ([_]usize{ m.yes, m.no }) |arm| if (patches[arm] != bypassed) try e.bind(patches[arm], here);
         } else if (start < block.end and input.values[start].kind == .loop_param) {
             patches[index] = here;
-        } else if (index != 0) try e.bind(patches[index], here);
+        } else if (index != 0) try e.bindAll(patches[index], here);
         const facts = IntegerFacts.forBlock(&input, index);
         const guard = facts.guard;
         const flags = guard != null and localComparison(input, index, &e.frame) and byte_loop.repeatsComparison(input, index, start, guard.?);
@@ -2963,11 +3018,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.{ .load_rcx_rbp = e.frame.limit_slot });
                     try e.put(.cmp_rax_rcx);
                     try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
-                    patches[b.yes] = e.bytes.items.len;
+                    e.link(&patches[b.yes], e.bytes.items.len);
                     try e.loadRcx(b.rhs);
                     try e.put(.cmp_rax_rcx);
                     try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
-                    patches[b.no] = e.bytes.items.len;
+                    e.link(&patches[b.no], e.bytes.items.len);
                     if (block.line) |line| try e.record(exit_offset, line);
                     const trap = e.bytes.items.len;
                     try e.put(.ud2);
@@ -2978,7 +3033,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 // CMP leaves the discriminant in RAX on both edges. Only a
                 // direct arm with no intervening code can reuse it.
                 const live: Emitter.Live = if (predicate) |cc| .{ .predicate = cc } else if (flags) .flags else if (here == exit_offset and guard != null and guard.?.lhs == b.lhs) .lhs else .none;
-                if (booleanMerge(input, index, b)) |invert| {
+                var edges = b;
+                for ([_]*ir.Ref{ &edges.yes, &edges.no }) |arm| {
+                    const to = threadEdge(input, e.frame.slots, block.line, arm.*);
+                    // An earlier edge may already lead to this arm.
+                    if (to == arm.* or patches[arm.*] != 0) continue;
+                    bypass(input, patches, arm.*);
+                    arm.* = to;
+                }
+                if (edges.yes != b.yes or edges.no != b.no) {
+                    try e.branch(edges, nextBlock(patches, index), patches, live);
+                } else if (booleanMerge(input, index, b)) |invert| {
                     // A float comparison already produced a canonical byte.
                     const lhs = input.values[b.lhs];
                     const rhs = input.values[b.rhs];
@@ -3006,7 +3071,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(ref);
                     try e.store(dst);
                 }
-                patches[if (j.len == 0) j.target else index] = try e.jump(j.target, index + 1);
+                const after = try e.jump(j.target, nextBlock(patches, index));
+                if (j.len == 0) e.link(&patches[j.target], after) else patches[index] = after;
             },
             .enter, .repeat => |t| {
                 if (byte_loop.match(input, block)) |loop| {
@@ -3092,6 +3158,62 @@ test "native boolean merges match Debug Zig for both polarities and preserve dis
             };
         };
     }
+}
+
+test "constant arms skip joins on one source line and keep them on two" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // status = if (x == 0) one else y; return first (status == 1), either as
+    // the boolean itself (SETcc removes both arms) or through more returns.
+    for ([_]bool{ false, true }) |boolean| for ([_]u8{ 1, 2, 0 }) |one| {
+        var blocks = [_]ir.Block{
+            .{ .end = 6, .line = 3, .exit = .{ .branch = .{ .op = .eq, .signed = false, .lhs = 0, .rhs = 2, .yes = 1, .no = 2 } } },
+            .{ .end = 6, .exit = .{ .jump = .{ .target = 3, .value = 4 } } },
+            .{ .end = 6, .exit = .{ .jump = .{ .target = 3, .value = 1 } } },
+            .{ .end = 7, .line = 3, .exit = .{ .branch = .{ .op = .eq, .signed = false, .lhs = 6, .rhs = 3, .yes = 4, .no = 5 } } },
+            .{ .end = 7, .exit = if (boolean) .{ .jump = .{ .target = 6, .value = 3 } } else .{ .ret = 3 } },
+            .{ .end = 7, .exit = if (boolean) .{ .jump = .{ .target = 6, .value = 2 } } else .{ .ret = 5 } },
+            .{ .end = 8, .line = 4, .exit = .{ .ret = 7 } },
+        };
+        const input: ir.Function = .{
+            .values = (&[_]ir.Value{
+                .{ .width = .byte, .kind = .{ .parameter = 0 } },
+                .{ .width = .byte, .kind = .{ .parameter = 1 } },
+                .{ .width = .byte, .kind = .{ .constant = 0 } },
+                .{ .width = .byte, .kind = .{ .constant = 1 } },
+                .{ .width = .byte, .kind = .{ .constant = one } },
+                .{ .width = .byte, .kind = .{ .constant = 9 } },
+                .{ .width = .byte, .kind = .{ .merge = .{ .branch = 0, .yes = 1, .no = 2 } } },
+                .{ .width = .byte, .kind = .{ .merge = .{ .branch = 3, .yes = 4, .no = 5 } } },
+            })[0..if (boolean) 8 else 7],
+            .arguments = &.{},
+            .blocks = blocks[0..if (boolean) 7 else 6],
+            .result = .byte,
+        };
+        var sizes: [2]usize = undefined;
+        for (&sizes, [_]u32{ 3, 5 }) |*size, line| {
+            blocks[3].line = line;
+            try input.validate();
+            const code = try emit(arena.allocator(), input);
+            size.* = code.bytes.len;
+            // The second line keeps its own test.
+            var found = false;
+            for (code.rows) |row| found = found or row.line_delta == 5;
+            try testing.expectEqual(line == 5, found);
+            const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            defer std.posix.munmap(page);
+            @memcpy(page, code.bytes);
+            try std.process.protectMemory(page, .{ .read = true, .execute = true });
+            const run: *const fn (u8, u8) callconv(.c) u8 = @ptrCast(page.ptr);
+            for ([_]u8{ 0, 1, 128 }) |x| for ([_]u8{ 0, 1, 2 }) |y| {
+                const status = if (x == 0) one else y;
+                try testing.expectEqual(@as(u8, if (status == 1) 1 else if (boolean) 0 else 9), run(x, y));
+            };
+        }
+        try testing.expectEqual(!boolean, sizes[0] < sizes[1]);
+    };
 }
 
 test "successive immediate tests reuse the discriminant only across an empty arm" {
