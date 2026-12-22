@@ -75,8 +75,9 @@ scratch: std.ArrayList(u32) = .empty,
 ///    to be compliant with the language specification.
 /// 2. `ref` instructions will dominate their uses. This is a required property
 ///    of ZIR.
-/// The key is the ref operand; the value is the ref instruction.
-ref_table: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index) = .empty,
+/// Body sizing and emission both probe every instruction. Index by operand,
+/// but allocate pages only where a ref occurs, even late in a large file.
+ref_table: std.ArrayList(?*RefPage) = .empty,
 /// Any information which should trigger invalidation of incremental compilation
 /// data should be used to update this hasher. The result is the final source
 /// hash of the enclosing declaration/etc.
@@ -298,7 +299,6 @@ fn deinit(astgen: *AstGen, gpa: Allocator) void {
     astgen.compile_errors.deinit(gpa);
     astgen.imports.deinit(gpa);
     astgen.scratch.deinit(gpa);
-    astgen.ref_table.deinit(gpa);
 }
 
 const ResultInfo = struct {
@@ -10886,11 +10886,11 @@ fn rvalueInner(
             const src_token = tree.firstToken(src_node);
             const result_index = coerced_result.toIndex() orelse
                 return gz.addUnTok(.ref, coerced_result, src_token);
-            const gop = try astgen.ref_table.getOrPut(astgen.gpa, result_index);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = try gz.makeUnTok(.ref, coerced_result, src_token);
-            }
-            return gop.value_ptr.*.toRef();
+            const slot = try astgen.refSlot(result_index);
+            if (slot.unwrap()) |ref| return ref.toRef();
+            const ref = try gz.makeUnTok(.ref, coerced_result, src_token);
+            slot.* = ref.toOptional();
+            return ref.toRef();
         },
         .ty => |ty_inst| {
             // Quickly eliminate some common, unnecessary type coercion.
@@ -13580,6 +13580,35 @@ fn appendBodyWithFixupsArrayList(
     astgen.appendBodyWithFixupsExtraRefsArrayList(list, body, &.{});
 }
 
+const refs_per_page = 256;
+const RefPage = [refs_per_page]Zir.Inst.OptionalIndex;
+
+fn refSlot(astgen: *AstGen, inst: Zir.Inst.Index) !*Zir.Inst.OptionalIndex {
+    const i = @backingInt(inst);
+    const page = i / refs_per_page;
+    const old_len = astgen.ref_table.items.len;
+    if (page >= old_len) {
+        try astgen.ref_table.resize(astgen.arena, page + 1);
+        @memset(astgen.ref_table.items[old_len..], null);
+    }
+    const entry = &astgen.ref_table.items[page];
+    if (entry.* == null) {
+        entry.* = try astgen.arena.create(RefPage);
+        @memset(entry.*.?, .none);
+    }
+    return &entry.*.?[i % refs_per_page];
+}
+
+fn pendingRef(astgen: *AstGen, inst: Zir.Inst.Index, comptime take: bool) ?Zir.Inst.Index {
+    const i = @backingInt(inst);
+    if (i / refs_per_page >= astgen.ref_table.items.len) return null;
+    const page = astgen.ref_table.items[i / refs_per_page] orelse return null;
+    const slot = &page[i % refs_per_page];
+    const ref = slot.unwrap() orelse return null;
+    if (take) slot.* = .none;
+    return ref;
+}
+
 fn appendBodyWithFixupsExtraRefsArrayList(
     astgen: *AstGen,
     list: *std.ArrayList(u32),
@@ -13587,8 +13616,8 @@ fn appendBodyWithFixupsExtraRefsArrayList(
     extra_refs: []const Zir.Inst.Index,
 ) void {
     for (extra_refs) |extra_inst| {
-        if (astgen.ref_table.fetchRemove(extra_inst)) |kv| {
-            appendPossiblyRefdBodyInst(astgen, list, kv.value);
+        if (astgen.pendingRef(extra_inst, true)) |ref| {
+            appendPossiblyRefdBodyInst(astgen, list, ref);
         }
     }
     for (body) |body_inst| {
@@ -13602,8 +13631,7 @@ fn appendPossiblyRefdBodyInst(
     body_inst: Zir.Inst.Index,
 ) void {
     list.appendAssumeCapacity(@backingInt(body_inst));
-    const kv = astgen.ref_table.fetchRemove(body_inst) orelse return;
-    const ref_inst = kv.value;
+    const ref_inst = astgen.pendingRef(body_inst, true) orelse return;
     return appendPossiblyRefdBodyInst(astgen, list, ref_inst);
 }
 
@@ -13619,14 +13647,14 @@ fn countBodyLenAfterFixupsExtraRefs(astgen: *AstGen, body: []const Zir.Inst.Inde
     var count = body.len;
     for (body) |body_inst| {
         var check_inst = body_inst;
-        while (astgen.ref_table.get(check_inst)) |ref_inst| {
+        while (astgen.pendingRef(check_inst, false)) |ref_inst| {
             count += 1;
             check_inst = ref_inst;
         }
     }
     for (extra_refs) |extra_inst| {
         var check_inst = extra_inst;
-        while (astgen.ref_table.get(check_inst)) |ref_inst| {
+        while (astgen.pendingRef(check_inst, false)) |ref_inst| {
             count += 1;
             check_inst = ref_inst;
         }
@@ -13990,8 +14018,8 @@ fn setDeclaration(
 fn fetchRemoveRefEntries(astgen: *AstGen, param_insts: []const Zir.Inst.Index) ![]Zir.Inst.Index {
     var refs: std.ArrayList(Zir.Inst.Index) = .empty;
     for (param_insts) |param_inst| {
-        if (astgen.ref_table.fetchRemove(param_inst)) |kv| {
-            try refs.append(astgen.arena, kv.value);
+        if (astgen.pendingRef(param_inst, true)) |ref| {
+            try refs.append(astgen.arena, ref);
         }
     }
     return refs.items;
