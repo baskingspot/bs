@@ -713,6 +713,7 @@ pub const Decl = struct {
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
             .const_slice_table => |child| switch (child) {
                 .nested => |int| try writer.print("SS{d};", .{@backingInt(int)}),
+                .packed_record => |r| try writer.print("SP{d}:{s}:{d};", .{ r.decl.file.path.len, r.decl.file.path, @backingInt(r.decl.inst) }),
                 .record => |r| {
                     if (r.factory != null) return error.UnsupportedSignature;
                     try writer.print("SR{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });
@@ -749,7 +750,7 @@ pub const Decl = struct {
                 if (ptr.sentinel) |bits| try writer.print(":{d}", .{bits});
             },
             .optional => |payload| try writeScalar(writer, .{ .optional = payload }),
-            .optional_many => |ptr| {
+            .optional_many, .optional_slice => |ptr| {
                 try writer.writeByte('O');
                 try writeType(writer, .{ .pointer = ptr });
             },

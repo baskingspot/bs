@@ -16883,7 +16883,7 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                     const decl = p.decls.get(try p.declName(inst.toRef())) orelse continue;
                     if (p.isFunctionDecl(decl)) break true;
                 }
-                // The scalar walk only resolves @backingInt of sibling enum tags.
+                // Initializers can use @backingInt on arbitrary expressions.
                 if (p.tag(inst) == .backing_int and walk.tag_owner == null) break true;
                 // A catch operand keeps its call inside the block.
                 if (p.tag(inst) == .block) break true;
@@ -17630,7 +17630,23 @@ fn scalarOperandExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *Sc
         return .{ .type_value = .{ .pointer = try pointer.Info.fromPassing(try child.integer(), ptr.passing, null) } };
     }
     if (ref.toIndex()) |i| if (p.tag(i) == .backing_int) {
-        const ty = walk.tag_owner orelse return error.UnsupportedExpression;
+        const ty = walk.tag_owner orelse {
+            const operand = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(operand) != .field_ptr_load) return error.UnsupportedExpression;
+            const field = p.zir.extraData(Inst.Field, p.data(operand).pl_node.payload_index).data;
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try names.read(&p.zir, field.lhs, null, &fields);
+            var origin: Files.Origin = .empty;
+            const member = if (walk.owner()) |owner|
+                (try s.fieldElementType(file, owner, path, &walk.reached))[0]
+            else
+                try s.files.memberType(s.arena, file, null, path, &walk.reached, &origin);
+            const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedExpression;
+            if (member.file.program.data(index).extended.opcode != .enum_decl) return error.UnsupportedExpression;
+            const e = try s.fileEnum(member.file, index, null);
+            const n = e.fields.get(p.zir.nullTerminatedString(field.field_name_start)) orelse return error.UnsupportedExpression;
+            return .{ .integer = .{ .number = n, .ty = e.tag } };
+        };
         if (file != ty.key.file or walk.owner() != ty.key.index) return error.UnsupportedExpression;
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.readLexical(&p.zir, p.data(i).un_node.operand, null, &fields);
@@ -65080,6 +65096,9 @@ const PointerLayout = struct {
                     };
                 }
             };
+            if (mode == .value and ty == .layout_only and f.aligned_bytes == null) {
+                if (p.typeValue(f.raw.ty).wordPair()) |int| ty = .{ .wide = int };
+            }
             const empty_slice_default = if (f.raw.default_body) |body| try emptySliceDefault(p, ns.container, ty, body) else false;
             if (mode == .global) {
                 if (f.raw.align_body != null) return error.UnsupportedSignature;
@@ -65100,7 +65119,7 @@ const PointerLayout = struct {
                 // Binding a signature does not construct the record. Keep
                 // unsupported defaults opaque until an initializer needs them.
                 switch (ty) {
-                    .tag, .optional_tag, .tagged, .scalar, .optional, .packed_record, .array, .array_storage, .optional_records => {},
+                    .tag, .optional_tag, .tagged, .scalar, .wide, .optional, .packed_record, .array, .array_storage, .optional_records => {},
                     // Copies preserve the address without evaluating the default.
                     .many => {},
                     .void_value => if (body.len != 1 or try p.result(body) != .void_value) {
@@ -65150,7 +65169,6 @@ const PointerLayout = struct {
             } else if (f.aligned_bytes) |bytes| {
                 ty = bytes.fieldType();
             } else if (ty == .layout_only) {
-                if (p.typeValue(f.raw.ty).wordPair()) |int| ty = .{ .wide = int };
                 // A value copy needs the address, not the pointee's layout.
                 if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
                     ty = try f.singleInteger(p) orelse named: {
@@ -66066,6 +66084,9 @@ const PointerLayout = struct {
             try p.checkDecl(decl);
             if (argc > 2 or arg_tag == .struct_init or arg_tag == .struct_init_empty_result)
                 return try specializedLayout(s, file, null, decl.src_node, body, call, .{ .direct = field }, reached) orelse error.UnsupportedSignature;
+            if (arg_tag == .extended) {
+                if (try specializedLayout(s, file, null, decl.src_node, body, call, .{ .direct = field }, reached)) |layout| return layout;
+            }
             if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
             const record = try factoryCallRecord(s, s.evaluation.symbols, file, null, call, reached);
             if (field) |f| f.factory_alias = record;
@@ -66799,34 +66820,48 @@ const PointerLayout = struct {
             const p = &file.program;
             const ref = try Program.generic.operand(p.zir, i, body[body.len - 1]);
             if (try sliceArgument(p, body, ref)) |slice| return slice;
-            if (ref.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
-                const record = try optionalRecordArgument(body, s, file, scope, idx, reached);
-                return .{ .type_arg = .{ .tuple_optional_record = record } };
-            };
             // A factory alias names a specialization, not just its returned struct declaration.
             if (scope == null and body.len == 2 and body[0].toRef() == ref and p.tag(body[0]) == .decl_val) {
                 if (try s.constantFactoryRecord(file, ref, reached)) |record| {
                     return .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
                 }
             }
-            if (body.len >= 3 and body[body.len - 2].toRef() == ref and p.tag(body[body.len - 2]) == .ptr_type) {
-                const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
+            var steps = body[0 .. body.len - 1];
+            var child_ref = ref;
+            if (ref.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
+                if (steps.len < 2 or steps[steps.len - 1] != idx) return error.UnsupportedSignature;
+                steps = steps[0 .. steps.len - 1];
+                child_ref = p.data(idx).un_node.operand;
+                if (p.tag(steps[steps.len - 1]) != .ptr_type) {
+                    const record = try optionalRecordArgument(body, s, file, scope, idx, reached);
+                    return .{ .type_arg = .{ .tuple_optional_record = record } };
+                }
+            };
+            if (steps.len >= 2 and steps[steps.len - 1].toRef() == child_ref and p.tag(steps[steps.len - 1]) == .ptr_type) {
+                const ptr = try pointer.decode(&p.zir, child_ref) orelse return error.UnsupportedSignature;
                 if (ptr.passing != .writable and ptr.passing != .read_only and ptr.passing != .slice) return error.UnsupportedSignature;
                 var fields: [names.max_fields][]const u8 = undefined;
-                const path = try SetWalk.path(p, body[0 .. body.len - 2], ptr.elem, &fields);
+                const path = try SetWalk.path(p, steps[0 .. steps.len - 1], ptr.elem, &fields);
                 var origin: Files.Origin = .empty;
                 const actual = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
-                const owner = namespace.structIndex(&actual.file.program.zir, actual.ref) orelse return error.UnsupportedSignature;
                 if (ptr.passing == .slice) {
+                    if (child_ref != ref) return error.UnsupportedSignature;
+                    const owner = namespace.structIndex(&actual.file.program.zir, actual.ref) orelse return error.UnsupportedSignature;
+                    if (isPacked(&actual.file.program, actual.ref)) {
+                        var params: NamedParams = .{ .sema = s, .file = actual.file, .enclosing = null };
+                        const packed_elem = try params.packedChild(owner, null);
+                        return .{ .type_arg = .{ .const_slice_table = .{ .packed_record = try Program.Element.Slice.packedChild(packed_elem) } } };
+                    }
                     const record = try actual.file.program.recordType(owner) orelse try valueRecord(s, actual.container(s.files, owner), reached) orelse return error.UnsupportedSignature;
                     return .{ .type_arg = .{ .const_slice_table = .{ .record = record } } };
                 }
+                const owner = namespace.ownerIndex(&actual.file.program.zir, actual.ref) orelse return error.UnsupportedSignature;
                 var params: NamedParams = .{ .sema = s, .file = actual.file, .enclosing = null };
-                const child = try params.incompleteType(actual.container(s.files, owner));
+                _ = try params.incompleteType(actual.container(s.files, owner));
                 return .{ .type_arg = .{ .single_pointer = .{
-                    .child = .{ .incomplete = child.incomplete },
+                    .child = .{ .declared = .{ .file = actual.file, .inst = owner } },
                     .writable = ptr.passing == .writable,
-                    .optional = false,
+                    .optional = child_ref != ref,
                     .is_volatile = false,
                     .alignment = null,
                 } } };
@@ -66865,10 +66900,13 @@ const PointerLayout = struct {
                 if (outer.elem != body[0].toRef() or outer.passing != .slice or inner.passing != .slice) return error.UnsupportedSignature;
                 return .{ .type_arg = .{ .const_slice_table = .{ .nested = try Program.intType(inner.elem) } } };
             }
-            if (body.len != 2 or body[0].toRef() != ref or p.tag(body[0]) != .ptr_type) return null;
-            const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
+            const optional = body.len == 3 and body[1].toRef() == ref and p.tag(body[1]) == .optional_type;
+            const child = if (optional) p.data(body[1]).un_node.operand else ref;
+            if ((!optional and body.len != 2) or body[0].toRef() != child or p.tag(body[0]) != .ptr_type) return null;
+            const ptr = try pointer.decode(&p.zir, child) orelse return error.UnsupportedSignature;
             if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
-            return .{ .type_arg = .{ .pointer = try .fromPassing(try Program.intType(ptr.elem), ptr.passing, null) } };
+            const info: pointer.Info = try .fromPassing(try Program.intType(ptr.elem), ptr.passing, null);
+            return .{ .type_arg = if (optional) .{ .optional_slice = info } else .{ .pointer = info } };
         }
 
         fn elementType(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Files.MemberType {
@@ -67584,7 +67622,7 @@ const PointerLayout = struct {
             saved.scope = factory.scope;
             return specializedFields(s, ns, saved, destination, reached);
         }
-        if (arg == .type_arg and arg.type_arg == .single_pointer) {
+        if (arg == .type_arg and arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .incomplete) {
             const ptr = arg.type_arg.single_pointer;
             const n = s.incomplete_types.get(ptr.child.incomplete.?) orelse return error.UnsupportedSignature;
             factory.field_scope = .{ .prefix = try s.pointerFactorySymbol(wrapper.symbol, ptr.writable, n) };
@@ -67681,7 +67719,7 @@ const PointerLayout = struct {
                 break :blk null;
             }
             const named_pointer = tag == .ptr_type and (p.data(ref.toIndex().?).ptr_type.size == .one or
-                (argument.len >= 3 and p.tag(argument[0]) == .decl_val));
+                (argument.len >= 3 and (p.tag(argument[0]) == .decl_val or p.tag(argument[0]) == .decl_ref)));
             if (destination != null and (tag == null or tag == .decl_val or tag == .field_ptr_load or named_pointer)) {
                 element = try BoundFactory.forwardedArgument(argument, s, file, scope, i, reached);
                 if (element.? == .inline_struct) {
@@ -102706,7 +102744,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
         .record_array => |a| .{ .record_array_info = a },
         .optional_schema => .{ .optional_info = binding.type_value },
         .optional_comptime_int => .{ .optional_info = .{ .ref = .comptime_int_type } },
-        .optional_many => |ptr| .{ .optional_info = .{ .pointer = ptr } },
+        .optional_many, .optional_slice => |ptr| .{ .optional_info = .{ .pointer = ptr } },
         .optional_wide => |wide| .{ .optional_info = wide.child() },
         .optional => |payload| .{ .optional_info = switch (payload) {
             .never => .{ .ref = .noreturn_type },

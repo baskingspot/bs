@@ -1676,6 +1676,15 @@ test "packed field defaults use the declared backing layout" {
 test "wide field defaults preserve both words" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "lib.zig", .bytes = "pub const File = struct { fd: i32 };" },
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Runtime = struct { wall: i96 = -5, file: ?lib.File = null };
+        \\fn read(r: Runtime) u8 { return if (r.wall == -5) 43 else 0; }
+        \\export fn start() u8 { return read(.{}); }
+        },
+    }, "start", 43);
     try tests.checkSource(&s,
         \\export fn start() u8 {
         \\    const S = struct { tag: enum(u128) { a, b = 1 << 90, _ } = .b };

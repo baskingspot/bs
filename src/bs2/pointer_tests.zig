@@ -4576,6 +4576,94 @@ test "a qualified enum determines the payload layout of an optional tagged union
     try tests.checkSource(&s, "const Types = struct { const Mode = enum(u64) { a, b }; };" ++ body, "start", 87);
 }
 
+test "an imported sparse enum tag determines a field array bound across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const mem = @import("mem.zig");
+        \\const VM = struct { tables: [@as(usize, @backingInt(mem.Tag.last)) + 1]u8, tag: u8 };
+        \\export fn start() u8 {
+        \\    var vm: VM = undefined;
+        \\    return @intCast(@intFromPtr(&vm.tag) - @intFromPtr(&vm));
+        \\}
+        },
+        .{ .path = "mem.zig", .bytes = "pub const Tag = enum(u4) { first = 0, last = 13 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 14);
+    files[1].bytes = "pub const Tag = enum(u4) { first = 0, last = 15 };";
+    try tests.checkFiles(&s, &files, "start", 16);
+}
+
+test "a list field forwards optional byte slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(T: type) type { return struct { items: []T, capacity: usize }; }
+        \\const Pool = struct { slots: List(?[]u8), tag: u8 };
+        \\export fn start() u8 {
+        \\    var pool: Pool = undefined;
+        \\    pool.tag = 43;
+        \\    return pool.tag;
+        \\}
+    , "start", 43);
+}
+
+test "a list field forwards slices of imported packed records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Code = struct { segments: api.List([]const api.Instruction), tag: u8 };
+        \\export fn start() u8 {
+        \\    var code: Code = undefined;
+        \\    code.tag = 43;
+        \\    return code.tag;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Instruction = packed struct { op: u8, a: u24 };
+        \\pub fn List(T: type) type { return struct { items: []T, capacity: usize }; }
+        },
+    }, "start", 43);
+}
+
+test "a list of pointers retains the pointee declaration for inferred constants" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        pub const empty: @This() = .{ .items = &.{} };
+        \\    };
+        \\}
+        \\const Fiber = struct { id: u32 };
+        \\const Pool = struct { fibers: List(*Fiber), tag: u8 };
+        \\export fn start() u8 {
+        \\    const pool: Pool = .{ .fibers = .empty, .tag = 43 };
+        \\    return pool.tag;
+        \\}
+    , "start", 43);
+}
+
+test "a list field forwards nullable pointers without requiring the pointee layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(T: type) type { return struct { items: []T, capacity: usize }; }
+        \\const Entry = union(enum) { node: *Node, empty };
+        \\const Node = struct { children: List(?*Node), entries: List(?*const Entry), tag: u8 };
+        \\fn read(p: *const Node) u8 { return p.tag; }
+        \\export fn start() u8 {
+        \\    var node: Node = undefined;
+        \\    node.tag = 43;
+        \\    return read(&node);
+        \\}
+    , "start", 43);
+}
+
 test "forwarded factory fields bind the caller's recursive pointer and the wrapper's fixed arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -4612,6 +4700,8 @@ test "forwarded factory fields bind the caller's recursive pointer and the wrapp
     files[0].bytes = "const lib = @import(\"wrapper.zig\"); const Node = struct { children: lib.Table(*Node), marker: u8 };" ++ body;
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = root ++ "const Flag = enum { a, b }; const Node = struct { children: lib.Table(Flag), marker: u8 };" ++ body;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "const Index = lib.Table(struct { n: u32 }); const Node = struct { children: Index, marker: u8 };" ++ body;
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = root ++ "const Index = lib.Custom([]const u8, *Node, true); const Node = struct { children: Index, marker: u8 };" ++ body;
     try tests.checkFiles(&s, &files, "start", 42);
