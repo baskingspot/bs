@@ -79226,7 +79226,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     const transfer = if (s.inline_loop) |loop| blk: {
         if (dest == null or inner.len == 0) break :blk null;
         if (p.tag(last) == .break_inline) break :blk loop.find(dest.?) orelse return error.UnsupportedBody;
-        if (to_label) break :blk loop.find(dest.?);
+        if (to_label or p.tree.nodeTag(ungroup(p.tree, inner[inner.len - 1])) == .@"continue") break :blk loop.find(dest.?);
         break :blk if (dest == loop.target or dest == loop.step) loop else null;
     } else null;
     if (transfer) |loop| {

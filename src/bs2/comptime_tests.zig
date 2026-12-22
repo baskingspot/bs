@@ -3573,6 +3573,27 @@ test "type-producing calls lend comptime integer slices to expanded helpers" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "items: []const comptime_int" ++ body ++ end, "start"));
 }
 
+test "a regular unrolled loop can continue the outer reflected loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { a: u8, bb: u8 };
+        \\comptime {
+        \\    const names = @typeInfo(Row).@"struct".field_names;
+        \\    var hits: usize = 0;
+        \\    outer: for (names) |a| {
+        \\        hits += 1;
+        \\        for (names) |b| {
+        \\            if (a.len == b.len) continue :outer;
+        \\        }
+        \\        hits += 100;
+        \\    }
+        \\    if (hits != 2) @compileError("wrong target");
+        \\}
+        \\export fn start() u8 { return 42; }
+    , "start", 42);
+}
+
 test "a borrowed comptime slice uses the pivot written before the comparison" {
     var s = Session.init(gpa);
     defer s.deinit();
