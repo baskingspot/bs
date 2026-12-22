@@ -9,6 +9,135 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional capture initializes a contextual optional record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { name: []const u8, args: ?[]const u8 };
+        \\fn run(input: ?[]const u8, args: ?[]const u8) u8 {
+        \\    const pair: ?Pair = if (input) |name| .{ .name = name, .args = args } else null;
+        \\    const item = pair orelse return 0;
+        \\    return item.name[0];
+        \\}
+        \\export fn start() u8 { if (run(null, null) != 0) return 1; return run("*", null); }
+    , "start", 42);
+}
+
+test "conditional union initializer supplies the optional pointer type to ptrFromInt" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Val = extern struct { of: extern union { num: u64, ptr: ?*anyopaque } };
+        \\fn make(n: usize) Val { return .{ .of = .{ .ptr = if (n == 0) null else @ptrFromInt(n) } }; }
+        \\export fn start() u8 {
+        \\    if (make(0).of.ptr != null) return 1;
+        \\    return @intCast(make(42).of.num);
+        \\}
+    , "start", 42);
+}
+
+test "a forwarded optional mutable slice uses the tagged union stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { small, large };
+        \\const Result = union(Kind) { small: u32, large: u64 };
+        \\fn write(out: ?[]Result) usize {
+        \\    if (out) |items| {
+        \\        items[1] = .{ .small = 40 };
+        \\        return items.len;
+        \\    }
+        \\    return 0;
+        \\}
+        \\fn forward(dst: ?[]Result) usize { return write(dst); }
+        \\export fn start() u8 {
+        \\    var x: [2]Result = undefined;
+        \\    if (forward(null) != 0) return 1;
+        \\    const n = forward(&x);
+        \\    return @intCast(x[1].small + n);
+        \\}
+    , "start", 42);
+}
+
+test "nullable output pointer writes an optional tagged union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Result = union(enum) { x: u32, y: u64 };
+        \\fn make(n: u32) Result { return .{ .x = n }; }
+        \\fn set(out: ?*?Result, n: u32) bool {
+        \\    if (out) |p| {
+        \\        if (n == 0) p.* = null else p.* = make(n);
+        \\        return true;
+        \\    }
+        \\    return false;
+        \\}
+        \\fn forward(out: ?*?Result, n: u32) bool { return set(out, n); }
+        \\export fn start() u8 {
+        \\    var x: ?Result = null;
+        \\    if (forward(null, 23)) return 1;
+        \\    if (!forward(&x, 42)) return 2;
+        \\    const before = x orelse return 3;
+        \\    if (!forward(&x, 7) or x.?.x != 7) return 4;
+        \\    if (!forward(&x, 0) or x != null) return 5;
+        \\    return @intCast(before.x);
+        \\}
+    , "start", 42);
+}
+
+test "a mutable optional factory instance starts absent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = opaque {};
+        \\fn Slot(T: type) type { return struct { state: ?*State, value: T }; }
+        \\export fn start() u8 {
+        \\    var slot: ?Slot(void) = null;
+        \\    if (slot) |*v| { _ = v; return 1; }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "assign a captured pointer to an optional factory pointer field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type { return struct { item: T }; }
+        \\const Box = struct { buf: ?*List(u8) = null };
+        \\fn run(buf: ?*List(u8)) u8 {
+        \\    var box: Box = .{};
+        \\    if (buf) |b| box.buf = b;
+        \\    if (box.buf == null) return 1;
+        \\    return if (box.buf) |b| b.item else 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var list: List(u8) = .{ .item = 41 };
+        \\    return run(&list) + run(null);
+        \\}
+    , "start", 42);
+}
+
+test "assign an optional record containing a nullable opaque pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { ptr: ?*anyopaque, n: usize };
+        \\const Holder = struct { item: ?Item = null };
+        \\fn read(item: Item) usize {
+        \\    var h: Holder = .{};
+        \\    h.item = item;
+        \\    const v = h.item orelse return 2;
+        \\    if (v.ptr != item.ptr) return 1;
+        \\    return v.n;
+        \\}
+        \\export fn start() usize {
+        \\    var x: u8 = 1;
+        \\    return read(.{ .ptr = &x, .n = 42 });
+        \\}
+    , "start", 42);
+}
+
 test "optional slice alias of tagged unions defaults to null in a returned record" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -7,6 +7,23 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "re-exported typed string slices retain their data and length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn read(x: []const u8) usize { return x[1] + x.len; }
+        \\export fn start() usize { return read(api.text); }
+    };
+    const api: Session.Source = .{ .path = "api.zig", .bytes =
+        \\pub const text = @import("data.zig").text;
+    };
+    inline for (.{ "xyz", "ab" }, .{ 124, 100 }) |text, expected| {
+        const data: Session.Source = .{ .path = "data.zig", .bytes = "pub const text: []const u8 = \"" ++ text ++ "\";" };
+        try tests.checkFiles(&s, &.{ root, api, data }, "start", expected);
+    }
+}
+
 test "a constant matrix of slices supports two runtime indices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

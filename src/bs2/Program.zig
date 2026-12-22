@@ -12143,7 +12143,10 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
                 _ = try ty.enum_type.runtimeTag();
                 break :blk .{ .enumeration = ty.enum_type };
             }
-            const item = try p.optionalChild(try p.typeOperand(ptr.elem), resolver);
+            const child_type = try p.typeOperand(ptr.elem);
+            const item = try p.optionalChild(child_type, resolver);
+            if (@TypeOf(resolver) != @TypeOf(null) and ptr.passing == .mutable_slice and item == .incomplete)
+                break :blk try resolver.mutableSliceElement(child_type);
             if (item != .record) return error.UnsupportedSignature;
             break :blk item;
         } else .{ .scalar = .{ .integer = try intType(ptr.elem) } };
@@ -12168,6 +12171,15 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
     } else if (ptr.passing.isMany() or ptr.passing.allowZero() or alignment != null)
         .{ .scalar = .{ .integer = try intType(ptr.elem) } }
     else blk: {
+        if (@TypeOf(resolver) != @TypeOf(null) and parameter != null and !nested and ptr.passing == .writable) {
+            if (pointee.toIndex()) |opt| if (p.tag(opt) == .optional_type) {
+                const payload = try p.typeOperand(p.data(opt).un_node.operand);
+                if (try p.taggedResult(payload, resolver)) |tagged| {
+                    if (tagged.has_slice or tagged.mayBorrowPointer()) return error.UnsupportedSignature;
+                    break :blk try resolver.taggedElement(tagged);
+                }
+            };
+        }
         if (@TypeOf(resolver) != @TypeOf(null) and parameter == 0) {
             if (try resolver.selfType(pointee, true)) |record| break :blk .{ .record = record };
         }

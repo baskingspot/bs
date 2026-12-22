@@ -10,6 +10,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "ptrFromInt preserves the reflected slice element with an imported field type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = struct { fd: @import("num.zig").Fd };
+        \\fn empty(old: anytype) @TypeOf(old) {
+        \\    const T = @typeInfo(@TypeOf(old)).pointer.child;
+        \\    const ptr: *align(8) [0]T = @ptrFromInt(0x1230);
+        \\    return ptr;
+        \\}
+        \\export fn start() u8 {
+        \\    var arr: [2]Item = undefined;
+        \\    const x = empty(@as([]Item, &arr));
+        \\    return if (x.len == 0 and @intFromPtr(x.ptr) == 0x1230) 42 else 1;
+        \\}
+        },
+        .{ .path = "num.zig", .bytes = "pub const Fd = i32;" },
+    }, "start", 42);
+}
+
 test "try resolves a constructor through a qualified pointer destination" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

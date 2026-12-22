@@ -9,6 +9,43 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional calls join inferred and open void errors before catch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { n: u8 };
+        \\fn yes(p: Pair) !void { if (p.n == 7) return error.Seven; }
+        \\fn no() anyerror!void { return error.Missing; }
+        \\fn run(x: ?Pair) u8 {
+        \\    const ran = if (x) |p| yes(p) else no();
+        \\    ran catch |err| { if (err == error.Missing) return 40; return 2; };
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(null) != 40 or run(.{ .n = 7 }) != 2 or run(.{ .n = 1 }) != 0) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "catch inside orelse records the error only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn resolve(fail: bool) ![]const u8 { if (fail) return error.Bad; return "abc"; }
+        \\fn select(arg: ?[]const u8, fail: bool) u8 {
+        \\    var refusal: ?anyerror = null;
+        \\    const name: ?[]const u8 = arg orelse (resolve(fail) catch |err| blk: {
+        \\        refusal = err;
+        \\        break :blk null;
+        \\    });
+        \\    if (refusal) |e| return if (e == error.Bad and name == null) 7 else 1;
+        \\    return name.?[0];
+        \\}
+        \\export fn start() u8 { return select(null, true) + select(null, false) + select("B", true); }
+    , "start", 170);
+}
+
 test "a type switch builds an error union return type" {
     var s = Session.init(gpa);
     defer s.deinit();

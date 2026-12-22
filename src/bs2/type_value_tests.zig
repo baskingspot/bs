@@ -11,6 +11,19 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested extern union reads a nullable opaque pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Val = extern struct { of: extern union { num: u64, ptr: ?*anyopaque } };
+        \\fn check(v: Val) u8 { return if (v.of.ptr == null) 42 else 0; }
+        \\export fn start() u8 {
+        \\    if (check(.{ .of = .{ .num = 1 } }) != 0) return 1;
+        \\    return check(.{ .of = .{ .ptr = null } });
+        \\}
+    , "start", 42);
+}
+
 test "nested field access uses the active record in a mutable factory union" {
     var s = Session.init(gpa);
     defer s.deinit();
