@@ -8,6 +8,7 @@ pub const assignment_join = @import("compiler/assignment_join/root.zig");
 pub const atomic_rules = @import("compiler/atomic_rules/root.zig");
 pub const call_layout = @import("compiler/call_layout/root.zig");
 pub const call_outputs = @import("compiler/call_outputs/root.zig");
+pub const cursor_window = @import("compiler/cursor_window/root.zig");
 pub const float_coercion = @import("compiler/float_coercion/root.zig");
 pub const integer_ir = @import("compiler/integer_ir/root.zig");
 pub const scalar_peers = @import("compiler/scalar_peers/root.zig");

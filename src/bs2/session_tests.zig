@@ -36,4 +36,5 @@ test {
     _ = @import("type_value_tests.zig");
     _ = @import("vector_tests.zig");
     _ = @import("void_tests.zig");
+    _ = @import("x86.zig");
 }

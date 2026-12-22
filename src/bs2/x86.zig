@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
 const Row = @import("atom").Atom.Row;
+const cursor_window = @import("cursor_window");
 const ir = @import("ir");
 const copies = @import("parallel_copies");
 const sysv = @import("sysv_amd64");
@@ -642,6 +643,7 @@ const Frame = struct {
         var observes_registers = false;
         var start: usize = 0;
         for (input.blocks, 0..) |block, block_index| {
+            const window = cursor_window.body(input, block_index);
             // A direct arm has only one predecessor. CMP leaves a tested
             // call result in RAX on both edges, including the error path.
             // An existing R10/R11 home still needs its cross-block spill:
@@ -788,7 +790,7 @@ const Frame = struct {
                     },
                     .bounds => |b| {
                         try f.use(b.index, false);
-                        if (fitsTable(f.values, i)) {
+                        if (cursor_window.contains(window, f.values, i) or fitsTable(f.values, i)) {
                             // Either emit nothing or reload the same index for a used result.
                             if (f.rax != b.index) f.rax = null;
                             continue;
@@ -2107,7 +2109,7 @@ const Emitter = struct {
         } else try e.put(if (signed and width == .dword) .cvttsd2si_eax_xmm0 else .cvttsd2si_rax_xmm0);
     }
 
-    fn binary(e: *Emitter, index: usize, guard: ?ir.Branch) !void {
+    fn binary(e: *Emitter, index: usize, guard: ?ir.Branch, window: ?cursor_window.Window) !void {
         const value = e.frame.values[index];
         const width = value.width;
         const b = value.kind.binary;
@@ -2118,7 +2120,7 @@ const Emitter = struct {
         const wide = width == .qword;
         const add = isAdd(op);
         const operand = e.frame.values[rhs].kind;
-        const fits = arithmeticFits(e.frame.values, index, guard);
+        const fits = cursor_window.fits(window, e.frame.values, index) or arithmeticFits(e.frame.values, index, guard);
         if (op.unsignedDivision()) {
             try e.load(lhs);
             try e.loadRcx(rhs);
@@ -2405,6 +2407,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             patches[index] = here;
         } else if (index != 0) try e.bind(patches[index], here);
         const guard = incomingBranch(input, index);
+        const window = cursor_window.body(input, index);
         const flags = guard != null and repeatsComparison(input, index, start, guard.?, &e.frame);
         if (flags) {
             for (input.values[start..block.end]) |v| if (v.line) |line| try e.rowAt(here, line);
@@ -2763,7 +2766,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     }
                 },
                 .bounds => |b| {
-                    const safe = guarded == i or proven(input, index, start, i);
+                    const safe = guarded == i or cursor_window.contains(window, input.values, i) or proven(input, index, start, i);
                     if (safe and slot == 0) {
                         if (v.line) |line| try e.rowAt(offset_before, line);
                         continue;
@@ -3047,7 +3050,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         const low = prev.kind.binary;
                         break :blk low.op == .mul_wrap and low.bits == 0 and low.lhs == b.lhs and low.rhs == b.rhs;
                     };
-                    if (reuse) try e.put(.mov_rax_rdx) else try e.binary(i, stepGuard(input, index, i, guard));
+                    if (reuse) try e.put(.mov_rax_rdx) else try e.binary(i, stepGuard(input, index, i, guard), window);
                 },
                 // Spilling the low result uses MOV, which preserves OF and CF.
                 .overflow => |sign| try e.put(.{ .setcc_al = if (sign == .signed) .overflow else .below }),
@@ -3799,6 +3802,83 @@ test "stack alignment padding must fit the frame displacement" {
     _ = try emit(arena.allocator(), input);
     values[0].kind.alloc.size += 1;
     try testing.expectError(error.FrameTooLarge, emit(arena.allocator(), input));
+}
+
+test "cursor windows include the last step but exclude the end index" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // if (i + 12 <= n) { for (0..3) |_| { check(i + delta); i += 4; } }
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 12 } },
+        .{ .width = .qword, .line = 7, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 2 } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .constant = 3 } },
+        .{ .width = .qword, .kind = .{ .constant = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 4 } },
+        .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 1, .guard = 2, .back = 3 } } },
+        .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 1, .guard = 2, .back = 3 } } },
+        .{ .width = .qword, .kind = .{ .constant = 3 } },
+        .{ .width = .qword, .line = 11, .kind = .{ .binary = .{ .op = .add, .lhs = 8, .rhs = 10 } } },
+        .{ .width = .qword, .line = 12, .kind = .{ .bounds = .{ .index = 11, .len = 1 } } },
+        .{ .width = .qword, .line = 13, .kind = .{ .binary = .{ .op = .add, .lhs = 8, .rhs = 7 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 9, .rhs = 6 } } },
+    };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{ 0, 4, 13, 14 },
+        .blocks = &.{
+            .{ .end = 4, .exit = .{ .branch = .{ .op = .lte, .signed = false, .lhs = 3, .rhs = 1, .yes = 1, .no = 5 } } },
+            .{ .end = 8, .exit = .{ .enter = .carry(2, 0, 2) } },
+            .{ .end = 10, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 9, .rhs = 5, .yes = 3, .no = 4 } } },
+            .{ .end = 15, .exit = .{ .repeat = .carry(2, 2, 2) } },
+            .{ .end = 15, .exit = .{ .ret = 8 } },
+            .{ .end = 15, .exit = .{ .ret = 0 } },
+        },
+        .result = .qword,
+    };
+    const max = std.math.maxInt(u64);
+    for ([_]u64{ 3, 4, 5 }) |delta| {
+        values[10].kind.constant = delta;
+        const replay = try input.prepareReplay();
+        const code = try emit(arena.allocator(), input);
+        const lines: []const u32 = switch (delta) {
+            3 => &.{7},
+            4 => &.{ 7, 12 },
+            else => &.{ 7, 11, 12 },
+        };
+        try testing.expectEqual(lines.len, std.mem.count(u8, code.bytes, "\x0f\x0b"));
+        const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page, code.bytes);
+        // LEAVE; RET exposes the failing index or wrapped sum in RAX.
+        for (lines, code.rows[code.rows.len - lines.len ..]) |line, row| {
+            try testing.expectEqual(line, row.line_delta);
+            try testing.expectEqualSlices(u8, "\x0f\x0b", page[row.offset..][0..2]);
+            @memcpy(page[row.offset..][0..2], "\xc9\xc3");
+        }
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+        var scratch: [values.len]u64 = undefined;
+        for ([_]u64{ 2, max - 13, max - 12, max - 11 }) |i| {
+            for ([_]u64{ 13, 14, 15, max }) |n| {
+                const expected = replay.execute(&.{ i, n }, &.{}, &scratch, 64) catch |err| switch (err) {
+                    error.Overflow => if (i > max - 12) i +% 12 else i + 8 +% delta,
+                    error.OutOfBounds => i + 8 + delta,
+                    else => return err,
+                };
+                try testing.expectEqual(expected, run(i, n));
+            }
+        }
+    }
+    values[2].kind.constant = 11;
+    try testing.expect(cursor_window.body(input, 3) == null);
+    values[2].kind.constant = 12;
+    values[3].kind.binary.op = .add_wrap;
+    try testing.expect(cursor_window.body(input, 3) == null);
 }
 
 test "index guards distinguish loop exit from the first out-of-bounds iteration" {
