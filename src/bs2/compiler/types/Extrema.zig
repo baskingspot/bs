@@ -36,7 +36,7 @@ const Bounds = struct {
         return ty;
     }
 
-    fn exactType(b: Bounds) Int {
+    pub fn exactType(b: Bounds) Int {
         const signed = b.lo < 0;
         const payload: Literal = @max(if (signed) ~b.lo else 0, b.hi);
         const bits = @bitSizeOf(Literal) - @clz(payload) + @intFromBool(signed);
@@ -50,7 +50,7 @@ pub fn known(n: Literal, untyped: bool) Extrema {
 }
 
 pub fn runtime(ty: Int) Extrema {
-    assert(ty.bits() <= 64);
+    assert(ty.bits() <= 128);
     const max = ty.maximum();
     const b: Bounds = .{ .lo = if (ty.signedness() == .signed) ~max else 0, .hi = max };
     return .{ .inputs = b, .result = b, .untyped = false, .all_known = ty.bits() == 0 };

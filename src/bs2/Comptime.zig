@@ -553,12 +553,22 @@ pub const RecordOutput = struct {
             };
             if (graph.outputs.result == .records and ty == .optional_storage)
                 ty = .{ .optional_record = try parent.comptimeOptionalRecord(record, field_index) };
-            if (graph.outputs.result == .records and ty == .optional_record) {
-                const presence = base + ty.optional_record.layout.size;
-                const present = try mem.load(address + presence, 1);
-                try out.words.append(arena, .scalar(presence, .byte, present));
-                if (present == 0) continue;
-                try out.readFields(arena, parent, graph, address, ty.optional_record, base, storage, remaining, rows_base);
+            if ((ty == .optional_records and !ty.optional_records.wrapped) or (graph.outputs.result == .records and ty == .optional_record)) {
+                const payload = if (ty == .optional_record) ty.optional_record else ty.optional_records.payload;
+                const stride = (try payload.layout.withPresence(true)).size;
+                const count = if (ty == .optional_record) 1 else blk: {
+                    const n = @divExact(ty.optional_records.layout.size, stride);
+                    if (n > remaining.*) return error.NoSpaceLeft;
+                    remaining.* -= n;
+                    break :blk n;
+                };
+                for (0..count) |j| {
+                    const slot = base + @as(u32, @intCast(j * stride));
+                    const presence = slot + payload.layout.size;
+                    const present = try mem.load(address + presence, 1);
+                    try out.words.append(arena, .scalar(presence, .byte, present));
+                    if (present != 0) try out.readFields(arena, parent, graph, address, payload, slot, storage, remaining, rows_base);
+                }
                 continue;
             }
             if (ty == .record) {

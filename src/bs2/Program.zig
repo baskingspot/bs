@@ -5343,6 +5343,8 @@ pub const Result = union(enum) {
         len: u32,
         sentinel: ?u64 = null,
         optional: bool = false,
+        // [N]?Record has one presence byte per element, unlike ?[N]Record.
+        optional_elements: bool = false,
 
         pub fn fixed(a: FixedArray) ArrayPayload {
             return .{ .elem = a.element(), .len = a.len };
@@ -5355,12 +5357,13 @@ pub const Result = union(enum) {
         }
 
         pub fn same(a: ArrayPayload, b: ArrayPayload) bool {
-            return a.optional == b.optional and a.len == b.len and a.sentinel == b.sentinel and a.elem.same(b.elem);
+            return a.optional == b.optional and a.optional_elements == b.optional_elements and a.len == b.len and a.sentinel == b.sentinel and a.elem.same(b.elem);
         }
 
         fn layout(a: ArrayPayload) Layout {
             const count = Array.storageCount(a.len, a.sentinel) catch unreachable;
-            return a.elem.layout().array(count) catch unreachable;
+            const stride = if (a.optional_elements) a.elem.layout().withPresence(true) catch unreachable else a.elem.layout();
+            return stride.array(count) catch unreachable;
         }
     };
 
@@ -9456,6 +9459,15 @@ pub const Signature = struct {
     }
 
     fn arrayResult(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype, decl: Decl) !Result.ArrayPayload {
+        if (array.elem.toIndex()) |i| if (p.tag(i) == .optional_type) {
+            const child = p.data(i).un_node.operand;
+            if (child.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
+                const elem = try arrayElement(instance, p, array.params, child, resolver);
+                if (elem != .record or elem.record.hasBorrow(.any)) return error.UnsupportedSignature;
+                _ = try (try elem.layout().withPresence(true)).array(len);
+                return .{ .elem = elem, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature, .optional_elements = true };
+            };
+        };
         const elem: Element = elem: {
             if (array.elem_call) |call| {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;

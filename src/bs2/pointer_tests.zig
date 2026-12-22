@@ -36,6 +36,33 @@ test "a fallible whole-record store follows a rebound pointer" {
     , "start", 42);
 }
 
+test "a projected record layout preserves scalar pointers in a constructor result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Holder = struct {
+        \\    const Inner = struct { a: u8 };
+        \\    const View = struct {
+        \\        nested: Holder.Inner,
+        \\        number: *f32,
+        \\        flag: *bool,
+        \\        fn init(number: *f32, flag: *bool) @This() {
+        \\            return .{ .nested = undefined, .number = number, .flag = flag };
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    var n: f32 = 17;
+        \\    var b = false;
+        \\    const view = Holder.View.init(&n, &b);
+        \\    view.number.* = 42;
+        \\    view.flag.* = true;
+        \\    if (!b) return 1;
+        \\    return @intFromFloat(n);
+        \\}
+    , "start", 42);
+}
+
 test "scalar pointer fields store through the pointee with named and @This receivers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

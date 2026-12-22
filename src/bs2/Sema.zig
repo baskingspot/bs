@@ -4183,6 +4183,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         if (!layout.sameType(record)) return error.TypeMismatch;
         result.* = .{ .record = layout };
     } else if (emitted.ty == .array) {
+        if (emitted.ty.array.optional_elements) return error.UnsupportedSignature;
         try parent.arrayOutput(outputs, emitted.ty.array.elem, emitted.ty.array.len, emitted.ty.array.sentinel);
     } else if (emitted.ty == .slice and emitted.ty.slice.elem.same(.byte) and
         (emitted.ty.slice.passing == .slice or (emitted.ty.slice.passing == .slice_z and copy_bytes)))
@@ -11619,7 +11620,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (validation) |v| if (p.tag(v) != .validate_ptr_array_init) return error.TypeMismatch;
                     const ptrs = if (validation) |v| aggregate.Stores.components(&p.zir, v) else &.{};
                     if (ptrs.len != array.len) return error.ArrayLengthMismatch;
-                    try s.storeArrayElements(s.return_ptr.?, array.elem, ptrs, &components, depth);
+                    if (array.optional_elements) {
+                        const stride = (try array.elem.layout().withPresence(true)).size;
+                        for (ptrs, 0..) |part, j| {
+                            const dst = try s.fieldPtr(s.return_ptr.?, @intCast(j * stride));
+                            try s.storeOptionalRecordValue(dst, array.elem.record, try components.take(part.toRef()), &components);
+                        }
+                    } else try s.storeArrayElements(s.return_ptr.?, array.elem, ptrs, &components, depth);
                     if (array.sentinel) |bits| try s.storeSentinel(s.return_ptr.?, array.elem, array.len, bits);
                 } else if (result.taggedPayload()) |tagged| {
                     const v = validation orelse return error.TypeMismatch;
@@ -22982,6 +22989,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
     if (value.emitted.ty == .plain_void) return .void_value;
     if (value.emitted.ty == .error_scalar and value.emitted.ty.errors() != null and value.emitted.result_ptr == null) return .{ .fallible = value.emitted };
     if (value.emitted.ty == .wide) return s.wideResult(value.emitted);
+    if (value.emitted.ty == .array and value.emitted.ty.array.optional_elements) return value.emitted.arrayValue(s);
     if (value.emitted.ty == .array) return .{ .sequence = .{
         .elem = value.emitted.ty.array.elem,
         .ptr = value.emitted.value,
@@ -41822,7 +41830,14 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                         .pointer_local = ptr.local,
                     } };
                 };
-                if (p.tag(inst) == .field_ptr) if (try f.arrayAddress(s, ptr, base)) |array| return array;
+                if (p.tag(inst) == .field_ptr) {
+                    if (f.value == .optional_records and !f.value.optional_records.wrapped) {
+                        if (ptr.optional) return error.TypeMismatch;
+                        if (ptr.alignment != null or f.field.underaligned) return error.UnsupportedSignature;
+                        return try s.optionalRecordArray(try s.fieldPtr(ptr.ptr, f.offset), f.value.optional_records, ptr.local);
+                    }
+                    if (try f.arrayAddress(s, ptr, base)) |array| return array;
+                }
                 if (f.value == .many) {
                     if (ptr.optional) return error.TypeMismatch;
                     if (ptr.alignment != null or f.field.underaligned) return error.UnsupportedSignature;
@@ -55898,7 +55913,8 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 const rhs = init_field.operand.toIndex() orelse return error.UnsupportedBody;
                 const stride = (try a.payload.layout.withPresence(true)).size;
                 const len = @divExact(a.layout.size, stride);
-                if (s.locals.get(s.recordSource(init_field.operand))) |src| if (src == .optional_records) {
+                const source = s.locals.get(s.recordSource(init_field.operand)) orelse if (error_flow.isCall(s.file.program.tag(rhs))) try s.infer(init_field.operand, depth + 1, null) else null;
+                if (source) |src| if (src == .optional_records) {
                     const items = src.optional_records;
                     if (!items.payload.sameType(a.payload) or s.knownInt(.typed(usize_type, items.len)) != len) return error.TypeMismatch;
                     try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), items.ptr, a.layout.size);
@@ -64968,14 +64984,14 @@ const PointerLayout = struct {
         array_len: u64 = 0,
         explicit_alignment: ?std.mem.Alignment = null,
 
-        fn singleInteger(f: Field, p: *const Program) !?Program.Record.FieldType {
+        fn singleScalar(f: Field, p: *const Program) !?Program.Record.FieldType {
             if (f.underaligned) return null;
             const i = f.raw.ty.toIndex() orelse return null;
             if (p.tag(i) != .ptr_type or p.data(i).ptr_type.size != .one) return null;
             const ptr = try pointer.decode(&p.zir, f.raw.ty) orelse return null;
             if (ptr.passing != .read_only and ptr.passing != .writable) return null;
-            const child = Program.intType(ptr.elem) catch return null;
-            return .{ .single = .{ .child = .{ .integer = child }, .passing = ptr.passing } };
+            const child = Program.Scalar.fromElementRef(ptr.elem) catch return null;
+            return .{ .single = .{ .child = child, .passing = ptr.passing } };
         }
 
         fn recordSlice(f: Field, s: *Sema, record: *const Program.Record) anyerror!?Program.Record.FieldType {
@@ -65539,7 +65555,7 @@ const PointerLayout = struct {
                         ty = .layout_only;
                     },
                     .layout_only => if (body.len == 1 and try p.result(body) == .undef) {
-                        ty = try f.singleInteger(p) orelse .layout_only;
+                        ty = try f.singleScalar(p) orelse .layout_only;
                     },
                     else => ty = .layout_only,
                 }
@@ -65548,7 +65564,7 @@ const PointerLayout = struct {
             } else if (ty == .layout_only) {
                 // A value copy needs the address, not the pointee's layout.
                 if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
-                    ty = try f.singleInteger(p) orelse named: {
+                    ty = try f.singleScalar(p) orelse named: {
                         const ptr = (try pointer.decode(&p.zir, f.raw.ty)).?;
                         // Keep the array address visible to the frame borrow checks.
                         if (!f.underaligned and layout.factory == null and ptr.passing == .read_only) {
@@ -70487,7 +70503,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = .layout_only };
         }
-        if (!intermediate and f.value == .layout_only) if (try f.field.singleInteger(&f.file.program)) |single| {
+        if (!intermediate and f.value == .layout_only) if (try f.field.singleScalar(&f.file.program)) |single| {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = single };
         };
@@ -83090,6 +83106,7 @@ fn returnConverted(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.No
         return s.returnPair(value);
     }
     if (result.arrayPayload()) |array| {
+        if (array.optional_elements) return error.UnsupportedBody;
         if (array.optional) {
             if (ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
             if (ref.toIndex()) |idx| if (!s.locals.contains(ref) and error_flow.isCall(p.tag(idx))) {
@@ -90391,6 +90408,7 @@ const Emitted = struct {
 
     fn arrayValue(call: Emitted, s: *Sema) !Local {
         const array = call.ty.arrayPayload().?;
+        if (array.optional_elements) return s.optionalRecordArray(call.value, .{ .payload = array.elem.record, .layout = call.ty.indirectLayout().? }, false);
         return .{ .sequence = .{
             .elem = array.elem,
             .ptr = if (call.ty == .error_array) call.result_ptr.? else call.value,
@@ -106788,13 +106806,14 @@ const ConstantExtrema = struct {
 const Peer = union(enum) {
     undef: Program.Scalar,
     integer: Operand,
+    wide: Wide,
     float_literal: f128,
     float: ir.Ref,
     extended_pair: @FieldType(Local, "extended_pair"),
 
     fn known(arg: Peer, s: *const Sema) ?ScalarValue {
         return switch (arg) {
-            .undef, .extended_pair => null,
+            .undef, .wide, .extended_pair => null,
             .integer => |n| .{ .integer = .{ .number = s.knownInt(n) orelse return null, .ty = null } },
             .float_literal => |x| .literal(x),
             .float => |ref| blk: {
@@ -106883,6 +106902,25 @@ fn nonNumericOperand(s: *Sema, op: Extrema, index: usize, value: Local) anyerror
     return failure;
 }
 
+fn signedPairMinMax(s: *Sema, args: []const Peer, bounds: IntegerExtrema, minimum: bool) !Local {
+    const carrier = bounds.inputs.exactType();
+    if (!carrier.isWordPair()) return error.UnsupportedExpression;
+    var best: ?Wide = null;
+    for (args) |arg| {
+        const next = switch (arg) {
+            .wide => |v| try s.wideOperand(.{ .wide = v }, carrier),
+            .integer => |v| try s.wideOperand(.{ .integer = v }, carrier),
+            else => return error.TypeMismatch,
+        };
+        best = if (best) |prev| try s.pairExtremum(prev, next, minimum) else next;
+    }
+    // Only the winner must fit the result type. For example, max(0, i96) is u95.
+    const to = bounds.result.exactType();
+    if (to.isWordPair()) return .{ .wide = .{ .ty = to, .lo = best.?.lo, .hi = best.?.hi } };
+    const word: Int = if (to.signedness() == .signed) .isize else .usize;
+    return .{ .integer = .typed(to, try s.intCast(.typed(word, best.?.lo), to, false)) };
+}
+
 fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
     // Evaluate once, in order, before branching. A later operand may change
     // both the comparison width and whether the final type is representable.
@@ -106893,6 +106931,7 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
     var has_undef = false;
     var integers = IntegerExtrema.Scalar.init(op.minimum);
     var first_pair: ?Wide = null;
+    var signed_pair = false;
     var used: usize = 0;
     for (op.refs, 0..) |ref, index| {
         const value = try s.bindingValue(ref, depth + 1);
@@ -106980,6 +107019,11 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
             .wide_int, .wide => blk: {
                 if (index == 0 and value == .wide) first_pair = value.wide;
                 if (value == .wide and s.knownWide(value.wide) == null) {
+                    if (value.wide.ty.signedness() == .signed) {
+                        signed_pair = true;
+                        integers.include(.runtime(value.wide.ty));
+                        break :blk .{ .wide = value.wide };
+                    }
                     if (index > 1) return error.UnsupportedExpression;
                     var best = first_pair orelse return error.UnsupportedExpression;
                     if (index == 1) best = try s.pairExtremum(best, value.wide, op.minimum);
@@ -107004,6 +107048,10 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
         if (s.evaluation.depth != 0 and arg.* != .undef and arg.known(s) == null) dynamic = true;
     }
     args = args[0..used];
+    if (signed_pair) {
+        if (has_undef or integers.spill != null) return error.UnsupportedExpression;
+        return s.signedPairMinMax(args, integers.bounds.?, op.minimum);
+    }
     if (fold.width == null and !fold.has_float) {
         switch (try integers.resolve(has_undef)) {
             .undef => |ty| return .{ .undef = if (ty) |t| try reifyInt(t.signedness(), t.bits()) else .{ .ref = .comptime_int_type } },

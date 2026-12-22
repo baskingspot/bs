@@ -953,6 +953,36 @@ test "record arrays distinguish omitted, null and present optional integers" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "true" ++ tail, "start"));
 }
 
+test "a named record freezes a returned array of optional records without reading null payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Pair = extern struct { a: i32, b: i32 };
+        \\fn build(a: i32, b: i32) [3]?Pair {
+        \\    const d = Pair{ .a = a, .b = b };
+        \\    return .{ d, null, d };
+        \\}
+        \\const Item = struct { row: [3]?Pair };
+        \\pub const item = Item{ .row = build(-7 * 3,
+    ;
+    const tail =
+        \\) };
+        \\const items = [_]*const Item{ &item };
+        \\fn get(i: usize) ?*const Item { if (i < items.len) return items[i]; return null; }
+        \\export fn start() u8 {
+        \\    const v = get(0).?;
+        \\    if (v.row[2].?.a != -21 or v.row[1] != null) return 1;
+        \\    var n: i32 = 0;
+        \\    for (v.row) |x| {
+        \\        if (x) |q| n += q.b - q.a else n *= 2;
+        \\    }
+        \\    return @intCast(n);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "21" ++ tail, "start", 126);
+    try tests.checkSource(&s, head ++ "4" ++ tail, "start", 75);
+}
+
 test "named record pointers freeze strings and canonical empty slices across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

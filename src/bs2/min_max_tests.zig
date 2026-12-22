@@ -307,6 +307,33 @@ test "mixed extrema agree with ordered integers and native Zig on every byte pai
     };
 }
 
+test "signed pair extrema compare both words before narrowing the winning range" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn clamp(n: i96) u64 {
+        \\    if (@TypeOf(@max(0, n)) != u95) unreachable;
+        \\    return @intCast(@max(0, n));
+        \\}
+        \\fn limit(n: i65) u64 { return @max(n, 0); }
+        \\fn check(a: i128, b: i128) bool {
+        \\    return @min(a, b) == a and @max(b, a) == b and @min(b, 0, a) == a and @max(0, a, b) == b;
+        \\}
+        \\fn ordered(a: i128, b: i128) bool {
+        \\    return @min(a, b) == a and @max(a, b) == b;
+        \\}
+        \\export fn start() u8 {
+        \\    if (clamp(-39614081257132168796771975168) != 0 or clamp(-1) != 0 or clamp(42) != 42) return 1;
+        \\    if (!check(-170141183460469231731687303715884105728, 170141183460469231731687303715884105727)) return 2;
+        \\    if (!check(-18446744073709551615, 18446744073709551616)) return 3;
+        \\    // 7 > 1 in the low word, but 7 < 2^64 + 1. Equal high words need unsigned low comparison.
+        \\    if (!ordered(7, 18446744073709551617) or !ordered(-18446744073709551609, -1)) return 4;
+        \\    if (limit(-18446744073709551616) != 0 or limit(18446744073709551615) != 18446744073709551615) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "odd extrema preserve native widths and sign extension through a wider comparison" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
