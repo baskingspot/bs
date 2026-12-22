@@ -275,7 +275,10 @@ pub const Instruction = union(enum) {
     dec_rax,
     test_rcx_rcx,
     cmp_rax_rcx,
-    add_rax_imm8: i8,
+    add_rax: i32,
+    sub_rax: i32,
+    or_rax: i32,
+    xor_rax: i32,
 };
 
 /// Writes exactly one instruction to the caller's buffer and returns its
@@ -570,7 +573,10 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .dec_rax => put(out, "\x48\xff\xc8"),
         .test_rcx_rcx => put(out, "\x48\x85\xc9"),
         .cmp_rax_rcx => put(out, "\x48\x39\xc8"),
-        .add_rax_imm8 => |n| immediate(out, "\x48\x83\xc0", n),
+        .add_rax => |n| signedOperand(out, "\x48\x83\xc0", "\x48\x05", n),
+        .sub_rax => |n| signedOperand(out, "\x48\x83\xe8", "\x48\x2d", n),
+        .or_rax => |n| signedOperand(out, "\x48\x83\xc8", "\x48\x0d", n),
+        .xor_rax => |n| signedOperand(out, "\x48\x83\xf0", "\x48\x35", n),
     };
 }
 
@@ -832,7 +838,14 @@ test "GNU as --64 encodings and exact buffer bounds" {
         .{ .div_rcx, "\x48\xf7\xf1" },
         .{ .test_rcx_rcx, "\x48\x85\xc9" },
         .{ .cmp_rax_rcx, "\x48\x39\xc8" },
-        .{ .{ .add_rax_imm8 = 8 }, "\x48\x83\xc0\x08" },
+        .{ .{ .add_rax = 8 }, "\x48\x83\xc0\x08" },
+        .{ .{ .add_rax = 128 }, "\x48\x05\x80\x00\x00\x00" },
+        .{ .{ .sub_rax = 127 }, "\x48\x83\xe8\x7f" },
+        .{ .{ .sub_rax = -129 }, "\x48\x2d\x7f\xff\xff\xff" },
+        .{ .{ .or_rax = -1 }, "\x48\x83\xc8\xff" },
+        .{ .{ .or_rax = 0x100 }, "\x48\x0d\x00\x01\x00\x00" },
+        .{ .{ .xor_rax = -128 }, "\x48\x83\xf0\x80" },
+        .{ .{ .xor_rax = -0x80000000 }, "\x48\x35\x00\x00\x00\x80" },
         .{ .{ .mov_rax_arg = 0 }, "\x48\x89\xf8" },
         .{ .{ .mov_arg_rax = 0 }, "\x48\x89\xc7" },
         .{ .{ .load_arg64_rbp = .{ .index = 0, .displacement = -128 } }, "\x48\x8b\x7d\x80" },

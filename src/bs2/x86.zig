@@ -279,6 +279,12 @@ fn matchPrefix(input: ir.Function, entry: ir.Block, frame: *const Frame) ?byte_l
     return loop;
 }
 
+// Qword ALU instructions sign-extend even unsigned operands.
+fn qwordImmediate(v: ir.Value) ?i32 {
+    if (v.kind != .constant) return null;
+    return std.math.cast(i32, @as(i64, @bitCast(v.kind.constant)));
+}
+
 fn compareImmediate(v: ir.Value) ?x86.Instruction {
     if (v.kind != .constant) return null;
     const n = v.kind.constant;
@@ -286,8 +292,7 @@ fn compareImmediate(v: ir.Value) ?x86.Instruction {
         .byte => .{ .cmp_al = @intCast(n) },
         .word => .{ .cmp_ax = @intCast(n) },
         .dword => .{ .cmp_eax = @intCast(n) },
-        // CMP sign-extends its immediate to 64 bits, even for unsigned tests.
-        .qword => .{ .cmp_rax = std.math.cast(i32, @as(i64, @bitCast(n))) orelse return null },
+        .qword => .{ .cmp_rax = qwordImmediate(v) orelse return null },
     };
 }
 
@@ -606,8 +611,7 @@ const Frame = struct {
                     },
                     .copy_bytes => |r| {
                         try f.reserve(r.dst);
-                        // The unrolled vector sequence loads its source into RCX.
-                        if (r.bytes >= 17 and r.bytes <= 143) try f.reserve(r.src) else try f.use(r.src, false);
+                        try f.use(r.src, false);
                         if (f.object(i)) |d| {
                             f.slots[i] = d;
                             f.rax = null;
@@ -1377,7 +1381,7 @@ const Emitter = struct {
         try e.put(.{ .cmp_rax = 16 });
         try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
         const tail = e.bytes.items.len;
-        try e.put(.{ .add_rax_imm8 = -16 });
+        try e.put(.{ .add_rax = -16 });
         try e.put(.mov_rcx_rax);
 
         // RDX is the cursor, RCX the last legal vector start. A mismatch
@@ -1396,7 +1400,7 @@ const Emitter = struct {
         try e.put(.cmp_rax_rcx);
         try e.put(.{ .jcc_rel32 = .{ .condition = .eq, .displacement = 0 } });
         const last = e.bytes.items.len;
-        try e.put(.{ .add_rax_imm8 = 16 });
+        try e.put(.{ .add_rax = 16 });
         try e.move(loop.len, 0, 2);
         try e.put(.mov_rax_rcx);
         try e.put(.cmp_rax_rdx);
@@ -1404,7 +1408,7 @@ const Emitter = struct {
         try e.put(.{ .jmp_rel32 = 0 });
         try e.bind(e.bytes.items.len, top);
         try e.bind(last, e.bytes.items.len);
-        try e.put(.{ .add_rax_imm8 = 16 });
+        try e.put(.{ .add_rax = 16 });
         try e.put(.{ .jmp_rel32 = 0 });
         const done = e.bytes.items.len;
         try e.bind(mismatch, done);
@@ -1435,7 +1439,7 @@ const Emitter = struct {
         // Shift the overlapping differences [1-n,n-1] down to [0,2n-2].
         try e.put(.sub_rcx_rax);
         try e.put(.mov_rax_rcx);
-        try e.put(.{ .add_rax_imm8 = @intCast(n - 1) });
+        try e.put(.{ .add_rax = n - 1 });
         try e.put(.{ .cmp_rax = 2 * n - 1 });
         try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
         slow[2] = e.bytes.items.len;
@@ -2063,14 +2067,15 @@ const Emitter = struct {
                     .qword => unreachable,
                 },
             });
-        } else if (add and operand == .constant and operand.constant <= 127) {
+        } else if (qwordImmediate(e.frame.values[rhs])) |n| {
+            // SUB preserves borrow for checks and saturation. Adding -n would not.
             try e.load(lhs);
-            try e.put(.{ .add_rax_imm8 = @intCast(operand.constant) });
-        } else if (fits and op == .sub and operand == .constant and operand.constant <= 128) {
-            // Adding a negative immediate changes carry. Only use it when
-            // no borrow check or explicit overflow result needs the flags.
-            try e.load(lhs);
-            try e.put(.{ .add_rax_imm8 = @intCast(-@as(i16, @intCast(operand.constant))) });
+            try e.put(switch (op) {
+                .bit_and => .{ .and_rax = n },
+                .bit_or => .{ .or_rax = n },
+                .xor => .{ .xor_rax = n },
+                else => if (add) .{ .add_rax = n } else .{ .sub_rax = n },
+            });
         } else if (add and wide and operand != .constant) {
             const swap = e.frame.slots[lhs] == 0;
             try e.load(if (swap) lhs else rhs);
@@ -2358,16 +2363,16 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.{ .cmp_eax = if (fp) sysv.save_size else sysv.fp_base });
                     try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
                     const stack = e.bytes.items.len;
-                    try e.put(.{ .add_rax_imm8 = if (fp) 16 else 8 });
+                    try e.put(.{ .add_rax = if (fp) 16 else 8 });
                     try e.storeScalar(.dword, .{ .base = 1, .displacement = field });
                     // Both paths join with RAX one eightbyte past the value.
-                    if (fp) try e.put(.{ .add_rax_imm8 = -8 });
+                    if (fp) try e.put(.{ .add_rax = -8 });
                     try e.memory(.{ .add_rax_m64_rcx = 16 });
                     try e.put(.{ .jmp_rel32 = 0 });
                     const next = e.bytes.items.len;
                     try e.bind(stack, next);
                     try e.loadScalar(.qword, .{ .base = 1, .displacement = 8 });
-                    try e.put(.{ .add_rax_imm8 = 8 });
+                    try e.put(.{ .add_rax = 8 });
                     try e.storeScalar(.qword, .{ .base = 1, .displacement = 8 });
                     try e.bind(next, e.bytes.items.len);
                     try e.loadScalar(v.width, .{ .base = 0, .displacement = -8 });
@@ -2469,11 +2474,15 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             try e.put(if (bytes == 8) .movq_m64_rax_xmm0 else .{ .movdqu_m128_rax_xmm = .xmm0 });
                         },
                         17...143 => {
+                            // Consume a computed address before loading the destination.
+                            if (e.frame.slots[r.src] == 0) {
+                                try e.load(r.src);
+                                try e.put(.mov_rcx_rax);
+                            } else try e.loadRcx(r.src);
+                            try e.load(r.dst);
                             // Keep every displacement in a signed byte. Disjoint
                             // ranges let the last vector repeat bytes of the
                             // previous one without reading past the source.
-                            try e.loadRcx(r.src);
-                            try e.load(r.dst);
                             var offset: i32 = 0;
                             const last: i32 = @intCast(bytes - 16);
                             while (true) : (offset = @min(offset + 16, last)) {
@@ -3659,6 +3668,41 @@ test "arithmetic guards require both short-circuit fallbacks to exclude underflo
             const take = if (enabled == 0) fallback == 2 else x >= 128 or fallback == 1;
             try testing.expectEqual(if (take and enabled != 1) x -| 128 else x, run(x, enabled));
         };
+    }
+}
+
+test "qword subtraction keeps borrow and uses only sign-extending immediates" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]u64{ 1, 128, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff_7fff_ffff, 0xffff_ffff_8000_0000 }) |n| {
+        const input: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .constant = n } },
+                .{ .width = .qword, .line = 17, .kind = .{ .binary = .{ .op = .sub, .lhs = 0, .rhs = 1 } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{.{ .end = 3, .line = 18, .exit = .{ .ret = 2 } }},
+            .result = .qword,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        const full = n > 0x7fff_ffff and n < 0xffff_ffff_8000_0000;
+        try testing.expectEqual(full, std.mem.find(u8, code.bytes, "\x48\xb8") != null);
+        const trap = code.rows[code.rows.len - 1];
+        try testing.expectEqual(Row{ .offset = code.bytes.len - 2, .line_delta = 17 }, trap);
+        try testing.expectStringEndsWith(code.bytes, "\x0f\x0b");
+        const page = try std.posix.mmap(null, code.bytes.len + 2, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page[0..code.bytes.len], code.bytes);
+        // Return zero instead of the wrapped difference on borrow.
+        @memcpy(page[trap.offset..][0..4], "\x31\xc0\xc9\xc3");
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn (u64) callconv(.c) u64 = @ptrCast(page.ptr);
+        try testing.expectEqual(0, run(n - 1));
+        try testing.expectEqual(23, run(n + 23));
     }
 }
 
@@ -5327,7 +5371,7 @@ test "stack copies consume a computed source across allocation without losing li
     var src: [145]u8 = undefined;
     for (&src, 0..) |*byte, i| byte.* = @truncate(i * 37 + 9);
     const ptr = src[1..].ptr;
-    for ([_]u32{ 1, 2, 3, 4, 8, 16, 17, 143, 144 }) |len| {
+    for ([_]u32{ 1, 2, 3, 4, 8, 16, 17, 20, 24, 32, 132, 136, 143, 144 }) |len| {
         var values = [_]ir.Value{
             .{ .width = .qword, .kind = .{ .parameter = 0 } },
             .{ .width = .qword, .line = 1, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
@@ -5349,6 +5393,9 @@ test "stack copies consume a computed source across allocation without losing li
         // Neither the store nor the field read through the copy result needs LEA.
         if (len == 1 or len == 2 or len == 4 or len == 8)
             try testing.expect(std.mem.find(u8, code.bytes, "\x48\x8d") == null);
+        // Forward the loaded pointer straight into RCX, with no spill or reload.
+        if (len >= 17 and len <= 143)
+            try testing.expect(std.mem.find(u8, code.bytes, "\x48\x8b\x07\x48\x89\xc1") != null);
         try testing.expectEqual(2, code.rows[1].line_delta);
         try testing.expectEqual(3, separate.rows[2].line_delta);
         for ([_]Code{ code, separate }) |body| {
