@@ -24364,6 +24364,14 @@ pub const NamedParams = struct {
         return .{ .elem = spec.elem, .len = a.len };
     }
 
+    pub fn callbackSlice(params: *NamedParams, sig: *const Program.Signature, ty: Program.generic.Type) !?Program.Result.Slice {
+        if (ty == .type_of) return (params.record_slices[ty.type_of] orelse return null).*;
+        if (ty != .parameter or sig.instance[ty.parameter] != .inline_local) return null;
+        const binding = params.inline_locals[ty.parameter].*;
+        if (binding != .reflected_pointer or binding.reflected_pointer.size != .slice) return null;
+        return try params.sema.reflectedSliceType(binding.reflected_pointer);
+    }
+
     pub fn callbackArray(params: *NamedParams, sig: *const Program.Signature, ty: Program.generic.Type) !?Program.Parameter {
         if (sig.boundArrayType(ty)) |a| {
             if (a.allow_zero) return error.UnsupportedSignature;
@@ -44293,7 +44301,7 @@ const ElementAddress = union(enum) {
 };
 
 // A store can use an unaligned address. A *T borrow promises natural alignment.
-const ElementUse = enum { store, field_store, borrow, init_record, switch_capture };
+const ElementUse = union(enum) { store, field_store, borrow, init_record: Inst.Index, switch_capture };
 
 fn unionElement(s: *Sema, array: @FieldType(Local, "union_array"), ref: Inst.Ref, depth: u32) !UnionSlot {
     const index = try s.coerce(try s.expression(ref, depth + 1, usize_type), usize_type);
@@ -44594,10 +44602,25 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
             if (base != .sequence) return error.UnsupportedBody;
             if (!writableElement(seq, target.lhs) or underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
             for (seq.elem.record.fields) |field| switch (field.ty) {
-                .scalar, .tag, .many, .optional, .record_pointer, .packed_record => {},
+                .scalar, .tag, .optional_tag, .many, .optional, .record_pointer, .packed_record => {},
                 // initRecord propagates local borrows from nested initializers and record copies.
                 .record, .tagged => {},
-                .slice => |slice| if (slice.elem != .scalar) return error.UnsupportedBody,
+                .slice, .optional_storage => {
+                    if (field.ty == .slice) {
+                        if (field.ty.slice.elem == .scalar) continue;
+                        if (!field.ty.slice.optional) return error.UnsupportedBody;
+                    }
+                    // An omitted null default carries no live payload. An explicit
+                    // initializer still needs the full borrow checks for that type.
+                    const body = field.default_body orelse return error.UnsupportedBody;
+                    const owner = &s.files.by_path.get(seq.elem.record.file).?.program;
+                    if (body.len != 1 or try owner.result(body) != .null_value) return error.UnsupportedBody;
+                    const zir = &s.file.program.zir;
+                    for (aggregate.Stores.components(zir, use.init_record)) |component| {
+                        const info = zir.extraData(Inst.Field, s.file.program.data(component).pl_node.payload_index).data;
+                        if (std.mem.eql(u8, field.name, zir.nullTerminatedString(info.field_name_start))) return error.UnsupportedBody;
+                    }
+                },
                 else => return error.UnsupportedBody,
             };
             return .{ .record = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.record, .borrow = .writable } };
@@ -70604,12 +70627,14 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
     } else if (field.ty == .packed_record) {
         return s.storePackedField(field.ptr, field.offset, field.ty.packed_record, inst.toRef(), components, 0);
     } else if (field.ty == .optional_record or field.ty == .optional_storage) {
+        const ptr = try s.fieldPtr(field.ptr, field.offset);
         const child = if (field.ty == .optional_record) field.ty.optional_record else blk: {
             const member = try PointerLayout.recordMember(s, field.record orelse return error.UnsupportedBody, field.direct_index orelse return error.UnsupportedBody);
-            if (member.optional_child == null or member.underaligned) return error.UnsupportedBody;
+            if (member.underaligned) return error.UnsupportedBody;
+            if (member.tagged_union) |u| return s.initOptionalUnion(ptr, u, inst, components);
+            if (member.optional_child == null) return error.UnsupportedBody;
             break :blk try member.optionalLayout(s);
         };
-        const ptr = try s.fieldPtr(field.ptr, field.offset);
         try s.initRecordAt(.{ .ty = child, .ptr = ptr }, inst, components);
         return s.storePresence(ptr, child.layout, .{ .known = true });
     } else if (field.ty == .record) {
@@ -70641,7 +70666,7 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
         if (obj != .record or obj.record.borrow != .none or !obj.record.writable(base)) return error.TypeMismatch;
         break :blk obj.record;
     } else blk: {
-        const address = try s.writableAggregate(base, .init_record) orelse return error.UnsupportedBody;
+        const address = try s.writableAggregate(base, .{ .init_record = inst }) orelse return error.UnsupportedBody;
         if (address == .packed_ptr) return address.packed_ptr.initFields(s, inst, components);
         if (address == .union_slot) return s.initUnionElement(address.union_slot, inst, components);
         if (address == .tagged_field) {
@@ -110124,7 +110149,7 @@ fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, ar
         .transfer => return error.UnsupportedBody,
         .terminal => {
             const end = s.file.program.tag(arm.body[arm.body.len - 1]);
-            if (end != .ret_load and !exitsFunction(end)) return error.UnsupportedBody;
+            if (!exitsFunction(end)) return error.UnsupportedBody;
         },
     };
     if (dispatch.value) |slot| {

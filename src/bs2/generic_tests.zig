@@ -5405,6 +5405,35 @@ test "generic fallible identity preserves pointer slice elements" {
     , "start", 42);
 }
 
+test "a factory field keeps the element type of a captured slice table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { data: T }; }
+        \\fn wrap(paths: []const []const u8) Box([]const []const u8) {
+        \\    return .{ .data = paths };
+        \\}
+        \\export fn start() u8 { return wrap(&.{ "abc", "*" }).data[1][0]; }
+    , "start", 42);
+}
+
+test "a callback parameter keeps both layers of a reflected slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn apply(comptime T: type, comptime op: fn (T) u8, data: T) u8 {
+        \\    return op(data);
+        \\}
+        \\export fn start() u8 { return apply([]const []const u8, read, &.{ "abc", "*" }); }
+        \\fn read(paths:
+    ;
+    const tail = ") u8 { return @intCast(paths[1][0]); }";
+    try tests.checkSource(&s, source ++ "[]const []const u8" ++ tail, "start", 42);
+    inline for (.{ "[][]const u8", "[]const []u8", "[]const [:0]const u8", "[]const []const u16" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.compile(source ++ ty ++ tail, "start"));
+    }
+}
+
 test "a callback parameter keeps the nominal union type across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

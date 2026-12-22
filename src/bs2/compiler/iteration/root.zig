@@ -375,7 +375,7 @@ pub const ErrorLoop = struct {
 
 pub fn exitsFunction(tag: Inst.Tag) bool {
     return switch (tag) {
-        .ret_node, .ret_err_value, .@"unreachable", .panic => true,
+        .ret_node, .ret_load, .ret_err_value, .@"unreachable", .panic => true,
         else => false,
     };
 }
@@ -437,7 +437,7 @@ pub const Branch = struct {
     pub const Order = enum { then_first, else_first, invalid_value };
 
     fn terminatesArm(tag: Inst.Tag) bool {
-        return exitsFunction(tag) or tag == .ret_load or tag == .switch_continue;
+        return exitsFunction(tag) or tag == .switch_continue;
     }
 
     /// Isolate a terminating arm so the live arm can bind the enclosing value.

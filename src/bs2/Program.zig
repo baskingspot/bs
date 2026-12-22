@@ -7521,6 +7521,10 @@ pub const Factory = struct {
                 if (arg == .type_arg and field.ty == body[0].toRef() and arg.type_arg == .array) return arg.type_arg.array.asField();
                 if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
                     if (arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
+                    if (arg.type_arg == .const_slice_table) return .{ .slice = .{
+                        .elem = (try capturedElement(arg)).slice.element(),
+                        .writable = false,
+                    } };
                     if (@TypeOf(resolver) != @TypeOf(null) and arg.type_arg == .optional_schema) {
                         const schema = arg.type_arg.optional_schema;
                         if (schema.owner != null) return error.UnsupportedSignature;
@@ -9045,6 +9049,14 @@ pub const Signature = struct {
                     got.record.def.file != expected.file or got.record.def.ref != expected.inst.toRef()) return error.TypeMismatch;
                 continue;
             }
+            if (try resolver.callbackSlice(sig, ty)) |expected| {
+                const passing = actual.passing[i];
+                if (passing != expected.passing and !(expected.passing == .mutable_slice and passing == .slice)) return error.TypeMismatch;
+                const got = actual.parameter(i);
+                if (actual.optional_pointers.isSet(i) or got.alignment != expected.alignment or got.volatile_slice != expected.is_volatile or
+                    got.sequenceType().sentinel() != expected.sentinel() or !got.elem.same(expected.elem)) return error.TypeMismatch;
+                continue;
+            }
             if (ty == .parameter and sig.instance[ty.parameter] == .inline_local) {
                 const elem = try resolver.inlineSliceElement(ty.parameter);
                 if (elem != .named_address or actual.optional_pointers.isSet(i)) return error.TypeMismatch;
@@ -9090,14 +9102,6 @@ pub const Signature = struct {
                     !got.elem.same(expected.elem)) return error.TypeMismatch;
                 continue;
             }
-            if (ty == .type_of) if (resolver.record_slices[ty.type_of]) |expected| {
-                const passing = actual.passing[i];
-                if (passing != expected.passing and !(expected.passing == .mutable_slice and passing == .slice)) return error.TypeMismatch;
-                const got = actual.parameter(i);
-                if (actual.optional_pointers.isSet(i) or got.alignment != expected.alignment or got.volatile_slice != expected.is_volatile or
-                    got.sequenceType().sentinel() != expected.sentinel() or !got.elem.same(expected.elem)) return error.TypeMismatch;
-                continue;
-            };
             if (try resolver.callbackArray(sig, ty)) |expected| {
                 // The callback may read a mutable context through a const pointer.
                 const passing = actual.passing[i];

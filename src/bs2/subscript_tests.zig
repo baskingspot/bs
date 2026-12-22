@@ -4687,6 +4687,68 @@ test "indexed record initializers keep many pointer borrows through element copi
     gpa.free(try s.compile(put ++ "var tmp = [_]u8{ 5, 9 }; const view = tmp[0..bytes.len];" ++ store, "start"));
 }
 
+test "indexed optional union assignment stores the active payload and presence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Text = struct { value: []const u8 };
+        \\const Doc = union(enum) { plain: []const u8, rich: Text };
+        \\const Item = struct { id: u32, doc: ?Doc = null };
+        \\fn fill(items:
+    ;
+    const body =
+        \\, i: usize, name: []const u8) void {
+        \\    items[i].doc = .{ .rich = .{ .value = name } };
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [_]Item{ .{ .id = 9 }, .{ .id = 7 } };
+        \\    fill(&items,
+    ;
+    const tail =
+        \\, "*");
+        \\    if (items[0].doc != null or items[1].id != 7) return 1;
+        \\    if (items[1].doc) |doc| switch (doc) {
+        \\        .rich => |text| return text.value[0],
+        \\        .plain => return 2,
+        \\    };
+        \\    return 3;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[]Item" ++ body ++ "1" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "[]Item" ++ body ++ "2" ++ tail, "start", error.OutOfBounds);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[]const Item" ++ body ++ "1" ++ tail, "start"));
+}
+
+test "borrowed element initialization clears optional record slices beside an enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Child = struct { id: u32 };
+        \\const Kind = enum(u8) { first = 3, second = 11 };
+        \\const Item = struct { label: []const u8, kind: ?Kind = null, edits: ?[]const Child = null };
+        \\fn fill(items:
+    ;
+    const body =
+        \\, i: usize, name: []const u8) void {
+        \\    items[i] = .{ .label = name, .kind = .second };
+        \\}
+        \\export fn start() u8 {
+        \\    const edits = [_]Child{.{ .id = 37 }};
+        \\    var items = [_]Item{ .{ .label = "old", .kind = .first }, .{ .label = "a*b", .edits = &edits } };
+        \\    fill(&items,
+    ;
+    const tail =
+        \\, items[1].label[1..2]);
+        \\    if (items[0].label.len != 3 or items[0].kind != .first) return 1;
+        \\    if (items[1].kind != .second or items[1].edits != null or items[1].label.len != 1) return 2;
+        \\    return items[1].label[0];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[]Item" ++ body ++ "1" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "[]Item" ++ body ++ "2" ++ tail, "start", error.OutOfBounds);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[]const Item" ++ body ++ "1" ++ tail, "start"));
+}
+
 test "indexed record initializers check slices inside nested records" {
     var s = Session.init(gpa);
     defer s.deinit();

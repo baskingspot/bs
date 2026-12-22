@@ -3860,6 +3860,34 @@ test "a captured catch breaks past a returning label tail" {
     , "start", 42);
 }
 
+test "a captured catch skips a result-location return in a labeled else" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) error{Missing,Denied}![:0]const u8 {
+        \\    if (n == 0) return error.Missing;
+        \\    if (n == 1) return error.Denied;
+        \\    return "*";
+        \\}
+        \\fn run(n: u8) error{Bad}!?struct { []const u8, u8 } {
+        \\    var saved: u8 = 1;
+        \\    if (n == 3) return null else blk: {
+        \\        const src = read(n) catch |err| {
+        \\            switch (err) { error.Missing => {}, else => saved = 2 }
+        \\            break :blk;
+        \\        };
+        \\        return .{ src, 7 };
+        \\    }
+        \\    return .{ "x", saved };
+        \\}
+        \\fn check(n: u8) u8 {
+        \\    const pair = (run(n) catch unreachable) orelse return 4;
+        \\    return pair[1];
+        \\}
+        \\export fn start() u8 { return check(0) + check(1) * 2 + check(2) * 3 + check(3) * 4; }
+    , "start", 42);
+}
+
 test "a labeled break before a catch binding skips the rest of the branch" {
     var s = Session.init(gpa);
     defer s.deinit();
