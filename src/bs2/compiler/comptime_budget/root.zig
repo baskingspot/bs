@@ -51,6 +51,24 @@ pub const Graph = struct {
 pub const Budget = struct {
     branches: Branches = .init(default_quota),
     graph: Graph = .{},
+    runtime_blocks: ?Graph = null,
+
+    /// Ordinary runtime bodies share the retained graph. Their discarded
+    /// comptime blocks share one bounded scratch graph per expansion.
+    pub fn beginInlineBlock(b: *Budget) !?Graph {
+        if (b.graph.initializer) return null;
+        const blocks = b.runtime_blocks orelse return b.beginTemporaryExpression();
+        if (!blocks.initializer) return b.beginTemporaryExpression();
+        const saved = b.graph;
+        b.graph = blocks;
+        return saved;
+    }
+
+    pub fn endInlineBlock(b: *Budget, saved: ?Graph) void {
+        const outer = saved orelse return;
+        if (b.runtime_blocks != null) b.runtime_blocks = b.graph;
+        b.graph = outer;
+    }
 
     pub fn beginDeclaration(b: *Budget, quota: u32) Branches {
         const saved = b.branches;
@@ -271,6 +289,20 @@ test "named records release sibling graphs without replenishing nested initializ
         b.endInitializer(outer, .failure);
     }
     for (0..1024) |_| try b.chargeLowering();
+    try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+}
+
+test "successive runtime blocks share scratch but cannot refund retained work" {
+    var b: Budget = .{ .runtime_blocks = .{} };
+    b.graph.remaining = 2;
+    const first = try b.beginInlineBlock();
+    for (0..initial_limit - 1) |_| try b.chargeLowering();
+    b.endInlineBlock(first);
+    try b.chargeLowering();
+    const second = try b.beginInlineBlock();
+    try b.chargeLowering();
+    try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+    b.endInlineBlock(second);
     try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
 }
 

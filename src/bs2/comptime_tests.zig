@@ -43,6 +43,51 @@ test "a comptime record slice mixes literals with rows returned by calls" {
     , "start", 42);
 }
 
+test "chained comptime methods snapshot the receiver and argument returned by calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Text = struct {
+        \\    s: []const u8,
+        \\    fn cat(comptime a: Text, comptime b: Text) Text { return .{ .s = a.s ++ b.s }; }
+        \\};
+        \\fn raw(comptime s: []const u8) Text { return .{ .s = s }; }
+        \\fn message() Text { return raw("a").cat(raw("b")).cat(raw("c")); }
+        \\export fn start() u8 {
+        \\    const t = comptime message();
+        \\    return if (t.s.len == 3 and t.s[1] == 'b' and t.s[2] == 'c') 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "concatenated comptime rows relocate nested and sibling strings" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Label = struct { s: []const u8 = "" };
+        \\const Row = struct { help: []const u8, label: Label = .{} };
+        \\fn rows() []const Row {
+        \\    var r: []const Row = &.{};
+        \\    r = r ++ [_]Row{.{ .label = .{ .s = "hi" }, .help = "xyz" }};
+        \\    return r ++ [_]Row{ .{ .help = "long" }, .{ .label = .{ .s = "xy" }, .help = "uvw" } };
+        \\}
+        \\fn count(comptime a: []const Row) u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (a) |row| {
+        \\        if (row.label.s.len == 0) continue;
+        \\        n += 21;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = comptime rows();
+        \\    if (a.len != 3 or a[2].label.s[0] != 'x' or a[2].help[1] != 'v') return 1;
+        \\    if (a[0].label.s[1] != 'i' or a[0].help[2] != 'z') return 0;
+        \\    return count(a);
+        \\}
+    , "start", 42);
+}
+
 test "explicit comptime tag names require a known tag in the caller" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -6713,6 +6758,22 @@ test "comptime slices snapshot concatenated bytes across resets and same-length 
     try tests.checkSource(&s, "const fmt: []const u8 = \"x\\x07\\x00\\x03\\x0b\";" ++ body, "main", 40);
 }
 
+test "a comptime join selects a separator from the accumulated slice length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn join(comptime a: []const []const u8) []const u8 {
+        \\    var s: []const u8 = "";
+        \\    for (a) |item| s = s ++ (if (s.len > 0) " " else "") ++ item;
+        \\    return s;
+        \\}
+        \\export fn start() u8 {
+        \\    const s = comptime join(&.{ "abc", "d" });
+        \\    return if (s.len == 5 and s[3] == ' ' and s[4] == 'd') 42 else 1;
+        \\}
+    , "start", 42);
+}
+
 test "comptime block grows and trims byte slices without changing saved views" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -7644,6 +7705,27 @@ test "unrolled calls retain computed widths without retaining their signature gr
         \\}
     ;
     try checkLowerings(source, 3, 9);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "expanded runtime specializations own their temporary expressions" {
+    const source =
+        \\const A = struct { T: type, n: u8 };
+        \\fn bump(n: u8) u8 { return n + 1; }
+        \\fn run(comptime a: A, x: u8) u8 {
+        \\    var y = x;
+        \\    inline for (0..3) |_| y += comptime bump(a.n);
+        \\    return y;
+        \\}
+        \\export fn start() u8 {
+        \\    var y: u8 = 33;
+        \\    inline for (0..2) |i| y = run(.{ .n = i, .T = u8 }, y);
+        \\    return y;
+        \\}
+    ;
+    try checkLowerings(source, 2, 2);
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, source, "start", 42);

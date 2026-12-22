@@ -459,6 +459,22 @@ pub const RecordOutput = struct {
         return copy;
     }
 
+    pub fn project(out: *const RecordOutput, arena: Allocator, base: u32, child: *const Program.Record) !?*const RecordOutput {
+        const result = try arena.create(RecordOutput);
+        result.* = out.*;
+        result.ty = child;
+        result.words = .empty;
+        for (out.words.items) |word| {
+            if (word.offset < base or word.offset - base >= child.layout.size) continue;
+            // A poisoned subobject may have been stored as untyped chunks.
+            if (word.poison) return null;
+            var local = word;
+            local.offset -= base;
+            try result.words.append(arena, local);
+        }
+        return result;
+    }
+
     pub fn wordAt(out: *const RecordOutput, offset: u32) Word {
         return out.wordPtr(offset).*;
     }

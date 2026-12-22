@@ -3296,14 +3296,12 @@ pub fn checkDeclaration(s: *Sema, i: Inst.Index) !void {
 fn inlineBlockGraph(s: *Sema, p: *const Program, block: Inst.Index) !?Graph {
     const expanded = s.inline_depth != 0 or s.inline_loop != null or s.caller.instance.len != 0;
     if (!expanded or s.evaluation.depth != 0 or s.folded_return != null or p.tag(block) != .block_comptime) return null;
-    return s.evaluation.budget.beginTemporaryExpression();
+    return s.evaluation.budget.beginInlineBlock();
 }
 
 fn checkBlock(s: *Sema, owner: Files.Decl, block: Inst.Index, node: Ast.Node.Index, result: ?Program.Result) !bool {
     const saved_graph = try s.inlineBlockGraph(&owner.file.program, block);
-    defer if (saved_graph) |graph| {
-        s.evaluation.budget.graph = graph;
-    };
+    defer s.evaluation.budget.endInlineBlock(saved_graph);
     const value = s.evaluate(owner, block, node) catch |err| {
         if ((err != error.TypeMismatch and err != error.ComptimeError) or s.diagnostic == null or s.failed_decl == null) return err;
         const tree = owner.file.program.tree;
@@ -3578,6 +3576,16 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
         try s.failures.append(s.arena, .{ .block = s.blocks.items.len, .diagnostic = try s.boundCompileError(i), .message = .literal });
     }
     try s.endTrap();
+}
+
+fn frozenStringRow(ty: *const Program.Record) bool {
+    for (ty.fields) |field| switch (field.ty) {
+        .scalar, .tag, .optional, .optional_tag, .void_value => {},
+        .record => |child| if (!frozenStringRow(child)) return false,
+        .slice => |slice| if (slice.writable or slice.optional or slice.alignment != null or !slice.elem.same(.byte)) return false,
+        else => return false,
+    };
+    return true;
 }
 
 /// Lower an expression or statement block without emitting its calls, storage or
@@ -4230,7 +4238,9 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         result.* = .{ .enum_slice = .{ .ty = try parent.resultEnum(emitted.ty.slice.elem.enumeration), .len = emitted.result_ptr.? } };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .record) {
         const ty = try parent.resultRecord(emitted.ty.slice.elem.record);
-        if (ty.hasBorrow(.any)) return error.UnsupportedSignature;
+        // freezeRows copies immutable string backing and relocates each
+        // descriptor, including strings in nested records.
+        if (ty.hasBorrow(.any) and !frozenStringRow(ty)) return error.UnsupportedSignature;
         result.* = .{ .table_slice = .{ .elem = .{ .record = ty }, .len = emitted.result_ptr.? } };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem.same(string_element)) {
         result.* = .{ .table_slice = .{ .elem = string_element, .len = emitted.result_ptr.? } };
@@ -22657,9 +22667,7 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     const p = &s.file.program;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     const saved_graph = try s.inlineBlockGraph(p, i);
-    defer if (saved_graph) |graph| {
-        s.evaluation.budget.graph = graph;
-    };
+    defer s.evaluation.budget.endInlineBlock(saved_graph);
     var unwrapped: ?Ast.Node.Index = null;
     var buf: [2]Ast.Node.Index = undefined;
     const root = if (p.tag(i) != .block_comptime or p.tree.blockStatements(&buf, node) != null or comptimeStop(p, node, i)) i else try comptime_call.scalarExpression(p.tree, p.zir, node, i) orelse blk: {
@@ -24466,8 +24474,16 @@ pub const NamedParams = struct {
         return .{ .file = file, .index = ns.container };
     }
 
-    fn comptimeRecord(params: *NamedParams, index: usize, obj: RecordValue) !Program.Argument {
-        if (obj.writer != null or obj.frozen == null) return error.RuntimeArgument;
+    fn comptimeRecord(params: *NamedParams, index: usize, value: RecordValue) !Program.Argument {
+        if (value.writer != null) return error.RuntimeArgument;
+        var obj = value;
+        if (obj.frozen == null) {
+            // A call result or by-value loop capture can still live in a
+            // slot. Snapshot the closed prefix before passing it by value.
+            const s = params.sema;
+            if (s.evaluation.depth == 0 and !(s.type_result and s.borrowedLoop())) return error.RuntimeArgument;
+            obj.frozen = try s.evaluation.prefixRecord(s, obj.ptr, obj.ty);
+        }
         return params.inlineLocal(index, .{ .record = obj });
     }
 
@@ -65228,16 +65244,8 @@ fn arrayCat(s: *Sema, inst: Inst.Index, depth: u32) !Local {
         const child = elem.slice;
         if (s.evaluation.depth == 0 or child.optional or child.writable or child.alignment != null or !child.element().same(.{ .scalar = .{ .integer = byte } })) return error.UnsupportedExpression;
         if (right == .sequence and !elem.same(right.sequence.elem)) return error.TypeMismatch;
-        for (&parts) |*part| {
-            if (part.* != .sequence) continue;
-            const seq = &part.sequence;
-            if (s.query_depth == 0 and s.runtime_depth == 0 and !s.replaying and s.knownInt(.typed(usize_type, seq.len)) == null) {
-                const n = try s.evaluation.prefixWord(s, seq.len);
-                seq.len = try s.coerce(.{ .literal = n }, usize_type);
-            }
-        }
     } else if (elem == .record) {
-        if (s.evaluation.depth != 0 and elem.record.hasBorrow(.any)) {
+        if (s.evaluation.depth != 0 and elem.record.hasBorrow(.any) and !frozenStringRow(elem.record)) {
             const p = &s.file.program;
             const root = p.arrayBlock(s.caller.decl, null) orelse return error.UnsupportedExpression;
             if (root != inst) {
@@ -65265,6 +65273,17 @@ fn arrayCat(s: *Sema, inst: Inst.Index, depth: u32) !Local {
             if (elem.scalar != .optional or elem.scalar.wideOptional()) return error.UnsupportedExpression;
             const child = elem.scalar.optional.scalar();
             if (!std.meta.eql(child, plain) and !(child == .integer and plain == .integer and plain.integer.canCoerceTo(child.integer))) return error.TypeMismatch;
+        }
+    }
+    const evaluating = s.evaluation.depth != 0 and s.query_depth == 0 and s.runtime_depth == 0 and !s.replaying;
+    if (evaluating and (elem == .slice or elem == .record or elem.same(.byte))) {
+        for (&parts) |*part| {
+            if (part.* != .sequence) continue;
+            const seq = &part.sequence;
+            if (s.knownInt(.typed(usize_type, seq.len)) == null) {
+                const n = try s.evaluation.prefixWord(s, seq.len);
+                seq.len = try s.coerce(.{ .literal = n }, usize_type);
+            }
         }
     }
     var len: u32 = 0;
@@ -65296,7 +65315,7 @@ fn arrayCat(s: *Sema, inst: Inst.Index, depth: u32) !Local {
         for (parts, &bytes) |part, *out| {
             out.* = s.knownBytes(part.sequence) catch |err| switch (err) {
                 // A captured slice may point into the interpreter's memory rather than static data.
-                error.RuntimeArgument => if (s.borrowedLoop())
+                error.RuntimeArgument => if (s.borrowedLoop() or (evaluating and s.inline_loop != null and Comptime.closedPrefix(s)))
                     try s.evaluation.prefixBytes(s, part.sequence.ptr, try part.sequence.fixedLen(s))
                 else
                     break :fold,
@@ -65345,12 +65364,14 @@ fn arrayCat(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     }
     if (sentinel) |bits| try s.storeSentinel(result.ptr, elem, len, bits);
     if (enumeration) |ty| return .{ .enum_array = .{ .ty = ty, .storage = result } };
-    if (by_ptr and s.evaluation.depth != 0 and s.query_depth == 0 and elem.same(.byte) and len != 0) {
+    const rows = elem == .record and frozenStringRow(elem.record);
+    if (by_ptr and s.evaluation.depth != 0 and s.query_depth == 0 and (elem.same(.byte) or rows) and len != 0) {
         // Each comptime iteration owns the concatenation, even when the
         // interpreter reuses its temporary array on the next iteration.
         var seq = result;
         const count = std.math.cast(u32, try Program.Array.storageCount(len, sentinel)) orelse return error.Overflow;
         seq.ptr = try s.sealSnapshot(seq.ptr, try elem.layout().array(count), .{ .array = .{ .elem = elem, .len = count } });
+        if (rows) seq.local_storage = false;
         return arrayAddress(seq);
     }
     return if (by_ptr) arrayAddress(result) else .{ .sequence = result };
@@ -77704,7 +77725,10 @@ fn writesComptimeLocal(s: *Sema, body: []const Inst.Index) bool {
     for (body) |i| {
         const action = if (p.tag(i) == .ensure_result_used) (p.ifStatement(i) catch continue).action else i;
         if (p.tag(action) != .store_node) continue;
-        const lhs = p.storeOperands(action).lhs;
+        const store = p.storeOperands(action);
+        const lhs = store.lhs;
+        // Concatenation produces a new array type on each trip.
+        if (s.evaluation.depth != 0) if (store.rhs.toIndex()) |rhs| if (p.tag(rhs) == .array_cat) return true;
         if (s.type_result) if (s.elementTarget(lhs)) |elem| {
             if (s.locals.get(elem.lhs)) |base| if (base == .comptime_array) return true;
         };
@@ -95172,6 +95196,12 @@ const PendingExpansion = struct {
     argument_bindings: usize,
 
     fn evaluate(pending: *PendingExpansion, s: *Sema, i: Inst.Index) !CallResult {
+        const budget = &s.evaluation.budget;
+        const outer = budget.runtime_blocks;
+        if (pending.runtime_call) budget.runtime_blocks = .{};
+        defer if (pending.runtime_call) {
+            budget.runtime_blocks = outer;
+        };
         const named = &pending.named;
         const inputs = pending.frame.words();
         const payload: ?*const Program.generic.Signature = if (pending.payload) |*g| g else null;
@@ -98865,11 +98895,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 }
                 if (param.ty == .type_call) if (sig.aggregate_info[index].record) |ty| {
                     const operand, const level = try s.comptimeIfOperand(arg, depth + 1);
-                    var obj = try s.recordInput(i, operand, .{ .record = ty }, level);
-                    // A by-value loop capture has its own slot, even when
-                    // the source was a frozen table. Snapshot this trip.
-                    if (obj.frozen == null and obj.writer == null and s.type_result and s.borrowedLoop())
-                        obj.frozen = try s.evaluation.prefixRecord(s, obj.ptr, ty);
+                    const obj = try s.recordInput(i, operand, .{ .record = ty }, level);
                     instance[index] = named.comptimeRecord(index, obj) catch |err| return s.argumentFailure(i, decl, index, skip, err);
                     inline_only = true;
                     continue;
@@ -108263,6 +108289,10 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .record = .{
                 .ty = child,
                 .ptr = try s.memberPtr(record, f),
+                .frozen = if (record.frozen != null and record.writer == null and record.borrow != .writable and frozenStringRow(child))
+                    try record.frozen.?.project(s.arena, f.offset, child)
+                else
+                    null,
                 .init_end = record.init_end,
                 .field_alignment = record.ty.fieldPointer(record.field_alignment, f),
                 .writer = record.writer,
