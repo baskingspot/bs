@@ -12976,6 +12976,48 @@ test "a nested method captures the parent factory's enum and slice element helpe
     try tests.checkFiles(&s, &files, "start", 43);
 }
 
+test "a field's factory returns a file record by optional value and optional address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Holder = @import("Holder.zig");
+        \\const Row = @import("Row.zig");
+        \\fn read(h: *Holder, i: usize) u8 {
+        \\    const copy = h.rows.get(i) orelse return 1;
+        \\    const ptr = h.rows.getPtr(i) orelse return 2;
+        \\    ptr.n += 1;
+        \\    return copy.n + ptr.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var rows = [_]Row{.{ .n = 20 }};
+        \\    var h: Holder = .{ .rows = .{ .vals = &rows } };
+        \\    return read(&h, 0) + read(&h, 1);
+        \\}
+        },
+        .{ .path = "Holder.zig", .bytes =
+        \\const Row = @import("Row.zig");
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        vals: []V,
+        \\        fn values(self: @This()) []V { return self.vals; }
+        \\        pub fn get(self: @This(), i: anytype) ?V {
+        \\            if (i >= self.vals.len) return null;
+        \\            return self.values()[i];
+        \\        }
+        \\        pub fn getPtr(self: @This(), i: anytype) ?*V {
+        \\            if (i >= self.vals.len) return null;
+        \\            return &self.values()[i];
+        \\        }
+        \\    };
+        \\}
+        \\rows: Map(Row),
+        },
+        .{ .path = "Row.zig", .bytes = "n: u8," },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a nested column recovers plain and borrowed records from a copied pointer table" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -13067,7 +13109,11 @@ test "a nested column recovers plain and borrowed records from a copied pointer 
         \\const lib = @import("lib.zig");
         \\const Row = struct { names: ?[]const []const u8, n: u32 };
     ;
-    inline for (.{ plain, errors, nested, strings, types }) |schema| {
+    const terminated =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { text: [:0]u8, n: u32 };
+    ;
+    inline for (.{ plain, errors, nested, strings, terminated, types }) |schema| {
         files[0].bytes = schema ++ escape;
         testing.allocator.free(try s.compileFiles(&files, "start"));
         files[0].bytes = schema ++ "fn run(state: *State) u8 {" ++ storage ++ bytes ++ read ++ edited;

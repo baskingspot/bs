@@ -89,6 +89,37 @@ test "a fallible slice callback keeps the imported element identity" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "record catch switch joins the retry result and runs its defer only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn get(x: u8) error{Skip,Retry,Stop}!R {
+        \\    if (x == 1) return error.Skip;
+        \\    if (x == 2) return error.Retry;
+        \\    if (x == 0) return error.Stop;
+        \\    return .{ .n = x };
+        \\}
+        \\fn run(xs: []const u8) !u8 {
+        \\    var sum: u8 = 0;
+        \\    for (xs) |x| {
+        \\        const r = get(x) catch |err| switch (err) {
+        \\            error.Skip => continue,
+        \\            error.Retry => retry: {
+        \\                const y = x + 3;
+        \\                defer sum += 1;
+        \\                break :retry try get(y);
+        \\            },
+        \\            else => |e| return e,
+        \\        };
+        \\        sum += r.n;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return run(&.{1,2,36}) catch 0; }
+    , "start", 42);
+}
+
 test "discarded loop unwrap runs the fallible call and propagates failure" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -7434,6 +7465,31 @@ test "recursive try preserves a record result and distinct inferred errors" {
         \\}
         \\export fn start() u8 { return read(6) + read(7) + 10 * read(8); }
     , "start", 42);
+}
+
+test "mutually recursive anyerror pointer frames keep both failures distinct" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn walk(p: *const Item, n: u8) anyerror!*const Item {
+        \\    if (n == 0) return p;
+        \\    if (n == 1) return error.Left;
+        \\    return try step(p, n - 2);
+        \\}
+        \\fn step(p: *const Item, n: u8) anyerror!*const Item {
+        \\    if (n == 0) return error.Right;
+        \\    return walk(p, n - 1);
+        \\}
+        \\fn read(p: *const Item, n: u8) u8 {
+        \\    const item = walk(p, n) catch |e| return if (e == error.Left) 1 else if (e == error.Right) 2 else 3;
+        \\    return item.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const item: Item = .{ .n = 22 };
+        \\    return read(&item, 3) + read(&item, 4) + 10 * read(&item, 5);
+        \\}
+    , "start", 43);
 }
 
 test "recursive try preserves a pointer result and distinct inferred errors" {
@@ -17305,6 +17361,25 @@ test "a returned switch arm can select between union initializers and an error" 
         \\    if (y.n != 41) return 5;
         \\    const x = parse(.a, 1) catch return 1;
         \\    return x.n;
+        \\}
+    , "start", 42);
+}
+
+test "an inline switch arm can initialize the return slot with unionInit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { a: u8, b: u8, other: u64 };
+        \\const Kind = enum { a, b, c };
+        \\fn parse(k: Kind, n: u8) error{Bad}!Value {
+        \\    return switch (k) {
+        \\        inline .a, .b => |tag| @unionInit(Value, @tagName(tag), n),
+        \\        .c => .{ .other = n },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const x = parse(.b, 42) catch return 1;
+        \\    return x.b;
         \\}
     , "start", 42);
 }

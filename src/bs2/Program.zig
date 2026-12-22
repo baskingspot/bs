@@ -12341,6 +12341,7 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
     };
     if (optional) if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
         const arg = try c.factory.capture(p, slot);
+        if (try Factory.resultRecord(arg, resolver)) |record| return .{ .optional_record = record };
         if (try capturedOptionalResult(arg, resolver)) |ty| return ty;
         if (c.factory.nominal == null and c.factory.pointee == null and arg == .type_arg and (arg.type_arg == .small or arg.type_arg == .ref))
             return .{ .scalar = .{ .optional = try Payload.fromScalar(try arg.type_arg.scalar()) } };

@@ -19136,3 +19136,22 @@ test "a generic union slice preserves a nonstandard integer payload width" {
         \\}
     , "start", 42);
 }
+
+test "an imported union slice parameter accepts an explicit integer payload width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const m = @import("item.zig");
+        \\export fn start() u8 {
+        \\    const items = [_]m.Item{ .{ .char = 0x10001 }, .{ .n = 42 } };
+        \\    return m.read(&items);
+        \\}
+    };
+    const item: Session.Source = .{ .path = "item.zig", .bytes =
+        \\pub const Item = union(enum) { n: u8, char: u21 };
+        \\pub fn read(items: []const Item) u8 {
+        \\    return if (items[0].char == 0x10001) items[1].n else 1;
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}

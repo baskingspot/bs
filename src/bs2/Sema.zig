@@ -6612,10 +6612,8 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
             var view = record.ty.*;
             view.fields = field[0..1];
             if (!view.hasBorrow(.slice)) continue;
-            // RecordOutput checks the actual optional payload after execution.
-            if (field.ty == .slice and field.ty.slice.optional) continue;
-            // A slice in an inactive arm contributes no pointer to the snapshot.
-            if (field.ty == .tagged and initializer.named_storage) continue;
+            // RecordOutput checks the active payload after execution.
+            if (field.ty == .tagged or (field.ty == .slice and field.ty.slice.optional)) continue;
             // RecordOutput freezes the rows of a read-only constructor argument.
             if (p.tag(value) == .call) switch (field.ty) {
                 .record_slice => |v| if (!v.writable and v.alignment == null and !v.optional_element) continue,
@@ -11790,7 +11788,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     // A prong can store an error directly instead of initializing fields.
                     const call = (result == .error_record or result == .error_tagged) and error_flow.isCall(tag);
-                    if (call or (result.fallible() and tag == .error_value) or (result.taggedPayload() != null and (tag == .decl_literal or tag == .enum_literal or tag == .switch_block or tag == .field_ptr_load))) {
+                    if (call or (result.fallible() and tag == .error_value) or (result.taggedPayload() != null and (tag == .decl_literal or tag == .enum_literal or tag == .switch_block or tag == .field_ptr_load or tag == .union_init))) {
                         if (components.values.count() != 0) return unsupported;
                         const expr = if (call or tag == .switch_block) p.data(rhs).pl_node.src_node.toAbsolute(s.baseline) else node;
                         try s.returnExpr(bin.rhs, result, expr, depth + 1);
@@ -30040,6 +30038,7 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
                 for (ty.fields.values(), 0..) |field, index| if (field.toIndex()) |inst| {
                     if (ty.factory_layouts.len != 0 and ty.factory_layouts[index] != null) continue;
                     if (ty.factory_payloads.contains(field)) continue;
+                    if (def.file.program.countType(field) != null) continue;
                     if (def.file.program.tag(inst) == .ptr_type or ty.arrayPayload(field)) continue;
                     if (def.file.program.tag(inst) == .import) continue;
                     if (ty.kind == .tagged and def.file.program.tag(inst) == .optional_type and try UnionType.qualifiedOptional(&def.file.program, inst)) continue;
@@ -43848,6 +43847,10 @@ fn coerceOptionalPointer(s: *Sema, ty: Program.Result.OptionalSingle, value: Loc
         if (!s.identifiesRecord(ty.child.incomplete.?, source.ty.child.record)) return error.TypeMismatch;
         target.child = source.ty.child;
     }
+    if (source.ty.child == .incomplete and ty.child == .record) {
+        if (!s.identifiesRecord(source.ty.child.incomplete orelse return error.TypeMismatch, ty.child.record)) return error.TypeMismatch;
+        source.ty.child = ty.child;
+    }
     try checkOptionalPointer(source.ty, target);
     return .{ .ty = ty, .ptr = source.ptr, .present = source.present, .local_storage = source.local_storage };
 }
@@ -47413,6 +47416,7 @@ fn backedField(s: *Sema, column: Many.Column, elem: Program.Element) !bool {
         // The identity check below preserves nested layouts in place. No
         // child record or active union payload is relocated by this cast.
         .scalar, .tag, .tagged, .record, .packed_record, .anyerror_value => {},
+        .sentinel_slice => |slice| if (slice.end != .zero_byte) return false,
         .slice => |slice| {
             if (slice.writable) return false;
             if (slice.elem.same(.byte)) continue;
@@ -75246,8 +75250,9 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
     // Join its assignments with the success path along with the payload.
     const integer = (call.ty == .error_scalar and call.ty.error_scalar.payload == .integer and !call.nominalPayload()) or
         (call.ty == .error_wide and call.ty.error_wide.payload.child().wordPair() != null);
-    if (count == 1 and payload == ref and integer) {
-        if (s.armOperand(sw.fallback.result).toIndex()) |i| if (p.tag(i) == .block) {
+    const record = call.ty == .error_record and call.ty.error_record.wrapper == .plain and sw.fallback.result != .null_value;
+    if (count == 1 and payload == ref and (integer or record)) {
+        if (sw.fallback.value_block orelse s.armOperand(sw.fallback.result).toIndex()) |i| if (p.tag(i) == .block) {
             var buf: [2]Ast.Node.Index = undefined;
             if (p.tree.blockStatements(&buf, p.data(i).pl_node.src_node.toAbsolute(s.baseline))) |stmts| {
                 const failed: Edge = .{ .runtime = try s.catchDefault(key.value, sw.cases) };
@@ -76145,6 +76150,17 @@ fn catchRecovery(s: *Sema, failed: Edge, payload: ValueBranch.Payload, block: In
         return if (peer.facts.optional) .{ .optional_slice = seq } else .{ .sequence = seq };
     }
     if (payload.call.ty == .error_record) {
+        if (payload.call.ty.error_record.wrapper == .plain and value == .record and failed == .runtime) {
+            var peers: RecordPeers = .{};
+            const a = try peers.arm(s, value);
+            const yes = try s.endArm(a);
+            try s.beginElse(failed.runtime);
+            const b = try peers.arm(s, .{ .record = payload.call.recordValue() });
+            const no = try s.endArm(b);
+            var plan = try assignment_join.plan(incoming, left, incoming);
+            try s.mergeDefinitions(failed.runtime, yes, no, &plan, &.{.{ a, b }});
+            return .{ .record = .{ .ty = peers.ty.?, .ptr = try s.merge(failed.runtime, yes, no, .qword), .borrows_local = peers.borrows_local } };
+        }
         if (payload.call.ty.error_record.wrapper != .optional or value != .null_value or failed == .known) return error.UnsupportedBody;
         // The failed call has no initialized record. Carry the absent tag
         // and a dummy address together, just as for a skipped poll.
@@ -99967,6 +99983,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // Keep the runtime call and status test. Only the outer capture needs
     // the completed frame's names to translate that status.
     const ranked = spec == null and rankedFrame(sig.result, decl);
+    const forward_identity = ordinary and !inline_only and spec == null and expansion != null and !expansion.?.inferred_error_set and
+        sig.result == .error_single and sig.result.errors() == null and call_context.dest == null and codes != null and
+        codes == s.error_names and codes.?.identity_slot != null and (call_context.propagate or call_context.forward_error);
+    if (forward_identity) expansion = null;
     const propagated_void = receiver != null and sig.result == .error_void and call_context.propagate and codes != null and !forward_error and
         s.query_depth == 0 and sig.count > 1;
     var open_frame: ?Program.ErrorSet = null;
@@ -100450,6 +100470,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (saved) |trace| try trace.finish(s, raw);
     const binding = s.bindings.items.len - 1;
     var status = raw;
+    if (forward_identity) {
+        // An expanded caller shares its catch's private ranks. On failure
+        // the pointer slot holds the identity, not a pointer payload.
+        const edge = try s.runtimeCompare(.neq, raw, try s.coerce(.{ .literal = 0 }, byte), byte);
+        const identity = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = result_ptr.?, .offset = 0 } } });
+        const yes = try s.endArm(try s.identityStatus(identity, sig.result, try s.coerce(.{ .literal = 1 }, byte)));
+        try s.beginElse(edge.runtime);
+        status = try s.merge(edge.runtime, yes, try s.endArm(raw), .byte);
+    }
     if (infer_frame) switch (sig.result) {
         .error_void => sig.result.error_void = try s.frameErrors(decl, ranked),
         .error_single => |*r| {

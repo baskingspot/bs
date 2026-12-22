@@ -11464,6 +11464,20 @@ test "incomplete pointer field addresses retain identity and constness" {
     }
 }
 
+test "a slice field copies pointers without resolving recursive pointee layouts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { children: Group };
+        \\const Group = struct { items: []*Item = &.{} };
+        \\export fn start() u8 {
+        \\    const empty: Group = .{};
+        \\    const group: Group = .{ .items = empty.items };
+        \\    return if (group.items.len == 0) 43 else 2;
+        \\}
+    , "start", 43);
+}
+
 test "an incomplete receiver borrows an element of a qualified slice field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

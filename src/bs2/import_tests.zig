@@ -34,6 +34,18 @@ test "a type switch recognizes reflected factory enum fields and aliases" {
     }, "start", 42);
 }
 
+test "a constant record can have an inactive slice variant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkSource(&s,
+        \\const U = union(enum) { n: u32, bytes: []const u8 };
+        \\const R = struct { u: U };
+        \\const answer: R = .{ .u = .{ .n = 42 } };
+        \\fn use(r: R) u8 { return @intCast(r.u.n); }
+        \\export fn start() u8 { return use(answer); }
+    , "start", 42);
+}
+
 test "nested extern field resolves an enum in its enclosing namespace" {
     var s = Session.init(gpa);
     defer s.deinit();
