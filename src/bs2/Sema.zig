@@ -26742,17 +26742,25 @@ pub const NamedParams = struct {
                     var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = v.enclosing };
                     const record = try child.resolveLayout(arena, p, &params);
                     if (record.publishesBorrow() and !record.readOnlyBytes()) {
-                        // A reified field checks its own payload loans at the store.
-                        // Do not advertise its opaque descriptors as byte views.
-                        var reified = false;
+                        // Nested unions check the active payload at the store.
+                        // Do not advertise opaque descriptors as byte views.
+                        var checked_payload = false;
                         for (record.fields) |field| switch (field.ty) {
-                            .reified_union => |u| reified = reified or u.borrows,
+                            .reified_union => |u| checked_payload = checked_payload or u.borrows,
                             .scalar => {},
                             .slice => |slice| if (slice.writable or !slice.elem.same(.byte)) return error.UnsupportedSignature,
-                            .tagged => |t| if (!t.read_only_bytes) return error.UnsupportedSignature,
+                            .tagged => |t| if (!t.read_only_bytes) {
+                                if (t.has_pointer or t.captured or t.bare) return error.UnsupportedSignature;
+                                if (t.has_record_pointer) {
+                                    // Reserve the inactive arm without exposing its indirect pointers.
+                                    variant.layout_only = record.layout;
+                                    return .layout_only;
+                                }
+                                checked_payload = checked_payload or t.has_slice;
+                            },
                             else => return error.UnsupportedSignature,
                         };
-                        if (!reified) return error.UnsupportedSignature;
+                        if (!checked_payload) return error.UnsupportedSignature;
                     }
                     return .{ .record = record };
                 }
@@ -81203,8 +81211,20 @@ const TaggedLabels = struct {
 
     fn tags(labels: TaggedLabels) !SwitchLabels {
         const s = labels.sema;
-        const ty = try s.namedUnion(s.files.by_path.get(labels.ty.file).?, labels.ty.inst);
-        return .{ .sema = s, .owner = labels.owner, .ty = .{ .enumeration = try ty.switchTag(s, labels.owner) }, .union_subject = true };
+        const file = s.files.by_path.get(labels.ty.file).?;
+        const i = labels.ty.inst;
+        const tag = if (s.namedUnion(file, i)) |ty| try ty.switchTag(s, labels.owner) else |err| blk: {
+            // The factory's type arguments need not be in scope at the switch.
+            // Inferred tags depend only on the instantiated variant order.
+            if (err != error.UnsupportedUnionCapture or (try union_decl.read(&file.program.zir, i)).tag != .inferred) return err;
+            const count: u32 = @intCast(labels.ty.variants.len);
+            const e = try s.arena.create(Enum);
+            e.* = .{ .key = .{ .file = file, .index = i, .capture = null }, .name = null, .tag = enum_tags.Assignment.init(null, count).tag, .nonexhaustive = false, .fields = .empty };
+            try e.fields.ensureTotalCapacity(s.arena, count);
+            for (labels.ty.variants, 0..) |variant, n| e.fields.putAssumeCapacityNoClobber(variant.name, @intCast(n));
+            break :blk e;
+        };
+        return .{ .sema = s, .owner = labels.owner, .ty = .{ .enumeration = tag }, .union_subject = true };
     }
 
     pub fn fieldIndex(labels: TaggedLabels, ref: Inst.Ref) !usize {

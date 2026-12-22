@@ -250,6 +250,50 @@ test "a qualified variant with an optional union reserves no space for fixed byt
     , "start", 42);
 }
 
+test "a factory result carries a declared union with an inactive record arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { name: []const u8 };
+        \\const Params = union(enum) { row: Row, empty };
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        none,
+        \\        pub const Request = struct { params: T, id: u8 };
+        \\        pub fn get() error{Bad}!@This() {
+        \\            return .{ .request = .{ .params = .empty, .id = 42 } };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const msg = Message(Params).get() catch return 1;
+        \\    return msg.request.id;
+        \\}
+    , "start", 42);
+}
+
+test "a factory result reserves inactive storage for a nested pointer record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { name: []const u8, ptr: *u8 };
+        \\const Params = union(enum) { row: Row, empty };
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        count: u8,
+        \\        pub const Request = struct { params: T };
+        \\        pub fn get() error{Bad}!@This() { return .{ .count = 42 }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const msg = Message(Params).get() catch return 1;
+        \\    return msg.count;
+        \\}
+    , "start", 42);
+}
+
 test "a reified payload can carry an immutable slice through a fallible return" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -2897,6 +2897,30 @@ test "an imported union tag peers with a returned union in either order" {
     }, "start", 42);
 }
 
+test "inline switch uses the inferred tag of a union nested in a factory result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Response(comptime T: type) type {
+        \\    return struct {
+        \\        result: union(enum) { ok: T, bad: u8 },
+        \\        fn read(r: @This()) u8 {
+        \\            switch (r.result) {
+        \\                inline else => |value, tag| {
+        \\                    if (@tagName(tag).len == 2) return @intCast(value);
+        \\                    return 1;
+        \\                },
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const r = Response(u16){ .result = .{ .ok = 42 } };
+        \\    return r.read();
+        \\}
+    , "start", 42);
+}
+
 test "an imported peer call reads both tagged union enum payloads" {
     var s = Session.init(gpa);
     defer s.deinit();
