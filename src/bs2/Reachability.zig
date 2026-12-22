@@ -180,7 +180,7 @@ pub const Recorder = struct {
             const bytes = file.program.tree.source;
             if (bytes.len > remaining) return;
             remaining -= bytes.len;
-            try later.append(out.allocator, .{ .path = file.path, .digest = LibraryClosure.digest(bytes) });
+            try later.append(out.allocator, .{ .path = file.path, .len = @intCast(bytes.len), .digest = LibraryClosure.digest(bytes) });
         }
         try atom_cache.writeRecord(&out.writer, limit - out.written().len, Record{
             .inputs = r.inputs,
@@ -365,19 +365,19 @@ pub const Probe = struct {
         return p.record.later[p.cursor].path;
     }
 
-    pub fn observe(p: *Probe, scratch: Allocator, input: Files.Input) !bool {
+    pub fn observe(p: *Probe, scratch: Allocator, input: Files.Input, retained: ?Digest) !bool {
         const expected = p.record.later[p.cursor];
         const bytes = switch (input) {
             .bytes => |b| b,
             .syntax => |parsed| parsed.tree.source,
         };
-        if (bytes.len > p.remaining or !std.meta.eql(LibraryClosure.digest(bytes), expected.digest)) return false;
+        if (bytes.len != expected.len or bytes.len > p.remaining or !std.meta.eql(retained orelse LibraryClosure.digest(bytes), expected.digest)) return false;
         // The syntax columns outlive the session, but the wrapper can be
         // on the caller's stack. A plain byte supply lasts only this call.
         const source = if (input == .syntax) blk: {
             if (p.cursor < p.syntax_end) try p.syntax.put(scratch, expected.path, input.syntax.*);
             break :blk bytes;
-        } else try scratch.dupeSentinel(u8, bytes, 0);
+        } else if (retained != null) bytes else try scratch.dupeSentinel(u8, bytes, 0);
         try p.buffered.put(scratch, expected.path, source);
         p.remaining -= bytes.len;
         p.cursor += 1;

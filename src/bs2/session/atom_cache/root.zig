@@ -12,7 +12,7 @@ const Data = atom.Data;
 pub const Image = struct { atoms: []const Atom, data: []const Data };
 pub const max_size = 64 << 20;
 
-pub const Input = struct { path: []const u8, digest: std.Build.Cache.BinDigest };
+pub const Input = struct { path: []const u8, len: u32, digest: std.Build.Cache.BinDigest };
 pub const Literal = struct {
     bytes: []const u8,
     symbol: []const u8,

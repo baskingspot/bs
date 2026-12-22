@@ -140,7 +140,7 @@ pub const Seed = struct {
             const source = file.program.tree.source;
             if (source.len > remaining) return;
             remaining -= source.len;
-            try inputs.append(out.allocator, .{ .path = file.path, .digest = digest(source) });
+            try inputs.append(out.allocator, .{ .path = file.path, .len = @intCast(source.len), .digest = digest(source) });
         }
         if (inputs.items.len == 0 and part == .original) return;
         var group: atom_cache.Group = .{ .membership = cut.reads.membership, .inputs = inputs.items, .literals = cut.literals, .image = image, .runtime = @backingInt(math), .auxv = auxv };
@@ -310,13 +310,13 @@ pub const Probe = struct {
         return p.hit.group.inputs[p.cursor].path;
     }
 
-    pub fn observe(p: *Probe, arena: Allocator, bytes: [:0]const u8) !enum { more, hit, miss } {
+    pub fn observe(p: *Probe, arena: Allocator, bytes: [:0]const u8, retained: ?Cache.BinDigest) !enum { more, hit, miss } {
         const expected = p.hit.group.inputs[p.cursor];
-        if (bytes.len > p.remaining or !std.meta.eql(digest(bytes), expected.digest)) return .miss;
+        if (bytes.len != expected.len or bytes.len > p.remaining or !std.meta.eql(retained orelse digest(bytes), expected.digest)) return .miss;
         p.cursor += 1;
         if (p.cursor == p.hit.group.inputs.len) return .hit;
         p.remaining -= bytes.len;
-        try p.buffered.put(arena, expected.path, try arena.dupeSentinel(u8, bytes, 0));
+        try p.buffered.put(arena, expected.path, if (retained != null) bytes else try arena.dupeSentinel(u8, bytes, 0));
         return .more;
     }
 };

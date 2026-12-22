@@ -90,6 +90,7 @@ state: union(enum) {
         selection: ?TestSelection = null,
         queue: ?Snapshot.Queue = null,
         replay: ?Reachability.Probe = null,
+        validation: ?[]u8 = null,
     },
     relink,
     building: Snapshot,
@@ -2212,6 +2213,27 @@ pub fn wantsBytes(s: *const Session) bool {
     return need.kind == .bytes;
 }
 
+/// Borrow until the next supply, failed read or cancellation. Read through
+/// EOF: a full buffer means the file grew and needs ordinary supply instead.
+pub fn validationBuffer(s: *Session) !?[]u8 {
+    const d = &s.state.discovering;
+    if (d.validation) |buf| return buf;
+    const len = if (d.replay) |*p| blk: {
+        if (p.cursor < p.syntax_end) return null;
+        const n = p.record.later[p.cursor].len;
+        if (n > p.remaining) return null;
+        break :blk n;
+    } else blk: {
+        const q = if (d.queue) |*q| q else return null;
+        const p = if (q.probe) |*p| p else return null;
+        const n = p.hit.group.inputs[p.cursor].len;
+        if (n > p.remaining) return null;
+        break :blk n;
+    };
+    d.validation = try d.snapshot.pending.allocator().alloc(u8, len + 1);
+    return d.validation;
+}
+
 /// Only the application prefix repeats on a library group hit. Check before
 /// supplying the file, since its analysis can start the group probe.
 pub fn wantsPrefixSyntax(s: *const Session) bool {
@@ -2246,13 +2268,25 @@ pub fn failRead(s: *Session, path: []const u8, err: anyerror) !void {
 
 /// Null means discovery is complete and lowering can start.
 pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
-    return s.supplyInput(.{ .bytes = bytes }, .scheduled);
+    return s.supplyInput(.{ .bytes = bytes }, .scheduled, null);
 }
 
 /// Emit completed bodies before returning their scratch storage. Like
 /// supply, this never publishes a revision or skips the final graph checks.
 pub fn supplyAndGenerate(s: *Session, bytes: [:0]const u8) !?[]const u8 {
-    return s.supplyInput(.{ .bytes = bytes }, .synchronous);
+    return s.supplyInput(.{ .bytes = bytes }, .synchronous, null);
+}
+
+pub const sourceDigest = LibraryClosure.digest;
+
+/// Consume the first n bytes of validationBuffer. The executable index and
+/// the pending probe both use the digest of this exact observation.
+pub fn supplyBuffered(s: *Session, n: usize, digest: *std.Build.Cache.BinDigest) !?[]const u8 {
+    const buf = s.state.discovering.validation.?;
+    buf[n] = 0;
+    const bytes = buf[0..n :0];
+    digest.* = sourceDigest(bytes);
+    return s.supplyInput(.{ .bytes = bytes }, .synchronous, digest.*);
 }
 
 pub const Syntax = Program.Syntax;
@@ -2260,12 +2294,12 @@ pub const Syntax = Program.Syntax;
 /// The caller keeps the newest-language AST, its source and the ZIR generated
 /// from that AST immutable until session deinit, including across rollback.
 pub fn supplySyntax(s: *Session, parsed: *const Syntax) !?[]const u8 {
-    return s.supplyInput(.{ .syntax = parsed }, .scheduled);
+    return s.supplyInput(.{ .syntax = parsed }, .scheduled, null);
 }
 
 /// Same lifetime as supplySyntax, with the driver's synchronous emission.
 pub fn supplySyntaxAndGenerate(s: *Session, parsed: *const Syntax) !?[]const u8 {
-    return s.supplyInput(.{ .syntax = parsed }, .synchronous);
+    return s.supplyInput(.{ .syntax = parsed }, .synchronous, null);
 }
 
 /// Startup has its own exact transcript. Wait until an application body
@@ -2296,15 +2330,16 @@ pub fn suppliedSyntax(s: *const Session, path: []const u8) ?Syntax {
 
 const Emission = enum { scheduled, synchronous };
 
-fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8 {
+fn supplyInput(s: *Session, input: Files.Input, emission: Emission, retained: ?std.Build.Cache.BinDigest) !?[]const u8 {
     if (s.state != .discovering) return error.NotRequested;
     errdefer s.rollback();
     const d = &s.state.discovering;
+    d.validation = null;
     const arena = d.snapshot.arena.allocator();
     const files = &d.snapshot.files;
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
     if (d.replay) |*probe| {
-        if (try probe.observe(d.snapshot.pending.allocator(), input)) return s.advanceReplay();
+        if (try probe.observe(d.snapshot.pending.allocator(), input, retained)) return s.advanceReplay();
         try s.resumeBuffered();
     }
     if (d.queue) |*q| if (q.probe) |*probe| {
@@ -2312,7 +2347,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
             .bytes => |b| b,
             .syntax => |syntax| syntax.tree.source,
         };
-        switch (try probe.observe(q.scratch, bytes)) {
+        switch (try probe.observe(q.scratch, bytes, retained)) {
             .more => return probe.next(),
             .miss => try s.resumeBuffered(),
             .hit => {

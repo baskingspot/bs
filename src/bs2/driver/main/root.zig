@@ -347,10 +347,10 @@ const Revision = struct {
         try r.inputs.appendSlice(r.arena, input);
     }
 
-    fn hashSource(r: *Revision, input: []const u8, bytes: []const u8) void {
+    fn hashSource(r: *Revision, input: []const u8, digest: std.Build.Cache.BinDigest) void {
         const hash = &r.input_hash.?;
         hash.addBytes(input);
-        executable_cache.hashContent(hash, bytes);
+        hash.add(digest);
         r.hashed_inputs += 1;
         if (checkpoint(r.hashed_inputs)) |i| r.prefixes[i] = hash.peekBin()[0..4].*;
     }
@@ -429,17 +429,12 @@ const Revision = struct {
             }
             const input = try r.path(name);
             if (listen or r.input_hash != null) try r.watch(input);
-            const bytes = host.readSource(scratch.allocator(), input) catch |err| {
+            const buffer = if (r.input_hash != null and !command.checkOnly()) try session.validationBuffer() else null;
+            const bytes = host.readSource(scratch.allocator(), input, buffer) catch |err| {
                 if (err != error.OutOfMemory) try session.failRead(name, err);
                 return err;
             };
             defer _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
-            if (r.input_hash) |*hash| {
-                if (command.checkOnly()) {
-                    hash.addBytes(input);
-                    hash.addBytes(bytes);
-                } else r.hashSource(input, bytes);
-            }
             const prefix = r.syntax != null and session.wantsPrefixSyntax();
             const candidates = r.syntax != null and session.wantsCandidates();
             const slot = if (prefix or candidates) slots.take(name, bytes.len) else null;
@@ -454,9 +449,19 @@ const Revision = struct {
                 if (batch.len != 0) session.candidates = &batch;
             }
             const before = batch.consumed;
-            const next = if (slot) |entry|
+            const buffered = buffer != null and bytes.ptr == buffer.?.ptr;
+            var digest: std.Build.Cache.BinDigest = undefined;
+            const next = if (buffered)
+                session.supplyBuffered(bytes.len, &digest)
+            else if (slot) |entry|
                 r.syntax.?.supply(session, name, bytes, entry)
             else if (command.checkOnly()) session.supply(bytes) else session.supplyAndGenerate(bytes);
+            if (r.input_hash) |*hash| {
+                if (command.checkOnly()) {
+                    hash.addBytes(input);
+                    hash.addBytes(bytes);
+                } else r.hashSource(input, if (buffered) digest else Session.sourceDigest(bytes));
+            }
             // A failed analysis must report its actual watches too.
             for (batch.items[before..batch.consumed]) |item| {
                 const consumed = try r.path(item.path);
@@ -465,7 +470,7 @@ const Revision = struct {
                     .syntax => |parsed| parsed.tree.source,
                 };
                 try r.watch(consumed);
-                r.hashSource(consumed, source);
+                r.hashSource(consumed, Session.sourceDigest(source));
                 _ = slots.take(item.path, source.len);
             }
             requested = try next;
@@ -616,8 +621,29 @@ const Host = struct {
         return env.lib_dir;
     }
 
-    fn readSource(h: Host, gpa: Allocator, input: []const u8) ![:0]const u8 {
-        return Dir.cwd().readFileAllocOptions(h.process.io, input, gpa, .limited(1 << 28), .of(u8), 0);
+    fn readSource(h: Host, gpa: Allocator, input: []const u8, buffer: ?[]u8) ![:0]const u8 {
+        const io = h.process.io;
+        const limit = 1 << 28;
+        const buf = buffer orelse return Dir.cwd().readFileAllocOptions(io, input, gpa, .limited(limit), .of(u8), 0);
+        const file = try Dir.cwd().openFile(io, input, .{});
+        defer file.close(io);
+        var reader = file.reader(io, &.{});
+        const n = reader.interface.readSliceShort(buf) catch return reader.err.?;
+        if (n < buf.len) {
+            buf[n] = 0;
+            return buf[0..n :0];
+        }
+        // The file grew. Continue from the same open file and keep the
+        // extra byte we already read, even if the path has been replaced.
+        var all: std.ArrayList(u8) = .empty;
+        defer all.deinit(gpa);
+        try all.appendSlice(gpa, buf);
+        reader.mode = reader.mode.toSimple();
+        reader.interface.appendRemaining(gpa, &all, .limited(limit - n)) catch |err| switch (err) {
+            error.ReadFailed => return reader.err.?,
+            else => return err,
+        };
+        return all.toOwnedSliceSentinel(gpa, 0);
     }
 
     fn linkInputs(h: Host, r: *Revision, b: *const cli.Build) !void {
@@ -749,7 +775,7 @@ const Host = struct {
             if (stat.kind != .file) return null;
             const bytes = try h.readChecked(&scratch, input[1..], stat.size) orelse return null;
             hash.addBytes(input[1..]);
-            executable_cache.hashContent(&hash, bytes);
+            hash.add(Session.sourceDigest(bytes));
             count += 1;
             if (checkpoint(count)) |i| {
                 if (!std.mem.eql(u8, hash.peekBin()[0..4], &entry.prefixes[i])) return null;
@@ -1210,6 +1236,30 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
     }
 }
 
+test "a previous source length never truncates a changed file" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    const path = try Dir.path.join(testing.allocator, &.{ dir, "input" });
+    defer testing.allocator.free(path);
+    var process: std.process.Init = undefined;
+    process.io = io;
+    const host: Host = .{ .process = process };
+    var buffer: [5]u8 = undefined;
+    for ([_][]const u8{ "", "ab", "ab\x00d", "abcde", "abcdefg" }) |source| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = source });
+        var pool = std.heap.ArenaAllocator.init(testing.allocator);
+        defer pool.deinit();
+        const bytes = try host.readSource(pool.allocator(), path, &buffer);
+        try testing.expectEqualSlices(u8, source, bytes);
+        try testing.expectEqual(0, bytes[bytes.len]);
+        try testing.expectEqual(source.len < buffer.len, bytes.ptr == buffer[0..].ptr);
+    }
+}
+
 test "direct hits verify the selected library and return only the original bytes" {
     const testing = std.testing;
     const io = testing.io;
@@ -1310,7 +1360,7 @@ test "direct hits verify the selected library and return only the original bytes
     const before = try tmp.dir.statFile(io, "manifest", .{});
     try fresh.watch(root);
     fresh.input_hash = .{};
-    fresh.hashSource(root, edited);
+    fresh.hashSource(root, Session.sourceDigest(edited));
     const specialized = try std.mem.concat(arena, u8, &.{ fresh.declarations[0..4096], "recent", fresh.declarations[4096..] });
     fresh.declarations = specialized;
     host.storeDirect(&fresh, &command.run, manifest, "edited image");
@@ -1443,7 +1493,7 @@ test "a test root under std conflicts only when both modules claim the same sour
             return "/work/lib";
         }
 
-        fn readSource(h: Self, gpa: Allocator, path: []const u8) ![:0]const u8 {
+        fn readSource(h: Self, gpa: Allocator, path: []const u8, _: ?[]u8) ![:0]const u8 {
             if (!h.expect_std and std.mem.startsWith(u8, path, "/work/lib/std/")) return error.UnexpectedLibraryRead;
             if (std.mem.eql(u8, path, "/work/lib/std/std.zig"))
                 return gpa.dupeSentinel(u8, "pub const leaf = @import(\"./leaf.zig\");", 0);
@@ -1499,7 +1549,7 @@ test "listener retries publication after an edit, independent of earlier diagnos
         full: bool = false,
         attempted: ?Digest = null,
 
-        fn readSource(h: *Self, gpa: Allocator, path: []const u8) ![:0]const u8 {
+        fn readSource(h: *Self, gpa: Allocator, path: []const u8, _: ?[]u8) ![:0]const u8 {
             if (std.mem.eql(u8, path, "src/app.zig")) {
                 return gpa.dupeSentinel(u8, h.root, 0);
             }
@@ -1639,7 +1689,7 @@ test "check-only replies replace watches across failed updates and hash bytes af
         single_threaded: bool = false,
         lib_single_threaded: bool = false,
 
-        fn readSource(h: Self, gpa: Allocator, path: []const u8) ![:0]const u8 {
+        fn readSource(h: Self, gpa: Allocator, path: []const u8, _: ?[]u8) ![:0]const u8 {
             if (std.mem.eql(u8, path, "src/app.zig"))
                 return gpa.dupeSentinel(u8, "pub fn main() u8 { return @import(\"lib\").first(); }", 0);
             if (std.mem.eql(u8, path, "vendor/lib.zig")) return gpa.dupeSentinel(u8, switch (h.lib) {

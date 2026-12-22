@@ -263,8 +263,12 @@ test "persistent reachability recovers from a failed suffix and never commits sp
         s.restorePersistentDeclarations(saved);
         try testing.expectEqualStrings(files[1].path, (try s.supplyAndGenerate(files[0].bytes)).?);
         try testing.expect(s.wantsPrefixSyntax());
+        try testing.expectEqual(null, try s.validationBuffer());
         try testing.expectEqualStrings(files[2].path, (try s.supplySyntaxAndGenerate(&.{ .tree = std_file.tree, .zir = std_file.zir })).?);
         try testing.expect(s.wantsBytes());
+        const buf = (try s.validationBuffer()).?;
+        try testing.expectEqual(files[2].bytes.len + 1, buf.len);
+        try testing.expectEqual(buf.ptr, (try s.validationBuffer()).?.ptr);
         try testing.expectEqual(1, s.state.discovering.snapshot.files.parsed);
         try testing.expectError(error.Pending, s.finish());
         switch (action) {
@@ -276,11 +280,18 @@ test "persistent reachability recovers from a failed suffix and never commits sp
                 try testing.expectEqual(2, s.diagnostic.?.notes[0].location.line);
             },
             .syntax => {
-                try testing.expectError(error.Syntax, s.supplyAndGenerate("pub const x = ;"));
+                const invalid = "pub const x = ;";
+                @memcpy(buf[0..invalid.len], invalid);
+                var digest: std.Build.Cache.BinDigest = undefined;
+                try testing.expectError(error.Syntax, s.supplyBuffered(invalid.len, &digest));
+                try testing.expectEqual(Session.sourceDigest(invalid), digest);
                 try testing.expectEqualStrings(files[2].path, s.diagnostic.?.file);
             },
             .commit => {
-                try testing.expectEqual(null, try s.supplyAndGenerate(files[2].bytes));
+                @memcpy(buf[0..files[2].bytes.len], files[2].bytes);
+                var digest: std.Build.Cache.BinDigest = undefined;
+                try testing.expectEqual(null, try s.supplyBuffered(files[2].bytes.len, &digest));
+                try testing.expectEqual(Session.sourceDigest(files[2].bytes), digest);
                 const image = try s.finish();
                 defer s.gpa.free(image);
                 try tests.checkImage(&files, "start", 44, image);
@@ -612,7 +623,13 @@ test "library closure reconstructs failed imports and never relinks a partial sn
             try testing.expectEqualStrings(file.path, path.?);
             try testing.expectEqual(i < 2, s.wantsPrefixSyntax());
             try testing.expectEqual(i == 2, s.wantsBytes());
-            path = try s.supplyAndGenerate(file.bytes);
+            const buf = try s.validationBuffer();
+            try testing.expectEqual(i == 2, buf != null);
+            if (buf) |storage| {
+                @memcpy(storage[0..file.bytes.len], file.bytes);
+                var digest: std.Build.Cache.BinDigest = undefined;
+                path = try s.supplyBuffered(file.bytes.len, &digest);
+            } else path = try s.supplyAndGenerate(file.bytes);
         }
         try testing.expectEqualStrings(inputs[3].path, path.?);
         try testing.expectEqual(2, s.state.discovering.snapshot.files.parsed);
