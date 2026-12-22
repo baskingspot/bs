@@ -446,7 +446,10 @@ pub const Probe = struct {
             defer _ = temporary.reset(.retain_capacity);
             const work = temporary.allocator();
             var batch: Files.Candidates = .{};
-            for (p.record.later[0..p.cursor]) |input| {
+            // Spend the bounded batch on this reader's previous imports.
+            // A new demand can still take the ordinary MissingFile path.
+            for (p.record.later[0..p.cursor], 0..) |input, i| {
+                if (p.record.syntax_masks[i] & r.values == 0) continue;
                 if (files.by_path.contains(input.path)) continue;
                 batch.items[batch.len] = .{ .path = input.path, .input = p.supplied(input.path).? };
                 batch.len += 1;

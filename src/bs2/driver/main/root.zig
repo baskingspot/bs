@@ -435,6 +435,9 @@ const Revision = struct {
             defer _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
             const prefix = r.syntax != null and session.wantsPrefixSyntax();
             const candidates = r.syntax != null and session.wantsCandidates();
+            // Replay validates some sources without fetching syntax. Reserve
+            // their slots so later collisions resolve just as on a cold build.
+            if (r.syntax != null and buffer != null) _ = slots.take(name, bytes.len);
             const slot = if (prefix or candidates) slots.take(name, bytes.len) else null;
             // Captured methods can suspend well after the application window.
             // Allow one more bounded prediction before the library tail.
@@ -1248,6 +1251,55 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
         const expected = try fresh.emit(&clean);
         defer testing.allocator.free(expected);
         try testing.expectEqualSlices(u8, expected, image);
+    }
+}
+
+test "a skipped syntax read still reserves its slot before a colliding reader" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try Dir.path.join(arena, &.{ dir, "app.zig" });
+    const command = try cli.parse(arena, &.{ "build-exe", root, "-fentry=start", "--zig-lib-dir", dir });
+    var process: std.process.Init = undefined;
+    process.io = io;
+    process.environ_map = try arena.create(std.process.Environ.Map);
+    process.environ_map.* = try testing.environ.createMap(arena);
+    const host: Host = .{ .process = process };
+    const padding = "//" ++ @as([2048]u8, @splat('x')) ++ "\n";
+    var a: Session.SyntaxCache.Slots = .{};
+    var b: Session.SyntaxCache.Slots = .{};
+    try testing.expectEqual(a.take("std:crypto.zig", padding.len), b.take("std:fmt.zig", padding.len));
+    try tmp.dir.createDir(io, "std", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data = "pub const first = @import(\"crypto.zig\"); pub const second = @import(\"fmt.zig\");" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/crypto.zig", .data = padding ++ "pub const x: u8 = 5;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/fmt.zig", .data = padding ++ "pub const n: u8 = 2;" });
+    const body =
+        \\const lib = @import("std");
+        \\fn read() u8 { return label[0] + lib.second.n; }
+        \\export fn start() u8 { return lib.first.x + lib.second.n + read(); }
+    ;
+    var declarations: []const u8 = &.{};
+    for ([_][]const u8{ "const label = \"!\";\n" ++ body, "const label = \"#\";\n" ++ body }, 0..) |source, i| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = source });
+        var store: SyntaxStore = .{ .io = io, .arena = arena, .dir = dir, .compiler = @splat(1) };
+        defer store.deinit();
+        var session = Session.init(testing.allocator);
+        defer session.deinit();
+        var revision: Revision = .init(arena, root);
+        revision.syntax = &store;
+        revision.input_hash = .{};
+        revision.declarations = declarations;
+        try revision.analyze(host, &session, command);
+        const image = try revision.emit(&session);
+        defer testing.allocator.free(image);
+        declarations = revision.declarations;
+        try testing.expectEqual(i, session.committed.?.reused);
+        try testing.expectEqual(i, store.maps.items.len);
     }
 }
 
