@@ -682,6 +682,11 @@ const Cursor = struct {
         return .{ .child = cursor.elem, .passing = cursor.passing, .alignment = cursor.field_alignment, .nested = false };
     }
 
+    fn manySlot(slot: Cursor) !Local {
+        if (slot.elem != .scalar or slot.elem.scalar != .integer or slot.field_alignment != null or slot.sentinel_bits != null) return error.UnsupportedSignature;
+        return .{ .field_address = .{ .ptr = slot.slot, .elem = .{ .address = .init(slot.elem.scalar.integer, slot.passing) }, .writable = true, .local = true } };
+    }
+
     fn addressType(cursor: Cursor) !Program.Element.Address {
         if (!cursor.passing.isSingle() or cursor.field_alignment != null) return error.UnsupportedSignature;
         return switch (cursor.elem) {
@@ -41084,6 +41089,40 @@ fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature,
     return s.callbackAddress(arg, expected, depth, false);
 }
 
+// translate-c casts integer macros to the declared function pointer type.
+// Preserve that prototype even for zero: null does not erase a type mismatch.
+fn translatedCallback(s: *Sema, arg: Inst.Ref) !?FunctionPointer {
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = names.read(&s.file.program.zir, arg, null, &fields) catch return null;
+    var walk: ScalarWalk = .{};
+    const bound = try s.importedDecl(path, &walk.reached) orelse return null;
+    const decl = bound.decl;
+    if (bound.index == null or bound.field != null or decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const p = &bound.file.program;
+    const body = decl.value_body orelse return null;
+    const i = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(i) != .field_call) return null;
+    const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index);
+    if (call.data.flags.args_len != 2 or !std.mem.eql(u8, p.zir.nullTerminatedString(call.data.field_name_start), "cast")) return null;
+    const helpers = p.unalias(call.data.obj_ptr, null) catch return null;
+    if (!p.stdPath(helpers, &.{ "zig", "c_translation", "helpers" })) return null;
+    try p.checkDecl(decl);
+    _ = try p.scalarBody(body);
+    const target = try p.scalarBody(p.argumentBody(call.end, 2, 0));
+    const alias = p.decls.get(p.declName(target) catch return null) orelse return null;
+    const ptr = try p.optionalCallbackDecl(alias) orelse return null;
+    const sig = try p.callbackType(ptr, null) orelse return null;
+    const operand = try p.scalarBody(p.argumentBody(call.end, 2, 1));
+    const value = try s.scalarExpr(bound.file, operand, &walk, 0, decl.src_node);
+    if (value != .integer) return error.TypeMismatch;
+    const n = value.integer.number;
+    if (value.integer.ty == null and (n < std.math.minInt(isize) or n > usize_type.maximum())) return error.OutOfRange;
+    const address = try s.coerce(.{ .literal = n & usize_type.maximum() }, usize_type);
+    try s.checkAddress(address, sig.codeAlignmentBytes(), true);
+    try s.visit(walk.reached.items);
+    return .{ .signature = sig, .ptr = address };
+}
+
 fn callbackAddress(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature, depth: u32, optional: bool) !ir.Ref {
     const p = &s.file.program;
     if (optional and arg == .null_value) return s.coerce(.{ .literal = 0 }, usize_type);
@@ -41122,6 +41161,7 @@ fn callbackAddress(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature, 
         const tag = s.file.program.tag(i);
         if (tag == .decl_val) if (try s.callbackConstant(arg, depth)) |fp| break :blk Local{ .function_pointer = fp };
         if (tag == .ref) if (try s.functionAddress(arg)) |value| break :blk Local{ .function = value };
+        if (optional and tag == .field_ptr_load) if (try s.translatedCallback(arg)) |fp| break :blk Local{ .optional_callback = fp };
         if (try s.functionBinding(arg, expected)) |binding| return s.dataAddress(binding);
         if (tag != .field_ptr_load) return error.TypeMismatch;
         break :blk try s.fieldLocal(i, depth + 1);
@@ -42597,9 +42637,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         return null;
     }
     if (value == .cursor and value.cursor.passing.isMany() and !value.cursor.optional and value.cursor.word_view == null) {
-        const slot = value.cursor;
-        if (slot.elem != .scalar or slot.elem.scalar != .integer or slot.field_alignment != null or slot.sentinel_bits != null) return error.UnsupportedSignature;
-        value = .{ .field_address = .{ .ptr = slot.slot, .elem = .{ .address = .init(slot.elem.scalar.integer, slot.passing) }, .writable = true, .local = true } };
+        value = try value.cursor.manySlot();
     }
     if (value == .pointer or value == .scalar_ptr or (value == .field_address and value.field_address.elem == .address) or (value == .incomplete_pointer and !value.incomplete_pointer.optional and value.incomplete_pointer.base == null)) {
         const ptr = try FieldAddress.fromLocal(value);
@@ -93691,7 +93729,7 @@ const CallArguments = struct {
                 return;
             }
             if (op.value != null) return error.TypeMismatch;
-            a.inputs[slot] = s.callbackArgument(arg, sig.aggregate_info[index].callback, depth) catch |err| {
+            a.inputs[slot] = s.callbackAddress(arg, sig.aggregate_info[index].callback, depth, sig.optional_pointers.isSet(index)) catch |err| {
                 if (s.failed_decl == null and s.failed_expr == null) s.failed_expr = .{ .file = s.file, .node = op.node(s) };
                 return err;
             };
@@ -93824,7 +93862,7 @@ const CallArguments = struct {
                 a.inputs[slot] = src.slot.ptr;
             }
         } else if (sig.optional_pointer_slots.isSet(index)) {
-            if (sig.optional_pointers.isSet(index) and arg == .null_value) {
+            if ((sig.optional_pointers.isSet(index) or ty.passing.isC()) and arg == .null_value) {
                 a.inputs[slot] = try s.coerce(.{ .literal = 0 }, usize_type);
                 return;
             }
@@ -93833,7 +93871,7 @@ const CallArguments = struct {
                 const source = switch (obj) {
                     .single_slot => |v| v.*,
                     .borrowed_single_slot => |v| blk_slot: {
-                        if (!v.writable and ty.passing != .read_only) return error.TypeMismatch;
+                        if (!v.writable and ty.passing.writableAddress()) return error.TypeMismatch;
                         try checkAlignment(.{ .scalar = .{ .integer = usize_type } }, v.alignment, ty.alignment);
                         break :blk_slot v.slot;
                     },
@@ -101309,6 +101347,11 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     if (p.tag(i) == .ref and !s.locals.contains(arg)) if (try s.immutableSplat(arg, depth)) |seq| return arrayAddress(seq);
     // A named address already holds the pointer, even when AstGen reuses the initializer.
     if (s.locals.get(arg)) |local| {
+        // Borrow the slot for T** before localAt loads the current T*.
+        if (target.passing.isC() and target.elem == .address and local == .cursor) {
+            const slot = local.cursor;
+            if (slot.passing.isMany() and !slot.optional and slot.word_view == null) return slot.manySlot();
+        }
         if (local == .tuple_ref and target.passing.isSlice()) return s.tupleSlice(arg, local.tuple_ref, target.elem);
         if (address and local == .sequence and local.sequence.array_ptr) return local;
         if (local == .undef and local.undef == .array_pointer and target.passing.isSlice()) {

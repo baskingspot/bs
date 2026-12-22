@@ -13441,6 +13441,10 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
                 null
             else
                 .{ .scalar = try Scalar.fromRef(operand) },
+            .c, .mutable_c => if (try pointer.decode(&p.zir, operand)) |child|
+                .{ .address = try .decode(child) }
+            else
+                try p.externType(operand, sig.passing[i]),
             .value => if (is_named or try p.optionalName(ref) != null) null else .{ .scalar = try p.callbackScalar(ref, .parameter) },
             else => return error.UnsupportedSignature,
         };
@@ -13771,6 +13775,10 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             // Imported error sets belong to this signature, not the file's syntax cache.
             break :resolved try p.resolveCallback(param, param_body, resolver, resolver.sema.symbols, null);
         }) orelse blk: {
+            if (external) if (try p.optionalCallbackBody(param_body)) |ptr| {
+                sig.optional_pointers.set(index);
+                break :blk try p.callbackType(ptr, null) orelse return error.UnsupportedSignature;
+            };
             if (external or param_body.len == 2) {
                 const scope: ?names.Container = if (context) |ctx| .{ .owner = ctx.factory.owner, .scope = ctx.factory.scope } else null;
                 break :blk try p.scopedCallbackAlias(ref, scope);
@@ -13944,7 +13952,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             }
             // A pointer to a nullable record pointer borrows the address slot,
             // not the record. Both calling conventions use the same slot.
-            if (passing == .writable or passing == .read_only) slot: {
+            if (passing == .writable or passing == .read_only or (external and passing.isC())) slot: {
                 const i = ref.toIndex() orelse break :slot;
                 if (p.tag(i) != .optional_type) break :slot;
                 const inner = try pointer.decode(&p.zir, p.data(i).un_node.operand) orelse break :slot;

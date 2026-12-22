@@ -24218,6 +24218,86 @@ test "C parameters accept null or a slot for an optional opaque output" {
     s.cancel();
 }
 
+test "a translated C output slot preserves the optional handle identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const header =
+        \\pub const struct_handle = opaque {};
+        \\pub const Handle = struct_handle;
+        \\pub const Other = opaque {};
+        \\pub extern fn open([*c]const u8, [*c]?*
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const c = @import("c.zig");
+        \\export fn start() c_int {
+        \\    var handle: ?*c.Handle = null;
+        \\    if (c.open("probe", null) != 0) return 1;
+        \\    return c.open("full", &handle);
+        \\}
+        },
+        .{ .path = "c.zig", .bytes = header ++ "Handle) c_int;" },
+    };
+    try s.beginFiles(&files, "start");
+    s.cancel();
+    files[1].bytes = header ++ "Other) c_int;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "an extern optional callback checks both levels of a C pointer table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "extern fn visit(?*const fn (?*anyopaque, c_int, [*c][*c]u8) callconv(.c) c_int) c_int; fn row(_: ?*anyopaque, _: c_int, _: ";
+    const tail =
+        \\) callconv(.c) c_int { return 42; }
+        \\export fn start() c_int {
+        \\    if (visit(null) != 0) return 1;
+        \\    return visit(row);
+        \\}
+    ;
+    try s.begin(head ++ "[*c][*c]u8" ++ tail, "start");
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[*c][*c]u32" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[*c]u8" ++ tail, "start"));
+}
+
+test "a C output parameter can replace a local C string pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\extern fn set([*c][*c]u8) c_int;
+        \\export fn start() c_int {
+        \\    var msg: [*c]
+    ;
+    const tail = " = undefined; return set(&msg); }";
+    try s.begin(head ++ "u8" ++ tail, "start");
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u16" ++ tail, "start"));
+}
+
+test "a translated integer callback constant keeps the declared C prototype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const macros =
+        \\const h = @import("std").zig.c_translation.helpers;
+        \\pub const empty = h.cast(Callback, @as(c_int, 0));
+        \\pub const copy = h.cast(Callback, -@as(c_int, 1));
+        \\pub const Callback = ?*const fn (
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const c = @import("c.zig");
+        \\extern fn store(?*const fn (?*anyopaque) callconv(.c) void) c_int;
+        \\export fn start() c_int { return store(c.empty) + store(c.copy); }
+        },
+        .{ .path = "c.zig", .bytes = macros ++ "?*anyopaque) callconv(.c) void;" },
+    };
+    try s.beginFiles(&files, "start");
+    s.cancel();
+    files[1].bytes = macros ++ "c_int) callconv(.c) void;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "C parameters forward a null-terminated table of strings" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
