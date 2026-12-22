@@ -13170,6 +13170,42 @@ test "a selected type switch arm calls with concatenated tuple arguments" {
     , "start", 42);
 }
 
+test "a type selected from metadata determines a by-value record parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "row.zig", .bytes = "pub const Row = struct { a: u8, b: u16 };" },
+        .{ .path = "root.zig", .bytes =
+        \\const Row = @import("row.zig").Row;
+        \\const Meta = struct { Result: type };
+        \\fn Result(comptime key: []const u8) type {
+        \\    const meta = Meta{ .Result = Row };
+        \\    if (key.len == 4) return meta.Result;
+        \\    unreachable;
+        \\}
+        \\fn pass(comptime T: type, value: T) u8 { return @intCast(value.a + value.b); }
+        \\export fn start() u8 {
+        \\    const v = Row{ .a = 2, .b = 40 };
+        \\    return pass(Result("item"), v);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a nested tagged union captures a factory record argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8, m: u16 };
+        \\fn Box(comptime T: type) type { return struct { value: union(enum) { result: T, bad: u8 } }; }
+        \\fn wrap(comptime T: type, v: T) u8 {
+        \\    const b: Box(T) = .{ .value = .{ .result = v } };
+        \\    return @intCast(b.value.result.n + b.value.result.m);
+        \\}
+        \\export fn start() u8 { return wrap(Row, .{ .n = 2, .m = 40 }); }
+    , "start", 42);
+}
+
 test "a stored tuple parameter concatenates into call arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

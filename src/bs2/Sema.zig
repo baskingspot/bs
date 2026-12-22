@@ -26602,14 +26602,17 @@ pub const NamedParams = struct {
         enclosing: ?Program.Enclosing = null,
         specialization: ?*const Program.Factory = null,
 
-        pub fn siblingPayload(v: Variants, owner: Inst.Index, ref: Inst.Ref) !Inst.Ref {
-            if (Program.generic.captureSlot(v.file.program.zir, ref.toIndex().?)) |slot| {
-                const factory = v.specialization orelse return error.UnsupportedCapture;
-                const arg = try factory.capture(&v.file.program, slot);
-                if (arg != .type_arg or arg.type_arg != .ref or arg.type_arg.ref.toIndex() != null) return error.UnsupportedCapture;
-                return arg.type_arg.ref;
-            }
-            return v.sema.unionPayloadType(v.file, owner, ref);
+        pub fn siblingPayload(v: Variants, arena: Allocator, owner: Inst.Index, variant: *Program.Record.Tagged.Variant) !void {
+            const slot = Program.generic.captureSlot(v.file.program.zir, variant.ty.toIndex().?) orelse {
+                variant.ty = try v.sema.unionPayloadType(v.file, owner, variant.ty);
+                return;
+            };
+            const factory = v.specialization orelse return error.UnsupportedCapture;
+            const arg = try factory.capture(&v.file.program, slot);
+            var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = v.enclosing };
+            if (try Program.Factory.resultRecord(arg, &params)) |record| return variant.resolve(arena, .{ .record = record });
+            if (arg != .type_arg or arg.type_arg != .ref or arg.type_arg.ref.toIndex() != null) return error.UnsupportedCapture;
+            variant.ty = arg.type_arg.ref;
         }
 
         pub fn errorPayload(v: Variants, variant: *Program.Record.Tagged.Variant) !void {
@@ -50481,7 +50484,15 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
             if (switch_cases.exitArm(p.zir, p.zir.getSwitchBlock(i), label.target) == null) break :blk null;
             break :blk label;
         } else null;
-        const key, var sw = try s.decodeSwitch(i, depth, if (exit) |label| .{ .catch_label = label.target } else .inferred);
+        const mode: switch_cases.Mode = if (exit) |label| .{ .catch_label = label.target } else .inferred;
+        const key, var sw = if (try s.switchPointee(i)) |slot| try s.pointeeSwitch(i, depth, mode, slot) else blk: {
+            const input = try s.infer(p.zir.getSwitchBlock(i).main_operand, depth + 1, null);
+            if (input == .tagged_field) {
+                const value = try s.taggedExpression(i, input, depth, .{ .enum_type = ty });
+                return value.integer.value.ref;
+            }
+            break :blk try s.typedSwitch(i, depth, mode, input);
+        };
         if (exit) |label| {
             const site = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             if (try label.splitSwitchExits(s, key, &sw, site, s.body_result orelse return error.UnsupportedBody, depth, .statement)) return error.UnsupportedBody;
@@ -69792,7 +69803,8 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
     }
     const member = try slot.activeType(s, field.name);
     if (member == .bare_error) return s.storeField(slot.ptr, slot.storage.payload_offset, null, member, field.operand, 0);
-    if (member == .scalar and member.scalar == .integer) return s.storeScalar(slot.ptr, slot.storage.payload_offset, member.scalar, field.operand, 0);
+    if (member == .scalar and (member.scalar == .integer or member.scalar == .boolean))
+        return s.storeScalar(slot.ptr, slot.storage.payload_offset, member.scalar, field.operand, 0);
     if (member != .record) return error.UnsupportedUnionType;
     if (field.operand == .undef) return s.poisonElement(try s.fieldPtr(slot.ptr, slot.storage.payload_offset), .{ .record = member.record });
     const scratch = try s.arena.alloc(aggregate.InitField, member.record.fields.len);

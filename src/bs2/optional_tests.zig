@@ -9,6 +9,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional union initialization preserves a boolean payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flag = union(enum) { flag: bool, n: u32 };
+        \\const Row = struct { opt: ?Flag = null };
+        \\fn check(v: bool) bool {
+        \\    const row: Row = .{ .opt = .{ .flag = v } };
+        \\    return row.opt.?.flag;
+        \\}
+        \\export fn start() u8 { return if (check(true) and !check(false)) 42 else 1; }
+    , "start", 42);
+}
+
 test "optional union conditional distinguishes a null tag from absence" {
     var s = Session.init(gpa);
     defer s.deinit();

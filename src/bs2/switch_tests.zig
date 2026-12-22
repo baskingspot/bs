@@ -446,6 +446,29 @@ test "both conditional arms initialize a union through the enclosing label" {
     try tests.checkSource(&s, head ++ "true" ++ tail, "start", 41);
 }
 
+test "switching on a tagged slice element stores an enum unless the loop breaks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = union(enum) { a, b, other: []const u8 };
+        \\const Output = enum { b, a };
+        \\const State = struct { tag: Output };
+        \\fn choose(s: *State, inputs: []const Input) void {
+        \\    for (inputs) |input| {
+        \\        s.tag = switch (input) { .a => .a, .b => .b, .other => break };
+        \\        break;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var state = State{ .tag = .b };
+        \\    choose(&state, &.{.a});
+        \\    if (state.tag != .a) return 1;
+        \\    choose(&state, &.{.{ .other = "x" }, .b});
+        \\    return if (state.tag == .a) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "destructured tagged field switch keeps the enum peer across captures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

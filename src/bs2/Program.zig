@@ -1239,7 +1239,7 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
             if ((resolver.specialization != null and generic.captureSlot(p.zir, idx) != null) or
                 (p.tag(idx) == .decl_val and try names.findMember(&p.zir, .file, p.zir.typeDecls(inst), try p.declName(field.payload)) != null))
             {
-                variant.ty = try resolver.siblingPayload(inst, field.payload);
+                try resolver.siblingPayload(arena, inst, variant);
                 if (namespace.structIndex(&p.zir, variant.ty) == null) continue;
             }
             const resolved = try resolver.variantType(arena, inst, variant);
@@ -10182,6 +10182,10 @@ pub const Signature = struct {
                 if (@TypeOf(resolver) != @TypeOf(null) and ty == .inline_union and !param.optional and !param.is_comptime)
                     return sig.setElement(index, try resolver.inferredUnion(index, ty.inline_union.file, ty.inline_union.index));
                 if (!param.optional) if (boundRecord(ty)) |record| return sig.setElement(index, .{ .record = record });
+                if (@TypeOf(resolver) != @TypeOf(null) and ty == .inline_struct and ty.inline_struct == .declared and !param.optional and !param.is_comptime) {
+                    const d = ty.inline_struct.declared;
+                    return sig.setElement(index, try resolver.capturedStruct(d.file, d.inst));
+                }
                 if (ty == .record_pointer_type and !param.optional) {
                     const ptr = ty.record_pointer_type;
                     if (ptr.optional) sig.optional_pointers.set(index);
