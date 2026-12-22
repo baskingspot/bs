@@ -54353,9 +54353,9 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
             if (try target.dispatch(s, i, s.body_result orelse return error.UnsupportedBody, depth)) return error.UnsupportedBody;
             return dest.borrows_local;
         };
-        // Any live arm can borrow from this frame, including through a
-        // record payload. Join those borrows in the enclosing record.
-        if (!tagged.bare and (tagged.has_slice or tagged.mayBorrowPointer())) {
+        // Give every live arm the field's type, including shorthand
+        // payload literals. Only those arms can contribute borrows.
+        if (!tagged.bare) {
             const input = try s.infer(p.zir.getSwitchBlock(i).main_operand, depth + 1, null);
             var dest: VariantSwitch = .{ .ptr = ptr, .offset = offset, .tagged = tagged, .stores = stores, .owner = owner };
             if (input == .tagged_field) {
@@ -54367,7 +54367,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
             return dest.borrows_local;
         }
         const file = s.files.by_path.get(tagged.file).?;
-        const ty = if (tagged.bare) try s.bareUnion(file, tagged.inst) else try s.namedUnion(file, tagged.inst);
+        const ty = try s.bareUnion(file, tagged.inst);
         const slot = try s.unionSlot(ty, try s.fieldPtr(ptr, offset));
         try slot.checkTagged(tagged);
         if (SwitchDestination.field(p, i)) |dest| {

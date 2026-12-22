@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a trapping case contributes no value to a union field switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { invalid, skip, read };
+        \\const Choice = union(enum) { none, count: u8 };
+        \\const Options = struct { choice: Choice };
+        \\fn value(o: Options) u8 { return switch (o.choice) { .none => 2, .count => |n| n }; }
+        \\fn run(m: Mode, n: u8) u8 {
+        \\    return value(.{ .choice = switch (m) {
+        \\        .invalid => unreachable,
+        \\        .skip => .none,
+        \\        .read => .{ .count = n },
+        \\    } });
+        \\}
+        \\export fn start() u8 { return run(.skip, 1) + run(.read, 40); }
+    , "start", 42);
+}
+
 test "an optional enum field supplies the context for a tagged union switch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
