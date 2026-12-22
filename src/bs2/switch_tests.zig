@@ -8,6 +8,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a guarded return in a redispatching switch exits the surrounding loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn go(n: u8) u8 {
+        \\    var count = n;
+        \\    var sum: u8 = 0;
+        \\    var direction: enum { enter, leave } = .enter;
+        \\    outer: while (count != 0) {
+        \\        sw: switch (direction) {
+        \\            .enter => { sum += 5; direction = .leave; continue :sw .leave; },
+        \\            .leave => {
+        \\                if (count == 1) return sum;
+        \\                direction = .enter;
+        \\                count -= 1;
+        \\                continue :outer;
+        \\            },
+        \\        }
+        \\    }
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return go(0) + go(8); }
+    , "start", 42);
+}
+
 test "nested switch prongs infer a destructured record and two flags" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

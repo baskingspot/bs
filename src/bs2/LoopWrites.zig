@@ -269,6 +269,11 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             var arms = updates;
             arms.ends_break = false;
             const sw = p.zir.getSwitchBlock(inst);
+            // A redispatch loop forwards even a guarded return through its
+            // exit. The enclosing loop needs slots for that return only if
+            // it comes from this switch, not from an earlier statement.
+            const prior_return = w.has_return;
+            if (sw.has_continue) w.has_return = false;
             var offset = sw.end;
             var cases = sw.iterateCases();
             while (cases.next()) |case| {
@@ -290,6 +295,8 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 if (returnsFromArm(p, arm.body)) w.arm_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             };
+            if (sw.has_continue and w.has_return) w.arm_return = true;
+            w.has_return = w.has_return or prior_return;
         },
         .block => {
             if (bindings.returnGuard(inst.toRef()) != null) w.has_return = true;
