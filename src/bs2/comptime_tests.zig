@@ -5465,20 +5465,58 @@ test "frozen metadata round trips type values, pointer children and large litera
     , "start", 42);
 }
 
+const metadata_alias = type_table ++
+    \\const Meta = struct { name: ?[]const u8, T: type };
+    \\const original: Table(Meta) = .make(.{
+    \\    .{Meta{ .name = "first", .T = u8 }},
+    \\    .{Meta{ .name = null, .T = u16 }},
+    \\});
+    \\const t: Table(Meta) = original;
+;
+const metadata_reader = metadata_alias ++ "export fn start() u8 { return if (comptime t.get(0) != null and t.get(2) == null) 42 else 0; }";
+
 test "a typed file alias forwards frozen metadata only within comptime" {
     var s = Session.init(gpa);
     defer s.deinit();
-    const head = type_table ++
-        \\const Meta = struct { name: ?[]const u8, T: type };
-        \\const original: Table(Meta) = .make(.{
-        \\    .{Meta{ .name = "first", .T = u8 }},
-        \\    .{Meta{ .name = null, .T = u16 }},
-        \\});
-        \\const t: Table(Meta) = original;
-    ;
-    try tests.checkSource(&s, head ++ "export fn start() u8 { return if (comptime t.get(0) != null and t.get(2) == null) 42 else 0; }", "start", 42);
+    try tests.checkSource(&s, metadata_reader, "start", 42);
     _ = try s.request("root.zig", null);
-    try testing.expectError(error.RuntimeArgument, s.supply(head ++ "export fn start(i: usize) u8 { return @bitSizeOf(t.get(i).?.T); }"));
+    try testing.expectError(error.RuntimeArgument, s.supply(metadata_alias ++ "export fn start(i: usize) u8 { return @bitSizeOf(t.get(i).?.T); }"));
+}
+
+test "discovery replays frozen metadata at its original row offset across scratch resets" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try analysisRoot(&files, a, metadata_reader);
+    files.discovery = .{ .arena = a };
+    const start = file.declaration(file.program.decls.getIndex("start").?);
+    const cache = &files.discovery.?.tables;
+    for (0..4) |pass| {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        var evaluation = Comptime.init(gpa, scratch.allocator(), a);
+        // Only pass 1 matches both the checked namespaces and row base.
+        if (pass != 2) try evaluation.checked_namespaces.put(evaluation.scratch, "prior", {});
+        if (pass == 3) {
+            var entries = cache.valueIterator();
+            try evaluation.metadata_rows.append(evaluation.scratch, entries.next().?.rows[0]);
+        }
+        files.observations = .{};
+        var sema = Sema.init(evaluation.scratch, a, &files, start, &evaluation);
+        _ = try sema.analyze(null);
+        try testing.expectEqual(pass == 1, files.observations.error_codes);
+        const rows = evaluation.metadata_rows.items;
+        try testing.expectEqual(@as(usize, if (pass == 3) 3 else 2), rows.len);
+        try testing.expectEqualStrings("first", rows[rows.len - 1].fields[0].optional_bytes.?);
+        try testing.expectEqual(@as(u32, if (pass == 3) 2 else 1), cache.count());
+        if (pass == 0) {
+            // A rebuild would return the same rows but miss this observation.
+            var entries = cache.valueIterator();
+            entries.next().?.table.observations.error_codes = true;
+        }
+    }
 }
 
 test "storing a struct in a type array does not demand its layout" {

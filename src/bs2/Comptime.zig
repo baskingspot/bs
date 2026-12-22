@@ -183,9 +183,9 @@ member_initializers: std.array_hash_map.Auto(struct { *const Files.File, Inst.Re
 fixed_structs: std.ArrayList(*const Program.StructFields) = .empty,
 type_ids: std.array_hash_map.Auto(TypeIdentity, void) = .empty,
 metadata_rows: std.ArrayList(Metadata) = .empty,
-// Frozen tables can contain indices into metadata_rows. Keep them with
-// those rows, never across declaration retries or revisions.
+// Local hits already have their rows. Discovery hits must restore them.
 receiver_tables: Sema.ReceiverTables = .empty,
+receiver_contextual: bool = false,
 probing: bool = false,
 active_layouts: std.ArrayList([]const u8),
 overflow_sites: std.ArrayList(Sema.OverflowSite),

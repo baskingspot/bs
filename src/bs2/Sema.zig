@@ -6145,6 +6145,7 @@ fn checkNamespace(s: *Sema, file: *const Files.File, scope: Program.Enclosing) !
             // A check can query its own type's layout. Reach each namespace
             // once, leaving recursive by-value fields to layout resolution.
             if (ctx.checked_namespaces.contains(scope.prefix)) return;
+            ctx.receiver_contextual = true;
             try ctx.checked_namespaces.put(ctx.scratch, try ctx.scratch.dupe(u8, scope.prefix), {});
             started = true;
         }
@@ -6282,19 +6283,81 @@ fn resolveMethod(s: *Sema, file: *const Files.File, enclosing: ?Files.Decl.Enclo
 
 const Receivers = std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, *const Comptime.RecordOutput);
 
-pub const ReceiverTables = std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index, usize }, struct {
+const ReceiverKey = struct { *const Files.File, Inst.Index, usize };
+pub const ReceiverTables = std.AutoHashMapUnmanaged(ReceiverKey, ReceiverTable);
+pub const DiscoveryTables = std.AutoHashMapUnmanaged(struct { ReceiverKey, usize }, struct {
+    table: ReceiverTable,
+    rows: []const Comptime.Metadata,
+    checked: []const []const u8,
+    reads_output_mode: bool,
+});
+
+const ReceiverTable = struct {
     words: []const Comptime.RecordOutput.Word,
     storage: constant_data.Table,
     reached: Target,
     contains_types: bool,
     observations: Files.Observations,
-});
+
+    const max_field_bytes = 1024 * 1024;
+
+    fn copyBytes(a: ?Allocator, bytes: []const u8, remaining: *usize) ![]const u8 {
+        if (bytes.len > remaining.*) return error.TooLarge;
+        remaining.* -= bytes.len;
+        return if (a) |alloc| try alloc.dupe(u8, bytes) else bytes;
+    }
+
+    // Preflight before spending discovery storage. freezeMetadata already
+    // reduced types to revision identities, but child rows and bytes still
+    // belong to the evaluation. Leave arbitrary precision literals local.
+    fn copyFields(a: ?Allocator, fields: []const Comptime.MetadataField, remaining: *usize) error{ OutOfMemory, TooLarge }![]const Comptime.MetadataField {
+        if (fields.len > remaining.* / @sizeOf(Comptime.MetadataField)) return error.TooLarge;
+        remaining.* -= fields.len * @sizeOf(Comptime.MetadataField);
+        const copy = if (a) |alloc| try alloc.alloc(Comptime.MetadataField, fields.len) else null;
+        for (fields, 0..) |src, i| {
+            var field = src;
+            switch (src) {
+                .record => |r| field.record.fields = try copyFields(a, r.fields, remaining),
+                .string => |str| field.string.bytes = try copyBytes(a, str.bytes, remaining),
+                .optional_bytes => |opt| if (opt) |bytes| {
+                    field.optional_bytes = try copyBytes(a, bytes, remaining);
+                },
+                .enum_literal => |name| field.enum_literal = try copyBytes(a, name, remaining),
+                .optional_type => |opt| if (opt) |child| {
+                    const nested = try copyFields(a, &.{child.*}, remaining);
+                    if (a != null) field.optional_type = &nested[0];
+                },
+                .literal, .literal_attrs => return error.TooLarge,
+                .type_value, .union_type, .optional_record, .nominal, .enum_type, .enumeration, .scalar, .pointer_type, .attrs => {},
+            }
+            if (copy) |dest| dest[i] = field;
+        }
+        return copy orelse fields;
+    }
+};
 
 // Only a complete file initializer with its own graph can outlive a call.
 // Rebind the caller's layout, never a factory or pointer from the old graph.
 fn receiverTable(s: *Sema, root: Files.Decl, value: Inst.Index, ty: *const Program.Record) !*const Comptime.RecordOutput {
     const c = s.evaluation;
-    const key = .{ root.file, value, c.depth };
+    const key: ReceiverKey = .{ root.file, value, c.depth };
+    const base = c.metadata_rows.items.len;
+    const shared = if (s.files.active_selector == null and c.budget.branches.exact == null and c.type_ids.count() == 0 and c.memo.count() == 0)
+        if (s.files.discovery) |*d| d else null
+    else
+        null;
+    // Row indices are embedded in the table bytes. Replay only at the
+    // original offset and only once per evaluation, before local reuse.
+    if (shared) |d| if (c.receiver_tables.count() < 16 and !c.receiver_tables.contains(key)) {
+        if (d.tables.get(.{ key, base })) |hit| reuse: {
+            // A namespace check skipped by the producer must already have
+            // run in this caller too. Never publish new checks on a hit.
+            for (hit.checked) |name| if (!c.checked_namespaces.contains(name)) break :reuse;
+            if (hit.reads_output_mode) s.files.reads_output_mode = true;
+            try c.metadata_rows.appendSlice(c.scratch, hit.rows);
+            try c.receiver_tables.put(c.scratch, key, hit.table);
+        }
+    };
     if (c.receiver_tables.get(key)) |hit| {
         s.files.mergeObservations(hit.observations);
         try s.visit(hit.reached);
@@ -6311,6 +6374,9 @@ fn receiverTable(s: *Sema, root: Files.Decl, value: Inst.Index, ty: *const Progr
     const queries = c.queries.items.len;
     const templates = c.templates.items.len;
     const log = c.log.text.items.len;
+    const contextual = c.receiver_contextual;
+    c.receiver_contextual = false;
+    defer c.receiver_contextual = contextual or c.receiver_contextual;
     const outer = s.files.observations.take();
     defer s.files.mergeObservations(outer);
     const result = try c.evaluate(s, root, value, .{ .record = .{ .ty = ty, .local = false, .static_slices = root.file.program.tag(value) == .block } });
@@ -6328,14 +6394,34 @@ fn receiverTable(s: *Sema, root: Files.Decl, value: Inst.Index, ty: *const Progr
         if (ns.test_scope != null) return out;
         if (ns.name) |name| remaining = std.math.sub(usize, remaining, name.len) catch return out;
     }
-    const a = c.scratch;
-    try c.receiver_tables.put(a, key, .{
+    const rows = c.metadata_rows.items[base..];
+    const save = if (shared) |d| blk: {
+        if (rows.len == 0 or rows.len > 1024 or d.tables.count() >= 16 or c.receiver_contextual or d.tables.contains(.{ key, base }) or
+            c.type_ids.count() != 0 or c.memo.count() != 0 or s.files.observations.error_codes) break :blk null;
+        var it = c.checked_namespaces.keyIterator();
+        while (it.next()) |name| remaining = std.math.sub(usize, remaining, name.len) catch break :blk null;
+        var left: usize = ReceiverTable.max_field_bytes;
+        for (rows) |row| _ = ReceiverTable.copyFields(null, row.fields, &left) catch break :blk null;
+        break :blk d;
+    } else null;
+    const a = if (save) |d| d.arena else c.scratch;
+    const entry: ReceiverTable = .{
         .contains_types = out.contains_types,
         .words = try a.dupe(Comptime.RecordOutput.Word, out.words.items),
         .storage = .{ .alignment = table.alignment, .bytes = try a.dupe(u8, table.bytes), .slots = try a.dupe(constant_data.Table.Slot, table.slots) },
         .reached = try Files.Namespace.saveVisits(a, reached),
         .observations = s.files.observations,
-    });
+    };
+    try c.receiver_tables.put(c.scratch, key, entry);
+    if (save) |d| {
+        const saved = try a.dupe(Comptime.Metadata, rows);
+        var left: usize = ReceiverTable.max_field_bytes;
+        for (saved) |*row| row.fields = try ReceiverTable.copyFields(a, row.fields, &left);
+        const checked = try a.alloc([]const u8, c.checked_namespaces.count());
+        var it = c.checked_namespaces.keyIterator();
+        for (checked) |*name| name.* = try a.dupe(u8, it.next().?.*);
+        try d.tables.put(a, .{ key, base }, .{ .table = entry, .rows = saved, .checked = checked, .reads_output_mode = s.files.reads_output_mode });
+    }
     return out;
 }
 
@@ -103135,6 +103221,7 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
 }
 
 fn probeFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool, open_frame: ?*?Program.ErrorSet) anyerror!?Program.ErrorSet {
+    s.evaluation.receiver_contextual = true;
     var root = s.evaluation;
     var depth: usize = 0;
     while (root.frame_parent) |parent| : (root = parent) {
