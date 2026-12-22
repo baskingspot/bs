@@ -10,6 +10,47 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible pointer result lays out imported factories with optional scalar and factory pointer arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Table = struct { slots: api.Map(u32, ?u8), sinks: api.Map(u32, *api.List(u8)) };
+        \\fn address(comptime T: type, n: usize) error{Bad}!*T {
+        \\    if (n == 0) return error.Bad;
+        \\    return @ptrFromInt(n);
+        \\}
+        \\export fn start() u8 {
+        \\    const ptr = address(Table, 336) catch return 1;
+        \\    return @intCast(@intFromPtr(ptr) / 8);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub fn List(T: type) type { return struct { items: []T }; }
+        \\pub fn Map(K: type, V: type) type { return struct { keys: []K, values: []V }; }
+        },
+    }, "start", 42);
+}
+
+test "fallible pointer result lays out a factory slice of optional records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Handle = struct { n: u32 };
+        \\fn List(T: type) type { return struct { items: []T, capacity: usize }; }
+        \\const Table = struct { slots: List(?Handle) };
+        \\fn address(comptime T: type, n: usize) error{Bad}!*T {
+        \\    if (n == 0) return error.Bad;
+        \\    return @ptrFromInt(n);
+        \\}
+        \\export fn start() u8 {
+        \\    const ptr = address(Table, 336) catch return 1;
+        \\    return @intCast(@intFromPtr(ptr) / 8);
+        \\}
+    , "start", 42);
+}
+
 test "ptrFromInt preserves the reflected slice element with an imported field type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

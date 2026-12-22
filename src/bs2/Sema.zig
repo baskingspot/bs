@@ -9673,7 +9673,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined)
         else switch (ty.elem) {
-            .wide_optional, .comptime_record, .slice_row => return error.UnsupportedSignature,
+            .wide_optional, .optional_record, .comptime_record, .slice_row => return error.UnsupportedSignature,
             .type_value, .slice, .incomplete, .row, .wide_row, .enum_row, .record_row, .packed_row, .vector_row, .vector, .optional_vector, .error_vector, .error_record, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .union_storage => |u| .{ .tagged_field = .{ .ptr = try s.parameter(slot, .qword), .ty = u.tagged orelse return error.UnsupportedSignature, .borrows_local = false } },
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
@@ -53139,6 +53139,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
         switch (elem) {
             .incomplete => unreachable,
             .comptime_record => return error.UnsupportedSignature,
+            .optional_record => |record| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, offset), record, operand, stores),
             .union_storage => |u| {
                 const tagged = u.tagged orelse return error.UnsupportedBody;
                 const local = try s.initVariant(ptr, offset, tagged, operand, stores, depth + 1, .local_snapshot);
@@ -57141,6 +57142,7 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
         },
         .enumeration => |ty| s.loadTag(ptr, 0, ty),
         .vector => |v| s.loadLanes(ptr, try vectorScalar(v), v.len, false),
+        .optional_record => |record| s.loadOptionalRecord(ptr, record),
         .wide_optional => |payload| s.loadOptional(ptr, 0, payload),
         .optional_vector => |v| blk: {
             const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = (try v.layout()).size } } });
@@ -66671,6 +66673,10 @@ const PointerLayout = struct {
             const p = &file.program;
             const ref = try Program.generic.operand(p.zir, i, body[body.len - 1]);
             if (try sliceArgument(p, body, ref)) |slice| return slice;
+            if (ref.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
+                const record = try optionalRecordArgument(body, s, file, scope, idx, reached);
+                return .{ .type_arg = .{ .tuple_optional_record = record } };
+            };
             // A factory alias names a specialization, not just its returned struct declaration.
             if (scope == null and body.len == 2 and body[0].toRef() == ref and p.tag(body[0]) == .decl_val) {
                 if (try s.constantFactoryRecord(file, ref, reached)) |record| {
@@ -66713,6 +66719,17 @@ const PointerLayout = struct {
                 if (kind == .union_decl) break :blk .{ .inline_union = .{ .file = ty.file, .index = inst } };
                 break :blk .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
             };
+        }
+
+        fn optionalRecordArgument(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, idx: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
+            if (body.len < 3 or body[body.len - 2] != idx) return error.UnsupportedSignature;
+            const p = &file.program;
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try SetWalk.path(p, body[0 .. body.len - 2], p.data(idx).un_node.operand, &fields);
+            var origin: Files.Origin = .empty;
+            const actual = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
+            const owner = namespace.structIndex(&actual.file.program.zir, actual.ref) orelse return error.UnsupportedSignature;
+            return try actual.file.program.recordType(owner) orelse try valueRecord(s, actual.container(s.files, owner), reached) orelse error.UnsupportedSignature;
         }
 
         fn sliceArgument(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Program.Argument {
@@ -67727,6 +67744,26 @@ const PointerLayout = struct {
         for (args, 0..) |*arg, pos| {
             const argument = call.argument(p.zir, pos);
             const ref = try Program.generic.operand(p.zir, i, argument[argument.len - 1]);
+            if (try Program.generic.Callback.factoryPointer(&p.zir, argument[0 .. argument.len - 1], ref)) {
+                const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
+                if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;
+                const inner = try bindFactory(s, file, scope, ptr.elem.toIndex().?, reached);
+                if (inner.callback != null) return error.UnsupportedSignature;
+                const ty = try BoundFactory.elementType(inner.argument, s, file, scope, ptr.elem.toIndex().?, reached);
+                const owner = &inner.file.program.zir.instructions.items(.data)[@backingInt(inner.owner)];
+                const child = try s.files.factoryPointee(s.evaluation.symbols, owner, ty);
+                const instance = try inner.specialize(s, try NamedParams.pointeeArgument(s, ty, reached));
+                const enclosing = try s.symbols.create(Program.Enclosing);
+                enclosing.* = try s.factoryScope(inner.file, instance);
+                arg.* = .{ .type_arg = .{ .single_pointer = .{
+                    .child = .{ .factory = .{ .identity = child.incomplete.?, .scope = enclosing } },
+                    .writable = ptr.passing == .writable,
+                    .optional = false,
+                    .is_volatile = false,
+                    .alignment = null,
+                } } };
+                continue;
+            }
             if (try BoundFactory.sliceArgument(p, argument, ref)) |slice| {
                 if (args.len == 1) {
                     const info = try typeFactoryInfo(s, callee, target.index);
@@ -67753,13 +67790,13 @@ const PointerLayout = struct {
                 continue;
             }
             if (ref.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
-                if ((destination == null and output != .local) or argument.len < 3 or argument[argument.len - 2] != idx) return error.UnsupportedSignature;
-                const child = p.data(idx).un_node.operand;
-                const child_path = try SetWalk.path(p, argument[0 .. argument.len - 2], child, &fields);
-                const actual = try s.files.memberType(s.arena, file, scope, child_path, reached, &origin);
-                const owner = namespace.structIndex(&actual.file.program.zir, actual.ref) orelse return error.UnsupportedSignature;
+                if (p.data(idx).un_node.operand.toIndex() == null) {
+                    arg.* = .{ .type_arg = .{ .optional = (try p.optionalPayload(ref)).? } };
+                    continue;
+                }
+                if (destination == null and output != .local) return error.UnsupportedSignature;
                 if (resolver.optional_element != null) return error.UnsupportedSignature;
-                const child_record = try actual.file.program.recordType(owner) orelse try valueRecord(s, actual.container(s.files, owner), reached) orelse return error.UnsupportedSignature;
+                const child_record = try BoundFactory.optionalRecordArgument(argument, s, file, scope, idx, reached);
                 resolver.optional_element = pos;
                 arg.* = try resolver.inlineLocal(pos, .{ .optional_record_type = child_record });
                 continue;
@@ -102538,6 +102575,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
                     .pointer => |child| .{ .pointer = child },
                     .empty_tuple => .{ .ref = .empty_tuple_type },
                     .incomplete => |id| if (id == null) .{ .ref = .anyopaque_type } else return error.UnsupportedExpression,
+                    .factory => return error.UnsupportedExpression,
                     .type_value => .{ .ref = .type_type },
                 },
                 .size = .one,

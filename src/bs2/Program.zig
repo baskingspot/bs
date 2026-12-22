@@ -3150,6 +3150,7 @@ pub const Element = union(enum) {
     error_vector: *const ErrorVector,
     error_record: *const ErrorRecord,
     record: *const Record,
+    optional_record: *const Record,
     record_address: *const Record,
     named_address: struct { identity: *const Inst.Data, writable: bool },
     optional_record_address: *const Record,
@@ -3394,6 +3395,7 @@ pub const Element = union(enum) {
             const y = b.error_record;
             return x.payload.same(y.payload) and x.errors.members.len == y.errors.members.len and x.errors.missing(y.errors) == null;
         }
+        if (a == .optional_record and b == .optional_record) return a.optional_record.sameType(b.optional_record);
         if (a == .optional_record_address and b == .optional_record_address) return a.optional_record_address.sameType(b.optional_record_address);
         if (a == .error_vector and b == .error_vector) {
             const x = a.error_vector;
@@ -3454,6 +3456,7 @@ pub const Element = union(enum) {
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .error_vector) return e.error_vector.storage.layout;
         if (e == .error_record) return e.error_record.storage.layout;
+        if (e == .optional_record) return e.optional_record.layout.withPresence(true) catch unreachable;
         if (e == .wide_optional) return e.wide_optional.optionalLayout() catch unreachable;
         if (e == .optional_vector) {
             const payload = e.optional_vector.layout() catch unreachable;
@@ -5599,7 +5602,7 @@ pub const TypeValue = union(enum) {
     const SinglePointer = struct {
         // An incomplete identity alone cannot name a factory specialization.
         // Keep the declaring file and instruction for frozen pointer arguments.
-        child: union(enum) { scalar: Scalar, vector: Vector.Numeric, array: ArrayType, empty_tuple, type_value, pointer: pointer.Info, address: Element.Address, incomplete: ?*const Inst.Data, declared: StructFields.Declaration },
+        child: union(enum) { scalar: Scalar, vector: Vector.Numeric, array: ArrayType, empty_tuple, type_value, pointer: pointer.Info, address: Element.Address, incomplete: ?*const Inst.Data, declared: StructFields.Declaration, factory: struct { identity: *const Inst.Data, scope: *const Enclosing } },
         writable: bool,
         is_volatile: bool,
         allow_zero: bool = false,
@@ -5631,6 +5634,7 @@ pub const TypeValue = union(enum) {
                 .scalar => |s| .fromScalar(s, passing, ptr.optional),
                 .declared => |d| .{ .child = null, .identity = &d.file.program.zir.instructions.items(.data)[@backingInt(d.inst)], .passing = passing, .optional = ptr.optional },
                 .incomplete => |id| .{ .child = null, .identity = id, .passing = passing, .optional = ptr.optional },
+                .factory => |f| .{ .child = null, .identity = f.identity, .passing = passing, .optional = ptr.optional },
                 else => error.UnsupportedSignature,
             };
         }
@@ -7332,6 +7336,8 @@ pub const Factory = struct {
             }
         }
         if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
+            if (arg == .type_arg and arg.type_arg == .tuple_optional_record)
+                return .{ .slice = .{ .elem = .{ .optional_record = arg.type_arg.tuple_optional_record }, .passing = ptr.passing } };
             if (arg == .explicit_error_record) return .{ .slice = .{ .elem = .{ .error_record = arg.explicit_error_record.elem }, .passing = ptr.passing } };
             if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum)
                 return .{ .slice = .{ .elem = try capturedElement(arg), .passing = ptr.passing } };
@@ -7374,7 +7380,7 @@ pub const Factory = struct {
         if (ty == .single_pointer and !ptr.passing.terminated()) {
             const a = ty.single_pointer;
             const address = try a.addressElement();
-            if (!a.optional and (a.child == .incomplete or a.child == .declared)) {
+            if (!a.optional and (a.child == .incomplete or a.child == .declared or a.child == .factory)) {
                 if (address.identity) |id| return .{ .slice = .{ .elem = .{ .named_address = .{ .identity = id, .writable = a.writable } }, .passing = ptr.passing } };
             }
             return .{ .slice = .{ .elem = .{ .address = address }, .passing = ptr.passing } };
@@ -7545,6 +7551,7 @@ pub const Factory = struct {
                 if (arg == .type_arg and arg.type_arg == .single_pointer and field.ty == body[0].toRef()) {
                     const ptr = arg.type_arg.single_pointer;
                     if (ptr.child == .incomplete and (ptr.optional or ptr.child.incomplete != null)) return .layout_only;
+                    if (ptr.child == .factory) return .layout_only;
                     if (ptr.child == .scalar and field.default_body == null) {
                         if (try ptr.optionalSingle()) |ty| return .{ .optional_single = ty };
                         const addr = try ptr.address();

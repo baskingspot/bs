@@ -695,7 +695,11 @@ pub const Decl = struct {
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .enum_row, .packed_pointer => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .enum_row, .packed_pointer => return error.UnsupportedSignature,
+            .tuple_optional_record => |r| {
+                if (!r.fileOwned() or r.reified != null) return error.UnsupportedSignature;
+                try writer.print("?R{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });
+            },
             .record_array => |a| try writer.print("AR{d}:{d}:{s}:{d};", .{ a.len, a.file.len, a.file, @backingInt(a.inst) }),
             .optional_schema => |schema| {
                 const zir = &schema.file.program.zir;
@@ -735,6 +739,7 @@ pub const Decl = struct {
                     .address => |a| try writeAddress(writer, a),
                     .empty_tuple => try writer.writeAll("()"),
                     .declared => |d| try writer.print("D{d}:{s}:{d};", .{ d.file.path.len, d.file.path, @backingInt(d.inst) }),
+                    .factory => |f| try writer.print("F{d}:{s};", .{ f.scope.prefix.len, f.scope.prefix }),
                     .incomplete => |identity| if (identity == null) try writer.writeAll("anyopaque") else return error.UnsupportedSignature,
                     .type_value => try writer.writeAll("type"),
                 }
