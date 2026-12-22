@@ -317,3 +317,16 @@ test "generated optional records keep pointers to nullable array elements" {
     try regression(.context, 4);
     try regression(.context, 15);
 }
+
+test "generated conditional records fill defaults on either edge" {
+    try regression(.options, 0);
+    try regression(.options, 2);
+    try regression(.options, 7);
+}
+
+test "generated task slots preserve adjacent tags through payload writes" {
+    try regression(.tasks, 0);
+    try regression(.tasks, 4);
+    try regression(.tasks, 15);
+    try regression(.tasks, 31);
+}

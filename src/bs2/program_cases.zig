@@ -68,6 +68,8 @@ pub const Family = enum {
     slots,
     replace,
     context,
+    tasks,
+    options,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -124,6 +126,8 @@ pub const Family = enum {
             .slots => Slots,
             .replace => Replace,
             .context => Context,
+            .tasks => Tasks,
+            .options => OptionsPair,
         };
     }
 
@@ -1827,6 +1831,68 @@ const Context = packed struct(u4) {
         try w.writeAll(if (r.global) "    step();\n    step();\n    ctx = null;\n    step();\n" else "    step(ctx);\n    step(ctx);\n    step(null);\n");
         if (r.array) try w.writeAll("    if (a[0] != 7 or a[2] != 11) return 1;\n");
         try w.print("    return @intCast({s}.?);\n}}\n", .{slot});
+        return single(a, &source, 42);
+    }
+};
+
+// zwasm reuses task slots. The outer tag, inner result and adjacent slots
+// must survive a write through a pointer to the unwrapped task.
+const Tasks = packed struct(u5) {
+    table: bool,
+    result: bool,
+    pointer: bool,
+    recycle: bool,
+    narrow: bool,
+
+    fn render(r: Tasks, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const Task = struct {{ cb: {s}, set: u8 = 0, {s} }};\n", .{
+            if (r.narrow) "u8" else "u32", if (r.result) "result: ?u32 = null," else "",
+        });
+        if (r.table) try w.writeAll("const Table = struct { items: []?Task };\n");
+        const param = if (r.table) "t: *Table" else "items: []?Task";
+        const items = if (r.table) "t.items" else "items";
+        try w.print("fn put({s}, i: u32, v: Task) void {{ {s}[i] = v; }}\n", .{ param, items });
+        if (r.pointer) try w.print("fn get({s}, i: u32) *Task {{ return &{s}[i].?; }}\n", .{ param, items });
+        if (r.recycle) try w.print("fn clear({s}, i: u32) void {{ {s}[i] = null; }}\n", .{ param, items });
+        try w.writeAll("pub fn main() u8 {\n    var slots: [3]?Task = .{ null, null, null };\n");
+        if (r.table) try w.writeAll("    var t: Table = .{ .items = &slots };\n");
+        const arg = if (r.table) "&t" else "&slots";
+        try w.print("    put({s}, 2, .{{ .cb = 9, .set = 7 }});\n", .{arg});
+        if (r.recycle) try w.print("    put({0s}, 1, .{{ .cb = 1, .set = 8 }});\n    clear({0s}, 1);\n    if (slots[1] != null) return 1;\n", .{arg});
+        try w.print("    put({s}, 1, .{{ .cb = 20, {s} }});\n", .{ arg, if (r.result) ".result = 5," else "" });
+        try w.print("    {s}.cb += 17;\n", .{if (r.pointer) try a.print("get({s}, 1)", .{arg}) else "slots[1].?"});
+        try w.writeAll("    if (slots[0] != null or slots[2].?.cb != 9 or slots[2].?.set != 7) return 2;\n    if (slots[1].?.set != 0) return 3;\n");
+        if (r.result) try w.writeAll("    if (slots[2].?.result != null or slots[1].?.result != 5) return 4;\n");
+        try w.writeAll("    return @intCast(slots[1].?.cb + 5);\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// revo chooses a typed options literal or its defaults at runtime. Read
+// both edges so compiling just the first literal cannot pass.
+const OptionsPair = packed struct(u4) {
+    optional: bool,
+    named: bool,
+    reverse: bool,
+    explicit: bool,
+
+    fn render(r: OptionsPair, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const Opts = struct {{ scope: bool = false, name: {s}, level: u8 = 40 }};\n", .{if (r.optional) "?[]const u8 = null" else "[]const u8 = \"\""});
+        const ty = if (r.named) "Opts" else ".";
+        const set = try a.print("{s}{{ .scope = true, .name = \"xy\" }}", .{ty});
+        const empty = try a.print("{s}{{{s}}}", .{ ty, if (r.explicit) " .level = 40 " else "" });
+        try w.print("fn pick(c: bool) u8 {{\n    const opts: Opts = if ({s}c) {s} else {s};\n", .{
+            if (r.reverse) "!" else "", if (r.reverse) empty else set, if (r.reverse) set else empty,
+        });
+        try w.writeAll("    if (opts.scope != c) return 0;\n");
+        if (r.optional) {
+            try w.writeAll("    if (c) return @intCast(opts.name.?.len + opts.level);\n    return if (opts.name == null) opts.level else 1;\n");
+        } else try w.writeAll("    return @intCast(opts.name.len + opts.level);\n");
+        try w.writeAll("}\npub fn main() u8 {\n    if (pick(false) != 40) return 2;\n    return pick(true);\n}\n");
         return single(a, &source, 42);
     }
 };

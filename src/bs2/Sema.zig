@@ -14413,6 +14413,10 @@ const LayoutQuery = struct {
                 if (child.toIndex()) |idx| if (p.tag(idx) == .field_ptr_load or p.tag(idx) == .decl_val) {
                     if (try q.unionElement(child)) |elem| if (elem.union_storage.tagged != null)
                         return .{ .optional_tagged = elem.union_storage };
+                    if (q.sema.recordElement(child) catch |err| switch (err) {
+                        error.UnsupportedSignature, error.ExpectedName => null,
+                        else => return err,
+                    }) |elem| if (elem == .record) return .{ .optional_record = elem.record };
                     const ty = try q.resolveType(child, 0);
                     return Program.optionalStorageElement(try .fromScalar(try ty.scalar()));
                 };
@@ -30002,6 +30006,7 @@ pub const NamedParams = struct {
     pub fn mutableSliceElement(params: *NamedParams, ref: Inst.Ref) !Program.Element {
         const s = params.sema;
         const p = &params.file.program;
+        if (try p.optionalName(ref)) |child| return params.optionalSliceElement(child);
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, ref, null, &fields);
         if (params.enclosing) |scope| if (scope.source == null and scope.factory == null and p.tag(scope.owner) == .extended) {
@@ -30065,15 +30070,17 @@ pub const NamedParams = struct {
         return .{ .enumeration = ty };
     }
 
+    fn optionalSliceElement(params: *NamedParams, child: Inst.Ref) !Program.Element {
+        const ty = try params.signatureType(child);
+        if (ty == .record) return .{ .optional_record = ty.record };
+        if (ty == .file_record) return .{ .optional_record = try params.fileRecord(child, .value) orelse return error.UnsupportedSignature };
+        if (ty != .union_type or ty.union_type.kind != .tagged) return error.UnsupportedSignature;
+        return params.sema.optionalTaggedElement(ty.union_type);
+    }
+
     pub fn namedSliceParameter(params: *NamedParams, index: usize, ref: Inst.Ref) !Program.Element {
         const p = &params.file.program;
-        if (try p.optionalName(ref)) |child| {
-            const ty = try params.signatureType(child);
-            if (ty == .record) return .{ .optional_record = ty.record };
-            if (ty == .file_record) return .{ .optional_record = try params.fileRecord(child, .value) orelse return error.UnsupportedSignature };
-            if (ty != .union_type or ty.union_type.kind != .tagged) return error.UnsupportedSignature;
-            return params.sema.optionalTaggedElement(ty.union_type);
-        }
+        if (try p.optionalName(ref)) |child| return params.optionalSliceElement(child);
         if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot| if (params.enclosing) |scope| {
             const captures = namespace.captures(&p.zir, scope.owner);
             if (slot >= captures.len) return error.UnsupportedCapture;
@@ -66348,6 +66355,12 @@ fn recordInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast
         if (p.tag(rhs) == .@"try") {
             if (p.tree.nodeTag(node) != .@"try") return error.UnsupportedExpression;
             if (try s.lowerTry(node, rhs, s.body_result, .{ .nested = depth })) return error.UnsupportedBody;
+        } else if (p.tag(rhs) == .struct_init_empty_result) {
+            // `.{}` stores one value, with every field from its default.
+            var none: aggregate.Stores = .empty;
+            const value = try s.typedAggregate(ty, store.rhs, &none) orelse return error.TypeMismatch;
+            if (value != .record or !record.sameType(value.record.ty)) return error.TypeMismatch;
+            return value.record;
         } else if (p.tag(rhs) != .optional_payload_unsafe and !error_flow.isCall(p.tag(rhs)) and !s.locals.contains(store.rhs)) return error.UnsupportedExpression;
         return s.recordOperand(store.rhs, record, depth);
     }
@@ -118266,7 +118279,7 @@ fn inferBreak(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) !L
     if (breakCast(p, source)) |cast| record: {
         const operand = cast.operand.toIndex() orelse break :record;
         const dest = (try p.typeOperand(cast.dest_type)).toIndex() orelse break :record;
-        if (!error_flow.isCall(p.tag(operand)) and p.tag(operand) != .struct_init) break :record;
+        if (!error_flow.isCall(p.tag(operand)) and p.tag(operand) != .struct_init and p.tag(operand) != .struct_init_empty) break :record;
         if (p.tag(dest) != .decl_val and p.tag(dest) != .field_ptr_load) break :record;
         if (p.tag(dest) == .field_ptr_load) if (try s.fileFactoryRecord(dest.toRef())) |ty|
             return .{ .record = try s.recordOperand(cast.operand, ty, depth + 1) };
