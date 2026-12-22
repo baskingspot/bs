@@ -41423,6 +41423,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     if (ty.toIndex()) |i| if (isTupleDecl(owner, i)) return try slot.field(s, name, base);
                 }
             }
+            if (obj == .tagged_slot) return try s.readVariant(inst, obj.tagged_slot.view(), name);
             if (obj == .tagged_field or obj == .union_value or obj == .union_slot) return try s.readVariant(inst, obj, name);
             if (obj == .incomplete_pointer) {
                 const ptr = obj.incomplete_pointer;
@@ -46609,6 +46610,10 @@ const TaggedSlot = struct {
     ptr: ir.Ref,
     ty: *const Program.Record.Tagged,
 
+    fn view(slot: TaggedSlot) Local {
+        return .{ .tagged_field = .{ .ptr = slot.ptr, .ty = slot.ty, .writable = true, .borrows_local = true } };
+    }
+
     fn load(slot: TaggedSlot, s: *Sema) !Local {
         // A later iteration may have installed a borrow from this frame.
         return s.snapshotVariant(slot.ptr, 0, slot.ty, true);
@@ -46617,7 +46622,7 @@ const TaggedSlot = struct {
     fn store(slot: TaggedSlot, s: *Sema, rhs: Inst.Ref, components: ?*aggregate.Stores) !void {
         // A replacement can read the old payload or fail before committing.
         const tmp = try s.stackSpace(slot.ty.layout);
-        _ = try s.initVariant(tmp, 0, slot.ty, rhs, components, 0, null);
+        _ = try s.initVariant(tmp, 0, slot.ty, rhs, components, 0, .local_snapshot);
         try s.copyVariant(slot.ptr, tmp, slot.ty.layout);
     }
 };
@@ -69577,7 +69582,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             if (resolved == .slice or (root == .incomplete_pointer and (resolved == .record or optionalSentinelBytes(resolved))))
                 return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = resolved };
         }
-        if (root != .record and f.ty != .scalar and f.ty != .many) {
+        if (root != .record and root != .tagged_slot and f.ty != .scalar and f.ty != .many) {
             if (root != .incomplete_pointer) return error.UnsupportedUnionType;
             if (!intermediate and f.ty == .optional_storage) {
                 const member = try PointerLayout.recordMember(s, ty, index);
@@ -69588,6 +69593,13 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
         const projected = try FieldTarget.member(s, .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = f.ty }, index, intermediate);
         return projected;
     };
+    if (obj == .tagged_slot and intermediate) {
+        const slot = obj.tagged_slot;
+        const index = try s.activeVariant(slot.view(), name);
+        const ty = try s.variantType(slot.ty, index);
+        if (ty != .record) return error.UnsupportedUnionType;
+        return .{ .base = base, .ptr = slot.ptr, .offset = slot.ty.payloadOffset(), .record = null, .ty = ty };
+    }
     if (obj == .union_slot or obj == .union_value) {
         const slot = if (obj == .union_slot) obj.union_slot else try obj.union_value.fieldAddress(s, ref.toIndex().?, name) orelse return error.TypeMismatch;
         if (!slot.writable) return error.TypeMismatch;
@@ -104636,7 +104648,14 @@ fn variantType(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) !Pr
             return .{ .record = record };
         };
         const qualified = file.program.tag(i) == .field_ptr_load;
-        if (qualified and tagged.factory != null and v.layout_only != null) return error.UnsupportedBody;
+        if (qualified and tagged.factory != null and v.layout_only != null) {
+            // Resolve the selected record without rebuilding the other arms,
+            // which may depend on the factory's captured types.
+            var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+            const record = try params.fileRecord(v.ty, .value) orelse return error.UnsupportedBody;
+            if (!std.meta.eql(record.layout, v.layout_only.?)) return error.UnsupportedUnionLayout;
+            return .{ .record = record };
+        }
         const named = switch (file.program.tag(i)) {
             .decl_val, .call, .field_call => v.layout_only != null,
             else => false,

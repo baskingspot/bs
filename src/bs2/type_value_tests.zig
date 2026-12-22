@@ -11,6 +11,55 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested field access uses the active record in a mutable factory union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Types = struct { pub const Reader = struct { pos: u8, limit: ?u8 }; };
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        x: T, none,
+        \\        const State = union(enum) { item: T, params: Types.Reader, unknown };
+        \\        fn read(n: u8) u8 {
+        \\            var state: State = .unknown;
+        \\            const initial: Types.Reader = .{ .pos = 1, .limit = n };
+        \\            state = .{ .params = initial };
+        \\            if (state.params.limit.? != 40) return 1;
+        \\            state.params.limit = null;
+        \\            if (state.params.limit != null) return 1;
+        \\            return initial.limit.? + 2;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Message(u8).read(40); }
+    , "start", 42);
+}
+
+test "a factory union snapshots a qualified record with an indirect field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Types = struct { pub const Reader = struct { pos: u8, limit: *const u8 }; };
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        x: T, none,
+        \\        const State = union(enum) { item: T, params: Types.Reader, unknown };
+        \\        fn read(n: u8) u8 {
+        \\            var state: State = .unknown;
+        \\            const initial: Types.Reader = .{ .pos = 1, .limit = &n };
+        \\            state = .{ .params = initial };
+        \\            var reader = state.params;
+        \\            reader.pos += 1;
+        \\            const saved = state.params;
+        \\            if (saved.pos != 1) return 1;
+        \\            return reader.pos + reader.limit.*;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Message(u8).read(40); }
+    , "start", 42);
+}
+
 test "factory field accepts a block reified record argument" {
     var s = Session.init(gpa);
     defer s.deinit();
