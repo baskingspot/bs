@@ -2060,7 +2060,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         var empty_slice_default = false;
         if (context != null and f.default_body != null and ((ty == .record_pointer and ty.record_pointer.optional) or
             (ty == .slice and ty.slice.optional) or (ty == .sentinel_slice and ty.sentinel_slice.optional) or
-            ty == .optional or ty == .optional_record or ty == .optional_storage or ty == .optional_anyerror))
+            ty == .optional or ty == .optional_tag or ty == .optional_record or ty == .optional_storage or ty == .optional_anyerror))
         {
             const body = f.default_body.?;
             if (body.len != 1 or try p.result(body) != .null_value) return null;
@@ -7705,11 +7705,21 @@ pub const Factory = struct {
                 const arg = try f.capture(p, slot);
                 if (try Factory.resultRecord(arg, resolver)) |record| return .{ .optional_record = record };
                 if (arg == .inline_enum and arg.inline_enum.tag == zero_bit) return .{ .optional = .{ .zero_enum = arg.inline_enum } };
+                if (arg == .inline_enum) return .{ .optional_tag = (try capturedEnumField(arg.inline_enum)).tag };
             }
             const child = try f.capturedArgument(p, body[0]);
+            if (child == .const_slice_table and child.const_slice_table == .nested) {
+                const elem: Element = .{ .slice = .{ .child = .{ .integer = child.const_slice_table.nested }, .writable = false, .optional = false } };
+                return .{ .slice = .{ .elem = elem, .writable = false, .optional = true } };
+            }
             if (child.is(.void_type)) return .{ .optional = .void_value };
             if (child.is(.noreturn_type)) return .{ .optional = .never };
             if (child.is(.bool_type)) return .{ .optional = .boolean };
+            if (child == .optional_many and child.optional_many.size == .slice and !child.optional_many.attrs.allow_zero) {
+                // The inner optional uses a null pointer, so the outer one needs a tag.
+                const payload: Layout = .{ .size = 16, .alignment = 8 };
+                return .{ .optional_storage = .{ .layout = try payload.withPresence(true), .presence = payload.size, .has_slice = true } };
+            }
             if (child == .pointer and child.pointer.size == .slice) {
                 const ptr = child.pointer;
                 if (ptr.attrs.is_volatile or ptr.attrs.allow_zero or ptr.sentinel != null) return error.UnsupportedSignature;

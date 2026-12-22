@@ -4664,6 +4664,29 @@ test "a list field forwards nullable pointers without requiring the pointee layo
     , "start", 43);
 }
 
+test "an inferred constructor initializes a specialized field before its arguments expire" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Pool = struct { pair: lib.Pair(u32, u8), tag: u8 };
+        \\export fn start() u8 {
+        \\    const p: Pool = .{ .pair = .init(32), .tag = 1 };
+        \\    return @intCast(p.pair.a + p.pair.b);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Pair(A: type, B: type) type {
+        \\    return struct {
+        \\        a: A, b: B,
+        \\        pub fn init(n: A) @This() { return .{ .a = n, .b = 11 }; }
+        \\    };
+        \\}
+        },
+    }, "start", 43);
+}
+
 test "forwarded factory fields bind the caller's recursive pointer and the wrapper's fixed arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

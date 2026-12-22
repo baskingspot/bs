@@ -113,6 +113,7 @@ pub const MetadataField = union(enum) {
     optional_type: ?*const MetadataField,
     optional_bytes: ?[]const u8,
     enum_literal: []const u8,
+    enum_type: Program.StructFields.Declaration,
     enumeration: struct { site: Program.StructFields.Declaration, bits: u64 },
     literal: Number,
     scalar: struct { ty: Program.Scalar, bits: u64 },
@@ -534,6 +535,14 @@ pub const RecordOutput = struct {
                 try out.words.append(arena, .scalar(offset, .word, status));
                 continue;
             }
+            if (graph.record_argument and ty == .optional_storage) if (ty.optional_storage.presence) |offset| {
+                // An absent payload has no initialized bytes or pointers to freeze.
+                const presence = base + offset;
+                if (try mem.load(address + presence, 1) == 0) {
+                    try out.words.append(arena, .scalar(presence, .byte, 0));
+                    continue;
+                }
+            };
             if (graph.outputs.result == .records and ty == .optional_storage)
                 ty = .{ .optional_record = try parent.comptimeOptionalRecord(record, field_index) };
             if (graph.outputs.result == .records and ty == .optional_record) {
@@ -690,7 +699,7 @@ pub const RecordOutput = struct {
             if (ty == .slice) {
                 // A canonical empty slice owns no storage. Never freeze an
                 // arbitrary zero-length view's interpreter address as bits.
-                if (graph.record_argument and !sentinel and ty.slice.alignment == null and !ty.slice.optional and
+                if (graph.record_argument and !sentinel and ty.slice.alignment == null and
                     try mem.load(address + base + 8, 8) == 0 and try mem.load(address + base, 8) == Sema.zeroSizeAddress(ty.slice.elem.layout().alignment))
                 {
                     try out.words.append(arena, .scalar(base, .qword, Sema.zeroSizeAddress(ty.slice.elem.layout().alignment)));

@@ -28403,6 +28403,97 @@ test "an optional erased pointer takes an aligned payload address" {
     , "start", 42);
 }
 
+test "absent nested slice options keep the address of an inner null distinct from null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime T: type, comptime opts: struct { x: ?T = null }) u8 {
+        \\    const p: ?*const anyopaque = if (opts.x) |_| @compileError("present") else &@as(T, null);
+        \\    return if (p != null) 42 else 1;
+        \\}
+        \\export fn start() u8 { return pick(?[]const u8, .{}); }
+    , "start", 42);
+}
+
+test "an inferred file constant preserves metadata returned by a call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("metadata.zig");
+        \\export fn start() u8 { const item = api.item; return if (item.name == .bar) 42 else 1; }
+        },
+        .{ .path = "metadata.zig", .bytes =
+        \\const Item = struct { name: @EnumLiteral() };
+        \\fn make() Item { return .{ .name = .bar }; }
+        \\pub const item = make();
+        },
+    }, "start", 42);
+}
+
+test "computed return types receive declared comptime records with value fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Config = struct { T: type, n: u8 };
+        \\fn Result(comptime c: Config) type { return if (c.n == 2) c.T else u16; }
+        \\fn make(comptime c: Config, n: u8) Result(c) { return n + c.n; }
+        \\export fn start() u8 { return make(.{ .T = u8, .n = 2 }, 40); }
+    , "start", 42);
+}
+
+test "concatenating comptime record slices preserves row order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { T: type, n: u8 };
+        \\const Config = struct { T: type, a: []const Row, b: []const Row };
+        \\fn read(comptime c: Config) u8 {
+        \\    const rows = c.a ++ c.b;
+        \\    return rows[0].n * 10 + rows[1].n;
+        \\}
+        \\export fn start() u8 { return read(.{ .T = u8, .a = &.{.{ .T = u8, .n = 4 }}, .b = &.{.{ .T = u16, .n = 2 }} }); }
+    , "start", 42);
+}
+
+test "a wrapper forwards an imported comptime record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("vendor.zig");
+        \\fn make(comptime n: u8) api.Row { return api.Row.init(n); }
+        \\export fn start() u8 { return make(42).n; }
+        },
+        .{ .path = "vendor.zig", .bytes =
+        \\pub const Row = struct {
+        \\    T: type, n: u8,
+        \\    pub fn init(comptime n: u8) Row { return .{ .T = u8, .n = n }; }
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "metadata preserves enum identity and distinguishes empty slice tables from null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { low, high };
+        \\const Row = struct { T: type, n: u8 };
+        \\fn pick(comptime T: type, comptime opts: struct { x: ?T = null }) Row {
+        \\    const ptr: ?*const anyopaque = if (opts.x) |v| @ptrCast(@alignCast(&v)) else null;
+        \\    return .{ .T = T, .n = if (ptr != null) 21 else 0 };
+        \\}
+        \\const Config = struct { items: []const Row, T: type };
+        \\const config: Config = .{ .T = u8, .items = &.{ pick(Mode, .{ .x = .high }), pick([]const []const u8, .{ .x = &.{} }), pick([]const []const u8, .{}) } };
+        \\fn read(comptime c: Config) u8 {
+        \\    if (c.items[0].T != Mode or c.items[2].n != 0) return 1;
+        \\    return c.items[0].n + c.items[1].n;
+        \\}
+        \\export fn start() u8 { return read(config); }
+    , "start", 42);
+}
+
 test "a target switch selects a named slice of comptime rows with defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -28435,6 +28526,35 @@ test "folded rows preserve enum and optional projections" {
         \\    return if (row.mode == .low) row.short orelse 1 else 2;
         \\}
     , "start", 42);
+}
+
+test "@Struct reads erased scalar and string defaults copied through an attribute array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\const Row = struct { T: type, attrs: std.lang.Type.Struct.FieldAttributes };
+        \\fn make(comptime T: type, comptime opts: struct { x: ?T = null }) Row {
+        \\    const ptr: ?*const anyopaque = if (opts.x) |v| @ptrCast(@alignCast(&v)) else null;
+        \\    return .{ .T = T, .attrs = .{ .default_value_ptr = ptr } };
+        \\}
+        \\const C = struct { T: type, items: []const Row };
+        \\fn Build(comptime c: C) type {
+        \\    var attrs: [2]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    inline for (c.items, 0..) |r, i| attrs[i] = .{ .default_value_ptr = r.attrs.default_value_ptr };
+        \\    return @Struct(.auto, null, &.{"count", "label"}, &.{u8, []const u8}, &attrs);
+        \\}
+        \\const cfg: C = .{ .T = u8, .items = &.{make(u8, .{ .x = 40 }), make([]const u8, .{ .x = "a\x02" })} };
+        \\export fn start() u8 { const Values = Build(cfg); return (Values{}).count + (Values{}).label[1]; }
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    }, "start", 42);
 }
 
 test "field attribute literals retain erased defaults across comptime calls" {
