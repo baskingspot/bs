@@ -8,6 +8,19 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "runtime membership predicates expand across label edits but respect noinline" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "3...7", "4...6", "4...6" }, .{ "", "", "noinline " }, .{ 6, 0, 0 }) |range, modifier, expected| {
+        const source = modifier ++ "fn member(x: u8) bool { return switch (x) { " ++ range ++ " => true, else => false }; }\n" ++
+            \\fn bit(x: u8) u8 { return @intFromBool(member(x)); }
+            \\export fn start() u8 { return bit(2) | bit(3) << 1 | bit(7) << 2 | bit(8) << 3; }
+        ;
+        try tests.checkSource(&s, source, "start", expected);
+        try testing.expectEqual(modifier.len != 0, s.committed.?.units.contains("root.zig:member"));
+    }
+}
+
 test "anonymous union results select payloads in the declaring method's scope" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

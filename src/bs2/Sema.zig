@@ -94277,6 +94277,36 @@ fn comparisonBody(decl: Files.Decl, sig: *const Program.Signature) ?frontend.Zir
     return if (comparison) info else null;
 }
 
+// A small integer membership test can cost less than the call itself.
+fn predicateBody(p: *const Program, decl: Program.Decl) ?frontend.Zir.FnInfo {
+    const func = (p.result(decl.value_body orelse return null) catch return null).toIndex() orelse return null;
+    if (Program.generic.isNoInline(p.zir, func)) return null;
+    const info = p.zir.getFnInfo(func);
+    const body = info.body;
+    if (body.len != 5 or p.tag(body[0]) != .dbg_stmt or p.tag(body[1]) != .switch_block or
+        p.tag(body[2]) != .dbg_stmt or p.tag(body[3]) != .restore_err_ret_index_fn_entry or
+        p.tag(body[4]) != .ret_node or p.data(body[4]).un_node.operand != body[1].toRef()) return null;
+    const block = p.zir.getSwitchBlock(body[1]);
+    const fallback = block.else_case orelse return null;
+    if (block.main_operand != info.param_body[0].toRef() or block.has_continue or block.has_under or
+        block.prong_infos.len != 1 or block.totalItemsLen() > 4 or switch_cases.hasCapture(block)) return null;
+    const arm = p.zir.bodySlice(block.end, block.prong_infos[0].body_len);
+    for ([_][]const Inst.Index{ arm, fallback.body }) |prong| {
+        if (prong.len != 1) return null;
+        const end = switch_cases.armEnd(p.zir, body[1], prong);
+        if (end != .live or (end.live != .bool_true and end.live != .bool_false)) return null;
+    }
+    // Computed labels can pull arbitrary evaluation into every caller.
+    var offset = block.end + arm.len;
+    for (block.item_infos) |item| {
+        const len = item.bodyLen() orelse return null;
+        const label = p.zir.bodySlice(offset, len);
+        if (len != 1 and (len != 2 or p.tag(label[0]) != .int)) return null;
+        offset += len;
+    }
+    return info;
+}
+
 // A switch from a known tag to literal text costs one string reference in
 // the caller. Sharing a separate function instead ties otherwise independent
 // callers to whichever one first demanded the tag's specialization.
@@ -98693,6 +98723,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     };
     if (args.tail) return s.checkTailResult(i, sig.result);
     const can_expand = decl.decl.linkage == .normal and action != .keep_frame and !std.mem.eql(u8, decl.symbol, s.caller.symbol);
+    if (can_expand and ordinary and expansion == null and spec == null and slots == 1 and s.inline_depth < 4 and
+        sig.count == 1 and sig.result == .scalar and sig.result.scalar == .boolean and sig.passing[0] == .value and
+        sig.scalars[0] == .integer and sig.vector_lens[0] == 0 and s.values.items[frame.inputs[0]].kind != .constant)
+    {
+        expansion = predicateBody(callee, decl.decl);
+    }
     if (can_expand and ordinary and expansion == null and s.inline_depth < 16 and slots == 0 and
         instance.len == 1 and instance[0] == .enum_arg and sig.result == .slice)
     {
