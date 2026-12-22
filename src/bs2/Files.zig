@@ -74,7 +74,7 @@ self_pointees: std.StringHashMapUnmanaged(*const Inst.Data) = .empty,
 discovery: ?struct {
     arena: Allocator,
     type_calls: TypeCalls = .empty,
-    tables: DiscoveryTables = .empty,
+    tables: DiscoveryTables = .{},
     literal_tables: std.AutoHashMapUnmanaged(struct { *const Program, Inst.Index }, []const u8) = .empty,
     missing_module: ?struct { file: *const File, literal: []const u8 } = null,
     frame_errors: std.AutoHashMapUnmanaged(struct { *const File, Ast.Node.Index }, FrameErrors) = .empty,

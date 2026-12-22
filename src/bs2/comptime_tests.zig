@@ -5492,30 +5492,137 @@ test "discovery replays frozen metadata at its original row offset across scratc
     const file = try analysisRoot(&files, a, metadata_reader);
     files.discovery = .{ .arena = a };
     const start = file.declaration(file.program.decls.getIndex("start").?);
-    const cache = &files.discovery.?.tables;
-    for (0..4) |pass| {
+    const cache = &files.discovery.?.tables.entries;
+    for ([_]bool{ false, false, true, true, false }, 0..) |offset, pass| {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         var evaluation = Comptime.init(gpa, scratch.allocator(), a);
-        // Only pass 1 matches both the checked namespaces and row base.
-        if (pass != 2) try evaluation.checked_namespaces.put(evaluation.scratch, "prior", {});
-        if (pass == 3) {
+        // An unrelated check must not prevent reuse.
+        if (pass == 1) try evaluation.checked_namespaces.put(evaluation.scratch, "prior", {});
+        if (offset) {
             var entries = cache.valueIterator();
-            try evaluation.metadata_rows.append(evaluation.scratch, entries.next().?.rows[0]);
+            try evaluation.metadata_rows.append(evaluation.scratch, entries.next().?.items[0].rows[0]);
         }
         files.observations = .{};
         var sema = Sema.init(evaluation.scratch, a, &files, start, &evaluation);
         _ = try sema.analyze(null);
-        try testing.expectEqual(pass == 1, files.observations.error_codes);
+        // A rebuild would return the same rows but miss the marked observation.
+        try testing.expectEqual(pass != 0 and pass != 2, files.observations.error_codes);
         const rows = evaluation.metadata_rows.items;
-        try testing.expectEqual(@as(usize, if (pass == 3) 3 else 2), rows.len);
+        try testing.expectEqual(@as(usize, if (offset) 3 else 2), rows.len);
         try testing.expectEqualStrings("first", rows[rows.len - 1].fields[0].optional_bytes.?);
-        try testing.expectEqual(@as(u32, if (pass == 3) 2 else 1), cache.count());
-        if (pass == 0) {
-            // A rebuild would return the same rows but miss this observation.
+        try testing.expectEqual(1, cache.count());
+        var entries = cache.valueIterator();
+        const list = entries.next().?.items;
+        try testing.expectEqual(@as(usize, if (pass < 2) 1 else 2), list.len);
+        list[list.len - 1].table.observations.error_codes = true;
+    }
+}
+
+test "each revision evaluates a file table once for all of its readers" {
+    const readers =
+        \\fn has(i: usize, x: u8) bool { return t.get(i).? == x; }
+        \\fn unrolled() u8 { comptime var n: u8 = 0; inline for (.{ 0, 1 }) |i| { if (comptime has(i, lo)) n = i; } return n; }
+        \\fn folded() u8 { return if (comptime has(0, hi)) 1 else 0; }
+        \\fn folded2() u8 { return if (comptime has(1, lo)) 1 else 0; }
+        \\fn indexed(i: usize) u8 { return t.get(i).?; }
+        \\fn indexed2(i: usize) u8 { return t.get(i).? - hi; }
+        \\export fn start() u8 { return 37 + folded() + folded2() + unrolled() + indexed(1) - lo + indexed2(0) + 2; }
+    ;
+    const table = type_table ++ "const t: Table(u8) = .make(.{ .{lo}, .{hi} });";
+    // The second edit changes only a dependency of the table's initializer.
+    const revisions = [_][:0]const u8{
+        table ++ "const lo: u8 = 7; const hi: u8 = 9;" ++ readers,
+        table ++ "const lo: u8 = 7; const hi: u8 = 11;" ++ readers,
+        type_table ++ "const t: Table(u8) = .make(.{ .{hi}, .{lo}, .{lo} });const lo: u8 = 9; const hi: u8 = 9;" ++ readers,
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (revisions) |source| {
+        try tests.checkSource(&s, source, "start", 42);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var files = Files.empty;
+        defer files.releaseExcept(gpa, &.empty);
+        const file = try analysisRoot(&files, a, source);
+        files.discovery = .{ .arena = a };
+        for ([_][]const u8{ "folded", "folded2", "unrolled", "indexed", "indexed2" }, 0..) |name, i| {
+            // Mark the saved observation: only a reader that reused it sees it.
+            const seen = try observeFunction(&files, a, file, name);
+            try testing.expectEqual(i != 0, seen.error_codes);
+            const cache = &files.discovery.?.tables.entries;
+            try testing.expectEqual(1, cache.count());
             var entries = cache.valueIterator();
-            entries.next().?.table.observations.error_codes = true;
+            const list = entries.next().?.items;
+            try testing.expectEqual(1, list.len);
+            list[0].table.observations.error_codes = true;
         }
+    }
+}
+
+test "a reused table replays the namespace checks it made and requires those it skipped" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try analysisRoot(&files, a,
+        \\fn Checked(comptime T: type) type {
+        \\    return struct {
+        \\        comptime { if (@sizeOf(T) != 2) @compileError("size"); }
+        \\        value: T,
+        \\    };
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        items: [*]const T,
+        \\        inline fn make(comptime rows: anytype) @This() {
+        \\            comptime {
+        \\                const c: Checked(u16) = .{ .value = 9 };
+        \\                var items: [2]T = undefined;
+        \\                items[0] = rows.@"0";
+        \\                items[1] = c.value;
+        \\                const saved = items;
+        \\                return .{ .items = &saved };
+        \\            }
+        \\        }
+        \\        fn get(self: @This(), i: usize) T { return self.items[i]; }
+        \\    };
+        \\}
+        \\const t: Table(u8) = .make(.{3});
+        \\export fn start() u8 { return if (comptime t.get(1) == 9) 42 else 0; }
+    );
+    files.discovery = .{ .arena = a };
+    const start = file.declaration(file.program.decls.getIndex("start").?);
+    var name: []const u8 = "";
+    // Build with the check already made, then without it, then reuse both.
+    for ([_]bool{ true, false, false, true }, 0..) |prior, pass| {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        if (pass == 0) {
+            var probe = Comptime.init(gpa, scratch.allocator(), a);
+            files.discovery.?.tables.remaining = 0;
+            var sema = Sema.init(probe.scratch, a, &files, start, &probe);
+            _ = try sema.analyze(null);
+            // Without an allowance the result stays in this evaluation.
+            try testing.expectEqual(0, files.discovery.?.tables.entries.count());
+            files.discovery.?.tables = .{};
+            try testing.expectEqual(1, probe.checked_namespaces.count());
+            name = try a.dupe(u8, probe.checked_namespaces.keys()[0]);
+        }
+        var evaluation = Comptime.init(gpa, scratch.allocator(), a);
+        if (prior) try evaluation.checked_namespaces.put(evaluation.scratch, name, {});
+        files.observations = .{};
+        var sema = Sema.init(evaluation.scratch, a, &files, start, &evaluation);
+        _ = try sema.analyze(null);
+        try testing.expectEqual(pass >= 2, files.observations.error_codes);
+        try testing.expect(evaluation.checked_namespaces.contains(name));
+        var entries = files.discovery.?.tables.entries.valueIterator();
+        const list = entries.next().?.items;
+        try testing.expectEqual(@min(pass + 1, 2), list.len);
+        list[list.len - 1].table.observations.error_codes = true;
+        if (pass == 1) list[0].table.observations.error_codes = true;
     }
 }
 

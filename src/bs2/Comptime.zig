@@ -174,7 +174,9 @@ queries: std.ArrayList(Files.Decl),
 // Publish selected definitions only after the entire file check succeeds.
 templates: std.ArrayList([]const u8),
 function_exports: ?std.ArrayList(struct { name: []const u8, target: []const u8, weak: bool }) = null,
-checked_namespaces: std.StringHashMapUnmanaged(void),
+checked_namespaces: std.array_hash_map.String(void),
+// Checks not repeated since the last receiver table started evaluating.
+skipped_checks: std.array_hash_map.String(void) = .empty,
 namespace_errors: ?*NamespaceErrors = null,
 // Comptime wrappers and the enclosing lowering compare enum types by pointer.
 reified_enums: Enum.Reification.Map,

@@ -6135,7 +6135,7 @@ fn checkNamespace(s: *Sema, file: *const Files.File, scope: Program.Enclosing) !
     const ctx = s.evaluation;
     var started = false;
     errdefer if (started) {
-        _ = ctx.checked_namespaces.remove(scope.prefix);
+        _ = ctx.checked_namespaces.orderedRemove(scope.prefix);
     };
     for (file.program.zir.typeDecls(scope.owner), 0..) |i, ordinal| {
         const decl = file.program.zir.getDeclaration(i);
@@ -6145,8 +6145,7 @@ fn checkNamespace(s: *Sema, file: *const Files.File, scope: Program.Enclosing) !
         if (!started) {
             // A check can query its own type's layout. Reach each namespace
             // once, leaving recursive by-value fields to layout resolution.
-            if (ctx.checked_namespaces.contains(scope.prefix)) return;
-            ctx.receiver_contextual = true;
+            if (ctx.checked_namespaces.getKey(scope.prefix)) |name| return ctx.skipped_checks.put(ctx.scratch, name, {});
             try ctx.checked_namespaces.put(ctx.scratch, try ctx.scratch.dupe(u8, scope.prefix), {});
             started = true;
         }
@@ -6161,6 +6160,8 @@ fn checkNamespace(s: *Sema, file: *const Files.File, scope: Program.Enclosing) !
                     const saved = s.baseline;
                     defer s.baseline = saved;
                     s.baseline = decl.src_node;
+                    // The export belongs to this unit. A table cannot replay it.
+                    ctx.receiver_contextual = true;
                     try s.exportMember(scope, last);
                     continue;
                 }
@@ -6284,14 +6285,40 @@ fn resolveMethod(s: *Sema, file: *const Files.File, enclosing: ?Files.Decl.Enclo
 
 const Receivers = std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, *const Comptime.RecordOutput);
 
-const ReceiverKey = struct { *const Files.File, Inst.Index, usize };
+const ReceiverKey = struct { *const Files.File, Inst.Index };
 pub const ReceiverTables = std.AutoHashMapUnmanaged(ReceiverKey, ReceiverTable);
-pub const DiscoveryTables = std.AutoHashMapUnmanaged(struct { ReceiverKey, usize }, struct {
-    table: ReceiverTable,
-    rows: []const Comptime.Metadata,
-    checked: []const []const u8,
-    reads_output_mode: bool,
-});
+
+/// Discovery owns these copies and drops them with its revision, so an edit
+/// needs no other invalidation. One allowance bounds all of them: a table
+/// that does not fit is evaluated again by each function that reads it.
+pub const DiscoveryTables = struct {
+    entries: std.AutoHashMapUnmanaged(ReceiverKey, std.ArrayList(Shared)) = .empty,
+    remaining: usize = 4 * 1024 * 1024,
+
+    const Shared = struct {
+        table: ReceiverTable,
+        // Row indices are embedded in the table bytes.
+        base: usize,
+        rows: []const Comptime.Metadata,
+        // Namespace checks the producer skipped because its caller had made
+        // them, and those it made itself, whose effects the table replays.
+        required: []const []const u8,
+        performed: []const []const u8,
+        reads_output_mode: bool,
+
+        fn fits(entry: *const Shared, c: *const Comptime) bool {
+            if (!entry.table.fits(c.depth) or (entry.rows.len != 0 and entry.base != c.metadata_rows.items.len)) return false;
+            for (entry.required) |name| if (!c.checked_namespaces.contains(name)) return false;
+            return true;
+        }
+    };
+
+    fn find(d: *const DiscoveryTables, key: ReceiverKey, c: *const Comptime) ?*const Shared {
+        const list = d.entries.get(key) orelse return null;
+        for (list.items) |*entry| if (entry.fits(c)) return entry;
+        return null;
+    }
+};
 
 const ReceiverTable = struct {
     words: []const Comptime.RecordOutput.Word,
@@ -6299,8 +6326,13 @@ const ReceiverTable = struct {
     reached: Target,
     contains_types: bool,
     observations: Files.Observations,
+    depth: usize,
 
-    const max_field_bytes = 1024 * 1024;
+    // An evaluation that fit under the nesting limit also fits at any
+    // shallower depth. Runtime code can never read type identities.
+    fn fits(table: *const ReceiverTable, depth: usize) bool {
+        return depth <= table.depth and (depth != 0 or !table.contains_types);
+    }
 
     fn copyBytes(a: ?Allocator, bytes: []const u8, remaining: *usize) ![]const u8 {
         if (bytes.len > remaining.*) return error.TooLarge;
@@ -6339,27 +6371,23 @@ const ReceiverTable = struct {
 
 // Only a complete file initializer with its own graph can outlive a call.
 // Rebind the caller's layout, never a factory or pointer from the old graph.
-fn receiverTable(s: *Sema, root: Files.Decl, value: Inst.Index, ty: *const Program.Record) !*const Comptime.RecordOutput {
+fn receiverTable(s: *Sema, root: Files.Decl, value: Inst.Index, request: Comptime.Initializer) !*const Comptime.RecordOutput {
     const c = s.evaluation;
-    const key: ReceiverKey = .{ root.file, value, c.depth };
+    const ty = request.ty.?;
+    const key: ReceiverKey = .{ root.file, value };
     const base = c.metadata_rows.items.len;
-    const shared = if (s.files.active_selector == null and c.budget.branches.exact == null and c.type_ids.count() == 0 and c.memo.count() == 0)
+    const shared = if (s.files.active_selector == null and c.budget.branches.exact == null)
         if (s.files.discovery) |*d| d else null
     else
         null;
-    // Row indices are embedded in the table bytes. Replay only at the
-    // original offset and only once per evaluation, before local reuse.
-    if (shared) |d| if (c.receiver_tables.count() < 16 and !c.receiver_tables.contains(key)) {
-        if (d.tables.get(.{ key, base })) |hit| reuse: {
-            // A namespace check skipped by the producer must already have
-            // run in this caller too. Never publish new checks on a hit.
-            for (hit.checked) |name| if (!c.checked_namespaces.contains(name)) break :reuse;
-            if (hit.reads_output_mode) s.files.reads_output_mode = true;
-            try c.metadata_rows.appendSlice(c.scratch, hit.rows);
-            try c.receiver_tables.put(c.scratch, key, hit.table);
-        }
+    const local = if (c.receiver_tables.getPtr(key)) |hit| hit.fits(c.depth) else false;
+    if (shared) |d| if (!local) if (d.tables.find(key, c)) |hit| {
+        if (hit.reads_output_mode) s.files.reads_output_mode = true;
+        for (hit.performed) |name| try c.checked_namespaces.put(c.scratch, name, {});
+        try c.metadata_rows.appendSlice(c.scratch, hit.rows);
+        try c.receiver_tables.put(c.scratch, key, hit.table);
     };
-    if (c.receiver_tables.get(key)) |hit| {
+    if (c.receiver_tables.get(key)) |hit| if (hit.fits(c.depth)) {
         s.files.mergeObservations(hit.observations);
         try s.visit(hit.reached);
         const out = try s.arena.create(Comptime.RecordOutput);
@@ -6370,41 +6398,50 @@ fn receiverTable(s: *Sema, root: Files.Decl, value: Inst.Index, ty: *const Progr
             .contains_types = hit.contains_types,
         };
         return out;
-    }
+    };
     const start = s.evaluations.items.len;
     const queries = c.queries.items.len;
     const templates = c.templates.items.len;
     const log = c.log.text.items.len;
+    // Earlier calls and type identities can stand in for work whose effects
+    // this evaluation would then not record.
+    const isolated = c.memo.count() == 0 and c.type_ids.count() == 0;
+    const checks = c.checked_namespaces.count();
+    c.skipped_checks.clearRetainingCapacity();
     const contextual = c.receiver_contextual;
     c.receiver_contextual = false;
     defer c.receiver_contextual = contextual or c.receiver_contextual;
+    const output_mode = s.files.reads_output_mode;
+    s.files.reads_output_mode = false;
+    defer s.files.reads_output_mode = output_mode or s.files.reads_output_mode;
     const outer = s.files.observations.take();
     defer s.files.mergeObservations(outer);
-    const result = try c.evaluate(s, root, value, .{ .record = .{ .ty = ty, .local = false, .static_slices = root.file.program.tag(value) == .block } });
+    const result = try c.evaluate(s, root, value, .{ .record = request });
     const out = result.result.record;
     const table = out.storage orelse return out;
     if (out.ty != ty or out.contains_loans or !table.selfContained() or table.symbol != null or table.public != null or
         c.queries.items.len != queries or c.templates.items.len != templates or c.log.text.items.len != log or
-        !s.receiverQuiet() or s.evaluations.items.len != start + 1 or c.receiver_tables.count() >= 16) return out;
+        !s.receiverQuiet() or s.evaluations.items.len != start + 1) return out;
     for (out.words.items) |w| if (w.global != null or w.bytes != null) return out;
     const reached = s.evaluations.items[start].reached;
     // Bound the copied storage and dependency log even for generated inputs.
-    if (out.words.items.len > 128 or table.slots.len > 1024 or table.bytes.len > Comptime.max_values or reached.len > 4096) return out;
-    var remaining: usize = Comptime.max_values;
+    var size = table.bytes.len + reached.len * @sizeOf(Files.Namespace) +
+        out.words.items.len * @sizeOf(Comptime.RecordOutput.Word) + table.slots.len * @sizeOf(constant_data.Table.Slot);
     for (reached) |ns| {
         if (ns.test_scope != null) return out;
-        if (ns.name) |name| remaining = std.math.sub(usize, remaining, name.len) catch return out;
+        if (ns.name) |name| size += name.len;
     }
     const rows = c.metadata_rows.items[base..];
     const save = if (shared) |d| blk: {
-        if (rows.len == 0 or rows.len > 1024 or d.tables.count() >= 16 or c.receiver_contextual or d.tables.contains(.{ key, base }) or
-            c.type_ids.count() != 0 or c.memo.count() != 0 or s.files.observations.error_codes) break :blk null;
-        var it = c.checked_namespaces.keyIterator();
-        while (it.next()) |name| remaining = std.math.sub(usize, remaining, name.len) catch break :blk null;
-        var left: usize = ReceiverTable.max_field_bytes;
+        if (!isolated or c.receiver_contextual or c.type_ids.count() != 0 or s.files.observations.error_codes) break :blk null;
+        var total = size + rows.len * @sizeOf(Comptime.Metadata);
+        for (c.checked_namespaces.keys()) |name| total += name.len + @sizeOf([]const u8);
+        var left = std.math.sub(usize, d.tables.remaining, total) catch break :blk null;
         for (rows) |row| _ = ReceiverTable.copyFields(null, row.fields, &left) catch break :blk null;
+        d.tables.remaining = left;
         break :blk d;
     } else null;
+    if (save == null and (c.receiver_tables.count() >= 16 or size > 8 * Comptime.max_values)) return out;
     const a = if (save) |d| d.arena else c.scratch;
     const entry: ReceiverTable = .{
         .contains_types = out.contains_types,
@@ -6412,16 +6449,22 @@ fn receiverTable(s: *Sema, root: Files.Decl, value: Inst.Index, ty: *const Progr
         .storage = .{ .alignment = table.alignment, .bytes = try a.dupe(u8, table.bytes), .slots = try a.dupe(constant_data.Table.Slot, table.slots) },
         .reached = try Files.Namespace.saveVisits(a, reached),
         .observations = s.files.observations,
+        .depth = c.depth,
     };
     try c.receiver_tables.put(c.scratch, key, entry);
     if (save) |d| {
         const saved = try a.dupe(Comptime.Metadata, rows);
-        var left: usize = ReceiverTable.max_field_bytes;
-        for (saved) |*row| row.fields = try ReceiverTable.copyFields(a, row.fields, &left);
-        const checked = try a.alloc([]const u8, c.checked_namespaces.count());
-        var it = c.checked_namespaces.keyIterator();
-        for (checked) |*name| name.* = try a.dupe(u8, it.next().?.*);
-        try d.tables.put(a, .{ key, base }, .{ .table = entry, .rows = saved, .checked = checked, .reads_output_mode = s.files.reads_output_mode });
+        var unlimited: usize = std.math.maxInt(usize);
+        for (saved) |*row| row.fields = try ReceiverTable.copyFields(a, row.fields, &unlimited);
+        var required: std.ArrayList([]const u8) = .empty;
+        for (c.skipped_checks.keys()) |name| {
+            const index = c.checked_namespaces.getIndex(name) orelse continue;
+            if (index < checks) try required.append(a, try a.dupe(u8, name));
+        }
+        const performed = try a.dupe([]const u8, c.checked_namespaces.keys()[checks..]);
+        for (performed) |*name| name.* = try a.dupe(u8, name.*);
+        const list = try d.tables.entries.getOrPutValue(a, key, .empty);
+        try list.value_ptr.append(a, .{ .table = entry, .base = base, .rows = saved, .required = required.items, .performed = performed, .reads_output_mode = s.files.reads_output_mode });
     }
     return out;
 }
@@ -6440,22 +6483,24 @@ fn frozenReceiver(s: *Sema, root: Files.Decl, value: Inst.Index, ty: ?*const Pro
     if (receivers.get(key)) |frozen| return frozen;
     // Only a whole declaration owns a quota. Individual rows of an array
     // initializer must still share the enclosing declaration's budget.
-    const saved = if (try root.file.program.result(root.decl.value_body.?) == value.toRef())
-        try s.evaluation.budget.beginInitializer(.named_record, s.evaluation.depth)
+    const whole = try root.file.program.result(root.decl.value_body.?) == value.toRef();
+    const reusable = whole and ty != null and root.enclosing == null and root.instance.len == 0 and s.receiverQuiet();
+    const saved = if (whole)
+        try s.evaluation.budget.beginInitializer(if (reusable) .file_table else .named_record, s.evaluation.depth)
     else
         null;
     errdefer if (saved) |state| s.evaluation.budget.endInitializer(state, .failure);
     const tag = root.file.program.tag(value);
-    const frozen = if (ty != null and saved != null and saved.?.graph != null and s.evaluation.depth != 0 and
-        root.enclosing == null and root.instance.len == 0 and s.receiverQuiet())
-        try s.receiverTable(root, value, ty.?)
+    const request: Comptime.Initializer = .{
+        .ty = ty,
+        .local = false,
+        .static_slices = tag == .block,
+        .named_storage = (tag == .call or tag == .field_call) and saved != null,
+    };
+    const frozen = if (reusable)
+        try s.receiverTable(root, value, request)
     else
-        (try s.evaluation.evaluate(s, root, value, .{ .record = .{
-            .ty = ty,
-            .local = false,
-            .static_slices = tag == .block,
-            .named_storage = (tag == .call or tag == .field_call) and saved != null,
-        } })).result.record;
+        (try s.evaluation.evaluate(s, root, value, .{ .record = request })).result.record;
     try receivers.put(s.arena, key, frozen);
     if (saved) |state| s.evaluation.budget.endInitializer(state, .success);
     return frozen;

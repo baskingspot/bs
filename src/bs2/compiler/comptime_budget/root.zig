@@ -99,10 +99,14 @@ pub const Budget = struct {
     /// its graph. A comptime call can request many such records. Charge each
     /// once. Direct dependencies of a file table, outer array or isolated
     /// signature may freeze independently. Deeper initializers share the pool.
-    pub fn beginInitializer(b: *Budget, kind: enum { array, anonymous_block, named_record, file_dependency }, depth: usize) !Initializer {
+    /// A file table outside any other table's evaluation always owns a graph,
+    /// so a reader pays the same whether or not an earlier one built it.
+    pub fn beginInitializer(b: *Budget, kind: enum { array, anonymous_block, named_record, file_table, file_dependency }, depth: usize) !Initializer {
         // Projecting a row through another named table adds a receiver,
         // not another dependency pool. Only the first dependency owns one.
-        const own_graph = if (kind == .file_dependency)
+        const own_graph = if (kind == .file_table)
+            true
+        else if (kind == .file_dependency)
             !b.graph.file_dependency and depth != 0
         else if (b.graph.initializer)
             depth == 1 and ((b.graph.outer_array and kind == .array) or (b.graph.signature and kind == .named_record))
@@ -345,6 +349,21 @@ test "an isolated signature can freeze a named receiver without renewing its nes
     try std.testing.expectEqual(initial_limit - 1, b.graph.remaining);
     b.endSignature(outer);
     try std.testing.expectEqual(initial_limit - 1, b.graph.remaining);
+}
+
+test "a file table costs its reader one lowering whether or not the reader owns a graph" {
+    for ([_]bool{ false, true }) |shares| {
+        var b: Budget = .{};
+        if (shares) _ = try b.beginTemporaryExpression();
+        const before = b.graph.remaining;
+        const saved = try b.beginInitializer(.file_table, 1);
+        for (0..initial_limit) |_| try b.chargeLowering();
+        try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+        // Records inside the table still share its graph.
+        try std.testing.expectEqual(null, (b.beginInitializer(.named_record, 2) catch unreachable).graph);
+        b.endInitializer(saved, .success);
+        try std.testing.expectEqual(before - 1, b.graph.remaining);
+    }
 }
 
 test "file dependencies charge the table once and cannot replenish their own graph" {
