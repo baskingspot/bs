@@ -66930,6 +66930,19 @@ const PointerLayout = struct {
         var child = ref;
         if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
             child = p.data(i).un_node.operand;
+            if (factory) |fac| if (child.toIndex()) |idx| if (Program.generic.captureSlot(p.zir, idx)) |slot| {
+                const arg = try fac.capture(p, slot);
+                if (arg == .inline_struct and arg.inline_struct == .declared) {
+                    const ty = arg.inline_struct.declared;
+                    const owner = s.files.by_path.getIndex(ty.file.path).?;
+                    return recordFieldStorage(s, .init(owner, ty.inst, null), true, field, depth, reached);
+                }
+                if (arg == .type_arg) {
+                    const payload = try Program.Payload.fromScalar(try arg.type_arg.scalar());
+                    if (field) |f| f.value = .{ .optional = payload };
+                    return payload.optionalLayout();
+                }
+            };
             if (p.typeValue(child).indirectInt()) |int| return optionalStorage(integerLayout(s, int), field);
             if (child.toIndex()) |payload| opaque_payload: {
                 const storage_layout = if (p.tag(payload) == .error_union_type) blk: {
@@ -66961,7 +66974,21 @@ const PointerLayout = struct {
             }
             if (LayoutQuery.optionalFactory(p, i)) |call| {
                 const f = field orelse return error.UnsupportedSignature;
-                if (p.tag(call) == .field_call and p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index).data.flags.args_len > 1) {
+                const specialize = p.tag(call) == .field_call and blk: {
+                    const count = p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index).data.flags.args_len;
+                    if (count != 1) break :blk count > 1;
+                    // A layout alone loses the enum identity used by sibling type constructors.
+                    const arg = try p.result((try names.setCall(&p.zir, call)).argument);
+                    if (p.tag(arg.toIndex() orelse break :blk false) != .decl_val) break :blk false;
+                    var origin: Files.Origin = .empty;
+                    const ty = s.files.memberType(s.arena, file, scope, .decl(try p.declName(arg)), reached, &origin) catch |err| switch (err) {
+                        error.MissingFile, error.OutOfMemory => return err,
+                        else => break :blk false,
+                    };
+                    const inst = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse break :blk false;
+                    break :blk ty.file.program.data(inst).extended.opcode == .enum_decl;
+                };
+                if (specialize) {
                     const body = f.raw.type_body;
                     if (body.len < 2 or body[body.len - 2] != i) return error.UnsupportedSignature;
                     _ = try Program.generic.factoryCall(p.zir, body[0 .. body.len - 2], child);
@@ -67163,8 +67190,19 @@ const PointerLayout = struct {
                 const body = alias.value_body orelse break :factory_alias;
                 const call = (try p.result(body)).toIndex() orelse break :factory_alias;
                 const output = if (field) |f| &f.sibling_factory else null;
-                const resolved = if (p.tag(call) == .field_call and factory != null) null else try s.siblingTypeScope(file, scope.?, factory, alias, reached);
+                const nested = p.tag(call) == .field_call and factory != null;
+                const projected = nested and projection: {
+                    const c = names.setCall(&p.zir, call) catch break :projection false;
+                    const arg = (try p.result(c.argument)).toIndex() orelse break :projection false;
+                    break :projection p.tag(arg) == .field_ptr_load;
+                };
+                const resolved = if (nested and !projected) null else try s.siblingTypeScope(file, scope.?, factory, alias, reached);
                 if (resolved) |e| {
+                    if (projected) {
+                        const record = try s.factoryLayout(&e);
+                        if (field) |f| f.value = .{ .record = record };
+                        return record.layout;
+                    }
                     const owner = s.files.by_path.getIndex(e.factory_file.?.path).?;
                     return siblingLayout(s, .init(owner, e.owner, null), e, output, reached);
                 }
@@ -68146,7 +68184,8 @@ const PointerLayout = struct {
                 const kind = ty.file.program.data(inst).extended.opcode;
                 if (kind == .enum_decl) break :blk .{ .inline_enum = try s.fileEnum(ty.file, inst, null) };
                 if (kind != .struct_decl and kind != .union_decl) return error.UnsupportedSignature;
-                if (kind == .union_decl) try checkFactory(&ty.file.program.zir, inst);
+                // memberType queues named unions' checks just as it does structs'.
+                if (kind == .union_decl and ty.prefix == null) try checkFactory(&ty.file.program.zir, inst);
                 // A slice descriptor needs only the identity. Resolve its stride
                 // on the first element access, after the owner layout is complete.
                 var params: NamedParams = .{ .sema = s, .file = ty.file, .enclosing = null };
@@ -68620,6 +68659,12 @@ const PointerLayout = struct {
         } else return error.ExpressionTooDeep;
         const p = &bound.file.program;
         const decl = bound.decl;
+        if (mode == .sibling and bound.index != null and try initializerOpcode(p, call) == .reify_struct) {
+            try p.checkDecl(decl);
+            try s.visit(reached.items);
+            const value = try s.computedContainer(bound.file.declaration(bound.index.?), call) orelse return null;
+            return .{ .record = recordIdentity(value) orelse return error.UnsupportedSignature };
+        }
         if (bound.owner == null and mode != .member and (p.tag(call) == .field_ptr_load or p.tag(call) == .decl_val)) {
             const factory = try s.files.bindFactoryAlias(s.arena, bound.file, body, &reached) orelse return null;
             try p.checkDecl(decl);
@@ -68707,10 +68752,15 @@ const PointerLayout = struct {
     const ForwardedType = struct { param: Inst.Ref, value: Program.Argument };
 
     fn mixedArguments(s: *Sema, file: *const Files.File, scope: ?names.Container, baseline: Ast.Node.Index, call: Program.generic.Call, target: Files.Decl, forwarded_type: ?ForwardedType, outer: ?*const Program.Factory, reached: *std.ArrayList(Files.Namespace)) anyerror![]Program.Argument {
-        const p = &file.program;
         const callee = &target.file.program;
         var site: Program.generic.Site = .declaration;
         const sig = try callee.genericSignature(target.decl, s.arena, null, null, &site) orelse return error.UnsupportedSignature;
+        return bindMixedArguments(s, file, scope, baseline, call, target, sig, forwarded_type, outer, reached);
+    }
+
+    fn bindMixedArguments(s: *Sema, file: *const Files.File, scope: ?names.Container, baseline: Ast.Node.Index, call: Program.generic.Call, target: Files.Decl, sig: Program.generic.Signature, forwarded_type: ?ForwardedType, outer: ?*const Program.Factory, reached: *std.ArrayList(Files.Namespace)) anyerror![]Program.Argument {
+        const p = &file.program;
+        const callee = &target.file.program;
         if (sig.params.len != call.count) return error.ArgumentCount;
         const args = try s.symbols.alloc(Program.Argument, sig.params.len);
         for (sig.params, args, 0..) |param, *arg, pos| {
@@ -69091,8 +69141,11 @@ const PointerLayout = struct {
                 const forwarded_layout = try forwardedLayout(s, target.file.declaration(target.index), info, inner, element.?, destination, reached);
                 return forwarded_layout;
             };
-            // Direct scalar factories use factoryRecord's capture-aware layout.
-            if (element != null and element.? != .inline_struct) return null;
+            // A union argument needs the same specialization checks as a
+            // struct before its factory's fields can be used for layout.
+            if (element != null and element.? == .inline_union) {
+                factory = try layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, instance);
+            } else if (element != null and element.? != .inline_struct) return null;
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
             for (instance) |arg| if (arg == .inline_enum or (arg == .type_arg and arg.type_arg == .single_pointer)) {
                 if (output != .direct and output != .nested and output != .sibling) return error.UnsupportedSignature;
@@ -69217,6 +69270,17 @@ const PointerLayout = struct {
                 arg.* = slice;
                 continue;
             }
+            if (ref.toIndex()) |idx| if (p.tag(idx) == .field_call) {
+                _ = try Program.generic.factoryCall(p.zir, argument[0 .. argument.len - 1], ref);
+                const inner = try bindFactory(s, file, scope, idx, reached);
+                var instance = try inner.forwardedInstance(s, file, scope, idx, reached);
+                // BoundFactory.specialize copies enum fields into symbols via forCall.
+                instance.owned_enums = instance.args[0] == .inline_enum;
+                const enclosing = try s.symbols.create(Program.Enclosing);
+                enclosing.* = try s.factoryScope(inner.file, instance);
+                arg.* = .{ .factory_type = enclosing };
+                continue;
+            };
             // A factory member's enum identity includes its enclosing instance.
             // Resolving the field through the declaration alone loses that scope.
             if (argument.len == 2 and argument[0].toRef() == ref and p.tag(argument[0]) == .decl_val) alias: {
@@ -69225,6 +69289,11 @@ const PointerLayout = struct {
                 if (try names.lookup(&p.zir, &p.decls, scope, alias_name) != .file) break :alias;
                 const decl = p.decls.get(alias_name) orelse break :alias;
                 if (!try Program.Factory.canAliasType(p, decl)) break :alias;
+                if (try Program.Signature.arrayAlias(p, decl)) |array| {
+                    if (file == s.file) try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(alias_name).?));
+                    arg.* = .{ .type_arg = .{ .array = .{ .ty = array, .sentinel = null } } };
+                    continue;
+                }
                 const init_body = decl.value_body orelse break :alias;
                 if (init_body.len != 3 or p.tag(init_body[0]) != .decl_ref or p.tag(init_body[1]) != .field_ptr_load) break :alias;
                 const selector = try SetWalk.path(p, init_body[0..2], try p.result(init_body), &fields);
@@ -69290,6 +69359,8 @@ const PointerLayout = struct {
             break :blk direct;
         } else try typeFactory(s, target.file, target.index, args);
         if (resolver.optional_element) |pos| factory.optional_element = .{ .index = pos, .child = resolver.inline_locals[pos].optional_record_type };
+        resolver.call = reached;
+        resolver.enclosing = try s.factoryMethodScope(target.file, factory.*, i);
         const record = try factory.resolveLayout(s.arena, callee, &resolver);
         if (output == .local) {
             output.local.* = record;
@@ -69783,22 +69854,32 @@ const PointerLayout = struct {
         var site: Program.generic.Site = .declaration;
         var params: [Program.max_parameters]Program.generic.Parameter = undefined;
         const spec = try Program.generic.decodeAt(p.zir, method.function, &params, &site, &.{});
-        for (spec.params) |param| if (!param.is_comptime or param.ty != .ref or param.isTypeArgument()) return error.UnsupportedSignature;
-        const args = try s.symbols.alloc(Program.Argument, spec.params.len);
-        try p.factoryArguments(spec, args, file, s.arena, call, s.files, reached) orelse return error.UnsupportedSignature;
         const parent = try s.nestedRecordSymbol(file, scope) orelse return error.UnknownNamespace;
         if (std.mem.findScalar(u8, call.name, ':') != null) return error.UnsupportedName;
         var decl: Files.Decl = .init(file, p.zir.getDeclaration(member), try s.arena.print("{s}:{s}", .{ parent, call.name }));
+        const args = for (spec.params) |param| {
+            if (!param.is_comptime or param.ty != .ref) return error.UnsupportedSignature;
+            if (param.isTypeArgument()) break try bindMixedArguments(s, file, .{ .owner = ns.container, .scope = .file }, p.zir.getStructDecl(ns.container).fields_baseline_src_node, call, decl, spec, null, null, reached);
+        } else blk: {
+            const values = try s.symbols.alloc(Program.Argument, spec.params.len);
+            try p.factoryArguments(spec, values, file, s.arena, call, s.files, reached) orelse return error.UnsupportedSignature;
+            break :blk values;
+        };
         try decl.instantiate(s.symbols, args);
         const instance = try s.symbols.create(Program.Factory);
         instance.* = .init(.{ .local = .{ .source = decl.source(), .prefix = decl.symbol } }, owner, info.param_body[0..args.len], args);
         const child: Files.Namespace = .init(ns.file, owner, null);
+        // Keep nested fields with their captured types until a receiver is needed.
+        if (use == .direct) for (spec.params) |param| {
+            if (param.isTypeArgument()) return try specializedFields(s, child, instance, field, reached);
+        };
         const layout = try factoryFields(s, child, instance, reached);
         // Array storage is copied as plain bytes. A direct field can retain
         // the specialized record so borrow checks see union payloads.
         var tagged = false;
         for (layout.fields) |part| switch (part.value) {
-            .scalar => {},
+            .scalar, .optional => {},
+            .optional_storage => if (use == .element) return error.UnsupportedSignature,
             .array => |a| if (a.elem != .scalar) return error.UnsupportedSignature,
             .tagged => {
                 if (use == .element or field.raw.align_body != null or field.raw.default_body != null) return error.UnsupportedSignature;

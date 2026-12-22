@@ -1023,6 +1023,21 @@ test "a projected optional record type includes the presence flag in its size" {
     , "start", 42);
 }
 
+test "a pointer parameter resolves a block-reified struct in its declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = blk: {
+        \\    break :blk @Struct(.auto, null, &.{"x"}, &.{u8}, &.{.{}});
+        \\};
+        \\fn read(p: *const S) u8 { return p.x; }
+        \\export fn start() u8 {
+        \\    const s: S = .{ .x = 42 };
+        \\    return read(&s);
+        \\}
+    , "start", 42);
+}
+
 test "optionalizing reflected enum and slice fields preserves tags and null defaults" {
     var s = Session.init(gpa);
     defer s.deinit();

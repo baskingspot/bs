@@ -19,6 +19,80 @@ test "extern records align long double after an integer with and without explici
     , "start", 16);
 }
 
+test "an optional factory field sizes a sibling from the captured enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\const S = struct { items: ?api.Set(K), marker: u8 };
+        \\export fn start() u8 { return @sizeOf(S); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const K = enum { a, b, c };" },
+        .{ .path = "api.zig", .bytes =
+        \\const bits = @import("bits.zig");
+        \\fn Info(comptime E: type) type {
+        \\    return struct { pub const count = @typeInfo(E).@"enum".field_names.len; };
+        \\}
+        \\pub fn Set(comptime E: type) type {
+        \\    return struct {
+        \\        const Index = Info(E);
+        \\        const Masks = bits.Array(Index.count);
+        \\        data: Masks,
+        \\    };
+        \\}
+        },
+        .{ .path = "bits.zig", .bytes = "pub fn Array(comptime n: usize) type { return extern struct { masks: [n]u32 }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 20);
+    files[0].bytes = root ++ "const K = enum { a, b };";
+    try tests.checkFiles(&s, &files, "start", 16);
+}
+
+test "sibling factories bind type arguments separately for each field layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    x: Box(u16),
+        \\    z: Box(u16),
+        \\    y: Box(u32),
+        \\    fn Box(comptime T: type) type { return struct { v: T }; }
+        \\};
+        \\export fn start() u8 { return @sizeOf(Outer) + 34; }
+    , "start", 42);
+}
+
+test "optional captured fields use the payload layout and a presence byte" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { x: u32 };
+        \\const Outer = struct {
+        \\    x: Box(Item, Context),
+        \\    y: Box(u16, Context),
+        \\    const Context = struct {};
+        \\    fn Box(comptime T: type, comptime C: type) type {
+        \\        return struct { v: ?T, const ContextType = C; };
+        \\    }
+        \\};
+        \\export fn start() u8 { return @sizeOf(Outer) + 30; }
+    , "start", 42);
+}
+
+test "a sibling type factory retains nested records in a direct field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Lock = extern struct { state: u32 };
+        \\const Outer = struct {
+        \\    x: Box(u16),
+        \\    fn Box(comptime T: type) type { return struct { lock: Lock, v: ?T }; }
+        \\};
+        \\export fn start() u8 { return @sizeOf(Outer) + 34; }
+    , "start", 42);
+}
+
 test "a conditional factory local selects its declaration literal before initialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -51,6 +125,109 @@ test "a factory field inferred from a sibling initializer keeps its method recei
         \\}
         \\export fn start() u8 { var box: Box(false) = .{}; return box.run(); }
     , "start", 42);
+}
+
+test "an array alias supplies a field factory's type argument across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const lib = @import("map.zig");
+        \\const Outer = struct { table: lib.Map(Key, u16) };
+        \\export fn start() u8 { return @sizeOf(Outer) + 36; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const Key = [3]u8;" ++ body },
+        .{ .path = "map.zig", .bytes = "pub fn Map(comptime K: type, comptime V: type) type { return struct { a: [@sizeOf(K)]V }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = "const Key = [5]u8;" ++ body;
+    try tests.checkFiles(&s, &files, "start", 46);
+}
+
+test "a nested field factory supplies a specialized record argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const lib = @import("pair.zig");
+        \\const Outer = struct { table: lib.Pair(u16, lib.Box(T)) };
+        \\export fn start() u8 { return @sizeOf(Outer) + 34; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const T = u32;" ++ body },
+        .{ .path = "pair.zig", .bytes =
+        \\pub fn Box(comptime T: type) type { return struct { x: T }; }
+        \\pub fn Pair(comptime K: type, comptime V: type) type { return struct { key: K, value: V }; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = "const T = u16;" ++ body;
+    try tests.checkFiles(&s, &files, "start", 38);
+    files[0].bytes = "const T = enum(u32) { _ };" ++ body;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = "const T = enum(u64) { _ };" ++ body;
+    try tests.checkFiles(&s, &files, "start", 50);
+}
+
+test "a nested forwarding call binds the enclosing slice argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("wlib.zig");
+        \\const R = struct { deps: lib.Wrapper([]const u8) };
+        \\export fn start() u8 { return @sizeOf(R) + 18; }
+        },
+        .{ .path = "wlib.zig", .bytes =
+        \\pub fn Wrapper(comptime T: type) type { return struct { inner: String(T) }; }
+        \\fn String(comptime T: type) type { return Pair(u16, T, true); }
+        \\fn Pair(comptime K: type, comptime V: type, comptime enabled: bool) type { return struct { k: K, v: V, flag: bool = enabled }; }
+        },
+    }, "start", 42);
+}
+
+test "a forwarded named union still runs its namespace checks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const lib = @import("lib.zig");
+        \\const U = union(enum) {
+        \\    a: u32, b: u8,
+        \\    comptime { if (@sizeOf(u32) != size) @compileError("bad size"); }
+        \\};
+        \\const R = struct { list: lib.List(U) };
+        \\export fn start() u8 { return @sizeOf(R) + 18; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const size = 4;" ++ body },
+        .{ .path = "lib.zig", .bytes = "pub fn List(comptime T: type) type { return struct { bytes: []u8, len: usize, const Item = T; }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = "const size = 3;" ++ body;
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+}
+
+test "a field factory checks its returned namespace against the union argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const lib = @import("lib.zig");
+        \\const R = struct { list: lib.List(U) };
+        \\export fn start() u8 { return @sizeOf(R) + 18; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const U = union(enum) { a: u32, b: u8 };" ++ body },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        bytes: []u8, len: usize,
+        \\        comptime { if (@sizeOf(T) != 8) @compileError("bad item"); }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = "const U = union(enum) { a: u64, b: u8 };" ++ body;
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
 }
 
 test "a conditional field uses the selected factory call body" {
