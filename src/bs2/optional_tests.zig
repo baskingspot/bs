@@ -10023,3 +10023,24 @@ test "a reflected optional slice return forwards the inferred error set" {
         \\}
     , "start", 42);
 }
+
+test "typeOf preserves the record child of an optional slice success capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { number: u8 };
+        \\const Other = struct { number: u8 };
+        \\fn get(rows: []const Row) !?[]const Row {
+        \\    if (rows.len == 0) return error.Empty;
+        \\    return rows;
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = [_]Row{.{.number=42}};
+        \\    if (get(&rows)) |result| {
+        \\        if (@TypeOf(result) != ?[]const Row) return 1;
+        \\        if (@TypeOf(result) == ?[]const Other) return 2;
+        \\        return result.?[0].number;
+        \\    } else |_| return 3;
+        \\}
+    , "start", 42);
+}

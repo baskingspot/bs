@@ -83200,6 +83200,12 @@ fn reportComparison(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index,
 
 fn sameReflectedPointer(s: *Sema, a: pointer.Reflection, b: pointer.Reflection) !bool {
     if (std.meta.eql(a, b)) return true;
+    if (a.child == .tuple_record and b.child == .tuple_record) {
+        // A declaration can omit the layout carried by a runtime slice.
+        var lhs = a;
+        lhs.child.tuple_record.layout = b.child.tuple_record.layout;
+        return std.meta.eql(lhs, b);
+    }
     if (a.child != .optional_schema or b.child != .optional_schema) return false;
     // Two fields can spell the same optional child with distinct ZIR operands.
     var outer = a;
@@ -83520,7 +83526,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             if (peer == .type_value or peer == .enum_type or peer == .nominal_type) return .{ .known = op == .neq };
         }
         if (left == .optional_pointer_type or right == .optional_pointer_type) {
-            const equal = left == .optional_pointer_type and right == .optional_pointer_type and std.meta.eql(left.optional_pointer_type, right.optional_pointer_type);
+            const equal = left == .optional_pointer_type and right == .optional_pointer_type and try s.sameReflectedPointer(left.optional_pointer_type, right.optional_pointer_type);
             return .{ .known = equal == (op == .eq) };
         }
         if (left == .optional_record_type or right == .optional_record_type) {
@@ -84744,7 +84750,7 @@ const PointerPeer = struct {
             const leaf = addr.child orelse return error.UnsupportedSignature;
             if (leaf != .integer) return error.UnsupportedSignature;
             break :blk .{ .optional_many = try .fromPassing(leaf.integer, addr.passing, null) };
-        } else if (peer.elem == .slice) blk: {
+        } else if (peer.elem == .slice or (peer.elem == .record and peer.facts.size() == .slice)) blk: {
             if (peer.facts.len != null) return error.UnsupportedSignature;
             break :blk try aggregateChild(peer.elem);
         } else if (peer.elem == .packed_record) blk: {
