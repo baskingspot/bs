@@ -9,6 +9,788 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a dead call in a loop resolves no declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const dead = @import("dead.zig");
+        \\const live = @import("live.zig");
+        \\const enabled = false;
+        \\const list = [_]u16{ 4, 1, 3 };
+        \\fn total() u16 {
+        \\    var n: u16 = 0;
+        \\    for (list) |k| {
+        \\        if (enabled) n += dead.sq(k);
+        \\        n += live.add(k, 2);
+        \\    }
+        \\    for (list) |k| {
+        \\        if (enabled) n += dead.cube(k);
+        \\        n += k;
+        \\    }
+        \\    return n;
+        \\}
+        \\const got = total();
+        \\export fn start() u8 { return @intCast(got + 20); }
+        },
+        .{ .path = "dead.zig", .bytes =
+        \\pub const sq = @compileError("sq is dead");
+        \\pub const cube = @compileError("cube is dead");
+        },
+        .{ .path = "live.zig", .bytes =
+        \\pub fn add(comptime k: u16, comptime by: u16) u16 { return k + by; }
+        },
+    }, "start", 42);
+}
+
+test "comptime anytype arrays of flags, records and returned arrays reach a runtime function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const S = struct { x: u8, y: i16 };
+        \\const flags = [_]bool{ true, false, true };
+        \\const items = [_]S{ .{ .x = 7, .y = -2 }, .{ .x = 1, .y = 3 } };
+        \\fn make() [3]u16 { return .{ 4, 5, 6 }; }
+        \\fn flag(x: bool) u32 { return @intFromBool(x); }
+        \\fn item(x: S) u32 { return @intCast(x.x + x.y); }
+        \\fn int(x: u16) u32 { return x; }
+        \\fn fold(comptime table: anytype, comptime weigh: anytype, k: u32) u32 {
+        \\    var n: u32 = k;
+        \\    for (table) |x| n += weigh(x);
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var k: u32 = 0;
+        \\    _ = &k;
+        \\    if (fold(flags, flag, k) != 2 or fold([_]bool{}, flag, k) != 0) return 4;
+        \\    if (fold(items, item, k) != 9 or fold([_]S{.{ .x = 1, .y = 1 }}, item, k) != 2) return 5;
+        \\    return @intCast(fold(make(), int, k) + fold(make() ++ make(), int, k) - 3);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "comptime anytype arrays of rows, wide integers and strings reach a runtime function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = [_][2]u16{ .{ 1, 2 }, .{ 3, 4 } };
+        \\const wide = [_]u128{ 1180591620717411303424, 5 };
+        \\const names = [_][]const u8{ "ab", "", "c" };
+        \\fn row(x: [2]u16) u32 { return x[0] * 2 + x[1]; }
+        \\fn big(x: u128) u32 { return @intCast(x % 1000); }
+        \\fn text(x: []const u8) u32 { return @intCast(x.len); }
+        \\fn fold(comptime table: anytype, comptime weigh: anytype, k: u32) u32 {
+        \\    var n: u32 = k;
+        \\    for (table) |x| n += weigh(x);
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var k: u32 = 0;
+        \\    _ = &k;
+        \\    if (fold(rows ++ rows, row, k) != 28) return 1;
+        \\    if (fold(wide ++ wide, big, k) != 858) return 2;
+        \\    if (fold(names, text, k) != 3 or fold(&names, text, k) != 3) return 3;
+        \\    return @intCast(fold(@as([]const [2]u16, &rows), row, k) + 28);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "nested loop captures specialize a call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\// The inner loop's capture is not in the argument; the outer one's is.
+        \\fn sq(comptime k: u16) u16 { return k * k; }
+        \\const list = [_]u16{ 1, 3 };
+        \\fn total() u16 {
+        \\    var n: u16 = 0;
+        \\    for (list) |k| {
+        \\        for ([_]u8{ 0, 1 }) |on| {
+        \\            if (on == 1) n += sq(k);
+        \\        }
+        \\    }
+        \\    for (list) |k| {
+        \\        for (list) |k2| n += sq(k * 2 + k2); // 9, 25, 49, 81
+        \\    }
+        \\    return n;
+        \\}
+        \\const got = total();
+        \\export fn start() u8 { return @intCast(got - 132); }
+        },
+    }, "start", 42);
+}
+
+test "escaped loop captures specialize a call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn sq(comptime k: u16) u16 { return k * k; }
+        \\const list = [_]u16{ 4, 1, 3 };
+        \\fn total() u16 {
+        \\    var n: u16 = 0;
+        \\    for (list) |@"k"| n += sq(k); // 26
+        \\    for (list) |@"for"| n += sq(@"for" - 1); // 13
+        \\    return n;
+        \\}
+        \\const got = total();
+        \\export fn start() u8 { return @intCast(got + 3); }
+        },
+    }, "start", 42);
+}
+
+test "loop captures behind aliases specialize a call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Row = struct { set: []const u16 = &.{}, by: u16 };
+        \\const rows = [_]Row{ .{ .set = &.{ 1, 2 }, .by = 3 }, .{ .set = &.{}, .by = 7 }, .{ .set = &.{5}, .by = 2 } };
+        \\fn sum(comptime set: []const u16, comptime by: u16) u16 {
+        \\    var n: u16 = 0;
+        \\    for (set) |x| n += x * by;
+        \\    return n;
+        \\}
+        \\fn total() u16 {
+        \\    var n: u16 = 0;
+        \\    for (rows, 0..) |row, i| {
+        \\        const same = row;
+        \\        const set: []const u16 = same.set;
+        \\        var by = same.by;
+        \\        if (i == 2) by += 1;
+        \\        n += sum(set, by); // 9, 0, 15
+        \\    }
+        \\    return n;
+        \\}
+        \\const got = total();
+        \\export fn start() u8 { return @intCast(got + 18); }
+        },
+    }, "start", 42);
+}
+
+test "a nested loop specializes only when its live call needs it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const ops = @import("ops.zig");
+        \\const Kind = ops.Kind;
+        \\const Row = struct { set: []const Kind, lim: u8 };
+        \\const rows = [_]Row{ .{ .set = &.{ .c, .a }, .lim = 1 }, .{ .set = &.{}, .lim = 2 }, .{ .set = &.{ .b, .c, .c }, .lim = 3 } };
+        \\fn table() [3]u16 {
+        \\    var t: [3]u16 = @splat(0);
+        \\    for (rows, 0..) |row, i| {
+        \\        if (row.lim == 2) continue;
+        \\        for (0..2) |k| {
+        \\            if (k == 1) t[i] += ops.weigh(row.set) + ops.scale(i, 100);
+        \\        }
+        \\    }
+        \\    return t;
+        \\}
+        \\const got = table();
+        \\export fn start() u8 {
+        \\    if (got[1] != 0) return 1;
+        \\    // rows: 5 + 0 and 8 + 200
+        \\    return if (got[0] == 5 and got[2] == 208) 42 else 2;
+        \\}
+        },
+        .{ .path = "ops.zig", .bytes =
+        \\pub const Kind = enum(u8) { a = 1, b = 0, c = 4 };
+        \\pub fn weigh(comptime set: []const Kind) u16 {
+        \\    var n: u16 = 0;
+        \\    for (set) |k| n += @backingInt(k);
+        \\    return n;
+        \\}
+        \\pub fn scale(comptime i: usize, comptime by: u16) u16 {
+        \\    return @as(u16, i) * by;
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "comptime anytype parameters fold rows of slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = [_][]const u16{ &.{ 1, 2 }, &.{}, &.{3} };
+        \\fn sum(comptime table: anytype) u16 {
+        \\    comptime {
+        \\        var n: u16 = 0;
+        \\        for (table) |row| {
+        \\            for (row) |x| n += x;
+        \\        }
+        \\        return n;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(comptime sum(rows) + 36);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "comptime anytype parameters keep each array type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const E = enum { a, b };
+        \\const list = [_]u16{ 1, 2, 3 };
+        \\const rows = [_][]const u16{ &.{ 1, 2 }, &.{3} };
+        \\const tags = [_]E{ .b, .a };
+        \\fn kind(comptime t: anytype) u8 {
+        \\    const T = @TypeOf(t);
+        \\    if (T == [3]u16) return 1;
+        \\    if (T == *const [3]u16) return 2;
+        \\    if (T == []const u16) return 3;
+        \\    if (T == [2][]const u16) return 4;
+        \\    if (T == [2]E) return 5;
+        \\    return 100;
+        \\}
+        \\export fn start() u8 {
+        \\    const s: []const u16 = &list;
+        \\    return comptime (kind(list) + kind(&list) * 2 + kind(s) * 3 + kind(rows) * 4 + kind(tags) + kind([_]u16{ 7, 8, 9 }) + kind(tags) + 1);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "comptime parameters borrow named integer arrays" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\
+        \\fn count(comptime regs: []const u16) usize {
+        \\    comptime {
+        \\        var n: usize = 0;
+        \\        for (regs) |r| {
+        \\            if (r == 4 or r == 3) n += 1;
+        \\        }
+        \\        return n;
+        \\    }
+        \\}
+        \\const list = [_]u16{ 4, 1, 3 };
+        \\export fn start() u8 {
+        \\    const n = comptime (count(&.{ 4, 3, 1 }) * 10 + count(&list) * 10 + count(&.{}) + count(list[0..1]) + 1);
+        \\    return @intCast(n);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "scalar loop captures specialize a call on each iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn sq(comptime k: u16) u16 { return k * k; }
+        \\fn both(comptime a: bool, comptime k: u16) u16 { return if (a) k else 0; }
+        \\const list = [_]u16{ 4, 1, 3 };
+        \\fn total() u16 {
+        \\    var n: u16 = 0;
+        \\    for (list) |k| n += sq(k);
+        \\    for (list, 0..) |k, i| n += both(i == 1, k + 15);
+        \\    return n;
+        \\}
+        \\const t = total();
+        \\export fn start() u8 { return @intCast(t); }
+        },
+    }, "start", 42);
+}
+
+test "loop captures specialize a call on each iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const ops = @import("ops.zig");
+        \\const Kind = ops.Kind;
+        \\const Row = struct { set: []const Kind, lim: u8 };
+        \\const rows = [_]Row{ .{ .set = &.{ .c, .a }, .lim = 1 }, .{ .set = &.{}, .lim = 2 }, .{ .set = &.{ .b, .c, .c }, .lim = 3 } };
+        \\fn table() [3]u16 {
+        \\    var t: [3]u16 = @splat(0);
+        \\    for (rows, 0..) |row, i| {
+        \\        if (row.lim == 2) continue;
+        \\        t[i] += ops.weigh(row.set) + ops.scale(i, 100);
+        \\    }
+        \\    return t;
+        \\}
+        \\const got = table();
+        \\export fn start() u8 {
+        \\    if (got[1] != 0) return 1;
+        \\    // rows: 5 + 0 and 8 + 200
+        \\    return if (got[0] == 5 and got[2] == 208) 42 else 2;
+        \\}
+        },
+        .{ .path = "ops.zig", .bytes =
+        \\pub const Kind = enum(u8) { a = 1, b = 0, c = 4 };
+        \\pub fn weigh(comptime set: []const Kind) u16 {
+        \\    var n: u16 = 0;
+        \\    for (set) |k| n += @backingInt(k);
+        \\    return n;
+        \\}
+        \\pub fn scale(comptime i: usize, comptime by: u16) u16 {
+        \\    return @as(u16, i) * by;
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "comptime arguments read slices from constant rows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const R = enum(u4) { rax, rsi, rdi, r8, r9 };
+        \\fn count(comptime regs: []const R) usize {
+        \\    comptime {
+        \\        var n: usize = 0;
+        \\        for (regs) |r| {
+        \\            if (r == .r8 or r == .rdi) n += 1;
+        \\        }
+        \\        return n;
+        \\    }
+        \\}
+        \\const Row = struct { a: []const R = &.{}, b: []const R = &.{} };
+        \\const rows = [_]Row{ .{ .a = &.{ .r8, .rdi, .rax } }, .{ .b = &.{.rdi} }, .{} };
+        \\fn table(comptime field: []const u8) [3]usize {
+        \\    var t: [3]usize = undefined;
+        \\    for (rows, 0..) |e, i| t[i] = count(@field(e, field));
+        \\    return t;
+        \\}
+        \\const as = table("a");
+        \\export fn start() u8 {
+        \\    return @intCast(as[0] * 20 + as[1] + as[2] + 2);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a comptime block branches on slice elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn pick(comptime regs: []const u16) u16 {
+        \\    comptime {
+        \\        var best: u16 = 0;
+        \\        var seen: u16 = 0;
+        \\        for (regs) |r| {
+        \\            if (r > best) {
+        \\                best = r;
+        \\                seen += 1;
+        \\            } else seen += 100;
+        \\        }
+        \\        return best * 10 + seen;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    if (comptime pick(&.{ 3, 9, 4, 12 }) != 223) return 2;
+        \\    return @intCast(comptime pick(&.{4}) + 1);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a comptime block returns a snapshot, not later writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn slots(comptime n: u16) []const u16 {
+        \\    comptime {
+        \\        var ids: [3]u16 = .{ n, 1, 7 };
+        \\        const out = ids[0..2].*;
+        \\        ids[1] = 4;
+        \\        ids[0] = 9;
+        \\        return &out;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const a = comptime slots(41);
+        \\    const b = comptime slots(5);
+        \\    if (b[0] != 5) return 1;
+        \\    return @intCast(a[0] + a[1]);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a comptime block returns a slice it computed" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const R = enum(u4) { rax, rsi, rdi, r8, r9 };
+        \\const pool = [_]R{ .rdi, .r8, .rsi };
+        \\fn slots(comptime regs: []const R) []const u16 {
+        \\    comptime {
+        \\        var ids: [regs.len]u16 = undefined;
+        \\        var n: usize = 0;
+        \\        for (regs) |r| {
+        \\            for (pool, 0..) |p, i| {
+        \\                if (p == r) {
+        \\                    ids[n] = i;
+        \\                    n += 1;
+        \\                }
+        \\            }
+        \\        }
+        \\        const out = ids[0..n].*;
+        \\        return &out;
+        \\    }
+        \\}
+        \\
+        \\export fn start() u8 {
+        \\    const a = comptime slots(&.{ .rsi, .r9, .rdi });
+        \\    const b = comptime slots(&.{});
+        \\    const c = comptime slots(&.{.r8});
+        \\    if (a.len != 2 or b.len != 0 or c.len != 1) return 1;
+        \\    return @intCast(a[0] * 20 + a[1] + c[0] + 1);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "comptime parameters take slices of enum tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const R = enum(u4) { rax, rsi, rdi, r8, r9 };
+        \\fn count(comptime regs: []const R) usize {
+        \\    comptime {
+        \\        var n: usize = 0;
+        \\        for (regs) |r| {
+        \\            if (r == .r8 or r == .rdi) n += 1;
+        \\        }
+        \\        return n;
+        \\    }
+        \\}
+        \\const list = [_]R{ .r8, .rax, .rdi };
+        \\export fn start() u8 {
+        \\    const n = comptime (count(&.{ .r8, .rdi, .rax }) * 10 + count(&list) * 10 + count(&.{}) + count(list[0..1]) + 1);
+        \\    return @intCast(n);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "optional rows from a module keep their element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const o = @import("opt.zig");
+        \\const E = enum { a, b, c };
+        \\const e: E = .a;
+        \\export fn start() u8 {
+        \\    var n: u8 = @backingInt(@TypeOf(o.wasm_level).v3_0); // 2
+        \\    const local: E = .b;
+        \\    n += @backingInt(@TypeOf(local).c); // 4
+        \\    n += @backingInt(@TypeOf(e).b); // 5
+        \\    if (o.wasm_level == @TypeOf(o.wasm_level).v3_0) n += 37;
+        \\    return n;
+        \\}
+        },
+        .{ .path = "opt.zig", .bytes =
+        \\pub const @"build.WasmLevel" = enum (u2) {
+        \\    v1_0 = 0,
+        \\    v2_0 = 1,
+        \\    v3_0 = 2,
+        \\};
+        \\pub const wasm_level: @"build.WasmLevel" = .v3_0;
+        },
+        .{ .path = "ops.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\pub const run = @import("lib.zig").run;
+        \\pub const again = lib.run;
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const k: u8 = 3;
+        \\pub fn run(n: u8) u8 { return n + k; }
+        },
+    }, "start", 42);
+}
+
+test "optional slices of fixed arrays cross calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const F = struct { pool: ?[]const [4]u8 = null };
+        \\noinline fn pick(pool: ?[]const [4]u8, i: u32) ?u32 {
+        \\    const consts = pool orelse return null;
+        \\    if (i >= consts.len) return null;
+        \\    const mask = consts[i];
+        \\    var out: [4]u8 = undefined;
+        \\    for (mask, 0..) |m, k| out[k] = if (m < 4) m else 0x80;
+        \\    return @as(u32, out[0]) + out[3];
+        \\}
+        \\noinline fn find(f: *const F, i: u32) ?[]const [4]u8 {
+        \\    if (i == 9) return null;
+        \\    return f.pool;
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = [_][4]u8{ @splat(3), .{ 1, 2, 3, 20 } };
+        \\    const f: F = .{ .pool = &rows };
+        \\    if (pick(null, 0) != null) return 1;
+        \\    if (pick(f.pool, 2) != null) return 2;
+        \\    if (find(&f, 9) != null) return 3;
+        \\    const a = pick(f.pool, 1).?; // 129
+        \\    const b = pick(find(&f, 0), 0).?; // 6
+        \\    const c = pick((F{}).pool, 0);
+        \\    if (c != null) return 4;
+        \\    return @intCast(a - b - 81);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a method returns a slice of imported unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\const Ctx = struct {
+        \\    ids: []const u32 = &.{},
+        \\    types: []const z.Fun,
+        \\    pub fn params(self: *const Ctx, i: u32) []const z.Val {
+        \\        if (i >= self.ids.len) return &.{};
+        \\        const t = self.ids[i];
+        \\        if (t >= self.types.len) return &.{};
+        \\        return self.types[t].params;
+        \\    }
+        \\};
+        \\fn direct(f: *const z.Fun) []const z.Val { return f.results; }
+        \\fn weigh(v: z.Val) u32 {
+        \\    return switch (v) { .i32 => 1, .i64 => 2, .ref => |r| r.n + @intFromBool(r.nullable) };
+        \\}
+        \\export fn start() u8 {
+        \\    const f = [_]z.Fun{ .{ .params = &.{}, .results = &.{.i64} }, .{ .params = &.{ .i32, .{ .ref = .{ .nullable = true, .n = 30 } } }, .results = &.{} } };
+        \\    const c: Ctx = .{ .ids = &.{ 1, 7 }, .types = &f };
+        \\    var n: u32 = 0;
+        \\    for (c.params(0)) |v| n += weigh(v); // 32
+        \\    n += @intCast(c.params(1).len + c.params(5).len + c.params(0).len); // 34
+        \\    for (direct(&f[0])) |v| n += weigh(v); // 36
+        \\    return @intCast(n + 6);
+        \\}
+        },
+        .{ .path = "z.zig", .bytes =
+        \\pub const Ref = struct { nullable: bool, n: u32 };
+        \\pub const Val = union(enum) { i32, i64, ref: Ref };
+        \\pub const Fun = struct { params: []const Val, results: []const Val };
+        },
+    }, "start", 42);
+}
+
+test "calls reach a function re-exported by a module" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const ops = @import("ops.zig");
+        \\const S = struct { const run = @import("lib.zig").run; const again = run; };
+        \\fn call(comptime T: type, n: u8) u8 {
+        \\    return T.run(n) + T.again(1);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (.{ ops, S }) |m| n += m.run(5); // 16
+        \\    return n + call(ops, 6) + call(S, 6); // 13 + 13
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const k: u8 = 3;
+        \\pub fn run(n: u8) u8 { return n + k; }
+        },
+        .{ .path = "ops.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\pub const run = @import("lib.zig").run;
+        \\pub const again = lib.run;
+        },
+    }, "start", 42);
+}
+
+test "a type query names another declaration's type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const collector = @import("col.zig");
+        \\const WasmLevel = collector.WasmLevel;
+        \\const a: ?WasmLevel = .v2_0;
+        \\export fn start() u8 {
+        \\    return if (a) |l| @as(u8, @backingInt(l)) + 41 else 1;
+        \\}
+        },
+        .{ .path = "col.zig", .bytes =
+        \\const build_options = @import("opt.zig");
+        \\pub const WasmLevel = @TypeOf(build_options.wasm_level);
+        },
+        .{ .path = "opt.zig", .bytes =
+        \\pub const @"build.WasmLevel" = enum (u2) {
+        \\    v1_0 = 0,
+        \\    v2_0 = 1,
+        \\    v3_0 = 2,
+        \\};
+        \\pub const wasm_level: @"build.WasmLevel" = .v3_0;
+        },
+    }, "start", 42);
+}
+
+test "a label joins breaks from a loop that can return an error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const T = enum { a, b, c };
+        \\fn put(x: u32) !void {
+        \\    if (x == 99) return error.Full;
+        \\}
+        \\fn go(flag: bool, ts: []const T) !u32 {
+        \\    const n: u32 = @intCast(ts.len);
+        \\    var total: u32 = 0;
+        \\    marshal: {
+        \\        var i: u32 = 0;
+        \\        if (flag) {
+        \\            while (i < n) : (i += 1) {
+        \\                const t = ts[i];
+        \\                if (t == .c) return error.Bad;
+        \\                try put(i);
+        \\                switch (t) {
+        \\                    .a => try put(1),
+        \\                    .b => try put(2),
+        \\                    .c => unreachable,
+        \\                }
+        \\                total += 1;
+        \\            }
+        \\            break :marshal;
+        \\        }
+        \\        var k: usize = if (n > 2) 2 else 1;
+        \\        while (i < n) : (i += 1) {
+        \\            if (ts[i] == .c) try put(99);
+        \\            total += @intCast(10 * k);
+        \\            k += 1;
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    const ts = [_]T{ .a, .b };
+        \\    const x = go(true, &ts) catch return 1; // 2
+        \\    const y = go(false, &ts) catch return 2; // 10+20 = 30
+        \\    if (go(true, &.{.c})) |_| return 3 else |e| if (e != error.Bad) return 4;
+        \\    if (go(false, &.{.c})) |_| return 3 else |e| if (e != error.Full) return 4;
+        \\    return @intCast(x + y + 10);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "constant enum arrays join with named arrays at comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const abi = @import("abi.zig");
+        \\export fn start() u8 {
+        \\    const g = abi.slot(1) orelse return 1;
+        \\    return if (g == .rcx and abi.slot(2) == null) 42 else 2;
+        \\}
+        },
+        .{ .path = "abi.zig", .bytes =
+        \\const reg = @import("reg.zig");
+        \\pub const Gpr = reg.Gpr;
+        \\pub const stack_pointer: Gpr = .rsp;
+        \\pub const frame_pointer: Gpr = .rbp;
+        \\pub const save: Gpr = .r15;
+        \\pub const reserved = [_]Gpr{save};
+        \\pub const stage = [_]Gpr{.rdx};
+        \\pub const pool = [_]Gpr{ .rbx } ++ [_]Gpr{.rcx};
+        \\comptime {
+        \\    const fixed = [_]Gpr{ .rax, .rdx, stack_pointer, frame_pointer } ++ reserved ++ stage;
+        \\    for (pool) |a| {
+        \\        for (fixed) |f| {
+        \\            if (a == f) @compileError("pool holds " ++ @tagName(a) ++ ", which has a fixed role");
+        \\        }
+        \\    }
+        \\}
+        \\pub fn slot(id: u8) ?Gpr {
+        \\    if (id >= pool.len) return null;
+        \\    return pool[id];
+        \\}
+        },
+        .{ .path = "reg.zig", .bytes =
+        \\pub const Gpr = enum(u4) { rax = 0, rcx, rdx, rbx, rsp, rbp, r15 = 15 };
+        },
+    }, "start", 42);
+}
+
+test "a comptime table row borrows literal and named enum arrays" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Row = struct { a: []const E = &.{}, b: []const E = &.{} };
+        \\const E = enum(u4) { z, y, x, w };
+        \\const list = [_]E{ .x, .w };
+        \\const rows: [4]Row = blk: {
+        \\    var t: [4]Row = @splat(.{});
+        \\    t[1] = .{ .a = &.{ .x, .y, .z } };
+        \\    for ([_]usize{ 2, 3 }) |i| {
+        \\        t[i] = .{ .a = &.{.y}, .b = &list };
+        \\    }
+        \\    break :blk t;
+        \\};
+        \\export fn start() u8 {
+        \\    var i: usize = 1;
+        \\    _ = &i;
+        \\    const r = rows[i];
+        \\    if (r.a.len != 3 or r.a[2] != .z or r.b.len != 0) return 1;
+        \\    if (rows[i + 2].b[1] != .w or rows[i + 1].a[0] != .y) return 2;
+        \\    if (rows[i - 1].a.len != 0) return 3;
+        \\    return 42;
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "comptime tables of records keep slices of plain elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Row = struct { a: []const u16 = &.{}, b: []const u16 = &.{} };
+        \\const list = [_]u16{ 7, 9 };
+        \\const rows: [4]Row = blk: {
+        \\    var t: [4]Row = @splat(.{});
+        \\    t[1] = .{ .a = &.{ 3, 4, 5 } };
+        \\    for ([_]usize{ 2, 3 }) |i| {
+        \\        t[i] = .{ .a = &.{8}, .b = &list };
+        \\    }
+        \\    break :blk t;
+        \\};
+        \\export fn start() u8 {
+        \\    var i: usize = 1;
+        \\    _ = &i;
+        \\    const r = rows[i];
+        \\    if (r.a.len != 3 or r.a[2] != 5 or r.b.len != 0) return 1;
+        \\    if (rows[i + 2].b[1] != 9 or rows[i + 1].a[0] != 8) return 2;
+        \\    if (rows[i - 1].a.len != 0) return 3;
+        \\    return 42;
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "an operation dispatches over a tuple of modules" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1318,6 +2100,22 @@ test "a labeled block runs its cleanups after an early break" {
         \\}
         },
     }, "start", 42);
+}
+
+test "a literal union address follows edits to its tag order and constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const rest =
+        \\};
+        \\fn read(k: *const Kind) u8 { return switch (k.*) { .num => |n| @intCast(n), .c => 30 }; }
+        \\fn tag() *const Kind { return &.c; }
+        \\export fn start() u8 { return read(tag()) + read(&.eight) + read(&.{ .num = 4 }); }
+    ;
+    const tail = "const eight: @This() = .{ .num = 8 };\n" ++ rest;
+    const change = "const eight: @This() = .{ .num = 9 };\n" ++ rest;
+    try tests.checkSource(&s, "const Kind = union(enum) { num: u32, c,\n" ++ tail, "start", 42);
+    try tests.checkSource(&s, "const Kind = union(enum) { c, num: u32,\n" ++ tail, "start", 42);
+    try tests.checkSource(&s, "const Kind = union(enum) { c, num: u32,\n" ++ change, "start", 43);
 }
 
 test "a declaration literal argument names a union constant" {

@@ -200,7 +200,10 @@ overflow_sites: std.ArrayList(Sema.OverflowSite),
 frame_errors: std.StringHashMapUnmanaged(Files.FrameErrors),
 frame_parent: ?*Comptime = null,
 frame_root: ?*const Sema,
-frame_helpers: std.array_hash_map.String(Files.Decl) = .empty,
+// Identities returned by the root's calls to itself, by IR reference.
+frame_own: std.AutoHashMapUnmanaged(u32, void) = .empty,
+// Too deeply nested to query now. The outermost query runs it next.
+frame_deferred: ?Files.Decl = null,
 retry: ?*Sema.Initializers = null,
 memo: std.array_hash_map.String(Memo) = .empty,
 next_scope: usize = 1,
@@ -208,6 +211,19 @@ depth: usize,
 active_receivers: [8]?*const Inst.Data = @splat(null),
 budget: comptime_budget.Budget = .{},
 reads_error_codes: bool,
+// The for loops being lowered as interpreter loops, outermost first.
+loops: std.ArrayList(LoopKey) = .empty,
+// Loops whose live calls need a comptime argument on each iteration.
+unrolled: std.array_hash_map.Auto(LoopKey, void) = .empty,
+unroll_request: ?struct { depth: usize, key: LoopKey } = null,
+
+pub const LoopKey = struct { file: *const Files.File, block: Inst.Index };
+
+/// A comptime argument depends on state that the interpreter would compute.
+/// Name the innermost loop: expanding it gives every iteration known values.
+pub fn requestUnroll(ctx: *Comptime) void {
+    if (ctx.loops.items.len != 0) ctx.unroll_request = .{ .depth = ctx.loops.items.len, .key = ctx.loops.getLast() };
+}
 
 pub const default_quota = comptime_budget.default_quota;
 
@@ -241,6 +257,7 @@ const FrozenStorage = struct {
     contains_types: bool = false,
     metadata: std.ArrayList(MetadataIds) = .empty,
     offsets: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    views: std.AutoHashMapUnmanaged(struct { u64, u64, u32 }, u32) = .empty,
     bytes: std.ArrayList(u8) = .empty,
     slots: std.ArrayList(constant_data.Table.Slot) = .empty,
     alignment: u32 = 1,
@@ -308,6 +325,33 @@ const FrozenStorage = struct {
         }
         try f.offsets.put(g.arena, address, base);
         return base;
+    }
+
+    // Plain elements need no relocation, but only immutable storage can
+    // escape. Equal views keep one copy, and an empty view has none.
+    fn plainSlice(f: *FrozenStorage, g: *Graph, ptr: u64, len: u64, elem: Program.Element, offset: u32) !void {
+        constant_data.writeBits(f.bytes.items[offset + 8 ..][0..8], len);
+        if (try f.plainBytes(g, ptr, len, elem)) |target| {
+            try f.slots.append(g.arena, .{ .offset = offset, .target = .{ .interior = target } });
+        } else constant_data.writeBits(f.bytes.items[offset..][0..8], Sema.zeroSizeAddress(elem.layout().alignment));
+    }
+
+    fn plainBytes(f: *FrozenStorage, g: *Graph, ptr: u64, len: u64, elem: Program.Element) !?u32 {
+        if (elem != .enumeration and (elem != .scalar or elem.scalar == .optional or elem.scalar == .optional_context)) return error.UnsupportedBody;
+        const layout = elem.layout();
+        if (len == 0 or layout.size == 0) return null;
+        if (!g.mem.immutableBacking(ptr)) return error.UnsupportedBody;
+        const size = std.math.mul(u64, len, layout.size) catch return error.NoSpaceLeft;
+        const entry = try f.views.getOrPut(g.arena, .{ ptr, size, layout.alignment });
+        if (!entry.found_existing) {
+            const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), layout.alignment);
+            if (size > max_bytes -| base) return error.NoSpaceLeft;
+            f.alignment = @max(f.alignment, layout.alignment);
+            try f.bytes.appendNTimes(g.arena, 0, base - f.bytes.items.len);
+            for (0..size) |i| try f.bytes.append(g.arena, @intCast(try g.mem.load(ptr + i, 1)));
+            entry.value_ptr.* = base;
+        }
+        return entry.value_ptr.*;
     }
 
     fn descriptors(f: *FrozenStorage, g: *Graph, len: usize) !u32 {
@@ -1016,7 +1060,28 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .scalar(base + 8, .qword, len));
                     continue;
                 };
-                if (ty.slice.writable or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
+                if (ty.slice.writable) return error.UnsupportedBody;
+                if (rows_base) |offset| if (!ty.slice.optional and !sentinel and ty.slice.alignment == null) {
+                    const ptr = try mem.load(address + base, 8);
+                    const len = try mem.load(address + base + 8, 8);
+                    const literal = if (graph.stringInput(ptr)) |_| true else |_| false;
+                    if (!ty.slice.elem.same(.byte) or (!literal and !graph.seals.types.contains(ptr))) {
+                        try storage.plainSlice(graph, ptr, len, ty.slice.elem, offset + base);
+                        continue;
+                    }
+                };
+                if (!ty.slice.elem.same(.byte)) {
+                    if (rows_base != null or ty.slice.optional or ty.slice.alignment != null) return error.UnsupportedBody;
+                    const len = try mem.load(address + base + 8, 8);
+                    var word = Word.scalar(base, .qword, Sema.zeroSizeAddress(ty.slice.elem.layout().alignment));
+                    if (try storage.plainBytes(graph, try mem.load(address + base, 8), len, ty.slice.elem)) |target| {
+                        word.bits = 0;
+                        word.interior = target;
+                    }
+                    try out.words.append(arena, word);
+                    try out.words.append(arena, .scalar(base + 8, .qword, len));
+                    continue;
+                }
                 if (rows_base) |offset| {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
@@ -1130,6 +1195,7 @@ pub const Outputs = struct {
         aggregate: Aggregate.Output,
         array: struct { elem: Program.Element, len: u32, sentinel: ?u64 = null, size: u32 },
         records: struct { ty: *const Program.Record, size: u32 },
+        slices: struct { elem: Program.Element, len: u32 },
         enum_slice: struct { ty: *const Enum, len: ir.Ref },
         table_slice: struct { elem: Program.Element, len: ir.Ref },
         labels: usize,
@@ -1145,10 +1211,18 @@ pub const Outputs = struct {
             .enumeration => |ty| _ = try ty.runtimeTag(),
             .scalar => if (elem.scalar != .integer and elem.scalar != .boolean) return error.UnsupportedExpression,
             .wide_integer => if (!elem.wide_integer.ty.isWordPair()) return error.UnsupportedExpression,
+            .slice => {},
             else => return error.UnsupportedExpression,
         }
+        if (elem == .slice) {
+            const row = elem.slice;
+            if (row.child != .integer or row.writable or row.optional or row.alignment != null or row.sentinel != null or sentinel != null or len == 0) return error.UnsupportedExpression;
+            if (len > max_values / 2) return error.NoSpaceLeft;
+            out.result = .{ .slices = .{ .elem = elem, .len = @intCast(len) } };
+            return;
+        }
         const size = (try elem.layout().array(try Program.Array.storageCount(len, sentinel))).size;
-        if ((size == 0 and elem != .enumeration) or size > max_values) return error.NoSpaceLeft;
+        if ((size == 0 and len != 0 and elem != .enumeration) or size > max_values) return error.NoSpaceLeft;
         out.result = .{ .array = .{ .elem = elem, .len = @intCast(len), .sentinel = sentinel, .size = @intCast(size) } };
     }
 };
@@ -1433,7 +1507,30 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     return bits;
 }
 
+/// Lower loops for the interpreter first. When a live call inside one needs
+/// a comptime argument, evaluate again with that loop expanded. Lowering only
+/// resolves the calls it reaches, so a dead call never selects a loop.
 pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, request: Request) anyerror!Value {
+    const enclosing = ctx.loops.items.len;
+    const failure = .{ parent.diagnostic, parent.failed_decl, parent.failed_expr, parent.failed_stmt, parent.reason, parent.location, parent.error_file };
+    const budget = ctx.budget;
+    while (true) {
+        ctx.unroll_request = null;
+        return ctx.evaluateOnce(parent, owner, root, request) catch |err| {
+            if (err != error.RuntimeArgument) return err;
+            const loop = ctx.unroll_request orelse return err;
+            // An enclosing evaluation owns the loops around this expression.
+            if (loop.depth <= enclosing) return err;
+            const slot = try ctx.unrolled.getOrPut(ctx.scratch, loop.key);
+            if (slot.found_existing) return err;
+            parent.diagnostic, parent.failed_decl, parent.failed_expr, parent.failed_stmt, parent.reason, parent.location, parent.error_file = failure;
+            ctx.budget = budget;
+            continue;
+        };
+    }
+}
+
+fn evaluateOnce(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, request: Request) anyerror!Value {
     // Nested explicit expressions recurse through Sema. Ordinary recursion
     // uses the interpreter's bounded frame stack instead of the host stack.
     if (ctx.depth == ctx.active_receivers.len) return error.DepthExceeded;
@@ -1522,7 +1619,7 @@ const Memo = struct {
         for (decl.instance) |arg| switch (arg) {
             .string => {},
             .tuple => |fields| for (fields) |field| switch (field) {
-                .literal, .void_value => {},
+                .literal, .constant, .void_value => {}, // The symbol spells these values.
                 .runtime => |ty| if (ty == .integer and ty.integer.bits() <= 64) {
                     n += 1;
                 } else return null,
@@ -1856,6 +1953,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             const table = switch (slice.elem) {
                 .record => |ty| try graph.freezeRows(parent, bits, ty, len),
                 .named_address => try graph.freezeNamedSlice(parent, bits, len, slice.elem),
+                .scalar => try graph.freezeScalars(parent, bits, len, slice.elem),
                 else => try graph.freezeStrings(parent, bits, len),
             };
             break :blk .{ .table_slice = .{ .elem = slice.elem, .len = len, .table = table } };
@@ -1925,6 +2023,11 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             const table = try parent.symbols.create(constant_data.Table);
             table.* = try graph.freezeRows(parent, bits, arr.ty, count);
             break :blk .{ .records = .{ .elem = .{ .record = arr.ty }, .storage = .{ .frozen = .{ .table = table, .count = count } }, .sentinel = null } };
+        },
+        .slices => |rows| blk: {
+            const table = try parent.symbols.create(constant_data.Table);
+            table.* = try graph.freezeSlices(parent, bits, rows.elem, rows.len);
+            break :blk .{ .records = .{ .elem = rows.elem, .storage = .{ .frozen = .{ .table = table, .count = rows.len } }, .sentinel = null } };
         },
         .extern_union => |u| .{ .extern_union = .{ .owner = u.owner, .bytes = try readBytes(parent.symbols, &graph.mem, bits, u.size) } },
         .aggregate => |out| blk: {
@@ -2195,6 +2298,30 @@ const Graph = struct {
         };
     }
 
+    fn freezeSlices(g: *Graph, parent: *Sema, ptr: u64, elem: Program.Element, count: usize) !constant_data.Table {
+        var storage: FrozenStorage = .{};
+        const child = elem.slice.element();
+        _ = try storage.descriptors(g, count);
+        for (0..count) |i| {
+            const offset: u32 = @intCast(i * 16);
+            const src = try std.math.add(u64, ptr, offset);
+            const len = try g.mem.load(src + 8, 8);
+            const address = try g.mem.load(src, 8);
+            try storage.plainSlice(g, address, len, child, offset);
+        }
+        return .{
+            .alignment = storage.alignment,
+            .bytes = try parent.symbols.dupe(u8, storage.bytes.items),
+            .slots = try parent.symbols.dupe(constant_data.Table.Slot, storage.slots.items),
+        };
+    }
+
+    fn freezeScalars(g: *Graph, parent: *Sema, ptr: u64, len: usize, elem: Program.Element) !constant_data.Table {
+        var storage: FrozenStorage = .{};
+        _ = try storage.plainBytes(g, ptr, len, elem);
+        return .{ .alignment = elem.layout().alignment, .bytes = try parent.symbols.dupe(u8, storage.bytes.items), .slots = &.{} };
+    }
+
     fn freezeStrings(g: *Graph, parent: *Sema, ptr: u64, len: usize) !constant_data.Table {
         var storage: FrozenStorage = .{};
         _ = try storage.stringSlice(g, ptr, len);
@@ -2256,7 +2383,11 @@ const Graph = struct {
     // Only immutable inputs survive evaluation. Preserve the backing
     // string even for an empty suffix at its terminator.
     fn freezeString(g: *const Graph, arena: Allocator, ptr: u64, len: usize) !Program.Argument.String {
-        const bytes, const offset = try g.stringInput(ptr);
+        const bytes, const offset = g.stringInput(ptr) catch |err| {
+            // An empty slice need not point into any string.
+            if (len == 0) return .whole("");
+            return err;
+        };
         if (len >= bytes.len - offset) return error.UnsupportedBody;
         return .{ .base = try arena.dupe(u8, bytes[0 .. bytes.len - 1]), .start = offset, .len = len };
     }

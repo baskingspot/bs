@@ -110,6 +110,9 @@ pub const Capture = struct {
     open: bool,
     identity_slot: ?u32 = null,
     dynamic: bool = false,
+    /// Every dynamic failure came from the function whose set is being
+    /// collected, so forwarding one adds nothing to that set.
+    own: bool = false,
 
     pub const dynamic_status = std.math.maxInt(u8);
 
@@ -310,6 +313,11 @@ pub fn optionalChild(zir: Zir, body: []const Inst.Index, child: Inst.Ref) error{
         .extended => if (prefix.len != 1 or prefix[0] != leaf or (!names.isThis(&zir, ref) and zir.instructions.items(.data)[@backingInt(leaf)].extended.opcode != .closure_get)) return error.UnsupportedSignature,
         .int_type, .decl_val => if (prefix.len != 1 or prefix[0] != leaf) return error.UnsupportedSignature,
         .field_ptr_load => if ((try names.setPrefix(&zir, prefix, ref)).len != 0) return error.UnsupportedSignature,
+        .array_type => {
+            // The element of ?[]const [N]T. Only a literal length precedes it.
+            if (prefix.len == 0 or prefix[prefix.len - 1] != leaf) return error.UnsupportedSignature;
+            for (prefix[0 .. prefix.len - 1]) |i| if (zir.instructions.items(.tag)[@backingInt(i)] != .int) return error.UnsupportedSignature;
+        },
         else => return error.UnsupportedSignature,
     }
 }

@@ -69,14 +69,7 @@ fn write(w: *Writer, args: []const Argument, files: *const Files) !void {
                 try w.writeInt(u16, @intCast(s.start), .little);
                 try w.writeInt(u16, @intCast(s.len), .little);
             },
-            .type_arg => |ty| {
-                try w.writeByte(@backingInt(std.meta.activeTag(ty)));
-                switch (ty) {
-                    .ref => |ref| try w.writeByte(try builtinType(@backingInt(ref))),
-                    .small => |int| try writeInt(w, int),
-                    else => return error.Unsupported,
-                }
-            },
+            .type_arg => |ty| try writeTypeValue(w, ty),
             .record_type => |ty| try writeRecord(w, files, ty),
             .inferred_record => |v| {
                 if (v.optional or v.alignment != null or v.passing != .value) return error.Unsupported;
@@ -99,6 +92,10 @@ fn write(w: *Writer, args: []const Argument, files: *const Files) !void {
                     switch (field) {
                         .void_value => {},
                         .literal => |n| try w.writeInt(i136, n, .little),
+                        .constant => |v| {
+                            try writeTypeValue(w, v.ty);
+                            try w.writeInt(i136, v.bits, .little);
+                        },
                         .runtime => |ty| try writeScalar(w, ty),
                         .array_ptr => |array| try writeByteArray(w, array),
                         .slice => |ptr| {
@@ -117,6 +114,15 @@ fn write(w: *Writer, args: []const Argument, files: *const Files) !void {
             },
             else => return error.Unsupported,
         }
+    }
+}
+
+fn writeTypeValue(w: *Writer, ty: Program.TypeValue) !void {
+    try w.writeByte(@backingInt(std.meta.activeTag(ty)));
+    switch (ty) {
+        .ref => |ref| try w.writeByte(try builtinType(@backingInt(ref))),
+        .small => |int| try writeInt(w, int),
+        else => return error.Unsupported,
     }
 }
 
@@ -246,11 +252,7 @@ fn read(arena: std.mem.Allocator, r: *Reader, files: *const Files) ![]const Argu
             if (start > base.len or len > base.len - start) return error.InvalidRecord;
             break :blk .{ .string = .{ .base = base, .start = start, .len = len } };
         },
-        .type_arg => .{ .type_arg = switch (try tag(r, std.meta.Tag(Program.TypeValue))) {
-            .ref => .{ .ref = @fromBackingInt(try builtinType(try r.takeByte())) },
-            .small => .{ .small = try integer(try r.takeInt(i32, .little)) },
-            else => return error.InvalidRecord,
-        } },
+        .type_arg => .{ .type_arg = try readTypeValue(r) },
         .record_type => .{ .record_type = try readRecord(r, files) },
         .inferred_record => .{ .inferred_record = .{ .ty = try readRecord(r, files), .passing = .value, .optional = false } },
         .inferred => .{ .inferred = try readScalar(r) },
@@ -262,6 +264,7 @@ fn read(arena: std.mem.Allocator, r: *Reader, files: *const Files) ![]const Argu
             for (fields) |*field| field.* = switch (try tag(r, std.meta.Tag(Argument.Field))) {
                 .void_value => .void_value,
                 .literal => .{ .literal = try literal(r) },
+                .constant => .{ .constant = .{ .ty = try readTypeValue(r), .bits = try literal(r) } },
                 .runtime => .{ .runtime = try readScalar(r) },
                 .array_ptr => .{ .array_ptr = try readByteArray(r) },
                 .slice => slice: {
@@ -303,6 +306,14 @@ fn readBytes(arena: std.mem.Allocator, r: *Reader) ![]const u8 {
     return arena.dupe(u8, try r.take(try r.takeInt(u16, .little)));
 }
 
+fn readTypeValue(r: *Reader) !Program.TypeValue {
+    return switch (try tag(r, std.meta.Tag(Program.TypeValue))) {
+        .ref => .{ .ref = @fromBackingInt(try builtinType(try r.takeByte())) },
+        .small => .{ .small = try integer(try r.takeInt(i32, .little)) },
+        else => error.InvalidRecord,
+    };
+}
+
 fn readScalar(r: *Reader) !Program.Scalar {
     return switch (try tag(r, std.meta.Tag(Program.Scalar))) {
         .boolean => .boolean,
@@ -334,6 +345,7 @@ test "instance codec owns sliced strings, error codes and tuple fields" {
             .{ .array_ptr = .{ .ty = try Program.FixedArray.init(ir.Width.byte.integer(), 875), .mode = .read_only, .sentinel = 0, .alignment = null, .allow_zero = false } },
             .{ .runtime = .{ .float = .dword } },
             .{ .literal = std.math.minInt(Int.Literal) },
+            .{ .constant = .{ .ty = .{ .small = try Int.init(.signed, 7) }, .bits = 127 } },
         } },
         .{ .inferred_pointer = ptr },
         .{ .inferred_array = .{ .ty = try Program.FixedArray.init(ir.Width.byte.integer(), 1), .mode = .read_only, .sentinel = null, .alignment = null, .allow_zero = false } },

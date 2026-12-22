@@ -23679,11 +23679,16 @@ test "private tuples forward runtime slots and specialize by shape, type and lit
     const b = body ++ "@as(i16, -2), 6 }); }";
     try checkRevisions(&.{
         .{ a, 21, 3, 0 },
-        .{ b, 23, 3, 2 },
+        .{ b, 23, 3, 0 }, // A comptime value is part of the tuple's type.
         .{ b, 23, 3, 3 },
         .{ body ++ "@as(i16, -2), 9 }); }", 26, 3, 0 },
         .{ body ++ "@as(i32, -2), 9 }); }", 26, 3, 0 },
         .{ body ++ "@as(i32, -2), 9, true }); }", 27, 3, 0 },
+    });
+    const runtime = body ++ "read(), 6 }); } fn read() i16 { return ";
+    try checkRevisions(&.{
+        .{ runtime ++ "-4; }", 21, 4, 0 },
+        .{ runtime ++ "-2; }", 23, 4, 3 },
     });
 }
 
@@ -24553,8 +24558,8 @@ test "tuple slices count both words and support direct and inline forwarding" {
     const suffix = " }); } export fn start() usize { return run(\"xx\", \"cat\"); }";
     try tests.checkSource(&s, prefix ++ "b" ++ suffix, "start", 106);
     try tests.checkSource(&s, prefix ++ "b }); } export fn start() usize { return run(\"xx\", \"\"); }", "start", error.OutOfBounds);
-    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "b" ++ tests.repeat(", a", 22) ++ suffix, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "b" ++ tests.repeat(", a", 21) ++ ", true, b" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "b" ++ tests.repeat(", a", 23) ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "b" ++ tests.repeat(", a", 22) ++ ", a.len != 0, b" ++ suffix, "start"));
 
     const get =
         \\fn read(xs: anytype) []const u8 { return xs[0]; }
@@ -24964,7 +24969,8 @@ test "reflected string pointers specialize by extent and forward their address" 
     ;
     try checkRevisions(&.{
         .{ body ++ "\"ab\", @as(usize, 5) }); }", 106, 3, 0 },
-        .{ body ++ "\"xy\", @as(usize, 7) }); }", 131, 3, 2 },
+        .{ body ++ "\"xy\", @as(usize, 5) }); }", 129, 3, 2 },
+        .{ body ++ "\"xy\", @as(usize, 7) }); }", 131, 3, 0 },
         .{ body ++ "\"xyz\", @as(usize, 7) }); }", 132, 3, 0 },
     });
 }
@@ -25114,10 +25120,10 @@ test "tuple reads require static in-range indices" {
     ;
     try testing.expectError(error.IndexOutOfBounds, session.compile(named ++ "export fn start() u8 { return pick(.{7}, .{8,9}); }", "start"));
     try testing.expectError(error.IndexOutOfBounds, session.compile(named ++ "export fn start() u8 { return pick(.{7,8}, .{9}); }", "start"));
-    try testing.expectError(error.UnsupportedExpression, session.compile(
+    try tests.checkSource(&session,
         \\fn same(x: anytype, y: anytype) bool { return @TypeOf(x) == @TypeOf(y); }
         \\export fn start() u8 { return @intFromBool(same(.{true}, .{7})); }
-    , "start"));
+    , "start", 0);
 }
 
 test "inline calls rejoin the caller and follow body and convention edits" {

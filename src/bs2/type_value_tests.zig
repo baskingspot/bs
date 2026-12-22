@@ -21109,6 +21109,149 @@ test "captures distinguish instances of a local union with equal fields" {
     }
 }
 
+test "a captured local struct equals itself in a recursive call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime Outer: type, comptime T: type, comptime Next: type) u8 {
+        \\    const U = struct { a: T, b: bool };
+        \\    const V = struct { a: T, b: bool };
+        \\    if (Outer == void) return read(U, Next, Next);
+        \\    if ((Outer != U) == (Outer == U) or (?Outer == ?U) != (Outer == U) or same(Outer, U) != (Outer == U) or Outer == V) return 9;
+        \\    return if (Outer == U) 1 else 2;
+        \\}
+        \\fn same(comptime A: type, comptime B: type) bool { return A == B; }
+        \\export fn start() u8 { return read(void, u8, u8) * 10 + read(void, u8, u16); }
+    , "start", 12);
+}
+
+test "captures distinguish instances of a local struct or union with equal fields" {
+    // The fields never mention the capture, so only its value can tell.
+    const cases = [_]struct { ty: [:0]const u8, first: [:0]const u8, second: [:0]const u8 }{
+        .{ .ty = "u8", .first = "3", .second = "4" },
+        .{ .ty = "comptime_int", .first = "-300", .second = "300" },
+        .{ .ty = "f32", .first = "0.0", .second = "-0.0" },
+        .{ .ty = "bool", .first = "true", .second = "false" },
+        .{ .ty = "E", .first = ".x", .second = ".y" },
+        .{ .ty = "type", .first = "[]const u8", .second = "[]u8" },
+        .{ .ty = "type", .first = "R", .second = "S" },
+        .{ .ty = "type", .first = "Make(u8)", .second = "Make(u16)" },
+    };
+    inline for (cases) |case| inline for (.{ "struct", "union(enum)" }) |kind| {
+        // A union cannot freeze a float yet.
+        if (comptime std.mem.eql(u8, case.ty, "f32") and kind[0] == 'u') continue;
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s, "fn read(comptime Outer: type, comptime n: " ++ case.ty ++ ", comptime next: " ++ case.ty ++ ") u8 {\n" ++
+            "    const Inner = struct { x: u8, const k = n; };\n    const U = " ++ kind ++ " { a: Inner, b: bool, const k = n; };" ++
+            \\
+            \\    if (Outer == void) return read(U, next, next);
+            \\    return if (Outer == U) 1 else 2;
+            \\}
+            \\const E = enum { x, y };
+            \\const R = struct { n: u8 };
+            \\const S = struct { n: u8 };
+            \\fn Make(comptime P: type) type { return struct { p: P }; }
+            \\
+        ++ "export fn start() u8 { return read(void, " ++ case.first ++ ", " ++ case.first ++ ") * 10 + read(void, " ++ case.first ++ ", " ++ case.second ++ "); }", "start", 12);
+    };
+}
+
+test "a method's local struct captures its factory's argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Holder(comptime Z: type) type {
+        \\    return struct {
+        \\        const K = Z;
+        \\        fn read(comptime Outer: type, comptime Next: type) u8 {
+        \\            const U = struct { a: u8, const k = K; };
+        \\            if (Outer == void) return Holder(Next).read(U, Next);
+        \\            return if (Outer == U) 1 else 2;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Holder(u8).read(void, u8) * 10 + Holder(u8).read(void, u16); }
+    , "start", 12);
+}
+
+test "a constant captured from a factory belongs to one instance of it" {
+    // Every constant has the same value, and Tag still separates the types.
+    inline for (.{ "T", "@sizeOf(T) + 1", "[@sizeOf(T)]u8" }) |constant| inline for (.{ "struct", "union(enum)" }) |kind| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s, "fn Holder(comptime T: type, comptime Tag: type) type { return struct {\n" ++
+            "    const tag = Tag;\n    const K = " ++ constant ++ ";\n    fn read(comptime Outer: type, comptime Next: type) u8 {\n" ++
+            "        const U = " ++ kind ++ " { a: u8, b: bool, const k = K; };\n" ++
+            \\        if (Outer == void) return Holder(T, Next).read(U, Next);
+            \\        return if (Outer == U) 1 else 2;
+            \\    }
+            \\}; }
+            \\export fn start() u8 { return Holder(u8, u8).read(void, u8) * 10 + Holder(u8, u8).read(void, u16); }
+        , "start", 12);
+    };
+}
+
+test "a captured value keeps the type an earlier argument gave it" {
+    inline for (.{ "struct", "union(enum)" }) |kind| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s, "fn read(comptime Outer: type, comptime Q: type, comptime n: Q, comptime R: type, comptime next: R) u8 {\n" ++
+            "    const U = " ++ kind ++ " { a: u8, b: bool, const k = n; };\n" ++
+            \\    if (Outer == void) return read(U, R, next, R, next);
+            \\    return if (Outer == U) 1 else 0;
+            \\}
+            \\const E = enum { x, y };
+            \\const F = enum { x, y };
+            \\const Alias = E;
+            \\export fn start() u8 {
+            \\    if (read(void, E, .x, F, .x) + read(void, E, .x, E, .y) + read(void, comptime_int, 3, u8, 3) + read(void, type, u8, type, u16) != 0) return 9;
+            \\    return read(void, E, .x, Alias, .x) + read(void, comptime_int, 3, comptime_int, 3) + read(void, type, u8, type, u8);
+            \\}
+        , "start", 3);
+    }
+}
+
+test "a type switch selects a captured local struct by its captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime Outer: type, comptime T: type, comptime Next: type) u8 {
+        \\    const P = struct { x: T };
+        \\    const U = struct { a: P, b: bool };
+        \\    const V = struct { a: P, b: bool };
+        \\    if (Outer == void) return read(U, Next, Next) * 5 + read(V, Next, Next);
+        \\    return switch (Outer) { u8, P => 4, V => 1, U => 2, else => 3 };
+        \\}
+        \\export fn start() u8 { return read(void, u8, u8) * 10 + read(void, u8, u16); }
+    , "start", 128);
+}
+
+test "equality rejects a captured struct it cannot tell from another instance" {
+    // Zig returns 1 for each. The caller froze no value for the string or
+    // the slice's child, so a guess would silently pick a branch.
+    for ([_][:0]const u8{
+        \\fn read(comptime Outer: type, comptime text: []const u8) u8 {
+        \\    const U = struct { a: u8, b: bool, const k = text; };
+        \\    if (Outer == void) return read(U, text);
+        \\    return if (Outer == U) 1 else 2;
+        \\}
+        \\export fn start() u8 { return read(void, "a"); }
+        ,
+        \\fn read(comptime Outer: type, comptime T: type) u8 {
+        \\    const U = struct { a: T, b: bool };
+        \\    if (Outer == void) return read(U, T);
+        \\    return if ([]const Outer == []const U) 1 else 2;
+        \\}
+        \\export fn start() u8 { return read(void, u8); }
+        ,
+    }) |source| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try testing.expectError(error.UnsupportedExpression, s.compile(source, "start"));
+    }
+}
+
 test "equality rejects a captured union it cannot tell from another instance" {
     // Zig returns 1. The string's address belongs to one frame, so a guess
     // would silently call the types different.

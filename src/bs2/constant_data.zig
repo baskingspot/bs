@@ -436,6 +436,25 @@ fn stringRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     return .initialized(symbol, .rodata, bytes, alignment, pointers);
 }
 
+/// Slice descriptors first, then each literal's integers.
+fn integerRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, operands: []const Ref, scalar: Program.Scalar, alignment: u32) !Data {
+    const child = scalar.layout();
+    var bytes: std.ArrayList(u8) = .empty;
+    try bytes.appendNTimes(scratch, 0, operands.len * 16);
+    const pointers = try arena.alloc(Pointer, operands.len);
+    for (operands, pointers, 0..) |operand, *ptr, index| {
+        const items = try aggregate.referenceOperands(&p.zir, operand.toIndex() orelse return error.UnsupportedSignature) orelse return error.UnsupportedSignature;
+        const start = std.mem.alignForward(usize, bytes.items.len, child.alignment);
+        const end = start + items.len * child.size;
+        ptr.* = .{ .offset = @intCast(index * 16), .target = symbol, .target_offset = if (items.len == 0) 0 else std.math.cast(u32, start) orelse return error.OutOfRange, .encoding = .abs64 };
+        writeBits(bytes.items[index * 16 + 8 ..][0..8], items.len);
+        if (items.len == 0) continue;
+        try bytes.appendNTimes(scratch, 0, end - bytes.items.len);
+        for (items, 0..) |item, n| try write(p, bytes.items[start + n * child.size ..][0..child.size], scalar, item);
+    }
+    return .initialized(symbol, .rodata, try arena.dupe(u8, bytes.items), alignment, pointers);
+}
+
 pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, kind: Data.Kind, array: Program.Array) !Data {
     return encodeArray(arena, scratch, p, symbol, kind, array, null);
 }
@@ -498,6 +517,9 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
     if (kind == .rodata and elem == .slice and array.sentinel == null) {
         const nested = elem.slice.child == .nested and elem.slice.child.nested == Program.Element.byte.scalar.integer;
         if (nested or elem.same(Sema.string_element)) return stringRows(arena, scratch, p, symbol, operands, if (nested) .nested else .flat, layout.alignment);
+        const row = elem.slice;
+        if (row.child == .integer and !row.writable and !row.optional and row.sentinel == null and row.alignment == null)
+            return integerRows(arena, scratch, p, symbol, operands, .{ .integer = row.child.integer }, layout.alignment);
     }
     if (kind == .rodata and elem == .slice_row and array.sentinel == null and elem.rowInfo().?.elem.same(Sema.string_element))
         return stringRows(arena, scratch, p, symbol, operands, .{ .fixed = elem.slice_row.len }, layout.alignment);
@@ -510,7 +532,11 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
             .comptime_record, .prototype, .optional_record, .optional_tagged, .slice_row => return error.UnsupportedSignature,
-            .type_value, .slice, .incomplete, .wide_row, .enum_row, .record_row, .packed_row, .vector_row, .vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .wide_row, .enum_row, .record_row, .packed_row, .vector_row, .vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record => return error.UnsupportedSignature,
+            .wide_integer => |wide| {
+                const value = try p.globalOperand(operand);
+                if (value == .undef) @memset(row, 0xaa) else try (try p.integerLiteral(scratch, value)).writeField(row, 0, wide.ty);
+            },
             .named_address => |target| {
                 const w = writer orelse return error.UnsupportedSignature;
                 if (target.writable) return error.UnsupportedSignature;
@@ -1406,8 +1432,16 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
     // Zig checks defaults even when the initializer overrides them.
     var missing: usize = 0;
     var tag_index: usize = 0;
-    for (record.fields) |field| {
+    for (record.fields, 0..) |field, index| {
         if (field.fixed) return error.UnsupportedSignature;
+        if (try cPointerField(global, record, index)) {
+            const body = field.default_body orelse {
+                missing += 1;
+                continue;
+            };
+            // The zeroed row already holds a null default.
+            if (body.len == 1 and try defaults.result(body) == .null_value) continue;
+        }
         if (field.ty == .optional) {
             if (field.default_body) |body| {
                 try writeOptional(defaults, row[field.offset..], field.ty.optional, try defaults.scalarBody(body));
@@ -1506,6 +1540,7 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
         const field = try record.initField(init, j);
         if (field.ty == .tag) continue;
         if (field.default_body == null) missing -= 1;
+        if (item.operand == .null_value and try cPointerField(global, record, try record.fieldIndex(field.name))) continue;
         if (field.ty == .array_storage and item.operand != .undef) {
             const writer = global orelse return error.UnsupportedSignature;
             const sema = writer.sema orelse return error.UnsupportedSignature;
@@ -1697,6 +1732,20 @@ fn writeOptional(p: *const Program, dest: []u8, payload: Program.Payload, ref: R
     if (payload == .integer and (ref == .bool_true or ref == .bool_false)) return error.TypeMismatch;
     try writePayload(p, bytes, payload.scalar(), ref);
     bytes[payload.scalar().layout().size] = 1;
+}
+
+fn cPointerField(global: ?GlobalWriter, record: *const Program.Record, index: usize) !bool {
+    return switch (record.fields[index].ty) {
+        .many => |ptr| ptr.passing.isC(),
+        .record_many => |ptr| ptr.passing.isC(),
+        // The layout kept only the address word. Its declaration has the type.
+        .layout_only => {
+            const writer = global orelse return false;
+            const sema = writer.sema orelse return false;
+            return record.factory == null and record.reified == null and try sema.cPointerField(record, index);
+        },
+        else => false,
+    };
 }
 
 fn optionalSlice(ty: Program.Record.FieldType) bool {

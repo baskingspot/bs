@@ -1383,6 +1383,339 @@ test "a saved anyerror union keeps a 64-bit payload beside its error" {
     try tests.checkSource(&s, source, "cast_2", 1);
 }
 
+test "a value catch can sit inside an expression, an argument or a condition" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Set = error{ Mid, Zed, Low };
+        \\fn closed(n: u32) Set!u32 {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\    return n + 40;
+        \\}
+        \\fn code(e: anyerror) u32 {
+        \\    return if (e == error.Mid) 1 else if (e == error.Zed) 2 else if (e == error.Low) 3 else 9;
+        \\}
+        \\fn other(n: u32) anyerror!void {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\}
+        \\fn pick(f: *const fn (u32) anyerror!void, n: u32) anyerror!u8 {
+        \\    try f(n);
+        \\    return 200;
+        \\}
+        \\fn twice(x: u32) u32 {
+        \\    return x * 2;
+        \\}
+        \\var caught: u32 = 0;
+        \\fn valued(n: u32) u32 {
+        \\    return (closed(n) catch |e| code(e)) * 10 + 1;
+        \\}
+        \\fn dynamic(n: u32) u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return twice(pick(f, n) catch |e| blk: {
+        \\        caught += code(e);
+        \\        break :blk 300 + code(e);
+        \\    }) + caught;
+        \\}
+        \\fn skipped(n: u32) u32 {
+        \\    if (n > 1 and (closed(n) catch |e| code(e)) == 2) return 5;
+        \\    return 6;
+        \\}
+        \\export fn valuedOk() u32 {
+        \\    return valued(0);
+        \\}
+        \\export fn valuedError() u32 {
+        \\    return valued(2);
+        \\}
+        \\export fn dynamicOk() u32 {
+        \\    return dynamic(0);
+        \\}
+        \\export fn dynamicError() u32 {
+        \\    return dynamic(2);
+        \\}
+        \\export fn skippedError() u32 {
+        \\    return skipped(1);
+        \\}
+        \\export fn reachedError() u32 {
+        \\    return skipped(2);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "valuedOk", 401);
+    try tests.checkSource(&s, source, "valuedError", 21);
+    try tests.checkSource(&s, source, "dynamicOk", 400);
+    try tests.checkSource(&s, source, "dynamicError", 606);
+    try tests.checkSource(&s, source, "skippedError", 6);
+    try tests.checkSource(&s, source, "reachedError", 5);
+}
+
+test "copies and arms of a closed error union keep their own errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Set = error{ Mid, Zed, Low };
+        \\fn closed(n: u32) Set!u32 {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\    return n + 40;
+        \\}
+        \\fn code(e: anyerror) u32 {
+        \\    return if (e == error.Mid) 1 else if (e == error.Zed) 2 else if (e == error.Low) 3 else 9;
+        \\}
+        \\fn show(v: Set!u32) u32 {
+        \\    return v catch |e| code(e);
+        \\}
+        \\fn copied(n: u32) u32 {
+        \\    var v = closed(n);
+        \\    const a = v;
+        \\    v = closed(n + 1);
+        \\    const b = v;
+        \\    v = error.Low;
+        \\    return show(a) * 10000 + show(b) * 100 + show(v);
+        \\}
+        \\fn selected(n: u32) u32 {
+        \\    const u: Set!u32 = closed(n);
+        \\    const v: Set!u32 = if (n == 1) error.Low else u;
+        \\    return show(v);
+        \\}
+        \\export fn copiedOk() u32 {
+        \\    return copied(0);
+        \\}
+        \\export fn copiedErrors() u32 {
+        \\    return copied(1);
+        \\}
+        \\export fn copiedLast() u32 {
+        \\    return copied(2);
+        \\}
+        \\export fn selectedOk() u32 {
+        \\    return selected(0);
+        \\}
+        \\export fn selectedNew() u32 {
+        \\    return selected(1);
+        \\}
+        \\export fn selectedSaved() u32 {
+        \\    return selected(2);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "copiedOk", 400103);
+    try tests.checkSource(&s, source, "copiedErrors", 10203);
+    try tests.checkSource(&s, source, "copiedLast", 24303);
+    try tests.checkSource(&s, source, "selectedOk", 40);
+    try tests.checkSource(&s, source, "selectedNew", 3);
+    try tests.checkSource(&s, source, "selectedSaved", 2);
+}
+
+test "a value catch checks its handler against the enclosing parameter" {
+    const prefix =
+        \\const E = error{Mid};
+        \\fn make(n: u32) E!u32 {
+        \\    if (n == 1) return error.Mid;
+        \\    return n;
+        \\}
+        \\fn note(e: E) void {
+        \\    if (e == error.Mid) return;
+        \\}
+        \\fn narrow(x: u8) u32 {
+        \\    return x;
+        \\}
+        \\
+    ;
+    for ([_]struct { []const u8, anyerror }{
+        .{ "export fn start() u32 { return 1 + (make(1) catch |e| note(e)); }", error.UnsupportedBody },
+        .{ "export fn start() u32 { return narrow(make(1) catch |e| blk: { note(e); break :blk 3; }); }", error.NarrowingReturn },
+    }) |case| {
+        const body, const expected = case;
+        var s = Session.init(gpa);
+        defer s.deinit();
+        const source = try std.mem.concatWithSentinel(gpa, u8, &.{ prefix, body }, 0);
+        defer gpa.free(source);
+        try testing.expectError(expected, s.begin(source, "start"));
+    }
+}
+
+test "a closed 64-bit union keeps its value when it joins an if" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Set = error{ Mid, Zed, Low };
+        \\fn wide(n: u32) Set!u64 {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\    return @as(u64, n + 40) << 36;
+        \\}
+        \\fn code(e: anyerror) u32 {
+        \\    return if (e == error.Mid) 1 else if (e == error.Zed) 2 else if (e == error.Low) 3 else 9;
+        \\}
+        \\fn show(v: Set!u64) u32 {
+        \\    const x = v catch |e| return code(e);
+        \\    return @intCast(x >> 36);
+        \\}
+        \\fn arm(n: u32) u32 {
+        \\    var u = wide(n);
+        \\    const v: Set!u64 = if (n == 1) error.Low else u;
+        \\    u = 7 << 36;
+        \\    return show(v) * 100 + show(u);
+        \\}
+        \\fn first(n: u32) u32 {
+        \\    var u = wide(n);
+        \\    const v = if (n == 0) u else wide(n + 1);
+        \\    u = 7 << 36;
+        \\    return show(v) * 100 + show(u);
+        \\}
+        \\fn writes(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    const v: Set!u64 = if (n == 1) blk: {
+        \\        k += 4;
+        \\        break :blk error.Low;
+        \\    } else wide(n);
+        \\    return show(v) * 100 + k;
+        \\}
+        \\export fn armOk() u32 {
+        \\    return arm(0);
+        \\}
+        \\export fn armNew() u32 {
+        \\    return arm(1);
+        \\}
+        \\export fn armSaved() u32 {
+        \\    return arm(2);
+        \\}
+        \\export fn firstOk() u32 {
+        \\    return first(0);
+        \\}
+        \\export fn firstError() u32 {
+        \\    return first(1);
+        \\}
+        \\export fn writesNew() u32 {
+        \\    return writes(1);
+        \\}
+        \\export fn writesSaved() u32 {
+        \\    return writes(2);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "armOk", 4007);
+    try tests.checkSource(&s, source, "armNew", 307);
+    try tests.checkSource(&s, source, "armSaved", 207);
+    try tests.checkSource(&s, source, "firstOk", 4007);
+    try tests.checkSource(&s, source, "firstError", 207);
+    try tests.checkSource(&s, source, "writesNew", 305);
+    try tests.checkSource(&s, source, "writesSaved", 201);
+}
+
+test "a catch handler can supply a bool or an optional" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Set = error{ Mid, Zed };
+        \\fn flag(n: u32) Set!bool {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\    return n == 0;
+        \\}
+        \\fn number(n: u32) Set!u32 {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\    return n + 40;
+        \\}
+        \\fn code(e: Set) u32 {
+        \\    return if (e == error.Mid) 1 else 2;
+        \\}
+        \\fn invert(x: bool) bool {
+        \\    return !x;
+        \\}
+        \\fn condition(n: u32) u32 {
+        \\    if (flag(n) catch |e| switch (e) {
+        \\        error.Mid => true,
+        \\        else => |x| x == error.Mid,
+        \\    }) return 5;
+        \\    return 6;
+        \\}
+        \\fn argument(n: u32) u32 {
+        \\    return if (invert(flag(n) catch |e| switch (e) {
+        \\        error.Mid => false,
+        \\        error.Zed => true,
+        \\    })) 7 else 8;
+        \\}
+        \\fn optional(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    const x: ?u32 = number(n) catch |e| blk: {
+        \\        k += code(e);
+        \\        if (e == error.Zed) break :blk null;
+        \\        break :blk code(e) + 20;
+        \\    };
+        \\    return (x orelse 9) * 10 + k;
+        \\}
+        \\fn typed(n: u32) u32 {
+        \\    const x: u32 = number(n) catch |e| code(e);
+        \\    const y: ?u32 = number(n + 1) catch |e| code(e);
+        \\    return x * 100 + (y orelse 9);
+        \\}
+        \\export fn conditionOk() u32 {
+        \\    return condition(0);
+        \\}
+        \\export fn conditionTrue() u32 {
+        \\    return condition(1);
+        \\}
+        \\export fn conditionFalse() u32 {
+        \\    return condition(2);
+        \\}
+        \\export fn argumentFalse() u32 {
+        \\    return argument(1);
+        \\}
+        \\export fn argumentTrue() u32 {
+        \\    return argument(2);
+        \\}
+        \\export fn optionalOk() u32 {
+        \\    return optional(0);
+        \\}
+        \\export fn optionalValue() u32 {
+        \\    return optional(1);
+        \\}
+        \\export fn optionalNull() u32 {
+        \\    return optional(2);
+        \\}
+        \\export fn typedOk() u32 {
+        \\    return typed(0);
+        \\}
+        \\export fn typedErrors() u32 {
+        \\    return typed(1);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "conditionOk", 5);
+    try tests.checkSource(&s, source, "conditionTrue", 5);
+    try tests.checkSource(&s, source, "conditionFalse", 6);
+    try tests.checkSource(&s, source, "argumentFalse", 7);
+    try tests.checkSource(&s, source, "argumentTrue", 8);
+    try tests.checkSource(&s, source, "optionalOk", 401);
+    try tests.checkSource(&s, source, "optionalValue", 212);
+    try tests.checkSource(&s, source, "optionalNull", 93);
+    try tests.checkSource(&s, source, "typedOk", 4001);
+    try tests.checkSource(&s, source, "typedErrors", 102);
+}
+
+test "an if arm cannot widen a union's error set or payload" {
+    const prefix =
+        \\const Wide = error{ Mid, Zed, Low };
+        \\const Named = error{ Mid, Zed };
+        \\fn make(comptime T: type, n: u32) Wide!T {
+        \\    if (n == 1) return error.Low;
+        \\    return 40;
+        \\}
+        \\
+    ;
+    for ([_][]const u8{
+        "fn use(n: u32) u32 { const u: Wide!u32 = make(u32, n); const v: Named!u32 = if (n == 1) error.Mid else u; return v catch 3; } export fn start() u32 { return use(1); }",
+        "fn use(n: u32) u64 { const u: Wide!u64 = make(u64, n); const v: Named!u64 = if (n == 1) error.Mid else u; return v catch 3; } export fn start() u64 { return use(1); }",
+        "fn use(n: u32) u32 { const u: Wide!u64 = make(u64, n); const v: Wide!u32 = if (n == 1) error.Mid else u; return v catch 3; } export fn start() u32 { return use(1); }",
+    }) |body| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        const source = try std.mem.concatWithSentinel(gpa, u8, &.{ prefix, body }, 0);
+        defer gpa.free(source);
+        try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+    }
+}
+
 test "a union compares its dynamic error with a named one" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -21518,10 +21851,11 @@ test "a crowded caller translates each error of a pointer helper" {
 
 // Each function captures the three before it, so copying a callee at every
 // call multiplies the program by about 2.5 for each one added.
-fn openFan(shape: enum { file, method, generic }, count: usize, tail: []const u8) ![:0]u8 {
+fn errorFan(set: enum { open, inferred }, shape: enum { file, method, generic }, count: usize, tail: []const u8) ![:0]u8 {
     var text: std.Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
     const w = &text.writer;
+    const result = if (set == .open) "anyerror!void" else "!void";
     const params, const prefix = switch (shape) {
         .file => .{ "x: u32", "" },
         .method => .{ "f: *Fan, x: u32", "f." },
@@ -21529,14 +21863,14 @@ fn openFan(shape: enum { file, method, generic }, count: usize, tail: []const u8
     };
     if (shape == .method) try w.writeAll("const Fan = struct {\n    steps: u32 = 0,\n");
     const step = if (shape == .method) "    f.steps += 1;\n" else "";
-    try w.print("fn g0({s}) anyerror!void {{\n{s}    return leaf(x);\n}}\n", .{ params, step });
+    try w.print("fn g0({s}) {s} {{\n{s}    return leaf(x);\n}}\n", .{ params, result, step });
     for (1..count) |i| {
-        try w.print("fn g{d}({s}) anyerror!void {{\n{s}", .{ i, params, step });
+        try w.print("fn g{d}({s}) {s} {{\n{s}", .{ i, params, result, step });
         for (1..4) |back| try w.print("    {s}g{d}(x) catch |err| return err;\n", .{ prefix, i -| back });
         try w.print("    return {s}g{d}(x);\n}}\n", .{ prefix, i - 1 });
     }
     if (shape == .method) try w.writeAll("};\nvar fan: Fan = .{};\n");
-    try w.print("fn top(x: u32) anyerror!void {{ return {s}g{d}(x); }}\n{s}", .{ if (shape == .method) "fan." else "", count - 1, tail });
+    try w.print("fn top(x: u32) {s} {{ return {s}g{d}(x); }}\n{s}", .{ result, if (shape == .method) "fan." else "", count - 1, tail });
     return text.toOwnedSliceSentinel(0);
 }
 
@@ -21575,7 +21909,7 @@ test "captures of open calls keep each error and grow with the source" {
         // Every one of the 12 functions, top and leaf add a return address.
         // The pointer's target adds one more.
         for ([_][]const u8{ leaf ++ probe, edited ++ probe }, [_][4]u64{ .{ 141, 142, 143, 154 }, .{ 142, 145, 141, 141 } }) |tail, expected| {
-            const source = try openFan(shape, 12, tail);
+            const source = try errorFan(.open, shape, 12, tail);
             defer gpa.free(source);
             {
                 var fresh = Session.init(gpa);
@@ -21599,7 +21933,7 @@ test "captures of open calls keep each error and grow with the source" {
         }
         var sizes: [3]usize = undefined;
         for (&sizes, [_]usize{ 12, 24, 48 }) |*size, count| {
-            const source = try openFan(shape, count, leaf ++ probe);
+            const source = try errorFan(.open, shape, count, leaf ++ probe);
             defer gpa.free(source);
             const image = try s.compileFiles(&traceFiles(source), "start");
             defer gpa.free(image);
@@ -21607,6 +21941,148 @@ test "captures of open calls keep each error and grow with the source" {
         }
         // Twice as many new functions add about twice as many bytes.
         try testing.expect(sizes[2] - sizes[1] < 3 * (sizes[1] - sizes[0]));
+    }
+}
+
+test "captures of inferred sets keep exact names through edits and grow with the source" {
+    const three = "fn leaf(x: u32) !void {\n    if (x == 1) return error.A;\n    if (x == 2) return error.SkipZigTest;\n    if (x == 3) return error.B;\n}\n";
+    const two = "fn leaf(x: u32) !void {\n    if (x == 1) return error.B;\n    if (x == 2) return error.Late;\n}\n";
+    // Neither switch has an else, so a missing or stale name cannot compile.
+    const names =
+        \\fn code(x: u32) u32 {
+        \\    top(x) catch |err| return @as(u32, switch (err) { error.A => 1, error.B => 2, error.SkipZigTest => 3 }) + 10 * index();
+        \\    return 0;
+        \\}
+        \\
+    ;
+    const renamed =
+        \\fn code(x: u32) u32 {
+        \\    top(x) catch |err| return @as(u32, switch (err) { error.Late => 4, error.B => 2 }) + 10 * index();
+        \\    return 0;
+        \\}
+        \\
+    ;
+    const probe =
+        \\inline fn index() u32 { return @intCast(@errorReturnTrace().?.index); }
+        \\export fn probe(x: u32) u32 { return code(x); }
+        \\export fn start() u8 { return @intCast(code(1)); }
+    ;
+    inline for (.{ .file, .method, .generic }) |shape| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        // The leaf, 12 functions and top each add a return address.
+        const revisions = [_]struct { []const u8, ?[4]u64 }{
+            .{ three ++ names ++ probe, .{ 0, 141, 143, 142 } },
+            .{ two ++ names ++ probe, null },
+            .{ two ++ renamed ++ probe, .{ 0, 142, 144, 0 } },
+            .{ three ++ renamed ++ probe, null },
+            .{ three ++ names ++ probe, .{ 0, 141, 143, 142 } },
+        };
+        for (revisions) |revision| {
+            const tail, const expected = revision;
+            const source = try errorFan(.inferred, shape, 12, tail);
+            defer gpa.free(source);
+            const values = expected orelse {
+                try testing.expectError(error.TypeMismatch, s.compileFiles(&traceFiles(source), "start"));
+                continue;
+            };
+            var fresh = Session.init(gpa);
+            defer fresh.deinit();
+            try fresh.beginFiles(&traceFiles(source), "start");
+            var frames: [32]ir.Frame = undefined;
+            var scratch: [4096]u64 = undefined;
+            var cells: [4096]memory.Cell = undefined;
+            var mem = memory.Memory.init(&cells);
+            const graph = try tests.prepareGraph(&fresh, "probe", &mem);
+            // Success would make about 2,000 calls. Failures take one path.
+            for (values[1..], 1..) |value, x| if (value != 0)
+                try testing.expectEqual(value, try graph.execute(&.{x}, &frames, &scratch, .{ .blocks = 1024 }, &mem));
+            try fresh.generate();
+            const clean = try fresh.finish();
+            defer gpa.free(clean);
+            const image = try s.compileFiles(&traceFiles(source), "start");
+            defer gpa.free(image);
+            try testing.expectEqualSlices(u8, clean, image);
+            if (tests.native) try tests.execute(image, .{ .exited = @intCast(values[1]) });
+        }
+        // Deeper than one query can nest, and than expansion could reach.
+        var sizes: [3]usize = undefined;
+        for (&sizes, [_]usize{ 12, 24, 48 }) |*size, count| {
+            const source = try errorFan(.inferred, shape, count, three ++ names ++ probe);
+            defer gpa.free(source);
+            const image = try s.compileFiles(&traceFiles(source), "start");
+            defer gpa.free(image);
+            size.* = image.len;
+        }
+        try testing.expect(sizes[2] - sizes[1] < 3 * (sizes[1] - sizes[0]));
+    }
+}
+
+test "a self-recursive inferred set stays exact and a cycle between sets is an error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const tail =
+        \\
+        \\fn code(x: u32) u32 {
+        \\    top(x) catch |err| return switch (err) { error.A => 1, error.B => 2, error.C => 3 };
+        \\    return 0;
+        \\}
+        \\export fn start() u32 { return code(0) * 1000 + code(1) * 100 + code(2) * 10 + code(4); }
+    ;
+    // Comparing or returning the unfinished set adds no name to it.
+    const direct =
+        \\fn leaf(x: u32) !void { if (x == 2) return error.B; }
+        \\fn middle(x: u32) !void { leaf(x) catch |err| return err; }
+        \\fn top(x: u32) !void {
+        \\    if (x == 0) return error.A;
+        \\    middle(x) catch |err| return err;
+        \\    top(x - 1) catch |err| {
+        \\        if (err == error.A) return error.C;
+        \\        return err;
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, direct ++ tail, "start", 1322);
+    const saved =
+        \\fn top(x: u32) !void {
+        \\    if (x == 0) return error.A;
+        \\    if (x == 2) return error.B;
+        \\    if (x == 9) return error.C;
+        \\    const result = top(x - 1);
+        \\    result catch |err| return err;
+        \\}
+    ;
+    try tests.checkSource(&s, saved ++ tail, "start", 1122);
+    // An explicit anyerror breaks the cycle, and its set needs a fallback.
+    const open =
+        \\fn top(x: u32) !void { if (x == 0) return error.A; other(x - 1) catch |err| return err; }
+        \\fn other(x: u32) anyerror!void { if (x == 1) return error.B; top(x) catch |err| return if (err == error.A) error.C else err; }
+    ;
+    try testing.expectError(error.MissingSwitchCase, s.begin(open ++ tail, "start"));
+    try tests.checkSource(&s, open ++
+        \\
+        \\export fn start() u32 {
+        \\    top(1) catch |err| return switch (err) { error.C => 7, else => 8 };
+        \\    return 0;
+        \\}
+    , "start", 7);
+    // The second cycle is longer than one query can nest.
+    const short =
+        \\fn top(x: u32) !void { if (x == 0) return error.A; try other(x - 1); }
+        \\fn other(x: u32) !void { if (x == 0) return error.B; if (x == 9) return error.C; top(x - 1) catch |err| return err; }
+    ;
+    const long =
+        \\fn top(x: u32) !void { if (x == 0) return error.A; b(x - 1) catch |err| return err; }
+        \\fn b(x: u32) !void { if (x == 0) return error.B; c(x) catch |err| return err; }
+        \\fn c(x: u32) !void { if (x == 9) return error.C; d(x) catch |err| return err; }
+        \\fn d(x: u32) !void { e(x) catch |err| return err; }
+        \\fn e(x: u32) !void { f(x) catch |err| return err; }
+        \\fn f(x: u32) !void { g(x) catch |err| return err; }
+        \\fn g(x: u32) !void { top(x) catch |err| return err; }
+    ;
+    inline for (.{ short, long }) |cycle| {
+        try testing.expectError(error.DepthExceeded, s.begin(cycle ++ tail, "start"));
+        try testing.expectEqualStrings("inferred error set depends on itself through another function", s.diagnostic.?.reason.lowering);
     }
 }
 

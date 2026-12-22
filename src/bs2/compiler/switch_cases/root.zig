@@ -1375,6 +1375,10 @@ const Reader = struct {
                 .call => if (r.zir.extraData(Inst.Call, inst.data.pl_node.payload_index).data.callee == ref) {
                     ref = user.toRef();
                 },
+                .builtin_call => {
+                    const call = r.zir.extraData(Inst.BuiltinCall, inst.data.pl_node.payload_index).data;
+                    if (call.callee == ref or call.args == ref) ref = user.toRef();
+                },
                 .extended => if (inst.data.extended.opcode == .select) {
                     const select = r.zir.extraData(Inst.Select, inst.data.extended.operand).data;
                     if (select.elem_type == ref or select.a == ref or select.b == ref or select.pred == ref) ref = user.toRef();
@@ -1383,7 +1387,7 @@ const Reader = struct {
                     const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
                     if (cast.operand == ref or cast.dest_type == ref) ref = user.toRef();
                 },
-                .array_init, .array_init_ref => {
+                .array_init, .array_init_ref, .array_init_anon => {
                     const init = r.zir.extraData(Inst.MultiOp, inst.data.pl_node.payload_index);
                     const operands = r.zir.refSlice(init.end, init.data.operands_len);
                     if (std.mem.findScalar(Inst.Ref, operands, ref) != null) ref = user.toRef();

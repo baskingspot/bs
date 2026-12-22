@@ -26769,3 +26769,149 @@ test "a wide result slot is read as narrower integers and addresses" {
         \\}
     , "start"));
 }
+
+test "a C pointer field defaults to null before its pointee has a layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    // The list holds its own record, so no layout exists at the default.
+    try tests.checkSource(&s,
+        \\const List = [*c][*c]Type;
+        \\const Type = extern struct { size: usize, elements: List = null, next: [*c]Type = null };
+        \\const Cif = extern struct { n: c_uint, types: [*c][*c]Type = null, rtype: [*c]const Type = null, word: [*c]u32 = null };
+        \\var node: Type = .{ .size = 20 };
+        \\var given: Type = .{ .size = 20, .elements = null };
+        \\var global: Cif = .{ .n = 1 };
+        \\export fn start() u8 {
+        \\    const local: Type = .{ .size = 1 };
+        \\    var cif: Cif = .{ .n = 1, .types = null };
+        \\    if (local.elements != null or local.next != null) return 1;
+        \\    if (node.elements != null or node.next != null or given.elements != null) return 2;
+        \\    if (cif.types != null or cif.rtype != null or cif.word != null) return 3;
+        \\    if (global.types != null or global.rtype != null or global.word != null) return 4;
+        \\    cif.n += 1;
+        \\    return @intCast(node.size + given.size + local.size + cif.n);
+        \\}
+    , "start", 43);
+}
+
+test "C pointer record fields store and load through every borrow of the record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Type = extern struct { size: usize, elements: [*c][*c]Type = null };
+        \\const Other = extern struct { size: usize };
+        \\const Cif = extern struct { n: c_uint, types: [*c][*c]Type = null, rtype: [*c]Type = null };
+        \\var small: Type = .{ .size = 4 };
+        \\var big: Type = .{ .size = 16 };
+        \\const fixed: Type = .{ .size = 1 };
+        \\var other: Other = .{ .size = 1 };
+        \\fn single(cif: *Cif, ty: *Type) void { cif.rtype = ty; }
+        \\fn many(cif: [*c]Cif, ty: [*c]Type, types: [*c][*c]Type) void {
+        \\    cif.*.rtype = ty;
+        \\    cif.*.types = types;
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn start() u8 {
+        \\    var cifs = [2]Cif{ .{ .n = 1 }, .{ .n = 2, .rtype = &small } };
+        \\    if (cifs[1].rtype.*.size != 4) return 1;
+        \\    cifs[1].rtype = &big;
+        \\    single(&cifs[0], &small);
+        \\    if (cifs[0].rtype.*.size != 4 or cifs[1].rtype.*.size != 16) return 2;
+        \\    var link: [*c]Type = &small;
+        \\    many(&cifs[0], &big, &link);
+        \\    big.elements = &link;
+        \\    link.*.size += 1;
+        \\    const cif = &cifs[0];
+        \\    if (cif.types.*.*.size != 5 or cif.rtype.*.elements.*.*.size != 5) return 3;
+        \\    cif.types = null;
+        \\    if (cif.types != null or cifs[1].types != null) return 4;
+        \\    return @intCast(cif.rtype.*.size + cifs[1].rtype.*.size + small.size * 2 + cif.n);
+        \\}
+    , "start", 43);
+    inline for (.{ "other", "fixed" }) |name| try testing.expectError(error.TypeMismatch, s.compile(head ++
+        "export fn start() u8 { var cif: Cif = .{ .n = 1 }; cif.rtype = &" ++ name ++ "; return 0; }", "start"));
+}
+
+test "a Zig function reads a table of record addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Type = extern struct { size: usize, elements: [*c][*c]Type = null };
+        \\const Other = extern struct { size: usize };
+        \\var small: Type = .{ .size = 4 };
+        \\var big: Type = .{ .size = 16 };
+        \\var other: Other = .{ .size = 1 };
+        \\fn zig(n: usize, types: [*]const *Type) usize { return types[0].size + types[n - 1].size; }
+        \\fn foreign(n: usize, types: [*c][*c]Type) usize { return types[0].*.size + types[n - 1].*.size; }
+        \\
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn start() u8 {
+        \\    var args: [2]*Type = undefined;
+        \\    args[0] = &small;
+        \\    args[1] = &big;
+        \\    if (zig(1, @ptrCast(&args)) != 8) return 1;
+        \\    return @intCast(zig(2, @ptrCast(&args)) + foreign(2, @ptrCast(&args)) + 3);
+        \\}
+    , "start", 43);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++
+        "export fn start() u8 { var args: [1]*Other = .{&other}; return @intCast(zig(1, &args)); }", "start"));
+}
+
+test "a C pointer to a record narrows to a single pointer unless it is null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Type = extern struct { size: usize, elements: [*c][*c]Type = null };
+        \\const Plain = extern struct { size: usize };
+        \\const Other = extern struct { size: usize };
+        \\const Cif = extern struct { rtype: [*c]Type = null, plain: [*c]Plain = null, fixed: [*c]const Plain = null };
+        \\var node: Type = .{ .size = 19 };
+        \\var plain: Plain = .{ .size = 4 };
+        \\fn size(ty: *const Type) usize { return ty.size; }
+        \\
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn start() u8 {
+        \\    var cif: Cif = .{};
+        \\    const none: ?*Type = cif.rtype;
+        \\    if (none != null) return 1;
+        \\    cif = .{ .rtype = &node, .plain = &plain, .fixed = &plain };
+        \\    const a: *Type = cif.rtype;
+        \\    a.size += 1;
+        \\    const b: *const Type = cif.rtype;
+        \\    const c: *Plain = cif.plain;
+        \\    c.size -= 3;
+        \\    const d: *const Plain = cif.plain;
+        \\    const e: *const Plain = cif.fixed;
+        \\    return @intCast(b.size + size(cif.rtype) + c.size + d.size + e.size);
+        \\}
+    , "start", 43);
+    inline for (.{ "*Other = cif.plain", "*const Other = cif.plain", "*Plain = cif.fixed" }) |bad| try testing.expectError(error.TypeMismatch, s.compile(head ++
+        "export fn start() u8 { var cif: Cif = .{}; cif.plain = &plain; const p: " ++ bad ++ "; return @intCast(p.size); }", "start"));
+    inline for (.{ "*Type = cif.rtype", "*const Plain = cif.plain" }) |ty| {
+        const image = try s.compile(head ++
+            "export fn start() u8 { var cif: Cif = .{}; cif.fixed = &plain; const p: " ++ ty ++ "; return @intCast(p.size); }", "start");
+        defer testing.allocator.free(image);
+        if (tests.native) try tests.execute(image, .{ .signal = .ILL });
+    }
+}
+
+test "an aligned slice field is stored through a record pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    // Field stores look for C pointers first. The align must not stop them.
+    try tests.checkSource(&s,
+        \\const S = struct { a: u8 = 1, b: []align(8) u8, c: [*]align(8) u8 = undefined };
+        \\var x: [8]u8 align(8) = @splat(43);
+        \\fn set(s: *S) void { s.b = &x; }
+        \\export fn start() u8 {
+        \\    var s: S = undefined;
+        \\    s.b = x[0..0];
+        \\    set(&s);
+        \\    return s.b[7];
+        \\}
+    , "start", 43);
+}

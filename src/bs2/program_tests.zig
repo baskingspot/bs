@@ -8,6 +8,7 @@ const print = std.debug.print;
 const Family = @import("program_cases.zig").Family;
 const check = @import("program_check.zig");
 const File = @import("ProgramFamily.zig").File;
+const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
 fn regression(comptime family: Family, comptime mask: usize) !void {
@@ -656,6 +657,111 @@ test "generated union variants preserve a factory's argument through qualified a
     try regression(.issue, 63);
 }
 
+test "a generated callback constant accepts an inline prototype with or without an optional" {
+    try regression(.reply, 16);
+    try regression(.reply, 17);
+}
+
+test "a generated callback returns a record whose default slice needs the declaring file" {
+    try regression(.reply, 64);
+    try regression(.reply, 87);
+}
+
+test "callback constants keep the identity of records with identical defaults" {
+    const program: []const File = &.{.{ .path = "root.zig", .bytes =
+        \\const A = struct { scratch: []const u16 = &.{}, n: u8 };
+        \\const B = struct { scratch: []const u16 = &.{}, n: u8 };
+        \\fn make() A { return .{ .n = 42 }; }
+        \\const cb: ?*const fn () A = &make;
+        \\fn use(f: ?*const fn () B) u8 { const g = f orelse return 1; return g().n; }
+        \\pub fn main() u8 { return use(cb); }
+    }};
+    try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 42 }, .propagate));
+}
+
+test "a generated tag literal supplies a const union pointer" {
+    try regression(.addressed, 0);
+    try regression(.addressed, 1);
+    try regression(.addressed, 20);
+    try regression(.addressed, 37);
+}
+
+test "generated union literals share one address outside the frame naming them" {
+    try regression(.addressed, 2);
+    try regression(.addressed, 10);
+    try regression(.addressed, 63);
+}
+
+test "a generated union field switch supplies an optional pointer" {
+    try regression(.unwrapped, 0);
+    try regression(.unwrapped, 3);
+    try regression(.unwrapped, 25);
+    try regression(.unwrapped, 32);
+    try regression(.unwrapped, 127);
+}
+
+test "a generated literal union selects its optional pointer prong" {
+    try regression(.unwrapped, 128);
+    try regression(.unwrapped, 164);
+    try regression(.unwrapped, 255);
+}
+
+test "generated comptime calls specialize on the current row's slice" {
+    try regression(.columns, 0);
+    try regression(.columns, 7);
+    try regression(.columns, 32);
+    try regression(.columns, 63);
+}
+
+test "a nested comptime call can read the copy of a format fragment" {
+    try regression(.fragment, 1);
+    try regression(.fragment, 21);
+    try regression(.fragment, 31);
+}
+
+test "generated fallible lookups distinguish missing and invalid nodes" {
+    try regression(.lookup, 0);
+    try regression(.lookup, 1);
+    try regression(.lookup, 2);
+    try regression(.lookup, 8);
+}
+
+test "generated fallible lookups keep the status of a bound switch" {
+    try regression(.lookup, 4);
+    try regression(.lookup, 5);
+    try regression(.lookup, 61);
+}
+
+test "fallible lookups check pointer qualifiers and the error set at each arm" {
+    const prefix =
+        \\const Node = struct { n: u8 };
+        \\fn lookup(n: *const Node) error{Bad}!?*Node {
+        \\    const value: error{Bad}!?*Node = switch (n.n) {
+        \\
+    ;
+    const suffix =
+        \\        else => null,
+        \\    };
+        \\    return value;
+        \\}
+        \\pub fn main() u8 { const n: Node = .{ .n = 1 }; _ = lookup(&n) catch return 1; return 42; }
+    ;
+    inline for (.{ "1 => n,", "1 => error.Other," }) |arm| {
+        const program: []const File = &.{.{ .path = "root.zig", .bytes = prefix ++ arm ++ suffix }};
+        try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 42 }, .propagate));
+    }
+}
+
+test "a pointer to a coerced tag literal keeps its nominal type" {
+    const program: []const File = &.{.{ .path = "root.zig", .bytes =
+        \\const A = union(enum) { c, x: u8 };
+        \\const B = union(enum) { c, x: u8 };
+        \\fn read(b: *const B) u8 { return if (b.* == .c) 42 else 1; }
+        \\pub fn main() u8 { return read(&@as(A, .c)); }
+    }};
+    try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 42 }, .propagate));
+}
+
 test "a pointer to an explicit union literal keeps its nominal type" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const A = union(enum) { x: u8, y: u8 };
@@ -740,4 +846,197 @@ test "an empty captured child slice still names its original union" {
         \\}
     }};
     try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 0 }, .propagate));
+}
+
+test "generated comptime tuple arguments narrow after forwarding" {
+    try regression(.arguments, 1);
+    try regression(.arguments, 65);
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn target(x: u32) u8 { return @intCast(x); }
+        \\fn call(args: anytype) u8 { return @call(.auto, target, args); }
+        \\pub fn main() u8 { return call(.{@as(u128, 40)}) + call(.{@as(u64, 2)}); }
+    }}, 42);
+}
+
+test "a forwarded tuple keeps runtime arguments and oversized constants strict" {
+    const prefix =
+        \\fn target(x: u32) u8 { return @truncate(x); }
+        \\fn call(args: anytype) u8 { return @call(.auto, target, args); }
+        \\
+    ;
+    try std.testing.expectError(error.NarrowingReturn, check.run(std.testing.allocator, .{ .files = &.{.{ .path = "root.zig", .bytes = prefix ++
+        \\fn value() u64 { return 42; }
+        \\pub fn main() u8 { return call(.{value()}); }
+    }}, .expected = 42 }, .propagate));
+    try std.testing.expectError(error.ArgumentOutOfRange, check.run(std.testing.allocator, .{ .files = &.{.{ .path = "root.zig", .bytes = prefix ++
+        \\pub fn main() u8 { return call(.{@as(u64, 1 << 32)}); }
+    }}, .expected = 0 }, .propagate));
+}
+
+test "generated receiver values join a forwarded tuple inside a switch" {
+    try regression(.arguments, 4);
+}
+
+test "generated constants reflect and call their function pointer" {
+    try regression(.arguments, 16);
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const H = struct {
+        \\    n: u8,
+        \\    fn add(h: *H, k: u8) u8 { return h.n + k; }
+        \\    pub const run: *const fn (*H, u8) u8 = &add;
+        \\};
+        \\fn double(k: u8) u8 { return k * 2; }
+        \\const direct = &double;
+        \\pub fn main() u8 {
+        \\    var h: H = .{ .n = 5 };
+        \\    return direct(16) + H.run(&h, 5);
+        \\}
+    }}, 42);
+}
+
+test "a type switch selects reflected record and scalar pointers" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const H = struct {
+        \\    n: u32,
+        \\    fn impl(h: *H, out: *const u32) void { h.n = out.*; }
+        \\    pub const run = &impl;
+        \\};
+        \\fn pick(comptime T: type) u8 {
+        \\    return switch (T) {
+        \\        H => 1,
+        \\        *const H => 2,
+        \\        *H => 3,
+        \\        *u32 => 4,
+        \\        *const u32 => 5,
+        \\        ?*u32 => 6,
+        \\        else => 9,
+        \\    };
+        \\}
+        \\pub fn main() u8 {
+        \\    const types = @typeInfo(@typeInfo(@TypeOf(H.run)).pointer.child).@"fn".param_types;
+        \\    if (pick(types[0].?) != 3) return 1;
+        \\    if (pick(types[1].?) != 5) return 2;
+        \\    if (pick(*u32) != 4 or pick(?*u32) != 6) return 3;
+        \\    if (pick(*i32) != 9 or pick(*volatile u32) != 9) return 4;
+        \\    return 42;
+        \\}
+    }}, 42);
+}
+
+test "generated computed anyerror results keep their failure" {
+    try regression(.results, 8);
+    try regression(.results, 40);
+}
+
+test "generated computed error unions carry every payload kind" {
+    // Tag, union, open record, array, receiver, scalar pointer and optional.
+    inline for (.{ 1, 2, 11, 4, 5, 6, 7 }) |mask| try regression(.results, mask);
+    // Pointers whose payload type belongs to the reflected signature.
+    inline for (.{ 21, 22, 23 }) |mask| try regression(.results, mask);
+}
+
+test "a type switch returns forwarded pointers and arrays as error unions" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const H = struct { n: u8 };
+        \\fn self(h: *H) *H { return h; }
+        \\fn maybe(h: *H) ?*H { return h; }
+        \\fn bytes(h: *H) [2]u8 { return .{ h.n, 2 }; }
+        \\fn Result(comptime f: anytype) type { return error{}!@typeInfo(@TypeOf(f)).@"fn".return_type.?; }
+        \\fn call(comptime f: anytype, ptr: anytype) Result(f) {
+        \\    return switch (@TypeOf(ptr)) {
+        \\        *H => @call(.auto, f, .{ptr}),
+        \\        else => comptime unreachable,
+        \\    };
+        \\}
+        \\pub fn main() u8 {
+        \\    var h: H = .{ .n = 14 };
+        \\    const a = call(self, &h) catch return 1;
+        \\    const b = call(maybe, &h) catch return 2;
+        \\    const c = call(bytes, &h) catch return 3;
+        \\    return a.n + b.?.n + c[0];
+        \\}
+    }}, 42);
+}
+
+test "edits to a forwarded constant or function pointer reach the reflected call" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\const H = struct {
+        \\    fn once(x: u32) u32 { return x; }
+        \\    fn twice(x: u32) u32 { return x * 2; }
+        \\    const run = &
+    ;
+    const middle =
+        \\;
+        \\};
+        \\fn call(args: anytype) u32 { return @call(.auto, @field(H, "run"), args); }
+        \\export fn start() u32 { return call(.{@as(u64,
+    ;
+    try tests.checkSource(&s, head ++ "once" ++ middle ++ " 5)}); }", "start", 5);
+    try tests.checkSource(&s, head ++ "twice" ++ middle ++ " 5)}); }", "start", 10);
+    try tests.checkSource(&s, head ++ "twice" ++ middle ++ " 7)}); }", "start", 14);
+    try std.testing.expectError(error.ArgumentOutOfRange, s.begin(head ++ "twice" ++ middle ++ " 1 << 32)}); }", "start"));
+    try tests.checkSource(&s, head ++ "once" ++ middle ++ " 7)}); }", "start", 7);
+}
+
+test "generated enum tag aliases agree in signatures, conversions and type comparisons" {
+    try regression(.backing, 0);
+    try regression(.backing, 9);
+    try regression(.backing, 32);
+    try regression(.backing, 62);
+}
+
+test "a reflected tag alias follows edits to its enum's backing integer" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\const Tag = @typeInfo(E).@"enum".tag_type;
+        \\fn decode(x: Tag) E { return @fromBackingInt(x); }
+        \\export fn start() u8 {
+        \\    if (decode(1) != .b) return 0;
+        \\    return @bitSizeOf(Tag);
+        \\}
+    ;
+    try tests.checkSource(&s, "const E = enum { a, b, c };\n" ++ body, "start", 2);
+    try tests.checkSource(&s, "const E = enum(u12) { a, b, c };\n" ++ body, "start", 12);
+    try tests.checkSource(&s, "const E = enum(i8) { a, b, c };\n" ++ body, "start", 8);
+}
+
+test "generated optional record defaults preserve updates and reset through a pointer" {
+    try regression(.accumulator, 8);
+    try regression(.accumulator, 10);
+    try regression(.accumulator, 63);
+}
+
+test "optional record defaults check fields even when overridden and follow edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\const P = struct { a: [2]u8, n: u8 = 3 };
+        \\const Other = struct { a: [2]u8, n: u8 = 3 };
+        \\const State = struct { p: ?P =
+    ;
+    const body =
+        \\};
+        \\export fn start() u8 {
+        \\    const skip: State = .{ .p = null };
+        \\    if (skip.p != null) return 1;
+        \\    const value: State = .{};
+        \\    return value.p.?.a[1] + value.p.?.n;
+        \\}
+    ;
+    const override = " }; export fn start() u8 { const s: State = .{ .p = null }; return @intFromBool(s.p == null); }";
+    try tests.checkSource(&s, head ++ ".{ .a = .{ 5, 39 } }" ++ body, "start", 42);
+    try tests.checkSource(&s, head ++ "P{ .a = .{ 5, 6 } }" ++ body, "start", 9);
+    try std.testing.expectError(error.TypeMismatch, s.begin(head ++ "Other{ .a = .{ 5, 6 } }" ++ override, "start"));
+    try std.testing.expectError(error.ArrayLengthMismatch, s.begin(head ++ ".{ .a = .{ 5 } }" ++ override, "start"));
+    try std.testing.expectError(error.MissingMember, s.begin(head ++ ".{ .n = 7 }" ++ override, "start"));
+    try tests.checkSource(&s, head ++ ".{ .a = .{ 5, 16 } }" ++ body, "start", 19);
 }

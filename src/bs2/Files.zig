@@ -77,7 +77,7 @@ discovery: ?struct {
     tables: DiscoveryTables = .{},
     literal_tables: std.AutoHashMapUnmanaged(struct { *const Program, Inst.Index }, []const u8) = .empty,
     missing_module: ?struct { file: *const File, literal: []const u8 } = null,
-    frame_errors: std.AutoHashMapUnmanaged(struct { *const File, Ast.Node.Index }, FrameErrors) = .empty,
+    frame_errors: std.StringHashMapUnmanaged(FrameErrors) = .empty,
     enum_bodies: std.AutoHashMapUnmanaged(struct { *const File, Inst.Index, usize }, struct {
         observations: Observations,
         value: union(enum) { backing: Int, tag: Int.Literal },
@@ -92,7 +92,8 @@ discovery: ?struct {
     }) = .empty,
 } = null,
 
-pub const FrameErrors = struct { set: Program.ErrorSet, observations: Observations };
+/// A null set is open. Its callers read each error's identity instead.
+pub const FrameErrors = struct { set: ?Program.ErrorSet, observations: Observations };
 
 pub const Observations = struct {
     root: bool = false,
@@ -552,6 +553,11 @@ pub const Decl = struct {
                 for (fields) |field| switch (field) {
                     .void_value => try name.writer.writeByte('z'),
                     .literal => |n| try name.writer.print("l{d}", .{n}),
+                    .constant => |v| {
+                        try name.writer.writeByte('=');
+                        try writeType(&name.writer, v.ty);
+                        try name.writer.print(":{d};", .{v.bits});
+                    },
                     .runtime => |ty| try writeScalar(&name.writer, ty),
                     .captured_error => |set| {
                         try name.writer.writeByte('E');

@@ -6762,6 +6762,9 @@ pub const Argument = union(enum) {
         indirect: TypeValue,
         slice: pointer.Info,
         array_ptr: ArrayInfo,
+        // The value belongs to the tuple's type, so it selects the
+        // specialization and takes no argument word.
+        constant: struct { ty: TypeValue, bits: Int.Literal },
 
         fn same(a: Field, b: Field) bool {
             if (a == .captured_error) return b == .captured_error and a.captured_error.explicit().sameNames(b.captured_error.explicit());
@@ -12964,6 +12967,11 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
         const elem: Element = if (ptr.elem.toIndex() != null) blk: {
             if (try p.namedSlicePointer(ptr, resolver)) |named| break :blk named;
             if (try pointer.decode(&p.zir, ptr.elem)) |inner| break :blk try Element.sliceType(inner);
+            if (p.tag(ptr.elem.toIndex().?) == .array_type) {
+                const row = try p.arrayType(ptr.elem);
+                const len = std.math.cast(u64, try p.integer(row.len)) orelse return error.UnsupportedSignature;
+                break :blk .{ .row = .{ .leaf = try .init(try intType(row.elem_type), len), .rows = null } };
+            }
             if (parameter == null) {
                 const child_type = try p.typeOperand(ptr.elem);
                 const index = child_type.toIndex() orelse return error.UnsupportedSignature;
@@ -13628,7 +13636,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                         _ = try child.enum_type.runtimeTag();
                         return .{ .slice = .{ .elem = .{ .enumeration = child.enum_type }, .passing = ptr.passing } };
                     }
-                    if (ptr.passing != .slice or !named or child != .union_type) return error.UnsupportedSignature;
+                    if (ptr.passing != .slice or child != .union_type) return error.UnsupportedSignature;
                     const elem = try resolver.unionElementType(child.union_type.file, child.union_type.owner);
                     return .{ .slice = .{ .elem = elem, .passing = .slice } };
                 }
@@ -14754,7 +14762,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 .optional_slice => |slice| {
                     sig.passing[index] = slice.passing;
                     sig.alignments[index] = slice.alignment;
-                    sig.setElement(index, slice.elem);
+                    try sig.sliceElement(index, p, slice.elem);
                 },
                 else => return error.UnsupportedSignature,
             }
@@ -14818,6 +14826,18 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                         },
                     };
                 }
+            }
+            // Zig functions borrow the same table of record addresses.
+            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and decl.linkage == .normal and context == null and (passing.isC() or passing == .many or passing == .mutable_many)) table: {
+                const inner = try pointer.decode(&p.zir, ref) orelse break :table;
+                const child = inner.elem.toIndex() orelse break :table;
+                if ((!inner.passing.isSingle() and !inner.passing.isC()) or (p.tag(child) != .decl_val and p.tag(child) != .field_ptr_load)) break :table;
+                const leaf = resolver.pointerIdentity(inner.elem) catch |err| switch (err) {
+                    error.UnsupportedSignature, error.ExpectedName => break :table,
+                    else => return err,
+                };
+                if (leaf != .incomplete or leaf.incomplete == null) break :table;
+                nested = .{ .address = .{ .child = null, .identity = leaf.incomplete, .passing = inner.passing, .optional = false } };
             }
             // A pointer to a nullable record pointer borrows the address slot,
             // not the record. Both calling conventions use the same slot.
@@ -15065,8 +15085,15 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
         } else p.element(ref) catch |err| blk: {
-            if (@TypeOf(resolver) == @TypeOf(null) or passing != .value) return err;
+            if (@TypeOf(resolver) == @TypeOf(null)) return err;
             const i = ref.toIndex() orelse return err;
+            // recordType rejects fields that need the resolver, such as [*c][*c]T.
+            if (passing.isC() and (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load)) {
+                const record = try resolver.fileRecord(ref, .value) orelse return err;
+                if (record.kind != .@"extern") return err;
+                break :blk .{ .record = record };
+            }
+            if (passing != .value) return err;
             if (decl.linkage != .normal) {
                 if (decl.linkage != .@"export") return err;
                 if (p.tag(i) == .decl_val) {
