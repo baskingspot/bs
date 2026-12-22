@@ -25,6 +25,56 @@ test "optional slice alias of tagged unions defaults to null in a returned recor
     , "start", 42);
 }
 
+test "capture an optional union from an anonymous record result into a field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = union(enum) { x: u8, y: void };
+        \\fn get(v: u8) ?struct { token: T, deferred: ?T = null } {
+        \\    if (v == 0) return null;
+        \\    return .{ .token = .{ .y = {} }, .deferred = .{ .x = v } };
+        \\}
+        \\const State = struct {
+        \\    item: ?T = null,
+        \\    fn put(self: *State, x: u8) void {
+        \\        const r = get(x) orelse return;
+        \\        if (r.deferred) |t| { self.item = t; }
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var s = State{};
+        \\    s.put(42);
+        \\    return s.item.?.x;
+        \\}
+    , "start", 42);
+}
+
+test "pointer receiver replaces and clears an optional tagged union field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = union(enum) { x: u8, y: void };
+        \\const State = struct {
+        \\    item: ?T = null,
+        \\    fn pop(self: *State) ?T {
+        \\        if (self.item) |t| {
+        \\            self.item = null;
+        \\            return t;
+        \\        }
+        \\        return null;
+        \\    }
+        \\    fn put(self: *State, t: T) void { self.item = t; }
+        \\};
+        \\export fn start() u8 {
+        \\    var s = State{};
+        \\    s.put(.{ .x = 42 });
+        \\    const item = s.pop() orelse return 1;
+        \\    if (s.pop() != null) return 2;
+        \\    return item.x;
+        \\}
+    , "start", 42);
+}
+
 test "successive discarded orelse breaks join the enclosing block" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -10080,6 +10130,7 @@ test "typeOf preserves the record child of an optional slice success capture" {
         \\    if (get(&rows)) |result| {
         \\        if (@TypeOf(result) != ?[]const Row) return 1;
         \\        if (@TypeOf(result) == ?[]const Other) return 2;
+        \\        if (@TypeOf(result) == ?[]Row) return 4;
         \\        return result.?[0].number;
         \\    } else |_| return 3;
         \\}

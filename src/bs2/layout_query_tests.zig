@@ -4739,6 +4739,28 @@ test "layout follows a conditional sibling alias to a captured record or void" {
     , "start", 20);
 }
 
+test "a conditional factory field resolves its selected declaration literal default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const enabled = true;
+        \\const State = struct {
+        \\    pair: if (enabled) lib.Pair(u32, u8) else void = if (enabled) .initial else {},
+        \\};
+        \\export fn start() u8 { const s: State = .{}; return s.pair.value; }
+    ;
+    const head = "pub fn Pair(comptime K: type, comptime V: type) type { return struct { key: K, value: V, pub const ";
+    const tail = ": @This() = .{ .key = 31, .value = 42 }; }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = head ++ "initial" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = head ++ "renamed" ++ tail;
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+}
+
 test "a specialized factory field uses its own declaration literal default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -4757,6 +4779,27 @@ test "a specialized factory field uses its own declaration literal default" {
     try tests.checkFiles(&s, &files, "start", 8);
     files[1].bytes = head ++ "renamed" ++ tail;
     try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+}
+
+test "a factory field default calls an inferred constructor with a scalar argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { counter: lib.Cell(i32) = .init(42) };
+        \\export fn start() i32 { const state: State = .{}; return state.counter.raw; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(n: T) Self { return .{ .raw = n }; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
 }
 
 test "a qualified factory alias initializes its nested factory defaults" {

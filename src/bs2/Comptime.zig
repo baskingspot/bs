@@ -571,8 +571,8 @@ pub const RecordOutput = struct {
             }
             if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .single or ty == .optional_single or ty == .optional_many or ty == .many) {
                 const ptr = mem.load(address + base, 8) catch |err| {
-                    if (err != error.Uninitialized or (ty != .context and ty != .optional_context)) return err;
-                    // Copy an undefined context without interpreting it as a pointer.
+                    if (err != error.Uninitialized) return err;
+                    // Copy a wholly undefined word without interpreting it as an address.
                     try out.words.append(arena, try undefinedWord(mem, address, base, .qword));
                     continue;
                 };

@@ -4098,6 +4098,23 @@ test "a comptime method reads a captured record's splat slice for an array lengt
     try testing.expectError(error.RuntimeArgument, s.begin(head ++ "var value: usize = 39; _ = &value;" ++ tail, "start"));
 }
 
+test "a named record owns empty and nonempty literal slices of records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Storage = struct { bytes: [*]u8 = undefined, capacity: usize = 0 };
+        \\const Row = struct { number: u32 };
+        \\const Table = struct {
+        \\    rows: []const Row,
+        \\    errors: []const Row,
+        \\    storage: Storage = .{},
+        \\    fn read(t: Table) u8 { return @intCast(t.rows[1].number + t.errors.len + t.storage.capacity); }
+        \\};
+        \\const table: Table = .{ .rows = &.{ .{ .number = 13 }, .{ .number = 42 } }, .errors = &.{} };
+        \\export fn start() u8 { return table.read(); }
+    , "start", 42);
+}
+
 test "record constants preserve typed arrays and the backing of a splat slice" {
     var s = Session.init(gpa);
     defer s.deinit();

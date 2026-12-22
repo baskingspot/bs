@@ -6428,7 +6428,7 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
                 if (item.operand == .null_value and field.ty == .sentinel_slice and field.ty.sentinel_slice.optional) break;
                 const operand = item.operand.toIndex() orelse return error.UnsupportedSignature;
                 switch (p.tag(operand)) {
-                    .str, .embed_file, .array_init_ref => {},
+                    .str, .embed_file, .array_init_ref, .struct_init_empty_ref_result => {},
                     .ref => {
                         const array = (try LiteralTree.pointee(p, item.operand)).toIndex() orelse return error.UnsupportedSignature;
                         if (p.tag(array) != .array_init) return error.UnsupportedSignature;
@@ -26007,10 +26007,11 @@ pub const NamedParams = struct {
             if (!isPacked(p, ref)) {
                 if (try p.recordType(i)) |record| return .{ .record = record };
                 const decl = p.zir.getStructDecl(i);
-                if (use != .parameter or decl.captures.len != 0 or decl.decls.len != 0) return error.UnsupportedSignature;
+                if (decl.captures.len != 0 or decl.decls.len != 0) return error.UnsupportedSignature;
                 const ns: Files.Namespace = .init(s.files.by_path.getIndex(params.file.path).?, i, null);
                 var reached: std.ArrayList(Files.Namespace) = .empty;
                 const record = try PointerLayout.valueRecord(s, ns, params.call orelse &reached) orelse return error.UnsupportedSignature;
+                if (use == .result and !try copyableResult(s, record)) return error.UnsupportedSignature;
                 if (params.call == null) try s.visit(reached.items);
                 return .{ .record = record };
             }
@@ -55327,7 +55328,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (s.file.program.tag(i) != .struct_init_empty_result) return error.UnsupportedBody;
                 const owner = &s.files.by_path.get(nested.file).?.program;
                 for (nested.fields) |member| {
-                    const value = try s.factoryDefault(owner, member, member.ty.record, depth);
+                    const value = try s.factoryDefault(owner, member, member.ty.record, null, depth);
                     try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset + member.offset), value);
                 }
             },
@@ -55668,15 +55669,25 @@ fn checkZeroes(s: *Sema, record: *const Program.Record, field: Program.Record.Fi
     if (try params.siblingContainer(record.inst, slot) != field.ty.tagged.inst) return error.TypeMismatch;
 }
 
-fn factoryDefault(s: *Sema, owner: *const Program, field: Program.Record.Field, child: *const Program.Record, depth: u32) !RecordValue {
-    const body = field.default_body orelse return error.MissingMember;
-    if (body.len != 2 or owner.tag(body[0]) != .decl_literal or try owner.result(body) != body[0].toRef()) return error.UnsupportedBody;
+fn selectedDefaultLiteral(s: *Sema, file: *const Files.File, record: *const Program.Record, body: []const Inst.Index) !?Inst.Index {
+    const p = &file.program;
+    const ref = try s.globalDefaultOperand(file, record, try p.result(body));
+    const i = ref.toIndex() orelse return null;
+    return if (p.tag(i) == .decl_literal) i else null;
+}
+
+fn factoryDefault(s: *Sema, owner: *const Program, field: Program.Record.Field, child: *const Program.Record, selected: ?Inst.Index, depth: u32) !RecordValue {
+    const literal = selected orelse blk: {
+        const body = field.default_body orelse return error.MissingMember;
+        if (body.len != 2 or owner.tag(body[0]) != .decl_literal or try owner.result(body) != body[0].toRef()) return error.UnsupportedBody;
+        break :blk body[0];
+    };
     const file = s.files.by_path.get(child.file).?;
     const factory = child.factory.?;
     if (factory.scope != .checked) try PointerLayout.checkFactory(&file.program.zir, factory.owner);
     const decl = file.declaration(factory.origin.file);
     const scope: Program.Enclosing = .{ .source = decl.source(), .prefix = decl.symbol, .owner = factory.owner, .factory = factory, .factory_file = file };
-    const value = try s.factoryLiteral(owner, scope, try literalName(owner, body[0].toRef()), depth + 1);
+    const value = try s.factoryLiteral(owner, scope, try literalName(owner, literal.toRef()), depth + 1);
     if (value != .record or value.record.ty != child or value.record.borrows_local) return error.UnsupportedBody;
     return value.record;
 }
@@ -55836,12 +55847,8 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             const body = field.default_body orelse break :blk false;
             const file = s.files.by_path.get(record.file).?;
             if (body.len != 2 or file.program.tag(body[0]) != .block) break :blk false;
-            if (field.ty.record.factory != null) break :blk true;
-            const selected = try s.globalDefaultOperand(file, record, try file.program.result(body));
-            const i = selected.toIndex() orelse break :blk true;
-            if (file.program.tag(i) != .decl_literal) break :blk true;
-            selected_literal = i;
-            break :blk false;
+            selected_literal = try s.selectedDefaultLiteral(file, record, body);
+            break :blk selected_literal == null;
         };
         if (freeze) {
             const info = try PointerLayout.recordMember(s, record, index);
@@ -55912,7 +55919,10 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 if (!overridden) initialized += 1;
                 continue;
             }
-            const constructor = if (info.factory != null and body.len >= 2 and owner.tag(body[body.len - 2]) == .field_call) info.factory else null;
+            const constructor = if (body.len >= 2) switch (owner.tag(body[body.len - 2])) {
+                .call, .field_call => info.factory,
+                else => null,
+            } else null;
             if (!info.underaligned and (info.nested != null or info.value == .record or constructor != null)) {
                 // Freeze in the declaring file, then install the table and slice
                 // addresses into the local copy, never into the shared image.
@@ -55961,7 +55971,8 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 if (info.underaligned) return error.UnsupportedSignature;
                 break :blk try alias.receiver(s, record.factory);
             };
-            const value = try s.factoryDefault(owner, field, child, depth);
+            if (body.len == 2 and owner.tag(body[0]) == .block) selected_literal = try s.selectedDefaultLiteral(file, record, body);
+            const value = try s.factoryDefault(owner, field, child, selected_literal, depth);
             if (overridden) continue;
             try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset), value);
             initialized += 1;
@@ -56281,7 +56292,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             }
             if (p.tag(initializer) == .decl_literal) {
                 const value: Local = if (field.ty.record.factory != null)
-                    .{ .record = try s.factoryDefault(p, field, field.ty.record, depth) }
+                    .{ .record = try s.factoryDefault(p, field, field.ty.record, selected_literal, depth) }
                 else
                     try s.recordLiteral(p, field.ty.record, try literalName(p, initializer.toRef()));
                 if (value != .record or value.record.borrow != .none) return error.TypeMismatch;
@@ -69357,6 +69368,7 @@ const FieldTarget = struct {
     record_link: ?struct { identity: *const Inst.Data, writable: bool } = null,
     pointer_owner: ?Files.Namespace = null,
     optional_error_field: ?*const PointerField = null,
+    optional_union: ?*const PointerLayout.TaggedUnion = null,
 
     fn member(s: *Sema, target: FieldTarget, index: usize, intermediate: bool) !FieldTarget {
         const owner = target.record.?;
@@ -69557,6 +69569,10 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = single };
         };
+        if (!intermediate and f.value == .optional_storage and f.field.tagged_union != null) {
+            if (ptr.optional or f.field.raw.fixed or f.field.underaligned) return error.TypeMismatch;
+            return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .optional_union = f.field.tagged_union };
+        }
         if (!intermediate and f.field.optional_errors != null) {
             const field = try s.arena.create(PointerField);
             field.* = f;
@@ -70578,6 +70594,14 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             const addr = try s.recordAddress(store.rhs, .{ .incomplete = link.identity }, link.writable, false, null, 0);
             if (addr.local) return error.UnsupportedBody;
             return s.storeAddress(field.ptr, field.offset, addr.ptr);
+        }
+        if (field.optional_union) |u| {
+            const ptr = try s.fieldPtr(field.ptr, field.offset);
+            if (store.rhs == .null_value) return s.storePresence(ptr, u.storage.layout, .{ .known = false });
+            var params: NamedParams = .{ .sema = s, .file = u.file, .enclosing = null };
+            const tagged = try params.declaredTagged(u.file, "", u.owner);
+            if (try s.initVariant(ptr, 0, tagged, store.rhs, null, 0, null)) return error.UnsupportedBody;
+            return s.storePresence(ptr, u.storage.layout, .{ .known = true });
         }
         if (field.optional_error_field) |f| {
             const slot = try s.optionalErrorField(f.*, s.locals.get(field.base).?.incomplete_pointer);
