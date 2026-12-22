@@ -14337,7 +14337,7 @@ const LayoutQuery = struct {
                         const binding = try q.sema.caller.lookup(name);
                         if (binding != .file) {
                             var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
-                            if (try params.siblingResult(ref)) |member| switch (member) {
+                            if (try params.siblingType(ref, .storage)) |member| switch (member) {
                                 .record => |record| break :blk .{ .record = record },
                                 .packed_type => |ty| break :blk try params.packedStorage(ty),
                                 else => {},
@@ -26609,7 +26609,7 @@ pub const NamedParams = struct {
         return params.fileRecord(try p.result(p.zir.getDeclaration(member).value_body.?), .value);
     }
 
-    pub const SignatureUse = enum { result, parameter };
+    pub const SignatureUse = enum { result, parameter, storage };
 
     pub fn siblingResult(params: *NamedParams, ref: Inst.Ref) !?NamedType {
         if (params.callback_owner) |owner| {
@@ -26683,8 +26683,8 @@ pub const NamedParams = struct {
             const s = params.sema;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const record = try params.siblingLayout(index, &reached) orelse return err;
-            // Parameters can borrow caller storage. Only a result must
-            // survive the callee's frame; argument copies are checked at the call.
+            // A local array needs the element layout even when an opaque
+            // field prevents lowering the same type as a returned value.
             if (use == .result and !try copyableResult(s, record)) return err;
             if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
             return .{ .record = record };
@@ -56967,6 +56967,13 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             continue;
         }
         field.ty = try s.fieldValueType(record, field.ty, .init);
+        const shallow = if (field.ty == .layout_only and record.factory == null and record.reified == null)
+            try PointerLayout.recordMember(s, record, try record.fieldIndex(field.name))
+        else
+            null;
+        if (shallow) |member| {
+            if (!member.underaligned and member.value == .record) field.ty = member.value;
+        }
         if (field.fixed) {
             s.checkFixed(record, field, init_field.operand, stores, depth) catch |err| {
                 if (err == error.TypeMismatch and s.reason != null and s.diagnostic == null) {
@@ -57369,7 +57376,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 };
                 if (record.reified != null) return error.UnsupportedBody;
                 const member_index = try record.fieldIndex(field.name);
-                const info = try PointerLayout.recordMember(s, record, member_index);
+                const info = shallow orelse try PointerLayout.recordMember(s, record, member_index);
                 if (record.factory != null and (init_field.operand != .undef or info.tagged_union == null)) return error.UnsupportedBody;
                 const file = s.files.by_path.get(record.file).?;
                 if (!info.underaligned) if (file.program.typeValue(info.raw.ty).indirectInt()) |int| {
@@ -109969,10 +109976,10 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             if (record.ty.factory != null or record.frozen != null) return error.UnsupportedBody;
             const index = try record.ty.fieldIndex(f.name);
             const member = try PointerLayout.recordMember(s, record.ty, index);
-            if (!member.underaligned) if (member.factory) |child| {
-                f.ty = .{ .record = child };
+            if (!member.underaligned and (member.value == .record or member.factory != null)) {
+                f.ty = if (member.value == .record) member.value else .{ .record = member.factory.? };
                 return s.recordCopy((try s.recordField(record, f, base, owner)).record);
-            };
+            }
             if (try s.constArrayField(s.files.by_path.get(record.ty.file).?, record.ty.inst, member.raw.ty)) |array| return s.loadArrayField(array, record.ptr, f.offset, record.borrows_local);
             if (member.array_view) |view| {
                 f.ty = .{ .record = view };

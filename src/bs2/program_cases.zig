@@ -20,6 +20,7 @@ const Family = enum {
     present,
     recovery,
     pop,
+    bucket,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -28,6 +29,7 @@ const Family = enum {
             .absent, .failure, .present => Fallible,
             .recovery => Recovery,
             .pop => Pop,
+            .bucket => Bucket,
         };
     }
 };
@@ -216,6 +218,63 @@ const Pop = packed struct(u4) {
             \\
         , .{ if (r.read_only) "const" else "var", if (r.record) " = Item{ .x = 43 }" else ": u8 = 43", if (r.factory) "B." else "", if (r.record) "x" else "*" });
         return single(a, &source, 43);
+    }
+};
+
+// revo grows a table by filling a slice of buckets with their defaults.
+// Read two independent rows so clearing the storage or copying only the
+// first field cannot mimic a successful fill.
+const Bucket = packed struct(u7) {
+    external: bool,
+    constructor: bool,
+    status: bool,
+    slice: bool,
+    imported: bool,
+    nested: bool,
+    reinsert: bool,
+
+    fn render(r: Bucket, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        var def: Io.Writer.Allocating = .init(a);
+        const v = &def.writer;
+        try v.writeAll(if (r.external) "pub const Value = extern struct {\n" else "pub const Value = struct {\n");
+        try v.writeAll("    bits: u64,\n");
+        if (r.constructor) try v.writeAll("    pub const new = struct { pub fn nil() Value { return .{ .bits = 17 }; } };\n");
+        try v.writeAll("};\n");
+        try w.writeAll(if (r.imported) "const Value = @import(\"memory.zig\").Value;\n" else def.written());
+        if (r.nested) try w.writeAll("const Table = struct {\n");
+        try w.writeAll("const Row = struct {\n");
+        if (r.status) try w.writeAll("    status: enum(u8) { occupied, empty } = .empty,\n");
+        try w.print("    key: Value = {s},\n    next: u32 = 25,\n}};\n", .{if (r.constructor) "Value.new.nil()" else ".{ .bits = 17 }"});
+        const run = if (r.nested) "fn run() u8 {\n" else "pub fn main() u8 {\n";
+        const storage = "    var rows: [3]Row = undefined;\n";
+        if (r.slice) {
+            try w.writeAll("fn fill(rows: []Row) void {\n    @memset(rows, .{});\n");
+        } else {
+            try w.writeAll(run);
+            try w.writeAll(storage ++ "    @memset(&rows, .{});\n");
+        }
+        if (r.reinsert) try w.writeAll(
+            \\    rows[0].key.bits = 23;
+            \\    const old = &rows[0];
+            \\    rows[2] = .{ .key = old.key, .next = 19 };
+            \\    rows[0].key.bits = 7;
+            \\
+        );
+        if (r.slice) {
+            try w.writeAll("}\n");
+            try w.writeAll(run);
+            try w.writeAll(storage ++ "    fill(&rows);\n");
+        }
+        if (r.status) try w.writeAll("    if (rows[1].status != .empty) return 1;\n");
+        try w.print("    return @intCast(rows[2].key.bits + rows[{d}].next);\n}}\n", .{@as(u8, if (r.reinsert) 2 else 0)});
+        if (r.nested) try w.writeAll("};\npub fn main() u8 { return Table.run(); }\n");
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "memory.zig", .bytes = try def.toOwnedSliceSentinel(0) };
+        return .{ .files = files, .expected = 42 };
     }
 };
 
