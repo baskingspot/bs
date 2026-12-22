@@ -8081,7 +8081,7 @@ fn capturedStatic(s: *Sema, field: Inst.Field) !?Binding {
 
 fn memberArrayAddress(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl: Program.Decl, root: Inst.Index, expected: ?Inst.Ref) !Local {
     const name = file.program.zir.nullTerminatedString(decl.name);
-    var bound = Files.Decl.init(file, decl, try scope.memberSymbol(s.symbols, name));
+    var bound: Files.Decl = .init(file, decl, try scope.memberSymbol(s.symbols, name));
     bound.enclosing = scope;
     var walk: ScalarWalk = .{};
     const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
@@ -8178,8 +8178,10 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
             const name = p.zir.nullTerminatedString(decl.name);
             if (try s.localFunctionTuple(ordinal, ref, decl)) |value| return value;
             if (ref.toIndex()) |idx| if (p.tag(idx) == .array_type) {
-                if (p.arrayBlock(decl, .{ .owner = owner, .scope = .checked })) |root|
-                    return try s.memberArrayAddress(s.file, try s.localScope(ordinal), decl, root, null);
+                if (p.arrayBlock(decl, .{ .owner = owner, .scope = .checked })) |root| {
+                    const address = try s.memberArrayAddress(s.file, try s.localScope(ordinal), decl, root, null);
+                    return address;
+                }
             };
             if (ref.toIndex()) |idx| if (p.tag(idx) == .array_type and try p.result(decl.value_body.?) == .undef) {
                 const array = try p.arrayType(ref);
@@ -65165,7 +65167,8 @@ const PointerLayout = struct {
                         const child = try namedElement(s, ns, ptr.elem, .slice) orelse return error.UnsupportedSignature;
                         if (child == .record) return .{ .slice = .{ .child = .{ .record = child.record }, .writable = false, .optional = false } };
                     }
-                    return try Program.Element.sliceElement(&owner.program, ptr);
+                    const slice = try Program.Element.sliceElement(&owner.program, ptr);
+                    return slice;
                 }
                 if (ptr.passing == .writable or ptr.passing == .read_only) {
                     const child = ptr.elem.toIndex() orelse return null;
@@ -104102,7 +104105,8 @@ const RecordAttributes = struct {
             return .{ .type_value = try params.factoryAlias(outer orelse return null, p.zir.nullTerminatedString(capture.decl_val)) };
         }
         const arg = if (a.factory) |f| try f.capture(p, slot) else if (capture == .nested) try (outer orelse return null).capture(p, capture.nested) else return null;
-        return try captureValue(s, arg);
+        const value = try captureValue(s, arg);
+        return value;
     }
 
     fn captureValue(s: *Sema, arg: Program.Argument) !Local {
@@ -104937,7 +104941,10 @@ fn capturedMember(s: *Sema, i: Inst.Index, scope: Program.Enclosing, decl: Progr
                 error.UnsupportedCapture => return null,
                 else => return err,
             };
-            if (arg == .frozen_prototype) return try s.thawPrototype(arg.frozen_prototype);
+            if (arg == .frozen_prototype) {
+                const value = try s.thawPrototype(arg.frozen_prototype);
+                return value;
+            }
         }
     }
     if (decl.type_body) |annotation| if (body.len == 2 and try p.result(body) == body[0].toRef()) {
