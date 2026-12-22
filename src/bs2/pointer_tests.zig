@@ -26449,3 +26449,140 @@ test "an empty slice table default resolves its nested enum in the field's names
         \\export fn start() u8 { const s = init(); return if (s.rows.len == 0) 42 else 1; }
     , "start", 42);
 }
+
+test "a cast integer address points at a tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Stream = struct { handle: u8, pending: []const u8 };
+        \\const Entry = union(enum) { stream: Stream, server: u16 };
+        \\fn get(addr: usize) error{Closed}!*Entry {
+        \\    if (addr == 0) return error.Closed;
+        \\
+    ;
+    const tail =
+        \\
+        \\}
+        \\fn read(addr: usize) error{Closed}!u8 {
+        \\    const p = try get(addr);
+        \\    switch (p.*) {
+        \\        .stream => |*s| {
+        \\            s.handle += 1;
+        \\            return s.handle + @as(u8, @intCast(s.pending.len));
+        \\        },
+        \\        .server => |n| return @intCast(n),
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var e: Entry = .{ .stream = .{ .handle = 30, .pending = "abc" } };
+        \\    const x = read(@intFromPtr(&e)) catch return 1;
+        \\    if (x != 34 or e.stream.handle != 31) return 2;
+        \\    e = .{ .server = 8 };
+        \\    if (read(0)) |_| return 3 else |err| if (err != error.Closed) return 4;
+        \\    return x + (read(@intFromPtr(&e)) catch return 5);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "    return @as(*Entry, @ptrFromInt(addr));" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "    return @as(*const Entry, @ptrFromInt(addr));" ++ tail, "start"));
+}
+
+test "a slice field lends its address with the pointer's mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const net = struct {
+        \\    const Address = union(enum) { ip: [4]u8, path: []const u8 };
+        \\    const Socket = struct { fd: u8, address: Address };
+        \\};
+        \\const Stream = struct { socket: net.Socket, pending: []u8 = &.{}, name: []const u8 = "ab" };
+        \\fn clear(pending: *[]u8) void {
+        \\    pending.* = &.{};
+        \\}
+        \\fn rename(name: *[]const u8, to: []const u8) void {
+        \\    name.* = to;
+        \\}
+        \\fn count(name: *const []const u8) usize {
+        \\    return name.len;
+        \\}
+        \\
+    ;
+    const tail =
+        \\
+        \\    const n = @min(max, s.pending.len);
+        \\    if (n < s.pending.len) {
+        \\        s.pending = s.pending[n..];
+        \\    } else clear(&s.pending);
+        \\    rename(&s.name, "abcd");
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = "hello world".*;
+        \\    var s: Stream = .{ .socket = .{ .fd = 1, .address = .{ .ip = .{ 1, 2, 3, 4 } } }, .pending = &bytes };
+        \\    const x = take(&s, 4);
+        \\    if (s.pending.len != 7 or s.pending[0] != 'o') return 1;
+        \\    const y = take(&s, 40);
+        \\    if (s.pending.len != 0) return 2;
+        \\    return @intCast(x + y + 27 + count(&s.name));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "fn take(s: *Stream, max: usize) usize {" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn take(s: *const Stream, max: usize) usize {" ++ tail, "start"));
+}
+
+test "a mutable array pointer coerces to an optional opaque pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn set(p: ?*anyopaque, n: usize) void {
+        \\    const bytes: [*]u8 = @ptrCast(p orelse return);
+        \\    bytes[n - 1] = 42;
+        \\}
+        \\export fn start() u8 {
+        \\
+    ;
+    const tail =
+        \\
+        \\    set(null, 9);
+        \\    set(&buf, buf.len);
+        \\    return buf[7] + buf[0];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "    var buf: [8]u8 = @splat(0);" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "    const buf: [8]u8 = @splat(0);" ++ tail, "start"));
+}
+
+test "a slice item's imported callback field accepts the item itself" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("api.zig");
+        \\fn ready(w: *lib.Waiter, n: i16) anyerror!u8 {
+        \\    if (n < 0) return error.Bad;
+        \\    return w.id + @as(u8, @intCast(n));
+        \\}
+        \\const Q = struct { items: []lib.Waiter };
+        \\fn call(p: *lib.Waiter, n: i16) anyerror!u8 {
+        \\    var q: Q = .{ .items = p[0..1] };
+        \\    return each(&q, n);
+        \\}
+        \\fn each(q: *Q, n: i16) anyerror!u8 {
+        \\    var x: u8 = 0;
+        \\    for (q.items) |*w| x += try w.on_ready(w, n);
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    var w: lib.Waiter = .{ .id = 40, .on_ready = ready };
+        \\    if (call(&w, -1)) |_| return 1 else |err| if (err != error.Bad) return 2;
+        \\    return call(&w, 2) catch 3;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const mem = @import("mem.zig");
+        \\pub const Ready = *const fn (w: *Waiter, n: i16) anyerror!u8;
+        \\pub const Drop = *const fn (c: mem.Ctx, n: u8) void;
+        \\pub const Waiter = struct { id: u8, on_ready: Ready, on_drop: ?Drop = null };
+        },
+        .{ .path = "mem.zig", .bytes = "pub const Ctx = struct { n: u8, ptr: *anyopaque };" },
+    }, "start", 42);
+}

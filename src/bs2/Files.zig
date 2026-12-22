@@ -1270,6 +1270,12 @@ fn selectedArm(files: *Files, p: *const Program, i: Inst.Index, budget: *Selecto
     return arm;
 }
 
+/// Select a conditional type that an extern prototype names outside any body.
+pub fn selectedExpression(files: *Files, scratch: Allocator, p: *const Program, i: Inst.Index, reached: *std.ArrayList(Namespace)) ![]const Inst.Index {
+    var budget: Selector = .{ .scratch = scratch, .reached = reached };
+    return files.selectedBody(scratch, p, try files.selectedArm(p, i, &budget), reached);
+}
+
 /// Keep the selected body's instructions so consumers still check effects.
 pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_body: []const Inst.Index, reached: *std.ArrayList(Namespace)) ![]const Inst.Index {
     var body = init_body;

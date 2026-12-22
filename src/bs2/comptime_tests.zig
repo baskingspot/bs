@@ -1236,6 +1236,263 @@ test "nested optional switches store variables through one tuple assignment" {
     , "start", 42);
 }
 
+test "a comptime config member ends the analysis of an exit past a tuple label" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Config = struct { force: bool = false, mac: bool = false };
+        \\const Sys = struct { comptime config: Config = .{ .force = true }, map: *const u32 };
+        \\fn never(comptime S: type, s: *S) error{Bad}!u32 {
+        \\    if (S == Sys) @compileError("analyzed");
+        \\    return s.map.*;
+        \\}
+        \\fn path(comptime S: type, s: *S, k: u32) error{Bad}!u32 {
+        \\    fallback: {
+        \\        if (s.config.force and k != 1) break :fallback;
+        \\        const env: u32, var owned: bool = opt: {
+        \\            if (k == 1 and s.map.* == 8) break :opt .{ k, false };
+        \\            if (s.config.force) break :fallback;
+        \\            break :opt .{ try never(S, s), true };
+        \\        };
+        \\        if (owned) {
+        \\            owned = false;
+        \\            return env + 1;
+        \\        }
+        \\        return env;
+        \\    }
+        \\    return 10;
+        \\}
+        \\export fn start() u8 {
+        \\    const e: u32 = 9;
+        \\    var s: Sys = .{ .map = &e };
+        \\    const a = path(Sys, &s, 1) catch return 1;
+        \\    const f: u32 = 8;
+        \\    s = .{ .map = &f };
+        \\    const b = path(Sys, &s, 1) catch return 2;
+        \\    const c = path(Sys, &s, 2) catch return 3;
+        \\    return @intCast(a * 3 + b * 2 + c);
+        \\}
+    , "start", 42);
+}
+
+test "a comptime config member skips a whole tuple block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Config = struct { force: bool = false };
+        \\const On = struct { comptime config: Config = .{ .force = true }, n: u32 };
+        \\const Off = struct { comptime config: Config = .{}, n: u32 };
+        \\fn path(comptime S: type, s: *S, k: u32) u32 {
+        \\    fallback: {
+        \\        const env: u32, const owned: bool = opt: {
+        \\            if (s.config.force) break :fallback;
+        \\            break :opt .{ k, true };
+        \\        };
+        \\        return if (owned) env else 3;
+        \\    }
+        \\    return 30 + s.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var on: On = .{ .n = 2 };
+        \\    var off: Off = .{ .n = 1 };
+        \\    return @intCast(path(On, &on, 5) + path(Off, &off, 10));
+        \\}
+    , "start", 42);
+}
+
+test "a conditional default copies the selected constant record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Rec = struct { a: u32, b: u8 = 4 };
+        \\const presets = struct {
+        \\    const wide: Rec = .{ .a = 30 };
+        \\    const narrow: Rec = .{ .a = 7, .b = 1 };
+        \\};
+        \\const Holder = struct {
+        \\    r: Rec = if (@sizeOf(usize) == 8) presets.wide else presets.narrow,
+        \\    n: u32,
+        \\};
+        \\var g: Holder = .{ .n = 8 };
+        \\export fn start() u8 {
+        \\    const h: Holder = .{ .n = 0 };
+        \\    if (h.r.a != 30 or h.r.b != 4) return 1;
+        \\    return @intCast(g.r.a + g.r.b + g.n);
+        \\}
+    , "start", 42);
+}
+
+test "breaks and returns leave a tuple initializer for an enclosing label" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var freed: u32 = 0;
+        \\fn look(n: u32) error{ Canceled, Missing }!?u32 {
+        \\    if (n == 1) return error.Canceled;
+        \\    if (n == 2) return error.Missing;
+        \\    return if (n == 3) null else n;
+        \\}
+        \\fn path(n: u32, user: bool) error{Canceled}!u32 {
+        \\    fallback: {
+        \\        const env: u32, var owned: bool = opt: {
+        \\            if (n > 9) break :opt .{ n, false };
+        \\            if (!user) break :fallback;
+        \\            const env = look(n) catch |err| switch (err) {
+        \\                error.Canceled => |e| return e,
+        \\                else => break :fallback,
+        \\            } orelse break :fallback;
+        \\            break :opt .{ env, true };
+        \\        };
+        \\        defer if (owned) {
+        \\            freed += 1;
+        \\        };
+        \\        if (env == 5) {
+        \\            owned = false;
+        \\            return 50;
+        \\        }
+        \\        return env;
+        \\    }
+        \\    return 100;
+        \\}
+        \\fn code(n: u32, user: bool) u32 {
+        \\    return path(n, user) catch 7;
+        \\}
+        \\export fn start() u8 {
+        \\    const sum = code(4, true) + code(1, true) + code(2, true);
+        \\    return if (sum == 111 and freed == 1) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "a captured catch breaks out of the label around its guard" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var log: u32 = 0;
+        \\fn trace(n: u32) error{ Bad, Worse }!void {
+        \\    if (n == 1) return error.Bad;
+        \\    if (n == 2) return error.Worse;
+        \\    log = log * 10 + 7;
+        \\}
+        \\fn run(n: u32, v: u32) u32 {
+        \\    log = 0;
+        \\    blk: {
+        \\        if (v != 15) {
+        \\            trace(n) catch |err| {
+        \\                log += if (err == error.Bad) 3 else 4;
+        \\                break :blk;
+        \\            };
+        \\        }
+        \\        log = log * 10 + 5;
+        \\    }
+        \\    return log * 10 + 6;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0, 16) != 756 or run(1, 16) != 36 or run(2, 16) != 46) return 1;
+        \\    return if (run(1, 15) == 56) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
+test "a returned record keeps the address of a constant literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cfg = struct {
+        \\    a: u32,
+        \\    name: []const u8,
+        \\    in: *const In,
+        \\    add: *const fn (u32) u32,
+        \\    const In = struct { k: u32 };
+        \\};
+        \\const Holder = struct {
+        \\    c: *const Cfg,
+        \\    n: u32,
+        \\    fn init(n: u32) Holder {
+        \\        return .{ .c = &.{ .a = 30, .name = "xyz", .in = &.{ .k = 4 }, .add = next }, .n = n };
+        \\    }
+        \\};
+        \\fn next(n: u32) u32 {
+        \\    return n + 1;
+        \\}
+        \\fn clobber(n: u32) u32 {
+        \\    var a: [8]u32 = undefined;
+        \\    for (&a) |*p| p.* = n;
+        \\    return a[n];
+        \\}
+        \\export fn start() u8 {
+        \\    const h: Holder = .init(1);
+        \\    if (clobber(7) != 7) return 1;
+        \\    return @intCast(h.c.a + h.c.name.len + h.c.in.k + h.c.add(3) + h.n);
+        \\}
+    , "start", 42);
+}
+
+test "a constructor's callback table outlives its frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct {
+        \\    v: *const Fns,
+        \\    const Fns = struct { get: *const fn (t: *Table) u32 };
+        \\    const Impl = struct {
+        \\        base: Table,
+        \\        n: u32,
+        \\        fn init(n: u32) Impl {
+        \\            return .{ .base = .{ .v = &.{ .get = &Impl.get } }, .n = n };
+        \\        }
+        \\        fn get(t: *Table) u32 {
+        \\            const s: *Impl = @fieldParentPtr("base", t);
+        \\            return s.n;
+        \\        }
+        \\    };
+        \\};
+        \\fn clobber(n: u32) u32 {
+        \\    var a: [8]u32 = undefined;
+        \\    for (&a) |*p| p.* = n;
+        \\    return a[n];
+        \\}
+        \\export fn start() u8 {
+        \\    var s: Table.Impl = .init(42);
+        \\    if (clobber(7) != 7) return 1;
+        \\    return @intCast(s.base.v.get(&s.base));
+        \\}
+    , "start", 42);
+}
+
+test "a type inside a field's union keeps its own methods" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Err = struct {
+        \\    tag: union(enum) {
+        \\        token: u32,
+        \\        const Tag = @This();
+        \\        const View = struct {
+        \\            n: u32,
+        \\            fn get(v: Tag.View) u32 {
+        \\                return v.n + 2;
+        \\            }
+        \\        };
+        \\        fn view(t: Tag) Tag.View {
+        \\            return .{ .n = t.token };
+        \\        }
+        \\    },
+        \\};
+        \\const View = struct {
+        \\    n: u32,
+        \\    fn get(v: View) u32 {
+        \\        return v.n * 10;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const e: Err = .{ .tag = .{ .token = 10 } };
+        \\    const v: View = .{ .n = 3 };
+        \\    return @intCast(e.tag.view().get() + v.get());
+        \\}
+    , "start", 42);
+}
+
 test "a comptime table pairs names with factory selected callbacks" {
     var s = Session.init(gpa);
     defer s.deinit();

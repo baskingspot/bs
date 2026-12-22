@@ -815,7 +815,10 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     const residual = if (block.else_case) |fallback| errors and fallback.capture == .by_val and labels.count() != null else false;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
         if (fallback.capture == .by_ref and !by_ref) return error.UnsupportedExpression;
-        if (fallback.capture == .by_val and !residual and !by_value and !recovery) return error.UnsupportedExpression;
+        // An open set cannot list its fallback's errors. Sema binds the
+        // original failure there instead of a narrower capture.
+        const open_catch = tag == .switch_block_err_union and mode == .error_statement;
+        if (fallback.capture == .by_val and !residual and !by_value and !recovery and !open_catch) return error.UnsupportedExpression;
         if (fallback.is_inline and !residual and !recovery and !inline_else) return error.UnsupportedExpression;
         if (fallback.has_tag_capture) return error.UnsupportedExpression;
         captured = fallback.capture != .none;

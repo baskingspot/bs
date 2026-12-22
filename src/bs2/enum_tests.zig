@@ -5551,6 +5551,31 @@ test "enumFromInt uses tag values rather than field indices" {
     try tests.checkSource(&s, "const E = enum(u8){ ok = 5, _ };" ++ lookup, "start", 2);
 }
 
+test "runtime enumFromInt checks every discarded bit before sparse membership" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{
+        .{ "enum(u5) { a = 2, b = 17 }", "usize", "2", 42 },
+        .{ "enum(u5) { a = 2, b = 17 }", "usize", "3", error.ReachedUnreachable },
+        .{ "enum(u5) { a = 2, b = 17 }", "usize", "34", error.OutOfRange },
+        .{ "enum(u5) { a = 2, _ }", "i32", "-30", error.OutOfRange },
+        .{ "enum(i5) { a = -3, b = 9 }", "i128", "-3", 42 },
+        .{ "enum(i5) { a = -3, b = 9 }", "u32", "29", error.OutOfRange },
+        .{ "enum(u32) { a = 2, _ }", "u128", "18446744073709551618", error.OutOfRange },
+        .{ "enum(u32) { a = 2, _ }", "u257", "(1 << 192) + 2", error.OutOfRange },
+        .{ "enum(u95) { a = 2, b = 18446744073709551618 }", "u128", "2", 42 },
+        .{ "enum(u95) { a = 2, b = 18446744073709551618 }", "u128", "36893488147419103234", error.ReachedUnreachable },
+    }) |case| {
+        const source = "const E = " ++ case[0] ++ "; fn check(i: " ++ case[1] ++ ") u8 { const e: E = @enumFromInt(i); return if (e == .a) 42 else 1; } export fn start() u8 { return check(" ++ case[2] ++ "); }";
+        try tests.checkSource(&s, source, "start", case[3]);
+    }
+    const body = "export fn start() u8 { const v: E = @enumFromInt(@as(u257, 1 << 192)); return @backingInt(v); }";
+    try testing.expectError(error.OutOfRange, s.begin("const E = enum(u8) { a, _ };" ++ body, "start"));
+    try testing.expectError(error.InvalidEnumTag, s.begin("const E = enum(u8) { a };" ++ body, "start"));
+}
+
 test "tagName reads builtin platform enum values" {
     var s = Session.init(gpa);
     defer s.deinit();

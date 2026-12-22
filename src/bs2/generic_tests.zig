@@ -30634,3 +30634,46 @@ test "a local record points to a specialized list" {
         \\}
     , "start", 42);
 }
+
+test "a generic union captures slices and keeps their mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Fail = struct { code: u8, why: []const u8 };
+        \\fn ErrOr(comptime T: type) type {
+        \\    return union(enum) { value: T, err: Fail };
+        \\}
+        \\fn text(n: u8) !ErrOr([]const u8) {
+        \\    if (n > 9) return error.Big;
+        \\    return if (n != 0) .{ .value = "hello" } else .{ .err = .{ .code = 7, .why = "zero" } };
+        \\}
+        \\fn bytes(buf: []u8) ErrOr([]u8) {
+        \\    return .{ .value = buf[0..2] };
+        \\}
+        \\export fn start() u8 {
+        \\    var raw = [_]u8{ 1, 2, 3 };
+        \\    switch (bytes(&raw)) {
+        \\        .value => |v| v[1] = 9,
+        \\        .err => return 1,
+        \\    }
+        \\    if (raw[1] != 9) return 2;
+        \\    var sum: usize = raw[1];
+        \\    switch (text(1) catch return 3) {
+        \\
+    ;
+    const tail =
+        \\
+        \\        .err => return 4,
+        \\    }
+        \\    switch (text(0) catch return 5) {
+        \\        .value => return 6,
+        \\        .err => |e| sum += e.code + e.why.len,
+        \\    }
+        \\    if (text(10)) |_| return 7 else |err| if (err != error.Big) return 8;
+        \\    return @intCast(sum + 17);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "        .value => |v| sum += v.len," ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "        .value => |v| v[0] = 1," ++ tail, "start"));
+    try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
+}

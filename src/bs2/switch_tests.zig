@@ -13764,3 +13764,48 @@ test "destructured nulls pair with a record, a word and a flag" {
         \\}
     , "start", 42);
 }
+
+test "a switch yields a union payload pointer when other prongs return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Server = struct { handle: u8, extra: [3]u64 = .{ 1, 2, 3 } };
+        \\const Entry = union(enum) { stream: []const u8, server: Server, none };
+        \\
+    ;
+    const tail =
+        \\
+        \\    return e;
+        \\}
+        \\fn handle(e: *Entry, seen: *u8) !u8 {
+        \\    defer seen.* += 1;
+        \\    const p = try get(e);
+        \\    const server = switch (p.*) {
+        \\        .stream => |s| {
+        \\            seen.* += @intCast(s.len);
+        \\            if (s.len == 3) return error.Three;
+        \\            return 1;
+        \\        },
+        \\        .server => |*s| s,
+        \\        .none => return error.Empty,
+        \\    };
+        \\    server.handle += 2;
+        \\    return server.handle + @as(u8, @intCast(server.extra[2]));
+        \\}
+        \\export fn start() u8 {
+        \\    var seen: u8 = 0;
+        \\    var a: Entry = .{ .server = .{ .handle = 27 } };
+        \\    var b: Entry = .{ .stream = "xy" };
+        \\    var c: Entry = .{ .stream = "xyz" };
+        \\    var d: Entry = .none;
+        \\    const x = handle(&a, &seen) catch return 1;
+        \\    const y = handle(&b, &seen) catch return 2;
+        \\    if (handle(&c, &seen)) |_| return 3 else |err| if (err != error.Three) return 4;
+        \\    if (handle(&d, &seen)) |_| return 5 else |err| if (err != error.Empty) return 6;
+        \\    if (a.server.handle != 29) return 7;
+        \\    return x + y + seen;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "fn get(e: *Entry) error{Bad}!*Entry {" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn get(e: *Entry) error{Bad}!*const Entry {" ++ tail, "start"));
+}

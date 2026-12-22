@@ -563,6 +563,49 @@ test "generated union search retains the optional peer of a different arm" {
     try regression(.resolve, 63);
 }
 
+test "generated condition stores survive exhaustion but skip a short-circuited poll" {
+    try regression(.condition, 0);
+    try regression(.conjoined, 1);
+    try regression(.alternative, 8);
+}
+
+test "generated condition fallbacks bypass both the assignment and the loop body" {
+    try regression(.condition, 16);
+    try regression(.alternative, 16);
+    try regression(.conjoined, 31);
+}
+
+test "generated node indices accept runtime enum conversions through aliases" {
+    try regression(.ordinal, 0);
+    try regression(.ordinal, 19);
+    try regression(.ordinal, 45);
+}
+
+test "generated maps retain the caller's pointer and slice types in a returned record" {
+    try regression(.registry, 0);
+    try regression(.registry, 17);
+    try regression(.registry, 28);
+    try regression(.registry, 63);
+}
+
+test "a managed map forwards a mutable record slice to its inner table" {
+    try regression(.managed, 8);
+    try regression(.managed, 60);
+}
+
+test "generated catch switches inspect a saved or explicitly coerced error union" {
+    try regression(.routing, 2);
+    try regression(.routing, 4);
+    try regression(.routing, 6);
+    try regression(.routing, 69);
+}
+
+test "generated catch fallback sees the original error after a narrower capture" {
+    try regression(.routing, 112);
+    try regression(.routing, 120);
+    try regression(.routing, 127);
+}
+
 test "a pointer to an explicit union literal keeps its nominal type" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const A = union(enum) { x: u8, y: u8 };

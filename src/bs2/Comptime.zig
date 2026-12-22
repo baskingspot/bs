@@ -196,6 +196,8 @@ frame_errors: std.StringHashMapUnmanaged(Files.FrameErrors),
 frame_parent: ?*Comptime = null,
 frame_root: ?*const Sema,
 frame_helpers: std.array_hash_map.String(Files.Decl) = .empty,
+// Queued to find a way back to the root. Their names stay out of its set.
+frame_captures: std.array_hash_map.String(Files.Decl) = .empty,
 frame_recursive: bool,
 frame_dynamic: bool,
 retry: ?*Sema.Initializers = null,

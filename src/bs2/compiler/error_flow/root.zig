@@ -110,6 +110,10 @@ pub const Capture = struct {
     open: bool,
     identity_slot: ?u32 = null,
     dynamic: bool = false,
+    /// Every error that can leave the frame, even though its declared set is
+    /// open. `names` also holds the reserved SkipZigTest status, which may
+    /// not be one of them.
+    exits: ?[]const []const u8 = null,
 
     pub const dynamic_status = std.math.maxInt(u8);
 
@@ -326,6 +330,26 @@ pub fn callSyntax(tree: Ast, node: Ast.Node.Index) bool {
 
 pub fn isCall(tag: Inst.Tag) bool {
     return tag == .call or tag == .field_call or tag == .builtin_call;
+}
+
+/// Index uses that can inspect a saved error's identity. A plain `catch x`
+/// needs only the status. Copies and arguments can expose the name elsewhere.
+pub fn identityUses(arena: Allocator, zir: *const Zir) !std.bit_set.Dynamic {
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
+    var uses = try std.bit_set.Dynamic.initEmpty(arena, tags.len);
+    for (tags, 0..) |tag, i| {
+        const ref = switch (tag) {
+            .err_union_code => data[i].un_node.operand,
+            .switch_block_err_union => zir.getSwitchBlock(@fromBackingInt(@intCast(i))).main_operand,
+            .as_node => zir.extraData(Inst.As, data[i].pl_node.payload_index).data.operand,
+            .store_node => zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data.rhs,
+            .@"break", .break_inline => data[i].@"break".operand,
+            else => continue,
+        };
+        if (ref.toIndexAllowNone()) |producer| uses.set(@backingInt(producer));
+    }
+    return uses;
 }
 
 pub const TryCall = struct {

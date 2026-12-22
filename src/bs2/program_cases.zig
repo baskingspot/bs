@@ -88,6 +88,13 @@ pub const Family = enum {
     member,
     rollback,
     resolve,
+    condition,
+    conjoined,
+    alternative,
+    ordinal,
+    registry,
+    managed,
+    routing,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -164,6 +171,10 @@ pub const Family = enum {
             .member => Member,
             .rollback => Rollback,
             .resolve => Resolve,
+            .condition, .conjoined, .alternative => Condition,
+            .ordinal => Ordinal,
+            .registry, .managed => Registry,
+            .routing => Routing,
         };
     }
 
@@ -2535,6 +2546,199 @@ const Resolve = packed struct(u7) {
             try w.print("    if ((({s}.bad{s}{s}) orelse 42) != 42) return 7;\n", .{ call, end, caught });
         }
         try w.writeAll("    return 42;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// ZLS advances the next match inside a loop condition. Observe the last
+// failed test as well as the visits, including a skipped right operand.
+const Condition = packed struct(u5) {
+    inside: bool,
+    stepped: bool,
+    skipped: bool,
+    early: bool,
+    optional: bool,
+
+    fn score(c: Condition, family: Family, limit: u32) u32 {
+        var cursor: u32 = 0;
+        var sum: u32 = 0;
+        var count: u32 = 0;
+        for (0..6) |turn| {
+            if (family == .conjoined and cursor >= 7) break;
+            if (family != .alternative or turn != 0) {
+                if (c.optional and cursor == 9) break;
+                cursor += 3;
+                if (cursor >= limit) break;
+            }
+            const stop = c.early and cursor == 6;
+            if (!stop or !c.stepped) count += 1;
+            if (stop) break;
+            if (!c.skipped or cursor != 3) sum += cursor;
+        }
+        return count * 1000 + sum * 20 + cursor;
+    }
+
+    fn render(c: Condition, a: Allocator, family: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (c.optional) try w.writeAll("fn next(j: u32) ?u32 { return if (j == 9) null else j + 2; }\n");
+        try w.writeAll(
+            \\fn scan(limit: u32) u32 {
+            \\    var j: u32 = 0;
+            \\    var sum: u32 = 0;
+            \\    var count: u32 = 0;
+            \\
+        );
+        const prefix = switch (family) {
+            .condition => "",
+            .conjoined => "j < 7 and ",
+            .alternative => "count == 0 or ",
+            else => unreachable,
+        };
+        const update = if (c.optional) "j = (next(j) orelse break :b false) + 1;" else "j += 3;";
+        const test_expr = try a.print("{s}b: {{ {s} break :b j < limit; }}", .{ prefix, update });
+        try w.print("    while ({s}){s} {{\n", .{ if (c.inside) "count < 6" else test_expr, if (c.stepped) " : (count += 1)" else "" });
+        if (c.inside) try w.print("        if (!({s})) break;\n", .{test_expr}) else try w.writeAll("        if (count == 6) return 9999;\n");
+        if (!c.stepped) try w.writeAll("        count += 1;\n");
+        if (c.skipped) try w.writeAll("        if (j == 3) continue;\n");
+        if (c.early) try w.writeAll("        if (j == 6) break;\n");
+        try w.writeAll("        sum += j;\n    }\n    return count * 1000 + sum * 20 + j;\n}\npub fn main() u8 {\n");
+        for ([_]u32{ 0, 7, 14 }, 1..) |limit, i| try w.print("    if (scan({d}) != {d}) return {d};\n", .{ limit, c.score(family, limit), i });
+        try w.writeAll("    return 42;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// ZLS turns a runtime index into a node enum through a namespaced alias.
+// Named tags are sparse; only a non-exhaustive enum admits the gap.
+const Ordinal = packed struct(u7) {
+    alias: bool,
+    open: bool,
+    signed: bool,
+    small: bool,
+    annotated: bool,
+    wide: bool,
+    opposite: bool,
+
+    fn render(r: Ordinal, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const sign = if (r.signed) "i" else "u";
+        const tag = if (r.signed and !r.opposite) "-3" else "3";
+        try w.print("const Index = enum({s}{s}) {{ root, leaf = {s}, last = 15{s} }};\n", .{ sign, if (r.small) "5" else "32", tag, if (r.open) ", _" else "" });
+        if (r.alias) try w.writeAll("const Ast = struct { const Node = Index; };\n");
+        const name = if (r.alias) "Ast.Node" else "Index";
+        try w.print("noinline fn node(i: {s}{s}) {s} {{\n", .{ if (r.signed != r.opposite) "i" else "u", if (r.wide) "128" else "size", name });
+        if (r.annotated) try w.print("    const n: {s} = @enumFromInt(i);\n    return n;\n", .{name}) else try w.writeAll("    return @enumFromInt(i);\n");
+        try w.writeAll("}\npub fn main() u8 {\n    if (node(0) != .root) return 1;\n");
+        try w.print("    if (node({s}) != .leaf) return 2;\n", .{tag});
+        if (r.open) try w.writeAll("    if (@backingInt(node(6)) != 6) return 3;\n");
+        try w.writeAll("    if (node(15) != .last) return 4;\n    return 42;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// revo's Workspace returns a map whose slot refers back to a type from
+// the caller. The map can reach the same factory through a wrapper.
+const Registry = packed struct(u6) {
+    pointer: bool,
+    read_only: bool,
+    alias: bool,
+    wrapper: bool,
+    imported: bool,
+    fallible: bool,
+
+    fn render(r: Registry, a: Allocator, family: Family) !Program {
+        const factory: [:0]const u8 = if (family == .managed)
+            \\fn Table(comptime K: type, comptime V: type) type {
+            \\    return struct {
+            \\        slots: ?[*]Slot = null, used: u8,
+            \\        const Slot = struct { key: K, value: V };
+            \\        const empty: @This() = .{ .used = 0 };
+            \\    };
+            \\}
+            \\pub fn Map(comptime K: type, comptime V: type) type {
+            \\    return struct {
+            \\        const Inner = Table(K, V);
+            \\        inner: Inner, count: u8,
+            \\        pub fn init(n: u8) @This() { return .{ .inner = .empty, .count = n }; }
+            \\    };
+            \\}
+            \\pub fn Strings(comptime V: type) type { return Map([]const u8, V); }
+            \\
+        else
+            \\pub fn Map(comptime K: type, comptime V: type) type {
+            \\    return struct {
+            \\        slots: ?[*]Slot = null, count: u8,
+            \\        const Slot = struct { key: K, value: V };
+            \\    };
+            \\}
+            \\pub fn Strings(comptime V: type) type { return Map([]const u8, V); }
+            \\
+        ;
+        const files = try a.alloc(File, if (r.imported) 2 else 1);
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (r.imported) {
+            files[1] = .{ .path = "map.zig", .bytes = factory };
+            try w.writeAll("const lib = @import(\"map.zig\");\n");
+        } else {
+            try w.writeAll(factory);
+            try w.writeAll("const lib = @This();\n");
+        }
+        try w.writeAll("const Symbol = struct { code: u8 };\n");
+        const value = try a.print("{s}{s}Symbol", .{ if (r.pointer) "*" else "[]", if (r.read_only) "const " else "" });
+        if (r.alias) try w.print("const Value = {s};\n", .{value});
+        try w.print("const Workspace = struct {{ map: lib.{s}{s}), next: u8 }};\n", .{ if (r.wrapper) "Strings(" else "Map(u32, ", if (r.alias) "Value" else value });
+        try w.print("fn make(n: u8) {s}Workspace {{\n", .{if (r.fallible) "error{Full}!" else ""});
+        if (r.fallible) try w.writeAll("    if (n == 255) return error.Full;\n");
+        try w.print("    return .{{ .map = {s}, .next = n + 1 }};\n}}\npub fn main() u8 {{\n", .{if (family == .managed) ".init(n)" else ".{ .count = n }"});
+        try w.print("    const ws = make(20){s};\n", .{if (r.fallible) " catch return 1" else ""});
+        if (family == .managed) try w.writeAll("    if (ws.map.inner.used != 0) return 3;\n");
+        try w.writeAll("    if (ws.map.count != 20 or ws.next != 21) return 2;\n    return 42;\n}\n");
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// A hexdump-style catch switch can narrow a captured prong, but the next
+// prong must still see the original error, including an indirect callee's.
+const Routing = packed struct(u7) {
+    indirect: bool,
+    saved: bool,
+    annotated: bool,
+    grouped: bool,
+    capture: bool,
+    fallback: bool,
+    bind: bool,
+
+    fn render(r: Routing, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(
+            \\fn scan(n: u8) anyerror!void {
+            \\    if (n == 1) return error.Mid;
+            \\    if (n == 2) return error.Zed;
+            \\    if (n == 3) return error.Low;
+            \\}
+            \\fn code(e: anyerror) u8 {
+            \\    return if (e == error.Zed) 2 else if (e == error.Mid) 3 else if (e == error.Low) 4 else 8;
+            \\}
+            \\
+        );
+        try w.print("fn read({s}n: u8) anyerror!u8 {{ try {s}(n); return 42; }}\n", .{ if (r.indirect) "f: *const fn (u8) anyerror!void, " else "", if (r.indirect) "f" else "scan" });
+        try w.writeAll("fn route(n: u8) u8 {\n");
+        if (r.indirect) try w.writeAll("    var f: *const fn (u8) anyerror!void = &scan; _ = &f;\n");
+        const call = if (r.indirect) "read(f, n)" else "read(n)";
+        if (r.saved) try w.print("    const result{s} = {s};\n", .{ if (r.annotated) ": anyerror!u8" else "", call });
+        const value = if (r.saved) "result" else if (r.annotated) try a.print("@as(anyerror!u8, {s})", .{call}) else call;
+        try w.print("    {s} {s} catch |e| switch (e) {{\n", .{ if (r.bind) "const value =" else "return", value });
+        try w.print("        error.Mid{s} => {s} + 10,\n", .{ if (r.grouped) ", error.Zed" else "", if (r.capture) "|x| code(x)" else "code(e)" });
+        try w.print("        else => {s} + 20,\n    }};\n", .{if (r.fallback) "|y| code(y)" else "code(e)"});
+        try w.writeAll(if (r.bind) "    return value;\n}\n" else "}\n");
+        try w.writeAll("pub fn main() u8 {\n    if (route(0) != 42) return 1;\n    if (route(1) != 13) return 2;\n");
+        try w.print("    if (route(2) != {d}) return 3;\n", .{if (r.grouped) @as(u8, 12) else 22});
+        try w.writeAll("    if (route(3) != 24) return 4;\n    return 42;\n}\n");
         return single(a, &source, 42);
     }
 };

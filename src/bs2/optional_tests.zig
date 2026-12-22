@@ -13856,3 +13856,56 @@ test "a factory field distinguishes the two nulls from a present integer" {
         \\}
     , "start", 42);
 }
+
+test "an optional parameter names a callback alias and checks its record argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Pool = struct { bias: u8 };
+        \\const Drop = *const fn (Pool, u8) u8;
+        \\const Waiter = struct { id: u8, drop: ?Drop = null };
+        \\fn put(w: *Waiter, id: u8, drop: ?Drop) void {
+        \\    w.* = .{ .id = id, .drop = drop };
+        \\}
+        \\
+    ;
+    const tail =
+        \\
+        \\    return p.bias + n;
+        \\}
+        \\fn run(w: *const Waiter) u8 {
+        \\    return if (w.drop) |f| f(.{ .bias = 30 }, w.id) else w.id;
+        \\}
+        \\export fn start() u8 {
+        \\    var w: Waiter = undefined;
+        \\    put(&w, 5, null);
+        \\    if (w.drop != null) return 1;
+        \\    const plain = run(&w);
+        \\    put(&w, 7, add);
+        \\    return plain + run(&w);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "fn add(p: Pool, n: u8) u8 {" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn add(p: struct { bias: u8 }, n: u8) u8 {" ++ tail, "start"));
+}
+
+test "an optional callback parameter with a record argument initializes a matching field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pool = struct { bias: u8 };
+        \\const Waiter = struct { id: u8, drop: ?*const fn (Pool, u8) u8 = null };
+        \\fn make(id: u8, drop: ?*const fn (Pool, u8) u8) Waiter {
+        \\    return .{ .id = id, .drop = drop };
+        \\}
+        \\fn add(p: Pool, n: u8) u8 {
+        \\    return p.bias + n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(5, null);
+        \\    const b = make(12, add);
+        \\    if (a.drop != null) return 1;
+        \\    return b.drop.?(.{ .bias = 30 }, b.id);
+        \\}
+    , "start", 42);
+}

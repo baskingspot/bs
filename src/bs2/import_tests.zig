@@ -192,6 +192,33 @@ test "a slice result names an enum through an imported factory alias" {
     }, "start", 42);
 }
 
+test "members of an imported namespace keep separate tables" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const common = @import("item.zig").common;
+        \\const Item = @import("item.zig");
+        \\const Row = struct { k: u32, item: Item };
+        \\const rows = [_]Row{ .{ .k = 1, .item = common.a }, .{ .k = 2, .item = common.b } };
+        \\export fn start() u8 {
+        \\    var sum: usize = 0;
+        \\    for (&rows) |*r| sum += r.k * (r.item.n + r.item.name.len);
+        \\    return @intCast(sum);
+        \\}
+        },
+        .{ .path = "item.zig", .bytes =
+        \\const Item = @This();
+        \\n: u32,
+        \\name: []const u8,
+        \\pub const common = struct {
+        \\    pub const a: Item = .{ .n = 5, .name = "a" };
+        \\    pub const b: Item = .{ .n = 15, .name = "bcd" };
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "factory column reflects a captured record slice as its element type" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4638,6 +4665,273 @@ test "reflection visits an optional field built by an imported type factory" {
         .{ .path = "l.zig", .bytes =
         \\pub const inner = struct { pub fn List(comptime T: type) type { return struct { items: Map(T) = .empty, pub fn sum(self: @This()) u32 { return @intCast(self.items.rows.len); } }; } };
         \\fn Map(comptime T: type) type { return struct { rows: []const T, pub const empty: @This() = .{ .rows = &.{} }; }; }
+        },
+    }, "start", 42);
+}
+
+test "imported transport defaults keep their callback table" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const c = @import("lib.zig");
+        \\const Message = struct {
+        \\    transport: c.Transport = .{ .vtable = &.{ .read = readOne, .write = writeOne } },
+        \\    n: u32 = 2,
+        \\    fn readOne(_: *c.Transport, n: u32) c.Transport.ReadError!u32 {
+        \\        return n + session.n;
+        \\    }
+        \\    fn writeOne(_: *c.Transport, _: u32) void {}
+        \\};
+        \\var session: Message = .{};
+        \\export fn start() u8 {
+        \\    return @intCast(session.transport.get(40) catch 1);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Transport = struct {
+        \\    vtable: *const VTable,
+        \\    pub const VTable = struct {
+        \\        read: *const fn (t: *Transport, n: u32) ReadError!u32,
+        \\        write: *const fn (t: *Transport, n: u32) void,
+        \\    };
+        \\    pub const ReadError = error{Bad};
+        \\    pub fn get(t: *Transport, n: u32) ReadError!u32 {
+        \\        return t.vtable.read(t, n);
+        \\    }
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "computed imported results fill through erased pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const c = @import("lib.zig");
+        \\fn run(method: []const u8, p: *const anyopaque, r: *anyopaque) !void {
+        \\    if (method.len == 3) {
+        \\        const t: *const c.Text = @ptrCast(@alignCast(p));
+        \\        const out: *?u32 = @ptrCast(@alignCast(r));
+        \\        out.* = @intCast(t.bytes.len);
+        \\    }
+        \\}
+        \\fn emptyResult(comptime T: type) T {
+        \\    if (T == void) return {};
+        \\    return switch (@typeInfo(T)) {
+        \\        .optional => null,
+        \\        .void => {},
+        \\        else => @compileError("unsupported"),
+        \\    };
+        \\}
+        \\fn send(n: u32, comptime method: []const u8, params: c.Params(method)) !c.Result(method) {
+        \\    if (n > 100) return error.Big;
+        \\    var result: c.Result(method) = emptyResult(c.Result(method));
+        \\    try run(method, @ptrCast(&params), @ptrCast(&result));
+        \\    return result;
+        \\}
+        \\fn len(n: u32, t: c.Text) !?u32 {
+        \\    return send(n, "len", t);
+        \\}
+        \\export fn start() u8 {
+        \\    const a = (len(1, .{ .bytes = "abc" }) catch return 1) orelse return 2;
+        \\    send(1, "stop", {}) catch return 3;
+        \\    if (len(101, .{ .bytes = "" })) |_| return 4 else |_| {}
+        \\    return @intCast(39 + a);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Text = struct { bytes: []const u8 };
+        \\pub fn Params(comptime method: []const u8) type {
+        \\    if (method.len == 3) return Text;
+        \\    return void;
+        \\}
+        \\pub fn Result(comptime method: []const u8) type {
+        \\    if (method.len == 3) return ?u32;
+        \\    return void;
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a local imported union fills a nested optional slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const c = @import("lib.zig");
+        \\const Kind = c.Position.Kind;
+        \\fn pick(n: u32) Kind {
+        \\    return if (n == 0) .a else .{ .custom = "abc" };
+        \\}
+        \\fn len(p: c.Params) u32 {
+        \\    var n: u32 = 0;
+        \\    const g = p.caps.general orelse return 0;
+        \\    for (g.kinds orelse return 0) |k| switch (k) {
+        \\        .a => n += 1,
+        \\        .b => n += 2,
+        \\        .custom => |s| n += @intCast(s.len),
+        \\    };
+        \\    return n;
+        \\}
+        \\fn run(p: c.Params) u32 {
+        \\    const k = pick(3);
+        \\    var q = p;
+        \\    if (q.caps.general) |*general| {
+        \\        general.kinds = &.{k};
+        \\    }
+        \\    return len(q);
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(39 + run(.{ .caps = .{ .general = .{} } }));
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Position = struct {
+        \\    line: u32,
+        \\    pub const Kind = union(enum) {
+        \\        a,
+        \\        b,
+        \\        custom: []const u8,
+        \\    };
+        \\};
+        \\pub const Caps = struct {
+        \\    general: ?General = null,
+        \\    pub const General = struct {
+        \\        kinds: ?[]const Position.Kind = null,
+        \\        n: u32 = 1,
+        \\    };
+        \\};
+        \\pub const Params = struct { caps: Caps };
+        },
+    }, "start", 42);
+}
+
+test "an extern prototype selects its result type and follows the condition" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const os = @import("os.zig");
+        \\extern fn recv(fd: c_int, buf: ?*anyopaque, len: usize) if (os.windows) c_int else isize;
+        \\export fn start() u8 { return if (@TypeOf(recv(1, null, 0)) == isize) 8 else @sizeOf(@TypeOf(recv(1, null, 0))); }
+    };
+    for ([_][:0]const u8{ "pub const windows = false;", "pub const windows = true;", "pub const windows = false;" }, [_]u64{ 8, 4, 8 }) |os, expected|
+        try helpers.checkFiles(&s, &.{ root, .{ .path = "os.zig", .bytes = os } }, "start", expected);
+    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn read() if (true) 5 else u8; export fn start() u8 { return read(); }", "start"));
+}
+
+test "a declaration literal follows aliases beside it across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Options = @import(\"options.zig\");\n";
+    const root: Session.Source = .{ .path = "root.zig", .bytes = head ++
+        \\const Local = struct {
+        \\    n: u8,
+        \\    pub const default = best;
+        \\    const best = high;
+        \\    pub const high: Local = .{ .n = 20 };
+        \\};
+        \\fn total(o: Options, l: Local) u8 { return o.good + o.chain + l.n; }
+        \\export fn start() u8 { return total(.default, .default); }
+    };
+    const options =
+        \\good: u8,
+        \\chain: u8,
+        \\const Options = @This();
+        \\pub const low: Options = .{ .good = 1, .chain = 2 };
+        \\const high: Options = .{ .good = 10, .chain = 12 };
+        \\pub const default =
+    ;
+    for ([_][:0]const u8{ options ++ " high;", options ++ " low;", options ++ " high;" }, [_]u64{ 42, 23, 42 }) |bytes, expected|
+        try helpers.checkFiles(&s, &.{ root, .{ .path = "options.zig", .bytes = bytes } }, "start", expected);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Options = struct {
+        \\    good: u8,
+        \\    pub const default = other;
+        \\    pub const other: struct { good: u8 } = .{ .good = 1 };
+        \\};
+        \\fn total(o: Options) u8 { return o.good; }
+        \\export fn start() u8 { return total(.default); }
+    , "start"));
+}
+
+test "a record copies a pointer wrapper from a file constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Value = @import("a.zig").Value;
+        \\const Pool = struct {
+        \\    n: u32,
+        \\    head: Value(?*Node),
+        \\    const Node = struct { next: ?*Node };
+        \\    const base: Pool = init: {
+        \\        const k: u32 = 3;
+        \\        break :init .{ .n = k, .head = .init(null) };
+        \\    };
+        \\    fn make(n: u32) Pool {
+        \\        return .{ .n = n, .head = base.head };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const t = Pool.make(42);
+        \\    return if (t.head.load() == null) @intCast(t.n) else 1;
+        \\}
+        },
+        .{ .path = "a.zig", .bytes =
+        \\pub fn Value(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(value: T) Self {
+        \\            return .{ .raw = value };
+        \\        }
+        \\        pub inline fn load(self: *const Self) T {
+        \\            return @atomicLoad(T, &self.raw, .monotonic);
+        \\        }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a generic returns an optional imported file record it captured" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Doc = @import("doc.zig");
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        key: u32 = 0,
+        \\        value: V,
+        \\        const Self = @This();
+        \\        fn get(self: Self, key: u32) ?V {
+        \\            return self.find(key);
+        \\        }
+        \\        fn find(self: Self, key: anytype) ?V {
+        \\            if (key == self.key) return self.value;
+        \\            return null;
+        \\        }
+        \\    };
+        \\}
+        \\const Handler = struct { files: Map(Doc) };
+        \\fn count(h: *Handler, key: u32) usize {
+        \\    const file = h.files.get(key) orelse return 1;
+        \\    return file.src.len + file.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var h: Handler = .{ .files = .{ .key = 7, .value = .{ .src = "abc", .n = 38 } } };
+        \\    return @intCast(count(&h, 7) + count(&h, 8));
+        \\}
+        },
+        .{ .path = "doc.zig", .bytes =
+        \\const Doc = @This();
+        \\const Lang = enum { html, xml };
+        \\lang: Lang = .html,
+        \\src: []const u8,
+        \\n: u32,
         },
     }, "start", 42);
 }

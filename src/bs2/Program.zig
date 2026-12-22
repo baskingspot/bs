@@ -81,6 +81,7 @@ const LocalRecords = struct {
     nested: std.StringHashMapUnmanaged(Argument.RecordType) = .empty,
     sets: std.AutoHashMapUnmanaged(Inst.Index, ErrorSet) = .empty,
     error_params: std.AutoHashMapUnmanaged(Inst.Index, *const Result) = .empty,
+    error_identity_uses: ?std.bit_set.Dynamic = null,
     callbacks: std.AutoHashMapUnmanaged(Inst.Index, *const Signature) = .empty,
     arrays: std.AutoHashMapUnmanaged(Signature.NestedArray, *const Signature.NestedArray) = .empty,
     // Distance to an equal ZIR initializer, or zero for a new row. Never
@@ -5126,6 +5127,16 @@ pub const SetBuilder = struct {
         return .{ .members = try b.merge.finish(arena), .owners = &.{} };
     }
 };
+
+pub fn readsErrorIdentity(p: *const Program, call: Inst.Index) !bool {
+    const cache = p.local_records;
+    if (cache.error_identity_uses == null) {
+        // An incomplete ZIR can contain uninitialized instruction payloads.
+        if (p.zir.hasCompileErrors()) return true;
+        cache.error_identity_uses = try error_flow.identityUses(cache.arena, &p.zir);
+    }
+    return cache.error_identity_uses.?.isSet(@backingInt(call));
+}
 
 pub fn errorSet(p: *const Program, ref: Inst.Ref, resolver: anytype) !?ErrorSet {
     if (ref == .none or ref == .anyerror_type) return null;
@@ -11538,6 +11549,7 @@ pub const Signature = struct {
                 .fallible => switch (payload) {
                     .scalar => |ty| if (!spec.optional_payload) .{ .error_scalar = .{ .payload = ty, .errors = set } } else return error.UnsupportedSignature,
                     .plain_void => if (!spec.optional_payload) .{ .error_void = set } else return error.UnsupportedSignature,
+                    .tagged => |tagged| .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = spec.optional_payload } },
                     .single => |ptr| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_single = .{ .payload = ptr, .errors = set } },
                     .optional_single => |ptr| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_optional_single = .{ .payload = ptr, .errors = set } },
                     .array => |a| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_array = .{ .payload = a, .errors = set, .wrapper = .plain } },
@@ -13518,10 +13530,15 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     }
     // []const u8 has a builtin ref; other inner slices precede the outer pointer.
     const nested = body.len == 3 and p.tag(body[0]) == .ptr_type and p.tag(body[1]) == .ptr_type;
-    const result_ref = if ((body.len == 2 or nested) and try p.result(body) == body[body.len - 2].toRef())
+    var result_ref = if ((body.len == 2 or nested) and try p.result(body) == body[body.len - 2].toRef())
         body[body.len - 2].toRef()
     else
         info.ret_ty_ref;
+    if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .@"extern") if (result_ref.toIndexAllowNone()) |i| switch (p.tag(i)) {
+        // A libc prototype can pick its type per OS, as recv's c_int or isize.
+        .block, .block_inline => result_ref = try resolver.selectedType(i),
+        else => {},
+    };
     if (decl.linkage == .@"extern" or (decl.linkage == .@"export" and !info.inferred_error_set and
         result_ref.toIndexAllowNone() != null and p.tag(result_ref.toIndex().?) == .decl_val))
     {
@@ -14621,7 +14638,9 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             }
             if (@TypeOf(resolver) == @TypeOf(null) or param_body.len < 3) break :blk null;
             if (!c_abi) if (try p.optionalName(ref)) |child| {
-                const callback = try resolver.namedCallback(&.{}, child) orelse break :blk null;
+                const scope: ?names.Container = if (context) |ctx| .{ .owner = ctx.factory.owner, .scope = ctx.factory.scope } else null;
+                const callback = try p.scopedCallbackAlias(child, scope, resolver) orelse
+                    try resolver.namedCallback(&.{}, child) orelse break :blk null;
                 sig.optional_pointers.set(index);
                 break :blk callback;
             };

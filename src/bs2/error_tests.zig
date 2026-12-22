@@ -953,6 +953,474 @@ test "a fallthrough helper catches distinct errors on a recursive edge" {
     , "start", 42);
 }
 
+test "a returned call closes an open cycle and keeps distinct errors through edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const VM = struct { rows: []const []const u32, total: u32 = 0 };
+        \\fn item(vm: *VM, data: u32) anyerror!void {
+        \\    if (data < 10) {
+        \\        vm.total += data;
+        \\        return;
+        \\    }
+        \\    if (data < 20) return row(vm, data - 10);
+        \\
+    ;
+    const tail =
+        \\
+        \\}
+        \\fn row(vm: *VM, id: u32) anyerror!void {
+        \\    if (id >= vm.rows.len) return error.Missing;
+        \\    for (vm.rows[id]) |x| try item(vm, x);
+        \\}
+        \\fn code(id: u32) u32 {
+        \\    var vm: VM = .{ .rows = &.{ &.{ 3, 11 }, &.{25}, &.{ 4, 15 } } };
+        \\    row(&vm, id) catch |err| return vm.total * 10 + @as(u32, switch (err) {
+        \\        error.Missing => 1,
+        \\        error.Unsupported => 2,
+        \\        error.SkipZigTest => 3,
+        \\        else => 4,
+        \\    });
+        \\    return vm.total * 10;
+        \\}
+        \\export fn inner() u32 { return code(0); }
+        \\export fn missing() u32 { return code(2); }
+    ;
+    try tests.checkSource(&s, head ++ "return error.Unsupported;" ++ tail, "inner", 32);
+    try tests.checkSource(&s, head ++ "return error.Unsupported;" ++ tail, "missing", 41);
+    try tests.checkSource(&s, head ++ "return error.SkipZigTest;" ++ tail, "inner", 33);
+    // An error only the callback can name needs its identity, not a rank.
+    const dynamic = head ++ "return fail(data);" ++ tail ++
+        \\
+        \\fn other(n: u32) anyerror!void {
+        \\    return if (n == 25) error.Unsupported else error.Other;
+        \\}
+        \\fn fail(n: u32) anyerror!void {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return f(n);
+        \\}
+    ;
+    try tests.checkSource(&s, dynamic, "inner", 32);
+    try tests.checkSource(&s, dynamic, "missing", 41);
+    try tests.checkSource(&s, head ++ "return;" ++ tail, "inner", 30);
+}
+
+test "captures alone can close an open cycle and forward its errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn a(n: u32) anyerror!void {
+        \\    if (n == 0) return error.A;
+        \\    b(n - 1) catch |e| return if (e == error.B) error.X else e;
+        \\}
+        \\fn b(n: u32) anyerror!void {
+        \\    if (n == 0) return error.B;
+        \\    c(n - 1) catch |e| {
+        \\        if (e == error.X) return;
+        \\        return e;
+        \\    };
+        \\}
+        \\fn c(n: u32) anyerror!void {
+        \\    if (n == 0) return error.C;
+        \\    a(n - 1) catch |e| return e;
+        \\}
+        \\fn code(n: u32) u32 {
+        \\    a(n) catch |e| return switch (e) {
+        \\        error.A => 1,
+        \\        error.B => 2,
+        \\        error.C => 3,
+        \\        error.X => 4,
+        \\        else => 5,
+        \\    };
+        \\    return 6;
+        \\}
+        \\export fn both() u32 { return code(1) * 10 + code(2); }
+        \\export fn start() u32 { return code(3) * 10 + code(4); }
+    ;
+    try tests.checkSource(&s, source, "both", 43);
+    try tests.checkSource(&s, source, "start", 16);
+}
+
+test "specializations and methods share the frames of an open cycle" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Sink(comptime limit: u32) type {
+        \\    return struct {
+        \\        total: u32 = 0,
+        \\        fn put(s: *@This(), n: u32) !void {
+        \\            if (n == limit) return if (limit == 5) error.Five else error.Six;
+        \\            s.total += n;
+        \\        }
+        \\    };
+        \\}
+        \\const Item = struct {
+        \\    n: u32,
+        \\    fn write(self: Item, w: anytype) anyerror!void {
+        \\        return switch (self.n) {
+        \\            0 => error.Zero,
+        \\            1 => try w.put(1),
+        \\            else => try table(self.n, w),
+        \\        };
+        \\    }
+        \\};
+        \\fn table(n: u32, w: anytype) anyerror!void {
+        \\    try w.put(n);
+        \\    try (Item{ .n = n - 2 }).write(w);
+        \\}
+        \\fn code(n: u32, w: anytype) u32 {
+        \\    table(n, w) catch |e| {
+        \\        if (e == error.Zero) return 1;
+        \\        if (e == error.Five) return 2;
+        \\        if (e == error.Six) return 3;
+        \\        return 4;
+        \\    };
+        \\    return 5;
+        \\}
+        \\export fn five() u32 {
+        \\    var a: Sink(5) = .{};
+        \\    return code(7, &a) * 100 + a.total;
+        \\}
+        \\export fn six() u32 {
+        \\    var b: Sink(6) = .{};
+        \\    return code(8, &b) * 100 + b.total;
+        \\}
+        \\export fn zero() u32 {
+        \\    var b: Sink(6) = .{};
+        \\    return code(4, &b) * 100 + b.total;
+        \\}
+        \\export fn done() u32 {
+        \\    var b: Sink(6) = .{};
+        \\    return code(3, &b) * 100 + b.total;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "five", 207);
+    try tests.checkSource(&s, source, "six", 308);
+    try tests.checkSource(&s, source, "zero", 106);
+    try tests.checkSource(&s, source, "done", 504);
+}
+
+test "self calls and specializations return ranks only through an ordinary frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn other(n: u32) anyerror!void {
+        \\    if (n == 3) return error.Hidden;
+        \\}
+        \\fn dynamic(f: *const fn (u32) anyerror!void, n: u32) anyerror!void {
+        \\    if (n == 1) return error.Zed;
+        \\    if (n % 2 == 0) try dynamic(f, n - 1);
+        \\    return f(n);
+        \\}
+        \\fn plain(n: u32, w: *u32) anyerror!void {
+        \\    if (n % 2 == 1) try generic(n - 1, w);
+        \\}
+        \\fn generic(n: u32, w: anytype) anyerror!void {
+        \\    w.* += 1;
+        \\    if (n == 0) return error.Mid;
+        \\    if (n == 4) return error.Zed;
+        \\    try plain(n - 1, w);
+        \\}
+        \\fn code(e: anyerror) u32 {
+        \\    return if (e == error.Zed) 1 else if (e == error.Hidden) 2 else if (e == error.Mid) 3 else 4;
+        \\}
+        \\fn first(n: u32) u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    dynamic(f, n) catch |e| return code(e);
+        \\    return 5;
+        \\}
+        \\fn second(n: u32) u32 {
+        \\    var w: u32 = 0;
+        \\    generic(n, &w) catch |e| return w * 10 + code(e);
+        \\    return w * 10;
+        \\}
+        \\export fn identity() u32 { return first(2) * 10 + first(4); }
+        \\export fn ranks() u32 { return second(2) * 100 + second(6); }
+    ;
+    try tests.checkSource(&s, source, "identity", 12);
+    try tests.checkSource(&s, source, "ranks", 2321);
+}
+
+test "a catch switch matches a dynamic error by name before its fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn other(n: u32) anyerror!void {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\    if (n == 3) return error.Low;
+        \\}
+        \\fn code(e: anyerror) u32 {
+        \\    return if (e == error.Alpha) 1 else if (e == error.Zed) 2 else if (e == error.Mid) 3 else if (e == error.Low) 4 else 5;
+        \\}
+        \\fn forward(f: *const fn (u32) anyerror!void, n: u32, _: *u32) anyerror!void {
+        \\    f(n) catch |e| switch (e) { error.Mid => return error.Alpha, else => return e };
+        \\}
+        \\fn branch(f: *const fn (u32) anyerror!void, n: u32, out: *u32) anyerror!void {
+        \\    if (f(n)) { out.* = 9; } else |e| switch (e) { error.Mid => out.* = 7, else => out.* = 8 }
+        \\}
+        \\fn capture(f: *const fn (u32) anyerror!void, n: u32, out: *u32) anyerror!void {
+        \\    f(n) catch |e| switch (e) { error.Mid, error.Never => |x| { out.* = code(x); }, else => |x| { out.* = code(x); return x; } };
+        \\}
+        \\fn labeled(f: *const fn (u32) anyerror!void, n: u32, out: *u32) anyerror!void {
+        \\    outer: {
+        \\        f(n) catch |e| switch (e) { error.Mid => |x| { out.* = code(x); break :outer; }, else => |x| { out.* = code(x); break :outer; } };
+        \\        out.* = 6;
+        \\    }
+        \\}
+        \\fn plain(n: u32, w: *u32) anyerror!void {
+        \\    if (n % 2 == 1) try generic(n - 1, w);
+        \\}
+        \\fn generic(n: u32, w: anytype) anyerror!void {
+        \\    if (n == 0) return error.Mid;
+        \\    if (n == 4) return error.Zed;
+        \\    plain(n - 1, w) catch |e| switch (e) { error.Mid => return error.Alpha, else => return e };
+        \\}
+        \\fn run(comptime kind: u8, first: u32, last: u32) u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    var total: u32 = 0;
+        \\    for (first..last) |n| {
+        \\        var out: u32 = 0;
+        \\        switch (kind) {
+        \\            0 => forward(f, @intCast(n), &out) catch |e| { out = code(e); },
+        \\            1 => branch(f, @intCast(n), &out) catch |e| { out = code(e); },
+        \\            2 => capture(f, @intCast(n), &out) catch |e| { out = out * 10 + code(e); },
+        \\            else => labeled(f, @intCast(n), &out) catch |e| { out = code(e); },
+        \\        }
+        \\        total = total * 100 + out;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn pointer() u32 { return run(0, 0, 4); }
+        \\export fn conditional() u32 { return run(1, 0, 4); }
+        \\export fn captured() u32 { return run(2, 1, 3); }
+        \\export fn label() u32 { return run(3, 0, 3); }
+        \\fn one(n: u32) u32 {
+        \\    var w: u32 = 0;
+        \\    generic(n, &w) catch |e| return code(e);
+        \\    return 5;
+        \\}
+        \\export fn recursive() u32 { return one(0) * 1000 + one(1) * 100 + one(2) * 10 + one(6); }
+    ;
+    try tests.checkSource(&s, source, "pointer", 10204);
+    try tests.checkSource(&s, source, "conditional", 9070808);
+    try tests.checkSource(&s, source, "captured", 322);
+    try tests.checkSource(&s, source, "label", 60302);
+    try tests.checkSource(&s, source, "recursive", 3512);
+}
+
+test "a saved anyerror union keeps a dynamic error and its payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn other(n: u32) anyerror!void {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\    if (n == 3) return error.Low;
+        \\}
+        \\fn code(e: anyerror) u32 {
+        \\    return if (e == error.Alpha) 1 else if (e == error.Zed) 2 else if (e == error.Mid) 3 else if (e == error.Low) 4 else 5;
+        \\}
+        \\fn pick(f: *const fn (u32) anyerror!void, n: u32) anyerror!u32 {
+        \\    try f(n);
+        \\    return 70 + n;
+        \\}
+        \\fn returned(f: *const fn (u32) anyerror!void, n: u32) u32 {
+        \\    return pick(f, n) catch |e| code(e);
+        \\}
+        \\fn bound(f: *const fn (u32) anyerror!void, n: u32) u32 {
+        \\    const v = pick(f, n);
+        \\    if (v) |x| { return x; } else |e| { return code(e); }
+        \\}
+        \\fn joined(f: *const fn (u32) anyerror!void, n: u32) u32 {
+        \\    const v: anyerror!u32 = if (f(n)) 60 + n else |e| e;
+        \\    return v catch |e| code(e);
+        \\}
+        \\fn stored(f: *const fn (u32) anyerror!void, n: u32) u32 {
+        \\    var v: anyerror!u32 = error.Alpha;
+        \\    if (n != 2) v = if (f(n)) 50 + n else |e| e;
+        \\    const copy = v;
+        \\    v = 9;
+        \\    return copy catch |e| code(e);
+        \\}
+        \\fn prongs(f: *const fn (u32) anyerror!void, n: u32) u32 {
+        \\    const v = pick(f, n) catch |e| switch (e) { error.Mid => |x| code(x) + 10, else => |x| code(x) + 20 };
+        \\    return v;
+        \\}
+        \\export fn handler() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return ((returned(f, 0) * 100 + returned(f, 1)) * 100 + returned(f, 2)) * 100 + returned(f, 3);
+        \\}
+        \\export fn saved() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return ((bound(f, 0) * 100 + bound(f, 1)) * 100 + bound(f, 2)) * 100 + bound(f, 3);
+        \\}
+        \\export fn join() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return ((joined(f, 0) * 100 + joined(f, 1)) * 100 + joined(f, 2)) * 100 + joined(f, 3);
+        \\}
+        \\export fn store() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return ((stored(f, 0) * 100 + stored(f, 1)) * 100 + stored(f, 2)) * 100 + stored(f, 3);
+        \\}
+        \\export fn capture() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return ((prongs(f, 0) * 100 + prongs(f, 1)) * 100 + prongs(f, 2)) * 100 + prongs(f, 3);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "handler", 70030204);
+    try tests.checkSource(&s, source, "saved", 70030204);
+    try tests.checkSource(&s, source, "join", 60030204);
+    try tests.checkSource(&s, source, "store", 50030104);
+    try tests.checkSource(&s, source, "capture", 70132224);
+}
+
+test "a loop cannot add an error name behind a handler that already ran" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u32 {
+        \\    var v: anyerror!u32 = error.Alpha;
+        \\    var r: u32 = 0;
+        \\    for (0..2) |_| {
+        \\        if (v) |x| { r += x; } else |e| { r = r * 10 + @as(u32, if (e == error.Zed) 2 else 1); }
+        \\        v = error.
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "Zed; } return r; }", "start"));
+    try tests.checkSource(&s, head ++ "Alpha; } return r; }", "start", 11);
+}
+
+test "a value catch fallback sees the whole failure after a captured prong" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn get(n: u32) anyerror!u32 {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\    if (n == 3) return error.Low;
+        \\    return 20;
+        \\}
+        \\fn code(e: anyerror) u32 { return if (e == error.Zed) 2 else if (e == error.Mid) 3 else 4; }
+        \\fn pick(n: u32) u32 {
+        \\    const v = get(n) catch |e| switch (e) {
+        \\        error.Mid => |x| { return code(x); },
+        \\        error.Low => 5,
+        \\        else => |x| { return code(x) + 10; },
+        \\    };
+        \\    return v;
+        \\}
+        \\export fn run() u32 { return pick(0) * 1000000 + pick(1) * 10000 + pick(2) * 100 + pick(3); }
+    ;
+    try tests.checkSource(&s, source, "run", 20031205);
+}
+
+test "a recursive record frame takes a union with slices by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Json = union(enum) { null, int: i64, str: []const u8, list: []const Json };
+        \\const Value = extern struct { bits: u64 };
+        \\fn make(n: u64) Value { return .{ .bits = n }; }
+        \\fn own(s: []const u8) !Value {
+        \\    if (s.len > 3) return error.Long;
+        \\    return .{ .bits = s.len };
+        \\}
+        \\fn from(value: Json) anyerror!Value {
+        \\    return switch (value) {
+        \\        .null => make(1),
+        \\        .int => |n| make(@intCast(n)),
+        \\        .str => |s| try own(s),
+        \\        .list => |items| try list(items),
+        \\    };
+        \\}
+        \\fn list(items: []const Json) anyerror!Value {
+        \\    var n: u64 = 0;
+        \\    for (items) |item| {
+        \\        const v = from(item) catch |e| return if (e == error.Big) error.Nested else e;
+        \\        n += v.bits;
+        \\    }
+        \\    if (n > 50) return error.Big;
+        \\    return make(n);
+        \\}
+        \\fn code(items: []const Json) u64 {
+        \\    const v = list(items) catch |e| return if (e == error.Long) 100 else if (e == error.Nested) 200 else 300;
+        \\    return v.bits;
+        \\}
+        \\export fn good() u64 {
+        \\    const inner = [_]Json{ .{ .str = "abc" }, .null };
+        \\    const items = [_]Json{ .{ .list = &inner }, .{ .int = 38 } };
+        \\    _ = list(&items) catch return 1;
+        \\    return code(&items);
+        \\}
+        \\export fn long() u64 {
+        \\    const inner = [_]Json{ .null, .{ .str = "abcd" } };
+        \\    return code(&[_]Json{.{ .list = &inner }});
+        \\}
+        \\export fn big() u64 {
+        \\    const inner = [_]Json{ .null, .{ .int = 60 } };
+        \\    return code(&[_]Json{.{ .list = &inner }});
+        \\}
+    ;
+    try tests.checkSource(&s, source, "good", 42);
+    try tests.checkSource(&s, source, "long", 100);
+    try tests.checkSource(&s, source, "big", 200);
+}
+
+test "a recursive anyerror stays open even when every emitted error is known" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const self =
+        \\fn left(n: u8) anyerror!void {
+        \\    if (n == 0) return error.Zebra;
+        \\    if (n == 1) return error.Alpha;
+        \\    try left(n - 1);
+        \\}
+        \\
+    ;
+    const mutual =
+        \\fn left(n: u8) anyerror!void {
+        \\    if (n == 0) return error.Zebra;
+        \\    try right(n - 1);
+        \\}
+        \\fn right(n: u8) !void {
+        \\    if (n == 0) return error.Alpha;
+        \\    try left(n - 1);
+        \\}
+        \\
+    ;
+    const direct =
+        \\fn left(n: u8) anyerror!void { try right(n); }
+        \\fn right(n: u8) !void {
+        \\    if (n == 0) return error.Zebra;
+        \\    return error.Alpha;
+        \\}
+        \\
+    ;
+    for ([_][]const u8{ self, mutual, direct }) |cycle| {
+        const cases = "left(3) catch |e| switch (e) { error.Zebra => return 1, error.Alpha => return 42";
+        const exhaustive = try gpa.printSentinel("{s}export fn start() u8 {{ {s} }}; return 0; }}", .{ cycle, cases }, 0);
+        defer gpa.free(exhaustive);
+        try testing.expectError(error.MissingSwitchCase, s.compile(exhaustive, "start"));
+        try testing.expectEqualStrings("else prong required when switching on type 'anyerror'", s.diagnostic.?.reason.lowering);
+        const open = try gpa.printSentinel("{s}export fn start() u8 {{ {s}, else => return 2 }}; return 0; }}", .{ cycle, cases }, 0);
+        defer gpa.free(open);
+        try tests.checkSource(&s, open, "start", 42);
+        for ([_][]const u8{ "error{Zebra}", "error{ Zebra, Alpha }" }) |set| {
+            const narrow = try gpa.printSentinel("{s}fn nar(n: u8) {s}!void {{ try left(n); }}\nexport fn start() u8 {{ nar(3) catch return 1; return 0; }}", .{ cycle, set }, 0);
+            defer gpa.free(narrow);
+            try testing.expectError(error.TypeMismatch, s.compile(narrow, "start"));
+        }
+    }
+}
+
 test "queued error probe helpers spend independent declaration quotas" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1015,6 +1483,27 @@ test "a recursive error probe visits a shared helper once without dropping runti
         \\    return 2;
         \\}
     , "start", 42);
+}
+
+test "a saved recursive result used by a plain catch needs only the status" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn down(n: u8, depth: u8) anyerror!u8 {
+        \\    if (depth == 0) {
+        \\        if (n == 1) return error.Leaf;
+        \\        return 30;
+        \\    }
+        \\    const result = down(n, depth - 1);
+        \\    if (n == 2) return error.Parent;
+        \\    return result catch 9;
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    const result = down(n, 3);
+        \\    return result catch 7;
+        \\}
+        \\export fn start() u8 { return run(0) + run(1) + run(2); }
+    , "start", 46);
 }
 
 test "recursive anyerror helpers preserve named failures in a different capture order" {
@@ -19971,4 +20460,724 @@ test "a guarded break crosses a deferred statement" {
         \\    return @intCast(go(x + 2).? + lock);
         \\}
     , "start", 42);
+}
+
+test "void locals pass through erased pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(p: *anyopaque) u8 {
+        \\    const q: *void = @ptrCast(p);
+        \\    q.* = {};
+        \\    return 42;
+        \\}
+        \\fn send(comptime T: type) u8 {
+        \\    var v: T = {};
+        \\    return run(@ptrCast(&v));
+        \\}
+        \\export fn start() u8 {
+        \\    return send(void);
+        \\}
+    , "start", 42);
+}
+
+test "optional locals pass through erased pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { x: u32, y: ?[]const u8 = null };
+        \\const U = union(enum) { a: u32, b: []const u8 };
+        \\fn record(r: *anyopaque) void {
+        \\    const out: *?P = @ptrCast(@alignCast(r));
+        \\    out.* = .{ .x = 42 };
+        \\}
+        \\fn slice(r: *anyopaque) void {
+        \\    const out: *?[]const P = @ptrCast(@alignCast(r));
+        \\    out.* = &.{.{ .x = 42 }};
+        \\}
+        \\fn tagged(r: *anyopaque) void {
+        \\    const out: *?U = @ptrCast(@alignCast(r));
+        \\    out.* = .{ .a = 42 };
+        \\}
+        \\export fn start() u8 {
+        \\    var p: ?P = null;
+        \\    record(@ptrCast(&p));
+        \\    var s: ?[]const P = null;
+        \\    slice(@ptrCast(&s));
+        \\    var u: ?U = null;
+        \\    tagged(@ptrCast(&u));
+        \\    if (p.?.x != 42 or p.?.y != null) return 1;
+        \\    if (s.?.len != 1 or s.?[0].x != 42) return 2;
+        \\    return @intCast(u.?.a);
+        \\}
+    , "start", 42);
+}
+
+test "computed optional unions join null fallbacks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Hover = struct { a: u32, b: []const u8 };
+        \\const Either = union(enum) { one: Hover, many: []const Hover };
+        \\fn emptyResult(comptime T: type) T {
+        \\    return switch (@typeInfo(T)) {
+        \\        .optional => null,
+        \\        else => @compileError("unsupported"),
+        \\    };
+        \\}
+        \\fn Result(comptime m: []const u8) type {
+        \\    if (m.len == 1) return ?Hover;
+        \\    if (m.len == 2) return ?[]const Hover;
+        \\    return ?Either;
+        \\}
+        \\const rows = [_]Hover{ .{ .a = 4, .b = "x" }, .{ .a = 7, .b = "yz" } };
+        \\fn run(m: []const u8, n: u32, r: *anyopaque) !void {
+        \\    if (n == 0) return;
+        \\    if (n == 9) return error.Bad;
+        \\    if (m.len == 1) {
+        \\        const out: *?Hover = @ptrCast(@alignCast(r));
+        \\        out.* = .{ .a = n, .b = "abc" };
+        \\    } else if (m.len == 2) {
+        \\        const out: *?[]const Hover = @ptrCast(@alignCast(r));
+        \\        out.* = rows[0..n];
+        \\    } else {
+        \\        const out: *?Either = @ptrCast(@alignCast(r));
+        \\        if (n == 1) {
+        \\            out.* = .{ .one = .{ .a = 5, .b = "q" } };
+        \\        } else {
+        \\            out.* = .{ .many = &rows };
+        \\        }
+        \\    }
+        \\}
+        \\fn send(comptime m: []const u8, n: u32) !Result(m) {
+        \\    var result: Result(m) = emptyResult(Result(m));
+        \\    try run(m, n, @ptrCast(&result));
+        \\    return result;
+        \\}
+        \\fn sum(e: Either) u32 {
+        \\    return switch (e) {
+        \\        .one => |h| h.a + @as(u32, @intCast(h.b.len)),
+        \\        .many => |hs| hs[1].a * 2 + @as(u32, @intCast(hs.len)),
+        \\    };
+        \\}
+        \\fn get(n: u32) u32 {
+        \\    const r = send("aaa", n) catch null;
+        \\    const v = r orelse return 5;
+        \\    if (sum(v) != 16) return 6;
+        \\    return 7;
+        \\}
+        \\export fn start() u8 {
+        \\    if (get(0) != 5) return 1;
+        \\    if (get(9) != 5) return 2;
+        \\    if (get(2) != 7) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "recursive generic walks remap optional unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { uri: []const u8, line: u32 };
+        \\const Link = struct { targetUri: []const u8, range: ?Loc };
+        \\const Def = union(enum) { location: Loc, links: []const Link };
+        \\const Tag = enum { x, y };
+        \\const Sym = struct { name: []const u8, tags: ?[]const Tag, loc: Loc };
+        \\const Ctx = struct {
+        \\    hits: u32,
+        \\    fn editor(c: *Ctx, uri: []const u8) []const u8 {
+        \\        c.hits += 1;
+        \\        return uri[1..];
+        \\    }
+        \\    fn walk(c: *Ctx, value: anytype) void {
+        \\        const T = @TypeOf(value.*);
+        \\        switch (@typeInfo(T)) {
+        \\            .@"struct" => |info| inline for (info.field_names, info.field_types) |field_name, field_type| {
+        \\                const field_ptr = &@field(value.*, field_name);
+        \\                if (comptime isUri(field_name) and isBytes(field_type)) {
+        \\                    @constCast(field_ptr).* = c.editor(field_ptr.*);
+        \\                } else {
+        \\                    c.walk(field_ptr);
+        \\                }
+        \\            },
+        \\            .@"union" => |info| {
+        \\                if (info.tag_type) |T2| {
+        \\                    switch (value.*) {
+        \\                        inline else => |*payload, tag| {
+        \\                            _ = @as(T2, tag);
+        \\                            c.walk(payload);
+        \\                        },
+        \\                    }
+        \\                }
+        \\            },
+        \\            .optional => {
+        \\                if (value.*) |*payload| c.walk(payload);
+        \\            },
+        \\            .pointer => |pointer| switch (pointer.size) {
+        \\                .slice => {
+        \\                    if (pointer.child == u8) return;
+        \\                    for (value.*) |*item| c.walk(item);
+        \\                },
+        \\                else => {},
+        \\            },
+        \\            else => {},
+        \\        }
+        \\    }
+        \\    fn remap(c: *Ctx, result: anytype) @TypeOf(result) {
+        \\        var remapped = result;
+        \\        c.walk(&remapped);
+        \\        return remapped;
+        \\    }
+        \\};
+        \\fn isUri(comptime name: []const u8) bool {
+        \\    return name.len >= 3 and (name[0] == 'u' or name[0] == 't') and name[name.len - 1] == 'i';
+        \\}
+        \\fn isBytes(comptime T: type) bool {
+        \\    return switch (@typeInfo(T)) {
+        \\        .pointer => |pointer| pointer.size == .slice and pointer.child == u8 and pointer.attrs.@"const",
+        \\        else => false,
+        \\    };
+        \\}
+        \\fn get(n: u32) error{Bad}!?Def {
+        \\    if (n == 0) return null;
+        \\    if (n == 9) return error.Bad;
+        \\    return .{ .location = .{ .uri = "abc", .line = 4 } };
+        \\}
+        \\fn ask(c: *Ctx, n: u32) error{Oom}!?Def {
+        \\    const result = get(n) catch null;
+        \\    return c.remap(result);
+        \\}
+        \\export fn start() u8 {
+        \\    var c: Ctx = .{ .hits = 0 };
+        \\    if ((ask(&c, 0) catch return 1) != null) return 2;
+        \\    if ((ask(&c, 9) catch return 3) != null) return 4;
+        \\    const v = (ask(&c, 1) catch return 5) orelse return 6;
+        \\    if (v.location.uri.len + c.hits != 3) return 7;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "recursive generic walks remap nested union rows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { uri: []const u8, line: u32 };
+        \\const Link = struct { targetUri: []const u8, range: ?Loc };
+        \\const Def = union(enum) { location: Loc, links: []const Link };
+        \\const Tag = enum { x, y };
+        \\const Sym = struct { name: []const u8, tags: ?[]const Tag, loc: Loc };
+        \\const Ctx = struct {
+        \\    hits: u32,
+        \\    fn editor(c: *Ctx, uri: []const u8) []const u8 {
+        \\        c.hits += 1;
+        \\        return uri[1..];
+        \\    }
+        \\    fn walk(c: *Ctx, value: anytype) void {
+        \\        const T = @TypeOf(value.*);
+        \\        switch (@typeInfo(T)) {
+        \\            .@"struct" => |info| inline for (info.field_names, info.field_types) |field_name, field_type| {
+        \\                const field_ptr = &@field(value.*, field_name);
+        \\                if (comptime isUri(field_name) and isBytes(field_type)) {
+        \\                    @constCast(field_ptr).* = c.editor(field_ptr.*);
+        \\                } else {
+        \\                    c.walk(field_ptr);
+        \\                }
+        \\            },
+        \\            .@"union" => |info| {
+        \\                if (info.tag_type) |T2| {
+        \\                    switch (value.*) {
+        \\                        inline else => |*payload, tag| {
+        \\                            _ = @as(T2, tag);
+        \\                            c.walk(payload);
+        \\                        },
+        \\                    }
+        \\                }
+        \\            },
+        \\            .optional => {
+        \\                if (value.*) |*payload| c.walk(payload);
+        \\            },
+        \\            .pointer => |pointer| switch (pointer.size) {
+        \\                .slice => {
+        \\                    if (pointer.child == u8) return;
+        \\                    for (value.*) |*item| c.walk(item);
+        \\                },
+        \\                else => {},
+        \\            },
+        \\            else => {},
+        \\        }
+        \\    }
+        \\    fn remap(c: *Ctx, result: anytype) @TypeOf(result) {
+        \\        var remapped = result;
+        \\        c.walk(&remapped);
+        \\        return remapped;
+        \\    }
+        \\};
+        \\fn isUri(comptime name: []const u8) bool {
+        \\    return name.len >= 3 and (name[0] == 'u' or name[0] == 't') and name[name.len - 1] == 'i';
+        \\}
+        \\fn isBytes(comptime T: type) bool {
+        \\    return switch (@typeInfo(T)) {
+        \\        .pointer => |pointer| pointer.size == .slice and pointer.child == u8 and pointer.attrs.@"const",
+        \\        else => false,
+        \\    };
+        \\}
+        \\const Doc = union(enum) { text: []const u8, loc: Loc };
+        \\const Row = struct { n: u32, d: Doc, o: ?Doc };
+        \\export fn start() u8 {
+        \\    var c: Ctx = .{ .hits = 0 };
+        \\    var a = [_]Row{ .{ .n = 1, .d = .{ .text = "a" }, .o = null }, .{ .n = 2, .d = .{ .loc = .{ .uri = "wxyz", .line = 3 } }, .o = .{ .loc = .{ .uri = "qw", .line = 1 } } } };
+        \\    const v = c.remap(@as([]const Row, &a));
+        \\    const o = v[1].o orelse return 9;
+        \\    return @intCast(36 + v[1].d.loc.uri.len + c.hits + o.loc.uri.len);
+        \\}
+    , "start", 42);
+}
+
+test "optional record captures borrow their payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct {
+        \\    source: []const u8,
+        \\    hits: u32,
+        \\    fn deinit(s: *State) void {
+        \\        s.hits = 0;
+        \\    }
+        \\};
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        v: ?V,
+        \\        fn get(m: Self, n: u32) ?V {
+        \\            if (n == 0) return null;
+        \\            return m.v;
+        \\        }
+        \\    };
+        \\}
+        \\const H = struct {
+        \\    files: Map(State),
+        \\    fn f(h: *H, n: u32) error{Oom}!?[]const u8 {
+        \\        if (n > 1) {
+        \\            if (h.files.get(n)) |state| {
+        \\                return try pick(&state, n);
+        \\            }
+        \\        }
+        \\        return null;
+        \\    }
+        \\};
+        \\fn pick(s: *const State, n: u32) error{Oom}![]const u8 {
+        \\    if (n == 9) return error.Oom;
+        \\    return s.source[0..n];
+        \\}
+        \\export fn start() u8 {
+        \\    var h: H = .{ .files = .{ .v = .{ .source = "abcd", .hits = 1 } } };
+        \\    if ((h.f(1) catch return 1) != null) return 2;
+        \\    if (h.f(9)) |_| return 3 else |_| {}
+        \\    const v = (h.f(3) catch return 4) orelse return 5;
+        \\    return @intCast(39 + v.len);
+        \\}
+    , "start", 42);
+}
+
+test "integer pointer constants initialize erased context fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const H = struct {
+        \\    ptr: *anyopaque,
+        \\    n: u8,
+        \\    pub const noop_ptr: *anyopaque = @ptrFromInt(~@as(usize, 0));
+        \\    fn init(n: u8) H {
+        \\        return .{ .ptr = noop_ptr, .n = n };
+        \\    }
+        \\    fn idle(h: *const H) bool {
+        \\        return h.ptr == noop_ptr;
+        \\    }
+        \\    fn set(h: *H, p: *anyopaque) void {
+        \\        if (h.ptr != noop_ptr) h.n = 0;
+        \\        h.ptr = p;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var h: H = .init(41);
+        \\    if (!h.idle()) return 1;
+        \\    var x: u8 = 0;
+        \\    h.set(&x);
+        \\    if (h.idle()) return 2;
+        \\    return h.n + 1;
+        \\}
+    , "start", 42);
+}
+
+test "globals keep records with sibling factory fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Hash(comptime K: type, comptime C: type) type {
+        \\    return struct {
+        \\        keys: []const K,
+        \\        n: u32,
+        \\        ctx: C,
+        \\        const empty: @This() = .{ .keys = &.{}, .n = 0, .ctx = undefined };
+        \\    };
+        \\}
+        \\const Map = struct {
+        \\    table: Table,
+        \\    n: u32,
+        \\    const Ctx = struct {};
+        \\    const Table = Hash(u8, Ctx);
+        \\    fn init(n: u32) Map {
+        \\        return .{ .table = .empty, .n = n };
+        \\    }
+        \\};
+        \\var m: Map = undefined;
+        \\export fn start() u8 {
+        \\    m = .init(42);
+        \\    return @intCast(m.n + m.table.n);
+        \\}
+    , "start", 42);
+}
+
+test "optional scalar locals pass by address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn set(q: *?u32, n: u64) void {
+        \\    q.* = @intCast(n);
+        \\}
+        \\export fn start() u8 {
+        \\    var v: ?u32 = null;
+        \\    set(&v, 42);
+        \\    return @intCast(v.?);
+        \\}
+    , "start", 42);
+}
+
+test "nested field defaults carry callback tables" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const VTable = struct {
+        \\    read: *const fn (t: *Transport, n: u32) error{Bad}!u32,
+        \\};
+        \\const Transport = struct {
+        \\    vtable: *const VTable,
+        \\    fn get(t: *Transport, n: u32) error{Bad}!u32 {
+        \\        return t.vtable.read(t, n);
+        \\    }
+        \\};
+        \\const Message = struct {
+        \\    transport: Transport = .{ .vtable = &.{ .read = readOne } },
+        \\    n: u32 = 2,
+        \\    fn readOne(_: *Transport, n: u32) error{Bad}!u32 {
+        \\        return n + session.n;
+        \\    }
+        \\};
+        \\var session: Message = .{};
+        \\export fn start() u8 {
+        \\    return @intCast(session.transport.get(40) catch 1);
+        \\}
+    , "start", 42);
+}
+
+test "constant rows outlive the function that returns them" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // Only machine code reuses the frame of a function that returned.
+    const image = try s.compile(
+        \\const Item = struct { x: u32, name: ?[]const u8 = null };
+        \\const Holder = struct { items: ?[]const Item = null };
+        \\fn clobber(n: u32) u32 {
+        \\    var a: [200]u32 = undefined;
+        \\    for (&a, 0..) |*p, i| p.* = @intCast(i + 100);
+        \\    return a[n];
+        \\}
+        \\fn items(n: u32) []const Item {
+        \\    if (n == 0) return &.{};
+        \\    return &.{ .{ .x = 42 }, .{ .x = 7, .name = "abc" } };
+        \\}
+        \\fn item(n: u32) ?*const Item {
+        \\    if (n == 0) return null;
+        \\    return &.{ .x = 42 };
+        \\}
+        \\fn fill(h: *Holder) void {
+        \\    h.items = &.{.{ .x = 13 }};
+        \\}
+        \\export fn start() u8 {
+        \\    var h: Holder = .{};
+        \\    fill(&h);
+        \\    const i = items(1);
+        \\    const p = item(1).?;
+        \\    if (clobber(3) != 103) return 1;
+        \\    if (h.items.?[0].x != 13) return 2;
+        \\    if (i[0].x != 42 or i[1].name.?.len != 3) return 3;
+        \\    return @intCast(p.x);
+        \\}
+    , "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "constant unions callbacks and nested rows outlive their function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // Only machine code reuses the frame of a function that returned.
+    const image = try s.compile(
+        \\const Kind = union(enum) { a: u32, b, c: []const u8 };
+        \\const Item = struct { x: u32, name: ?[]const u8 = null };
+        \\const Group = struct { x: u32, items: []const Item };
+        \\const Action = struct { x: u32, run: *const fn (u32) u32 };
+        \\fn two(n: u32) u32 {
+        \\    return n * 2;
+        \\}
+        \\fn clobber(n: u32) u32 {
+        \\    var a: [200]u32 = undefined;
+        \\    for (&a, 0..) |*p, i| p.* = @intCast(i + 100);
+        \\    return a[n];
+        \\}
+        \\fn kinds(n: u32) []const Kind {
+        \\    if (n == 0) return &.{};
+        \\    return &.{ .b, .{ .a = 39 }, .{ .c = "abc" } };
+        \\}
+        \\fn groups(n: u32) []const Group {
+        \\    if (n == 0) return &.{};
+        \\    return &.{ .{ .x = 6, .items = &.{ .{ .x = 1 }, .{ .x = 3, .name = "pq" } } }, .{ .x = 9, .items = &.{} } };
+        \\}
+        \\fn actions(n: u32) []const Action {
+        \\    if (n == 0) return &.{};
+        \\    return &.{ .{ .x = 5, .run = two }, .{ .x = 21, .run = two } };
+        \\}
+        \\export fn start() u8 {
+        \\    const k = kinds(1);
+        \\    const g = groups(1);
+        \\    const a = actions(1);
+        \\    if (clobber(3) != 103) return 1;
+        \\    if (k[1].a != 39 or k[2].c[2] != 'c') return 2;
+        \\    if (g[0].items[1].x != 3 or g[0].items[1].name.?[1] != 'q') return 3;
+        \\    return @intCast(a[1].run(a[1].x));
+        \\}
+    , "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "returned literals keep named strings and undefined fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // Only machine code reuses the frame of a function that returned.
+    const image = try s.compile(
+        \\const Item = struct { x: u32, name: []const u8 = "", y: u32 = undefined };
+        \\const named = "wxyz";
+        \\fn clobber(n: u32) u32 {
+        \\    var a: [200]u32 = undefined;
+        \\    for (&a, 0..) |*p, i| p.* = @intCast(i + 100);
+        \\    return a[n];
+        \\}
+        \\fn items(n: u32) []const Item {
+        \\    if (n == 0) return &.{};
+        \\    return &.{ .{ .x = 30 }, .{ .x = 8, .name = named } };
+        \\}
+        \\export fn start() u8 {
+        \\    const i = items(1);
+        \\    if (clobber(3) != 103) return 1;
+        \\    if (i[1].name.len != 4 or i[1].name[3] != 'z') return 2;
+        \\    return @intCast(i[0].x + i[1].x + i[1].name.len);
+        \\}
+    , "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "constant record literals accept a const cast" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { x: u32, y: u32 = 2 };
+        \\fn read(p: *P) u32 {
+        \\    return p.x + p.y;
+        \\}
+        \\export fn start() u8 {
+        \\    const a: *P = @constCast(&P{ .x = 18 });
+        \\    const b: *const P = &.{ .x = 20 };
+        \\    return @intCast(read(a) + read(@constCast(b)));
+        \\}
+    , "start", 42);
+}
+
+test "computed optional results fill through erased pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Hover = struct { a: u32, b: []const u8 };
+        \\const Either = union(enum) { one: Hover, many: []const Hover };
+        \\fn emptyResult(comptime T: type) T {
+        \\    return switch (@typeInfo(T)) {
+        \\        .optional => null,
+        \\        else => @compileError("unsupported"),
+        \\    };
+        \\}
+        \\fn Result(comptime m: []const u8) type {
+        \\    if (m.len == 1) return ?Hover;
+        \\    if (m.len == 2) return ?[]const Hover;
+        \\    return ?Either;
+        \\}
+        \\const rows = [_]Hover{ .{ .a = 4, .b = "x" }, .{ .a = 7, .b = "yz" } };
+        \\fn run(m: []const u8, n: u32, r: *anyopaque) !void {
+        \\    if (n == 0) return;
+        \\    if (n == 9) return error.Bad;
+        \\    if (m.len == 1) {
+        \\        const out: *?Hover = @ptrCast(@alignCast(r));
+        \\        out.* = .{ .a = n, .b = "abc" };
+        \\    } else if (m.len == 2) {
+        \\        const out: *?[]const Hover = @ptrCast(@alignCast(r));
+        \\        out.* = rows[0..n];
+        \\    } else {
+        \\        const out: *?Either = @ptrCast(@alignCast(r));
+        \\        if (n == 1) {
+        \\            out.* = .{ .one = .{ .a = 5, .b = "q" } };
+        \\        } else {
+        \\            out.* = .{ .many = &rows };
+        \\        }
+        \\    }
+        \\}
+        \\fn send(comptime m: []const u8, n: u32) !Result(m) {
+        \\    var result: Result(m) = emptyResult(Result(m));
+        \\    try run(m, n, @ptrCast(&result));
+        \\    return result;
+        \\}
+        \\fn sum(e: Either) u32 {
+        \\    return switch (e) {
+        \\        .one => |h| h.a + @as(u32, @intCast(h.b.len)),
+        \\        .many => |hs| hs[1].a * 2 + @as(u32, @intCast(hs.len)),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if ((send("a", 0) catch return 1) != null) return 2;
+        \\    if (send("aaa", 9)) |_| return 3 else |_| {}
+        \\    const h = (send("a", 6) catch return 4) orelse return 5;
+        \\    const s = (send("aa", 2) catch return 6) orelse return 7;
+        \\    const t = (send("aaa", 2) catch return 8) orelse return 9;
+        \\    if (h.a != 6 or h.b.len != 3 or s[1].a != 7) return 10;
+        \\    return @intCast(26 + sum(t));
+        \\}
+    , "start", 42);
+}
+
+test "a caught pointer error keeps its name in an inferred set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Entry = struct { fd: u8, open: bool = true };
+        \\fn get(e: ?*Entry, n: u8) !*Entry {
+        \\    if (n == 0) return error.Closed;
+        \\    return e orelse error.Invalid;
+        \\}
+        \\fn close(e: ?*Entry, n: u8, closed: *u8) !void {
+        \\    const p = get(e, n) catch |err| switch (err) {
+        \\
+    ;
+    const tail =
+        \\
+        \\        else => return err,
+        \\    };
+        \\    p.open = false;
+        \\    closed.* += p.fd;
+        \\}
+        \\fn count(e: ?*Entry, n: u8, closed: *u8) !u8 {
+        \\    const p = get(e, n) catch |err| switch (err) {
+        \\        error.Closed => return 0,
+        \\        else => return err,
+        \\    };
+        \\    closed.* += p.fd;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var closed: u8 = 0;
+        \\    var a: Entry = .{ .fd = 20 };
+        \\    close(&a, 0, &closed) catch return 1;
+        \\    if (!a.open or closed != 0) return 2;
+        \\    close(&a, 1, &closed) catch return 3;
+        \\    if (a.open) return 4;
+        \\    if (close(null, 1, &closed)) |_| return 5 else |err| if (err != error.Invalid) return 6;
+        \\    const x = count(&a, 0, &closed) catch return 7;
+        \\    const y = count(&a, 1, &closed) catch return 8;
+        \\    if (count(null, 1, &closed)) |_| return 9 else |err| if (err != error.Invalid) return 10;
+        \\    return closed + x + y * 2;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "        error.Closed => return," ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "        error.Closed => return n," ++ tail, "start"));
+}
+
+test "a record recovery can call another fallible function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const File = struct { handle: u8, flags: struct { nb: bool = false } = .{} };
+        \\fn open(n: u8) error{ Missing, Denied, Busy }!File {
+        \\    return switch (n) {
+        \\        0 => error.Missing,
+        \\        1 => error.Denied,
+        \\        2 => error.Busy,
+        \\        else => .{ .handle = n },
+        \\    };
+        \\}
+        \\fn create(n: u8, made: *u8) error{ NoSpace, Denied }!File {
+        \\    made.* += 1;
+        \\    if (n > 100) return error.NoSpace;
+        \\    return .{ .handle = 20, .flags = .{ .nb = true } };
+        \\}
+        \\fn write(n: u8, m: u8, made: *u8) !u8 {
+        \\    errdefer made.* += 100;
+        \\
+    ;
+    const tail =
+        \\
+        \\        error.Missing => try create(m, made),
+        \\        else => return err,
+        \\    };
+        \\    defer made.* += 10;
+        \\    return file.handle + @intFromBool(file.flags.nb);
+        \\}
+        \\export fn start() u8 {
+        \\    var made: u8 = 0;
+        \\    const a = write(5, 0, &made) catch return 1;
+        \\    const b = write(0, 0, &made) catch return 2;
+        \\    if (made != 21) return 3;
+        \\    if (write(0, 200, &made)) |_| return 4 else |err| if (err != error.NoSpace) return 5;
+        \\    if (made != 122) return 6;
+        \\    if (write(2, 0, &made)) |_| return 7 else |err| if (err != error.Busy) return 8;
+        \\    if (made != 222) return 9;
+        \\    return a + b + 16;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "    const file = open(n) catch |err| switch (err) {" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "    const file: struct { handle: u8, flags: struct { nb: bool } } = open(n) catch |err| switch (err) {" ++ tail, "start"));
+}
+
+test "a crowded caller translates each error of a pointer helper" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // Expanding every call would analyze the leaf 9,216 times.
+    const source = "var cell: u32 = 0;\n" ++
+        "fn leaf(x: u32) !*u32 { if (x == 0) return error.Zero; if (x >= 960) return error.Full; return &cell; }\n" ++
+        "fn a(x: u32) !void {\n" ++ tests.repeat("    (try leaf(x)).* += 1;\n", 24) ++ "}\n" ++
+        "fn b(x: u32) !void {\n" ++ tests.repeat("    try a(x);\n", 24) ++ "}\n" ++
+        "fn c(x: u32) !void {\n    if (x > 1000) return error.Far;\n" ++ tests.repeat("    try b(x);\n", 16) ++ "}\n" ++
+        \\fn code(x: u32) u8 {
+        \\    c(x) catch |err| return switch (err) {
+        \\        error.Far => 1,
+        \\        error.Zero => 2,
+        \\        error.Full => 39,
+        \\    };
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return code(0) + code(960) + code(1001); }
+    ;
+    const image = try s.compile(source, "start");
+    defer gpa.free(image);
+    try tests.compareFresh(gpa, source, "start", image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }

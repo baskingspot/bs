@@ -1211,3 +1211,19 @@ test "string sentinel is accessible only until coercion to a plain slice" {
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .signal = .ILL });
 }
+
+test "a string constant selects a part and follows an imported edit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const on = @import("options.zig").on;
+        \\const text = "one " ++ (if (on) "two " else "") ++ "three" ++ (if (on) "" else "zz");
+        \\export fn start() u8 {
+        \\    if (text[text.len] != 0) return 1;
+        \\    return @intCast(text.len + text[4]);
+        \\}
+    };
+    for ([_][:0]const u8{ "pub const on = true;", "pub const on = false;", "pub const on = true;" }, [_]u64{ 13 + 't', 11 + 't', 13 + 't' }) |options, expected|
+        try tests.checkFiles(&s, &.{ root, .{ .path = "options.zig", .bytes = options } }, "start", expected);
+    try testing.expectError(error.ExpectedNamespace, s.begin("const text = \"a\" ++ (if (true) 5 else \"\"); export fn start() u8 { return text.len; }", "start"));
+}

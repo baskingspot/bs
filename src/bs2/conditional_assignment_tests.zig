@@ -4849,6 +4849,149 @@ test "nested switches infer enum literals from either side of the join" {
     , "start", 29);
 }
 
+test "a loop condition's block stores to a variable read by the next test and after the loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f(n: u32) u32 {
+        \\    var j: u32 = 0;
+        \\    var s: u32 = 0;
+        \\    while (b: {
+        \\        j += 3;
+        \\        break :b j < n;
+        \\    }) {
+        \\        s += j;
+        \\    }
+        \\    return s * 100 + j;
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(0) != 3) return 1;
+        \\    if (f(4) != 306) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a short-circuited condition block keeps its stores across break and nested tests" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f(n: u32, stop: u32) u32 {
+        \\    var j: u32 = 0;
+        \\    var s: u32 = 0;
+        \\    while (j < n and b: {
+        \\        j += 3;
+        \\        break :b j != 30;
+        \\    }) {
+        \\        if (j == stop) break;
+        \\        s += 1;
+        \\    }
+        \\    return s * 100 + j;
+        \\}
+        \\fn g(n: u32) u32 {
+        \\    var j: u32 = 0;
+        \\    var t: u32 = 0;
+        \\    for (0..n) |_| {
+        \\        if (t < 10 and b: {
+        \\            j += 1;
+        \\            break :b j % 2 == 0;
+        \\        }) t += 5;
+        \\        while (b: {
+        \\            j += 1;
+        \\            break :b j % 3 != 0;
+        \\        }) t += 1;
+        \\    }
+        \\    return t * 100 + j;
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(0, 1) != 0) return 1;
+        \\    if (f(20, 9) != 209) return 2;
+        \\    return @intCast(g(1) - 61);
+        \\}
+    , "start", 42);
+}
+
+test "a condition block breaks out of the expression it stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(from: usize) ?usize {
+        \\    return switch (from) {
+        \\        0 => 2,
+        \\        3 => 1,
+        \\        else => null,
+        \\    };
+        \\}
+        \\fn count(len: usize) isize {
+        \\    var j: isize = -1;
+        \\    var sum: isize = 0;
+        \\    while (j < len and b: {
+        \\        j = @as(isize, @intCast(next(@intCast(j + 1)) orelse break :b false)) + j + 1;
+        \\        break :b true;
+        \\    }) {
+        \\        sum += j + 1;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+        \\    if (count(0) != 3) return 1;
+        \\    return @intCast(count(5) * 5 + 2);
+        \\}
+    , "start", 42);
+}
+
+test "a skipped store in a value block joins the variable with the label's value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn find(n: u32) ?u32 {
+        \\    return if (n > 7) null else n + 2;
+        \\}
+        \\fn f(n: u32) u32 {
+        \\    var j: u32 = n;
+        \\    if (n != 3 and b: {
+        \\        j = (find(j) orelse break :b false) + 1;
+        \\        break :b true;
+        \\    }) return j;
+        \\    return j + 100;
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(9) != 109) return 1;
+        \\    if (f(3) != 103) return 1;
+        \\    if (f(4) != 7) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a final break's operand leaves through its own fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn find(n: u32) ?usize {
+        \\    return if (n > 7) null else n + 2;
+        \\}
+        \\fn f(from: u32, n: u32, t: []const u8) isize {
+        \\    var end: isize = -1;
+        \\    const base: isize = 3;
+        \\    var k: u32 = from;
+        \\    while (k < n) : (k += 1) {
+        \\        end = b: {
+        \\            break :b @as(isize, @intCast(find(k) orelse
+        \\                break :b @intCast(t.len - 1))) + base;
+        \\        };
+        \\    }
+        \\    return end;
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(0, 0, "ab") != -1) return 1;
+        \\    if (f(7, 8, "ab") != 12) return 2;
+        \\    if (f(7, 9, "abcdef") != 5) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a reassigned pointer stores a whole record field at the selected element" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

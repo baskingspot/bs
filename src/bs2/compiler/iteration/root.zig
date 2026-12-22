@@ -1116,6 +1116,27 @@ pub fn fallbackExit(tree: Ast, statements: []const Node) bool {
     return false;
 }
 
+// A break inside an expression skips a store to a variable that outlives the
+// label. The exits must join that variable along with the label's value.
+pub fn storedExit(tree: Ast, zir: Zir, baseline: Node, label: Inst.Index, statements: []const Node) bool {
+    if (statements.len == 0) return false;
+    const z: Reader = .{ .zir = zir };
+    const last = statements[statements.len - 1];
+    var fallback = false;
+    for (z.block(label)) |inst| {
+        if (fallback and z.tag(inst) == .store_node) return true;
+        if (z.tag(inst) != .block) continue;
+        const node = z.data(inst).pl_node.src_node.toAbsolute(baseline);
+        if (tree.nodeTag(node) != .@"orelse") continue;
+        const branch = Branch.read(zir, inst) catch continue;
+        if (z.breakOperand(branch.no[branch.no.len - 1], label) == null) continue;
+        // The final break's own operand can leave through its fallback too.
+        if (tree.nodeTag(last) == .@"break" and tree.nodeMainToken(node) > tree.nodeMainToken(last)) return true;
+        fallback = true;
+    }
+    return false;
+}
+
 // An `if` arm of one of the block's statements holds another `if` whose arm
 // breaks to the label while its sibling falls through both joins.
 pub fn innerExit(tree: Ast, node: Node, statements: []const Node) bool {

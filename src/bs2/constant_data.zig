@@ -259,7 +259,8 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
             }
             if (address.literal) |literal| {
                 const source = literal.source;
-                if (!literal.named and source.enclosing != null) return error.UnsupportedSignature;
+                // One literal in a factory has a table for each specialization.
+                if (!literal.named) if (source.enclosing) |scope| if (scope.factory != null) return error.UnsupportedSignature;
                 // Copies of the same constant point at the same literal.
                 const target = if (literal.named) source.symbol else try arena.print(":table:{d}:{s}", .{ @backingInt(literal.index), source.file.path });
                 try tables.append(scratch, .{ .owner = source, .symbol = target, .record = literal.table, .literal = literal.index, .named = literal.named });
@@ -700,6 +701,18 @@ const GlobalWriter = struct {
         try w.addresses.append(scratch, .{ .named = .{ .field = slot, .name = "" } });
     }
 
+    // The record that `&.{...}` initializes, declared in the file or in a container.
+    fn pointedTable(w: GlobalWriter, path: []const u8, defaults: *const Program, ptr: @FieldType(Program.Record.FieldType, "record_pointer")) !?*const Program.Record {
+        const child = ptr.local_child orelse {
+            const target = ptr.target orelse return null;
+            if (target.start != .decl or target.fields.len != 0) return null;
+            return defaults.argumentRecord(target.start.decl);
+        };
+        if (try defaults.recordType(child)) |table| return table;
+        const s = w.sema orelse return null;
+        return s.nestedRecord(path, child);
+    }
+
     fn evaluateRecord(w: GlobalWriter, scratch: Allocator, bytes: []u8, child: *const Program.Record, i: Inst.Index, factory_receiver: ?Ref) !void {
         const sema = w.sema orelse return error.UnsupportedDeclaration;
         const value = try sema.evaluation.evaluate(sema, w.decl, i, .{ .record = .{ .ty = child, .local = false, .static_slices = true, .factory_receiver = factory_receiver } });
@@ -771,7 +784,13 @@ const GlobalWriter = struct {
                 const inner = source.blockBody(body[0]);
                 if (inner.len != 0 and source.tag(inner[inner.len - 1]) == .condbr) {
                     const sema = writer.sema orelse return error.UnsupportedExpression;
-                    break :blk try sema.globalDefaultOperand(file, record, body[0].toRef());
+                    const arm = try sema.globalDefaultOperand(file, record, body[0].toRef());
+                    // AstGen converts each arm to the field's type.
+                    const i = arm.toIndex() orelse break :blk arm;
+                    if (source.tag(i) != .as_node) break :blk arm;
+                    const cast = source.zir.extraData(Inst.As, source.data(i).pl_node.payload_index).data;
+                    const value = cast.operand.toIndex() orelse break :blk arm;
+                    break :blk if (source.tag(value) == .field_ptr_load) cast.operand else arm;
                 }
             }
             break :blk (try source.globalInit(body, null, child)).operand;
@@ -1630,12 +1649,10 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
             const i = item.operand.toIndex() orelse return error.TypeMismatch;
             if (p.tag(i) == .struct_init_ref) {
                 if (field.ty != .record_pointer or field.ty.record_pointer.writable) return error.TypeMismatch;
-                const path = field.ty.record_pointer.target orelse return error.UnsupportedSignature;
-                if (path.start != .decl or path.fields.len != 0) return error.UnsupportedSignature;
                 var slot = field;
                 slot.offset += writer.offset;
                 // The result type names the table; the constructor names its callbacks.
-                const table = try defaults.argumentRecord(path.start.decl) orelse return error.UnsupportedSignature;
+                const table = try writer.pointedTable(record.file, defaults, field.ty.record_pointer) orelse return error.UnsupportedSignature;
                 var source = writer.decl;
                 if (writer.source == .nested_literal) {
                     const scope = writer.scope orelse return error.UnsupportedSignature;
@@ -1646,7 +1663,7 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
                         .factory = scope.factory,
                     };
                 }
-                try addresses.append(scratch, .{ .named = .{ .field = slot, .name = path.start.decl, .literal = .{ .index = i, .table = table, .source = source } } });
+                try addresses.append(scratch, .{ .named = .{ .field = slot, .name = "", .literal = .{ .index = i, .table = table, .source = source } } });
                 continue;
             }
             if (writer.source == .nested_literal) return error.UnsupportedSignature;

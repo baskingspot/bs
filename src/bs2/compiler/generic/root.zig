@@ -617,6 +617,8 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
             }
             break :result .{ .ref = ref };
         }
+        if (body.len >= 3 and tags[@backingInt(body[body.len - 2])] == .field_call and info.inferred_error_set)
+            break :result .{ .type_call = try qualifiedCall(zir, body[0 .. body.len - 1], try operand(zir, func, body[body.len - 1]), params) };
         if (body.len >= 3 and !info.inferred_error_set) {
             const ref = try operand(zir, func, body[body.len - 1]);
             if (try arrayExpr(zir, body[0 .. body.len - 1], ref, params, .result)) |array| break :result .{ .array = array };
