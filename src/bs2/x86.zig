@@ -26,6 +26,13 @@ fn isAdd(op: ir.Op) bool {
     return op == .add or op == .add_signed or op == .add_wrap or op == .add_sat or op == .add_sat_signed;
 }
 
+// A write to ECX zero-extends into RCX. Materialize small factors and
+// divisors at the use instead of spilling them in the function prologue.
+fn ecxImmediate(v: ir.Value) ?u32 {
+    if (v.kind != .constant) return null;
+    return std.math.cast(u32, v.kind.constant);
+}
+
 // A byte index already is its offset. Only checked full-width MUL is
 // eligible: wrapping products can supply flags to a following overflow.
 fn unitStride(values: []const ir.Value, index: usize) bool {
@@ -683,7 +690,7 @@ const Frame = struct {
                     .binary => |b| {
                         if ((isMultiply(b.op) and f.rax != b.rhs) or b.op.unsignedDivision() or b.op.signedDivision()) {
                             try f.use(b.lhs, false);
-                            if (!unitStride(f.values, i)) try f.reserve(b.rhs);
+                            if (ecxImmediate(f.values[b.rhs]) == null) try f.reserve(b.rhs);
                         } else if (f.values[b.rhs].kind == .constant) {
                             try f.use(b.lhs, false);
                         } else if (v.width == .qword and isAdd(b.op) and f.rax == b.lhs) {
@@ -911,6 +918,7 @@ const Emitter = struct {
     }
 
     fn loadRcx(e: *Emitter, ref: usize) !void {
+        if (ecxImmediate(e.frame.values[ref])) |n| return e.put(.{ .mov_arg = .{ .index = 3, .value = n } });
         if (e.frame.object(ref)) |d| return e.memory(.{ .lea_reg_rbp = .{ .reg = 1, .displacement = d } });
         const slot = e.frame.slots[ref];
         if (Frame.register(slot)) |reg| return e.move(ref, reg, 1);
@@ -1832,8 +1840,8 @@ const Emitter = struct {
             }
         } else if (isMultiply(op)) {
             if (unitStride(e.frame.values, index)) return e.load(lhs);
-            // An unreserved rhs is already in RAX. MUL is commutative.
-            const swap = e.frame.slots[rhs] == 0;
+            // An unreserved nonconstant rhs is already in RAX. MUL is commutative.
+            const swap = operand != .constant and e.frame.slots[rhs] == 0;
             try e.load(if (swap) rhs else lhs);
             try e.loadRcx(if (swap) lhs else rhs);
             // MUL and IMUL agree on the low bits, but not on overflow.
@@ -3329,6 +3337,47 @@ test "arithmetic guards match exhaustive byte replay on either branch edge" {
             const code = try emit(arena.allocator(), f);
             try testing.expectEqual(overflow, std.mem.find(u8, code.bytes, "\x0f\x0b") != null);
         };
+    }
+}
+
+test "constant factors and divisors need no home through the unsigned ECX limit" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]u64{ 12, 0xffff_ffff, 0x1_0000_0000 }) |n| {
+        for ([_]ir.Op{ .mul, .div, .div_trunc_signed }) |op| {
+            const input: ir.Function = .{
+                .values = &.{
+                    .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                    .{ .width = .qword, .kind = .{ .constant = n } },
+                    .{ .width = .qword, .line = 17, .kind = .{ .binary = .{ .op = op, .lhs = 0, .rhs = 1 } } },
+                },
+                .arguments = &.{},
+                .blocks = &.{.{ .end = 3, .exit = .{ .ret = 2 } }},
+                .result = .qword,
+            };
+            var slots: [3]i32 = undefined;
+            var frame: Frame = .{ .values = input.values, .slots = &slots };
+            try frame.plan(input);
+            if (n < 1 << 32) try testing.expectEqual(0, slots[1]);
+            const code = try emit(arena.allocator(), input);
+            const page = try std.posix.mmap(null, code.bytes.len + 2, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            defer std.posix.munmap(page);
+            @memcpy(page[0..code.bytes.len], code.bytes);
+            if (op == .mul) {
+                try testing.expectStringEndsWith(code.bytes, "\x0f\x0b");
+                try testing.expectEqual(17, code.rows[code.rows.len - 1].line_delta);
+                // Return zero from the trap instead of the nonzero wrapped product.
+                @memcpy(page[code.bytes.len - 2 ..][0..4], "\x31\xc0\xc9\xc3");
+            }
+            try std.process.protectMemory(page, .{ .read = true, .execute = true });
+            const run: *const fn (u64) callconv(.c) u64 = @ptrCast(page.ptr);
+            if (op == .mul) {
+                try testing.expectEqual(7 * n, run(7));
+                try testing.expectEqual(0, run(std.math.maxInt(u64)));
+            } else try testing.expectEqual(7, run(7 * n + 1));
+        }
     }
 }
 
