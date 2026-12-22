@@ -11,13 +11,14 @@ const max_values = 8192;
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 4 and args.len != 5) return error.ExpectedSourceModeOutputAndOptionalStdDir;
+    if (args.len < 4 or args.len > 6) return error.ExpectedSourceModeOutputAndOptionalImports;
     const mode = std.meta.stringToEnum(reduction.Mode, args[2]) orelse return error.UnknownMode;
     const cwd = std.Io.Dir.cwd();
     const dir = try cwd.openDir(init.io, std.Io.Dir.path.dirname(args[1]) orelse ".", .{});
     defer dir.close(init.io);
-    const dep = if (args.len == 5) std.mem.cutPrefix(u8, args[4], "--dep=") else null;
-    const lib = if (args.len == 5 and dep == null) try cwd.openDir(init.io, args[4], .{}) else null;
+    const dep = if (args.len >= 5) std.mem.cutPrefix(u8, args[args.len - 1], "--dep=") else null;
+    if (args.len == 6 and dep == null) return error.InvalidDependency;
+    const lib = if (args.len == 6 or (args.len == 5 and dep == null)) try cwd.openDir(init.io, args[4], .{}) else null;
     defer if (lib) |d| d.close(init.io);
     var s = Session.init(std.heap.page_allocator);
     defer s.deinit();

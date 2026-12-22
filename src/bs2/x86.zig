@@ -2980,7 +2980,27 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     if (restore) try e.put(.cmovp_rax_rcx);
                     if (v.width == .word) try e.narrowHalf(.dword);
                 },
-                .float_compare => |b| {
+                .float_compare => |b| compare: {
+                    // A non-NaN constant has a unique encoding except for
+                    // zero. Shift away the sign for either zero. No NaN on
+                    // the left can match in either case.
+                    const rhs = input.values[b.rhs];
+                    if ((b.op == .eq or b.op == .neq) and rhs.kind == .constant) {
+                        const value = ir.floatValue(rhs.width, rhs.kind.constant);
+                        if (!std.math.isNan(value)) {
+                            try e.load(b.lhs);
+                            if (value == 0) {
+                                try e.put(if (rhs.width == .dword) .{ .shl_eax = 1 } else .{ .shl_rax = 1 });
+                            } else if (compareImmediate(rhs)) |inst| {
+                                try e.put(inst);
+                            } else {
+                                try e.put(.{ .mov_rdx = rhs.kind.constant });
+                                try e.put(.cmp_rax_rdx);
+                            }
+                            try e.put(.{ .setcc_al = if (b.op == .eq) .eq else .ne });
+                            break :compare;
+                        }
+                    }
                     // Swap rather than negate: unordered operands satisfy neither < nor >=.
                     const size = try e.floatOperands(b.lhs, b.rhs, b.op == .gt or b.op == .gte, floatPair(input.values, start, i) != null);
                     switch (b.op) {
@@ -4200,6 +4220,38 @@ test "native unaligned byte equality reduces every lane mask across a call" {
             const expected = if (op == .And) equal == 16 else equal != 0;
             try testing.expectEqual(@as(u32, @intFromBool(expected)), run(lhs, rhs));
         }
+    }
+}
+
+test "float equality against constants handles both zeros and unordered operands" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    inline for (.{ f32, f64 }, .{ ir.Width.dword, ir.Width.qword }) |F, width| {
+        const U = if (F == f32) u32 else u64;
+        const edges = [_]F{ 0, -0.0, 1, -0.5, std.math.floatTrueMin(F), std.math.inf(F), -std.math.inf(F), std.math.nan(F), std.math.snan(F) };
+        for (edges) |rhs| for ([_]std.math.CompareOperator{ .eq, .neq }) |op| {
+            const f: ir.Function = .{
+                .values = &.{
+                    .{ .width = width, .kind = .{ .parameter = 0 } },
+                    .{ .width = width, .kind = .{ .constant = @as(U, @bitCast(rhs)) } },
+                    .{ .width = .byte, .kind = .{ .float_compare = .{ .op = op, .lhs = 0, .rhs = 1 } } },
+                },
+                .arguments = &.{},
+                .blocks = &.{.{ .end = 3, .exit = .{ .ret = 2 } }},
+                .result = .byte,
+                .result_extension = .unsigned,
+            };
+            try f.validate();
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const code = try emit(arena.allocator(), f);
+            if (!std.math.isNan(rhs)) try std.testing.expect(std.mem.find(u8, code.bytes, "\x0f\xc2") == null);
+            const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            defer std.posix.munmap(page);
+            @memcpy(page, code.bytes);
+            try std.process.protectMemory(page, .{ .read = true, .execute = true });
+            const run: *const fn (u64) callconv(.c) u64 = @ptrCast(page.ptr);
+            for (edges) |lhs| try std.testing.expectEqual(@as(u64, @intFromBool(if (op == .eq) lhs == rhs else lhs != rhs)), run(@as(U, @bitCast(lhs))));
+        };
     }
 }
 

@@ -1,7 +1,7 @@
 # Whole programs through LLVM 23
 
 `emit-program` turns a Zig root and its imports into one LLVM module.
-The same Debug emitter builds eight standalone x86-64-v2 Linux applications.
+The same Debug emitter builds nine standalone x86-64-v2 Linux applications.
 None links a benchmark harness, libc or a precompiled kernel in production.
 
 [KiBi sort](https://github.com/neverclear86/KiBi-Computers/blob/b8efc300b988cf34d72eb3cda412325d5c0a7755/os/bin/sort.zig)
@@ -96,6 +96,27 @@ repeated Zig `src/Sema.zig`. It replaces VT and FF with spaces in this
 corpus because Livia separates words only on space, tab, CR and LF. A
 Python regex checks this distinction, binary input and split words.
 
+Use the same checkout for [Livia tail](https://github.com/SparkBubble/livia-kernel/blob/8942d294f6a0357a1e36e8f9c7f349f749048b1e/user/tail.zig):
+
+```sh
+export BS_FALLBACK=off
+python3 tools/llvm_program/run.py --tail .zig-cache/livia/user/tail.zig
+python3 tools/llvm_program/run.py --tail .zig-cache/livia/user/tail.zig --benchmark --rounds 11
+```
+
+Both compilers build the unchanged `main`, option parser, heap growth loop
+and backward scan. `tail.zig` supplies Linux `brk`, blocking I/O and
+arguments for `tail [-n N]` on stdin. It rejects file operands with status
+2. GNU `tail` supplies 44 Debug answers including binary inputs around the
+64 KiB read and 1 MiB growth boundaries. Check malformed counts and I/O
+errors separately. On a lone LF, Livia returns empty output, unlike GNU.
+
+The benchmark reads a seeded 32 MiB file. Its last ten records span 8 MiB
+and end without LF. The runner compares the entire suffix after every run.
+Wall time includes heap growth, scanning, writing to a pipe and collecting
+the output. All four production builds link `argv.s` and `strings.s`.
+Replay build time starts with captured bitcode, so it excludes Zig's frontend.
+
 ```sh
 git clone https://github.com/The-King-of-Toasters/globlin .zig-cache/globlin
 git -C .zig-cache/globlin checkout --detach 61924270127713e3b4fa5b6ace27abdaf73ef34d
@@ -182,8 +203,8 @@ slots, loads and stores, direct calls and single Linux syscalls. Pointers use
 64-bit carriers. Valid memory and pointer ranges are the source's obligation.
 Checks trap without Zig panic text. The emitter targets closed programs, not
 interoperation with arbitrary C objects. Pass a std directory after the
-output path to resolve `std:` imports, or `--dep=name` to bind one named
-module to a sibling `name.zig`. Error statuses use normal returns. The
+output path to resolve `std:` imports and optionally `--dep=name` to bind
+one named module to a sibling `name.zig`. Either can stand alone. Error statuses use normal returns. The
 emitter discards trace bookkeeping and rejects programs that read the trace.
 The emitter supports private read-only, writable and zero-filled storage,
 including absolute 64-bit data pointers with offsets. Packed LLVM fields
@@ -274,7 +295,7 @@ and intermediate files. The Zig baseline uses `zig build-obj -OReleaseFast
 ELF size: Zig's unwind table can cost a page. `zig-no-unwind` disables it.
 
 `replay` uses Zig's unoptimized ReleaseFast bitcode in the same external LLVM
-pipeline. It measures runtime and size only. Both `-scalar` rows turn off
+pipeline. Only tail also times the build from bitcode. Both `-scalar` rows turn off
 loop vectorization as Zig 0.17.1 does; other passes may still use SIMD.
 Replay may warn about unrecognized disabled CPU features. Results apply to
 these workloads only.

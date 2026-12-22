@@ -195,31 +195,87 @@ def verify_livia(module, build_debug):
     return expected
 
 
+def verify_tail(module, build_debug):
+    source = module.read_bytes()
+    if hashlib.sha256(source).hexdigest() != "33971d459feb2ecbb96c319543635d9fc33daab599995d1c9c0920c4321c8a13":
+        raise SystemExit("expected SparkBubble/livia-kernel 8942d294f6a0357a1e36e8f9c7f349f749048b1e user/tail.zig")
+    Path("tool.zig").write_bytes(source)
+    shutil.copyfile(HERE / "tail.zig", "sys.zig")
+    shutil.copyfile(HERE / "process.zig", "process.zig")
+    Path("tail.zig").write_text(
+        "export fn tail(n: usize, ptr: [*]const [*:0]const u8) usize {\n"
+        '    if (!@import("sys").init(n, ptr)) return 2;\n'
+        '    return @import("tool.zig").main();\n}\n'
+    )
+    rng = random.Random(SEED)
+    samples = [b"", b"a", b"abc\r\ndef\n", b"\n\nxyz", bytes(range(256)) * 17]
+    samples.extend(rng.randbytes(n + k) for n in (65536, 1048576) for k in (-1, 0, 1))
+    cases = []
+    for data in samples:
+        for args in ([], ["-n", "0"], ["-n", "1"], ["-n", "13"]):
+            cases.append((args, data, 0, subprocess.check_output(["tail", *args], input=data), b""))
+    # Livia skips the terminating newline before scanning, so it emits
+    # nothing for a single empty line, unlike GNU tail.
+    cases.append(([], b"\n", 0, b"", b""))
+    for args in (["-n"], ["-n", "bogus"], ["-n", "18446744073709551616"]):
+        cases.append((args, b"", 2, b"", b"usage: tail [-n N] [FILE...]\n"))
+
+    # Ten distinct records force a backward scan across eight heap increments.
+    mib = 1 << 20
+    lengths = [mib - 1] * 7 + [7, 15, mib - 24]
+    suffix = b"\n".join(rng.randbytes(n).replace(b"\n", b"\0") for n in lengths)
+    Path("records").write_bytes(rng.randbytes(24 * mib - 1) + b"\n" + suffix)
+    for mode in ("debug", "checked", "proved"):
+        build_debug(Path("tail.zig"), "tail", mode)
+        for args, data, status, out, err in cases:
+            result = subprocess.run([f"./{mode}", *args], input=data, capture_output=True, timeout=10, check=False)
+            if (result.returncode, result.stdout, result.stderr) != (status, out, err):
+                raise SystemExit(f"{mode}: tail {args}, {len(data)} bytes: mismatch, status {result.returncode}")
+        with open("write-only", "wb") as unreadable:
+            result = subprocess.run([f"./{mode}"], stdin=unreadable, capture_output=True, timeout=10, check=False)
+            if (result.returncode, result.stdout, result.stderr) != (1, b"", b"tail: stdin: Read\n"):
+                raise SystemExit(f"{mode}: expected read failure")
+        with open("/dev/full", "wb") as full:
+            if subprocess.run([f"./{mode}"], input=b"abc", stdout=full, timeout=10, check=False).returncode != 1:
+                raise SystemExit(f"{mode}: expected write failure")
+        with open("records", "rb") as stream:
+            observe(mode, None, 0, suffix, stdin=stream)
+    print(f"Debug: tail {len(cases)} cases, read/write errors, 32 MiB input, {len(suffix)} bytes output")
+    return suffix
+
+
+def imports_for(source):
+    std = ROOT / "upstream/lib/std"
+    return {"livia": ["--dep=sys"], "paths": [std], "equal": [std], "tail": [std, "--dep=sys"]}.get(source.stem, [])
+
+
 def zig_object(source, *flags):
     command = ("zig", "build-obj", *ZIG_FLAGS, *flags)
-    if source == Path("livia.zig"):
-        return (*command, "--dep", "sys", "-Mroot=livia.zig", "-Msys=sys.zig")
+    if source.stem in ("livia", "tail"):
+        return (*command, "--dep", "sys", f"-Mroot={source}", "-Msys=sys.zig")
     return (*command, source)
 
 
-def verify(opt, llc, globlin, livia):
+def verify(opt, llc, globlin, livia, tail):
     work = Path.cwd()
     subprocess.run(["zig", "build", "test-bs2-llvm-program", "--prefix", work], cwd=ROOT, check=True)
-    run("as", HERE / "start.s", "-o", "start.o")
+    run("as", HERE / ("argv.s" if tail else "start.s"), "-o", "start.o")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     def build_debug(source, entry, mode):
+        source = Path(source)
         if mode == "debug":
             run(*zig_object(source, "-ODebug"), "-femit-bin=debug.o")
             # Debug panic support references libc. Neither production build needs it.
             run("cc", "-nostartfiles", "-no-pie", f"-Wl,--defsym=entry={entry}", "start.o", "debug.o", "-o", mode)
         else:
-            imports = ["--dep=sys"] if livia else [ROOT / "upstream/lib/std"] if globlin else []
-            run("bin/emit-program", source, mode, "app.ll", *imports)
+            run("bin/emit-program", source, mode, "app.ll", *imports_for(source))
             run(opt, "-passes=verify", "-disable-output", "app.ll")
             run(llc, "-O0", CPU, "-filetype=obj", "app.ll", "-o", "app.o")
             run("ld", f"--defsym=entry={entry}", "start.o", "app.o", "-o", mode)
 
+    if tail:
+        return verify_tail(tail, build_debug)
     if livia:
         return verify_livia(livia, build_debug)
     if globlin:
@@ -398,26 +454,31 @@ def benchmark(opt, llc, rounds, source, expected=None):
     print(source.name)
     if expected is None:
         expected = workload(source)
-    imports = {"livia": ["--dep=sys"], "paths": [ROOT / "upstream/lib/std"]}.get(source.stem, [])
+    imports = imports_for(source)
+    entry = HERE / ("argv.s" if source.stem == "tail" else "start.s")
     runtime = [HERE / "memset.s"] if source.stem == "paths" else []
+    if source.stem == "tail":
+        runtime = [HERE / "strings.s"]
     fast = ("-OReleaseFast", "-fstrip")
-    # Replay is a runtime control only. Capture pre-optimization bitcode
+    # Replay starts at bitcode. Capture pre-optimization bitcode
     # outside stock timings, which must not pay for the extra output.
     run(*zig_object(source, *fast), "--verbose-llvm-bc=raw.bc", "-femit-bin=capture.o")
     modes = MODES if source.stem == "match" else ("checked", "flags", "proved")
     names = ["zig", "zig-no-unwind", *modes, "proved-scalar", "replay", "replay-scalar"]
+    if source.stem == "tail":
+        names = ["zig", "replay", "checked", "proved"]
     builds = {n: [] for n in names}
     times = {n: [] for n in names}
     rng = random.Random(SEED)
     for iteration in range(rounds + 1):
         for name in rng.sample(names, len(names)):
             replay = name.startswith("replay")
-            if iteration and replay:
+            if iteration and replay and source.stem != "tail":
                 continue
             with tempfile.TemporaryDirectory(dir=".") as tmp:
                 obj = Path(tmp) / "app.o"
                 start = time.perf_counter_ns()
-                run("as", HERE / "start.s", *runtime, "-o", "start.o")
+                run("as", entry, *runtime, "-o", "start.o")
                 if name.startswith("zig"):
                     unwind = ["-fno-unwind-tables"] if name == "zig-no-unwind" else []
                     run(*zig_object(source, *fast, *unwind), "--cache-dir", tmp, f"-femit-bin={obj}")
@@ -447,7 +508,7 @@ def benchmark(opt, llc, rounds, source, expected=None):
         q1, median, q3 = statistics.quantiles(samples, method="inclusive")
         return f"{median:.2f} [{q1:.2f}, {q3:.2f}]"
 
-    print("variant         ELF bytes  .text bytes  full build ms               run ms")
+    print("variant         ELF bytes  .text bytes  build ms (replay: from BC)  run ms")
     for name in names:
         sections = subprocess.check_output(["size", "-A", name], text=True).splitlines()
         text = next(line.split()[1] for line in sections if line.startswith(".text "))
@@ -460,6 +521,7 @@ def main():
     project = parser.add_mutually_exclusive_group()
     project.add_argument("--globlin", type=Path, help="run only the path workload with this globlin src/glob.zig")
     project.add_argument("--livia", type=Path, help="run only Livia's user/wc.zig")
+    project.add_argument("--tail", type=Path, help="run Livia's user/tail.zig on stdin")
     parser.add_argument("--rounds", type=int, default=11)
     args = parser.parse_args()
     if args.rounds < 2 or (platform.system(), platform.machine()) != ("Linux", "x86_64"):
@@ -470,11 +532,14 @@ def main():
     opt, llc = llvm("opt"), llvm("llc")
     globlin = args.globlin.resolve() if args.globlin else None
     livia = args.livia.resolve() if args.livia else None
+    tail = args.tail.resolve() if args.tail else None
     (ROOT / ".zig-cache").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / ".zig-cache") as directory:
         os.chdir(directory)
-        expected = verify(opt, llc, globlin, livia)
-        if args.benchmark and livia:
+        expected = verify(opt, llc, globlin, livia, tail)
+        if args.benchmark and tail:
+            benchmark(opt, llc, args.rounds, Path("tail.zig"), expected)
+        elif args.benchmark and livia:
             benchmark(opt, llc, args.rounds, Path("livia.zig"), expected)
         elif args.benchmark and globlin:
             benchmark(opt, llc, args.rounds, Path("paths.zig"), expected)
