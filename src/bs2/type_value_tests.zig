@@ -1985,6 +1985,21 @@ test "an inline conditional union propagates failure before reading a nested sli
     , "start", 42);
 }
 
+test "assigning a slice of qualified unions preserves its element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const N = struct { pub const U = union(enum) { n: u8, flag: bool }; };
+        \\const Obj = struct { items: []const N.U };
+        \\export fn start() u8 {
+        \\    var o: Obj = undefined;
+        \\    const vals = [_]N.U{.{ .n = 42 }};
+        \\    o.items = &vals;
+        \\    return o.items[0].n;
+        \\}
+    , "start", 42);
+}
+
 test "live union slice payload" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -9588,6 +9603,42 @@ test "optional type arguments retain their type and spelling through an anytype 
         \\}
         \\fn check(comptime T: type) u8 { return use(.{ ?T, ?[]const T }); }
         \\export fn start() u8 { return check(H); }
+    , "start", 42);
+}
+
+test "a reflected union method alias captures its declaring type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Impl(comptime T: type, comptime fail: bool) type {
+        \\    return struct {
+        \\        pub fn parse(n: anytype) error{Bad}!T {
+        \\            if (fail) return error.Bad;
+        \\            return .{ .n = n };
+        \\        }
+        \\    };
+        \\}
+        \\const U = union(enum) { n: u8, empty, pub const parse = Impl(@This(), false).parse; };
+        \\fn read(comptime T: type, n: u8) error{Bad}!T {
+        \\    if (@typeInfo(@TypeOf(@field(T, "parse"))) != .@"fn") return error.Bad;
+        \\    return T.parse(n);
+        \\}
+        \\export fn start() u8 { const u = read(U, 42) catch return 1; return u.n; }
+    , "start", 42);
+}
+
+test "reflected optional slices preserve a qualified record element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Namespace = struct { pub const Row = struct { name: []const u8 }; };
+        \\const Obj = struct { rows: ?[]const Namespace.Row = null };
+        \\export fn start() u8 {
+        \\    inline for (@typeInfo(Obj).@"struct".field_types) |F| {
+        \\        if (@typeInfo(@typeInfo(F).optional.child).pointer.child == Namespace.Row) return 42;
+        \\    }
+        \\    return 1;
+        \\}
     , "start", 42);
 }
 

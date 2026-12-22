@@ -9809,7 +9809,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     if (inputs == null and s.evaluation.depth == 0) try comptime_reference.check(s, s.file, decl);
     // The method's text does not cover the caller's alias or its type arguments.
     if (s.caller.context(s.symbols)) |ctx| if (ctx.factory.field_scope != null) try s.visit(&.{});
-    for (s.caller.instance) |arg| if (arg == .inline_enum or arg == .inline_union or arg == .inferred_union or arg.packedDeclaration()) {
+    for (s.caller.instance) |arg| if (arg == .inline_enum or arg == .inline_union or arg == .inferred_union or arg == .inline_struct) {
         // A declaration can keep its ZIR index while its tags or fields change.
         try s.visit(&.{});
         switch (arg) {
@@ -13070,6 +13070,12 @@ const NominalType = struct {
         if (t.pointer_mutable != null or t.file.program.data(t.index).extended.opcode != .struct_decl) return null;
         return .{ .file = t.file, .inst = t.index };
     }
+
+    fn reflectedSliceChild(t: NominalType) ?Program.TypeValue {
+        const record = if (t.structDeclaration()) |d| d.schema().captures.len == 0 else false;
+        if (!record and !t.isTaggedUnion() and !t.isDeclaredEnum()) return null;
+        return .{ .tuple_record = .{ .file = t.file.path, .inst = t.index, .layout = null } };
+    }
 };
 
 fn opaqueType(s: *Sema, i: Inst.Index) ?Local {
@@ -13242,9 +13248,7 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
     // every field of the record just to reflect its slice type.
     if (pointer.decode(&p.zir, ref) catch null) |view| if (view.passing == .slice or view.passing == .mutable_slice) {
         if (try s.nominalType(def.file, try p.typeOperand(view.elem), walk)) |t| {
-            const record = if (t.structDeclaration()) |d| d.schema().captures.len == 0 else false;
-            if (record or t.isTaggedUnion() or t.isDeclaredEnum()) {
-                const child: Program.TypeValue = .{ .tuple_record = .{ .file = t.file.path, .inst = t.index, .layout = null } };
+            if (t.reflectedSliceChild()) |child| {
                 const local = try s.arena.create(Local);
                 local.* = pointerTypeValue(try .init(child, .slice, .{ .is_const = view.passing == .slice, .is_volatile = false, .allow_zero = false }, null));
                 return .{ .resolved = local };
@@ -14391,8 +14395,7 @@ const LayoutQuery = struct {
             if (q.scalar) |ctx| {
                 const mark = ctx.walk.reached.items.len;
                 if (try q.sema.nominalType(q.file, try p.typeOperand(ptr.elem), ctx.walk)) |t| {
-                    if (t.isTaggedUnion() or t.isDeclaredEnum())
-                        break :blk .{ .tuple_record = .{ .file = t.file.path, .inst = t.index, .layout = null } };
+                    if (t.reflectedSliceChild()) |ty| break :blk ty;
                 }
                 ctx.walk.reached.shrinkRetainingCapacity(mark);
             }
@@ -72015,7 +72018,10 @@ const FieldTarget = struct {
             return result;
         }
         if (!intermediate or target.ty != .layout_only) {
-            result.ty = try s.fieldValueType(owner, target.ty, .access);
+            // Replacing a descriptor needs the same element identity as
+            // initializing it, even when union elements load indirectly.
+            const replace = !intermediate and target.ty == .record_slice;
+            result.ty = try s.fieldValueType(owner, target.ty, if (replace) .init else .access);
             return result;
         }
         // Project existing storage without evaluating defaults. The declaring
@@ -89755,6 +89761,8 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: 
             return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = owner } } };
         if (p.data(owner).extended.opcode == .enum_decl)
             return .{ .inline_enum = try s.fileEnum(s.file, owner, null) };
+        if (p.data(owner).extended.opcode == .union_decl and namespace.captures(&p.zir, owner).len == 0)
+            return s.inlineTypeArgument(.{ .nominal_type = .{ .file = s.file, .index = owner } }, saved);
     }
     if (namespace.ownerIndex(&p.zir, ref)) |owner| {
         // An empty union has a namespace even though it has no value layout.
@@ -99551,6 +99559,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (ordinary and param.isTypeArgument() and g.wrapper == .plain and (g.result == .ref or g.result == .parameter) and
                 instance[index].packedDeclaration() and instance[index].inline_struct.declared.packed_scope == null and
                 instance[index].inline_struct.declared.schema().captures.len == 0) continue;
+            // Repeated recursive calls can share one frame per closed result
+            // declaration when the error set already fixes the status codes.
+            if (stable_codes and ordinary and param.isTypeArgument() and g.wrapper == .fallible and
+                g.result == .parameter and g.result.parameter == index and instance[index] == .inline_struct and
+                instance[index].inline_struct == .declared and instance[index].inline_struct.declared.schema().layout == .auto and
+                instance[index].inline_struct.declared.schema().captures.len == 0 and s.expandingDecl(decl)) continue;
             if (instance[index] == .inline_enum or (g.wrapper == .plain and g.result == .parameter and g.result.parameter == index and
                 runtimePackedResult(instance[index])))
             {
@@ -107222,6 +107236,8 @@ fn nominalMember(s: *Sema, site: Inst.Index, t: NominalType, name: []const u8) !
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const ref = try p.result(body);
     if (ref == .empty_tuple) return s.scalarMember(site, t, decl);
+    if (decl.type_body == null and try projectedFactoryCall(p, body) != null)
+        return s.nominalMethod(try s.containerMethodScope(t.file.path, t.index), name);
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .struct_init_anon => if (decl.type_body == null) return s.anonymousMember(nominalBinding(t, decl), i),
         .field_ptr_load, .decl_val, .import => return s.memberAlias(site, t, name, decl),

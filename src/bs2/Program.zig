@@ -10176,7 +10176,7 @@ pub const Signature = struct {
             return;
         }
         if (sig.typeArgument(param) or (param.ty == .any_type and (arg == .type_arg or arg == .record_type))) {
-            if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum or arg == .inline_union or arg.packedDeclaration()) return;
+            if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum or arg == .inline_union or (arg == .inline_struct and arg.inline_struct == .declared)) return;
             if (arg != .type_arg) return error.UnsupportedSignature;
             if (arg.type_arg == .ref) try arg.type_arg.checkBuiltin();
             return;
@@ -12270,6 +12270,21 @@ fn arrayScalarRef(p: *const Program, ref: Inst.Ref, resolver: anytype) !Inst.Ref
 }
 
 fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: anytype, context: ?Context) !?Result {
+    if (context) |c| if (c.factory.nominal == null) if (ref.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
+        if (try c.factory.siblingRecord(c.arena, p, slot, resolver)) |record|
+            return .{ .error_record = .{ .payload = record, .errors = set } };
+        const arg = try c.factory.capture(p, slot);
+        if (try Factory.resultRecord(arg, resolver)) |record|
+            return .{ .error_record = .{ .payload = record, .errors = set } };
+        if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union)
+            return .{ .error_tagged = .{ .payload = try capturedTaggedResult(arg.inline_union, resolver), .errors = set } };
+        if (@TypeOf(resolver) != @TypeOf(null) and arg == .frozen_union)
+            return .{ .error_tagged = .{ .payload = try resolver.reifiedUnionResult(arg.frozen_union), .errors = set } };
+        if (arg == .type_arg and (arg.type_arg == .ref or arg.type_arg == .small)) {
+            if (arg.type_arg.is(.void_type)) return .{ .error_void = set };
+            return try Result.errorScalar(try arg.type_arg.scalar(), set);
+        }
+    };
     if (context) |c| if (c.factory.capturedErrorRecord(p, ref)) |inner|
         return .{ .error_record = .{ .payload = inner.payload, .errors = set, .wrapper = .{ .nested = inner } } };
     if (try p.taggedResult(ref, resolver)) |tagged| return .{ .error_tagged = .{ .payload = tagged, .errors = set } };
@@ -13260,21 +13275,6 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 .single => |single| .{ .error_single = .{ .payload = single, .errors = set } },
                 else => error.UnsupportedSignature,
             };
-        };
-        if (context) |c| if (c.factory.nominal == null) if (ty.payload.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
-            if (try c.factory.siblingRecord(c.arena, p, slot, resolver)) |record|
-                break :blk .{ .error_record = .{ .payload = record, .errors = set } };
-            const arg = try c.factory.capture(p, slot);
-            if (try Factory.resultRecord(arg, resolver)) |record|
-                break :blk .{ .error_record = .{ .payload = record, .errors = set } };
-            if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union)
-                break :blk .{ .error_tagged = .{ .payload = try capturedTaggedResult(arg.inline_union, resolver), .errors = set } };
-            if (@TypeOf(resolver) != @TypeOf(null) and arg == .frozen_union)
-                break :blk .{ .error_tagged = .{ .payload = try resolver.reifiedUnionResult(arg.frozen_union), .errors = set } };
-            if (arg == .type_arg and (arg.type_arg == .ref or arg.type_arg == .small)) {
-                if (arg.type_arg.is(.void_type)) break :blk .{ .error_void = set };
-                break :blk try Result.errorScalar(try arg.type_arg.scalar(), set);
-            }
         };
         if (try p.namedErrorResult(ty.payload, set, resolver, context)) |named| break :blk named;
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.flags.has_align) {

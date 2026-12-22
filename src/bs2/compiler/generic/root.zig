@@ -634,6 +634,8 @@ fn fallibleResult(zir: Zir, payload: []const Inst.Index, result_ref: Inst.Ref, s
         if (result_ref != last.toRef()) return error.UnsupportedSignature;
         break :blk zir.instructions.items(.data)[@backingInt(last)].un_node.operand;
     } else result_ref;
+    if (!optional and body.len == 1 and body[0].toRef() == ref and captureSlot(zir, body[0]) != null)
+        return .{ .params = args, .result = .{ .ref = ref }, .wrapper = .fallible, .error_set = set, .optional_payload = false };
     if (body.len >= 2 and body[body.len - 1].toRef() == ref) {
         const last = body[body.len - 1];
         const inst = zir.instructions.get(@backingInt(last));

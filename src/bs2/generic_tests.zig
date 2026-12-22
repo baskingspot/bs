@@ -1934,6 +1934,31 @@ test "empty record array pointer binds a dependent comptime slice" {
     , "start", 0);
 }
 
+test "recursive fallible record producers share reflected result specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const records = comptime blk: {
+        var source: []const u8 = "const A0 = struct { x: u8 };\n";
+        for (1..6) |i| source = source ++ std.fmt.comptimePrint("const A{d} = struct {{ x: A{d} }};\n", .{ i, i - 1 });
+        break :blk source;
+    };
+    try tests.checkSource(&s, records ++
+        \\fn parse(comptime T: type, fail: bool) error{Bad,Other}!T {
+        \\    if (T == u8) return if (fail) error.Bad else 42;
+        \\    const F = @typeInfo(T).@"struct".field_types[0];
+        \\    if (fail) {
+        \\        inline for (0..6) |_| _ = try parse(F, fail);
+        \\    }
+        \\    return .{ .x = try parse(F, fail) };
+        \\}
+        \\export fn start() u8 {
+        \\    const v = parse(A5, false) catch return 1;
+        \\    _ = parse(A5, true) catch |e| return if (e == error.Bad) v.x.x.x.x.x.x else 2;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "declared and forced inline leaves share the last expansion frame" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
