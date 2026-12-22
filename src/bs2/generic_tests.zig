@@ -1606,8 +1606,7 @@ test "a captured constructor table keeps callback relocations in its specializat
 test "constructor rows keep the local member enum across evaluations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkFiles(&s, &.{
-        .{ .path = "librow.zig", .bytes =
+    const lib: Session.Source = .{ .path = "librow.zig", .bytes =
         \\pub fn Row(comptime T: type) type {
         \\    return struct {
         \\        n: T,
@@ -1621,7 +1620,9 @@ test "constructor rows keep the local member enum across evaluations" {
         \\    };
         \\}
         \\pub const Cell = struct { n: u8 };
-        },
+    };
+    try tests.checkFiles(&s, &.{
+        lib,
         .{ .path = "root.zig", .bytes =
         \\export fn start() u8 {
         \\    const Cell = @import("librow.zig").Cell;
@@ -1638,6 +1639,33 @@ test "constructor rows keep the local member enum across evaluations" {
         \\}
         },
     }, "start", 42);
+
+    // Both callers finish before their methods run through Sema. Reusing the
+    // first caller's scratch for the second must not replace its table.
+    const head =
+        \\() u8 {
+        \\    const Cell = @import("librow.zig").Cell;
+        \\    var cell = Cell{ .n = 0 };
+        \\    const Lookup = struct {
+        \\        const lib = @import("librow.zig");
+        \\        const E = enum { a, b };
+        \\        const R = lib.Row(E);
+        \\        const A = lib.Table(E, &[_]R{
+    ;
+    const tail =
+        \\});
+        \\        cell: *Cell, t: A,
+        \\        noinline fn get(self: *@This()) u8 { return self.t.read(); }
+        \\    };
+        \\    var x = Lookup{ .cell = &cell, .t = .{ .i = 0 } };
+        \\    return x.get();
+        \\}
+        \\
+    ;
+    const source = "fn first" ++ head ++ " R.init(.b), R.init(.a) " ++ tail ++
+        "fn second" ++ head ++ " R.init(.a), R.init(.b) " ++ tail ++
+        "export fn start() u8 { return 40 + first() * 2 + second(); }";
+    try tests.checkFiles(&s, &.{ lib, .{ .path = "root.zig", .bytes = source } }, "start", 42);
 }
 
 test "comptime slice parameter computes its record element from an earlier argument" {

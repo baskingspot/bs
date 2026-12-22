@@ -29746,11 +29746,14 @@ fn declaredEnum(s: *Sema, key: Enum.Key, supplied_name: ?[]const u8) anyerror!*c
         break :tag try s.enumBacking(file, decl.node, t, count == 0 and !decl.nonexhaustive);
     } else null;
     var tags = enum_tags.Assignment.init(backing, count);
-    const ty = try s.arena.create(Enum);
+    // A factory field can retain a member enum across lowerings. Allocate it
+    // once with its scope so pointer parameters and captures share identity.
+    const arena = if (key.scope() != null) s.symbols else s.arena;
+    const ty = try arena.create(Enum);
     ty.* = .{ .key = key, .name = name, .tag = tags.tag, .nonexhaustive = decl.nonexhaustive, .fields = .empty };
     if (decl.has_checks) try s.visit(try s.arena.dupe(Files.Namespace, &.{try ty.namespace(s.files)}));
-    try ty.fields.ensureTotalCapacity(s.arena, count);
-    if (ty.tag.bits() > 128) ty.large_values = try s.arena.alloc(Number, count);
+    try ty.fields.ensureTotalCapacity(arena, count);
+    if (ty.tag.bits() > 128) ty.large_values = try arena.alloc(Number, count);
     var large_keys: std.StringHashMapUnmanaged(void) = .empty;
     defer large_keys.deinit(s.arena);
     while (decl.fields.next()) |field| {
@@ -32256,7 +32259,7 @@ fn factoryMemberType(s: *Sema, file: *const Files.File, scope: Program.Enclosing
     if (s.factory_enums.get(key)) |ty| return .{ .enum_type = ty };
     if (declared) {
         if (scope.factory == null or scope.factory_file != file) return null;
-        const parent = try s.arena.create(Program.Enclosing);
+        const parent = try s.symbols.create(Program.Enclosing);
         parent.* = scope;
         const child = try s.armScope(parent, decl, root);
         const info = p.zir.getEnumDecl(root);
@@ -81423,7 +81426,11 @@ fn taggedArms(s: *Sema, i: Inst.Index, obj: Local, depth: u32) !struct { ir.Ref,
     return .{ tag, arms, fields };
 }
 
-const UnionCases = union(enum) { statement: *const Program.Record.Tagged, expression: *const Program.Record.Tagged, enumeration: *const Enum };
+const UnionCases = union(enum) {
+    statement: *const Program.Record.Tagged,
+    expression: *const Program.Record.Tagged,
+    enumeration: struct { tag: *const Enum, mode: switch_cases.Mode },
+};
 
 fn unionCases(s: *Sema, i: Inst.Index, arms: []const switch_cases.UnionArm, mode: UnionCases) !switch_cases.Switch {
     const block = s.file.program.zir.getSwitchBlock(i);
@@ -81436,11 +81443,15 @@ fn unionCases(s: *Sema, i: Inst.Index, arms: []const switch_cases.UnionArm, mode
     for (arms, ranges, 0..) |arm, *range, n| {
         const sel = arm.selection;
         const number: i128 = switch (mode) {
-            .enumeration => |e| @intCast(e.fields.values()[arm.field]),
+            .enumeration => |e| @intCast(e.tag.fields.values()[arm.field]),
             .statement, .expression => |t| t.tagValue(arm.field),
         };
         range.* = .{ .first = number, .last = number };
-        var prong = if (mode != .statement) try sel.valueArm(s.file.program.zir, i, targets) else switch_cases.Arm.init(sel.body, .void_value, sel.index);
+        var prong = switch (mode) {
+            .statement => switch_cases.Arm.init(sel.body, .void_value, sel.index),
+            .expression => try sel.valueArm(s.file.program.zir, i, targets, .return_expression),
+            .enumeration => |e| try sel.valueArm(s.file.program.zir, i, targets, e.mode),
+        };
         if (sel.tag_capture) {
             if (mode == .expression) return error.UnsupportedExpression;
             sw.tag_capture = (block.tag_capture_placeholder.unwrap() orelse i).toRef();
@@ -81753,11 +81764,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 const block = p.zir.getSwitchBlock(i);
                 const operand = try s.infer(block.main_operand, depth + 1, null);
                 if (operand == .tagged_field) return s.returnTaggedSwitch(i, operand, result, node, depth, null);
+                const mode: switch_cases.Mode = if (result == .error_void or result == .plain_void) .return_void else .return_expression;
                 if (operand == .union_slot and switch_cases.hasCapture(block)) {
-                    const key, const sw, const captured = try s.unionSwitch(i, operand.union_slot, depth);
+                    const key, const sw, const captured = try s.unionSwitch(i, operand.union_slot, depth, mode);
                     return s.returnSwitch(i, key, sw, result, node, depth, null, captured);
                 }
-                const key, const sw = try s.typedSwitch(i, depth, if (result == .error_void or result == .plain_void) .return_void else .return_expression, operand);
+                const key, const sw = try s.typedSwitch(i, depth, mode, operand);
                 return s.returnSwitch(i, key, sw, result, node, depth, null, null);
             }
             // A returned switch arm can carry the enclosing switch's node.
@@ -86723,7 +86735,7 @@ fn armScope(s: *Sema, parent: *const Program.Enclosing, decl: ?Program.Decl, own
     factory.* = .init(parent.factory.?.origin, owner, &.{}, &.{});
     factory.parent = parent.factory;
     factory.selected = true;
-    const scope = try s.arena.create(Program.Enclosing);
+    const scope = try s.symbols.create(Program.Enclosing);
     const prefix = if (decl) |d| try parent.memberSymbol(s.symbols, p.zir.nullTerminatedString(d.name)) else parent.prefix;
     scope.* = .{ .source = parent.source, .prefix = prefix, .owner = owner, .parent = parent.owner, .factory = factory, .factory_parent = parent, .factory_file = parent.factory_file };
     return scope;
@@ -97196,12 +97208,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 },
                 else => return error.UnsupportedSignature,
             };
-            // A method on an uncaptured union specialization can be queued
-            // after this unit. Its record points back to this exact factory.
-            const borrowed = borrowsScope(&returned);
-            const f = try (if (borrowed) s.arena else s.symbols).create(Program.Factory);
+            // Even an inline-only factory can be a field of a queued method's
+            // receiver. Its record points back to this exact specialization.
+            const f = try s.symbols.create(Program.Factory);
             f.* = returned;
-            if (!borrowed) f.args = try s.symbols.dupe(Program.Argument, instance);
+            f.args = try s.symbols.dupe(Program.Argument, instance);
             f.scope = .checked;
             const prefix = try s.arena.print(":name:{s}:{d}", .{ s.caller.symbol, @backingInt(i) });
             e.* = .{ .source = decl.source(), .prefix = prefix, .owner = f.owner, .factory = f, .factory_file = decl.file };
@@ -110859,14 +110870,14 @@ const UnionExpression = struct {
     }
 };
 
-fn unionSwitch(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32) !struct { Operand, switch_cases.Switch, UnionExpression } {
+fn unionSwitch(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32, mode: switch_cases.Mode) !struct { Operand, switch_cases.Switch, UnionExpression } {
     const zir = s.file.program.zir;
     const block = zir.getSwitchBlock(owner);
     const tag = try slot.ty.switchTag(s, owner);
     const labels: SwitchLabels = .{ .sema = s, .owner = owner, .ty = .{ .enumeration = tag } };
     const arms = try switch_cases.unionArms(s.arena, zir, block, &slot.ty.fields, labelLimit(&zir, owner, depth), labels);
     for (arms) |arm| if (arm.selection.capture == .by_ref) return error.UnsupportedExpression;
-    const sw = try s.unionCases(owner, arms, .{ .enumeration = tag });
+    const sw = try s.unionCases(owner, arms, .{ .enumeration = .{ .tag = tag, .mode = mode } });
     const key = try s.enumValue(owner, tag, .{ .union_slot = slot });
     return .{ .typed(tag.tag, key.enum_value.ref), sw, .{ .source = .{ .slot = slot }, .fields = &slot.ty.fields, .arms = arms } };
 }
@@ -110896,7 +110907,7 @@ fn unionExpression(s: *Sema, owner: Inst.Index, operand: Local, depth: u32, cont
             .borrows_local = field.borrows_local,
         };
     };
-    const key, var sw, var captured = try s.unionSwitch(owner, slot, depth);
+    const key, var sw, var captured = try s.unionSwitch(owner, slot, depth, .return_expression);
     if (operand == .tagged_field) captured.input_snapshot = operand.tagged_field.input_snapshot;
     try s.switchReturns(owner, key, &sw, depth, captured);
     return s.switchArms(key, sw, depth, context, captured);

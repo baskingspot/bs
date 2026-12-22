@@ -8,6 +8,37 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returning a void union switch runs captured effects and propagates errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u8, b: u8 };
+        \\const Choice = union(enum) { one: u8, two: Pair, other: Pair };
+        \\fn add(n: *u8, v: u8) error{Bad}!void {
+        \\    if (v == 0) return error.Bad;
+        \\    n.* += v;
+        \\}
+        \\fn apply(n: *u8, c: Choice) error{Bad}!void {
+        \\    var copy = c;
+        \\    _ = &copy;
+        \\    return switch (copy) {
+        \\        .one => |v| try add(n, v),
+        \\        .two, .other => |p| {
+        \\            try add(n, p.a);
+        \\            try add(n, p.b);
+        \\        },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    apply(&n, .{ .one = 2 }) catch return 1;
+        \\    apply(&n, .{ .two = .{ .a = 7, .b = 13 } }) catch return 2;
+        \\    apply(&n, .{ .other = .{ .a = 20, .b = 0 } }) catch return n;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "a switch joins a record slice and a local written on one edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
