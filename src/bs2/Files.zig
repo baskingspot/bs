@@ -234,6 +234,14 @@ pub fn addErrorCodes(codes: *error_flow.Codes, arena: Allocator, file: *const Fi
         switch (tag) {
             .error_value, .ret_err_value => try codes.add(arena, p.data(i).str_tok.get(p.zir)),
             .error_set_decl => for ((try Program.ErrorSet.literal(p, i)).members) |name| try codes.add(arena, name),
+            .switch_block, .switch_block_ref, .switch_block_err_union => {
+                // A switch label can be the only occurrence of an error.
+                // ZIR embeds it in the prong instead of emitting error_value.
+                var cases = p.zir.getSwitchBlock(i).iterateCases();
+                while (cases.next()) |case| for (case.item_infos) |item| {
+                    if (item.kind == .error_value) try codes.add(arena, p.zir.nullTerminatedString(item.unwrap().error_value));
+                };
+            },
             inline .field_ptr_load, .field_ptr_named_load => |kind| {
                 // anyerror.X and @field(anyerror, "X") can introduce
                 // a name without a corresponding error set declaration.

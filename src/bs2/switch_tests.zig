@@ -1861,22 +1861,29 @@ test "an imported union payload stores the current value of a mutable pointer" {
     const root =
         \\const Item = @import("tree.zig").Item;
         \\const Kind = @import("tree.zig").Kind;
-        \\fn read(k: Kind) u8 { return k.link.object.n; }
-        \\fn make(a: *Item, b: *Item) u8 {
+        \\inline fn read(k: Kind) u8 {
+        \\    var item: Item = undefined;
+        \\    item = .{ .n = 0, .kind = k };
+        \\    if (item.kind.link.key.n != 1) return 3;
+        \\    return item.kind.link.object.n;
+        \\}
+        \\fn key(p: *Item) anyerror!*Item { return p; }
+        \\fn make(a: *Item, b: *Item) !u8 {
         \\    var left = a;
         \\    left = b;
-        \\    return read(.{ .link = .{ .object = left, .token = .{ .text = "ok" } } });
+        \\    const k = try key(a);
+        \\    return read(.{ .link = .{ .object = left, .key = k, .token = .{ .text = "ok" } } });
         \\}
         \\export fn start() u8 {
         \\    var a: Item = .{ .n = 1 };
         \\    var b: Item = .{ .n = 43 };
-        \\    return make(&a, &b);
+        \\    return make(&a, &b) catch 2;
         \\}
     ;
     const tree =
         \\const Token = @import("token.zig").Token;
         \\pub const Item = struct { n: u8, kind: Kind = .other };
-        \\pub const Kind = union(enum) { link: struct { object: *Item, token: Token }, other };
+        \\pub const Kind = union(enum) { link: struct { object: *Item, key: *Item, token: Token }, other };
     ;
     try tests.checkFiles(&s, &.{
         .{ .path = "root.zig", .bytes = root },

@@ -10158,7 +10158,10 @@ fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.
     var codes: ErrorNames = .empty;
     const saved = s.error_names;
     defer s.error_names = saved;
-    if (result == .error_single and result.errors() == null and saved == null) s.error_names = &codes;
+    if (result == .error_single and result.errors() == null and saved == null) {
+        codes.identity_slot = try s.add(try s.constant(0, usize_type));
+        s.error_names = &codes;
+    }
     var input = s.lowerBody(statements, body, result) catch |err| return switch (err) {
         error.UnsupportedTest => error.UnsupportedBody,
         else => err,
@@ -11775,7 +11778,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 }
                 const validation = if (store) |bin| blk: {
                     if (bin.lhs != ret.operand) return unsupported;
-                    if (bin.rhs == .null_value and wrappedAggregate(result)) {
+                    if (bin.rhs == .null_value and (result == .optional_record or wrappedAggregate(result))) {
                         if (components.values.count() != 0) return unsupported;
                         try s.returnExpr(bin.rhs, result, node, depth + 1);
                         return true;
@@ -37088,6 +37091,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (value != .sequence) return error.TypeMismatch;
                 if (value.sequence.array_ptr) {
                     _ = try value.sequence.arrayInfo(s);
+                } else if (flags.const_cast and !value.sequence.array and value.sequence.elem == .record) {
+                    _ = try value.sequence.sliceType(s);
                 } else {
                     _ = try value.sequence.sliceInfo(s);
                 }
@@ -56213,7 +56218,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
             }
             const src = u.payload.record;
             const member = try s.variantType(tagged, u.active);
-            if (member != .record or src.ty.inst != member.record.inst or !src.ty.same(member.record)) return error.TypeMismatch;
+            if (member != .record or !src.ty.sameType(member.record)) return error.TypeMismatch;
             if (src.borrows_local and !tagged.has_slice) return error.UnsupportedUnionType;
             try s.clearVariant(slot.ptr, 0, tagged.layout);
             try s.copyRecordFields(try s.fieldPtr(slot.ptr, slot.storage.payload_offset), src);
@@ -57173,7 +57178,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     } else if (p.tag(initializer) == .field_ptr_load or p.tag(initializer) == .field_ptr) blk: {
                         const ty = try s.factoryFieldPointer(record, member_index, .layout);
                         break :blk try s.borrowedAddress(try s.infer(init_field.operand, depth + 1, null), ty.elem, ty.writable, null);
-                    } else if (p.tag(initializer) == .param or p.tag(initializer) == .load) blk: {
+                    } else if (p.tag(initializer) == .param or p.tag(initializer) == .load or p.tag(initializer) == .@"try") blk: {
                         const query: LayoutQuery = .{ .sema = s, .file = s.files.by_path.get(record.file).? };
                         const link = try pointer.decode(&query.file.program.zir, info.raw.ty) orelse return error.UnsupportedBody;
                         if (link.passing != .writable and link.passing != .read_only) return error.UnsupportedBody;
@@ -75172,10 +75177,14 @@ fn savedWithErrorNames(s: *Sema, i: Inst.Index) !struct { Emitted, *ErrorNames }
 }
 
 fn callWithErrorNames(s: *Sema, i: Inst.Index, depth: u32) !struct { Emitted, *ErrorNames } {
+    return s.capturedCall(i, depth, false);
+}
+
+fn capturedCall(s: *Sema, i: Inst.Index, depth: u32, identity: bool) !struct { Emitted, *ErrorNames } {
     if (!error_flow.isCall(s.file.program.tag(i))) return error.UnsupportedBody;
     const codes = try s.arena.create(ErrorNames);
     codes.* = .empty;
-    const returned = try s.callResult(i, depth + 1, .{ .names = codes });
+    const returned = try s.callResult(i, depth + 1, .{ .names = codes, .infer_identity = identity });
     if (returned != .emitted or !returned.emitted.ty.fallible()) return error.TypeMismatch;
     return .{ returned.emitted, codes };
 }
@@ -76102,7 +76111,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
     }
     const call, const codes = switch (unwrap.source) {
         .stored, .expression => try s.savedWithErrorNames(unwrap.operand),
-        .call, .chain => try s.callWithErrorNames(unwrap.operand, depth),
+        .call, .chain => try s.capturedCall(unwrap.operand, depth, true),
     };
     if (is_statement) try s.requireVoidPayload(node, call.ty);
     const status = try s.errorStatus(call);
@@ -76120,7 +76129,11 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             s.exit_defers = outer;
             s.error_defers = errors;
         };
-        try s.locals.put(s.arena, body[0].toRef(), try s.capturedFailure(codes, status));
+        const failure: Local = if (call.identity_in_slot)
+            .{ .error_identity = try s.loadRecordBits(call.result_ptr.?, .qword) }
+        else
+            try s.capturedFailure(codes, status);
+        try s.locals.put(s.arena, body[0].toRef(), failure);
         // A value break supplies a peer of the payload. A handler whose
         // statements all exit can still end with a synthetic void break.
         if (use == .binding and valueTarget(p, body) == @backingInt(block) and returnOperand(p, try p.result(body)) != .void_value) {
@@ -76198,7 +76211,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             const locals = s.locals;
             s.locals = try locals.clone(s.arena);
             defer s.restoreLocals(locals);
-            try s.bindConst(failed[0].toRef(), .{ .captured_error = .{ .names = codes, .ref = status } });
+            try s.bindConst(failed[0].toRef(), failure);
             if (try s.catchArm(handler, edge, failed[1..], result, depth, false)) return true;
         } else if (label != null and valueTarget(p, body) == @backingInt(label.?.target)) {
             const handler = p.tree.nodeData(node).node_and_node[1];
@@ -100226,9 +100239,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // Keep the runtime call and status test. Only the outer capture needs
     // the completed frame's names to translate that status.
     const ranked = spec == null and rankedFrame(sig.result, decl);
-    const forward_identity = ordinary and !inline_only and spec == null and expansion != null and !expansion.?.inferred_error_set and
-        sig.result == .error_single and sig.result.errors() == null and call_context.dest == null and codes != null and
-        codes == s.error_names and codes.?.identity_slot != null and (call_context.propagate or call_context.forward_error);
+    const open_pointer = ordinary and !inline_only and spec == null and expansion != null and !expansion.?.inferred_error_set and
+        sig.result == .error_single and sig.result.errors() == null and call_context.dest == null and codes != null;
+    if (open_pointer and call_context.infer_identity) {
+        codes.?.open = true;
+        expansion = null;
+    }
+    const forward_identity = open_pointer and codes == s.error_names and codes.?.identity_slot != null and (call_context.propagate or call_context.forward_error);
     if (forward_identity) expansion = null;
     const propagated_void = receiver != null and sig.result == .error_void and call_context.propagate and codes != null and !forward_error and
         s.query_depth == 0 and sig.count > 1;
@@ -103650,6 +103667,8 @@ fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writab
     if ((src == .union_storage or src == .optional_tagged or src == .optional_record or src == .packed_record or src == .error_record or src == .record_row or src == .prototype) and (!writable or mutable) and src.same(elem)) return;
     // Only a read-only outer view can weaken child alignment, add const or drop a sentinel:
     // a store through a writable view must preserve the original slot type.
+    if (!writable and src == .named_address and elem == .named_address and src.named_address.writable and !elem.named_address.writable and
+        src.named_address.identity == elem.named_address.identity) return;
     if (!writable and src == .slice and elem == .slice and src.slice.optional == elem.slice.optional and (!elem.slice.writable or src.slice.writable) and
         (std.meta.eql(src.slice.child, elem.slice.child) or (src.slice.child == .record and elem.slice.child == .record and src.slice.child.record.sameType(elem.slice.child.record))) and
         (elem.slice.sentinel == null or src.slice.sentinel == elem.slice.sentinel))

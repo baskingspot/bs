@@ -7593,6 +7593,37 @@ test "recursive try preserves a record result and distinct inferred errors" {
     , "start", 42);
 }
 
+test "a recursive pointer catch can translate one error and rethrow another" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Box = struct { item: *const Item };
+        \\fn walk(p: *const Item, n: u8) anyerror!*const Item {
+        \\    if (n == 0) return p;
+        \\    if (n == 1) return error.Left;
+        \\    if (n == 2) return error.Right;
+        \\    const box = try step(p, n - 3);
+        \\    return box.item;
+        \\}
+        \\fn step(p: *const Item, n: u8) anyerror!Box {
+        \\    const item = walk(p, n) catch |e| {
+        \\        if (e == error.Left) return error.Recovered;
+        \\        return e;
+        \\    };
+        \\    return .{ .item = item };
+        \\}
+        \\fn read(p: *const Item, n: u8) u8 {
+        \\    const item = walk(p, n) catch |e| return if (e == error.Recovered) 1 else if (e == error.Right) 2 else 3;
+        \\    return item.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const p: Item = .{ .n = 22 };
+        \\    return read(&p, 6) + read(&p, 7) + 10 * read(&p, 8);
+        \\}
+    , "start", 43);
+}
+
 test "mutually recursive anyerror pointer frames keep both failures distinct" {
     var s = Session.init(gpa);
     defer s.deinit();

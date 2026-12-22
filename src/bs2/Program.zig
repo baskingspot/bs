@@ -641,7 +641,7 @@ pub fn optionalRecordPointer(p: *const Program, arena: Allocator, f: aggregate.F
         if (len == null) {
             const alias = try p.fieldBody(decl);
             const ref = try p.result(alias);
-            if (ref.toIndex()) |i_alias| if (p.tag(i_alias) == .field_ptr_load) {
+            if (ref.toIndex()) |i_alias| if (p.tag(i_alias) == .field_ptr_load or p.tag(i_alias) == .import) {
                 try Files.checkAlias(p, alias[0 .. alias.len - 1], ref);
                 if (container != .main_struct_inst and try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name) != null) return error.UnsupportedSignature;
                 break :blk .decl(name);
@@ -12912,8 +12912,16 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 3 and p.data(last).un_node.operand == body[0].toRef() and p.isTupleDecl(body[0]))
                 return .{ .optional_record = try resolver.tupleResult(body[0], null, &.{}, &.{}) };
-            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi)
-                if (try p.optionalFactoryPointer(decl, body, p.data(last).un_node.operand, resolver)) |ptr| return ptr;
+            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi) {
+                const child = p.data(last).un_node.operand;
+                if (try p.optionalFactoryPointer(decl, body, child, resolver)) |ptr| return ptr;
+                if (body.len >= 5 and child == body[body.len - 3].toRef()) {
+                    if (try pointer.decode(&p.zir, child)) |ptr| {
+                        if (try p.namedTableElement(body[0 .. body.len - 1], ptr, resolver)) |elem|
+                            return .{ .optional_slice = .{ .elem = elem, .passing = ptr.passing } };
+                    }
+                }
+            }
             const ty = try p.optionalResult(last, resolver, context);
             if (ty == .optional_single or ty == .optional_slice) {
                 var prefix = body[0 .. body.len - 2];

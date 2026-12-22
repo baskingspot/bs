@@ -19322,6 +19322,23 @@ test "taking a function address demands its body and rebinds by name after edits
     try testing.expectEqual(1, s.committed.?.units.count());
 }
 
+test "constCast of a record slice writes through to the original array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn edit(items: []const Item) void {
+        \\    const mutable: []Item = @constCast(items);
+        \\    mutable[1].n += 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]Item{ .{ .n = 9 }, .{ .n = 41 } };
+        \\    edit(&a);
+        \\    return a[1].n;
+        \\}
+    , "start", 43);
+}
+
 test "constCast preserves the slice before result coercion and aliases the original storage" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

@@ -399,6 +399,26 @@ test "assign an optional record containing a nullable opaque pointer" {
     , "start", 42);
 }
 
+test "an optional pointer field can refer to an imported file struct" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Lexer = @import("lexer.zig");
+        \\const Parser = struct { lexer: ?*Lexer = null };
+        \\fn read(p: *Parser) u8 {
+        \\    if (p.lexer == null) return 1;
+        \\    return p.lexer.?.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var l: Lexer = .{ .n = 42 };
+        \\    var p: Parser = .{ .lexer = &l };
+        \\    var q: Parser = .{};
+        \\    return read(&p) + read(&q);
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lexer.zig", .bytes = "n: u8," } }, "start", 43);
+}
+
 test "an optional output pointer can fill an optional imported record" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -603,6 +623,45 @@ test "optional union initialization preserves a boolean payload" {
         \\}
         \\export fn start() u8 { return if (check(true) and !check(false)) 42 else 1; }
     , "start", 42);
+}
+
+test "an optional slice of node pointers distinguishes empty from absent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { items: []*Node = &.{} };
+        \\fn get(node: *Node, present: bool) ?[]*Node {
+        \\    if (present) return node.items;
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    var node: Node = .{};
+        \\    if (get(&node, false) != null) return 1;
+        \\    const items: []const *const Node = get(&node, true) orelse &.{&node};
+        \\    return if (items.len == 0) 43 else 3;
+        \\}
+    , "start", 43);
+}
+
+test "a returned error switch constructs an optional record or returns null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b };
+        \\const Info = struct { kind: Kind, msg: []const u8 };
+        \\fn info(err: anyerror) ?Info {
+        \\    return switch (err) {
+        \\        error.Bad => .{ .kind = .a, .msg = "bad" },
+        \\        error.Other => .{ .kind = .b, .msg = "other" },
+        \\        else => null,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (info(error.Unknown) != null) return 1;
+        \\    const i = info(error.Bad) orelse return 2;
+        \\    return @intCast(40 + i.msg.len);
+        \\}
+    , "start", 43);
 }
 
 test "switch arm coerces null into an optional record field during initialization" {
