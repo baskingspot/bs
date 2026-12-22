@@ -461,7 +461,10 @@ const Frame = struct {
     fn reuseLoopSlots(f: *Frame, first: ir.Ref, refs: []const ir.Ref, start: usize, end: usize) void {
         next: for (refs, first..) |ref, dst| {
             if (ref < start or f.slots[ref] != 0) continue;
-            if (f.values[ref].kind != .binary and f.values[ref].kind != .call) continue;
+            switch (f.values[ref].kind) {
+                .binary, .call, .merge => {},
+                else => continue,
+            }
             if (std.mem.findScalar(ir.Ref, refs, @intCast(dst)) != null) continue;
             for (f.values[ref + 1 .. end]) |v| switch (v.kind) {
                 .constant => {},
@@ -557,11 +560,11 @@ const Frame = struct {
                                 break;
                             }
                         };
+                        if (v.width == .qword and f.local and counter == null) counter = i;
                         if (input.blocks[loop.entry].exit.enter.len > 1) {
                             try f.reserve(@intCast(i));
                             continue;
                         }
-                        if (v.width == .qword and f.local and counter == null) counter = i;
                     },
                     .alloc => |a| {
                         // Align full vector copies to RBP's 16-byte boundary.
@@ -757,11 +760,14 @@ const Frame = struct {
             }
             start = block.end;
         }
-        // A single loop parameter arrives in RAX and never shares its home
-        // with a backedge result. Use its eight bytes to preserve R12 instead.
+        // Preserve R12 in the parameter's old slot. A backedge result may
+        // already write directly to that slot, so move its home too.
         if (counter) |ref| if (!observes_registers and f.slots[ref] != 0) {
             f.saved_r12 = f.slots[ref];
-            f.slots[ref] = std.math.minInt(i32) + 12;
+            const loop = f.values[ref].kind.loop_param;
+            for (f.slots[ref..input.blocks[loop.back].end]) |*slot| {
+                if (slot.* == f.saved_r12) slot.* = std.math.minInt(i32) + 12;
+            }
         };
         if (input.trace == .owner) {
             f.size = std.mem.alignForward(u32, f.size, 8) + Trace.saved + 8;
@@ -3645,6 +3651,57 @@ test "loop updates reuse dead parameter slots but preserve later reads and paral
         try testing.expectEqual(later == 3, slots[2] == slots[4]);
         try testing.expectEqual(0, frame.size);
     }
+}
+
+test "a loop carrying two values merges either step directly into its register counter" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const Callee = struct {
+        fn step(i: u64) callconv(.c) u64 {
+            return i + 3;
+        }
+    };
+    // Advance by one on the first trip and by three thereafter.
+    const param: ir.Value = .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 5 } } };
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .constant = 1 } },
+            param,
+            param,
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 4, .rhs = 3 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 2, .len = 1 } } },
+            .{ .width = .qword, .kind = .{ .merge = .{ .branch = 2, .yes = 3, .no = 4 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 5, .rhs = 3 } } },
+        },
+        .arguments = &.{ 0, 2, 4, 8, 9 },
+        .blocks = &.{
+            .{ .end = 4, .exit = .{ .enter = .carry(1, 0, 2) } },
+            .{ .end = 6, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 4, .rhs = 1, .yes = 2, .no = 6 } } },
+            .{ .end = 6, .exit = .{ .branch = .{ .op = .eq, .signed = false, .lhs = 5, .rhs = 2, .yes = 3, .no = 4 } } },
+            .{ .end = 7, .exit = .{ .jump = .{ .target = 5, .value = 6 } } },
+            .{ .end = 8, .exit = .{ .jump = .{ .target = 5, .value = 7 } } },
+            .{ .end = 10, .exit = .{ .repeat = .carry(1, 3, 2) } },
+            .{ .end = 10, .exit = .{ .ret = 5 } },
+        },
+        .result = .qword,
+    };
+    try input.validate();
+    var slots: [10]i32 = undefined;
+    var frame: Frame = .{ .values = input.values, .slots = &slots };
+    try frame.plan(input);
+    try testing.expect(Frame.register(slots[4]) != null);
+    try testing.expectEqual(slots[4], slots[8]);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const page = try testWrapper(try emit(arena.allocator(), input), @intFromPtr(&Callee.step));
+    defer std.posix.munmap(page);
+    const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+    try testing.expectEqual(0, run(13, 13));
+    try testing.expectEqual(2, run(13, 15));
+    try testing.expectEqual(4, run(0xffff_fffe, 0x100000008));
 }
 
 test "native unaligned byte equality reduces every lane mask across a call" {
