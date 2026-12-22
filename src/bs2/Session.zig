@@ -2355,6 +2355,35 @@ pub fn wantsCandidates(s: *const Session) bool {
         !std.mem.eql(u8, q.work.values()[i].function.decl.file.path, import_path.process_start);
 }
 
+/// On a cold start only the imports of files already supplied can predict
+/// the next demand. Visit each file once. Paths borrow the current attempt.
+pub fn candidateImports(s: *const Session, cursor: *usize, paths: *std.array_hash_map.String(void), arena: Allocator, limit: usize) !void {
+    const files = &s.state.discovering.snapshot.files;
+    if (files.overlap != null or s.committed != null) return;
+    while (cursor.* < files.observed) : (cursor.* += 1) {
+        const file = files.by_path.values()[cursor.*];
+        // Startup reaches broad std namespaces for just one child. Predict
+        // siblings only after two later imports, ignoring back edges to std.
+        if (import_path.stdRelative(file.path) != null and file.imports.count() > 4) {
+            var live: usize = 0;
+            for (file.imports.values()) |dep| {
+                const index = files.by_path.getIndex(dep) orelse continue;
+                if (index <= cursor.* or index >= files.observed) continue;
+                live += 1;
+                if (live == 2) break;
+            } else continue;
+        }
+        for ([_][]const []const u8{ file.imports.values(), file.named.values() }) |imports| {
+            for (imports) |path| {
+                if (paths.count() == limit) return;
+                if (files.by_path.contains(path) or import_path.isZon(path)) continue;
+                if (import_path.stdRelative(path) == null and import_path.named(path) == null) continue;
+                try paths.put(arena, path, {});
+            }
+        }
+    }
+}
+
 /// Borrow a successfully supplied file until the next session operation.
 /// The final supply may already have moved the snapshot into building.
 pub fn suppliedSyntax(s: *const Session, path: []const u8) ?Syntax {

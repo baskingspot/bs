@@ -2087,7 +2087,7 @@ pub fn enqueue(files: *Files, arena: Allocator, path: []const u8) !void {
 /// actual demand order, including on a failed supply or cancellation.
 pub const Candidates = struct {
     pub const Item = struct { path: []const u8, input: Input };
-    items: [32]Item = undefined,
+    items: [128]Item = undefined,
     len: usize = 0,
     consumed: usize = 0,
 

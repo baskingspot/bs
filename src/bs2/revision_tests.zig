@@ -424,6 +424,29 @@ test "disk graph separates imported bodies, signatures, values and import bindin
     try testing.expectError(error.PrivateFunction, s.supplyAndGenerate("fn read(n: u16) u8 { return @intCast(n * 2); }"));
 }
 
+test "a broad namespace needs two supplied children, not its parent or the outstanding request" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", "start");
+    s.restoreDeclarations(&.{});
+    _ = try s.supplyAndGenerate("export fn start() u8 { return @import(\"std\").lib.n; }");
+    _ = try s.supplyAndGenerate("pub const lib = @import(\"lib.zig\");");
+    _ = try s.supplyAndGenerate(
+        \\const parent = @import("std.zig");
+        \\const unused = @import("unused.zig");
+        \\pub const n = @import("a.zig").x + @import("b.zig").x + @import("c.zig").x;
+    );
+    for ([_][]const u8{ "std:b.zig", "std:c.zig" }, 0..) |next, count| {
+        try testing.expectEqualStrings(next, (try s.supplyAndGenerate("pub const x = 1;")).?);
+        var cursor: usize = 0;
+        var paths: std.array_hash_map.String(void) = .empty;
+        defer paths.deinit(testing.allocator);
+        try s.candidateImports(&cursor, &paths, testing.allocator, 8);
+        try testing.expectEqual(count, paths.count());
+        if (count != 0) try testing.expect(paths.contains("std:unused.zig"));
+    }
+}
+
 test "application imports resume only for unavailable library inputs" {
     const inputs = [_]Session.Source{
         .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"std\").a + @import(\"std\").b; }" },

@@ -416,6 +416,8 @@ const Revision = struct {
         var slots: Session.SyntaxCache.Slots = .{};
         var prefetched_prefix = false;
         var batch: Session.Candidates = .{};
+        const cold_start = r.declarations.len == 0 and r.previous_inputs.len == 0;
+        var cold: ColdImports = .{};
         defer session.candidates = null;
         // Supply borrows raw bytes only for the call. Keep storage for the
         // next read, but don't pin a large embed through the whole revision.
@@ -443,10 +445,16 @@ const Revision = struct {
             // Allow one more bounded prediction before the library tail.
             if (candidates and r.previous_inputs.len != 0 and r.zig_lib_dir != null and (!prefix or !prefetched_prefix)) {
                 batch = .{};
-                r.syntax.?.prefetch(r, input, slots, if (prefix) batch.items.len else 8, &batch) catch {
+                r.syntax.?.prefetch(r, input, slots, if (prefix) 32 else 8, &batch) catch {
                     batch.len = 0;
                 };
                 if (prefix) prefetched_prefix = true else r.previous_inputs = &.{};
+                if (batch.len != 0) session.candidates = &batch;
+            }
+            if (candidates and prefix and cold_start and r.zig_lib_dir != null and r.syntax.?.maps.items.len == 0) {
+                cold.fill(r, session, &batch) catch {
+                    cold.remaining = 0;
+                };
                 if (batch.len != 0) session.candidates = &batch;
             }
             const before = batch.consumed;
@@ -472,7 +480,10 @@ const Revision = struct {
                 };
                 try r.watch(consumed);
                 r.hashSource(consumed, Session.sourceDigest(source));
-                _ = slots.take(item.path, source.len);
+                const entry = slots.take(item.path, source.len) orelse continue;
+                if (!cold_start) continue;
+                _ = next catch continue;
+                r.syntax.?.save(session, item.path, entry);
             }
             requested = try next;
         }
@@ -964,6 +975,32 @@ test {
     _ = stamp;
 }
 
+// Wait for a third application suspension before reading ahead. Only demanded files
+// are parsed, watched, hashed and assigned syntax slots, in that order.
+const ColdImports = struct {
+    skip: usize = 2,
+    cursor: usize = 0,
+    paths: std.array_hash_map.String(void) = .empty,
+    remaining: usize = 3 << 20,
+
+    fn fill(c: *ColdImports, r: *Revision, session: *Session, batch: *Session.Candidates) !void {
+        if (c.skip != 0) {
+            c.skip -= 1;
+            return;
+        }
+        if (c.remaining == 0 or c.paths.count() == batch.items.len) return;
+        const first = c.paths.count();
+        try session.candidateImports(&c.cursor, &c.paths, r.arena, batch.items.len);
+        for (c.paths.keys()[first..]) |name| {
+            const input = try r.path(name);
+            const bytes = try r.syntax.?.readCandidate(r.arena, input, &c.remaining, 128 << 10) orelse continue;
+            // Watch recording can outlive the attempt on a failed supply.
+            batch.items[batch.len] = .{ .path = try r.arena.dupe(u8, name), .input = .{ .bytes = bytes } };
+            batch.len += 1;
+        }
+    }
+};
+
 const SyntaxStore = struct {
     io: Io,
     arena: Allocator,
@@ -1022,25 +1059,30 @@ const SyntaxStore = struct {
         for (0..window) |_| {
             const input = (paths.next() orelse break)[1..];
             const name = try candidateName(r, prefix, input) orelse continue;
-            const stat = Dir.cwd().statFile(store.io, input, .{ .follow_symlinks = false }) catch continue;
-            if (stat.kind != .file or stat.size >= budget) continue;
-            const n: usize = @intCast(stat.size);
-            budget -= n + 1;
-            const buf = try r.arena.alloc(u8, n + 1);
-            const source = Dir.cwd().readFile(store.io, input, buf) catch continue;
-            if (source.len != n) continue;
-            buf[n] = 0;
+            const source = try store.readCandidate(r.arena, input, &budget, budget) orelse continue;
             const item = &batch.items[batch.len];
             item.path = name;
-            if (slots.take(name, n)) |slot| {
+            if (slots.take(name, source.len)) |slot| {
                 const path = try r.arena.print("{s}/bs2/syntax/{d}", .{ store.dir, slot.index });
                 const parsed = (store.read(path, source, slot.limit) catch null) orelse continue;
                 const syntax = try r.arena.create(Session.Syntax);
                 syntax.* = parsed;
                 item.input = .{ .syntax = syntax };
-            } else item.input = .{ .bytes = buf[0..n :0] };
+            } else item.input = .{ .bytes = source };
             batch.len += 1;
         }
+    }
+
+    fn readCandidate(store: *SyntaxStore, arena: Allocator, input: []const u8, budget: *usize, limit: usize) !?[:0]const u8 {
+        const stat = Dir.cwd().statFile(store.io, input, .{ .follow_symlinks = false }) catch return null;
+        if (stat.kind != .file or stat.size >= @min(budget.*, limit)) return null;
+        const n: usize = @intCast(stat.size);
+        budget.* -= n + 1;
+        const buf = try arena.alloc(u8, n + 1);
+        const source = Dir.cwd().readFile(store.io, input, buf) catch return null;
+        if (source.len != n) return null;
+        buf[n] = 0;
+        return buf[0..n :0];
     }
 
     fn read(store: *SyntaxStore, path: []const u8, bytes: []const u8, limit: usize) !?Session.Syntax {
@@ -1068,11 +1110,17 @@ const SyntaxStore = struct {
         if (store.read(path, bytes, slot.limit) catch null) |parsed| return session.supplySyntaxAndGenerate(&parsed);
 
         const next = try session.supplyAndGenerate(bytes);
-        const parsed = session.suppliedSyntax(name) orelse return next;
-        const data = (Session.SyntaxCache.encode(session.gpa, store.compiler, parsed, slot.limit) catch null) orelse return next;
-        defer session.gpa.free(data);
-        publish(store.io, path, &.{data}, .syntax, .Obj) catch return next;
+        store.save(session, name, slot);
         return next;
+    }
+
+    fn save(store: *SyntaxStore, session: *Session, name: []const u8, slot: Session.SyntaxCache.Slot) void {
+        const parsed = session.suppliedSyntax(name) orelse return;
+        var buf: [Dir.max_path_bytes]u8 = undefined;
+        const path = std.mem.print(&buf, "{s}/bs2/syntax/{d}", .{ store.dir, slot.index }) catch return;
+        const data = (Session.SyntaxCache.encode(session.gpa, store.compiler, parsed, slot.limit) catch null) orelse return;
+        defer session.gpa.free(data);
+        publish(store.io, path, &.{data}, .syntax, .Obj) catch return;
     }
 };
 
@@ -1275,13 +1323,21 @@ test "a skipped syntax read still reserves its slot before a colliding reader" {
     var b: Session.SyntaxCache.Slots = .{};
     try testing.expectEqual(a.take("std:crypto.zig", padding.len), b.take("std:fmt.zig", padding.len));
     try tmp.dir.createDir(io, "std", .default_dir);
-    try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data = "pub const first = @import(\"crypto.zig\"); pub const second = @import(\"fmt.zig\");" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data =
+        \\pub const unused = @import("unused.zig");
+        \\pub const second = @import("fmt.zig");
+        \\pub const first = @import("crypto.zig");
+        \\pub const base = @import("base.zig");
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/base.zig", .data = "pub const n: u8 = 1;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/unused.zig", .data = "pub const broken = ;" });
+    const watches = try arena.print("\x01{s}\x00\x01{s}/std/std.zig\x00\x01{s}/std/base.zig\x00\x01{s}/std/crypto.zig\x00\x01{s}/std/fmt.zig", .{ root, dir, dir, dir, dir });
     try tmp.dir.writeFile(io, .{ .sub_path = "std/crypto.zig", .data = padding ++ "pub const x: u8 = 5;" });
     try tmp.dir.writeFile(io, .{ .sub_path = "std/fmt.zig", .data = padding ++ "pub const n: u8 = 2;" });
     const body =
         \\const lib = @import("std");
         \\fn read() u8 { return label[0] + lib.second.n; }
-        \\export fn start() u8 { return lib.first.x + lib.second.n + read(); }
+        \\export fn start() u8 { return lib.base.n + lib.first.x + lib.second.n + read(); }
     ;
     var declarations: []const u8 = &.{};
     for ([_][]const u8{ "const label = \"!\";\n" ++ body, "const label = \"#\";\n" ++ body }, 0..) |source, i| {
@@ -1295,6 +1351,9 @@ test "a skipped syntax read still reserves its slot before a colliding reader" {
         revision.input_hash = .{};
         revision.declarations = declarations;
         try revision.analyze(host, &session, command);
+        // A cold prediction must not reserve the colliding slot or watch
+        // the broken file just because both imports precede the first use.
+        try testing.expectEqualStrings(watches, revision.inputs.items);
         const image = try revision.emit(&session);
         defer testing.allocator.free(image);
         declarations = revision.declarations;
