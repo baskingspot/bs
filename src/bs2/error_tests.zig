@@ -9,6 +9,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a type switch builds an error union return type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Result(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) {
+        \\        .error_union => T,
+        \\        else => error{Bad}!T,
+        \\    };
+        \\}
+        \\fn wrap(comptime T: type, x: u8) Result(T) {
+        \\    if (x == 0) return error.Bad;
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    if (wrap(u8, 0)) |_| return 1 else |err| if (err != error.Bad) return 2;
+        \\    return wrap(u8, 42) catch return 3;
+        \\}
+    , "start", 42);
+}
+
 test "zipped error array captures compare by name across distinct sets" {
     var s = Session.init(gpa);
     defer s.deinit();

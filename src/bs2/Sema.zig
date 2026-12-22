@@ -28000,6 +28000,7 @@ pub const NamedParams = struct {
     fn typeCallResult(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, result: CallResult) !Program.Result {
         if (result == .error_union_type) {
             const eu = result.error_union_type;
+            if (eu.payload.* == .type_value or eu.payload.* == .record_type) return explicitUnionResult(eu);
             if (eu.set != .explicit) return error.UnsupportedSignature;
             const errors = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature;
             if (eu.payload.* == .optional_tagged_type) {
@@ -28012,7 +28013,6 @@ pub const NamedParams = struct {
             }
             const record = switch (eu.payload.*) {
                 .struct_type => |fields| try params.runtimeStruct(fields),
-                .record_type => |ty| ty.record,
                 .optional_record_type => |r| return .{ .error_record = .{ .payload = r, .errors = errors, .wrapper = .optional } },
                 else => return error.UnsupportedSignature,
             };
@@ -79947,6 +79947,24 @@ fn closedSet(set: error_sets.Set) ?Program.ErrorSet {
     return .{ .members = set.members orelse return null, .owners = &.{} };
 }
 
+fn explicitUnionResult(eu: ErrorUnionType) !Program.Result {
+    if (eu.set != .explicit) return error.UnsupportedSignature;
+    const errors = closedSet(eu.set.explicit);
+    if (eu.payload.* == .record_type) return .{ .error_record = .{
+        .payload = eu.payload.record_type.record,
+        .errors = errors orelse return error.UnsupportedSignature,
+    } };
+    if (eu.payload.* != .type_value) return error.UnsupportedSignature;
+    const ty = eu.payload.type_value;
+    if (ty.is(.void_type)) return .{ .error_void = errors orelse return error.UnsupportedSignature };
+    if (ty == .pointer and ty.pointer.size == .slice) return .{ .error_slice = .{
+        .payload = Program.Result.fromSlice(ty.pointer).slice,
+        .errors = errors,
+    } };
+    if (ty.wordPair() orelse ty.indirectInt()) |int| return .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = errors } };
+    return Program.Result.errorScalar(try ty.scalar(), errors);
+}
+
 // Zero is null in both private representations. Closed sets use spelling
 // ranks; anyerror uses the same symbol addresses as bare anyerror arguments.
 fn optionalErrorWord(s: *Sema, dest: ?Program.ErrorSet, value: Local) !ir.Ref {
@@ -96049,21 +96067,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const ty = try s.arena.create(Program.Result);
                 ty.* = switch (binding) {
                     .error_set => |set| .{ .bare_error = closedSet(set) },
-                    .error_union_type => |eu| blk: {
-                        if (eu.set != .explicit) return error.UnsupportedSignature;
-                        if (eu.payload.* == .record_type) break :blk .{ .error_record = .{
-                            .payload = eu.payload.record_type.record,
-                            .errors = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature,
-                        } };
-                        if (eu.payload.* != .type_value) return error.UnsupportedSignature;
-                        if (eu.payload.type_value.is(.void_type)) break :blk .{ .error_void = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature };
-                        if (eu.payload.type_value == .pointer and eu.payload.type_value.pointer.size == .slice) break :blk .{ .error_slice = .{
-                            .payload = Program.Result.fromSlice(eu.payload.type_value.pointer).slice,
-                            .errors = closedSet(eu.set.explicit),
-                        } };
-                        if (eu.payload.type_value.wordPair() orelse eu.payload.type_value.indirectInt()) |int| break :blk .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = closedSet(eu.set.explicit) } };
-                        break :blk try Program.Result.errorScalar(try eu.payload.type_value.scalar(), closedSet(eu.set.explicit));
-                    },
+                    .error_union_type => |eu| try explicitUnionResult(eu),
                     else => return error.UnsupportedSignature,
                 };
                 if (ty.* == .error_wide or ty.* == .error_slice or (ty.* == .error_scalar and ty.indirectLayout() != null)) {
