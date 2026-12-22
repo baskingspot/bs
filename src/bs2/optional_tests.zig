@@ -25,6 +25,25 @@ test "optional slice alias of tagged unions defaults to null in a returned recor
     , "start", 42);
 }
 
+test "successive discarded orelse breaks join the enclosing block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn both(a: ?u8, b: ?u8) bool {
+        \\    const ok = blk: {
+        \\        _ = a orelse break :blk false;
+        \\        _ = b orelse break :blk false;
+        \\        break :blk true;
+        \\    };
+        \\    return ok;
+        \\}
+        \\export fn start() u8 {
+        \\    if (both(null, 1) or both(1, null)) return 1;
+        \\    return if (both(1, 2)) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "optional union initialization preserves a boolean payload" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -36,6 +55,28 @@ test "optional union initialization preserves a boolean payload" {
         \\    return row.opt.?.flag;
         \\}
         \\export fn start() u8 { return if (check(true) and !check(false)) 42 else 1; }
+    , "start", 42);
+}
+
+test "switch arm coerces null into an optional record field during initialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const State = struct {
+        \\    item: switch (@import("builtin").os.tag) { .wasi => void, else => ?Item },
+        \\    x: u8,
+        \\};
+        \\fn init() State {
+        \\    return .{ .item = switch (@import("builtin").os.tag) {
+        \\        .wasi => unreachable,
+        \\        else => null,
+        \\    }, .x = 42 };
+        \\}
+        \\export fn start() u8 {
+        \\    const state = init();
+        \\    return if (state.item == null) state.x else 1;
+        \\}
     , "start", 42);
 }
 

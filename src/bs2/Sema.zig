@@ -11076,10 +11076,21 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const edge = try s.conditionBranch(inst, cond.condition, depth);
                     // A discarded payload can still choose between two values
                     // of the enclosing label. Evaluate the tail only on success.
-                    if (s.value_block) |target| if (count + 1 == statements.len and fallbackTag(p.tree, node) == .@"break" and
+                    if (s.value_block) |target| if (fallbackTag(p.tree, node) == .@"break" and
                         valueTarget(p, cond.no) == @backingInt(target) and valueTarget(p, body) == @backingInt(target))
                     {
                         if (s.deferred.items.len != s.value_base) return unsupported;
+                        if (count + 1 < statements.len) {
+                            if (edge == .known and edge.known) {
+                                count += 1;
+                                continue;
+                            }
+                            const selected = try p.result(cond.no);
+                            if (edge == .runtime) s.invertBranch(edge.runtime);
+                            const value = if (edge == .known) try s.infer(selected, depth + 1, s.breakScalar()) else try s.breakFallback(edge.runtime, selected, null, statements[count + 1 ..], body[index + 1 ..], result, depth);
+                            try s.bindConst(target.toRef(), value);
+                            return true;
+                        }
                         const yes: ValueArm = .{ .ref = try p.result(body) };
                         const no: ValueArm = .{ .ref = try p.result(cond.no) };
                         const value = if (edge == .runtime)
@@ -36803,6 +36814,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 };
                 if (try s.resultField(ptr, 0)) |field| switch (field.ty) {
                     .tag => return s.enumValue(i, try s.fieldEnum(field.record, field.ty), try s.infer(cast.operand, depth + 1, null)),
+                    .optional_record => |child| return .{ .optional_record = try s.optionalRecordValue(child, cast.operand, null) },
+                    .optional_storage => if (s.contextual_record) |ctx| {
+                        if (ptr == ctx.target) return .{ .optional_record = try s.optionalRecordValue(ctx.ty, cast.operand, null) };
+                    },
                     .many => |many| return s.manyArgument(cast.operand, many, depth + 1),
                     .record_many => |many| {
                         const elem = try s.fieldRecord(field.record, many.target, .value);
@@ -55175,15 +55190,15 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             .optional_record => |child| {
                 if (try s.initOptionalRecordValue(try s.fieldPtr(ptr, offset + field.offset), child, init_field.operand, stores)) borrows_local = true;
             },
-            .tag => {
-                const ty = try s.fieldEnum(record, field.ty);
+            .tag, .optional_tag => {
+                const ty = try s.fieldEnum(record, if (field.ty == .optional_tag) .{ .tag = field.ty.optional_tag } else field.ty);
                 // AstGen points each conditional arm at the same field type.
                 const previous = s.contextual_enum;
                 defer s.contextual_enum = previous;
                 if (init_field.result_location != .none) s.contextual_enum = .{ .target = init_field.result_location, .ty = ty };
-                try s.storeTag(ptr, offset + field.offset, ty, init_field.operand, depth);
+                try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth);
             },
-            .scalar, .wide, .extended, .optional, .optional_many, .bare_error, .optional_error, .anyerror_value, .optional_anyerror, .empty_error_record, .error_union, .optional_storage, .optional_tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
+            .scalar, .wide, .extended, .optional, .optional_many, .bare_error, .optional_error, .anyerror_value, .optional_anyerror, .empty_error_record, .error_union, .optional_storage, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .vector => |v| try s.initVectorAt(ptr, offset + field.offset, v, init_field.operand, stores, depth),
             .array => |a| if (init_field.operand != .undef) {
                 if (a.elem == .address) return error.UnsupportedBody;

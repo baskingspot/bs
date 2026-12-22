@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an optional enum field supplies the context for a tagged union switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Level = enum(u8) { info = 13, err = 29 };
+        \\const Item = struct { tag: union(enum) { first, second: u8 } };
+        \\const Report = struct { level: ?Level = null };
+        \\fn write(out: *Report, item: Item) void {
+        \\    out.* = .{ .level = switch (item.tag) { .first => .info, else => .err } };
+        \\}
+        \\export fn start() u8 {
+        \\    var out: Report = .{};
+        \\    write(&out, .{.tag=.first});
+        \\    if (out.level != .info) return 1;
+        \\    write(&out, .{.tag=.{.second=5}});
+        \\    return if (out.level == .err) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "optional enum fallback breaks with a literal or returns from the function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
