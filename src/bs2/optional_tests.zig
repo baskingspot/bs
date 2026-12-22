@@ -734,6 +734,30 @@ test "optional union initialization preserves a boolean payload" {
     , "start", 42);
 }
 
+test "a factory wraps a nullable record pointer in a distinct outer optional" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { x: u8 };
+        \\fn Box(comptime T: type) type { return struct {
+        \\    fn get(v: T, yes: bool) ?T { if (!yes) return null; return v; }
+        \\}; }
+        \\export fn start() u8 {
+        \\    const B = Box(?*Item);
+    ;
+    const tail =
+        \\ n = Item{ .x = 43 };
+        \\    if (B.get(&n, false) != null) return 1;
+        \\    const empty = B.get(null, true) orelse return 2;
+        \\    if (empty != null) return 3;
+        \\    const some = B.get(&n, true) orelse return 4;
+        \\    return some.?.x;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "var" ++ tail, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
+}
+
 test "an optional slice of node pointers distinguishes empty from absent" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -12388,8 +12388,13 @@ fn capturedOptionalResult(arg: Argument, resolver: anytype) !?Result {
     }
     if (arg == .type_arg and arg.type_arg == .single_pointer) {
         const ptr = arg.type_arg.single_pointer;
-        if (ptr.child != .scalar or ptr.optional or ptr.allow_zero or ptr.is_volatile) return null;
-        return .{ .optional_single = .{ .child = .{ .scalar = ptr.child.scalar }, .passing = .forSingle(ptr.writable, false), .alignment = ptr.alignment, .nested = false } };
+        if (ptr.allow_zero or ptr.is_volatile) return null;
+        const child: Element = switch (ptr.child) {
+            .scalar => |scalar| .{ .scalar = scalar },
+            .declared => |d| if (@TypeOf(resolver) != @TypeOf(null)) try resolver.capturedPointee(d) else return null,
+            else => return null,
+        };
+        return .{ .optional_single = .{ .child = child, .passing = .forSingle(ptr.writable, false), .alignment = ptr.alignment, .nested = ptr.optional } };
     }
     if (@TypeOf(resolver) == @TypeOf(null)) return null;
     if (arg == .inline_enum) {
@@ -13967,6 +13972,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             } else if (arg == .type_arg and arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .declared) {
                 if (@TypeOf(resolver) == @TypeOf(null) or decl.linkage != .normal or c_abi) return error.UnsupportedSignature;
                 const ptr = arg.type_arg.single_pointer;
+                if (ptr.optional) sig.optional_pointers.set(index);
+                sig.alignments[index] = ptr.alignment;
                 sig.passing[index] = .forSingle(ptr.writable, false);
                 sig.setElement(index, try resolver.capturedPointee(ptr.child.declared));
             } else if (arg == .type_arg and arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .scalar) {
