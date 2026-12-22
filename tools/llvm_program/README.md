@@ -203,6 +203,15 @@ u32 bound. `unchecked` keeps a wide sum without overflow checks,
 `flags` adds no-wrap flags, and `proved` also narrows to u32. In the matcher,
 65,535 squared differences of at most 65,025 each fit.
 
+For dynamically indexed stack slots, `proved` tells LLVM that the base
+address has a clear sign bit on x86-64 Linux. After inlining, LLVM can
+combine that fact with an index range to prove that addition cannot wrap.
+This gives no bound on a caller-supplied pointer. Taking the integer address
+of every slot for this purpose would inhibit scalar replacement. For a
+constant Debug fill starting at a stack slot, `proved` also exposes the
+exact byte range with `llvm.memset.inline` if it fits the slot and is at
+most 512 bytes. Larger or unknown fills keep `rep stosb` to bound code size.
+
 In ordinary IR, `flags` and `proved` also recognize counters that start at
 zero and advance at most once per iteration of an unsigned `i < n` loop.
 Since the counter never exceeds `i`, adding one cannot overflow. LLVM can

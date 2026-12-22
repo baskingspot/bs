@@ -6,6 +6,7 @@ const cursor_window = @import("cursor_window");
 const paths = @import("import_path");
 const reduction = @import("reduction");
 const Writer = std.Io.Writer;
+const max_values = 8192;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -101,7 +102,7 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
         if (unit.aliases.items.len != 0 or unit.alignment != null) return error.UnsupportedSymbolAttributes;
         const f = job.input;
         if (f.naked != null) return error.UnsupportedNakedBody;
-        if (f.blocks.len > 1024 or f.values.len > 8192) return error.FunctionTooLarge;
+        if (f.blocks.len > 1024 or f.values.len > max_values) return error.FunctionTooLarge;
         if (!std.meta.eql(f.floats orelse ir.FloatAbi.empty, ir.FloatAbi.empty)) return error.UnsupportedFloatAbi;
         try f.validate();
         const targets = try arena.alloc(Binding, unit.relocations.len);
@@ -127,6 +128,10 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     if (count != functions.len) return error.MissingBody;
     try w.writeAll("target triple = \"x86_64-pc-linux-gnu\"\ndeclare void @llvm.trap()\n");
     try w.writeAll("declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64 immarg, i1 immarg)\n");
+    if (mode == .proved) {
+        try w.writeAll("declare void @llvm.assume(i1)\n");
+        try w.writeAll("declare void @llvm.memset.inline.p0.i64(ptr, i8, i64 immarg, i1 immarg)\n");
+    }
     // Preserve Session's literal identity and suffix sharing. Numbered
     // globals cannot collide with the quoted function symbols.
     for (data.values(), 0..) |cell, id| {
@@ -463,6 +468,14 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
         };
         if (loop) |l| if (try l.emitBounded(w, mode)) return;
     }
+    // Materializing a ptrtoint for an assumption can block scalar replacement.
+    // Restrict it to bases already needed by dynamic address checks.
+    var indexed: std.bit_set.Static(max_values) = .empty;
+    if (mode == .proved) for (f.values) |v| {
+        if (v.kind != .binary) continue;
+        const op = v.kind.binary;
+        if (op.pointer_check == .offset and f.values[op.rhs].kind != .constant) indexed.set(op.lhs);
+    };
     // Each IR allocation has a frame slot, even in a loop.
     for (f.values, 0..) |v, i| if (v.kind == .alloc) {
         const a = v.kind.alloc;
@@ -496,7 +509,16 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     try w.print("  %v{d} = phi i{d} ", .{ i, bits });
                     try phi(f, w, b, i - start, v.kind == .loop_param);
                 },
-                .alloc => try w.print("  %v{0d} = ptrtoint ptr %p{0d} to i64\n", .{i}),
+                .alloc => {
+                    try w.print("  %v{0d} = ptrtoint ptr %p{0d} to i64\n", .{i});
+                    // Linux x86-64 user stacks lie in the lower canonical half.
+                    // This says nothing about incoming pointers or index bounds.
+                    if (indexed.isSet(i)) try w.print(
+                        \\  %lowptr{0d} = icmp sge i64 %v{0d}, 0
+                        \\  call void @llvm.assume(i1 %lowptr{0d})
+                        \\
+                    , .{i});
+                },
                 .data => |slot| {
                     if (site != slot or site >= func.bindings.len or func.bindings[site] != .data) return error.MissingBinding;
                     const d = func.bindings[site].data;
@@ -541,7 +563,18 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     , .{ i, c.dst, c.bytes });
                 },
                 .poison => |p| {
-                    // The range may be a field inside a larger allocation.
+                    // Expose the exact write, including partial initializers. Bound
+                    // inline expansion to 32 vector widths and never require libc.
+                    const dst = f.values[p.dst].kind;
+                    const len = f.values[p.bytes].kind;
+                    if (mode == .proved and dst == .alloc and len == .constant and len.constant <= @min(512, dst.alloc.size)) {
+                        try w.print(
+                            \\  call void @llvm.memset.inline.p0.i64(ptr %p{0d}, i8 170, i64 {1d}, i1 false)
+                            \\  %v{2d} = add i64 0, %v{0d}
+                            \\
+                        , .{ p.dst, len.constant, i });
+                        continue;
+                    }
                     try w.print(
                         \\  call {{i64, i64}} asm sideeffect "rep stosb", "={{rdi}},={{rcx}},0,1,{{al}},~{{memory}}"(i64 %v{0d}, i64 %v{1d}, i8 170)
                         \\  %v{2d} = add i64 0, %v{0d}
@@ -757,6 +790,30 @@ test "two renamed reductions in one module" {
     var out = Writer.Allocating.init(a);
     try compile(a, "export fn left" ++ leaf ++ "export fn right" ++ leaf, .proved, &out.writer);
     try std.testing.expectEqual(2, std.mem.count(u8, out.written(), "%sum = phi i32"));
+}
+
+test "proved exposes only dynamically indexed stack bases and bounded poison ranges" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    inline for (.{ .proved, .checked }) |mode| {
+        var out = Writer.Allocating.init(a);
+        try compile(a,
+            \\const Cell = struct { a: usize };
+            \\const S = struct { cells: [64]Cell = undefined, tag: u8 = 7 };
+            \\export fn read(i:usize, p:[*]const u8) u8 {
+            \\    var s = S{};
+            \\    var big: [513]u8 = undefined;
+            \\    big[i] = p[i];
+            \\    s.cells[0].a = big[i];
+            \\    return @as(u8,@intCast(s.cells[0].a)) ^ s.tag;
+            \\}
+        , mode, &out.writer);
+        const n: usize = if (mode == .proved) 1 else 0;
+        try std.testing.expectEqual(n, std.mem.count(u8, out.written(), "call void @llvm.assume"));
+        try std.testing.expectEqual(n, std.mem.count(u8, out.written(), "i8 170, i64 512, i1 false"));
+        try std.testing.expectEqual(2 - n, std.mem.count(u8, out.written(), "rep stosb"));
+    }
 }
 
 test "only constant offsets inside the stack slot avoid checked addition" {
