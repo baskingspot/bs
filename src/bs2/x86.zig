@@ -93,7 +93,8 @@ fn loopLimit(input: ir.Function, header: usize) ?ir.Ref {
 fn localComparison(input: ir.Function, index: usize, frame: *const Frame) bool {
     if (!frame.local_only) return false;
     for (frame.slots[input.blocks[index - 1].end..input.blocks[index].end]) |slot| {
-        if (slot != 0 and Frame.register(slot) == null) return false;
+        // R10 and R11 are block-local here, callee-saved homes are not.
+        if (slot != 0 and (Frame.register(slot) orelse return false) != 10 and Frame.register(slot) != 11) return false;
     }
     return true;
 }
@@ -184,7 +185,12 @@ const Frame = struct {
     size: u32 = 0,
     trace_base: i32 = 0,
     limit_slot: i32 = 0,
-    saved_r12: i32 = 0,
+    // Interval ends and weighted accesses, empty in functions without loops.
+    homes: []Home = &.{},
+    loops: [16]Loop = undefined,
+    depth: usize = 0,
+    saved_base: i32 = 0,
+    saved: u16 = 0,
     relocations: usize = 0,
     args_intact: bool = true,
     variadic: ?sysv.Arguments = null,
@@ -202,6 +208,86 @@ const Frame = struct {
         owner: ?ir.Ref = null,
         until: usize = 0,
     };
+
+    // Blocks are in source order: control only moves backward through a
+    // loop's header. A home is therefore live from its definition to its
+    // last access, or to the end of any later loop containing an access.
+    const Home = struct {
+        end: u32 = 0,
+        weight: i32 = 0,
+        // A backedge result writing directly to its parameter's slot.
+        shares: ?ir.Ref = null,
+    };
+
+    const Loop = struct { start: u32, end: u32 };
+
+    // SysV callee-saved registers survive calls. R15 holds the error trace.
+    const preserved = [_]u4{ 12, 13, 14, 3 };
+
+    fn touch(f: *Frame, ref: ir.Ref) void {
+        if (f.homes.len == 0) return;
+        const home = &f.homes[ref];
+        home.weight +|= f.scale();
+        const end = for (f.loops[0..f.depth]) |loop| {
+            if (loop.start > ref) break loop.end;
+        } else @as(u32, @intCast(f.position));
+        home.end = @max(home.end, end);
+    }
+
+    fn scale(f: *const Frame) i32 {
+        return @as(i32, 1) << @intCast(@min(3 * f.depth, 18));
+    }
+
+    // Scalar SSE operands load straight from memory.
+    fn preferMemory(f: *Frame, ref: ir.Ref) void {
+        if (f.homes.len != 0) f.homes[ref].weight = std.math.minInt(i32) / 2;
+    }
+
+    // Linear scan over the spilled values that loops access. Of overlapping
+    // intervals the most often used per definition spanned win a register.
+    fn promote(f: *Frame, input: ir.Function, usable: []const u4) !void {
+        const Active = struct { ref: ?ir.Ref = null, end: i64 = -1, density: i64 = 0 };
+        var active: [preserved.len]Active = @splat(.{});
+        var stack: [preserved.len]i32 = undefined;
+        for (f.homes, f.values, 0..) |home, v, i| {
+            const slot = f.slots[i];
+            if (slot >= 0 or register(slot) != null or home.weight < 16 or home.shares != null) continue;
+            const first: usize = switch (v.kind) {
+                .loop_param => |loop| input.blocks[loop.entry].end,
+                // Several values reach a join already stored by either arm.
+                .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) @min(input.blocks[m.yes].end, input.blocks[m.no].end) else i,
+                .parameter => |index| if (f.incoming[index] == .gp) 0 else continue,
+                .binary, .unary, .shift, .bit_count, .overflow, .load, .copy, .widen, .widen_signed, .narrow, .narrow_signed, .nonnegative, .check_overflow, .check_exact, .data, .call, .int_from_float => i,
+                else => continue,
+            };
+            const span = @as(i64, home.end) - @as(i64, @intCast(first)) + 1;
+            const density = @divTrunc(@as(i64, home.weight) << 16, span);
+            var best: usize = 0;
+            for (active[0..usable.len], 0..) |a, j| {
+                if (a.end < first) {
+                    best = j;
+                    break;
+                }
+                if (a.density < active[best].density) best = j;
+            }
+            const a = &active[best];
+            if (a.end >= first) {
+                if (first != i or a.density >= density) continue;
+                f.slots[a.ref.?] = stack[best];
+            }
+            stack[best] = slot;
+            a.* = .{ .ref = @intCast(i), .end = home.end, .density = density };
+            f.slots[i] = std.math.minInt(i32) + @as(i32, usable[best]);
+        }
+        for (f.homes, f.slots) |home, *slot| {
+            if (home.shares) |param| slot.* = f.slots[param];
+            if (register(slot.*)) |reg| f.saved |= @as(u16, 1) << reg;
+        }
+        f.saved &= 1 << 3 | 1 << 12 | 1 << 13 | 1 << 14;
+        f.size = std.mem.alignForward(u32, f.size, 8) + 8 * @as(u32, @popCount(f.saved));
+        if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
+        f.saved_base = -@as(i32, @intCast(f.size));
+    }
 
     // Scalar leaves can keep whole-function homes in unused argument
     // registers and in R10 unless a shift or loop helper needs it.
@@ -252,6 +338,11 @@ const Frame = struct {
     }
 
     fn reserve(f: *Frame, ref: ir.Ref) !void {
+        f.touch(ref);
+        try f.allocate(ref);
+    }
+
+    fn allocate(f: *Frame, ref: ir.Ref) !void {
         if (f.slots[ref] != 0) {
             const reg = register(f.slots[ref]) orelse return;
             if (reg < f.first_temp) return;
@@ -286,6 +377,7 @@ const Frame = struct {
     }
 
     fn use(f: *Frame, ref: ir.Ref, arg: bool) !void {
+        f.touch(ref);
         switch (f.values[ref].kind) {
             .constant => return,
             .parameter => |index| if (!arg and f.args_intact) switch (f.incoming[index]) {
@@ -295,7 +387,7 @@ const Frame = struct {
             },
             else => if (!arg and f.rax == ref) return,
         }
-        try f.reserve(ref);
+        try f.allocate(ref);
     }
 
     // Store a backedge result directly over its old loop parameter when
@@ -314,6 +406,7 @@ const Frame = struct {
                 else => continue :next,
             };
             f.slots[ref] = f.slots[dst];
+            if (f.homes.len != 0) f.homes[ref].shares = @intCast(dst);
         }
     }
 
@@ -325,8 +418,9 @@ const Frame = struct {
         var outgoing: usize = 0;
         var incoming: sysv.Arguments = .empty;
         const floats_in = input.floats orelse ir.FloatAbi.empty;
-        var counter: ?usize = null;
         var observes_registers = false;
+        var usable: []const u4 = &preserved;
+        @memset(f.homes, .{});
         var start: usize = 0;
         for (input.blocks, 0..) |block, block_index| {
             const facts = IntegerFacts.forBlock(&input, block_index);
@@ -339,6 +433,7 @@ const Frame = struct {
                 if (f.slots[b.lhs] == 0 and f.values[b.lhs].kind == .call) f.rax = b.lhs;
             }
             f.temps = @splat(.{ .until = start });
+            while (f.depth != 0 and f.loops[f.depth - 1].end <= start) f.depth -= 1;
             for (f.values[start..block.end], start..) |v, i| {
                 f.position = i;
                 switch (v.kind) {
@@ -404,7 +499,7 @@ const Frame = struct {
                                 break;
                             }
                         };
-                        if (v.width == .qword and counter == null) counter = i;
+                        if (f.homes.len != 0) f.homes[i] = .{ .end = input.blocks[loop.back].end, .weight = f.scale() };
                         if (input.blocks[loop.entry].exit.enter.len > 1) {
                             try f.reserve(@intCast(i));
                             continue;
@@ -470,7 +565,7 @@ const Frame = struct {
                     },
                     inline .store, .atomic_store, .atomic_rmw, .cmpxchg => |s, tag| {
                         try f.use(s.value, false);
-                        if (tag != .store or f.rax != s.ptr) try f.reserve(s.ptr);
+                        if (tag != .store or f.rax != s.ptr) try f.reserve(s.ptr) else f.touch(s.ptr);
                         if (tag == .cmpxchg) try f.use(s.expected, true);
                     },
                     .bounds => |b| {
@@ -485,6 +580,7 @@ const Frame = struct {
                         continue;
                     },
                     .cpuid => |refs| {
+                        usable = preserved[0..3]; // CPUID writes RBX.
                         try f.use(refs[0], false);
                         try f.reserve(refs[1]);
                         for (0..4) |j| try f.reserve(@intCast(i + j));
@@ -582,6 +678,10 @@ const Frame = struct {
                         try f.use(if (vector) b.lhs.ref else b.lhs, false);
                         f.rax = null; // Loading lhs can overwrite a live rhs.
                         try f.use(if (vector) b.rhs.ref else b.rhs, false);
+                        if (!vector) {
+                            f.preferMemory(b.lhs);
+                            f.preferMemory(b.rhs);
+                        }
                         if (tag == .and_bytes) try f.reserve(b.dst);
                     },
                     .copy, .widen, .widen_signed, .nonnegative, .check_overflow, .check_exact, .float_cast => |ref| try f.use(ref, false),
@@ -615,6 +715,13 @@ const Frame = struct {
                     if (block.exit == .repeat and t.len > 1) f.reuseLoopSlots(input.blocks[t.target - 1].end, refs, start, block.end);
                     if (t.len > 1) f.rax = null;
                     for (refs) |ref| try f.use(ref, false);
+                    if (block.exit == .enter) {
+                        if (f.depth == f.loops.len) f.homes = &.{} else {
+                            const loop = f.values[block.end].kind.loop_param;
+                            f.loops[f.depth] = .{ .start = block.end, .end = input.blocks[loop.back].end };
+                            f.depth += 1;
+                        }
+                    }
                 },
                 .branch => |b| {
                     try f.use(b.lhs, false);
@@ -623,16 +730,7 @@ const Frame = struct {
             }
             start = block.end;
         }
-        // Even a leaf can exhaust its registers before reaching the loop.
-        // Preserve R12 in the spilled parameter's slot. A backedge result
-        // may already write directly to that slot, so move its home too.
-        if (counter) |ref| if (!observes_registers and f.slots[ref] != 0 and register(f.slots[ref]) == null) {
-            f.saved_r12 = f.slots[ref];
-            const loop = f.values[ref].kind.loop_param;
-            for (f.slots[ref..input.blocks[loop.back].end]) |*slot| {
-                if (slot.* == f.saved_r12) slot.* = std.math.minInt(i32) + 12;
-            }
-        };
+        if (f.homes.len != 0 and !observes_registers) try f.promote(input, usable);
         if (input.trace == .owner) {
             f.size = std.mem.alignForward(u32, f.size, 8) + Trace.saved + 8;
             if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
@@ -688,6 +786,15 @@ const Emitter = struct {
     fn explicit(e: *Emitter, op: ir.Naked.Op) !void {
         try e.bytes.ensureUnusedCapacity(e.arena, 15);
         e.bytes.items.len += try x86.naked.encode(e.bytes.unusedCapacitySlice()[0..15], op);
+    }
+
+    fn preserve(e: *Emitter, comptime op: std.meta.Tag(ir.Naked.Op)) !void {
+        var regs = e.frame.saved;
+        var slot = e.frame.saved_base;
+        while (regs != 0) : (regs &= regs - 1) {
+            try e.explicit(@unionInit(ir.Naked.Op, @tagName(op), .{ .reg = @as(u4, @intCast(@ctz(regs))), .address = .{ .base = 5, .displacement = slot } }));
+            slot += 8;
+        }
     }
 
     fn memory(e: *Emitter, inst: x86.memory.Instruction) !void {
@@ -1331,7 +1438,13 @@ const Emitter = struct {
         for (copies.schedule(first, refs, &buffer)) |step| switch (step) {
             .save => |i| try e.loadRcx(first + i),
             .copy => |dst| {
-                if (e.frame.slots[refs[dst]] == e.frame.slots[first + dst]) continue;
+                const to = e.frame.slots[first + dst];
+                const from = e.frame.slots[refs[dst]];
+                if (from == to) continue;
+                if (Frame.register(from)) |src| if (Frame.register(to)) |reg| {
+                    try e.move(first + dst, src, reg);
+                    continue;
+                };
                 try e.load(refs[dst]);
                 try e.store(first + dst);
             },
@@ -2120,6 +2233,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         .values = input.values,
         .slots = try arena.alloc(i32, input.values.len),
     } };
+    for (input.blocks) |block| if (block.exit == .enter) {
+        e.frame.homes = try arena.alloc(Frame.Home, input.values.len);
+        break;
+    };
     if (input.naked) |ops| {
         const offsets = try arena.alloc(usize, ops.len);
         var undefined_rip: ?usize = null;
@@ -2140,7 +2257,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     try e.put(.push_rbp);
     try e.put(.mov_rbp_rsp);
     if (e.frame.size != 0) try e.put(.{ .sub_rsp = e.frame.size });
-    if (e.frame.saved_r12 != 0) try e.explicit(.{ .storeq = .{ .reg = 12, .address = .{ .base = 5, .displacement = e.frame.saved_r12 } } });
+    try e.preserve(.storeq);
     {
         if (input.trace == .owner) {
             const base = e.frame.trace_base;
@@ -3113,7 +3230,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 if (input.result_extension) |sign| try e.extendAbi(input.result, sign == .signed);
                 if (input.floats) |abi| if (abi.result) try e.toXmm(input.result, .xmm0);
                 if (input.trace == .owner) try e.put(.{ .load_r15_rbp = e.frame.trace_base + Trace.saved });
-                if (e.frame.saved_r12 != 0) try e.explicit(.{ .loadq = .{ .reg = 12, .address = .{ .base = 5, .displacement = e.frame.saved_r12 } } });
+                try e.preserve(.loadq);
                 if (e.frame.size != 0) try e.put(.{ .add_rsp = e.frame.size });
                 try e.put(.pop_rbp);
                 try e.put(.ret);
@@ -4213,7 +4330,8 @@ test "a scalar leaf keeps the loop counter in a register after exhausting argume
     };
     try input.validate();
     var slots: [values.len]i32 = undefined;
-    var frame: Frame = .{ .values = &values, .slots = &slots };
+    var homes: [values.len]Frame.Home = undefined;
+    var frame: Frame = .{ .values = &values, .slots = &slots, .homes = &homes };
     try frame.plan(input);
     try testing.expect(Frame.register(slots[6]) != null);
 }
@@ -4255,7 +4373,8 @@ test "a loop carrying two values merges either step directly into its register c
     };
     try input.validate();
     var slots: [10]i32 = undefined;
-    var frame: Frame = .{ .values = input.values, .slots = &slots };
+    var homes: [10]Frame.Home = undefined;
+    var frame: Frame = .{ .values = input.values, .slots = &slots, .homes = &homes };
     try frame.plan(input);
     try testing.expect(Frame.register(slots[4]) != null);
     try testing.expectEqual(slots[4], slots[8]);
@@ -4267,6 +4386,106 @@ test "a loop carrying two values merges either step directly into its register c
     try testing.expectEqual(0, run(13, 13));
     try testing.expectEqual(2, run(13, 15));
     try testing.expectEqual(4, run(0xffff_fffe, 0x100000008));
+}
+
+test "nested loops keep their values in callee-saved registers across calls and restore the caller's" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const Callee = struct {
+        fn mix(x: u64) callconv(.c) u64 {
+            return x *% 7 +% 1;
+        }
+
+        fn model(n: u64, m: u64) u64 {
+            const x = n +% m;
+            var a: u64 = 1;
+            var b: u64 = 0;
+            for (0..n) |i| {
+                const y = i +% x;
+                var c = a;
+                var d = b;
+                for (0..m) |_| {
+                    const sum = c +% y +% d;
+                    const next = mix(sum) +% sum;
+                    c = d;
+                    d = next;
+                }
+                a = c ^ n;
+                b = d;
+            }
+            return a +% b +% 1;
+        }
+    };
+    const outer: ir.Value = .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 5 } } };
+    const inner: ir.Value = .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 2, .guard = 3, .back = 4 } } };
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .constant = 1 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 0, .rhs = 1 } } },
+            outer,
+            outer,
+            outer,
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 5, .rhs = 4 } } },
+            inner,
+            inner,
+            inner,
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 10, .rhs = 8 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 12, .rhs = 11 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 12, .len = 1 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 14, .rhs = 13 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 9, .rhs = 3 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 5, .rhs = 3 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .xor, .lhs = 10, .rhs = 0 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 6, .rhs = 7 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 19, .rhs = 3 } } },
+        },
+        .arguments = &.{ 2, 3, 2, 2, 6, 7, 16, 11, 15, 17, 18, 11, 13 },
+        .blocks = &.{
+            .{ .end = 5, .exit = .{ .enter = .carry(1, 0, 3) } },
+            .{ .end = 8, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 5, .rhs = 0, .yes = 2, .no = 6 } } },
+            .{ .end = 9, .exit = .{ .enter = .carry(3, 3, 3) } },
+            .{ .end = 12, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 9, .rhs = 1, .yes = 4, .no = 5 } } },
+            .{ .end = 17, .exit = .{ .repeat = .carry(3, 6, 3) } },
+            .{ .end = 19, .exit = .{ .repeat = .carry(1, 9, 3) } },
+            .{ .end = 21, .exit = .{ .ret = 20 } },
+        },
+        .result = .qword,
+    };
+    try input.validate();
+    var slots: [21]i32 = undefined;
+    var homes: [21]Frame.Home = undefined;
+    var frame: Frame = .{ .values = input.values, .slots = &slots, .homes = &homes };
+    try frame.plan(input);
+    // Every register is in use, so a wrong interval would lose a value. The
+    // two loop-invariant sums have no reads after the loops that repeat them.
+    try testing.expectEqual(1 << 3 | 1 << 12 | 1 << 13 | 1 << 14, frame.saved);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const page = try testWrapper(try emit(arena.allocator(), input), @intFromPtr(&Callee.mix));
+    defer std.posix.munmap(page);
+    // Compare all four registers with RSP after the call. Any change
+    // replaces the result with zero.
+    const caller = "\x53\x41\x54\x41\x55\x41\x56\x53" ++ // push %rbx, %r12, %r13, %r14, %rbx
+        "\x48\x89\xe3\x49\x89\xe4\x49\x89\xe5\x49\x89\xe6" ++ // mov %rsp to each
+        "\x49\xbb" ++ std.mem.toBytes(@as(u64, 0)) ++ "\x41\xff\xd3" ++ // mov $body,%r11; call *%r11
+        "\x48\x29\xe3\x49\x29\xe4\x49\x29\xe5\x49\x29\xe6" ++ // sub %rsp from each
+        "\x4c\x09\xe3\x4c\x09\xeb\x4c\x09\xf3" ++ // or the differences into %rbx
+        "\x5b\x41\x5e\x41\x5d\x41\x5c\x5b" ++ // pop in reverse
+        "\x74\x02\x31\xc0\xc3"; // je ok; xor %eax,%eax; ok: ret
+    const outside = try std.posix.mmap(null, caller.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(outside);
+    @memcpy(outside[0..caller.len], caller);
+    std.mem.writeInt(u64, outside[22..30], @intFromPtr(page.ptr), .little);
+    try std.process.protectMemory(outside, .{ .read = true, .execute = true });
+    const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(outside.ptr);
+    for (0..6) |n| for (0..6) |m| {
+        const expected = Callee.model(n, m);
+        try testing.expect(expected != 0);
+        try testing.expectEqual(expected, run(n, m));
+    };
 }
 
 test "native unaligned byte equality reduces every lane mask across a call" {
