@@ -26622,6 +26622,7 @@ pub const NamedParams = struct {
                 const ptr = arg.record_pointer_type;
                 return variant.resolve(arena, .{ .slice = .{ .elem = .{ .record = ptr.ty.record }, .optional = ptr.optional, .writable = false } });
             }
+            if (arg == .type_arg and arg.type_arg == .optional) return variant.resolve(arena, .{ .optional = arg.type_arg.optional });
             if (arg == .type_arg and arg.type_arg == .optional_schema) {
                 const child = try v.sema.schemaChild(arg.type_arg.optional_schema);
                 if (child == .nominal_type) {
@@ -98037,7 +98038,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small, .array, .array_pointer, .vector, .const_slice_table => {},
             .optional => |payload| {
-                if (payload != .integer) return error.UnsupportedSignature;
+                if (payload != .integer and payload != .void_value) return error.UnsupportedSignature;
                 _ = try Program.optionalScalarElement(payload);
             },
             .layout_int => |int| if (!int.isWordPair()) return error.UnsupportedSignature,

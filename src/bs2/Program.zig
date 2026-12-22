@@ -1284,6 +1284,7 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
         } else if (variant.resolved) |ty| switch (ty.*) {
             .tag => |t| (Scalar{ .integer = t.ty }).layout(),
             .vector => |v| try v.layout(),
+            .optional => |opt| try opt.optionalLayout(),
             .record => |r| blk: {
                 has_slice = has_slice or r.hasBorrow(.any);
                 break :blk r.layout;

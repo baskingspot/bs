@@ -13379,6 +13379,19 @@ test "a factory union captures an optional slice of records" {
     , "start", 42);
 }
 
+test "a factory union distinguishes present void from null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Reply(comptime T: type) type { return struct { body: union(enum) { result: T, failed } }; }
+        \\fn send(comptime T: type, value: T) u8 {
+        \\    const msg: Reply(T) = .{ .body = .{ .result = value } };
+        \\    return if (msg.body.result == null) 13 else 29;
+        \\}
+        \\export fn start() u8 { return send(?void, null) + send(?void, {}); }
+    , "start", 42);
+}
+
 test "a stored tuple parameter concatenates into call arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
