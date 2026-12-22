@@ -1,6 +1,7 @@
 pub const Session = @import("Session.zig");
 
 test {
+    _ = @import("ValueInputs.zig");
     _ = @import("host_tests.zig");
     _ = @import("argument_slot_tests.zig");
     _ = @import("bit_count_tests.zig");

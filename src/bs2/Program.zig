@@ -64,6 +64,9 @@ records: std.array_hash_map.String(*const Record),
 local_records: *LocalRecords,
 imports: []const []const u8,
 checks: []const Inst.Index,
+// Only a fresh disk-cache recording attaches these instruction slots.
+// A committed file never retains a pointer to discovery state.
+value_reads: ?struct { bits: *u64, slots: []const u8 } = null,
 
 const LocalRecords = struct {
     const SignatureMember = struct { owner: Inst.Index, scope: names.Scope, ref: Inst.Ref };
@@ -2120,6 +2123,10 @@ fn isTypeParameterMember(p: *const Program, i: Inst.Index, params: []const gener
 }
 
 pub fn data(p: *const Program, i: Inst.Index) Inst.Data {
+    if (p.value_reads) |reads| {
+        const slot = reads.slots[@backingInt(i)];
+        if (slot < 64) reads.bits.* |= @as(u64, 1) << @intCast(slot);
+    }
     return p.payloads[@backingInt(i)];
 }
 

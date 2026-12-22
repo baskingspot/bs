@@ -5,6 +5,7 @@ const testing = std.testing;
 
 const relocatable = @import("elf_relocatable");
 
+const Seed = @import("LibraryClosure.zig").Seed;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -107,6 +108,191 @@ fn diskRevision(arena: std.mem.Allocator, previous: []const u8, inputs: []const 
     try checkDiskImage(&s, previous, inputs, expected);
     try testing.expectEqual(reused, s.committed.?.reused);
     return s.saveDeclarations(arena, 4096);
+}
+
+fn checkPersistent(s: *Session, saved: []const u8, inputs: []const Session.Source, expected: u8) !void {
+    var request: ?[]const u8 = try s.request("root.zig", "start");
+    s.restorePersistentDeclarations(saved);
+    for (inputs) |file| {
+        try testing.expectEqualStrings(file.path, request.?);
+        request = try s.supplyAndGenerate(file.bytes);
+    }
+    try testing.expectEqual(null, request);
+    const image = try s.finish();
+    defer s.gpa.free(image);
+    try tests.checkImage(inputs, "start", expected, image);
+}
+
+test "persistent reachability rechecks only the readers of changed values" {
+    const root =
+        \\const opts = @import("opts.zig");
+        \\export fn start() u8 { return opts.parse() + @import("std").read(); }
+    ;
+    const suffix =
+        \\,
+        \\};
+        \\pub fn parse() u8 {
+        \\    const options: Options = .{};
+        \\    return version[0] + @as(u8, @intFromBool(options.active));
+        \\}
+    ;
+    const a = "const version = \"!\";\nconst Options = struct { active: bool = ";
+    const b = "const version = \"#\";\nconst Options = struct { active: bool = ";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8 }{
+        .{ a ++ "false" ++ suffix, 40 },
+        .{ a ++ "true" ++ suffix, 41 },
+        .{ b ++ "true" ++ suffix, 43 },
+        .{ b ++ "false" ++ suffix, 42 },
+    }, 0..) |step, i| {
+        const inputs = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "opts.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = "pub fn read() u8 { return @import(\"leaf.zig\").n; }" },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 7;" },
+        };
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkPersistent(&s, saved, &inputs, step[1]);
+        if (i != 0) try testing.expectEqual(2, s.committed.?.reused);
+        saved = try s.saveDeclarations(pool.allocator(), 64 << 10);
+    }
+}
+
+test "persistent reachability replaces every reader and treats a short record as a miss" {
+    const body =
+        \\fn left() u8 { const f: Flags = .{}; return label[0] + @as(u8, @intFromBool(f.on)); }
+        \\fn right() u8 { const f: Flags = .{}; return label[0] + 2 * @as(u8, @intFromBool(f.on)); }
+        \\fn stable() u8 { return 7; }
+        \\export fn start() u8 { return left() + right() + stable(); }
+    ;
+    const old = "const label = \"!\";\nconst Flags = struct { on: bool = false,\n};\n" ++ body;
+    const new = "const label = \"#\";\nconst Flags = struct { on: bool = true,\n};\n" ++ body;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var seed = Session.init(testing.allocator);
+    defer seed.deinit();
+    try checkPersistent(&seed, &.{}, &.{.{ .path = "root.zig", .bytes = old }}, 73);
+    const saved = try seed.saveDeclarations(a, 64 << 10);
+    const record = Seed.split(saved).reached;
+    try testing.expect(record.len != 0);
+    const end = @intFromPtr(record.ptr) - @intFromPtr(saved.ptr) + record.len;
+    for ([_]usize{ Seed.header_size - 1, Seed.header_size, end - 1, end, saved.len }) |limit| {
+        const bounded = try seed.saveDeclarations(a, limit);
+        try testing.expect(bounded.len <= limit);
+        try testing.expectEqual(limit >= end, Seed.split(bounded).reached.len != 0);
+        var edited = Session.init(testing.allocator);
+        defer edited.deinit();
+        try checkPersistent(&edited, bounded, &.{.{ .path = "root.zig", .bytes = new }}, 80);
+        if (limit >= end) try testing.expectEqual(2, edited.committed.?.reused);
+        if (limit == saved.len) continue;
+        var truncated = Session.init(testing.allocator);
+        defer truncated.deinit();
+        try checkPersistent(&truncated, saved[0..limit], &.{.{ .path = "root.zig", .bytes = new }}, 80);
+    }
+}
+
+test "persistent reachability cannot skip an affected file check" {
+    const body =
+        \\comptime { if (label[0] == '#') @compileError("changed"); }
+        \\fn read() u8 { return label[0]; }
+        \\export fn start() u8 { return read(); }
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var seed = Session.init(testing.allocator);
+    defer seed.deinit();
+    try checkPersistent(&seed, &.{}, &.{.{ .path = "root.zig", .bytes = "const label = \"!\";\n" ++ body }}, 33);
+    const saved = try seed.saveDeclarations(pool.allocator(), 64 << 10);
+    var edited = Session.init(testing.allocator);
+    defer edited.deinit();
+    _ = try edited.request("root.zig", "start");
+    edited.restorePersistentDeclarations(saved);
+    try testing.expectError(error.ComptimeError, edited.supplyAndGenerate("const label = \"#\";\n" ++ body));
+    try testing.expectEqualStrings("changed", edited.diagnostic.?.reason.lowering);
+    try testing.expect(edited.committed == null);
+}
+
+test "persistent reachability follows new calls before requesting the old import" {
+    const body =
+        \\fn read() u8 { return if (comptime which[0] == 'a') first() else second(); }
+        \\fn first() u8 { return @import("std").a(); }
+        \\fn second() u8 { return 42; }
+        \\export fn start() u8 { return read(); }
+    ;
+    var seed = Session.init(testing.allocator);
+    defer seed.deinit();
+    try checkPersistent(&seed, &.{}, &.{
+        .{ .path = "root.zig", .bytes = "const which = \"a\";\n" ++ body },
+        .{ .path = "std:std.zig", .bytes = "pub fn a() u8 { return 7; }" },
+    }, 7);
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const saved = try seed.saveDeclarations(pool.allocator(), 64 << 10);
+    try testing.expect(Seed.split(saved).reached.len != 0);
+    var edited = Session.init(testing.allocator);
+    defer edited.deinit();
+    try checkPersistent(&edited, saved, &.{.{ .path = "root.zig", .bytes = "const which = \"b\";\n" ++ body }}, 42);
+}
+
+test "persistent reachability recovers from a failed suffix and never commits speculative reads" {
+    const body =
+        \\fn read() u8 { return label[0] + @import("std").n; }
+        \\export fn start() u8 { return @import("std").extra() + read(); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const label = \"!\";\n" ++ body },
+        .{ .path = "std:std.zig", .bytes = "pub const n: u8 = 2;\npub fn extra() u8 { return @import(\"leaf.zig\").x; }" },
+        .{ .path = "std:leaf.zig", .bytes = "pub const x: u8 = 7;" },
+    };
+    var seed = Session.init(testing.allocator);
+    defer seed.deinit();
+    try checkPersistent(&seed, &.{}, &files, 42);
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const saved = try seed.saveDeclarations(pool.allocator(), 64 << 10);
+    const std_file = &seed.committed.?.files.by_path.get(files[1].path).?.program;
+    files[0].bytes = "const label = \"#\";\n" ++ body;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]enum { cancel, missing, syntax, commit }{ .cancel, .missing, .syntax, .commit }) |action| {
+        _ = try s.request("root.zig", "start");
+        s.restorePersistentDeclarations(saved);
+        try testing.expectEqualStrings(files[1].path, (try s.supplyAndGenerate(files[0].bytes)).?);
+        try testing.expect(s.wantsPrefixSyntax());
+        try testing.expectEqualStrings(files[2].path, (try s.supplySyntaxAndGenerate(&.{ .tree = std_file.tree, .zir = std_file.zir })).?);
+        try testing.expect(s.wantsBytes());
+        try testing.expectEqual(1, s.state.discovering.snapshot.files.parsed);
+        try testing.expectError(error.Pending, s.finish());
+        switch (action) {
+            .cancel => s.cancel(),
+            .missing => {
+                try s.failRead(files[2].path, error.FileNotFound);
+                try testing.expectEqualStrings(files[2].path, s.diagnostic.?.file);
+                try testing.expectEqualStrings(files[1].path, s.diagnostic.?.notes[0].file.?);
+                try testing.expectEqual(2, s.diagnostic.?.notes[0].location.line);
+            },
+            .syntax => {
+                try testing.expectError(error.Syntax, s.supplyAndGenerate("pub const x = ;"));
+                try testing.expectEqualStrings(files[2].path, s.diagnostic.?.file);
+            },
+            .commit => {
+                try testing.expectEqual(null, try s.supplyAndGenerate(files[2].bytes));
+                const image = try s.finish();
+                defer s.gpa.free(image);
+                try tests.checkImage(&files, "start", 44, image);
+                try testing.expectEqual(2, s.committed.?.reused);
+                try testing.expectEqualSlices(u8, saved, try s.saveDeclarations(testing.failing_allocator, saved.len));
+                break;
+            },
+        }
+        try testing.expect(s.state == .idle and s.committed == null);
+    }
+    files[2].bytes = "pub const x: u8 = 8;";
+    try tests.checkFiles(&s, &files, "start", 45);
 }
 
 test "disk graph separates runtime calls from transitive constant reads" {
@@ -1114,7 +1300,7 @@ test "library closure yields a short manifest to independent leaves" {
     try checkDiskImage(&seed, &.{}, &inputs, 10);
     const a = pool.allocator();
     const saved = try seed.saveDeclarations(a, 4096);
-    const header = @import("LibraryClosure.zig").Seed.header_size;
+    const header = Seed.header_size;
     const end = header + @as(usize, std.mem.readInt(u32, saved[0..4], .little));
     try testing.expect(end > header and end < saved.len);
     for ([_]usize{ 0, 1, 3, 4, 7, 8, header - 1, header, end - 1, end, saved.len }) |limit| {

@@ -40,6 +40,7 @@ const LibraryInput = @import("LibraryInput.zig");
 const LibraryReplay = @import("LibraryReplay.zig");
 const math_symbols = @import("math_symbols.zig");
 const Program = @import("Program.zig");
+const Reachability = @import("Reachability.zig");
 const Sema = @import("Sema.zig");
 const StartupRequests = @import("StartupRequests.zig");
 const test_start = @import("test_start.zig");
@@ -88,6 +89,7 @@ state: union(enum) {
         snapshot: Snapshot,
         selection: ?TestSelection = null,
         queue: ?Snapshot.Queue = null,
+        replay: ?Reachability.Probe = null,
     },
     relink,
     building: Snapshot,
@@ -207,6 +209,7 @@ const Snapshot = struct {
     restored: declaration_cache.Index = .empty,
     seed: LibraryClosure.Seed = .{},
     graph: []const u8 = &.{},
+    reached: ?Reachability.Recorder = null,
     boundary: ?LibraryClosure.Boundary = null,
     tail: ?LibraryClosure.Boundary = null,
     cached: ?LibraryClosure.Hit = null,
@@ -241,6 +244,7 @@ const Snapshot = struct {
     }
 
     fn release(s: *Snapshot, keep: *const Files) void {
+        if (s.reached != null) Reachability.detach(&s.files);
         s.files.releaseExcept(s.arena.child_allocator, keep);
         s.units.deinit(s.arena.child_allocator);
         s.pending.deinit();
@@ -1119,6 +1123,8 @@ const Snapshot = struct {
 
     fn roots(s: *Snapshot, selection: ?TestSelection, failure: Program.Diagnostics) !Queue {
         const scratch = try reserve(&s.pending);
+        // A complete reachability hit never consults individual declarations.
+        s.restored = declaration_cache.decode(scratch, s.seed.declarations) catch .empty;
         s.files.discovery = .{ .arena = scratch };
         var queue: Queue = .{
             .gpa = s.arena.child_allocator,
@@ -1498,6 +1504,7 @@ const Snapshot = struct {
                 }
             }
             s.files.reads_output_mode = false;
+            if (s.reached) |*r| r.begin(&s.files);
             if (!retry) s.files.observations = .{};
             const key = queue.work.keys()[i];
             const work = queue.work.values()[i];
@@ -1588,6 +1595,7 @@ const Snapshot = struct {
                     if (err == error.MissingFile) {
                         // Commit work only at a declaration boundary. Supply
                         // resumes this one without repeating earlier units.
+                        if (s.reached) |*r| r.suspendBody(&s.files);
                         if (requests) try queue.startup.record(a, &s.files, library_id);
                         queue.initializers.ready = queue.initializers.entries.count();
                         queue.retry = i;
@@ -1613,6 +1621,7 @@ const Snapshot = struct {
                     return err;
                 }
             }
+            if (s.reached) |*r| r.finishBody(a, &sema, s.units.count(), quota, queue.main != null and std.mem.eql(u8, key, s.entry.?));
             // Data is rebuilt even on a text hit. Its calls can demand lazy
             // imports, so publish neither partial cells nor tables on retry.
             for (sema.bindings.items) |binding| {
@@ -1635,6 +1644,7 @@ const Snapshot = struct {
                     if (err != error.MissingFile) return err;
                     s.data.shrinkRetainingCapacity(cells);
                     queue.tables.shrinkRetainingCapacity(tables);
+                    if (s.reached) |*r| r.retryWriter(&s.files, s.units.count());
                     queue.retry = i;
                     return s.files.missing.?;
                 };
@@ -2127,7 +2137,7 @@ pub fn saveDeclarations(s: *const Session, arena: Allocator, limit: usize) ![]co
         if (bytes.len <= limit) return bytes;
     };
     var out: Io.Writer.Allocating = .init(arena);
-    try out.writer.writeAll(&@as([16]u8, @splat(0)));
+    try out.writer.writeAll(&@as([20]u8, @splat(0)));
     try out.writer.writeAll(&LibraryClosure.Seed.targetKey(&snapshot.files));
     if (snapshot.cached) |*hit| {
         if (hit.record.len <= limit - header) try out.writer.writeAll(hit.record);
@@ -2145,6 +2155,19 @@ pub fn saveDeclarations(s: *const Session, arena: Allocator, limit: usize) ![]co
         if (start == out.written().len and hit.recent.len <= limit - start) try out.writer.writeAll(hit.recent);
         std.mem.writeInt(u32, out.written()[8..12], @intCast(out.written().len - start), .little);
     };
+    if (snapshot.reached) |*r| {
+        const start = out.written().len;
+        const group = std.mem.readInt(u32, out.written()[0..4], .little) != 0;
+        const units = if (group) snapshot.boundary.?.units else snapshot.units.count();
+        const data = if (group) snapshot.boundary.?.data else snapshot.data.count();
+        const atoms = try arena.alloc(Atom, units);
+        for (atoms, snapshot.units.keys()[0..units], snapshot.units.values()[0..units]) |*atom, name, *u| atom.* = u.atom(name);
+        r.write(&out, limit, &snapshot.files, snapshot.entry.?, snapshot.startup, snapshot.math, snapshot.data_exports, .{
+            .atoms = atoms,
+            .data = snapshot.data.values()[0..data],
+        }) catch out.shrinkRetainingCapacity(start);
+        std.mem.writeInt(u32, out.written()[16..20], @intCast(out.written().len - start), .little);
+    }
     if (snapshot.cached != null and snapshot.seed.declarations.len + snapshot.seed.graph.len <= limit - out.written().len) {
         // A graph certifies only the declarations published alongside it.
         std.mem.writeInt(u32, out.written()[12..16], @intCast(snapshot.seed.graph.len), .little);
@@ -2183,6 +2206,7 @@ pub fn setOverlappingRoots(s: *Session, main_dir: []const u8, std_dir: []const u
 
 /// Syntax caches must skip byte demands, even for a file named *.zig.
 pub fn wantsBytes(s: *const Session) bool {
+    if (s.state.discovering.replay) |*p| return p.cursor >= p.syntax_end;
     if (s.state.discovering.queue) |*q| if (q.probe != null) return true;
     const need = s.state.discovering.snapshot.files.missing orelse return false;
     return need.kind == .bytes;
@@ -2198,6 +2222,7 @@ pub fn wantsPrefixSyntax(s: *const Session) bool {
 /// End discovery at the failed read. Only the observed prefix has source sites.
 pub fn failRead(s: *Session, path: []const u8, err: anyerror) !void {
     defer s.rollback();
+    if (s.state.discovering.replay != null) try s.resumeBuffered();
     if (s.state.discovering.queue) |*q| if (q.probe != null) try s.resumeBuffered();
     const snapshot = &s.state.discovering.snapshot;
     const arena = snapshot.arena.allocator();
@@ -2278,6 +2303,10 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     const arena = d.snapshot.arena.allocator();
     const files = &d.snapshot.files;
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
+    if (d.replay) |*probe| {
+        if (try probe.observe(d.snapshot.pending.allocator(), input)) return s.advanceReplay();
+        try s.resumeBuffered();
+    }
     if (d.queue) |*q| if (q.probe) |*probe| {
         const bytes = switch (input) {
             .bytes => |b| b,
@@ -2312,9 +2341,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         // setModules may follow restoreDeclarations. Even an unused override
         // can switch the whole executable from ordinary storage to TLS.
         if (d.snapshot.seed.target) |key| {
-            if (std.mem.eql(u8, key, &LibraryClosure.Seed.targetKey(files))) {
-                d.snapshot.restored = declaration_cache.decode(d.snapshot.pending.allocator(), d.snapshot.seed.declarations) catch .empty;
-            } else d.snapshot.seed = .{};
+            if (!std.mem.eql(u8, key, &LibraryClosure.Seed.targetKey(files))) d.snapshot.seed = .{};
         }
     }
     const failure: Program.Diagnostics = .{
@@ -2359,19 +2386,65 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         return null;
     }
     const resuming = d.queue != null;
+    if (!resuming and d.selection == null and emission == .synchronous and (d.snapshot.output == .implicit or d.snapshot.output == .explicit)) {
+        if (d.snapshot.seed.persistent) |seed| {
+            const entry = if (d.snapshot.output == .implicit) null else d.snapshot.entry;
+            d.replay = Reachability.Probe.open(arena, d.snapshot.pending.allocator(), files, entry, d.snapshot.seed) catch null;
+            if (d.replay != null) return s.advanceReplay();
+            if (seed.len == 0) d.snapshot.reached = Reachability.Recorder.start(arena, files, entry) catch null;
+        }
+    }
     if (!resuming) d.queue = try d.snapshot.roots(d.selection, failure);
     return s.resumeDiscovery(emission, resuming);
+}
+
+fn advanceReplay(s: *Session) !?[]const u8 {
+    const d = &s.state.discovering;
+    const snapshot = &d.snapshot;
+    const p = &d.replay.?;
+    const path = p.advance(s.gpa, snapshot.arena.allocator(), &snapshot.files, builtin_source) catch {
+        try s.restartReplay();
+        return s.resumeDiscovery(.synchronous, false);
+    };
+    if (path != null) return path;
+    snapshot.entry = p.record.entry;
+    snapshot.startup = p.record.startup;
+    snapshot.data_exports = p.record.data_exports;
+    snapshot.math = p.record.math;
+    snapshot.cached = p.hit(snapshot.seed);
+    snapshot.reused = p.atoms.len - p.rebuilt;
+    snapshot.files.modules = .empty;
+    snapshot.restored = .empty;
+    s.state = .{ .building = snapshot.* };
+    try s.jobs.begin();
+    return null;
+}
+
+fn restartReplay(s: *Session) !void {
+    const d = &s.state.discovering;
+    d.snapshot.seed.record = &.{};
+    d.queue = try d.snapshot.roots(null, .{ .first = &s.diagnostic });
+    d.queue.?.buffered = d.replay.?.buffered;
+    d.replay = null;
 }
 
 // Reconstruct the exact import site even when the first change is a failed
 // read. The mismatching input still belongs to the caller of supplyInput.
 fn resumeBuffered(s: *Session) !void {
-    const q = &s.state.discovering.queue.?;
-    const expected = q.probe.?.next();
-    // Never launch a second probe while replaying a failed source check.
-    s.state.discovering.snapshot.seed.record = &.{};
-    q.buffered = q.probe.?.buffered;
-    q.probe = null;
+    const d = &s.state.discovering;
+    const expected = if (d.replay) |*p| blk: {
+        const path = p.next();
+        try s.restartReplay();
+        break :blk path;
+    } else blk: {
+        const q = &d.queue.?;
+        const path = q.probe.?.next();
+        // Never launch a second probe while replaying a failed source check.
+        d.snapshot.seed.record = &.{};
+        q.buffered = q.probe.?.buffered;
+        q.probe = null;
+        break :blk path;
+    };
     const path = try s.resumeDiscovery(.synchronous, true) orelse return error.InvalidRecord;
     if (!std.mem.eql(u8, path, expected)) return error.InvalidRecord;
 }
@@ -2434,6 +2507,10 @@ fn complete(s: *Session) !?[]const u8 {
     if (try queue.logs.finish(queue.scratch)) |log| {
         try s.saveDiagnostic(log);
         return error.ComptimeError;
+    }
+    if (d.snapshot.reached) |*r| {
+        r.guard(files);
+        Reachability.detach(files);
     }
     files.modules = .empty;
     files.overlap = null;
@@ -2656,19 +2733,23 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     const relocatable = attempt.output == .object or attempt.output == .library;
     const object_start = relocatable and attempt.entry != null;
     const tail: atom_cache.Image = if (attempt.cached) |*hit| hit.group.image else .{ .atoms = &.{}, .data = &.{} };
-    const atoms = try scratch.allocator().alloc(Atom, count + tail.atoms.len + @as(usize, @intFromBool(attempt.tests != null or object_start)));
-    if (tail.atoms.len != 0) @memcpy(atoms[count..], tail.atoms);
-    const cells = if (tail.data.len == 0) attempt.data.values() else try std.mem.concat(scratch.allocator(), Data, &.{ attempt.data.values(), tail.data });
-    if (attempt.tests) |tests| {
-        const logs = attempt.data.get(import_path.test_runner ++ ":log_err_count");
-        atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols, attempt.test_allocator, logs);
-    }
     var call: [1]TextReloc = undefined;
-    if (object_start) {
-        call[0] = .call(attempt.entry.?, attempt.startup.callOffset());
-        atoms[count] = .{ .name = "_start", .file = attempt.files.by_path.keys()[0], .line = 1, .code = attempt.startup.bytes(), .calls = &call };
-    }
-    for (atoms[0..count], attempt.units.keys(), attempt.units.values()) |*atom, name, *u| atom.* = u.atom(name);
+    const prefix = count + @as(usize, @intFromBool(attempt.tests != null or object_start));
+    const atoms = if (prefix == 0) tail.atoms else blk: {
+        const all = try scratch.allocator().alloc(Atom, prefix + tail.atoms.len);
+        for (all[0..count], attempt.units.keys(), attempt.units.values()) |*atom, name, *u| atom.* = u.atom(name);
+        if (attempt.tests) |tests| {
+            const logs = attempt.data.get(import_path.test_runner ++ ":log_err_count");
+            all[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols, attempt.test_allocator, logs);
+        }
+        if (object_start) {
+            call[0] = .call(attempt.entry.?, attempt.startup.callOffset());
+            all[count] = .{ .name = "_start", .file = attempt.files.by_path.keys()[0], .line = 1, .code = attempt.startup.bytes(), .calls = &call };
+        }
+        @memcpy(all[prefix..], tail.atoms);
+        break :blk all;
+    };
+    const cells = if (attempt.data.count() == 0) tail.data else if (tail.data.len == 0) attempt.data.values() else try std.mem.concat(scratch.allocator(), Data, &.{ attempt.data.values(), tail.data });
     const image = if (relocatable) object: {
         for (attempt.data.values()) |cell| if (cell.is_tls) return error.UnsupportedLinkInput;
         if (archives.len != 0 or (attempt.output == .object and direct.len != 0)) return error.UnsupportedLinkInput;

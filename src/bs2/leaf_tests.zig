@@ -1,6 +1,5 @@
 const testing = @import("std").testing;
 
-pub const executable_cache = @import("build/executable_cache/root.zig");
 pub const protocol = @import("build/protocol/root.zig");
 pub const import_path = @import("common/import_path/root.zig");
 pub const source = @import("common/source/root.zig");

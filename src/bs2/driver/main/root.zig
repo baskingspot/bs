@@ -279,6 +279,18 @@ fn publish(io: Io, path: []const u8, parts: []const []const u8, mode: enum { tem
     if (mode == .temporary) try file.link(io) else try file.replace(io);
 }
 
+// Check the root and first import immediately, then space checks farther
+// apart as the application gives way to library inputs.
+fn checkpoint(count: usize) ?usize {
+    return switch (count) {
+        1 => 0,
+        2 => 1,
+        8 => 2,
+        32 => 3,
+        else => null,
+    };
+}
+
 const Revision = struct {
     arena: Allocator,
     root: []const u8,
@@ -289,7 +301,8 @@ const Revision = struct {
     reading: ?[]const u8,
     inputs: std.ArrayList(u8),
     input_hash: ?std.Build.Cache.HashHelper = null,
-    first_input: ?std.Build.Cache.BinDigest = null,
+    hashed_inputs: usize = 0,
+    prefixes: [4][4]u8 = @splat(@splat(0)),
     restored: ?executable_cache.Entry.Verified = null,
     declarations: []const u8 = &.{},
     previous_inputs: []const u8 = &.{},
@@ -332,6 +345,14 @@ const Revision = struct {
         if (r.inputs.items.len != 0) try r.inputs.append(r.arena, 0);
         try r.inputs.append(r.arena, executable_cache.cwd_prefix);
         try r.inputs.appendSlice(r.arena, input);
+    }
+
+    fn hashSource(r: *Revision, input: []const u8, bytes: []const u8) void {
+        const hash = &r.input_hash.?;
+        hash.addBytes(input);
+        executable_cache.hashContent(hash, bytes);
+        r.hashed_inputs += 1;
+        if (checkpoint(r.hashed_inputs)) |i| r.prefixes[i] = hash.peekBin()[0..4].*;
     }
 
     fn readInput(r: *Revision, io: Io, name: []const u8, listen: bool) !Session.LinkInput {
@@ -414,9 +435,10 @@ const Revision = struct {
             };
             defer _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
             if (r.input_hash) |*hash| {
-                hash.addBytes(input);
-                if (command.checkOnly()) hash.addBytes(bytes) else executable_cache.hashContent(hash, bytes);
-                if (r.first_input == null) r.first_input = hash.peekBin();
+                if (command.checkOnly()) {
+                    hash.addBytes(input);
+                    hash.addBytes(bytes);
+                } else r.hashSource(input, bytes);
             }
             const prefix = r.syntax != null and session.wantsPrefixSyntax();
             const candidates = r.syntax != null and session.wantsCandidates();
@@ -443,8 +465,7 @@ const Revision = struct {
                     .syntax => |parsed| parsed.tree.source,
                 };
                 try r.watch(consumed);
-                r.input_hash.?.addBytes(consumed);
-                executable_cache.hashContent(&r.input_hash.?, source);
+                r.hashSource(consumed, source);
                 _ = slots.take(item.path, source.len);
             }
             requested = try next;
@@ -719,7 +740,7 @@ const Host = struct {
         var hash: std.Build.Cache.HashHelper = .{};
         var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(h.process.gpa);
-        var first = true;
+        var count: usize = 0;
         var paths = std.mem.splitScalar(u8, entry.inputs, 0);
         while (paths.next()) |input| {
             // An old import may no longer be needed. Never wait for a pipe
@@ -729,8 +750,10 @@ const Host = struct {
             const bytes = try h.readChecked(&scratch, input[1..], stat.size) orelse return null;
             hash.addBytes(input[1..]);
             executable_cache.hashContent(&hash, bytes);
-            if (first and !std.mem.eql(u8, &hash.peekBin(), &entry.first)) return null;
-            first = false;
+            count += 1;
+            if (checkpoint(count)) |i| {
+                if (!std.mem.eql(u8, hash.peekBin()[0..4], &entry.prefixes[i])) return null;
+            }
         }
         if (entry.uses_library) hash.addBytes(try h.library(r, opts.zig_lib_dir));
         if (!std.mem.eql(u8, &hash.peekBin(), &entry.sources)) return null;
@@ -833,7 +856,7 @@ const Host = struct {
         const entry: executable_cache.Entry = .{
             .output = digest,
             .sources = hash.peekBin(),
-            .first = r.first_input.?,
+            .prefixes = r.prefixes,
             .uses_library = r.zig_lib_dir != null,
             .inputs = r.inputs.items,
             .declarations = r.declarations,
@@ -1180,6 +1203,7 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
         fresh.input_hash = .{};
         try fresh.analyze(host, &clean, command);
         try testing.expectEqual(fresh.input_hash.?.peekBin(), revision.input_hash.?.peekBin());
+        try testing.expectEqual(fresh.prefixes, revision.prefixes);
         const expected = try fresh.emit(&clean);
         defer testing.allocator.free(expected);
         try testing.expectEqualSlices(u8, expected, image);
@@ -1240,9 +1264,26 @@ test "direct hits verify the selected library and return only the original bytes
     try testing.expectEqualStrings(revision.declarations, published.declarations);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data = "pub const n = 27;" });
+    // A same-size edit to the second input should reject the old list
+    // before touching a later import that has since disappeared.
+    const obsolete = try arena.print("{s}\x00\x01{s}/gone.zig", .{ revision.inputs.items, dir });
+    try testing.expect(try host.validate(&fresh, &command.run, .{
+        .inputs = obsolete,
+        .prefixes = revision.prefixes,
+        .sources = revision.input_hash.?.peekBin(),
+        .output = directDigest(image),
+    }) == null);
     try testing.expect(try host.reuse(&fresh, &command.run, manifest) == null);
     try testing.expectEqualStrings(revision.declarations, fresh.declarations);
     try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data = "pub const n = 26;" });
+    // Matching checkpoints alone must never authorize an image hit.
+    try testing.expect(try host.validate(&fresh, &command.run, .{
+        .inputs = revision.inputs.items,
+        .prefixes = revision.prefixes,
+        .uses_library = true,
+        .sources = @splat(0),
+        .output = directDigest(image),
+    }) == null);
     // The old files still exist and match, but no longer describe this build.
     try process.environ_map.put("ZIG_LIB_DIR", "elsewhere");
     try testing.expect(try host.reuse(&fresh, &command.run, manifest) == null);
@@ -1269,9 +1310,7 @@ test "direct hits verify the selected library and return only the original bytes
     const before = try tmp.dir.statFile(io, "manifest", .{});
     try fresh.watch(root);
     fresh.input_hash = .{};
-    fresh.input_hash.?.addBytes(root);
-    executable_cache.hashContent(&fresh.input_hash.?, edited);
-    fresh.first_input = fresh.input_hash.?.peekBin();
+    fresh.hashSource(root, edited);
     const specialized = try std.mem.concat(arena, u8, &.{ fresh.declarations[0..4096], "recent", fresh.declarations[4096..] });
     fresh.declarations = specialized;
     host.storeDirect(&fresh, &command.run, manifest, "edited image");

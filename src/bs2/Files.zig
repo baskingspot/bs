@@ -88,6 +88,8 @@ pub const FrameErrors = struct { set: Program.ErrorSet, observations: Observatio
 pub const Observations = struct {
     root: bool = false,
     sibling: bool = false,
+    // Keep the edge on every reader, even if another body filled the memo.
+    values: u64 = 0,
     /// Immutable discovery slices shared with memos. Names borrow std ZIR or saved transcripts.
     membership: ?[]const Membership = null,
     error_codes: bool = false,
@@ -142,6 +144,7 @@ pub fn mergeObservations(files: *Files, other: Observations) void {
     const o = &files.observations;
     o.sibling = o.sibling or other.sibling;
     o.error_codes = o.error_codes or other.error_codes;
+    o.values |= other.values;
     if (o.root or other.root) {
         o.root = true;
         o.membership = null;

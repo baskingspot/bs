@@ -7,6 +7,8 @@ const Cache = std.Build.Cache;
 const Digest = Cache.BinDigest;
 const testing = std.testing;
 
+pub const hashContent = @import("source").hashContent;
+
 // Include the emitted code, line tables and discovery records. A small
 // executable using std.process.Init already needs more than one MiB.
 pub const max_size = 8 << 20;
@@ -14,16 +16,6 @@ pub const max_size = 8 << 20;
 pub const edit_limit = 64 << 10;
 pub const base_limit = max_size - edit_limit;
 pub const cwd_prefix = @backingInt(std.zig.Server.Message.PathPrefix.cwd) + 1;
-
-/// The manifest is scoped to this compiler binary. On hosts with hardware
-/// AES, fold large inputs to 128 bits before feeding the ordered cache hash.
-/// The fixed key is public: this is a fingerprint, not authentication.
-pub fn hashContent(hash: *Cache.HashHelper, bytes: []const u8) void {
-    if (!std.crypto.core.aes.has_hardware_support) return hash.addBytes(bytes);
-    var digest: Digest = undefined;
-    std.crypto.auth.aegis.Aegis128LMac_128.create(&digest, bytes, &@splat(0));
-    hash.addBytes(&digest);
-}
 
 pub const Invocation = struct {
     compiler: Digest,
@@ -49,8 +41,9 @@ pub const Invocation = struct {
 pub const Entry = struct {
     output: Digest,
     sources: Digest,
-    /// Checkpoint of sources after the first file, for early misses only.
-    first: Digest,
+    /// Short ordered prefix checks can only reject. A hit still requires
+    /// the complete sources digest, even when the last prefix matches.
+    prefixes: [4][4]u8,
     /// Only rediscover the library if this build actually read from it.
     uses_library: bool = false,
     /// Maker's NUL-separated watch list, borrowed from the encoded entry.
@@ -66,7 +59,7 @@ pub const Entry = struct {
         hash.addBytes(path);
         hash.add(e.output);
         hash.add(e.sources);
-        hash.add(e.first);
+        hash.add(e.prefixes);
         hash.add(e.uses_library);
         hash.addBytes(e.inputs);
         hash.add(total);
@@ -147,7 +140,7 @@ pub const Entry = struct {
         std.mem.writeInt(u32, &count, @intCast(e.inputs.len), .little);
         const payload = if (e.reused(previous)) |old| old.digest else payloadDigest(e.declarations);
         const sum = e.checksum(path, header + e.inputs.len + e.declarations.len, payload);
-        return std.mem.concat(gpa, u8, &.{ &e.output, &e.sources, &e.first, &sum, &payload, &count, &.{@intFromBool(e.uses_library)}, e.inputs });
+        return std.mem.concat(gpa, u8, &.{ &e.output, &e.sources, std.mem.asBytes(&e.prefixes), &sum, &payload, &count, &.{@intFromBool(e.uses_library)}, e.inputs });
     }
 
     pub fn indexSize(bytes: *const [header]u8, total: usize) ?usize {
@@ -164,7 +157,7 @@ pub const Entry = struct {
         const entry: Entry = .{
             .output = bytes[0..size].*,
             .sources = bytes[size..][0..size].*,
-            .first = bytes[2 * size ..][0..size].*,
+            .prefixes = @bitCast(bytes[2 * size ..][0..size].*),
             .uses_library = bytes[header - 1] == 1,
             .inputs = bytes[header..],
         };
@@ -273,7 +266,7 @@ test "each resolved input and argument boundary contributes to the invocation" {
 }
 
 test "a manifest belongs to one invocation and rejects truncation and damaged fields" {
-    const entry: Entry = .{ .output = @splat(42), .sources = @splat(7), .first = @splat(8), .inputs = "\x01app.zig\x00\x01src/two words.zig", .declarations = "\x00\x01other.zig\xff" };
+    const entry: Entry = .{ .output = @splat(42), .sources = @splat(7), .prefixes = @splat(@splat(8)), .inputs = "\x01app.zig\x00\x01src/two words.zig", .declarations = "\x00\x01other.zig\xff" };
     const index = try entry.encodeIndex(testing.allocator, "one", null);
     defer testing.allocator.free(index);
     const bytes = try std.mem.concat(testing.allocator, u8, &.{ index, entry.declarations });
@@ -296,7 +289,7 @@ test "a manifest belongs to one invocation and rejects truncation and damaged fi
 }
 
 test "only the complete verified slice can keep its digest across an edit" {
-    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .first = @splat(3), .inputs = "\x01app.zig", .declarations = "first" };
+    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .prefixes = @splat(@splat(3)), .inputs = "\x01app.zig", .declarations = "first" };
     const index = try entry.encodeIndex(testing.allocator, "key", null);
     defer testing.allocator.free(index);
     const old = Entry.verify(index[0..Entry.header], entry.declarations).?;
@@ -315,7 +308,7 @@ test "only the complete verified slice can keep its digest across an edit" {
 }
 
 test "a late edit only applies to its own base, even with identical declarations" {
-    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .first = @splat(3), .inputs = "\x01app", .declarations = "data" };
+    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .prefixes = @splat(@splat(3)), .inputs = "\x01app", .declarations = "data" };
     const base = try entry.encodeIndex(testing.allocator, "path", null);
     defer testing.allocator.free(base);
     const old = Entry.verify(base[0..Entry.header], entry.declarations).?;
@@ -353,7 +346,7 @@ test "partial and full hits replace one edit against the original verified bytes
     const left: [4096]u8 = @splat('a');
     const right: [4096]u8 = @splat('b');
     const original = try std.mem.concat(a, u8, &.{ &@as([32]u8, @splat('h')), &left, "old", &right });
-    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .first = @splat(3), .inputs = "\x01app", .declarations = original };
+    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .prefixes = @splat(@splat(3)), .inputs = "\x01app", .declarations = original };
     const base = (try entry.encodeIndex(a, "path", null))[0..Entry.header];
     const other = (try entry.encodeIndex(a, "elsewhere", null))[0..Entry.header];
     const raw = Entry.verify(base, original).?;
@@ -401,7 +394,7 @@ test "even a checksummed edit cannot copy outside its base" {
     defer pool.deinit();
     const a = pool.allocator();
     const raw: [100]u8 = @splat(0);
-    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .first = @splat(3), .inputs = "\x01app", .declarations = &raw };
+    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .prefixes = @splat(@splat(3)), .inputs = "\x01app", .declarations = &raw };
     const base = (try entry.encodeIndex(a, "path", null))[0..Entry.header];
     const old = Entry.verify(base, &raw).?;
     var patch: [Entry.metadata]u8 = @splat(0);

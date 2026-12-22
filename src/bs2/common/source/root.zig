@@ -6,6 +6,16 @@ const print = std.debug.print;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+/// A content fingerprint scoped to one compiler binary. With hardware AES,
+/// fold large files to a fixed size before updating the ordered cache hash.
+/// The fixed key is public: this is not authentication.
+pub fn hashContent(hash: *std.Build.Cache.HashHelper, bytes: []const u8) void {
+    if (!std.crypto.core.aes.has_hardware_support) return hash.addBytes(bytes);
+    var digest: std.Build.Cache.BinDigest = undefined;
+    std.crypto.auth.aegis.Aegis128LMac_128.create(&digest, bytes, &@splat(0));
+    hash.addBytes(&digest);
+}
+
 /// Both slices borrow caller storage. Keep it unchanged while in use.
 pub const Source = struct {
     path: []const u8,

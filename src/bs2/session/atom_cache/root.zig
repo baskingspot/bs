@@ -38,8 +38,7 @@ pub const Group = struct {
     image: Image,
 
     pub fn write(group: Group, writer: *std.Io.Writer, limit: usize) !void {
-        var enc: Encoder = .{ .writer = writer, .remaining = @min(limit, max_size) };
-        try enc.put(group);
+        try writeRecord(writer, limit, group);
     }
 
     pub fn read(arena: std.mem.Allocator, bytes: []const u8) !Group {
@@ -47,10 +46,14 @@ pub const Group = struct {
     }
 };
 
+pub fn writeRecord(writer: *std.Io.Writer, limit: usize, record: anytype) !void {
+    var enc: Encoder = .{ .writer = writer, .remaining = @min(limit, max_size) };
+    try enc.put(record);
+}
+
 /// Discard any partial output on failure.
 pub fn encode(writer: *std.Io.Writer, image: Image) !void {
-    var enc: Encoder = .{ .writer = writer };
-    try enc.put(image);
+    try writeRecord(writer, max_size, image);
 }
 
 const Encoder = struct {
@@ -104,7 +107,7 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8) !Image {
     return readRecord(Image, arena, bytes);
 }
 
-fn readRecord(comptime T: type, arena: std.mem.Allocator, bytes: []const u8) !T {
+pub fn readRecord(comptime T: type, arena: std.mem.Allocator, bytes: []const u8) !T {
     if (bytes.len > max_size) return error.InvalidRecord;
     // Even an Atom with every optional absent takes 26 wire bytes. Charge
     // every allocation against one budget so nested counts cannot reuse it.

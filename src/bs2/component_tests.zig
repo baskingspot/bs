@@ -2,6 +2,7 @@ const testing = @import("std").testing;
 
 const atom = @import("atom");
 
+pub const executable_cache = @import("build/executable_cache/root.zig");
 pub const diagnostic = @import("common/diagnostic/root.zig");
 pub const enum_tags = @import("compiler/enum_tags/root.zig");
 pub const ir = @import("compiler/ir/root.zig");

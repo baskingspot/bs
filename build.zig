@@ -141,6 +141,7 @@ pub fn build(b: *std.Build) void {
     cli.addImport("translate_c", domains.add("interop/translate_c"));
     const protocol = domains.add("build/protocol");
     const executable_cache = domains.add("build/executable_cache");
+    executable_cache.addImport("source", source);
     const runner = domains.add("tooling/test_runner");
     runner.addImport(frontend.name, frontend.module);
     bs2.addImport("test_runner", runner);
