@@ -242,6 +242,64 @@ test "a named union snapshots the active callback record without reading inactiv
     try tests.checkSource(&s, root ++ "const item: Item = .{ .content = .{ .custom = .{ .f = other } } };", "start", 7);
 }
 
+test "callbacks capture each reflected field name separately" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { v: u8, w: u8 };
+        \\fn F(comptime T: type) type { const E = error{Bad}; return *const fn(u8) E!T; }
+        \\inline fn fill(comptime T: type) void {
+        \\    comptime {
+        \\        const fields = @typeInfo(T).@"union".field_names;
+        \\        var rows: [2]struct { []const u8, F(T) } = undefined;
+        \\        for (fields, 0..) |name, i| {
+        \\            const f = struct { fn parse(x: u8) !T { return @unionInit(T, name, x); } }.parse;
+        \\            rows[i] = .{ name, f };
+        \\        }
+        \\        if ((rows[0][1](17) catch unreachable).v != 17) @compileError("first");
+        \\        if ((rows[1][1](42) catch unreachable).w != 42) @compileError("second");
+        \\    }
+        \\}
+        \\export fn start() u8 { fill(U); return 42; }
+    , "start", 42);
+}
+
+test "a local callback returns a captured tagged union through an error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Other = struct { k: u8 };
+        \\const U = union(enum) { v: u8, other: Other };
+        \\fn F(comptime T: type) type { const E = error{Bad}; return *const fn(u8) E!T; }
+        \\inline fn fill(comptime T: type) void {
+        \\    comptime {
+        \\        var rows: [1]struct { []const u8, F(T) } = undefined;
+        \\        const f = struct { fn parse(x: u8) error{Bad}!T { return .{ .v = x }; } }.parse;
+        \\        rows[0] = .{ "foo", f };
+        \\        if ((rows[0][1](42) catch unreachable).v != 42) @compileError("wrong payload");
+        \\    }
+        \\}
+        \\export fn start() u8 { fill(U); return 42; }
+    , "start", 42);
+}
+
+test "comptime tuple arrays retain a checked callback with a computed type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn F(comptime T: type) type { const E = error{Bad}; return *const fn(u8) E!T; }
+        \\fn read(x: u8) error{Bad}!u8 { return x; }
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        var rows: [1]struct { []const u8, F(u8) } = undefined;
+        \\        rows[0] = .{ "foo", read };
+        \\        if ((rows[0][1](42) catch 1) != 42) @compileError("wrong callback");
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "comptime loop continue and a local method's parameter stay in the wrapper" {
     var s = Session.init(gpa);
     defer s.deinit();

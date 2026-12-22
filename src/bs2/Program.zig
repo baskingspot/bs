@@ -5450,6 +5450,17 @@ pub const Result = union(enum) {
         };
     }
 
+    pub fn setCallbackErrors(r: *Result, set: ?ErrorSet) bool {
+        switch (r.*) {
+            inline .error_scalar, .error_single, .error_optional_single, .error_wide, .error_slice, .error_record, .error_array, .error_vector, .error_tagged => |*payload| payload.errors = set,
+            .error_void => r.error_void = set,
+            .error_never => r.error_never = set,
+            .bare_error => r.bare_error = set,
+            else => return false,
+        }
+        return true;
+    }
+
     pub fn errors(r: Result) ?ErrorSet {
         return switch (r) {
             .error_comptime => |ty| ty.errors,
@@ -5676,6 +5687,7 @@ pub const TypeValue = union(enum) {
     // Tuple fields keep their nominal identity within this file revision.
     tuple_enum: *const Enum,
     tuple_error_set: error_sets.Set,
+    tuple_callback: *const Signature,
     tuple_prototype: *const Argument.FrozenPrototype,
     nested_struct: *const StructFields,
     tuple_record: struct {
@@ -5801,7 +5813,7 @@ pub const TypeValue = union(enum) {
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
             .const_slice_table, .optional_slice, .many_address => return error.UnsupportedSignature,
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -5864,7 +5876,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
         };
     }
 };
@@ -5960,6 +5972,7 @@ pub const TupleField = struct {
     }
 
     fn sameType(a: TupleField, b: TupleField) bool {
+        if (a.ty == .tuple_callback) return b.ty == .tuple_callback and a.ty.tuple_callback.eql(b.ty.tuple_callback);
         if (a.ty == .tuple_prototype) return b.ty == .tuple_prototype and std.mem.eql(u8, a.ty.tuple_prototype.symbol, b.ty.tuple_prototype.symbol);
         if (a.ty == .tuple_optional_record) return b.ty == .tuple_optional_record and a.ty.tuple_optional_record.sameType(b.ty.tuple_optional_record);
         if (a.ty.nestedTuple()) |record| return record.sameType(b.ty.nestedTuple() orelse return false);
@@ -5987,7 +6000,7 @@ pub const TupleField = struct {
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout orelse error.EmptyUnion;
         if (field.ty == .tuple_optional_record) return field.ty.tuple_optional_record.layout.withPresence(true);
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
-        if (field.ty == .pointer or field.ty == .single_pointer or field.ty == .array_pointer or field.ty == .tuple_pointer or field.ty == .tuple_prototype) return .{ .size = 8, .alignment = 8 };
+        if (field.ty == .pointer or field.ty == .single_pointer or field.ty == .array_pointer or field.ty == .tuple_pointer or field.ty == .tuple_callback or field.ty == .tuple_prototype) return .{ .size = 8, .alignment = 8 };
         return (try field.ty.scalar()).layout();
     }
 };
@@ -6541,6 +6554,7 @@ pub const Argument = union(enum) {
         base: []const u8,
         start: usize,
         len: usize,
+        captured_slice: enum { none, plain, sentinel } = .none,
 
         pub fn whole(bytes: []const u8) String {
             return .{ .base = bytes, .start = 0, .len = bytes.len };
@@ -6703,7 +6717,7 @@ pub const Argument = union(enum) {
             .explicit_error_void => |set| b == .explicit_error_void and set.explicit().eql(b.explicit_error_void.explicit()),
             .explicit_error_integer => |i| b == .explicit_error_integer and i.payload == b.explicit_error_integer.payload and i.errors.explicit().eql(b.explicit_error_integer.errors.explicit()),
             .explicit_error_record => |r| b == .explicit_error_record and std.mem.eql(u8, r.symbol, b.explicit_error_record.symbol) and r.elem.errors.explicit().eql(b.explicit_error_record.elem.errors.explicit()),
-            .string => |x| b == .string and x.start == b.string.start and x.len == b.string.len and std.mem.eql(u8, x.base, b.string.base),
+            .string => |x| b == .string and x.captured_slice == b.string.captured_slice and x.start == b.string.start and x.len == b.string.len and std.mem.eql(u8, x.base, b.string.base),
             .optional_bytes => |x| b == .optional_bytes and sameBytes(x, b.optional_bytes),
             .record_slice => |x| b == .record_slice and x.len == b.record_slice.len and std.mem.eql(u8, x.symbol, b.record_slice.symbol) and std.mem.eql(u8, x.ty.symbol, b.record_slice.ty.symbol),
             .many_payload => |ptr| b == .many_payload and switch (ptr) {
@@ -11679,6 +11693,10 @@ pub const Signature = struct {
         };
     }
 
+    pub fn sharedCallbackErrors(sig: *const Signature) bool {
+        return !sig.c_abi and (sig.result.fallible() or sig.result == .bare_error);
+    }
+
     pub fn acceptsCallback(expected: *const Signature, actual: *const Signature) !bool {
         if (!expected.sameParameters(actual, .callback)) return false;
         // Zig permits representation-identical integers such as u64 and
@@ -11696,21 +11714,11 @@ pub const Signature = struct {
         if (expected.result.same(adjusted)) return true;
         const dest = expected.result.errors();
         const src = adjusted.errors() orelse return false;
-        switch (adjusted) {
-            .error_scalar => |*r| r.errors = dest,
-            .error_single => |*r| r.errors = dest,
-            .error_record => |*r| r.errors = dest,
-            .error_array => |*r| r.errors = dest,
-            .error_vector => |*r| r.errors = dest,
-            .error_tagged => |*r| r.errors = dest,
-            .error_void => adjusted.error_void = dest,
-            .bare_error => adjusted.bare_error = dest,
-            else => return false,
-        }
+        if (!adjusted.setCallbackErrors(dest)) return false;
         if (!expected.result.same(adjusted)) return false;
-        // A bare function address cannot carry a status translation table.
-        const set = dest orelse return src.members.len == 0;
+        const set = dest orelse return src.members.len == 0 or expected.sharedCallbackErrors();
         if (set.missing(src) != null) return false;
+        if (expected.sharedCallbackErrors()) return true;
         for (src.members) |name| {
             if (try src.status(name) != try set.status(name)) return error.UnsupportedSignature;
         }
@@ -12290,6 +12298,7 @@ fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: 
     if (try p.taggedResult(ref, resolver)) |tagged| return .{ .error_tagged = .{ .payload = tagged, .errors = set } };
     const payload = try p.namedResult(ref, .fallible, resolver, context) orelse return null;
     return switch (payload) {
+        .tagged => |tagged| .{ .error_tagged = .{ .payload = tagged, .errors = set } },
         .array => |array| .{ .error_array = .{ .payload = array, .errors = set, .wrapper = .plain } },
         .record => |record| .{ .error_record = .{ .payload = record, .errors = set } },
         .error_scalar => |v| .{ .error_scalar = .{ .payload = v.payload, .packed_decl = v.packed_decl, .errors = set } },
@@ -12350,7 +12359,7 @@ fn capturedOptionalResult(arg: Argument, resolver: anytype) !?Result {
     return .{ .optional_tagged = try capturedTaggedResult(arg.inline_union, resolver) };
 }
 
-fn capturedTaggedResult(u: @FieldType(Argument, "inline_union"), resolver: anytype) !*const Record.Tagged {
+pub fn capturedTaggedResult(u: @FieldType(Argument, "inline_union"), resolver: anytype) !*const Record.Tagged {
     return try resolver.capturedTagged(u.file, u.index) orelse
         (try resolver.unionElementType(u.file, u.index)).union_storage.tagged orelse return error.UnsupportedSignature;
 }
@@ -12360,6 +12369,7 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
     const i = ref.toIndex() orelse return null;
     if (wrapper == .fallible and @TypeOf(resolver) != @TypeOf(null)) if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
         const arg = try c.factory.capture(p, slot);
+        if (arg == .inline_union) return .{ .tagged = try capturedTaggedResult(arg.inline_union, resolver) };
         if (arg == .inline_enum) {
             const enum_result = try resolver.enumResult(arg.inline_enum, false);
             return enum_result;

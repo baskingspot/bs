@@ -412,6 +412,28 @@ pub const Decl = struct {
     symbol: []const u8,
     enclosing: ?Enclosing,
     instance: []const Program.Argument,
+    callback_entry: bool = false,
+
+    const callback_prefix = ":callback:";
+
+    // Every compatible prototype takes the same address. A direct call
+    // still targets the ordinary entry with its compact local statuses.
+    pub fn callbackEntry(d: Decl, arena: Allocator, sig: *const Program.Signature) !Decl {
+        if (d.callback_entry or d.decl.linkage != .normal or !sig.sharedCallbackErrors()) return d;
+        var entry = d;
+        entry.symbol = try arena.print(callback_prefix ++ "{s}", .{d.symbol});
+        entry.callback_entry = true;
+        return entry;
+    }
+
+    // Both entries share the declaration's recursion and local storage.
+    pub fn sourceDecl(d: Decl) Decl {
+        if (!d.callback_entry) return d;
+        var body = d;
+        body.symbol = d.symbol[callback_prefix.len..];
+        body.callback_entry = false;
+        return body;
+    }
 
     pub const Enclosing = Program.Enclosing;
 
@@ -565,7 +587,11 @@ pub const Decl = struct {
                 if (v.ty) |ty| try name.writer.print("W{d}:", .{@backingInt(ty)}) else try name.writer.writeByte('L');
                 try v.number.writeKey(&name.writer);
             },
-            .string => |str| try name.writer.print("s{d}:{d}:{x}:", .{ str.start, str.len, str.base }),
+            .string => |str| try name.writer.print("{s}{d}:{d}:{x}:", .{ switch (str.captured_slice) {
+                .none => "s",
+                .plain => "sp",
+                .sentinel => "sz",
+            }, str.start, str.len, str.base }),
             .record_slice => |r| try name.writer.print("R{d}:{s}{d}:{s}{d}:", .{ r.ty.symbol.len, r.ty.symbol, r.symbol.len, r.symbol, r.len }),
             .tuple_layout => |tuple| {
                 try name.writer.print("T{d}:{d};", .{ tuple.layout.size, tuple.layout.alignment });
@@ -732,7 +758,7 @@ pub const Decl = struct {
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_prototype, .tuple_record, .tuple_pointer, .enum_row, .packed_pointer, .many_address => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_pointer, .enum_row, .packed_pointer, .many_address => return error.UnsupportedSignature,
             .tuple_optional_record => |r| {
                 if (!r.fileOwned() or r.reified != null) return error.UnsupportedSignature;
                 try writer.print("?R{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });

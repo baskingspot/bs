@@ -130,7 +130,7 @@ pub fn init(arena: Allocator, files: *const Files, saved: []const u8) !Applicati
 
 pub fn key(app: *const ApplicationGraph, caller: Files.Decl) ?Graph.Digest {
     const file = caller.file;
-    if (!import_path.isMain(file.path) or caller.instance.len != 0 or caller.enclosing != null) return null;
+    if (!import_path.isMain(file.path) or caller.instance.len != 0 or caller.enclosing != null or caller.callback_entry) return null;
     const id = identity(.body, file, file.program.zir.nullTerminatedString(caller.decl.name));
     return if (app.current.index(id) != null) id else null;
 }

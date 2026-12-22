@@ -851,6 +851,88 @@ test "a callback type factory specializes its error set per call" {
     , "start", 42);
 }
 
+test "direct and widened callback entries share local static storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: u8) error{Bad}!u8 {
+        \\    const State = struct { var n: u8 = 0; };
+        \\    State.n += x;
+        \\    if (x == 0) return error.Bad;
+        \\    return State.n;
+        \\}
+        \\fn apply(f: *const fn(u8) error{Absent,Bad}!u8, x: u8) u8 {
+        \\    return f(x) catch |e| switch (e) {error.Bad => 2, error.Absent => 90};
+        \\}
+        \\export fn start() u8 {
+        \\    _ = read(30) catch unreachable;
+        \\    return apply(read, 10) + apply(read, 0);
+        \\}
+    , "start", 42);
+}
+
+test "one address serves several callback error sets alongside the direct call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const A = *const fn(u8) error{Bad,Other}!u8;
+        \\const B = *const fn(u8) error{Absent,Bad,Missing,Other}!u8;
+        \\fn a(f: A, x: u8) u8 {
+        \\    return f(x) catch |e| switch (e) {error.Bad => 2, error.Other => 3};
+        \\}
+        \\fn b(f: B, x: u8) u8 {
+        \\    return f(x) catch |e| switch (e) {error.Bad => 4, error.Other => 5, else => 90};
+        \\}
+        \\fn both(f: A, g: B) u8 {
+        \\    if (@intFromPtr(f) != @intFromPtr(g)) return 91;
+        \\    return a(f, 0) + a(f, 1) + b(g, 0) + b(f, 1) + b(g, 20);
+        \\}
+        \\export fn start() u8 {
+        \\    const direct = read(0) catch |e| switch(e) {error.Other => @as(u8, 8), error.Bad => 90};
+        \\    return direct + both(read, read);
+        \\}
+    ;
+    inline for (.{ "", "", "noinline " }, .{ "", "error{Other,Bad}", "" }) |prefix, set| {
+        try tests.checkSource(&s, source ++ prefix ++ "fn read(x: u8) " ++ set ++
+            \\!u8 {
+            \\    if (x == 0) return error.Other;
+            \\    if (x == 1) return error.Bad;
+            \\    return x;
+            \\}
+        , "start", 42);
+    }
+}
+
+test "an inferred tagged union callback keeps distinct error ranks across an indirect call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { v: u8, none };
+        \\fn read(x: u8) !U {
+        \\    if (x == 0) return error.Other;
+        \\    if (x == 1) return error.Bad;
+        \\    return .{ .v = x };
+        \\}
+        \\fn apply(f: *const fn(u8) error{Bad,Missing,Other}!U, x: u8) u8 {
+        \\    const val = f(x) catch |e| switch (e) { error.Bad => return 1, error.Other => return 2, error.Missing => return 3 };
+        \\    return val.v;
+        \\}
+        \\export fn start() u8 { return apply(read, 40) + apply(read, 0); }
+    , "start", 42);
+}
+
+test "an inferred callback fits a wider set with unchanged failure status" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: u8) !u8 { if (x == 0) return error.Bad; return x; }
+        \\fn apply(f: *const fn(u8) error{Bad,Other}!u8, x: u8) u8 {
+        \\    return f(x) catch |e| switch (e) { error.Bad => 1, error.Other => 2 };
+        \\}
+        \\export fn start() u8 { return apply(read, 41) + apply(read, 0); }
+    , "start", 42);
+}
+
 test "local callback prototypes resolve the source and fallible payload per specialization" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -6483,6 +6565,40 @@ test "bare merged error results agree across callback fields by name" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "an open callback preserves dynamic errors passed back from the callee" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fail(n: u16) anyerror!u8 { const err = @errorFromInt(n); return err; }
+        \\fn use(f: *const fn(u16) anyerror!u8, x: u16) u8 {
+        \\    return f(x) catch |e| {
+        \\        if (e == error.Other) return 40;
+        \\        if (e == error.Bad) return 2;
+        \\        return 3;
+        \\    };
+        \\}
+        \\export fn start() u8 { return use(fail, @intFromError(error.Other)) + use(fail, @intFromError(error.Bad)); }
+    , "start", 42);
+}
+
+test "bare callback errors widen by name to closed and open sets" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "error{Absent,Bad,Other}", "anyerror" }) |set| {
+        try tests.checkSource(&s,
+            \\fn fail(x: u8) error{Bad,Other} { if (x == 0) return error.Other; return error.Bad; }
+            \\fn use(f: *const fn(u8)
+        ++ " " ++ set ++
+            \\) u8 {
+            \\    if (f(0) != error.Other) return 1;
+            \\    if (f(1) != error.Bad) return 2;
+            \\    return 42;
+            \\}
+            \\export fn start() u8 { return use(fail); }
+        , "start", 42);
+    }
+}
+
 test "bare merged error expressions in signatures and callback results" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -8202,6 +8318,36 @@ test "edits recheck folded error integers and reuse both runtime conversions" {
     try testing.expectEqual(2, s.committed.?.reused);
     try tests.checkSource(&s, "const E = error{Z,B};" ++ body, "start", 42);
     try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "callback relocations follow edits before and after a lazy import" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\fn early() error{First}!void { return error.First; }
+        \\fn use(f: *const fn() error{Absent,First}!void) u8 {
+        \\    f() catch |e| { if (e == error.First) return 2; return 1; };
+        \\    return 0;
+        \\}
+        \\fn late() u8 { return @import("std").run(); }
+        \\export fn start() u8 { return use(early) + late(); }
+    ;
+    const lib =
+        \\fn fail() error{Later}!u8 { return error.Later; }
+        \\fn invoke(f: *const fn() E!u8) u8 {
+        \\    return f() catch |e| { if (e == error.Later) return 40; return 9; };
+        \\}
+        \\pub fn run() u8 { return invoke(fail); }
+    ;
+    inline for (.{ "", "const Pad = error{Extra};", "const Pad = error{Extra};", "" }, .{
+        "Later,Before", "Later,Before", "Before,Later", "Another,Before,Later",
+    }) |prefix, members| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = prefix ++ root },
+            .{ .path = "std:std.zig", .bytes = "const E = error{" ++ members ++ "};" ++ lib },
+        };
+        try tests.checkFiles(&s, &files, "start", 42);
+    }
 }
 
 test "runtime error decoders accept names from later lazy imports" {

@@ -22098,7 +22098,7 @@ test "generic indirect calls propagate open error status without inventing names
         \\}
     ;
     try tests.checkSource(&s, prefix ++ "try f(x);" ++ suffix, "start", 42);
-    try testing.expectError(error.UnsupportedSignature, s.compile(prefix ++ "f(x) catch |err| return err;" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "f(x) catch |err| return err;" ++ suffix, "start", 42);
 }
 
 test "a generic slice parameter computes its record element from earlier arguments" {

@@ -149,6 +149,8 @@ Tests and private functions can propagate errors through direct `try` calls. Suc
 
 For wider integers and borrowed slices, the private callee returns a status byte and writes the payload to caller storage only on success. `try` and `catch` branch on the status before loading any of those bytes. Slice payloads still obey the same lifetime rules as plain slice returns.
 
+A fallible private Zig function has one address for all compatible callback types. That entry shares the declaration's local storage with direct calls. On failure it returns the shared error number above the low status byte, where a successful call would carry a payload. The caller maps that number to its own error set. Both sides use relocations by name so later imports and cache edits can renumber errors. Direct calls keep their compact convention. A function used both ways can therefore need two code entries.
+
 An explicit error set can be anonymous or a file-level constant. Callers check set inclusion by name, even across files. A change to a named set rechecks the declaring function's returns as well as its callers.
 
 The private ABI distinguishes ordinary failures from `SkipZigTest`. When `catch |err|` compares error names, Sema expands the fallible call chain and assigns a byte to each name within that capture. Success keeps zero. A 256th distinct name exhausts the budget. An ordinary call still receives runtime arguments, even when expansion exposes a constant. A `noinline` call cannot use this path yet.

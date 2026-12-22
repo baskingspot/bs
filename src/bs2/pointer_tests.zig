@@ -7094,7 +7094,7 @@ test "tagged union field orelse tries recovery only on absence" {
     const State = struct { pad: i96, mode: Mode, calls: u8 };
     var cells: [128]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
-    const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
+    const graph = try tests.prepareGraph(&s, ":callback:root.zig:edit", &mem);
     const ptr = try mem.alloc(@sizeOf(State), @alignOf(State));
     const mode = ptr + @offsetOf(State, "mode");
     const calls = ptr + @offsetOf(State, "calls");
@@ -7111,7 +7111,9 @@ test "tagged union field orelse tries recovery only on absence" {
     try testing.expectEqual(0, try mem.load(mode, 1));
     try testing.expectEqual(5, try mem.load(calls, 1));
     try mem.store(calls, 1, 1);
-    try testing.expectEqual(1, try graph.execute(&.{ ptr, 0 }, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    const failed = try graph.execute(&.{ ptr, 0 }, &frames, &scratch, .{ .blocks = 32 }, &mem);
+    try testing.expectEqual(1, failed & 0xff);
+    try testing.expectEqual(try s.state.building.files.codes.encode("Failed"), failed >> 8);
     try testing.expectEqual(0, try mem.load(mode, 1));
     try testing.expectEqual(2, try mem.load(calls, 1));
     try mem.store(calls, 1, 3);
@@ -7271,7 +7273,7 @@ test "a returned record can borrow a naturally aligned child of a writable point
     const Owner = struct { pad: i96, child: struct { n: u64 } };
     var cells: [128]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
-    const graph = try tests.prepareGraph(&s, "root.zig:bridge", &mem);
+    const graph = try tests.prepareGraph(&s, ":callback:root.zig:bridge", &mem);
     const ptr = try mem.alloc(@sizeOf(Owner), @alignOf(Owner));
     const dest = try mem.alloc(8, 8);
     var frames: [4]ir.Frame = undefined;
@@ -13000,7 +13002,9 @@ test "immutable dispatch table replays fallible methods with nested slices" {
         other ++ reordered ++ source,
     };
     // The declared error set keeps run and probe independently reusable.
-    for (edits, [_]u8{ 126, 126, 42, 42 }, [_]usize{ 0, 5, 5, 7 }) |input, expected, reused| {
+    // Switching the table to other first demands the direct entry of
+    // write. Its previous callback entry returned shared error identities.
+    for (edits, [_]u8{ 126, 126, 42, 42 }, [_]usize{ 0, 5, 4, 7 }) |input, expected, reused| {
         const image = try s.compile(input, "start");
         defer testing.allocator.free(image);
         try tests.checkImage(&.{.{ .path = "root.zig", .bytes = input }}, "start", expected, image);
@@ -13742,6 +13746,7 @@ test "an indirect pointer result passes the error identity or the pointer to any
         \\}
     ;
     try tests.checkSource(&s, source ++ " anyerror" ++ body, "run", 30);
+    try tests.checkSource(&s, source ++ " error{First,Second}" ++ body, "run", 30);
     try tests.checkSource(&s, source ++ body, "run", 30);
 }
 
@@ -14538,11 +14543,13 @@ test "fallible writer callbacks preserve receiver, descriptor, trailing count an
         try tests.checkImage(&.{.{ .path = "root.zig", .bytes = input }}, "start", 195, image);
         if (tests.native) try tests.execute(image, .{ .exited = 195 });
     }
-    try testing.expectError(error.UnsupportedSignature, s.begin(
+    try tests.checkSource(&s,
         \\fn write() error{WriteFailed}!usize { return error.WriteFailed; }
-        \\fn invoke(cb: *const fn () error{Closed, WriteFailed}!usize) usize { return cb() catch 0; }
+        \\fn invoke(cb: *const fn () error{Closed, WriteFailed}!usize) usize {
+        \\    return cb() catch |e| switch (e) { error.Closed => 1, error.WriteFailed => 42 };
+        \\}
         \\export fn start() u8 { return @intCast(invoke(write)); }
-    , "start"));
+    , "start", 42);
 }
 
 test "wide callback payload follows expanded slices" {
