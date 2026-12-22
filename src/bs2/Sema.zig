@@ -3510,7 +3510,7 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
             // coerces the error value to its argument type.
             .message = if (p.tag(msg) == .error_name) .{ .capture = value.captured_error } else .invalid_type,
         });
-    } else if (p.tag(msg) == .block_comptime or p.tag(msg) == .array_cat) {
+    } else if (p.tag(msg) == .block_comptime or p.tag(msg) == .array_cat or error_flow.isCall(p.tag(msg))) {
         const body = if (p.tag(msg) == .block_comptime) blk: {
             const extra = p.zir.extraData(Inst.BlockComptime, p.data(msg).pl_node.payload_index);
             const body = p.zir.bodySlice(extra.end, extra.data.body_len);
@@ -76940,16 +76940,26 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
             const base = s.deferred.items.len;
             defer s.deferred.shrinkRetainingCapacity(base);
             if (try s.statementsBeforeReturn(body[0 .. body.len - @intFromBool(returns)], updates.parts[0], result, 1, &scope)) {
-                if (s.inline_transfer == null or s.inline_transfer.?.loop != &loop) {
+                if (s.inline_transfer == null and s.inline_result == null and loop.pending.items.len == 0 and loop.continues.items.len != 0) {
+                    // A trapping tail cannot reach the next iteration. Resume
+                    // the last continue and join any earlier ones below.
+                    const trap = s.blocks.getLast();
+                    if (trap.exit != .trap or trap.end != s.values.items.len) return error.UnsupportedBody;
+                    const arm = loop.continues.pop().?;
+                    try s.resumeJump(arm.yes);
+                    s.variables = arm.vars;
+                    scope.ends_break = false;
+                } else if (s.inline_transfer == null or s.inline_transfer.?.loop != &loop) {
                     if (loop.pending.items.len != 0 or loop.continues.items.len != 0) return error.UnsupportedBody;
                     return true;
+                } else {
+                    const exit = s.inline_transfer.?;
+                    s.inline_transfer = null;
+                    scope.ends_break = !exit.step;
+                    if (value) |v| if (!exit.step) {
+                        v.ref = exit.ref.?;
+                    };
                 }
-                const exit = s.inline_transfer.?;
-                s.inline_transfer = null;
-                scope.ends_break = !exit.step;
-                if (value) |v| if (!exit.step) {
-                    v.ref = exit.ref.?;
-                };
             } else {
                 if (returns and !scope.ends_break) {
                     if (loop.continues.items.len != 0) return error.UnsupportedBody;

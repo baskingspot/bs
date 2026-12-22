@@ -3891,6 +3891,28 @@ test "inline iteration captures each frozen row for a comptime method" {
     , "start", 10);
 }
 
+test "a guarded continue bypasses a computed terminal compile error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn ok(name: []const u8) bool { return name.len < 3; }
+        \\fn message(name: []const u8) []const u8 { return name; }
+        \\const Row = struct { a: u8,
+    ;
+    const tail =
+        \\: u8 };
+        \\comptime {
+        \\    for (@typeInfo(Row).@"struct".field_names) |name| {
+        \\        if (ok(name)) continue;
+        \\        @compileError(message(name));
+        \\    }
+        \\}
+        \\export fn start() u8 { return 42; }
+    ;
+    try tests.checkSource(&s, head ++ "bb" ++ tail, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "bbb" ++ tail, "start"));
+}
+
 test "inline iteration over reflected declaration rows skips private names" {
     var s = Session.init(gpa);
     defer s.deinit();
