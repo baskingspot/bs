@@ -1,8 +1,18 @@
 # Whole programs through LLVM 23
 
 `emit-program` turns a Zig root and its imports into one LLVM module.
-The same Debug emitter builds seven standalone x86-64-v2 Linux applications.
+The same Debug emitter builds eight standalone x86-64-v2 Linux applications.
 None links a benchmark harness, libc or a precompiled kernel in production.
+
+[KiBi sort](https://github.com/neverclear86/KiBi-Computers/blob/b8efc300b988cf34d72eb3cda412325d5c0a7755/os/bin/sort.zig)
+merges two arrays of line records, switching source and destination slices
+after each pass. Numeric comparisons parse signed decimals into pairs of
+slices. Both compilers use the original command, including `main`, and the
+same entry and Linux adapters as `seq`. For this stdin/stdout filter,
+`wasi.zig` also supplies blocking reads, `fs.zig` rejects named files and
+`-o` with I/O errors, and `memory.zig` treats static storage as committed.
+KiBi limits input to 262144 lines and rejects a full 4 MiB buffer before
+the next read. It ignores write failures on stdout.
 
 [KiBi seq](https://github.com/neverclear86/KiBi-Computers/blob/b8efc300b988cf34d72eb3cda412325d5c0a7755/os/bin/seq.zig)
 parses command-line options and signed fixed-point numbers, scales the
@@ -114,7 +124,7 @@ ld --defsym=entry=$app start.o app.o -o $app
 wc -l < README.md
 ```
 
-## Run KiBi seq and basename
+## Run KiBi seq, basename and sort
 
 ```sh
 git clone https://github.com/neverclear86/KiBi-Computers .zig-cache/kibi
@@ -123,10 +133,13 @@ python3 tools/llvm_program/run_seq.py .zig-cache/kibi
 python3 tools/llvm_program/run_seq.py .zig-cache/kibi --benchmark --rounds 11
 python3 tools/llvm_program/run_seq.py .zig-cache/kibi --app basename
 python3 tools/llvm_program/run_seq.py .zig-cache/kibi --app basename --benchmark --rounds 11
+python3 tools/llvm_program/run_seq.py .zig-cache/kibi --app sort
+python3 tools/llvm_program/run_seq.py .zig-cache/kibi --app sort --benchmark --rounds 11
 ```
 
-The runner verifies SHA256 for the application and a manifest of all 25
-non-OS library files. Zig Debug and both checked and proved Debug IR
+The runner verifies SHA256 for the application and a manifest of 25
+library files before installing the two extra adapters for sort.
+Zig Debug and both checked and proved Debug IR
 at LLVM -O0 and -O3 must agree
 on stdout, stderr and exit status, including usage errors, overflow and
 `/dev/full`. Only `--benchmark` adds Zig ReleaseFast and a runtime control
@@ -142,6 +155,14 @@ The `basename -s .zig` benchmark passes all 886 Zig files under
 `upstream/lib` as sorted paths relative to `upstream`. Python's `Path.stem`
 supplies an independent answer. The sub-millisecond run includes Python
 argument handling and process launch, so it cannot isolate loop speed.
+
+The `sort -nu -t: -k2,2` benchmark reads 100003 records from a cached
+file. Seed 430 generates integer cents rendered with varying trailing zeros.
+Python keeps the first row for each integer and sorts those integers to
+check stable deduplication independently of the decimal parser. The odd
+number of merge passes also exercises the final copy back. Debug cases
+include binary input, missing newlines, invalid options, storage limits
+and sizes on both sides of the 8192-record allocation boundary.
 
 ## The backend lowers the whole call graph
 
@@ -187,8 +208,9 @@ zero and advance at most once per iteration of an unsigned `i < n` loop.
 Since the counter never exceeds `i`, adding one cannot overflow. LLVM can
 then turn a conditional increment into a comparison and an addition without
 a branch. `proved` also expresses indexed memory addresses as `getelementptr`
-after the checked address calculation. This lets the vectorizer see the
-stride. Compare `checked`, `flags`, `proved-scalar` and `proved` on `lines`.
+after the checked address calculation. This exposes the stride for scalar
+loads and stores and for both ends of fixed-size aggregate copies.
+Compare `checked`, `flags`, `proved-scalar` and `proved` on `lines`.
 
 `proved` can carry a counter across batches. It starts at zero, bounded by
 an unsigned total. Before the inner loop, a checked `total + n` reserves

@@ -435,6 +435,18 @@ fn checkAddresses(win: cursor_window.Window, f: ir.Function, first: usize, end: 
     return last + 1;
 }
 
+// Expose the stride only on the success path of the checked address calculation.
+fn address(w: *Writer, f: ir.Function, mode: reduction.Mode, i: usize, name: []const u8, ref: ir.Ref) !void {
+    const addr = f.values[ref].kind;
+    if (mode == .proved and addr == .binary and addr.binary.pointer_check == .offset) {
+        try w.print(
+            \\  %base{0s}{1d} = inttoptr i64 %v{2d} to ptr
+            \\  %{0s}{1d} = getelementptr i8, ptr %base{0s}{1d}, i64 %v{3d}
+            \\
+        , .{ name, i, addr.binary.lhs, addr.binary.rhs });
+    } else try w.print("  %{s}{d} = inttoptr i64 %v{d} to ptr\n", .{ name, i, ref });
+}
+
 fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mode, w: *Writer) !void {
     const f = func.body;
     try w.writeAll(if (f.floats == null) "define internal " else "define ");
@@ -520,13 +532,13 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                 },
                 .copy_bytes => |c| {
                     if (c.bytes > 65536) return error.CopyTooLarge;
+                    try address(w, f, mode, i, "src", c.src);
+                    try address(w, f, mode, i, "dst", c.dst);
                     try w.print(
-                        \\  %src{0d} = inttoptr i64 %v{1d} to ptr
-                        \\  %dst{0d} = inttoptr i64 %v{2d} to ptr
-                        \\  call void @llvm.memcpy.inline.p0.p0.i64(ptr %dst{0d}, ptr %src{0d}, i64 {3d}, i1 false)
-                        \\  %v{0d} = add i64 0, %v{2d}
+                        \\  call void @llvm.memcpy.inline.p0.p0.i64(ptr %dst{0d}, ptr %src{0d}, i64 {2d}, i1 false)
+                        \\  %v{0d} = add i64 0, %v{1d}
                         \\
-                    , .{ i, c.src, c.dst, c.bytes });
+                    , .{ i, c.dst, c.bytes });
                 },
                 .poison => |p| {
                     // The range may be a field inside a larger allocation.
@@ -616,11 +628,7 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     try w.print("  %v{d} = add i{d} 0, %v{d}\n", .{ i, bits, check.index });
                 },
                 inline .store, .load => |mem, tag| {
-                    // Expose the checked address as a stride on the success path.
-                    const addr = f.values[mem.ptr].kind;
-                    if (mode == .proved and addr == .binary and addr.binary.pointer_check == .offset) {
-                        try w.print("  %base{0d} = inttoptr i64 %v{1d} to ptr\n  %ptr{0d} = getelementptr i8, ptr %base{0d}, i64 %v{2d}\n", .{ i, addr.binary.lhs, addr.binary.rhs });
-                    } else try w.print("  %ptr{d} = inttoptr i64 %v{d} to ptr\n", .{ i, mem.ptr });
+                    try address(w, f, mode, i, "ptr", mem.ptr);
                     try w.print("  %addr{0d} = getelementptr i8, ptr %ptr{0d}, i64 {1d}\n", .{ i, mem.offset });
                     const vol: []const u8 = if (mem.is_volatile) "volatile " else "";
                     if (tag == .store) {
@@ -714,6 +722,22 @@ test "private bytes retain escapes and the sentinel, mutable state has writable 
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "\\22\\5C\\00\\FF\\00"));
     try compile(a, "var cell:u64=1; export fn bump() usize {cell += 1;return cell;}", .checked, &out.writer);
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "private global [8 x i8] c\"\\01"));
+}
+
+test "indexed aggregate copies keep checked strides on both addresses" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var out = Writer.Allocating.init(a);
+    try compile(a,
+        \\const Pair = struct { x: u32, y: u32 };
+        \\export fn move(dst: [*]Pair, src: [*]const Pair, i: usize, j: usize) void {
+        \\    @memcpy(dst[i..][0..1], src[j..][0..1]);
+        \\}
+    , .proved, &out.writer);
+    try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "call void @llvm.memcpy.inline"));
+    try std.testing.expectEqual(6, std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
+    try std.testing.expectEqual(2, std.mem.count(u8, out.written(), "getelementptr i8, ptr %base"));
 }
 
 test "ordinary shifts do not silently accept exact shifts" {

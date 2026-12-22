@@ -17,6 +17,7 @@ ZIG = ("zig", "build-obj", *ZIG_FLAGS, "--dep", "kibi", "-Mroot=seq.zig", "-Mkib
 HASHES = {
     "seq": "1f7216524f794eaf62155bb4cc1bbab436a852198770395b80cfafed447f79ef",
     "basename": "adc33aa3acf2fa09c759edf2a09c3f91d0675699abd45b391e21327497bcb4fb",
+    "sort": "5d738dfd5b34250f1bdbe22f4ba19a47a081055fa134069340836dcd097f75ab",
 }
 
 
@@ -35,13 +36,22 @@ def prepare(repo, command):
         Path(path.name).write_bytes(data)
     if manifest.hexdigest() != "0ff43a19316b2794b6e595c0820c60bb83a0e581325faa2bf0975bc123ceca16":
         raise SystemExit("wrong KiBi library revision")
+    if command == "sort":
+        adapters += ("fs.zig", "memory.zig")
     for source in ("seq.zig", *adapters):
         shutil.copy(HERE / source, source)
 
 
-def execute(name, args, stdout=subprocess.PIPE, *, timeout=10):
+def execute(name, args, stdout=subprocess.PIPE, *, stdin=None, data=None, timeout=10):
     result = subprocess.run(
-        args, executable=f"./{name}", stdout=stdout, stderr=subprocess.PIPE, timeout=timeout, check=False
+        args,
+        executable=f"./{name}",
+        stdin=stdin,
+        input=data,
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        check=False,
     )
     if result.returncode < 0:
         raise RuntimeError((name, args[:4], result.returncode))
@@ -65,20 +75,59 @@ def verify(repo, command, opt, llc):
         run(llc, "-O3", CPU, "-filetype=obj", "opt.bc", "-o", "app.o")
         run("ld", "start.o", "app.o", "-o", mode + "-opt")
         modes.append(mode + "-opt")
-    cases = seq_cases() if command == "seq" else basename_cases()
-    for case in cases:
+    if command == "sort":
+        cases = sort_cases()
+    else:
+        cases = [(args, None, None) for args in (seq_cases() if command == "seq" else basename_cases())]
+    for case, data, answer in cases:
         args = [command, *case]
-        expected = execute("debug", args)
+        expected = execute("debug", args, data=data)
+        if answer is not None and expected != (0, answer, b""):
+            raise RuntimeError(("Debug oracle mismatch", args[:4]))
         for name in modes:
-            if execute(name, args) != expected:
+            if execute(name, args, data=data) != expected:
                 raise RuntimeError((name, args[:4], expected))
     with open("/dev/full", "wb") as full:
         for name in ("debug", *modes):
-            if execute(name, [command, "5000"], full) != (0, None, b""):
+            args = [command, "-" if command == "sort" else "5000"]
+            if execute(name, args, full, data=b"a\n" * 2500 if command == "sort" else None) != (0, None, b""):
                 raise RuntimeError(f"{name}: write failure mismatch")
     print(
         len(cases), "Debug argv cases plus /dev/full agree; functions:", Path("app.ll").read_text().count("\ndefine ")
     )
+
+
+def numeric_sort(count):
+    rng = random.Random(SEED)
+    rows = []
+    first = {}
+    for i in range(count):
+        cents = rng.randrange(-25000, 25001)
+        row = f"row{i:06}:{cents / 100:.2f}{'0' * (i % 3)}:x\n".encode()
+        rows.append(row)
+        first.setdefault(cents, row)
+    return ["-nu", "-t:", "-k2,2"], b"".join(rows), b"".join(first[k] for k in sorted(first))
+
+
+def sort_cases():
+    cases = [
+        ([], b"", b""),
+        (["-"], b"z\n\xff\n\n\x00a", b"\n\x00a\nz\n\xff\n"),
+        (["-bfru"], b" Z\nz\nA\na\n", b" Z\nA\n"),
+        (["-n", "-k2,2"], b"x -0\ny -.5\nz 0.02\na\n", b"y -.5\na\nx -0\nz 0.02\n"),
+        (["-k0"], b"", None),
+        (["-t"], b"", None),
+        (["missing"], b"", None),
+        (["-o", "out"], b"a", None),
+        ([], b"\n" * (262144 + 1), None),
+        ([], b"x" * (4 * 1024 * 1024), None),
+        numeric_sort(8193),
+    ]
+    rng = random.Random(SEED)
+    for n in (1, 2, 3, 7, 8, 9, 31, 32, 33, 8191, 8192, 8193):
+        rows = [rng.randbytes(12).replace(b"\n", b".") + b"\n" for _ in range(n)]
+        cases.append(([], b"".join(rows), b"".join(sorted(rows))))
+    return cases
 
 
 def basename_cases():
@@ -147,7 +196,13 @@ def seq_cases():
 def benchmark(command, opt, llc, rounds):
     cpu = min(os.sched_getaffinity(0))
     os.sched_setaffinity(0, {cpu})
-    if command == "basename":
+    data = None
+    if command == "sort":
+        args, data, output_bytes = numeric_sort(100003)
+        workload = [command, *args]
+        Path("input").write_bytes(data)
+        print("stdin", len(data), "rows", data.count(b"\n"), "unique", output_bytes.count(b"\n"))
+    elif command == "basename":
         paths = sorted(p.relative_to(ROOT / "upstream") for p in (ROOT / "upstream/lib").rglob("*.zig"))
         if not paths:
             raise SystemExit("need upstream/lib for the basename workload")
@@ -158,8 +213,8 @@ def benchmark(command, opt, llc, rounds):
         # Quarter steps are exact in binary. The widest number includes the minus sign.
         numbers = ",".join(f"{i / 4:010.2f}" for i in range(-500000, 500000))
         output_bytes = (numbers + "\n").encode()
-    expected = execute("debug", workload)
-    if expected != execute("proved", workload) or expected != (0, output_bytes, b""):
+    expected = execute("debug", workload, data=data)
+    if expected != execute("proved", workload, data=data) or expected != (0, output_bytes, b""):
         raise RuntimeError("Debug workload mismatch")
     print("CPU", cpu, "stdout", len(expected[1]), hashlib.sha256(expected[1]).hexdigest())
     rng = random.Random(SEED)
@@ -184,10 +239,10 @@ def benchmark(command, opt, llc, rounds):
                     run(llc, "-O3", CPU, "-filetype=obj", "opt.bc", "-o", "app.o")
                 run("ld", "-s", "start.o", "app.o", "-o", name)
                 build = time.perf_counter_ns() - start
-            with tempfile.TemporaryFile(dir=".") as output:
+            with tempfile.TemporaryFile(dir=".") as output, open("input" if data else os.devnull, "rb") as source:
                 # Timed waitpid polling can add a millisecond to a sub-ms command.
                 start = time.perf_counter_ns()
-                status, _, err = execute(name, workload, output, timeout=None if iteration else 10)
+                status, _, err = execute(name, workload, output, stdin=source, timeout=None if iteration else 10)
                 elapsed = time.perf_counter_ns() - start
                 output.seek(0)
                 if (status, output.read(), err) != expected:
