@@ -11,6 +11,51 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an array of named extern unions has no safety tag between elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Value = @import("value.zig").Value;
+        \\const Runtime = struct { buf: [3]Value, n: u32 };
+        \\fn get(rt: *Runtime) u8 { return @intCast(rt.n); }
+        \\export fn start() u8 {
+        \\    var rt: Runtime = undefined;
+        \\    rt.n = 42;
+        \\    if (@intFromPtr(&rt.n) - @intFromPtr(&rt) != 48) return 1;
+        \\    return get(&rt);
+        \\}
+        },
+        .{ .path = "value.zig", .bytes =
+        \\pub const Value = extern union { n: u32, word: u128, bytes: [16]u8 };
+        },
+    }, "start", 42);
+}
+
+test "loop assignment carries a nested union field and preserves the zero-trip tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Val = union(enum) { zero, num: u32 };
+        \\const Export = union(enum) { other, global: struct { val: Val, mutable: bool } };
+        \\fn run(items: []const Export) u8 {
+        \\    var result: Val = .zero;
+        \\    for (items) |et| {
+        \\        result = et.global.val;
+        \\    }
+        \\    return switch (result) { .zero => 2, .num => |n| @intCast(n) };
+        \\}
+        \\export fn start() u8 {
+        \\    const items = [_]Export{
+        \\        .{ .global = .{ .val = .{ .num = 3 }, .mutable = false } },
+        \\        .{ .global = .{ .val = .{ .num = 42 }, .mutable = false } },
+        \\    };
+        \\    if (run(items[0..0]) != 2) return 1;
+        \\    return run(&items);
+        \\}
+    , "start", 42);
+}
+
 test "nested extern union reads a nullable opaque pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

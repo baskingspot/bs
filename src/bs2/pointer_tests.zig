@@ -86,6 +86,27 @@ test "scalar pointer fields store through the pointee with named and @This recei
     }
 }
 
+test "a switch capture forwards a mutable record pointer to a call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Rec = struct { n: u32 };
+        \\const Item = union(enum) { a: *Rec, b: u32 };
+        \\fn bump(p: *Rec) void { p.n += 1; }
+        \\fn visit(item: Item) void {
+        \\    switch (item) {
+        \\        .a => |p| bump(p),
+        \\        .b => {},
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var n: Rec = .{ .n = 41 };
+        \\    visit(.{ .a = &n });
+        \\    return @intCast(n.n);
+        \\}
+    , "start", 42);
+}
+
 test "a factory method on a record field retains the declared pointer argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

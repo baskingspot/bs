@@ -15790,6 +15790,7 @@ const LayoutQuery = struct {
             break :blk value.type_value;
         } else try q.resolveType(operand, depth + 1);
         if (ty == .tuple_error_set) return error_shape;
+        if (ty == .optional_schema) return .{ .layout = (try q.sema.optionalSchemaElement(ty.optional_schema)).layout(), .bits = null };
         if (ty.extendedFloat()) return .{ .layout = .{ .size = 16, .alignment = 16 }, .bits = (try NumericInfo.init(ty)).bits };
         if (ty == .layout_int) return q.integerShape(ty.layout_int.bits());
         if (ty == .enum_row) {
@@ -27890,7 +27891,7 @@ pub const NamedParams = struct {
                 if (UnionType.of(value) != null or value == .tagged_field or value == .enum_slot or value == .pointer_word or value == .immutable_ptr)
                     return try child.localShape(value) orelse error.UnsupportedSignature;
                 if (InlineArrayType.deferred(params.sema, value)) |ty| return ty;
-                if (value == .sequence or value == .optional_slice or value == .qualified_address) return (try PointerPeer.from(params.sema, value)).typeValue();
+                if (value == .sequence or value == .optional_slice or value == .qualified_address) return (try PointerPeer.from(params.sema, value)).reflectedType(params.sema);
                 if (value == .scalar_ptr) {
                     const addr = value.scalar_ptr;
                     var one = Program.Result.Single.scalar(addr.ty, .forSingle(addr.writable, false));
@@ -28648,7 +28649,7 @@ pub const NamedParams = struct {
                 }
                 if (ptr.child == .tuple_record) return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             }
-            if ((ptr.child == .pointer or ptr.child == .optional_slice or ptr.child == .const_slice_table) and ptr.sentinel == null)
+            if ((ptr.child == .pointer or ptr.child == .optional_slice or ptr.child == .const_slice_table or ptr.child == .optional_schema) and ptr.sentinel == null)
                 return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             if (ptr.child != .optional_many) return error.UnsupportedSignature;
             var slice = try Program.Result.Slice.optionalMany(ptr.child.optional_many, ptr.attrs.is_const, ptr.sentinel);
@@ -43105,7 +43106,11 @@ fn optionalFieldStorage(s: *Sema, i: Inst.Index, depth: u32) !?Local {
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     const base = s.locals.get(referenceBase(p, field.lhs)) orelse blk: {
         if (p.tag(field.lhs.toIndex() orelse return null) != .field_ptr) return null;
-        break :blk try s.localAt(field.lhs, depth + 1) orelse return null;
+        const obj = try s.localAt(field.lhs, depth + 1) orelse return null;
+        // The aggregate tag test and pointer capture share this intermediate pointer.
+        if (obj == .incomplete_pointer or (obj == .record and obj.record.borrow != .none))
+            try s.locals.put(s.arena, field.lhs, obj);
+        break :blk obj;
     };
     const name = p.zir.nullTerminatedString(field.field_name_start);
     const ty, const ptr, const offset, const writable, const local = switch (base) {
@@ -45301,9 +45306,21 @@ fn reflectedSliceElement(s: *Sema, ptr: pointer.Reflection) !Program.Element {
     return .{ .slice = .{ .child = .{ .record = row.elem.record }, .writable = row.passing.isMutableSlice(), .optional = false, .alignment = row.alignment } };
 }
 
+fn optionalSchemaElement(s: *Sema, schema: @FieldType(Program.TypeValue, "optional_schema")) anyerror!Program.Element {
+    const child = try s.schemaChild(schema);
+    if (child == .union_type) return s.optionalTaggedElement(child.union_type);
+    if (child != .nominal_type) return error.UnsupportedSignature;
+    const t = child.nominal_type;
+    if (t.structDeclaration() == null or t.pointer_mutable != null) return error.UnsupportedSignature;
+    return .{ .optional_record = try s.resolveValueRecord(.init(s.files.by_path.getIndex(t.file.path).?, t.index, null)) };
+}
+
 fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
     if (ptr.size != .slice or ptr.attrs.is_volatile) return error.UnsupportedSignature;
-    const elem: Program.Element = if (ptr.child == .tuple_record) blk: {
+    const elem: Program.Element = if (ptr.child == .optional_schema) blk: {
+        if (ptr.sentinel != null) return error.UnsupportedSignature;
+        break :blk try s.optionalSchemaElement(ptr.child.optional_schema);
+    } else if (ptr.child == .tuple_record) blk: {
         if (ptr.sentinel != null) return error.UnsupportedSignature;
         const ty = NominalType.fromTuple(s.files, ptr.child).?;
         if (ty.file.program.tag(ty.index) == .extended and ty.file.program.data(ty.index).extended.opcode == .enum_decl)
@@ -66790,7 +66807,17 @@ const PointerLayout = struct {
     }
 
     fn unionField(s: *Sema, file: *const Files.File, owner: Inst.Index, name: ?[]const u8, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
-        const shape = if (file.program.zir.getUnionDecl(owner).kind == .auto)
+        const kind = file.program.zir.getUnionDecl(owner).kind;
+        if (field == null and kind == .@"extern") {
+            var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
+            const q = try fieldQuery(s, file, &walk);
+            var shapes: LayoutQuery.Shapes = .empty;
+            try shapes.put(s.arena, owner, null);
+            const layout = (try q.unionShape(owner, depth + 1, &shapes, null)).storage.layout;
+            try reached.appendSlice(s.arena, walk.reached.items);
+            return layout;
+        }
+        const shape = if (kind == .auto)
             try s.unionStorage(try s.namedUnion(file, owner))
         else
             (try taggedStorage(s, file, owner, name orelse "", if (field) |f| &f.value else null, depth, reached)).shape;
@@ -78482,6 +78509,12 @@ pub fn loopStore(s: *Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Targ
     }
     if (s.cursorAt(store.lhs) != null) return .cursor;
     if (iteration.isCounter(p.zir, store)) return .ignore;
+    // A plain assignment can change the active tag just like a union initializer.
+    if (tag == .alloc_mut or tag == .resolve_inferred_alloc) {
+        if (s.locals.get(store.lhs)) |local| if (local == .union_value and local.union_value.ty.runtimeTagged(s)) {
+            if (try s.loopMemoryLocal(store.lhs)) return .ignore;
+        };
+    }
     if (tag == .alloc or tag == .alloc_mut or tag == .alloc_comptime_mut or tag == .resolve_inferred_alloc or extendedAlloc(p, store.lhs.toIndex().?)) {
         const rhs = store.rhs.toIndex() orelse return .ignore;
         // A const bound to a try payload still carries the call's borrows.
@@ -85980,6 +86013,25 @@ const PointerPeer = struct {
         } };
     }
 
+    fn reflectedType(peer: PointerPeer, s: *Sema) !Local {
+        const child: Program.TypeValue = switch (peer.elem) {
+            .optional_record => |record| s.optionalRecordSchema(record) orelse return error.UnsupportedSignature,
+            .optional_tagged => |u| blk: {
+                const tagged = u.tagged orelse return error.UnsupportedSignature;
+                if (tagged.captured or tagged.factory != null) return error.UnsupportedSignature;
+                break :blk .{ .optional_schema = .{ .file = s.files.by_path.get(tagged.file).?, .owner = null, .child = tagged.inst.toRef() } };
+            },
+            else => return peer.typeValue(),
+        };
+        if (peer.facts.size() != .slice or peer.facts.sentinel != null or peer.facts.optional) return error.UnsupportedSignature;
+        return pointerTypeValue(try .init(child, .slice, .{
+            .is_const = !peer.facts.writable,
+            .is_volatile = peer.facts.is_volatile,
+            .allow_zero = peer.facts.allow_zero,
+            .alignment = peer.facts.alignment,
+        }, null));
+    }
+
     fn typeValue(peer: PointerPeer) !Local {
         const row = peer.elem == .row and peer.elem.row.rows == null;
         if ((peer.elem == .packed_record or row) and peer.facts.len != null and !peer.facts.optional and peer.facts.sentinel == null and peer.facts.size() == .one)
@@ -86643,7 +86695,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
                     .alignment = peer.facts.alignment,
                 });
             }
-            return peer.typeValue();
+            return peer.reflectedType(s);
         }
         if (index == 0 and local.literalPointer()) {
             for (args[1..]) |other| if (!(try s.queryOperand(other)).literalPointer()) return error.TypeMismatch;
@@ -92448,7 +92500,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     const projected = switch (p.tag(address)) {
         .elem_ptr => if (s.locals.get(arg)) |v| v == .incomplete_pointer and v.incomplete_pointer.union_slot != null else false,
         .elem_ptr_node => true,
-        .block, .deref => if (s.locals.get(arg)) |v| v == .record and v.record.borrow != .none else false,
+        .block, .deref, .switch_block => if (s.locals.get(arg)) |v| v == .record and v.record.borrow != .none else false,
         .decl_ref, .field_ptr, .field_ptr_named, .field_ptr_named_load, .as_node, .param_anytype, .call, .field_call => elem == .record,
         // A labeled switch binds the payload to a placeholder, even when
         // the parameter knows only the record's nominal identity.
@@ -96272,7 +96324,7 @@ const ArgumentBinding = struct {
                 .integer => |int| int.isWordPair(),
                 else => true,
             };
-            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or seq.elem == .extended or optional_many or inline_scalar)) {
+            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or seq.elem == .extended or seq.elem == .optional_record or seq.elem == .optional_tagged or optional_many or inline_scalar)) {
                 return named.inlineLocal(index, value);
             }
             op.inferred = .{ .sequence = seq };

@@ -9,12 +9,38 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "capture an optional record through an intermediate pointer field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Sub = struct { n: u32 };
+        \\const Item = struct { sub: Sub, buf: []u8 = &.{} };
+        \\const Holder = struct { item: ?Item = null };
+        \\const Root = struct { handle: *Holder };
+        \\fn read(root: *Root) u32 {
+        \\    const maybe: ?*const Item = if (root.handle.item) |*t| t else null;
+        \\    const v = maybe orelse return 2;
+        \\    return v.sub.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var holder: Holder = .{};
+        \\    var root: Root = .{ .handle = &holder };
+        \\    if (read(&root) != 2) return 1;
+        \\    holder.item = .{ .sub = .{ .n = 42 } };
+        \\    return @intCast(read(&root));
+        \\}
+    , "start", 42);
+}
+
 test "aligned generic slice of optional tagged unions keeps its stride through a record field" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
         \\const Item = union(enum) { a: *u32, b: []const u32 };
         \\const Table = struct { slots: []?Item };
+        \\fn alignment(memory: anytype) usize {
+        \\    return @alignOf(@typeInfo(@TypeOf(memory)).pointer.child);
+        \\}
         \\fn view(comptime T: type, bytes: [*]align(8) u8, n: usize) error{Bad}![]align(@alignOf(T)) T {
         \\    if (n == 0) return error.Bad;
         \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
@@ -26,6 +52,7 @@ test "aligned generic slice of optional tagged unions keeps its stride through a
         \\    data[88] = 1;
         \\    const slots = view(?Item, &data, 3) catch return 1;
         \\    const t: Table = .{ .slots = slots };
+        \\    if (alignment(t.slots) != 8) return 3;
         \\    @memset(t.slots, null);
         \\    if (t.slots[0] != null or t.slots[2] != null) return 2;
         \\    return @intCast(t.slots.len + 39);
