@@ -8,27 +8,31 @@ const reduction = @import("reduction");
 const Writer = std.Io.Writer;
 const max_values = 8192;
 
-pub fn main(init: std.process.Init) !void {
-    const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
+pub fn main(init: std.process.Init.Minimal) !void {
+    var storage = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const args = try init.args.toSlice(arena);
     if (args.len < 4 or args.len > 6) return error.ExpectedSourceModeOutputAndOptionalImports;
     const mode = std.meta.stringToEnum(reduction.Mode, args[2]) orelse return error.UnknownMode;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
     const cwd = std.Io.Dir.cwd();
-    const dir = try cwd.openDir(init.io, std.Io.Dir.path.dirname(args[1]) orelse ".", .{});
-    defer dir.close(init.io);
+    const dir = try cwd.openDir(io, std.Io.Dir.path.dirname(args[1]) orelse ".", .{});
+    defer dir.close(io);
     const dep = if (args.len >= 5) std.mem.cutPrefix(u8, args[args.len - 1], "--dep=") else null;
     if (args.len == 6 and dep == null) return error.InvalidDependency;
-    const lib = if (args.len == 6 or (args.len == 5 and dep == null)) try cwd.openDir(init.io, args[4], .{}) else null;
-    defer if (lib) |d| d.close(init.io);
+    const lib = if (args.len == 6 or (args.len == 5 and dep == null)) try cwd.openDir(io, args[4], .{}) else null;
+    defer if (lib) |d| d.close(io);
     var s = Session.init(std.heap.page_allocator);
     defer s.deinit();
     var out = Writer.Allocating.init(arena);
-    compileFiles(&s, arena, init.io, dir, lib, dep, std.Io.Dir.path.basename(args[1]), mode, &out.writer) catch |err| {
+    compileFiles(&s, arena, io, dir, lib, dep, std.Io.Dir.path.basename(args[1]), mode, &out.writer) catch |err| {
         if (s.diagnostic) |d| std.debug.print("{s}: {t}: ", .{ d.file, d.reason });
         std.debug.print("{s}: cannot emit LLVM: {t}\n", .{ args[1], err });
         std.process.exit(1);
     };
-    try cwd.writeFile(init.io, .{ .sub_path = args[3], .data = out.written() });
+    try cwd.writeFile(io, .{ .sub_path = args[3], .data = out.written() });
 }
 
 fn compileFiles(s: *Session, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, lib: ?std.Io.Dir, dep: ?[]const u8, root: []const u8, mode: reduction.Mode, w: *Writer) !void {
