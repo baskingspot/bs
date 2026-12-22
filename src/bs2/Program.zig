@@ -5545,7 +5545,14 @@ pub const TypeValue = union(enum) {
     tuple_enum: *const Enum,
     tuple_error_set: error_sets.Set,
     nested_struct: *const StructFields,
-    tuple_record: struct { file: []const u8, inst: Inst.Index, layout: ?Layout, factory: ?*const Factory = null },
+    tuple_record: struct {
+        file: []const u8,
+        inst: Inst.Index,
+        layout: ?Layout,
+        factory: ?*const Factory = null,
+        // The declaration alone cannot recover a specialized union's payloads.
+        tagged: ?*const Record.Tagged = null,
+    },
     tuple_optional_record: *const Record,
     tuple_pointer: struct { file: []const u8, inst: Inst.Index, mutable: bool, alignment: ?std.mem.Alignment, specialization: ?*const Argument.RecordType = null },
     optional_comptime_int,

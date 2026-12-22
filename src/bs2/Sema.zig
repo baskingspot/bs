@@ -1771,6 +1771,7 @@ const TupleStorage = struct {
         return switch (value) {
             inline .sequence, .slice_ptr => |seq| seq.local_storage,
             .optional_record => |r| r.borrows_local,
+            .tagged_field => |v| v.borrows_local,
             else => false,
         };
     }
@@ -1792,6 +1793,11 @@ const TupleStorage = struct {
             return s.storeOptionalRecord(try s.fieldPtr(t.ptr, offset), value.optional_record, try s.optionalCompare(.neq, value));
         }
         const scalar, const ref = switch (value) {
+            .tagged_field => |v| {
+                const tagged = tupleFactoryUnion(t.fields[index].ty) orelse return error.TypeMismatch;
+                if (!tagged.sameType(v.ty)) return error.TypeMismatch;
+                return s.copyVariant(try s.fieldPtr(t.ptr, offset), try s.fieldPtr(v.ptr, v.offset), tagged.layout);
+            },
             .union_slot => |slot| {
                 if (slot.borrows_local and !slot.ty.runtimeTagged(s)) return error.UnsupportedBody;
                 return s.copyToFreshArray(try s.fieldPtr(t.ptr, offset), slot.ptr, slot.storage.layout.size);
@@ -1823,6 +1829,10 @@ const TupleStorage = struct {
             return s.loadLanes(try s.fieldPtr(t.ptr, t.offsets[index]), try v.storageLane(), v.len, false);
         }
         if ((field.ty == .tuple_record or field.ty.nestedTuple() != null) and field.fixed == null) {
+            if (tupleFactoryUnion(field.ty)) |tagged| {
+                const local = t.erased or (t.local_slices.len != 0 and t.local_slices[index]);
+                return s.snapshotVariant(t.ptr, t.offsets[index], tagged, local);
+            }
             if (try s.tupleUnion(field.ty)) |u| return s.unionCopy(try s.unionSlot(u, try s.fieldPtr(t.ptr, t.offsets[index])));
             const ty = if (t.parameter) |r| r.fields[index].ty.record else try s.tupleFieldRecord(field.ty);
             if (ty.layout.size == 0) return if (t.initial.len != 0) t.initial[index] else .{ .record = .{ .ty = ty, .ptr = t.ptr } };
@@ -9468,7 +9478,7 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
             .vector => |v| .{ .vector = v },
             .record => |r| try s.tupleRecordType(r),
             .optional_record => |r| .{ .tuple_optional_record = r },
-            .tagged => |u| .{ .tuple_record = .{ .file = u.file, .inst = u.inst, .layout = u.layout } },
+            .tagged => |u| .{ .tuple_record = .{ .file = u.file, .inst = u.inst, .layout = u.layout, .factory = u.factory, .tagged = if (u.factory != null) u else null } },
             .single => |one| one.result().typeValue(),
             .enum_pointer => |ptr| .{ .tuple_pointer = ptr },
             .slice => |slice| if (!slice.optional and !slice.writable and slice.elem == .scalar and slice.elem.scalar == .integer)
@@ -27862,7 +27872,9 @@ pub const NamedParams = struct {
                 if (fixed != .bits or (item.ty != .ref and item.ty != .small)) return error.UnsupportedSignature;
                 has_fixed = true;
             }
-            const ty: Program.Record.FieldType = if (try s.tupleUnion(item.ty)) |u| blk: {
+            const ty: Program.Record.FieldType = if (tupleFactoryUnion(item.ty)) |tagged| .{
+                .tagged = tagged,
+            } else if (try s.tupleUnion(item.ty)) |u| blk: {
                 const tagged = (try s.unionSliceElement(u)).union_storage.tagged orelse return error.UnsupportedSignature;
                 // The erased tuple carries no per-variant borrow information.
                 if (tagged.has_slice or tagged.mayBorrowPointer()) return error.UnsupportedSignature;
@@ -61209,7 +61221,14 @@ const InlineArray = struct {
                     .{ .value = .{ .tuple_enum = try s.fileEnum(ty.file, ty.index, null) } }
                 else
                     .{ .value = try ty.tupleField() },
-                .factory => |scope| .{ .record = .{ .record = try s.factoryLayout(scope), .symbol = scope.prefix } },
+                .factory => |scope| blk: {
+                    const file = scope.factory_file.?;
+                    if (file.program.data(scope.owner).extended.opcode != .union_decl)
+                        break :blk .{ .record = .{ .record = try s.factoryLayout(scope), .symbol = scope.prefix } };
+                    var params: NamedParams = .{ .sema = s, .file = file, .enclosing = scope.* };
+                    const tagged = try params.factoryTagged("", scope.factory.?);
+                    break :blk .{ .value = .{ .tuple_record = .{ .file = file.path, .inst = scope.owner, .layout = tagged.layout, .factory = scope.factory, .tagged = tagged } } };
+                },
                 .record_type => |r| .{ .record = r },
                 .union_type => |u| blk: {
                     if (u.kind != .tagged or u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
@@ -88386,6 +88405,10 @@ fn tuplePointerEnum(s: *Sema, ty: Program.TypeValue) !?*const Enum {
     return enumeration;
 }
 
+fn tupleFactoryUnion(ty: Program.TypeValue) ?*const Program.Record.Tagged {
+    return if (ty == .tuple_record) ty.tuple_record.tagged else null;
+}
+
 fn tupleUnion(s: *Sema, ty: Program.TypeValue) !?*const UnionType {
     if (ty != .tuple_record) return null;
     const r = NominalType.fromTuple(s.files, ty).?;
@@ -88418,6 +88441,11 @@ fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Loc
     }
     if (ty == .tuple_enum) return .{ .enum_value = .{ .ty = ty.tuple_enum, .ref = try s.enumFieldValue(ty.tuple_enum, ref, depth) } };
     if (ty == .tuple_record) {
+        if (ty.tuple_record.tagged) |tagged| {
+            const value = try s.infer(ref, depth + 1, null);
+            if (value != .tagged_field or !tagged.sameType(value.tagged_field.ty)) return error.TypeMismatch;
+            return value;
+        }
         if (try s.tupleUnion(ty)) |u| return .{ .union_slot = try s.unionInputValue(try s.infer(ref, depth + 1, null), u) };
         const record = try s.tupleFieldRecord(ty);
         const p = &s.file.program;
@@ -92164,6 +92192,13 @@ const CallArguments = struct {
         // the enclosing tuple's reference as an individual argument.
         const by_value_record = ty.passing == .value and ty.elem == .record and !sig.optional_records.isSet(index) and !sig.error_params.isSet(index);
         if (op.value != null and !by_value_record) {
+            if (ty.passing == .value and ty.elem == .union_storage) {
+                const value = op.value.?.*;
+                const tagged = ty.elem.union_storage.tagged orelse return error.UnsupportedSignature;
+                if (value != .tagged_field or !tagged.sameType(value.tagged_field.ty)) return error.TypeMismatch;
+                a.inputs[slot] = try s.fieldPtr(value.tagged_field.ptr, value.tagged_field.offset);
+                return;
+            }
             if (sig.optional_records.isSet(index)) {
                 const value = op.value.?.*;
                 if (value != .optional_record or !value.optional_record.ty.sameType(ty.elem.record)) return error.TypeMismatch;
@@ -92486,7 +92521,6 @@ const CallArguments = struct {
                 a.inputs[slot + 1] = seq.len;
             } else if (s.knownInt(.typed(usize_type, seq.len)) != ty.array_len) return error.TypeMismatch;
         } else if (ty.elem == .union_storage) {
-            if (op.value != null) return error.UnsupportedSignature;
             const tagged = ty.elem.union_storage.tagged.?;
             const ptr = try s.stackSpace(tagged.layout);
             if (try s.argumentFields(op.call, arg)) |fields| {

@@ -655,6 +655,57 @@ test "an erased callback captures slice and enum parameter types across equal la
     try tests.checkSource(&s, bytes, "start", 99);
 }
 
+test "an erased callback tuple preserves an imported union factory argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Message = lib.Message(u8, u32, .{});
+        \\fn ArgsTuple(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\fn run(comptime f: anytype, args: ArgsTuple(@TypeOf(f))) u8 {
+        \\    const Args = @TypeOf(args);
+        \\    const Handler = struct {
+        \\        fn invoke(ctx: *const anyopaque) u8 {
+        \\            const ptr: *const Args = @ptrCast(@alignCast(ctx));
+        \\            return @call(.auto, f, ptr.*);
+        \\        }
+        \\    };
+        \\    return Handler.invoke(&args);
+        \\}
+        \\fn read(n: u8, msg: Message) u8 { return n + msg.request.n; }
+        \\export fn start() u8 {
+        \\    const msg = Message.get() catch return 0;
+        \\    return run(read, .{ 3, msg });
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Options = struct {};
+        \\pub fn Message(comptime T: type, comptime U: type, opts: Options) type {
+        \\    _ = opts;
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        response: Response,
+        \\        pub const Request = struct { n: T };
+        \\        pub const Response = struct { n: U };
+        \\        pub fn get() error{Bad}!@This() { return .{ .request = .{ .n = 39 } }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    const mismatch = try std.mem.replaceOwned(u8, gpa, files[0].bytes, "Message.get()", "lib.Message(i8, u32, .{}).get()");
+    defer gpa.free(mismatch);
+    files[0].bytes = try gpa.dupeSentinel(u8, mismatch, 0);
+    defer gpa.free(files[0].bytes);
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "an erased tuple lends both a record pointer and a copied context to an inline callback" {
     const head =
         \\fn ArgsTuple(comptime F: type) type {
