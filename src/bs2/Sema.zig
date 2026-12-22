@@ -7995,7 +7995,11 @@ fn computedTypeAlias(s: *Sema, target: Files.ScalarDecl, depth: u32) !?Local {
     const key: Program.StructFields.Declaration = .{ .file = target.file, .inst = call };
     if (s.member_enums.get(key)) |ty| return .{ .enum_type = ty };
     var parts: [64][]const u8 = undefined;
-    const container = try namespace.containerPath(&program.zir, owner, &parts);
+    const container = namespace.containerPath(&program.zir, owner, &parts) catch |err| switch (err) {
+        // A factory's anonymous result needs the caller's captured arguments.
+        error.UnknownNamespace => return null,
+        else => return err,
+    };
     const alias_scope: Program.Enclosing = .{
         .owner = owner,
         .parent = container.parent,
@@ -14323,7 +14327,8 @@ const LayoutQuery = struct {
         }
         if (!taggedUnionDecl(&def.file.program, owner)) return null;
         try q.sema.visit(reached.items);
-        return try q.sema.reflectedUnionElement(.{ .file = def.file, .index = owner });
+        const elem = try q.sema.reflectedUnionElement(.{ .file = def.file, .index = owner });
+        return elem;
     }
 
     fn sentinel(q: LayoutQuery, ty: Inst.ArrayTypeSentinel, depth: u32) !?u64 {
@@ -47933,7 +47938,8 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
                 var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
                 if (try s.localRecord(payload) orelse try params.fileRecord(payload, .value)) |record| {
                     const layout = try (try record.layout.withPresence(true)).array(try query.length(array.len, 0));
-                    return try s.optionalRecordArray(try s.stackSpace(layout), .{ .payload = record, .layout = layout }, true);
+                    const result = try s.optionalRecordArray(try s.stackSpace(layout), .{ .payload = record, .layout = layout }, true);
+                    return result;
                 }
             };
         };
@@ -70498,7 +70504,10 @@ const PointerLayout = struct {
         const child: Files.Namespace = .init(ns.file, owner, null);
         // Keep nested fields with their captured types until a receiver is needed.
         if (use == .direct) for (spec.params) |param| {
-            if (param.isTypeArgument()) return try specializedFields(s, child, instance, field, reached);
+            if (param.isTypeArgument()) {
+                const result = try specializedFields(s, child, instance, field, reached);
+                return result;
+            }
         };
         const layout = try factoryFields(s, child, instance, reached);
         // Array storage is copied as plain bytes. A direct field can retain
@@ -71237,7 +71246,10 @@ const PointerField = struct {
         const ty = try pointer.decode(&f.file.program.zir, f.ty) orelse return null;
         if (!f.field.underaligned and (ty.passing == .slice or ty.passing == .mutable_slice)) {
             const value = try s.loadRecordPointer(f.owner, f.ty, ptr.ptr, f.offset, ptr.local, ref) orelse return null;
-            if (value == .union_array) return try s.unionViewPeer(value.union_array, ref);
+            if (value == .union_array) {
+                const peer = try s.unionViewPeer(value.union_array, ref);
+                return peer;
+            }
             return if (value == .sequence) value else error.UnsupportedSignature;
         }
         if (ty.passing != .writable and ty.passing != .read_only) return null;
@@ -101664,7 +101676,7 @@ fn factoryCallbackType(s: *Sema, proto: *const Program.Signature) !Program.Argum
     if (proto.c_abi or proto.variadic or proto.naked or proto.code_alignment != null or proto.named_result != null or proto.instance.len != 0) return error.UnsupportedSignature;
     const sig = try s.symbols.create(Program.Signature);
     sig.* = try proto.mutableCopy(s.symbols);
-    var key: std.Io.Writer.Allocating = .init(s.symbols);
+    var key: Io.Writer.Allocating = .init(s.symbols);
     const w = &key.writer;
     for (0..sig.count) |i| {
         if (sig.optional_pointers.isSet(i) or sig.optional_records.isSet(i) or sig.alignments[i] != null) return error.UnsupportedSignature;
@@ -107189,8 +107201,8 @@ fn capturedMember(s: *Sema, i: Inst.Index, scope: Program.Enclosing, decl: Progr
                     const e = binding.arg.captured_enum;
                     if (!dest.enum_type.sameType(try s.optionEnum(file, e.owner))) return error.TypeMismatch;
                     try s.visit(reached.items);
-                    if (e.unnamed) |n| return try s.enumConstantValue(dest.enum_type, n);
-                    return try s.enumField(i, dest.enum_type, e.member);
+                    const member = if (e.unnamed) |n| try s.enumConstantValue(dest.enum_type, n) else try s.enumField(i, dest.enum_type, e.member);
+                    return member;
                 }
                 const src = try s.namedType(file, try p.parameterType(binding.param), &reached);
                 if (src != .enum_type or !dest.enum_type.sameType(src.enum_type)) return error.TypeMismatch;
@@ -116535,7 +116547,8 @@ fn continueFallback(s: *Sema, ref: Inst.Ref) !?iteration.Branch {
     if (p.tag(i) != .block or s.locals.contains(ref)) return null;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     if (p.tree.nodeTag(node) != .@"orelse" or fallbackTag(p.tree, node) != .@"continue") return null;
-    return try p.conditional(i);
+    const cond = try p.conditional(i);
+    return cond;
 }
 
 fn returningIf(s: *Sema, ref: Inst.Ref) !?iteration.Branch {

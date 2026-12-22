@@ -18,6 +18,7 @@ const Zoir = @import("frontend").Zoir;
 const import_path = @import("import_path");
 const namespace = @import("local_namespace");
 const names = @import("names");
+const switch_cases = @import("switch_cases");
 const Int = @import("types").Int;
 
 const Program = @import("Program.zig");
@@ -950,7 +951,7 @@ pub fn platformComparison(files: *Files, p: *const Program, i: Inst.Index, alias
             if (path.fields.len != 3 or !p.stdNamespace(path.start)) continue;
             if (!std.mem.eql(u8, fields[0], "lang") and !std.mem.eql(u8, fields[0], "builtin")) continue;
             if (!std.mem.eql(u8, fields[1], "Optimize") and !std.mem.eql(u8, fields[1], "OptimizeMode")) continue;
-            const mode = std.lang.Optimize.fromString(fields[2]) orelse return null;
+            const mode = std.meta.stringToEnum(std.lang.Optimize, fields[2]) orelse switch_cases.optimizeAlias(fields[2]) orelse return null;
             const operand = (p.platformOperand(target, subject, aliases) catch return null) orelse return null;
             if (operand.field != .optimize) return null;
             if (aliases) |list| if (path.start == .decl) list.appendBounded(p.decls.getIndex(path.start.decl).?) catch return null;

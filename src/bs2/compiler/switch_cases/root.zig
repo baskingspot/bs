@@ -469,6 +469,15 @@ pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, 
     return sel;
 }
 
+/// Optimize's legacy declarations and their tags share a coverage bit.
+pub fn optimizeAlias(name: []const u8) ?std.lang.Optimize {
+    inline for (@typeInfo(std.lang.Optimize).@"enum".decl_names) |decl| {
+        const alias = @field(std.lang.Optimize, decl);
+        if (@TypeOf(alias) == std.lang.Optimize and std.mem.eql(u8, name, decl)) return alias;
+    }
+    return null;
+}
+
 fn selectNamed(arena: ?Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen: anytype, exhaustive: bool, key: anytype, labels: anytype) !Selection {
     const is_union = @TypeOf(members) == *const UnionFields;
     if ((!is_union and block.has_continue) or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
@@ -487,13 +496,9 @@ fn selectNamed(arena: ?Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, mem
             const index = if (item.kind == .enum_literal) blk: {
                 const name = zir.nullTerminatedString(item.unwrap().enum_literal);
                 if (members.getIndex(name)) |index| break :blk index;
-                // Optimize's legacy declarations and their tags share a coverage bit.
                 if (@TypeOf(key) == std.lang.Optimize) {
-                    inline for (@typeInfo(std.lang.Optimize).@"enum".decl_names) |decl| {
-                        const alias = @field(std.lang.Optimize, decl);
-                        if (@TypeOf(alias) == std.lang.Optimize and std.mem.eql(u8, name, decl))
-                            break :blk members.getIndex(@tagName(alias)).?;
-                    }
+                    const alias = optimizeAlias(name) orelse return error.UnsupportedExpression;
+                    break :blk members.getIndex(@tagName(alias)).?;
                 }
                 return error.UnsupportedExpression;
             } else blk: {

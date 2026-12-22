@@ -8,6 +8,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method reads a scalar call initializer using the captured type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn limit(comptime T: type) comptime_int { return -@as(comptime_int, @bitSizeOf(T)); }
+        \\fn Index(comptime T: type) type {
+        \\    return struct {
+        \\        const minimum = limit(T);
+        \\        fn offset(n: T) u8 { return @intCast(n - minimum); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Index(i8).offset(34); }
+    , "start", 42);
+}
+
 test "inline switch resumes live prongs after a terminal call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
