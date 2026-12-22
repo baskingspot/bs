@@ -55959,14 +55959,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                     if (!overridden) initialized += 1;
                     continue;
                 }
-                const child = info.factory orelse info.default_factory orelse info.array_view orelse return error.UnsupportedBody;
+                const child = info.factory orelse info.scratch_factory orelse info.array_view orelse return error.UnsupportedBody;
                 if (info.underaligned) return error.UnsupportedBody;
                 if (overridden) continue;
                 if (try s.initRecord(ptr, offset + field.offset, child, &.{}, null, depth + 1)) borrows_local = true;
                 initialized += 1;
                 continue;
             }
-            const child = info.factory orelse info.default_factory orelse blk: {
+            const child = info.factory orelse info.scratch_factory orelse blk: {
                 const alias = info.sibling_factory orelse return error.UnsupportedBody;
                 if (info.underaligned) return error.UnsupportedSignature;
                 break :blk try alias.receiver(s, record.factory);
@@ -63968,13 +63968,18 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
                 try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), u.storage.layout);
                 continue;
             };
-            const view = member.array_view orelse if (!member.underaligned) member.default_factory orelse member.factory else null;
-            // A default can be opaque at signature time even though the
-            // initialized field has a known record layout.
+            const view = member.array_view orelse if (!member.underaligned) member.scratch_factory orelse member.factory else null;
+            if (member.scalar_factory) if (view) |child| {
+                // A partially initialized specialization may contain undefined scalars.
+                try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), child.layout);
+                continue;
+            };
             field.ty = if (!member.underaligned and member.value == .record and !member.value.record.publishesBorrow())
                 member.value
             else if (view) |child|
                 .{ .record = child }
+            else if (member.option_record) |child|
+                if (member.underaligned) return error.UnsupportedSignature else .{ .record = child }
             else
                 try member.recordSlice(s, record.ty) orelse return error.UnsupportedSignature;
         }
@@ -64183,9 +64188,9 @@ const PointerLayout = struct {
         optional_errors: ?*ErrorNames = null,
         tagged_union: ?*const TaggedUnion = null,
         factory: ?*const Program.Record = null,
-        // A default can use the borrowed specialization during lowering,
-        // but saved signatures must not keep its scratch arguments.
-        default_factory: ?*const Program.Record = null,
+        // Defaults and copies can use the borrowed specialization during
+        // lowering, but saved signatures must not keep its scratch arguments.
+        scratch_factory: ?*const Program.Record = null,
         scalar_factory: bool = false,
         // A factory owner alone cannot identify the struct argument. Keep
         // the layout until a projection needs the specialized receiver.
@@ -64458,8 +64463,8 @@ const PointerLayout = struct {
             }
             if (f.sibling_factory) |alias| return .{ .record = try alias.receiver(s, null) };
             if (f.specialization) |spec| return .{ .record = try spec.receiver(s) };
-            // Only borrowed methods expand before the default's scratch arguments expire.
-            if (f.default_factory) |child| if (borrowsScope(child.factory.?)) return .{ .record = child };
+            // Only borrowed methods expand before the scratch arguments expire.
+            if (f.raw.default_body != null) if (f.scratch_factory) |child| if (borrowsScope(child.factory.?)) return .{ .record = child };
             return .{ .record = if (f.value == .record) f.value.record else f.factory orelse f.factory_alias orelse f.option_record orelse f.array_view orelse return null };
         }
     };
@@ -67503,10 +67508,8 @@ const PointerLayout = struct {
         }
         const dest = destination.?;
         dest.scalar_factory = try scalarStorage(s, record);
-        if (dest.raw.default_body != null) {
-            factory.scratch_receiver = true;
-            dest.default_factory = record;
-        }
+        factory.scratch_receiver = true;
+        dest.scratch_factory = record;
         if (record.fields.len == 1 and record.fields[0].ty == .optional_records) {
             if (!std.meta.eql(record.fields[0].ty.optional_records.layout, record.layout)) return error.UnsupportedSignature;
             dest.value = record.fields[0].ty;

@@ -4802,6 +4802,29 @@ test "a factory field default calls an inferred constructor with a scalar argume
     }, "start", 42);
 }
 
+test "record assignment copies an imported factory field without a default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { pair: lib.Pair(u32, u8), count: u8 };
+        \\const Box = struct { state: State };
+        \\fn put(dst: *Box, src: *const State) void { dst.state = src.*; }
+        \\export fn start() u8 {
+        \\    var dst: Box = undefined;
+        \\    var src: State = undefined;
+        \\    src.count = 42;
+        \\    put(&dst, &src);
+        \\    return dst.state.count;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Pair(comptime K: type, comptime V: type) type { return struct { key: K, value: V }; }
+        },
+    }, "start", 42);
+}
+
 test "a qualified factory alias initializes its nested factory defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -5477,6 +5500,30 @@ test "a factory field checks a qualified row type before using a declaration lit
     try tests.checkFiles(&s, &files, "start", 42);
     files[1].bytes = bag ++ "pub const Outer = struct { pub const Row = struct { n: u64 }; };";
     try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+}
+
+test "record assignment copies an options factory alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Buffer = @import("lib.zig").Buffer(.{});
+        \\const State = struct { data: Buffer, count: u8 };
+        \\const Box = struct { state: State };
+        \\fn put(dst: *Box, src: *const State) void { dst.state = src.*; }
+        \\export fn start() u8 {
+        \\    var dst: Box = undefined;
+        \\    var src: State = undefined;
+        \\    src.count = 42;
+        \\    put(&dst, &src);
+        \\    return dst.state.count;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Options = struct { count: usize = 3 };
+        \\pub fn Buffer(comptime options: Options) type { return struct { bytes: [options.count]u8 }; }
+        },
+    }, "start", 42);
 }
 
 test "a field alias specializes imported factory options" {
