@@ -26614,6 +26614,10 @@ pub const NamedParams = struct {
             var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = v.enclosing };
             if (arg == .type_arg and arg.type_arg == .optional_schema) {
                 const child = try v.sema.schemaChild(arg.type_arg.optional_schema);
+                if (child == .nominal_type) {
+                    const decl = child.nominal_type.structDeclaration() orelse return error.UnsupportedCapture;
+                    return variant.resolve(arena, .{ .optional_record = try params.declaredRecord(decl) });
+                }
                 if (child != .union_type) return error.UnsupportedCapture;
                 const u = child.union_type;
                 const tagged = try params.declaredTagged(u.file, try unionStorageName(u), u.owner);
@@ -28009,6 +28013,7 @@ pub const NamedParams = struct {
             const record = switch (eu.payload.*) {
                 .struct_type => |fields| try params.runtimeStruct(fields),
                 .record_type => |ty| ty.record,
+                .optional_record_type => |r| return .{ .error_record = .{ .payload = r, .errors = errors, .wrapper = .optional } },
                 else => return error.UnsupportedSignature,
             };
             return .{ .error_record = .{ .payload = record, .errors = errors } };
@@ -28174,6 +28179,7 @@ pub const NamedParams = struct {
     fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result == .struct_type) return .{ .record = try params.runtimeStruct(result.struct_type) };
+        if (result == .optional_record_type) return .{ .optional_record = result.optional_record_type };
         if (result == .optional_tagged_type) {
             const u = result.optional_tagged_type;
             return .{ .optional_tagged = try params.declaredTagged(u.file, try unionStorageName(u), u.owner) };
@@ -85147,6 +85153,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             continue;
         }
         const local = if (args.len > 1) try s.addressOperand(inferred.?) else inferred.?;
+        if (args.len == 1 and local == .optional_union and local.optional_union.ty == .error_record and local.optional_union.ty.error_record.wrapper == .optional) {
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .optional_record_type = local.optional_union.ty.error_record.payload };
+        }
         if (args.len == 1 and local == .optional_union and local.optional_union.ty == .error_tagged) {
             const value = try s.taggedCallValue(local.optional_union);
             const u = try s.unionShapeOf(value) orelse return error.UnsupportedSignature;
@@ -87474,6 +87484,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .reflected_pointer) return .{ .reflected_pointer = result.reflected_pointer };
     if (result == .optional_pointer_type) return .{ .optional_pointer_type = result.optional_pointer_type };
     if (result == .optional_tagged_type) return .{ .optional_tagged_type = result.optional_tagged_type };
+    if (result == .optional_record_type) return .{ .optional_record_type = result.optional_record_type };
     if (result == .function_pointer_type) return .{ .function_pointer_type = result.function_pointer_type };
     if (result == .enum_type) return .{ .enum_type = result.enum_type };
     if (result == .union_type) return .{ .union_type = result.union_type };
@@ -89189,6 +89200,7 @@ const CallResult = union(enum) {
     union_value: UnionValue,
     union_type: *const UnionType,
     optional_tagged_type: *const UnionType,
+    optional_record_type: *const Program.Record,
     enum_type: *const Enum,
     aggregate: Comptime.Aggregate,
     field_names: Program.StructFields,
@@ -97889,6 +97901,7 @@ fn factoryUnionArg(s: *Sema, local: Local) anyerror!Program.Argument {
         const t = local.nominal_type;
         return .{ .inline_union = .{ .file = t.file, .index = t.index } };
     }
+    if (local == .optional_record_type) return .{ .type_arg = s.optionalRecordSchema(local.optional_record_type) orelse return error.UnsupportedSignature };
     if (local == .optional_tagged_type) {
         const u = local.optional_tagged_type;
         if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
@@ -98701,6 +98714,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         if (local == .reflected_pointer) break :blk .{ .reflected_pointer = local.reflected_pointer };
         if (local == .optional_pointer_type) break :blk .{ .optional_pointer_type = local.optional_pointer_type };
         if (local == .optional_tagged_type) break :blk .{ .optional_tagged_type = local.optional_tagged_type };
+        if (local == .optional_record_type) break :blk .{ .optional_record_type = local.optional_record_type };
         if (local == .function_pointer_type) break :blk .{ .function_pointer_type = local.function_pointer_type };
         if (local == .inline_array_type) {
             const a = local.inline_array_type;

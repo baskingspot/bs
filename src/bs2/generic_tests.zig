@@ -13248,6 +13248,28 @@ test "a reflected fallible result binds a qualified payload call" {
     , "start", 42);
 }
 
+test "a reflected fallible optional record keeps its computed payload type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { number: u8 };
+        \\const Api = struct { pub fn Payload() type { return ?Row; } };
+        \\fn get(n: u8) error{Bad}!Api.Payload() {
+        \\    if (n == 0) return null;
+        \\    return .{ .number = n };
+        \\}
+        \\fn Result(comptime f: anytype) type { return @typeInfo(@TypeOf(f)).@"fn".return_type.?; }
+        \\fn invoke(comptime f: anytype, n: u8) Result(f) { return f(n); }
+        \\export fn start() u8 {
+        \\    if ((invoke(get, 0) catch return 1) != null) return 2;
+        \\    if (invoke(get, 42)) |item| {
+        \\        if (@TypeOf(item) != Api.Payload()) @compileError("wrong payload");
+        \\        return item.?.number;
+        \\    } else |_| return 3;
+        \\}
+    , "start", 42);
+}
+
 test "a factory union stores a captured optional tagged payload by value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -13263,6 +13285,20 @@ test "a factory union stores a captured optional tagged payload by value" {
         \\    if (get(n)) |item| return send(?U, item) else |_| return 5;
         \\}
         \\export fn start() u8 { return run(0) + run(40); }
+    , "start", 42);
+}
+
+test "a factory union stores a captured optional record with aligned payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { number: u32 };
+        \\fn Reply(comptime T: type) type { return struct { body: union(enum) { result: T, failed } }; }
+        \\fn send(comptime T: type, value: T) u8 {
+        \\    const msg: Reply(T) = .{ .body = .{ .result = value } };
+        \\    return if (msg.body.result) |r| @intCast(r.number) else 2;
+        \\}
+        \\export fn start() u8 { return send(?Row, null) + send(?Row, Row{ .number = 40 }); }
     , "start", 42);
 }
 

@@ -1287,6 +1287,10 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
                 has_slice = has_slice or r.hasBorrow(.any);
                 break :blk r.layout;
             },
+            .optional_record => |r| blk: {
+                has_slice = has_slice or r.hasBorrow(.any);
+                break :blk try r.layout.withPresence(true);
+            },
             .tagged => |t| blk: {
                 has_slice = has_slice or t.has_slice;
                 break :blk t.layout;
@@ -12691,6 +12695,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     const errors = try p.errorSet(bin.lhs, resolver);
                     return switch (payload) {
                         .record => |r| .{ .error_record = .{ .payload = r, .errors = errors } },
+                        .optional_record => |r| .{ .error_record = .{ .payload = r, .errors = errors, .wrapper = .optional } },
                         .optional_tagged => |u| .{ .error_tagged = .{ .payload = u, .errors = errors, .optional = true } },
                         else => error.UnsupportedSignature,
                     };
