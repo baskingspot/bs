@@ -7646,6 +7646,7 @@ pub const Factory = struct {
             }
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
+                if (try Factory.resultRecord(arg, resolver)) |record| return .{ .optional_record = record };
                 if (arg == .inline_enum and arg.inline_enum.tag == zero_bit) return .{ .optional = .{ .zero_enum = arg.inline_enum } };
             }
             const child = try f.capturedArgument(p, body[0]);

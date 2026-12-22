@@ -13379,6 +13379,22 @@ test "a factory union captures an optional slice of records" {
     , "start", 42);
 }
 
+test "a factory field wraps a captured record containing a borrowed slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { text: []const u8 };
+        \\fn Envelope(comptime T: type) type { return struct { payload: ?T }; }
+        \\fn send(comptime T: type, value: T) u8 {
+        \\    const msg: Envelope(T) = .{ .payload = value };
+        \\    const empty: Envelope(T) = .{ .payload = null };
+        \\    if (empty.payload != null) return 1;
+        \\    return msg.payload.?.text[1];
+        \\}
+        \\export fn start() u8 { return send(Row, .{ .text = "x*" }); }
+    , "start", 42);
+}
+
 test "a factory union distinguishes present void from null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

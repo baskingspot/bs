@@ -25,6 +25,38 @@ test "optional slice alias of tagged unions defaults to null in a returned recor
     , "start", 42);
 }
 
+test "optional record loop returns a captured payload, a null break or exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { value: u8 };
+        \\const T = union(enum) { name: R, tag: void, skip: void };
+        \\fn next(n: *u8) ?T {
+        \\    if (n.* == 0) return null;
+        \\    n.* -= 1;
+        \\    if (n.* == 1) return .{ .name = .{ .value = 42 } };
+        \\    if (n.* == 0) return .{ .tag = {} };
+        \\    return .{ .skip = {} };
+        \\}
+        \\fn name(n: *u8) ?R {
+        \\    return while (next(n)) |t| {
+        \\        switch (t) {
+        \\            .name => |v| break v,
+        \\            .tag => break null,
+        \\            else => continue,
+        \\        }
+        \\    } else null;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 3;
+        \\    const a = name(&n) orelse return 1;
+        \\    if (name(&n) != null or n != 0) return 2;
+        \\    if (name(&n) != null) return 3;
+        \\    return a.value;
+        \\}
+    , "start", 42);
+}
+
 test "capture an optional union from an anonymous record result into a field" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -74384,7 +74384,10 @@ const LoopValue = struct {
             slot.ptr = v.ref;
             return .{ .union_slot = slot };
         }
-        if (v.aggregate) |ty| return .{ .record = .{ .ty = ty, .ptr = v.ref } };
+        if (v.aggregate) |ty| {
+            const r: RecordValue = .{ .ty = ty, .ptr = v.ref };
+            return if (v.null_break) .{ .optional_record = r } else .{ .record = r };
+        }
         if (v.tagged) |ty| return .{ .tagged_field = .{ .ptr = v.ref, .ty = ty, .borrows_local = false } };
         if (v.optional_errors) |codes| return .{ .optional_error = .{ .names = codes, .ref = v.ref } };
         if (v.address) |a| {
@@ -74421,7 +74424,7 @@ const LoopValue = struct {
             try s.storeCursor(cursor, try s.optionalSliceValue(cursor.sequenceType(), source, v.depth + 1));
             return cursor.slot;
         };
-        if (operand == .null_value and v.outer != null and v.allow_descriptor) {
+        if (returnOperand(&s.file.program, operand) == .null_value and v.allow_descriptor) {
             v.null_break = true;
             return s.coerce(.{ .literal = 0 }, usize_type);
         }
@@ -74648,9 +74651,10 @@ const LoopValue = struct {
     fn finish(v: *LoopValue, s: *Sema, seed: ir.Ref, active: ir.Ref, fallback_ref: ?Inst.Ref) !void {
         v.exhausted = active;
         const param = v.ref;
-        if (v.null_break and (v.slice == null or fallback_ref != .null_value)) return error.UnsupportedExpression;
+        const null_fallback = if (fallback_ref) |ref| returnOperand(&s.file.program, ref) == .null_value else false;
+        if (v.null_break and ((v.slice == null and v.aggregate == null) or !null_fallback)) return error.UnsupportedExpression;
         // An untagged optional pointer already carries null in the zero seed.
-        const fallback = if (v.optional_address and fallback_ref != null and returnOperand(&s.file.program, fallback_ref.?) == .null_value) null else fallback_ref;
+        const fallback = if (!null_fallback) fallback_ref else if (v.optional_address) null else Inst.Ref.null_value;
         if (fallback != null and fallback != .null_value) {
             const operand = fallback.?;
             const zero = try s.coerce(.{ .literal = 0 }, byte);
@@ -74707,6 +74711,11 @@ const LoopValue = struct {
         // Only a break replaces the zero seed and clears active. On
         // exhaustion active is already the null tag for the saved payload.
         if (fallback == .null_value) {
+            if (v.aggregate) |record| {
+                if (record.hasBorrow(.any)) return error.UnsupportedBody;
+                v.null_break = true;
+                return;
+            }
             if (v.slice) |slice| {
                 if (slice.passing.allowZero()) return error.UnsupportedExpression;
                 // Both exhaustion and an explicit null leave the descriptor
@@ -82146,6 +82155,7 @@ fn returnConverted(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.No
             return s.endReturn(try s.packPayload(inner.value));
         };
         if (optional and !s.locals.contains(ref)) if (ref.toIndex()) |idx| {
+            if (p.tag(idx) == .loop) try s.bindConst(ref, try s.loopValue(idx, .{ .depth = depth, .arg_type = null, .allow_descriptor = true }));
             if (p.tag(idx) == .elem_ptr_load) try s.bindConst(ref, try s.lowerSubscript(idx, depth + 1));
             if (p.tag(idx) == .load) if (s.locals.get(s.recordSource(ref))) |slot| {
                 if (slot == .optional_record_slot or slot == .optional_record_storage) try s.bindConst(ref, try s.infer(ref, depth + 1, null));
