@@ -37023,9 +37023,18 @@ fn operandSpelling(s: *Sema, v: Local) ![]const u8 {
     }
 }
 
+fn distanceElement(s: *const Sema, elem: Program.Element, peer: Program.Element) Program.Element {
+    if (elem == .incomplete and peer == .record and s.identifiesRecord(elem.incomplete orelse return elem, peer.record)) return peer;
+    return elem;
+}
+
 fn checkPointerArithmetic(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) !void {
-    const a = pointerOperand(lhs) orelse return;
-    const b = pointerOperand(rhs);
+    var a = pointerOperand(lhs) orelse return;
+    var b = pointerOperand(rhs);
+    if (tag == .sub) if (b) |*other| {
+        a.elem = s.distanceElement(a.elem, other.elem);
+        other.elem = s.distanceElement(other.elem, a.elem);
+    };
     const p = &s.file.program;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     switch (pointer.arithmetic(tag, a, b)) {
@@ -37198,8 +37207,9 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
     }
     if (tag == .sub and rhs != .integer) if (distanceAddress(lhs)) |a| {
         const b = distanceAddress(rhs) orelse return error.TypeMismatch;
-        if (a.elem == .incomplete) return error.TypeMismatch;
-        const stride = a.elem.layout().size;
+        const elem = s.distanceElement(a.elem, b.elem);
+        if (elem == .incomplete) return error.TypeMismatch;
+        const stride = elem.layout().size;
         const known = s.evaluation.depth != 0 or (s.values.items[a.ptr].kind == .constant and s.values.items[b.ptr].kind == .constant);
         const start = s.values.items.len;
         const bytes = try s.binary(if (known) .sub else .sub_wrap, usize_type, .typed(usize_type, a.ptr), .typed(usize_type, b.ptr));

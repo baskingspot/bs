@@ -2164,6 +2164,27 @@ test "undefined sentinel slice fields require a descriptor before use" {
     ++ tail ++ "export fn start() u8 { return read(9); }", "start"));
 }
 
+test "pointer distance uses nominal record identity across union and slice views" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { start: u32, end: u32 };
+        \\const Node = struct { loc: Loc = undefined, index: u32, next: u32 = 0, tag: enum(u8) { a, b } = .a };
+        \\const Event = union(enum) { exit: *const Node, done };
+        \\const Ast = struct { nodes: []const Node };
+        \\fn dist(ast: Ast, event: Event) u8 {
+        \\    switch (event) {
+        \\        .exit => |node| return @intCast(node - ast.nodes.ptr),
+        \\        .done => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const nodes = [_]Node{.{.index=5}, .{.index=6}, .{.index=7}};
+        \\    return 40 + dist(.{.nodes=&nodes}, .{.exit=&nodes[2]});
+        \\}
+    , "start", 42);
+}
+
 test "a mutable sentinel byte slice stays writable through a by-value record" {
     var s = Session.init(gpa);
     defer s.deinit();
