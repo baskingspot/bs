@@ -12791,7 +12791,7 @@ const FieldResult = union(enum) {
     fn captured(s: *Sema, ty: Local) !FieldResult {
         if (ty == .type_value) return .{ .ty = ty.type_value };
         // A declaration alone loses a tuple's fields or a second factory's captures.
-        if (ty == .factory or ty == .union_type or (ty == .record_type and
+        if (ty == .factory or ty == .union_type or ty == .reflected_pointer or (ty == .record_type and
             (ty.record_type.record.kind == .tuple or ty.record_type.record.factory != null)))
         {
             const result = try s.arena.create(Local);
@@ -13773,6 +13773,7 @@ const LayoutQuery = struct {
                 return params.capturedPackedElement(binding.struct_type.declared);
             };
             if (local) |binding| if (binding == .union_type) return q.sema.unionSliceElement(binding.union_type);
+            if (local) |binding| if (binding == .reflected_pointer) return q.sema.reflectedSliceElement(binding.reflected_pointer);
             if (local) |binding| if (binding == .enum_type) {
                 _ = try binding.enum_type.runtimeTag();
                 return .{ .enumeration = binding.enum_type };
@@ -28276,6 +28277,8 @@ pub const NamedParams = struct {
             break :blk .{ .enumeration = child.enum_type };
         } else if (child == .union_type)
             try params.sema.unionSliceElement(child.union_type)
+        else if (child == .reflected_pointer)
+            try params.sema.reflectedSliceElement(child.reflected_pointer)
         else if (child == .type_value and child.type_value == .pointer)
             try Program.Element.fromPointerInfo(child.type_value.pointer)
         else if (child == .type_value and child.type_value == .single_pointer)
@@ -44804,6 +44807,12 @@ fn reflectedUnionElement(s: *Sema, ty: NominalType) !Program.Element {
     return element;
 }
 
+fn reflectedSliceElement(s: *Sema, ptr: pointer.Reflection) !Program.Element {
+    const row = try s.reflectedSliceType(ptr);
+    if (row.elem != .record or row.sentinel_bits != null or row.passing.allowZero()) return error.UnsupportedSignature;
+    return .{ .slice = .{ .child = .{ .record = row.elem.record }, .writable = row.passing.isMutableSlice(), .optional = false, .alignment = row.alignment } };
+}
+
 fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
     if (ptr.size != .slice or ptr.attrs.is_volatile) return error.UnsupportedSignature;
     const elem: Program.Element = if (ptr.child == .tuple_record) blk: {
@@ -46039,6 +46048,8 @@ fn backedField(s: *Sema, column: Many.Column, elem: Program.Element) !bool {
     }
     if (elem == .slice or elem == .address) {
         const ty = try attr.fieldType(s);
+        if (ty == .reflected_pointer and elem == .slice)
+            return elem.same(try s.reflectedSliceElement(ty.reflected_pointer));
         if (ty == .type_value and ty.type_value == .single_pointer)
             return elem.same(.{ .address = try ty.type_value.single_pointer.addressElement() });
         if (ty != .type_value or ty.type_value != .pointer) return false;
@@ -102757,6 +102768,12 @@ const RecordAttributes = struct {
         return switch (arg) {
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
+            .record_pointer_type => |ptr| if (ptr.passing.isSlice() and !ptr.optional) try aggregatePointerType(.{ .record = ptr.ty.record }, .slice, null, .{
+                .is_const = !ptr.passing.isMutableSlice(),
+                .is_volatile = false,
+                .allow_zero = ptr.passing.allowZero(),
+                .alignment = ptr.alignment,
+            }) else error.UnsupportedCapture,
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |e| .{ .enum_type = e },
             .frozen_union => |u| try s.thawUnion(u),

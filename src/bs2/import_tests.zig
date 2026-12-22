@@ -9,6 +9,59 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "factory column reflects a captured record slice as its element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Key = []const u8;
+        \\const Item = struct { id: u8 };
+        \\const Edit = struct { changes: ?lib.Table(Key, []const Item) = null };
+        \\export fn start() u8 {
+        \\    const list = [_]Item{.{ .id = 42 }};
+        \\    const e: Edit = .{ .changes = .{ .map = .init(&.{&list}) } };
+        \\    return e.changes.?.map.value[0].id;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Table(comptime K: type, comptime V: type) type {
+        \\    if (K != []const u8) @compileError("unsupported key");
+        \\    return Wrapper(V);
+        \\}
+        \\fn Wrapper(comptime V: type) type { return struct { map: @import("box.zig").Wrap(V) }; }
+        },
+        .{ .path = "box.zig", .bytes =
+        \\pub fn Wrap(comptime V: type) type { return Box([]const u8, V, Context, true); }
+        \\const Context = struct {};
+        \\fn Box(comptime K: type, comptime V: type, comptime _: type, comptime _: bool) type {
+        \\    return struct {
+        \\        pub const Data = struct { value: V, x: K };
+        \\        pub const DataList = @import("list.zig").List(Data);
+        \\        value: V, data: DataList,
+        \\        pub fn init(list: []const V) @This() {
+        \\            const result: @This() = .{ .value = list[0], .data = .{ .x = 0 } };
+        \\            if (result.data.items(true).len != 0) unreachable;
+        \\            return result;
+        \\        }
+        \\    };
+        \\}
+        },
+        .{ .path = "list.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        x: u32,
+        \\        fn FieldType(comptime _: bool) type { return @FieldType(T, "value"); }
+        \\        pub fn items(_: @This(), comptime flag: bool) []const FieldType(flag) {
+        \\            const F = FieldType(flag);
+        \\            return &[_]F{};
+        \\        }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "factory method accepts a slice of captured record slices" {
     var s = Session.init(gpa);
     defer s.deinit();
