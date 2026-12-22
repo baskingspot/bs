@@ -12394,6 +12394,26 @@ test "discarded catch evaluates once and traps only on the wrong error" {
     try tests.checkSource(&s, source, "trap", error.ReachedUnreachable);
 }
 
+test "catch undefined preserves the successful writable array pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(a: *[2]u8, comptime n: usize) error{Short}!*[n]u8 {
+        \\    if (a[0] == 0) return error.Short;
+        \\    return a;
+        \\}
+        \\fn run(a: *[2]u8) void {
+        \\    const text = "x*".*;
+        \\    (get(a, text.len) catch undefined).* = text;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 1, 23 };
+        \\    run(&a);
+        \\    return a[1];
+        \\}
+    , "start", 42);
+}
+
 test "nested try passes an array pointer once and propagates failure before the read" {
     var s = Session.init(gpa);
     defer s.deinit();

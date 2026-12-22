@@ -112736,7 +112736,9 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         return .void_value;
     }
     if (else_ref == .undef and !arm_value.arrayValue()) {
-        const ty, const ref = try s.localWord(arm_value);
+        const array_ptr = arm_value == .sequence and arm_value.sequence.array_ptr;
+        const peer = if (array_ptr) try PointerPeer.from(s, arm_value) else null;
+        const ty, const ref = if (array_ptr) .{ Program.Scalar{ .integer = usize_type }, arm_value.sequence.ptr } else try s.localWord(arm_value);
         const left = s.variables;
         const yes = try s.endArm(ref);
         if (second.incoming) |incoming| s.variables = try incoming.clone(s.arena);
@@ -112748,7 +112750,12 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
             s.variables = incoming.*;
             try s.mergeDefinitions(split, yes, no, &plan, &.{.{ ref, other }});
         }
-        return .typed(ty, try s.merge(split, yes, no, ty.storage()));
+        const merged = try s.merge(split, yes, no, ty.storage());
+        if (peer) |ptr| {
+            const len = try s.coerce(.{ .literal = ptr.facts.len.? }, usize_type);
+            return .{ .sequence = joinedSequence(null, ptr, i.toRef(), merged, len) };
+        }
+        return .typed(ty, merged);
     }
     if (arm_value == .function_pointer) {
         const left = arm_value.function_pointer;
