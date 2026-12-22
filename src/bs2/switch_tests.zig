@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a switch joins a record slice and a local written on one edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn pick(k: u8) u8 {
+        \\    var count: u8 = 0;
+        \\    const items: []const Item = switch (k) {
+        \\        0 => &.{.{ .n = 12 }},
+        \\        else => blk: {
+        \\            count += 1;
+        \\            break :blk &.{.{ .n = 3 }, .{ .n = k + 28 }};
+        \\        },
+        \\    };
+        \\    return items[items.len - 1].n + count;
+        \\}
+        \\export fn start() u8 { return pick(0) + pick(1); }
+    , "start", 42);
+}
+
 test "switch arms initialize slices of records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

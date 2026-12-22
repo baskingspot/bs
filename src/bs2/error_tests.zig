@@ -3718,6 +3718,26 @@ test "a record catch can retry the inner loop or advance the outer loop" {
     , "start", 35);
 }
 
+test "a captured catch breaks past a returning label tail" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(n: u8) error{Bad}!u8 { if (n == 0) return error.Bad; return n + 3; }
+        \\fn run(n: u8) u8 {
+        \\    var saved: u8 = 1;
+        \\    done: {
+        \\        const x = get(n) catch |err| {
+        \\            if (err == error.Bad) saved = 9;
+        \\            break :done;
+        \\        };
+        \\        return x + saved;
+        \\    }
+        \\    return saved;
+        \\}
+        \\export fn start() u8 { return run(0) + run(29); }
+    , "start", 42);
+}
+
 test "a labeled break before a catch binding skips the rest of the branch" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -73635,7 +73635,10 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         }
         if (use == .binding) if (use.binding) |tail| {
             const last = body[body.len - 1];
-            if (tail.scope.continue_block == null and p.tag(last) == .@"break" and try p.breakTarget(last) == tail.scope.target) {
+            // A returning tail has no fallthrough to join. Leave its break
+            // pending for the label to resume after lowering the return.
+            const returning = tail.body.len != 0 and exitsFunction(p.tag(tail.body[tail.body.len - 1]));
+            if (!returning and tail.scope.continue_block == null and p.tag(last) == .@"break" and try p.breakTarget(last) == tail.scope.target) {
                 if (p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
                 var buf: [2]Ast.Node.Index = undefined;
                 const handler = p.tree.nodeData(node).node_and_node[1];
@@ -109663,14 +109666,14 @@ fn switchBlocks(s: *Sema, block: Inst.Index, key: Operand, sw: switch_cases.Swit
         return loaded;
     };
     // Join the break operand alongside the locals written on that same edge.
-    var word: LoopValue = .{ .depth = depth, .arg_type = expected };
+    var word: LoopValue = .{ .depth = depth, .arg_type = expected, .allow_descriptor = true };
     try s.variables.put(s.arena, block.toRef(), .{ .ty = expected orelse .{ .integer = usize_type }, .ref = null });
     defer _ = s.variables.orderedRemove(block.toRef());
     plan.value = .{ .word = &word };
     if (try s.dispatchStatements(block, plan, result, depth)) return error.UnsupportedBody;
     _ = try word.resolveLiterals(s);
     word.ref = s.variables.get(block.toRef()).?.ref.?;
-    return word.result();
+    return try word.loadResult(s, block);
 }
 
 fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, arm: switch_cases.Arm, result: Program.Result, depth: u32, mode: enum { isolated, continuation }) !?Variables {
