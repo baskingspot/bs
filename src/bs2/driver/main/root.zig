@@ -184,12 +184,10 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         .published = if (command == .build_exe and opts.emit == .path) opts.emit.path else null,
     };
     const manifest = if (cache) |c| c.manifest else null;
+    if (cache) |*c| revision.syntax = &c.syntax;
     const cached = if (manifest) |path| host.reuse(&revision, opts, path) catch null else null;
     if (cached) |hit| if (hit == .published) return 0;
-    if (cached == null) if (cache) |*c| {
-        revision.input_hash = .{};
-        revision.syntax = &c.syntax;
-    };
+    if (cached == null and cache != null) revision.input_hash = .{};
     const analysis = if (cached == null) revision.analyze(host, &session, command) else {};
     try errors.writeAll(revision.cc_errors.written());
     analysis catch |err| {
@@ -828,7 +826,7 @@ const Host = struct {
         const entry = if (edit) |updated| updated.entry else base;
         var hit = false;
         defer if (!hit and end < total) {
-            r.restored = h.readDeclarations(r.arena, file, &header, end, total) catch null;
+            r.restored = h.readDeclarations(r, file, &header, end, total) catch null;
             if (r.restored) |old| if (edit) |updated| {
                 r.restored = updated.apply(r.arena, old) catch old;
             };
@@ -849,8 +847,20 @@ const Host = struct {
         return executable_cache.Entry.decodeEdit(header, bytes, payload_len);
     }
 
-    fn readDeclarations(h: Host, arena: Allocator, file: Io.File, header: *const [executable_cache.Entry.header]u8, end: usize, total: usize) !?executable_cache.Entry.Verified {
-        const bytes = try arena.alloc(u8, total - end + 1);
+    fn readDeclarations(h: Host, r: *Revision, file: Io.File, header: *const [executable_cache.Entry.header]u8, end: usize, total: usize) !?executable_cache.Entry.Verified {
+        // As with syntax, publish replaces the inode. Size the open file
+        // rather than trusting the path observed before open.
+        if (r.syntax) |store| if (total >= 4096 and total < store.remaining) {
+            if (try file.length(h.process.io) != total) return null;
+            var map = try store.mapFile(file, total);
+            const verified = executable_cache.Entry.verify(header, map.memory[end..]) orelse {
+                map.destroy(h.process.io);
+                return null;
+            };
+            store.maps.appendAssumeCapacity(map);
+            return verified;
+        };
+        const bytes = try r.arena.alloc(u8, total - end + 1);
         if (try file.readPositionalAll(h.process.io, bytes, end) != total - end) return null;
         return executable_cache.Entry.verify(header, bytes[0 .. total - end]);
     }
@@ -956,8 +966,8 @@ const SyntaxStore = struct {
     arena: Allocator,
     dir: []const u8,
     compiler: std.Build.Cache.BinDigest,
-    // Even a failed listener update can leave the session borrowing syntax.
-    // Each retained slot includes at least 2 KiB of source in this budget.
+    // A failed update can leave the session borrowing syntax. Retain both
+    // syntax and declaration mappings within the same session budget.
     maps: std.ArrayList(Io.File.MemoryMap) = .empty,
     remaining: usize = 64 << 20,
 
@@ -965,6 +975,13 @@ const SyntaxStore = struct {
         for (store.maps.items) |*map| map.destroy(store.io);
         store.maps.deinit(store.arena);
         store.* = undefined;
+    }
+
+    fn mapFile(store: *SyntaxStore, file: Io.File, size: usize) !Io.File.MemoryMap {
+        try store.maps.ensureUnusedCapacity(store.arena, 1);
+        const map = try file.createMemoryMap(store.io, .{ .len = size, .protection = .{ .read = true } });
+        store.remaining -= size + 1;
+        return map;
     }
 
     // A previous watch carries no module identity. Only offer names that
@@ -1032,9 +1049,7 @@ const SyntaxStore = struct {
         defer file.close(store.io);
         const size = try file.length(store.io);
         if (size <= bytes.len or size > limit or size >= store.remaining) return null;
-        try store.maps.ensureUnusedCapacity(store.arena, 1);
-        var map = try file.createMemoryMap(store.io, .{ .len = @intCast(size), .protection = .{ .read = true } });
-        store.remaining -= map.memory.len + 1;
+        var map = try store.mapFile(file, @intCast(size));
         const parsed = Session.SyntaxCache.decode(store.compiler, bytes, map.memory) orelse {
             map.destroy(store.io);
             return null;
@@ -1302,16 +1317,23 @@ test "direct hits verify the selected library and return only the original bytes
     // run copy. A same-size overwrite with the original mtime must miss.
     const path = try Dir.path.join(arena, &.{ dir, "app" });
     const build_host: Host = .{ .process = process, .published = path };
+    var store: SyntaxStore = .{ .io = io, .arena = arena, .dir = dir, .compiler = @splat(1) };
+    defer store.deinit();
     var published: Revision = .init(arena, root);
+    published.syntax = &store;
     const exe = try tmp.dir.createFile(io, "app", .{ .permissions = .executable_file });
     defer exe.close(io);
     try exe.writeStreamingAll(io, image);
     const stamp_before = (try exe.stat(io)).mtime;
     try testing.expect((try build_host.reuse(&published, &command.run, manifest)).? == .published);
+    try testing.expectEqual(0, store.maps.items.len);
     try exe.writePositionalAll(io, &.{image[image.len - 1] ^ 1}, image.len - 1);
     try exe.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp_before } });
     try testing.expect(try build_host.reuse(&published, &command.run, manifest) == null);
     try testing.expectEqualStrings(revision.declarations, published.declarations);
+    try testing.expectEqual(1, store.maps.items.len);
+    const mapped = store.maps.items[0].memory;
+    try testing.expectEqual(mapped[mapped.len - published.declarations.len ..].ptr, published.declarations.ptr);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data = "pub const n = 27;" });
     // A same-size edit to the second input should reject the old list
@@ -1380,10 +1402,14 @@ test "direct hits verify the selected library and return only the original bytes
 
     const damaged = try Dir.cwd().readFileAlloc(io, manifest, arena, .limited(executable_cache.max_size));
     damaged[damaged.len - 1] ^= 1;
-    try tmp.dir.writeFile(io, .{ .sub_path = "manifest", .data = damaged });
+    try publish(io, manifest, &.{damaged}, .cache, .Obj);
+    // Replacing the path cannot invalidate a previous revision's borrow.
+    try testing.expectEqualStrings(revision.declarations, published.declarations);
     fresh = .init(arena, root);
+    fresh.syntax = &store;
     try testing.expect(try host.reuse(&fresh, &command.run, manifest) == null);
     try testing.expectEqual(0, fresh.declarations.len);
+    try testing.expectEqual(1, store.maps.items.len);
 }
 
 test "a failed declaration write leaves the previous manifest intact" {

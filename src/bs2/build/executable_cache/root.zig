@@ -77,7 +77,7 @@ pub const Entry = struct {
         return (base_limit - header) -| inputs.len;
     }
 
-    /// The driver keeps these bytes immutable in its revision arena. A group
+    /// The driver keeps these bytes immutable until the last borrow. A group
     /// hit can return that exact slice, even when the index has changed.
     pub const Verified = struct {
         original: []const u8,
