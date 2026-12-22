@@ -33,6 +33,22 @@ test "a reflected function prototype discovers the last imported error set in a 
     }, "start", 42);
 }
 
+test "a void callback checks inferred exits again after a body edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { custom: *const fn (u8) error{Bad}!void };
+        \\fn pick(i: Item, n: u8) u8 { i.custom(n) catch return 2; return n; }
+        \\export fn start() u8 {
+        \\    const i: Item = .{ .custom = get };
+        \\    return pick(i, 40) + pick(i, 0);
+        \\}
+        \\fn get(n: u8) !void { if (n == 0) return error.
+    ;
+    try tests.checkSource(&s, head ++ "Bad; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other; }", "start"));
+}
+
 test "a record callback checks inferred exits again after a body edit" {
     var s = Session.init(gpa);
     defer s.deinit();

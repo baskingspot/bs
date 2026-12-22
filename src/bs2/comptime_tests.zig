@@ -52,14 +52,20 @@ test "a named union arm keeps both its rows and a nested constructor's sealed ar
         \\    }
         \\};
         \\const Row = struct { n: u8 };
-        \\const List = struct { rows: []const Row, map: Map };
+        \\fn addend() u8 { return 3; }
+        \\const List = struct { rows: []const Row, map: Map, callback: *const fn () u8 };
         \\const Item = struct { rule: union(enum) { plain, list: List }, desc: []const u8 };
         \\const Catalog = struct {
-        \\    pub const item: Item = .{ .rule = .{ .list = .{ .map = .init(), .rows = &.{.{ .n = 2 }} } }, .desc = "abc" };
+        \\    pub const item: Item = .{ .rule = .{ .list = .{ .callback = addend, .map = .init(), .rows = &.{.{ .n = 2 }} } }, .desc = "abc" };
         \\};
+        \\const Box = struct {
+        \\    items: []const Item,
+        \\    fn init(items: []const Item) Box { return .{ .items = items }; }
+        \\};
+        \\const box: Box = .init(&.{Catalog.item});
         \\fn pick(v: Item) u32 { return v.rule.list.map.vals[1] + v.rule.list.rows[0].n; }
-        \\export fn start() u32 { return pick(Catalog.item); }
-    , "start", 42);
+        \\export fn start() u32 { return pick(box.items[0]) + box.items[0].rule.list.callback(); }
+    , "start", 45);
 }
 
 test "a nested comptime block captures the appended tuple rows" {
@@ -106,7 +112,11 @@ test "an imported receiver keeps the rows passed to its constructor" {
     const root =
         \\const Table = @import("table.zig").Table;
         \\const a: Table = .init(&.{ .{ .n = 2 }, .{ .n = 42 } });
-        \\export fn start() u8 { return a.get(); }
+        \\export fn start() u8 {
+        \\    var buf: [a.list.len]u8 = undefined;
+        \\    @memset(&buf, a.get());
+        \\    return buf[1];
+        \\}
     ;
     const table =
         \\const Row = struct { n: u8 };

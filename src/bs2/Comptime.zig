@@ -660,10 +660,37 @@ pub const RecordOutput = struct {
                 continue;
             }
             if (ty == .record_slice) ty = try parent.fieldValueType(record, ty, .access);
+            if (rows_base != null and graph.file_initializer != null and
+                ((ty == .many and ty.many.passing == .many) or (ty == .record_pointer and !ty.record_pointer.writable) or
+                    (ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem == .record)))
+            {
+                const ptr = try mem.load(address + base, 8);
+                const target = if (ptr >= Graph.table_base) blk: {
+                    const index = (ptr - Graph.table_base) >> 32;
+                    if (index >= graph.tables.items.len) return error.UnsupportedBody;
+                    const source = graph.tables.items[index].binding.frozen_record orelse return error.UnsupportedBody;
+                    const offset: u32 = @truncate(ptr);
+                    const table = source.storage orelse return error.UnsupportedBody;
+                    if (offset >= table.bytes.len or source.contains_types) return error.UnsupportedBody;
+                    break :blk try storage.forward(graph, ptr - offset, table) + offset;
+                } else blk: {
+                    var it = graph.named_records.iterator();
+                    while (it.next()) |entry| {
+                        const origin = entry.key_ptr.*;
+                        const table = entry.value_ptr.*.dependency.kind.literal_aggregate;
+                        const offset = ptr -% origin;
+                        if (offset < table.bytes.len) break :blk try storage.forward(graph, origin, table) + @as(u32, @intCast(offset));
+                    }
+                    return error.UnsupportedBody;
+                };
+                try storage.slots.append(graph.arena, .{ .offset = rows_base.? + base, .target = .{ .interior = target } });
+                if (ty == .slice) try out.words.append(arena, .scalar(base + 8, .qword, try mem.load(address + base + 8, 8)));
+                continue;
+            }
             if (rows_base != null) switch (ty) {
                 .scalar => if (ty.scalar == .optional_context) return error.UnsupportedBody,
                 .array => if (ty.array.elem != .wide_integer and ty.array.elem != .packed_record and try ty.array.scalar() == .optional_context) return error.UnsupportedBody,
-                .callback => if (graph.outputs.result != .records) return error.UnsupportedBody,
+                .callback => if (graph.outputs.result != .records and graph.file_initializer == null) return error.UnsupportedBody,
                 .tag, .optional_tag, .optional, .slice, .sentinel_slice => {},
                 else => return error.UnsupportedBody,
             };

@@ -6297,7 +6297,7 @@ fn constructedRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index) !Local
         break :blk ty;
     } else null;
     const frozen = try s.frozenReceiver(root, initializer, expected);
-    return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty } };
+    return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty, .frozen = frozen } };
 }
 
 // Walk the declared fields without requiring a runtime layout for the
@@ -20228,6 +20228,10 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
             var tree: LiteralTree = .{};
             _ = try tree.reserve(s.arena, record.layout.size, record.layout.alignment);
             const backing = if (frozen.storage) |table| blk: {
+                if (!table.selfContained()) {
+                    if (symbol != null) return error.UnsupportedSignature;
+                    return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = record } };
+                }
                 const base = try tree.reserve(s.arena, table.bytes.len, table.alignment);
                 @memcpy(tree.bytes.items[base..], table.bytes);
                 for (table.slots) |slot| try tree.link(s.arena, base + slot.offset, base + slot.target.interior);
@@ -41704,10 +41708,13 @@ fn resolvedFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: 
         // exits using the same status check as an explicit callback, while
         // keeping the original signature for the callee's compilation.
         var actual = info.signature;
-        if (params.signature.result.errors() != null and actual.result.errors() == null and actual.result == .error_record) {
+        if (params.signature.result.errors() != null and actual.result.errors() == null and (actual.result == .error_record or actual.result == .error_void)) {
             const p = &bound.file.program;
             const func = (try p.result(bound.decl.value_body.?)).toIndex().?;
-            if (p.zir.getFnInfo(func).inferred_error_set) actual.result.error_record.errors = try s.frameErrors(bound, false);
+            if (p.zir.getFnInfo(func).inferred_error_set) {
+                const errors = try s.frameErrors(bound, false);
+                if (actual.result == .error_void) actual.result.error_void = errors else actual.result.error_record.errors = errors;
+            }
         }
         if (use.check.signature.codeAlignmentBytes() > info.signature.codeAlignmentBytes() or
             !try params.matches(s, .{ .signature = &actual, .enums = named.enums, .result_enum = named.result, .unions = named.unions, .records = named.records }, false))
@@ -47804,6 +47811,16 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
             }
         }
         const child = try p.typeOperand(array.elem_type);
+        if (array.sentinel == .none) if (child.toIndex()) |elem| if (p.tag(elem) == .optional_type) {
+            const payload = try p.typeOperand(p.data(elem).un_node.operand);
+            if (payload.toIndex()) |index| if (p.tag(index) == .decl_val or p.tag(index) == .field_ptr_load) {
+                var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+                if (try s.localRecord(payload) orelse try params.fileRecord(payload, .value)) |record| {
+                    const layout = try (try record.layout.withPresence(true)).array(try query.length(array.len, 0));
+                    return try s.optionalRecordArray(try s.stackSpace(layout), .{ .payload = record, .layout = layout }, true);
+                }
+            };
+        };
         if (s.type_result and array.sentinel == .none and try s.isFieldAttrs(child, "Struct")) {
             const len = try query.length(array.len, 0);
             if (len > Comptime.max_values) return error.NoSpaceLeft;
@@ -54320,7 +54337,7 @@ fn typeView(s: *Sema, operand: Inst.Ref, passing: pointer.Passing, depth: u32) !
 fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, operand: Inst.Ref, fields: []aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !struct { local: bool, literal: ?[]const aggregate.InitField } {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.UnsupportedExpression;
-    if (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(operand)) or p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr or p.tag(i) == .switch_block_err_union or p.tag(i) == .optional_payload_safe or p.tag(i) == .optional_payload_unsafe) {
+    if (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(operand)) or p.tag(i) == .decl_val or p.tag(i) == .deref or p.tag(i) == .field_ptr_load or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr or p.tag(i) == .switch_block_err_union or p.tag(i) == .optional_payload_safe or p.tag(i) == .optional_payload_unsafe) {
         const value = try s.recordOperand(operand, record, depth + 1);
         try s.copyRecordFields(try s.fieldPtr(ptr, offset), value);
         return .{ .local = value.borrows_local, .literal = null };
@@ -72415,6 +72432,10 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
 }
 
 fn optionalArrayWriter(s: *Sema, ref: Inst.Ref) !?@FieldType(Local, "optional_records") {
+    if (s.locals.get(ref)) |base| if (base == .optional_records) {
+        if (base.optional_records.writer != ref) return error.TypeMismatch;
+        return base.optional_records;
+    };
     const p = &s.file.program;
     if (ref.toIndex()) |i| if (p.tag(i) == .decl_ref) {
         const name = try p.declName(ref);
@@ -72435,11 +72456,7 @@ fn optionalArrayWriter(s: *Sema, ref: Inst.Ref) !?@FieldType(Local, "optional_re
 
 fn assignOptionalRecordElement(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref, stores: ?*aggregate.Stores) !bool {
     const target = s.elementTarget(ref) orelse return false;
-    const a = if (s.locals.get(target.lhs)) |base| blk: {
-        if (base != .optional_records) return false;
-        if (base.optional_records.writer != target.lhs) return error.TypeMismatch;
-        break :blk base.optional_records;
-    } else try s.optionalArrayWriter(target.lhs) orelse return false;
+    const a = try s.optionalArrayWriter(target.lhs) orelse return false;
     const index = try s.coerce(try s.expression(target.rhs, 1, usize_type), usize_type);
     try s.checkBound(index, .lt, a.len);
     const ptr = try s.indexPtr(a.ptr, index, a.stride);
@@ -108517,6 +108534,12 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
     if (record.writer == null) if (record.frozen) |output| switch (f.ty) {
         .slice => |slice| {
             if (output.wordAt(f.offset).bytes) |bytes| return s.comptimeBytes(bytes);
+            if (!slice.optional and !slice.writable and slice.elem == .record) {
+                const len = output.wordAt(f.offset + 8);
+                if (len.poison) return error.Uninitialized;
+                const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
+                return .{ .sequence = .{ .elem = slice.elem, .array = false, .alignment = slice.alignment, .ptr = ptr, .len = try s.coerce(.{ .literal = len.bits }, usize_type) } };
+            }
             if (slice.optional and !slice.writable and slice.alignment == null) {
                 const ptr = output.wordAt(f.offset);
                 if (!ptr.poison and ptr.global == null and ptr.interior == null and ptr.bits == 0)

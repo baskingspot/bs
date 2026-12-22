@@ -8,6 +8,18 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested union copies a dereferenced record payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { start: u32, end: u32 };
+        \\const Entry = struct { tag: union(enum) { dup: Loc, other: void } };
+        \\fn read(e: Entry) u32 { return e.tag.dup.end; }
+        \\fn run(p: *const Loc) u32 { return read(.{ .tag = .{ .dup = p.* } }); }
+        \\export fn start() u32 { return run(&.{ .start = 4, .end = 42 }); }
+    , "start", 42);
+}
+
 test "union callback resolves an outer optional record through an inline constructor" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

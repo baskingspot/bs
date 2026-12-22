@@ -113,6 +113,24 @@ test "labeled switch arms initialize optional union elements through a slice fie
     , "start", 42);
 }
 
+test "local optional record arrays clear all slots and store an imported payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Loc = @import("loc.zig").Loc;
+        \\export fn start() u32 {
+        \\    var buf: [3]?Loc = undefined;
+        \\    @memset(&buf, null);
+        \\    buf[1] = .{ .start = 4, .end = 42 };
+        \\    if (buf[2] != null) return 0;
+        \\    return buf[1].?.end;
+        \\}
+        },
+        .{ .path = "loc.zig", .bytes = "pub const Loc = struct { start: u32, end: u32 };" },
+    }, "start", 42);
+}
+
 test "an optional field copies the nested slice in a successful try result" {
     var s = Session.init(gpa);
     defer s.deinit();
