@@ -2903,11 +2903,15 @@ pub const Record = struct {
                 if (use != .relocate) return false;
                 found = true;
             },
+            .many => |ptr| {
+                if (view != .external_many or !ptr.elem.same(.byte) or ptr.passing.isVolatile()) return false;
+                found = true;
+            },
             .record_pointer => |ptr| switch (view) {
                 .read_only => return false,
                 .cast => if (!ptr.optional or ptr.writable) return false,
                 .relocate, .external_slice, .external_many => {
-                    if (view == .external_many and !ptr.is_volatile and !ptr.optional and ptr.optional_child == null and ptr.array_len == null) {
+                    if (view == .external_many and !ptr.is_volatile and ptr.optional_child == null and ptr.array_len == null) {
                         found = true;
                         continue;
                     }
@@ -2945,7 +2949,9 @@ pub const Record = struct {
                         continue;
                     }
                 }
-                if (!moving or !child.byteView(use)) return false;
+                // A nested descriptor contributes to an external stride
+                // without relocating the data it points to.
+                if (!moving or !child.byteView(if (view == .external_many) view else use)) return false;
                 found = true;
             },
             .tagged => |tagged| {
@@ -7476,6 +7482,12 @@ pub const Factory = struct {
         return arg.type_arg.array.asRow();
     }
 
+    fn optionalPayloadRecord(schema: @FieldType(TypeValue, "optional_schema"), resolver: anytype) !*const Record {
+        if (schema.owner != null) return error.UnsupportedSignature;
+        const child = namespace.structIndex(&schema.file.program.zir, schema.child) orelse return error.UnsupportedSignature;
+        return resolver.declaredRecord(.{ .file = schema.file, .inst = child });
+    }
+
     pub fn capturedElement(arg: Argument) !Element {
         return switch (arg) {
             .inline_enum => |e| .{ .enumeration = e },
@@ -7518,10 +7530,7 @@ pub const Factory = struct {
         };
         if (ptr.passing == .many or ptr.passing == .mutable_many) {
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .type_arg and arg.type_arg == .optional_schema) {
-                const schema = arg.type_arg.optional_schema;
-                if (schema.owner != null) return error.UnsupportedSignature;
-                const child = namespace.structIndex(&schema.file.program.zir, schema.child) orelse return error.UnsupportedSignature;
-                const record = try resolver.declaredRecord(.{ .file = schema.file, .inst = child });
+                const record = try optionalPayloadRecord(arg.type_arg.optional_schema, resolver);
                 _ = try record.layout.withPresence(true);
                 return .{ .slice = .{ .elem = .{ .optional_record = record }, .passing = ptr.passing } };
             }
@@ -7745,14 +7754,7 @@ pub const Factory = struct {
                         .writable = false,
                     } };
                     if (@TypeOf(resolver) != @TypeOf(null) and arg.type_arg == .optional_schema) {
-                        const schema = arg.type_arg.optional_schema;
-                        if (schema.owner != null) return error.UnsupportedSignature;
-                        const child = namespace.structIndex(&schema.file.program.zir, schema.child) orelse return error.UnsupportedSignature;
-                        return .{ .optional_record = try resolver.declaredRecord(.{ .file = schema.file, .inst = child }) };
-                    }
-                    if (arg.type_arg == .const_slice_table) {
-                        const slice = (try capturedElement(arg)).slice;
-                        return .{ .slice = .{ .elem = slice.element(), .writable = false } };
+                        return .{ .optional_record = try optionalPayloadRecord(arg.type_arg.optional_schema, resolver) };
                     }
                     if (arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice) {
                         const ptr = arg.type_arg.pointer;
@@ -10718,6 +10720,10 @@ pub const Signature = struct {
                     if (!param.optional) if (generic.captureSlot(p.zir, i)) |slot| if (resolver.enclosing) |scope| if (scope.factory) |f| {
                         const captured = try f.capture(p, slot);
                         if (captured == .type_arg and captured.type_arg == .pointer) return sig.pointerParameter(index, captured.type_arg.pointer);
+                        if (captured == .inline_union) {
+                            const u = captured.inline_union;
+                            return sig.setElement(index, try resolver.capturedUnionParameter(index, u.file, u.index));
+                        }
                         if (captured == .inline_enum) {
                             resolver.enums[index] = captured.inline_enum;
                             break :blk .{ .integer = try captured.inline_enum.runtimeTag() };
@@ -13969,6 +13975,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             } else if (arg == .type_arg and arg.type_arg == .const_slice_table) {
                 sig.passing[index] = .slice;
                 try sig.sliceElement(index, p, (try Factory.capturedElement(arg)).slice.element());
+            } else if (@TypeOf(resolver) != @TypeOf(null) and arg == .type_arg and arg.type_arg == .optional_schema) {
+                if (decl.linkage != .normal or c_abi) return error.UnsupportedSignature;
+                sig.passing[index] = .value;
+                sig.optional_records.set(index);
+                sig.setElement(index, .{ .record = try Factory.optionalPayloadRecord(arg.type_arg.optional_schema, resolver) });
             } else if (arg == .type_arg and arg.type_arg == .optional_slice) {
                 sig.optional_pointers.set(index);
                 sig.pointerParameter(index, arg.type_arg.optional_slice);

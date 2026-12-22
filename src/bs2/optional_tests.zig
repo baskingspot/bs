@@ -455,6 +455,78 @@ test "runtime optional record selection joins a labeled break and null" {
     , "start", 42);
 }
 
+test "optional slice alias passes a typed value to a generic consumer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = union(enum) { n: u32, no };
+        \\const List = []const Entry;
+        \\const Row = struct { extra: ?List = null };
+        \\fn count(xs: anytype) u8 {
+        \\    if (xs) |items| return @intCast(items.len);
+        \\    return 42;
+        \\}
+        \\fn visit(rows: []const Row) u8 {
+        \\    for (rows) |r| return count(r.extra);
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return visit(&.{.{}}); }
+    , "start", 42);
+}
+
+test "generic consumer resolves an optional union slice from a row" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = union(enum) { n: u32, no };
+        \\const Row = struct { extra: ?[]const Entry = null };
+        \\fn count(row: anytype) u8 {
+        \\    if (row.extra) |xs| return @intCast(xs.len);
+        \\    return 42;
+        \\}
+        \\fn visit(rows: []const Row) u8 {
+        \\    for (rows) |r| return count(r);
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return visit(&.{.{}}); }
+    , "start", 42);
+}
+
+test "generic consumer indexes an optional record slice from a row" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { n: u32 };
+        \\const Row = struct { extra: ?[]const Entry = null };
+        \\fn count(row: anytype) u8 {
+        \\    if (row.extra) |xs| return @intCast(xs[0].n);
+        \\    return 3;
+        \\}
+        \\fn visit(rows: []const Row) u8 {
+        \\    for (rows) |r| return count(r);
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return visit(&.{.{ .extra = &.{.{ .n = 42 }} }}); }
+    , "start", 42);
+}
+
+test "captured optional record parameters accept null and a payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { value: u32 };
+        \\fn Table(comptime V: type) type {
+        \\    return struct {
+        \\        fn read(v: V) u8 { return if (v) |r| @intCast(r.value) else 2; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const T = Table(?R);
+        \\    return T.read(null) + T.read(.{ .value = 40 });
+        \\}
+    , "start", 42);
+}
+
 test "layout queries include the presence byte of captured optional records" {
     var s = Session.init(gpa);
     defer s.deinit();

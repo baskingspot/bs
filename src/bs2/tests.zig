@@ -2590,6 +2590,35 @@ test "a narrowing argument follows its imported parameter across revisions" {
     try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return @intCast(256); }", "start"));
 }
 
+test "explicit panic dispatch follows the current root and forwards the message" {
+    if (!native) return error.SkipZigTest;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const trigger =
+        \\fn stop(msg: []const u8) noreturn { @panic(msg); }
+        \\export fn start() u8 { stop("stop"); }
+    ;
+    const legacy =
+        \\pub fn panic(msg: []const u8, trace: ?*anyopaque, addr: ?usize) noreturn {
+        \\    if (msg.len == 4 and msg[2] == 'o' and trace != null and addr == null) @breakpoint();
+        \\    @trap();
+        \\}
+    ;
+    const modern =
+        \\pub const panic = struct {
+        \\    pub fn call(msg: []const u8, addr: ?usize) noreturn {
+        \\        if (msg.len == 4 and msg[0] == 's' and addr == null) @breakpoint();
+        \\        @trap();
+        \\    }
+        \\};
+    ;
+    inline for (.{ "", legacy, modern, "" }) |handler| {
+        const image = try s.compile(handler ++ trigger, "start");
+        defer testing.allocator.free(image);
+        try execute(image, .{ .signal = if (handler.len == 0) .ILL else .TRAP });
+    }
+}
+
 test "a runtime breakpoint raises SIGTRAP only on the taken edge" {
     if (!native) return error.SkipZigTest;
     var s = Session.init(testing.allocator);

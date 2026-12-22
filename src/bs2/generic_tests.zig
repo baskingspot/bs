@@ -167,6 +167,68 @@ test "a fallible slice can use a computed record element" {
     , "start", 42);
 }
 
+test "a projected generic method retains a qualified union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = struct { pub const Item = struct { num: u8 }; };
+        \\fn Parser(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn read(v: T, add: anytype) u8 {
+        \\            return switch (v) { .n => |n| n.num + add, .no => 0 };
+        \\        }
+        \\    };
+        \\}
+        \\const R = union(enum) { n: Data.Item, no, pub const read = Parser(@This()).read; };
+        \\fn get(v: R) u8 { return v.read(@as(u8, 2)); }
+        \\export fn start() u8 { return get(.{ .n = .{ .num = 40 } }); }
+    , "start", 42);
+}
+
+test "external many pointers retain nested descriptor stride and alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { v: u32 };
+        \\const Map = struct { bytes: [*]u8, ptr: ?*Node, len: usize };
+        \\const R = struct { src: [:0]u8, map: Map, count: usize };
+        \\fn view(p: [*]
+    ;
+    const tail =
+        \\u8) []R {
+        \\    const x: [*]R = @ptrCast(p);
+        \\    return x[0..2];
+        \\}
+        \\export fn start() usize {
+        \\    var data: [128]u8 align(8) = undefined;
+        \\    const p = view(&data);
+        \\    return @intFromPtr(p.ptr + 1) - @intFromPtr(p.ptr);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "align(8) " ++ tail, "start", 48);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "align(8) const " ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
+}
+
+test "a generic factory method receives its captured union by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Parser(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn read(v: T, add: anytype) u8 {
+        \\            return switch (v) { .n => |n| n + add, .no => 0 };
+        \\        }
+        \\    };
+        \\}
+        \\const R = union(enum) { n: u8, no, pub const read = Parser(@This()).read; };
+        \\export fn start() u8 {
+        \\    const v: R = .{ .n = 40 };
+        \\    return v.read(@as(u8, 2));
+        \\}
+    , "start", 42);
+}
+
 test "a comptime call can inspect a file type without materializing its fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

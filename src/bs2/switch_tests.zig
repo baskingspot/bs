@@ -480,6 +480,43 @@ test "a type info switch only checks declarations on containers" {
     , "start", 43);
 }
 
+test "computed tag labels use the union captured by each factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Tag(comptime T: type) type { return @typeInfo(T).@"union".tag_type.?; }
+        \\fn Impl(comptime T: type) type {
+        \\    return struct {
+        \\        const tag: Tag(T) = if (@hasField(T, "custom")) T.custom else T.unknown;
+        \\        fn read(v: T) u8 {
+        \\            switch (v) { tag => |n| return n, else => return 1 }
+        \\        }
+        \\    };
+        \\}
+        \\const A = union(enum) { ok, custom: u8 };
+        \\const B = union(enum) { unknown: u8, ok };
+        \\export fn start() u8 {
+        \\    return Impl(A).read(.{ .custom = 12 }) + Impl(B).read(.{ .unknown = 30 });
+        \\}
+    , "start", 42);
+}
+
+test "type switches distinguish optional unions from their payload and optional void" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = union(enum) { n: u8, no };
+        \\fn read(v: ?R) u8 {
+        \\    switch (@TypeOf(v)) {
+        \\        void, ?void, R => return 3,
+        \\        ?R => return 42,
+        \\        else => return 1,
+        \\    }
+        \\}
+        \\export fn start() u8 { return read(null); }
+    , "start", 42);
+}
+
 test "a switch joins a record slice and a local written on one edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

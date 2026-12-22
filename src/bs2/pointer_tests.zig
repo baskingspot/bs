@@ -575,6 +575,28 @@ test "a copied union payload lends a pointer field to a call and a local record"
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const Node" ++ body, "start"));
 }
 
+test "pointer field initializer borrows a member of an imported global" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const View = struct { item: *lib.Item };
+        \\fn update(v: View) void { v.item.n = 42; }
+        \\export fn start() u8 {
+        \\    const ptr = &lib.global.item;
+        \\    update(.{ .item = ptr });
+        \\    return @intCast(lib.global.item.n);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Item = struct { n: u32 };
+        \\pub const Parent = struct { pad: u64, item: Item };
+        \\pub var global: Parent = undefined;
+        },
+    }, "start", 42);
+}
+
 test "try resolves a constructor through a qualified pointer destination" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1043,6 +1065,31 @@ test "factory array pointer parameter has a captured float child" {
         \\    return @intFromFloat(Reader(f32).last(&data));
         \\}
     , "start", 42);
+}
+
+test "returned nested callback tables survive reuse of the constructor frame" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Port = struct {
+        \\    table: *const Table,
+        \\    const Table = struct { read: *const fn () u8 };
+        \\    const Box = struct {
+        \\        port: Port,
+        \\        fn first() u8 { return 4; }
+        \\        fn second() u8 { return 2; }
+        \\        noinline fn makeA() Box { return .{ .port = .{ .table = &.{ .read = &Box.first } } }; }
+        \\        noinline fn makeB() Box { return .{ .port = .{ .table = &.{ .read = &Box.second } } }; }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const a = Port.Box.makeA();
+        \\    const b = Port.Box.makeB();
+        \\    return a.port.table.read() * 10 + b.port.table.read();
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "start", 42);
 }
 
 test "nested callback table borrows the enclosing local context" {

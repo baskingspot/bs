@@ -302,6 +302,41 @@ test "a factory layout loop reads a sibling type info payload per specialization
     , "start", 42);
 }
 
+test "type queries on optional enum slices preserve the element declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { one, two };
+        \\const Other = enum { one, two };
+        \\const R = struct { items: ?[]const E = null };
+        \\fn reflect(v: anytype) u8 {
+        \\    const T = @TypeOf(v);
+        \\    const Child = @typeInfo(@typeInfo(T).optional.child).pointer.child;
+        \\    if (Child == Other) return 1;
+        \\    return if (Child == E) 42 else 2;
+        \\}
+        \\fn read(v: R) u8 { return reflect(v.items); }
+        \\export fn start() u8 { return read(.{}); }
+    , "start", 42);
+}
+
+test "indexed type members follow a projected factory method" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Parser(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn write(v: T, stream: anytype) @TypeOf(stream.*).Error!void { try stream.write(v); }
+        \\    };
+        \\}
+        \\const R = union(enum) { n: u8, no, pub const write = Parser(@This()).write; };
+        \\fn check(comptime T: type, comptime name: []const u8) bool {
+        \\    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+        \\}
+        \\export fn start() u8 { return if (check(R, "write")) 42 else 1; }
+    , "start", 42);
+}
+
 test "a comptime predicate chooses the write to each borrowed tuple row" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -19640,6 +19675,72 @@ test "a fallible slice result uses the reflected named record layout" {
         \\    var data: [32]u8 align(8) = undefined;
         \\    return count(Row, &data);
         \\}
+    , "start", 42);
+}
+
+test "inline union slice fields can be initialized and read by name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { items: []const union(enum) { x: u8, no } };
+        \\fn read(v: Row) u8 {
+        \\    const items = @field(v, "items");
+        \\    return @intCast(items.len + 42);
+        \\}
+        \\export fn start() u8 { return read(.{ .items = &.{} }); }
+    , "start", 42);
+}
+
+test "reflection looks through optional slice wrappers for an enclosing union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct {
+        \\    const U = union(enum) { x: u8, no, pub fn read() u8 { return 42; } };
+        \\    const Row = struct { items: ?[]const U };
+        \\};
+        \\fn run(comptime T: type) u8 {
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| {
+        \\        const E = @typeInfo(@typeInfo(F).optional.child).pointer.child;
+        \\        return E.read();
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return run(Scope.Row); }
+    , "start", 42);
+}
+
+test "optional slice alias reflects the declared union element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { x: u8, no, pub fn read() u8 { return 42; } };
+        \\const List = []const U;
+        \\const Row = struct { items: ?List };
+        \\fn run(comptime T: type) u8 {
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| {
+        \\        const E = @typeInfo(@typeInfo(F).optional.child).pointer.child;
+        \\        return E.read();
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return run(Row); }
+    , "start", 42);
+}
+
+test "reflected slice of an inline union retains its methods" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { items: []const union(enum) { x: u8, no, pub fn read() u8 { return 42; } } };
+        \\fn run(comptime T: type) u8 {
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| {
+        \\        const E = @typeInfo(F).pointer.child;
+        \\        return E.read();
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return run(Row); }
     , "start", 42);
 }
 

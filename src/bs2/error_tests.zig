@@ -6860,6 +6860,30 @@ test "catch reads a mutable void error union without an errorable call" {
     }
 }
 
+test "captured catch joins an early and a final break before resuming success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(b: bool) error{Bad}!void { if (b) return error.Bad; }
+        \\fn run(n: u8) u8 {
+        \\    var x: u8 = 1;
+        \\    done: {
+        \\        defer x += 10;
+        \\        check(n > 0) catch |err| {
+        \\            defer x += 5;
+        \\            if (err == error.Bad) x += 2;
+        \\            check(n > 1) catch break :done;
+        \\            x += 4;
+        \\            break :done;
+        \\        };
+        \\        x += 8;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return run(0) + run(1) * 3 + run(2) * 4; }
+    , "start", 157);
+}
+
 test "a nested catch break restores the trace after the label's cleanup" {
     var s = Session.init(gpa);
     defer s.deinit();

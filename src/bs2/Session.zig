@@ -654,6 +654,9 @@ const Snapshot = struct {
         fn restore(q: *Queue, s: *Snapshot, scratch: Allocator, caller: Files.Decl, quota: u32, id: std.Build.Cache.BinDigest, traced: bool) !bool {
             const hit = s.restored.get(id) orelse return false;
             if (traced != (hit.transcript.len != 0)) return false;
+            // A bare trap has no binding to replay when a handler appears.
+            const panic_use: Sema.PanicUse = @bitCast(hit.panic_use);
+            if (panic_use.call and s.customPanic()) return false;
             const a = s.arena.allocator();
             var relocations: []TextReloc = &.{};
             var saved: ?LibraryReplay.Saved = null;
@@ -751,7 +754,7 @@ const Snapshot = struct {
                 .reads_error_codes = false,
                 .reads_output_mode = false,
                 .plain_function = !traced,
-                .panic_use = @bitCast(hit.panic_use),
+                .panic_use = panic_use,
                 .state = .{ .done = try a.dupe(u8, hit.code) },
                 .saved = saved,
             });
@@ -1151,6 +1154,11 @@ const Snapshot = struct {
             return root;
         }
     };
+
+    fn customPanic(s: *const Snapshot) bool {
+        const decl = s.files.by_path.values()[0].program.decls.get("panic") orelse return false;
+        return !s.files.is_test and decl.is_pub;
+    }
 
     fn roots(s: *Snapshot, selection: ?TestSelection, failure: Program.Diagnostics) !Queue {
         const scratch = try reserve(&s.pending);
@@ -1583,6 +1591,7 @@ const Snapshot = struct {
                 break :blk prev.units.getPtr(key);
             } else null;
             const valid = !watch and old != null and old.?.instance_quota == quota and session.committed.?.files.sameTarget(&s.files) and
+                (!old.?.panic_use.call or (!s.customPanic() and !session.committed.?.customPanic())) and
                 (!old.?.reads_output_mode or session.committed.?.files.output_mode == s.files.output_mode) and
                 (old.?.observed_column == null or std.mem.eql(u8, session.committed.?.files.root_module, s.files.root_module)) and
                 std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source, decl) and
