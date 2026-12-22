@@ -1361,9 +1361,9 @@ const Emitter = struct {
     fn prefix(e: *Emitter, loop: byte_loop.Prefix) !void {
         // Do not touch the other slice descriptor on a zero-trip loop.
         try e.load(loop.len);
-        try e.put(.{ .cmp_rax = 16 });
-        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
-        const short = e.bytes.items.len;
+        try e.put(.{ .cmp_rax = 0 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .eq, .displacement = 0 } });
+        const empty = e.bytes.items.len;
         try e.move(loop.len, 0, 2);
         try e.prefixOperand(loop.limit, loop.indirect);
         try e.put(.cmp_rax_rdx);
@@ -1382,10 +1382,10 @@ const Emitter = struct {
             try e.put(.cmovb_rdx_rax);
         }
         try e.put(.mov_rax_rdx);
-        try e.put(.xor_edx_edx);
         try e.put(.{ .cmp_rax = 16 });
         try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
         const tail = e.bytes.items.len;
+        try e.put(.xor_edx_edx);
         try e.put(.{ .add_rax = -16 });
         try e.put(.mov_rcx_rax);
 
@@ -1422,11 +1422,26 @@ const Emitter = struct {
         try e.put(.add_rax_rcx);
         try e.put(.{ .jmp_rel32 = 0 });
         const found = e.bytes.items.len;
-        try e.bind(short, found);
+
+        // Below one vector, keep both bases and the page-bounded limit
+        // in registers. R11 is block-local. Resume the checked loop at
+        // the first mismatch or the limit, including a short right slice.
         try e.bind(tail, found);
+        try e.load(loop.lhs);
+        try e.put(.mov_rcx_rax);
         try e.put(.{ .mov_eax = 0 });
-        try e.bind(done, e.bytes.items.len);
-        try e.bind(found, e.bytes.items.len);
+        try e.put(.cmp_rax_rdx);
+        try e.put(.{ .jcc_rel32 = .{ .condition = .eq, .displacement = 0 } });
+        const scalar = e.bytes.items.len;
+        try e.put(.movzx_r11d_rcx_rax);
+        try e.put(.cmp_r11b_r10_rax);
+        try e.put(.{ .jcc_rel32 = .{ .condition = .ne, .displacement = 0 } });
+        const different = e.bytes.items.len;
+        try e.put(.inc_rax);
+        try e.put(.cmp_rax_rdx);
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+        try e.bind(e.bytes.items.len, scalar);
+        for ([_]usize{ empty, done, found, scalar, different }) |after| try e.bind(after, e.bytes.items.len);
     }
 
     fn byteLoop(e: *Emitter, loop: byte_loop.Loop) !void {
@@ -5249,6 +5264,8 @@ test "byte comparisons skip only the equal prefix and resume checked indexing" {
     const code = try emit(arena.allocator(), input);
     const compare = "\x66\x0f\x74\xc1";
     try testing.expect(std.mem.find(u8, code.bytes, compare) != null);
+    const short_compare = "\x44\x0f\xb6\x1c\x01\x45\x3a\x1c\x02";
+    try testing.expect(std.mem.find(u8, code.bytes, short_compare) != null);
     const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
     defer std.posix.munmap(page);
     @memcpy(page, code.bytes);
@@ -5275,12 +5292,18 @@ test "byte comparisons skip only the equal prefix and resume checked indexing" {
     const pages = try std.posix.mmap(null, 2 * size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
     defer std.posix.munmap(pages);
     try std.process.protectMemory(@alignCast(pages[size..]), .{});
-    const edge = pages[size - 19 ..][0..64];
-    @memset(edge[0..18], 0x80);
-    try testing.expectEqual(18, run(edge, 64, &@as([]const u8, &a)));
-    try testing.expectEqual(18, run(&a, 64, &@as([]const u8, edge)));
+    // A zero-trip loop must not even read the second slice descriptor.
+    try testing.expectEqual(0, run(&a, 0, @ptrCast(@alignCast(pages[size..].ptr))));
+    for ([_]usize{ 1, 7, 15, 16, 19 }) |remaining| {
+        const edge = pages[size - remaining ..][0..64];
+        @memset(edge[0 .. remaining - 1], 0x80);
+        try testing.expectEqual(remaining - 1, run(edge, 64, &@as([]const u8, &a)));
+        try testing.expectEqual(remaining - 1, run(&a, 64, &@as([]const u8, edge)));
+    }
     values[16].kind.load.is_volatile = true;
-    try testing.expect(std.mem.find(u8, (try emit(arena.allocator(), input)).bytes, compare) == null);
+    const volatile_code = try emit(arena.allocator(), input);
+    try testing.expect(std.mem.find(u8, volatile_code.bytes, compare) == null);
+    try testing.expect(std.mem.find(u8, volatile_code.bytes, short_compare) == null);
 }
 
 test "fixed byte loops stream overlaps in order and stop exactly at a guard page" {
