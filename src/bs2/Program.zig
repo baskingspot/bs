@@ -3430,6 +3430,7 @@ pub const Element = union(enum) {
     // A record assignment can publish descriptors into the backing array
     // even when the slice descriptor itself belongs to a local receiver.
     fn carriesBorrow(e: Element) bool {
+        if (e == .optional_record) return e.optional_record.publishesBorrow();
         return e == .slice or (e == .record and e.record.publishesBorrow());
     }
 
@@ -7516,6 +7517,14 @@ pub const Factory = struct {
             break :blk try f.capture(p, generic.captureSlot(p.zir, elem) orelse return error.UnsupportedSignature);
         };
         if (ptr.passing == .many or ptr.passing == .mutable_many) {
+            if (@TypeOf(resolver) != @TypeOf(null) and arg == .type_arg and arg.type_arg == .optional_schema) {
+                const schema = arg.type_arg.optional_schema;
+                if (schema.owner != null) return error.UnsupportedSignature;
+                const child = namespace.structIndex(&schema.file.program.zir, schema.child) orelse return error.UnsupportedSignature;
+                const record = try resolver.declaredRecord(.{ .file = schema.file, .inst = child });
+                _ = try record.layout.withPresence(true);
+                return .{ .slice = .{ .elem = .{ .optional_record = record }, .passing = ptr.passing } };
+            }
             if (arg == .type_arg and arg.type_arg == .single_pointer and !arg.type_arg.single_pointer.optional)
                 return .{ .slice = .{ .elem = .{ .address = try arg.type_arg.single_pointer.address() }, .passing = ptr.passing } };
             const child: Element = if (try Factory.resultRecord(arg, resolver)) |record| .{ .record = record } else try capturedElement(arg);
@@ -8060,7 +8069,10 @@ pub const Factory = struct {
                 const elem: Element = switch (arg) {
                     .frozen_prototype => |proto| .{ .prototype = proto },
                     .inline_enum, .record_type, .type_arg => {
-                        if (many) return .{ .many = try f.capturedSlice(p, body[0], field.ty) };
+                        if (many) {
+                            const ty = try f.capturedPointer(p, body[0], field.ty, resolver);
+                            return if (ty == .slice) .{ .many = ty.slice } else error.UnsupportedSignature;
+                        }
                         return f.sliceField(p, body[0], field.ty);
                     },
                     .inline_union => |u| if (@TypeOf(resolver) == @TypeOf(null))

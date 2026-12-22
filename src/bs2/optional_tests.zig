@@ -455,6 +455,43 @@ test "runtime optional record selection joins a labeled break and null" {
     , "start", 42);
 }
 
+test "layout queries include the presence byte of captured optional records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { value: u32 };
+        \\fn Table(comptime V: type) type {
+        \\    return struct {
+        \\        fn size() u8 { return @sizeOf(V) * 5 + @alignOf(V) / 2; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(?R).size(); }
+    , "start", 42);
+}
+
+test "many pointers to captured optional records include presence in the stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { value: u32 };
+        \\fn Table(comptime V: type) type {
+        \\    return struct {
+        \\        fn values(p: [*]align(8) u8) [*]V { return @ptrCast(p); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [16]u8 align(8) = undefined;
+        \\    const p = Table(?R).values(&data);
+        \\    p[1] = .{ .value = 42 };
+        \\    const slot = &p[0];
+        \\    slot.* = undefined;
+        \\    p[0] = null;
+        \\    if (p[0] != null) return 1;
+        \\    return @intCast(p[1].?.value);
+        \\}
+    , "start", 42);
+}
+
 test "optional slice alias of tagged unions defaults to null in a returned record" {
     var s = Session.init(gpa);
     defer s.deinit();

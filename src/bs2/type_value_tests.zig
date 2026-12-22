@@ -302,6 +302,61 @@ test "a factory layout loop reads a sibling type info payload per specialization
     , "start", 42);
 }
 
+test "a comptime predicate chooses the write to each borrowed tuple row" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(i: usize) bool { return i == 0; }
+        \\export fn start() u8 {
+        \\    return comptime blk: {
+        \\        var rows: [2]struct { u8, u8 } = undefined;
+        \\        for (&rows, 0..) |*row, i| {
+        \\            if (choose(i)) { row.* = .{ 12, 1 }; } else { row.* = .{ 2, 30 }; }
+        \\        }
+        \\        break :blk rows[0][0] + rows[1][1];
+        \\    };
+        \\}
+    , "start", 42);
+}
+
+test "reflected slice elements resolve in the enclosing namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct {
+        \\    pub const Row = struct { items: []const Item };
+        \\    pub const Item = union(enum) { x: u8, y };
+        \\};
+        \\fn inspect(comptime T: type) u8 {
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| {
+        \\        return if (@typeInfo(F).pointer.child == Scope.Item) 42 else 2;
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return inspect(Scope.Row); }
+    , "start", 42);
+}
+
+test "optional inline union methods use distinct field namespaces" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct {
+        \\    a: ?union(enum) { yes, no, pub fn score() u8 { return 11; } } = null,
+        \\    b: ?union(enum) { yes, no, pub fn score() u8 { return 31; } } = null,
+        \\};
+        \\fn read(comptime T: type) u8 {
+        \\    var sum: u8 = 0;
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| {
+        \\        const U = @typeInfo(F).optional.child;
+        \\        if (@typeInfo(@TypeOf(@field(U, "score"))) == .@"fn") sum += U.score();
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return read(R); }
+    , "start", 42);
+}
+
 test "reflection resolves a qualified union payload in its declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -444,7 +499,8 @@ test "tuple literals coerce tags to the captured union field" {
         \\    fn get() u8 {
         \\        const KV = struct { []const u8, T };
         \\        const kv: KV = .{ "on", .on };
-        \\        return if (kv[1] == .on) 42 else 2;
+        \\        const other: KV = .{ "off", T.off };
+        \\        return if (kv[1] == .on and other[1] == .off) 42 else 2;
         \\    }
         \\}; }
         \\export fn start() u8 { return Impl(U).get(); }
