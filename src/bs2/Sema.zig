@@ -5455,9 +5455,10 @@ fn readLocal(s: *Sema, ref: Inst.Ref, binding: ?*const Local) anyerror!?Local {
 // Borrow only the specialization. The layout and its member cache
 // can acquire pointers into this evaluation's arena.
 fn capturedFactory(source: *const Program.Factory) ?Program.Factory {
-    if (source.origin != .file or source.parent != null or source.field_scope != null or source.scratch_receiver) return null;
+    if (source.parent != null or source.field_scope != null or source.scratch_receiver) return null;
+    if (source.origin == .local and source.origin.local.method == null) return null;
     for (source.args) |arg| switch (arg) {
-        .type_arg, .record_type, .function, .literal => {},
+        .type_arg, .record_type, .function, .literal, .value_arg, .union_arg => {},
         .inline_struct => |fields| if (fields != .declared) return null,
         .options => |options| {
             // A nested factory would also need its layout caches reset.
@@ -58941,7 +58942,9 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                         var local = Sema.init(s.arena, s.symbols, s.files, lit.source, s.evaluation);
                         const table = try local.globalTable(.{ .owner = lit.source, .record = lit.table, .literal = lit.index, .named = lit.named, .symbol = null });
                         break :blk try s.localTable(&local, table, if (lit.named) lit.source.symbol else null);
-                    } else if (a.field.ty == .slice and a.string == null and a.name.len == 0)
+                    } else if (a.string) |str|
+                        try s.dataAddress(s.inlineData(.{ .string = .{ .literal = str } }))
+                    else if (a.field.ty == .slice and a.name.len == 0)
                         try s.coerce(.{ .literal = zeroSizeAddress(a.field.ty.slice.elem.layout().alignment) }, usize_type)
                     else
                         return error.UnsupportedBody;
@@ -66446,7 +66449,7 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
         if (try s.packedVariable(dest)) |target| return target.store(s, inst.toRef(), stores, null);
         if (dest.toIndex()) |i| if (p.tag(i) == .field_ptr) {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-            if (referenceBase(p, field.lhs).toIndex()) |parent| if (error_flow.isCall(p.tag(parent))) {
+            if (referenceBase(p, field.lhs).toIndex()) |parent| if (error_flow.isCall(p.tag(parent)) and !s.locals.contains(parent.toRef())) {
                 const target = try s.localAt(dest, 0) orelse return error.UnsupportedBody;
                 if (target == .record) {
                     if (target.record.borrow != .writable) return error.TypeMismatch;

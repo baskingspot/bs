@@ -279,3 +279,20 @@ test "generated switch arms preserve integer conversions of captured floats" {
     try regression(.amount, 7);
     try regression(.amount, 15);
 }
+
+test "generated reflected factories capture both union and scalar arguments" {
+    try regression(.captured, 0);
+    try regression(.captured, 2);
+    try regression(.captured, 15);
+}
+
+test "generated union assignment uses a cached pointer exactly once" {
+    try regression(.waiting, 4);
+    try regression(.waiting, 15);
+}
+
+test "generated nested defaults retain string storage across adjacent tag updates" {
+    try regression(.project, 0);
+    try regression(.project, 8);
+    try regression(.project, 15);
+}

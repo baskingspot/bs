@@ -61,6 +61,10 @@ pub const Family = enum {
     converted,
     peer,
     amount,
+    captured,
+    waiting,
+    project,
+    selected,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -110,6 +114,10 @@ pub const Family = enum {
             .converted => Converted,
             .peer => Peer,
             .amount => Amount,
+            .captured => Captured,
+            .waiting => Waiting,
+            .project => Project,
+            .selected => Selected,
         };
     }
 
@@ -1509,6 +1517,124 @@ const Amount = packed struct(u4) {
             \\
         );
         return single(a, &source, 42);
+    }
+};
+
+// revo captures a tagged argument in a type factory, then reflects on it
+// through another function. The factory may live in a namespace.
+const Captured = packed struct(u4) {
+    nested: bool,
+    typed: bool,
+    other: bool,
+    inline_query: bool,
+
+    fn render(r: Captured, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("const Kind = union(enum) { yes, no };\n");
+        if (r.nested) try w.writeAll("const N = struct {\n");
+        try w.print("fn Item(comptime k: Kind, comptime n: {s}) type {{\n", .{if (r.typed) "u8" else "anytype"});
+        try w.writeAll("    return struct { pub const tag = k; pub const size = n; value: u8 };\n}\n");
+        if (r.nested) try w.writeAll("};\n");
+        if (r.inline_query) try w.writeAll("inline ");
+        try w.writeAll("fn hasTag(comptime T: type) bool { return @hasDecl(T, \"tag\"); }\npub fn main() u8 {\n");
+        try w.print("    const T = {s}Item(.{s}, 42);\n", .{ if (r.nested) "N." else "", if (r.other) "no" else "yes" });
+        try w.writeAll("    return if (comptime hasTag(T)) 42 else 1;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// A single call produces the destination. Repeating it during assignment
+// would update the counter twice even if the payload is correct.
+const Waiting = packed struct(u4) {
+    wide: bool,
+    receiver: bool,
+    tagged: bool,
+    use_again: bool,
+
+    fn render(r: Waiting, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty = if (r.wide) "usize" else "u8";
+        try w.print("const Wait = {s}send: {s} }};\n", .{ if (r.tagged) "union(enum) { none, " else "struct { ", ty });
+        try w.writeAll("const State = struct { wait: Wait, calls: u8 = 0,\n");
+        if (!r.receiver) try w.writeAll("};\n");
+        try w.writeAll("fn current(s: *State) *State { s.calls += 1; return s; }\n");
+        if (r.receiver) try w.writeAll("};\n");
+        try w.print("pub fn main() u8 {{\n    var state = State{{ .wait = {s} }};\n", .{if (r.tagged) ".none" else ".{ .send = 3 }"});
+        try w.print("    const ptr = {s};\n    ptr.wait = .{{ .send = 41 }};\n", .{if (r.receiver) "state.current()" else "current(&state)"});
+        try w.print("    return @as(u8, @intCast({s}.wait.send)) + state.calls;\n}}\n", .{if (r.use_again) "ptr" else "state"});
+        return single(a, &source, 42);
+    }
+};
+
+const Project = packed struct(u4) {
+    named: bool,
+    sibling: bool,
+    reversed: bool,
+    edit: bool,
+
+    fn render(r: Project, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (r.named) try w.writeAll("const Mode = enum { script, other };\n");
+        const mode = if (r.named) "Mode" else "enum { script, other }";
+        try w.print("const Project = struct {{ {s}mode: {s}{s} }};\n", .{ if (r.reversed) "root: []const u8, " else "", mode, if (r.reversed) "" else ", root: []const u8" });
+        try w.writeAll("const Session = struct { project: Project = .{ .mode = .script, .root = \"*abc\" }, ");
+        if (r.sibling) try w.writeAll("other: Project = .{ .mode = .other, .root = \"\" }, ");
+        try w.writeAll("};\npub fn main() u8 {\n");
+        try w.writeAll(if (r.edit) "    var x = Session{};\n    x.project.mode = .other;\n" else "    const x = Session{};\n");
+        try w.print("    if (x.project.mode != .{s}) return 1;\n", .{if (r.edit) "other" else "script"});
+        if (r.sibling) try w.writeAll("    if (x.other.root.len != 0) return 2;\n");
+        try w.writeAll("    return x.project.root[0];\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// zwasm selects an optional union from two different variant payloads.
+// One path returns early, the others must distinguish null from a value.
+const Selected = packed struct(u4) {
+    imported: bool,
+    tagged: bool,
+    declared: bool,
+    capture: bool,
+
+    fn render(r: Selected, a: Allocator, _: Family) !Program {
+        const types =
+            \\pub const Value = union(enum) { n: u8, other: void };
+            \\const A = struct { payload: ?Value };
+            \\const B = struct { payload: ?Value };
+            \\pub const Kind = union(enum) { a: A, b: B, other: void };
+            \\pub const Row = struct { kind: Kind };
+            \\
+        ;
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.imported) "const api = @import(\"api.zig\");\n" else types);
+        const ns = if (r.imported) "api." else "";
+        if (r.tagged) {
+            try w.print("fn read(row: {s}Row) u8 {{\n", .{ns});
+        } else try w.print("fn read(n: u8, a: ?{0s}Value, b: ?{0s}Value) u8 {{\n", .{ns});
+        try w.writeAll("    const value");
+        if (r.declared) try w.print(": ?{s}Value", .{ns});
+        try w.writeAll(if (r.tagged) " = switch (row.kind) { .a => |a| a.payload, .b => |b| b.payload, " else " = switch (n) { 0 => a, 1 => b, ");
+        try w.writeAll("else => return 1 };\n");
+        try w.writeAll(if (r.capture) "    if (value) |v| return v.n;\n    return 2;\n" else "    const v = value orelse return 2;\n    return v.n;\n");
+        try w.writeAll("}\npub fn main() u8 {\n");
+        if (r.tagged) {
+            try w.writeAll(
+                \\    if (read(.{ .kind = .other }) != 1) return 3;
+                \\    if (read(.{ .kind = .{ .b = .{ .payload = null } } }) != 2) return 4;
+                \\    return read(.{ .kind = .{ .a = .{ .payload = .{ .n = 42 } } } });
+                \\
+            );
+        } else try w.writeAll("    if (read(2, null, null) != 1 or read(1, .{ .n = 6 }, null) != 2) return 5;\n    return read(0, .{ .n = 42 }, null);\n");
+        try w.writeAll("}\n");
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "api.zig", .bytes = types };
+        return .{ .files = files, .expected = 42 };
     }
 };
 
