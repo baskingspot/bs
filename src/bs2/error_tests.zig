@@ -115,6 +115,28 @@ test "a catch fallback does not hide a misspelled error label" {
     try testing.expectEqualStrings("'error.Nope' not a member of destination error set", s.diagnostic.?.reason.lowering);
 }
 
+test "impossible error labels require comptime unreachable and keep their source ordinals" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn read() error{A,B}!u8 { return error.B; }
+        \\export fn start() u8 {
+        \\    return read() catch |e| switch (e) {
+        \\        error.C => comptime unreachable,
+        \\        error.A => 7,
+        \\
+    ;
+    const tail = "\n    };\n}";
+    try tests.checkSource(&s, head ++ "error.D, error.E => comptime unreachable, error.B => 42," ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "error.D => unreachable, else => 42," ++ tail, "start"));
+    try testing.expectError(error.MissingSwitchCase, s.begin(head ++ tail, "start"));
+    inline for (.{ "error.C => comptime unreachable,", "error.A => 8," }, .{ 4, 5 }) |arm, previous| {
+        try testing.expectError(error.DuplicateSwitchValue, s.begin(head ++ arm ++ " else => 42," ++ tail, "start"));
+        try testing.expectEqual(6, s.diagnostic.?.location.line);
+        try testing.expectEqual(previous, s.diagnostic.?.notes[0].location.line);
+    }
+}
+
 test "captured error breaks through two loops without returning from the function" {
     var s = Session.init(gpa);
     defer s.deinit();

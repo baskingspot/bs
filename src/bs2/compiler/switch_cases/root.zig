@@ -122,7 +122,12 @@ pub const Case = struct {
 /// Inclusive. A single item has equal endpoints.
 pub const Range = struct { first: i128, last: i128 };
 
-pub const Duplicate = struct { previous: usize, current: usize };
+pub const Duplicate = struct {
+    previous: usize,
+    current: usize,
+    // Impossible errors have a source position but no runtime code.
+    error_name: ?[]const u8 = null,
+};
 
 /// Borrows the arena's explicit labels in ZIR order, even on failure.
 pub const Coverage = struct {
@@ -779,6 +784,7 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     var n_cases: usize = 0;
     var used: usize = 0;
     var under: ?Arm = null;
+    var omitted: std.array_hash_map.String(usize) = .empty;
     var ordinal: usize = 0;
     var it = block.iterateCases();
     while (it.next()) |c| {
@@ -791,12 +797,28 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         const raw = reader.take(info.body_len);
         var items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         var has_under = false;
-        defer ordinal += c.item_infos.len - @intFromBool(has_under);
+        defer ordinal += c.item_infos.len + c.range_infos.len - @intFromBool(has_under);
+        var skipped: usize = 0;
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
-            errdefer coverage.unresolved = .{ .item = used + n - @intFromBool(has_under) };
+            errdefer coverage.unresolved = .{ .item = ordinal + n - @intFromBool(has_under) };
             const value = if (named) switch (item.unwrap()) {
-                .error_value => |name| try labels.errorValue(zir.nullTerminatedString(name)),
+                .error_value => |name| blk: {
+                    const key = zir.nullTerminatedString(name);
+                    // Only an explicit `comptime unreachable` permits a label
+                    // outside the set. It still participates in duplicate checks.
+                    if (info.is_comptime_unreach and labels.excludesError(key)) {
+                        const slot = try omitted.getOrPut(arena, key);
+                        if (slot.found_existing) {
+                            coverage.duplicate = .{ .previous = slot.value_ptr.*, .current = ordinal + n, .error_name = key };
+                            return error.DuplicateSwitchValue;
+                        }
+                        slot.value_ptr.* = ordinal + n;
+                        skipped += 1;
+                        continue;
+                    }
+                    break :blk try labels.errorValue(key);
+                },
                 .enum_literal => |name| try labels.member(zir.nullTerminatedString(name), ordinal + n - @intFromBool(has_under)),
                 .body_len => |len| blk: {
                     const body = reader.take(len);
@@ -819,8 +841,10 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
                     else => try labels.qualified(ref),
                 };
             } else try reader.integer(item, labels);
-            items[n - @intFromBool(has_under)] = .{ .first = value, .last = value };
+            items[n - @intFromBool(has_under) - skipped] = .{ .first = value, .last = value };
         }
+        items.len -= skipped;
+        if (skipped != 0 and items.len == 0) continue;
         const arm = try reader.pendingArm(raw, c.index, capture);
         if (has_under) under = arm;
         const singles = items.len - c.range_infos.len;
@@ -848,6 +872,13 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     const bits = if (scalar) try labels.validate(ranges[0..used]) else null;
     const covered = checkCoverage(ranges[0..used], bits, coverage) catch |err| {
         if (!named and !scalar) return error.UnsupportedExpression;
+        if (named and omitted.count() != 0) if (coverage.duplicate) |*pair| {
+            pair.error_name = labels.errorNames()[@intCast(ranges[pair.current].first - 1)];
+            for (omitted.values()) |pos| {
+                if (pair.previous >= pos) pair.previous += 1;
+                if (pair.current >= pos) pair.current += 1;
+            }
+        };
         return err;
     };
     // Without `_`, an open enum uses the ordinary fallback for unnamed tags.
@@ -937,10 +968,10 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         if (used == labels.count()) {
             if (n_cases == 0) return error.UnsupportedExpression;
             const last = n_cases - 1;
-            return .{ .operand = block.main_operand, .cases = storage[0..last], .fallback = storage[last].arm, .ranges = ranges };
+            return .{ .operand = block.main_operand, .cases = storage[0..last], .fallback = storage[last].arm, .ranges = ranges[0..used] };
         }
     }
-    return .{ .operand = block.main_operand, .cases = storage[0..n_cases], .fallback = other.?, .ranges = ranges };
+    return .{ .operand = block.main_operand, .cases = storage[0..n_cases], .fallback = other.?, .ranges = ranges[0..used] };
 }
 
 /// Check the cardinality before walking the complement. Jump over entire
@@ -2253,6 +2284,10 @@ test "catch switch partitions private codes before choosing a default" {
         }
         fn errorNames(l: Self) []const []const u8 {
             return l.names;
+        }
+        fn excludesError(l: Self, name: []const u8) bool {
+            for (l.names) |key| if (std.mem.eql(u8, key, name)) return false;
+            return true;
         }
         fn errorValue(l: Self, name: []const u8) !i128 {
             for (l.names, 1..) |key, code| if (std.mem.eql(u8, key, name)) return code;

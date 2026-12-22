@@ -113099,6 +113099,10 @@ const SwitchLabels = struct {
         return labels.ty.errors.names.keys();
     }
 
+    pub fn excludesError(labels: SwitchLabels, name: []const u8) bool {
+        return labels.ty == .errors and !labels.ty.errors.open and labels.ty.errors.lookup(name) == null;
+    }
+
     pub fn errorValue(labels: SwitchLabels, name: []const u8) !i128 {
         if (labels.ty != .errors) return error.TypeMismatch;
         const set = labels.ty.errors;
@@ -113258,6 +113262,10 @@ fn duplicateSwitchLabel(labels: anytype, node: Ast.Node.Index, coverage: switch_
     const pair = coverage.duplicate orelse return s.enumDiagnostic(node, "duplicate switch value", .{});
     const previous = switch_cases.itemNode(tree, node, pair.previous) orelse return s.enumDiagnostic(node, "duplicate switch value", .{});
     const current = switch_cases.itemNode(tree, node, pair.current) orelse return s.enumDiagnostic(node, "duplicate switch value", .{});
+    if (pair.error_name) |name| {
+        try s.enumDiagnostic(current, "duplicate switch value 'error.{s}'", .{name});
+        return s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(previous), "previous value here");
+    }
     const a = coverage.ranges[pair.previous];
     const b = coverage.ranges[pair.current];
     const first = @max(a.first, b.first);
