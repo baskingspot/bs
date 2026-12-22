@@ -33,6 +33,20 @@ executable needs `PT_PHDR` for std's stack unwinder. GNU ld can omit it
 in static binaries, causing a trap during environment initialization.
 Without `--main` the emitter keeps the export-based entry convention.
 
+For a full module graph, put `build-exe` and the original Zig module
+arguments after the std directory instead of specifying a separate source:
+
+```sh
+zig-out/bin/emit-program --main checked app.ll upstream/lib/std build-exe \
+    --dep parser -Mroot=src/main.zig --dep tables=data -Mparser=lib/parser.zig -Mdata=generated.zig
+```
+
+bs2's driver resolves `--dep` aliases in the scope of each `-M` module.
+The emitter accepts Debug module options only. This form builds the
+unmodified [zf CLI](https://github.com/natecraddock/zf/tree/e00f9e978b6a7126d1b35fa8ffd49b62042ad6f3)
+with its generated tables and dependencies. Filter mode was compared with
+Zig Debug; interactive terminal behavior was not tested.
+
 ## Standalone workloads
 
 [KiBi sort](https://github.com/neverclear86/KiBi-Computers/blob/b8efc300b988cf34d72eb3cda412325d5c0a7755/os/bin/sort.zig)
@@ -246,12 +260,13 @@ preserve the original byte layout. Dynamic `@memcpy` retains Sema's length
 and overlap checks: two unsigned saturating subtractions give the absolute
 distance between addresses. The emitter also supports disjoint fixed copies,
 partial Debug fills, 8/16-byte snapshots, byte equality, mask reductions
-and scans, packed dword arithmetic, exact shifts and saturating left shifts.
-It rejects other module namespaces, unresolved strong calls, variadic
-calls, floating-point ABIs and other
+and scans, byte-vector AND, packed dword arithmetic, exact shifts and
+saturating left shifts. Scalar f32 and f64 arithmetic, comparisons and
+integer conversions use integer carriers. The emitter rejects unresolved
+strong calls, variadic calls, floating-point register ABIs and other
 unimplemented IR before writing the output file.
-Limits: 4096 files of up to 16 MiB each, 4096 blocks and 8192 values per
-function, 64 KiB per stack slot or fixed copy, no stack probing.
+Limits: 4096 files of up to 16 MiB each, 64 KiB per stack slot or fixed
+copy, no stack probing.
 
 `checked` always lowers ordinary IR. Other modes try the [reduction
 recognizer](../llvm_reduction/) on each leaf with a u16 length and a proven

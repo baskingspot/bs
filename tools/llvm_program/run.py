@@ -255,7 +255,8 @@ def verify_main(opt, llc):
     run("as", HERE / "main.s", HERE / "strings.s", HERE / "memset.s", "-o", "start.o")
 
     def build(source, *imports):
-        run("bin/emit-program", "--main", source, "checked", "app.ll", ROOT / "upstream/lib/std", *imports)
+        root = [source] if source else []
+        run("bin/emit-program", "--main", *root, "checked", "app.ll", ROOT / "upstream/lib/std", *imports)
         run(opt, "-passes=verify", "-disable-output", "app.ll")
         run(llc, "-O0", CPU, "-filetype=obj", "app.ll", "-o", "app.o")
         run(linker, "--eh-frame-hdr", "-static", "start.o", "app.o", runtime, "-o", "app")
@@ -277,6 +278,41 @@ def verify_main(opt, llc):
         if expected[0] != 0 or not expected[1] or not expected[2] or actual != expected:
             raise SystemExit(f"zig init: expected {expected}, got {actual}")
     print("Debug: unchanged zig init matched Zig on exit status, stdout and stderr for three argv/environment pairs")
+
+    Path("compute.zig").write_text(
+        "pub fn convert(n: i16) u8 {\n"
+        "    if (n -| 100 != -32768 or n +| -100 != -32768) return 1;\n"
+        "    const x: f64 = @floatFromInt(n);\n"
+        "    const y = (x + 32768.0) * 3.0 / 2.0 - 0.25;\n"
+        "    if (y < 0.0) return 2;\n"
+        "    return @intFromFloat(y);\n"
+        "}\n"
+    )
+    Path("alias.zig").write_text('pub const convert = @import("math").convert;\n')
+    Path("root.zig").write_text('var n: i16 = -32740; pub fn main() u8 { return @import("alias").convert(n); }\n')
+    graph = [
+        "build-exe",
+        "--dep",
+        "alias",
+        "-Mroot=root.zig",
+        "--dep",
+        "math=calc",
+        "-Malias=alias.zig",
+        "-Mcalc=compute.zig",
+    ]
+    run("zig", *graph, "-femit-bin=oracle")
+    build(None, *graph)
+    for exe in ("oracle", "app"):
+        observe(exe, b"", 41, b"")
+
+    # Truncating -0.75 and 255.75 fits u8, but -1 and 256 must trap.
+    for quarters, status in ((-3, 0), (-4, -signal.SIGILL), (1023, 255), (1024, -signal.SIGILL)):
+        Path("cast.zig").write_text(
+            f"var n: i16 = {quarters};\n"
+            "pub fn main() u8 { const x: f32 = @floatFromInt(n); return @intFromFloat(x / 4.0); }\n"
+        )
+        build("cast.zig")
+        observe("app", b"", status, b"")
 
     Path("callback.zig").write_text(
         "threadlocal var x: u8 = 17; threadlocal var y: u8 = 0;\n"

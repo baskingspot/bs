@@ -4,13 +4,12 @@ const Session = @import("session");
 const ir = @import("ir");
 const cursor_window = @import("cursor_window");
 const paths = @import("import_path");
+const cli = @import("cli");
 const reduction = @import("reduction");
 const trace = @import("trace.zig");
 const vectors = @import("vectors.zig");
 const integers = @import("integers.zig");
 const Writer = std.Io.Writer;
-const max_values = 8192;
-const max_blocks = 4096;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var storage = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -18,54 +17,72 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const arena = storage.allocator();
     const argv = try init.args.toSlice(arena);
     const executable = argv.len > 1 and std.mem.eql(u8, argv[1], "--main");
-    const args = argv[@intFromBool(executable)..];
-    if (args.len < 4 or args.len > 6) return error.ExpectedSourceModeOutputAndOptionalImports;
+    const graph = executable and argv.len > 5 and std.mem.eql(u8, argv[5], "build-exe");
+    const args = if (graph) argv else argv[@intFromBool(executable)..];
+    if (args.len < 4 or (!graph and args.len > 6)) return error.ExpectedSourceModeOutputAndOptionalImports;
     const mode = std.meta.stringToEnum(reduction.Mode, args[2]) orelse return error.UnknownMode;
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
     const cwd = std.Io.Dir.cwd();
-    const dir = try cwd.openDir(io, std.Io.Dir.path.dirname(args[1]) orelse ".", .{});
-    defer dir.close(io);
-    const dep = if (args.len >= 5) std.mem.cutPrefix(u8, args[args.len - 1], "--dep=") else null;
-    if (args.len == 6 and dep == null) return error.InvalidDependency;
-    const lib = if (args.len == 6 or (args.len == 5 and dep == null)) try cwd.openDir(io, args[4], .{}) else null;
-    defer if (lib) |d| d.close(io);
+    const dep = if (!graph and args.len >= 5) std.mem.cutPrefix(u8, args[args.len - 1], "--dep=") else null;
+    if (!graph and args.len == 6 and dep == null) return error.InvalidDependency;
+    const lib = if (args.len > 5 or (args.len == 5 and dep == null)) args[4] else null;
+    const build = if (graph) try parseModules(arena, args[5..]) else try singleSource(arena, args[1], dep);
+    try build.graph.locate(arena, try std.process.currentPathAlloc(io, arena));
     var s = Session.init(std.heap.page_allocator);
     defer s.deinit();
     var out = Writer.Allocating.init(arena);
-    compileFiles(&s, arena, io, dir, lib, dep, std.Io.Dir.path.basename(args[1]), executable, mode, &out.writer) catch |err| {
+    compileFiles(&s, arena, io, lib, &build, executable, mode, &out.writer) catch |err| {
         if (s.diagnostic) |d| std.debug.print("{s}: {t}: ", .{ d.file, d.reason });
-        std.debug.print("{s}: cannot emit LLVM: {t}\n", .{ args[1], err });
+        std.debug.print("{s}: cannot emit LLVM: {t}\n", .{ build.root, err });
         std.process.exit(1);
     };
     try cwd.writeFile(io, .{ .sub_path = args[3], .data = out.written() });
 }
 
-fn compileFiles(s: *Session, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, lib: ?std.Io.Dir, dep: ?[]const u8, root: []const u8, executable: bool, mode: reduction.Mode, w: *Writer) !void {
-    var next: ?[]const u8 = if (executable) try s.requestMain(root) else try s.request(root, null);
+fn parseModules(arena: std.mem.Allocator, args: []const []const u8) !cli.Build {
+    // Delegate graph validation and import aliases to bs2. Don't silently
+    // accept other driver options such as C inputs or target overrides.
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--dep")) {
+            i += 1;
+        } else if (!std.mem.startsWith(u8, arg, "-M") and !std.mem.eql(u8, arg, "-Odebug") and !std.mem.eql(u8, arg, "-ODebug")) return error.UnsupportedOption;
+    }
+    return (try cli.parse(arena, args)).build_exe;
+}
+
+fn singleSource(arena: std.mem.Allocator, root: []const u8, dep: ?[]const u8) !cli.Build {
     if (dep) |spec| {
         const parts = std.mem.cutScalar(u8, spec, '=');
         const name = if (parts) |p| p[0] else spec;
         if (!std.zig.isValidId(name) or std.mem.eql(u8, name, "root")) return error.InvalidDependency;
         const file = if (parts) |p| p[1] else try arena.print("{s}.zig", .{name});
         if (!paths.canonical(file) or std.mem.findScalar(u8, file, ':') != null) return error.InvalidDependency;
-        var modules: paths.Modules = .empty;
-        try modules.put(arena, "root", .{ .root = root, .deps = .empty });
-        try modules.put(arena, name, .{ .root = try arena.print("mod:{s}:{s}", .{ name, file }), .deps = .empty });
-        try modules.getPtr("root").?.deps.put(arena, name, name);
-        s.setModules(modules);
+        const sibling = try std.Io.Dir.path.join(arena, &.{ std.Io.Dir.path.dirname(root) orelse ".", file });
+        return parseModules(arena, &.{ "build-exe", "--dep", name, try arena.print("-Mroot={s}", .{root}), try arena.print("-M{s}={s}", .{ name, sibling }) });
     }
+    return parseModules(arena, &.{ "build-exe", try arena.print("-Mroot={s}", .{root}) });
+}
+
+fn compileFiles(s: *Session, arena: std.mem.Allocator, io: std.Io, lib: ?[]const u8, build: *const cli.Build, executable: bool, mode: reduction.Mode, w: *Writer) !void {
+    const root = std.Io.Dir.path.basename(build.root);
+    var next: ?[]const u8 = if (executable) try s.requestMain(root) else try s.request(root, null);
+    s.setModules(build.graph.modules);
     var files: usize = 0;
     while (next) |path| {
         // Session resolves relative paths within the package. A colon
         // denotes a different module namespace, never a local file.
-        const std_path = std.mem.cutPrefix(u8, path, "std:");
-        const base = if (std_path != null) lib orelse return error.UnsupportedImport else dir;
-        const relative = std_path orelse if (paths.named(path)) |n| n.relative else path;
+        const std_path = paths.stdRelative(path);
+        const module, const file = build.graph.source(build.root, path);
+        const base = if (std_path != null) lib orelse return error.UnsupportedImport else std.Io.Dir.path.dirname(module) orelse ".";
+        const relative = std_path orelse file;
         if (std.mem.findScalar(u8, relative, ':') != null) return error.UnsupportedImport;
         if (files == 4096) return error.TooManyFiles;
         files += 1;
-        const source = try base.readFileAllocOptions(io, relative, arena, .limited(16 * 1024 * 1024), .of(u8), 0);
+        const filename = try std.Io.Dir.path.join(arena, &.{ base, relative });
+        const source = try std.Io.Dir.cwd().readFileAllocOptions(io, filename, arena, .limited(16 * 1024 * 1024), .of(u8), 0);
         next = try s.supply(source);
     }
     try emit(s, arena, mode, w);
@@ -128,7 +145,6 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
         const unit = units.values()[index];
         if (unit.alignment != null) return error.UnsupportedSymbolAttributes;
         const f = job.input;
-        if (f.blocks.len > max_blocks or f.values.len > max_values) return error.FunctionTooLarge;
         if (!std.meta.eql(f.floats orelse ir.FloatAbi.empty, ir.FloatAbi.empty)) return error.UnsupportedFloatAbi;
         try f.validate();
         const targets = try arena.alloc(Binding, unit.relocations.len);
@@ -219,7 +235,9 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
         try w.print(", align {d}\n", .{cell.alignment});
     }
     for ([_]u8{ 8, 16, 32, 64 }) |bits| {
-        try w.print("declare i{0d} @llvm.usub.sat.i{0d}(i{0d}, i{0d})\n", .{bits});
+        for ([_][]const u8{ "usub", "ssub", "sadd" }) |op| {
+            try w.print("declare i{0d} @llvm.{1s}.sat.i{0d}(i{0d}, i{0d})\n", .{ bits, op });
+        }
         for ([_][]const u8{ "uadd", "usub", "umul", "sadd", "ssub", "smul" }) |op| {
             try w.print("declare {{i{0d}, i1}} @llvm.{1s}.with.overflow.i{0d}(i{0d}, i{0d})\n", .{ bits, op });
         }
@@ -267,7 +285,7 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     }
     for (functions) |func| {
         errdefer if (!@import("builtin").is_test) std.debug.print("function {s}: ", .{func.name});
-        try emitFunction(func, functions, mode, w);
+        try emitFunction(arena, func, functions, mode, w);
     }
 }
 
@@ -448,7 +466,15 @@ fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: red
     const instruction: []const u8 = switch (op.op) {
         .add_wrap => "add",
         .sub_wrap => "sub",
-        .sub_sat => return w.print("  %v{0d} = call i{1d} @llvm.usub.sat.i{1d}(i{1d} %v{2d}, i{1d} %v{3d})\n", .{ i, bits, op.lhs, op.rhs }),
+        .sub_sat, .sub_sat_signed, .add_sat_signed => {
+            const name: []const u8 = switch (op.op) {
+                .sub_sat => "usub",
+                .sub_sat_signed => "ssub",
+                .add_sat_signed => "sadd",
+                else => unreachable,
+            };
+            return w.print("  %v{0d} = call i{1d} @llvm.{4s}.sat.i{1d}(i{1d} %v{2d}, i{1d} %v{3d})\n", .{ i, bits, op.lhs, op.rhs, name });
+        },
         .mul_wrap => "mul",
         .bit_and => "and",
         .bit_or => "or",
@@ -562,7 +588,7 @@ fn byteIndex(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Re
     return add.lhs;
 }
 
-fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mode, w: *Writer) !void {
+fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Function, mode: reduction.Mode, w: *Writer) !void {
     const f = func.body;
     if (f.naked) |ops| {
         if (func.bindings.len != 0) return error.UnusedBinding;
@@ -590,7 +616,7 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
     try trace.enter(f, w);
     // Materializing a ptrtoint for an assumption can block scalar replacement.
     // Restrict it to bases already needed by dynamic address checks.
-    var indexed: std.bit_set.Static(max_values) = .empty;
+    var indexed = try std.bit_set.Dynamic.initEmpty(arena, if (mode == .proved) f.values.len else 0);
     if (mode == .proved) for (f.values) |v| {
         if (v.kind != .binary) continue;
         const op = v.kind.binary;
@@ -603,7 +629,8 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
         try w.print("  %p{d} = alloca i8, i64 {d}, align {d}\n", .{ i, a.size, a.alignment });
     };
     try w.writeAll("  br label %b0\n");
-    var incoming: [max_blocks]u8 = @splat(0);
+    const incoming = try arena.alloc(u8, if (mode == .proved) f.blocks.len else 0);
+    @memset(incoming, 0);
     if (mode == .proved) for (f.blocks) |pred| switch (pred.exit) {
         .branch => |br| {
             incoming[br.yes] +|= 1;
@@ -635,7 +662,7 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     try w.print("  %v{0d} = ptrtoint ptr %p{0d} to i64\n", .{i});
                     // Linux x86-64 user stacks lie in the lower canonical half.
                     // This says nothing about incoming pointers or index bounds.
-                    if (indexed.isSet(i)) try w.print(
+                    if (mode == .proved and indexed.isSet(i)) try w.print(
                         \\  %lowptr{0d} = icmp sge i64 %v{0d}, 0
                         \\  call void @llvm.assume(i1 %lowptr{0d})
                         \\
@@ -664,7 +691,8 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                         \\
                     , .{ i, c.src, c.dst, @backingInt(c.mask_width) });
                 },
-                .binary_dwords, .register_stores, .eq_bytes, .reduce_mask, .scan_mask => try vectors.emit(f, i, w),
+                .binary_dwords, .register_stores, .eq_bytes, .and_bytes, .reduce_mask, .scan_mask => try vectors.emit(f, i, w),
+                .float_binary, .float_compare, .float_from_int, .int_from_float => try @import("floats.zig").emit(f, i, w),
                 .atomic_load, .atomic_store, .atomic_rmw, .cmpxchg => try @import("atomics.zig").emit(f, i, w),
                 .copy_bytes => |c| {
                     if (c.bytes > 65536) return error.CopyTooLarge;

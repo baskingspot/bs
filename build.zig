@@ -1050,6 +1050,7 @@ pub fn build(b: *std.Build) void {
     });
     llvm_program.addImport("cursor_window", bs2.import_table.get("cursor_window").?);
     llvm_program.addImport("import_path", import_path);
+    llvm_program.addImport("cli", cli);
     llvm_program.addAnonymousImport("reduction", .{
         .root_source_file = b.path("tools/llvm_reduction/reduction.zig"),
         .imports = &.{.{ .name = "ir", .module = ir }},

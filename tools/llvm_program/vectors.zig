@@ -37,6 +37,18 @@ fn pack(w: *Writer, i: usize, side: []const u8, refs: *const [4]ir.Ref) !void {
 pub fn emit(f: ir.Function, i: usize, w: *Writer) !void {
     const v = f.values[i];
     switch (v.kind) {
+        .and_bytes => |c| {
+            const n = @backingInt(c.mask_width);
+            try bytes(w, i, "lhs", n, c.lhs);
+            try bytes(w, i, "rhs", n, c.rhs);
+            try w.print(
+                \\  %masked{0d} = and <{1d} x i8> %lhs{0d}, %rhs{0d}
+                \\  %dst{0d} = inttoptr i64 %v{2d} to ptr
+                \\  store <{1d} x i8> %masked{0d}, ptr %dst{0d}, align 1
+                \\  %v{0d} = add i64 0, %v{2d}
+                \\
+            , .{ i, n, c.dst });
+        },
         .eq_bytes => |c| {
             const n = @backingInt(v.width);
             try bytes(w, i, "lhs", n, c.lhs);

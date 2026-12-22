@@ -1,0 +1,77 @@
+//! Private scalar floats travel as integer bit patterns, including across calls.
+const std = @import("std");
+const ir = @import("ir");
+const Writer = std.Io.Writer;
+
+fn scalar(width: ir.Width) ![]const u8 {
+    return switch (width) {
+        .dword => "float",
+        .qword => "double",
+        else => error.UnsupportedFloatWidth,
+    };
+}
+
+pub fn emit(f: ir.Function, i: usize, w: *Writer) !void {
+    const v = f.values[i];
+    const bits = @backingInt(v.width);
+    switch (v.kind) {
+        inline .float_binary, .float_compare => |b, tag| {
+            const width = f.values[b.lhs].width;
+            const ty = try scalar(width);
+            try w.print(
+                \\  %fl{0d} = bitcast i{1d} %v{2d} to {4s}
+                \\  %fr{0d} = bitcast i{1d} %v{3d} to {4s}
+                \\
+            , .{ i, @backingInt(width), b.lhs, b.rhs, ty });
+            if (tag == .float_compare) {
+                const pred: []const u8 = switch (b.op) {
+                    .eq => "oeq",
+                    .neq => "une",
+                    .lt => "olt",
+                    .lte => "ole",
+                    .gt => "ogt",
+                    .gte => "oge",
+                };
+                try w.print("  %fc{0d} = fcmp {1s} {2s} %fl{0d}, %fr{0d}\n  %v{0d} = zext i1 %fc{0d} to i8\n", .{ i, pred, ty });
+            } else switch (b.op) {
+                .add, .sub, .mul, .div => try w.print("  %fp{0d} = f{1s} {2s} %fl{0d}, %fr{0d}\n  %v{0d} = bitcast {2s} %fp{0d} to i{3d}\n", .{ i, @tagName(b.op), ty, bits }),
+                else => return error.UnsupportedFloatOperation,
+            }
+        },
+        .float_from_int => |c| {
+            const ty = try scalar(v.width);
+            try w.print("  %fp{0d} = {1s}itofp i{2d} %v{3d} to {4s}\n  %v{0d} = bitcast {4s} %fp{0d} to i{5d}\n", .{ i, if (c.sign == .signed) "s" else "u", @backingInt(f.values[c.operand].width), c.operand, ty, bits });
+        },
+        .int_from_float => |c| {
+            const from = f.values[c.operand].width;
+            if (from == .dword) {
+                try w.print("  %single{0d} = bitcast i32 %v{1d} to float\n  %fp{0d} = fpext float %single{0d} to double\n", .{ i, c.operand });
+            } else try w.print("  %fp{d} = bitcast i64 %v{d} to double\n", .{ i, c.operand });
+            // Check the truncated value before LLVM can produce poison.
+            // Widening f32 is exact. Only i64.min - 1 rounds back to min.
+            const signed = c.sign == .signed;
+            const inclusive = signed and bits == 64;
+            const limit = v.width.floatLimit(c.sign);
+            const lower = if (inclusive) -limit else if (signed) -limit - 1 else -1;
+            try w.print(
+                \\  %nan{0d} = fcmp uno double %fp{0d}, %fp{0d}
+                \\  %low{0d} = fcmp {1s} double %fp{0d}, 0x{2X:0>16}
+                \\  %high{0d} = fcmp {3s} double %fp{0d}, 0x{4X:0>16}
+                \\  %bad{0d} = or i1 %low{0d}, %high{0d}
+                \\  br i1 %bad{0d}, label %trap, label %ok{0d}
+                \\ok{0d}:
+                \\
+            , .{ i, if (inclusive) "olt" else "ole", @as(u64, @bitCast(lower)), if (c.reject_nan) "uge" else "oge", @as(u64, @bitCast(limit)) });
+            // Zig's x86 runtime admits NaN and truncates CVTT's indefinite
+            // integer. Select a safe operand before the LLVM conversion.
+            const indefinite: u64 = if (bits == 64) 1 << 63 else if (bits == 32 and signed) 1 << 31 else 0;
+            try w.print(
+                \\  %safe{0d} = select i1 %nan{0d}, double 0.0, double %fp{0d}
+                \\  %cast{0d} = fpto{1s}i double %safe{0d} to i{2d}
+                \\  %v{0d} = select i1 %nan{0d}, i{2d} {3d}, i{2d} %cast{0d}
+                \\
+            , .{ i, if (signed) "s" else "u", bits, indefinite });
+        },
+        else => unreachable,
+    }
+}
