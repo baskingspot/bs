@@ -9977,7 +9977,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .factory_type => |e| .{ .factory = e },
             .inline_union => |u| if (u.storage) |storage| .{ .tagged_type = storage } else .{ .nominal_type = .{ .file = u.file, .index = u.index } },
             .array_arg => |a| try s.frozenArray(.{ .scalar = a.ty.elem }, a.ty.len, a.bytes),
-            .frozen_records, .function_table, .frozen_union => unreachable,
+            .frozen_records, .function_table, .frozen_union, .union_slice_type => unreachable,
             .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
@@ -26717,9 +26717,14 @@ pub const NamedParams = struct {
             const factory = v.specialization orelse return error.UnsupportedCapture;
             const arg = try factory.capture(&v.file.program, slot);
             var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = v.enclosing };
+            if (arg == .union_slice_type) {
+                const u = arg.union_slice_type;
+                const elem = try v.sema.reflectedUnionElement(.{ .file = u.file, .index = u.index });
+                return variant.resolve(arena, .{ .slice = .{ .elem = elem, .optional = u.optional, .writable = false, .alignment = u.alignment } });
+            }
             if (arg == .record_pointer_type and arg.record_pointer_type.passing == .slice) {
                 const ptr = arg.record_pointer_type;
-                return variant.resolve(arena, .{ .slice = .{ .elem = .{ .record = ptr.ty.record }, .optional = ptr.optional, .writable = false } });
+                return variant.resolve(arena, .{ .slice = .{ .elem = .{ .record = ptr.ty.record }, .optional = ptr.optional, .writable = false, .alignment = ptr.alignment } });
             }
             if (arg == .type_arg and arg.type_arg == .optional) return variant.resolve(arena, .{ .optional = arg.type_arg.optional });
             if (arg == .type_arg and arg.type_arg == .optional_schema) {
@@ -44799,7 +44804,7 @@ fn pointerTypeValue(ptr: pointer.Reflection) Local {
     return .{ .reflected_pointer = ptr };
 }
 
-fn reflectedUnionElement(s: *Sema, ty: NominalType) !Program.Element {
+fn reflectedUnionElement(s: *Sema, ty: NominalType) anyerror!Program.Element {
     var params: NamedParams = .{ .sema = s, .file = ty.file, .enclosing = null };
     const element = try params.unionElementType(ty.file, ty.index);
     // Array views carry the byte slice's pointer loan as well as its length.
@@ -75714,7 +75719,7 @@ const ForInputs = struct {
                             .writable = writableElement(seq, item.borrow),
                             .alignment = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index).alignment,
                         } };
-                        if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float))
+                        if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float or seq.elem.scalar == .void_value))
                             break :blk .{ .scalar_ptr = try s.scalarElement(seq, item.borrow, index) };
                         break :blk .{ .pointer = try s.integerElement(seq, item.borrow, index) };
                     }
@@ -89212,7 +89217,22 @@ fn comptimeEnum(s: *Sema, call: Inst.Index, ty: *const Enum, value: Local) !Prog
 const endian_path: names.Path = .init(.{ .import = "std" }, &.{ "lang", "Endian" });
 
 fn platformEnumValue(s: *Sema, site: Inst.Index, arg: Inst.Ref) !?Local {
-    const operand = try s.platformOperand(arg) orelse return null;
+    const p = &s.file.program;
+    const operand = try s.platformOperand(arg) orelse {
+        // In an enum context the target's C convention contributes its
+        // discriminant, not the union payload or the host's tag number.
+        const index = arg.toIndex() orelse return null;
+        if (p.tag(index) != .field_ptr_load) return null;
+        const field = p.zir.extraData(Inst.Field, p.data(index).pl_node.payload_index).data;
+        if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "c")) return null;
+        if (!p.stdPath(arg, &.{ "lang", "CallingConvention", "c" }) and !p.stdPath(arg, &.{ "builtin", "CallingConvention", "c" })) return null;
+        const target = backend.target(s.files.abi, s.files.cpu);
+        const cc = target.cCallingConvention() orelse return error.UnsupportedCallConv;
+        const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, &.{ "lang", "CallingConvention", "Tag" }), null);
+        if (ty != .enum_type) return error.TypeMismatch;
+        const tag = try s.enumValue(site, ty.enum_type, .{ .enum_literal = @tagName(cc) });
+        return tag;
+    };
     // The builtin has a nominal type even if another enum has the same tag.
     const path, const name = switch (operand.field) {
         .endian => |order| .{ endian_path, @tagName(order) },
@@ -99135,14 +99155,19 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                         .anonymous => |r| try child.comptimeFactoryOptions(r),
                         .record => |r| try child.factoryOptions(r.frozen orelse return error.RuntimeArgument),
                         .sequence => |seq| try child.factoryRecords(seq, null),
-                        .reflected_pointer => |ptr| slice_arg: {
+                        .optional_pointer_type, .reflected_pointer => |ptr| slice_arg: {
                             const slice = try child.reflectedSliceType(ptr);
                             if (slice.passing != .slice) return error.UnsupportedSignature;
-                            if (slice.elem == .record and slice.elem.record.fileOwned()) {
-                                const ty = try child.recordTypeArgument(slice.elem.record) orelse return error.UnsupportedSignature;
-                                break :slice_arg .{ .record_pointer_type = .{ .ty = ty, .passing = .slice, .optional = false, .alignment = slice.alignment } };
+                            if (slice.elem == .union_storage) {
+                                const u = slice.elem.union_storage.tagged orelse return error.UnsupportedSignature;
+                                if (u.captured or u.factory != null) return error.UnsupportedCapture;
+                                break :slice_arg .{ .union_slice_type = .{ .file = s.files.by_path.get(u.file).?, .index = u.inst, .optional = local == .optional_pointer_type, .alignment = slice.alignment } };
                             }
-                            if (slice.alignment != null or slice.elem != .slice) return error.UnsupportedSignature;
+                            if (slice.elem == .record and (slice.elem.record.fileOwned() or local == .optional_pointer_type)) {
+                                const ty = try child.recordTypeArgument(slice.elem.record) orelse return error.UnsupportedSignature;
+                                break :slice_arg .{ .record_pointer_type = .{ .ty = ty, .passing = .slice, .optional = local == .optional_pointer_type, .alignment = slice.alignment } };
+                            }
+                            if (local == .optional_pointer_type or slice.alignment != null or slice.elem != .slice) return error.UnsupportedSignature;
                             const row = slice.elem.slice;
                             if (row.child != .integer or row.writable or row.alignment != null or row.sentinel != null) return error.UnsupportedSignature;
                             break :slice_arg .{ .type_arg = .{ .const_slice_table = .{ .nested = row.child.integer } } };
@@ -109713,7 +109738,8 @@ fn switchBlocks(s: *Sema, block: Inst.Index, key: Operand, sw: switch_cases.Swit
     if (try s.dispatchStatements(block, plan, result, depth)) return error.UnsupportedBody;
     _ = try word.resolveLiterals(s);
     word.ref = s.variables.get(block.toRef()).?.ref.?;
-    return try word.loadResult(s, block);
+    const loaded = try word.loadResult(s, block);
+    return loaded;
 }
 
 fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, arm: switch_cases.Arm, result: Program.Result, depth: u32, mode: enum { isolated, continuation }) !?Variables {

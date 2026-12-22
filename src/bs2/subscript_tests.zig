@@ -5893,6 +5893,24 @@ test "zero stride slices preserve void through reflected returns and anytype" {
     , "start", 13);
 }
 
+test "a pointer capture over void elements preserves the iteration count" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(xs: []const void) usize {
+        \\    var n: usize = 0;
+        \\    for (xs, 0..) |*item, i| {
+        \\        if (item.* == {}) n += i + 1;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() usize {
+        \\    const items: [5]void = undefined;
+        \\    return sum(&items) + sum(&.{});
+        \\}
+    , "start", 15);
+}
+
 test "zero stride aligned slice copies can change length without changing storage" {
     var s = Session.init(gpa);
     defer s.deinit();

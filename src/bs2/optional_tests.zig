@@ -25,6 +25,25 @@ test "optional slice alias of tagged unions defaults to null in a returned recor
     , "start", 42);
 }
 
+test "factory variant captures an optional slice of tagged unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { a: u8, b: u16 };
+        \\const Table = struct { Result: type };
+        \\fn Result() type { const meta = Table{ .Result = ?[]const Item }; return meta.Result; }
+        \\fn Response(comptime T: type) type {
+        \\    return struct { id: u8, data: union(enum) { result: T, err: u8 } };
+        \\}
+        \\export fn start() u8 {
+        \\    const T = Result();
+        \\    const x = Response(T){ .id = 42, .data = .{ .result = null } };
+        \\    const y = Response(T){ .id = 1, .data = .{ .result = &.{} } };
+        \\    return if (x.data.result == null and y.data.result != null) x.id else 0;
+        \\}
+    , "start", 42);
+}
+
 test "explicit error set wraps a computed optional slice of tagged unions" {
     var s = Session.init(gpa);
     defer s.deinit();

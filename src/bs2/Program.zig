@@ -6344,6 +6344,7 @@ pub const Argument = union(enum) {
     // element type also need the payload layout resolved by that factory.
     inline_union: struct { file: *const Files.File, index: Inst.Index, storage: ?*const Element.UnionStorage = null, scope: ?Inst.Index = null },
     frozen_union: *const UnionInfo.Frozen,
+    union_slice_type: struct { file: *const Files.File, index: Inst.Index, optional: bool, alignment: ?std.mem.Alignment },
     factory_type: *const Enclosing,
     inferred_error_void: struct { file: *const Files.File, func: Inst.Index, decl: ?*const Files.Decl },
     explicit_error_void: ErrorSet,
@@ -6561,6 +6562,7 @@ pub const Argument = union(enum) {
             .captured_enum => |t| b == .captured_enum and std.mem.eql(u8, t.owner, b.captured_enum.owner) and std.mem.eql(u8, t.member, b.captured_enum.member),
             .inline_enum => |e| b == .inline_enum and e.sameType(b.inline_enum),
             .frozen_union => |u| b == .frozen_union and std.mem.eql(u8, u.symbol, b.frozen_union.symbol),
+            .union_slice_type => |u| b == .union_slice_type and std.meta.eql(u, b.union_slice_type),
             .union_arg => |u| b == .union_arg and u.same(b.union_arg),
             .inline_optional => |opt| b == .inline_optional and std.meta.eql(opt.*, b.inline_optional.*),
             .options => a.sameOptions(b),
@@ -6658,7 +6660,7 @@ pub const Argument = union(enum) {
     pub fn cloneArgs(arena: Allocator, args: []const Argument, owner: ?*const Program, snapshot_factory: bool) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
-            if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .frozen_union or arg.* == .factory_type or arg.* == .explicit_error_record or arg.* == .inferred_union) return error.UnsupportedSignature;
+            if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .frozen_union or arg.* == .union_slice_type or arg.* == .factory_type or arg.* == .explicit_error_record or arg.* == .inferred_union) return error.UnsupportedSignature;
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) {
                 const r = arg.record_type.record;
                 if (r.kind != .tuple or r.factory != null or r.reified != null or r.tuple_schema != null or r.literal.len != 0) return error.UnsupportedSignature;
@@ -11110,7 +11112,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .frozen_records, .function_table, .frozen_union => false,
+            .frozen_records, .function_table, .frozen_union, .union_slice_type => false,
             .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record, .factory_type => false,
             .fixed, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,

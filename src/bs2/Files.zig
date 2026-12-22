@@ -437,6 +437,7 @@ pub const Decl = struct {
                 try name.writer.print("D{d}:{s}:{d};", .{ dcl.file.path.len, dcl.file.path, @backingInt(dcl.inst) });
             },
             .inline_union => |u| try name.writer.print("U{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.index) }),
+            .union_slice_type => |u| try name.writer.print("SU{d}:{d}:{d}:{s}:{d};", .{ @intFromBool(u.optional), if (u.alignment) |a| a.toByteUnits() else 0, u.file.path.len, u.file.path, @backingInt(u.index) }),
             .frozen_union => |u| try name.writer.print("R{d}:{s};", .{ u.symbol.len, u.symbol }),
             .factory_type => |e| try name.writer.print("U{d}:{s};", .{ e.prefix.len, e.prefix }),
             .inferred_error_void => |u| try name.writer.print("!{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.func) }),

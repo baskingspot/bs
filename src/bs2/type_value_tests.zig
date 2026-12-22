@@ -6721,6 +6721,27 @@ test "anonymous array records retain a qualified reflected union tag" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "the C calling convention coerces to its target's union tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\fn read(tag: std.lang.CallingConvention.Tag) u8 { return @backingInt(tag); }
+        \\export fn start() u8 { return read(std.lang.CallingConvention.c); }
+        },
+        .{ .path = "std:std.zig", .bytes = lang_import },
+        .{ .path = "std:lang.zig", .bytes =
+        \\const builtin = @import("builtin");
+        \\pub const CallingConvention = union(enum(u8)) {
+        \\    auto, aarch64_aapcs, x86_64_sysv,
+        \\    pub const Tag = @typeInfo(CallingConvention).@"union".tag_type.?;
+        \\    pub const c = builtin.target.cCallingConvention().?;
+        \\};
+        },
+    }, "start", 2);
+}
+
 test "a borrowed builtin target selects the architecture in the callee" {
     var s = Session.init(gpa);
     defer s.deinit();
