@@ -11,6 +11,25 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "copy a record containing an extern union slice out of a slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = extern union { n: u32, word: usize };
+        \\const Val = union(enum) { empty, n: u32 };
+        \\const Table = struct { refs: []Value, val: Val, max: ?u64 = null };
+        \\const Runtime = struct { tables: []Table };
+        \\fn read(t: Table) u8 { return @intCast(t.refs.len + 40); }
+        \\fn get(rt: *Runtime, i: usize) u8 { return read(rt.tables[i]); }
+        \\export fn start() u8 {
+        \\    var refs: [2]Value = undefined;
+        \\    var arr = [_]Table{.{ .refs = &refs, .val = .empty }};
+        \\    var rt: Runtime = .{ .tables = &arr };
+        \\    return get(&rt, 0);
+        \\}
+    , "start", 42);
+}
+
 test "an array of named extern unions has no safety tag between elements" {
     var s = Session.init(gpa);
     defer s.deinit();

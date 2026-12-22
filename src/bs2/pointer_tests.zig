@@ -86,6 +86,28 @@ test "scalar pointer fields store through the pointee with named and @This recei
     }
 }
 
+test "a slice field keeps its named union pointer element through an optional owner" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = extern union { n: u32, word: usize };
+        \\const Runtime = struct { globals: []*Value };
+        \\const Holder = struct { runtime: ?*Runtime };
+        \\const Entry = struct { slot: *Value };
+        \\fn read(e: Entry) u8 { return @intCast(e.slot.n); }
+        \\fn get(h: *Holder, i: u32) u8 {
+        \\    const rt = h.runtime orelse return 1;
+        \\    if (i >= rt.globals.len) return 42;
+        \\    return read(.{ .slot = rt.globals[i] });
+        \\}
+        \\export fn start() u8 {
+        \\    var rt: Runtime = .{ .globals = &.{} };
+        \\    var h: Holder = .{ .runtime = &rt };
+        \\    return get(&h, 0);
+        \\}
+    , "start", 42);
+}
+
 test "a switch capture forwards a mutable record pointer to a call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

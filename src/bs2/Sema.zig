@@ -54481,7 +54481,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             const projected = tag == .field_ptr and s.localProjection(operand) != null;
             const call = tag == .call or tag == .field_call or (tag == .@"try" and obj != null and obj.? == .record);
             const conditional = tag == .block and obj == null and p.tree.nodeTag(p.data(operand.toIndex().?).pl_node.src_node.toAbsolute(s.baseline)) == .@"orelse";
-            if (union_addr or captured != null or projected or call or conditional or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node or tag == .elem_ptr) {
+            if (union_addr or captured != null or projected or call or conditional or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node or tag == .elem_ptr or tag == .elem_ptr_load) {
                 const elem = try s.pointee(record, field, if (union_addr) .pointer else .identity);
                 if (union_addr and elem != .incomplete) return error.TypeMismatch;
                 const addr = if (captured != null and captured.?.union_slot != null)
@@ -65138,7 +65138,7 @@ const PointerLayout = struct {
             if (view.elem.toIndex() == null) return null;
             const row = if (use == .slice) try arraySliceElement(s, ns, view.elem) else null;
             const elem = row orelse try namedElement(s, ns, view.elem, use) orelse return null;
-            if (elem != .scalar and elem != .row and elem != .slice and elem != .record and elem != .packed_record and elem != .enumeration and elem != .union_storage and elem != .optional_tagged and elem != .optional_record) return null;
+            if (elem != .scalar and elem != .row and elem != .slice and elem != .named_address and elem != .record and elem != .packed_record and elem != .enumeration and elem != .union_storage and elem != .optional_tagged and elem != .optional_record) return null;
             return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
         }
 
@@ -65161,6 +65161,14 @@ const PointerLayout = struct {
                         if (child == .record) return .{ .slice = .{ .child = .{ .record = child.record }, .writable = false, .optional = false } };
                     }
                     return try Program.Element.sliceElement(&owner.program, ptr);
+                }
+                if (ptr.passing == .writable or ptr.passing == .read_only) {
+                    const child = ptr.elem.toIndex() orelse return null;
+                    if (owner.program.tag(child) != .decl_val and owner.program.tag(child) != .field_ptr_load) return null;
+                    const q: LayoutQuery = .{ .sema = s, .file = owner };
+                    const elem = try q.globalPointee(ptr.elem, ns.container);
+                    if (elem != .incomplete) return null;
+                    return .{ .named_address = .{ .identity = elem.incomplete orelse return null, .writable = ptr.passing == .writable } };
                 }
             };
             if (tag != .array_type and tag != .array_type_sentinel) return null;
@@ -65223,7 +65231,10 @@ const PointerLayout = struct {
             var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
             const elem: Program.Element = switch (p.data(index).extended.opcode) {
                 .enum_decl => if (use != .copy) try s.enumSliceElement(file, scope, member, index) else return null,
-                .union_decl => try params.unionElementType(member.file, index),
+                .union_decl => if (use == .slice and p.zir.getUnionDecl(index).kind == .@"extern")
+                    try s.ordinaryUnionElement(try s.namedUnion(member.file, index))
+                else
+                    try params.unionElementType(member.file, index),
                 .struct_decl => blk: {
                     const child = member.container(s.files, index);
                     if (use != .copy) _ = try params.incompleteType(child);
@@ -69518,7 +69529,7 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
     if (!many and ptr.passing != .slice and ptr.passing != .mutable_slice) return null;
     if (ptr.elem.toIndex() == null) return null;
     if (!many) if (try PointerLayout.Field.arraySliceElement(s, ns, ptr.elem)) |elem| {
-        if (elem != .row and elem != .slice and elem != .optional_tagged and elem != .optional_record) return null;
+        if (elem != .row and elem != .slice and elem != .named_address and elem != .optional_tagged and elem != .optional_record) return null;
         const value = try s.loadSliceDescriptor(.{ .elem = elem, .passing = ptr.passing, .alignment = alignment }, base, offset, local, owner);
         return value;
     };
