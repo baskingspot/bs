@@ -49391,7 +49391,7 @@ fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures
     // @TypeOf(args) captures the parameter itself. Preserve the type,
     // never the argument address.
     var specialized: ?[]Program.Argument = null;
-    for (captures) |capture| {
+    specialize: for (captures) |capture| {
         const item = capture.unwrap();
         if (item != .instruction) continue;
         const local = s.locals.get(item.instruction.toRef()) orelse continue;
@@ -49409,6 +49409,23 @@ fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures
                     .allow_zero = false,
                     .alignment = null,
                 } } };
+            },
+            .tuple => |tuple| blk: {
+                const fields = tuple.fields orelse try s.inferFields(tuple.values, s) orelse continue;
+                const schema = try s.symbols.dupe(TupleField, fields);
+                for (schema) |*field| if (field.ty == .tuple_enum) {
+                    const saved = Program.Argument.forCall(s.symbols, &.{.{ .inline_enum = field.ty.tuple_enum }}) catch |err| switch (err) {
+                        error.UnsupportedSignature => continue :specialize,
+                        else => return err,
+                    };
+                    field.ty.tuple_enum = saved[0].inline_enum;
+                };
+                var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = null };
+                const record = named.parameterTuple(item.instruction, s.baseline, schema) catch |err| switch (err) {
+                    error.UnsupportedSignature => continue,
+                    else => return err,
+                };
+                break :blk .{ .tuple_layout = .{ .layout = record.layout, .record = record } };
             },
             .tuple_storage => |tuple| blk: {
                 const record = tuple.parameter orelse continue;
@@ -85061,6 +85078,13 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
     // capturing the record or reading any of its (possibly undefined) bytes.
     if (p.tag(i) == .typeof_builtin) {
         const frame = if (s.outer != null and s.outer.?.file == s.file) s.outer.? else s;
+        if (args[0].toIndex()) |idx| if (Program.generic.captureSlot(p.zir, idx)) |slot| {
+            const q: LayoutQuery = .{ .sema = frame, .file = frame.file };
+            if (frame.caller.enclosing) |scope| if (q.frozenTuple(scope.owner, slot)) |tuple| {
+                const record = tuple.record orelse return error.UnsupportedCapture;
+                return .{ .struct_type = .{ .tuple = .{ .count = record.fields.len, .fields = try frame.parameterFields(record) } } };
+            };
+        };
         if (try frame.packedAddressView(args[0], 0)) |view| if (try view.fieldType(frame)) |ty| return ty;
         if (args[0].toIndex()) |idx| if (p.tag(idx) == .field_ptr) if (frame.sliceField(args[0])) |a| {
             if (frame.locals.get(a.base)) |local| if (local == .descriptor) return a.shape(frame);
@@ -90015,8 +90039,11 @@ fn contextCast(s: *Sema, i: Inst.Index, cast: PointerCast, obj: Local) !Local {
         const scope = s.caller.enclosing orelse break :captured;
         const factory = scope.factory orelse break :captured;
         const child = (try p.typeOperand(ptr.elem)).toIndex() orelse break :captured;
-        const slot = Program.generic.captureSlot(p.zir, child) orelse break :captured;
+        const queried = p.tag(child) == .typeof_builtin;
+        const source = if (queried) (try p.result(p.blockBody(child))).toIndex() orelse break :captured else child;
+        const slot = Program.generic.captureSlot(p.zir, source) orelse break :captured;
         const arg = try factory.capture(p, slot);
+        if (queried and arg != .tuple_layout) break :captured;
         if (arg == .type_arg and arg.type_arg == .array) {
             const target = try pointer.Reflection.init(arg.type_arg, .one, .{
                 .is_const = ptr.passing == .read_only,

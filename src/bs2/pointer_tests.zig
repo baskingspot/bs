@@ -18834,6 +18834,25 @@ test "inline entry addresses distinguish captured functions and field names" {
     , "start", 42);
 }
 
+test "erased callback queries the tuple parameter type at the cast" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Level = enum { low, high };
+        \\fn invoke(f: *const fn (*const anyopaque) u8, p: *const anyopaque) u8 { return f(p); }
+        \\inline fn read(args: anytype) u8 {
+        \\    return invoke(struct {
+        \\        fn entry(raw: *const anyopaque) u8 {
+        \\            const tuple = @as(*const @TypeOf(args), @ptrCast(@alignCast(raw))).*;
+        \\            return if (tuple[1] == .high) tuple[0][1] else 0;
+        \\        }
+        \\    }.entry, &args);
+        \\}
+        \\fn run(text: []const u8, level: Level) u8 { return read(.{ text, level }); }
+        \\export fn start() u8 { return run("x*", .high); }
+    , "start", 42);
+}
+
 test "entry methods reload captured tuple pointers and keep the selected callback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
