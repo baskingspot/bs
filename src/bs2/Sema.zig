@@ -4749,7 +4749,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 if (tree.fullFor(stmt) != null or tree.fullWhile(stmt) != null) {
                     errdefer s.statementFailure(stmt);
                     const loop = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-                    if (try s.lowerLoop(stmt, loop, .plain_void, null)) return error.UnsupportedBody;
+                    if (try s.lowerLoop(stmt, loop, .plain_void, null)) return true;
                     continue;
                 }
                 if (tree.nodeTag(stmt) == .@"try") {

@@ -715,7 +715,11 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 continue;
             },
             .compile_error => {
-                if (scope != .runtime_body or pos + 1 != body.len or n + 1 != statements.len or z.data(inst).un_node.src_node.toAbsolute(scope.runtime_body) != statements[n]) return error.UnsupportedBody;
+                if (scope == .step or n + 1 != statements.len) return error.UnsupportedBody;
+                const tail = body[pos + 1 ..];
+                if (tail.len != 0 and !(tail.len == 1 and z.tag(tail[0]) == .extended and z.data(tail[0]).extended.opcode == .dbg_empty_stmt)) return error.UnsupportedBody;
+                const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
+                if (z.data(inst).un_node.src_node.toAbsolute(baseline) != statements[n]) return error.UnsupportedBody;
                 n += 1;
                 continue;
             },

@@ -7918,6 +7918,26 @@ test "reified labels release temporary graphs but share branch charges" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "unrolled loops report a terminal compile error only on a live path" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Item = struct { a: u8, bb: u8 };
+        \\comptime {
+        \\    for (@typeInfo(Item).@"struct".field_names) |name| {
+        \\        if (name.len <=
+    ;
+    const suffix =
+        \\        ) continue;
+        \\        @compileError("long name");
+        \\    }
+        \\}
+        \\export fn start() u8 { return 42; }
+    ;
+    try tests.checkSource(&s, prefix ++ " 2" ++ suffix, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(prefix ++ " 1" ++ suffix, "start"));
+}
+
 test "conditional integer updates spend only the call and loop branch quota" {
     const head =
         \\fn sum() u32 {
