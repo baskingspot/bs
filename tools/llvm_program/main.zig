@@ -55,6 +55,8 @@ fn parseModules(arena: std.mem.Allocator, args: []const []const u8) !cli.Build {
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        // Zig build spells out these defaults in Debug module graphs.
+        if (std.mem.eql(u8, arg, "-fno-single-threaded") or std.mem.eql(u8, arg, "-fno-strip")) continue;
         if (std.mem.eql(u8, arg, "--dep") or std.mem.eql(u8, arg, "-O")) {
             i += 1;
         } else if (!std.mem.startsWith(u8, arg, "-M") and !std.mem.startsWith(u8, arg, "-O")) return error.UnsupportedOption;
@@ -67,6 +69,8 @@ test "module graphs accept split Debug but reject release modes" {
     defer storage.deinit();
     const a = storage.allocator();
     _ = try parseModules(a, &.{ "build-exe", "-O", "Debug", "-Mroot=root.zig" });
+    _ = try parseModules(a, &.{ "build-exe", "-fno-single-threaded", "-Odebug", "--dep", "lib", "-Mroot=root.zig", "-fno-strip", "-Mlib=lib.zig" });
+    try std.testing.expectError(error.UnsupportedOption, parseModules(a, &.{ "build-exe", "-fsingle-threaded", "-Mroot=root.zig" }));
     try std.testing.expectError(error.ExpectedDebug, parseModules(a, &.{ "build-exe", "-O", "ReleaseFast", "-Mroot=root.zig" }));
     try std.testing.expectError(error.UnsupportedOption, parseModules(a, &.{ "build-exe", "-OReleaseFast", "-Mroot=root.zig" }));
 }
@@ -155,6 +159,7 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
         if (!slot.found_existing) slot.value_ptr.* = index else if (!alias.weak) return error.DuplicateSymbol;
     };
     var count: usize = 0;
+    var extended: std.StringHashMapUnmanaged(u8) = .empty;
     // Keep jobs indexed by their issuing revision, not scheduler order.
     // Forward calls and recursive cycles have signatures before emission.
     while (try s.next(arena)) |job| {
@@ -182,7 +187,14 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
                         target.* = .divmod;
                     } else if (r.kind == .call and floats.isLibcall(r.target)) {
                         target.* = .{ .math = r.target };
-                    } else return error.UnresolvedCall;
+                    } else if (r.kind == .call and std.mem.startsWith(u8, r.target, "__bs2_")) {
+                        const arity = floats.extendedArity(r.target) orelse return error.UnresolvedCall;
+                        try extended.put(arena, r.target, arity);
+                        target.* = .{ .math = r.target };
+                    } else {
+                        if (!builtin.is_test) std.debug.print("unresolved {s}: ", .{r.target});
+                        return error.UnresolvedCall;
+                    }
                 },
                 .data, .tpoff32 => {
                     const id = data.getIndex(r.target) orelse return error.UnresolvedData;
@@ -199,11 +211,16 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     }
     if (count != functions.len) return error.MissingBody;
     try w.writeAll("target triple = \"x86_64-pc-linux-gnu\"\ndeclare void @llvm.trap()\n");
+    try w.writeAll("declare void @llvm.debugtrap()\n");
     try w.writeAll("declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64 immarg, i1 immarg)\n");
     try trace.declarations(w, s.state.building.entry != null);
     try vectors.declarations(w);
     try floats.declarations(w);
     try integers.declarations(w);
+    var calls = extended.iterator();
+    while (calls.next()) |call| {
+        try w.print("declare i128 @{s}({s})\n", .{ call.key_ptr.*, if (call.value_ptr.* == 1) "i128" else "i128, i128" });
+    }
     if (mode == .proved) {
         try w.writeAll("declare void @llvm.assume(i1)\n");
         try w.writeAll("declare i64 @llvm.umax.i64(i64, i64)\n");
@@ -322,8 +339,8 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
 
 const Helpers = struct { prefixes: Prefix = .{}, copy: bool = false };
 
-// Every original block has a stable exit label, even when a checked
-// operation splits it. Phi operands always name that exit as predecessor.
+// Edges carrying values have a stable exit label, even when a checked
+// operation splits the block. Phi operands name that exit as predecessor.
 fn phi(f: ir.Function, w: *Writer, block: usize, slot: usize, loop: bool) !void {
     var count: usize = 0;
     for (f.blocks, 0..) |pred, index| {
@@ -485,7 +502,7 @@ fn boundedIncrement(f: ir.Function, site: usize, count: ir.Ref, mode: reduction.
 
 fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: reduction.Mode) !void {
     if (op.bits != 0 or op.pointer_check == .distance) return integers.emit(f, i, w);
-    if (op.pointer_check != .none and !(op.pointer_check == .offset and op.op == .add and bits == 64)) return error.UnsupportedPointerArithmetic;
+    if (op.pointer_check == .offset and (bits != 64 or (op.op != .add and op.op != .sub))) return error.UnsupportedPointerArithmetic;
     if (mode == .proved and op.op == .mul) {
         const stride = f.values[op.rhs].kind;
         if (stride == .constant and stride.constant == 1)
@@ -602,7 +619,7 @@ fn checkAddresses(win: cursor_window.Window, f: ir.Function, first: usize, end: 
 // Expose the stride only on the success path of the checked address calculation.
 fn address(w: *Writer, f: ir.Function, mode: reduction.Mode, i: usize, name: []const u8, ref: ir.Ref) !void {
     const addr = f.values[ref].kind;
-    if (mode == .proved and addr == .binary and addr.binary.pointer_check == .offset) {
+    if (mode == .proved and addr == .binary and addr.binary.pointer_check == .offset and addr.binary.op == .add) {
         try w.print(
             \\  %base{0s}{1d} = inttoptr i64 %v{2d} to ptr
             \\  %{0s}{1d} = getelementptr i8, ptr %base{0s}{1d}, i64 %v{3d}
@@ -824,7 +841,6 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
         if (a.size > 65536 or a.alignment > 4096 or v.width != .qword) return error.UnsupportedStackSlot;
         try w.print("  %p{d} = alloca i8, i64 {d}, align {d}\n", .{ i, a.size, a.alignment });
     };
-    try w.writeAll("  br label %b0\n");
     const incoming = try arena.alloc(u8, if (mode == .proved) f.blocks.len else 0);
     @memset(incoming, 0);
     if (mode == .proved) for (f.blocks) |pred| switch (pred.exit) {
@@ -850,8 +866,6 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
             try w.print(
                 \\b{0d}:
                 \\  %v{1d} = call i64 @"bs2:copy"(i64 %v{2d}, i64 %v{3d}, i64 %v{4d})
-                \\  br label %exit{0d}
-                \\exit{0d}:
                 \\  br label %b{5d}
                 \\
             , .{ b, br.lhs, copy.src, copy.dst, br.rhs, br.no });
@@ -863,8 +877,9 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
         const window = if (mode == .proved) cursor_window.body(f, b) else null;
         var checked_until: usize = 0;
         var scaled_product: ?usize = null;
-        // Error status already travels in the ordinary .ret operand.
-        try w.print("b{d}:\n", .{b});
+        // Block zero has no predecessors. Keep it with the prologue so
+        // llc -O0 need not spill parameters across an artificial edge.
+        if (b != 0) try w.print("b{d}:\n", .{b});
         for (f.values[start..block.end], start..) |v, i| {
             const bits = @backingInt(v.width);
             errdefer if (!builtin.is_test) std.debug.print("value {d} ({s}): ", .{ i, @tagName(v.kind) });
@@ -952,6 +967,11 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                 },
                 .parameter => {},
                 .unary, .bit_count, .narrow_signed, .check_overflow, .check_exact, .pair_high => try integers.emit(f, i, w),
+                inline .extended_unary, .extended_binary => |op| {
+                    if (site >= func.bindings.len or func.bindings[site] != .math or !std.mem.eql(u8, func.bindings[site].math, op.libcall())) return error.MissingBinding;
+                    site += 1;
+                    try integers.emit(f, i, w);
+                },
                 .divmod => {
                     if (site >= func.bindings.len or func.bindings[site] != .divmod) return error.MissingBinding;
                     site += 1;
@@ -1064,6 +1084,8 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                     } else try w.print("  %v{0d} = load {1s}i{2d}, ptr %addr{0d}, align 1\n", .{ i, vol, bits });
                 },
                 .error_trace, .trace_save, .trace_restore, .trace_push, .return_address, .client_request => try trace.emit(f, i, w),
+                // A debugger can resume after int3, unlike a safety trap.
+                .breakpoint => try w.print("  call void @llvm.debugtrap()\n  %v{d} = add i8 0, 0\n", .{i}),
                 .syscall => |sc| {
                     const regs = [_][]const u8{ "{rdi}", "{rsi}", "{rdx}", "{r10}", "{r8}", "{r9}" };
                     if (bits != 64 or sc.len == 0 or sc.len > 7) return error.UnsupportedSyscall;
@@ -1111,7 +1133,11 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
             }
         }
         start = block.end;
-        try w.print("  br label %exit{0d}\nexit{0d}:\n", .{b});
+        const carries = switch (block.exit) {
+            inline .jump, .enter, .repeat => |edge| edge.len != 0,
+            else => false,
+        };
+        if (carries) try w.print("  br label %exit{0d}\nexit{0d}:\n", .{b});
         switch (block.exit) {
             .ret => |ref| {
                 try trace.leave(f, w);

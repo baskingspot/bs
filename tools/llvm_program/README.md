@@ -262,8 +262,8 @@ distance between addresses. The emitter also supports disjoint fixed copies,
 partial Debug fills, 8/16-byte snapshots, byte equality, mask reductions
 and scans, byte-vector AND, packed dword arithmetic, exact shifts and
 saturating left shifts. Scalar f32 and f64 arithmetic, comparisons, casts,
-`@min`, `@max`, `@floor`, `@ceil`, `@trunc`, `@sqrt`, `@sin`, `@cos`, `@exp`
-and `@log` use integer carriers. For the last four, LLVM can emit calls to
+`@min`, `@max`, `@floor`, `@ceil`, `@trunc`, `@sqrt`, `@round`, `@sin`, `@cos`,
+`@exp` and `@log` use integer carriers. For the last five, LLVM can emit calls to
 the math runtime. To supply Zig 0.17.1's
 Debug compiler-rt, replace the assembly and link steps above with:
 
@@ -271,6 +271,15 @@ Debug compiler-rt, replace the assembly and link steps above with:
 zig build-obj -Odebug -target x86_64-linux -mcpu=x86_64_v2 -fcompiler-rt tools/llvm_program/strings.s -femit-bin=runtime.o
 as tools/llvm_program/{main,memset}.s -o start.o
 ld.lld-23 --eh-frame-hdr -static start.o hello.o runtime.o "$(gcc -print-libgcc-file-name)" -o app
+```
+
+Unary and binary f80 and f128 operations use bs2's existing two-word
+math ABI. For example, `std.json` rounds binary128 values when parsing
+decimal tokens as integers. Build the Debug helpers below and add `math.o`
+before `runtime.o` on the link line for programs that use them:
+
+```sh
+zig build-obj -Odebug -target x86_64-linux -mcpu=x86_64_v2 src/bs2/math_runtime.zig -femit-bin=math.o
 ```
 
 The emitter rejects unresolved

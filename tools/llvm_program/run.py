@@ -266,12 +266,12 @@ def verify_main(opt, llc):
         "-femit-bin=runtime.o",
     )
 
-    def build(source, *imports):
+    def build(source, *imports, objects=()):
         root = [source] if source else []
         run("bin/emit-program", "--main", *root, "checked", "app.ll", ROOT / "upstream/lib/std", *imports)
         run(opt, "-passes=verify", "-disable-output", "app.ll")
         run(llc, "-O0", CPU, "-filetype=obj", "app.ll", "-o", "app.o")
-        run(linker, "--eh-frame-hdr", "-static", "start.o", "app.o", "runtime.o", runtime, "-o", "app")
+        run(linker, "--eh-frame-hdr", "-static", "start.o", "app.o", *objects, "runtime.o", runtime, "-o", "app")
 
     def execute(exe, args, env):
         # Preserve argv[0] across the two executables. The template logs it.
@@ -328,6 +328,7 @@ def verify_main(opt, llc):
         "    if (@as(u32, @bitCast(@max(nan, other))) != 0x7fc00002) return 6;\n"
         "    if (@as(u8, @intFromFloat(@trunc(nan))) != 0) return 7;\n"
         "    if (@as(i16, @intFromFloat(@trunc(-32767.5 - y))) != -32768) return 8;\n"
+        "    if (@round(x + x) != -3 or @round(y + y) != 3) return 9;\n"
         "    return 0;\n"
         "}\n"
         "pub fn main() u8 {\n"
@@ -338,6 +339,41 @@ def verify_main(opt, llc):
     build("extrema.zig")
     for exe in ("oracle", "app"):
         observe(exe, b"", 0, b"")
+
+    # std.json rounds binary128 before converting decimal tokens to integers.
+    # Doubling the same input also checks that low mantissa bits survive.
+    run(
+        "zig",
+        "build-obj",
+        "-ODebug",
+        "-target",
+        "x86_64-linux",
+        "-mcpu=x86_64_v2",
+        ROOT / "src/bs2/math_runtime.zig",
+        "-femit-bin=math.o",
+    )
+    Path("wide.zig").write_text(
+        "var hi: u64 = 0xbfff800000000000;\n"
+        "var lo: u64 = 5;\n"
+        "pub fn main() u8 {\n"
+        "    const x: f128 = @bitCast((@as(u128, hi) << 64) | lo);\n"
+        "    const r: u128 = @bitCast(@round(x));\n"
+        "    if (r != 0xc0000000000000000000000000000000) return 1;\n"
+        "    const y: u128 = @bitCast(x + x);\n"
+        "    if (y != 0xc0008000000000000000000000000005) return 2;\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    run("zig", "build-exe", "-ODebug", "wide.zig", "-femit-bin=oracle")
+    build("wide.zig", objects=("math.o",))
+    for exe in ("oracle", "app"):
+        observe(exe, b"", 0, b"")
+
+    Path("breakpoint.zig").write_text("pub fn main() void { @breakpoint(); }\n")
+    run("zig", "build-exe", "-ODebug", "breakpoint.zig", "-femit-bin=oracle")
+    build("breakpoint.zig")
+    for exe in ("oracle", "app"):
+        observe(exe, b"", -signal.SIGTRAP, b"")
 
     # Truncating -0.75 and 255.75 fits u8. Overflow of CVTT's i32 result
     # must trap even though the indefinite integer has a zero low byte.
@@ -537,6 +573,20 @@ def verify(opt, llc, globlin, livia, tail, stock):
             for i in range(n):
                 expected_bytes[dst + i] = expected_bytes[source + i]
             observe("proved", data, 72, expected_bytes)
+
+    # HashMap reads a header before its metadata. A forward address would
+    # read another valid element, while an underflow must trap before use.
+    Path("previous.zig").write_text(
+        lines.read_text().split("fn count(")[0] + "fn previous(p:[*]const u32) usize {return (p-2)[0];}\n"
+        "export fn probe() usize {var buf:[1]u8=undefined; if(transfer(0,@intFromPtr(&buf),1)!=1)return 255;"
+        "const n=buf[0];"
+        "const words=[_]u32{11,23,47,51,67}; if(n==0)return previous(@ptrFromInt(@as(usize,n)+4));"
+        "return previous(words[n..].ptr);}\n"
+    )
+    for mode in ("checked", "proved"):
+        build_debug("previous.zig", "probe", mode)
+        observe(mode, b"\x02", 11, b"")
+        observe(mode, b"\x00", -signal.SIGILL, b"")
 
     # Form addresses without dereferencing them. A wrapping iteration must
     # trap before its write, but must not suppress any earlier writes.

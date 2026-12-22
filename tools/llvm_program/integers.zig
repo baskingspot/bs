@@ -61,27 +61,32 @@ pub fn emit(f: ir.Function, i: usize, w: *Writer) !void {
             try trapIf(w, i);
             try w.print("  %v{d} = add i64 0, 0\n", .{i});
         },
-        .divmod => |args| {
-            for (0..2) |k| try w.print(
+        inline .divmod, .extended_unary, .extended_binary => |op, tag| {
+            const args = if (tag == .divmod) op else op.args;
+            for (0..args.len / 2) |k| try w.print(
                 \\  %lo{0d}_{1d} = zext i64 %v{2d} to i128
                 \\  %hi{0d}_{1d} = zext i64 %v{3d} to i128
                 \\  %upper{0d}_{1d} = shl i128 %hi{0d}_{1d}, 64
                 \\  %wide{0d}_{1d} = or i128 %upper{0d}_{1d}, %lo{0d}_{1d}
                 \\
             , .{ i, k, args[2 * k], args[2 * k + 1] });
-            try w.print("  %bad{0d} = icmp eq i128 %wide{0d}_1, 0\n", .{i});
-            try trapIf(w, i);
-            try w.print(
-                \\  %remptr{0d} = inttoptr i64 %v{1d} to ptr
-                \\  %quot{0d} = call i128 @__udivmodti4(i128 %wide{0d}_0, i128 %wide{0d}_1, ptr %remptr{0d})
-                \\  %v{0d} = trunc i128 %quot{0d} to i64
-                \\
-            , .{ i, args[4] });
+            if (tag == .divmod) {
+                try w.print("  %bad{0d} = icmp eq i128 %wide{0d}_1, 0\n", .{i});
+                try trapIf(w, i);
+                try w.print(
+                    \\  %remptr{0d} = inttoptr i64 %v{1d} to ptr
+                    \\  %pair{0d} = call i128 @__udivmodti4(i128 %wide{0d}_0, i128 %wide{0d}_1, ptr %remptr{0d})
+                    \\
+                , .{ i, args[4] });
+            } else {
+                // math_runtime's C ABI takes the raw bits, including x87 padding.
+                try w.print("  %pair{0d} = call i128 @{1s}(i128 %wide{0d}_0", .{ i, op.libcall() });
+                if (tag == .extended_binary) try w.print(", i128 %wide{d}_1", .{i});
+                try w.writeAll(")\n");
+            }
+            try w.print("  %v{0d} = trunc i128 %pair{0d} to i64\n", .{i});
         },
-        .pair_high => {
-            if (f.values[i - 1].kind != .divmod) return error.UnsupportedInstruction;
-            try w.print("  %high{0d} = lshr i128 %quot{1d}, 64\n  %v{0d} = trunc i128 %high{0d} to i64\n", .{ i, i - 1 });
-        },
+        .pair_high => try w.print("  %high{0d} = lshr i128 %pair{1d}, 64\n  %v{0d} = trunc i128 %high{0d} to i64\n", .{ i, i - 1 }),
         .shift => |s| try shift(w, i, bits, s, @backingInt(f.values[s.count].width)),
         .binary => |b| try binary(w, i, bits, b),
         else => return error.UnsupportedInstruction,

@@ -5,8 +5,16 @@ const Writer = std.Io.Writer;
 
 const ir = @import("ir");
 
-const unary = [_]ir.FloatUnary{ .sin, .cos, .exp, .log, .sqrt, .trunc, .floor, .ceil };
+const unary = [_]ir.FloatUnary{ .sin, .cos, .exp, .log, .sqrt, .trunc, .floor, .ceil, .round };
 const widths = [_]ir.Width{ .dword, .qword };
+
+pub fn extendedArity(name: []const u8) ?u8 {
+    for ([_]bool{ false, true }) |quad| {
+        for (std.enums.values(ir.FloatUnary)) |op| if (std.mem.eql(u8, name, op.symbol(quad))) return 1;
+        for (std.enums.values(ir.ExtendedOp)) |op| if (std.mem.eql(u8, name, op.symbol(quad))) return 2;
+    }
+    return null;
+}
 
 pub fn isLibcall(name: []const u8) bool {
     for (unary) |op| for (widths) |width| {
