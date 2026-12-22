@@ -1398,6 +1398,23 @@ test "a returned union forwards the matching slice capture" {
     try tests.checkCompileOnly(&s, head ++ "&s.scratch" ++ tail, "start");
 }
 
+test "conditional fallible tagged unions preserve the selected slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Result = union(enum) { empty, bytes: []const u8 };
+        \\fn load(input: []const u8) error{Empty}!Result {
+        \\    if (input.len == 0) return error.Empty;
+        \\    return .{ .bytes = input };
+        \\}
+        \\fn read(first: bool) error{Empty}!u8 {
+        \\    const result = if (first) try load("!") else try load("\x09");
+        \\    return result.bytes[0];
+        \\}
+        \\export fn start() u8 { return (read(true) catch return 0) + (read(false) catch return 0); }
+    , "start", 42);
+}
+
 test "a fallible tagged union forwards an edited slice result" {
     const head =
         \\const Result = union(enum) { empty, bytes: []const u8 };

@@ -112773,7 +112773,10 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         var slot = if (arm_value == .optional_union_slot) arm_value.optional_union_slot else blk: {
             var fresh = try s.unionSlot(ty, null);
             try s.initUnionSlot(fresh, arm_value);
-            if (arm_value == .union_slot) fresh.borrows_local = arm_value.union_slot.borrows_local;
+            if (arm_value == .union_slot) {
+                fresh.borrows_local = arm_value.union_slot.borrows_local;
+                fresh.address_only = arm_value.union_slot.address_only;
+            }
             break :blk fresh;
         };
         const pending = s.early_returns.items.len;
@@ -112796,10 +112799,10 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         }
         if (arm_value == .optional_union_slot) return error.UnsupportedExpression;
         const ptr = if (other == .tagged_field) blk: {
-            const field = other.tagged_field;
-            if (!field.ty.declaredBy(ty.file.path, ty.owner)) return error.TypeMismatch;
-            if (field.ty.has_slice or !std.meta.eql(field.ty.layout, slot.storage.layout)) return error.UnsupportedUnionLayout;
-            break :blk try s.fieldPtr(field.ptr, field.offset);
+            const rhs = try s.taggedSlot(ty, other.tagged_field);
+            slot.borrows_local = slot.borrows_local or rhs.borrows_local;
+            slot.address_only = slot.address_only or rhs.address_only;
+            break :blk rhs.ptr;
         } else blk: {
             const other_slot = try s.unionSlot(ty, null);
             try s.initUnionSlot(other_slot, if (other == .enum_literal) try s.unionFromTag(ty, other, depth, null) else other);
@@ -112816,7 +112819,11 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
             try s.resumeGuardedReturn(words[0], words[1]);
             slot.ptr = words[2];
         }
-        if (other == .tagged_field) return s.snapshotVariant(slot.ptr, 0, other.tagged_field.ty, false);
+        if (other == .tagged_field) {
+            var result = try s.snapshotVariant(slot.ptr, 0, other.tagged_field.ty, slot.borrows_local);
+            result.tagged_field.address_only = slot.address_only;
+            return result;
+        }
         return .{ .union_slot = slot };
     }
     if (arm_value == .void_value) {
