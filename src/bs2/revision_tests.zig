@@ -238,6 +238,46 @@ test "persistent reachability follows new calls before requesting the old import
     try checkPersistent(&edited, saved, &.{.{ .path = "root.zig", .bytes = "const which = \"b\";\n" ++ body }}, 42);
 }
 
+test "persistent reachability requests syntax only for imports visited by a changed reader" {
+    const body =
+        \\fn read() u8 { return label[0] + @import("std").n; }
+        \\export fn start() u8 { return @import("std").extra.x + read(); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const label = \"!\";\n" ++ body },
+        .{ .path = "std:std.zig", .bytes = "pub const n: u8 = 2;\npub const extra = @import(\"leaf.zig\");" },
+        .{ .path = "std:leaf.zig", .bytes = "pub const x: u8 = 7;" },
+    };
+    var seed = Session.init(testing.allocator);
+    defer seed.deinit();
+    try checkPersistent(&seed, &.{}, &files, 42);
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const saved = try seed.saveDeclarations(pool.allocator(), 64 << 10);
+    try testing.expect(Seed.split(saved).reached.len != 0);
+    files[0].bytes = "const label = \"#\";\n" ++ body;
+    for ([_]u8{ 7, 8 }) |x| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        _ = try s.request("root.zig", "start");
+        s.restorePersistentDeclarations(saved);
+        try testing.expectEqualStrings(files[1].path, (try s.supplyAndGenerate(files[0].bytes)).?);
+        try testing.expect(s.wantsPrefixSyntax());
+        try testing.expectEqual(null, try s.validationBuffer());
+        try testing.expectEqualStrings(files[2].path, (try s.supplyAndGenerate(files[1].bytes)).?);
+        try testing.expect(s.wantsBytes());
+        const buf = (try s.validationBuffer()).?;
+        if (x == 8) files[2].bytes = "pub const x: u8 = 8;";
+        @memcpy(buf[0..files[2].bytes.len], files[2].bytes);
+        var digest: std.Build.Cache.BinDigest = undefined;
+        try testing.expectEqual(null, try s.supplyBuffered(files[2].bytes.len, &digest));
+        const image = try s.finish();
+        defer s.gpa.free(image);
+        try tests.checkImage(&files, "start", 37 + x, image);
+        if (x == 7) try testing.expectEqual(1, s.committed.?.reused);
+    }
+}
+
 test "persistent reachability recovers from a failed suffix and never commits speculative reads" {
     const body =
         \\fn read() u8 { return label[0] + @import("std").n; }

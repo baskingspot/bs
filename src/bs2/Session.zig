@@ -2207,7 +2207,7 @@ pub fn setOverlappingRoots(s: *Session, main_dir: []const u8, std_dir: []const u
 
 /// Syntax caches must skip byte demands, even for a file named *.zig.
 pub fn wantsBytes(s: *const Session) bool {
-    if (s.state.discovering.replay) |*p| return p.cursor >= p.syntax_end;
+    if (s.state.discovering.replay) |*p| return !p.wantsSyntax();
     if (s.state.discovering.queue) |*q| if (q.probe != null) return true;
     const need = s.state.discovering.snapshot.files.missing orelse return false;
     return need.kind == .bytes;
@@ -2219,7 +2219,7 @@ pub fn validationBuffer(s: *Session) !?[]u8 {
     const d = &s.state.discovering;
     if (d.validation) |buf| return buf;
     const len = if (d.replay) |*p| blk: {
-        if (p.cursor < p.syntax_end) return null;
+        if (p.wantsSyntax()) return null;
         const n = p.record.later[p.cursor].len;
         if (n > p.remaining) return null;
         break :blk n;

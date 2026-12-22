@@ -103,12 +103,14 @@ const Record = struct {
     math: Runtime,
     data_exports: bool,
     image: atom_cache.Image,
+    syntax_masks: []const u64,
 };
 
 pub const Recorder = struct {
     inputs: Inputs,
     eager: usize,
     readers: std.ArrayList(Reader) = .empty,
+    visits: std.ArrayList(u64) = .empty,
     blocked: u64 = 0,
     pending: u64 = 0,
     before: ?usize = null,
@@ -175,18 +177,21 @@ pub const Recorder = struct {
         }
         if (readers.items.len == 0) return;
         var remaining: usize = LibraryClosure.source_limit;
-        for (files.by_path.values()[r.eager..files.observed]) |file| {
+        var masks: std.ArrayList(u64) = .empty;
+        for (files.by_path.values()[r.eager..files.observed], r.eager..) |file, i| {
             if (generated(file.path)) continue;
             const bytes = file.program.tree.source;
             if (bytes.len > remaining) return;
             remaining -= bytes.len;
             try later.append(out.allocator, .{ .path = file.path, .len = @intCast(bytes.len), .digest = LibraryClosure.digest(bytes) });
+            try masks.append(out.allocator, if (i < r.visits.items.len) r.visits.items[i] else 0);
         }
         try atom_cache.writeRecord(&out.writer, limit - out.written().len, Record{
             .inputs = r.inputs,
             .blocked = blocked,
             .readers = readers.items,
             .later = later.items,
+            .syntax_masks = masks.items,
             .entry = entry,
             .startup = startup,
             .math = math,
@@ -206,6 +211,7 @@ pub const Recorder = struct {
         const slot = file.program.decls.getIndex(file.program.zir.nullTerminatedString(caller.decl.name)) orelse return false;
         const current = file.declaration(slot);
         if (!std.mem.eql(u8, current.symbol, caller.symbol) or !std.meta.eql(current.decl, caller.decl)) return false;
+        r.visits.appendNTimes(arena, 0, sema.files.observed - r.visits.items.len) catch return false;
         r.readers.append(arena, .{
             .values = r.pending,
             .atom = atom,
@@ -213,7 +219,7 @@ pub const Recorder = struct {
             .decl = slot,
             .before = r.before.?,
             .quota = quota,
-            .effects = effects(sema) catch return false,
+            .effects = effects(sema, r) catch return false,
         }) catch return false;
         return true;
     }
@@ -247,7 +253,7 @@ fn demand(h: *Cache.HashHelper, sema: *const Sema, decl: Files.Decl, quota: u32)
     h.addBytes(t.arguments);
 }
 
-fn effects(sema: *const Sema) !Digest {
+fn effects(sema: *const Sema, recorder: ?*Recorder) !Digest {
     const eval = sema.evaluation;
     if (sema.export_aliases.count() != 0 or eval.log.first != null or eval.templates.items.len != 0) return error.UnownedEffect;
     if (eval.reads_error_codes or sema.files.observations.error_codes) return error.ErrorCodeOrder;
@@ -259,6 +265,7 @@ fn effects(sema: *const Sema) !Digest {
     try sema.orderedTargets(&targets);
     for (targets.items) |target| for (target) |ns| {
         if (ns.test_scope != null) return error.LocalScope;
+        if (recorder) |r| r.visits.items[ns.file] |= r.pending;
         h.add(@as(u8, 1));
         h.addBytes(sema.files.by_path.keys()[ns.file]);
         h.add(@backingInt(ns.container));
@@ -321,7 +328,6 @@ pub const Probe = struct {
     cells: []Data,
     buffered: Files.Inputs = .empty,
     syntax: std.StringHashMapUnmanaged(Program.Syntax) = .empty,
-    syntax_end: usize,
     remaining: usize = LibraryClosure.source_limit,
     cursor: usize = 0,
     reader: usize = 0,
@@ -334,8 +340,8 @@ pub const Probe = struct {
         const record = try atom_cache.readRecord(Record, arena, seed.reached);
         const changed = try record.inputs.changes(current);
         if (changed & record.blocked != 0) return null;
+        if (record.syntax_masks.len != record.later.len) return null;
         var covered: u64 = 0;
-        var syntax_end: usize = 0;
         for (record.readers, 0..) |r, i| {
             if (r.before > record.later.len) return null;
             if (i != 0) {
@@ -344,7 +350,6 @@ pub const Probe = struct {
             }
             if (r.atom >= record.image.atoms.len or r.file >= files.observed) return null;
             if (r.decl >= files.by_path.values()[r.file].program.decls.count()) return null;
-            if (r.values & changed != 0) syntax_end = r.before;
             covered |= r.values;
         }
         if (changed & ~covered != 0) return null;
@@ -355,7 +360,6 @@ pub const Probe = struct {
         return .{
             .record = record,
             .changed = changed,
-            .syntax_end = syntax_end,
             .atoms = try std.mem.concat(arena, Atom, &.{ record.image.atoms, tail.atoms }),
             .cells = try std.mem.concat(arena, Data, &.{ record.image.data, tail.data }),
         };
@@ -363,6 +367,12 @@ pub const Probe = struct {
 
     pub fn next(p: *const Probe) []const u8 {
         return p.record.later[p.cursor].path;
+    }
+
+    // A namespace visit predicts which syntax to fetch. Every file still
+    // needs validation, and an unexpected import can parse its saved bytes.
+    pub fn wantsSyntax(p: *const Probe) bool {
+        return p.record.syntax_masks[p.cursor] & p.changed != 0;
     }
 
     pub fn observe(p: *Probe, scratch: Allocator, input: Files.Input, retained: ?Digest) !bool {
@@ -375,7 +385,7 @@ pub const Probe = struct {
         // The syntax columns outlive the session, but the wrapper can be
         // on the caller's stack. A plain byte supply lasts only this call.
         const source = if (input == .syntax) blk: {
-            if (p.cursor < p.syntax_end) try p.syntax.put(scratch, expected.path, input.syntax.*);
+            if (p.wantsSyntax()) try p.syntax.put(scratch, expected.path, input.syntax.*);
             break :blk bytes;
         } else if (retained != null) bytes else try scratch.dupeSentinel(u8, bytes, 0);
         try p.buffered.put(scratch, expected.path, source);
@@ -461,7 +471,7 @@ pub const Probe = struct {
                 if (diagnostic != null or files.zon.count() != 0) return error.DemandChanged;
                 continue;
             };
-            if (!std.meta.eql(r.effects, try effects(&sema))) return error.EffectsChanged;
+            if (!std.meta.eql(r.effects, try effects(&sema, null))) return error.EffectsChanged;
             const code = try x86.emit(work, lowered);
             if (code.rel32.len != atom.calls.len or atom.calls.len != sema.bindings.items.len) return error.EffectsChanged;
             const calls = try arena.dupe(TextReloc, atom.calls);
