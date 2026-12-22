@@ -2410,6 +2410,7 @@ pub const Record = struct {
             }
         };
         captured: bool,
+        reified: ?*const UnionInfo.Frozen = null,
         file: []const u8,
         inst: Inst.Index,
         bare: bool = false,
@@ -2451,6 +2452,8 @@ pub const Record = struct {
         }
 
         pub fn sameType(t: *const Tagged, other: *const Tagged) bool {
+            if (t.reified) |schema| return std.mem.eql(u8, schema.symbol, (other.reified orelse return false).symbol);
+            if (other.reified != null) return false;
             if (t.bare != other.bare or t.inst != other.inst or !std.mem.eql(u8, t.file, other.file)) return false;
             var left = t.factory;
             var right = other.factory;
@@ -6588,7 +6591,8 @@ pub const Argument = union(enum) {
         // exposed slots change when a generic function is coerced.
         pub const View = struct {
             params: []const ?TypeValue,
-            result: TypeValue,
+            // Null widens only the error set, keeping the source slots.
+            result: ?TypeValue,
             errors: ?error_sets.Set,
 
             fn same(a: View, b: View) bool {
@@ -7933,7 +7937,7 @@ pub const Factory = struct {
                 const slot = generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature;
                 const arg = try f.capture(p, slot);
                 const elem: Element = switch (arg) {
-                    .frozen_prototype => |proto| if (many) .{ .prototype = proto } else return error.UnsupportedSignature,
+                    .frozen_prototype => |proto| .{ .prototype = proto },
                     .inline_enum, .record_type, .type_arg => {
                         if (many) return .{ .many = try f.capturedSlice(p, body[0], field.ty) };
                         return f.sliceField(p, body[0], field.ty);
@@ -10130,6 +10134,11 @@ pub const Signature = struct {
                 }
                 if (arg != .fixed) return error.UnsupportedSignature;
                 sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                if (elem == .prototype) {
+                    // A captured prototype belongs to this revision, not the file cache.
+                    if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                    return sig.prototypeElement(index, resolver.sema.symbols, elem);
+                }
                 return sig.sliceElement(index, p, elem);
             }
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
@@ -10320,7 +10329,10 @@ pub const Signature = struct {
                 if (arg_type == .inline_struct and !ptr.many and @TypeOf(resolver) != @TypeOf(null))
                     return sig.setElement(index, try resolver.structPointee(index, ptr.child.parameter, sig.instance, param.optional));
                 if (arg_type == .inline_local and !ptr.many and @TypeOf(resolver) != @TypeOf(null)) {
-                    if (!param.optional) if (try resolver.inlinePointee(sig, index, ptr.child.parameter)) |elem| return sig.setElement(index, elem);
+                    if (!param.optional) if (try resolver.inlinePointee(sig, index, ptr.child.parameter)) |elem| {
+                        if (elem == .prototype) return sig.prototypeElement(index, resolver.sema.symbols, elem);
+                        return sig.setElement(index, elem);
+                    };
                     var child_slice = try Element.Slice.fromInfo(try resolver.optionalSliceInfo(ptr.child.parameter));
                     child_slice.optional = true;
                     return sig.nestedSlice(index, child_slice);
@@ -11324,6 +11336,13 @@ pub const Signature = struct {
             sig.sentinel_slices.set(index);
             sig.aggregate_info[index] = .{ .sentinel = bits };
         }
+    }
+
+    fn prototypeElement(sig: *Signature, index: usize, arena: Allocator, elem: Element) !void {
+        const shape = try arena.create(NestedArray);
+        shape.* = .{ .elem = elem, .len = 0 };
+        sig.nested_arrays.set(index);
+        sig.aggregate_info[index] = .{ .nested_array = shape };
     }
 
     pub fn sliceElement(sig: *Signature, index: usize, p: *const Program, elem: Element) !void {
@@ -12629,6 +12648,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             };
             const arg = try c.factory.capture(p, slot);
             if (try capturedOptionalResult(arg, resolver)) |ty| return ty;
+            if (!c_abi and @TypeOf(resolver) != @TypeOf(null) and arg == .frozen_prototype)
+                return .{ .optional_callback = try resolver.prototypeSignature(arg.frozen_prototype) };
             if (!c_abi and @TypeOf(resolver) != @TypeOf(null) and arg == .inline_struct) {
                 if (arg.inline_struct.comptimeElement()) |elem| return resolver.optionalMetadataResult(elem.comptime_record);
             }
@@ -13088,6 +13109,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 break :blk .{ .error_record = .{ .payload = record, .errors = set } };
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union)
                 break :blk .{ .error_tagged = .{ .payload = try capturedTaggedResult(arg.inline_union, resolver), .errors = set } };
+            if (@TypeOf(resolver) != @TypeOf(null) and arg == .frozen_union)
+                break :blk .{ .error_tagged = .{ .payload = try resolver.reifiedUnionResult(arg.frozen_union), .errors = set } };
             if (arg == .type_arg and (arg.type_arg == .ref or arg.type_arg == .small)) {
                 if (arg.type_arg.is(.void_type)) break :blk .{ .error_void = set };
                 break :blk try Result.errorScalar(try arg.type_arg.scalar(), set);

@@ -634,7 +634,7 @@ pub const Decl = struct {
                     for (members) |member| try writer.print("{d}:{s}", .{ member.len, member });
                 } else try writer.writeByte('*');
             }
-            try writeType(writer, view.result);
+            if (view.result) |ty| try writeType(writer, ty) else try writer.writeByte('_');
         }
         if (key.local) |e| try writer.print("L{d}:{s}", .{ e.prefix.len, e.prefix });
         if (key.factory_args) |bindings| try writer.print("G{d}:", .{bindings.len}) else try writer.writeByte('F');

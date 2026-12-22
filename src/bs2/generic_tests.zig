@@ -28962,6 +28962,11 @@ test "a callback type argument preserves a reified error payload for reflection"
         \\    return @Union(.auto, enum { none, x }, &.{"none", "x"}, &types, &@splat(.{}));
         \\}
         \\const Input = struct { n: u8 };
+        \\fn length(rows: anytype) usize {
+        \\    var len: usize = 0;
+        \\    for (rows) |row| { len += row.@"0".len; }
+        \\    return len;
+        \\}
         \\inline fn size(comptime U: type, comptime S: type) usize {
         \\    comptime {
         \\        var rows: [1]struct { []const u8, Func(U, S) } = undefined;
@@ -28982,9 +28987,9 @@ test "a callback type argument preserves a reified error payload for reflection"
         \\    if (payload(Field) != U) return 4;
         \\    const len = comptime blk: {
         \\        var rows: [1]Row = undefined;
-        \\        const f = struct { fn parse(x: u8) error{Bad}!U { return .{ .x = x }; } }.parse;
+        \\        const f = struct { fn parse(x: u8) !U { return .{ .x = x }; } }.parse;
         \\        rows[0] = .{ "hello", f };
-        \\        break :blk rows[0][0].len;
+        \\        break :blk length(rows);
         \\    };
         \\    if (len != 5) return 5;
         \\    return if (payload(Func(U, u8)) == U) 42 else 1;
@@ -28992,21 +28997,10 @@ test "a callback type argument preserves a reified error payload for reflection"
     , "start", 42);
 }
 
-test "an empty table borrows a zero-length array of captured callback pointers" {
+test "a local callback returns a captured reified union or an error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\fn Table(comptime T: type) type {
-        \\    return struct {
-        \\        const Self = @This();
-        \\        const Rows = struct { values: [*]const T, len: u32 };
-        \\        const empty = [0]T{};
-        \\        const rows = Rows{ .values = &empty, .len = 0 };
-        \\        data: *const Rows = &rows,
-        \\        inline fn init() Self { comptime { const self = Self{}; return self; } }
-        \\    };
-        \\}
-        \\fn Func(comptime T: type) type { return *const fn (u8) error{Bad}!T; }
         \\fn Payload() type {
         \\    var types: [2]type = undefined;
         \\    types[0] = void;
@@ -29014,10 +29008,99 @@ test "an empty table borrows a zero-length array of captured callback pointers" 
         \\    return @Union(.auto, enum { none, x }, &.{"none", "x"}, &types, &@splat(.{}));
         \\}
         \\export fn start() u8 {
-        \\    const F = Func(Payload());
-        \\    const M = Table(F);
+        \\    const U = Payload();
+        \\    const names = @typeInfo(U).@"union".field_names;
+        \\    const name = names[1];
+        \\    const f = struct {
+        \\        fn parse(x: u8) !U {
+        \\            if (x == 0) return error.Bad;
+        \\            return @unionInit(U, name, x);
+        \\        }
+        \\    }.parse;
+        \\    const v = f(42) catch return 1;
+        \\    _ = f(0) catch return v.x;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "a table borrows empty and populated arrays of captured callback pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn swap(comptime V: type, a: *V, b: *V) void {
+        \\    const tmp = a.*;
+        \\    a.* = b.*;
+        \\    b.* = tmp;
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Rows = struct { values: [*]const T, len: u32 };
+        \\        const empty = [0]T{};
+        \\        const rows = Rows{ .values = &empty, .len = 0 };
+        \\        data: *const Rows = &rows,
+        \\        fn count(self: Self) u32 { return self.data.len; }
+        \\        fn get(self: Self, i: usize) ?T {
+        \\            if (i >= self.data.len) return null;
+        \\            return self.data.values[i];
+        \\        }
+        \\        const Context = struct { data: []T };
+        \\        fn copy(slice: []T, entries: anytype) usize {
+        \\            for (entries, 0..) |row, i| { slice[i] = row.@"1"; }
+        \\            swap(T, &slice[0], &slice[1]);
+        \\            const ctx = Context{ .data = slice };
+        \\            return ctx.data.len;
+        \\        }
+        \\        inline fn fromEntries(comptime entries: anytype) Self {
+        \\            comptime {
+        \\                var data: [entries.len]T = undefined;
+        \\                const slice: []T = &data;
+        \\                const n = copy(slice, entries);
+        \\                const final = data;
+        \\                var self = Self{};
+        \\                self.data = &.{ .values = &final, .len = @intCast(n) };
+        \\                return self;
+        \\            }
+        \\        }
+        \\        inline fn init() Self { comptime { const self = Self{}; return self; } }
+        \\    };
+        \\}
+        \\fn Func(comptime T: type) type { return *const fn (u8) error{Bad}!T; }
+        \\const Item = struct { n: u8 };
+        \\fn Payload() type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = void;
+        \\    types[1] = Item;
+        \\    return @Union(.auto, enum { none, x }, &.{"none", "x"}, &types, &@splat(.{}));
+        \\}
+        \\inline fn make(comptime U: type) Table(Func(U)) {
+        \\    comptime {
+        \\        const F = Func(U);
+        \\        const Field = @typeInfo(U).@"union".field_types[1];
+        \\        var entries: [2]struct { []const u8, F } = undefined;
+        \\        const f = struct { fn parse(x: u8) !U { return .{ .x = Field{ .n = x } }; } }.parse;
+        \\        entries[0] = .{ "hi", f };
+        \\        entries[1] = .{ "x", struct {
+        \\            fn parse(x: u8) !U {
+        \\                if (x == 0) return error.Bad;
+        \\                return .{ .x = Field{ .n = x + 1 } };
+        \\            }
+        \\        }.parse };
+        \\        return .fromEntries(entries);
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const U = Payload();
+        \\    const populated = make(U);
+        \\    if (populated.count() != 2) return 2;
+        \\    const M = Table(Func(U));
         \\    const map = M.init();
-        \\    return if (map.data.len == 0) 42 else 1;
+        \\    if (map.data.len != 0 or populated.get(2) != null) return 1;
+        \\    const f = populated.get(0) orelse return 3;
+        \\    const v = f(41) catch return 4;
+        \\    _ = f(0) catch return v.x.n;
+        \\    return 5;
         \\}
     , "start", 42);
 }

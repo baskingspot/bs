@@ -323,7 +323,7 @@ const FrozenStorage = struct {
                 }
                 if (a.elem == .type_value or a.elem == .comptime_record) {
                     f.contains_types = true;
-                } else if (a.elem != .scalar and a.elem != .enumeration and a.elem != .union_storage and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
+                } else if (a.elem != .scalar and a.elem != .enumeration and a.elem != .union_storage and a.elem != .prototype and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
                 break :blk try a.elem.layout().array(a.len);
             },
             .record => |r| blk: {
@@ -342,6 +342,18 @@ const FrozenStorage = struct {
         switch (obj) {
             .integer => unreachable,
             .array => |a| {
+                if (a.elem == .prototype) {
+                    const ctx = parent.evaluation;
+                    var snapshot = Sema.init(parent.arena, ctx.symbols, parent.files, parent.caller, ctx);
+                    for (0..a.len) |i| {
+                        const pos: u32 = @intCast(i * 8);
+                        const binding = try g.freezeCallback(&snapshot, ptr + pos);
+                        var target = binding.decl;
+                        try ctx.queueSnapshot(&target, &parent.file.program);
+                        try f.slots.append(g.arena, .{ .offset = base + pos, .target = .{ .evaluated = target.symbol } });
+                    }
+                    return base;
+                }
                 if (a.elem == .union_storage) {
                     const tagged = a.elem.union_storage.tagged orelse return error.UnsupportedBody;
                     if (!tagged.read_only_bytes or tagged.mayBorrowPointer()) return error.UnsupportedBody;
@@ -613,12 +625,8 @@ pub const RecordOutput = struct {
                 else => return error.UnsupportedBody,
             };
             if (ty == .callback) {
-                const token = try mem.load(address + base, 8);
-                const index: ir.Ref = @truncate(token);
-                if (token != ir.Program.functionToken(index) or index >= graph.decls.count()) return error.UnsupportedBody;
-                const decl = graph.decls.values()[index] orelse return error.UnsupportedBody;
                 var word: Word = .scalar(base, .qword, 0);
-                word.global = try parent.freezeCallback(decl);
+                word.global = try graph.freezeCallback(parent, address + base);
                 if (rows_base) |offset| {
                     var target = word.global.?.decl;
                     // freezeCallback has already rebuilt the captured factory.
@@ -1999,6 +2007,14 @@ const Graph = struct {
         };
         table.slots = slots;
         return binding;
+    }
+
+    fn freezeCallback(g: *const Graph, parent: *Sema, address: u64) !*const Sema.Binding {
+        const token = try g.mem.load(address, 8);
+        const index: ir.Ref = @truncate(token);
+        if (token != ir.Program.functionToken(index) or index >= g.decls.count()) return error.UnsupportedBody;
+        const decl = g.decls.values()[index] orelse return error.UnsupportedBody;
+        return parent.freezeCallback(decl);
     }
 
     fn freezePointer(g: *const Graph, parent: *Sema, ptr: u64, ty: Program.Result) !*const Sema.Binding {

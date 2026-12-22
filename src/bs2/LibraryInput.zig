@@ -168,7 +168,7 @@ fn callback(h: *Cache.HashHelper, files: *const Files, cb: *const Program.Argume
     if (cb.view) |view| {
         if (view.errors != null) return false;
         var buffer: [codec.max_bytes]u8 = undefined;
-        h.addBytes(codec.encode(&buffer, &.{.{ .type_arg = view.result }}, files) orelse return false);
+        h.addBytes(codec.encode(&buffer, &.{.{ .type_arg = view.result orelse return false }}, files) orelse return false);
         h.add(view.params.len);
         for (view.params) |param| {
             const ty = param orelse return false;
