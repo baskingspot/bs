@@ -10368,6 +10368,36 @@ test "switch checks every label before selecting a constant arm" {
     }
 }
 
+test "explicit tagged union labels do not consume expression depth" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var labels: std.ArrayList(u8) = .empty;
+    defer labels.deinit(testing.allocator);
+    try labels.appendSlice(testing.allocator, "const U = union(enum) { x: u8, ");
+    for (0..64) |n| try labels.print(testing.allocator, "v{d}, ", .{n});
+    try labels.appendSlice(testing.allocator,
+        \\};
+        \\const R = struct { u: U };
+        \\fn run(r: R) u8 {
+        \\    var n: u8 = 0;
+        \\    switch (r.u) {
+        \\        .x => |x| n = x,
+    );
+    for (0..64) |n| try labels.print(testing.allocator, ".v{d}, ", .{n});
+    try labels.appendSlice(testing.allocator,
+        \\        => n = 1,
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(.{ .u = .{ .x = 41 } }) + run(.{ .u = .v63 }); }
+    );
+    const source = try labels.toOwnedSliceSentinel(testing.allocator, 0);
+    defer testing.allocator.free(source);
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "switch label count does not consume expression depth" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -81188,7 +81188,7 @@ fn taggedArms(s: *Sema, i: Inst.Index, obj: Local, depth: u32) !struct { ir.Ref,
     var fields: switch_cases.UnionFields = .empty;
     for (field.ty.variants) |v| try fields.put(s.arena, v.name, v.ty);
     const labels: TaggedLabels = .{ .sema = s, .owner = i, .ty = field.ty };
-    const arms = try switch_cases.unionArms(s.arena, zir, block, &fields, 63 - depth, labels);
+    const arms = try switch_cases.unionArms(s.arena, zir, block, &fields, labelLimit(&zir, i, depth), labels);
     for (arms) |arm| if (arm.selection.whole_union and arm.selection.capture != .none) return error.UnsupportedExpression;
     const tag = try s.add(.{ .width = field.ty.tag_width, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset + pos } } });
     return .{ tag, arms, fields };
@@ -108490,7 +108490,7 @@ fn unionCaptureSwitch(s: *Sema, i: Inst.Index, depth: u32, slot: UnionSlot, mode
     }
     const tag = try slot.ty.switchTag(s, i);
     const labels: SwitchLabels = .{ .sema = s, .owner = i, .ty = .{ .enumeration = tag } };
-    const arms = try switch_cases.unionArms(s.arena, zir, block, &slot.ty.fields, 63 - depth, labels);
+    const arms = try switch_cases.unionArms(s.arena, zir, block, &slot.ty.fields, labelLimit(&zir, i, depth), labels);
     const ranges = try s.arena.alloc(switch_cases.Range, arms.len);
     const cases = try s.arena.alloc(switch_cases.Case, arms.len - 1);
     var sw: switch_cases.Switch = .{ .operand = source, .cases = cases, .ranges = ranges, .fallback = undefined };
@@ -108815,7 +108815,7 @@ const UnionDispatch = struct {
         const block = p.zir.getSwitchBlock(owner);
         const tag = d.ty.tag.?;
         const labels: SwitchLabels = .{ .sema = s, .owner = owner, .ty = .{ .enumeration = tag } };
-        const arms = try switch_cases.unionArms(s.arena, p.zir, block, &d.ty.fields, 63 - depth, labels);
+        const arms = try switch_cases.unionArms(s.arena, p.zir, block, &d.ty.fields, labelLimit(&p.zir, owner, depth), labels);
         // A switch loop already lowers returns and continues to repeats.
         // Only a trap needs a live arm to supply the final back edge.
         const last = &arms[arms.len - 1];
@@ -110533,7 +110533,7 @@ fn unionSwitch(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32) !struct
     const block = zir.getSwitchBlock(owner);
     const tag = try slot.ty.switchTag(s, owner);
     const labels: SwitchLabels = .{ .sema = s, .owner = owner, .ty = .{ .enumeration = tag } };
-    const arms = try switch_cases.unionArms(s.arena, zir, block, &slot.ty.fields, 63 - depth, labels);
+    const arms = try switch_cases.unionArms(s.arena, zir, block, &slot.ty.fields, labelLimit(&zir, owner, depth), labels);
     for (arms) |arm| if (arm.selection.capture == .by_ref) return error.UnsupportedExpression;
     const sw = try s.unionCases(owner, arms, .{ .enumeration = tag });
     const key = try s.enumValue(owner, tag, .{ .union_slot = slot });
