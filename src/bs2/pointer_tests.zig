@@ -39,6 +39,24 @@ test "try resolves a constructor through a qualified pointer destination" {
     }, "start", 42);
 }
 
+test "a pointer field replaces a mutable sentinel slice descriptor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Doc = struct { src: [:0]u8 };
+        \\const Entry = struct { value: *Doc };
+        \\fn replace(entry: Entry, other: Doc) void { entry.value.src = other.src; }
+        \\export fn start() u8 {
+        \\    var a = [_:0]u8{1};
+        \\    var b = [_:0]u8{2, 3};
+        \\    var doc: Doc = .{ .src = &a };
+        \\    replace(.{ .value = &doc }, .{ .src = &b });
+        \\    doc.src[1] = 39;
+        \\    return b[1] + a[0] + @as(u8, @intCast(doc.src.len));
+        \\}
+    , "start", 42);
+}
+
 test "assigning undefined to a nested record preserves surrounding fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
