@@ -1464,6 +1464,68 @@ test "an array of comptime slices links equal constants apart and follows an edi
     try tests.checkSource(&s, body ++ "const k: [4]u8 = .{ 7, 8, 9, 20 };", "start", 52);
 }
 
+test "generated views of one unnamed array overlap in a comptime result" {
+    inline for (.{ 0, 9, 18, 27, 36, 45, 46, 55, 62, 71, 88, 103, 120 }) |mask| try regression(.comptime_overlap, mask);
+}
+
+test "generated heading copies preserve a byte field's address in either table order" {
+    inline for (.{ 0, 1, 2, 4, 15, 16, 19, 30 }) |mask| try regression(.headings, mask);
+}
+
+test "generated indexes keep the nested rows beside a sealed name table" {
+    inline for (.{ 0, 1, 2, 13, 22, 31 }) |mask| try regression(.attributes, mask);
+}
+
+test "a comptime slice keeps the count of zero-bit rows without freezing storage" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const E = struct {};
+        \\fn view(k: []const E) []const E { return k; }
+        \\pub fn main() u8 {
+        \\    const rows = comptime view(&.{ .{}, .{} });
+        \\    const none = comptime view(&.{});
+        \\    return if (rows.len == 2 and none.len == 0) 42 else 1;
+        \\}
+    }}, 42);
+}
+
+test "views of one backing overlap, equal named constants stay apart, and both follow edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\const P = struct { a: []const u8, b: []const u8, c: ?[]const u8 };
+        \\const T = struct { x: u32 };
+        \\const Q = struct { a: []const T, b: []const T };
+        \\fn split(v: []const u8) P { return .{ .a = v[0..2], .b = v[1..], .c = v[3..] }; }
+        \\fn flip(p: P) P { return .{ .a = p.b, .b = p.a[1..], .c = null }; }
+        \\fn joined(p: P) bool { return p.a.ptr == p.b.ptr; }
+        \\fn three(a: []const u8, b: []const u8, c: []const u8) [3][]const u8 { return .{ a[1..], b[1..], c }; }
+        \\fn rows(v: []const T) Q { return .{ .a = v[1..], .b = v }; }
+        \\fn known(comptime v: []const u8) usize { return v[0]; }
+        \\const j: [3]u8 = .{ 7, 8, 9 };
+        \\const k: [3]u8 = .{ 7, 8, 9 };
+        \\export fn start() u8 {
+        \\    const p = comptime first();
+        \\    if (p.b.ptr != p.a.ptr + 1 or p.c.?.ptr != p.a.ptr + 3) return 1;
+        \\    const q = comptime flip(p);
+        \\    if (!comptime joined(q)) return 2;
+        \\    if (!joined(q) or q.a.ptr != p.b.ptr or known(p.c.?) != 100) return 3;
+        \\    const r = comptime three(&j, &k, &.{ 7, 8, 9 });
+        \\    if (r[0].ptr != j[1..].ptr or r[1].ptr != k[1..].ptr or r[0].ptr == r[1].ptr) return 4;
+        \\    if (r[2].ptr + 1 == r[0].ptr or r[2].ptr + 1 == r[1].ptr or r[2][2] != 9) return 5;
+        \\    if (@intFromPtr(file.a.ptr) != @intFromPtr(file.b.ptr) + 4 or file.a.ptr != file.a.ptr) return 6;
+        \\    return p.b[0] - 'a' + r[2][0] + @as(u8, @intCast(file.a[1].x)) + 25;
+        \\}
+        \\
+    ;
+    const text = "fn first() P { return split(\"abcd\"); }\n";
+    const file = "const file = rows(&.{ .{ .x = 7 }, .{ .x = 8 }, .{ .x = 9 } });";
+    try tests.checkSource(&s, body ++ text ++ file, "start", 42);
+    try tests.checkSource(&s, body ++ "fn first() P { return split(\"afcd\"); }\n" ++ file, "start", 46);
+    try tests.checkSource(&s, body ++ text ++ "const file = rows(&.{ .{ .x = 7 }, .{ .x = 8 }, .{ .x = 19 } });", "start", 52);
+}
+
 test "generated runtime arrays and mutable copies keep private storage" {
     inline for (0..16) |mask| try regression(.private, mask);
 }
@@ -1864,6 +1926,28 @@ test "a comptime guard reads the variable its operand stores" {
         \\    return @truncate(comptime (run(1) * 3 + run(5)));
         \\}
     }}, 198);
+}
+
+test "generated enum catch handles both live and eliminated value breaks" {
+    inline for (.{ 0, 4, 9, 14, 31, 36, 49, 55, 60 }) |mask| try regression(.enum_catch, mask);
+}
+
+test "a live catch break must yield the declared enum, even when its tags match" {
+    try expectRun(
+        \\const E = enum { a, b };
+        \\const Other = enum { a, b };
+        \\const S = struct { b: E };
+        \\fn get(n: u8) !E { return if (n > 5) error.End else .a; }
+        \\fn run(n: u8) !S {
+        \\    var s: S = undefined;
+        \\    s.b = get(n) catch |err| blk: {
+        \\        if (n == 6) break :blk Other.b;
+        \\        return err;
+        \\    };
+        \\    return s;
+        \\}
+        \\pub fn main() u8 { const s = run(6) catch return 0; return @intFromEnum(s.b); }
+    , error.TypeMismatch);
 }
 
 test "generated captured errors convert to a typed destination" {
@@ -2586,6 +2670,8 @@ test "a recursive type argument keeps the union's tag width and values in the re
     try regression(.recursive_tag, 55);
     try regression(.recursive_tag, 70);
     try regression(.recursive_tag, 96);
+    try regression(.recursive_tag, 192);
+    try regression(.recursive_tag, 230);
     try written(&.{.{ .path = "root.zig", .bytes =
         \\const U = union(enum(u16)) { a: u8 = 1, b: u8 = 513 };
         \\noinline fn make(T: type, n: u8) T { return @unionInit(T, "b", n); }
@@ -2595,6 +2681,37 @@ test "a recursive type argument keeps the union's tag width and values in the re
         \\    return v.b;
         \\}
     }}, 42);
+}
+
+test "a labeled catch in an inlined call recovers an enum or returns its error" {
+    inline for (.{ "false", "n == 7" }, .{ 100, 42 }) |guard, expected| {
+        try written(&.{.{ .path = "root.zig", .bytes =
+            \\const E = enum(i16) { x = -3, y = 900, z = 7 };
+            \\const S = struct { a: u8, b: E, c: u8 };
+            \\fn get(T: type, n: u8) !T {
+            \\    if (n > 5) return error.End;
+            \\    return if (n == 2) .y else .x;
+            \\}
+            \\fn read(T: type, n: u8) !T {
+            \\    var r: T = undefined;
+            \\    r.a = 11;
+            \\    r.c = 22;
+            \\    r.b = get(E, n) catch |err| brk: {
+        ++ "\n        if (" ++ guard ++ ") break :brk .z;\n" ++
+            \\        return err;
+            \\    };
+            \\    return r;
+            \\}
+            \\fn check(n: u8, want: E) bool {
+            \\    const r = read(S, n) catch return false;
+            \\    return r.a == 11 and r.b == want and r.c == 22;
+            \\}
+            \\pub fn main() u8 {
+            \\    if (!check(1, .x) or !check(2, .y) or check(6, .x)) return 1;
+            \\    return if (check(7, .z)) 42 else 100;
+            \\}
+        }}, expected);
+    }
 }
 
 test "a branch in a type argument does not recursively evaluate the surrounding call" {
@@ -2922,3 +3039,61 @@ test "a type function still rejects a length or an element read at runtime" {
     };
     inline for (cases) |c| try expectRun(head ++ "pub fn main() u8 { var n: usize = 2; _ = &n; const b = " ++ c[0] ++ "{}; return if (b.x.len == 5) 42 else 1; }", c[1]);
 }
+
+test "generated allocators return slices of record pointers through two signatures" {
+    inline for (.{ 32, 45, 58, 63, 96, 101, 126 }) |mask| try regression(.allocated, mask);
+}
+
+test "a list stores a record pointer in memory from a generic allocator" {
+    try written(&.{.{ .path = "root.zig", .bytes = allocated_head ++
+        \\    fn alloc(m: Mem, comptime T: type, n: usize) Error![]T { return m.inner(T, n); }
+        \\
+    ++ allocated_tail }}, 42);
+}
+
+test "an allocator's slice still rejects another pointer element" {
+    // Each result differs from the promised []*Rec in one property of the element.
+    const promised = "    fn alloc(m: Mem, comptime T: type, n: usize) Error![]T { return m.inner(";
+    inline for (.{ "*const Rec", "?*Rec", "*Twin", "*const Twin" }) |elem|
+        try expectRun(allocated_head ++ promised ++ elem ++ ", n + 0 * @sizeOf(T)); }\n" ++ allocated_tail, error.TypeMismatch);
+}
+
+const allocated_head =
+    \\const Rec = struct { v: u8 };
+    \\const Twin = struct { v: u8 };
+    \\const Error = error{OutOfMemory};
+    \\var cells: [16]u8 align(8) = undefined;
+    \\const Mem = struct {
+    \\    room: usize,
+    \\
+;
+const allocated_tail =
+    \\    inline fn inner(m: Mem, comptime T: type, n: usize) Error![]T {
+    \\        if (n * @sizeOf(T) > m.room) return error.OutOfMemory;
+    \\        const raw: [*]u8 = &cells;
+    \\        const ptr: [*]T = @ptrCast(@alignCast(raw));
+    \\        return ptr[0..n];
+    \\    }
+    \\};
+    \\fn List(comptime T: type) type {
+    \\    return struct {
+    \\        const Self = @This();
+    \\        items: []T,
+    \\        room: usize,
+    \\        const empty: Self = .{ .items = &.{}, .room = 0 };
+    \\        fn append(l: *Self, m: Mem, item: T) Error!void {
+    \\            const new = try m.alloc(T, 2);
+    \\            l.items = new;
+    \\            l.items[1] = item;
+    \\        }
+    \\    };
+    \\}
+    \\pub fn main() u8 {
+    \\    var r: Rec = .{ .v = 41 };
+    \\    var l: List(*Rec) = .empty;
+    \\    const m: Mem = .{ .room = 16 };
+    \\    l.append(m, &r) catch return 1;
+    \\    r.v += 1;
+    \\    return l.items[1].v;
+    \\}
+;

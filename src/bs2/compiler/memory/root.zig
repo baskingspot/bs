@@ -170,6 +170,31 @@ pub const Memory = struct {
         for (try m.range(address, bytes.len), bytes) |cell, *byte| byte.* = cell.value;
     }
 
+    /// A view can start one past its allocation, but never beyond that.
+    pub fn allocation(m: *const Memory, address: u64) ?struct { u64, usize } {
+        std.debug.assert(m.tagged);
+        const end = address >> 32;
+        if (end == 0 or end > m.used or m.cells[end - 1].end != end) return null;
+        const offset = (address & 0xffffffff) -% m.base;
+        if (offset > end) return null;
+        // Only this allocation has this end tag. Find its first cell without
+        // scanning the whole backing for each view of a large table.
+        var start: usize = 0;
+        var limit = end - 1;
+        while (start < limit) {
+            const mid = start + (limit - start) / 2;
+            if (m.cells[mid].end == end) limit = mid else start = mid + 1;
+        }
+        if (offset < start) return null;
+        return .{ end << 32 | (m.base + start), @intCast(end - start) };
+    }
+
+    pub fn anyUndefined(m: *const Memory, address: u64, len: usize) !bool {
+        if (len == 0) return false;
+        for (try m.range(address, len)) |cell| if (cell.value == null) return true;
+        return false;
+    }
+
     pub fn allUndefined(m: *const Memory, address: u64, len: usize) !bool {
         for (try m.range(address, len)) |cell| if (cell.value != null) return false;
         return true;
@@ -278,6 +303,18 @@ test "saved inputs require the same virtual placement and retain separate bounds
     try testing.expectError(error.OutOfBounds, m.load(first + 2, 1));
     try testing.expectEqual('x', try m.load(second, 1));
     try testing.expectError(error.ReadOnly, m.store(second, 1, 0));
+    for ([_]u64{ first, second }, [_]usize{ 2, 3 }) |base, size| {
+        try testing.expect(m.allocation(base - 1) == null);
+        for (0..size + 1) |i| {
+            const found, const extent = m.allocation(base + i).?;
+            try testing.expectEqual(base, found);
+            try testing.expectEqual(size, extent);
+        }
+        try testing.expect(m.allocation(base + size + 1) == null);
+    }
+    try m.expire(first, 2);
+    try testing.expect(m.allocation(first + 2) == null);
+    try testing.expectEqual(second, m.allocation(second + 1).?[0]);
 }
 
 test "arena growth preserves tagged addresses and sealed snapshots" {

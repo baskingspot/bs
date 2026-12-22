@@ -143,6 +143,7 @@ pub const Family = enum {
     yielding,
     escaping,
     recovering,
+    enum_catch,
     converting,
     anchored,
     chosen,
@@ -153,7 +154,11 @@ pub const Family = enum {
     static_field,
     comptime_view,
     comptime_rows,
+    comptime_overlap,
+    headings,
+    attributes,
     measured,
+    allocated,
     private,
 
     fn Options(comptime family: Family) type {
@@ -282,6 +287,7 @@ pub const Family = enum {
             .yielding => Yielding,
             .escaping => Escaping,
             .recovering => Recovering,
+            .enum_catch => EnumCatch,
             .converting => Converting,
             .anchored => Anchored,
             .chosen => Chosen,
@@ -292,7 +298,11 @@ pub const Family = enum {
             .static_field => StaticField,
             .comptime_view => ComptimeView,
             .comptime_rows => ComptimeRows,
+            .comptime_overlap => ComptimeOverlap,
+            .headings => Headings,
+            .attributes => Attributes,
             .measured => Measured,
+            .allocated => Allocated,
             .private => Private,
         };
     }
@@ -4482,13 +4492,14 @@ const Splat = packed struct(u6) {
 
 // std.testing.Smith asks the same generic function for a different result
 // type. The tag's backing integer must survive the second specialization.
-const RecursiveTag = packed struct(u7) {
+const RecursiveTag = packed struct(u8) {
     tag: enum(u2) { inferred, narrow, byte, word },
     wide: bool,
     separate: bool,
     literal: bool,
     assigned: bool,
     sole: bool,
+    named: bool,
 
     fn render(r: RecursiveTag, a: Allocator, _: Family) !Program {
         var source: Io.Writer.Allocating = .init(a);
@@ -4502,9 +4513,10 @@ const RecursiveTag = packed struct(u7) {
         };
         const init = if (r.literal) "T{ .b = n }" else "@unionInit(T, \"b\", n)";
         const value = if (r.assigned) try a.print(" = {d}", .{number}) else "";
-        try w.print("const U = union({s}) {{ ", .{tag});
+        if (r.named) try w.print("const Tag = {s} {{ {s}b{s} }};\n", .{ tag, if (r.sole) "" else "a, ", value });
+        try w.print("const U = union({s}) {{ ", .{if (r.named) "Tag" else tag});
         if (!r.sole) try w.print("a: {s}, ", .{int});
-        try w.print("b: {s}{s} }};\n", .{ int, value });
+        try w.print("b: {s}{s} }};\n", .{ int, if (r.named) "" else value });
         if (r.separate) try w.print("fn make(T: type, n: {s}) T {{ return {s}; }}\n", .{ int, init });
         try w.print("fn value(T: type, n: {0s}) T {{\n    if (T == {0s}) {{\n        const v = {1s}(U, n);\n", .{ int, if (r.separate) "make" else "value" });
         try w.print("        if (@intFromEnum(v) != {d}) return 0;\n        return v.b;\n    }}\n    return {s};\n}}\n", .{ if (r.assigned) number else @intFromBool(!r.sole), init });
@@ -5558,6 +5570,234 @@ const ComptimeRows = packed struct(u7) {
     }
 };
 
+// Two views of one unnamed array come back from one call. The distance between
+// them is the same as in the array, also when they do not touch.
+const ComptimeOverlap = packed struct(u7) {
+    shape: enum(u3) { bytes, words, byte_rows, word_rows, record_rows, tag_rows, byte_fields, nested },
+    views: enum(u2) { whole, crossing, apart, end },
+    source: enum(u2) { argument, forwarded, local, file_result },
+
+    fn render(r: ComptimeOverlap, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const elem, const items, const last = switch (r.shape) {
+            .bytes, .byte_rows, .byte_fields => .{ "u8", "7, 8, 9, 10", " != 10" },
+            .words, .word_rows => .{ "u32", "7, 8, 9, 10", " != 10" },
+            .record_rows, .nested => .{ "struct { x: u32 }", ".{ .x = 7 }, .{ .x = 8 }, .{ .x = 9 }, .{ .x = 10 }", ".x != 10" },
+            .tag_rows => .{ "enum { a, b, c, d }", ".a, .b, .c, .d", " != .d" },
+        };
+        const child = if (elem[0] == 'u') elem else "T";
+        const result, const open, const middle, const close, const left, const right = switch (r.shape) {
+            .bytes, .words => .{ try a.print("[2][]const {s}", .{child}), ".{ ", ", ", " }", "r[0]", "r[1]" },
+            .byte_fields => .{ "P", ".{ .a = ", ", .b = ", " }", "r.a", "r.b" },
+            .nested => .{ "[1]P", ".{.{ .a = ", ", .b = ", " }}", "r[0].a", "r[0].b" },
+            else => .{ "[2]S", ".{ .{ .s = ", ", .n = 3 }, .{ .s = ", ", .n = 4 } }", "r[0].s", "r[1].s" },
+        };
+        const first, const second, const distance: usize = switch (r.views) {
+            .whole => .{ "v[1..]", "v", 1 },
+            .crossing => .{ "v[2..]", "v[1..3]", 1 },
+            .apart => .{ "v[2..]", "v[0..1]", 2 },
+            .end => .{ "v[4..]", "v[1..]", 3 },
+        };
+        const full, const len: usize = switch (r.views) {
+            .whole => .{ left, 3 },
+            .crossing, .apart => .{ left, 2 },
+            .end => .{ right, 3 },
+        };
+        try w.print("const T = {s};\n", .{elem});
+        switch (r.shape) {
+            .bytes, .words => {},
+            .byte_fields, .nested => try w.writeAll("const P = struct { a: []const T, b: []const T };\n"),
+            else => try w.writeAll("const S = struct { n: u8, s: []const T };\n"),
+        }
+        const value = try a.print("return {s}{s}{s}{s}{s};", .{ open, first, middle, second, close });
+        const call = switch (r.source) {
+            .local => "views()",
+            .forwarded => try a.print("outer(&.{{ {s} }})", .{items}),
+            .argument, .file_result => try a.print("views(&.{{ {s} }})", .{items}),
+        };
+        if (r.source == .local) {
+            try w.print("fn views() {s} {{ const v: []const {s} = &.{{ {s} }}; {s} }}\n", .{ result, child, items, value });
+        } else try w.print("fn views(v: []const {s}) {s} {{ {s} }}\n", .{ child, result, value });
+        if (r.source == .forwarded) try w.print("fn outer(v: []const {s}) {s} {{ return views(v); }}\n", .{ child, result });
+        if (r.source == .file_result) try w.print("const r = {s};\n", .{call});
+        try w.writeAll("pub fn main() u8 {\n");
+        if (r.source != .file_result) try w.print("const r = comptime {s};\n", .{call});
+        try w.print("if (@intFromPtr({s}.ptr) != @intFromPtr({s}.ptr) + {d} * @sizeOf(T)) return 1;\n", .{ left, right, distance });
+        try w.print("if ({0s}.len != {1d} or {0s}[{2d}]{3s}) return 2;\nreturn 42;\n}}\n", .{ full, len, len - 1, last });
+        return single(a, &source, 42);
+    }
+};
+
+// SuperHTML builds the heading entries in its enum table by copying h1 and
+// changing the tag. Mutating the copy must not detach its slice from h1.
+const Headings = packed struct(u5) {
+    copied: bool,
+    suffix: bool,
+    named: bool,
+    indexed: bool,
+    reversed: bool,
+
+    fn render(r: Headings, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("const Kind = enum { h1, h2 };\nconst Element = struct { tag: Kind, desc: []const u8 };\n");
+        if (r.named) try w.writeAll("const label = [_]u8{ 'h', 'e', 'a', 'd', 'i', 'n', 'g' };\n");
+        try w.print("const h1: Element = .{{ .tag = .h1, .desc = {s} }};\n", .{if (r.named) "&label" else "\"heading\""});
+        if (r.copied) {
+            try w.writeAll("const h2 = blk: { var h = h1; h.tag = .h2; ");
+            if (r.suffix) try w.writeAll("h.desc = h.desc[2..]; ");
+            try w.writeAll("break :blk h; };\n");
+        } else try w.print("const h2: Element = .{{ .tag = .h2, .desc = h1.desc{s} }};\n", .{if (r.suffix) "[2..]" else ""});
+        try w.writeAll("const Table = struct {\n    values: [2]Element,\n    fn init(v: struct { a: Element, b: Element }) Table {\n");
+        if (r.indexed) {
+            try w.writeAll("        var t: Table = undefined; t.values[0] = v.a; t.values[1] = v.b; return t;\n");
+        } else try w.writeAll("        return .{ .values = .{ v.a, v.b } };\n");
+        try w.writeAll("    }\n    fn get(t: *const Table, i: usize) Element { return t.values[i]; }\n};\n");
+        try w.print("const all: Table = .init(.{{ .a = {s}, .b = {s} }});\n", .{ if (r.reversed) "h2" else "h1", if (r.reversed) "h1" else "h2" });
+        try w.print("pub fn main() u8 {{\n    var i: usize = {d}; _ = &i;\n", .{@intFromBool(r.reversed)});
+        try w.writeAll("    const x = all.get(i); const y = all.get(1 - i);\n    if (x.tag != .h1 or y.tag != .h2 or x.desc.len != 7 or x.desc[0] != 'h') return 1;\n");
+        const offset: usize = if (r.suffix) 2 else 0;
+        try w.print("    if (y.desc.len != {d} or y.desc[0] != '{c}') return 2;\n", .{ 7 - offset, "heading"[offset] });
+        try w.print("    if (x.desc.ptr + {d} != y.desc.ptr) return 3;\n", .{offset});
+        if (r.named) try w.writeAll("    if (x.desc.ptr != label[0..].ptr) return 4;\n");
+        try w.writeAll("    return 42;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// SuperHTML keeps the original rows alongside an index built from their
+// names. The index may get storage before the rows or after them.
+const Attributes = packed struct(u5) {
+    slice: bool,
+    first: bool,
+    reversed: bool,
+    numeric: bool,
+    explicit: bool,
+
+    fn render(r: Attributes, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const Map = struct {{ keys: {s}const []const u8, len: usize }};\n", .{if (r.slice) "[]" else "[*]"});
+        try w.print("const Item = struct {{ label: {s} }};\n", .{if (r.numeric) "u32" else "[]const u8"});
+        try w.writeAll("const Named = struct { name: []const u8, items: []const Item = &.{} };\nconst Set = struct {\n");
+        try w.writeAll(if (r.first) "    map: Map, list: []const Named,\n" else "    list: []const Named, map: Map,\n");
+        try w.writeAll(
+            \\    fn init(list: []const Named) Set {
+            \\        var names: [list.len][]const u8 = undefined;
+            \\        for (list, &names) |entry, *n| n.* = entry.name;
+            \\        const done = names;
+            \\        return .{ .list = list, .map = .{ .keys = &done, .len = done.len } };
+            \\    }
+            \\};
+            \\const global: Set = .init(&.{
+            \\
+        );
+        const empty = if (r.explicit) "    .{ .name = \"id\", .items = &.{} },\n" else "    .{ .name = \"id\" },\n";
+        if (!r.reversed) try w.writeAll(empty);
+        try w.print("    .{{ .name = \"cap\", .items = &.{{ .{{ .label = {s} }}, .{{ .label = {s} }} }} }},\n", .{ if (r.numeric) "17" else "\"on\"", if (r.numeric) "301" else "\"off\"" });
+        if (r.reversed) try w.writeAll(empty);
+        try w.print("}});\npub fn main() u8 {{\n    var k: usize = {d}; _ = &k;\n", .{@intFromBool(!r.reversed)});
+        try w.writeAll("    if (global.map.len != 2 or global.map.keys[k].len != 3 or global.map.keys[1-k][1] != 'd') return 1;\n");
+        try w.writeAll("    if (global.list[1-k].items.len != 0 or global.list[k].items.len != 2) return 2;\n");
+        try w.print("    return if (global.list[k].items[1].label{s}) 42 else 3;\n}}\n", .{if (r.numeric) " == 301" else "[2] == 'f'"});
+        return single(a, &source, 42);
+    }
+};
+
+// A list keeps pointers in memory that a generic allocator returned through
+// two calls. Each signature can spell the element type in its own way.
+const Allocated = packed struct(u7) {
+    elem: enum(u2) { pointer, constant, optional, value },
+    alignment: enum(u2) { inferred, natural, fixed, selected },
+    expanded: bool,
+    listed: bool,
+    imported: bool,
+
+    fn render(r: Allocated, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const selected = r.alignment == .selected;
+        const param, const forward, const given = if (selected) .{ ", comptime a: ?Align", ", a", ", null" } else .{ "", "", "" };
+        const alignment = switch (r.alignment) {
+            .inferred => "",
+            .natural => "align(@alignOf(T)) ",
+            .fixed => "align(8) ",
+            .selected => "align(if (a) |x| x.bytes() else @alignOf(T)) ",
+        };
+        const base = if (r.imported) "dep.Rec" else "Rec";
+        const elem = try a.print("{s}{s}", .{ switch (r.elem) {
+            .pointer => "*",
+            .constant => "*const ",
+            .optional => "?*",
+            .value => "",
+        }, base });
+        try w.writeAll(if (r.imported) "const dep = @import(\"dep.zig\");\n" else "const Rec = struct { v: u8 };\n");
+        if (selected) try w.writeAll(
+            \\const Align = enum(u8) {
+            \\    one = 0,
+            \\    eight = 3,
+            \\    fn bytes(a: Align) usize {
+            \\        return @as(usize, 1) << @backingInt(a);
+            \\    }
+            \\    fn of(comptime T: type) Align {
+            \\        return if (@alignOf(T) == 1) .one else .eight;
+            \\    }
+            \\};
+            \\
+        );
+        try w.print(
+            \\const Error = error{{OutOfMemory}};
+            \\var cells: [16]u8 align(8) = undefined;
+            \\const Mem = struct {{
+            \\    room: usize,
+            \\    fn alloc(m: Mem, comptime T: type{0s}, n: usize) Error![]{1s}T {{
+            \\        return m.inner(T{2s}, n);
+            \\    }}
+            \\    {3s}fn inner(m: Mem, comptime T: type{0s}, n: usize) Error![]{1s}T {{
+            \\{4s}        const ptr: [*]{5s}T = @ptrCast(@alignCast(try m.raw(n * @sizeOf(T))));
+            \\        return ptr[0..n];
+            \\    }}
+            \\    fn raw(m: Mem, size: usize) Error![*]u8 {{
+            \\        if (size > m.room) return error.OutOfMemory;
+            \\        return &cells;
+            \\    }}
+            \\}};
+            \\
+        , .{ param, alignment, forward, if (r.expanded) "inline " else "", if (selected) "        const k: Align = a orelse comptime .of(T);\n" else "", if (selected) "align(k.bytes()) " else alignment });
+        if (r.listed) try w.print(
+            \\fn List(comptime T: type) type {{
+            \\    return struct {{
+            \\        const Self = @This();
+            \\        items: []T,
+            \\        room: usize,
+            \\        const empty: Self = .{{ .items = &.{{}}, .room = 0 }};
+            \\        fn append(l: *Self, m: Mem, item: T) Error!void {{
+            \\            const new = try m.alloc(T{s}, 2);
+            \\            l.items = new;
+            \\            l.items[1] = item;
+            \\        }}
+            \\    }};
+            \\}}
+            \\
+        , .{given});
+        try w.print("pub fn main() u8 {{\n    var r: {s} = .{{ .v = 40 }};\n    r.v += 1;\n    const small: Mem = .{{ .room = 1 }};\n    const m: Mem = .{{ .room = 16 }};\n", .{base});
+        const item = if (r.elem == .value) "r" else "&r";
+        if (r.listed) {
+            try w.print("    var l: List({0s}) = .empty;\n    if (l.append(small, {1s})) |_| return 1 else |_| {{}}\n    if (l.items.len != 0) return 2;\n    l.append(m, {1s}) catch return 3;\n    const s = l.items;\n", .{ elem, item });
+        } else {
+            try w.print("    if (small.alloc({0s}{1s}, 2)) |_| return 1 else |_| {{}}\n    const s = m.alloc({0s}{1s}, 2) catch return 3;\n    s[1] = {2s};\n", .{ elem, given, item });
+        }
+        // A stored pointer sees the later write. A stored value does not.
+        try w.print("    r.v += 1;\n    return s[1]{s}.v{s};\n}}\n", .{ if (r.elem == .optional) ".?" else "", if (r.elem == .value) " + 1" else "" });
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "dep.zig", .bytes = "pub const Rec = struct { v: u8 };\n" };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
 // A type function takes the length of a constant array. The array can stand
 // beside the type, in a container reached through @This(), or in another file.
 const Measured = packed struct(u7) {
@@ -5864,6 +6104,43 @@ const Recovering = packed struct(u7) {
             .block => 4 * 5 + 4,
             .guarded => if (!odd) 5 + b + 4 else if (b == 5) 5 + 2 else 4 * 5 + 4,
         };
+    }
+};
+
+// A catch can break with an enum or leave the function. A known-false
+// condition removes the only value break without changing the success path.
+const EnumCatch = packed struct(u6) {
+    guard: enum(u2) { never, runtime, known, field },
+    generic: bool,
+    local: bool,
+    qualified: bool,
+    wide: bool,
+
+    fn render(r: EnumCatch, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.wide) "const E = enum(u16) { x = 3, y = 513 };\n" else "const E = enum { x, y };\n");
+        try w.writeAll("const S = struct { b: E };\n");
+        try w.print("fn get({s}n: u8) !{s} {{\n", .{ if (r.generic) "T: type, " else "", if (r.generic) "T" else "E" });
+        try w.writeAll("    if (n > 5) return error.End;\n    return if (n == 2) .y else .x;\n}\n");
+        try w.print("fn run({s}n: u8) !{s} {{\n", .{ if (r.generic) "T: type, " else "", if (r.generic) "T" else "S" });
+        if (r.local) try w.writeAll("    const b: E = ") else try w.print("    var v: {s} = undefined;\n    v.b = ", .{if (r.generic) "T" else "S"});
+        try w.print("get({s}n) catch |err| blk: {{\n        if ({s}) break :blk {s}x;\n        return err;\n    }};\n", .{
+            if (r.generic) "E, " else "",
+            switch (r.guard) {
+                .never => "false",
+                .runtime => "n == 6",
+                .known => "true",
+                .field => "@hasField(S, \"missing\")",
+            },
+            if (r.qualified) "E." else ".",
+        });
+        try w.writeAll(if (r.local) "    return .{ .b = b };\n}\n" else "    return v;\n}\n");
+        try w.print("fn check(n: u8) u8 {{\n    const v = run({s}n) catch |e| return if (e == error.End) 7 else 9;\n", .{if (r.generic) "S, " else ""});
+        try w.writeAll("    return if (v.b == .y) 2 else 1;\n}\npub fn main() u8 { return check(2) + 3 * check(6) + 11 * check(7); }\n");
+        const six: u8 = if (r.guard == .runtime or r.guard == .known) 1 else 7;
+        const seven: u8 = if (r.guard == .known) 1 else 7;
+        return single(a, &source, 2 + 3 * six + 11 * seven);
     }
 };
 

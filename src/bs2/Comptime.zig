@@ -83,7 +83,7 @@ pub const Result = union(enum) {
     array: struct { elem: Program.Element, len: u32, sentinel: ?u64 = null, bytes: []const ?u8 },
     records: Program.Array,
     enum_slice: struct { ty: *const Enum, len: usize, bytes: []const u8 },
-    table_slice: struct { elem: Program.Element, len: usize, table: constant_data.Table },
+    table_slice: struct { elem: Program.Element, len: usize, table: constant_data.Table, start: u32 },
     extern_union: struct { owner: Inst.Index, bytes: []const u8 },
     vector: Vector,
     record: *RecordOutput,
@@ -264,10 +264,92 @@ const FrozenStorage = struct {
     contains_types: bool = false,
     metadata: std.ArrayList(MetadataIds) = .empty,
     offsets: std.AutoHashMapUnmanaged(u64, u32) = .empty,
-    views: std.AutoHashMapUnmanaged(struct { u64, u64, u32 }, u32) = .empty,
+    backings: std.array_hash_map.Auto(Backing.Key, Backing) = .empty,
+    views: std.ArrayList(View) = .empty,
+    byte_views: std.ArrayList(ByteView) = .empty,
     bytes: std.ArrayList(u8) = .empty,
     slots: std.ArrayList(constant_data.Table.Slot) = .empty,
     alignment: u32 = 1,
+
+    // All views of one allocation share one copy, so that they overlap as
+    // they did in the evaluation. Collect them before copying anything.
+    const Backing = struct {
+        // Two fields can resolve one row type separately, so `index` tells
+        // apart only rows whose types really differ.
+        const Key = struct { allocation: u64, kind: enum { plain, string, record }, index: u32 = 0 };
+
+        elem: Program.Element,
+        first: u64,
+        last: u64,
+        alignment: u32,
+        // Offset of the copy of `first`, once it exists.
+        target: ?u32 = null,
+    };
+
+    // Record fields keep their bytes apart from this storage.
+    const ByteView = struct { ptr: u64, word: usize };
+
+    const View = struct {
+        ptr: u64,
+        key: Backing.Key,
+        dest: union(enum) { slot: u32, word: usize, result },
+    };
+
+    fn addView(f: *FrozenStorage, g: *Graph, parent: *Sema, ptr: u64, len: u64, elem: Program.Element, dest: @FieldType(View, "dest")) !void {
+        const layout = elem.layout();
+        const size = std.math.mul(u64, len, layout.size) catch return error.NoSpaceLeft;
+        const end = std.math.add(u64, ptr, size) catch return error.OutOfBounds;
+        if (size > max_bytes) return error.NoSpaceLeft;
+        var key: Backing.Key = .{ .allocation = ptr >> 32, .kind = switch (elem) {
+            .record => .record,
+            .slice => .string,
+            else => .plain,
+        } };
+        const slot = while (true) : (key.index += 1) {
+            const slot = try f.backings.getOrPut(g.arena, key);
+            if (!slot.found_existing or key.kind == .plain or slot.value_ptr.elem.same(elem)) break slot;
+        };
+        const backing = slot.value_ptr;
+        if (!slot.found_existing) {
+            backing.* = .{ .elem = elem, .first = ptr, .last = end, .alignment = layout.alignment };
+            if (g.wholeArray(parent, ptr, elem)) |whole| backing.first, backing.last = whole;
+        } else if (backing.target == null) {
+            backing.first = @min(backing.first, ptr);
+            backing.last = @max(backing.last, end);
+            backing.alignment = @max(backing.alignment, layout.alignment);
+        } else if (ptr < backing.first or end > backing.last or layout.alignment > backing.alignment) return error.UnsupportedBody;
+        try f.views.append(g.arena, .{ .ptr = ptr, .key = key, .dest = dest });
+    }
+
+    // Copying a row can find views of more allocations. Return the address of
+    // the result itself, when the result is a view.
+    fn copyBackings(f: *FrozenStorage, g: *Graph, parent: *Sema, words: []RecordOutput.Word, remaining: *usize) !u32 {
+        var i: usize = 0;
+        while (i < f.backings.count()) : (i += 1) {
+            const key = f.backings.keys()[i];
+            const backing = f.backings.values()[i];
+            const size = backing.last - backing.first;
+            const target = if (g.sealedArray(parent, backing.first)) |sealed|
+                try f.add(g, parent, sealed.base, .{ .many = .{ .elem = sealed.elem, .passing = .many } }, remaining) + @as(u32, @intCast(backing.first - sealed.base))
+            else switch (key.kind) {
+                .record => try RecordOutput.readRows(f, parent, g, backing.first, backing.elem.record, @divExact(size, backing.elem.record.layout.size), remaining),
+                .string => try f.stringSlice(g, backing.first, @divExact(size, 16)),
+                .plain => try f.plainBytes(g, backing.first, size, backing.alignment),
+            };
+            f.backings.values()[i].target = target;
+        }
+        var result: u32 = 0;
+        for (f.views.items) |v| {
+            const backing = f.backings.get(v.key).?;
+            const target = backing.target.? + @as(u32, @intCast(v.ptr - backing.first));
+            switch (v.dest) {
+                .slot => |offset| try f.slots.append(g.arena, .{ .offset = offset, .target = .{ .interior = target } }),
+                .word => |index| words[index].interior = target,
+                .result => result = target,
+            }
+        }
+        return result;
+    }
 
     // A zero-bit element has no allocation to promote or relocate.
     fn zeroAddress(ty: Program.Record.FieldType, ptr: u64) bool {
@@ -335,12 +417,21 @@ const FrozenStorage = struct {
     }
 
     // Plain elements need no relocation, but only immutable storage can
-    // escape. Equal views keep one copy, and an empty view has none.
-    fn plainSlice(f: *FrozenStorage, g: *Graph, ptr: u64, len: u64, elem: Program.Element, offset: u32) !void {
+    // escape. A canonical empty slice has no storage.
+    fn plainView(f: *FrozenStorage, g: *Graph, parent: *Sema, ptr: u64, len: u64, elem: Program.Element, dest: @FieldType(View, "dest")) !bool {
+        if (elem != .enumeration and (elem != .scalar or elem.scalar == .optional or elem.scalar == .optional_context)) return error.UnsupportedBody;
+        if (elem.layout().size == 0 or (len == 0 and !g.mem.immutableBacking(ptr))) return false;
+        if (!g.mem.immutableBacking(ptr)) return error.UnsupportedBody;
+        const size = std.math.mul(u64, len, elem.layout().size) catch return error.NoSpaceLeft;
+        if (try g.mem.anyUndefined(ptr, size)) return error.Uninitialized;
+        try f.addView(g, parent, ptr, len, elem, dest);
+        return true;
+    }
+
+    fn plainSlice(f: *FrozenStorage, g: *Graph, parent: *Sema, ptr: u64, len: u64, elem: Program.Element, offset: u32) !void {
         constant_data.writeBits(f.bytes.items[offset + 8 ..][0..8], len);
-        if (try f.plainBytes(g, ptr, len, elem)) |target| {
-            try f.slots.append(g.arena, .{ .offset = offset, .target = .{ .interior = target } });
-        } else constant_data.writeBits(f.bytes.items[offset..][0..8], Sema.zeroSizeAddress(elem.layout().alignment));
+        if (!try f.plainView(g, parent, ptr, len, elem, .{ .slot = offset }))
+            constant_data.writeBits(f.bytes.items[offset..][0..8], Sema.zeroSizeAddress(elem.layout().alignment));
     }
 
     // An element that points into a constant keeps that constant's address.
@@ -359,22 +450,16 @@ const FrozenStorage = struct {
         return true;
     }
 
-    fn plainBytes(f: *FrozenStorage, g: *Graph, ptr: u64, len: u64, elem: Program.Element) !?u32 {
-        if (elem != .enumeration and (elem != .scalar or elem.scalar == .optional or elem.scalar == .optional_context)) return error.UnsupportedBody;
-        const layout = elem.layout();
-        if (len == 0 or layout.size == 0) return null;
-        if (!g.mem.immutableBacking(ptr)) return error.UnsupportedBody;
-        const size = std.math.mul(u64, len, layout.size) catch return error.NoSpaceLeft;
-        const entry = try f.views.getOrPut(g.arena, .{ ptr, size, layout.alignment });
-        if (!entry.found_existing) {
-            const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), layout.alignment);
-            if (size > max_bytes -| base) return error.NoSpaceLeft;
-            f.alignment = @max(f.alignment, layout.alignment);
-            try f.bytes.appendNTimes(g.arena, 0, base - f.bytes.items.len);
-            for (0..size) |i| try f.bytes.append(g.arena, @intCast(try g.mem.load(ptr + i, 1)));
-            entry.value_ptr.* = base;
-        }
-        return entry.value_ptr.*;
+    fn plainBytes(f: *FrozenStorage, g: *Graph, ptr: u64, size: u64, alignment: u32) !u32 {
+        // The first view can start past the strictest alignment of the others.
+        const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), alignment) + @as(u32, @intCast(ptr % alignment));
+        if (size > max_bytes -| base) return error.NoSpaceLeft;
+        f.alignment = @max(f.alignment, alignment);
+        const copy = try g.arena.alloc(?u8, size);
+        if (size != 0) try g.mem.snapshot(ptr, copy);
+        try f.bytes.appendNTimes(g.arena, 0, base - f.bytes.items.len);
+        for (copy) |byte| try f.bytes.append(g.arena, byte orelse 0xaa);
+        return base;
     }
 
     fn descriptors(f: *FrozenStorage, g: *Graph, len: usize) !u32 {
@@ -603,6 +688,8 @@ pub const RecordOutput = struct {
         var storage: FrozenStorage = .{};
         var remaining: usize = max_values;
         try out.readFields(arena, parent, graph, address, out.ty, 0, &storage, &remaining, null);
+        _ = try storage.copyBackings(graph, parent, out.words.items, &remaining);
+        try graph.shareBytes(parent, out.words.items, storage.byte_views.items);
         // A nested file receiver is also local to the enclosing evaluation.
         // Never publish declaration-local identities into a runtime initializer.
         if (storage.contains_types and ((graph.file_initializer != null and parent.evaluation.depth == 1) or graph.outputs.result != .record)) return error.RuntimeArgument;
@@ -680,10 +767,17 @@ pub const RecordOutput = struct {
                             word.bits = ptr;
                         } else if (try storage.sealedBytes(graph, parent, ptr, len, remaining)) |target| {
                             word.interior = target;
-                        } else {
-                            const target, const complete = try storage.stringTarget(graph, ptr, len, false);
+                        } else if (storage.stringTarget(graph, ptr, len, false)) |literal| {
+                            const target, const complete = literal;
                             word.interior = target;
                             word.string_descriptor = complete;
+                        } else |err| {
+                            if (err != error.UnsupportedBody) return err;
+                            // A byte array has a named owner even without a string terminator.
+                            word.source = try graph.sliceSource(parent, ptr, len == 0) orelse return err;
+                            if (len > remaining.*) return error.NoSpaceLeft;
+                            remaining.* -= len;
+                            word.bytes = try readBytes(arena, mem, ptr, len);
                         }
                     }
                     try out.words.append(arena, word);
@@ -947,6 +1041,14 @@ pub const RecordOutput = struct {
             if (ty == .slice and ty.slice.optional and graph.outputs.receiver != null) return error.UnsupportedBody;
             if (sentinel) ty = .{ .slice = .{ .elem = .byte, .writable = false } };
             if (ty == .slice) {
+                const elem = ty.slice.elem;
+                // A slice of zero-bit rows carries a count but no backing.
+                if (elem.layout().size == 0) {
+                    const alignment = if (ty.slice.alignment) |a| a.toByteUnits() else elem.layout().alignment;
+                    try out.words.append(arena, .scalar(base, .qword, Sema.zeroSizeAddress(alignment)));
+                    try out.words.append(arena, .scalar(base + 8, .qword, try mem.load(address + base + 8, 8)));
+                    continue;
+                }
                 // A canonical empty slice owns no storage. Never freeze an
                 // arbitrary zero-length view's interpreter address as bits.
                 if ((graph.record_argument or (graph.file_initializer != null and !ty.slice.optional)) and !sentinel and ty.slice.alignment == null and
@@ -956,11 +1058,10 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .scalar(base + 8, .qword, 0));
                     continue;
                 }
-                // Child rows start past the outer table's reserved bytes.
-                // Only the outer table may add another level of rows.
-                const elem = ty.slice.elem;
-                const outer = if (rows_base) |offset|
-                    (graph.outputs.result == .records or graph.file_initializer != null or graph.record_argument) and offset == 0
+                // Other fields can reserve storage before the first row. The
+                // backing worklist, not the byte offset, bounds nested views.
+                const rows = if (rows_base != null)
+                    graph.outputs.result == .records or graph.file_initializer != null or graph.record_argument
                 else
                     graph.file_initializer != null or (graph.outputs.result == .record and elem == .record and
                         graph.table_inputs.contains((try mem.load(address + base, 8)) >> 32));
@@ -968,27 +1069,30 @@ pub const RecordOutput = struct {
                 // A sealed array may follow other allocations in this result.
                 // Its nested rows must still point into immutable input data.
                 const sealed = rows_base != null and graph.seals.types.contains(address) and elem == .record;
-                if ((outer or sealed) and !ty.slice.writable and !ty.slice.optional and (elem == .record or table)) {
+                if ((rows or sealed) and !ty.slice.writable and !ty.slice.optional and (elem == .record or table)) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
-                    if (!outer and len != 0 and !mem.immutableBacking(ptr)) return error.RuntimeArgument;
+                    if (sealed and len != 0 and !mem.immutableBacking(ptr)) return error.RuntimeArgument;
+                    const dest: @FieldType(FrozenStorage.View, "dest") = if (rows_base) |offset| .{ .slot = offset + base } else .{ .word = out.words.items.len };
                     var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(elem.layout().alignment) else 0);
-                    if (len != 0) {
-                        const target = if (!table) try readRows(storage, parent, graph, ptr, elem.record, len, remaining) else blk: {
+                    if (!table and (len != 0 or mem.allocation(ptr) != null)) {
+                        word.bits = 0;
+                        try storage.addView(graph, parent, ptr, len, elem, dest);
+                    } else if (len != 0) {
+                        const target = blk: {
                             const child = elem.slice.child.record;
                             const start_at = try storage.descriptors(graph, len);
                             for (0..len) |i| {
                                 const offset: u32 = @intCast(i * 16);
                                 const src = try std.math.add(u64, ptr, offset);
                                 const count = try mem.load(src + 8, 8);
-                                const dest = start_at + offset;
-                                constant_data.writeBits(storage.bytes.items[dest + 8 ..][0..8], count);
-                                if (count == 0) {
-                                    constant_data.writeBits(storage.bytes.items[dest..][0..8], Sema.zeroSizeAddress(child.layout.alignment));
+                                const row = start_at + offset;
+                                constant_data.writeBits(storage.bytes.items[row + 8 ..][0..8], count);
+                                if (count == 0 or child.layout.size == 0) {
+                                    constant_data.writeBits(storage.bytes.items[row..][0..8], Sema.zeroSizeAddress(child.layout.alignment));
                                     continue;
                                 }
-                                const rows = try readRows(storage, parent, graph, try mem.load(src, 8), child, count, remaining);
-                                try storage.slots.append(graph.arena, .{ .offset = dest, .target = .{ .interior = rows } });
+                                try storage.addView(graph, parent, try mem.load(src, 8), count, .{ .record = child }, .{ .slot = row });
                             }
                             break :blk start_at;
                         };
@@ -1003,13 +1107,8 @@ pub const RecordOutput = struct {
                 if ((graph.outputs.result == .record or graph.record_argument) and field.ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem.same(Sema.string_element)) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
-                    var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(8) else 0);
-                    if (len != 0) {
-                        const target = try storage.stringSlice(graph, ptr, len);
-                        if (rows_base) |offset| {
-                            try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .interior = target } });
-                        } else word.interior = target;
-                    }
+                    const word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(8) else 0);
+                    if (len != 0) try storage.addView(graph, parent, ptr, len, ty.slice.elem, if (rows_base) |offset| .{ .slot = offset + base } else .{ .word = out.words.items.len });
                     try out.words.append(arena, word);
                     try out.words.append(arena, .scalar(base + 8, .qword, len));
                     continue;
@@ -1101,7 +1200,7 @@ pub const RecordOutput = struct {
                     const len = try mem.load(address + base + 8, 8);
                     const literal = if (graph.stringInput(ptr)) |_| true else |_| false;
                     if (!ty.slice.elem.same(.byte) or (!literal and !graph.seals.types.contains(ptr))) {
-                        try storage.plainSlice(graph, ptr, len, ty.slice.elem, offset + base);
+                        try storage.plainSlice(graph, parent, ptr, len, ty.slice.elem, offset + base);
                         continue;
                     }
                 };
@@ -1109,10 +1208,7 @@ pub const RecordOutput = struct {
                     if (rows_base != null or ty.slice.optional or ty.slice.alignment != null) return error.UnsupportedBody;
                     const len = try mem.load(address + base + 8, 8);
                     var word = Word.scalar(base, .qword, Sema.zeroSizeAddress(ty.slice.elem.layout().alignment));
-                    if (try storage.plainBytes(graph, try mem.load(address + base, 8), len, ty.slice.elem)) |target| {
-                        word.bits = 0;
-                        word.interior = target;
-                    }
+                    if (try storage.plainView(graph, parent, try mem.load(address + base, 8), len, ty.slice.elem, .{ .word = out.words.items.len })) word.bits = 0;
                     try out.words.append(arena, word);
                     try out.words.append(arena, .scalar(base + 8, .qword, len));
                     continue;
@@ -1143,6 +1239,7 @@ pub const RecordOutput = struct {
                     binding.* = parent.inlineData(.{ .string = .{ .literal = str.base } });
                     word.global = binding;
                     word.bits = str.start;
+                    if (!graph.record_argument) try storage.byte_views.append(graph.arena, .{ .ptr = ptr, .word = out.words.items.len });
                 } else {
                     // Retain the bytes for constant projections only. A global
                     // would expose the pointer even if its first use folds.
@@ -1155,6 +1252,8 @@ pub const RecordOutput = struct {
                     }
                     word.bytes = try readBytes(arena, mem, ptr, len);
                     if (!graph.record_argument or graph.keep_sources) word.source = try graph.sliceSource(parent, ptr, len == 0);
+                    if (!graph.record_argument and word.source == null and mem.immutableBacking(ptr))
+                        try storage.byte_views.append(graph.arena, .{ .ptr = ptr, .word = out.words.items.len });
                 }
                 try out.words.append(arena, word);
                 try out.words.append(arena, .scalar(base + 8, .qword, len));
@@ -2008,13 +2107,16 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         .table_slice => |slice| blk: {
             const len = try graph.mem.load(slots[slice.len], 8);
             if (slice.elem != .record and len > max_values / 8) return error.NoSpaceLeft;
+            var start: u32 = 0;
             const table = switch (slice.elem) {
-                .record => |ty| try graph.freezeRows(parent, bits, ty, len),
+                .record, .scalar => view: {
+                    const table, start = try graph.freezeView(parent, bits, len, slice.elem);
+                    break :view table;
+                },
                 .named_address => try graph.freezeNamedSlice(parent, bits, len, slice.elem),
-                .scalar => try graph.freezeScalars(parent, bits, len, slice.elem),
                 else => try graph.freezeStrings(parent, bits, len),
             };
-            break :blk .{ .table_slice = .{ .elem = slice.elem, .len = len, .table = table } };
+            break :blk .{ .table_slice = .{ .elem = slice.elem, .len = len, .table = table, .start = start } };
         },
         .enum_slice => |slice| blk: {
             const len = try graph.mem.load(slots[slice.len], 8);
@@ -2327,6 +2429,8 @@ const Graph = struct {
     callbacks: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     sources: std.AutoHashMapUnmanaged(u64, struct { base: u64, origin: ?*const Sema.Origin, named: ?*const Sema.Binding, frozen: ?*const Sema.Binding = null }) = .empty,
     interiors: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    // Inputs without relocations, by base address.
+    plain_inputs: std.AutoHashMapUnmanaged(u64, void) = .empty,
     strings: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     borrowed_strings: bool = false,
     literals: std.StringHashMapUnmanaged(u64) = .empty,
@@ -2352,6 +2456,7 @@ const Graph = struct {
         var storage: FrozenStorage = .{};
         var remaining: usize = max_values;
         _ = try RecordOutput.readRows(&storage, parent, g, ptr, ty, count, &remaining);
+        _ = try storage.copyBackings(g, parent, &.{}, &remaining);
         return .{
             .alignment = storage.alignment,
             .bytes = try parent.symbols.dupe(u8, storage.bytes.items),
@@ -2374,8 +2479,10 @@ const Graph = struct {
                 try storage.string(g, src, offset, false);
                 continue;
             } else |_| {};
-            try storage.plainSlice(g, address, len, child, offset);
+            try storage.plainSlice(g, parent, address, len, child, offset);
         }
+        var remaining: usize = max_values;
+        _ = try storage.copyBackings(g, parent, &.{}, &remaining);
         return .{
             .alignment = storage.alignment,
             .bytes = try parent.symbols.dupe(u8, storage.bytes.items),
@@ -2383,10 +2490,75 @@ const Graph = struct {
         };
     }
 
-    fn freezeScalars(g: *Graph, parent: *Sema, ptr: u64, len: usize, elem: Program.Element) !constant_data.Table {
+    // A returned view keeps its whole array: `v.ptr` can reach the rest.
+    fn freezeView(g: *Graph, parent: *Sema, ptr: u64, len: usize, elem: Program.Element) !struct { constant_data.Table, u32 } {
         var storage: FrozenStorage = .{};
-        _ = try storage.plainBytes(g, ptr, len, elem);
-        return .{ .alignment = elem.layout().alignment, .bytes = try parent.symbols.dupe(u8, storage.bytes.items), .slots = &.{} };
+        var remaining: usize = max_values;
+        if (elem == .record) {
+            if (elem.layout().size != 0 and (len != 0 or g.mem.allocation(ptr) != null)) try storage.addView(g, parent, ptr, len, elem, .result);
+        } else _ = try storage.plainView(g, parent, ptr, len, elem, .result);
+        const start = try storage.copyBackings(g, parent, &.{}, &remaining);
+        return .{ .{
+            .alignment = @max(storage.alignment, elem.layout().alignment),
+            .bytes = try parent.symbols.dupe(u8, storage.bytes.items),
+            .slots = try parent.symbols.dupe(constant_data.Table.Slot, storage.slots.items),
+        }, start };
+    }
+
+    fn sealedArray(g: *const Graph, parent: *const Sema, ptr: u64) ?struct { base: u64, elem: Program.Element, len: u32 } {
+        const base, _ = g.mem.allocation(ptr) orelse return null;
+        const obj = parent.evaluation.snapshots.items[g.seals.types.get(base) orelse return null];
+        return if (obj == .array) .{ .base = base, .elem = obj.array.elem, .len = obj.array.len } else null;
+    }
+
+    // The bounds of the array behind a view, when nothing else shares its
+    // allocation. A table with relocations also holds the arrays they reach.
+    fn wholeArray(g: *const Graph, parent: *const Sema, ptr: u64, elem: Program.Element) ?struct { u64, u64 } {
+        const stride = elem.layout().size;
+        const base, const size = g.mem.allocation(ptr) orelse return null;
+        if (g.sealedArray(parent, ptr)) |sealed| {
+            if (!sealed.elem.same(elem)) return null;
+        } else if (!g.plain_inputs.contains(base) or (elem == .record and elem.record.hasBorrow(.any))) return null;
+        if (size > FrozenStorage.max_bytes or size % stride != 0 or (ptr - base) % stride != 0) return null;
+        return .{ base, base + size };
+    }
+
+    // Two byte fields with one backing need one symbol to overlap. Name the
+    // backing by its contents: equal unnamed constants may share an address.
+    fn shareBytes(g: *Graph, parent: *Sema, words: []RecordOutput.Word, views: []const FrozenStorage.ByteView) !void {
+        var shared: std.AutoHashMapUnmanaged(u64, struct { count: usize = 0, binding: ?*const Sema.Binding = null, first: u64 = 0 }) = .empty;
+        if (views.len < 2) return;
+        for (views) |v| {
+            const slot = try shared.getOrPutValue(g.arena, v.ptr >> 32, .{});
+            slot.value_ptr.count += 1;
+        }
+        for (views) |v| {
+            const entry = shared.getPtr(v.ptr >> 32).?;
+            if (entry.count < 2) continue;
+            if (entry.binding == null) {
+                const base, const size = g.mem.allocation(v.ptr) orelse continue;
+                const bytes, entry.first = if (g.plain_inputs.contains(base)) whole: {
+                    const cells = try g.arena.alloc(?u8, size);
+                    try g.mem.snapshot(base, cells);
+                    const bytes = try parent.symbols.alloc(u8, size);
+                    for (bytes, cells) |*byte, cell| byte.* = cell orelse 0xaa;
+                    break :whole .{ bytes, base };
+                } else string: {
+                    const input, const offset = g.stringInput(v.ptr) catch continue;
+                    break :string .{ try parent.symbols.dupe(u8, input), v.ptr - offset };
+                };
+                var table: constant_data.Table = .{ .bytes = bytes, .alignment = 1, .slots = &.{} };
+                table.symbol = try table.contentName(parent.symbols);
+                const binding = try parent.symbols.create(Sema.Binding);
+                binding.* = parent.inlineData(.{ .literal_aggregate = table });
+                entry.binding = binding;
+            }
+            const word = &words[v.word];
+            if (word.global != null) {
+                word.global = entry.binding.?;
+                word.bits = v.ptr - entry.first;
+            } else word.source = .{ .base = .{ .named = entry.binding.? }, .offset = @intCast(v.ptr - entry.first) };
+        }
     }
 
     fn freezeStrings(g: *Graph, parent: *Sema, ptr: u64, len: usize) !constant_data.Table {
@@ -2493,12 +2665,34 @@ const Graph = struct {
 
     fn namedInput(g: *Graph, sema: *Sema, table: *const constant_data.Table) !void {
         if (g.inputs.contains(table.symbol.?)) return;
-        if (table.slots.len != 0) return error.UnsupportedBody;
+        if (!table.selfContained()) return error.UnsupportedBody;
         const ptr = try g.mem.input(table.bytes, table.alignment);
+        for (table.slots) |slot| try g.bindInterior(table.*, ptr, slot, false);
         try g.inputs.put(g.arena, table.symbol.?, ptr);
         const binding = try g.arena.create(Sema.Binding);
         binding.* = sema.inlineData(.{ .literal_aggregate = table.* });
         try g.addSource(binding, ptr);
+    }
+
+    fn bindInterior(g: *Graph, literal: constant_data.Table, ptr: u64, slot: constant_data.Table.Slot, strings: bool) !void {
+        var address = ptr + slot.target.interior;
+        if (slot.string_descriptor) {
+            const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
+            const bytes = literal.bytes[slot.target.interior..][0..len];
+            const entry = try g.literals.getOrPut(g.arena, bytes);
+            if (!entry.found_existing) entry.value_ptr.* = address;
+            address = entry.value_ptr.*;
+        }
+        g.relocate(literal.bytes.len, slot.offset, address);
+        if ((g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice) or
+            (g.outputs.result == .record and !slot.string_descriptor))
+        {
+            try g.interiors.put(g.arena, address, literal.bytes[slot.target.interior..]);
+        }
+        if ((slot.string_descriptor or strings) and (g.outputs.result == .records or g.outputs.result == .record or g.record_argument)) {
+            const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
+            try g.putString(address, literal.bytes[slot.target.interior..][0 .. len + 1]);
+        }
     }
 
     fn addSource(g: *Graph, binding: *const Sema.Binding, base: u64) !void {
@@ -2958,18 +3152,20 @@ const Graph = struct {
                         (literal.slots.len == 0 or literal.slots[0].target == .interior or literal.slots[0].target == .sibling or literal.slots[0].target == .named or binding.named_record != null or
                             (binding.frozen_record != null and literal.slots[0].target == .evaluated)))
                     blk: {
-                        if (binding.named_record != null) if (g.inputs.get(literal.symbol.?)) |ptr| break :blk ptr;
+                        // A copied field can bind its record before the record itself.
+                        // Relocate each named table once, whichever read came first.
+                        const shared = binding.named_record != null or (literal.symbol != null and binding.dependency.target == null and binding.frozen_record == null and literal.selfContained());
+                        if (shared) if (g.inputs.get(literal.symbol.?)) |ptr| {
+                            if (binding.named_record != null) try g.named_records.put(a, ptr, &sema.bindings.items[cursor]);
+                            break :blk ptr;
+                        };
                         // Allocate children first: relocate patches the most recent input.
                         for (literal.slots) |slot| {
                             if (slot.target == .named) try g.namedInput(sema, slot.target.named.table);
                         }
-                        // A slice of a named constant and the constant itself share one input.
-                        const shared = if (literal.symbol != null and literal.slots.len == 0 and binding.dependency.target == null and binding.named_record == null and binding.frozen_record == null)
-                            try g.inputs.getOrPut(a, literal.symbol.?)
-                        else
-                            null;
-                        const ptr = if (shared != null and shared.?.found_existing) shared.?.value_ptr.* else try g.mem.input(literal.bytes, literal.alignment);
-                        if (shared) |entry| entry.value_ptr.* = ptr;
+                        const ptr = try g.mem.input(literal.bytes, literal.alignment);
+                        if (shared) try g.inputs.put(a, literal.symbol.?, ptr);
+                        if (literal.slots.len == 0 and binding.sealed_array == null) try g.plain_inputs.put(a, ptr, {});
                         if (binding.frozen_record != null and !binding.frozen_record.?.contains_types and read_tables and !binding.returned_storage) {
                             const token = table_base + (@as(u64, g.tables.items.len) << 32);
                             try g.tables.append(a, .{ .binding = &sema.bindings.items[cursor], .queries = sema.queries.items });
@@ -2977,10 +3173,7 @@ const Graph = struct {
                         }
                         if (g.outputs.result == .records and literal.slots.len == 0 and binding.sealed_array == null)
                             try g.interiors.put(a, ptr, literal.bytes);
-                        if (binding.named_record != null) {
-                            try g.inputs.put(a, literal.symbol.?, ptr);
-                            try g.named_records.put(a, ptr, &sema.bindings.items[cursor]);
-                        }
+                        if (binding.named_record != null) try g.named_records.put(a, ptr, &sema.bindings.items[cursor]);
                         // Besides named inputs, keep the backing slot for &.{} coerced
                         // to a null-terminated pointer slice. It has no named owner.
                         const null_slot = g.outputs.static_slices and literal.bytes.len == 8 and literal.alignment >= 8 and std.mem.allEqual(u8, literal.bytes, 0);
@@ -3016,24 +3209,7 @@ const Graph = struct {
                                 continue;
                             }
                             if (slot.target != .interior) return error.UnsupportedBody;
-                            var address = ptr + slot.target.interior;
-                            if (slot.string_descriptor) {
-                                const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
-                                const bytes = literal.bytes[slot.target.interior..][0..len];
-                                const entry = try g.literals.getOrPut(a, bytes);
-                                if (!entry.found_existing) entry.value_ptr.* = address;
-                                address = entry.value_ptr.*;
-                            }
-                            g.relocate(literal.bytes.len, slot.offset, address);
-                            if ((g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice) or
-                                (g.outputs.result == .record and !slot.string_descriptor))
-                            {
-                                try g.interiors.put(a, address, literal.bytes[slot.target.interior..]);
-                            }
-                            if ((slot.string_descriptor or binding.string_descriptors) and (g.outputs.result == .records or g.outputs.result == .record or g.record_argument)) {
-                                const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
-                                try g.putString(address, literal.bytes[slot.target.interior..][0 .. len + 1]);
-                            }
+                            try g.bindInterior(literal, ptr, slot, binding.string_descriptors);
                         }
                         break :blk ptr;
                     } else blk: {

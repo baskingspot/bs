@@ -42,6 +42,24 @@ pub const Table = struct {
     symbol: ?[]const u8 = null,
     public: ?Data.Export = null,
 
+    /// Zig may merge equal unnamed constants, so their contents can name them.
+    /// Every reader of one constant then finds the same copy.
+    pub fn contentName(table: *const Table, arena: Allocator) ![]const u8 {
+        std.debug.assert(table.selfContained());
+        var hash: std.crypto.hash.Blake3 = .init(.{});
+        var word: [8]u8 = undefined;
+        writeBits(&word, table.bytes.len);
+        hash.update(&word);
+        hash.update(table.bytes);
+        for (table.slots) |slot| for ([_]u64{ slot.offset, slot.target.interior, @intFromBool(slot.string_descriptor) }) |n| {
+            writeBits(&word, n);
+            hash.update(&word);
+        };
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return arena.print(":backing:{d}:{x}", .{ table.alignment, &digest });
+    }
+
     pub fn selfContained(table: Table) bool {
         for (table.slots) |slot| if (slot.target != .interior) return false;
         return true;
