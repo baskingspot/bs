@@ -1,7 +1,14 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
-extern uint64_t kernel(const uint8_t *, const uint8_t *, uint16_t);
+#ifdef SSD
+typedef size_t length_t;
+enum { nearest = 1 };
+#else
+typedef uint16_t length_t;
+enum { nearest = 0 };
+#endif
+extern uint64_t kernel(const uint8_t *, const uint8_t *, length_t);
 enum { rows = 4096, dims = 256, queries = 256 };
 static uint8_t catalog[rows][dims], query[queries][dims];
 static uint32_t seed = 91827;
@@ -18,11 +25,11 @@ int main(void) {
   struct timespec a, b;
   clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &a);
   for (int q = 0; q < queries; q++) {
-    uint64_t best = 0;
+    uint64_t best = nearest ? UINT64_MAX : 0;
     int id = 0;
     for (int i = 0; i < rows; i++) {
       uint64_t score = kernel(query[q], catalog[i], dims);
-      if (score > best) {
+      if (nearest ? score < best : score > best) {
         best = score;
         id = i;
       }

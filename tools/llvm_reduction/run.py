@@ -18,8 +18,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MODES = ("checked", "unchecked", "flags", "proved")
 CPU = "-mcpu=x86-64-v2"
-DOT = ("zig", "build-obj", HERE / "dot.zig", "-fllvm", "-mcpu=x86_64_v2")
 SEED = 430
+
+
+def zig_object(source):
+    return ("zig", "build-obj", HERE / source, "-fllvm", "-mcpu=x86_64_v2")
 
 
 def llvm(name):
@@ -37,9 +40,11 @@ def verify(opt, llc):
     work = Path.cwd()
     subprocess.run(["zig", "build", "test-bs2-reduction", "--prefix", work], cwd=ROOT, check=True)
     subprocess.run([work / "bin/emit-reduction"], check=True)
-    subprocess.run([*DOT, "-ODebug", "-femit-bin=debug.o"], check=True)
-    objects = ["debug.o"]
-    for name in (*MODES, "exact", "over", "trapmul", "trapadd"):
+    subprocess.run([*zig_object("dot.zig"), "-ODebug", "-femit-bin=debug.o"], check=True)
+    subprocess.run([*zig_object("distance.zig"), "-ODebug", "-femit-bin=row.o"], check=True)
+    subprocess.run(["objcopy", "--redefine-sym", "kernel=ssd_zig", "row.o"], check=True)
+    objects = ["debug.o", "row.o"]
+    for name in (*MODES, "exact", "over", "trapmul", "trapadd", *(f"ssd_{m}" for m in MODES)):
         obj = f"debug-{name}.o"
         subprocess.run([opt, "-passes=verify", "-disable-output", f"{name}.ll"], check=True)
         subprocess.run([llc, "-O0", CPU, "-filetype=obj", f"{name}.ll", "-o", obj], check=True)
@@ -66,12 +71,16 @@ def measure(labels, rounds, sample):
         print(f"{name:12}", *row, sep="  ", flush=True)
 
 
-def benchmark(opt, llc, rounds):
-    inputs = {name: f"{name}.ll" for name in MODES}
+def benchmark(opt, llc, rounds, source):
+    distance = source == "distance.zig"
+    prefix = "ssd_" if distance else ""
+    inputs = {name: f"{prefix}{name}.ll" for name in MODES}
+    print(source, flush=True)
     for mode in ("Fast", "Safe"):
         raw = f"{mode}.input"
         subprocess.run(
-            [*DOT, f"-ORelease{mode}", "-fstrip", f"-femit-bin={mode}.o", f"--verbose-llvm-bc={raw}"], check=True
+            [*zig_object(source), f"-ORelease{mode}", "-fstrip", f"-femit-bin={mode}.o", f"--verbose-llvm-bc={raw}"],
+            check=True,
         )
         inputs[f"replay-{mode}"] = raw
     # Zig 0.17.1 disables loop vectorization even in ReleaseFast.
@@ -110,7 +119,8 @@ def benchmark(opt, llc, rounds):
     print("module        opt pass CPU             opt wall                 llc wall", flush=True)
     measure(inputs, rounds, compile_module)
 
-    subprocess.run(["cc", "-O3", "-march=x86-64-v2", "-c", HERE / "search.c"], check=True)
+    defines = ["-DSSD"] if distance else []
+    subprocess.run(["cc", "-O3", "-march=x86-64-v2", *defines, "-c", HERE / "search.c"], check=True)
     names = [*inputs, "Fast", "Safe"]
     for name in names:
         subprocess.run(["zig", "cc", "-no-pie", "search.o", f"{name}.o", "-o", f"app-{name}"], check=True)
@@ -118,9 +128,11 @@ def benchmark(opt, llc, rounds):
         size = next(int(s.split()[1]) for s in symbols.splitlines() if s.endswith(" T kernel"))
         print(f"{name:12} {size} kernel bytes")
 
+    expected = "7785924770134295377" if distance else "14344746901033943397"
+
     def search(name):
         ms, digest = subprocess.check_output([f"./app-{name}"], text=True).split()
-        if digest != "14344746901033943397":
+        if digest != expected:
             sys.exit(f"{name}: wrong search checksum {digest}")
         return (float(ms),)
 
@@ -145,7 +157,8 @@ def main():
         os.chdir(directory)
         verify(opt, llc)
         if not args.verify_only:
-            benchmark(opt, llc, args.rounds)
+            for source in ("dot.zig", "distance.zig"):
+                benchmark(opt, llc, args.rounds, source)
 
 
 if __name__ == "__main__":

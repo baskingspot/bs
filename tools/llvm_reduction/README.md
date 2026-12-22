@@ -18,18 +18,20 @@ The driver uses a temporary directory under `.zig-cache`. To inspect the IR,
 run `zig-out/bin/emit-reduction` from the first command in an empty directory.
 It writes one `.ll` file per variant. The emitter and tests always use Debug.
 The differential harness uses `llc -O0`, Zig Debug and a reverse-order 128-bit
-reference. It covers tails, overlap, maximum inputs, the exact u32 bound,
-checked fallback and three distinct arithmetic traps.
+reference. It covers tails, overlap, maximum inputs, all 65,536 pairs of
+byte values, both sides of the u32 bound, checked fallback and three distinct
+arithmetic traps.
 
 ## What changes between kernels
 
-`Session.next` supplies the actual bs2 worker input for `dot.zig`. The emitter
-validates it and recognizes only a four-block unsigned reduction with at most
-64 values. The fixture promises two readable, possibly overlapping spans of
-`n` bytes. IR widths alone cannot establish pointer validity. A u16 index
-starts at zero, increments by one and stops before `n`. A zero-seeded u64 sum
-accumulates expressions of widened byte loads, literals, checked additions
-and multiplications. Other shapes fail closed.
+`Session.next` supplies the actual bs2 worker inputs for `dot.zig` and
+`distance.zig`. The emitter accepts only a four-block reduction with at most
+64 values. Each fixture promises two readable, possibly overlapping spans of
+`n` bytes. IR widths alone cannot establish pointer validity. The index starts
+at zero, increments by one and stops before `n`. A zero-seeded u64 sum
+accumulates products of bytes or squared differences between them. The
+emitter rejects products of distinct signed differences: their product can
+be negative, so the cast to u64 can fail.
 
 | Variant | Arithmetic |
 | --- | --- |
@@ -38,11 +40,14 @@ and multiplications. Other shapes fail closed.
 | flags | i64 with proved unsigned no-wrap (`nuw`) |
 | proved | i32 with the same `nuw`, zero-extended on return |
 
-The proof bounds every intermediate, even before multiplication by zero,
-then multiplies the term bound by 65535. Both proof variants require success.
-The extra Debug fixtures use checked i64 if the proof fails. Compare flags
-to unchecked for the flag alone, proved to flags for narrowing, and proved
-to checked for the combined effect.
+The proof bounds every intermediate, even before multiplication by zero.
+For a `u16` length it checks that 65,535 terms fit in u32. A `usize` length
+needs a runtime guard. A difference is between −255 and 255, so its square
+is at most 65,025. In `proved`, at most 66,051 such terms fit in u32. The
+emitter divides the maximum sum by the term bound ahead of time, then
+compares `n` with that limit once. Larger rows take the checked i64 path.
+`flags` uses the corresponding u64 limit. The dot product isolates `nuw`
+from narrowing; the distance comparison includes the guards and fallback.
 
 ## Reading the measurements
 
@@ -59,9 +64,10 @@ medians and inclusive quartiles in milliseconds.
   panic support, so its module is much larger. These
   times exclude the frontend, proof, emission and linking. They do not measure
   end-to-end compilation or the optimizer embedded in Zig.
-- Fast and Safe are stock upstream objects. Every object links separately
+- Fast and Safe are stock upstream objects. Each search links its variants
   against the same optimized `search.o` without LTO. Process CPU time covers
   256 queries over 4096 rows of 256 synthetic bytes, best-row selection and
-  checksum, excluding initialization and printing. Each run must reproduce
-  checksum `14344746901033943397`. Sizes count the `kernel` symbol only.
-  Results describe this bounded search, not general Zig performance.
+  checksum, excluding initialization and printing. The largest dot product
+  must give checksum `14344746901033943397`, and the smallest squared distance
+  must give `7785924770134295377`. Sizes count the `kernel` symbol only.
+  These two searches do not measure whole applications.

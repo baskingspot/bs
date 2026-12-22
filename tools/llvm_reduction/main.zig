@@ -4,6 +4,7 @@ const Session = @import("session");
 const reduction = @import("reduction.zig");
 const testing = std.testing;
 const dot = @embedFile("dot.zig");
+const distance = @embedFile("distance.zig");
 
 fn input(arena: std.mem.Allocator, source: [:0]const u8) !Session.Job {
     var s = Session.init(std.heap.page_allocator);
@@ -18,6 +19,8 @@ fn input(arena: std.mem.Allocator, source: [:0]const u8) !Session.Job {
 pub fn main(init: std.process.Init) !void {
     const job = try input(init.arena.allocator(), dot);
     const loop = try reduction.recognize(job.input);
+    const row = try input(init.arena.allocator(), distance);
+    const pixels = try reduction.recognize(row.input);
     inline for (.{
         .{ "exact", "@as(u64, a[i]) * b[i] + 512" },
         .{ "over", "@as(u64, a[i]) * b[i] + 513" },
@@ -37,7 +40,31 @@ pub fn main(init: std.process.Init) !void {
         var out = std.Io.Writer.Allocating.init(init.arena.allocator());
         try loop.emit(&out.writer, mode);
         try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = @tagName(mode) ++ ".ll", .data = out.written() });
+        var image = std.Io.Writer.Allocating.init(init.arena.allocator());
+        try pixels.emit(&image.writer, mode);
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = "ssd_" ++ @tagName(mode) ++ ".ll", .data = image.written() });
     }
+}
+
+test "prove a signed byte difference squared for a runtime length" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = try input(arena.allocator(), distance);
+    const loop = try reduction.recognize(job.input);
+    try testing.expectError(error.Overflow, loop.maxSum());
+    var text = std.Io.Writer.Allocating.init(arena.allocator());
+    try loop.emit(&text.writer, .proved);
+    for ([_][]const u8{ "icmp ule i64 %n, 66051\n", "sub nsw i32", "mul nsw i32", "add nuw i32 %sum", "sext i32", "mul nsw i64", "@llvm.uadd.with.overflow.i64(i64 %sum" }) |part| {
+        try testing.expect(std.mem.indexOf(u8, text.written(), part) != null);
+    }
+}
+
+test "a product of distinct differences can fail the unsigned cast" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = try input(arena.allocator(), head ++
+        "@as(u64, @intCast(@as(i64, @as(i32, a[i]) - @as(i32, b[i])) * @as(i64, @as(i32, b[i]) - @as(i32, a[i]))))" ++ tail);
+    try testing.expectError(error.UnsupportedReduction, reduction.recognize(job.input));
 }
 
 test "dot maximum and emitted widths" {
