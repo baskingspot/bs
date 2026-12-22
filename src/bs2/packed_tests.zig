@@ -4970,3 +4970,23 @@ test "packed union fields keep one identity across declarations" {
         \\}
     , "start", 42);
 }
+
+test "a packed parameter accepts undefined" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct {
+        \\    const Tag = enum(u4) { block, other };
+        \\    const Small = packed struct(u16) { a: u4, b: u12 };
+        \\    small: Small, tag: Tag, loc: u32,
+        \\};
+        \\fn begin(tag: S.Tag, small: S.Small, loc: u32) S { return .{ .small = small, .tag = tag, .loc = loc }; }
+        \\fn go(b: bool) S { return if (b) begin(.other, undefined, 12) else begin(.block, .{ .a = 1, .b = 2 }, 5); }
+        \\export fn start() u8 {
+        \\    const x = go(true);
+        \\    if (x.tag != .other or x.loc != 12) return 1;
+        \\    const y = go(false);
+        \\    return @intCast(y.small.a + y.small.b + y.loc + 34);
+        \\}
+    , "start", 42);
+}

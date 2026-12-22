@@ -6204,3 +6204,24 @@ test "an enum element takes a contextual break from a nested block" {
         \\export fn start() u8 { var t: [2]T = undefined; copy(&t, .{ .a, .b }); return @backingInt(t[1]); }
     , "start"));
 }
+
+test "a mutable slice parameter names a nested enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = struct { const Index = enum(u32) { _ }; };
+        \\fn merge(a: []const T.Index, b: []const T.Index, out: []T.Index) u32 {
+        \\    var o: u32 = 0; var i: usize = 0; var j: usize = 0;
+        \\    while (i < a.len and j < b.len) {
+        \\        const x = a[i]; const y = b[j];
+        \\        if (@backingInt(x) < @backingInt(y)) { i += 1; } else if (@backingInt(x) > @backingInt(y)) { j += 1; } else { out[o] = x; o += 1; i += 1; j += 1; }
+        \\    }
+        \\    return o;
+        \\}
+        \\export fn start() u8 {
+        \\    var out: [4]T.Index = undefined;
+        \\    const n = merge(&.{ @fromBackingInt(1), @fromBackingInt(12), @fromBackingInt(20), @fromBackingInt(28) }, &.{ @fromBackingInt(2), @fromBackingInt(12), @fromBackingInt(28), @fromBackingInt(40) }, &out);
+        \\    return @intCast(@backingInt(out[0]) + @backingInt(out[1]) + n);
+        \\}
+    , "start", 42);
+}

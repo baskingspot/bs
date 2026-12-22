@@ -21,6 +21,7 @@ const names = @import("names");
 const switch_cases = @import("switch_cases");
 const Int = @import("types").Int;
 
+const Enum = @import("Enum.zig");
 const Program = @import("Program.zig");
 const DiscoveryTables = @import("Sema.zig").DiscoveryTables;
 const TypeCalls = @import("Sema.zig").TypeCalls;
@@ -518,7 +519,7 @@ pub const Decl = struct {
                     },
                 }
             },
-            .inline_enum => |e| try name.writer.print("E{d}:{s}:{d};", .{ e.key.file.path.len, e.key.file.path, @backingInt(e.key.index) }),
+            .inline_enum => |e| try writeEnum(&name.writer, e),
             .inline_callback_type => |cb| {
                 const symbol = cb.symbol orelse return error.UnsupportedSignature;
                 try name.writer.print("Cb{d}:{s}", .{ symbol.len, symbol });
@@ -535,7 +536,7 @@ pub const Decl = struct {
                 for (r.table.slots) |slot| switch (slot.target) {
                     .interior => |offset| try name.writer.print("{d}:{d}:{d};", .{ slot.offset, offset, @intFromBool(slot.string_descriptor) }),
                     .evaluated => |symbol| try name.writer.print("{d}:F{d}:{s};", .{ slot.offset, symbol.len, symbol }),
-                    .callback, .named => unreachable,
+                    .callback, .named, .data => unreachable,
                 };
                 try name.writer.writeByte(']');
             },
@@ -690,7 +691,7 @@ pub const Decl = struct {
         try writer.print("{d}:{s}{d}:{s}", .{ key.file.len, key.file, key.name.len, key.name });
         for (key.factory_args orelse &.{}) |binding| switch (binding) {
             .type_arg => |ty| try writeType(writer, ty),
-            .inline_enum => |e| try writer.print("E{d}:{s}:{d};", .{ e.key.file.path.len, e.key.file.path, @backingInt(e.key.index) }),
+            .inline_enum => |e| try writeEnum(writer, e),
             .enum_arg => |member| try writer.print("e{d}:{s}", .{ member.len, member }),
             .string => |str| try writer.print("s{d}:{d}:{x}:", .{ str.start, str.len, str.base }),
             .value_arg => |v| try writeValue(writer, v),
@@ -754,11 +755,17 @@ pub const Decl = struct {
                 if (ptr.size != .slice or ptr.attrs.is_volatile or ptr.attrs.allow_zero or ptr.sentinel != null) return error.UnsupportedSignature;
                 try name.writer.print("L{d}{d}:{d}:", .{ @intFromBool(field.ty == .optional_slice), @intFromBool(ptr.attrs.is_const), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0 });
                 try writeType(&name.writer, ptr.child);
+            } else if (field.ty == .record) {
+                // Without a factory, the declaration alone identifies the record.
+                const r = field.ty.record;
+                if (r.factory != null or r.kind == .tuple or r.reified != null) return error.UnsupportedSignature;
+                try name.writer.print("R{d}:{s}:{d}", .{ r.file.len, r.file, @backingInt(r.inst) });
             } else if (field.ty != .scalar) return error.UnsupportedSignature else if (field.ty.scalar == .tuple_enum) {
                 const key = field.ty.scalar.tuple_enum.key;
                 if (key.capture != null or key.file.program.tag(key.index) != .extended or key.file.program.data(key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
                 try name.writer.print("E{d}:{s}:{d}", .{ key.file.path.len, key.file.path, @backingInt(key.index) });
             } else try writeType(&name.writer, field.ty.scalar);
+            if (field.fixed) try name.writer.writeByte('C');
             if (field.default) |bits| try name.writer.print("={d}", .{bits});
             if (field.bytes_default) |bytes| try name.writer.print("B{x}", .{bytes});
             try name.writer.writeByte(';');
@@ -772,6 +779,15 @@ pub const Decl = struct {
         if (a.sentinel) |n| try writer.print("Z{d}:", .{n});
         try writer.print("A{d}:{d}:{d}:{?d}", .{ @backingInt(a.passing), @intFromBool(a.optional), a.layers, if (a.child) |int| @backingInt(int) else null });
         if (a.len != 0) try writer.print(":{d}", .{a.len});
+    }
+
+    // One declaration gives a type per captured argument.
+    fn writeEnum(writer: *Io.Writer, e: *const Enum) !void {
+        try writer.print("E{d}:{s}:{d};", .{ e.key.file.path.len, e.key.file.path, @backingInt(e.key.index) });
+        if (e.key.capture) |capture| switch (capture) {
+            .integer => |int| try writer.print("i{d};", .{@backingInt(int)}),
+            .scope => |scope| try writer.print("s{d}:{s};", .{ scope.prefix.len, scope.prefix }),
+        };
     }
 
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
@@ -1627,7 +1643,7 @@ pub fn memberTypeOrCall(files: *Files, scratch: Allocator, caller: *const File, 
     @memcpy(fields[rest..], target.fields);
     var origins: [names.max_fields]Origin = undefined;
     origin.* = Origin.path(null, origins[rest..]);
-    for (0..64) |_| {
+    for (0..64) |step| {
         const p = &file.program;
         var baseline: Ast.Node.Index = .root;
         const ref = switch (start) {
@@ -1643,7 +1659,17 @@ pub fn memberTypeOrCall(files: *Files, scratch: Allocator, caller: *const File, 
                 break :blk ns.container.toRef();
             },
             .decl => |name| blk: {
-                const binding = try names.lookup(&p.zir, &p.decls, scope, name);
+                var binding = try names.lookup(&p.zir, &p.decls, scope, name);
+                // An alias in a nested container can name a declaration of any
+                // container around it.
+                if (binding == .missing and !qualified and step != 0) if (scope) |inner| if (inner.scope == .file) {
+                    if (try namespace.lexicalScope(&p.zir, &p.decls, inner.owner, .decl(name))) |outer| {
+                        var parts: [64][]const u8 = undefined;
+                        prefix = if (outer.owner == .main_struct_inst) null else try std.mem.join(scratch, ".", (try namespace.containerPath(&p.zir, outer.owner, &parts)).names);
+                        scope = outer;
+                        binding = try names.lookup(&p.zir, &p.decls, scope, name);
+                    }
+                };
                 if (qualified and scope != null and binding != .sibling) return error.MissingMember;
                 const decl = switch (binding) {
                     .sibling => |idx| p.zir.getDeclaration(idx),
@@ -1878,6 +1904,22 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                     try owner.checkDecl(found);
                     return .{ .file = parent.file, .decl = found, .index = null, .owner = container };
                 }
+                if (kind == .alias and rest < fields.len and ns.scope == .file) if (namespace.container(&p.zir, decl)) |first| {
+                    var child: Namespace = .{ .file = files.by_path.getIndex(file.path).?, .container = first, .parent = ns.owner, .name = null };
+                    for (fields[rest..], origins[rest..]) |field, site| {
+                        origin.* = site;
+                        const index = try names.findMember(&p.zir, .file, p.zir.typeDecls(child.container), field) orelse return error.MissingMember;
+                        const found = p.zir.getDeclaration(index);
+                        if (file != origin.user(caller) and !found.is_pub) return error.PrivateFunction;
+                        try p.checkDecl(found);
+                        child.parent = child.container;
+                        child.container = namespace.container(&p.zir, found) orelse return error.ExpectedNamespace;
+                    }
+                    var parts: [64][]const u8 = undefined;
+                    child.name = try std.mem.join(scratch, ".", (try namespace.containerPath(&p.zir, child.container, &parts)).names);
+                    try reached.append(scratch, child);
+                    return .{ .ns = child };
+                };
                 const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
                 const ref = try p.result(body);
                 // Inside Outer, Inner.f and Outer.Inner.f must reach the same
@@ -1908,6 +1950,8 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                 start = alias.start;
                 rest -= alias.fields.len;
                 origin.* = Origin.path(.{ .file = file, .node = decl.src_node }, origins[rest..][0..alias.fields.len]);
+                // The alias can name a declaration of any enclosing container.
+                if (ns.scope == .file and !alias.explicit_container) scope = try namespace.lexicalScope(&p.zir, &p.decls, ns.owner, alias) orelse ns;
                 continue;
             };
             scope = null;

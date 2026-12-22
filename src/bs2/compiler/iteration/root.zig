@@ -1179,6 +1179,104 @@ pub fn innerExit(tree: Ast, node: Node, statements: []const Node) bool {
     return false;
 }
 
+// The direct joins combine exits that are alone in their arms. These blocks
+// carry more: a null exit that stores, or that a store, a defer or another
+// value's exit follows, a slice leaving a loop, or a prong that breaks past
+// its defer.
+pub fn joinedExit(tree: Ast, node: Node, statements: []const Node) bool {
+    const label = blockLabel(tree, node) orelse return false;
+    if (statements.len < 2) return false;
+    const final = labelBreak(tree, statements[statements.len - 1], label) orelse return false;
+    if (isNull(tree, final)) return false;
+    var null_exit = false;
+    for (statements[0 .. statements.len - 1]) |stmt| {
+        const value = guardValue(tree, stmt, label);
+        if (null_exit and (assignment(tree, stmt) or tree.nodeTag(stmt) == .@"defer" or (value != null and !isNull(tree, value.?)))) return true;
+        if (value) |operand| if (isNull(tree, operand)) {
+            // A final switch joins its own prongs with the null.
+            if (guardStores(tree, stmt) and tree.fullSwitch(final) == null) return true;
+            null_exit = true;
+        };
+        if (sliceLeavesLoop(tree, stmt, label) or deferredProng(tree, stmt, label)) return true;
+    }
+    return false;
+}
+
+/// Whether a guard gives an optional record's payload, runs statements before
+/// its break, or leaves the final break to a call or a conditional.
+pub fn presentExit(tree: Ast, statements: []const Node) bool {
+    if (statements.len < 2) return false;
+    for (statements[0 .. statements.len - 1]) |stmt| {
+        if (tree.nodeTag(stmt) != .if_simple) return false;
+        const branch = tree.ifSimple(stmt);
+        if (branch.payload_token != null) return false;
+        const action = singleAction(tree, branch.ast.then_expr) orelse return true;
+        if (!isNull(tree, breakOperand(tree, action) orelse return false)) return true;
+    }
+    const final = breakOperand(tree, statements[statements.len - 1]) orelse return false;
+    var buf: [2]Node = undefined;
+    return !isNull(tree, final) and tree.fullStructInit(&buf, final) == null;
+}
+
+pub fn breakOperand(tree: Ast, node: Node) ?Node {
+    if (tree.nodeTag(node) != .@"break") return null;
+    return ungroup(tree, tree.nodeData(node).opt_token_and_opt_node[1].unwrap() orelse return null);
+}
+
+fn isNull(tree: Ast, node: Node) bool {
+    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "null");
+}
+
+fn labelBreak(tree: Ast, node: Node, label: []const u8) ?Node {
+    if (tree.nodeTag(node) != .@"break") return null;
+    const token, const operand = tree.nodeData(node).opt_token_and_opt_node;
+    if (!std.mem.eql(u8, tree.tokenSlice(token.unwrap() orelse return null), label)) return null;
+    return operand.unwrap();
+}
+
+// The operand an arm breaks to the label with, once its statements have run.
+fn armValue(tree: Ast, arm: Node, label: []const u8) ?Node {
+    var buf: [2]Node = undefined;
+    const statements = tree.blockStatements(&buf, arm) orelse return labelBreak(tree, arm, label);
+    return if (statements.len == 0) null else labelBreak(tree, statements[statements.len - 1], label);
+}
+
+fn guardValue(tree: Ast, stmt: Node, label: []const u8) ?Node {
+    if (tree.fullIf(stmt)) |branch| return if (branch.ast.else_expr == .none) armValue(tree, branch.ast.then_expr, label) else null;
+    if (tree.nodeTag(stmt) != .simple_var_decl) return null;
+    const init = tree.simpleVarDecl(stmt).ast.init_node.unwrap() orelse return null;
+    if (tree.nodeTag(init) != .@"orelse") return null;
+    return armValue(tree, tree.nodeData(init).node_and_node[1], label);
+}
+
+fn guardStores(tree: Ast, stmt: Node) bool {
+    const branch = tree.fullIf(stmt) orelse return false;
+    var buf: [2]Node = undefined;
+    const statements = tree.blockStatements(&buf, branch.ast.then_expr) orelse return false;
+    return statements.len > 1;
+}
+
+fn sliceLeavesLoop(tree: Ast, stmt: Node, label: []const u8) bool {
+    const body = if (tree.fullFor(stmt)) |loop| loop.ast.then_expr else if (tree.fullWhile(stmt)) |loop| loop.ast.then_expr else return false;
+    var buf: [2]Node = undefined;
+    for (tree.blockStatements(&buf, body) orelse &.{body}) |inner| {
+        const operand = guardValue(tree, inner, label) orelse labelBreak(tree, inner, label) orelse continue;
+        if (tree.fullSlice(operand) != null) return true;
+    }
+    return false;
+}
+
+fn deferredProng(tree: Ast, stmt: Node, label: []const u8) bool {
+    const sw = tree.fullSwitch(stmt) orelse return false;
+    for (sw.ast.cases) |case| {
+        const target = tree.fullSwitchCase(case).?.ast.target_expr;
+        if (armValue(tree, target, label) == null) continue;
+        var buf: [2]Node = undefined;
+        for (tree.blockStatements(&buf, target) orelse continue) |inner| if (tree.nodeTag(inner) == .@"defer") return true;
+    }
+    return false;
+}
+
 fn endsInLabel(tree: Ast, node: Node, label: []const u8) bool {
     var buf: [2]Node = undefined;
     const statements = tree.blockStatements(&buf, node) orelse return false;

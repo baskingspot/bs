@@ -832,6 +832,7 @@ const Snapshot = struct {
                         break :blk .{ .offset = field.offset, .target = decl.symbol, .target_offset = 0, .encoding = .callback64 };
                     },
                     .evaluated => |target| .{ .offset = field.offset, .target = target, .target_offset = 0, .encoding = .callback64 },
+                    .data => |target| .{ .offset = field.offset, .target = target.symbol, .target_offset = target.offset, .encoding = .abs64 },
                     .named => |child| .{ .offset = field.offset, .target = child.symbol.?, .target_offset = 0, .encoding = .abs64 },
                     .interior => |offset| blk: {
                         if (field.string_descriptor) {

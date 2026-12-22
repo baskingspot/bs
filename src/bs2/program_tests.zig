@@ -934,6 +934,18 @@ test "generated switch values carry outer writes to the rest of the loop" {
     try regression(.carried, 127);
 }
 
+test "generated loop tests keep the writes of an if arm or a catch" {
+    // One mask per shape, alternating the condition and the width.
+    try regression(.tested, 0);
+    try regression(.tested, 5);
+    try regression(.tested, 10);
+    try regression(.tested, 15);
+    try regression(.tested, 16);
+    try regression(.tested, 21);
+    try regression(.tested, 25);
+    try regression(.tested, 29);
+}
+
 test "generated conditions carry writes through a prong that leaves the loop" {
     try regression(.leaving, 4);
     try regression(.leaving, 8);
@@ -1690,6 +1702,12 @@ test "generated optional record defaults preserve updates and reset through a po
     try regression(.accumulator, 63);
 }
 
+test "an optional pointer to a local record can be written through a generic result" {
+    try regression(.zon_pointer, 1);
+    try regression(.zon_pointer, 3);
+    try regression(.zon_pointer, 30);
+}
+
 test "a fallback break in a loop fills the record before running defers" {
     try regression(.fallback, 32);
     try regression(.fallback, 33);
@@ -1774,4 +1792,88 @@ test "named error edits invalidate the alias reader and enforce its declared set
     try std.testing.expect(s.committed.?.reused != 0);
     try std.testing.expectError(error.TypeMismatch, s.begin("const Long = error.Other;\n" ++ body, "start"));
     try tests.checkSource(&s, "const Long = error.Bad;\n" ++ body, "start", 9);
+}
+
+test "generated mutable global records keep the address of the original global" {
+    try regression(.anchored, 3);
+}
+
+test "generated returned blocks join null with a value, a call or a literal" {
+    try regression(.nullable, 0);
+    try regression(.nullable, 41);
+    try regression(.nullable, 48);
+    try regression(.nullable, 111);
+}
+
+test "generated optional blocks initialize a record or slice from each exit" {
+    try regression(.nullable, 29);
+    try regression(.nullable, 86);
+    try regression(.nullable, 158);
+    try regression(.nullable, 229);
+}
+
+test "generated labels join a record's address with an optional pointer" {
+    try regression(.address, 2);
+    try regression(.address, 34);
+    try regression(.address, 38);
+}
+
+test "a call that folds to null joins the exits of a block with a defer" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const U = union(enum) { a: u32, b };
+        \\var gate: u8 = 0;
+        \\fn maybe(n: u32) ?u32 { return if (n == 3) null else n + 7; }
+        \\fn either(n: u32) ?U { return if (n == 3) null else .{ .a = n + 9 }; }
+        \\fn number(n: u32) ?u32 {
+        \\    var r: ?u32 = blk: {
+        \\        defer gate += 1;
+        \\        if (n == 2) break :blk null;
+        \\        if (n == 1) break :blk maybe(3);
+        \\        break :blk n + 7;
+        \\    };
+        \\    if (n == 4) r = null;
+        \\    return r;
+        \\}
+        \\fn variant(n: u32) ?U {
+        \\    const r: ?U = blk: {
+        \\        defer gate += 1;
+        \\        if (n == 2) break :blk null;
+        \\        if (n == 1) break :blk either(3);
+        \\        break :blk either(n);
+        \\    };
+        \\    return r;
+        \\}
+        \\pub fn main() u8 {
+        \\    gate = 0;
+        \\    if (number(2) != null or number(1) != null or number(4) != null) return 1;
+        \\    if (variant(1) != null or variant(2) != null or variant(3) != null) return 2;
+        \\    const v = variant(5) orelse return 3;
+        \\    if (gate != 7) return 4;
+        \\    return switch (v) { .a => |x| @intCast(x + number(14).? + gate - 1), .b => 5 };
+        \\}
+    }}, 42);
+}
+
+test "a store inside one arm of an optional record's last break stays in that arm" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const R = struct { x: u32, y: u64 };
+        \\fn make(n: u32) R { return .{ .x = n, .y = n + 5 }; }
+        \\fn pick(n: u32, out: *u32) ?R {
+        \\    var k: u32 = 10;
+        \\    const r: ?R = blk: {
+        \\        if (n == 0) break :blk null;
+        \\        break :blk if (n > 2) inner: { k += n; break :inner make(k); } else .{ .x = k, .y = 6 };
+        \\    };
+        \\    out.* = k;
+        \\    return r;
+        \\}
+        \\pub fn main() u8 {
+        \\    var a: u32 = 0; var b: u32 = 0; var c: u32 = 0;
+        \\    const x = pick(1, &a).?; const y = pick(4, &b).?;
+        \\    if (pick(0, &c) != null) return 1;
+        \\    if (a != 10 or b != 14 or c != 10) return 2;
+        \\    if (x.x != 10 or y.x != 14) return 3;
+        \\    return 42;
+        \\}
+    }}, 42);
 }

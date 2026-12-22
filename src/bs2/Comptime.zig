@@ -736,7 +736,8 @@ pub const RecordOutput = struct {
                 try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining, rows_base);
                 continue;
             }
-            if (ty == .record_slice) ty = try parent.fieldValueType(record, ty, .access);
+            // Freeze an address as a relocation. Its raw bits mean nothing here.
+            if (ty == .record_slice or ty == .record_many) ty = try parent.fieldValueType(record, ty, .access);
             if (rows_base) |offset| if (ty == .record_pointer and !ty.record_pointer.writable and ty.record_pointer.array_len == null) {
                 const ptr = try mem.load(address + base, 8);
                 if (ptr == 0 and ty.record_pointer.optional) continue;
@@ -824,7 +825,8 @@ pub const RecordOutput = struct {
                     continue;
                 }
                 // Only a present layout-only pointer needs a seal for its pointee type.
-                if (field.ty == .layout_only and !(ty == .record_pointer and ty.record_pointer.optional and ptr == 0)) return error.UnsupportedBody;
+                // A C pointer field's declaration already gave that type.
+                if (field.ty == .layout_only and !(ty == .many and ty.many.passing.isC()) and !(ty == .record_pointer and (ty.record_pointer.target != null or (ty.record_pointer.optional and ptr == 0)))) return error.UnsupportedBody;
                 // An inline constructor can forward a nested block's sealed
                 // table. Preserve its offsets together, never the graph address.
                 const table_ptr = graph.tableAddress(ptr);
@@ -2453,7 +2455,7 @@ const Graph = struct {
         for (slots) |*slot| switch (slot.target) {
             .callback => |i| slot.target = .{ .evaluated = entry.queries[i].decl.symbol },
             .evaluated => {},
-            .interior, .named => return error.UnsupportedBody,
+            .interior, .named, .data => return error.UnsupportedBody,
         };
         table.slots = slots;
         return binding;
@@ -2527,12 +2529,14 @@ const Graph = struct {
                 slot.target = .{ .named = copy };
             } else if (slot.target == .evaluated) {
                 slot.target.evaluated = try parent.symbols.dupe(u8, slot.target.evaluated);
+            } else if (slot.target == .data) {
+                slot.target.data.symbol = try parent.symbols.dupe(u8, slot.target.data.symbol);
             };
             binding.* = parent.inlineData(.{ .literal_aggregate = .{
                 .bytes = try parent.arena.dupe(u8, table.bytes),
                 .alignment = table.alignment,
                 .slots = slots,
-                .symbol = if (table.symbol) |name| try parent.symbols.dupe(u8, name) else null,
+                .symbol = if (table.symbol orelse if (source.dependency.target != null) source.decl.symbol else null) |name| try parent.symbols.dupe(u8, name) else null,
             } });
             binding.named_record = source.named_record;
             return binding;
@@ -2852,6 +2856,9 @@ const Graph = struct {
                         // Relocations and sealed snapshots have their own owners.
                         if ((literal.symbol != null or null_slot or g.file_initializer != null) and literal.slots.len == 0 and binding.dependency.target == null and binding.sealed_array == null)
                             try g.constants.put(a, ptr, &sema.bindings.items[cursor]);
+                        // A pointer to a named scalar record keeps its symbol when it escapes.
+                        if (binding.dependency.target != null and decl.decl.kind == .@"const" and literal.slots.len == 0 and binding.sealed_array == null and binding.frozen_record == null)
+                            try g.constants.put(a, ptr, &sema.bindings.items[cursor]);
                         if (binding.sealed_array) |index| try g.seals.types.put(a, ptr, index);
                         for (literal.slots) |slot| {
                             if (slot.target == .named and binding.named_record != null) {
@@ -2940,6 +2947,9 @@ const Graph = struct {
                             break :init image;
                         } else try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
                         const base = try g.mem.input(input.bytes, input.alignment);
+                        // A pointer to a named scalar array keeps its symbol when it escapes.
+                        if (binding.dependency.target != null and decl.decl.kind == .@"const" and array.elem == .scalar and input.pointers.len == 0 and array.len() != 0)
+                            try g.constants.put(a, base, &sema.bindings.items[cursor]);
                         if (g.outputs.static_slices and binding.dependency.target != null and decl.decl.kind == .@"const" and
                             array.elem.same(.byte) and array.sentinel == null and input.bytes.len == array.len() and input.pointers.len == 0)
                         {

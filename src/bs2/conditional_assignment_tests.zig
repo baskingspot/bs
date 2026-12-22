@@ -5311,3 +5311,291 @@ test "an else-if chain initializes a record only in its live arms" {
         if (tests.native) try tests.execute(image, .{ .exited = 246 });
     }
 }
+
+test "a fallback inside a conditional arm keeps the arm's stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn half(n: u32) ?u32 { return if (n % 2 == 0) n / 2 else null; }
+        \\fn f(p: ?u32, dd: bool, r: u32) u32 {
+        \\    var did = dd;
+        \\    const v = if (p) |c| c else blk: {
+        \\        did = true;
+        \\        break :blk half(r);
+        \\    } orelse return if (did) 90 else 80;
+        \\    return v + @as(u32, if (did) 10 else 0);
+        \\}
+        \\fn g(p: ?u32, r: u32) u32 {
+        \\    var n: u32 = 0;
+        \\    const v = if (p) |c| c else (blk: {
+        \\        n += 5;
+        \\        break :blk half(r);
+        \\    }) orelse 3;
+        \\    return v * 100 + n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(3, false, 1) != 3) return 1;
+        \\    if (f(3, true, 1) != 13) return 2;
+        \\    if (f(null, false, 8) != 14) return 3;
+        \\    if (f(null, false, 7) != 90) return 4;
+        \\    if (g(2, 1) != 200) return 5;
+        \\    if (g(null, 8) != 405) return 6;
+        \\    if (g(null, 7) != 305) return 7;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a nested conditional arm keeps its stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f(a: bool, b: bool, x: u32) u32 {
+        \\    var n: u32 = 0;
+        \\    const v = if (a) x else if (b) blk: {
+        \\        n += 5;
+        \\        break :blk x + 1;
+        \\    } else 7;
+        \\    return v * 100 + n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(true, true, 3) != 300) return 1;
+        \\    if (f(false, true, 3) != 405) return 2;
+        \\    if (f(false, false, 3) != 700) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a conditional joins a slice with a labeled block that stores and breaks null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const It = struct { n: u32, fn root(_: *It) ?[]const u8 { return "root"; } };
+        \\fn f(p: ?[]const u8, dd: bool) ?usize {
+        \\    var did = dd;
+        \\    var it: It = .{ .n = 1 };
+        \\    const dir = if (p) |c| c else blk: {
+        \\        if (did) break :blk null;
+        \\        did = true;
+        \\        break :blk it.root();
+        \\    } orelse return if (did) 7 else 8;
+        \\    return dir.len + @as(usize, if (did) 10 else 0);
+        \\}
+        \\export fn start() u8 {
+        \\    if (f("ab", false).? != 2) return 1;
+        \\    if (f("ab", true).? != 12) return 2;
+        \\    if (f(null, false).? != 14) return 3;
+        \\    if (f(null, true).? != 7) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+test "a store in a breaking fallback's operand reaches the next iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn half(n: u32) ?u32 { return if (n % 2 == 0) n / 2 else null; }
+        \\fn go(k: u32) u32 {
+        \\    var n: u32 = 0;
+        \\    var did = false;
+        \\    while (n < 6) {
+        \\        n += 1;
+        \\        const v = blk: {
+        \\            if (did) break :blk null;
+        \\            did = true;
+        \\            break :blk half(k);
+        \\        } orelse break;
+        \\        n += v;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return @intCast(go(4) + 38); }
+    , "start", 42);
+}
+
+test "a loop replaces an optional record that holds pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Decl = struct { kind: union(enum) { node: u32, other: u32 }, handle: *const u32 };
+        \\const Opt = struct { nh: struct { node: u32, handle: *const u32 }, extra: ?u32 };
+        \\fn look(n: u32, h: *const u32) error{E}!?Decl {
+        \\    if (n == 99) return error.E;
+        \\    if (n > 20) return null;
+        \\    if (n == 7) return .{ .kind = .{ .other = 7 }, .handle = h };
+        \\    return .{ .kind = .{ .node = n + 1 }, .handle = h };
+        \\}
+        \\fn seen(n: u32) error{E}!struct { found: bool } { return .{ .found = n == 15 }; }
+        \\fn follow(first: u32, h: *const u32) error{E}!?Decl {
+        \\    var current: Opt = .{ .nh = .{ .node = first, .handle = h }, .extra = null };
+        \\    var result: ?Decl = null;
+        \\    while (true) {
+        \\        const node = current.nh.node;
+        \\        const handle = current.nh.handle;
+        \\        const resolved: Decl = switch (node % 5) {
+        \\            0 => blk: {
+        \\                const t = if (node == 10) null else node;
+        \\                const n = t orelse break :blk null;
+        \\                if (current.extra) |e| {
+        \\                    break :blk try look(e, handle);
+        \\                }
+        \\                break :blk try look(n, handle);
+        \\            },
+        \\            1 => blk: {
+        \\                const r = (try look(node, handle)) orelse break :blk null;
+        \\                if (r.kind == .other) break :blk null;
+        \\                break :blk try look(r.kind.node, handle);
+        \\            },
+        \\            2 => {
+        \\                if (node == 12) return result;
+        \\                const g = try seen(node);
+        \\                if (g.found) return null;
+        \\                current.nh.node = node + 1;
+        \\                continue;
+        \\            },
+        \\            else => null,
+        \\        } orelse return result;
+        \\        const rn = switch (resolved.kind) {
+        \\            .node => |rn| rn,
+        \\            else => return resolved,
+        \\        };
+        \\        const g = try seen(rn);
+        \\        if (g.found) return null;
+        \\        current = .{ .nh = .{ .node = rn, .handle = resolved.handle }, .extra = null };
+        \\        result = resolved;
+        \\    }
+        \\}
+        \\fn num(n: u32, h: *const u32) u32 {
+        \\    const d = (follow(n, h) catch return 1000) orelse return 0;
+        \\    return switch (d.kind) { .node => |x| x, .other => |x| x * 10 };
+        \\}
+        \\export fn start() u8 {
+        \\    const h: u32 = 1;
+        \\    if (num(12, &h) != 0) return 4;
+        \\    if (num(20, &h) != 21) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a captured slice peers with a labeled block that can end the loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Comp = struct { path: []const u8, name: []const u8 };
+        \\const It = struct { n: u32, fn prev(i: *It) ?Comp { if (i.n == 0) return null; i.n -= 1; return .{ .path = "abc"[0..i.n], .name = "x" }; }
+        \\    fn root(_: *It) ?[]const u8 { return "root"; } };
+        \\fn ok(s: []const u8) error{E}!bool { return s.len != 1; }
+        \\fn go() error{E}!usize {
+        \\    var it: It = .{ .n = 3 };
+        \\    var did = false;
+        \\    var total: usize = 0;
+        \\    while (true) {
+        \\        const dir = if (it.prev()) |comp| comp.path else blk: {
+        \\            if (did) break :blk null;
+        \\            did = true;
+        \\            break :blk it.root();
+        \\        } orelse break;
+        \\        if (!try ok(dir)) continue;
+        \\        total = total * 10 + dir.len;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    return if ((go() catch return 1) == 204) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
+test "a value block breaks a slice out of its loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn find(s: []const u8) []const u8 {
+        \\    const rest = found: {
+        \\        const line = s[1..];
+        \\        for (line, 0..) |c, i| {
+        \\            if (c != ' ') break :found line[0..i];
+        \\        }
+        \\        break :found line;
+        \\    };
+        \\    return rest;
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(find("x   ab").len * 10 + find("x      ").len * 2);
+        \\}
+    , "start", 42);
+}
+
+test "a switch prong breaks a value past its own defer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var open: u32 = 0;
+        \\var trail: u32 = 0;
+        \\fn load(n: u32) error{Bad}!u64 {
+        \\    trail = trail * 10 + open;
+        \\    return if (n == 1) error.Bad else n + open;
+        \\}
+        \\fn go(k: enum { file, stop, other }, n: u32) error{ Bad, Stop }!u64 {
+        \\    const conf = conf: {
+        \\        switch (k) {
+        \\            .file => {
+        \\                open += 1;
+        \\                defer open -= 1;
+        \\                break :conf try load(n);
+        \\            },
+        \\            .stop => return error.Stop,
+        \\            .other => {},
+        \\        }
+        \\        break :conf try load(7);
+        \\    };
+        \\    return conf + open;
+        \\}
+        \\export fn start() u8 {
+        \\    if (go(.file, 1)) |_| return 1 else |_| {}
+        \\    if (go(.stop, 5)) |_| return 2 else |_| {}
+        \\    const a = go(.file, 9) catch return 3;
+        \\    const b = go(.other, 9) catch return 4;
+        \\    if (trail != 110 or open != 0) return 5;
+        \\    return @intCast(a + b + 25);
+        \\}
+    , "start", 42);
+}
+
+test "a returned block breaks a typed optional after a store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var gate: u32 = 0;
+        \\fn opt(n: u32) ?u32 {
+        \\    gate = gate * 2 + 1;
+        \\    return if (n == 3) null else n;
+        \\}
+        \\fn big(n: u32) ?u64 {
+        \\    return if (n == 3) null else @as(u64, n) << 33;
+        \\}
+        \\fn pick(n: u32) ?u32 {
+        \\    return out: {
+        \\        const v: ?u32 = opt(n);
+        \\        gate += 4;
+        \\        break :out v;
+        \\    };
+        \\}
+        \\fn wide(n: u32) ?u64 {
+        \\    return out: {
+        \\        const v: ?u64 = big(n);
+        \\        gate += 1;
+        \\        break :out v;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pick(4) orelse return 1;
+        \\    if (pick(3) != null or wide(3) != null) return 2;
+        \\    const b = wide(5) orelse return 3;
+        \\    if (b != 5 << 33) return 4;
+        \\    return @intCast(a * 7 + gate - 3);
+        \\}
+    , "start", 42);
+}

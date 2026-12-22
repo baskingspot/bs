@@ -263,6 +263,11 @@ pub fn exitArm(zir: Zir, block: Zir.UnwrappedSwitchBlock, target: Inst.Index) ?[
     return findExit(zir, block, target, null);
 }
 
+/// Whether an arm's value is the null literal.
+pub fn hasNullArm(zir: Zir, block: Zir.UnwrappedSwitchBlock, target: Inst.Index) bool {
+    return findExit(zir, block, target, .null_value) != null;
+}
+
 /// In `break :outer switch (...) { ... => arm: { ... } }`, a guarded
 /// break to outer can join the arm's result only if both breaks pass
 /// their operand on unchanged. Even an intervening cast may trap.
@@ -1215,7 +1220,13 @@ const Reader = struct {
 
     fn exitsWith(r: Reader, body: []const Inst.Index, operand: ?Inst.Ref) bool {
         const exit = armEnd(r.zir, r.target, body);
-        return exit == .live and (operand == null or exit.live == operand.?);
+        if (exit != .live) return false;
+        const wanted = operand orelse return true;
+        if (exit.live == wanted) return true;
+        // A result type wraps each arm's null in its own coercion.
+        const i = exit.live.toIndex() orelse return false;
+        if (wanted != .null_value or r.zir.instructions.items(.tag)[@backingInt(i)] != .as_node) return false;
+        return r.zir.extraData(Inst.As, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data.operand == wanted;
     }
 
     fn result(r: Reader, body: []const Inst.Index, tag: Inst.Tag) !Inst.Ref {
@@ -1715,7 +1726,7 @@ const Reader = struct {
             const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
             source = cast.operand;
             if (source.toIndex()) |operand| switch (r.zir.instructions.items(.tag)[@backingInt(operand)]) {
-                .field_ptr, .alloc_mut, .decl_ref => destination = cast.dest_type,
+                .decl_ref, .elem_ptr_node, .field_ptr, .alloc, .alloc_mut => destination = cast.dest_type,
                 else => {},
             };
         }
@@ -2063,7 +2074,7 @@ const Reader = struct {
                         const cast = r.zir.extraData(Inst.As, query.data.pl_node.payload_index).data;
                         if (cast.dest_type != i.toRef() and (cast.operand != i.toRef() or body[consumer].toRef() != value)) return error.UnsupportedExpression;
                     },
-                    .size_of, .bit_size_of, .align_of, .type_info => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
+                    .size_of, .bit_size_of, .align_of, .type_info, .from_backing_int_arg_ty => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
                     .bitcast, .int_cast, .truncate => if (r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression,
                     .reify_int, .vector_type => {
                         const bin = r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data;

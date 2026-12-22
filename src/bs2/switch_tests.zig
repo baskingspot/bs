@@ -14166,3 +14166,35 @@ test "a union prong tries a call beside an error literal" {
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 43 });
 }
+
+test "a switch arm converts an integer to an enum for a nested switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { a, b, c, d, none, _ };
+        \\const Simple = enum(u32) { x, y, z, only };
+        \\const Tag = enum { simple, ty, int, func };
+        \\fn typeOf(tag: Tag, data: u32) Index {
+        \\    return switch (tag) {
+        \\        .simple => switch (@as(Simple, @fromBackingInt(data))) {
+        \\            .x => .a,
+        \\            .y => .b,
+        \\            .z => .c,
+        \\            .only => unreachable,
+        \\        },
+        \\        .ty => .d,
+        \\        .int => @fromBackingInt(data),
+        \\        .func => .none,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 0;
+        \\    n += @backingInt(typeOf(.simple, 2)) * 10;
+        \\    n += @backingInt(typeOf(.simple, 1));
+        \\    n += @backingInt(typeOf(.ty, 1));
+        \\    n += @backingInt(typeOf(.int, 14));
+        \\    n += @backingInt(typeOf(.func, 1));
+        \\    return @intCast(n);
+        \\}
+    , "start", 42);
+}

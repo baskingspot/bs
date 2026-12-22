@@ -130,6 +130,11 @@ pub fn payloadType(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index)
     return result(zir, owner, body, .payload);
 }
 
+fn isThis(zir: *const Zir, ref: Inst.Ref) bool {
+    const i = ref.toIndex() orelse return false;
+    return zir.instructions.items(.tag)[@backingInt(i)] == .extended and zir.instructions.items(.data)[@backingInt(i)].extended.opcode == .this;
+}
+
 // Never skip a call, effect or branch to reach a simple result.
 fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime kind: enum { type, payload, value }) !Inst.Ref {
     const unsupported = if (kind == .value) error.UnsupportedUnionValue else error.UnsupportedUnionType;
@@ -146,7 +151,9 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
             else => return unsupported,
         },
         .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .int_type, .ptr_type, .array_type, .error_set_decl => if (kind == .value) return unsupported,
-        .import, .ref => if (kind != .payload) return unsupported,
+        .import => if (kind != .payload) return unsupported,
+        // `union(@This().Tag)` names a tag declared in the union itself.
+        .ref => if (kind == .value or (kind == .type and !isThis(zir, zir.instructions.items(.data)[@backingInt(i)].un_tok.operand))) return unsupported,
         .vector_type, .optional_type, .error_union_type => if (kind != .payload) return unsupported,
         .decl_literal, .reify_int, .str => if (kind != .payload) return unsupported,
         .call, .field_call, .field_type_ref => if (kind != .payload or br.operand != i.toRef()) return unsupported,

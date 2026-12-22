@@ -176,6 +176,7 @@ fn walkCondition(w: *LoopWrites, input: *const Input, updates: Body, body: []con
             stores = stores or nested.stores;
             breaks = breaks or nested.breaks;
         },
+        .@"try", .try_ptr => w.has_return = true,
         .block, .switch_block, .switch_block_ref, .switch_block_err_union => {
             var inner = updates;
             inner.ends_break = false;
@@ -388,6 +389,10 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 arms.enclosing_block = inst;
                 arms.parts = .{ p.blockBody(inst), &.{} };
             } else if (iteration.fallbackTag(p.tree, node) == .@"break") {
+                // The operand can store before its fallback leaves the loop.
+                const operand = p.blockBody(inst);
+                arms.parts = .{ operand[0 .. operand.len - 1], &.{} };
+                if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
                 const fallback = (try p.conditional(inst)).no;
                 const exit = fallback[fallback.len - 1];
                 if (p.tag(exit) == .@"break") {

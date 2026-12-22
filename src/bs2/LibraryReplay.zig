@@ -364,6 +364,8 @@ const Writer = struct {
                     try w.put(SlotKind.callback);
                     try w.put(w.callback_indices.get(symbol) orelse return error.UnsupportedTable);
                 },
+                // A mutable global belongs to its own unit, not to this record.
+                .data => return error.UnsupportedTable,
                 .named => |named| {
                     if (child) return error.UnsupportedTable;
                     try w.put(SlotKind.named);

@@ -16226,3 +16226,188 @@ test "labeled breaks at any depth supply one optional slice" {
         \\export fn start() u8 { return if (run(3, &.{})) |s| @intCast(s.len) else 1; }
     , "start"));
 }
+
+test "a typed const copies an unwrapped record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const full = struct {
+        \\    const Case = struct { inl: ?u32, ast: Comp, const Comp = struct { values: []const u32, arrow: u32, target: u32 }; };
+        \\};
+        \\const T = struct {
+        \\    d: []const u32,
+        \\    fn one(t: T, n: u32, buf: *[1]u32) full.Case { buf[0] = t.d[n]; return .{ .inl = null, .ast = .{ .values = buf, .arrow = n, .target = 1 } }; }
+        \\    fn case(t: *const T, n: u32) ?full.Case {
+        \\        return switch (t.d[n]) {
+        \\            0 => null,
+        \\            1 => .{ .inl = 3, .ast = .{ .values = t.d, .arrow = n, .target = 2 } },
+        \\            else => .{ .inl = null, .ast = .{ .values = t.d[0..n], .arrow = n, .target = 5 } },
+        \\        };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const t: T = .{ .d = &.{ 1, 7, 9 } };
+        \\    return @intCast(go(&t, &.{ 0, 1, 2 }) + 42 - 17 - 3 - 2 - 1 - 5 - 1 - 8 - 5 - 2);
+        \\}
+        \\fn go(t: *const T, cs: []const u32) u32 {
+        \\    const sc: full.Case = t.case(cs[0]).?;
+        \\    return sc.ast.target + sc.inl.? + 40 - 1 + hold(t);
+        \\}
+        \\fn hold(t: *const T) u32 {
+        \\    var o = t.case(2);
+        \\    const c: full.Case = o.?;
+        \\    o.?.ast.target = 90;
+        \\    return if (c.ast.target == 5) 0 else 7;
+        \\}
+    , "start", 42);
+}
+
+test "a loop binds a typed record from an unwrapped call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const full = struct {
+        \\    const Case = struct { inl: ?u32, ast: Comp, const Comp = struct { values: []const u32, arrow: u32, target: u32 }; };
+        \\};
+        \\const T = struct {
+        \\    d: []const u32,
+        \\    fn one(t: T, n: u32, buf: *[1]u32) full.Case { buf[0] = t.d[n]; return .{ .inl = null, .ast = .{ .values = buf, .arrow = n, .target = 1 } }; }
+        \\    fn case(t: *const T, n: u32) ?full.Case {
+        \\        return switch (t.d[n]) {
+        \\            0 => null,
+        \\            1 => .{ .inl = 3, .ast = .{ .values = t.d, .arrow = n, .target = 2 } },
+        \\            else => .{ .inl = null, .ast = .{ .values = t.d[0..n], .arrow = n, .target = 5 } },
+        \\        };
+        \\    }
+        \\};
+        \\fn go(t: *const T, cs: []const u32) u32 {
+        \\    var sum: u32 = 0;
+        \\    for (cs, 0..) |c, i| {
+        \\        const sc: full.Case = t.case(c).?;
+        \\        for (sc.ast.values) |v| sum += v;
+        \\        if (sc.inl) |x| sum += x;
+        \\        sum += sc.ast.target + @as(u32, @intCast(i));
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+        \\    const t: T = .{ .d = &.{ 1, 7, 9 } };
+        \\    return @intCast(go(&t, &.{ 0, 1, 2 }) + 42 - 17 - 3 - 2 - 1 - 5 - 1 - 8 - 5 - 2);
+        \\}
+    , "start", 42);
+}
+
+test "a labeled block joins null with an optional call and an integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var gate: u32 = 0;
+        \\fn opt(n: u32) ?u32 { return if (n == 3) null else n; }
+        \\fn u(n: u32) ?u32 {
+        \\    return pick: {
+        \\        const v: ?u32 = blk: { if (n == 0) break :blk null; if (n == 1) { gate += 1; break :blk n + 6; } gate += 2; break :blk opt(n); };
+        \\        gate += 1;
+        \\        break :pick v;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var bad: u32 = 0;
+        \\    if (u(0) != null) bad += 1;
+        \\    if (u(1).? != 7) bad += 1;
+        \\    if (u(3) != null) bad += 1;
+        \\    if (u(4).? != 4) bad += 1;
+        \\    if (gate != 9) return @intCast(100 + gate);
+        \\    return @intCast(42 + bad);
+        \\}
+    , "start", 42);
+}
+
+test "a labeled block joins null with wide integer and bool breaks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var gate: u32 = 0;
+        \\fn wide(n: u32) ?u64 {
+        \\    const v = blk: { if (n == 0) { gate += 1; break :blk null; } if (n == 1) { gate += 1; break :blk @as(u64, n) << 40; } break :blk @as(?u64, if (n == 2) null else n); };
+        \\    return v;
+        \\}
+        \\fn b(n: u32) ?bool {
+        \\    const v = blk: { if (n == 0) { gate += 1; break :blk null; } gate += 1; break :blk n == 1; };
+        \\    return v;
+        \\}
+        \\export fn start() u8 {
+        \\    var bad: u32 = 0;
+        \\    if (wide(0) != null or wide(2) != null) bad += 1;
+        \\    if (wide(1).? != 1 << 40 or wide(5).? != 5) bad += 1;
+        \\    if (b(0) != null or !b(1).? or b(2).?) bad += 1;
+        \\    if (gate != 5) return @intCast(100 + gate);
+        \\    return @intCast(42 + bad);
+        \\}
+    , "start", 42);
+}
+
+test "a labeled block joins null with enum breaks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b, c };
+        \\var gate: u32 = 0;
+        \\fn e(n: u32) ?E {
+        \\    const v = blk: { if (n == 0) { gate += 1; break :blk null; } if (n == 1) { gate += 1; break :blk E.b; } break :blk @as(?E, if (n == 2) null else .c); };
+        \\    return v;
+        \\}
+        \\export fn start() u8 {
+        \\    var bad: u32 = 0;
+        \\    if (e(0) != null or e(2) != null) bad += 1;
+        \\    if (e(1).? != .b or e(3).? != .c) bad += 1;
+        \\    if (gate != 2) return @intCast(100 + gate);
+        \\    return @intCast(42 + bad);
+        \\}
+    , "start", 42);
+}
+
+test "a labeled block joins null with pointer and slice breaks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u32, y: u64 };
+        \\var gate: u32 = 0;
+        \\fn ptr(n: u32, r: *const R) ?*const R {
+        \\    const v = blk: { if (n == 0) { gate += 1; break :blk null; } if (n == 1) { gate += 1; break :blk r; } gate += 1; break :blk @as(?*const R, if (n == 2) null else r); };
+        \\    return v;
+        \\}
+        \\fn sl(n: u32, s: []const u8) ?[]const u8 {
+        \\    const v = blk: { if (n == 0) { gate += 1; break :blk null; } if (n == 1) { gate += 1; break :blk s; } gate += 1; break :blk @as(?[]const u8, if (n == 2) null else s[1..]); };
+        \\    return v;
+        \\}
+        \\export fn start() u8 {
+        \\    var bad: u32 = 0;
+        \\    const r: R = .{ .x = 4, .y = 9 };
+        \\    if (ptr(0, &r) != null or ptr(2, &r) != null) bad += 1;
+        \\    if (ptr(1, &r).?.y != 9 or ptr(3, &r).?.x != 4) bad += 1;
+        \\    if (sl(0, "abc") != null or sl(2, "abc") != null) bad += 1;
+        \\    if (sl(1, "abc").?.len != 3 or sl(3, "abc").?.len != 2 or sl(1, "").?.len != 0) bad += 1;
+        \\    if (gate != 9) return @intCast(100 + gate);
+        \\    return @intCast(42 + bad);
+        \\}
+    , "start", 42);
+}
+
+test "an optional union initializer selects null or a variant at run time" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Doc = union(enum) { string: []const u8, markup: struct { kind: enum { md, plain }, value: []const u8 } };
+        \\const Item = struct { label: []const u8, doc: ?Doc };
+        \\fn mk(s: []const u8, md: bool) Item {
+        \\    const documentation: ?Doc = if (s.len > 0) .{ .markup = .{ .kind = if (md) .md else .plain, .value = s } } else null;
+        \\    const l: []const u8 = blk: { if (!md and s.len < 3) break :blk "z"; break :blk s; };
+        \\    return .{ .label = l, .doc = documentation };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = mk("abcd", true); const b = mk("", false); const c = mk("abcde", false);
+        \\    if (b.doc != null or b.label.len != 1 or a.doc.?.markup.kind != .md or c.doc.?.markup.kind != .plain) return 1;
+        \\    return @intCast(a.doc.?.markup.value.len * 8 + c.doc.?.markup.value.len * 2);
+        \\}
+    , "start", 42);
+}

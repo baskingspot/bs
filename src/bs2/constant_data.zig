@@ -23,7 +23,7 @@ const Sema = @import("Sema.zig");
 pub const Table = struct {
     pub const Slot = struct {
         offset: u32,
-        target: union(enum) { callback: usize, evaluated: []const u8, interior: u32, named: *const Table },
+        target: union(enum) { callback: usize, evaluated: []const u8, interior: u32, named: *const Table, data: struct { symbol: []const u8, offset: u32 } },
         string_descriptor: bool = false,
     };
 
@@ -87,6 +87,7 @@ pub const Table = struct {
             const callbacks = try arena.alloc(Pointer, table.slots.len);
             for (callbacks, table.slots) |*ptr, entry| ptr.* = switch (entry.target) {
                 .evaluated => |symbol| .{ .offset = entry.offset, .target = symbol, .target_offset = 0, .encoding = .callback64 },
+                .data => |data| .{ .offset = entry.offset, .target = data.symbol, .target_offset = data.offset, .encoding = .abs64 },
                 .interior => |offset| .{ .offset = entry.offset, .target = target, .target_offset = offset, .encoding = .abs64 },
                 .named => |child| .{ .offset = entry.offset, .target = child.symbol.?, .target_offset = 0, .encoding = .abs64 },
                 .callback => return error.UnsupportedSignature,
@@ -170,7 +171,7 @@ pub const Cell = struct {
         const writable = switch (address.field.ty) {
             .record_pointer => |ptr| ptr.writable,
             .context, .optional_context => |access| access,
-            else => unreachable,
+            else => return error.UnsupportedSignature,
         };
         if (decl.decl.kind != .@"var" and (writable or decl.decl.kind != .@"const")) return error.TypeMismatch;
         const target = try p.global(decl.decl, if (binding == .sibling) cell.global.owner else null, null);
@@ -346,7 +347,7 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
         const writer = cell.sema orelse return error.UnsupportedSignature;
         const ptr = global.storage.pointer;
         try addresses.append(scratch, .{ .evaluated = try writer.globalTarget(cell.decl, global.ty, .{
-            .writable = ptr.passing.writableSingle(),
+            .passing = ptr.passing,
             .optional = ptr.optional,
             .alignment = ptr.alignment,
             .operand = global.operand,
@@ -391,7 +392,9 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
         try writer.evaluateRecord(scratch, bytes, record, operand.?, null);
     } else {
         const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
-        try writeRecord(scratch, p, &defaults.program, bytes, record, init, writer);
+        if (operand != null and try addressInit(writer, &defaults.program, record, init)) {
+            try writer.evaluateRecord(scratch, bytes, record, operand.?, null);
+        } else try writeRecord(scratch, p, &defaults.program, bytes, record, init, writer);
     }
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
@@ -518,6 +521,7 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
                 ptr.* = switch (slot.target) {
                     .interior => |offset| .{ .offset = slot.offset, .target = symbol, .target_offset = offset, .encoding = .abs64 },
                     .evaluated => |target| .{ .offset = slot.offset, .target = target, .target_offset = 0, .encoding = .callback64 },
+                    .data => |target| .{ .offset = slot.offset, .target = target.symbol, .target_offset = target.offset, .encoding = .abs64 },
                     else => return error.UnsupportedSignature,
                 };
             }
@@ -1457,8 +1461,13 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
                 missing += 1;
                 continue;
             };
-            // The zeroed row already holds a null default.
+            // The zeroed row already holds a null default, and an initializer
+            // replaces any other.
             if (body.len == 1 and try defaults.result(body) == .null_value) continue;
+            for (init) |item| {
+                if (std.mem.eql(u8, item.name, field.name)) break;
+            } else return error.UnsupportedSignature;
+            continue;
         }
         if (field.ty == .optional) {
             if (field.default_body) |body| {
@@ -1768,6 +1777,31 @@ fn writeOptional(p: *const Program, dest: []u8, payload: Program.Payload, ref: R
     if (payload == .integer and (ref == .bool_true or ref == .bool_false)) return error.TypeMismatch;
     try writePayload(p, bytes, payload.scalar(), ref);
     bytes[payload.scalar().layout().size] = 1;
+}
+
+// The evaluator checks a C pointer's pointee and finds the symbol it names.
+// A null or integer initializer needs neither. A single pointer needs it only
+// for a default, which names its pointee from the declaring namespace.
+fn addressInit(writer: GlobalWriter, defaults: *const Program, record: *const Program.Record, init: []const aggregate.InitField) !bool {
+    for (record.fields, 0..) |field, index| {
+        if (field.fixed) continue;
+        if (!try cPointerField(writer, record, index)) {
+            for (init) |item| {
+                if (std.mem.eql(u8, item.name, field.name)) break;
+            } else {
+                const body = field.default_body orelse continue;
+                const sema = writer.sema orelse continue;
+                if (defaults.directAddressBody(body, try defaults.result(body)) and try sema.singlePointerField(record, index)) return true;
+            }
+            continue;
+        }
+        const p, const value = for (init) |item| {
+            if (std.mem.eql(u8, item.name, field.name)) break .{ &writer.decl.file.program, item.operand };
+        } else .{ defaults, try defaults.result(field.default_body orelse continue) };
+        const i = value.toIndex() orelse continue;
+        if (p.tag(i) != .int) return true;
+    }
+    return false;
 }
 
 fn cPointerField(global: ?GlobalWriter, record: *const Program.Record, index: usize) !bool {

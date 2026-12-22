@@ -26915,3 +26915,207 @@ test "an aligned slice field is stored through a record pointer" {
         \\}
     , "start", 43);
 }
+
+test "a pointer global starts at another global and follows its edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const T = extern struct { size: usize, next: [*c]T = null };
+        \\const U = extern struct { size: usize };
+        \\var a: T = .{ .size = 20 };
+        \\var b: T = .{ .size = 19, .next = &a };
+        \\const fixed: T = .{ .size = 1 };
+        \\var other: U = .{ .size = 1 };
+        \\
+    ;
+    inline for (.{ .{ "*T", ".size", ".next" }, .{ "?*T", ".?.size", ".?.next" }, .{ "[*c]T", ".*.size", ".*.next" } }) |form| {
+        const ty, const size, const next = form;
+        const use =
+            "fn load(x: " ++ ty ++ ") usize { return x" ++ size ++ "; }\n" ++
+            "export fn start() u8 { p" ++ size ++ " += 1; const l = p; l" ++ size ++ " += 1;\n" ++
+            "    if (p" ++ next ++ " != null) return @intCast(load(p));\n    p = &b; return @intCast(p" ++ size ++ " + p" ++ next ++ ".*.size + 2); }";
+        try tests.checkSource(&s, head ++ "var p: " ++ ty ++ " = &b;\n" ++ use, "start", 21);
+        try tests.checkSource(&s, head ++ "var p: " ++ ty ++ " = &a;\n" ++ use, "start", 43);
+        try tests.checkSource(&s, head ++ "var p: " ++ ty ++ " = &b;\n" ++ use, "start", 21);
+        inline for (.{ "fixed", "other" }) |name|
+            if (s.compile(head ++ "var p: " ++ ty ++ " = &" ++ name ++ ";\n" ++ use, "start")) |image| {
+                testing.allocator.free(image);
+                return error.TestUnexpectedResult;
+            } else |_| {};
+    }
+    // The two initializers name each other. Only their types are needed to bind them.
+    try tests.checkSource(&s,
+        \\const T = extern struct { size: usize, elements: [*c][*c]T = null };
+        \\var self: T = .{ .size = 40, .elements = &link };
+        \\var link: [*c]T = &self;
+        \\var word: u32 = 1;
+        \\const fixed: [*c]u32 = &word;
+        \\export fn start() u8 {
+        \\    fixed.* += 1;
+        \\    fixed[0] += 1;
+        \\    self.elements.*.*.size += word;
+        \\    return @intCast(link.*.size);
+        \\}
+    , "start", 43);
+    // A cell of C pointers names only the record. A store completes it.
+    inline for (.{ "self.elements[0][0]", "self.elements.*[0]", "self.elements[0].*", "cells.*.*", "link.*.elements.*.*" }) |place| {
+        try tests.checkSource(&s,
+            \\const T = extern struct { pad: u32 = 9, size: u32, elements: [*c][*c]T = null };
+            \\var self: T = .{ .size = 40, .elements = &link };
+            \\var link: [*c]T = &self;
+            \\
+        ++ "export fn start() u8 { const cells = self.elements; _ = &cells; " ++ place ++ ".size += 1; " ++ place ++ ".size = " ++ place ++ ".size + 2;\n" ++
+            "    return @intCast(if (self.pad == 9) self.size else 1); }", "start", 43);
+    }
+}
+
+test "a constant record relocates the addresses its fields and defaults name" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const T = extern struct { size: usize };
+        \\const U = extern struct { size: usize };
+        \\var a: T = .{ .size = 20 };
+        \\var b: T = .{ .size = 40 };
+        \\const fixed: T = .{ .size = 1 };
+        \\var other: U = .{ .size = 1 };
+        \\const table = [2]u32{ 1, 3 };
+        \\const word: u32 = 2;
+        \\
+    ;
+    const tail =
+        \\fn total(r: *const R) usize { return r.c.*.size + r.o.?.size + r.w[0]; }
+        \\export fn start() u8 {
+        \\    const copy = k;
+        \\    if (k.c != m.c or copy.o != m.o or k.w != m.w) return 1;
+        \\    k.c.*.size += 1;
+        \\    k.o.?.size += 1;
+        \\    copy.c.*.size -= 1;
+        \\    m.o.?.size -= 1;
+        \\    if (total(&k) != total(&m) or total(&copy) != total(&m)) return 2;
+        \\    return @intCast(total(&k));
+        \\}
+    ;
+    inline for (.{ "const", "var" }) |storage| {
+        const records = storage ++ " m: R = .{};\nconst k: R = .{};\n";
+        const explicit = storage ++ " m: R = .{ .c = &a, .o = &a, .w = &word };\nconst k: R = .{ .c = &a, .o = &a, .w = &word };\n";
+        const ty = "const R = extern struct { c: [*c]T = &a, o: ?*T = &a, w: [*c]const u32 = &table };\n";
+        const nulls = "const R = extern struct { c: [*c]T = null, o: ?*T = null, w: [*c]const u32 = null };\n";
+        try tests.checkSource(&s, head ++ ty ++ records ++ tail, "start", 41);
+        try tests.checkSource(&s, head ++ nulls ++ explicit ++ tail, "start", 42);
+        // An explicit null replaces an address default.
+        try tests.checkSource(&s, head ++ ty ++ storage ++ " m: R = .{ .c = null, .o = null, .w = null };\n" ++
+            "export fn start() u8 { return if (m.c == null and m.o == null and m.w == null) 43 else 1; }", "start", 43);
+        inline for (.{ ".c = &fixed", ".c = &other", ".o = &fixed", ".o = &other" }) |bad|
+            try testing.expectError(error.TypeMismatch, s.compile(head ++ nulls ++ "const k: R = .{ " ++ bad ++ " };\n" ++
+                "export fn start() u8 { return @intCast(k.c.*.size + k.o.?.size); }", "start"));
+    }
+    // The pointee can be constant storage too, but only behind a const pointer.
+    const chain = "const R = extern struct { c: [*c]const T = null };\nconst k: R = .{ .c = &fixed };\n" ++
+        "fn load(r: *const R) usize { return r.c.*.size; }\nexport fn start() u8 { const l: R = .{ .c = &fixed }; return @intCast(load(&k) + load(&l) + k.c.*.size); }";
+    try tests.checkSource(&s, head ++ chain, "start", 3);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const R = extern struct { c: [*c]const U = null };\nconst k: R = .{ .c = &fixed };\n" ++
+        "export fn start() u8 { return @intCast(k.c.*.size); }", "start"));
+    // Only the default moves, so the constant must be frozen again.
+    const single = "const R = struct { n: u8 = 1, r: *T = &a };\nconst k: R = .{};\nexport fn start() u8 { return @intCast(k.r.size + k.n); }";
+    const moved = "const R = struct { n: u8 = 1, r: *T = &b };\nconst k: R = .{};\nexport fn start() u8 { return @intCast(k.r.size + k.n); }";
+    try tests.checkSource(&s, head ++ single, "start", 21);
+    try tests.checkSource(&s, head ++ moved, "start", 41);
+    try tests.checkSource(&s, head ++ single, "start", 21);
+}
+
+test "a constant record's null pointer does not unwrap" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const T = struct { size: usize };\nvar a: T = .{ .size = 43 };\nconst R = struct { r: ?*T = null };\n";
+    const tail = "export fn start() u8 { return @intCast(k.r.?.size); }";
+    try testing.expectError(error.ComptimeError, s.compile(head ++ "const k: R = .{};\n" ++ tail, "start"));
+    try testing.expectEqualStrings("unable to unwrap null", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ "const k: R = .{ .r = &a };\n" ++ tail, "start", 43);
+}
+
+test "a branch joins the addresses of globals at its result type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Kind = enum(u8) { a, b, none };
+        \\const T = struct { size: usize };
+        \\const U = struct { size: usize };
+        \\var a: T = .{ .size = 20 };
+        \\var b: T = .{ .size = 22 };
+        \\const fixed: T = .{ .size = 1 };
+        \\var other: U = .{ .size = 1 };
+        \\
+    ;
+    inline for (.{ .{ "*T", ".size", "&a" }, .{ "?*T", ".?.size", "null" }, .{ "[*c]T", ".*.size", "null" } }) |form| {
+        const ty, const size, const none = form;
+        const types = "const R = struct { p: " ++ ty ++ " };\nvar slot: " ++ ty ++ " = &a;\n" ++
+            "fn load(p: " ++ ty ++ ") usize { return p" ++ size ++ "; }\n";
+        const choice = "switch (k) { .a => &a, .b => &b, .none => " ++ none ++ " }";
+        try tests.checkSource(&s, head ++ types ++
+            "fn find(k: Kind) " ++ ty ++ " { return " ++ choice ++ "; }\n" ++
+            "export fn start() u8 {\n    var k: Kind = .b;\n    _ = &k;\n" ++
+            "    slot = " ++ choice ++ ";\n    const r: R = .{ .p = " ++ choice ++ " };\n" ++
+            "    slot" ++ size ++ " += 1;\n    find(k)" ++ size ++ " += 1;\n" ++
+            "    if (r.p != slot or load(" ++ choice ++ ") != 24) return 1;\n" ++
+            "    k = .a;\n    return @intCast(r.p" ++ size ++ " + load(find(k)) - 1);\n}", "start", 43);
+        inline for (.{ "fixed", "other" }) |bad| try testing.expectError(error.TypeMismatch, s.compile(head ++
+            "fn find(k: Kind) " ++ ty ++ " { return switch (k) { .a => &a, else => &" ++ bad ++ " }; }\n" ++
+            "export fn start() u8 { var k: Kind = .a; _ = &k; return @intCast(find(k)" ++ size ++ "); }", "start"));
+    }
+}
+
+test "a union argument keeps its value after its address is taken" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const D = union(enum) { node: u32, par: struct { i: u16, f: u32 }, tok: u32, lab: struct { t: u32, b: u32 },
+        \\    fn name(d: D, k: *const u32) u32 { return switch (d) { .node => |n| n + k.*, .par => |p| p.f, .tok => |t| t, .lab => |l| l.t }; }
+        \\};
+        \\const L = struct { items: []D, fn add(l: *L, buf: []D, d: D) error{Oom}!void { if (l.items.len == buf.len) return error.Oom; l.items = buf[0 .. l.items.len + 1]; l.items[l.items.len - 1] = d; } };
+        \\fn push(l: *L, buf: []D, k: *const u32, want: u32, d: D, lab: bool) error{Oom}!void {
+        \\    if ((d == .lab) != lab) return;
+        \\    if (d.name(k) != want) return;
+        \\    try l.add(buf, d);
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [4]D = undefined;
+        \\    var l: L = .{ .items = buf[0..0] };
+        \\    const k: u32 = 5;
+        \\    push(&l, &buf, &k, 9, .{ .node = 4 }, false) catch return 1;
+        \\    push(&l, &buf, &k, 9, .{ .tok = 9 }, false) catch return 1;
+        \\    push(&l, &buf, &k, 8, .{ .tok = 9 }, false) catch return 1;
+        \\    push(&l, &buf, &k, 7, .{ .lab = .{ .t = 7, .b = 8 } }, true) catch return 1;
+        \\    if (l.items.len != 3 or l.items[0].node != 4 or l.items[1].tok != 9) return 2;
+        \\    return @intCast(l.items[2].lab.b + 34);
+        \\}
+    , "start", 42);
+}
+
+test "a pointer to a union yields its array payload address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Opt = enum(u32) { none = 0xffffffff, _ };
+        \\const Kids = union { small: [4]Opt, other: struct { start: u32, end: u32 } };
+        \\const S = struct { a: u32, kids: Kids };
+        \\fn put(ss: []S, at: usize, v: Opt) bool {
+        \\    const k = &ss[at].kids;
+        \\    for (&k.small) |*scd| {
+        \\        if (scd.* == .none) {
+        \\            scd.* = v;
+        \\            return true;
+        \\        }
+        \\    }
+        \\    const small = k.small;
+        \\    k.* = .{ .other = .{ .start = @backingInt(small[0]), .end = @backingInt(small[3]) } };
+        \\    return false;
+        \\}
+        \\export fn start() u8 {
+        \\    var ss = [_]S{ .{ .a = 1, .kids = .{ .other = .{ .start = 1, .end = 2 } } }, .{ .a = 1, .kids = .{ .small = @splat(.none) } } };
+        \\    for (0..4) |i| if (!put(&ss, 1, @fromBackingInt(@intCast(i + 7)))) return 1;
+        \\    if (put(&ss, 1, @fromBackingInt(1))) return 2;
+        \\    return @intCast(ss[1].kids.other.start * 4 + ss[1].kids.other.end + 4);
+        \\}
+    , "start", 42);
+}

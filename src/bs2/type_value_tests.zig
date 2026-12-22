@@ -21461,3 +21461,400 @@ test "equality rejects a captured union it cannot tell from another instance" {
         \\export fn start() u8 { return read(void, "a"); }
     , "start"));
 }
+
+test "a reflected struct field points optionally at its own type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const W = struct {
+        \\    n: u32 = 0,
+        \\    fn write(w: *W, v: anytype) error{Full}!void {
+        \\        const T = @TypeOf(v);
+        \\        switch (@typeInfo(T)) {
+        \\            .int => w.n = w.n * 3 + v,
+        \\            .bool => w.n += @intFromBool(v),
+        \\            .@"union" => |u| {
+        \\                const Tag = u.tag_type.?;
+        \\                inline for (u.field_names) |name| if (v == @field(Tag, name)) try w.write(@field(v, name));
+        \\            },
+        \\            .@"struct" => |s| {
+        \\                if (@hasDecl(T, "stringify")) return v.stringify(w);
+        \\                inline for (s.field_names, s.field_types) |name, field_type| {
+        \\                    var emit = true;
+        \\                    if (@typeInfo(field_type) == .optional) {
+        \\                        if (@field(v, name) == null) emit = false;
+        \\                    }
+        \\                    if (emit) try w.write(@field(v, name));
+        \\                }
+        \\            },
+        \\            .optional => if (v) |x| {
+        \\                try w.write(x);
+        \\            },
+        \\            .pointer => |p| switch (p.size) {
+        \\                .one => return w.write(v.*),
+        \\                else => for (v) |x| {
+        \\                    try w.write(x);
+        \\                },
+        \\            },
+        \\            else => unreachable,
+        \\        }
+        \\    }
+        \\};
+        \\const Range = struct { a: u32, b: u32 };
+        \\const Sel = struct { range: Range, parent: ?*const Sel = null };
+        \\fn run() error{Full}!u32 {
+        \\    const outer: Sel = .{ .range = .{ .a = 1, .b = 2 } };
+        \\    const s: Sel = .{ .range = .{ .a = 3, .b = 0 }, .parent = &outer };
+        \\    var w: W = .{};
+        \\    try w.write(s);
+        \\    return @intCast(w.n - 44);
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(run() catch 1);
+        \\}
+    , "start", 42);
+}
+
+test "a reflected slice names an element beside the enclosing struct" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const W = struct {
+        \\    n: u32 = 0,
+        \\    fn write(w: *W, v: anytype) error{Full}!void {
+        \\        const T = @TypeOf(v);
+        \\        switch (@typeInfo(T)) {
+        \\            .int => w.n = w.n * 3 + v,
+        \\            .bool => w.n += @intFromBool(v),
+        \\            .@"union" => |u| {
+        \\                const Tag = u.tag_type.?;
+        \\                inline for (u.field_names) |name| if (v == @field(Tag, name)) try w.write(@field(v, name));
+        \\            },
+        \\            .@"struct" => |s| {
+        \\                if (@hasDecl(T, "stringify")) return v.stringify(w);
+        \\                inline for (s.field_names, s.field_types) |name, field_type| {
+        \\                    var emit = true;
+        \\                    if (@typeInfo(field_type) == .optional) {
+        \\                        if (@field(v, name) == null) emit = false;
+        \\                    }
+        \\                    if (emit) try w.write(@field(v, name));
+        \\                }
+        \\            },
+        \\            .optional => if (v) |x| {
+        \\                try w.write(x);
+        \\            },
+        \\            .pointer => |p| switch (p.size) {
+        \\                .one => return w.write(v.*),
+        \\                else => for (v) |x| {
+        \\                    try w.write(x);
+        \\                },
+        \\            },
+        \\            else => unreachable,
+        \\        }
+        \\    }
+        \\};
+        \\const mod = struct { const Partial = struct { a: u32, b: ?u32 = null }; const Whole = struct { a: u32 }; };
+        \\const Doc = struct {
+        \\    const Event = union(enum) { partial: mod.Partial, whole: mod.Whole };
+        \\    const Change = struct { n: u32, events: []const Event };
+        \\};
+        \\fn run() error{Full}!u32 {
+        \\    var es = [_]Doc.Event{ .{ .partial = .{ .a = 1, .b = 2 } }, .{ .whole = .{ .a = 4 } } };
+        \\    var w: W = .{};
+        \\    try w.write(Doc.Change{ .n = 1, .events = &es });
+        \\    return @intCast(w.n - 4);
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(run() catch 1);
+        \\}
+    , "start", 42);
+}
+
+test "a reflected optional field holds a type function result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const W = struct {
+        \\    n: u32 = 0,
+        \\    fn write(w: *W, v: anytype) error{Full}!void {
+        \\        const T = @TypeOf(v);
+        \\        switch (@typeInfo(T)) {
+        \\            .int => w.n = w.n * 3 + v,
+        \\            .bool => w.n += @intFromBool(v),
+        \\            .@"union" => |u| {
+        \\                const Tag = u.tag_type.?;
+        \\                inline for (u.field_names) |name| if (v == @field(Tag, name)) try w.write(@field(v, name));
+        \\            },
+        \\            .@"struct" => |s| {
+        \\                if (@hasDecl(T, "stringify")) return v.stringify(w);
+        \\                inline for (s.field_names, s.field_types) |name, field_type| {
+        \\                    var emit = true;
+        \\                    if (@typeInfo(field_type) == .optional) {
+        \\                        if (@field(v, name) == null) emit = false;
+        \\                    }
+        \\                    if (emit) try w.write(@field(v, name));
+        \\                }
+        \\            },
+        \\            .optional => if (v) |x| {
+        \\                try w.write(x);
+        \\            },
+        \\            .pointer => |p| switch (p.size) {
+        \\                .one => return w.write(v.*),
+        \\                else => for (v) |x| {
+        \\                    try w.write(x);
+        \\                },
+        \\            },
+        \\            else => unreachable,
+        \\        }
+        \\    }
+        \\};
+        \\fn Map(comptime V: type) type {
+        \\    return struct { items: []const V,
+        \\        pub fn stringify(m: @This(), w: *W) error{Full}!void { for (m.items) |i| try w.write(i); } };
+        \\}
+        \\const Edit = struct { a: u32, b: u32 };
+        \\const Work = struct { changes: ?Map([]const Edit) = null, n: ?u32 = null };
+        \\fn run() error{Full}!u32 {
+        \\    var es = [_]Edit{ .{ .a = 1, .b = 2 } };
+        \\    var ms = [_][]const Edit{&es};
+        \\    var w: W = .{};
+        \\    try w.write(Work{ .changes = .{ .items = &ms }, .n = 7 });
+        \\    return @intCast(w.n + 20);
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(run() catch 1);
+        \\}
+    , "start", 42);
+}
+
+test "struct fields declare their optional and slice unions inline" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const W = struct {
+        \\    n: u32 = 0,
+        \\    fn write(w: *W, v: anytype) error{Full}!void {
+        \\        const T = @TypeOf(v);
+        \\        switch (@typeInfo(T)) {
+        \\            .int => w.n = w.n * 3 + v,
+        \\            .bool => w.n += @intFromBool(v),
+        \\            .@"union" => |u| {
+        \\                const Tag = u.tag_type.?;
+        \\                inline for (u.field_names) |name| if (v == @field(Tag, name)) try w.write(@field(v, name));
+        \\            },
+        \\            .@"struct" => |s| {
+        \\                if (@hasDecl(T, "stringify")) return v.stringify(w);
+        \\                inline for (s.field_names, s.field_types) |name, field_type| {
+        \\                    var emit = true;
+        \\                    if (@typeInfo(field_type) == .optional) {
+        \\                        if (@field(v, name) == null) emit = false;
+        \\                    }
+        \\                    if (emit) try w.write(@field(v, name));
+        \\                }
+        \\            },
+        \\            .optional => if (v) |x| {
+        \\                try w.write(x);
+        \\            },
+        \\            .pointer => |p| switch (p.size) {
+        \\                .one => return w.write(v.*),
+        \\                else => for (v) |x| {
+        \\                    try w.write(x);
+        \\                },
+        \\            },
+        \\            else => unreachable,
+        \\        }
+        \\    }
+        \\};
+        \\fn Writer(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn stringify(v: T, w: *W) error{Full}!void {
+        \\            switch (v) {
+        \\                inline else => |x| try w.write(x),
+        \\            }
+        \\            w.n += 1;
+        \\        }
+        \\    };
+        \\}
+        \\const Sync = struct {
+        \\    one: ?union(enum) { f: A, n: u32, pub const stringify = Writer(@This()).stringify; } = null,
+        \\    many: ?[]const union(enum) { b: bool, a: A, pub const stringify = Writer(@This()).stringify; } = null,
+        \\    const A = struct { x: u32 };
+        \\};
+        \\fn run() error{Full}!u32 {
+        \\    var w: W = .{};
+        \\    try w.write(Sync{ .one = .{ .f = .{ .x = 2 } }, .many = &.{ .{ .b = true }, .{ .a = .{ .x = 5 } } } });
+        \\    try w.write(Sync{});
+        \\    return @intCast(w.n + 28);
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(run() catch 1);
+        \\}
+    , "start", 42);
+}
+
+test "an inline struct field stores a parsed slice of byte unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    const Tag = union(enum) { empty, custom: []const u8 };
+        \\};
+        \\fn parse(comptime T: type, tags: []const Item.Tag) error{Bad}!T {
+        \\    switch (@typeInfo(T)) {
+        \\        .optional => |o| return try parse(o.child, tags),
+        \\        .@"struct" => |s| {
+        \\            var r: T = undefined;
+        \\            inline for (s.field_names, s.field_types) |name, F| @field(r, name) = try parse(F, tags);
+        \\            return r;
+        \\        },
+        \\        .pointer => return tags,
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\const Client = struct { tags: ?struct { valueSet: []const Item.Tag } = null };
+        \\export fn start() u8 {
+        \\    const tags = [_]Item.Tag{ .empty, .{ .custom = "abc" } };
+        \\    const c = parse(Client, &tags) catch return 1;
+        \\    const set = c.tags.?.valueSet;
+        \\    if (set[0] != .empty) return 2;
+        \\    return @intCast(set.len * 20 + set[1].custom.len - 1);
+        \\}
+    , "start", 42);
+}
+
+test "a parser fills a recursive optional pointer through reflection" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Range = struct { a: u32, b: u32 };
+        \\const Sel = struct { range: Range, parent: ?*const Sel = null };
+        \\var pool: [4]Sel = undefined;
+        \\fn parse(comptime T: type, n: *u32) error{Bad}!T {
+        \\    switch (@typeInfo(T)) {
+        \\        .int => {
+        \\            n.* += 1;
+        \\            return n.*;
+        \\        },
+        \\        .optional => |o| {
+        \\            if (n.* > 3) return null;
+        \\            return try parse(o.child, n);
+        \\        },
+        \\        .@"struct" => |s| {
+        \\            var r: T = undefined;
+        \\            inline for (s.field_names, s.field_types) |name, F| @field(r, name) = try parse(F, n);
+        \\            return r;
+        \\        },
+        \\        .pointer => |p| {
+        \\            const r: *p.child = &pool[n.*];
+        \\            r.* = try parse(p.child, n);
+        \\            return r;
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 0;
+        \\    const s = parse(Sel, &n) catch return 1;
+        \\    const p = s.parent orelse return 2;
+        \\    if (p.parent != null) return 3;
+        \\    return @intCast(s.range.b * 10 + p.range.a * 6 + p.range.b);
+        \\}
+    , "start", 42);
+}
+test "an inline prong rebuilds a variant inside a record result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Type = struct { data: Data, is_type_val: bool,
+        \\    const Data = union(enum) {
+        \\        pointer: struct { size: u8, is_const: bool, elem_ty: *const Type },
+        \\        array: struct { count: ?u64, elem_ty: *const Type },
+        \\        other: u32,
+        \\    };
+        \\};
+        \\fn swap(ty: Type, new: *const Type) ?Type {
+        \\    switch (ty.data) {
+        \\        inline .pointer, .array => |info, tag| {
+        \\            var new_info = info;
+        \\            new_info.elem_ty = new;
+        \\            const data = @unionInit(Type.Data, @tagName(tag), new_info);
+        \\            return .{ .data = data, .is_type_val = ty.is_type_val };
+        \\        },
+        \\        .other => return null,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const a: Type = .{ .data = .{ .other = 40 }, .is_type_val = true };
+        \\    const b: Type = .{ .data = .{ .other = 1 }, .is_type_val = true };
+        \\    const p = swap(.{ .data = .{ .pointer = .{ .size = 7, .is_const = true, .elem_ty = &a } }, .is_type_val = false }, &b).?;
+        \\    const q = swap(.{ .data = .{ .array = .{ .count = 6, .elem_ty = &a } }, .is_type_val = true }, &a).?;
+        \\    if (swap(a, &b) != null or p.is_type_val or !q.is_type_val or !p.data.pointer.is_const) return 1;
+        \\    return @intCast(p.data.pointer.elem_ty.data.other + q.data.array.elem_ty.data.other + q.data.array.count.? + p.data.pointer.size - 12);
+        \\}
+    , "start", 42);
+}
+
+test "a union value keeps its payload after the source record changes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Type = struct { data: Data, is_type_val: bool,
+        \\    const Data = union(enum) { pointer: P, other: u32 };
+        \\    const P = struct { size: u32, elem: *const u32 };
+        \\};
+        \\fn mk(info: Type.P, x: *const u32, name: enum { a, b }) [2]u32 {
+        \\    var new_info = info;
+        \\    new_info.elem = x;
+        \\    const data = @unionInit(Type.Data, "pointer", new_info);
+        \\    new_info.size = 99;
+        \\    const t: Type = .{ .data = data, .is_type_val = name == .a };
+        \\    new_info.size += 1;
+        \\    const u: Type = .{ .data = data, .is_type_val = name == .a };
+        \\    return .{ t.data.pointer.size + t.data.pointer.elem.*, u.data.pointer.size + new_info.size };
+        \\}
+        \\export fn start() u8 {
+        \\    const v: u32 = 7;
+        \\    const w: u32 = 9;
+        \\    const r = mk(.{ .size = 12, .elem = &v }, &w, .a);
+        \\    return @intCast(r[0] + r[1] - 91);
+        \\}
+    , "start", 42);
+}
+
+test "optional slice fields of reflected unions keep every dependency" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const t = struct {
+        \\    const Item = struct { n: u32 };
+        \\    const Items = []const Item;
+        \\    const R0 = struct { items: ?Items = null };
+        \\    const R1 = struct { items: ?Items = null };
+        \\    const R2 = struct { items: ?Items = null };
+        \\    const R3 = struct { items: ?Items = null };
+        \\};
+        \\const U0 = union(enum) { r: t.R0 };
+        \\const U1 = union(enum) { r: t.R1 };
+        \\const U2 = union(enum) { r: t.R2 };
+        \\const U3 = union(enum) { r: t.R3 };
+        \\const All = struct { u0: ?U0 = null, u1: ?U1 = null, u2: ?U2 = null, u3: ?U3 = null };
+        \\var sum: u32 = 0;
+        \\fn add(v: anytype) void {
+        \\    switch (@typeInfo(@TypeOf(v))) {
+        \\        .int => sum += v,
+        \\        .optional => if (v) |p| add(p),
+        \\        .pointer => for (v) |x| add(x),
+        \\        .@"union" => switch (v) {
+        \\            inline else => |p| add(p),
+        \\        },
+        \\        .@"struct" => |info| inline for (info.field_names) |name| add(@field(v, name)),
+        \\        else => {},
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const items = [_]t.Item{ .{ .n = 5 }, .{ .n = 37 } };
+        \\    add(All{ .u1 = .{ .r = .{ .items = &items } } });
+        \\    return @intCast(sum);
+        \\}
+    , "start", 42);
+}

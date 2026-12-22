@@ -1989,6 +1989,271 @@ test "handlers and loop tests that write locals still check each prong" {
     }
 }
 
+test "a return in the right operand of and or or leaves an inline function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = error{ Mid, Zed };
+        \\var cleaned: u32 = 0;
+        \\inline fn optional(n: u32) ?u32 {
+        \\    var k: u32 = n;
+        \\    defer cleaned += k;
+        \\    if (n > 1 and blk: {
+        \\        k += 1;
+        \\        if (k == 3) return k + 40;
+        \\        if (k == 4) return null;
+        \\        break :blk k > 5;
+        \\    }) k += 100;
+        \\    return k;
+        \\}
+        \\inline fn failing(n: u32) E!u32 {
+        \\    var k: u32 = n;
+        \\    if (n > 3 or blk: {
+        \\        k += 1;
+        \\        if (k == 2) return k + 40;
+        \\        if (k == 3) return error.Zed;
+        \\        break :blk k == 4;
+        \\    }) k += 100;
+        \\    return k;
+        \\}
+        \\inline fn nothing(n: u32, out: *u32) void {
+        \\    defer out.* += 1;
+        \\    const stop = n > 0 and (n > 4 or (if (n == 2) return else n == 3));
+        \\    out.* += if (stop) 10 else 20;
+        \\}
+        \\inline fn wide(n: u32) u64 {
+        \\    const hit = n > 1 and (if (n == 2) return 0x500000003 else n == 3);
+        \\    return if (hit) 0x700000001 else n;
+        \\}
+        \\fn saved(n: u32) u32 {
+        \\    return failing(n) catch |e| if (e == error.Zed) 7 else 8;
+        \\}
+        \\fn cleanup(n: u32) u32 {
+        \\    cleaned = 0;
+        \\    const got = optional(n) orelse 9;
+        \\    return cleaned * 1000 + got;
+        \\}
+        \\fn empty(n: u32) u32 {
+        \\    var k: u32 = 0;
+        \\    nothing(n, &k);
+        \\    return k;
+        \\}
+        \\fn folded(n: u32) u32 {
+        \\    const got = wide(n);
+        \\    return @truncate(got ^ (got >> 32));
+        \\}
+        \\export fn optionalSkips() u32 {
+        \\    return cleanup(1);
+        \\}
+        \\export fn optionalReturns() u32 {
+        \\    return cleanup(2);
+        \\}
+        \\export fn optionalNull() u32 {
+        \\    return cleanup(3);
+        \\}
+        \\export fn optionalFalse() u32 {
+        \\    return cleanup(4);
+        \\}
+        \\export fn optionalTrue() u32 {
+        \\    return cleanup(5);
+        \\}
+        \\export fn failingFalse() u32 {
+        \\    return saved(0) + saved(9);
+        \\}
+        \\export fn failingReturns() u32 {
+        \\    return saved(1);
+        \\}
+        \\export fn failingFails() u32 {
+        \\    return saved(2);
+        \\}
+        \\export fn failingTrue() u32 {
+        \\    return saved(3);
+        \\}
+        \\export fn nothingReturns() u32 {
+        \\    return empty(2);
+        \\}
+        \\export fn nothingContinues() u32 {
+        \\    return empty(3) * 100 + empty(4);
+        \\}
+        \\export fn wideReturns() u32 {
+        \\    return folded(2);
+        \\}
+        \\export fn wideContinues() u32 {
+        \\    return folded(3) * 100 + folded(1);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "optionalSkips", 1001);
+    try tests.checkSource(&s, source, "optionalReturns", 3043);
+    try tests.checkSource(&s, source, "optionalNull", 4009);
+    try tests.checkSource(&s, source, "optionalFalse", 5005);
+    try tests.checkSource(&s, source, "optionalTrue", 106106);
+    try tests.checkSource(&s, source, "failingFalse", 110);
+    try tests.checkSource(&s, source, "failingReturns", 42);
+    try tests.checkSource(&s, source, "failingFails", 7);
+    try tests.checkSource(&s, source, "failingTrue", 104);
+    try tests.checkSource(&s, source, "nothingReturns", 1);
+    try tests.checkSource(&s, source, "nothingContinues", 1121);
+    try tests.checkSource(&s, source, "wideReturns", 6);
+    try tests.checkSource(&s, source, "wideContinues", 601);
+}
+
+test "a loop test in an inline function can try and return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = error{ Mid, Low };
+        \\fn number(n: u32) E!u32 {
+        \\    if (n == 5) return error.Mid;
+        \\    if (n == 9) return error.Low;
+        \\    return n;
+        \\}
+        \\inline fn tried(n: u32) E!u32 {
+        \\    var k: u32 = n;
+        \\    var i: u32 = 0;
+        \\    while (blk: {
+        \\        k += 1;
+        \\        break :blk try number(k) < 8;
+        \\    }) : (i += 1) {
+        \\        if (i == 2) break;
+        \\    } else k += 50;
+        \\    return i * 100 + k;
+        \\}
+        \\inline fn returned(n: u32) ?u32 {
+        \\    var k: u32 = n;
+        \\    var i: u32 = 0;
+        \\    while (i < 3 and blk: {
+        \\        k += 2;
+        \\        if (k == 5) return k + i * 10;
+        \\        if (k == 8) return null;
+        \\        break :blk k != 7;
+        \\    }) i += 1;
+        \\    return i * 100 + k;
+        \\}
+        \\inline fn wide(n: u32) E!u64 {
+        \\    var k: u64 = n;
+        \\    while (blk: {
+        \\        k = k * 3 + 1;
+        \\        if (k == 13) return k << 32;
+        \\        break :blk try number(@truncate(k)) < 40;
+        \\    }) k += 1;
+        \\    return k;
+        \\}
+        \\inline fn body(n: u32) E!u32 {
+        \\    var k: u32 = n;
+        \\    for (0..3) |i| {
+        \\        if (k > 1 and try number(k) < 8) k += 2;
+        \\        k += @intCast(i);
+        \\    }
+        \\    return k;
+        \\}
+        \\fn in_body(n: u32) u32 {
+        \\    return body(n) catch |e| if (e == error.Mid) 1 else 2;
+        \\}
+        \\fn error_code(n: u32) u32 {
+        \\    return tried(n) catch |e| if (e == error.Mid) 1 else 2;
+        \\}
+        \\fn folded(n: u32) u32 {
+        \\    const got = wide(n) catch return 3;
+        \\    return @truncate(got ^ (got >> 32));
+        \\}
+        \\export fn triedBreaks() u32 {
+        \\    return error_code(0);
+        \\}
+        \\export fn triedFails() u32 {
+        \\    return error_code(3);
+        \\}
+        \\export fn triedElse() u32 {
+        \\    return error_code(7);
+        \\}
+        \\export fn triedFailsFirst() u32 {
+        \\    return error_code(8);
+        \\}
+        \\export fn returnedLater() u32 {
+        \\    return returned(1) orelse 9;
+        \\}
+        \\export fn returnedFirst() u32 {
+        \\    return returned(3) orelse 9;
+        \\}
+        \\export fn returnedNull() u32 {
+        \\    return returned(2) orelse 9;
+        \\}
+        \\export fn returnedEnds() u32 {
+        \\    return returned(5) orelse 9;
+        \\}
+        \\export fn returnedRuns() u32 {
+        \\    return returned(10) orelse 9;
+        \\}
+        \\export fn bodyRuns() u32 {
+        \\    return in_body(0) * 100 + in_body(6);
+        \\}
+        \\export fn bodyFails() u32 {
+        \\    return in_body(3);
+        \\}
+        \\export fn bodyFailsLater() u32 {
+        \\    return in_body(4) * 100 + in_body(2);
+        \\}
+        \\export fn wideReturns() u32 {
+        \\    return folded(4);
+        \\}
+        \\export fn wideLater() u32 {
+        \\    return folded(1);
+        \\}
+        \\export fn wideEnds() u32 {
+        \\    return folded(20);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "triedBreaks", 203);
+    try tests.checkSource(&s, source, "triedFails", 1);
+    try tests.checkSource(&s, source, "triedElse", 58);
+    try tests.checkSource(&s, source, "triedFailsFirst", 2);
+    try tests.checkSource(&s, source, "returnedLater", 15);
+    try tests.checkSource(&s, source, "returnedFirst", 5);
+    try tests.checkSource(&s, source, "returnedNull", 9);
+    try tests.checkSource(&s, source, "returnedEnds", 7);
+    try tests.checkSource(&s, source, "returnedRuns", 316);
+    try tests.checkSource(&s, source, "bodyRuns", 302);
+    try tests.checkSource(&s, source, "bodyFails", 1);
+    try tests.checkSource(&s, source, "bodyFailsLater", 211);
+    try tests.checkSource(&s, source, "wideReturns", 13);
+    try tests.checkSource(&s, source, "wideLater", 52);
+    try tests.checkSource(&s, source, "wideEnds", 61);
+}
+
+test "returns inside a test are still checked" {
+    const prefix =
+        \\const E = error{ Mid, Low };
+        \\fn number(n: u32) E!u32 {
+        \\    return if (n == 5) error.Mid else n;
+        \\}
+        \\inline fn plain(n: u32) u32 {
+        \\    return n;
+        \\}
+        \\
+    ;
+    const main = " return k; } export fn start() u32 { return run(4) catch 42; }";
+    var valid = Session.init(gpa);
+    defer valid.deinit();
+    try tests.checkSource(&valid, prefix ++ "inline fn run(n: u32) error{Mid}!u32 { var k: u32 = n; while (k < 9 and blk: { k += 1; if (k == 5) return error.Mid; break :blk true; }) k += 1;" ++ main, "start", 42);
+    for ([_]struct { []const u8, anyerror }{
+        .{ "E!u32 { var k: u32 = n; while (blk: { k += 1; if (k == 5) return true; break :blk k < 9; }) k += 1;", error.UnsupportedExpression },
+        .{ "E!u32 { var k: u32 = n; while (blk: { k += 1; if (k == 5) return; break :blk k < 9; }) k += 1;", error.TypeMismatch },
+        .{ "error{Mid}!u32 { var k: u32 = n; while (blk: { k += 1; if (k == 5) return error.Low; break :blk k < 9; }) k += 1;", error.TypeMismatch },
+        .{ "error{Mid}!u32 { var k: u32 = n; while (blk: { k += 1; break :blk try number(k) < 9; }) k += 1;", error.TypeMismatch },
+        .{ "E!u32 { var k: u32 = n; while (blk: { k += 1; break :blk try number(k); }) k += 1;", error.UnsupportedCondition },
+        .{ "E!u32 { var k: u32 = n; while (blk: { k += 1; break :blk try plain(k) < 9; }) k += 1;", error.TypeMismatch },
+        .{ "E!u32 { const c: u32 = n; var k: u32 = n; while (blk: { c += 1; break :blk try number(k) < 9; }) k += 1;", error.UnsupportedBody },
+        .{ "E!u32 { var k: u32 = n; if (n > 1 and blk: { k += 1; if (k == 5) return true; break :blk k < 9; }) k += 1;", error.UnsupportedExpression },
+        .{ "error{Mid}!u32 { var k: u32 = n; if (n > 9 or blk: { k += 1; if (k == 5) return error.Low; break :blk k < 9; }) k += 1;", error.TypeMismatch },
+        .{ "E!u32 { var k: u32 = n; if (n > 1 and blk: { k += 1; if (k == 5) return k; break :blk k; }) k += 1;", error.UnsupportedCondition },
+    }) |case| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        const source = try std.mem.concatWithSentinel(gpa, u8, &.{ prefix, "inline fn run(n: u32) ", case[0], main }, 0);
+        defer gpa.free(source);
+        try testing.expectError(case[1], s.begin(source, "start"));
+    }
+}
+
 test "a union compares its dynamic error with a named one" {
     var s = Session.init(gpa);
     defer s.deinit();
