@@ -439,6 +439,7 @@ pub const Decl = struct {
             .inline_union => |u| try name.writer.print("U{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.index) }),
             .union_slice_type => |u| try name.writer.print("SU{d}:{d}:{d}:{s}:{d};", .{ @intFromBool(u.optional), if (u.alignment) |a| a.toByteUnits() else 0, u.file.path.len, u.file.path, @backingInt(u.index) }),
             .frozen_union => |u| try name.writer.print("R{d}:{s};", .{ u.symbol.len, u.symbol }),
+            .frozen_prototype => |f| try name.writer.print("!F{d}:{s};", .{ f.symbol.len, f.symbol }),
             .factory_type => |e| try name.writer.print("U{d}:{s};", .{ e.prefix.len, e.prefix }),
             .inferred_error_void => |u| try name.writer.print("!{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.func) }),
             .explicit_error_void => |set| {
@@ -701,7 +702,7 @@ pub const Decl = struct {
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .enum_row, .packed_pointer => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_prototype, .tuple_record, .tuple_pointer, .enum_row, .packed_pointer => return error.UnsupportedSignature,
             .tuple_optional_record => |r| {
                 if (!r.fileOwned() or r.reified != null) return error.UnsupportedSignature;
                 try writer.print("?R{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });
@@ -769,7 +770,7 @@ pub const Decl = struct {
         }
     }
 
-    fn writeErrors(writer: *Io.Writer, set: Program.ErrorSet) !void {
+    pub fn writeErrors(writer: *Io.Writer, set: Program.ErrorSet) !void {
         try writer.print("{d}:", .{set.members.len});
         for (set.members) |member| try writer.print("{d}:{s}", .{ member.len, member });
     }

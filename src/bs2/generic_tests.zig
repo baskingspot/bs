@@ -28836,6 +28836,12 @@ test "a callback type argument preserves a reified error payload for reflection"
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\fn Box(comptime F: type) type {
+        \\    return struct {
+        \\        pub const Callback = F;
+        \\        pub fn callback() type { return F; }
+        \\    };
+        \\}
         \\fn payload(comptime F: type) type {
         \\    const R = @typeInfo(@typeInfo(F).pointer.child).@"fn".return_type.?;
         \\    return @typeInfo(R).error_union.payload;
@@ -28852,7 +28858,44 @@ test "a callback type argument preserves a reified error payload for reflection"
         \\}
         \\export fn start() u8 {
         \\    const U = Payload();
+        \\    const B = Box(Func(U, u8));
+        \\    if (payload(B.Callback) != U) return 2;
+        \\    if (payload(B.callback()) != U) return 3;
+        \\    const F = Func(U, u8);
+        \\    const Row = struct { []const u8, F };
+        \\    const Field = @typeInfo(Row).@"struct".field_types[1];
+        \\    if (payload(Field) != U) return 4;
         \\    return if (payload(Func(U, u8)) == U) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "an empty table borrows a zero-length array of captured callback pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Rows = struct { values: [*]const T, len: u32 };
+        \\        const empty = [0]T{};
+        \\        const rows = Rows{ .values = &empty, .len = 0 };
+        \\        data: *const Rows = &rows,
+        \\        inline fn init() Self { comptime { const self = Self{}; return self; } }
+        \\    };
+        \\}
+        \\fn Func(comptime T: type) type { return *const fn (u8) error{Bad}!T; }
+        \\fn Payload() type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = void;
+        \\    types[1] = u8;
+        \\    return @Union(.auto, enum { none, x }, &.{"none", "x"}, &types, &@splat(.{}));
+        \\}
+        \\export fn start() u8 {
+        \\    const F = Func(Payload());
+        \\    const M = Table(F);
+        \\    const map = M.init();
+        \\    return if (map.data.len == 0) 42 else 1;
         \\}
     , "start", 42);
 }

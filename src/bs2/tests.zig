@@ -5674,6 +5674,25 @@ test "inline for runs the else block only on exhaustion" {
     , "start", 42);
 }
 
+test "a comptime loop continues past a local function declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\inline fn sum() u8 {
+        \\    comptime {
+        \\        var n: u8 = 0;
+        \\        for (0..4) |i| {
+        \\            if (i == 1) continue;
+        \\            const read = struct { fn read(x: u8) u8 { return x; } }.read;
+        \\            n += read(@intCast(i));
+        \\        }
+        \\        return n;
+        \\    }
+        \\}
+        \\export fn start() u8 { return sum(); }
+    , "start", 5);
+}
+
 test "guarded comptime continue joins the next expansion before loop exhaustion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

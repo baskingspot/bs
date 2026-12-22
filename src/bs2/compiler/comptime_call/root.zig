@@ -375,7 +375,6 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
     // Only a statement wrapper with a return destination may select a
     // function exit. Sema checks which exits survive comptime branches.
     var nested_break = false;
-    var continues: usize = 0;
     for (tree.firstToken(node)..tree.lastToken(node)) |token| switch (tree.tokenTag(@intCast(token))) {
         .keyword_break => {
             const name = label orelse return error.UnsupportedBody;
@@ -393,7 +392,9 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
             const value = tree.nodeData(last).opt_token_and_opt_node[1].unwrap() orelse return error.UnsupportedBody;
             if (tree.nodeMainToken(value) != token) return error.UnsupportedBody;
         },
-        .keyword_continue => continues += 1,
+        // Loop continues break to a synthetic block; only switch continues
+        // have a dedicated tag. Check the targets of both below.
+        .keyword_continue => nested_break = true,
         .keyword_return, .keyword_defer, .keyword_errdefer => {
             // A local method has its own control flow, outside the wrapper.
             for (tree.nodes.items(.tag), 0..) |tag, index| {
@@ -410,7 +411,7 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
     };
     // AstGen reserves the wrapper before its contents. A nested break can
     // target the wrapper or a block inside it, never an enclosing label.
-    if (nested_break or continues != 0) {
+    if (nested_break) {
         const first = @backingInt(block) + 1;
         const last = @backingInt(body[body.len - 1]);
         const tags = zir.instructions.items(.tag);
@@ -418,14 +419,15 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
             if (tag != .switch_continue and tag != .@"break" and tag != .break_inline) continue;
             const br = zir.instructions.items(.data)[i].@"break";
             const target = @backingInt(zir.extraData(Inst.Break, br.payload_index).data.block_inst);
-            if (tag != .switch_continue) {
-                if (target < @backingInt(block) or target >= i) return error.UnsupportedBody;
-                continue;
-            }
-            if (target < first or target >= i or tags[target] != .switch_block or continues == 0) return error.UnsupportedBody;
-            continues -= 1;
+            if (target < @backingInt(block) or target >= last) return error.UnsupportedBody;
+            // A local function's parameter and return type bodies precede
+            // the instructions that own them.
+            if (target >= i) switch (tags[target]) {
+                .param, .param_comptime, .func, .func_inferred, .func_fancy => if (tag != .break_inline) return error.UnsupportedBody,
+                else => return error.UnsupportedBody,
+            };
+            if (tag == .switch_continue and tags[target] != .switch_block) return error.UnsupportedBody;
         }
-        if (continues != 0) return error.UnsupportedBody;
     }
     return body;
 }

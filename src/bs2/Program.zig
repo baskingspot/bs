@@ -3171,6 +3171,7 @@ pub const Element = union(enum) {
     callback: *const Signature,
     type_value,
     comptime_record: StructFields.Declaration,
+    prototype: *const Argument.FrozenPrototype,
 
     pub const ConstIndirect = struct { record: *const Record, depth: u8, writable: bool };
     pub const ErrorVector = struct { payload: Vector, storage: Layout.ErrorUnion, errors: ErrorSet };
@@ -3394,6 +3395,7 @@ pub const Element = union(enum) {
     pub fn same(a: Element, b: Element) bool {
         if (a == .const_indirect and b == .const_indirect) return a.const_indirect.depth == b.const_indirect.depth and a.const_indirect.writable == b.const_indirect.writable and a.const_indirect.record.same(b.const_indirect.record);
         if (a == .callback and b == .callback) return a.callback.eql(b.callback);
+        if (a == .prototype and b == .prototype) return std.mem.eql(u8, a.prototype.symbol, b.prototype.symbol);
         if (a == .record and b == .record) return a.record.same(b.record);
         if (a == .packed_record and b == .packed_record) {
             const x = a.packed_record;
@@ -3481,7 +3483,7 @@ pub const Element = union(enum) {
             .size = e.scalar.layout().size,
             .alignment = e.scalar.optional.scalar().layout().alignment,
         };
-        if (e == .type_value or e == .comptime_record or e == .callback or e == .address or e == .record_address or e == .named_address or e == .optional_record_address or e == .const_indirect or e == .optional_address) return .{ .size = 8, .alignment = 8 };
+        if (e == .type_value or e == .comptime_record or e == .callback or e == .prototype or e == .address or e == .record_address or e == .named_address or e == .optional_record_address or e == .const_indirect or e == .optional_address) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
 };
@@ -4773,7 +4775,7 @@ pub const ErrorSet = struct {
         return true;
     }
 
-    fn copyMembers(set: *ErrorSet, arena: Allocator) !void {
+    pub fn copyMembers(set: *ErrorSet, arena: Allocator) !void {
         const members = try arena.dupe([]const u8, set.members);
         for (members) |*member| member.* = try arena.dupe(u8, member.*);
         set.members = members;
@@ -5611,6 +5613,7 @@ pub const TypeValue = union(enum) {
     // Tuple fields keep their nominal identity within this file revision.
     tuple_enum: *const Enum,
     tuple_error_set: error_sets.Set,
+    tuple_prototype: *const Argument.FrozenPrototype,
     nested_struct: *const StructFields,
     tuple_record: struct {
         file: []const u8,
@@ -5734,7 +5737,7 @@ pub const TypeValue = union(enum) {
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
             .const_slice_table, .optional_slice => return error.UnsupportedSignature,
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -5797,7 +5800,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
         };
     }
 };
@@ -5893,6 +5896,7 @@ pub const TupleField = struct {
     }
 
     fn sameType(a: TupleField, b: TupleField) bool {
+        if (a.ty == .tuple_prototype) return b.ty == .tuple_prototype and std.mem.eql(u8, a.ty.tuple_prototype.symbol, b.ty.tuple_prototype.symbol);
         if (a.ty == .tuple_optional_record) return b.ty == .tuple_optional_record and a.ty.tuple_optional_record.sameType(b.ty.tuple_optional_record);
         if (a.ty.nestedTuple()) |record| return record.sameType(b.ty.nestedTuple() orelse return false);
         return std.meta.eql(a.ty, b.ty);
@@ -5918,7 +5922,7 @@ pub const TupleField = struct {
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout orelse error.EmptyUnion;
         if (field.ty == .tuple_optional_record) return field.ty.tuple_optional_record.layout.withPresence(true);
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
-        if (field.ty == .pointer or field.ty == .single_pointer or field.ty == .array_pointer or field.ty == .tuple_pointer) return .{ .size = 8, .alignment = 8 };
+        if (field.ty == .pointer or field.ty == .single_pointer or field.ty == .array_pointer or field.ty == .tuple_pointer or field.ty == .tuple_prototype) return .{ .size = 8, .alignment = 8 };
         return (try field.ty.scalar()).layout();
     }
 };
@@ -6373,6 +6377,13 @@ pub const SourceLocation = struct {
 
 // One entry per source parameter.
 pub const Argument = union(enum) {
+    pub const FrozenPrototype = struct {
+        params: []const TypeValue,
+        errors: ErrorSet,
+        payload: *const UnionInfo.Frozen,
+        symbol: []const u8,
+    };
+
     fixed,
     // The only CPU value currently constructible is the compilation target.
     target_cpu,
@@ -6414,6 +6425,7 @@ pub const Argument = union(enum) {
     // element type also need the payload layout resolved by that factory.
     inline_union: struct { file: *const Files.File, index: Inst.Index, storage: ?*const Element.UnionStorage = null, scope: ?Inst.Index = null },
     frozen_union: *const UnionInfo.Frozen,
+    frozen_prototype: *const FrozenPrototype,
     union_slice_type: struct { file: *const Files.File, index: Inst.Index, optional: bool, alignment: ?std.mem.Alignment },
     factory_type: *const Enclosing,
     inferred_error_void: struct { file: *const Files.File, func: Inst.Index, decl: ?*const Files.Decl },
@@ -6632,6 +6644,7 @@ pub const Argument = union(enum) {
             .captured_enum => |t| b == .captured_enum and std.mem.eql(u8, t.owner, b.captured_enum.owner) and std.mem.eql(u8, t.member, b.captured_enum.member),
             .inline_enum => |e| b == .inline_enum and e.sameType(b.inline_enum),
             .frozen_union => |u| b == .frozen_union and std.mem.eql(u8, u.symbol, b.frozen_union.symbol),
+            .frozen_prototype => |f| b == .frozen_prototype and std.mem.eql(u8, f.symbol, b.frozen_prototype.symbol),
             .union_slice_type => |u| b == .union_slice_type and std.meta.eql(u, b.union_slice_type),
             .union_arg => |u| b == .union_arg and u.same(b.union_arg),
             .inline_optional => |opt| b == .inline_optional and std.meta.eql(opt.*, b.inline_optional.*),
@@ -6730,7 +6743,7 @@ pub const Argument = union(enum) {
     pub fn cloneArgs(arena: Allocator, args: []const Argument, owner: ?*const Program, snapshot_factory: bool) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
-            if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .frozen_union or arg.* == .union_slice_type or arg.* == .factory_type or arg.* == .explicit_error_record or arg.* == .inferred_union) return error.UnsupportedSignature;
+            if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .frozen_union or arg.* == .frozen_prototype or arg.* == .union_slice_type or arg.* == .factory_type or arg.* == .explicit_error_record or arg.* == .inferred_union) return error.UnsupportedSignature;
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) {
                 const r = arg.record_type.record;
                 if (r.kind != .tuple or r.factory != null or r.reified != null or r.tuple_schema != null or r.literal.len != 0) return error.UnsupportedSignature;
@@ -7893,6 +7906,7 @@ pub const Factory = struct {
                 const slot = generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature;
                 const arg = try f.capture(p, slot);
                 const elem: Element = switch (arg) {
+                    .frozen_prototype => |proto| if (many) .{ .prototype = proto } else return error.UnsupportedSignature,
                     .inline_enum, .record_type, .type_arg => {
                         if (many) return .{ .many = try f.capturedSlice(p, body[0], field.ty) };
                         return f.sliceField(p, body[0], field.ty);
@@ -11229,7 +11243,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .frozen_records, .function_table, .frozen_union, .union_slice_type => false,
+            .frozen_records, .function_table, .frozen_union, .frozen_prototype, .union_slice_type => false,
             .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record, .factory_type => false,
             .fixed, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
