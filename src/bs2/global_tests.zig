@@ -840,6 +840,33 @@ test "record arrays distinguish omitted, null and present optional integers" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "true" ++ tail, "start"));
 }
 
+test "global arrays of constant record pointers follow target edits and check identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const a = Item{ .n = 10 };
+        \\const b =
+    ;
+    const tail =
+        \\ };
+        \\const items = [_]*const Item{ &a, &b };
+        \\fn get(id: u32) ?*const Item {
+        \\    if (id == 0) return null;
+        \\    if (id <= items.len) return items[id - 1];
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    if (get(0) != null or get(3) != null or get(1).?.n != 10) return 1;
+        \\    return get(2).?.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " Item{ .n = 32" ++ tail, "start", 32);
+    try tests.checkSource(&s, head ++ " Item{ .n = 51" ++ tail, "start", 51);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other{ .n = 51" ++ tail, "start"));
+}
+
 test "record arrays relocate optional record pointers in their declaring namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

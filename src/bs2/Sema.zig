@@ -13722,8 +13722,9 @@ const LayoutQuery = struct {
                         .len = std.math.cast(u32, try q.length(a.len, 0)) orelse return error.OutOfRange,
                     } };
                 };
-                if (q.scalar == null and q.file == q.sema.file) if (target.toIndex()) |child| if (p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load) {
-                    var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
+                if (q.scalar != null or q.file == q.sema.file) if (target.toIndex()) |child| if (p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load) {
+                    const enclosing = if (q.scalar) |ctx| (if (ctx.owner) |d| d.enclosing else null) else q.sema.caller.enclosing;
+                    var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = enclosing };
                     const elem = try params.nestedSelfPointer(target) orelse try params.pointerIdentity(target);
                     if (elem == .incomplete) if (elem.incomplete) |id|
                         return .{ .named_address = .{ .identity = id, .writable = false } };
@@ -54121,15 +54122,27 @@ pub fn arrayRecordPointer(s: *Sema, record: *const Program.Record, field: Progra
     if (field.ty != .record_pointer) return error.UnsupportedSignature;
     const link = field.ty.record_pointer;
     if (link.writable or link.array_len != null or link.optional_child != null) return error.UnsupportedSignature;
+    return s.arrayPointerBinding(try s.pointee(record, link, .value), link.alignment, operand);
+}
+
+pub fn arrayPointerBinding(s: *Sema, child: Program.Element, alignment: ?std.mem.Alignment, operand: Inst.Ref) !*const Binding {
     switch (s.file.program.tag(operand.toIndex() orelse return error.TypeMismatch)) {
         .decl_ref, .field_ptr => {},
         else => return error.TypeMismatch,
     }
     s.baseline = s.caller.decl.src_node;
     const value = try s.inferArgument(null, operand, 0);
-    const child = try s.pointee(record, link, .value);
-    if (value != .record or value.record.borrow != .immutable_data or child != .record or !child.record.sameType(value.record.ty)) return error.TypeMismatch;
-    try checkAlignment(child, value.record.field_alignment, link.alignment);
+    if (value != .record or value.record.borrow != .immutable_data) return error.TypeMismatch;
+    const ty = value.record.ty;
+    switch (child) {
+        .record => |r| if (!r.sameType(ty)) return error.TypeMismatch,
+        .incomplete => |id| {
+            const file = s.files.by_path.get(ty.file).?;
+            if (id != &file.program.zir.instructions.items(.data)[@backingInt(ty.inst)]) return error.TypeMismatch;
+        },
+        else => return error.TypeMismatch,
+    }
+    try checkAlignment(.{ .record = ty }, value.record.field_alignment, alignment);
     const ptr = s.values.items[value.record.ptr].kind;
     if (ptr != .data) return error.UnsupportedSignature;
     const binding = try s.arena.create(Binding);

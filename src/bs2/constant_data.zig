@@ -434,7 +434,9 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
 }
 
 pub fn needsWriter(array: Program.Array) bool {
-    if (array.elem != .record or array.storage != .operands) return false;
+    if (array.storage != .operands) return false;
+    if (array.elem == .named_address) return true;
+    if (array.elem != .record) return false;
     for (array.elem.record.fields) |field| {
         if (field.ty == .record_pointer or field.ty == .tag or field.ty == .scalar) return true;
     }
@@ -493,7 +495,13 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
             .comptime_record, .optional_record, .slice_row => return error.UnsupportedSignature,
-            .type_value, .slice, .incomplete, .wide_row, .enum_row, .record_row, .packed_row, .vector_row, .vector, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .wide_row, .enum_row, .record_row, .packed_row, .vector_row, .vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
+            .named_address => |target| {
+                const w = writer orelse return error.UnsupportedSignature;
+                if (target.writable) return error.UnsupportedSignature;
+                const binding = try w.sema.?.arrayPointerBinding(.{ .incomplete = target.identity }, null, operand);
+                try w.addresses.append(scratch, .{ .evaluated = .{ .offset = @intCast(i * stride.size), .binding = binding } });
+            },
             .row => |ty| try writeRow(p, row, ty, operand),
             .wide_optional => |payload| try writeOptional(p, row, payload, operand),
             .optional_vector => |v| if (operand != .null_value) {
