@@ -271,8 +271,8 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
 pub fn optionalChild(zir: Zir, body: []const Inst.Index, child: Inst.Ref) error{UnsupportedSignature}!void {
     var prefix = body;
     var ref = child;
-    // A slice may contain another pointer, optionally wrapped in `?`.
-    for (0..2) |depth| {
+    // Each slice consumes its own type instruction before its child.
+    while (true) {
         const i = ref.toIndex() orelse break;
         if (zir.instructions.items(.tag)[@backingInt(i)] != .ptr_type) break;
         if (prefix.len == 0 or prefix[prefix.len - 1] != i) return error.UnsupportedSignature;
@@ -297,7 +297,7 @@ pub fn optionalChild(zir: Zir, body: []const Inst.Index, child: Inst.Ref) error{
             }
             prefix = prefix[0 .. prefix.len - 1];
         };
-        if (depth != 0 or ptr.size != .slice) break;
+        if (ptr.size != .slice) break;
         const elem = ref.toIndex() orelse break;
         if (zir.instructions.items(.tag)[@backingInt(elem)] == .optional_type) {
             if (prefix.len == 0 or prefix[prefix.len - 1] != elem) return error.UnsupportedSignature;

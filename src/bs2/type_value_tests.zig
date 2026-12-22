@@ -146,6 +146,21 @@ test "a generic result record contains a const slice of an imported union" {
     }, "start", 42);
 }
 
+test "reflection distinguishes an empty string list default from no default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const C = struct { names: []const []const u8 = &.{} };
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(C).@"struct";
+        \\    if (info.field_attrs[0].defaultValue(info.field_types[0])) |names| {
+        \\        if (names.len == 0) return 42;
+        \\    }
+        \\    return 1;
+        \\}
+    , "start", 42);
+}
+
 test "copy a record containing an extern union slice out of a slice" {
     var s = Session.init(gpa);
     defer s.deinit();

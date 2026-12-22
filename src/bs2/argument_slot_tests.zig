@@ -29,6 +29,17 @@ test "a callback alias in a record with a union slice resolves imported result p
     }, "start", 43);
 }
 
+test "a record forwards a pointer to an optional slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct { out: *?[]const u8 };
+        \\fn fill(b: *Box) void { b.out.* = "a*"; }
+        \\fn pass(out: *?[]const u8) void { var b = Box{ .out = out }; fill(&b); }
+        \\export fn start() u8 { var out: ?[]const u8 = null; pass(&out); return out.?[1]; }
+    , "start", 42);
+}
+
 test "a captured function signature exposes a slice of parameter types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

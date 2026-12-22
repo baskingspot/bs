@@ -1260,6 +1260,10 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 const end = child_expr[child_expr.len - 1];
                 if (elem != end.toRef()) return error.UnsupportedSignature;
                 const tag = zir.instructions.items(.tag)[@backingInt(end)];
+                if (ptr.size == .slice and tag == .call) {
+                    const call = try directCall(zir, child_expr, elem, params);
+                    return .{ .computed_slice = .{ .child = call, .writable = ptr.flags.is_mutable } };
+                }
                 if (ptr.size == .slice and !ptr.flags.is_mutable and tag == .ptr_type and body.len >= 3) {
                     const inner = try typeExpr(zir, child_expr, elem, params);
                     if (inner != .slice and (inner != .pointer or inner.pointer.writable or inner.pointer.child != .named)) return error.UnsupportedSignature;

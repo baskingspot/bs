@@ -37,6 +37,22 @@ test "borrowing through a table of many pointers resolves the captured record st
     , "start", 42);
 }
 
+test "a fallible array of slices passes by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn list(k: u8, name: []const u8) ![3][]const u8 {
+        \\    return switch (k) {
+        \\        1 => .{ "X", name, "Y" },
+        \\        2 => .{ "Z", "Y", name },
+        \\        else => error.Bad,
+        \\    };
+        \\}
+        \\fn read(args: [3][]const u8) u8 { return args[1][1]; }
+        \\export fn start() u8 { return read(list(1, "a*") catch return 1); }
+    , "start", 42);
+}
+
 test "external many pointer strides over nested values beside a slice" {
     var s: Session = .init(gpa);
     defer s.deinit();

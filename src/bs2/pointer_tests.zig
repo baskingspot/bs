@@ -24395,6 +24395,22 @@ test "extern optional many results validate noalias and require a null niche" {
         try testing.expectError(error.UnsupportedSignature, s.begin(head ++ bad ++ tail, "start"));
 }
 
+test "nullable extern results preserve null-terminated pointer tables" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\const Entry = extern struct { id: u32, names: [*:null]?[*:0]const u8 };
+        \\extern fn lookup(u32) ?*Entry;
+        \\export fn relay(n: u32) u8 {
+        \\    const entry = lookup(n) orelse return 7;
+        \\    const name = entry.names[1] orelse return 9;
+        \\    return name[0];
+        \\}
+        \\export fn start() u8 { return 0; }
+    , "start");
+    s.cancel();
+}
+
 test "extern optional opaque results unwrap to a writable address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

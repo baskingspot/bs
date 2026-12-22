@@ -391,6 +391,11 @@ fn optionalSentinelBytes(p: *const Program, field: aggregate.Field) !bool {
 }
 
 pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Record.FieldType {
+    if (body.len == 4 and body[2].toRef() == ref and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
+        if (try pointer.decode(&p.zir, ref)) |view| if (view.passing == .writable and view.elem == body[1].toRef()) {
+            if (try p.optionalElement(view.elem)) |elem| if (elem == .slice) return .{ .descriptor_ptr = elem.slice };
+        };
+    }
     if (try p.literalSentinelSlice(body, ref)) |ptr| {
         if (ptr.child == ir.Width.byte.integer() and ptr.sentinel == 0) return .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte } };
         return .{ .sentinel_slice = .{ .optional = false, .end = .{ .integer = ptr } } };
@@ -5271,7 +5276,7 @@ pub const Result = union(enum) {
         }
 
         fn cResult(ty: OptionalSingle) bool {
-            return !ty.tagged() and (ty.passing.isMany() or (ty.passing.isSingle() and ty.child.isOpaque()));
+            return !ty.tagged() and (ty.passing.isMany() or (ty.passing.isSingle() and (ty.child.isOpaque() or ty.child.isExternStruct())));
         }
 
         pub fn layout(ty: OptionalSingle) Layout {
@@ -9693,6 +9698,13 @@ pub const Signature = struct {
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
         if (array.mode == .value) if (try pointer.decode(&p.zir, array.elem)) |ptr| {
+            if (ptr.passing.isSlice()) {
+                const shape: NestedArray = .{ .len = len, .elem = try Element.sliceElement(p, ptr) };
+                sig.passing[index] = arrayPassing(.value);
+                sig.nested_arrays.set(index);
+                sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
+                return;
+            }
             return sig.addressArrayParameter(index, p, .{ .len = len, .elem = try .decode(ptr) }, .value);
         };
         if (array.mode == .value) if (array.elem.toIndex()) |i| if (p.tag(i) == .optional_type) {
@@ -12658,6 +12670,7 @@ fn volatileSlice(p: *const Program, i: Inst.Index) !?Result.Slice {
 
 fn recordSliceElement(p: *const Program, inner: pointer.Type, resolver: anytype, context: ?Context) !Element {
     if (inner.passing != .slice and inner.passing != .mutable_slice) return error.UnsupportedSignature;
+    if (try pointer.decode(&p.zir, inner.elem) != null) return Element.sliceElement(p, inner);
     return .{ .slice = .{
         .child = .{ .record = try p.resultRecord(inner.elem, resolver, context) orelse return error.UnsupportedSignature },
         .writable = inner.passing.isMutableSlice(),
@@ -13342,6 +13355,11 @@ fn callbackRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
 
 fn arrayPayload(p: *const Program, array: generic.Array, record: ?*const Record, resolver: anytype) !Result.ArrayPayload {
     const len = try Signature.arrayDimension(&.{}, p, array, resolver);
+    if (try pointer.decode(&p.zir, array.elem)) |ptr| if (ptr.passing.isSlice()) {
+        const elem = try Element.sliceElement(p, ptr);
+        _ = try elem.layout().array(len);
+        return .{ .elem = elem, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
+    };
     if (record) |r| {
         _ = try r.layout.array(len);
         return .{ .elem = .{ .record = r }, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };

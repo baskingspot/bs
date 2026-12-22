@@ -40,6 +40,24 @@ test "erasing a tuple address stores the specialized record field" {
     , "start", 42);
 }
 
+test "a fallible slice can use a computed record element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Entry(comptime T: type) type { return struct { value: T }; }
+        \\fn items(comptime T: type, bad: bool) error{Bad}![]Entry(T) {
+        \\    if (bad) return error.Bad;
+        \\    return &.{};
+        \\}
+        \\export fn start() u8 {
+        \\    const xs = items(u8, false) catch return 1;
+        \\    if (xs.len != 0) return 2;
+        \\    _ = items(u8, true) catch return 42;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "a comptime call can inspect a file type without materializing its fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

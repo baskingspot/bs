@@ -99,6 +99,23 @@ test "a captured error occupies its two-byte slot in an erased tuple" {
     , "start", 42);
 }
 
+test "a fallible result can carry a slice of string lists" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn rows(fail: bool) ![]const []const []const u8 {
+        \\    if (fail) return error.Empty;
+        \\    return &.{};
+        \\}
+        \\export fn start() u8 {
+        \\    const a = rows(false) catch return 1;
+        \\    if (a.len != 0) return 2;
+        \\    _ = rows(true) catch return 42;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "conditional calls join inferred and open void errors before catch" {
     var s = Session.init(gpa);
     defer s.deinit();

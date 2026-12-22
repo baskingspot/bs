@@ -141,6 +141,27 @@ test "return switch prong ends in two explicit conditional returns" {
     , "start", 42);
 }
 
+test "a switch initializer guards its values with an error return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b, c };
+        \\fn pick(k: Kind) !u8 {
+        \\    const n: u8 = switch (k) {
+        \\        .a => 5,
+        \\        .b => 17,
+        \\        else => return error.Unknown,
+        \\    };
+        \\    return n + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pick(.b) catch return 1;
+        \\    const b = pick(.c) catch 23;
+        \\    return a + b;
+        \\}
+    , "start", 41);
+}
+
 test "runtime membership predicates expand across label edits but respect noinline" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

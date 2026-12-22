@@ -5,6 +5,21 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "catch null preserves successful void" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(ok: bool) !void {
+        \\    if (!ok) return error.Bad;
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(false) catch null) |_| return 1;
+        \\    if (check(true) catch null) |_| return 42;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "return a void field by comptime name" {
     var s = Session.init(gpa);
     defer s.deinit();

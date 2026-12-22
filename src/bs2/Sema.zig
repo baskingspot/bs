@@ -11769,7 +11769,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             returned.* = inst.toRef();
                             return true;
                         }
-                        if (!s.hasReturnInitializer(result)) return unsupported;
+                        if (!s.hasReturnInitializer(result) and result.arrayPayload() == null) return unsupported;
                         return s.runtimeStatementSwitch(block, p.data(block).pl_node.src_node.toAbsolute(s.baseline), result, depth, .statement, inst);
                     }
                 }
@@ -54939,12 +54939,16 @@ fn writeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, seq: Sequence) !void {
 }
 
 fn writeEmptySliceField(s: *Sema, ptr: ir.Ref, offset: u32, slice: @FieldType(Program.Record.FieldType, "slice")) !void {
-    try s.writeSliceField(ptr, offset, .{
-        .elem = slice.elem,
+    try s.writeSliceField(ptr, offset, try s.emptySlice(slice.elem, slice.alignment));
+}
+
+fn emptySlice(s: *Sema, elem: Program.Element, alignment: ?std.mem.Alignment) !Sequence {
+    return .{
+        .elem = elem,
         .array = false,
-        .ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(alignmentBytes(slice.elem, slice.alignment)) }),
+        .ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(alignmentBytes(elem, alignment)) }),
         .len = try s.coerce(.{ .literal = 0 }, usize_type),
-    });
+    };
 }
 
 fn callbackDefault(s: *Sema, layout: u32, field: Program.Record.Field) !Binding {
@@ -57306,6 +57310,7 @@ fn stringDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []c
 
 fn arraySliceDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index, dest: Program.Result.Slice) !Sequence {
     const p = &file.program;
+    if (dest.passing == .slice and try p.emptyReference(body)) return s.emptySlice(dest.elem, dest.alignment);
     const ref = try p.result(body);
     if (p.directAddressBody(body, ref)) {
         const seq = try s.namedArrayDefault(file, owner, ref);
@@ -70517,6 +70522,10 @@ const PointerLayout = struct {
                     layout.* = (Program.Scalar{ .integer = usize_type }).layout();
                     if (try p.sliceField(f.type_body, child)) |ty| {
                         field.value = ty;
+                    } else if (ptr.passing.isMany() and ptr.passing.terminated()) {
+                        if (try p.optionalElement(ptr.elem)) |elem| if (elem == .address) {
+                            field.value = .{ .many = .{ .elem = elem, .passing = ptr.passing } };
+                        };
                     } else if (ptr.passing == .many or ptr.passing == .mutable_many) {
                         var parts: [names.max_fields][]const u8 = undefined;
                         const path = try names.read(&p.zir, ptr.elem, null, &parts);
@@ -71024,7 +71033,7 @@ const PointerField = struct {
         const i = f.ty.toIndex() orelse return f.value;
         if (f.file.program.tag(i) == .ptr_type) {
             const ptr = try pointer.decode(&f.file.program.zir, f.ty) orelse return f.value;
-            if (ptr.passing.isSlice() and try pointer.decode(&f.file.program.zir, ptr.elem) != null)
+            if (ptr.passing.isSlice())
                 return try f.field.declaredSlice(s, f.owner, .slice) orelse f.value;
         }
         if (f.file.program.tag(i) != .optional_type) return f.value;
@@ -76282,7 +76291,7 @@ fn emptyCatch(s: *Sema, call: Emitted) bool {
 }
 
 fn catchBranch(s: *Sema, payload: Inst.Ref, trap: ?Ast.Node.Index, call: Emitted) !ValueBranch {
-    if (!call.ty.hasErrorPayload()) return error.TypeMismatch;
+    if (call.ty != .error_void and !call.ty.hasErrorPayload()) return error.TypeMismatch;
     const edge: Edge = if (s.emptyCatch(call)) .{ .known = true } else if (trap) |handler| blk: {
         try s.trapOnStatus(try s.errorStatus(call), .{ .node = handler, .errors = call.ty.errors() });
         break :blk .{ .known = true };
@@ -107517,6 +107526,10 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             try s.copyToFreshArray(copy, try s.fieldPtr(ptr.ptr, f.offset), a.layout.size);
             return s.optionalRecordArray(copy, a, ptr.local);
         }
+        if (f.value == .descriptor_ptr) {
+            if (ptr.optional or ptr.alignment != null or f.field.underaligned) return error.TypeMismatch;
+            return s.loadDescriptorPointer(ptr.ptr, f.offset, f.value.descriptor_ptr, ptr.local);
+        }
         if (try f.loadSlice(s, ptr, i.toRef())) |slice| return slice;
         if (f.value == .optional_storage) if (try f.field.optionalArray(&f.file.program)) |array| {
             if (ptr.optional or ptr.alignment != null) return error.TypeMismatch;
@@ -108390,6 +108403,15 @@ fn frozenLanes(s: *Sema, elem: Program.Element, refs: []const ir.Ref) !Local {
     return .{ .sequence = .{ .elem = elem, .array = true, .ptr = try s.frozenArrayAddress(elem, bytes), .len = try s.coerce(.{ .literal = refs.len }, usize_type) } };
 }
 
+fn loadDescriptorPointer(s: *Sema, ptr: ir.Ref, offset: u32, child: Program.Element.Slice, local: bool) !Local {
+    return .{ .descriptor = .{
+        .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } }),
+        .child = child,
+        .ownership = .field,
+        .local_storage = local,
+    } };
+}
+
 fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Local {
     if (s.evaluation.depth != 0 and record.opaqueView()) return error.UnsupportedExpression;
     var f = declared;
@@ -108650,12 +108672,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         } },
         .optional_many => error.UnsupportedBody,
         .address_ptr => |address| s.loadCursor(owner, &Cursor.element(try s.fieldPtr(record.ptr, f.offset), address, record.borrows_local)),
-        .descriptor_ptr => |child| .{ .descriptor = .{
-            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
-            .child = child,
-            .ownership = .field,
-            .local_storage = record.borrows_local,
-        } },
+        .descriptor_ptr => |child| s.loadDescriptorPointer(record.ptr, f.offset, child, record.borrows_local),
         .single => |ty| s.loadCursor(owner, &.{
             .slot = try s.fieldPtr(record.ptr, f.offset),
             .elem = .{ .scalar = ty.child },

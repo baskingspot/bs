@@ -88,6 +88,25 @@ test "embedded builtin follows output and module changes with unchanged source" 
     }
 }
 
+test "a pointer field accepts a slice of imported records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Row = @import("row.zig").Row;
+        \\const Table = struct { rows: []Row = &.{} };
+        \\fn fill(t: *Table, rows: []Row) void { t.rows = rows; }
+        \\export fn start() u8 {
+        \\    var t = Table{};
+        \\    var a = [_]Row{.{ .id = 42 }};
+        \\    fill(&t, &a);
+        \\    return t.rows[0].id;
+        \\}
+        },
+        .{ .path = "row.zig", .bytes = "pub const Row = struct { id: u8 };" },
+    }, "start", 42);
+}
+
 test "a slice result names an enum through an imported factory alias" {
     var s = Session.init(gpa);
     defer s.deinit();
