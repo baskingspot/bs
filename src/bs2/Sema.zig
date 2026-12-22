@@ -17053,6 +17053,7 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                 const constants = s.factory_constants orelse &s.body_constants.scalars;
                 const key = cache: {
                     if (enum_ty != null) break :cache null;
+                    if (owner.enclosing == null and error_flow.isCall(p.tag(root))) break :cache owner.symbol;
                     if (s.factory_constants == null and p.tag(root) != .block and p.tag(root) != .reify_int) break :cache null;
                     const scope = owner.enclosing orelse break :cache if (p.tag(root) == .block) owner.symbol else null;
                     // A borrowed prefix identifies the use site, not its specialization.

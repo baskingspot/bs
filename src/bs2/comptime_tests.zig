@@ -7861,6 +7861,23 @@ test "a reified file type keeps the caller location after a factory probe" {
     , "start", 1);
 }
 
+test "repeated scalar reads share a file call only within one analysis" {
+    const head = "fn width() u8 { return ";
+    const tail =
+        \\; }
+        \\const n: u8 = width();
+        \\export fn start() u8 { return n + n; }
+    ;
+    const first = head ++ "21" ++ tail;
+    // One wrapper and one call, with the initializer's own branch quota.
+    try checkLowerings(first, 2, 0);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, first, "start", 42);
+    try tests.checkSource(&s, head ++ "13" ++ tail, "start", 26);
+    try tests.checkSource(&s, first, "start", 42);
+}
+
 test "repeated reads of an inferred file vector share its initializer" {
     const source =
         \\fn fill(comptime T: type, value: T) @Vector(4, T) { return @splat(value); }
