@@ -25458,6 +25458,10 @@ pub const NamedParams = struct {
 
     fn pointeeArgument(s: *Sema, ty: Files.MemberType, reached: *std.ArrayList(Files.Namespace)) !Program.Argument {
         if (ty.ref.toIndex() == null) return .{ .type_arg = ty.file.program.typeValue(ty.ref) };
+        if (namespace.containerIndex(&ty.file.program.zir, ty.ref)) |owner| if (ty.file.program.data(owner).extended.opcode == .union_decl) {
+            try PointerLayout.checkFactory(&ty.file.program.zir, owner);
+            return .{ .inline_union = .{ .file = ty.file, .index = owner } };
+        };
         const inst = namespace.structIndex(&ty.file.program.zir, ty.ref) orelse return error.UnsupportedSignature;
         const ns = ty.container(s.files, inst);
         const record = try ty.file.program.recordType(inst) orelse try PointerLayout.valueRecord(s, ns, reached) orelse return error.UnsupportedSignature;
@@ -27176,10 +27180,11 @@ pub const NamedParams = struct {
         const index = ref.toIndex().?;
         if (!c_abi and p.tag(index) == .extended and p.data(index).extended.opcode == .union_decl and p.zir.getUnionDecl(index).kind == .tagged_enum)
             return .{ .tagged = try params.declaredTagged(params.file, "", index) };
-        if (p.tag(index) == .field_ptr_load) {
+        const qualified = p.tag(index) == .field_ptr_load;
+        if (qualified or (params.enclosing == null and p.tag(index) == .decl_val)) {
             if (c_abi or params.call == null or params.enclosing != null) return null;
-            // Resolve in the callee's file. The safety tag belongs to the
-            // expanded union slot, not a language-level tagged result.
+            // Resolve the name in the callee's file. Only an auto union
+            // carries a safety tag in the expanded slot.
             const s = params.sema;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             var fields: [names.max_fields][]const u8 = undefined;
@@ -27187,7 +27192,8 @@ pub const NamedParams = struct {
             const query: LayoutQuery = .{ .sema = s, .file = params.file };
             const def = try query.unionDefinitionPath(path, &reached) orelse return null;
             const owner = def.extended().?;
-            if (def.file.program.zir.getUnionDecl(owner).kind != .auto) return null;
+            const kind = def.file.program.zir.getUnionDecl(owner).kind;
+            if (kind != .@"extern" and !(qualified and kind == .auto)) return null;
             try s.visit(reached.items);
             params.union_result = .{ .named = try s.namedUnion(def.file, owner) };
             return .plain_void;
@@ -27220,6 +27226,14 @@ pub const NamedParams = struct {
         if (scope.source == null) {
             if (c_abi) return null;
             const name = try p.declName(ref);
+            if (params.call != null and p.data(scope.owner).extended.opcode == .union_decl and p.zir.getUnionDecl(scope.owner).kind == .@"extern") {
+                const parent = scope.parent orelse .main_struct_inst;
+                const own = namespace.declaringName(&p.zir, p.zir.typeDecls(parent), scope.owner) orelse return null;
+                if (std.mem.eql(u8, p.zir.nullTerminatedString(own), name)) {
+                    params.union_result = .{ .named = try params.sema.namedUnion(params.file, scope.owner) };
+                    return .plain_void;
+                }
+            }
             if (scope.nestedUnionSelf(p, name)) {
                 if (params.call != null and p.zir.getUnionDecl(scope.owner).kind == .auto) {
                     params.union_result = .{ .named = try params.sema.namedUnion(params.file, scope.owner) };
@@ -46202,6 +46216,8 @@ fn aggregateChild(elem: Program.Element) !Program.TypeValue {
         return .{ .tuple_record = .{ .file = e.key.file.path, .inst = e.key.index, .layout = elem.layout() } };
     }
     if (elem == .union_storage) {
+        if (elem.union_storage.storage.tag_offset == null) if (elem.union_storage.ordinary_file) |file|
+            return .{ .tuple_record = .{ .file = file, .inst = elem.union_storage.inst, .layout = elem.layout() } };
         const tagged = elem.union_storage.tagged orelse return error.UnsupportedSignature;
         return .{ .tuple_record = .{ .file = tagged.file, .inst = tagged.inst, .layout = tagged.layout } };
     }
@@ -46217,7 +46233,7 @@ fn aggregatePointerType(elem: Program.Element, size: pointer.Size, len: ?u32, at
     const ty = try aggregateChild(elem);
     const child: Program.TypeValue = if (len) |n| blk: {
         if (elem == .union_storage and size == .one and attrs.is_const) {
-            const tagged = elem.union_storage.tagged.?;
+            const tagged = elem.union_storage.tagged orelse return error.UnsupportedSignature;
             if (!tagged.captured and tagged.factory == null) return .{ .inline_array_type = .{ .elem = elem, .len = n, .attrs = attrs } };
         }
         if (elem != .record or elem.record.factory != null) return error.UnsupportedSignature;
@@ -46272,6 +46288,8 @@ fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
             break :blk try params.capturedPackedElement(.{ .file = ty.file, .inst = ty.index, .packed_scope = scope });
         }
         if (ty.isTaggedUnion()) break :blk try s.reflectedUnionElement(ty);
+        if (ty.file.program.tag(ty.index) == .extended and ty.file.program.data(ty.index).extended.opcode == .union_decl and ty.file.program.zir.getUnionDecl(ty.index).kind.layout() == .@"extern")
+            break :blk try s.unionSliceElement(try s.namedUnion(ty.file, ty.index));
         if (ptr.child.tuple_record.factory) |factory| break :blk .{ .record = factory.record orelse return error.UnsupportedSignature };
         break :blk .{ .record = try s.resolveValueRecord(.init(s.files.by_path.getIndex(ty.file.path).?, ty.index, null)) };
     } else if (ptr.child == .const_slice_table or ptr.child == .optional_slice)
@@ -47587,7 +47605,8 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
         (elem == .record_row and elem.record_row.record.hasBorrow(.any));
     if (!column and (descriptor or elem == .enumeration or elem == .enum_row or (elem == .union_storage and elem.union_storage.ordinary_file != null))) {
         const bytes = runtime_many and !source.slice_ptr.local_storage and source.slice_ptr.elem.same(.byte);
-        const descriptors = descriptor and mode.isSlice() and s.evaluation.depth == 0 and source == .sequence and
+        const extern_union = elem == .union_storage and elem.union_storage.storage.tag_offset == null;
+        const descriptors = (descriptor or extern_union) and mode.isSlice() and s.evaluation.depth == 0 and source == .sequence and
             !source.sequence.local_storage and source.sequence.elem.same(.byte);
         const tags = elem == .enumeration and mode.isSlice() and s.evaluation.depth == 0 and source == .sequence and
             (source.sequence.elem.same(.byte) or source.sequence.elem.same(.{ .scalar = .{ .integer = elem.enumeration.tag } }));
@@ -62256,6 +62275,7 @@ fn capturedUnionElement(s: *Sema, identity: ?*const Inst.Data) !?Program.Element
 
 fn resolveUnionElement(s: *Sema, file: *const Files.File, index: Inst.Index, outer: ?*const Program.Factory) !?Program.Element {
     var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+    if (file.program.zir.getUnionDecl(index).kind.layout() == .@"extern") return try params.unionElement(file, index);
     const elem = if (namespace.captures(&file.program.zir, index).len == 0)
         try params.unionElementType(file, index)
     else
@@ -65367,7 +65387,10 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         if (!ptr.writable or ptr.optional) return error.TypeMismatch;
         if (try s.capturedUnionElement(ptr.identity)) |elem| {
             if (ptr.alignment != null) return error.TypeMismatch;
-            try s.storeCapturedUnion(ptr.ptr, elem.union_storage.tagged.?, store.rhs, null);
+            if (elem.union_storage.tagged) |tagged|
+                try s.storeCapturedUnion(ptr.ptr, tagged, store.rhs, null)
+            else
+                try s.assignUnion(try s.elementUnionSlot(elem, ptr.ptr, ptr.alignment), store.rhs);
             return true;
         }
         if (try s.pointedUnion(ptr)) |slot| {
@@ -98533,7 +98556,7 @@ const ArgumentBinding = struct {
                 // reconstruct elements from untyped storage.
                 if (seq.recordLiteral(s)) return named.inlineLocal(index, value);
                 if (seq.elem == .union_storage) {
-                    if (seq.elem.union_storage.tagged == null) return error.UnsupportedSignature;
+                    if (seq.elem.union_storage.tagged == null and seq.elem.union_storage.storage.tag_offset != null) return error.UnsupportedSignature;
                 }
                 const slice = try s.arena.create(Program.Result.Slice);
                 slice.* = try seq.sliceType(s);
@@ -99126,7 +99149,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         break :recursive false;
     };
     const snapshot_result = spec == null and (record_method or tagged_result or (decl.enclosing == null and (sig.result == .plain_void or sig.result == .error_void)) or
-        (recursive_call and ((sig.result == .scalar and sig.result.scalar == .boolean) or sig.result == .error_void)) or
+        (recursive_call and ((sig.result == .scalar and (sig.result.scalar == .boolean or sig.result.scalar == .integer)) or sig.result == .error_void)) or
         (named.packed_result != null and sig.result == .scalar));
     var union_frame = ordinary and expansion == null and !inline_only and (skip == 0 or record_method or (recursive_call and sig.passing[0].isSingle())) and
         snapshot_result and for (named.unions[0..sig.count], 0..) |param, n|

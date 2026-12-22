@@ -19341,3 +19341,90 @@ test "generic slice results retain imported extern union storage" {
     };
     try tests.checkFiles(&s, &.{ root, item }, "start", 42);
 }
+
+test "factory pointers and inferred slices retain extern union elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const item: Session.Source = .{ .path = "item.zig", .bytes =
+        \\pub const Item = extern union { n: u8, bits: u128, bytes: [16]u8 };
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn set(self: *@This(), value: T) void {
+        \\            const p = &self.items[1];
+        \\            p.* = value;
+        \\        }
+        \\    };
+        \\}
+        \\fn fill(list: *List(Item)) void { list.set(.{ .n = 42 }); }
+        \\fn read(items: anytype) u8 {
+        \\    const T = @typeInfo(@TypeOf(items)).pointer.child;
+        \\    const slice: []T = items;
+        \\    return slice[1].n;
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [2]Item = undefined;
+        \\    var list: List(Item) = .{ .items = &data };
+        \\    fill(&list);
+        \\    return read(list.items);
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}
+
+test "an imported extern union returns through constructors and switch arms" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const item: Session.Source = .{ .path = "item.zig", .bytes =
+        \\pub const Item = extern union {
+        \\    n: u8, bits: u128,
+        \\    pub fn make(n: u8) Item { return .{ .n = n }; }
+        \\};
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\const Kind = enum { a, b };
+        \\fn choose(n: u8, k: Kind) Item {
+        \\    return switch (k) {
+        \\        .a => Item.make(n),
+        \\        .b => Item{ .n = 12 },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = choose(30, .a);
+        \\    const b = choose(0, .b);
+        \\    return a.n + b.n;
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}
+
+test "recursive integer results use a call frame for tagged union arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) {
+        \\    n: u8, record: []const Field,
+        \\    pub const Field = struct { ty: Item };
+        \\};
+        \\fn largest(t: Item) usize {
+        \\    return switch (t) {
+        \\        .n => |v| v,
+        \\        .record => |fields| blk: {
+        \\            var a: usize = 1;
+        \\            for (fields) |f| a = @max(a, largest(f.ty));
+        \\            break :blk a;
+        \\        },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var fields: [2]Item.Field = undefined;
+        \\    fields[0] = .{ .ty = .{ .n = 42 } };
+        \\    fields[1] = .{ .ty = .{ .n = 12 } };
+        \\    return @intCast(largest(.{ .record = &fields }));
+        \\}
+    , "start", 42);
+}
