@@ -475,6 +475,23 @@ def verify(opt, llc, globlin, livia, tail, stock):
         build_debug("address.zig", "probe", "proved")
         observe("proved", b"", status, b"")
 
+    # A 3-byte element can start at the last address. Check addition,
+    # multiplication, slice bounds and subtraction independently.
+    for base, length, cursor, status in (
+        (2**64 - 4, 3, 2, 255),
+        (2**64 - 4, 3, 3, -signal.SIGILL),
+        (1, 2**64 - 1, 2**64 // 3 + 2, -signal.SIGILL),
+        (1, 2, 3, -signal.SIGILL),
+        (1, 2, 0, -signal.SIGILL),
+    ):
+        Path("scaled.zig").write_text(
+            "fn at(s:[]const [3]u8,i:usize) usize {const j=i-1;if(i==0)return 19;return @intFromPtr(&s[j]);}\n"
+            f"export fn probe() usize {{const p:[*]const [3]u8=@ptrFromInt({base});"
+            f"return at(p[0..{length}],{cursor});}}\n"
+        )
+        build_debug("scaled.zig", "probe", "proved")
+        observe("proved", b"", status, b"")
+
     # An overlapping byte loop sees its own earlier writes. Compare all
     # bytes, including the untouched margins, against a streaming model.
     for swap in (False, True):

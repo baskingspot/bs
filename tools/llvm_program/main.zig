@@ -491,6 +491,12 @@ fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: red
         if (stride == .constant and stride.constant == 1)
             return w.print("  %v{d} = add i{d} %v{d}, 0\n", .{ i, bits, op.lhs });
     }
+    // Expose the comparison and the non-wrapping induction step separately.
+    if (mode == .proved and op.op == .sub and bits == 64) {
+        try w.print("  %bad{d} = icmp ult i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
+        try trapIf(w, i);
+        return w.print("  %v{d} = sub nuw i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
+    }
     if (mode == .proved and op.op == .add and bits == 64) {
         const base = f.values[op.lhs].kind;
         const offset = f.values[op.rhs].kind;
@@ -607,6 +613,26 @@ fn address(w: *Writer, f: ir.Function, mode: reduction.Mode, i: usize, name: []c
 
 const ByteGuard = struct { base: ir.Ref, second: ?ir.Ref = null };
 
+// For stride > 1 the exclusive address limit fits even at base zero.
+// Fuse only adjacent checks, so no intervening effect can move past a trap.
+fn scaledIndex(f: ir.Function, i: usize, end: usize, w: *Writer) !bool {
+    const check = f.values[i].kind.bounds;
+    if (end - i < 4) return false;
+    const scale = f.values[i + 1].kind;
+    if (scale != .constant or scale.constant < 2) return false;
+    const base = indexBase(f, i, end, check.index, check.len, scale.constant) orelse return false;
+    try w.print(
+        \\  %room{0d} = xor i64 %v{1d}, -1
+        \\  %last{0d} = udiv i64 %room{0d}, {2d}
+        \\  %capidx{0d} = add nuw i64 %last{0d}, 1
+        \\  %bound{0d} = call i64 @llvm.umin.i64(i64 %v{3d}, i64 %capidx{0d})
+        \\  %bad{0d} = icmp uge i64 %v{4d}, %bound{0d}
+        \\
+    , .{ i, base, scale.constant, check.len, check.index });
+    try trapIf(w, i);
+    return true;
+}
+
 fn guardedByte(f: ir.Function, b: usize) ?ByteGuard {
     const br = f.blocks[b].exit.branch;
     if (br.signed or br.op != .lt or br.yes != b + 1 or f.values[br.lhs].width != .qword) return null;
@@ -622,10 +648,10 @@ fn guardedByte(f: ir.Function, b: usize) ?ByteGuard {
         if (first < start and second < start) return .{ .base = first, .second = second };
     }
     if (f.values[start].kind != .bounds and body.exit != .branch) return null;
-    return .{ .base = byteIndex(f, start, body.end, br.lhs, br.rhs) orelse return null };
+    return .{ .base = indexBase(f, start, body.end, br.lhs, br.rhs, 1) orelse return null };
 }
 
-fn byteIndex(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Ref) ?ir.Ref {
+fn indexBase(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Ref, scale: u64) ?ir.Ref {
     var stride = start;
     if (f.values[start].kind == .bounds) {
         const check = f.values[start].kind.bounds;
@@ -633,7 +659,7 @@ fn byteIndex(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Re
         stride += 1;
     }
     const arm = f.values[stride..end];
-    if (arm.len < 3 or arm[0].kind != .constant or arm[0].kind.constant != 1 or arm[1].kind != .binary or arm[2].kind != .binary) return null;
+    if (arm.len < 3 or arm[0].kind != .constant or arm[0].kind.constant != scale or arm[1].kind != .binary or arm[2].kind != .binary) return null;
     const mul = arm[1].kind.binary;
     if (mul.op != .mul or mul.bits != 0 or mul.lhs != index or mul.rhs != stride or mul.pointer_check != .none) return null;
     const add = arm[2].kind.binary;
@@ -836,6 +862,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
         };
         const window = if (mode == .proved) cursor_window.body(f, b) else null;
         var checked_until: usize = 0;
+        var scaled_product: ?usize = null;
         // Error status already travels in the ordinary .ret operand.
         try w.print("b{d}:\n", .{b});
         for (f.values[start..block.end], start..) |v, i| {
@@ -957,6 +984,10 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                     try w.print("  %v{0d} = zext i1 %flag{0d} to i8\n", .{i});
                 },
                 .binary => |op| {
+                    if (scaled_product == i) {
+                        try w.print("  %v{d} = mul nuw i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
+                        continue;
+                    }
                     if (window) |win| if (op.pointer_check == .offset) {
                         if (i >= checked_until) checked_until = try checkAddresses(win, f, i, block.end, w);
                         if (i < checked_until) {
@@ -1005,11 +1036,15 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                     try w.print("  %v{d} = add i{d} 0, %v{d}\n", .{ i, bits, ref });
                 },
                 .bounds => |check| {
+                    if (mode == .proved and bits == 64 and try scaledIndex(f, i, block.end, w)) {
+                        scaled_product = i + 2;
+                        guarded_address = i + 3;
+                    }
                     // A repeated access can also be reached from the false
                     // edge. Retest the header predicate here, not at a join.
                     if (scan) |s| {
                         const br = f.blocks[s.header].exit.branch;
-                        if (byteIndex(f, i, block.end, br.lhs, br.rhs) == s.base) {
+                        if (indexBase(f, i, block.end, br.lhs, br.rhs, 1) == s.base) {
                             if (guarded_address != i + 3) try w.print("  br i1 %address_fits{0d}, label %ok{1d}, label %trap\nok{1d}:\n", .{ s.header, i });
                             guarded_address = i + 3;
                         }
@@ -1323,7 +1358,8 @@ test "only fuse an immediate byte index guarded by its own length" {
         var out = Writer.Allocating.init(a);
         try compile(a, "export fn at(p:[*]" ++ case[0] ++ ",n:usize,i:usize,m:usize) usize {" ++
             "const s=p[0..n];if(" ++ case[1] ++ "){" ++ case[2] ++ "return @intFromPtr(&s[i]);}return m;}", .proved, &out.writer);
-        try std.testing.expectEqual(case[3], std.mem.count(u8, out.written(), "call i64 @llvm.umin.i64"));
+        try std.testing.expectEqual(case[3], std.mem.count(u8, out.written(), " = call i64 @llvm.uadd.sat.i64"));
+        try std.testing.expectEqual(@intFromBool(std.mem.eql(u8, case[0], "u16")), std.mem.count(u8, out.written(), " = udiv i64 %room"));
     }
 }
 

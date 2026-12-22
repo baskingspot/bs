@@ -292,6 +292,14 @@ LLVM can compute that limit once before a scan. A failed comparison exits
 normally when `i >= len` and traps otherwise. This checks only addresses
 actually formed, even if the scan stops before the end of the slice.
 
+For a constant stride greater than one, the largest index that fits is
+`(maxInt(usize) - base) / stride`. Its successor also fits. When the slice
+check, multiply and pointer addition are adjacent, `proved` checks the
+index once against the smaller of that exclusive limit and the slice
+length. LLVM can reuse the limit across indices into the same slice.
+For checked `usize` subtraction, `proved` traps when `lhs < rhs` before
+emitting `sub nuw`, so LLVM can track a descending index without wrap.
+
 When a dynamic loop body starts by forming `a + i` and `b + i` before any
 effects, the larger unsigned base gives the limit for both. Only the two
 matched byte addresses can use that proof. For a zero-based forward copy
