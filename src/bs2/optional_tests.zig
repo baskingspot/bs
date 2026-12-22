@@ -9,6 +9,63 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "aligned generic slice of optional tagged unions keeps its stride through a record field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { a: *u32, b: []const u32 };
+        \\const Table = struct { slots: []?Item };
+        \\fn view(comptime T: type, bytes: [*]align(8) u8, n: usize) error{Bad}![]align(@alignOf(T)) T {
+        \\    if (n == 0) return error.Bad;
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return ptr[0..n];
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [96]u8 align(8) = undefined;
+        \\    data[24] = 1;
+        \\    data[88] = 1;
+        \\    const slots = view(?Item, &data, 3) catch return 1;
+        \\    const t: Table = .{ .slots = slots };
+        \\    @memset(t.slots, null);
+        \\    if (t.slots[0] != null or t.slots[2] != null) return 2;
+        \\    return @intCast(t.slots.len + 39);
+        \\}
+    , "start", 42);
+}
+
+test "labeled switch arms initialize optional union elements through a slice field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { a: u8, b: u8 };
+        \\const Item = union(enum) { x: u32, y: u32 };
+        \\const Table = struct { slots: []?Item };
+        \\fn view(comptime T: type, bytes: [*]align(8) u8, n: usize) error{Bad}![]align(@alignOf(T)) T {
+        \\    if (n == 0) return error.Bad;
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return ptr[0..n];
+        \\}
+        \\fn fill(choices: []const Choice) u8 {
+        \\    var data: [36]u8 align(8) = undefined;
+        \\    const slots = view(?Item, &data, 3) catch return 1;
+        \\    const t: Table = .{ .slots = slots };
+        \\    @memset(t.slots, null);
+        \\    for (choices, 0..) |ci, i| {
+        \\        t.slots[i] = switch (ci) {
+        \\            .a => |n| blk: { const k = n + 2; break :blk .{ .x = k }; },
+        \\            .b => |n| blk: { const k = n - 2; break :blk .{ .y = k }; },
+        \\        };
+        \\    }
+        \\    if (t.slots[2] != null) return 2;
+        \\    return @intCast(t.slots[0].?.x + t.slots[1].?.y);
+        \\}
+        \\export fn start() u8 {
+        \\    const choices = [_]Choice{ .{ .a = 11 }, .{ .b = 31 } };
+        \\    return fill(&choices);
+        \\}
+    , "start", 42);
+}
+
 test "optional capture initializes a contextual optional record" {
     var s = Session.init(gpa);
     defer s.deinit();

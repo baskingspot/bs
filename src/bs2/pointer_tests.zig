@@ -86,6 +86,30 @@ test "scalar pointer fields store through the pointee with named and @This recei
     }
 }
 
+test "a factory method on a record field retains the declared pointer argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Item = struct { value: u32 };
+        \\const Table = struct { slots: api.List(*Item) = .{} };
+        \\export fn start() u8 {
+        \\    const t: Table = .{};
+        \\    return @intCast(t.slots.count() + 42);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub fn List(T: type) type {
+        \\    return struct {
+        \\        items: []T = &.{},
+        \\        pub fn count(self: @This()) usize { return self.items.len; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "fallible pointer result lays out imported factories with optional scalar and factory pointer arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

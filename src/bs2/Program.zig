@@ -3162,6 +3162,7 @@ pub const Element = union(enum) {
     const_indirect: *const ConstIndirect,
     optional_address: OptionalAddress,
     union_storage: *const UnionStorage,
+    optional_tagged: *const UnionStorage,
     // For single-pointer parameters and results. The container instruction is
     // unique within a live file revision, even without a record layout.
     // anyopaque has no container identity.
@@ -3410,6 +3411,7 @@ pub const Element = union(enum) {
             return x.payload.same(y.payload) and x.errors.members.len == y.errors.members.len and x.errors.missing(y.errors) == null;
         }
         if (a == .optional_record and b == .optional_record) return a.optional_record.sameType(b.optional_record);
+        if (a == .optional_tagged and b == .optional_tagged) return (Element{ .union_storage = a.optional_tagged }).same(.{ .union_storage = b.optional_tagged });
         if (a == .optional_record_address and b == .optional_record_address) return a.optional_record_address.sameType(b.optional_record_address);
         if (a == .error_vector and b == .error_vector) {
             const x = a.error_vector;
@@ -3471,6 +3473,7 @@ pub const Element = union(enum) {
         if (e == .error_vector) return e.error_vector.storage.layout;
         if (e == .error_record) return e.error_record.storage.layout;
         if (e == .optional_record) return e.optional_record.layout.withPresence(true) catch unreachable;
+        if (e == .optional_tagged) return e.optional_tagged.storage.layout.withPresence(true) catch unreachable;
         if (e == .wide_optional) return e.wide_optional.optionalLayout() catch unreachable;
         if (e == .optional_vector) {
             const payload = e.optional_vector.layout() catch unreachable;

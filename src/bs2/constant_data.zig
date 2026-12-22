@@ -502,7 +502,7 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
     for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
-            .comptime_record, .prototype, .optional_record, .slice_row => return error.UnsupportedSignature,
+            .comptime_record, .prototype, .optional_record, .optional_tagged, .slice_row => return error.UnsupportedSignature,
             .type_value, .slice, .incomplete, .wide_row, .enum_row, .record_row, .packed_row, .vector_row, .vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .named_address => |target| {
                 const w = writer orelse return error.UnsupportedSignature;
