@@ -4308,7 +4308,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     }
     // A container can initialize its singleton from a named constant.
     // Copy the literal into the instance, never alias the constant's storage.
-    if (@TypeOf(resolver) != @TypeOf(null) and resolved != null and record.inst != .main_struct_inst and
+    if (@TypeOf(resolver) != @TypeOf(null) and resolved != null and
         body.len == 2 and operand == body[0].toRef() and p.tag(body[0]) == .decl_literal)
     {
         const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
@@ -14504,17 +14504,18 @@ pub const CpuQuery = struct {
     pub fn resolve(q: CpuQuery, p: *const Program, cpu: *const std.Target.Cpu) !bool {
         var buf: [max_parameters]Inst.Ref = undefined;
         const args = try p.arguments(q.start, 2, &buf);
-        if (!std.mem.eql(u8, try literal(p, args[0]), "x86")) return error.UnsupportedExpression;
-        if (q.method == .has) return backend.x86Feature(cpu, try literal(p, args[1]));
+        const family = std.meta.stringToEnum(std.Target.Cpu.Arch.Family, try literal(p, args[0])) orelse return error.InvalidBackendMember;
+        if (q.method == .has) return backend.cpuFeature(cpu, family, try literal(p, args[1]));
+        const all = q.method == .hasAll;
+        var present = all and family == cpu.arch.family();
+        if (try p.emptyReference(p.argumentBody(q.start, 2, 1))) return present;
         const list = args[1].toIndex() orelse return error.UnsupportedExpression;
         if (p.tag(list) != .array_init_ref) return error.UnsupportedExpression;
         const array = try aggregate.arrayInit(&p.zir, list);
         if (p.tag(array.ty.toIndex() orelse return error.UnsupportedExpression) != .validate_array_init_ref_ty) return error.UnsupportedExpression;
         // Check every member even after the reduction is decided.
-        const all = q.method == .hasAll;
-        var present = all;
         for (array.operands) |item| {
-            const enabled = try backend.x86Feature(cpu, try literal(p, item));
+            const enabled = try backend.cpuFeature(cpu, family, try literal(p, item));
             if (enabled != all) present = !all;
         }
         return present;

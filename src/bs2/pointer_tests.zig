@@ -10,6 +10,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "scalar pointer fields store through the pointee with named and @This receivers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const State = struct { flag: *";
+    const method = "bool, fn set(self: *";
+    const body =
+        \\, value: bool) void { self.flag.* = value; }
+        \\};
+        \\export fn start() u8 {
+        \\    var flag = false;
+        \\    var state = State{ .flag = &flag };
+        \\    state.set(true);
+        \\    if (!flag) return 1;
+        \\    state.set(false);
+        \\    return if (flag) 2 else 42;
+        \\}
+    ;
+    inline for (.{ "State", "@This()" }) |receiver| {
+        try tests.checkSource(&s, head ++ method ++ receiver ++ body, "start", 42);
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ method ++ receiver ++ body, "start"));
+    }
+}
+
 test "fallible pointer result lays out imported factories with optional scalar and factory pointer arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

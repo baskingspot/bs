@@ -26744,6 +26744,25 @@ test "generic enum parameters keep the declaration selected by a comptime tag" {
     try testing.expectEqualStrings("incompatible enum types from distinct declarations", s.diagnostic.?.reason.lowering);
 }
 
+test "foreign CPU feature queries validate names before selecting the fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const cpu = @import(\"builtin\").cpu;\n";
+    try tests.checkSource(&s, head ++
+        \\const V = if (cpu.hasAll(.aarch64, &.{.crc})) u32 else u64;
+        \\export fn start() u8 {
+        \\    if (cpu.has(.wasm, .atomics)) return 1;
+        \\    if (cpu.hasAny(.aarch64, &.{ .neon, .crc })) return 2;
+        \\    if (cpu.hasAll(.aarch64, &.{})) return 3;
+        \\    if (!cpu.hasAll(.x86, &.{})) return 4;
+        \\    return @sizeOf(V);
+        \\}
+    , "start", 8);
+    try testing.expectError(error.InvalidBackendMember, s.begin(head ++
+        \\export fn start() u8 { return if (cpu.hasAll(.aarch64, &.{ .crc, .sse2 })) 1 else 2; }
+    , "start"));
+}
+
 test "typed comptime CPU forwarding follows baseline feature and import edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

@@ -24,6 +24,33 @@ test "nested extern union reads a nullable opaque pointer" {
     , "start", 42);
 }
 
+test "a factory layout loop reads a sibling type info payload per specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Layout(comptime T: type) type {
+        \\    return struct {
+        \\        const info = @typeInfo(T).@"struct";
+        \\        const native = layout: {
+        \\            var offset: usize = 0;
+        \\            for (info.field_names, info.field_types) |name, Field| {
+        \\                if (@offsetOf(T, name) != offset) break :layout false;
+        \\                offset += @sizeOf(Field);
+        \\            }
+        \\            break :layout offset == @sizeOf(T);
+        \\        };
+        \\        pub fn check() bool { return native; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (!Layout(extern struct { x: u16, y: u16 }).check()) return 1;
+        \\    if (Layout(extern struct { x: u8, y: u32 }).check()) return 2;
+        \\    if (Layout(extern struct { x: u32, y: u8 }).check()) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "nested field access uses the active record in a mutable factory union" {
     var s = Session.init(gpa);
     defer s.deinit();

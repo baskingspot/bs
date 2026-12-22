@@ -39,9 +39,15 @@ pub fn target(abi: std.Target.Abi, cpu: *const std.Target.Cpu) std.Target {
     return .{ .cpu = cpu.*, .os = system, .abi = abi, .ofmt = .default(os, arch) };
 }
 
-pub fn x86Feature(cpu: *const std.Target.Cpu, name: []const u8) !bool {
-    const feature = std.meta.stringToEnum(std.Target.x86.Feature, name) orelse return error.InvalidBackendMember;
-    return cpu.has(.x86, feature);
+pub fn cpuFeature(cpu: *const std.Target.Cpu, family: std.Target.Cpu.Arch.Family, name: []const u8) !bool {
+    switch (family) {
+        inline else => |f| {
+            const Feature = @field(std.Target, @tagName(f)).Feature;
+            if (@typeInfo(Feature).@"enum".field_names.len == 0) return error.InvalidBackendMember;
+            const feature = std.meta.stringToEnum(Feature, name) orelse return error.InvalidBackendMember;
+            return cpu.has(f, feature);
+        },
+    }
 }
 
 /// Cached file layouts have no request and may only fold invariant fields.

@@ -5,6 +5,55 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a field follows the selected factory through a re-export" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const State = struct {
+        \\    const Item = @import("lib.zig").Item;
+        \\    item: Item,
+        \\};
+        \\export fn start() u8 { return @sizeOf(State); }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Item = @import(\"item.zig\").Selected;" },
+        .{ .path = "item.zig", .bytes =
+        \\const cpu = @import("builtin").cpu;
+        \\pub const Selected = if (cpu.has(.x86, .avx)) Box(u8) else Box(u32);
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 4);
+    files[2].bytes =
+        \\const cpu = @import("builtin").cpu;
+        \\pub const Selected = if (cpu.has(.x86, .sse2)) Box(u16) else Box(u32);
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 2);
+}
+
+test "a factory method parameter follows a sibling alias of a file namespace member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Box = @import("box.zig").Box;
+        \\export fn start() u8 { return Box(u8).read(.{ .n = 42 }); }
+        },
+        .{ .path = "mode.zig", .bytes = "pub const Mode = enum { fast, slow };" },
+        .{ .path = "box.zig", .bytes =
+        \\const Mode = @import("mode.zig").Mode;
+        \\const Base = struct { pub const Config = struct { n: u8, mode: Mode = .slow }; };
+        \\pub fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Config = Base.Config;
+        \\        pub fn read(c: Config) T { return if (c.mode == .slow) c.n else 0; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a file record exposes a private method through a public alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

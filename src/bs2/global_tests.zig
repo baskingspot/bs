@@ -6,6 +6,25 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a qualified file record resolves its singleton in the defining file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\var state: lib.State = .initial;
+        \\export fn start() u8 { state.n += 5; return state.n; }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const State = @import(\"state.zig\");" },
+        .{ .path = "state.zig", .bytes = "n: u8, pub const initial: @This() = .{ .n = 37 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "n: u8, pub const initial: @This() = .{ .n = 9 };";
+    try tests.checkFiles(&s, &files, "start", 14);
+    files[2].bytes = "n: u8, const initial: @This() = .{ .n = 9 };";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "a global field default copies a qualified record constant" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
