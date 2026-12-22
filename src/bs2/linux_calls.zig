@@ -240,7 +240,7 @@ fn constant(f: ir.Function, ref: ir.Ref, n: u64) bool {
 
 fn arguments(f: ir.Function, ref: ir.Ref, len: usize) ?[]const ir.Ref {
     const k = f.values[ref].kind;
-    if (k != .call or k.call.target != null or k.call.len != len or k.call.variadic or
+    if (k != .call or k.call.target != null or k.call.len != len or k.call.variadic or k.call.abi.memory.len != 0 or
         k.call.abi.extended_result != null or !std.meta.eql(k.call.abi.floats, ir.FloatAbi.empty)) return null;
     return f.arguments[k.call.start..][0..len];
 }

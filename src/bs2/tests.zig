@@ -1649,11 +1649,52 @@ test "extern declarations enforce the supported C signature before linking" {
         try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "() R;" ++ caller, "main"));
     }
     const large = "const R = extern struct { a: u64, b: u64, c: u64 }; ";
-    try testing.expectError(error.UnsupportedSignature, s.begin(large ++ "extern fn f(R) u8;" ++ caller, "main"));
+    try testing.expectError(error.ArgumentCount, s.begin(large ++ "extern fn f(R) u8;" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(large ++ "extern fn f(R, ...) u8;" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(large ++ "export fn f(_: R) u8 { return 1; }" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("const R = extern struct { a: u64, b: f64, c: u64 }; extern fn f(R) u8;" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("const R = extern struct { a: u64 align(16), b: u64, c: u64 }; extern fn f(R) u8;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedSignature, s.begin(large ++ "extern fn f(u64, ...) R;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedSignature, s.begin(large ++ "export fn f() R { unreachable; }" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern const f: u8;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern \"c\" fn f() u8;" ++ caller, "main"));
+}
+
+test "SysV memory arguments interleave with spills after the hidden result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\const Row = extern struct { a: u64, b: u64, c: u64 };
+        \\extern fn probe(u64, Row, f64, i8, u64, u64, u64, u64, Row, f32, u64) Row;
+        \\export fn wrap(n: u64, x: f64, y: f32) u64 {
+        \\    const a = Row{ .a = n, .b = 2, .c = 3 };
+        \\    const b = Row{ .a = 5, .b = 7, .c = n };
+        \\    const r = probe(n, a, x, -7, 13, 17, 19, 23, b, y, 29);
+        \\    return r.a + 2 * r.b + 3 * r.c;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    for (job.input.values) |v| {
+        if (v.kind != .call) continue;
+        try testing.expectEqualSlices(u32, &.{ 0, 0, 24, 0, 0, 0, 0, 0, 0, 24, 0, 0 }, v.kind.call.abi.memory);
+        break;
+    } else return error.MissingCall;
+    if (!native) return;
+    const Probe = struct {
+        const Row = extern struct { a: u64, b: u64, c: u64 };
+        fn probe(n: u64, a: Row, x: f64, i: i8, c: u64, d: u64, e: u64, g: u64, b: Row, y: f32, h: u64) callconv(.c) Row {
+            if (n != 11 or x != 3.5 or i != -7 or c != 13 or d != 17 or e != 19 or y != 6.25 or
+                a.a != 11 or a.b != 2 or a.c != 3 or b.a != 5 or b.b != 7 or b.c != 11) return std.mem.zeroes(Row);
+            return .{ .a = n, .b = g, .c = h };
+        }
+    };
+    const page = try x86.testWrapper((try job.run()).code, @intFromPtr(&Probe.probe));
+    defer std.posix.munmap(page);
+    const run: *const fn (u64, f64, f32) callconv(.c) u64 = @ptrCast(page.ptr);
+    try testing.expectEqual(144, run(11, 3.5, 6.25));
 }
 
 test "SysV memory return with array and nullable pointers" {

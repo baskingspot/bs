@@ -160,6 +160,11 @@ fn argument(cursor: *sysv.Arguments, abi: *const ir.FloatAbi, index: usize) sysv
     return cursor.next(abi.args.isSet(index));
 }
 
+fn callArgument(cursor: *sysv.Arguments, abi: *const ir.CallAbi, index: usize) sysv.Location {
+    if (abi.memory.len != 0 and abi.memory[index] != 0) return cursor.memory(abi.memory[index]);
+    return argument(cursor, &abi.floats, index);
+}
+
 // x86_64 std.lang.StackTrace: index, slice pointer, slice length.
 const Trace = struct {
     const index = 0;
@@ -497,7 +502,7 @@ const Frame = struct {
         f.free = available(input);
         f.local_only = f.free == 0;
         if (f.free & (1 << 10) != 0) f.first_temp = 11;
-        var outgoing: u32 = 0;
+        var outgoing: usize = 0;
         var incoming: sysv.Arguments = .empty;
         const floats_in = input.floats orelse ir.FloatAbi.empty;
         var counter: ?usize = null;
@@ -553,7 +558,7 @@ const Frame = struct {
                             if (loc == .xmm) f.size += 16;
                             try f.reserve(index);
                         } else if (loc == .stack) {
-                            f.slots[i] = 16 + 8 * @as(i32, loc.stack);
+                            f.slots[i] = @intCast(16 + 8 * loc.stack);
                         } else if (f.free != 0 and loc == .gp and loc.gp != 2 and loc.gp != 3) {
                             // Parameters precede every reservation. Keep the incoming home.
                             const reg = gp[loc.gp];
@@ -676,11 +681,11 @@ const Frame = struct {
                     },
                     inline .call, .syscall => |args, tag| {
                         if (tag == .call) {
-                            if (args.abi.floats.snapshots().count() == 0) {
+                            if (args.abi.memory.len == 0 and args.abi.floats.snapshots().count() == 0) {
                                 outgoing = @max(outgoing, sysv.stackSlots(args.len, @intCast(args.abi.floats.args.count())));
                             } else {
                                 var cursor: sysv.Arguments = .empty;
-                                for (0..args.len) |index| _ = argument(&cursor, &args.abi.floats, index);
+                                for (0..args.len) |index| _ = callArgument(&cursor, args.abi, index);
                                 outgoing = @max(outgoing, cursor.stack);
                             }
                             if (args.target) |ref| {
@@ -689,7 +694,7 @@ const Frame = struct {
                         }
                         // GP transfers write their destinations in order. Only a
                         // large immediate goes through RAX before the call.
-                        var direct = tag == .call and args.abi.floats.args.count() == 0 and args.abi.floats.snapshots().count() == 0;
+                        var direct = tag == .call and args.abi.memory.len == 0 and args.abi.floats.args.count() == 0 and args.abi.floats.snapshots().count() == 0;
                         for (input.arguments[args.start..][0..args.len], 0..) |ref, arg| {
                             if (direct and arg < gp.len) {
                                 const kind = f.values[ref].kind;
@@ -815,8 +820,8 @@ const Frame = struct {
             f.trace_base = -@as(i32, @intCast(f.size));
         }
         // All calls share the bottom of the frame. Padding goes above the arguments.
-        f.size += outgoing * 8;
-        if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
+        if (f.size + outgoing * 8 > 0x7fff_fff0) return error.FrameTooLarge;
+        f.size += @intCast(outgoing * 8);
         f.size = std.mem.alignForward(u32, f.size, 16);
     }
 };
@@ -2286,7 +2291,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         try e.memory(.{ .lea_rax_rbp = slot + 8 });
                         try e.put(.{ .movdqu_m128_rax_xmm = @fromBackingInt(reg) });
                     },
-                    .stack => |n| try e.memory(.{ .lea_rax_rbp = 16 + 8 * @as(i32, n) }),
+                    .stack => |n| try e.memory(.{ .lea_rax_rbp = @intCast(16 + 8 * n) }),
                     .gp => unreachable,
                 }
             } else try e.materialize(v);
@@ -2339,7 +2344,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     const named = e.frame.variadic.?;
                     try e.put(.{ .mov_rax = named.vaOffsets() });
                     try e.put(.{ .store_rax_rbp = slot + 8 });
-                    try e.memory(.{ .lea_rax_rbp = 16 + @as(i32, named.stack) * 8 });
+                    try e.memory(.{ .lea_rax_rbp = @intCast(16 + named.stack * 8) });
                     try e.put(.{ .store_rax_rbp = slot + 16 });
                     try e.memory(.{ .lea_rax_rbp = -sysv.save_size });
                     try e.put(.{ .store_rax_rbp = slot + 24 });
@@ -2776,10 +2781,23 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .pair_high => try e.put(.mov_rax_rdx),
                 .call => |args| {
                     const operands = input.arguments[args.start..][0..args.len];
+                    // REP MOVSB clobbers RDI, RSI and RCX. Copy all records
+                    // before installing register arguments (including sret).
+                    var stack_args: sysv.Arguments = .empty;
+                    for (args.abi.memory, 0..) |bytes, arg| {
+                        const loc = callArgument(&stack_args, args.abi, arg);
+                        if (bytes == 0) continue;
+                        const offset: i32 = @intCast(e.frame.size - loc.stack * 8);
+                        try e.load(operands[arg]);
+                        try e.put(.{ .mov_arg_rax = 1 });
+                        try e.memory(.{ .lea_reg_rbp = .{ .reg = gp[0], .displacement = -offset } });
+                        try e.put(.{ .mov_arg = .{ .index = 3, .value = bytes } });
+                        try e.put(.rep_movsb);
+                    }
                     var outgoing: sysv.Arguments = .empty;
                     for (operands, 0..) |ref, arg| {
                         const value = input.values[ref];
-                        const reg = switch (argument(&outgoing, &args.abi.floats, arg)) {
+                        const reg = switch (callArgument(&outgoing, args.abi, arg)) {
                             .gp => |reg| reg,
                             .xmm => |xmm| {
                                 try e.load(ref);
@@ -2790,7 +2808,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                                 continue;
                             },
                             .stack => |stack_index| {
-                                const offset: i32 = @intCast(e.frame.size - @as(u32, stack_index) * 8);
+                                if (args.abi.memory.len != 0 and args.abi.memory[arg] != 0) continue;
+                                const offset: i32 = @intCast(e.frame.size - stack_index * 8);
                                 if (args.abi.floats.snapshots().isSet(arg)) {
                                     // Copy through RAX without disturbing live XMM arguments.
                                     for ([_]i32{ 0, 8 }) |half| {
@@ -2813,7 +2832,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         }
                         // At entry the prologue only saved the incoming GP arguments.
                         // Earlier transfers in this call write distinct destinations.
-                        const forwarded = index == 0 and offset_before == here and value.kind == .parameter and
+                        const forwarded = args.abi.memory.len == 0 and index == 0 and offset_before == here and value.kind == .parameter and
                             e.frame.incoming[ref] == .gp and e.frame.incoming[ref].gp == reg;
                         const src: ?u4 = if (forwarded) gp[reg] else if (displacement == 0 and value.kind != .constant)
                             (if (value.kind == .parameter) gp[e.frame.incoming[ref].gp] else 0)

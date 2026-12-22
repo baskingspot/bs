@@ -588,6 +588,9 @@ pub const CallAbi = struct {
     floats: FloatAbi,
     signed: std.bit_set.Static(max_arguments),
     extended_result: ?ExtendedResult,
+    /// Empty unless a SysV MEMORY argument occurs. Nonzero entries give
+    /// the exact byte count at the corresponding snapshot address.
+    memory: []const u32 = &.{},
 
     pub const empty: CallAbi = .{ .floats = .empty, .signed = .empty, .extended_result = null };
 
@@ -595,6 +598,7 @@ pub const CallAbi = struct {
         if (std.meta.eql(abi, empty)) return &empty;
         const saved = try arena.create(CallAbi);
         saved.* = abi;
+        if (abi.memory.len != 0) saved.memory = try arena.dupe(u32, abi.memory);
         return saved;
     }
 };
@@ -1513,9 +1517,19 @@ pub const Function = struct {
                     }
                     if (call.len > max_arguments or call.start > f.arguments.len or call.len > f.arguments.len - call.start) return error.InvalidRef;
                     try call.abi.floats.validate(call.len, v.width);
+                    const sizes = call.abi.memory;
+                    if (sizes.len != 0 and (sizes.len != call.len or call.variadic)) return error.InvalidRef;
                     if (call.abi.signed.findLastSet()) |last| if (last >= call.len) return error.InvalidRef;
                     if (call.abi.signed.intersectWith(call.abi.floats.snapshots().unionWith(call.abi.floats.args)).count() != 0) return error.InvalidRef;
                     for (f.arguments[call.start..][0..call.len], 0..) |ref, slot| {
+                        if (sizes.len != 0 and sizes[slot] != 0) {
+                            if (sizes[slot] <= 16 or call.abi.signed.isSet(slot) or call.abi.floats.args.isSet(slot) or
+                                call.abi.floats.snapshots().isSet(slot)) return error.InvalidRef;
+                            if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
+                            const ptr = f.values[ref].kind;
+                            if (ptr == .alloc and ptr.alloc.size < sizes[slot]) return error.OutOfBounds;
+                            continue;
+                        }
                         if (call.abi.floats.snapshots().isSet(slot)) {
                             try f.vectorAddress(chain, index, i, ref, .word);
                             continue;
@@ -1953,7 +1967,7 @@ pub const Function = struct {
                         break :blk 0;
                     },
                     .call => |call| {
-                        if (call.abi.extended_result != null) return error.UnsupportedExecution;
+                        if (call.abi.extended_result != null or call.abi.memory.len != 0) return error.UnsupportedExecution;
                         try budget.chargeBranch();
                         frame.block = index;
                         frame.next = @intCast(i + 1);
@@ -3140,6 +3154,27 @@ test "vector and x87 calls require a full snapshot and a distinct in-range slot"
     abi.x87 = .empty;
     abi.vectors.mask = 1;
     try testing.expectError(error.OutOfBounds, f.validate());
+}
+
+test "MEMORY arguments require a distinct slot and a complete snapshot" {
+    var abi: CallAbi = .empty;
+    var values = [_]Value{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 17, .alignment = 1 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1, .abi = &abi } } },
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{0}, .blocks = &.{returns(2, 1)}, .result = .qword };
+    abi.memory = &.{17};
+    try f.validate();
+    values[0].kind.alloc.size = 16;
+    try testing.expectError(error.OutOfBounds, f.validate());
+    values[0].kind.alloc.size = 17;
+    abi.floats.setScalar(0);
+    try testing.expectError(error.InvalidRef, f.validate());
+    abi.floats = .empty;
+    abi.memory = &.{ 0, 17 };
+    try testing.expectError(error.InvalidRef, f.validate());
+    abi.memory = &.{16};
+    try testing.expectError(error.InvalidRef, f.validate());
 }
 
 test "vector snapshots require a readable source and a full local destination" {

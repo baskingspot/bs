@@ -95185,8 +95185,22 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     // bits, leaving the trailing result destination in the caller.
     const words = frame.words();
     const inputs = words[0 .. words.len - @intFromBool(sig.record_result != null)];
+    const sret = frame.extern_call and sig.result == .record and sig.record_result == null;
+    var sizes: [ir.max_arguments]u32 = undefined;
+    var memory: []u32 = &.{};
     var slots = sig.record_slots.iterator(.{});
-    while (slots.next()) |slot| inputs[slot] = try s.loadRecordBits(inputs[slot], sig.scalars[slot].storage());
+    while (slots.next()) |slot| {
+        const size = sig.aggregate_info[slot].record.?.layout.size;
+        if (size <= 8) {
+            inputs[slot] = try s.loadRecordBits(inputs[slot], sig.scalars[slot].storage());
+            continue;
+        }
+        if (memory.len == 0) {
+            memory = sizes[0..inputs.len];
+            @memset(memory, 0);
+        }
+        memory[slot + @as(usize, @intFromBool(sret))] = size;
+    }
     // Both direct and indirect calls can write through an alias of a
     // by-value iterable. Only direct calls leave a binding to inspect.
     if (s.snapshot_loop != null) for (0..sig.count) |arg| {
@@ -95199,8 +95213,8 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     s.traceCall(sig);
     const floats: ir.FloatAbi = .{ .args = sig.floats.args.unionWith(frame.variadic_floats), .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 };
-    var abi: ir.CallAbi = .{ .floats = floats, .signed = frame.signed, .extended_result = frame.extended_result };
-    if (frame.extern_call and sig.result == .record and sig.record_result == null) {
+    var abi: ir.CallAbi = .{ .floats = floats, .signed = frame.signed, .extended_result = frame.extended_result, .memory = memory };
+    if (sret) {
         // The private frame ends with the destination. SysV passes it in RDI
         // and returns it in RAX. Keep source slots intact for alias tracking.
         const args = try s.arguments.addManyAsSlice(s.arena, inputs.len);

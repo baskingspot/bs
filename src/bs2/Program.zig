@@ -9220,7 +9220,8 @@ pub const Signature = struct {
     c_abi: bool,
     naked: bool,
     // Supported C signatures have one slot per argument. For by-value
-    // records, scalars holds the carrier and aggregate_info the source type.
+    // records, aggregate_info holds the source type. Only register records
+    // have a scalar carrier; MEMORY slots retain the snapshot pointer.
     record_slots: std.bit_set.Static(max_parameters),
     record_result: ?ir.Width,
     result: Result,
@@ -14542,8 +14543,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             }
             if (named == .enum_type and passing == .value) break :blk try resolver.externEnumParameter(index, named.enum_type);
             if (named == .array and passing.isSingle()) break :blk .{ .row = .{ .leaf = named.array, .rows = null } };
-            if (named == .file_record and passing != .value) {
-                const record = try resolver.fileRecord(ref, .value) orelse return err;
+            if (named == .file_record) {
+                const record = resolver.fileRecord(ref, .value) catch |failure| switch (failure) {
+                    error.UnsupportedUnionType => return err,
+                    else => return failure,
+                } orelse return err;
                 if (record.kind != .@"extern") return err;
                 break :blk .{ .record = record };
             }
@@ -14681,7 +14685,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         };
         if (c_abi and elem == .record and passing == .value) {
             if (sig.optional_records.isSet(index) or layout.count != index) return error.UnsupportedSignature;
-            sig.scalars[index] = try Signature.cRecordScalar(elem.record);
+            if (!external or variadic or elem.record.layout.alignment > 8 or !Signature.memoryRecord(elem.record))
+                sig.scalars[index] = try Signature.cRecordScalar(elem.record);
             sig.record_slots.set(index);
         } else if (decl.linkage == .@"export" and elem == .record and !passing.isMany()) return error.UnsupportedSignature;
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);

@@ -37,12 +37,12 @@ test "only the supported padding-free integer record uses a scalar slot" {
 }
 
 /// Bank-relative register index, or eight-byte slot above the return address.
-pub const Location = union(enum) { gp: u8, xmm: u8, stack: u8 };
+pub const Location = union(enum) { gp: u8, xmm: u8, stack: usize };
 
 pub const Arguments = struct {
     gp: u8,
     xmm: u8,
-    stack: u8,
+    stack: usize,
 
     pub const empty: Arguments = .{ .gp = 0, .xmm = 0, .stack = 0 };
 
@@ -59,8 +59,15 @@ pub const Arguments = struct {
 
     /// Binary80 always needs this space, regardless of register pressure.
     pub fn stack16(a: *Arguments) Location {
-        a.stack = std.mem.alignForward(u8, a.stack, 2);
+        a.stack = std.mem.alignForward(usize, a.stack, 2);
         defer a.stack += 2;
+        return .{ .stack = a.stack };
+    }
+
+    /// Natural integer and pointer records need at most eight-byte alignment.
+    /// Round their stack extent, never the number of bytes read from the source.
+    pub fn memory(a: *Arguments, bytes: u32) Location {
+        defer a.stack += (@as(usize, bytes) + 7) / 8;
         return .{ .stack = a.stack };
     }
 
@@ -110,6 +117,19 @@ test "mixed argument locations match independent bank ranks and a byte stack" {
             try testing.expectEqual(bytes / 8, args.stack);
         }
     }
+}
+
+test "MEMORY consumes neither bank and shares stack order with both spills" {
+    var args: Arguments = .empty;
+    try testing.expectEqual(0, args.memory(17).stack);
+    for (0..6) |i| try testing.expectEqual(i, args.next(false).gp);
+    try testing.expectEqual(3, args.next(false).stack);
+    try testing.expectEqual(4, args.memory(32).stack);
+    for (0..8) |i| try testing.expectEqual(i, args.next(true).xmm);
+    try testing.expectEqual(8, args.next(true).stack);
+    try testing.expectEqual(9, args.memory(2048).stack);
+    try testing.expectEqual(266, args.vector().stack);
+    try testing.expectEqual(268, args.stack);
 }
 
 test "every reachable prefix assigns the next scalar to the first unoccupied slot" {
