@@ -25331,3 +25331,26 @@ test "a captured optional bool pointer field writes through to its caller" {
         \\}
     , "start", 42);
 }
+
+test "a pointer captured by value in a switch retains its pointee in a returned union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Input = union(enum) { ptr: *Item, other };
+        \\const Output = union(enum) { row: struct { ptr: *Item }, other };
+        \\fn convert(input: Input) !?Output {
+        \\    switch (input) {
+        \\        .ptr => |p| return .{ .row = .{ .ptr = p } },
+        \\        .other => return null,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var item = Item{ .n = 41 };
+        \\    const out = (convert(.{ .ptr = &item }) catch return 1) orelse return 2;
+        \\    const p = out.row.ptr;
+        \\    p.n += 1;
+        \\    return item.n;
+        \\}
+    , "start", 42);
+}

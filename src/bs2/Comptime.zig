@@ -231,7 +231,6 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
 // gets one offset, even if one of the fields is in a nested record.
 const FrozenStorage = struct {
     contains_types: bool = false,
-    forwarded: ?u64 = null,
     offsets: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     bytes: std.ArrayList(u8) = .empty,
     slots: std.ArrayList(constant_data.Table.Slot) = .empty,
@@ -282,8 +281,27 @@ const FrozenStorage = struct {
         return target;
     }
 
+    // Several fields can point into the same constructor result. Keep that
+    // allocation together and rebase its interior links only once.
+    fn forward(f: *FrozenStorage, g: *Graph, address: u64, table: constant_data.Table) !u32 {
+        if (f.offsets.get(address)) |offset| return offset;
+        if (!table.selfContained()) return error.UnsupportedBody;
+        const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), table.alignment);
+        if (table.bytes.len > max_values -| base) return error.NoSpaceLeft;
+        f.alignment = @max(f.alignment, table.alignment);
+        try f.bytes.appendNTimes(g.arena, 0, base - f.bytes.items.len);
+        try f.bytes.appendSlice(g.arena, table.bytes);
+        for (table.slots) |slot| {
+            var copy = slot;
+            copy.offset += base;
+            copy.target.interior += base;
+            try f.slots.append(g.arena, copy);
+        }
+        try f.offsets.put(g.arena, address, base);
+        return base;
+    }
+
     fn descriptors(f: *FrozenStorage, g: *Graph, len: usize) !u32 {
-        if (f.forwarded != null) return error.UnsupportedBody;
         const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), 8);
         if (len > (max_values -| base) / 16) return error.NoSpaceLeft;
         f.alignment = @max(f.alignment, 8);
@@ -507,7 +525,7 @@ pub const RecordOutput = struct {
     }
 
     fn readRows(storage: *FrozenStorage, parent: *Sema, graph: *Graph, ptr: u64, record: *const Program.Record, count: usize, remaining: *usize) anyerror!u32 {
-        if (storage.forwarded != null or record.layout.size == 0) return error.UnsupportedBody;
+        if (record.layout.size == 0) return error.UnsupportedBody;
         const base = std.mem.alignForward(u32, @intCast(storage.bytes.items.len), record.layout.alignment);
         if (count > (max_values -| base) / record.layout.size or count > remaining.*) return error.NoSpaceLeft;
         remaining.* -= count;
@@ -536,7 +554,6 @@ pub const RecordOutput = struct {
             const views = ty == .array and ty.array.elem.same(Sema.string_element);
             const nested = record != out.ty and ty == .slice and !ty.slice.optional and !ty.slice.writable and ty.slice.elem.same(.byte) and ty.slice.alignment == null;
             if (graph.file_initializer != null and rows_base == null and (views or nested)) {
-                if (storage.forwarded != null) return error.UnsupportedBody;
                 const count = if (views) ty.array.count() else 1;
                 if (count > remaining.*) return error.NoSpaceLeft;
                 remaining.* -= count;
@@ -638,7 +655,7 @@ pub const RecordOutput = struct {
             }
             if (ty == .void_value) continue;
             if (ty == .record) {
-                if (ty.record.hasBorrow(.slice)) return error.UnsupportedBody;
+                if (ty.record.hasBorrow(.slice) and (graph.file_initializer == null or ty.record.hasBorrow(.writable))) return error.UnsupportedBody;
                 try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining, rows_base);
                 continue;
             }
@@ -675,7 +692,7 @@ pub const RecordOutput = struct {
                     continue;
                 }
                 if (graph.seals.types.contains(ptr)) {
-                    if ((!graph.outputs.returned and graph.file_initializer == null) or storage.forwarded != null) return error.UnsupportedBody;
+                    if (!graph.outputs.returned and graph.file_initializer == null) return error.UnsupportedBody;
                     const offset = try storage.add(graph, parent, ptr, ty, remaining);
                     try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .interior = offset, .poison = false });
                     continue;
@@ -691,22 +708,15 @@ pub const RecordOutput = struct {
                     if (binding.frozen_record) |source| {
                         // Copying a borrowed table would change the identity of its pointers.
                         if (graph.file_initializer == null and !binding.returned_storage) return error.UnsupportedBody;
-                        if (record != out.ty or !source.ty.sameType(record)) return error.UnsupportedBody;
+                        if (rows_base != null or !source.ty.sameType(record)) return error.UnsupportedBody;
                         const offset: u32 = @truncate(ptr);
-                        if (out.words.items.len >= source.words.items.len) return error.UnsupportedBody;
-                        const word = source.words.items[out.words.items.len];
-                        if (word.offset != base or word.interior != offset) return error.UnsupportedBody;
-                        if (storage.forwarded == null) {
-                            if (storage.bytes.items.len != 0) return error.UnsupportedBody;
-                            storage.forwarded = index;
-                            storage.contains_types = source.contains_types;
-                            const table = source.storage.?;
-                            out.storage = .{
-                                .bytes = try arena.dupe(u8, table.bytes),
-                                .alignment = table.alignment,
-                                .slots = try arena.dupe(constant_data.Table.Slot, table.slots),
-                            };
-                        } else if (storage.forwarded.? != index) return error.UnsupportedBody;
+                        for (source.words.items) |word| {
+                            if (word.offset == base - start and word.interior == offset) break;
+                        } else return error.UnsupportedBody;
+                        storage.contains_types = storage.contains_types or source.contains_types;
+                        const origin = try storage.forward(graph, ptr - offset, source.storage.?);
+                        var word = Word.scalar(base, .qword, 0);
+                        word.interior = origin + offset;
                         try out.words.append(arena, word);
                         continue;
                     }
@@ -1100,9 +1110,9 @@ pub fn prefixRecord(ctx: *Comptime, s: *Sema, ptr: ir.Ref, ty: *const Program.Re
     return out;
 }
 
-pub fn prefixRows(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref, ty: *const Program.Record) anyerror![]const RecordOutput {
+pub fn prefixRows(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref, ty: *const Program.Record, by_value: bool) anyerror![]const RecordOutput {
     var out: []const RecordOutput = undefined;
-    _ = try ctx.runPrefix(s, s, ptr, .{ .rows = .{ .len = len, .ty = ty, .out = &out } });
+    _ = try ctx.runPrefix(s, s, ptr, .{ .rows = .{ .len = len, .ty = ty, .out = &out, .by_value = by_value } });
     return out;
 }
 
@@ -1168,7 +1178,7 @@ const Prefix = union(enum) {
     slice: struct { len: ir.Ref, bytes: *[]const u8 },
     string: struct { len: ir.Ref, out: *Program.Argument.String },
     record: *RecordOutput,
-    rows: struct { len: ir.Ref, ty: *const Program.Record, out: *[]const RecordOutput },
+    rows: struct { len: ir.Ref, ty: *const Program.Record, out: *[]const RecordOutput, by_value: bool },
     finish_type,
 };
 
@@ -1260,7 +1270,7 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
         const rows = mode.rows;
         const len = run.slots[rows.len];
         if (len > max_values / @max(1, rows.ty.fields.len)) return error.NoSpaceLeft;
-        if (len != 0 and !graph.mem.immutableBacking(run.bits)) return error.RuntimeArgument;
+        if (!rows.by_value and len != 0 and !graph.mem.immutableBacking(run.bits)) return error.RuntimeArgument;
         graph.record_argument = true;
         const outputs = try s.arena.alloc(RecordOutput, len);
         for (outputs, 0..) |*out, i| {

@@ -28,7 +28,7 @@ test "union callback resolves an outer optional record through an inline constru
         \\        .custom => |f| { const r = f("a") orelse return 0; return r.n; },
         \\    }
         \\}
-        \\export fn start() u8 { return pick(.init(.{ .custom = check })); }
+        \\export fn start() u8 { return pick(.init(.{ .custom = check })) + pick(.init(.none)); }
     , "start", 42);
 }
 
@@ -7521,14 +7521,14 @@ test "loop analysis distinguishes fresh mutable records from replacements" {
         \\    return sum;
         \\}
     , "probe", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    try tests.checkSource(&s,
         \\const R = struct { n: u8 };
         \\export fn probe() u8 {
         \\    var r = R{ .n = 0 };
         \\    while (r.n == 0) { r = .{ .n = 42 }; }
         \\    return r.n;
         \\}
-    , "probe"));
+    , "probe", 42);
 }
 
 test "a captured fallback call may return or terminate beside a live loop arm" {
@@ -11947,6 +11947,26 @@ test "a switch initializer can return an error before the value join" {
         \\    _ = pick(.c) catch return a + b;
         \\    return 3;
         \\}
+    , "start", 42);
+}
+
+test "terminal switch breaks carry slice address and length to the enclosing label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { plain, quoted, bad };
+        \\fn run(tag: Tag, src: []const u8) u8 {
+        \\    const name = blk: {
+        \\        if (src.len == 0) return 0;
+        \\        switch (tag) {
+        \\            .plain => break :blk src[1..],
+        \\            .quoted => { const raw = src; break :blk raw[1..raw.len - 1]; },
+        \\            else => unreachable,
+        \\        }
+        \\    };
+        \\    return @intCast(name.len + name[0]);
+        \\}
+        \\export fn start() u8 { return run(.plain, "x\x12y") + run(.quoted, "x\x15z"); }
     , "start", 42);
 }
 

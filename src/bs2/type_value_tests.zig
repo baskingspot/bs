@@ -2469,6 +2469,31 @@ test "anonymous union field carries a qualified enum payload" {
     , "start", 42);
 }
 
+test "nested loop replaces a local record before continuing the outer loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = struct { idx: u32, fn make(i: u32) T { return .{ .idx = i }; } };
+        \\const R = struct { t: T, x: u32 };
+        \\fn run(x: u32) ?R {
+        \\    var t: T = .make(1);
+        \\    outer: while (true) {
+        \\        var i = x;
+        \\        while (i > 0) : (i -= 1) {
+        \\            if (t.idx == 42) return .{ .t = t, .x = i };
+        \\            t = .{ .idx = x };
+        \\            continue :outer;
+        \\        }
+        \\        return null;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const r = run(42) orelse return 1;
+        \\    return @intCast(r.t.idx);
+        \\}
+    , "start", 42);
+}
+
 test "loop constant joins labeled record breaks from both arms" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4224,6 +4249,39 @@ test "a generic local uses its selected declaration for a dot initializer" {
         \\}
         \\fn Select(comptime flag: bool) type { return switch (flag) { true => Lib.Counter, false => u8 }; }
         \\export fn start() u8 { const T = Select(true); return read(T); }
+    , "start", 42);
+}
+
+test "a conditional local selects an imported file's dot initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Foo = @import("foo.zig");
+        \\fn run(comptime skip: bool, x: u8) u8 {
+        \\    var f: if (skip) void else Foo = if (skip) {} else .init(x);
+        \\    if (!skip) f.n += 2;
+        \\    return if (skip) 3 else f.n;
+        \\}
+        \\export fn start() u8 { return run(false, 37) + run(true, 9); }
+        },
+        .{ .path = "foo.zig", .bytes =
+        \\n: u8,
+        \\pub fn init(n: u8) @This() { return .{ .n = n }; }
+        },
+    }, "start", 42);
+}
+
+test "a slice field defaults to a namespace's anonymous string table" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Config = union(enum) { pub const keys = &.{ "ab", "cdef" }; };
+        \\const Options = struct { keys: []const []const u8 = Config.keys };
+        \\noinline fn check(o: Options) u8 {
+        \\    return if (o.keys.len == 2 and o.keys[0][1] == 'b' and o.keys[1][2] == 'e') 42 else 0;
+        \\}
+        \\export fn start() u8 { return check(.{}); }
     , "start", 42);
 }
 

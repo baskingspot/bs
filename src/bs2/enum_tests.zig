@@ -40,7 +40,10 @@ test "a union payload factory accepts an enum with an inferred tag width" {
         \\    return switch (r) { .ok => |v| v, .err => 2 };
         \\}
         },
-        .{ .path = "diag.zig", .bytes = "pub fn Diagnostic(comptime K: type) type { return struct { kind: K, n: u64 }; }" },
+        .{ .path = "diag.zig", .bytes =
+        \\const Report = struct { message: []const u8, id: ?u32 = null };
+        \\pub fn Diagnostic(comptime K: type) type { return struct { kind: K, report: Report }; }
+        },
     }, "start", 43);
 }
 

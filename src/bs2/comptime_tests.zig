@@ -11,6 +11,57 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a constructor sizes and fills a tuple array before passing it by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { name: []const u8 };
+        \\inline fn read(comptime rows: anytype) u32 {
+        \\    comptime {
+        \\        if (rows.len == 0) return 0;
+        \\        return rows[1][0][1] + rows[1][1];
+        \\    }
+        \\}
+        \\const Set = struct {
+        \\    n: u32,
+        \\    fn init(list: []const Entry) Set {
+        \\        var rows: [list.len]struct { []const u8, u32 } = undefined;
+        \\        for (list, &rows, 0..) |entry, *row, i| row.* = .{ entry.name, @intCast(i) };
+        \\        return .{ .n = read(rows) };
+        \\    }
+        \\};
+        \\const set: Set = .init(&.{ .{ .name = "ab" }, .{ .name = "cd" } });
+        \\export fn start() u32 { return set.n; }
+    , "start", 101);
+}
+
+test "a named union arm keeps both its rows and a nested constructor's sealed array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Map = struct {
+        \\    vals: [*]const u32,
+        \\    inline fn init() Map {
+        \\        comptime {
+        \\            var a: [2]u32 = undefined;
+        \\            a[0] = 12;
+        \\            a[1] = 40;
+        \\            const final = a;
+        \\            return .{ .vals = &final };
+        \\        }
+        \\    }
+        \\};
+        \\const Row = struct { n: u8 };
+        \\const List = struct { rows: []const Row, map: Map };
+        \\const Item = struct { rule: union(enum) { plain, list: List }, desc: []const u8 };
+        \\const Catalog = struct {
+        \\    pub const item: Item = .{ .rule = .{ .list = .{ .map = .init(), .rows = &.{.{ .n = 2 }} } }, .desc = "abc" };
+        \\};
+        \\fn pick(v: Item) u32 { return v.rule.list.map.vals[1] + v.rule.list.rows[0].n; }
+        \\export fn start() u32 { return pick(Catalog.item); }
+    , "start", 42);
+}
+
 test "a nested comptime block captures the appended tuple rows" {
     var s = Session.init(gpa);
     defer s.deinit();
