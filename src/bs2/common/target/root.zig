@@ -5,8 +5,9 @@ const std = @import("std");
 const Target = std.Target;
 const testing = std.testing;
 
-/// Accept `native` or an unversioned arch-os[-abi]. Only native uses the
-/// driver's observed OS, ABI and loader. Both use the platform baseline CPU.
+/// Accept `native` or an unversioned arch-os[-abi]. Only `native` inherits
+/// the ABI and loader. arch-native-abi inherits the Linux kernel range.
+/// All use the platform baseline CPU.
 /// No allocation. The result borrows no input text; any native OS version
 /// strings must outlive it. CPU models point into std's static tables.
 pub fn resolve(name: []const u8, host: ?*const Target) error{ MissingHost, UnsupportedTarget }!Target {
@@ -20,7 +21,12 @@ pub fn resolve(name: []const u8, host: ?*const Target) error{ MissingHost, Unsup
         .abi = h.abi,
     } else Target.Query.parse(.{ .arch_os_abi = name }) catch return error.UnsupportedTarget;
     const arch = query.cpu_arch orelse return error.UnsupportedTarget;
-    const tag = query.os_tag orelse return error.UnsupportedTarget;
+    const tag = query.os_tag orelse blk: {
+        if (query.abi == null) return error.UnsupportedTarget;
+        const h = host orelse return error.MissingHost;
+        if (h.os.tag != .linux) return error.UnsupportedTarget;
+        break :blk h.os.tag;
+    };
     const abi = query.abi orelse Target.Abi.default(arch, tag);
     switch (tag) {
         .linux => {
@@ -31,7 +37,8 @@ pub fn resolve(name: []const u8, host: ?*const Target) error{ MissingHost, Unsup
         else => return error.UnsupportedTarget,
     }
 
-    const os = if (native) |h| h.os else tag.defaultVersionRange(arch, abi);
+    var os = if (native) |h| h.os else tag.defaultVersionRange(arch, abi);
+    if (query.os_tag == null) os.version_range.linux.range = host.?.os.version_range.linux.range;
     var cpu = Target.Cpu.baseline(arch, os);
     // Zig 0.17.1's system resolver disables AES fusion on Apple silicon
     // after expanding model dependencies (Zig issue 37215).
@@ -105,6 +112,17 @@ test "only native reads host observations and never inherits CPU extensions" {
     try testing.expectEqual(.elf, cross.ofmt);
     try testing.expectEqualStrings("/lib/ld-musl-x86_64.so.1", cross.dynamic_linker.get().?);
     try testing.expectError(error.MissingHost, resolve("native", null));
+}
+
+test "an explicit Linux ABI with native OS takes only the host kernel range" {
+    var host = try resolve("x86_64-linux-musl", null);
+    host.os.version_range.linux.range.min.minor = 42;
+    const t = try resolve("x86_64-native-gnu", &host);
+    try testing.expectEqual(.gnu, t.abi);
+    try testing.expectEqual(42, t.os.version_range.linux.range.min.minor);
+    try testing.expectEqualStrings("/lib64/ld-linux-x86-64.so.2", t.dynamic_linker.get().?);
+    try testing.expectError(error.MissingHost, resolve("x86_64-native-gnu", null));
+    try testing.expectError(error.UnsupportedTarget, resolve("x86_64-native-gnu", &try resolve("aarch64-macos", null)));
 }
 
 test "only supported architecture, OS and ABI combinations resolve" {

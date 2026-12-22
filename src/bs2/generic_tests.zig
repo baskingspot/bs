@@ -14058,6 +14058,30 @@ test "generic result switches follow the callee's type aliases and only demand t
     try testing.expectError(error.DuplicateSwitchValue, s.beginFiles(&files, "start"));
 }
 
+test "a generic result switch selects a nullable pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct {};
+        \\const B = struct {};
+        \\const Impl = B;
+        \\fn choose(p: anytype, present: bool) switch (Impl) {
+        \\    A => u8,
+        \\    B => ?*anyopaque,
+        \\    else => @compileError("unhandled type"),
+        \\} {
+        \\    if (present) return p;
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 42;
+        \\    if (choose(&n, false) != null) return 1;
+        \\    const p: *u8 = @ptrCast(choose(&n, true) orelse return 2);
+        \\    return p.*;
+        \\}
+    , "start", 42);
+}
+
 test "ptrFromInt uses the captured layout of each local @This()" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

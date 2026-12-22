@@ -34,10 +34,12 @@ by_path: std.array_hash_map.String(*File),
 retry: ?*Retry = null,
 abi: std.Target.Abi,
 linux_range: std.SemanticVersion.Range,
+glibc: std.SemanticVersion,
 active_selector: ?*Selector,
 cpu: *const std.Target.Cpu,
 is_test: bool,
 single_threaded: bool = false,
+link_libc: bool = false,
 pie: bool = false,
 /// Snapshot-owned names of modules whose mode differs from the root's.
 thread_overrides: std.array_hash_map.String(void) = .empty,
@@ -256,13 +258,17 @@ pub fn sameTarget(files: *const Files, other: *const Files) bool {
     if (files.single_threaded != other.single_threaded or files.thread_overrides.count() != other.thread_overrides.count()) return false;
     for (files.thread_overrides.keys()) |name| if (!other.thread_overrides.contains(name)) return false;
     return files.abi == other.abi and files.cpu == other.cpu and files.is_test == other.is_test and files.pie == other.pie and
+        files.link_libc == other.link_libc and files.glibc.order(other.glibc) == .eq and
         files.linux_range.min.order(other.linux_range.min) == .eq and files.linux_range.max.order(other.linux_range.max) == .eq;
 }
+
+const default_linux = std.Target.Os.Tag.linux.defaultVersionRange(.x86_64, .default(.x86_64, .linux)).version_range.linux;
 
 pub const empty: Files = .{
     .by_path = .empty,
     .abi = .default(.x86_64, .linux),
-    .linux_range = std.Target.Os.Tag.linux.defaultVersionRange(.x86_64, .default(.x86_64, .linux)).version_range.linux.range,
+    .linux_range = default_linux.range,
+    .glibc = default_linux.glibc,
     .active_selector = null,
     .cpu = &backend.baseline,
     .is_test = false,
@@ -348,6 +354,7 @@ pub const File = struct {
             .syntax => |parsed| try Program.borrow(gpa, a, file.path, parsed, failure),
         };
         errdefer file.program.deinit();
+        file.program.libc_abi = if (files.link_libc) files.abi else null;
         file.imports = .empty;
         file.named = .empty;
         try file.imports.ensureTotalCapacity(a, file.program.imports.len);
@@ -802,6 +809,11 @@ pub const Origin = struct {
     pub const empty: Origin = .{ .alias = null, .trailing = 0 };
     const Alias = struct { file: *const File, node: Ast.Node.Index };
 
+    // Only selectors written in the alias get its file's private access.
+    fn user(origin: Origin, caller: *const File) *const File {
+        return if (origin.alias) |a| a.file else caller;
+    }
+
     fn path(alias: ?Alias, fields: []Origin) Origin {
         for (fields, 0..) |*field, i| field.* = .{ .alias = alias, .trailing = fields.len - i - 1 };
         return .{ .alias = alias, .trailing = fields.len };
@@ -902,7 +914,7 @@ pub fn usesTls(files: *const Files, is_threadlocal: bool) bool {
 }
 
 pub fn platform(files: *Files) backend.Platform {
-    return .{ .abi = files.abi, .is_test = files.is_test, .single_threaded = files.single_threaded, .pie = files.pie, .output_mode = files.output_mode, .reads_output_mode = &files.reads_output_mode };
+    return .{ .abi = files.abi, .is_test = files.is_test, .single_threaded = files.single_threaded, .link_libc = files.link_libc, .pie = files.pie, .output_mode = files.output_mode, .reads_output_mode = &files.reads_output_mode };
 }
 
 pub fn platformComparison(files: *Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {
@@ -932,6 +944,29 @@ fn predicateDecl(files: *Files, comptime kind: enum { scalar, member_type }, p: 
         .scalar => files.bind(.scalar, budget.scratch, file, path, budget.reached, &origin),
         .member_type => files.memberType(budget.scratch, file, null, path, budget.reached, &origin),
     };
+}
+
+/// Platform APIs can select a function or a void placeholder. Follow only
+/// inferred, effect-free aliases. Other initializers need scalar evaluation.
+pub fn voidPlaceholder(files: *Files, scratch: Allocator, start: ScalarDecl, reached: *std.ArrayList(Namespace)) !?bool {
+    var bound = start;
+    for (0..Program.alias_limit) |_| {
+        const p = &bound.file.program;
+        if (bound.receiver != null or bound.field != null or bound.factory != null) return null;
+        if (p.isFunctionDecl(bound.decl)) return false;
+        if (bound.decl.kind != .@"const" or bound.decl.linkage != .normal or bound.decl.type_body != null) return null;
+        const body = try files.selectedBody(scratch, p, bound.decl.value_body orelse return null, reached);
+        const ref = try p.scalarBody(body);
+        if (ref == .void_value) return true;
+        const i = ref.toIndex() orelse return null;
+        if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return null;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, ref, null, &fields);
+        const scope: ?names.Container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
+        var origin: Origin = .empty;
+        bound = try files.bindScoped(.scalar, scratch, bound.file, scope, path, reached, &origin);
+    }
+    return error.NameTooDeep;
 }
 
 fn predicateType(files: *Files, p: *const Program, ref: Inst.Ref, budget: *Selector) !MemberType {
@@ -1058,7 +1093,7 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Sel
             }
             const bound = try files.predicateDecl(.scalar, p, value, budget);
             const owner = &bound.file.program;
-            if (owner.tree.nodeTag(bound.decl.src_node) == .fn_decl) return op == .neq;
+            if (owner.isFunctionDecl(bound.decl)) return op == .neq;
             if (ty == .type_type) {
                 const def = files.predicateDecl(.member_type, p, value, budget) catch |err| {
                     if (err != error.ExpectedNamespace) return err;
@@ -1072,9 +1107,8 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Sel
                 if (namespace.containerIndex(&def.file.program.zir, def.ref) == null) return error.UnsupportedExpression;
                 return op == .eq;
             }
-            if (bound.decl.kind != .@"const" or bound.decl.type_body != null) return error.UnsupportedExpression;
-            if (try owner.scalarBody(bound.decl.value_body orelse return error.UnsupportedExpression) != .void_value) return error.UnsupportedExpression;
-            return op == .eq;
+            const is_void = try files.voidPlaceholder(budget.scratch, bound, budget.reached) orelse return error.UnsupportedExpression;
+            return is_void == (op == .eq);
         };
         const lhs = try files.predicateType(p, bin.lhs, budget);
         const rhs = try files.predicateType(p, bin.rhs, budget);
@@ -1085,12 +1119,12 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Sel
     return error.UnsupportedExpression;
 }
 
-// An inline predicate can decide from a target guard before using its
-// version argument. Bind the actual declaration and follow the early break.
+// Follow the selected guards in source order. Only a void exit from the
+// current if can continue to the next guard; no other statement is skipped.
 fn versionPredicate(files: *Files, p: *const Program, i: Inst.Index, budget: *Selector) !bool {
     const call = try names.setCall(&p.zir, i);
     const argument = try files.selectedBody(budget.scratch, p, call.argument, budget.reached);
-    _ = try p.versionArgument(i, argument);
+    const version = try p.versionArgument(i, argument, null);
     var fields: [names.max_fields][]const u8 = undefined;
     const path = try names.read(&p.zir, call.callee, call.field, &fields);
     const file = files.by_path.get(p.file_path).?;
@@ -1098,9 +1132,22 @@ fn versionPredicate(files: *Files, p: *const Program, i: Inst.Index, budget: *Se
     const bound = try files.bind(.call, budget.scratch, file, path, budget.reached, &origin);
     if (bound.member != null or bound.receiver != null or bound.factory_method != null) return error.UnsupportedExpression;
     const callee = &bound.file.program;
-    const guard = try callee.versionGuard(callee.decls.values()[bound.index]);
-    if (!try files.condition(callee, guard.condition, budget)) return error.UnsupportedExpression;
-    return files.condition(callee, try callee.scalarBody(guard.yes), budget);
+    const predicate_fn = try callee.versionPredicate(callee.decls.values()[bound.index]);
+    var body = predicate_fn.body;
+    while (body.len >= 2 and callee.tag(body[0]) == .block) : (body = body[2..]) {
+        const guard = try callee.conditional(body[0]);
+        try callee.checkSelector(callee.blockBody(body[0]), guard.condition.toIndex() orelse body[0]);
+        const arm = if (try files.condition(callee, guard.condition, budget)) guard.yes else guard.no;
+        const exit = arm[arm.len - 1];
+        if (callee.tag(exit) == .break_inline) {
+            if (try callee.exitTarget(exit, .break_inline) != predicate_fn.block) return error.UnsupportedExpression;
+            const value = try callee.versionResult(arm, predicate_fn.param, files.glibc, version);
+            return files.condition(callee, value, budget);
+        }
+        if (arm.len != 1 or try callee.voidTarget(exit) != body[0] or callee.tag(body[1]) != .ensure_result_used or
+            callee.data(body[1]).un_node.operand != body[0].toRef()) return error.UnsupportedExpression;
+    }
+    return error.UnsupportedExpression;
 }
 
 pub fn switchArm(files: *Files, scratch: Allocator, p: *const Program, i: Inst.Index, reached: *std.ArrayList(Namespace)) anyerror![]const Inst.Index {
@@ -1506,8 +1553,7 @@ pub fn memberTypeOrCall(files: *Files, scratch: Allocator, caller: *const File, 
                     },
                     .missing => return if (rest == fields.len) error.UnknownFunction else error.UnknownNamespace,
                 };
-                const user = if (origin.alias) |a| a.file else caller;
-                if (qualified and file != user and !decl.is_pub) return error.PrivateFunction;
+                if (qualified and file != origin.user(caller) and !decl.is_pub) return error.PrivateFunction;
                 p.checkDecl(decl) catch |err| {
                     if (binding == .file) origin.failed_decl = .{ .file = file, .index = binding.file };
                     return err;
@@ -1712,7 +1758,7 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
             if (scope) |ns| if (try names.findMember(&p.zir, ns.scope, p.zir.typeDecls(ns.owner), name)) |member| {
                 const decl = p.zir.getDeclaration(member);
                 try p.checkDecl(decl);
-                if (kind == .projection and rest == fields.len and decl.kind == .@"const" and decl.linkage == .normal)
+                if (rest == fields.len and (kind == .scalar or (kind == .projection and decl.kind == .@"const" and decl.linkage == .normal)))
                     return .{ .file = file, .decl = decl, .index = null, .owner = ns.owner };
                 if (kind == .projection and decl.type_body != null and rest + 1 == fields.len)
                     return .{ .file = file, .decl = decl, .index = null, .owner = ns.owner, .field = fields[rest] };
@@ -1725,7 +1771,7 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                     origin.* = origins[last];
                     const index = try names.findMember(&owner.zir, .file, owner.zir.typeDecls(container), fields[last]) orelse return error.MissingMember;
                     const found = owner.zir.getDeclaration(index);
-                    if (parent.file != caller and !found.is_pub) return error.PrivateFunction;
+                    if (parent.file != origin.user(caller) and !found.is_pub) return error.PrivateFunction;
                     try owner.checkDecl(found);
                     return .{ .file = parent.file, .decl = found, .index = null, .owner = container };
                 }
@@ -1816,7 +1862,7 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                 if (try callee.scalarFactory(bound.index, file, scratch, call, files, reached)) |factory| {
                     const member = try names.findMember(&callee.zir, .local, callee.zir.typeDecls(factory.owner), fields[rest]) orelse return error.MissingMember;
                     const found = callee.zir.getDeclaration(member);
-                    if (bound.file != caller and !found.is_pub) return error.PrivateFunction;
+                    if (bound.file != origins[rest].user(caller) and !found.is_pub) return error.PrivateFunction;
                     try callee.checkDecl(found);
                     if (found.kind != .@"const" or found.linkage != .normal) return error.ExpectedNamespace;
                     const captures = try scratch.create(Program.Factory);
@@ -1871,7 +1917,7 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                 }
                 start = .{ .decl = fields[rest] };
                 origin.* = origins[rest];
-                public = file != if (origin.alias) |a| a.file else caller;
+                public = file != origin.user(caller);
                 rest += 1;
                 continue;
             }
@@ -1896,7 +1942,7 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                     const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(i), fields[rest]) orelse
                         return if (kind == .call) error.UnknownFunction else error.MissingMember;
                     const found = p.zir.getDeclaration(member);
-                    if (file != caller and !found.is_pub) return error.PrivateFunction;
+                    if (file != origin.user(caller) and !found.is_pub) return error.PrivateFunction;
                     try p.checkDecl(found);
                     if (kind != .alias and rest + 1 == fields.len) {
                         // A factory may follow a re-exported import, but its
@@ -2164,16 +2210,17 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, pr
     const modules = &files.modules;
     const path = files.by_path.keys()[files.observed];
     const file = reuse: {
+        const libc_abi: ?std.Target.Abi = if (files.link_libc) files.abi else null;
         const bytes = switch (input) {
             .bytes => |source| source,
             .syntax => |parsed| parsed.tree.source,
         };
         if (previous.lookup(path, files.observed)) |prev| {
-            if (std.mem.eql(u8, bytes, prev.program.tree.source) and prev.sameImports(modules)) break :reuse prev;
+            if (prev.program.libc_abi == libc_abi and std.mem.eql(u8, bytes, prev.program.tree.source) and prev.sameImports(modules)) break :reuse prev;
         }
         if (files.retry) |r| if (r.spare.fetchRemove(path)) |entry| {
             const file = entry.value;
-            if (std.mem.eql(u8, bytes, file.program.tree.source) and file.sameImports(modules)) break :reuse file;
+            if (file.program.libc_abi == libc_abi and std.mem.eql(u8, bytes, file.program.tree.source) and file.sameImports(modules)) break :reuse file;
             file.destroy();
         };
         files.parsed += 1;

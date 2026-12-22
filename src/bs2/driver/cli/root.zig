@@ -31,15 +31,16 @@ pub const usage =
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
     \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file)...; the first module is main.
     \\Main requires a .zig file. A dependency can name a binary file for @embedFile.
-    \\Executable options: -fentry=<export>, -target <triple> (default native), -mcpu baseline|x86_64_v2, -O Debug
+    \\Executable options: -fentry=<export>, -target <triple> (default native), -mcpu baseline|native|x86_64_v2 (native uses baseline), -O Debug
     \\Zig module options: -fsingle-threaded or -fno-single-threaded (default)
     \\Additional inputs for build-exe, run and test: [file.c | file.cpp | file.o | lib.a]...
     \\For C and C++ sources: [-I dir]... [-D name[=value]]... (joined forms also accepted)
     \\  -isystem dir and -idirafter dir add system and fallback include directories.
     \\  -cflags [flags] -- replaces flags for following sources; -cflags -- clears them.
     \\  Supported: -I, -D, -U, -isystem, -idirafter, -include, -std=, -W warnings.
-    \\Freestanding C++ only: use extern "C" interfaces. No libc, C++ runtime, exceptions or RTTI.
-    \\Static x86_64-linux Debug: export fn main or pub fn main() void, u8, !void or !u8.
+    \\Freestanding C++ only: use extern "C" interfaces. No C++ runtime, exceptions or RTTI.
+    \\x86_64-linux Debug: export fn main or pub fn main() void, u8, !void or !u8.
+    \\-lc selects the target C runtime (dynamic glibc or static musl) and its main entry point.
     \\Errors from main exit with status 1 without a stack trace. Only main with std.process.Init logs the error.
     \\
 ;
@@ -165,6 +166,8 @@ pub const Build = struct {
     target: []const u8,
     cpu: ?*const std.Target.Cpu.Model,
     single_threaded: bool,
+    link_libc: bool,
+    rdynamic: bool,
     pie: bool,
     listen: ?Listen,
     run_args: []const []const u8,
@@ -257,6 +260,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var root: ?[]const u8 = null;
     var entry: ?[]const u8 = null;
     var emit: Emit = .default;
+    var link_libc = false;
+    var rdynamic = false;
     var pie = false;
     var docs = false;
     var no_exec = false;
@@ -284,7 +289,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             break;
         }
         // Maker can spell out the Debug defaults for each module.
-        if (!translate and (std.mem.eql(u8, arg, "-fno-llvm") or std.mem.eql(u8, arg, "-fno-strip"))) continue;
+        if (!translate and (std.mem.eql(u8, arg, "-fno-llvm") or std.mem.eql(u8, arg, "-fno-strip") or std.mem.eql(u8, arg, "-fno-lto"))) continue;
         if (executable and (std.mem.eql(u8, arg, "-fPIE") or std.mem.eql(u8, arg, "-fno-PIE"))) {
             pie = std.mem.eql(u8, arg, "-fPIE");
             continue;
@@ -306,7 +311,9 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
                 break :blk args[i];
             };
             if (name.len == 0 or name[0] == '-') return error.MissingArgument;
-            pending.cpu = if (std.mem.eql(u8, name, "baseline"))
+            // As in target.resolve, native uses the platform baseline. Keep
+            // the explicit query so it cannot inherit a parent's v2 model.
+            pending.cpu = if (std.mem.eql(u8, name, "baseline") or std.mem.eql(u8, name, "native"))
                 &std.Target.x86.cpu.x86_64
             else if (std.mem.eql(u8, name, "x86_64_v2"))
                 &std.Target.x86.cpu.x86_64_v2
@@ -356,6 +363,10 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
                 if (!std.mem.endsWith(u8, arg, ".h") or arg[0] == '@') return error.InvalidRoot;
                 root = arg;
             }
+        } else if (std.mem.eql(u8, arg, "-lc")) {
+            link_libc = true;
+        } else if (executable and std.mem.eql(u8, arg, "-rdynamic")) {
+            rdynamic = true;
         } else if (library and std.mem.eql(u8, arg, "-static")) {
             continue;
         } else if (executable and std.mem.eql(u8, arg, "-cflags")) {
@@ -450,13 +461,21 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     if (deps.count() != 0) return error.MissingModule;
     const dependencies = try graph.validate(arena);
     if (docs and (!listen or file.len == 0)) return error.UnsupportedOption;
+    if (rdynamic and !link_libc) {
+        invalid_arg.* = "-rdynamic";
+        return error.UnsupportedOption;
+    }
+    if (link_libc and (entry != null or pie)) {
+        invalid_arg.* = if (pie) "-fPIE" else "-fentry";
+        return error.UnsupportedOption;
+    }
     if (no_sanitize_c and c_sources.items.len != 0) {
         invalid_arg.* = "-fno-sanitize-c";
         return error.UnsupportedOption;
     }
     // Module.addObject and linkLibrary add an include directory even for a Zig-only link.
     if (c_sources.items.len == 0) for (c_options.items) |option| {
-        if (option == .include and listen and (objects.items.len != 0 or archives.items.len != 0)) continue;
+        if (option == .include and (link_libc or (listen and (objects.items.len != 0 or archives.items.len != 0)))) continue;
         invalid_arg.* = option.flag();
         return error.UnsupportedOption;
     };
@@ -505,6 +524,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .target = triple,
         .cpu = platform.cpu,
         .single_threaded = platform.single_threaded orelse false,
+        .link_libc = link_libc,
+        .rdynamic = rdynamic,
         .pie = pie,
         .listen = listener,
     };
@@ -690,9 +711,16 @@ test "Maker baseline and mixed-source CPU selection" {
     const repeated = try parse(a, &.{ "run", "app.zig", "-mcpu=baseline", "-mcpu=x86_64_v2" });
     try testing.expectEqualStrings("x86_64_v2", repeated.run.cpu.?.name);
     try testing.expectError(error.MissingArgument, parse(a, &.{ "build-lib", "lib.zig", "-mcpu" }));
-    for ([_][]const u8{ "native", "baseline+avx", "x86_64_v3" }) |cpu| {
+    for ([_][]const u8{ "native+avx", "baseline+avx", "x86_64_v3" }) |cpu| {
         try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "app.zig", "-mcpu", cpu }));
     }
+}
+
+test "Maker can disable LTO for a Debug executable" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = try parse(arena.allocator(), &.{ "build-exe", "app.zig", "-fno-lto" });
+    try testing.expectError(error.UnsupportedOption, parse(arena.allocator(), &.{ "build-exe", "app.zig", "-flto" }));
 }
 
 test "Maker links a Debug static Zig library with its generated include directory" {
@@ -774,8 +802,10 @@ test "only a module without a target query inherits the root platform" {
         .{ .args = &.{"-Odebug"}, .platform = null },
         .{ .args = &.{ "-target", "native" }, .platform = .native },
         .{ .args = &.{"-mcpu=baseline"}, .platform = .native },
+        .{ .args = &.{"-mcpu=native"}, .platform = .native },
         .{ .args = &.{ "-mcpu", "x86_64_v2" }, .platform = .native_v2 },
         .{ .args = &.{ "-target", "x86_64-linux" }, .platform = .linux },
+        .{ .args = &.{ "-target", "x86_64-linux", "-mcpu", "native" }, .platform = .linux },
         .{ .args = &.{ "-mcpu=x86_64_v2", "-target", "x86_64-linux", "-mcpu", "baseline" }, .platform = .linux },
         .{ .args = &.{ "-Odebug", "-target", "x86_64-linux", "-mcpu", "x86_64_v2" }, .platform = .linux_v2 },
         .{ .args = &.{ "-target", "native", "-mcpu=baseline", "-Odebug", "-mcpu=x86_64_v2", "-target", "x86_64-linux", "-O", "debug" }, .platform = .linux_v2 },
@@ -1089,11 +1119,28 @@ test "C++ sources share the C batch and require a Zig root" {
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "root.zig", "a.cpp", "-lc++" }));
 }
 
+test "libc is a link-wide dependency, not a module or run option" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cmd = try parse(a, &.{ "build-exe", "-I", "include", "--dep", "util", "-Mroot=app.zig", "-Mutil=util.zig", "-lc" });
+    try testing.expect(cmd.build_exe.link_libc);
+    try testing.expect(!cmd.build_exe.rdynamic);
+    try testing.expect((try parse(a, &.{ "build-exe", "-rdynamic", "app.zig", "-lc", "--listen=-" })).build_exe.rdynamic);
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "app.zig", "-rdynamic" }));
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-obj", "api.zig", "-lc", "-rdynamic" }));
+    try testing.expect((try parse(a, &.{ "build-obj", "-lc", "api.zig" })).build_obj.link_libc);
+    try testing.expect((try parse(a, &.{ "build-lib", "api.zig", "-lc", "-static" })).build_lib.link_libc);
+    try testing.expect((try parse(a, &.{ "test", "-lc", "test.zig", "-lc", "--listen=-" })).@"test".link_libc);
+    try testing.expect(!(try parse(a, &.{ "run", "app.zig", "--", "-lc" })).run.link_libc);
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "-lc", "app.zig", "-fentry=custom" }));
+}
+
 test "malformed builds fail before reaching the host" {
     try testing.expectError(error.MissingRoot, parse(testing.allocator, &.{ "run", "-O", "Debug" }));
     try testing.expectError(error.InvalidRoot, parse(testing.allocator, &.{ "build-exe", "a.hpp" }));
     try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "run", "a.zig", "b.zig" }));
-    for ([_][]const u8{ "--", "-OReleaseFast", "-fentry", "-lc" }) |arg| {
+    for ([_][]const u8{ "--", "-OReleaseFast", "-fentry", "-lfoo" }) |arg| {
         try testing.expectError(error.UnsupportedOption, parse(testing.allocator, &.{ "build-exe", "a.zig", arg }));
     }
     try testing.expectError(error.InvalidEntry, parse(testing.allocator, &.{ "run", "a.zig", "-fentry=" }));

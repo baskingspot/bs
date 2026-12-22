@@ -17,6 +17,7 @@ const target = @import("target");
 const runner = @import("test_runner");
 const toolchain = @import("toolchain");
 
+const libc = @import("libc.zig");
 const stamp = @import("stamp.zig");
 
 pub fn main(init: std.process.Init) !u8 {
@@ -166,8 +167,11 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     var session = Session.init(init.gpa);
     session.abi = platform.abi;
     session.linux_range = platform.os.version_range.linux.range;
+    session.glibc = platform.os.version_range.linux.glibc;
     session.cpu = opts.cpu orelse platform.cpu.model;
     session.single_threaded = opts.single_threaded;
+    if (opts.link_libc and platform.abi == .none) return error.UnsupportedTarget;
+    session.link_libc = opts.link_libc;
     session.pie = opts.pie;
     var cache = caches(init, &session, command) catch null;
     defer if (cache) |*c| c.syntax.deinit();
@@ -204,12 +208,15 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     // The final supply analyzed all selected roots and their dependencies.
     if (command.checkOnly()) return 0;
     const interactive = command == .@"test" and run and
-        (revision.objects.len != 0 or revision.archives.len != 0 or session.mayPerformIo());
-    const image = if (cached) |hit| hit.image else revision.emit(&session) catch |err| {
+        (session.link_libc or revision.objects.len != 0 or revision.archives.len != 0 or session.mayPerformIo());
+    const cc_end = revision.cc_errors.written().len;
+    const image = if (cached) |hit| hit.image else revision.link(host, &session, command) catch |err| {
+        try errors.writeAll(revision.cc_errors.written()[cc_end..]);
         if (revision.linkHint(err)) |hint| try errors.print("bs2: {s}\n", .{hint});
         return err;
     };
     defer init.gpa.free(image);
+    try errors.writeAll(revision.cc_errors.written()[cc_end..]);
 
     const temporary = opts.emit == .temporary;
     const path = if (temporary) blk: {
@@ -490,6 +497,22 @@ const Revision = struct {
         if (opts.objects.len + opts.archives.len + opts.c_sources.len != 0) try host.linkInputs(r, opts);
     }
 
+    fn link(r: *Revision, host: anytype, session: *Session, command: cli.Command) ![]u8 {
+        if (!session.link_libc or outputMode(command) != .Exe) return r.emit(session);
+        const opts = switch (command) {
+            .build_exe, .run, .@"test" => |*b| b,
+            else => unreachable,
+        };
+        const obj = try session.finish();
+        defer session.gpa.free(obj);
+        return host.linkLibc(r, opts, .{
+            .program = obj,
+            .objects = r.objects,
+            .archives = r.archives,
+            .math = Session.mathObject(session.committed.?.math),
+        });
+    }
+
     fn emit(r: *Revision, session: *Session) ![]u8 {
         if (r.root.len == 0) return Session.writeArchive(session.gpa, null, r.objects);
         const image = try session.finishWithInputs(r.objects, r.archives);
@@ -523,6 +546,7 @@ const Revision = struct {
             hash.addBytes(opts.name);
             hash.addBytes(session.cpu.name);
             hash.add(session.single_threaded);
+            hash.add(session.link_libc);
             hash.add(session.pie);
             const options = switch (command) {
                 .build_exe, .build_obj, .build_lib, .@"test" => |*b| b,
@@ -552,7 +576,7 @@ const Revision = struct {
             if (opts.docs != null) return host.publishDocs(r, opts, hash.peekBin());
             return hash.peekBin();
         }
-        const image = try r.emit(session);
+        const image = try r.link(host, session, command);
         defer session.gpa.free(image);
         var digest = imageDigest(image);
         if (opts.docs != null) digest = try host.publishDocs(r, opts, digest);
@@ -603,7 +627,7 @@ const Revision = struct {
                     .src_loc = try wip.addSourceLocation(sourceLocation(src_path, d)),
                 }, notes);
             }
-        } else if (err == error.CCompilationFailed and r.cc_errors.written().len != 0) {
+        } else if ((err == error.CCompilationFailed or err == error.LibcLinkFailed) and r.cc_errors.written().len != 0) {
             try wip.addRootErrorMessage(.{ .msg = try wip.addString(std.mem.trimEnd(u8, r.cc_errors.written(), "\n")) });
         } else if (r.linkHint(err)) |hint| {
             try wip.addRootErrorMessage(.{ .msg = try wip.addString(try r.arena.print("{t}: {s}", .{ err, hint })) });
@@ -672,10 +696,11 @@ const Host = struct {
         while (next < b.objects.len) : (next += 1) objects[next] = try r.readInput(io, b.objects[next], listen);
         if (b.c_sources.len != 0) {
             const zig = r.compiler orelse try c_sources.discover(r.arena, io, h.process.environ_map, null);
+            r.compiler = zig;
             const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
             const cache = if (b.listen) |listener| listener.cache_dir else try Dir.path.join(r.arena, &.{ b.cache_dir, "bs2" });
             var headers: std.ArrayList([]const u8) = .empty;
-            const batch = c_sources.compile(r.arena, io, zig, .{ .triple = triple, .cpu = b.cpu }, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers, h.history);
+            const batch = c_sources.compile(r.arena, io, zig, .{ .triple = triple, .cpu = b.cpu, .host = &builtin.target }, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers, h.history);
             if (listen) for (headers.items) |header| try r.watch(header);
             for (objects[b.objects.len..], b.c_sources, try batch) |*input, source, bytes| {
                 input.* = .{ .name = source.path, .bytes = bytes };
@@ -683,6 +708,11 @@ const Host = struct {
         }
         r.objects = objects;
         r.archives = archives;
+    }
+
+    fn linkLibc(h: Host, r: *Revision, b: *const cli.Build, inputs: libc.Inputs) ![]u8 {
+        const zig = r.compiler orelse try c_sources.discover(r.arena, h.process.io, h.process.environ_map, null);
+        return inputs.link(h.process.gpa, r.arena, h.process.io, zig, b, &r.cc_errors.writer);
     }
 
     fn publishCache(h: Host, path: []const u8, image: []const u8, output: std.builtin.OutputMode) !void {
@@ -959,7 +989,8 @@ fn reusableExecutable(command: cli.Command) bool {
         else => return false,
     };
     if (b.listen) |listener| if (listener.docs != null or b.zig_lib_dir == null) return false;
-    return !command.checkOnly() and b.c_sources.len + b.objects.len + b.archives.len == 0;
+    // The executable manifest does not describe the target's CRT or libc.
+    return !command.checkOnly() and !b.link_libc and b.c_sources.len + b.objects.len + b.archives.len == 0;
 }
 
 fn compilerId(io: Io) !std.Build.Cache.BinDigest {
@@ -1155,8 +1186,8 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
     const stdout = Io.File.stdout();
     try stdout.writeStreamingAll(io, try wire.handshake(.{ .flags = .{
         .output_mode = outputMode(command),
-        .link_mode = .static,
-        .link_libc = false,
+        .link_mode = Session.linkMode(session.abi, session.link_libc, outputMode(command)),
+        .link_libc = session.link_libc,
         .link_libcpp = false,
         .link_libunwind = false,
         .pie = session.pie,
@@ -1720,6 +1751,10 @@ test "listener retries publication after an edit, independent of earlier diagnos
         fn linkInputs(_: *Self, _: *Revision, _: *const cli.Build) !void {
             unreachable;
         }
+
+        fn linkLibc(_: *Self, _: *Revision, _: *const cli.Build, _: libc.Inputs) ![]u8 {
+            unreachable;
+        }
     };
     var args = std.heap.ArenaAllocator.init(testing.allocator);
     defer args.deinit();
@@ -1860,6 +1895,10 @@ test "check-only replies replace watches across failed updates and hash bytes af
         }
 
         fn linkInputs(_: Self, _: *Revision, _: *const cli.Build) !void {
+            unreachable;
+        }
+
+        fn linkLibc(_: Self, _: *Revision, _: *const cli.Build, _: libc.Inputs) ![]u8 {
             unreachable;
         }
     };

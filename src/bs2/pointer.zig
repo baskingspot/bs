@@ -290,6 +290,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             .atomic_rmw => &.{zir.extraData(Inst.AtomicRmw, data[i].pl_node.payload_index).data.ptr},
             .extended => blk: {
                 const ext = data[i].extended;
+                if (ext.opcode == .ptr_cast_full) break :blk &.{zir.extraData(Inst.BinNode, ext.operand).data.rhs};
                 if (ext.opcode == .field_parent_ptr) break :blk &.{zir.extraData(Inst.FieldParentPtr, ext.operand).data.field_ptr};
                 if (ext.opcode != .cmpxchg) continue;
                 const a = zir.extraData(Inst.Cmpxchg, ext.operand).data;
@@ -345,7 +346,11 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             const ref = refs[pos];
             const alloc = ref.toIndexAllowNone() orelse continue;
             switch (tags[@backingInt(alloc)]) {
-                .ref => markRef(uses, data[@backingInt(alloc)].un_tok.operand, if (tag == .int_from_ptr) .as_integer else .explicit),
+                .ref => markRef(uses, data[@backingInt(alloc)].un_tok.operand, switch (tag) {
+                    .int_from_ptr, .ptr_cast => .as_integer,
+                    .extended => if (data[i].extended.opcode == .ptr_cast_full) .as_integer else .explicit,
+                    else => .explicit,
+                }),
                 // Passing &x as a value can replace the whole union, unlike
                 // a switch capture or a projection of its active payload.
                 .alloc_mut, .resolve_inferred_alloc => markRef(uses, ref, if (tag == .field_call) .explicit else .whole),

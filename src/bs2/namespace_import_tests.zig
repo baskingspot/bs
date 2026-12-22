@@ -5,6 +5,26 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a public alias can name a private member only in its own file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"lib.zig\").read(); }" },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const read = Impl.get;
+        \\pub const Impl = struct { fn get() u8 { return 37; } };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[1].bytes =
+        \\pub const read = Impl.get;
+        \\pub const Impl = struct { fn get() u8 { return 19; } };
+    ;
+    try tests.checkFiles(&s, &files, "start", 19);
+    files[0].bytes = "export fn start() u8 { return @import(\"lib.zig\").Impl.get(); }";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "a local comparator parameter names a record in the enclosing method's container" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1856,6 +1876,85 @@ test "a scalar type predicate follows the selected function or void placeholder 
     try tests.checkFiles(&s, &files, "start", 31);
     files[2].bytes = absent;
     try tests.checkFiles(&s, &files, "start", 7);
+    const alias =
+        \\const Impl = struct { extern fn lock() void; };
+        \\pub const id = 42;
+        \\pub const lock = switch (@import("builtin").os.tag) {
+        \\    .linux =>
+    ;
+    files[2].bytes = alias ++ " Impl.lock, else => {}, };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = alias ++ " {}, else => Impl.lock, };";
+    try tests.checkFiles(&s, &files, "start", 7);
+
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    if (@TypeOf(api.system.lock) != void) return 23;
+        \\    if (void == @TypeOf(api.system.lock)) return 7;
+        \\    return 0;
+        \\}
+    ;
+    files[2].bytes = alias ++ " Impl.lock, else => {}, };";
+    try tests.checkFiles(&s, &files, "start", 23);
+    files[2].bytes = alias ++ " {}, else => Impl.lock, };";
+    try tests.checkFiles(&s, &files, "start", 7);
+}
+
+test "guarded breaks select a private extern through a platform alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const api = @import("api.zig");
+        \\export fn query(x: u8) u8 { return x + 17; }
+        \\export fn start() u8 {
+        \\    const f = func: {
+        \\        if (@TypeOf(api.first) != void) break :func api.first;
+        \\        if (@TypeOf(api.second) != void) break :func api.second;
+        \\        if (@TypeOf(api.third) != void) break :func api.third;
+        \\        return 0;
+        \\    };
+        \\    return f(6);
+        \\}
+    ;
+    const api =
+        \\const os = @import("builtin").os.tag;
+        \\const Impl = struct { extern fn query(u8) u8; };
+        \\pub const first = switch (os) { .windows => Impl.query, else => {} };
+        \\pub const second = switch (os) { .linux => Impl.query, else => {} };
+        \\pub const third = switch (os) { .macos => Impl.query, else => {} };
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = caller }, .{ .path = "api.zig", .bytes = api } }, "start", 23);
+}
+
+test "an imported platform switch supplies the layout of a mutable extern record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const os = @import("builtin").os.tag;
+        \\pub const Attr = switch (os) {
+        \\    .linux, .emscripten => extern struct { data: [
+    ;
+    const tail = "]u8, word: c_long }, else => void };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Impl = struct {
+        \\    const api = lib.api;
+        \\    fn run() usize {
+        \\        var attr: api.Attr = undefined;
+        \\        attr.word = 11;
+        \\        return @intFromPtr(&attr.word) - @intFromPtr(&attr) + @as(usize, @intCast(attr.word));
+        \\    }
+        \\};
+        \\export fn start() usize { return Impl.run(); }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const api = @import(\"api.zig\");" },
+        .{ .path = "api.zig", .bytes = head ++ "17" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 35);
+    files[2].bytes = head ++ "56" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 67);
 }
 
 test "nested platform namespaces select a fallible result type across edits" {

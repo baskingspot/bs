@@ -56,6 +56,7 @@ const Scheduler = scheduler.Scheduler(*const ir.Function, []const u8);
 const Allocator = std.mem.Allocator;
 pub const Source = Files.Source;
 pub const library = import_path.library;
+pub const linkMode = backend.linkMode;
 
 // Bind the pinned release through the program's std so its type and
 // methods have the same identity as in an ordinary imported declaration.
@@ -78,8 +79,10 @@ pub const TestSelection = union(enum) {
 gpa: Allocator,
 abi: std.Target.Abi,
 linux_range: std.SemanticVersion.Range,
+glibc: std.SemanticVersion,
 cpu: *const std.Target.Cpu.Model,
 single_threaded: bool = false,
+link_libc: bool = false,
 pie: bool = false,
 jobs: Scheduler,
 committed: ?Snapshot,
@@ -119,6 +122,7 @@ pub fn init(gpa: Allocator) Session {
         .gpa = gpa,
         .abi = Files.empty.abi,
         .linux_range = Files.empty.linux_range,
+        .glibc = Files.empty.glibc,
         .cpu = Files.empty.cpu.model,
         .jobs = .empty,
         .committed = null,
@@ -1205,9 +1209,12 @@ const Snapshot = struct {
             for (s.files.by_path.values()) |file| try queue.exports(s, file);
             const exported = if (s.entry) |name| queue.work.get(name) else null;
             if (exported) |entry| {
-                const function = entry.function.decl;
-                const signature = (try function.file.program.function(function.decl, &.{})).signature;
-                if (signature.variadic or signature.count != 0 or signature.result != .scalar or signature.result.scalar != .integer) return error.UnsupportedEntry;
+                // The C runtime calls an exported main directly with argc, argv and envp.
+                if (!s.files.link_libc) {
+                    const function = entry.function.decl;
+                    const signature = (try function.file.program.function(function.decl, &.{})).signature;
+                    if (signature.variadic or signature.count != 0 or signature.result != .scalar or signature.result.scalar != .integer) return error.UnsupportedEntry;
+                }
             } else switch (s.output) {
                 .explicit => return error.MissingEntry,
                 .implicit => if (!try s.demandMain(&queue)) return error.MissingEntry,
@@ -1938,7 +1945,7 @@ const Snapshot = struct {
         // Use this revision's reachable storage, including globals recovered
         // by replay. A user module named os/linux.zig has a different owner.
         s.startup.auxv = auxv: {
-            if (s.output == .object or s.output == .library) break :auxv null;
+            if (s.files.link_libc or s.output == .object or s.output == .library) break :auxv null;
             const linux = s.files.by_path.get(import_path.std_prefix ++ "os/linux.zig") orelse break :auxv null;
             const index = linux.program.decls.getIndex("elf_aux_maybe") orelse break :auxv null;
             const cell = linux.declaration(index);
@@ -2081,8 +2088,10 @@ fn startRequest(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     const d = &s.state.discovering;
     d.snapshot.files.abi = s.abi;
     d.snapshot.files.linux_range = s.linux_range;
+    d.snapshot.files.glibc = s.glibc;
     d.snapshot.files.cpu = cpu;
     d.snapshot.files.single_threaded = s.single_threaded;
+    d.snapshot.files.link_libc = s.link_libc;
     d.snapshot.files.pie = s.pie;
     d.snapshot.startup.pie = s.pie;
     const arena = try Snapshot.reserve(&d.snapshot.arena);
@@ -2813,7 +2822,20 @@ pub fn finish(s: *Session) ![]u8 {
 pub const LinkInput = objects.Input;
 pub const writeArchive = objects.writeArchive;
 
+/// The selected runtime is immutable and independent of the session. Both
+/// the built-in linker and the driver need the bs2-specific float helpers.
+pub fn mathObject(runtime: math_symbols.Runtime) ?LinkInput {
+    return .{ .name = "math.o", .bytes = switch (runtime) {
+        .none => return null,
+        .scalar => @embedFile("math.o"),
+        .wide => @embedFile("wide_math.o"),
+        .unary => @embedFile("unary_math.o"),
+    } };
+}
+
 /// Borrow the current link inputs only for this call, even on a Zig cache hit.
+/// For libc executables, return the program object. The driver supplies the
+/// target runtime and explicit inputs to the final link on every invocation.
 pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []const LinkInput) ![]u8 {
     const attempt = switch (s.state) {
         .idle => return error.Idle,
@@ -2835,11 +2857,12 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     var backing = std.heap.BufferFirstAllocator.init(&buffer, s.gpa);
     var scratch = std.heap.ArenaAllocator.init(backing.allocator());
     defer scratch.deinit();
-    const relocatable = attempt.output == .object or attempt.output == .library;
-    const object_start = relocatable and attempt.entry != null;
+    const libc = attempt.files.link_libc;
+    const relocatable = libc or attempt.output == .object or attempt.output == .library;
+    const object_start = relocatable and attempt.entry != null and (!libc or !std.mem.eql(u8, attempt.entry.?, "main"));
     const tail: atom_cache.Image = if (attempt.cached) |*hit| hit.group.image else .{ .atoms = &.{}, .data = &.{} };
     var call: [1]TextReloc = undefined;
-    const prefix = count + @as(usize, @intFromBool(attempt.tests != null or object_start));
+    const prefix = count + @intFromBool(attempt.tests != null) + @intFromBool(object_start);
     const atoms = if (prefix == 0) tail.atoms else blk: {
         const all = try scratch.allocator().alloc(Atom, prefix + tail.atoms.len);
         for (all[0..count], attempt.units.keys(), attempt.units.values()) |*atom, name, *u| atom.* = u.atom(name);
@@ -2848,29 +2871,28 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
             all[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols, attempt.test_allocator, logs);
         }
         if (object_start) {
-            call[0] = .call(attempt.entry.?, attempt.startup.callOffset());
-            all[count] = .{ .name = "_start", .file = attempt.files.by_path.keys()[0], .line = 1, .code = attempt.startup.bytes(), .calls = &call };
+            const root = attempt.files.by_path.keys()[0];
+            if (libc) {
+                all[prefix - 1] = attempt.startup.cMain(root, attempt.entry.?, &call);
+            } else {
+                call[0] = .call(attempt.entry.?, attempt.startup.callOffset());
+                all[prefix - 1] = .{ .name = "_start", .file = root, .line = 1, .code = attempt.startup.bytes(), .calls = &call };
+            }
         }
         @memcpy(all[prefix..], tail.atoms);
         break :blk all;
     };
     const cells = if (attempt.data.count() == 0) tail.data else if (tail.data.len == 0) attempt.data.values() else try std.mem.concat(scratch.allocator(), Data, &.{ attempt.data.values(), tail.data });
     const image = if (relocatable) object: {
-        for (attempt.data.values()) |cell| if (cell.is_tls) return error.UnsupportedLinkInput;
-        if (archives.len != 0 or (attempt.output == .object and direct.len != 0)) return error.UnsupportedLinkInput;
-        const data = if (attempt.data_exports) try objects.objectData(scratch.allocator(), attempt.data.values()) else attempt.data.values();
+        if (archives.len != 0 or (attempt.output != .library and direct.len != 0)) return error.UnsupportedLinkInput;
+        const data = if (attempt.data_exports) try objects.objectData(scratch.allocator(), cells) else cells;
         const obj = try elf_relocatable.link(s.gpa, atoms, data);
-        if (attempt.output == .object) break :object obj;
+        if (attempt.output != .library) break :object obj;
         defer s.gpa.free(obj);
         break :object try writeArchive(s.gpa, obj, direct);
     } else if (direct.len != 0 or archives.len != 0 or attempt.math != .none or attempt.data_exports) linked: {
         const entry = attempt.entry.?;
-        const runtime = [_]LinkInput{.{ .name = "math.o", .bytes = switch (attempt.math) {
-            .none, .scalar => @embedFile("math.o"),
-            .wide => @embedFile("wide_math.o"),
-            .unary => @embedFile("unary_math.o"),
-        } }};
-        const inputs = if (attempt.math != .none) try std.mem.concat(scratch.allocator(), LinkInput, &.{ direct, &runtime }) else direct;
+        const inputs = if (mathObject(attempt.math)) |runtime| try std.mem.concat(scratch.allocator(), LinkInput, &.{ direct, &.{runtime} }) else direct;
         var resolved = try objects.resolveWithData(s.gpa, atoms, cells, inputs, archives, entry);
         defer resolved.deinit();
         break :linked try elf.linkExecutable(s.gpa, resolved.atoms, resolved.data, entry, attempt.startup);

@@ -5,6 +5,20 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "extern records align long double after an integer with and without explicit alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Wide = extern struct { a: c_longlong, b: c_longdouble };
+        \\const Explicit = extern struct { a: c_longlong align(8), b: c_longdouble };
+        \\export fn start() u8 {
+        \\    if (@alignOf(Wide) != 16 or @offsetOf(Wide, "b") != 16) return 1;
+        \\    if (@sizeOf(Wide) != 32) return 2;
+        \\    return @alignOf(Explicit);
+        \\}
+    , "start", 16);
+}
+
 test "a conditional factory local selects its declaration literal before initialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1908,6 +1922,40 @@ test "extern union callback sentinels occupy the pointer word and follow edits" 
     const aligned = head ++ "8" ++ body;
     try testing.expectError(error.TypeMismatch, s.begin(aligned ++ "Handler = @ptrFromInt(13)" ++ suffix, "start"));
     try tests.checkSource(&s, aligned ++ "Handler = @ptrFromInt(8)" ++ suffix, "start", 89);
+}
+
+test "extern union callback sentinel checks distinct aliases across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Signal = @import("api.zig").Signal;
+        \\const Action = extern struct {
+        \\    pub const Handler = *align(1) const fn (Signal) callconv(.c) void;
+        \\    slot: extern union { one: ?Handler, bits: usize },
+        \\};
+        \\export fn start() u8 {
+        \\    const a = Action{ .slot = .{ .one = Signal.choice } };
+        \\    return @intCast(a.slot.bits + 41);
+        \\}
+    ;
+    const api =
+        \\pub const Signal = enum(c_int) {
+        \\    foo,
+        \\    pub const choice: ?Action.Handler = @ptrFromInt(1);
+        \\};
+        \\const Other = enum(c_int) { foo };
+        \\pub const Action = struct { pub const Handler = *align(
+    ;
+    const tail = ") callconv(.c) void; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api ++ "1) const fn (Signal" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ "1) const fn (Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = api ++ "8) const fn (Signal" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
 test "a typed enum selected by the target chooses the record layout" {

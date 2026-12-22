@@ -102,9 +102,11 @@ pub const Seed = struct {
         h.add(files.abi);
         h.add(files.linux_range.min);
         h.add(files.linux_range.max);
+        h.add(files.glibc);
         h.add(files.is_test);
         h.add(files.output_mode);
         h.add(files.single_threaded);
+        h.add(files.link_libc);
         h.add(files.pie);
         h.addListOfBytes(files.thread_overrides.keys());
         return h.peekBin();

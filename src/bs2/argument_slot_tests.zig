@@ -710,6 +710,49 @@ test "C variadic floats promote before the call and narrow only on request" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "C calls bind packed flags to the fixed parameter only" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Flags = packed struct(u32) { low: u8, pad: u8 = 0, high: u16 };
+        \\extern fn fixed(Flags) void;
+        \\extern fn log(Flags, ...) void;
+        \\export fn start() void {
+        \\    const flags: Flags = .{ .low = 42, .high = 0x8123 };
+        \\    fixed(flags);
+        \\    log(.{ .low = 1, .high = 2 },
+    ;
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(prefix ++ "flags); }"));
+    try testing.expectEqualStrings("expected type 'c_uint', found 'root.Flags'", s.diagnostic.?.reason.lowering);
+    _ = try s.request("root.zig", null);
+    _ = try s.supply(prefix ++ "@as(u32, 0o640)); }");
+}
+
+test "C variadic arguments report inferred backing at the packed declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqualStrings("flags.zig", (try s.supply(
+        \\extern fn log(c_int, ...) void;
+        \\export fn start() void { log(0, @import("flags.zig").Flags{ .bits = 1 }); }
+    )).?);
+    try testing.expectError(error.TypeMismatch, s.supply("pub const Flags = packed struct { bits: u32 };"));
+    try testing.expectEqualStrings("inferred backing integer of packed struct has unspecified signedness", s.diagnostic.?.notes[0].message);
+    try testing.expectEqualStrings("flags.zig", s.diagnostic.?.notes[1].file.?);
+
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\extern fn log(c_int, ...) void;
+        \\export fn start() void {
+        \\    const P = @Union(.@"packed", null, &.{"signed", "unsigned"}, &.{i8, u8}, &.{.{}, .{}});
+        \\    log(0, P{ .unsigned = 1 });
+        \\}
+    ));
+    try testing.expectEqualStrings("cannot pass 'root.start.P' to variadic function", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("union declared here", s.diagnostic.?.notes[1].message);
+}
+
 test "C variadic diagnostics distinguish the fixed pointer and unnamed arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

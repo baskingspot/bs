@@ -19,7 +19,7 @@ pub fn isSourceOrHeader(path: []const u8) bool {
 pub fn linkHint(path: []const u8, err: anyerror) ?[]const u8 {
     if (cc.language(path) != .cpp) return null;
     return switch (err) {
-        error.MissingSymbol => "use extern \"C\" interfaces; bs2 links neither libc nor the C++ runtime",
+        error.MissingSymbol => "use extern \"C\" interfaces and -lc for libc; bs2 does not link the C++ runtime",
         error.UnsupportedObject, error.UnsupportedRelocation => "freestanding C++ only; give function templates internal linkage (static) and avoid dynamic initialization",
         else => null,
     };

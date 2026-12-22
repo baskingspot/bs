@@ -2372,14 +2372,39 @@ test "single_threaded lowers threadlocal to ordinary storage without making its 
     }
 }
 
-test "TLS storage cannot be emitted in objects or archives" {
+test "objects and archives retain TLS definitions and local-exec references" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     for ([_]bool{ false, true }) |library| {
         _ = if (library) try s.requestLibrary("root.zig") else try s.request("root.zig", null);
-        _ = try s.supply("threadlocal var x: i32 = 4; export fn read() i32 { return x; }");
+        _ = try s.supply(
+            \\threadlocal var x: i32 = 4;
+            \\threadlocal var y: i32 = 0;
+            \\export fn step() i32 { y += x; return y; }
+        );
         try s.generate();
-        try testing.expectError(error.UnsupportedLinkInput, s.finish());
+        const output = try s.finish();
+        defer testing.allocator.free(output);
+        if (library) try testing.expectStringStartsWith(output, "!<arch>\n");
+        const obj = output[std.mem.find(u8, output, "\x7fELF") orelse return error.MissingObject ..];
+        const Elf = std.elf.Elf64;
+        const h = std.mem.bytesAsValue(Elf.Ehdr, obj[0..@sizeOf(Elf.Ehdr)]);
+        const sh = std.mem.bytesAsSlice(Elf.Shdr, obj[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+        var initialized = false;
+        var zero = false;
+        for (sh) |section| {
+            if (section.type != .RELA) continue;
+            const table = sh[section.link];
+            const symbols = std.mem.bytesAsSlice(Elf.Sym, obj[table.offset..][0..table.size]);
+            for (std.mem.bytesAsSlice(Elf.Rela, obj[section.offset..][0..section.size])) |r| {
+                if (r.info.type != 23) continue;
+                const target = sh[symbols[r.info.sym].shndx];
+                try testing.expect(target.flags.shf.TLS);
+                if (target.type == .PROGBITS) initialized = true;
+                if (target.type == .NOBITS) zero = true;
+            }
+        }
+        try testing.expect(initialized and zero);
     }
 }
 
@@ -6660,6 +6685,46 @@ test "frozen handles share an imported table and preserve undefined contexts" {
     try tests.checkFiles(&s, &files, "start", 13);
     files[1].bytes = lib ++ "right };";
     try tests.checkFiles(&s, &files, "start", 37);
+}
+
+test "frozen handles resolve nested tables and callbacks in their declaring namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const a = lib.first;
+        \\    const b = lib.second;
+        \\    const c = lib.other;
+        \\    if (a.vt != b.vt or a.vt == c.vt) return 0;
+        \\    return a.vt.read() + c.vt.read();
+        \\}
+    ;
+    const lib =
+        \\const Table = struct { read: *const fn () u8 };
+        \\const Handle = struct { ptr: *anyopaque, vt: *const Table };
+        \\pub const first: Handle = .{ .ptr = undefined, .vt = &Impl.table };
+        \\const Alias = Impl;
+        \\pub const second: Handle = .{ .ptr = undefined, .vt = &Alias.table };
+        \\pub const other: Handle = .{ .ptr = undefined, .vt = &Other.Impl.table };
+        \\const Other = struct {
+        \\    const Impl = struct {
+        \\        fn read() u8 { return 7; }
+        \\        const table: Table = .{ .read = read };
+        \\    };
+        \\};
+        \\const Impl = struct {
+        \\    fn read() u8 { return 13; }
+        \\    fn replacement() u8 { return 37; }
+        \\    const table: Table = .{ .read =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ "read }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 20);
+    files[1].bytes = lib ++ "replacement }; };";
+    try tests.checkFiles(&s, &files, "start", 44);
 }
 
 test "qualified static constructors forward a handle through a method and relocate its table" {

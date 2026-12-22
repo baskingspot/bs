@@ -699,6 +699,16 @@ pub fn build(b: *std.Build) void {
         ));
         c_smoke.expectExitCode(42);
         cc_step.dependOn(&c_smoke.step);
+        for ([_][]const u8{ "native", "x86_64-linux-musl" }) |triple| {
+            const mixed = b.addRunArtifact(driver_exe);
+            mixed.addArgs(&.{ "run", "-lc", "-target", triple });
+            mixed.addFileArg(b.path("test/link_input/libc_main.zig"));
+            mixed.addFileArg(b.path("test/link_input/libc.c"));
+            mixed.expectStdOutEqual("x=21 twice=42 len=3\nbye from atexit\nbye\n");
+            mixed.expectStdErrEqual("1 123\n");
+            mixed.expectExitCode(0);
+            cc_step.dependOn(&mixed.step);
+        }
         const weak_main = inputs.add("weak.zig", "extern fn probe() u8; pub fn main() u8 { return probe(); }");
         const optional = inputs.add("optional.c",
             \\extern unsigned char hook(void) __attribute__((weak));

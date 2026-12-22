@@ -8149,6 +8149,35 @@ test "generic fallible results use the bound tuple layout" {
     , "start", 42);
 }
 
+test "a fallible pointer to an inferred tuple retains the argument layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct { value: u32 };
+        \\fn slot(comptime T: type, mem: ?*anyopaque) error{Empty}!*T {
+        \\    return @ptrCast(@alignCast(mem orelse return error.Empty));
+        \\}
+        \\fn valid(ptr: anytype) bool {
+        \\    const info = @typeInfo(@TypeOf(ptr)).pointer;
+        \\    return info.size == .one and !info.attrs.@"const" and @sizeOf(info.child) == 8 and @alignOf(info.child) == 8;
+        \\}
+        \\fn run(args: anytype) u8 {
+        \\    const Args = @TypeOf(args);
+        \\    var out: Args = undefined;
+        \\    const ptr = slot(Args, &out) catch return 1;
+        \\    if (!valid(ptr)) return 3;
+        \\    ptr.* = args;
+        \\    ptr[0].value += ptr[1];
+        \\    _ = slot(Args, null) catch return @intCast(out[0].value);
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var state: State = .{ .value = 35 };
+        \\    return run(.{ &state, @as(u8, 7) });
+        \\}
+    , "start", 42);
+}
+
 test "fallible tuple results preserve and check reflected comptime defaults" {
     var s = Session.init(gpa);
     defer s.deinit();

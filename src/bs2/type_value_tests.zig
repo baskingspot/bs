@@ -7454,6 +7454,34 @@ test "@Struct optional defaults retain the captured value and allow overrides" {
     , "start", 42);
 }
 
+test "extern record padding from a type function shares offsets with the next field when empty" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Endian = enum { big, little };
+        \\fn Pad(endian: Endian) type {
+        \\    return if (@sizeOf(usize) == 8 and endian == .little) u32 else u0;
+        \\}
+        \\const Header = extern struct {
+        \\    name: usize, namelen: u32, iov: usize,
+        \\    pad0: Pad(.big) = 0, iovlen: u32, pad1: Pad(.little) = 0,
+        \\    control: usize,
+        \\    pad2: Pad(.big) = 0, controllen: u32, pad3: Pad(.little) = 0,
+        \\    flags: u32,
+        \\};
+        \\export fn start() u8 {
+        \\    var h: Header = .{ .name = 0, .namelen = 0, .iov = 0, .iovlen = 17,
+        \\        .control = 0, .controllen = 25, .flags = 0 };
+        \\    if (@sizeOf(Header) != 56 or @alignOf(Header) != 8) return 1;
+        \\    if (@offsetOf(Header, "pad0") != 24 or @offsetOf(Header, "iovlen") != 24 or @offsetOf(Header, "pad1") != 28) return 2;
+        \\    if (@offsetOf(Header, "pad2") != 40 or @offsetOf(Header, "controllen") != 40 or @offsetOf(Header, "pad3") != 44) return 3;
+        \\    if (@offsetOf(Header, "flags") != 48 or h.pad1 != 0 or h.pad3 != 0) return 4;
+        \\    h.iovlen += h.controllen;
+        \\    return @intCast(h.iovlen);
+        \\}
+    , "start", 42);
+}
+
 test "@Struct keeps declaration order separate from storage order and type identity" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -405,6 +405,12 @@ test "a noreturn call closes the remaining path of a scalar function" {
     try testing.expectError(error.TypeMismatch, s.begin(caller ++ "fn stop() noreturn {}", "start"));
     try testing.expectEqualStrings("function declared 'noreturn' implicitly returns", s.diagnostic.?.reason.lowering);
     try testing.expectError(error.TypeMismatch, s.begin(caller ++ "fn stop() noreturn { return 1; }", "start"));
+
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supplyAndGenerate(caller ++ "extern fn stop() noreturn;"));
+    gpa.free(try s.finish());
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(caller ++ "extern fn stop() void;"));
 }
 
 test "grouped calls and tuple discards run once in statement order" {

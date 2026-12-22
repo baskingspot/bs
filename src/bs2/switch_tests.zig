@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous union results select payloads in the declaring method's scope" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Impl = struct {
+        \\    const enabled = true;
+        \\    fn choose(flag: bool) union(enum) {
+        \\        raw,
+        \\        yes: if (enabled) void else noreturn,
+        \\        no: if (enabled) noreturn else void,
+        \\    } {
+        \\        if (flag) return .raw;
+        \\        return if (enabled) .yes else .no;
+        \\    }
+        \\    fn use(flag: bool) u8 {
+        \\        switch (choose(flag)) {
+        \\            .raw => return 12,
+        \\            .yes => return 25,
+        \\            .no => @compileError("inactive"),
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u8 { return Impl.use(false) + Impl.use(true); }
+    , "start", 37);
+}
+
 test "returning a void union switch runs captured effects and propagates errors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

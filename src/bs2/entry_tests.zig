@@ -893,6 +893,30 @@ test "test returns diagnose the operand against the test signature" {
     }
 }
 
+test "libc objects provide one main for the CRT and leave _start to it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    s.link_libc = true;
+    for ([_][:0]const u8{
+        "pub fn main() !u8 { return 42; }",
+        "pub export fn main(argc: c_int, argv: *usize) c_int { return if (argv.* == 0) 1 else argc; }",
+        "test { }",
+    }, 0..) |source, i| {
+        if (i == 2) {
+            _ = try s.requestTests("root.zig", &.{});
+        } else {
+            _ = try s.requestMain("root.zig");
+        }
+        try testing.expectEqual(null, try s.supplyAndGenerate(source));
+        const obj = try s.finish();
+        defer gpa.free(obj);
+        const inputs = [_]Session.LinkInput{.{ .name = "root.o", .bytes = obj }};
+        var linked = try objects.resolve(gpa, &.{}, &inputs, &.{}, "main");
+        defer linked.deinit();
+        try testing.expectError(error.MissingSymbol, objects.resolve(gpa, &.{}, &inputs, &.{}, "_start"));
+    }
+}
+
 test "objects demand public main and relocate startup without exporting the Zig function" {
     var s = Session.init(gpa);
     defer s.deinit();

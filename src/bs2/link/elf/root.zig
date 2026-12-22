@@ -31,8 +31,8 @@ pub const Startup = struct {
     pub const with_args: Startup = .{ .result = .status, .args = true };
 
     const vectors = "\x48\x8d\x7c\x24\x08\x48\x8b\x34\x24" ++ // lea 8(%rsp),%rdi; mov (%rsp),%rsi
-        "\x48\x8d\x54\xf7\x08" ++ // lea 8(%rdi,%rsi,8),%rdx (skip argv's null)
-        "\x31\xc9" ++ // xor %ecx,%ecx
+        "\x48\x8d\x54\xf7\x08" ++ count_env; // lea 8(%rdi,%rsi,8),%rdx (skip argv's null)
+    const count_env = "\x31\xc9" ++ // xor %ecx,%ecx
         "\x48\x83\x3c\xca\x00\x74\x05" ++ // cmpq $0,(%rdx,%rcx,8); je done
         "\x48\xff\xc1\xeb\xf4"; // inc %rcx; jmp cmpq
 
@@ -53,13 +53,26 @@ pub const Startup = struct {
     }
 
     pub fn bytes(mode: Startup) []const u8 {
-        if (mode.auxv != null) return mode.encode(vectors ++ save_auxv);
-        return if (mode.args) mode.encode(vectors) else mode.encode("");
+        const exit = "\xb8\x3c\x00\x00\x00\x0f\x05";
+        if (mode.auxv != null) return mode.encode(vectors ++ save_auxv, exit);
+        return if (mode.args) mode.encode(vectors, exit) else mode.encode("", exit);
     }
 
-    fn encode(mode: Startup, comptime prefix: []const u8) []const u8 {
+    /// The CRT owns TLS, constructors and exit. Return to it with a C int
+    /// after restoring the registers borrowed by the trace and test runner.
+    pub fn cMain(mode: Startup, file: []const u8, entry: []const u8, call: *[1]TextReloc) Atom {
+        const save = "\x53\x41\x54\x41\x55\x41\x56\x41\x57"; // push rbx, r12..r15; align stack
+        const args = "\x89\xf8\x48\x89\xf7\x89\xc6" ++ count_env; // argc, argv, envp -> argv, argc, envp, len
+        const restore = "\x89\xf8" ++ // mov edi, eax (return status)
+            "\x48\x81\xc4\x20\x01\x00\x00" ++ // discard 288-byte trace
+            "\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5b\xc3";
+        call[0] = .call(entry, save.len + @as(u32, if (mode.args) args.len else 0) + trace.len + 1);
+        const code = if (mode.args) mode.encode(save ++ args, restore) else mode.encode(save, restore);
+        return .{ .name = "main", .file = file, .line = 1, .code = code, .calls = call };
+    }
+
+    fn encode(mode: Startup, comptime prefix: []const u8, comptime exit: []const u8) []const u8 {
         const call = prefix ++ trace ++ "\xe8\x00\x00\x00\x00";
-        const exit = "\xb8\x3c\x00\x00\x00\x0f\x05";
         return switch (mode.result) {
             .status => call ++ "\x0f\xb6\xf8" ++ exit, // movzbl %al, %edi
             // Every error, including the test runner's skip code, exits 1.

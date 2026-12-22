@@ -75,6 +75,7 @@ pub fn localName(zir: *const Zir, arena: Allocator, prefix: []const u8, decl: In
                 return arena.print("{s}.{s}{s}__{s}_{d}", .{ prefix, scope, parent, suffix, site });
             }
         },
+        .reify_union => {},
         else => unreachable,
     }
     const name = bindingName(zir, zir.getFnInfo(func).body, owner, 0) orelse return error.UnsupportedExpression;
@@ -231,10 +232,14 @@ pub fn ancestry(zir: *const Zir, parent: Inst.Index, owner: Inst.Index, stack: [
         const decl = zir.getDeclaration(idx);
         const children: [2]?Inst.Index = if (container(zir, decl)) |child|
             .{ child, null }
-        else if (kind == .lexical)
-            conditionalOwners(zir, decl) orelse continue
-        else
-            continue;
+        else if (kind == .lexical) blk: {
+            if (method(zir, idx)) |m| {
+                const body = zir.getFnInfo(m.function).ret_ty_body;
+                if (body.len != 2) continue;
+                break :blk .{ containerIndex(zir, body[0].toRef()), null };
+            }
+            break :blk conditionalOwners(zir, decl) orelse continue;
+        } else continue;
         for (children) |item| {
             const child = item orelse continue;
             stack[0] = child;

@@ -73,6 +73,7 @@ pub fn validateFlags(flags: []const []const u8) !void {
 pub const Target = struct {
     triple: []const u8,
     cpu: ?*const std.Target.Cpu.Model,
+    host: ?*const std.Target = null,
 };
 
 pub const Request = struct {
@@ -91,7 +92,7 @@ pub const Request = struct {
 /// Reserve max_fixed_args slots plus two per option and one per extra flag.
 /// Failure leaves storage unchanged. Prefix ambiguous paths with `./`.
 pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, InvalidArgument, NoSpaceLeft }![]const []const u8 {
-    const platform = target.resolve(request.target.triple, null) catch return error.UnsupportedTarget;
+    const platform = target.resolve(request.target.triple, request.target.host) catch return error.UnsupportedTarget;
     const cpu = request.target.cpu orelse platform.cpu.model;
     const model = if (cpu == platform.cpu.model) "-mcpu=baseline" else if (platform.cpu.arch == .x86_64 and cpu == &std.Target.x86.cpu.x86_64_v2) "-mcpu=x86_64_v2" else return error.UnsupportedTarget;
     try validate(request.zig);
@@ -182,7 +183,12 @@ test "C uses an explicit platform and no implicit options" {
     }
     request.target.cpu = &std.Target.x86.cpu.x86_64_v2;
     try testing.expectError(error.UnsupportedTarget, plan(&storage, request));
-    request.target.triple = "x86_64-linux";
+    const host = try target.resolve("x86_64-linux-musl", null);
+    request.target = .{ .triple = "x86_64-native-gnu", .cpu = null, .host = &host };
+    const native = try plan(&storage, request);
+    try testing.expectEqualStrings("x86_64-native-gnu", native[3]);
+    try testing.expectEqualStrings("-mcpu=baseline", native[4]);
+    request.target = .{ .triple = "x86_64-linux", .cpu = &std.Target.x86.cpu.x86_64_v2 };
     for ([_]Language{ .c, .cpp }) |language_tag| {
         request.language = language_tag;
         const argv = try plan(&storage, request);

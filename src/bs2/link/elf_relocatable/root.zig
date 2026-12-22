@@ -15,6 +15,7 @@ const Frames = @import("dwarf").Frames;
 const names = "\x00.text\x00.rodata\x00.rela.text\x00.symtab\x00.strtab\x00.note.GNU-stack\x00" ++
     ".data\x00.bss\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00.rela.debug_info\x00.rela.debug_line\x00" ++
     ".rela.rodata\x00.rela.data\x00.eh_frame\x00.rela.eh_frame\x00";
+const tls_names = names ++ ".tdata\x00.tbss\x00.rela.tdata\x00";
 const text = 1;
 const rodata = 2;
 const rela = 3;
@@ -31,8 +32,22 @@ const rela_line = 13;
 const frame = 14;
 const rela_frame = 15;
 
-const data_sections = std.enums.EnumArray(atom.Data.Kind, u16).init(.{ .rodata = rodata, .data = rw, .bss = bss });
-const initialized = [_]atom.Data.Kind{ .rodata, .data };
+const Kind = enum {
+    rodata,
+    data,
+    bss,
+    tdata,
+    tbss,
+
+    fn of(d: atom.Data) Kind {
+        return switch (d.kind) {
+            .rodata => .rodata,
+            .data => if (d.is_tls) .tdata else .data,
+            .bss => if (d.is_tls) .tbss else .bss,
+        };
+    }
+};
+const initialized = [_]Kind{ .rodata, .data, .tdata };
 
 // The first three local symbols after STN_UNDEF identify the sections
 // referenced by DWARF, independent of which exported symbols win at link time.
@@ -65,13 +80,15 @@ fn local(name: []const u8) bool {
 const Layout = struct {
     symbols: std.array_hash_map.String(Symbol) = .empty,
     dwarf: Dwarf = .empty,
-    sections: [rela_frame + 1 + initialized.len]Elf.Shdr = @splat(std.mem.zeroes(Elf.Shdr)),
+    sections: [rela_frame + 1 + 2 + initialized.len]Elf.Shdr = @splat(std.mem.zeroes(Elf.Shdr)),
+    indices: std.enums.EnumArray(Kind, u16) = .init(.{ .rodata = rodata, .data = rw, .bss = bss, .tdata = 0, .tbss = 0 }),
     shnum: u16 = bss + 1,
     size: usize = 0,
-    strings: usize = names.len,
+    section_names: []const u8 = names,
+    strings: usize = 0,
     first_global: u32 = 1,
 
-    fn add(l: *Layout, gpa: Allocator, name: []const u8, section: u16, value: usize, size: usize) !void {
+    fn add(l: *Layout, gpa: Allocator, name: []const u8, section: u16, kind: std.elf.STT, value: usize, size: usize) !void {
         if (name.len >= std.math.maxInt(u32) - l.strings) return error.ImageTooLarge;
         const slot = try l.symbols.getOrPut(gpa, name);
         if (slot.found_existing) return error.DuplicateSymbol;
@@ -79,7 +96,7 @@ const Layout = struct {
         slot.value_ptr.* = .{
             .entry = .{
                 .name = @intCast(l.strings),
-                .info = .{ .bind = if (private) .LOCAL else .GLOBAL, .type = if (section == text or section == std.elf.SHN_UNDEF) .FUNC else .OBJECT },
+                .info = .{ .bind = if (private) .LOCAL else .GLOBAL, .type = kind },
                 .other = .{ .visibility = .DEFAULT },
                 .shndx = section,
                 .value = value,
@@ -94,13 +111,14 @@ const Layout = struct {
     fn place(l: *Layout, index: usize, comptime name: []const u8, alignment: usize, size: usize) !void {
         const offset = std.mem.alignForward(usize, l.size, alignment);
         // NOBITS has a conceptual aligned offset but consumes no file space.
-        if (index != bss) {
+        const nobits = index == bss or index == l.indices.get(.tbss);
+        if (!nobits) {
             if (offset + size > std.math.maxInt(u32)) return error.ImageTooLarge;
             l.size = offset + size;
         }
         l.sections[index] = std.mem.zeroInit(Elf.Shdr, .{
-            .name = comptime std.mem.find(u8, names, name).?,
-            .type = if (index == bss) std.elf.SHT.NOBITS else std.elf.SHT.PROGBITS,
+            .name = comptime std.mem.find(u8, tls_names, name).?,
+            .type = if (nobits) std.elf.SHT.NOBITS else std.elf.SHT.PROGBITS,
             .offset = offset,
             .size = size,
             .addralign = alignment,
@@ -122,6 +140,21 @@ const Layout = struct {
             l.first_global += targets.len;
             l.shnum = rela_line + 1;
         }
+        const frames = Frames.count(atoms);
+        if (frames != 0) l.shnum = rela_frame + 1;
+        // Append only present TLS sections after optional debug and unwind
+        // headers. Ordinary objects keep their section and string offsets.
+        var present: std.enums.EnumSet(Kind) = .{};
+        for (data) |d| {
+            if (d.is_tls) present.insert(Kind.of(d));
+        }
+        for ([_]Kind{ .tdata, .tbss }) |kind| {
+            if (!present.contains(kind)) continue;
+            l.indices.set(kind, l.shnum);
+            l.shnum += 1;
+            l.section_names = tls_names;
+        }
+        l.strings = l.section_names.len;
         // Bound each payload to 32 bits before doing layout arithmetic in usize.
         var code: usize = 0;
         var code_alignment: usize = 1;
@@ -131,28 +164,30 @@ const Layout = struct {
             if (a.weak != null) return error.UnsupportedRelocation;
             if (a.alignment) |alignment| code_alignment = @max(code_alignment, alignment);
             code = try a.place(code, std.math.maxInt(u32));
-            try l.add(gpa, a.name, text, code, a.code.len);
+            try l.add(gpa, a.name, text, .FUNC, code, a.code.len);
             for (a.aliases orelse &.{}) |alias| {
                 if (alias.weak) return error.UnsupportedRelocation;
-                try l.add(gpa, alias.name, text, code, a.code.len);
+                try l.add(gpa, alias.name, text, .FUNC, code, a.code.len);
             }
             try l.dwarf.addFiles(gpa, a);
             code += a.code.len;
             refs += a.calls.len; // Each field occupies four disjoint bytes.
         }
         const Part = struct { size: usize = 0, alignment: usize = 1, pointers: usize = 0 };
-        var parts: std.enums.EnumArray(atom.Data.Kind, Part) = .initFill(.{});
+        var parts: std.enums.EnumArray(Kind, Part) = .initFill(.{});
         for (data) |d| {
             try d.validate();
             if (d.alignment > std.math.maxInt(u32)) return error.ImageTooLarge;
-            const part = parts.getPtr(d.kind);
+            const section = l.indices.get(Kind.of(d));
+            const kind: std.elf.STT = if (d.is_tls) .TLS else .OBJECT;
+            const part = parts.getPtr(Kind.of(d));
             part.alignment = @max(part.alignment, d.alignment);
             const start = std.mem.alignForward(usize, part.size, d.alignment);
             if (start > std.math.maxInt(u32) or d.size() > std.math.maxInt(u32) - start) return error.ImageTooLarge;
-            try l.add(gpa, d.name, data_sections.get(d.kind), start, d.size());
-            for (d.aliases) |alias| try l.add(gpa, alias, data_sections.get(d.kind), start, d.size());
+            try l.add(gpa, d.name, section, kind, start, d.size());
+            for (d.aliases) |alias| try l.add(gpa, alias, section, kind, start, d.size());
             if (d.public) |def| {
-                try l.add(gpa, def.name, data_sections.get(d.kind), start, d.size());
+                try l.add(gpa, def.name, section, kind, start, d.size());
                 if (def.weak) l.symbols.getPtr(def.name).?.entry.info.bind = .WEAK;
             }
             part.size = start + d.size();
@@ -163,20 +198,25 @@ const Layout = struct {
         for (data) |d| for (d.pointers) |p| {
             if (p.weak_addend != null or p.encoding == .pc32) return error.UnsupportedRelocation;
             const target = l.symbols.get(p.target) orelse return error.MissingSymbol;
+            if (target.entry.info.type == .TLS) return error.WrongSymbolKind;
             if (p.encoding == .callback64 and target.entry.info.type != .FUNC) return error.WrongSymbolKind;
             if (p.target_offset > target.entry.size) return error.InvalidAtom;
             if (target.entry.info.type == .FUNC and p.target_offset != 0) return error.UnsupportedRelocation;
         };
         for (atoms) |a| for (a.calls) |ref| {
             if (ref.weak_addend != null or ref.absolute()) return error.UnsupportedRelocation;
+            const kind: std.elf.STT = switch (ref.kind) {
+                .data => .OBJECT,
+                .tpoff32 => .TLS,
+                else => .FUNC,
+            };
             if (l.symbols.get(ref.target)) |s| {
-                if ((s.entry.info.type == .OBJECT) != (ref.kind == .data)) return error.WrongSymbolKind;
-                if (ref.kind == .data and s.entry.shndx != std.elf.SHN_UNDEF and ref.target_offset >= s.entry.size) return error.InvalidCall;
+                if (s.entry.info.type != kind) return error.WrongSymbolKind;
+                if (kind != .FUNC and s.entry.shndx != std.elf.SHN_UNDEF and ref.target_offset >= s.entry.size) return error.InvalidCall;
             } else {
                 if (ref.target.len == 0 or std.mem.findScalar(u8, ref.target, 0) != null) return error.InvalidCall;
                 if (local(ref.target)) return error.MissingSymbol;
-                try l.add(gpa, ref.target, std.elf.SHN_UNDEF, 0, 0);
-                if (ref.kind == .data) l.symbols.getPtr(ref.target).?.entry.info.type = .OBJECT;
+                try l.add(gpa, ref.target, std.elf.SHN_UNDEF, kind, 0, 0);
             }
         };
         // ELF requires every local symbol before the first global.
@@ -188,8 +228,6 @@ const Layout = struct {
         }
 
         const sh = &l.sections;
-        const frames = Frames.count(atoms);
-        if (frames != 0) l.shnum = rela_frame + 1;
         var next = l.shnum;
         for (initialized) |kind| {
             if (parts.get(kind).pointers != 0) l.shnum += 1;
@@ -197,17 +235,19 @@ const Layout = struct {
         l.size = @sizeOf(Elf.Ehdr) + l.shnum * @sizeOf(Elf.Shdr);
         try l.place(text, ".text", code_alignment, code);
         sh[text].flags.shf = .{ .ALLOC = true, .EXECINSTR = true };
-        inline for ([_]atom.Data.Kind{ .rodata, .data, .bss }) |kind| {
-            const index = comptime data_sections.get(kind);
+        inline for (std.enums.values(Kind)) |kind| {
+            const index = l.indices.get(kind);
             const part = parts.get(kind);
-            try l.place(index, "." ++ @tagName(kind), part.alignment, part.size);
-            sh[index].flags.shf = .{ .ALLOC = true, .WRITE = kind != .rodata };
+            if (index != 0) {
+                try l.place(index, "." ++ @tagName(kind), part.alignment, part.size);
+                sh[index].flags.shf = .{ .ALLOC = true, .WRITE = kind != .rodata, .TLS = kind == .tdata or kind == .tbss };
+            }
         }
         try l.placeRela(rela, ".rela.text", text, refs);
         inline for (initialized) |kind| {
             const count = parts.get(kind).pointers;
             if (count != 0) {
-                try l.placeRela(next, ".rela." ++ @tagName(kind), data_sections.get(kind), count);
+                try l.placeRela(next, ".rela." ++ @tagName(kind), l.indices.get(kind), count);
                 next += 1;
             }
         }
@@ -261,19 +301,23 @@ const Layout = struct {
             try w.writeAll(a.code);
             for (a.calls) |ref| {
                 const s = l.symbols.get(ref.target).?;
-                const kind: std.elf.R_X86_64 = if (ref.kind == .call and s.entry.info.bind == .GLOBAL) .PLT32 else .PC32;
+                const kind: std.elf.R_X86_64 = switch (ref.kind) {
+                    .tpoff32 => .TPOFF32,
+                    .call => if (s.entry.info.bind == .GLOBAL) .PLT32 else .PC32,
+                    else => .PC32,
+                };
                 try relocations.writeStruct(Elf.Rela{
                     .offset = base + ref.offset,
                     .info = .{ .type = @backingInt(kind), .sym = s.index },
-                    .addend = @as(i64, ref.target_offset) - 4 - ref.trailing,
+                    .addend = if (kind == .TPOFF32) ref.target_offset else @as(i64, ref.target_offset) - 4 - ref.trailing,
                 }, .little);
             }
         }
         assert(relocations.end == sh[rela].size);
         for (initialized) |kind| for (data) |d| {
-            if (d.kind != kind) continue;
+            if (Kind.of(d) != kind) continue;
             const base = l.symbols.get(d.name).?.entry.value;
-            const at = sh[data_sections.get(kind)].offset + base;
+            const at = sh[l.indices.get(kind)].offset + base;
             try w.splatByteAll(0, at - w.end);
             try w.writeAll(d.bytes);
             for (d.pointers) |p| {
@@ -295,7 +339,7 @@ const Layout = struct {
             }), .little);
         };
         var strings = Writer.fixed(image[sh[strtab].offset..]);
-        try strings.writeAll(names);
+        try strings.writeAll(l.section_names);
         for (l.symbols.keys(), l.symbols.values()) |name, s| {
             w.end = sh[symtab].offset + @as(usize, s.index) * @sizeOf(Elf.Sym);
             try w.writeStruct(s.entry, .little);
@@ -331,6 +375,101 @@ const Layout = struct {
         assert(w.end == image.len);
     }
 };
+
+test "TLS symbols use section offsets, local-exec addends and relocated template pointers" {
+    var data = [_]atom.Data{
+        .bss("pad", 3, 1),
+        .initialized("prefix", .data, "x", 1, &.{}),
+        .initialized("ordinary", .data, "AB", 1, &.{}),
+        .bss("a:z", 1 << 24, 64),
+        .initialized("a:p", .data, "........", 16, &.{.{ .offset = 0, .target = "ordinary", .encoding = .abs64, .target_offset = 1 }}),
+    };
+    for ([_]usize{ 0, 1, 3, 4 }) |i| data[i].is_tls = true;
+    data[4].aliases = &.{"alias"};
+    data[4].public = .{ .name = "weak", .weak = true, .order = 0 };
+    const image = try link(testing.allocator, &.{.{
+        .name = "f",
+        .file = "a",
+        .line = 1,
+        .undefined_rip = 1,
+        .code = "............",
+        .calls = &.{
+            .{ .kind = .tpoff32, .target = "a:z", .offset = 0, .target_offset = 5, .trailing = 0 },
+            .{ .kind = .tpoff32, .target = "alias", .offset = 4, .target_offset = 7, .trailing = 0 },
+            .{ .kind = .tpoff32, .target = "external", .offset = 8, .target_offset = 2, .trailing = 0 },
+        },
+    }}, &data);
+    defer testing.allocator.free(image);
+    try testing.expect(image.len < 4096);
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+    const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+    const strings = image[sh[h.shstrndx].offset..];
+    var checked: usize = 0;
+    for (sh) |s| {
+        const name = std.mem.sliceTo(strings[s.name..], 0);
+        if (s.flags.shf.TLS) {
+            try testing.expect(s.flags.shf.ALLOC and s.flags.shf.WRITE and !s.flags.shf.EXECINSTR);
+            try testing.expect(s.offset % s.addralign == 0);
+            if (std.mem.eql(u8, name, ".tbss")) {
+                try testing.expect(s.type == .NOBITS and s.size == 64 + (1 << 24) and s.addralign == 64);
+            } else {
+                try testing.expectEqualStrings(".tdata", name);
+                try testing.expect(s.type == .PROGBITS and s.size == 24 and s.addralign == 16);
+                try testing.expectEqualStrings("x" ++ @as([15]u8, @splat(0)) ++ "........", image[s.offset..][0..s.size]);
+            }
+            checked += 1;
+        }
+        if (s.type != .RELA) continue;
+        const table = sh[s.link];
+        const syms = std.mem.bytesAsSlice(Elf.Sym, image[table.offset..][0..table.size]);
+        const rels = std.mem.bytesAsSlice(Elf.Rela, image[s.offset..][0..s.size]);
+        if (std.mem.eql(u8, name, ".rela.text")) {
+            try testing.expectEqual(3, rels.len);
+            for (rels, 0..) |r, i| {
+                const sym = syms[r.info.sym];
+                try testing.expect(r.info.type == 23 and r.offset == 4 * i and sym.info.type == .TLS);
+                try testing.expectEqual(([_]i64{ 5, 7, 2 })[i], r.addend);
+                try testing.expectEqual(([_]u64{ 64, 16, 0 })[i], sym.value);
+                try testing.expectEqualStrings(([_][]const u8{ "a:z", "alias", "external" })[i], std.mem.sliceTo(strings[sym.name..], 0));
+                try testing.expectEqualStrings(([_][]const u8{ ".tbss", ".tdata", "" })[i], std.mem.sliceTo(strings[sh[sym.shndx].name..], 0));
+            }
+            for (syms) |sym| {
+                if (!std.mem.eql(u8, std.mem.sliceTo(strings[sym.name..], 0), "weak")) continue;
+                try testing.expect(sym.info.bind == .WEAK and sym.info.type == .TLS and sym.value == 16 and sym.shndx == syms[rels[1].info.sym].shndx);
+                checked += 1;
+            }
+            checked += 1;
+        } else if (std.mem.eql(u8, name, ".rela.tdata")) {
+            try testing.expectEqualStrings(".tdata", std.mem.sliceTo(strings[sh[s.info].name..], 0));
+            try testing.expectEqual(1, rels.len);
+            const r = rels[0];
+            try testing.expect(r.info.type == 1 and r.offset == 16 and r.addend == 1);
+            try testing.expectEqualStrings("ordinary", std.mem.sliceTo(strings[syms[r.info.sym].name..], 0));
+            checked += 1;
+        }
+    }
+    try testing.expectEqual(5, checked);
+}
+
+test "TLS rejects mismatched references, static addresses and overflows" {
+    const gpa = testing.allocator;
+    var d: atom.Data = .bss("x", 4, 4);
+    var ref: atom.TextReloc = .{ .kind = .tpoff32, .target = "x", .offset = 0, .target_offset = 0, .trailing = 0 };
+    var f: atom.Atom = .{ .name = "f", .file = "a", .line = 1, .code = "........", .calls = (&ref)[0..1] };
+    try testing.expectError(error.WrongSymbolKind, link(gpa, &.{f}, &.{d}));
+    d.is_tls = true;
+    ref.target_offset = 4;
+    try testing.expectError(error.InvalidCall, link(gpa, &.{f}, &.{d}));
+    ref.target_offset = 0;
+    f.calls = &.{ ref, .data("x", 4, 0, 0) };
+    try testing.expectError(error.WrongSymbolKind, link(gpa, &.{f}, &.{}));
+    f.calls = &.{.call("x", 0)};
+    try testing.expectError(error.WrongSymbolKind, link(gpa, &.{f}, &.{d}));
+    try testing.expectError(error.WrongSymbolKind, link(gpa, &.{}, &.{ d, .initialized("p", .data, "........", 8, &.{.{ .offset = 0, .target = "x", .encoding = .abs64, .target_offset = 0 }}) }));
+    var large: atom.Data = .bss("large", std.math.maxInt(u32), 1);
+    large.is_tls = true;
+    try testing.expectError(error.ImageTooLarge, link(gpa, &.{}, &.{ large, d }));
+}
 
 test "relocations follow local-first symbols and use section-relative offsets" {
     const image = try link(testing.allocator, &.{

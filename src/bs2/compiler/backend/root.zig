@@ -1,4 +1,4 @@
-//! Facts shared by every static x86_64-linux Debug compilation. Never use
+//! Facts shared by every x86_64-linux Debug compilation. Never use
 //! the compiler host's target, or assume a particular Linux ABI.
 
 const std = @import("std");
@@ -50,11 +50,16 @@ pub fn cpuFeature(cpu: *const std.Target.Cpu, family: std.Target.Cpu.Arch.Family
     }
 }
 
+pub fn linkMode(abi: std.Target.Abi, link_libc: bool, output: std.lang.OutputMode) std.lang.LinkMode {
+    return if (link_libc and abi == .gnu and output == .Exe) .dynamic else .static;
+}
+
 /// Cached file layouts have no request and may only fold invariant fields.
 pub const Platform = struct {
     abi: std.Target.Abi,
     is_test: bool,
     single_threaded: bool = false,
+    link_libc: bool = false,
     pie: bool = false,
     output_mode: std.lang.OutputMode,
     reads_output_mode: *bool,
@@ -115,7 +120,11 @@ fn platformField(fields: []const []const u8, platform: ?Platform) ?Field {
         request.reads_output_mode.* = true;
         return .{ .output_mode = request.output_mode };
     }
-    if (pathIs(fields, &.{"link_mode"})) return .{ .link_mode = .static };
+    if (pathIs(fields, &.{"link_mode"})) {
+        const request = platform orelse return null;
+        if (request.link_libc and request.abi == .gnu) request.reads_output_mode.* = true;
+        return .{ .link_mode = linkMode(request.abi, request.link_libc, request.output_mode) };
+    }
     if (pathIs(fields, &.{"unwind_tables"})) return .{ .unwind_tables = .async };
     if (pathIs(fields, &.{"zig_backend"})) return .{ .zig_backend = .stage2_x86_64 };
     if (pathIs(fields, &.{"mode"}) or pathIs(fields, &.{"optimize"})) return .{ .optimize = .debug };
@@ -159,7 +168,12 @@ pub const Query = struct {
             const path = names.read(zir, q.subject, null, &scratch) catch return null;
             if (pathIs(path.fields, &.{"is_test"})) return Comparison.boolean(path.start, (platform orelse return null).is_test);
             if (pathIs(path.fields, &.{"single_threaded"})) return Comparison.boolean(path.start, (platform orelse return null).single_threaded);
-            if (pathIs(path.fields, &.{"position_independent_executable"}) or pathIs(path.fields, &.{"position_independent_code"})) return Comparison.boolean(path.start, (platform orelse return null).pie);
+            if (pathIs(path.fields, &.{"link_libc"})) return Comparison.boolean(path.start, (platform orelse return null).link_libc);
+            if (pathIs(path.fields, &.{"position_independent_executable"})) return Comparison.boolean(path.start, (platform orelse return null).pie);
+            if (pathIs(path.fields, &.{"position_independent_code"})) {
+                const request = platform orelse return null;
+                return Comparison.boolean(path.start, request.pie or (request.link_libc and request.abi == .gnu));
+            }
             if (pathIs(path.fields, &.{"have_error_return_tracing"})) return Comparison.boolean(path.start, true);
             // Zig enables client requests for unstripped Debug on x86_64-linux
             // except for the ILP32 ABIs, independently of CPU extensions.
@@ -167,10 +181,17 @@ pub const Query = struct {
                 .gnux32, .muslx32, .x32 => false,
                 else => true,
             });
-            for ([_][]const u8{ "link_libc", "fuzz", "strip_debug_info", "omit_frame_pointer" }) |flag| {
+            for ([_][]const u8{ "fuzz", "strip_debug_info", "omit_frame_pointer" }) |flag| {
                 if (pathIs(path.fields, &.{flag})) return Comparison.boolean(path.start, false);
             }
             return null;
+        }
+        if (q.kind == .method and std.mem.eql(u8, q.kind.method, "isGnuLibC")) {
+            var scratch: [1][]const u8 = undefined;
+            const path = names.read(zir, q.subject, null, &scratch) catch return null;
+            if (!pathIs(path.fields, &.{"target"})) return null;
+            const machine = target((platform orelse return null).abi, &baseline);
+            return Comparison.boolean(path.start, machine.isGnuLibC());
         }
         const operand = readEnum(zir, q.subject, platform) orelse return null;
         if (q.kind == .method) {

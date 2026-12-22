@@ -9,6 +9,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional many-pointer casts preserve null and alias opaque storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn unwrap(p: ?*anyopaque) ?[*]u8 {
+        \\    const q = p orelse return null;
+        \\    return @ptrCast(q);
+        \\}
+        \\fn convert(p: ?*anyopaque) ?[*]u8 { return @ptrCast(p); }
+        \\export fn start() u8 {
+        \\    var n: u8 = 39;
+        \\    const p = unwrap(&n) orelse return 1;
+        \\    const q = convert(&n) orelse return 2;
+        \\    if (convert(null) != null) return 3;
+        \\    p[0] += 2;
+        \\    return q[0];
+        \\}
+    , "start", 41);
+}
+
 test "capture an optional record through an intermediate pointer field" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1053,6 +1073,21 @@ test "a null callback field default preserves an explicit override" {
         \\    return if (h.run) |f| f(h.n) else h.n;
         \\}
         \\export fn start() u8 { return read(.{}) + read(.{ .run = plus }); }
+    , "start", 42);
+}
+
+test "an extern callback keeps its ABI slot and null default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Hooks = extern struct { kind: u32, run: ?*const fn (u8) callconv(.c) u8 = null };
+        \\fn plus(n: u8) callconv(.c) u8 { return n + 10; }
+        \\export fn start() u8 {
+        \\    const a = Hooks{ .kind = 9 };
+        \\    const b = Hooks{ .kind = 4, .run = plus };
+        \\    if (a.run != null or @offsetOf(Hooks, "run") != 8) return 1;
+        \\    return b.run.?(16) + @sizeOf(Hooks);
+        \\}
     , "start", 42);
 }
 
@@ -6187,6 +6222,26 @@ test "optional many pointers require and retain the zero sentinel" {
         \\fn forward(p: ?[*:0]const u8) u8 { return write(p); }
         \\export fn start() u8 { return forward("!"); }
     , "start"));
+}
+
+test "extern calls preserve the record and bound of nullable array pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Stamp = extern struct { sec: isize, nsec: isize };
+        \\const Other = extern struct { sec: isize, nsec: isize };
+        \\extern fn update(c_int, ?*const [2]Stamp, u32) c_int;
+        \\export fn start(skip: bool) c_int {
+        \\    if (skip) return update(3, null, 1);
+        \\    var buf:
+    ;
+    const suffix = " = undefined; return update(3, &buf, 2); }";
+    inline for (.{ "[3]Stamp", "[2]Other" }) |ty| {
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.TypeMismatch, s.supply(prefix ++ ty ++ suffix));
+    }
+    _ = try s.request("root.zig", null);
+    _ = try s.supply(prefix ++ "[2]Stamp" ++ suffix);
 }
 
 test "optional array parameters forward a nullable address with its record type and bound" {

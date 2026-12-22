@@ -3323,6 +3323,138 @@ test "builtin output and test modes follow the request in unchanged source" {
     try testing.expectError(error.MissingMember, s.begin("const platform = struct {}; export fn answer() u8 { return if (platform.output_mode == .Exe) 1 else 0; }", "answer"));
 }
 
+test "libc changes builtin decisions even when every source is unchanged" {
+    const source =
+        \\const b = @import("builtin");
+        \\fn dynamic() u8 { return 11; }
+        \\fn sharedCode() u8 { return 22; }
+        \\fn static() u8 { return 33; }
+        \\pub fn main() u8 {
+        \\    if (b.position_independent_executable) @compileError("unexpected PIE");
+        \\    if (!b.link_libc) return 0;
+        \\    if (b.link_mode == .dynamic) return dynamic();
+        \\    if (b.position_independent_code) return sharedCode();
+        \\    return static();
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const Case = struct { libc: bool, abi: std.Target.Abi, object: bool, expected: ?[]const u8 };
+    for ([_]Case{
+        .{ .libc = false, .abi = .gnu, .object = false, .expected = null },
+        .{ .libc = true, .abi = .gnu, .object = false, .expected = "root.zig:dynamic" },
+        .{ .libc = true, .abi = .gnu, .object = true, .expected = "root.zig:sharedCode" },
+        .{ .libc = true, .abi = .musl, .object = false, .expected = "root.zig:static" },
+        .{ .libc = false, .abi = .musl, .object = false, .expected = null },
+    }) |case| {
+        s.link_libc = case.libc;
+        s.abi = case.abi;
+        _ = if (case.object) try s.request("root.zig", null) else try s.requestMain("root.zig");
+        try testing.expectEqual(null, try s.supplyAndGenerate(source));
+        gpa.free(try s.finish());
+        const units = &s.committed.?.units;
+        try testing.expectEqual(if (case.expected != null) @as(usize, 2) else 1, units.count());
+        if (case.expected) |symbol| try testing.expect(units.contains(symbol));
+    }
+}
+
+test "libc version guards follow the target and the selected comparison arm" {
+    const root =
+        \\const b = @import("builtin");
+        \\const abi = b.abi;
+        \\inline fn available(comptime minimum: @import("std").SemanticVersion) bool {
+        \\    return comptime blk: {
+        \\        if (!b.link_libc) break :blk false;
+        \\        if (abi.isMusl()) break :blk true;
+        \\        if (b.target.isGnuLibC()) {
+        \\            const actual = b.os.versionRange().gnuLibCVersion().?;
+        \\            break :blk switch (actual.order(minimum)) {
+        \\                .eq, .gt => true, .lt => false,
+        \\            };
+        \\        } else break :blk false;
+        \\    };
+        \\}
+        \\const api = if (available(.{ .major = 2, .minor = 35, .patch = 1 })) New else Old;
+        \\const recent = available(if (b.abi.isAndroid())
+        \\    .{ .major = 30, .minor = 0, .patch = 0 }
+        \\else
+        \\    .{ .major = 2, .minor = 35, .patch = 1 });
+        \\const New = struct { pub fn call() u8 { return 42; } };
+        \\const Old = struct { pub fn call() u8 { return 7; } };
+        \\fn recentOnly() u8 { return 1; }
+        \\pub fn main() u8 { return api.call() + if (recent) recentOnly() else 0; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const Case = struct { linked: bool, abi: std.Target.Abi, patch: usize, enabled: bool };
+    for ([_]Case{
+        .{ .linked = false, .abi = .musl, .patch = 2, .enabled = false },
+        .{ .linked = true, .abi = .musl, .patch = 0, .enabled = true },
+        .{ .linked = true, .abi = .gnu, .patch = 0, .enabled = false },
+        .{ .linked = true, .abi = .gnu, .patch = 1, .enabled = true },
+        .{ .linked = true, .abi = .gnu, .patch = 2, .enabled = true },
+        .{ .linked = true, .abi = .gnu, .patch = 0, .enabled = false },
+    }) |case| {
+        s.link_libc = case.linked;
+        s.abi = case.abi;
+        s.glibc = .{ .major = 2, .minor = 35, .patch = case.patch };
+        _ = try s.requestMain("root.zig");
+        try testing.expectEqual(null, try s.supplyAndGenerate(root));
+        gpa.free(try s.finish());
+        const units = &s.committed.?.units;
+        try testing.expectEqual(case.enabled, units.contains("root.zig:New:call"));
+        try testing.expectEqual(!case.enabled, units.contains("root.zig:Old:call"));
+        try testing.expectEqual(case.enabled, units.contains("root.zig:recentOnly"));
+    }
+}
+
+test "direct target glibc version comparisons use all three components" {
+    const root =
+        \\const b = @import("builtin");
+        \\fn recent() u8 { return 41; }
+        \\fn exact() u8 { return 1; }
+        \\pub fn main() u8 {
+        \\    if (comptime b.target.isGnuLibC() and b.target.os.version_range.linux.glibc.order(
+        \\        .{ .major = 2, .minor = 34, .patch = 1 },
+        \\    ).compare(.gte)) {
+        \\        return recent() + if (comptime b.os.version_range.linux.glibc.order(
+        \\            .{ .major = 2, .minor = 34, .patch = 1 },
+        \\        ).compare(.eq)) exact() else 0;
+        \\    }
+        \\    return 0;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    s.link_libc = true;
+    for ([_]usize{ 0, 1, 2, 1, 0, 2 }, 0..) |patch, i| {
+        s.abi = if (i == 5) .musl else .gnu;
+        s.glibc = .{ .major = 2, .minor = 34, .patch = patch };
+        _ = try s.requestMain("root.zig");
+        try testing.expectEqual(null, try s.supplyAndGenerate(root));
+        gpa.free(try s.finish());
+        const units = &s.committed.?.units;
+        try testing.expectEqual(i != 5 and patch >= 1, units.contains("root.zig:recent"));
+        try testing.expectEqual(i != 5 and patch == 1, units.contains("root.zig:exact"));
+    }
+}
+
+test "libc permits a demanded C extern only while linked" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source = "extern \"c\" fn abs(c_int) c_int; export fn result(n: c_int) c_int { return abs(n); }";
+    for ([_]bool{ false, true, false }) |linked| {
+        s.link_libc = linked;
+        _ = try s.request("root.zig", null);
+        if (linked) {
+            try testing.expectEqual(null, try s.supplyAndGenerate(source));
+            gpa.free(try s.finish());
+        } else {
+            try testing.expectError(error.UnsupportedDeclaration, s.supply(source));
+        }
+    }
+}
+
 test "changing PIE invalidates builtin decisions but repeated requests reuse them" {
     var s = Session.init(gpa);
     defer s.deinit();

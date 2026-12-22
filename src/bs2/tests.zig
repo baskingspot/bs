@@ -420,8 +420,10 @@ fn checkTargetImage(target: ?*const Session, files: []const Session.Source, entr
         fresh.abi = s.abi;
         fresh.cpu = s.cpu;
         fresh.single_threaded = s.single_threaded;
+        fresh.link_libc = s.link_libc;
         fresh.pie = s.pie;
         fresh.linux_range = s.linux_range;
+        fresh.glibc = s.glibc;
         try beginFresh(&fresh, s, files, entry);
     } else try fresh.beginFiles(files, entry);
     var frames: [8]ir.Frame = undefined;
@@ -1300,6 +1302,39 @@ test "extern prototypes bind calls without demanding a body" {
     try testing.expect(std.mem.find(u8, obj, "\x00mix\x00") != null);
 }
 
+test "an imported switch alias preserves the selected extern function value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\export fn readByte(x: u8) u8 { return x + 7; }
+        \\export fn other(x: u8) u8 { return x - 3; }
+        \\export fn main() u8 {
+        \\    if (@TypeOf(api.selected) != void) {
+        \\        const f = if (@import("builtin").os.tag == .linux) api.selected else unreachable;
+        \\        return f(30);
+        \\    }
+        \\    return 12;
+        \\}
+    ;
+    const api =
+        \\const Box = struct { extern fn readByte(u8) u8; };
+        \\extern fn other(u8) u8;
+        \\pub const selected = switch (@import("builtin").os.tag) {
+        \\    .linux => if (first) Box.readByte else other,
+        \\    else => {},
+        \\};
+    ;
+    inline for (.{ true, false, true }, .{ 37, 27, 37 }) |first, expected| {
+        const image = try s.compileFiles(&.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "api.zig", .bytes = api ++ if (first) "const first = true;" else "const first = false;" },
+        }, "main");
+        defer testing.allocator.free(image);
+        if (native) try execute(image, .{ .exited = expected });
+    }
+}
+
 test "translated integer typedef edits replay the resolved extern signature" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -1321,6 +1356,87 @@ test "translated integer typedef edits replay the resolved extern signature" {
             try testing.expectEqual(reused, s.committed.?.reused);
         }
     }
+}
+
+test "extern aliases replay edits in the selected dependency" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "export fn wrap() u16 { return @import(\"api.zig\").add(201); }";
+    const api =
+        \\const types = @import("types.zig");
+        \\pub const Value = switch (@import("builtin").os.tag) { .linux => types.Raw, else => void };
+        \\pub extern fn add(x: Value) Value;
+    ;
+    inline for (.{ "u8", "u8", "u16", "u8" }, [_]usize{ 0, 1, 0, 0 }) |ty, reused| {
+        _ = try s.request("root.zig", null);
+        try testing.expectEqualStrings("api.zig", (try s.supply(caller)).?);
+        try testing.expectEqualStrings("types.zig", (try s.supply(api)).?);
+        try testing.expectEqual(null, try s.supply("pub const Raw = " ++ ty ++ ";"));
+        try s.generate();
+        gpa.free(try s.finish());
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
+test "extern integer pointer results preserve direct and aliased pointees" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\const Code = c_int;
+        \\extern fn location() *c_int;
+        \\extern fn current() *const Code;
+        \\export fn wrap() c_int { location().* = 73; return current().*; }
+    ));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+}
+
+test "extern parameters resolve imported enum, array and record aliases" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqualStrings("types.zig", (try s.supply(
+        \\const types = @import("types.zig");
+        \\const Tag = types.Tag;
+        \\const Set = types.Set;
+        \\const Vec = types.Vec;
+        \\extern fn submit(Tag, *Set, [*]const Vec) types.Status;
+        \\export fn wrap() c_int {
+        \\    var set: Set = undefined;
+        \\    var vec: [1]Vec = undefined;
+        \\    return submit(.read, &set, &vec);
+        \\}
+    )).?);
+    try testing.expectEqual(null, try s.supply(
+        \\pub const Status = c_int;
+        \\pub const Tag = enum(u32) { read = 7 };
+        \\pub const Set = [2]usize;
+        \\pub const Vec = extern struct { base: [*]u8, len: usize };
+    ));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+}
+
+test "extern callback aliases require a C prototype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Visit = *const fn (usize, ?*anyopaque) ";
+    const tail =
+        \\c_int;
+        \\extern fn walk(Visit, ?*anyopaque) c_int;
+        \\fn visit(_: usize, _: ?*anyopaque) callconv(.c) c_int { return 73; }
+        \\export fn wrap() c_int { return walk(visit, null); }
+    ;
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedSignature, s.supply(head ++ tail));
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(head ++ "callconv(.c) " ++ tail));
+    try s.generate();
+    testing.allocator.free(try s.finish());
 }
 
 test "unused declarations keep their names and visibility across demand and replay" {

@@ -5954,6 +5954,12 @@ test "extern union field addresses keep the declared child and const access" {
     const check = " = @alignCast(@fieldParentPtr(\"addr\", p)); return if (@intFromPtr(u) == @intFromPtr(p)) p.port else 0; }";
     try tests.checkSource(&s, recover ++ "*const U" ++ check, "main", 43);
     try testing.expectError(error.TypeMismatch, s.begin(recover ++ "*U" ++ check, "main"));
+    const argument = head ++
+        \\ *const Net.Child) u16 { return port(@alignCast(@fieldParentPtr("addr", p))); }
+        \\fn port(u:
+    ;
+    try tests.checkSource(&s, argument ++ " *const U) u16 { return u.addr.port; }", "main", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(argument ++ " *U) u16 { return u.addr.port; }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " *Net.Child" ++ tail, "main"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " *const Net.Other" ++ tail, "main"));
 }
@@ -6796,6 +6802,30 @@ test "tagged union field orelse tries recovery only on absence" {
     try testing.expectEqual(7, try mem.load(calls, 1));
 }
 
+test "C callback round trips an explicitly erased optional context argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn invoke(entry: *const fn (?*anyopaque) callconv(.c) ?*anyopaque, arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+        \\    return entry(arg);
+        \\}
+        \\export fn start() u8 {
+        \\    const Instance = struct {
+        \\        fn entry(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+        \\            const p: *u32 = @ptrCast(@alignCast(arg));
+        \\            p.* += 7;
+        \\            return arg;
+        \\        }
+        \\    };
+        \\    var value: u32 = 35;
+        \\    const result = invoke(Instance.entry, @ptrCast(&value));
+        \\    const p: *u32 = @ptrCast(@alignCast(result));
+        \\    return @intCast(p.*);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "erased contexts cast to aligned many pointers to imported records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -7560,6 +7590,50 @@ test "a pointer word retains every address bit and uses zero for absence" {
         \\    return @intFromPtr(tagged.*);
         \\}
     , "start"));
+}
+
+test "C pointer arguments borrow an array of extern records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = extern struct { x: c_int, y: c_int };
+        \\fn set(p: [*c]Pair) void { p[1].y = 42; }
+        \\export fn start() c_int { var a: [2]Pair = undefined; set(&a); return a[1].y; }
+    , "start", 42);
+}
+
+test "an imported opaque handle retains its identity through a record field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Box = struct { handle: *api.Handle };
+        \\fn addr(h: *const api.Handle) usize { return @intFromPtr(h); }
+        \\fn use(box: Box) usize { return addr(box.handle); }
+        \\fn make(h: *api.Handle) Box { return .{ .handle = h }; }
+        \\export fn start() usize { const h: *api.Handle = @ptrFromInt(1234); return use(make(h)); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Handle = struct_Handle;
+        \\pub const struct_Handle = opaque {};
+        },
+    }, "start", 1234);
+}
+
+test "C pointer arguments accept zero-terminated slices but not plain slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn read(p: [*c]const u8) u8 { return p[1] + p[3]; }
+        \\fn pass(bytes: [
+    ;
+    const tail =
+        \\]const u8) u8 { return read(bytes); }
+        \\export fn start() u8 { return pass("qux"); }
+    ;
+    try tests.checkSource(&s, head ++ ":0" ++ tail, "start", 'u');
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
 }
 
 test "a C pointer initialized from a slice sees its bytes and sentinel" {
@@ -9802,6 +9876,55 @@ test "an optional opaque field borrows the address of a scalar constant" {
         \\}
         \\export fn start() usize { return @intFromPtr(leak(42).ctx.?); }
     , "start");
+}
+
+test "optional opaque argument erases the pointer slot rather than its contents" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn read(data: ?*anyopaque) usize {
+        \\    const slot: *const usize = @ptrCast(@alignCast(data));
+        \\    return slot.*;
+        \\}
+        \\export fn start() u8 { var n: usize = 35; return pass(&n); }
+        \\fn pass(context: *usize) u8 {
+    ;
+    try tests.checkSource(&s, head ++
+        \\    return @intFromBool(read(@ptrCast(@constCast(&context))) == @intFromPtr(context));
+        \\}
+    , "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\    return @intFromBool(read(@ptrCast(&context)) == @intFromPtr(context));
+        \\}
+    , "start"));
+}
+
+test "C callback recovers a captured record pointer and returns its error code" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ Missing, Other };
+        \\const Ctx = struct { n: u8 };
+        \\fn invoke(cb: *const fn (?*anyopaque) callconv(.c) c_int, data: ?*anyopaque) c_int { return cb(data); }
+        \\fn pass(context: anytype) E!void {
+        \\    const Context = @TypeOf(context);
+        \\    const code = invoke(struct {
+        \\        fn callback(data: ?*anyopaque) callconv(.c) c_int {
+        \\            const slot: *const Context = @ptrCast(@alignCast(data));
+        \\            const value = slot.*;
+        \\            value.n += 7;
+        \\            return @intFromError(error.Missing);
+        \\        }
+        \\    }.callback, @ptrCast(@constCast(&context)));
+        \\    if (code == 0) return;
+        \\    return @as(E, @errorCast(@errorFromInt(@as(u16, @intCast(code)))));
+        \\}
+        \\export fn start() u8 {
+        \\    var ctx = Ctx{ .n = 35 };
+        \\    pass(&ctx) catch |err| return if (err == error.Missing) ctx.n else 1;
+        \\    return 2;
+        \\}
+    , "start", 42);
 }
 
 test "optional opaque context casts check the address and preserve access" {
@@ -12309,6 +12432,98 @@ test "callback enum arguments rebind the prototype, target and value independent
             try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
         }
     }
+}
+
+test "a selected opaque handle occupies a pointer slot in an imported field alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Worker = struct {
+        \\    handle: Handle,
+        \\    status: u8,
+        \\    const Handle = blk: {
+        \\        if (api.enabled) break :blk api.Handle;
+        \\        break :blk void;
+        \\    };
+        \\};
+        \\var words: [2]usize = .{ 0x1000, 42 };
+        \\fn worker() *Worker { return @ptrCast(&words[0]); }
+        \\export fn start() u8 { return worker().status; }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const enabled = true;
+        \\pub const Handle = switch (@import("builtin").os.tag) { .linux => *opaque {}, else => u32 };
+        },
+    }, "start", 42);
+}
+
+test "extern parameters preserve selected opaque pointer aliases" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Handle = switch (@import("builtin").os.tag) { .linux => *opaque {}, else => u32 };
+        \\const Signal = enum(u32) { send = 29, _ };
+        \\const Other = *opaque {};
+        \\const Worker = struct { handle: Handle, other: Other };
+        \\var words: [2]usize = .{ 0x1000, 0x2000 };
+        \\fn worker() *Worker { return @ptrCast(&words[0]); }
+        \\extern fn notify(Handle, Signal) c_int;
+    ;
+    try s.begin(prefix ++ "export fn start() c_int { return notify(worker().handle, .send); }", "start");
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "export fn start() c_int { return notify(worker().other, .send); }", "start"));
+}
+
+test "selected opaque pointer results retain identity through a wrapper" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Handle = switch (@import("builtin").os.tag) { .linux => *opaque {}, else => u32 };
+        \\const Other = *opaque {};
+        \\extern fn get() Handle;
+        \\fn current() Handle { return get(); }
+        \\export fn start() c_int { return use(current()); }
+    ;
+    try s.begin(prefix ++ "extern fn use(Handle) c_int;", "start");
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "extern fn use(Other) c_int;", "start"));
+}
+
+test "extern output slots preserve imported opaque pointer aliases" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\const os = @import("builtin").os.tag;
+        \\pub const Handle = switch (os) { .windows => u32, else => *opaque {} };
+        \\pub const Other = *opaque {};
+        \\pub extern fn consume(Handle) c_int;
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Worker = struct {
+        \\    const api = lib.api;
+        \\    const Handle = api.Handle;
+        \\    handle: Handle,
+        \\    fn get(self: Worker) Handle { return self.handle; }
+        \\    fn run() c_int {
+        \\        var handle: api.Handle = undefined;
+        \\        api.fill(&handle);
+        \\        const worker = Worker{ .handle = handle };
+        \\        return api.consume(worker.get());
+        \\    }
+        \\};
+        \\export fn start() c_int { return Worker.run(); }
+        },
+        .{ .path = "api.zig", .bytes = api ++ "pub extern fn fill(noalias out: *Handle) void;" },
+        .{ .path = "lib.zig", .bytes = "pub const api = @import(\"api.zig\");" },
+    };
+    try s.beginFiles(&files, "start");
+    s.cancel();
+    files[1].bytes = api ++ "pub extern fn fill(noalias out: *Other) void;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
 test "qualified opaque callback results retain identity after a failed edit" {
@@ -19338,6 +19553,56 @@ test "erased callback queries the tuple parameter type at the cast" {
     , "start", 42);
 }
 
+test "a mutable argument tuple reloads the caller's scalar pointer for @call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(out: *u32, n: u32) void { out.* = n + 5; }
+        \\fn run(args: anytype) void {
+        \\    var copy = args;
+        \\    _ = &copy;
+        \\    @call(.auto, write, copy);
+        \\}
+        \\export fn start() u32 {
+        \\    var n: u32 = 0;
+        \\    run(.{ &n, @as(u32, 37) });
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
+test "a C callback passes its writable captured tuple to both a worker and generic cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct { n: u32 };
+        \\const Slot = struct { item: *State };
+        \\fn cleanup(ptr: anytype) void { if (@sizeOf(@TypeOf(ptr.*)) != 8) unreachable; }
+        \\fn invoke(cb: *const fn (?*anyopaque) callconv(.c) ?*anyopaque, arg: ?*anyopaque) void {
+        \\    _ = cb(arg);
+        \\}
+        \\fn run(comptime f: anytype, args: anytype, ctx: *anyopaque) void {
+        \\    const Args = @TypeOf(args);
+        \\    const Instance = struct {
+        \\        fn entry(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+        \\            const ptr: *Args = @ptrCast(@alignCast(raw));
+        \\            defer cleanup(ptr);
+        \\            @call(.auto, f, ptr.*);
+        \\            return null;
+        \\        }
+        \\    };
+        \\    invoke(Instance.entry, ctx);
+        \\}
+        \\fn write(out: *State) void { out.n = 42; }
+        \\export fn start() u32 {
+        \\    var n = State{ .n = 0 };
+        \\    var slot = Slot{ .item = &n };
+        \\    run(write, .{&n}, &slot);
+        \\    return n.n;
+        \\}
+    , "start", 42);
+}
+
 test "entry methods reload captured tuple pointers and keep the selected callback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -23641,6 +23906,32 @@ test "discarding an expired pointer preserves call effects and direct return dia
     try testing.expectError(error.UnsupportedExpression, s.begin(undef ++ "return p.*; }", "start"));
 }
 
+test "extern scalar outputs read only the bytes the call wrote" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "extern fn fill(?*i32) i32; export fn start() u32 { var x: i32 = undefined; ";
+    const read = "return @bitCast(x); }";
+    try s.begin(head ++ "if (fill(&x) != 0) return 0; " ++ read, "start");
+    const body = s.state.building.units.get("start").?.state.ready.*;
+    for ([_]u8{ 0, 2, 4 }) |written| {
+        var stack: [2]ir.Frame = undefined;
+        var scratch: [64]u64 = undefined;
+        var cells: [4]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        var machine = try ir.Machine.init(0, body, &.{}, &.{}, &stack, &scratch, .{ .blocks = 4 }, &mem);
+        const ptr = (try machine.step()).call.arguments[0];
+        if (written != 0) try mem.store(ptr, written, 0x87654321);
+        try machine.returnWord(0);
+        if (written == 4) {
+            try testing.expectEqual(0x87654321, (try machine.step()).done);
+        } else try testing.expectError(error.Uninitialized, machine.step());
+    }
+    s.cancel();
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "_ = fill(&x); x = undefined; " ++ read, "start"));
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "if (fill(null) == 0) { _ = fill(&x); } " ++ read, "start"));
+    try testing.expectError(error.Uninitialized, s.begin("extern fn observe(*const i32) void; export fn start() u32 { var x: i32 = undefined; observe(&x); " ++ read, "start"));
+}
+
 test "extern calls borrow the same live object in a register and a stack slot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -23825,7 +24116,152 @@ test "C signatures preserve C record pointers and validate noalias" {
     try testing.expectError(error.UnsupportedSignature, s.begin("const R = struct { x: u8 }; export fn f(_: [*c]R) u8 { return 0; }" ++ start, "start"));
 }
 
-test "C signatures reject single pointer results, non-ABI borrows and aggregate conventions" {
+test "C signatures preserve the sentinel when indexing a pointer table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "extern fn first([*:0]const u8) u8; export fn second(p: ";
+    const tail = ") u8 { return first(p[1]); }";
+    try tests.checkSource(&s, head ++ "[*][*:0]const u8" ++ tail ++
+        \\export fn start() u8 {
+        \\    const Api = struct { export fn first(p: [*:0]const u8) u8 { return p[0]; } };
+        \\    _ = Api;
+        \\    var rows = [_][*:0]const u8{ "a", "*" };
+        \\    return second(&rows);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[*][*]const u8" ++ tail ++ "export fn start() u8 { return 0; }", "start"));
+}
+
+test "extern optional many results preserve null and sentinel contracts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "extern fn path(noalias [*:0]const u8, noalias [*]u8) ?";
+    const tail =
+        \\; extern fn first([*:0]const u8) u8;
+        \\export fn relay(src: [*:0]const u8, dst: [*]u8) u8 {
+        \\    const p = path(src, dst) orelse return 7;
+        \\    p[0] = 42;
+        \\    return first(p);
+        \\}
+        \\export fn start() u8 { return 0; }
+    ;
+    try s.begin(head ++ "[*:0]u8" ++ tail, "start");
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[*]u8" ++ tail, "start"));
+}
+
+test "extern optional many results validate noalias and require a null niche" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "extern fn cwd([*]u8, ";
+    const tail = "; export fn relay(buf: [*]u8) u8 { return if (cwd(buf, 9)) |p| p[0] else 0; } export fn start() u8 { return 0; }";
+    try s.begin(head ++ "usize) ?[*]u8" ++ tail, "start");
+    s.cancel();
+    inline for (.{ "noalias usize) ?[*]u8", "usize) ?[*]allowzero u8", "usize) ??[*]u8", "usize) ?[]u8" }) |bad|
+        try testing.expectError(error.UnsupportedSignature, s.begin(head ++ bad ++ tail, "start"));
+}
+
+test "extern optional opaque results unwrap to a writable address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn alloc(usize) ?*anyopaque;
+        \\extern fn release(?*anyopaque) void;
+        \\export fn relay(n: usize) u8 {
+        \\    const p = alloc(n) orelse return 7;
+        \\    const bytes: [*]u8 = @ptrCast(p);
+        \\    bytes[0] = 42;
+        \\    release(p);
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return 0; }
+    , "start");
+    s.cancel();
+}
+
+test "C aligned opaque pointers preserve the address guarantee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const page = 4096; extern fn drop(*align(page) const anyopaque, usize) c_int; export fn relay(p: ";
+    const tail = ") c_int { return drop(p, 7); } export fn start() u8 { return 0; }";
+    try s.begin(head ++ "[*]align(4096) u8" ++ tail, "start");
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[*]align(2048) u8" ++ tail, "start"));
+}
+
+test "C parameters forward an optional record pointer slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\const Item = extern struct { next: ?*Item, n: u32 };
+        \\extern fn find(noalias out: *?*Item) c_int;
+        \\export fn relay(out: *?*Item) c_int { return find(out); }
+        \\export fn start() c_int {
+        \\    var item: ?*Item = null;
+        \\    return find(&item);
+        \\}
+    , "start");
+    s.cancel();
+}
+
+test "C parameters accept null or a slot for an optional opaque output" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn collect(usize, ?*?*anyopaque) c_int;
+        \\export fn start() c_int {
+        \\    var out: ?*anyopaque = undefined;
+        \\    if (collect(1, null) != 0) return 1;
+        \\    return collect(2, &out);
+        \\}
+    , "start");
+    s.cancel();
+}
+
+test "C parameters forward a null-terminated table of strings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn read([*:null]const ?[*:0]const u8) c_int;
+        \\export fn relay(args: [*:null]const ?[*:0]const u8) c_int { return read(args); }
+        \\export fn start() u8 { return 0; }
+    , "start");
+    s.cancel();
+}
+
+test "C aligned optional opaque pointers and opaque results use address slots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\const page = 4096;
+        \\extern fn resize(?*align(page) const anyopaque, usize, ...) *anyopaque;
+        \\export fn relay(p: [*]align(4096) u8) usize {
+        \\    const hint: ?[*]const u8 = null;
+        \\    _ = resize(null, 3);
+        \\    return @intFromPtr(resize(p, 7, hint));
+        \\}
+        \\export fn start() u8 { return 0; }
+    , "start");
+    s.cancel();
+}
+
+test "opaque address constants compare by target bits across imports and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    const p: *anyopaque = @ptrFromInt(0xffffffffffffffff);
+        \\    return if (p == api.failed) 42 else 7;
+        \\}
+    };
+    inline for (.{ "0xffffffffffffffff", "0xffffffff" }, .{ 42, 7 }) |bits, expected| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "api.zig", .bytes = "const addr = " ++ bits ++ "; pub const failed: *anyopaque = @ptrFromInt(addr);" } }, "start", expected);
+    }
+    try testing.expectError(error.OutOfRange, s.beginFiles(&.{ root, .{ .path = "api.zig", .bytes = "pub const failed: *anyopaque = @ptrFromInt(0);" } }, "start"));
+}
+
+test "C signatures distinguish extern integer pointers from non-ABI borrows and aggregate conventions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const start = "export fn start() u8 { return 0; }";
@@ -23834,13 +24270,18 @@ test "C signatures reject single pointer results, non-ABI borrows and aggregate 
     inline for (.{ "*R", "[*c]R" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, s.begin("const R = struct { x: u8 }; extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }
-    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f([*]u8) u8; export fn start() u8 { return f(); }", "start"));
-    inline for (.{ "[]const u8", "R", "*bool", "**u8", "[*]bool", "[*c]volatile u8", "*volatile R", "*allowzero u8", "*align(1) u32" }) |ty| {
+    inline for (.{ "[*]u8", "**u8", "[*]const *const u16", "*align(1) u32" }) |ty| {
+        try s.begin("extern fn f(" ++ ty ++ ") u8; export fn relay(p: " ++ ty ++ ") u8 { return f(p); }" ++ start, "start");
+        s.cancel();
+    }
+    inline for (.{ "[]const u8", "R", "*bool", "[*]bool", "[*c]volatile u8", "*volatile R", "*allowzero u8", "?*allowzero u8", "??*u8" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: " ++ ty ++ ") u8 { return 0; }" ++ start, "start"));
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(p: *u8) *u8 { return p; }" ++ start, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f() *const u8; export fn start() u8 { _ = f(); return 0; }", "start"));
+    try s.begin("extern fn f() *const u8; export fn start() u8 { return f().*; }", "start");
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin("extern fn f() *const u8; export fn start() u8 { f().* = 9; return 0; }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin("export fn f(p: *const u8) u8 { p.* = 9; return p.*; }" ++ start, "start"));
     try testing.expectError(error.UnsupportedExpression, s.begin("export fn f(p: *u8) usize { return p; }" ++ start, "start"));
     try testing.expectError(error.UnsupportedExpression, s.begin("var leak: usize = 0; export fn f(p: *u8) u8 { leak = p; return 0; }" ++ start, "start"));
