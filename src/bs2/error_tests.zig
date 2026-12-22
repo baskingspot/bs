@@ -16756,3 +16756,22 @@ test "a fallible generic returns a reflected pointer to a tagged union" {
         \\}
     , "start", 42);
 }
+
+test "a computed return type forwards inferred void errors and success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn notify(n: u8) !void {
+        \\    if (n == 1) return error.First;
+        \\    if (n == 2) return error.Second;
+        \\}
+        \\fn Result(comptime f: anytype) type { return @typeInfo(@TypeOf(f)).@"fn".return_type.?; }
+        \\fn invoke(comptime f: anytype, n: u8) Result(f) { return f(n); }
+        \\export fn start() u8 {
+        \\    invoke(notify, 0) catch return 1;
+        \\    if (invoke(notify, 1)) |_| return 2 else |e| if (e != error.First) return 3;
+        \\    if (invoke(notify, 2)) |_| return 4 else |e| if (e != error.Second) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}

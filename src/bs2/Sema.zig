@@ -28026,7 +28026,8 @@ pub const NamedParams = struct {
     fn typeCallResult(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, result: CallResult) !Program.Result {
         if (result == .error_union_type) {
             const eu = result.error_union_type;
-            if (eu.payload.* == .type_value or eu.payload.* == .record_type) return explicitUnionResult(eu);
+            const is_void = eu.payload.* == .type_value and eu.payload.type_value.is(.void_type);
+            if (!is_void and (eu.payload.* == .type_value or eu.payload.* == .record_type)) return explicitUnionResult(eu);
             const errors = switch (eu.set) {
                 .explicit => |set| closedSet(set) orelse return error.UnsupportedSignature,
                 .inferred => |source| blk: {
@@ -28035,6 +28036,7 @@ pub const NamedParams = struct {
                     break :blk try params.sema.frameErrors(source.decl, true);
                 },
             };
+            if (is_void) return .{ .error_void = errors };
             if (eu.payload.* == .optional_pointer_type) {
                 const slice = try params.runtimeResult(.{ .optional_pointer_type = eu.payload.optional_pointer_type });
                 return .{ .error_slice = .{ .payload = slice.optional_slice, .errors = errors, .optional = true } };
