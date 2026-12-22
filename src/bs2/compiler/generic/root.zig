@@ -835,7 +835,7 @@ pub fn comptimeOnly(zir: Zir, ref: Inst.Ref) bool {
     };
 }
 
-fn singletonType(zir: Zir, query: Inst.Index) ?Inst.Ref {
+pub fn singletonType(zir: Zir, query: Inst.Index) ?Inst.Ref {
     const inst = zir.instructions.get(@backingInt(query));
     if (inst.tag != .typeof_builtin) return null;
     const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
@@ -1379,9 +1379,27 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
             try intOperands(zir, body[0 .. body.len - 3]);
         },
         .block, .typeof_builtin, .extended, .decl_val, .load, .deref, .ptr_type, .int_type, .int_cast => if (body.len != 2) return error.UnsupportedSignature,
-        .field_type_ref => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
-            .decl_val, .str => {},
-            else => return error.UnsupportedSignature,
+        .field_type_ref => {
+            // Every call in the prefix must supply the container of a projection.
+            var owner = inner;
+            var n = body.len - 1;
+            while (n != 0) {
+                n -= 1;
+                const step = body[n];
+                const item = zir.instructions.get(@backingInt(step));
+                switch (item.tag) {
+                    .decl_val, .str, .dbg_stmt => {},
+                    .field_type_ref => {
+                        if (step.toRef() != owner) return error.UnsupportedSignature;
+                        owner = zir.extraData(Inst.FieldTypeRef, item.data.pl_node.payload_index).data.container_type;
+                    },
+                    .call, .field_call => {
+                        if (step.toRef() != owner) return error.UnsupportedSignature;
+                        owner = .none;
+                    },
+                    else => return error.UnsupportedSignature,
+                }
+            }
         },
         .elem_ptr_load => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .decl_val, .type_info, .ref, .field_ptr, .int => {},

@@ -28514,6 +28514,27 @@ test "@Enum reads the tag array written by a comptime loop" {
     , "start", 42);
 }
 
+test "a reflected optional union local snapshots the payload before reset" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Make(comptime T: type) type {
+        \\    const E = @Enum(u1, .exhaustive, &.{"a", "b"}, &.{0, 1});
+        \\    const U = @Union(.auto, E, &.{"a", "b"}, &.{T, u8}, &.{.{}, .{}});
+        \\    return struct { x: ?U };
+        \\}
+        \\export fn start() u8 {
+        \\    var x: @FieldType(Make(u32), "x") = null;
+        \\    if (x != null) return 1;
+        \\    x = .{ .b = 42 };
+        \\    const saved = x;
+        \\    x = null;
+        \\    if (x != null) return 2;
+        \\    return saved.?.b;
+        \\}
+    , "start", 42);
+}
+
 test "an optional empty reified union adds no storage to a factory record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -28543,6 +28564,57 @@ test "computed return width evaluates nested comptime rows without caller parame
         \\const c0: Config = .{ .T = u8, .rows = &.{.{ .T = u8, .n = 7 }} };
         \\noinline fn testIt(x: u8) u8 { return read(c0, x); }
         \\export fn start() u8 { return testIt(42); }
+    , "start", 42);
+}
+
+test "runtime record arguments stay out of the computed width prefix" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { n: u8 };
+        \\fn width(n: u8) u8 { return n + 1; }
+        \\fn Make(comptime n: u8) type {
+        \\    const bits = width(n);
+        \\    const T = @Int(.unsigned, bits);
+        \\    return T;
+        \\}
+        \\fn read(a: anytype) Make(7) { return a.n; }
+        \\noinline fn testIt(x: u8) u8 { return read(A{ .n = x }); }
+        \\export fn start() u8 { return testIt(42); }
+    , "start", 42);
+}
+
+test "generic error sets switch on record and singleton argument types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { n: u8 };
+        \\const Big = error{Other};
+        \\const Small = error{Bad};
+        \\fn Errors(T: type) type {
+        \\    return switch (T) { A => Big, @TypeOf(null) => Small, else => comptime unreachable };
+        \\}
+        \\fn run(a: anytype) Errors(@TypeOf(a))!u8 {
+        \\    if (@TypeOf(a) == A) return if (a.n == 0) error.Other else a.n;
+        \\    return error.Bad;
+        \\}
+        \\export fn start() u8 { return (run(A{ .n = 40 }) catch 1) + (run(null) catch 2); }
+    , "start", 42);
+}
+
+test "nested field types preserve a factory union's reified payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    const V = @Struct(.auto, null, &.{"n"}, &.{T}, &.{.{}});
+        \\    return struct { kind: union(enum) { data: V, none } };
+        \\}
+        \\export fn start() u8 {
+        \\    var v: @FieldType(@FieldType(Box(u8), "kind"), "data") = undefined;
+        \\    v.n = 42;
+        \\    return v.n;
+        \\}
     , "start", 42);
 }
 
@@ -28670,6 +28742,33 @@ test "folded rows preserve enum and optional projections" {
         \\    return if (row.mode == .low) row.short orelse 1 else 2;
         \\}
     , "start", 42);
+}
+
+test "@Struct splats types and enum defaults before explicit field overrides" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\const State = enum { ready, waiting };
+        \\fn Make() type {
+        \\    var types: [2]type = @splat(State);
+        \\    var attrs: [2]std.lang.Type.Struct.FieldAttributes = @splat(.{ .default_value_ptr = &State.waiting });
+        \\    return @Struct(.auto, null, &.{"x", "y"}, &types, &attrs);
+        \\}
+        \\export fn start() u8 {
+        \\    const R = Make();
+        \\    const v: R = .{ .x = .ready };
+        \\    return if (v.x == .ready and v.y == .waiting) 42 else 0;
+        \\}
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    }, "start", 42);
 }
 
 test "@Struct reads erased scalar and string defaults copied through an attribute array" {
