@@ -28548,6 +28548,22 @@ test "an optional empty reified union adds no storage to a factory record" {
     , "start", 42);
 }
 
+test "a nested comptime assertion observes the current type factory counter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn step(n: usize) usize { return n + 1; }
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\fn Make(comptime n: u8) type {
+        \\    var count: usize = 0;
+        \\    inline for (0..n) |_| count = step(count);
+        \\    comptime check(count == n);
+        \\    return u8;
+        \\}
+        \\export fn start() u8 { const T = Make(3); return @as(T, 42); }
+    , "start", 42);
+}
+
 test "computed return width evaluates nested comptime rows without caller parameters" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -28818,6 +28834,9 @@ test "field attribute literals retain erased defaults across comptime calls" {
         \\}
         \\fn pick(comptime cfg: Config) u8 {
         \\    if (cfg.items[0].attrs.default_value_ptr == null or cfg.items[1].attrs.default_value_ptr != null) return 5;
+        \\    if (cfg.items[0].attrs.defaultValue(bool) orelse true) return 6;
+        \\    if (cfg.items[1].attrs.defaultValue(bool) != null) return 7;
+        \\    if (cfg.items[2].attrs.defaultValue([]const u8).?[1] != 42) return 8;
         \\    return read(cfg.items[2].attrs.default_value_ptr.?);
         \\}
         \\export fn start() u8 { return pick(config); }

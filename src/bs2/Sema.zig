@@ -63135,6 +63135,16 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         const outer = s.outer orelse return error.UnsupportedExpression;
         const v = outer.variables.get(ptr) orelse return error.RuntimeArgument;
         if (s.query_depth != 0) if (try v.queryInteger(s)) |value| return value;
+        // A type factory's ordinary counters run at comptime too. Snapshot
+        // the current value, never the enclosing graph's reference.
+        if (v.comptime_depth == null and outer.type_result and outer.runtime_depth == 0 and outer.query_depth == 0 and !outer.replaying and
+            v.ty == .integer and v.enum_type == null and v.error_type == null and v.uninitialized_slot == null)
+        {
+            const ref = v.ref orelse return error.Uninitialized;
+            if (outer.values.items[ref].kind == .constant) return .typed(v.ty, try s.add(outer.values.items[ref]));
+            const raw = try outer.evaluation.prefixWord(outer, ref);
+            return .typed(v.ty, try s.add(try s.constant(decode(v.ty.integer, raw), v.ty.integer)));
+        }
         if (v.comptime_depth == null) return error.RuntimeArgument;
         const value = outer.values.items[v.ref orelse return error.Uninitialized];
         if (value.kind != .constant) return error.RuntimeArgument;
@@ -94527,10 +94537,26 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     std.meta.stringToEnum(FunctionType.Convention, try literalName(p, arg)) orelse return error.UnsupportedCallConv;
                 return .{ .emitted = .{ .ty = .{ .scalar = .boolean }, .value = try s.add(try s.constant(@intFromBool(obj.convention == other), byte)) } };
             }
-            if (obj == .record_attrs or obj == .tuple_attrs or obj == .reified_attrs) {
+            if (obj == .record_attrs or obj == .tuple_attrs or obj == .reified_attrs or obj == .literal_attrs) {
                 if (!std.mem.eql(u8, member, "defaultValue")) return error.MissingMember;
                 if (call.data.flags.args_len != 1) return error.ArgumentCount;
                 const arg = (try p.arguments(call.end, 1, buf))[0];
+                if (obj == .literal_attrs) {
+                    const ty = try s.boundType(arg);
+                    const data = obj.literal_attrs.default;
+                    if (ty == .pointer and ty.pointer.size == .slice) {
+                        const slice = Program.Result.fromSlice(ty.pointer).slice;
+                        if (data) |table| {
+                            if (!std.meta.eql(ty.pointer, try pointer.Info.fromPassing(byte, .slice, null))) return error.UnsupportedSignature;
+                            const bytes = try erasedSlice(table, .{ .elem = .byte, .writable = false });
+                            return .{ .inline_optional = .{ .optional_slice = (try s.comptimeBytes(bytes.?)).sequence } };
+                        }
+                        return .{ .inline_optional = .{ .optional_slice = try s.optionalSliceValue(slice, .null_value, depth) } };
+                    }
+                    const scalar = try ty.scalar();
+                    const bits = if (data) |table| try erasedScalar(table, scalar) else null;
+                    return .{ .optional_scalar = .{ .ty = try .fromScalar(scalar), .bits = if (bits) |n| @intCast(n & scalar.storage().mask()) else null } };
+                }
                 if (obj == .record_attrs) {
                     const result = try obj.record_attrs.defaultValue(s, try s.typeBinding(arg));
                     return result;
@@ -102804,6 +102830,34 @@ fn reifiedSplat(s: *Sema, i: Inst.Index, count: usize, attrs: ?[]const u8) ![]co
     return repeated;
 }
 
+fn erasedScalar(data: *const constant_data.Table, scalar: Program.Scalar) !Literal {
+    const size = scalar.layout();
+    if (data.slots.len != 0 or data.alignment < size.alignment or data.bytes.len != size.size or size.size > 8) return error.TypeMismatch;
+    const bits = std.mem.readVarInt(u64, data.bytes, .little);
+    return switch (scalar) {
+        .integer => |ty| decode(ty, bits),
+        .boolean => if (bits <= 1) bits else error.TypeMismatch,
+        else => error.UnsupportedSignature,
+    };
+}
+
+fn erasedSlice(data: *const constant_data.Table, slice: @FieldType(Program.Record.FieldType, "slice")) !?[]const u8 {
+    if (slice.writable or slice.alignment != null or data.alignment < 8 or data.bytes.len < 16) return error.UnsupportedSignature;
+    const len = std.mem.readInt(u64, data.bytes[8..16], .little);
+    if (data.slots.len == 0) {
+        const ptr = std.mem.readInt(u64, data.bytes[0..8], .little);
+        if (slice.optional and ptr == 0) return null;
+        if (!slice.optional and len == 0 and ptr == zeroSizeAddress(slice.elem.layout().alignment)) return "";
+        return error.UnsupportedSignature;
+    }
+    if (slice.optional or !slice.elem.same(.byte) or data.slots.len != 1) return error.UnsupportedSignature;
+    const relocation = data.slots[0];
+    if (!relocation.string_descriptor or relocation.offset != 0 or relocation.target != .interior) return error.UnsupportedSignature;
+    const start = relocation.target.interior;
+    if (start > data.bytes.len or len > data.bytes.len - start) return error.TypeMismatch;
+    return data.bytes[start..][0..len];
+}
+
 fn reifiedDefault(field: *const Reified.Field) TupleField {
     if (field.bytes_default) |bytes| return .{ .ty = field.ty.scalar, .fixed = .{ .bytes = bytes } };
     return .{ .ty = field.ty.scalar, .fixed = if (field.default) |n| .{ .bits = n } else null };
@@ -102906,38 +102960,16 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             if (item.default) |d| switch (d) {
                 .erased => |data| {
                     if (runtime == .slice) {
-                        const slice = runtime.slice;
-                        if (slice.writable or slice.alignment != null or data.alignment < 8 or data.bytes.len < 16) return error.UnsupportedSignature;
-                        const len = std.mem.readInt(u64, data.bytes[8..16], .little);
-                        if (data.slots.len == 0) {
-                            const ptr = std.mem.readInt(u64, data.bytes[0..8], .little);
-                            if (slice.optional and ptr == 0) {
-                                field.default = 0;
-                            } else if (!slice.optional and len == 0 and ptr == zeroSizeAddress(slice.elem.layout().alignment)) {
-                                field.bytes_default = "";
-                            } else return error.UnsupportedSignature;
-                        } else {
-                            if (slice.optional or !slice.elem.same(.byte) or data.slots.len != 1) return error.UnsupportedSignature;
-                            const relocation = data.slots[0];
-                            if (!relocation.string_descriptor or relocation.offset != 0 or relocation.target != .interior) return error.UnsupportedSignature;
-                            const start = relocation.target.interior;
-                            if (start > data.bytes.len or len > data.bytes.len - start) return error.TypeMismatch;
-                            field.bytes_default = try s.symbols.dupe(u8, data.bytes[start..][0..len]);
-                        }
+                        if (try erasedSlice(data, runtime.slice)) |bytes| {
+                            field.bytes_default = try s.symbols.dupe(u8, bytes);
+                        } else field.default = 0;
                     } else {
                         const scalar: Program.Scalar = switch (runtime) {
                             .scalar => runtime.scalar,
                             .tag => .{ .integer = runtime.tag.ty },
                             else => return error.UnsupportedSignature,
                         };
-                        const size = scalar.layout();
-                        if (data.slots.len != 0 or data.alignment < size.alignment or data.bytes.len != size.size or size.size > 8) return error.TypeMismatch;
-                        const bits_value = std.mem.readVarInt(u64, data.bytes, .little);
-                        field.default = switch (scalar) {
-                            .integer => |ty| decode(ty, bits_value),
-                            .boolean => if (bits_value <= 1) bits_value else return error.TypeMismatch,
-                            else => return error.UnsupportedSignature,
-                        };
+                        field.default = try erasedScalar(data, scalar);
                     }
                 },
                 .null_slice => |ptr| {
