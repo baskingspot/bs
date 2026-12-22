@@ -70750,15 +70750,15 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         };
     };
-    // Project through a returned pointer just like a named pointer. Keep the
-    // call bound for the whole store so nested projections evaluate it once.
+    // Keep the base bound through the implicit load and the store. An optional
+    // capture can hold a mutable pointer even when the capture itself is const.
     const root_ref = s.fieldRoot(store.lhs);
-    const call_ref = referenceBase(p, root_ref);
-    const bind_call = root_ref != store.lhs and !s.locals.contains(call_ref) and
-        call_ref.toIndex() != null and error_flow.isCall(p.tag(call_ref.toIndex().?));
-    if (bind_call) try s.locals.put(s.arena, call_ref, try s.lowerCall(call_ref.toIndex().?, 0));
-    defer if (bind_call) assert(s.locals.swapRemove(call_ref));
-    if (bind_call) if (try s.localAt(store.lhs, 0)) |target| {
+    const base_value = referenceBase(p, root_ref);
+    const bind_base = root_ref != store.lhs and !s.locals.contains(base_value) and
+        base_value.toIndex() != null and (error_flow.isCall(p.tag(base_value.toIndex().?)) or p.tag(base_value.toIndex().?) == .optional_payload_unsafe);
+    if (bind_base) try s.locals.put(s.arena, base_value, try s.infer(base_value, 0, null));
+    defer if (bind_base) assert(s.locals.swapRemove(base_value));
+    if (bind_base) if (try s.localAt(store.lhs, 0)) |target| {
         if (target == .packed_ptr) return target.packed_ptr.store(s, store.rhs, null);
     };
     if (try s.fieldTarget(store.lhs, false)) |field| {

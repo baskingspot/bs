@@ -7278,6 +7278,12 @@ pub const Factory = struct {
         return switch (arg) {
             .inline_enum => |e| .{ .enumeration = e },
             .record_type => |r| .{ .record = r.record },
+            .record_pointer_type => |ptr| if (ptr.passing == .slice) .{ .slice = .{
+                .child = .{ .record = ptr.ty.record },
+                .writable = false,
+                .optional = ptr.optional,
+                .alignment = ptr.alignment,
+            } } else error.UnsupportedSignature,
             .type_arg => |ty| switch (ty) {
                 .pointer => |ptr| .{ .slice = try .fromInfo(ptr) },
                 .const_slice_table => |child| .{ .slice = .{ .child = child, .writable = false, .optional = false } },
@@ -7325,8 +7331,8 @@ pub const Factory = struct {
         }
         if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
             if (arg == .explicit_error_record) return .{ .slice = .{ .elem = .{ .error_record = arg.explicit_error_record.elem }, .passing = ptr.passing } };
-            if (arg == .record_type) return .{ .slice = .{ .elem = .{ .record = arg.record_type.record }, .passing = ptr.passing } };
-            if (arg == .inline_enum) return .{ .slice = .{ .elem = .{ .enumeration = arg.inline_enum }, .passing = ptr.passing } };
+            if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum)
+                return .{ .slice = .{ .elem = try capturedElement(arg), .passing = ptr.passing } };
             if (arg == .inline_union or (arg == .inline_struct and arg.inline_struct == .declared)) {
                 // Only the slice descriptor has storage here. Keep its nominal
                 // element identity without demanding the payload's layout.

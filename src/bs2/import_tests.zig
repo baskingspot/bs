@@ -9,6 +9,36 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "factory method accepts a slice of captured record slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Key = []const u8;
+        \\const Item = struct { id: u8 };
+        \\const Edit = struct { changes: ?lib.Table(Key, []const Item) = null };
+        \\export fn start() u8 {
+        \\    const list = [_]Item{.{ .id = 42 }};
+        \\    const e: Edit = .{ .changes = .init(&.{&list}) };
+        \\    return e.changes.?.value[0].id;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Table(comptime K: type, comptime V: type) type {
+        \\    if (K != []const u8) @compileError("unsupported key");
+        \\    return Box(V);
+        \\}
+        \\fn Box(comptime V: type) type {
+        \\    return struct {
+        \\        value: V,
+        \\        pub fn init(list: []const V) @This() { return .{ .value = list[0] }; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "optional imported factory field initializes and loads through a pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

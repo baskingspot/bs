@@ -47,6 +47,25 @@ test "destructuring a block result keeps both optional slices" {
     , "start", 42);
 }
 
+test "a captured entry updates a field through its mutable pointer" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { id: u8, refs: u8 };
+        \\const Entry = struct { value_ptr: *Row };
+        \\fn bump(entry: ?Entry) void {
+        \\    if (entry) |kv| kv.value_ptr.refs += 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var r: Row = .{ .id = 9, .refs = 41 };
+        \\    bump(null);
+        \\    bump(.{ .value_ptr = &r });
+        \\    if (r.id != 9) return 1;
+        \\    return r.refs;
+        \\}
+    , "start", 42);
+}
+
 test "a for pointer capture initializes a union field" {
     var s: Session = .init(gpa);
     defer s.deinit();
