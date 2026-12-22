@@ -2,6 +2,7 @@
 const std = @import("std");
 const Session = @import("session");
 const ir = @import("ir");
+const cursor_window = @import("cursor_window");
 const paths = @import("import_path");
 const reduction = @import("reduction");
 const Writer = std.Io.Writer;
@@ -113,7 +114,7 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
                 },
                 .data => {
                     const id = data.getIndex(r.target) orelse return error.UnresolvedData;
-                    if (r.target_offset > data.values()[id].bytes.len) return error.UnsupportedRelocation;
+                    if (r.target_offset > data.values()[id].size()) return error.UnsupportedRelocation;
                     target.* = .{ .data = .{ .index = id, .offset = r.target_offset } };
                 },
                 else => return error.UnsupportedRelocation,
@@ -130,12 +131,42 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     // globals cannot collide with the quoted function symbols.
     for (data.values(), 0..) |cell, id| {
         try cell.validate();
-        if (cell.kind != .rodata or cell.public != null or cell.aliases.len != 0 or cell.pointers.len != 0 or cell.alignment > 1 << 32) return error.UnsupportedGlobalData;
-        try w.print("@{d} = private constant [{d} x i8] c\"", .{ id, cell.bytes.len });
-        for (cell.bytes) |byte| try w.print("\\{X:0>2}", .{byte});
-        try w.print("\", align {d}\n", .{cell.alignment});
+        if (cell.is_tls or cell.public != null or cell.aliases.len != 0 or cell.alignment > 1 << 32) return error.UnsupportedGlobalData;
+        if (cell.kind == .bss) {
+            try w.print("@{d} = private global [{d} x i8] zeroinitializer, align {d}\n", .{ id, cell.size(), cell.alignment });
+            continue;
+        }
+        const storage: []const u8 = if (cell.kind == .rodata) "constant" else "global";
+        if (cell.pointers.len != 0) {
+            // Packed fields leave every relocation at its exact byte offset,
+            // including adjacent and unaligned pointers. Data.validate checks order.
+            try w.print("@{d} = private {s} ", .{ id, storage });
+            for ([_]bool{ false, true }) |initializer| {
+                try w.writeAll("<{");
+                var pos: usize = 0;
+                for (cell.pointers) |ptr| {
+                    if (ptr.encoding != .abs64 or ptr.weak_addend != null) return error.UnsupportedRelocation;
+                    const target = data.getIndex(ptr.target) orelse return error.UnresolvedData;
+                    if (ptr.target_offset > data.values()[target].size()) return error.UnsupportedRelocation;
+                    try byteField(w, cell.bytes[pos..ptr.offset], initializer);
+                    try w.writeAll(", ptr");
+                    if (initializer) try w.print(" getelementptr (i8, ptr @{d}, i64 {d})", .{ target, ptr.target_offset });
+                    try w.writeAll(", ");
+                    pos = ptr.offset + 8;
+                }
+                try byteField(w, cell.bytes[pos..], initializer);
+                try w.writeAll("}>");
+                if (!initializer) try w.writeByte(' ');
+            }
+            try w.print(", align {d}\n", .{cell.alignment});
+            continue;
+        }
+        try w.print("@{d} = private {s} ", .{ id, storage });
+        try byteField(w, cell.bytes, true);
+        try w.print(", align {d}\n", .{cell.alignment});
     }
     for ([_]u8{ 8, 16, 32, 64 }) |bits| {
+        try w.print("declare i{0d} @llvm.usub.sat.i{0d}(i{0d}, i{0d})\n", .{bits});
         for ([_][]const u8{ "uadd", "usub", "umul", "sadd", "ssub", "smul" }) |op| {
             try w.print("declare {{i{0d}, i1}} @llvm.{1s}.with.overflow.i{0d}(i{0d}, i{0d})\n", .{ bits, op });
         }
@@ -181,6 +212,14 @@ fn needsExtension(f: ir.Function, index: usize) bool {
     return edge.len == 1 and f.values[edge.value].width != f.values[f.blocks[edge.target - 1].end].width;
 }
 
+fn byteField(w: *Writer, bytes: []const u8, initializer: bool) !void {
+    try w.print("[{d} x i8]", .{bytes.len});
+    if (!initializer) return;
+    try w.writeAll(" c\"");
+    for (bytes) |byte| try w.print("\\{X:0>2}", .{byte});
+    try w.writeByte('"');
+}
+
 fn trapIf(w: *Writer, i: usize) !void {
     try w.print("  br i1 %bad{0d}, label %trap, label %ok{0d}\nok{0d}:\n", .{i});
 }
@@ -193,10 +232,81 @@ fn increment(f: ir.Function, ref: ir.Ref, base: ir.Ref) bool {
     return op.op == .add and op.lhs == base and op.bits == 0 and op.pointer_check == .none and step == .constant and step.constant == 1;
 }
 
-// At the header 0 <= count <= index. The sole back edge advances index
+fn zero(f: ir.Function, ref: ir.Ref) bool {
+    const k = f.values[ref].kind;
+    return k == .constant and k.constant == 0;
+}
+
+// A zero-based prefix has length end - 0.
+fn prefixEnd(f: ir.Function, len: ir.Ref) ir.Ref {
+    const k = f.values[len].kind;
+    if (k == .binary and k.binary.op == .sub and k.binary.bits == 0 and zero(f, k.binary.rhs)) return k.binary.lhs;
+    return len;
+}
+
+// In the first block of a for body, i < n. A preheader bounds check
+// proves n <= capacity, so even the last element starts inside the slot.
+fn stackElement(f: ir.Function, b: usize, op: anytype) bool {
+    if (b < 2 or op.op != .add or op.pointer_check != .offset or op.bits != 0) return false;
+    const base = f.values[op.lhs].kind;
+    if (base != .binary or base.binary.op != .add or !zero(f, base.binary.rhs)) return false;
+    const slot = f.values[base.binary.lhs].kind;
+    const offset = f.values[op.rhs].kind;
+    if (slot != .alloc or offset != .binary or offset.binary.op != .mul) return false;
+    const stride = f.values[offset.binary.rhs].kind;
+    if (stride != .constant or stride.constant == 0) return false;
+    const header = f.blocks[b - 1];
+    if (header.exit != .branch or f.blocks[b - 2].exit != .enter) return false;
+    const br = header.exit.branch;
+    if (br.signed or br.op != .lt or br.yes != b or br.lhs != offset.binary.lhs) return false;
+    const end = prefixEnd(f, br.rhs);
+    const start = if (b == 2) 0 else f.blocks[b - 3].end;
+    for (f.values[start..f.blocks[b - 2].end]) |v| {
+        if (v.kind != .bounds or v.kind.bounds.index != end) continue;
+        const cap = f.values[v.kind.bounds.len].kind;
+        if (cap == .constant and cap.constant <= slot.alloc.size / stride.constant) return true;
+    }
+    return false;
+}
+
+// An outer loop carries count <= total. The inner preheader has already
+// checked total + n, so seed + index + 1 fits whenever index < n. The
+// inner exit restores the invariant; every other outer edge must preserve it.
+fn batchBound(f: ir.Function, count: ir.Ref, seed: ir.Ref, limit: ir.Ref) bool {
+    if (f.values[seed].kind != .loop_param) return false;
+    const outer = f.values[seed].kind.loop_param;
+    const inner = f.values[count].kind.loop_param;
+    if (outer.guard >= inner.entry or outer.back != inner.back + 1) return false;
+    const entry = f.blocks[outer.entry];
+    const enter = entry.exit.enter;
+    const slot = seed - entry.end;
+    if (!zero(f, f.arguments[enter.start + slot])) return false;
+    const back = f.blocks[outer.back].exit.repeat;
+    if (back.target != enter.target or f.arguments[back.start + slot] != count) return false;
+    const end = f.blocks[inner.entry].end;
+    if (limit >= end) return false;
+    for (f.arguments[back.start..][0..back.len], 0..) |sum, i| {
+        if (sum < f.blocks[inner.entry - 1].end or sum >= end) continue;
+        const v = f.values[sum];
+        if (v.width != f.values[count].width or v.kind != .binary) continue;
+        const op = v.kind.binary;
+        const total = entry.end + @as(ir.Ref, @intCast(i));
+        if (op.op != .add or op.bits != 0 or op.pointer_check != .none or op.lhs != total) continue;
+        if (limit != op.rhs and prefixEnd(f, limit) != op.rhs) continue;
+        for (f.blocks[outer.guard + 1 .. outer.back]) |block| {
+            if (block.exit != .repeat or block.exit.repeat.target != enter.target) continue;
+            const start = block.exit.repeat.start;
+            if (f.arguments[start + slot] != seed or f.arguments[start + i] != total) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// At the header 0 <= count <= seed + index. The sole back edge advances index
 // once and selects either count or count+1. Inside the unsigned index < n
 // arm even the larger choice fits. The predicate need not be a byte test.
-fn boundedIncrement(f: ir.Function, site: usize, count: ir.Ref) bool {
+fn boundedIncrement(f: ir.Function, site: usize, count: ir.Ref, mode: reduction.Mode) bool {
     const value = f.values[count];
     if (value.kind != .loop_param or !increment(f, @intCast(site), count)) return false;
     const loop = value.kind.loop_param;
@@ -209,8 +319,8 @@ fn boundedIncrement(f: ir.Function, site: usize, count: ir.Ref) bool {
     const enter = entry.exit.enter;
     if (guard.signed or guard.op != .lt or guard.yes != loop.guard + 1 or index < entry.end or index - entry.end >= enter.len) return false;
     if (f.values[index].width != value.width) return false;
-    const seed = f.values[f.arguments[enter.start + (count - entry.end)]].kind;
-    if (seed != .constant or seed.constant != 0) return false;
+    const seed = f.arguments[enter.start + (count - entry.end)];
+    if (!zero(f, seed) and !(mode == .proved and batchBound(f, count, seed, guard.rhs))) return false;
     const back = latch.exit.repeat;
     if (back.target != loop.guard or back.exits) return false;
     for (f.blocks[loop.guard + 1 .. loop.back]) |block| {
@@ -244,10 +354,23 @@ fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: red
     const instruction: []const u8 = switch (op.op) {
         .add_wrap => "add",
         .sub_wrap => "sub",
+        .sub_sat => return w.print("  %v{0d} = call i{1d} @llvm.usub.sat.i{1d}(i{1d} %v{2d}, i{1d} %v{3d})\n", .{ i, bits, op.lhs, op.rhs }),
         .mul_wrap => "mul",
         .bit_and => "and",
         .bit_or => "or",
         .xor => "xor",
+        .div_trunc_signed => blk: {
+            try w.print(
+                \\  %zero{0d} = icmp eq i{1d} %v{3d}, 0
+                \\  %min{0d} = icmp eq i{1d} %v{2d}, {4d}
+                \\  %negone{0d} = icmp eq i{1d} %v{3d}, -1
+                \\  %ov{0d} = and i1 %min{0d}, %negone{0d}
+                \\  %bad{0d} = or i1 %zero{0d}, %ov{0d}
+                \\
+            , .{ i, bits, op.lhs, op.rhs, @as(u64, 1) << @intCast(bits - 1) });
+            try trapIf(w, i);
+            break :blk "sdiv";
+        },
         .div, .mod => blk: {
             try w.print("  %bad{d} = icmp eq i{d} %v{d}, 0\n", .{ i, bits, op.rhs });
             try trapIf(w, i);
@@ -276,64 +399,41 @@ fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: red
     try w.print("  %v{d} = {s} i{d} %v{d}, %v{d}\n", .{ i, instruction, bits, op.lhs, op.rhs });
 }
 
-const Window = struct {
-    cursor: ir.Ref,
-    len: ir.Ref,
-    span: u64,
-
-    fn contains(win: Window, f: ir.Function, index: ir.Ref) bool {
-        if (index == win.cursor) return win.span != 0;
-        const delta = offset(f, index, win.cursor) orelse return false;
-        return delta < win.span;
-    }
-
-    fn offset(f: ir.Function, ref: ir.Ref, cursor: ir.Ref) ?u64 {
-        const v = f.values[ref];
-        if (v.width != .qword or v.kind != .binary) return null;
-        const op = v.kind.binary;
-        if (op.op != .add or op.lhs != cursor or op.bits != 0 or op.pointer_check != .none) return null;
-        const rhs = f.values[op.rhs].kind;
-        return if (rhs == .constant) rhs.constant else null;
-    }
-
-    // The checked sum in the guard has already succeeded on this edge.
-    fn guarded(f: ir.Function, b: usize, incoming: []const u8) ?Window {
-        if (b == 0 or incoming[b] != 1 or f.blocks[b - 1].exit != .branch) return null;
-        const br = f.blocks[b - 1].exit.branch;
-        if (br.signed or br.yes != b or br.op != .lte or f.values[br.lhs].kind != .binary) return null;
-        const cursor = f.values[br.lhs].kind.binary.lhs;
-        return .{ .cursor = cursor, .len = br.rhs, .span = offset(f, br.lhs, cursor) orelse return null };
-    }
-
-    fn body(f: ir.Function, b: usize, incoming: []const u8) ?Window {
-        if (guarded(f, b, incoming)) |window| return window;
-        if (b < 3 or incoming[b] != 1 or incoming[b - 1] != 2) return null;
-        const entry = f.blocks[b - 2];
-        const header = f.blocks[b - 1];
-        const latch = f.blocks[b];
-        if (entry.exit != .enter or header.exit != .branch or latch.exit != .repeat) return null;
-        const enter = entry.exit.enter;
-        const back = latch.exit.repeat;
-        const br = header.exit.branch;
-        if (enter.target != b - 1 or back.target != b - 1 or back.exits or br.yes != b or br.signed or br.op != .lt) return null;
-        if (br.lhs < entry.end or br.lhs - entry.end >= enter.len) return null;
-        const slot = br.lhs - entry.end;
-        const seed = f.values[f.arguments[enter.start + slot]].kind;
-        const trips = f.values[br.rhs].kind;
-        if (seed != .constant or seed.constant != 0 or trips != .constant or trips.constant == 0) return null;
-        if (!increment(f, f.arguments[back.start + slot], br.lhs)) return null;
-        const outer = guarded(f, b - 2, incoming) orelse return null;
-        // At iteration k the cursor is outer.cursor + k * stride. Division
-        // proves the entire last window fits without overflowing the proof.
-        for (0..enter.len) |i| {
-            if (f.arguments[enter.start + i] != outer.cursor) continue;
-            const cursor = entry.end + @as(ir.Ref, @intCast(i));
-            const stride = offset(f, f.arguments[back.start + i], cursor) orelse continue;
-            if (stride <= outer.span / trips.constant) return .{ .cursor = cursor, .len = outer.len, .span = stride };
-        }
-        return null;
-    }
-};
+// Check the furthest byte actually addressed, not the whole slice.
+// Only cross pure operations and ordinary reads: every intervening
+// trap has the same destination, and no effect may move past it.
+fn checkAddresses(win: cursor_window.Window, f: ir.Function, first: usize, end: usize, w: *Writer) !usize {
+    const base = f.values[first].kind.binary.lhs;
+    var last = first;
+    var max: u64 = 0;
+    for (f.values[first..end], first..) |v, i| switch (v.kind) {
+        .constant, .widen, .bounds, .copy => {},
+        .load => |load| if (load.is_volatile) break,
+        .binary => |op| {
+            if (op.pointer_check == .none) continue;
+            if (op.pointer_check != .offset or op.op != .add or op.bits != 0 or v.width != .qword or op.lhs != base) break;
+            const scale = f.values[op.rhs].kind;
+            if (scale != .binary or scale.binary.op != .mul or scale.binary.bits != 0) break;
+            const size = f.values[scale.binary.rhs].kind;
+            if (size != .constant or size.constant != 1) break;
+            const index = scale.binary.lhs;
+            const delta = if (index == win.cursor) 0 else cursor_window.offset(f.values, index, win.cursor) orelse break;
+            if (delta >= win.span) break;
+            max = @max(max, delta);
+            last = i;
+        },
+        else => break,
+    };
+    if (last == first) return first;
+    try w.print(
+        \\  %last{0d} = add nuw i64 %v{1d}, {2d}
+        \\  %room{0d} = xor i64 %v{3d}, -1
+        \\  %bad{0d} = icmp ugt i64 %last{0d}, %room{0d}
+        \\
+    , .{ first, win.cursor, max, base });
+    try trapIf(w, first);
+    return last + 1;
+}
 
 fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mode, w: *Writer) !void {
     const f = func.body;
@@ -371,7 +471,8 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
     var start: usize = 0;
     var site: usize = 0;
     for (f.blocks, 0..) |block, b| {
-        const window = if (mode == .proved) Window.body(f, b, &incoming) else null;
+        const window = if (mode == .proved) cursor_window.body(f, b) else null;
+        var checked_until: usize = 0;
         // Error status already travels in the ordinary .ret operand.
         try w.print("b{d}:\n", .{b});
         for (f.values[start..block.end], start..) |v, i| {
@@ -454,26 +555,51 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                         try w.print("  %v{0d} = {1s} i{2d} %v{3d}, %count{0d}\n", .{ i, op, bits, shift.operand });
                     }
                 },
+                .overflow => {
+                    const width = @backingInt(f.values[i - 1].width);
+                    try w.print("  %flag{d} = extractvalue {{i{d}, i1}} %pair{d}, 1\n", .{ i, width, i - 1 });
+                    try w.print("  %v{0d} = zext i1 %flag{0d} to i8\n", .{i});
+                },
                 .binary => |op| {
-                    if (window) |win| if (Window.offset(f, @intCast(i), win.cursor)) |delta| {
-                        if (delta <= win.span) {
-                            try w.print("  %v{d} = add nuw i64 %v{d}, {d}\n", .{ i, win.cursor, delta });
+                    if (window) |win| if (op.pointer_check == .offset) {
+                        if (i >= checked_until) checked_until = try checkAddresses(win, f, i, block.end, w);
+                        if (i < checked_until) {
+                            try w.print("  %v{d} = add nuw i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
                             continue;
                         }
                     };
-                    if ((mode == .flags or mode == .proved) and boundedIncrement(f, i, op.lhs)) {
+                    if (i + 1 < block.end and f.values[i + 1].kind == .overflow) {
+                        const sign: u8 = if (f.values[i + 1].kind.overflow == .signed) 's' else 'u';
+                        const operation: []const u8 = switch (op.op) {
+                            .add_wrap => "add",
+                            .sub_wrap => "sub",
+                            .mul_wrap => "mul",
+                            else => unreachable,
+                        };
+                        try w.print("  %pair{0d} = call {{i{1d}, i1}} @llvm.{2c}{3s}.with.overflow.i{1d}(i{1d} %v{4d}, i{1d} %v{5d})\n", .{ i, bits, sign, operation, op.lhs, op.rhs });
+                        try w.print("  %v{0d} = extractvalue {{i{1d}, i1}} %pair{0d}, 0\n", .{ i, bits });
+                        continue;
+                    }
+                    if (cursor_window.fits(window, f.values, i) or (mode == .proved and bits == 64 and incoming[b] == 1 and stackElement(f, b, op))) {
+                        try w.print("  %v{d} = add nuw i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
+                    } else if ((mode == .flags or mode == .proved) and boundedIncrement(f, i, op.lhs, mode)) {
                         try w.print("  %v{d} = add nuw i{d} %v{d}, 1\n", .{ i, bits, op.lhs });
                     } else try binary(w, i, bits, op, f, mode);
                 },
                 .widen, .widen_signed => |ref| try w.print("  %v{d} = {s} i{d} %v{d} to i{d}\n", .{ i, if (v.kind == .widen) "zext" else "sext", @backingInt(f.values[ref].width), ref, bits }),
                 .narrow => |n| {
                     const from = @backingInt(f.values[n.operand].width);
-                    if (n.bits != bits or from <= bits) return error.UnsupportedNarrowing;
+                    const mask = ir.lowMask(n.bits);
                     if (n.checked) {
-                        try w.print("  %bad{d} = icmp ugt i{d} %v{d}, {d}\n", .{ i, from, n.operand, v.width.mask() });
+                        try w.print("  %bad{d} = icmp ugt i{d} %v{d}, {d}\n", .{ i, from, n.operand, mask });
                         try trapIf(w, i);
                     }
-                    try w.print("  %v{d} = trunc i{d} %v{d} to i{d}\n", .{ i, from, n.operand, bits });
+                    if (from == bits) {
+                        try w.print("  %v{d} = and i{d} %v{d}, {d}\n", .{ i, bits, n.operand, mask });
+                    } else if (!n.checked and n.bits < bits) {
+                        try w.print("  %low{d} = trunc i{d} %v{d} to i{d}\n", .{ i, from, n.operand, bits });
+                        try w.print("  %v{d} = and i{d} %low{d}, {d}\n", .{ i, bits, i, mask });
+                    } else try w.print("  %v{d} = trunc i{d} %v{d} to i{d}\n", .{ i, from, n.operand, bits });
                 },
                 .copy, .nonnegative => |ref| {
                     if (v.kind == .nonnegative) {
@@ -483,16 +609,14 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     try w.print("  %v{d} = add i{d} 0, %v{d}\n", .{ i, bits, ref });
                 },
                 .bounds => |check| {
-                    const safe = if (window) |win| check.len == win.len and win.contains(f, check.index) else false;
-                    if (!safe) {
+                    if (!cursor_window.contains(window, f.values, i)) {
                         try w.print("  %bad{d} = icmp {s} i{d} %v{d}, %v{d}\n", .{ i, if (check.inclusive) "ugt" else "uge", bits, check.index, check.len });
                         try trapIf(w, i);
                     }
                     try w.print("  %v{d} = add i{d} 0, %v{d}\n", .{ i, bits, check.index });
                 },
                 inline .store, .load => |mem, tag| {
-                    // Keep the checked integer add at its original site. Expose
-                    // the same address as a stride to LLVM on the success path.
+                    // Expose the checked address as a stride on the success path.
                     const addr = f.values[mem.ptr].kind;
                     if (mode == .proved and addr == .binary and addr.binary.pointer_check == .offset) {
                         try w.print("  %base{0d} = inttoptr i64 %v{1d} to ptr\n  %ptr{0d} = getelementptr i8, ptr %base{0d}, i64 %v{2d}\n", .{ i, addr.binary.lhs, addr.binary.rhs });
@@ -579,7 +703,7 @@ test "additional exports must all lower, even when uncalled" {
     try std.testing.expectError(error.UnresolvedCall, compile(a, "extern fn missing(n:usize) usize; export fn f(n:usize) usize {return missing(n);}", .proved, &out.writer));
 }
 
-test "private bytes retain escapes and the sentinel, mutable state is rejected" {
+test "private bytes retain escapes and the sentinel, mutable state has writable storage" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const a = storage.allocator();
@@ -588,7 +712,8 @@ test "private bytes retain escapes and the sentinel, mutable state is rejected" 
         \\export fn byte(i:usize) u8 {return "\"\\\x00\xff"[i];}
     , .checked, &out.writer);
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "\\22\\5C\\00\\FF\\00"));
-    try std.testing.expectError(error.UnsupportedGlobalData, compile(a, "var cell:u64=1; export fn bump() usize {cell += 1;return cell;}", .checked, &out.writer));
+    try compile(a, "var cell:u64=1; export fn bump() usize {cell += 1;return cell;}", .checked, &out.writer);
+    try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "private global [8 x i8] c\"\\01"));
 }
 
 test "ordinary shifts do not silently accept exact shifts" {
@@ -643,6 +768,58 @@ test "cursor windows require the same length, a checked guard and a bounded recu
         var out = Writer.Allocating.init(a);
         try compile(a, prefix ++ case[0] ++ tail, .proved, &out.writer);
         try std.testing.expectEqual(case[1], std.mem.count(u8, out.written(), "icmp uge i64"));
+    }
+}
+
+test "byte address checks use the largest accessed offset and stop at effects" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const prefix = "export fn read(p:[*]u8,q:[*]u8,n:usize,i:usize) u8 {var x=q[0];if(i+12<=n){x^=p[i+7];";
+    inline for (.{
+        .{ "x^=p[i+2];", 1 },
+        .{ "x^=q[i+2];", 0 },
+        .{ "x^=p[i+12];", 0 },
+        .{ "q[0]=x;x^=p[i+2];", 0 },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, prefix ++ case[0] ++ "}return x;}", .proved, &out.writer);
+        try std.testing.expectEqual(case[1], std.mem.count(u8, out.written(), "icmp ugt i64 %last"));
+        if (case[1] != 0) try std.testing.expect(std.mem.find(u8, out.written(), ", 7\n  %room") != null);
+    }
+}
+
+test "only a checked batch total covering every increment bounds a carried counter" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const prefix = "export fn tally(n:u8,m:u8) u8 {var total:u8=0;var hits:u8=";
+    const outer = ";var left=m;while(left!=0){left-=1;";
+    const inner = "var i:u8=0;while(i<n):(i+=1){if(i!=m) hits+=1;}}return hits^total;}";
+    inline for (.{
+        .{ "0" ++ outer ++ "total+=n;", 2 },
+        .{ "1" ++ outer ++ "total+=n;", 1 },
+        .{ "0" ++ outer ++ "total+%=n;", 1 },
+        .{ "0" ++ outer ++ "total+=m;", 1 },
+        .{ "0" ++ outer ++ "if(left==2){hits=255;continue;}total+=n;", 1 },
+        .{ "0" ++ outer ++ "if(left==2){total=0;continue;}total+=n;", 1 },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, prefix ++ case[0] ++ inner, .proved, &out.writer);
+        try std.testing.expectEqual(case[1], std.mem.count(u8, out.written(), "add nuw i8"));
+    }
+}
+
+test "stack element proof keeps the prefix check and excludes shifted bases" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const prefix = "export fn scan(n:usize) u16 {var buf:[23]u16=undefined;var x:u16=0;for(buf[";
+    inline for (.{ "0", "1" }, 0..) |start, i| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, prefix ++ start ++ "..n])|v|{x^=v;}return x;}", .proved, &out.writer);
+        try std.testing.expectEqual(1 + i, std.mem.count(u8, out.written(), "icmp ugt i64"));
+        try std.testing.expectEqual(i, std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
     }
 }
 

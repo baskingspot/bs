@@ -1,8 +1,23 @@
 # Whole programs through LLVM 23
 
 `emit-program` turns a Zig root and its imports into one LLVM module.
-The same Debug emitter builds five standalone x86-64-v2 Linux applications.
+The same Debug emitter builds seven standalone x86-64-v2 Linux applications.
 None links a benchmark harness, libc or a precompiled kernel in production.
+
+[KiBi seq](https://github.com/neverclear86/KiBi-Computers/blob/b8efc300b988cf34d72eb3cda412325d5c0a7755/os/bin/seq.zig)
+parses command-line options and signed fixed-point numbers, scales the
+operands, and writes the sequence with optional padding and separators.
+Both compilers use the same unmodified application and library sources,
+including `kibi.zig`, `cli.zig` and all of `io.zig`. `argv.s` passes Linux
+argc and argv to the entry in `seq.zig`. Only the OS interfaces are local:
+`process.zig` supplies arguments (4096 strings, 64 KiB including terminators),
+`wasi.zig` implements single-vector blocking writes, and `errno.zig` maps
+argument and write errors. KiBi's own `process.zig` requires a 32-bit ABI.
+
+[KiBi basename](https://github.com/neverclear86/KiBi-Computers/blob/b8efc300b988cf34d72eb3cda412325d5c0a7755/os/bin/basename.zig)
+uses the same entry and OS adapters. Its option parser initializes the
+argument index with `@min(1, argv.len)`. The result fits in one bit, so
+the emitter checks against 1 before narrowing to the byte carrier.
 
 Livia's freestanding `user/wc.zig` reads stdin in 512-byte chunks and
 counts lines, words and bytes. Both compilers use the entire file unchanged,
@@ -99,6 +114,35 @@ ld --defsym=entry=$app start.o app.o -o $app
 wc -l < README.md
 ```
 
+## Run KiBi seq and basename
+
+```sh
+git clone https://github.com/neverclear86/KiBi-Computers .zig-cache/kibi
+git -C .zig-cache/kibi checkout --detach b8efc300b988cf34d72eb3cda412325d5c0a7755
+python3 tools/llvm_program/run_seq.py .zig-cache/kibi
+python3 tools/llvm_program/run_seq.py .zig-cache/kibi --benchmark --rounds 11
+python3 tools/llvm_program/run_seq.py .zig-cache/kibi --app basename
+python3 tools/llvm_program/run_seq.py .zig-cache/kibi --app basename --benchmark --rounds 11
+```
+
+The runner verifies SHA256 for the application and a manifest of all 25
+non-OS library files. Zig Debug and both checked and proved Debug IR
+at LLVM -O0 and -O3 must agree
+on stdout, stderr and exit status, including usage errors, overflow and
+`/dev/full`. Only `--benchmark` adds Zig ReleaseFast and a runtime control
+replaying its raw bitcode with the same LLVM -O3 as bs2. All timed
+builds link the same freestanding `strlen` and
+`memcpy` helpers. One warm-up precedes randomized, CPU-pinned rounds. Build
+time includes assembly through linking with a fresh Zig local cache. Run time
+includes process startup and regular-file output for `seq -w -s, -125000.00
+.25 124999.75`. The runner compares all 11 MB against Debug and an independent
+Python sequence outside the timer.
+
+The `basename -s .zig` benchmark passes all 886 Zig files under
+`upstream/lib` as sorted paths relative to `upstream`. Python's `Path.stem`
+supplies an independent answer. The sub-millisecond run includes Python
+argument handling and process launch, so it cannot isolate loop speed.
+
 ## The backend lowers the whole call graph
 
 A fresh session supplies every body through `Session.next`. The emitter
@@ -109,7 +153,8 @@ export (`fn () usize`) and exits with its result. Other programs can use the
 same stub or supply their own. No application names are built into the emitter.
 
 The scalar subset includes 8/16/32/64-bit integer carriers, checked signed
-and unsigned arithmetic, wrapping arithmetic, unsigned division and remainder,
+and unsigned arithmetic, wrapping arithmetic with optional overflow flags,
+signed truncating division, unsigned division and remainder,
 bitwise operations, ordinary left and signed and unsigned right shifts,
 comparisons, casts, branches, loops and joins, stack
 slots, loads and stores, direct calls and single Linux syscalls. Pointers use
@@ -119,10 +164,13 @@ interoperation with arbitrary C objects. Pass a std directory after the
 output path to resolve `std:` imports, or `--dep=name` to bind one named
 module to a sibling `name.zig`. Error statuses use normal returns. The
 emitter discards trace bookkeeping and rejects programs that read the trace.
-The emitter also supports private
-read-only bytes without relocations, disjoint fixed copies, partial Debug
-fills, and 8/16-byte snapshots, address-based equality and mask reductions.
-It rejects other module namespaces, exact and saturating IR shifts, mutable data,
+The emitter supports private read-only, writable and zero-filled storage,
+including absolute 64-bit data pointers with offsets. Packed LLVM fields
+preserve the original byte layout. Dynamic `@memcpy` retains Sema's length
+and overlap checks: two unsigned saturating subtractions give the absolute
+distance between addresses. The emitter also supports disjoint fixed copies,
+partial Debug fills, 8/16-byte snapshots, address-based equality and mask reductions.
+It rejects other module namespaces, exact and saturating IR shifts, thread-local data,
 external, indirect or variadic calls, floating-point ABIs and other
 unimplemented IR before writing the output file.
 Limits: 64 files of up to 512 KiB each, 1024 blocks and 8192 values per
@@ -142,6 +190,15 @@ a branch. `proved` also expresses indexed memory addresses as `getelementptr`
 after the checked address calculation. This lets the vectorizer see the
 stride. Compare `checked`, `flags`, `proved-scalar` and `proved` on `lines`.
 
+`proved` can carry a counter across batches. It starts at zero, bounded by
+an unsigned total. Before the inner loop, a checked `total + n` reserves
+room for at most `n` increments. The outer back edge must carry both the
+new total and the resulting counter. Every other back edge must leave both
+unchanged. Independently, for a prefix of a stack array, the slice check
+proves `n <= slot_bytes / stride`. On the true edge of `i < n`, adding
+`i * stride` to the slot address cannot wrap. The total and slice checks
+remain. Compare `flags`, `proved-scalar` and `proved` on Livia.
+
 `proved` also uses the true edge of a checked unsigned `i + span <= len`.
 In a block reached only by that edge, adding a constant through `span`
 cannot wrap. Indexing against the same length requires a strictly smaller
@@ -149,7 +206,11 @@ offset. A single-block inner loop can use a window of `stride` elements
 when its cursor starts at `i`, its counter runs from zero to a constant
 trip count by ones, and `stride <= span / trips`. At iteration `k` the
 cursor is `i + k * stride`, so even the last window fits. Extra incoming
-edges invalidate this argument. The guard and pointer checks stay in place.
+edges invalidate this argument. The guard stays in place. For byte offsets
+in that window from one base, checking the largest offset actually used
+against `maxInt(usize) - base` covers every smaller one. The check runs at
+the first address calculation and never crosses a store, volatile read,
+call or other observable effect.
 
 Debug checks compare all applications with Zig Debug and independent Python
 oracles. They cover binary data, ties, boundary offsets, decimal transitions,

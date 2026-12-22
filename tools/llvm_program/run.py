@@ -255,12 +255,68 @@ def verify(opt, llc, globlin, livia):
     )
     build_debug("shifts.zig", "shifts", "checked")
     observe("checked", b"", 127, b"")
+    # A u3 may share its source carrier or narrow from a larger one.
+    # Checking against the carrier would accept 8; truncating to it would keep 253.
+    for source in ("u8", "u16"):
+        for cast, value, status in (("intCast", 7, 7), ("intCast", 8, -signal.SIGILL), ("truncate", 253, 5)):
+            Path("low.zig").write_text(
+                f"fn low(x:{source}) u3 {{return @{cast}(x);}}\nexport fn bits() usize {{return low({value});}}\n"
+            )
+            build_debug("low.zig", "bits", "checked")
+            observe("checked", b"", status, b"")
     # Make a checked addition overflow in a private function.
     Path("overflow.zig").write_text(
         lines.read_text().replace("total: usize = 0", "total: usize = 0xffffffffffffffff", 1)
     )
     build_debug("overflow.zig", "lines", "proved")
     observe("proved", b"\n", -signal.SIGILL, b"")
+
+    # Three batches reach exactly 255. Check both the total's overflow
+    # and a counter that can overflow independently of a wrapping total.
+    for n, update, limit, status in (
+        (85, "+=", 85, 255),
+        (86, "+=", 85, -signal.SIGILL),
+        (86, "+%=", 86, -signal.SIGILL),
+    ):
+        Path("batches.zig").write_text(
+            "fn tally(n:u8) u8 {var total:u8=0;var hits:u8=0;var left:u8=3;"
+            f"while(left!=0){{left-=1;total{update}n;var i:u8=0;"
+            f"while(i<n):(i+=1){{if(i<{limit}) hits+=1;}}}}return hits;}}\n"
+            f"export fn batches() usize {{return tally({n});}}\n"
+        )
+        build_debug("batches.zig", "batches", "proved")
+        observe("proved", b"", status, b"")
+
+    # Signed division must trap before LLVM sees either invalid operand pair.
+    for divisor, status in ((0, -signal.SIGILL), (-1, -signal.SIGILL), (3, 214)):
+        Path("quotient.zig").write_text(
+            "fn divide(a:i8,b:i8) u8 {return @bitCast(@divTrunc(a,b));}\n"
+            f"export fn quotient() usize {{return divide(-128,{divisor});}}\n"
+        )
+        build_debug("quotient.zig", "quotient", "checked")
+        observe("checked", b"", status, b"")
+
+    # Two relocations alias the same backing array. Check both directions,
+    # exactly touching ranges, empty copies and unequal lengths.
+    for dst, src, n, m, status in (
+        (2, 0, 2, 2, 41),
+        (0, 2, 2, 2, 43),
+        (0, 0, 0, 0, 41),
+        (1, 0, 2, 2, -signal.SIGILL),
+        (0, 1, 2, 2, -signal.SIGILL),
+        (0, 2, 1, 2, -signal.SIGILL),
+    ):
+        Path("copies.zig").write_text(
+            "const Views = struct { a: []u8, b: []u8 };\n"
+            "var buf: [4]u8 = .{41,42,43,44};\n"
+            "var views: Views = .{ .a = &buf, .b = &buf };\n"
+            "fn copy(d:usize,s:usize,n:usize,m:usize) usize {\n"
+            "    @memcpy(views.a[d..][0..n], views.b[s..][0..m]); return buf[d];\n"
+            "}\n"
+            f"export fn copies() usize {{return copy({dst},{src},{n},{m});}}\n"
+        )
+        build_debug("copies.zig", "copies", "proved")
+        observe("proved", b"", status, b"")
 
     samples = (
         b"",
