@@ -219,6 +219,47 @@ const ByteLoop = struct {
     }
 };
 
+// A byte search can do arbitrary work on a hit. On a miss only the
+// cursor may change, including through a join with the hit arm.
+const ByteScan = struct {
+    base: ir.Ref,
+    needle: ir.Ref,
+
+    fn match(input: ir.Function, header: usize) ?ByteScan {
+        const entry = input.blocks[header - 1];
+        const i = entry.end;
+        const guard = input.blocks[header];
+        const b = guard.exit.branch;
+        if (guard.end != i + entry.exit.enter.len or b.signed or b.op != .lt or b.lhs != i or b.rhs >= i or b.yes != header + 1) return null;
+        const body = input.blocks[b.yes];
+        if (body.end != guard.end + 4 or body.exit != .branch) return null;
+        const cmp = body.exit.branch;
+        if (cmp.lhs != body.end - 1 or cmp.rhs >= i or !ByteLoop.reads(input.values[cmp.lhs], cmp.lhs - 1)) return null;
+        const base = ByteLoop.byteBase(input.values, guard.end, i) orelse return null;
+        if (base >= i) return null;
+        const miss = switch (cmp.op) {
+            .eq => cmp.no,
+            .neq => cmp.yes,
+            else => return null,
+        };
+        const arm = input.blocks[miss];
+        const join = arm.exit == .jump;
+        if (join and (arm.end != input.blocks[miss - 1].end or arm.exit.jump.len != 1)) return null;
+        const next = if (join) arm.exit.jump.target else miss;
+        const first = input.blocks[next - 1].end;
+        const back = input.blocks[next];
+        if (back.exit != .repeat or back.exit.repeat.target != header or back.exit.repeat.exits or
+            back.end != first + 2 + @as(u32, @intFromBool(join)) or !ByteLoop.increments(input, back, i)) return null;
+        if (join and input.values[first].kind != .merge) return null;
+        const t = back.exit.repeat;
+        for (input.arguments[t.start..][1..t.len], i + 1..) |ref, param| {
+            const source = if (join and ref == first) arm.exit.jump.value else ref;
+            if (source != param) return null;
+        }
+        return .{ .base = base, .needle = cmp.rhs };
+    }
+};
+
 // Skip equal bytes before entering a checked comparison loop. The two
 // unequal arms remain ordinary code: they can return, break or do work.
 const Prefix = struct {
@@ -1315,6 +1356,54 @@ const Emitter = struct {
         if (width == .byte or width == .word) {
             if (signed) try e.signExtend(width) else try e.widen(width);
         }
+    }
+
+    fn splatByte(e: *Emitter, width: ir.Width, reg: x86.Xmm) !void {
+        try e.put(.{ .movd_xmm_eax = reg });
+        // Baseline x86_64 has SSE2, not SSSE3's pshufb.
+        try e.put(.{ .punpcklbw_self = reg });
+        try e.put(.{ .pshuflw_zero = reg });
+        if (width == .word) try e.put(.{ .pshufd = .{ .dst = reg, .src = reg, .mask = 0 } });
+    }
+
+    fn byteScan(e: *Emitter, b: ir.Branch, scan: ByteScan) !void {
+        // Keep the original checked loop for short tails, address wrap
+        // and page crossings. A hit may stop before the next page.
+        const top = e.bytes.items.len;
+        try e.load(b.rhs);
+        try e.put(.mov_rcx_rax);
+        try e.load(b.lhs);
+        try e.put(.sub_rcx_rax);
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+        const past = e.bytes.items.len;
+        try e.put(.{ .cmp_rcx = 16 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+        const tail = e.bytes.items.len;
+        try e.load(scan.base);
+        try e.aluHome(.add, b.lhs);
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+        const wrap = e.bytes.items.len;
+        try e.put(.mov_rcx_rax);
+        try e.put(.{ .and_eax = 4095 });
+        try e.put(.{ .cmp_eax = 4096 - 16 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .above, .displacement = 0 } });
+        const edge = e.bytes.items.len;
+        try e.load(scan.needle);
+        try e.splatByte(.word, .xmm1);
+        try e.memory(.{ .load_xmm0_rcx = .{ .offset = 0, .size = .sixteen } });
+        try e.put(.pcmpeqb_xmm0_xmm1);
+        try e.put(.pmovmskb_eax_xmm0);
+        // Bit 16 advances a full vector on a miss. Resume scalar code
+        // at the first hit so it sees the original byte and index.
+        try e.put(.{ .or_eax = 1 << 16 });
+        try e.put(.bsf_rcx_rax);
+        try e.load(b.lhs);
+        try e.put(.add_rax_rcx);
+        try e.store(b.lhs);
+        try e.put(.{ .cmp_rcx = 16 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .eq, .displacement = 0 } });
+        try e.bind(e.bytes.items.len, top);
+        for ([_]usize{ past, tail, wrap, edge }) |after| try e.bind(after, e.bytes.items.len);
     }
 
     fn prefixOperand(e: *Emitter, ref: ir.Ref, indirect: bool) !void {
@@ -2476,13 +2565,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         try e.load(vec.ref);
                         switch (vec.kind) {
                             .address => try e.loadVector(width, reg),
-                            .splat => {
-                                try e.put(.{ .movd_xmm_eax = reg });
-                                // Baseline x86_64 has SSE2, not SSSE3's pshufb.
-                                try e.put(.{ .punpcklbw_self = reg });
-                                try e.put(.{ .pshuflw_zero = reg });
-                                if (width == .word) try e.put(.{ .pshufd = .{ .dst = reg, .src = reg, .mask = 0 } });
-                            },
+                            .splat => try e.splatByte(width, reg),
                         }
                     }
                     if (tag == .and_bytes) {
@@ -2979,7 +3062,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         switch (block.exit) {
             .trap => try e.put(.ud2),
             .branch => |b| {
-                if (index != 0 and input.blocks[index - 1].exit == .enter and loopLimit(input, index) != null) {
+                const header = index != 0 and input.blocks[index - 1].exit == .enter;
+                if (header) {
+                    if (ByteScan.match(input, index)) |scan| try e.byteScan(b, scan);
+                }
+                if (header and loopLimit(input, index) != null) {
                     try e.load(b.lhs);
                     try e.put(.{ .load_rcx_rbp = e.frame.limit_slot });
                     try e.put(.cmp_rax_rcx);
@@ -4538,6 +4625,117 @@ test "small poison stores touch exactly the requested bytes and return the origi
         @memset(expected[1..][0..len], 0xaa);
         try testing.expect(run(dst[1..].ptr) == dst[1..].ptr);
         try testing.expectEqualSlices(u8, &expected, &dst);
+    }
+}
+
+test "byte scans preserve loop state across matches and resume at the checked tail" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // Keep the last matching index, or maxInt if no byte matched.
+    const one: ir.Value = .{ .width = .qword, .kind = .{ .constant = 1 } };
+    const param: ir.Value = .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 5 } } };
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .byte, .kind = .{ .parameter = 2 } },
+        .{ .width = .qword, .kind = .{ .parameter = 3 } },
+        .{ .width = .qword, .kind = .{ .constant = std.math.maxInt(usize) } },
+        param,
+        param,
+        one,
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .mul, .lhs = 5, .rhs = 7 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 8, .pointer_check = .offset } } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 9, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .merge = .{ .branch = 2, .yes = 3, .no = 4 } } },
+        one,
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 5, .rhs = 12 } } },
+    };
+    var blocks = [_]ir.Block{
+        .{ .end = 5, .exit = .{ .enter = .carry(1, 0, 2) } },
+        .{ .end = 7, .exit = .{ .branch = .{ .lhs = 5, .rhs = 1, .op = .lt, .signed = false, .yes = 2, .no = 6 } } },
+        .{ .end = 11, .exit = .{ .branch = .{ .lhs = 10, .rhs = 2, .op = .eq, .signed = false, .yes = 3, .no = 4 } } },
+        .{ .end = 11, .exit = .{ .jump = .{ .target = 5, .value = 5 } } },
+        .{ .end = 11, .exit = .{ .jump = .{ .target = 5, .value = 6 } } },
+        .{ .end = 14, .exit = .{ .repeat = .carry(1, 2, 2) } },
+        .{ .end = 14, .exit = .{ .ret = 6 } },
+    };
+    const input: ir.Function = .{ .values = &values, .blocks = &blocks, .arguments = &.{ 3, 4, 13, 11 }, .result = .qword };
+    try input.validate();
+    const code = try emit(arena.allocator(), input);
+    const compare = "\x66\x0f\x74\xc1";
+    try testing.expect(std.mem.find(u8, code.bytes, compare) != null);
+    const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(page);
+    @memcpy(page, code.bytes);
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    const run: *const fn ([*]const u8, usize, u8, usize) callconv(.c) usize = @ptrCast(page.ptr);
+    var bytes: [96]u8 align(128) = @splat(0x80);
+    for (0..bytes.len) |i| {
+        bytes[i] = 0xff;
+        for (0..bytes.len + 1) |len| {
+            const start = len % 17;
+            const want = std.mem.findScalarLast(u8, bytes[@min(start, len)..len], 0xff);
+            try testing.expectEqual(if (want) |k| k + start else std.math.maxInt(usize), run(&bytes, len, 0xff, start));
+        }
+        if (i % 23 != 0) bytes[i] = 0x80;
+    }
+    blocks[4].exit.jump.value = 5;
+    try testing.expect(std.mem.find(u8, (try emit(arena.allocator(), input)).bytes, compare) == null);
+    blocks[4].exit.jump.value = 6;
+    values[10].kind.load.is_volatile = true;
+    try testing.expect(std.mem.find(u8, (try emit(arena.allocator(), input)).bytes, compare) == null);
+}
+
+test "first match before a guard page stops the byte scan" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const one: ir.Value = .{ .width = .qword, .kind = .{ .constant = 1 } };
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .byte, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 4 } } },
+            one,
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .mul, .lhs = 4, .rhs = 5 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 6, .pointer_check = .offset } } },
+            .{ .width = .byte, .kind = .{ .load = .{ .ptr = 7, .offset = 0 } } },
+            one,
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 4, .rhs = 9 } } },
+        },
+        .arguments = &.{ 3, 10 },
+        .blocks = &.{
+            .{ .end = 4, .exit = .{ .enter = .carry(1, 0, 1) } },
+            .{ .end = 5, .exit = .{ .branch = .{ .lhs = 4, .rhs = 1, .op = .lt, .signed = false, .yes = 2, .no = 5 } } },
+            .{ .end = 9, .exit = .{ .branch = .{ .lhs = 8, .rhs = 2, .op = .neq, .signed = false, .yes = 4, .no = 3 } } },
+            .{ .end = 9, .exit = .{ .ret = 4 } },
+            .{ .end = 11, .exit = .{ .repeat = .carry(1, 1, 1) } },
+            .{ .end = 11, .exit = .{ .ret = 4 } },
+        },
+        .result = .qword,
+    };
+    try input.validate();
+    const code = try emit(arena.allocator(), input);
+    try testing.expect(std.mem.find(u8, code.bytes, "\x66\x0f\x74\xc1") != null);
+    const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(page);
+    @memcpy(page, code.bytes);
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    const run: *const fn ([*]const u8, usize) callconv(.c) usize = @ptrCast(page.ptr);
+    const size = std.heap.pageSize();
+    const pages = try std.posix.mmap(null, 2 * size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(pages);
+    try std.process.protectMemory(@alignCast(pages[size..]), .{});
+    @memset(pages[size - 64 .. size - 1], 0x80);
+    for (1..65) |distance| {
+        const ptr = pages[size - distance ..].ptr;
+        try testing.expectEqual(distance - 1, run(ptr, 80));
+        try testing.expectEqual(distance - 1, run(ptr, distance - 1));
     }
 }
 
