@@ -552,6 +552,17 @@ test "generated loop errors unwind only the taken path of a slice block" {
     try regression(.rollback, 15);
 }
 
+test "generated early match joins a search loop before the fallback return" {
+    try regression(.resolve, 8);
+    try regression(.resolve, 31);
+}
+
+test "generated union search retains the optional peer of a different arm" {
+    try regression(.resolve, 32);
+    try regression(.resolve, 40);
+    try regression(.resolve, 63);
+}
+
 test "a pointer to an explicit union literal keeps its nominal type" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const A = union(enum) { x: u8, y: u8 };

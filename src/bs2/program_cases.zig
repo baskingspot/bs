@@ -87,6 +87,7 @@ pub const Family = enum {
     grow,
     member,
     rollback,
+    resolve,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -162,6 +163,7 @@ pub const Family = enum {
             .grow => Grow,
             .member => Member,
             .rollback => Rollback,
+            .resolve => Resolve,
         };
     }
 
@@ -2474,6 +2476,66 @@ const Rollback = packed struct(u4) {
             \\
         );
         return single(a, &source, if (r.cleanup) 42 else 41);
+    }
+};
+
+// ZLS resolves an optional type inside a loop in a switch arm. A missing
+// candidate resumes the loop, a hit leaves the arm, and errors leave the caller.
+const Resolve = packed struct(u7) {
+    fallible: bool,
+    record: bool,
+    skipped: bool,
+    first: bool,
+    temporary: bool,
+    tagged: bool,
+    method: bool,
+
+    fn render(r: Resolve, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const err = if (r.fallible) "error{Bad}!" else "";
+        const attempt = if (r.fallible) "try " else "";
+        const field = if (r.record) ".n" else "";
+        try w.writeAll("const P = struct { items: []const u8, start: u8 };\n");
+        if (r.tagged) try w.writeAll("const D = union(enum) { node: u8, pay: P, bad };\n");
+        if (r.record) try w.writeAll("const Ty = struct { n: u8, is_enum: bool };\n");
+        try w.print("fn resolve(n: u8) {s}?{s} {{\n", .{ err, if (r.record) "Ty" else "u8" });
+        if (r.fallible) try w.writeAll("    if (n == 99) return error.Bad;\n");
+        try w.print("    return if (n < 2) null else {s};\n}}\n", .{if (r.record) ".{ .n = n, .is_enum = n == 40 }" else "n"});
+        if (r.method) try w.print("const H = struct {{ decl: {s},\n", .{if (r.tagged) "D" else "P"});
+        try w.print("fn pick({s}) {s}?u8 {{\n", .{ if (r.method) "self: H" else if (r.tagged) "d: D" else "p: P", err });
+        if (r.method and !r.tagged) try w.writeAll("    const p = self.decl;\n");
+        try w.writeAll("    const r = ");
+        if (r.tagged) try w.print("switch ({s}) {{\n    .node => |n| {s}resolve(n),\n    .bad => return null,\n    .pay => |p| ", .{ if (r.method) "self.decl" else "d", attempt });
+        try w.writeAll("blk: {\n");
+        if (r.first) {
+            try w.print("        const t = {s}resolve(p.start) orelse return null;\n", .{attempt});
+            try w.print("        if ({s}) break :blk t;\n", .{if (r.record) "t.is_enum" else "t == 40"});
+        }
+        try w.writeAll("        for (p.items) |i| {\n");
+        if (r.skipped) try w.writeAll("            if (i == 7) continue;\n");
+        try w.print("            {s}({s}resolve(i)) orelse continue;\n", .{ if (r.temporary) "const v = " else "break :blk ", attempt });
+        if (r.temporary) try w.writeAll("            break :blk v;\n");
+        try w.writeAll("        }\n        return null;\n    }");
+        if (r.tagged) try w.writeAll(",\n    } orelse return null");
+        try w.print(";\n    return r{s};\n}}\n", .{field});
+        if (r.method) try w.writeAll("};\n");
+        const caught = if (r.fallible) " catch return 91" else "";
+        const call = if (r.method) "(H{ .decl = " else "pick(";
+        const end = if (r.method) " }).pick()" else ")";
+        try w.print("fn score(p: P) u8 {{ return ({s}{s}{s}{s}) orelse 44; }}\n", .{ call, if (r.tagged) ".{ .pay = p }" else "p", end, caught });
+        try w.writeAll("pub fn main() u8 {\n");
+        try w.print("    if (score(.{{ .items = &.{{ 0, 7, 21, 5 }}, .start = 3 }}) != {d}) return 1;\n", .{@as(u8, if (r.skipped) 21 else 7)});
+        try w.writeAll("    if (score(.{ .items = &.{ 0, 1 }, .start = 3 }) != 44) return 2;\n");
+        if (r.first) try w.writeAll("    if (score(.{ .items = &.{99}, .start = 40 }) != 40) return 3;\n");
+        if (r.fallible) try w.writeAll("    if (score(.{ .items = &.{ 0, 99, 3 }, .start = 3 }) != 91) return 4;\n");
+        if (r.tagged) {
+            try w.print("    if ((({s}.{{ .node = 17 }}{s}{s}) orelse 0) != 17) return 5;\n", .{ call, end, caught });
+            try w.print("    if ((({s}.{{ .node = 0 }}{s}{s}) orelse 42) != 42) return 6;\n", .{ call, end, caught });
+            try w.print("    if ((({s}.bad{s}{s}) orelse 42) != 42) return 7;\n", .{ call, end, caught });
+        }
+        try w.writeAll("    return 42;\n}\n");
+        return single(a, &source, 42);
     }
 };
 

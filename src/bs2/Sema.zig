@@ -11083,7 +11083,11 @@ fn breakCast(p: *const Program, ref: Inst.Ref) ?Inst.As {
 }
 
 fn hasEarlierBreak(p: *const Program, target: Inst.Index, body: []const Inst.Index) bool {
-    for (@backingInt(target)..@backingInt(body[body.len - 1])) |idx| {
+    return hasBreakBetween(p, target, target, body[body.len - 1]);
+}
+
+fn hasBreakBetween(p: *const Program, target: Inst.Index, start: Inst.Index, end: Inst.Index) bool {
+    for (@backingInt(start)..@backingInt(end)) |idx| {
         const inst: Inst.Index = @fromBackingInt(@intCast(idx));
         if (p.tag(inst) == .@"break" and (p.breakTarget(inst) catch unreachable) == target) return true;
     }
@@ -11229,7 +11233,13 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             return s.valueBody(inst, statements[n..], body[pos..], result, depth + 1);
         }
     }
-    const guarded = guardedValueBreak(p.tree, statements);
+    // A search can supply a second value before the final return. Keep the
+    // label live in its arm, but don't count breaks local to the loop.
+    const guarded = guardedValueBreak(p.tree, statements) orelse blk: {
+        if (statements.len != 3 or !iteration.guardedExit(p.tree, statements[0]) or p.tree.nodeTag(statements[2]) != .@"return") break :blk null;
+        for (body) |step| if (p.tag(step) == .loop and hasBreakBetween(p, inst, step, body[body.len - 1])) break :blk p.tree.ifSimple(statements[0]);
+        break :blk null;
+    };
     const shared_exit = body.len != 0 and valueTarget(p, body) == @backingInt(inst) and
         ((statements.len == 1 and p.tree.nodeTag(statements[0]) == .@"if" and tailBreaks(p.tree, statements[0], 1)) or
             (statements.len >= 2 and iteration.needsBreakJoin(p.tree, statements)) or (guarded == null and s.nestedValueBreak(body, inst)));
@@ -104867,6 +104877,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         break :recursive false;
     };
     const snapshot_result = spec == null and (record_method or tagged_result or (decl.enclosing == null and (sig.result == .plain_void or sig.result == .error_void)) or
+        (sig.result == .scalar and sig.result.scalar == .optional) or
+        (sig.result == .error_scalar and sig.result.error_scalar.payload == .optional and stable_codes) or
         (recursive_call and ((sig.result == .scalar and (sig.result.scalar == .boolean or sig.result.scalar == .integer)) or sig.result == .error_void)) or
         (named.packed_result != null and sig.result == .scalar));
     var union_frame = ordinary and expansion == null and !inline_only and (skip == 0 or record_method or (recursive_call and sig.passing[0].isSingle())) and

@@ -39,7 +39,7 @@ pub fn run(allocator: Allocator, program: ProgramFamily.Program, errors: enum { 
     var cells: [4096]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
     const graph = try tests.prepareGraph(&s, s.state.building.entry.?, &mem);
-    const actual = graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem) catch |err| switch (err) {
+    const actual = graph.execute(&.{}, &frames, &scratch, .{ .blocks = 256 }, &mem) catch |err| switch (err) {
         error.BudgetExceeded, error.DepthExceeded, error.NoSpaceLeft, error.Exhausted, error.OutOfMemory => return err,
         else => return .{ .trap = err },
     };
