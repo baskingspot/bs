@@ -3704,6 +3704,22 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
     var buf: [2]Ast.Node.Index = undefined;
     var block_value: ?Local = null;
     switch (p.tag(root)) {
+        .array_cat, .array_init_ref => if (in_value and p.arrayBlock(s.caller.decl, null) == root) {
+            const ptr = (try pointer.decode(&p.zir, try p.scalarBody(s.caller.decl.type_body.?))).?;
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            const elem = try query.element(ptr.elem);
+            if (p.tag(root) == .array_cat) {
+                var joined = try s.arrayCat(root, 0);
+                if (joined != .sequence or !joined.sequence.array_ptr or !joined.sequence.elem.same(elem)) return error.TypeMismatch;
+                // Freeze the backing array, not the interpreter's pointer.
+                joined.sequence.array = true;
+                joined.sequence.array_ptr = false;
+                block_value = joined;
+            } else {
+                const refs = (try aggregate.referenceOperands(&p.zir, root)).?;
+                block_value = try s.initArray(.literal(elem, refs, null), null, 0);
+            }
+        },
         .switch_block_err_union => s.body_result = .plain_void,
         .declaration => {
             const decl = try comptime_call.decodeDeclaration(p.tree, p.zir, root, &buf);
@@ -8335,7 +8351,8 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
     // A literal edited into a block needs a new evaluation in source order.
     if (s.replaying) return error.UnsupportedExpression;
     const key = .{ bound.file, root };
-    if (s.arrays.get(key)) |array| return array;
+    const specialized = bound.enclosing != null and bound.enclosing.?.factory != null;
+    if (!specialized) if (s.arrays.get(key)) |array| return array;
     const node = bound.file.program.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
     var array: Program.Array = blk: {
         const saved = try s.evaluation.budget.beginInitializer(.array, s.evaluation.depth);
@@ -8373,7 +8390,10 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
             if (scope.factory) |f| walk.captures = .{ .file = bound.file, .factory = f };
         }
         const ref = try bound.file.program.scalarBody(annotation);
-        if (array.elem == .union_storage) {
+        if (bound.file.program.tag(root) == .array_init_ref or bound.file.program.tag(root) == .array_cat) {
+            // wrapComptime used the slice's declared element type for each row.
+            try bound.file.program.checkDecl(bound.decl);
+        } else if (array.elem == .union_storage) {
             const ty = try bound.file.program.arrayType(ref);
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try names.read(&bound.file.program.zir, ty.elem_type, null, &fields);
@@ -8386,7 +8406,7 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
         }
     }
     array.alignment = try bound.file.program.declAlignment(bound.decl);
-    try s.arrays.put(s.arena, key, array);
+    if (!specialized) try s.arrays.put(s.arena, key, array);
     return array;
 }
 
@@ -8854,7 +8874,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
             .is_tls = decl.is_threadlocal,
             .sequence_form = if (str) |value|
                 if (value == .array) .array else if (value == .slice or decl.type_body != null) .slice else .pointer
-            else if (initializer != null and initializer.?.pointer) .pointer else if (data != null and decl.kind == .@"var") .mutable_array else .array,
+            else if (block != null and (p.tag(block.?) == .array_init_ref or p.tag(block.?) == .array_cat)) .slice else if (initializer != null and initializer.?.pointer) .pointer else if (data != null and decl.kind == .@"var") .mutable_array else .array,
             .inferred_source = null,
             .assigned_from = null,
             .function_address = false,
@@ -20278,6 +20298,9 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (value == .integer) return value;
         return s.loadLocalMember(i, base, value, name);
     };
+    if (bound.field == null and bound.receiver == null and bound.index != null and bound.file.program.arrayBlock(bound.decl, null) != null) {
+        if (try s.bindData(target, s.next_order)) |binding| return s.dataLocal(binding);
+    }
     if (bound.file.program.hasStorage(bound.decl)) {
         const binding = try s.globalData(target, s.next_order, bound, walk.reached);
         return s.globalValue(binding, i.toRef());
@@ -54446,6 +54469,7 @@ pub fn comptimeFactoryField(s: *Sema, record: *const Program.Record, index: usiz
         if (field.nested) |ns| return .{ .record = try (try PointerLayout.resolve(s, ns, 0)).materialize(s, ns, .global) };
         if (field.option_record) |child| return .{ .record = child };
         if (field.value == .record or field.value == .error_union or field.value == .void_value) return field.value;
+        if (try field.recordSlice(s, record)) |slice| return slice;
     }
     const child = field.factory orelse return error.UnsupportedBody;
     const factory = child.factory orelse return error.UnsupportedBody;
@@ -64235,7 +64259,7 @@ fn arrayCat(s: *Sema, inst: Inst.Index, depth: u32) !Local {
             }
         }
     } else if (elem == .record) {
-        if (s.evaluation.depth != 0 and elem.record.hasBorrow(.any)) return error.UnsupportedExpression;
+        if (s.evaluation.depth != 0 and elem.record.hasBorrow(.any) and s.file.program.arrayBlock(s.caller.decl, null) != inst) return error.UnsupportedExpression;
         if (right == .sequence and (right.sequence.elem != .record or !elem.record.sameType(right.sequence.elem.record))) return error.TypeMismatch;
     } else if (elem != .scalar) {
         return error.UnsupportedExpression;
@@ -105001,6 +105025,28 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             if (child.parent == null) return .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
         };
         if (decl.value_body) |body| if ((try owner.result(body)).toIndex()) |init_inst| switch (owner.tag(init_inst)) {
+            .decl_ref => alias: {
+                if (body.len != 3 or owner.tag(body[0]) != .validate_ref_ty or decl.type_body == null) break :alias;
+                const ptr = try pointer.decode(&owner.zir, try owner.scalarBody(decl.type_body.?)) orelse break :alias;
+                if (ptr.passing != .read_only or owner.tag(ptr.elem.toIndex() orelse break :alias) != .array_type) break :alias;
+                const source = try owner.declName(init_inst.toRef());
+                const sibling = try names.findMember(&owner.zir, f.scope, owner.zir.typeDecls(f.owner), source) orelse break :alias;
+                const target = owner.zir.getDeclaration(sibling);
+                const root = owner.arrayBlock(target, scope.container()) orelse break :alias;
+                try owner.checkDecl(target);
+                var bound = Files.Decl.init(file, target, try s.symbols.print("{s}:{s}", .{ scope.prefix, source }));
+                bound.enclosing = scope;
+                var walk: ScalarWalk = .specialization(file, f);
+                const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = target.src_node, .owner = &bound } };
+                const array = try s.blockArray(bound, root, query);
+                const spec = try query.arraySpec(ptr.elem);
+                if (array.len() != spec.len or !array.elem.same(spec.elem) or array.sentinel != spec.sentinel) return error.TypeMismatch;
+                try s.visit(walk.reached.items);
+                var binding = s.inlineData(.{ .data = array });
+                binding.decl = bound;
+                binding.dependency.sequence_form = .pointer;
+                return s.dataLocal(binding);
+            },
             .struct_init_anon => return s.anonymousMember(.{ .file = file, .decl = decl, .index = null, .owner = f.owner, .factory = f }, init_inst),
             .struct_init, .struct_init_empty, .struct_init_empty_result => return s.factoryLiteral(&s.file.program, scope, name, 0),
             .block => if (try s.factoryRecordConstant(scope, decl)) |value| return value,

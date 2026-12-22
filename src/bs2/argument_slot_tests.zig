@@ -6,6 +6,24 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const repeat = tests.repeat;
 
+test "a constructor takes a slice table of named records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Group = struct {
+        \\    rows: []const []const Item,
+        \\    fn init(rows: []const []const Item) Group { return .{ .rows = rows }; }
+        \\};
+        \\export fn start() u8 {
+        \\    const group = Group.init(&.{ &.{.{ .n = 41 }}, &.{} });
+        \\    var sum: u8 = @intCast(group.rows.len);
+        \\    for (group.rows) |row| { for (row) |item| sum += item.n; }
+        \\    return sum;
+        \\}
+    , "start", 43);
+}
+
 test "named tuple fields forward record pointers to typed parameters" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

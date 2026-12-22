@@ -6,6 +6,87 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory array aliases keep distinct callbacks through concatenation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { name: []const u8, f: *const fn() u8 };
+        \\const A = struct { pub fn foo() u8 { return 40; } };
+        \\const B = struct { pub fn foo() u8 { return 11; } };
+        \\fn entries(comptime T: type) type {
+        \\    return struct {
+        \\        const list: [1]Item = blk: {
+        \\            var result: [1]Item = undefined;
+        \\            result[0] = .{ .name = "foo", .f = T.foo };
+        \\            break :blk result;
+        \\        };
+        \\        pub const val: *const [1]Item = &list;
+        \\    };
+        \\}
+        \\const items: []const Item = entries(A).val ++ entries(B).val;
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    for (items) |item| { n += item.f(); n += @intCast(item.name.len); }
+        \\    return n;
+        \\}
+    , "start", 57);
+}
+
+test "a global record slice concatenates callback and string relocations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { name: []const u8, f: *const fn() u8 };
+        \\fn first() u8 { return 10; }
+        \\fn second() u8 { return 30; }
+        \\const items: []const Item = &[_]Item{.{ .name = "hi", .f = first }} ++ &[_]Item{.{ .name = "x", .f = second }};
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    for (items) |item| { n += item.f(); n += @intCast(item.name.len); }
+        \\    return n;
+        \\}
+    , "start", 43);
+}
+
+test "a global record slice freezes empty and populated record rows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn answer() u8 { return 41; }
+        \\const Item = struct { f: *const fn() u8 };
+        \\const Group = struct {
+        \\    rows: []const []const Item,
+        \\    fn init(rows: []const []const Item) Group { return .{ .rows = rows }; }
+        \\};
+        \\const groups: []const Group = &.{ Group.init(&.{ &.{.{ .f = answer }}, &.{} }) };
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    for (groups) |group| {
+        \\        sum += @intCast(group.rows.len);
+        \\        for (group.rows) |row| { for (row) |item| sum += item.f(); }
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 43);
+}
+
+test "a global record slice freezes constructor results and their string pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Group = struct {
+        \\    name: []const u8,
+        \\    fn init(name: []const u8) Group { return .{ .name = name }; }
+        \\};
+        \\const groups: []const Group = &.{ Group.init("A"), Group.init("bc") };
+        \\export fn start() u8 {
+        \\    var n: u8 = @intCast(groups.len);
+        \\    for (groups) |g| n += g.name[0];
+        \\    return n;
+        \\}
+    , "start", 165);
+}
+
 test "a global optional record slice table distinguishes an empty view from null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

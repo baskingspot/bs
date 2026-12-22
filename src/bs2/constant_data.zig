@@ -471,7 +471,11 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
             if (kind != .rodata) return error.UnsupportedBody;
             const pointers = try arena.alloc(Pointer, f.table.slots.len);
             for (pointers, f.table.slots) |*ptr, slot| {
-                ptr.* = .{ .offset = slot.offset, .target = symbol, .target_offset = slot.target.interior, .encoding = .abs64 };
+                ptr.* = switch (slot.target) {
+                    .interior => |offset| .{ .offset = slot.offset, .target = symbol, .target_offset = offset, .encoding = .abs64 },
+                    .evaluated => |target| .{ .offset = slot.offset, .target = target, .target_offset = 0, .encoding = .callback64 },
+                    else => return error.UnsupportedSignature,
+                };
             }
             var table = f.table.*;
             table.alignment = @max(table.alignment, layout.alignment);

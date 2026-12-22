@@ -4555,6 +4555,17 @@ pub fn returnsArray(p: *const Program, target: Decl) bool {
 pub fn arrayBlock(p: *const Program, decl: Decl, scope: ?names.Container) ?Inst.Index {
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const init_body = decl.value_body orelse return null;
+    if (decl.type_body != null and decl.align_body == null) slice: {
+        const root = (p.result(init_body) catch return null).toIndex() orelse return null;
+        if (p.tag(root) != .array_init_ref and p.tag(root) != .array_cat) break :slice;
+        const ptr = (pointer.decode(&p.zir, p.result(decl.type_body.?) catch return null) catch return null) orelse return null;
+        if (ptr.passing != .slice) return null;
+        if (p.tag(root) == .array_cat) return if (ptr.elem.toIndex() != null) root else null;
+        const refs = (aggregate.referenceOperands(&p.zir, root) catch return null) orelse return null;
+        for (refs) |ref| if (ref.toIndex()) |i| {
+            if (error_flow.isCall(p.tag(i))) return root;
+        };
+    }
     if (init_body.len == 4 and p.tag(init_body[0]) == .decl_val and p.tag(init_body[1]) == .dbg_stmt and p.tag(init_body[2]) == .call) {
         if (decl.type_body) |ty| {
             const target = (p.result(ty) catch return null).toIndex() orelse return null;
@@ -13832,18 +13843,16 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (context) |c| if ((passing == .read_only or passing == .writable) and param_body.len == 5 and param_body[3].toRef() == try p.result(param_body) and try c.factory.forwardsCall(c.factory, p, param_body[0..3], ref)) {
                 nested = .{ .record = try c.factory.resolveLayout(c.arena, p, resolver) };
             };
-            if ((passing == .read_only or passing == .writable) and decl.linkage == .normal) if (try pointer.decode(&p.zir, ref)) |inner| {
+            if ((passing == .read_only or passing == .writable or passing == .slice or passing == .mutable_slice) and decl.linkage == .normal) if (try pointer.decode(&p.zir, ref)) |inner| {
                 if (passing == .read_only and (inner.passing == .read_only or inner.passing == .writable)) nested = .{ .address = try .decode(inner) };
-                if (inner.passing.isSlice()) {
-                    if (!c_abi and (inner.passing == .slice or inner.passing == .mutable_slice)) {
-                        if (try p.resultRecord(inner.elem, resolver, context)) |record| nested = .{ .slice = .{
-                            .child = .{ .record = record },
-                            .writable = inner.passing.isMutableSlice(),
-                            .optional = false,
-                        } };
-                    }
-                    if (nested == null) nested = try Element.sliceType(inner);
+                if (!c_abi and (inner.passing == .slice or inner.passing == .mutable_slice)) {
+                    if (try p.resultRecord(inner.elem, resolver, context)) |record| nested = .{ .slice = .{
+                        .child = .{ .record = record },
+                        .writable = inner.passing.isMutableSlice(),
+                        .optional = false,
+                    } };
                 }
+                if (!passing.isSlice() and inner.passing.isSlice() and nested == null) nested = try Element.sliceType(inner);
             };
             if (decl.linkage == .normal) {
                 const named = if (c_abi) null else try p.namedTableElement(param_body, ptr, resolver);

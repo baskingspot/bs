@@ -282,12 +282,17 @@ const FrozenStorage = struct {
         return target;
     }
 
-    fn stringSlice(f: *FrozenStorage, g: *Graph, ptr: u64, len: usize) !u32 {
+    fn descriptors(f: *FrozenStorage, g: *Graph, len: usize) !u32 {
         if (f.forwarded != null) return error.UnsupportedBody;
         const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), 8);
         if (len > (max_values -| base) / 16) return error.NoSpaceLeft;
         f.alignment = @max(f.alignment, 8);
         try f.bytes.appendNTimes(g.arena, 0, base + len * 16 - f.bytes.items.len);
+        return base;
+    }
+
+    fn stringSlice(f: *FrozenStorage, g: *Graph, ptr: u64, len: usize) !u32 {
+        const base = try f.descriptors(g, len);
         for (0..len) |index| {
             const offset: u32 = @intCast(index * 16);
             const src = try std.math.add(u64, ptr, offset);
@@ -589,6 +594,7 @@ pub const RecordOutput = struct {
             if (rows_base != null) switch (ty) {
                 .scalar => if (ty.scalar == .optional_context) return error.UnsupportedBody,
                 .array => if (ty.array.elem != .wide_integer and ty.array.elem != .packed_record and try ty.array.scalar() == .optional_context) return error.UnsupportedBody,
+                .callback => if (graph.outputs.result != .records) return error.UnsupportedBody,
                 .tag, .optional_tag, .optional, .slice, .sentinel_slice => {},
                 else => return error.UnsupportedBody,
             };
@@ -599,6 +605,12 @@ pub const RecordOutput = struct {
                 const decl = graph.decls.values()[index] orelse return error.UnsupportedBody;
                 var word: Word = .scalar(base, .qword, 0);
                 word.global = try parent.freezeCallback(decl);
+                if (rows_base) |offset| {
+                    var target = word.global.?.decl;
+                    try parent.evaluation.demand(&target, &parent.file.program);
+                    try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .evaluated = target.symbol } });
+                    continue;
+                }
                 try out.words.append(arena, word);
                 continue;
             }
@@ -712,13 +724,31 @@ pub const RecordOutput = struct {
                 // Child rows start past the outer table's reserved bytes.
                 // Only the outer table may add another level of rows.
                 const outer = if (rows_base) |offset| graph.outputs.result == .records and offset == 0 else graph.file_initializer != null;
-                if (outer and !ty.slice.writable and !ty.slice.optional and ty.slice.elem == .record) {
+                const elem = ty.slice.elem;
+                const table = elem == .slice and !elem.slice.optional and !elem.slice.writable and elem.slice.child == .record;
+                if (outer and !ty.slice.writable and !ty.slice.optional and (elem == .record or table)) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
-                    const elem = ty.slice.elem.record;
-                    var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(elem.layout.alignment) else 0);
+                    var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(elem.layout().alignment) else 0);
                     if (len != 0) {
-                        const target = try readRows(storage, parent, graph, ptr, elem, len, remaining);
+                        const target = if (!table) try readRows(storage, parent, graph, ptr, elem.record, len, remaining) else blk: {
+                            const child = elem.slice.child.record;
+                            const start_at = try storage.descriptors(graph, len);
+                            for (0..len) |i| {
+                                const offset: u32 = @intCast(i * 16);
+                                const src = try std.math.add(u64, ptr, offset);
+                                const count = try mem.load(src + 8, 8);
+                                const dest = start_at + offset;
+                                constant_data.writeBits(storage.bytes.items[dest + 8 ..][0..8], count);
+                                if (count == 0) {
+                                    constant_data.writeBits(storage.bytes.items[dest..][0..8], Sema.zeroSizeAddress(child.layout.alignment));
+                                    continue;
+                                }
+                                const rows = try readRows(storage, parent, graph, try mem.load(src, 8), child, count, remaining);
+                                try storage.slots.append(graph.arena, .{ .offset = dest, .target = .{ .interior = rows } });
+                            }
+                            break :blk start_at;
+                        };
                         if (rows_base) |offset| {
                             try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .interior = target } });
                         } else word.interior = target;
@@ -2318,9 +2348,23 @@ const Graph = struct {
                             try g.static_bytes.append(a, .{ .base = base, .symbol = decl.symbol, .bytes = input.bytes, .alignment = @intCast(input.alignment) });
                         }
                         for (input.pointers) |ptr| {
+                            if (ptr.encoding == .callback64) {
+                                for (ctx.queries.items) |target| {
+                                    if (!std.mem.eql(u8, target.symbol, ptr.target)) continue;
+                                    g.relocate(input.bytes.len, ptr.offset, ir.Program.functionToken(try g.functionIndex(target)));
+                                    break;
+                                } else return error.UnsupportedBody;
+                                continue;
+                            }
                             assert(ptr.encoding == .abs64 and std.mem.eql(u8, ptr.target, input.name));
                             g.relocate(input.bytes.len, ptr.offset, base + ptr.target_offset);
                         }
+                        if (array.storage == .frozen) for (array.storage.frozen.table.slots) |entry| {
+                            if (!entry.string_descriptor) continue;
+                            const len = std.mem.readInt(u64, input.bytes[entry.offset + 8 ..][0..8], .little);
+                            const start = entry.target.interior;
+                            try g.strings.put(a, base + start, input.bytes[start..][0 .. len + 1]);
+                        };
                         slot.value_ptr.* = base;
                         break :blk base;
                     },
