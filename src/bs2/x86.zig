@@ -695,6 +695,12 @@ const Emitter = struct {
         e.bytes.items.len += try x86.memory.encode(e.bytes.unusedCapacitySlice(), inst);
     }
 
+    // RAX holds this value until the next instruction.
+    fn keepRax(e: *Emitter, ref: ir.Ref) void {
+        e.spill_end = e.bytes.items.len;
+        e.spilled = ref;
+    }
+
     const Live = union(enum) { none, lhs, flags, predicate: x86.Condition };
 
     fn compare(e: *Emitter, b: ir.Branch, invert: bool, live: Live) !x86.Condition {
@@ -2188,6 +2194,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     @memset(patches, 0);
     var start: usize = 0;
     var guarded: ?usize = null;
+    var tested: ?ir.Ref = null;
     var index: usize = 0;
     while (index < input.blocks.len) : (index += 1) {
         const block = input.blocks[index];
@@ -2197,6 +2204,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         }
         const here = e.bytes.items.len;
         e.spill_end = 0;
+        // A comparison leaves its left operand in RAX for the arm it falls into.
+        if (tested) |ref| e.keepRax(ref);
+        tested = null;
         if (start < block.end and input.values[start].kind == .merge) {
             const m = input.values[start].kind.merge;
             for ([_]usize{ m.yes, m.no }) |arm| if (patches[arm] != bypassed) try e.bind(patches[arm], here);
@@ -2590,6 +2600,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         try e.aluHome(.cmp, b.len);
                         try e.trapIf(if (b.inclusive) .above else .above_equal, v.line);
                     }
+                    // CMP and the untaken trap branch preserve the index.
+                    if (slot == 0) e.keepRax(b.index);
                 },
                 .xcr0 => {
                     try e.put(.xor_ecx_ecx);
@@ -2992,8 +3004,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 try e.memory(.{ .store_reg_rbp = .{ .reg = 1, .displacement = slot, .wide = true } });
             } else if (slot != 0) {
                 try e.store(i);
-                e.spill_end = e.bytes.items.len;
-                e.spilled = @intCast(i);
+                e.keepRax(@intCast(i));
             }
             if (v.line) |line| {
                 if (offset_before == e.bytes.items.len and v.kind == .binary and byte_loop.unitStride(input.values, i))
@@ -3028,6 +3039,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.ud2);
                     if (input.values[block.end].line) |line| try e.record(trap, line);
                     guarded = block.end;
+                    tested = b.lhs;
                     continue;
                 }
                 // CMP leaves the discriminant in RAX on both edges. Only a
@@ -3057,7 +3069,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     patches[b.no] = 0;
                     start = input.blocks[b.no].end;
                     index += 2;
-                } else try e.branch(b, index + 1, patches, live);
+                } else {
+                    try e.branch(b, index + 1, patches, live);
+                    if ((live == .none or live == .lhs) and (b.yes == index + 1 or b.no == index + 1)) tested = b.lhs;
+                }
             },
             .jump => |j| {
                 const first = input.blocks[j.target - 1].end;
@@ -3249,6 +3264,52 @@ test "successive immediate tests reuse the discriminant only across an empty arm
         try std.process.protectMemory(page, .{ .read = true, .execute = true });
         const run: *const fn (u8) callconv(.c) u8 = @ptrCast(page.ptr);
         for (0..256) |i| try testing.expectEqual(if (i == 7) 8 else if (i == 8) 7 else i, run(@intCast(i)));
+    }
+}
+
+test "an index stays in RAX after its bounds check but not after another write" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // Either 10 * i, or 10 * i after an unrelated sum has replaced RAX. The
+    // branch exercises the fallthrough arm and the arm reached by a jump.
+    for ([_]bool{ false, true }) |clobber| {
+        const input: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .constant = 10 } },
+                .{ .width = .qword, .kind = .{ .constant = 5 } },
+                .{ .width = .qword, .line = 2, .kind = .{ .bounds = .{ .index = 0, .len = 1 } } },
+                .{ .width = .qword, .line = 2, .kind = if (clobber) .{ .binary = .{ .op = .add_wrap, .lhs = 1, .rhs = 3 } } else .{ .constant = 0 } },
+                .{ .width = .qword, .line = 2, .kind = .{ .binary = .{ .op = .mul_wrap, .lhs = 0, .rhs = 2 } } },
+                .{ .width = .qword, .kind = .{ .binary = .{ .op = .mul_wrap, .lhs = 0, .rhs = 3 } } },
+                .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 0, .rhs = 3 } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{
+                .{ .end = 4, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 0, .rhs = 2, .yes = 1, .no = 2 } } },
+                .{ .end = 7, .exit = .{ .ret = 6 } },
+                .{ .end = 7, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 0, .rhs = 1, .yes = 3, .no = 4 } } },
+                .{ .end = 8, .exit = .{ .ret = 7 } },
+                .{ .end = 9, .exit = .{ .ret = 8 } },
+            },
+            .result = .qword,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page, code.bytes);
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+        for ([_]u64{ 0, 1, 9, 10, 11, 1 << 40 }) |i| for ([_]u64{ 10, 11, 1 << 41 }) |len| {
+            try testing.expectEqual(if (i < 10) i * 10 else if (i < len) i * 5 else i + 5, run(i, len));
+        };
+        const guarded = code.bytes[0 .. std.mem.find(u8, code.bytes, "\xc3").? + 1];
+        // mov %rdi,%rax runs once for both comparisons and the product.
+        try testing.expectEqual(@as(usize, if (clobber) 2 else 1), std.mem.count(u8, guarded, "\x48\x89\xf8"));
     }
 }
 
