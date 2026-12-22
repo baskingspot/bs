@@ -13328,6 +13328,23 @@ test "a factory union stores a captured optional record with aligned payload" {
     , "start", 42);
 }
 
+test "a factory union captures an optional slice of records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { number: u32 };
+        \\fn Reply(comptime T: type) type { return struct { body: union(enum) { result: T, failed } }; }
+        \\fn send(comptime T: type, value: T) u8 {
+        \\    const msg: Reply(T) = .{ .body = .{ .result = value } };
+        \\    return if (msg.body.result) |rows| @intCast(rows[1].number) else 2;
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = [_]Row{.{.number=9}, .{.number=40}};
+        \\    return send(?[]const Row, null) + send(?[]const Row, &rows);
+        \\}
+    , "start", 42);
+}
+
 test "a stored tuple parameter concatenates into call arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

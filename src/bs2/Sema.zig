@@ -26612,6 +26612,10 @@ pub const NamedParams = struct {
             const factory = v.specialization orelse return error.UnsupportedCapture;
             const arg = try factory.capture(&v.file.program, slot);
             var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = v.enclosing };
+            if (arg == .record_pointer_type and arg.record_pointer_type.passing == .slice) {
+                const ptr = arg.record_pointer_type;
+                return variant.resolve(arena, .{ .slice = .{ .elem = .{ .record = ptr.ty.record }, .optional = ptr.optional, .writable = false } });
+            }
             if (arg == .type_arg and arg.type_arg == .optional_schema) {
                 const child = try v.sema.schemaChild(arg.type_arg.optional_schema);
                 if (child == .nominal_type) {
@@ -97961,6 +97965,12 @@ fn factoryUnionArg(s: *Sema, local: Local) anyerror!Program.Argument {
         const t = local.nominal_type;
         return .{ .inline_union = .{ .file = t.file, .index = t.index } };
     }
+    if (local == .optional_pointer_type) {
+        const slice = try s.reflectedSliceType(local.optional_pointer_type);
+        if (slice.passing != .slice or slice.alignment != null or slice.elem != .record) return error.UnsupportedSignature;
+        const ty = try s.recordTypeArgument(slice.elem.record) orelse return error.UnsupportedSignature;
+        return .{ .record_pointer_type = .{ .ty = ty, .passing = .slice, .optional = true } };
+    }
     if (local == .optional_record_type) return .{ .type_arg = s.optionalRecordSchema(local.optional_record_type) orelse return error.UnsupportedSignature };
     if (local == .optional_tagged_type) {
         const u = local.optional_tagged_type;
@@ -103963,7 +103973,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             return s.loadOptionalUnion(try s.fieldPtr(ptr.ptr, f.offset), u, false);
         };
         if (f.value == .layout_only or f.value == .record_slice) if (try f.loadRecordPointer(s, ptr, i.toRef())) |child| return child;
-        if (optionalSentinelBytes(f.value)) return s.loadOptionalSentinelBytes(ptr.ptr, f.offset, ptr.local);
+        if (optionalSentinelBytes(f.value)) return s.loadOptionalSlice(ptr.ptr, f.offset, ptr.local, .byte, 0);
         if (f.value == .error_union) return s.loadErrorRecord(f.owner, f.field, ptr.ptr, f.offset, ptr.local);
         if (f.field.optional_errors != null or (f.value == .optional_storage and f.value.optional_storage.factory_call != null)) {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
@@ -104596,6 +104606,10 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
         return s.loadTag(field.ptr, pos, e);
     }
     if (payload == .slice and payload.slice.writable and (field.frozen != null or writer == .none)) return error.UnsupportedUnionType;
+    if (payload == .slice and payload.slice.optional and field.frozen == null) {
+        if (payload.slice.writable or payload.slice.alignment != null) return error.UnsupportedUnionType;
+        return s.loadOptionalSlice(field.ptr, pos, field.borrows_local, payload.slice.elem, null);
+    }
     if (payload == .sentinel_slice and (field.frozen != null or payload.sentinel_slice.optional or payload.sentinel_slice.end != .zero_byte)) return error.UnsupportedUnionType;
     if (field.frozen) |output| if (payload != .void_value) {
         if (payload == .slice and !payload.slice.elem.same(.byte)) return error.UnsupportedUnionType;
@@ -104619,7 +104633,7 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
     };
 }
 
-fn loadOptionalSentinelBytes(s: *Sema, ptr: ir.Ref, offset: u32, local: bool) !Local {
+fn loadOptionalSlice(s: *Sema, ptr: ir.Ref, offset: u32, local: bool, elem: Program.Element, sentinel: ?u64) !Local {
     // Null slices have no initialized length word.
     const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } });
     const zero = try s.coerce(.{ .literal = 0 }, usize_type);
@@ -104628,11 +104642,11 @@ fn loadOptionalSentinelBytes(s: *Sema, ptr: ir.Ref, offset: u32, local: bool) !L
     try s.beginElse(split);
     const no = try s.endArm(zero);
     return .{ .optional_slice = .{
-        .elem = .byte,
+        .elem = elem,
         .array = false,
         .ptr = addr,
         .len = try s.merge(split, yes, no, .qword),
-        .sentinel = 0,
+        .sentinel = sentinel,
         .local_storage = local,
     } };
 }
@@ -104905,7 +104919,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.ty.file).?, record.ty.inst, record.ty.name);
                 return s.loadErrorRecord(ns, &member, record.ptr, f.offset, record.borrows_local);
             }
-            if (optionalSentinelBytes(member.value) and !member.underaligned) return s.loadOptionalSentinelBytes(record.ptr, f.offset, record.borrows_local);
+            if (optionalSentinelBytes(member.value) and !member.underaligned) return s.loadOptionalSlice(record.ptr, f.offset, record.borrows_local, .byte, 0);
             // A later argument can mutate the field before the callee runs.
             if (try s.recordUnionSlot(record, f, member, base)) |slot| break :blk try s.unionCopy(slot);
             const file = s.files.by_path.getIndex(record.ty.file).?;
@@ -105185,7 +105199,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             break :blk s.loadScalarAt(record.ptr, f.offset, ty, false);
         },
         .slice_string, .slice, .sentinel_slice => blk: {
-            if (optionalSentinelBytes(f.ty)) return s.loadOptionalSentinelBytes(record.ptr, f.offset, record.borrows_local);
+            if (optionalSentinelBytes(f.ty)) return s.loadOptionalSlice(record.ptr, f.offset, record.borrows_local, .byte, 0);
             if (f.ty == .slice) if (s.literalSlice(record, f)) |seq| return .{ .sequence = seq };
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
             const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset + 8 } } });

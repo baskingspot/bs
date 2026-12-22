@@ -1292,6 +1292,10 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
                 has_slice = has_slice or r.hasBorrow(.any);
                 break :blk try r.layout.withPresence(true);
             },
+            .slice => blk: {
+                has_slice = true;
+                break :blk .{ .size = 16, .alignment = 8 };
+            },
             .tagged => |t| blk: {
                 has_slice = has_slice or t.has_slice;
                 break :blk t.layout;
