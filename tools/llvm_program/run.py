@@ -398,6 +398,20 @@ def verify(opt, llc, globlin, livia, tail, stock):
         build_debug("address.zig", "probe", "proved")
         observe("proved", b"", status, b"")
 
+    # The same index after a scan can be in range or at the end. Even
+    # on exhaustion the write must happen before the second access traps.
+    Path("scan.zig").write_text(
+        lines.read_text().split("fn count(")[0]
+        + "fn scan(s:[]const u8) usize {var i:usize=0; while(i<s.len and s[i]=='0') i+=1;"
+        ' _=transfer(1,@intFromPtr("!"),1); return s[i];}\n'
+        "export fn probe() usize {var buf:[2]u8=undefined;"
+        "const n=transfer(0,@intFromPtr(&buf),2);return scan(buf[0..n]);}\n"
+    )
+    for mode in ("checked", "proved"):
+        build_debug("scan.zig", "probe", mode)
+        for data, status in ((b"", -signal.SIGILL), (b"00", -signal.SIGILL), (b"0x", ord("x"))):
+            observe(mode, data, status, b"!")
+
     # Three batches reach exactly 255. Check both the total's overflow
     # and a counter that can overflow independently of a wrapping total.
     for n, update, limit, status in (

@@ -266,6 +266,12 @@ LLVM can compute that limit once before a scan. A failed comparison exits
 normally when `i >= len` and traps otherwise. This checks only addresses
 actually formed, even if the scan stops before the end of the slice.
 
+When the header defines `i`, later uses of that loop parameter also have
+the header comparison available. For the same base, length and index,
+`proved` branches on that result again at the access. LLVM can discard
+the branch in `i < s.len and s[i] >= '0' and s[i] <= '9'`. After the loop,
+`s[i]` still traps on exhaustion, after any intervening writes.
+
 For dynamically indexed stack slots, `proved` tells LLVM that the base
 address has a clear sign bit on x86-64 Linux. After inlining, LLVM can
 combine that fact with an index range to prove that addition cannot wrap.

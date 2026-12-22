@@ -547,12 +547,16 @@ fn guardedByte(f: ir.Function, b: usize) ?ir.Ref {
     const br = f.blocks[b].exit.branch;
     if (br.signed or br.op != .lt or br.yes != b + 1 or f.values[br.lhs].width != .qword) return null;
     const start = f.blocks[b].end;
-    const arm = f.values[start..f.blocks[br.yes].end];
+    return byteIndex(f, start, f.blocks[br.yes].end, br.lhs, br.rhs);
+}
+
+fn byteIndex(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Ref) ?ir.Ref {
+    const arm = f.values[start..end];
     if (arm.len < 4 or arm[0].kind != .bounds or arm[1].kind != .constant or arm[2].kind != .binary or arm[3].kind != .binary) return null;
     const check = arm[0].kind.bounds;
-    if (check.index != br.lhs or check.len != br.rhs or check.inclusive or arm[1].kind.constant != 1) return null;
+    if (check.index != index or check.len != len or check.inclusive or arm[1].kind.constant != 1) return null;
     const mul = arm[2].kind.binary;
-    if (mul.op != .mul or mul.bits != 0 or mul.lhs != br.lhs or mul.rhs != start + 1 or mul.pointer_check != .none) return null;
+    if (mul.op != .mul or mul.bits != 0 or mul.lhs != index or mul.rhs != start + 1 or mul.pointer_check != .none) return null;
     const add = arm[3].kind.binary;
     if (add.op != .add or add.bits != 0 or add.lhs >= start or add.rhs != start + 2 or add.pointer_check != .offset) return null;
     return add.lhs;
@@ -612,6 +616,7 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
     var start: usize = 0;
     var site: usize = 0;
     var guarded_address: ?usize = null;
+    var scan: ?struct { header: usize, base: ir.Ref } = null;
     for (f.blocks, 0..) |block, b| {
         const window = if (mode == .proved) cursor_window.body(f, b) else null;
         var checked_until: usize = 0;
@@ -772,7 +777,16 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     try w.print("  %v{d} = add i{d} 0, %v{d}\n", .{ i, bits, ref });
                 },
                 .bounds => |check| {
-                    if (!cursor_window.contains(window, f.values, i)) {
+                    // A repeated access can also be reached from the false
+                    // edge. Retest the header predicate here, not at a join.
+                    if (scan) |s| {
+                        const br = f.blocks[s.header].exit.branch;
+                        if (byteIndex(f, i, block.end, br.lhs, br.rhs) == s.base) {
+                            if (guarded_address != i + 3) try w.print("  br i1 %address_fits{0d}, label %ok{1d}, label %trap\nok{1d}:\n", .{ s.header, i });
+                            guarded_address = i + 3;
+                        }
+                    }
+                    if (guarded_address != i + 3 and !cursor_window.contains(window, f.values, i)) {
                         try w.print("  %bad{d} = icmp {s} i{d} %v{d}, %v{d}\n", .{ i, if (check.inclusive) "ugt" else "uge", bits, check.index, check.len });
                         try trapIf(w, i);
                     }
@@ -846,12 +860,15 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     // min(n, 2^64 - base) fits even when base is zero. On
                     // failure distinguish normal termination from overflow.
                     guarded_address = start + 3;
+                    // When the loop index is defined in this header, its
+                    // SSA uses in later blocks are dominated by %address_fits too.
+                    if (b != 0 and br.lhs >= f.blocks[b - 1].end and f.values[br.lhs].kind == .loop_param) scan = .{ .header = b, .base = base };
                     try w.print(
                         \\  %inv{0d} = xor i64 %v{1d}, -1
                         \\  %cap{0d} = call i64 @llvm.uadd.sat.i64(i64 %inv{0d}, i64 1)
                         \\  %limit{0d} = call i64 @llvm.umin.i64(i64 %v{2d}, i64 %cap{0d})
-                        \\  %fits{0d} = icmp ult i64 %v{3d}, %limit{0d}
-                        \\  br i1 %fits{0d}, label %b{4d}, label %slow{0d}
+                        \\  %address_fits{0d} = icmp ult i64 %v{3d}, %limit{0d}
+                        \\  br i1 %address_fits{0d}, label %b{4d}, label %slow{0d}
                         \\slow{0d}:
                         \\  %cond{0d} = icmp ult i64 %v{3d}, %v{2d}
                         \\  br i1 %cond{0d}, label %trap, label %b{5d}
@@ -923,6 +940,22 @@ test "only fuse an immediate byte index guarded by its own length" {
         try compile(a, "export fn at(p:[*]" ++ case[0] ++ ",n:usize,i:usize,m:usize) usize {" ++
             "const s=p[0..n];if(" ++ case[1] ++ "){" ++ case[2] ++ "return @intFromPtr(&s[i]);}return m;}", .proved, &out.writer);
         try std.testing.expectEqual(case[3], std.mem.count(u8, out.written(), "call i64 @llvm.umin.i64"));
+    }
+}
+
+test "reuse a scan guard only for the same slice and cursor" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    inline for (.{ "s[i]", "s[i+1]", "other[i]", "short[i]" }, 0..) |access, k| {
+        var out = Writer.Allocating.init(a);
+        try compile(a,
+            \\export fn digits(p:[*]const u8,q:[*]const u8,n:usize,m:usize) usize {
+            \\    const s=p[0..n]; const other=q[0..n]; const short=p[0..m];
+            \\    var i:usize=0;
+            \\    while(i<s.len and s[i]>='0' and
+        ++ " " ++ access ++ "<='9') i+=1; return i+%other.len+%short.len;}", .proved, &out.writer);
+        try std.testing.expectEqual(if (k == 0) 2 else 1, std.mem.count(u8, out.written(), "br i1 %address_fits"));
     }
 }
 
