@@ -500,6 +500,47 @@ def verify(opt, llc, globlin, livia, tail, stock):
                     expected_bytes[a + i] = old
             observe("proved", data, 54, expected_bytes)
 
+    # The dynamic copy helper must stream forward even when the input and
+    # output overlap. Cover both operand orders and an empty view at EOF.
+    for dest, src in (("x", "y"), ("y", "x")):
+        Path("copy.zig").write_text(
+            lines.read_text().split("fn count(")[0]
+            + "fn copy(a:[]u8,b:[]u8) void {for(a,b) |*x,*y| {"
+            + f"{dest}.*={src}.*;"
+            + "}}\nexport fn probe() usize {var buf:[72]u8=undefined;"
+            "if(transfer(0,@intFromPtr(&buf),72)!=72)return 1;"
+            "copy(buf[buf[0]..][0..buf[2]],buf[buf[1]..][0..buf[2]]);"
+            "return transfer(1,@intFromPtr(&buf),72);}\n"
+        )
+        build_debug("copy.zig", "probe", "proved")
+        for a, b, n in ((72, 72, 0), (4, 4, 65), (5, 4, 64), (4, 5, 64), (4, 36, 32), (4, 35, 32)):
+            data = bytes([a, b, n, *range(69)])
+            expected_bytes = bytearray(data)
+            dst, source = (a, b) if dest == "x" else (b, a)
+            for i in range(n):
+                expected_bytes[dst + i] = expected_bytes[source + i]
+            observe("proved", data, 72, expected_bytes)
+
+    # Form addresses without dereferencing them. A wrapping iteration must
+    # trap before its write, but must not suppress any earlier writes.
+    Path("paired.zig").write_text(
+        lines.read_text().split("fn count(")[0]
+        + "fn walk(a:[*]u8,b:[*]u8,n:usize) void {for(a[0..n],b[0..n]) |*x,*y| {"
+        "const byte:u8=@truncate(@intFromPtr(x)^@intFromPtr(y)); _=transfer(1,@intFromPtr(&byte),1);}}\n"
+        "export fn probe() usize {var buf:[3]u8=undefined; if(transfer(0,@intFromPtr(&buf),3)!=3)return 255;"
+        "walk(@ptrFromInt(~@as(usize,buf[0])),@ptrFromInt(~@as(usize,buf[1])),buf[2]);return 0;}\n"
+    )
+    for mode in ("checked", "proved"):
+        build_debug("paired.zig", "probe", mode)
+        for a, b in ((0, 0), (0, 3), (5, 2), (1, 7)):
+            for n in range(5):
+                out = bytearray()
+                for i in range(n):
+                    if i > a or i > b:
+                        break
+                    out.append((a - i) ^ (b - i))
+                observe(mode, bytes([a, b, n]), 0 if len(out) == n else -signal.SIGILL, out)
+
     # The first mismatch decides both order and position. A shorter right
     # slice traps only if the comparison actually reaches its end.
     prefix = (

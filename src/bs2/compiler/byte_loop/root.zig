@@ -82,7 +82,7 @@ pub fn reads(v: ir.Value, ptr: ir.Ref) bool {
     return !l.is_volatile and l.offset == 0 and l.ptr == ptr;
 }
 
-fn writes(v: ir.Value, ptr: ir.Ref, value: ir.Ref) bool {
+pub fn writes(v: ir.Value, ptr: ir.Ref, value: ir.Ref) bool {
     if (v.width != .byte or v.kind != .store) return false;
     const s = v.kind.store;
     return !s.is_volatile and s.offset == 0 and s.ptr == ptr and s.value == value;

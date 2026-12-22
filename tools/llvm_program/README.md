@@ -292,6 +292,15 @@ LLVM can compute that limit once before a scan. A failed comparison exits
 normally when `i >= len` and traps otherwise. This checks only addresses
 actually formed, even if the scan stops before the end of the slice.
 
+When a dynamic loop body starts by forming `a + i` and `b + i` before any
+effects, the larger unsigned base gives the limit for both. Only the two
+matched byte addresses can use that proof. For a zero-based forward copy
+with no other effects or carried values, `proved` emits one private loop
+per module so LLVM need only vectorize it once. It copies the prefix that
+fits before trapping on overflow. It makes no disjointness assumption:
+overlapping views still see earlier writes, and `@memcpy` keeps its own
+overlap check before the loop.
+
 When the header defines `i`, later uses of that loop parameter also have
 the header comparison available. For the same base, length and index,
 `proved` branches on that result again at the access. LLVM can discard

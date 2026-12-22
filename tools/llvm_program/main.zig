@@ -206,6 +206,7 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     try integers.declarations(w);
     if (mode == .proved) {
         try w.writeAll("declare void @llvm.assume(i1)\n");
+        try w.writeAll("declare i64 @llvm.umax.i64(i64, i64)\n");
         try w.writeAll("declare i64 @llvm.umin.i64(i64, i64)\ndeclare i64 @llvm.uadd.sat.i64(i64, i64)\n");
         try w.writeAll("declare void @llvm.memset.inline.p0.i64(ptr, i8, i64 immarg, i1 immarg)\n");
     }
@@ -305,14 +306,21 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
         }
         try w.writeAll("}\n");
     }
-    var prefixes: Prefix = .{};
+    var helpers: Helpers = .{};
     for (functions) |func| {
         errdefer if (!builtin.is_test) std.debug.print("function {s}: ", .{func.name});
-        try emitFunction(arena, func, functions, mode, &prefixes, w);
+        try emitFunction(arena, func, functions, mode, &helpers, w);
     }
+    const prefixes = helpers.prefixes;
     if ((prefixes.scan and symbols.contains("bs2:prefix")) or (prefixes.order and symbols.contains("bs2:order"))) return error.UnsupportedSymbolName;
     try prefixes.emit(w);
+    if (helpers.copy) {
+        if (symbols.contains("bs2:copy")) return error.UnsupportedSymbolName;
+        try w.writeAll(forward_copy);
+    }
 }
+
+const Helpers = struct { prefixes: Prefix = .{}, copy: bool = false };
 
 // Every original block has a stable exit label, even when a checked
 // operation splits it. Phi operands always name that exit as predecessor.
@@ -478,6 +486,11 @@ fn boundedIncrement(f: ir.Function, site: usize, count: ir.Ref, mode: reduction.
 fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: reduction.Mode) !void {
     if (op.bits != 0 or op.pointer_check == .distance) return integers.emit(f, i, w);
     if (op.pointer_check != .none and !(op.pointer_check == .offset and op.op == .add and bits == 64)) return error.UnsupportedPointerArithmetic;
+    if (mode == .proved and op.op == .mul) {
+        const stride = f.values[op.rhs].kind;
+        if (stride == .constant and stride.constant == 1)
+            return w.print("  %v{d} = add i{d} %v{d}, 0\n", .{ i, bits, op.lhs });
+    }
     if (mode == .proved and op.op == .add and bits == 64) {
         const base = f.values[op.lhs].kind;
         const offset = f.values[op.rhs].kind;
@@ -592,16 +605,24 @@ fn address(w: *Writer, f: ir.Function, mode: reduction.Mode, i: usize, name: []c
     } else try w.print("  %{s}{d} = inttoptr i64 %v{d} to ptr\n", .{ name, i, ref });
 }
 
-fn guardedByte(f: ir.Function, b: usize) ?ir.Ref {
+const ByteGuard = struct { base: ir.Ref, second: ?ir.Ref = null };
+
+fn guardedByte(f: ir.Function, b: usize) ?ByteGuard {
     const br = f.blocks[b].exit.branch;
     if (br.signed or br.op != .lt or br.yes != b + 1 or f.values[br.lhs].width != .qword) return null;
     const start = f.blocks[b].end;
     const body = f.blocks[br.yes];
     if (start == body.end) return null;
-    // For loops omit the element bounds check. Limit fusion to scans
-    // with a branch, leaving straight-line copies to the byte-loop pass.
+    // Leave fixed trips to byteLoop: LLVM otherwise expands the scalar
+    // fallback too. Both adds must precede any effects and use bases
+    // available in the header, where we compute their common limit.
+    if (body.end - start >= 6 and body.exit == .repeat and f.values[br.rhs].kind != .constant) pair: {
+        const first = byte_loop.byteBase(f.values, start, br.lhs) orelse break :pair;
+        const second = byte_loop.byteBase(f.values, start + 3, br.lhs) orelse break :pair;
+        if (first < start and second < start) return .{ .base = first, .second = second };
+    }
     if (f.values[start].kind != .bounds and body.exit != .branch) return null;
-    return byteIndex(f, start, body.end, br.lhs, br.rhs);
+    return .{ .base = byteIndex(f, start, body.end, br.lhs, br.rhs) orelse return null };
 }
 
 fn byteIndex(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Ref) ?ir.Ref {
@@ -671,7 +692,66 @@ fn guardedCall(f: ir.Function) bool {
     return true;
 }
 
-fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Function, mode: reduction.Mode, prefixes: *Prefix, w: *Writer) !void {
+// Only replace the whole loop when the sole carried value is the index
+// and the only effects are a byte load and its matching store, in order.
+fn copyLoop(f: ir.Function, b: usize, incoming: []const u8) ?struct { src: ir.Ref, dst: ir.Ref } {
+    if (b == 0 or incoming[b] != 2 or f.blocks[b].exit != .branch) return null;
+    const entry = f.blocks[b - 1];
+    if (entry.exit != .enter or entry.exit.enter.target != b or entry.exit.enter.len != 1) return null;
+    const i = entry.end;
+    const start = f.blocks[b].end;
+    const br = f.blocks[b].exit.branch;
+    if (start != i + 1 or br.lhs != i or br.rhs >= i or !zero(f, f.arguments[entry.exit.enter.start])) return null;
+    const pair = guardedByte(f, b) orelse return null;
+    const second = pair.second orelse return null;
+    if (pair.base >= i or second >= i or incoming[br.yes] != 1) return null;
+    const body = f.blocks[br.yes];
+    const back = body.exit.repeat;
+    if (body.end - start != 10 or back.target != b or back.exits or !byte_loop.increments(f, body, i)) return null;
+    const load = f.values[start + 6];
+    const store = f.values[start + 7];
+    if (byte_loop.reads(load, start + 2) and byte_loop.writes(store, start + 5, start + 6)) return .{ .src = pair.base, .dst = second };
+    if (byte_loop.reads(load, start + 5) and byte_loop.writes(store, start + 2, start + 6)) return .{ .src = second, .dst = pair.base };
+    return null;
+}
+
+// Let LLVM version and vectorize one loop per module. No noalias: for
+// overlapping views a store can change the next byte read. Copy exactly
+// the prefix that fits both addresses before trapping on the next byte.
+const forward_copy =
+    \\define private i64 @"bs2:copy"(i64 %a, i64 %b, i64 %n) noinline {
+    \\entry:
+    \\  %higher = call i64 @llvm.umax.i64(i64 %a, i64 %b)
+    \\  %inv = xor i64 %higher, -1
+    \\  %cap = call i64 @llvm.uadd.sat.i64(i64 %inv, i64 1)
+    \\  %limit = call i64 @llvm.umin.i64(i64 %n, i64 %cap)
+    \\  %src = inttoptr i64 %a to ptr
+    \\  %dst = inttoptr i64 %b to ptr
+    \\  br label %loop
+    \\loop:
+    \\  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+    \\  %more = icmp ult i64 %i, %limit
+    \\  br i1 %more, label %body, label %exit
+    \\body:
+    \\  %x = getelementptr i8, ptr %src, i64 %i
+    \\  %y = getelementptr i8, ptr %dst, i64 %i
+    \\  %byte = load i8, ptr %x, align 1
+    \\  store i8 %byte, ptr %y, align 1
+    \\  %next = add nuw i64 %i, 1
+    \\  br label %loop
+    \\exit:
+    \\  %bad = icmp ult i64 %i, %n
+    \\  br i1 %bad, label %trap, label %done
+    \\trap:
+    \\  call void @llvm.trap()
+    \\  unreachable
+    \\done:
+    \\  ret i64 %i
+    \\}
+    \\
+;
+
+fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Function, mode: reduction.Mode, helpers: *Helpers, w: *Writer) !void {
     const f = func.body;
     if (f.naked) |ops| {
         if (func.bindings.len != 0) return error.UnusedBinding;
@@ -733,9 +813,27 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
     var start: usize = 0;
     var site: usize = 0;
     var guarded_address: ?usize = null;
+    var paired_address: ?usize = null;
     var scan: ?struct { header: usize, base: ir.Ref } = null;
     var fast_edge = false;
+    var copied_body: ?usize = null;
     for (f.blocks, 0..) |block, b| {
+        if (copied_body == b) continue;
+        if (mode == .proved and !fast_edge) if (copyLoop(f, b, incoming)) |copy| {
+            const br = block.exit.branch;
+            try w.print(
+                \\b{0d}:
+                \\  %v{1d} = call i64 @"bs2:copy"(i64 %v{2d}, i64 %v{3d}, i64 %v{4d})
+                \\  br label %exit{0d}
+                \\exit{0d}:
+                \\  br label %b{5d}
+                \\
+            , .{ b, br.lhs, copy.src, copy.dst, br.rhs, br.no });
+            helpers.copy = true;
+            copied_body = br.yes;
+            start = f.blocks[br.yes].end;
+            continue;
+        };
         const window = if (mode == .proved) cursor_window.body(f, b) else null;
         var checked_until: usize = 0;
         // Error status already travels in the ordinary .ret operand.
@@ -878,7 +976,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         try w.print("  %v{0d} = extractvalue {{i{1d}, i1}} %pair{0d}, 0\n", .{ i, bits });
                         continue;
                     }
-                    if (guarded_address == i or cursor_window.fits(window, f.values, i) or (mode == .proved and bits == 64 and incoming[b] == 1 and (stackElement(f, b, op) or suffixIndex(f, b, op)))) {
+                    if (guarded_address == i or paired_address == i or cursor_window.fits(window, f.values, i) or (mode == .proved and bits == 64 and incoming[b] == 1 and (stackElement(f, b, op) or suffixIndex(f, b, op)))) {
                         try w.print("  %v{d} = add nuw i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
                     } else if ((mode == .flags or mode == .proved) and boundedIncrement(f, i, op.lhs, mode)) {
                         try w.print("  %v{d} = add nuw i{d} %v{d}, 1\n", .{ i, bits, op.lhs });
@@ -986,24 +1084,30 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
             },
             .trap => try w.writeAll("  br label %trap\n"),
             .branch => |br| {
-                if (mode == .proved and incoming[br.yes] == 1) if (guardedByte(f, b)) |base| {
+                if (mode == .proved and incoming[br.yes] == 1) if (guardedByte(f, b)) |guard| {
                     // min(n, 2^64 - base) fits even when base is zero. On
                     // failure distinguish normal termination from overflow.
                     guarded_address = if (f.values[start].kind == .bounds) start + 3 else start + 2;
-                    // When the loop index is defined in this header, its
-                    // SSA uses in later blocks are dominated by %address_fits too.
-                    if (b != 0 and br.lhs >= f.blocks[b - 1].end and f.values[br.lhs].kind == .loop_param) scan = .{ .header = b, .base = base };
+                    if (guard.second) |second| {
+                        // max(a,b) + i fits iff both sums fit. Keep the slow
+                        // exit at this iteration, after all earlier stores.
+                        paired_address = start + 5;
+                        try w.print("  %higher{0d} = call i64 @llvm.umax.i64(i64 %v{1d}, i64 %v{2d})\n  %inv{0d} = xor i64 %higher{0d}, -1\n", .{ b, guard.base, second });
+                    } else {
+                        // A repeated access to just one base cannot reuse a paired limit.
+                        if (b != 0 and br.lhs >= f.blocks[b - 1].end and f.values[br.lhs].kind == .loop_param) scan = .{ .header = b, .base = guard.base };
+                        try w.print("  %inv{0d} = xor i64 %v{1d}, -1\n", .{ b, guard.base });
+                    }
                     try w.print(
-                        \\  %inv{0d} = xor i64 %v{1d}, -1
                         \\  %cap{0d} = call i64 @llvm.uadd.sat.i64(i64 %inv{0d}, i64 1)
-                        \\  %limit{0d} = call i64 @llvm.umin.i64(i64 %v{2d}, i64 %cap{0d})
-                        \\  %address_fits{0d} = icmp ult i64 %v{3d}, %limit{0d}
-                        \\  br i1 %address_fits{0d}, label %b{4d}, label %slow{0d}
+                        \\  %limit{0d} = call i64 @llvm.umin.i64(i64 %v{1d}, i64 %cap{0d})
+                        \\  %address_fits{0d} = icmp ult i64 %v{2d}, %limit{0d}
+                        \\  br i1 %address_fits{0d}, label %b{3d}, label %slow{0d}
                         \\slow{0d}:
-                        \\  %cond{0d} = icmp ult i64 %v{3d}, %v{2d}
-                        \\  br i1 %cond{0d}, label %trap, label %b{5d}
+                        \\  %cond{0d} = icmp ult i64 %v{2d}, %v{1d}
+                        \\  br i1 %cond{0d}, label %trap, label %b{4d}
                         \\
-                    , .{ b, base, br.rhs, br.lhs, br.yes, br.no });
+                    , .{ b, br.rhs, br.lhs, br.yes, br.no });
                     continue;
                 };
                 const op: []const u8 = switch (br.op) {
@@ -1029,7 +1133,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         try byteLoop(w, loop, edge.target);
                         fast_edge = true;
                     } else if (byte_loop.Prefix.match(f, block)) |loop| {
-                        fast_edge = try prefixes.call(w, f, loop, edge.target);
+                        fast_edge = try helpers.prefixes.call(w, f, loop, edge.target);
                         continue;
                     }
                 }
@@ -1117,7 +1221,57 @@ test "only widen complete streaming byte copies and exchanges in proved mode" {
         try compile(a, "export fn stream(a: *[24]u8, b: *[24]u8) void {for (a,b) |*x,*y| {" ++ case[1] ++ "}}", case[0], &out.writer);
         try std.testing.expectEqual(case[2], std.mem.count(u8, out.written(), "load <24 x i8>"));
         try std.testing.expectEqual(case[2], std.mem.count(u8, out.written(), "store <24 x i8>"));
+        try std.testing.expectEqual(0, std.mem.count(u8, out.written(), "call i64 @llvm.umax.i64"));
     }
+}
+
+test "unit stride cannot overflow but adding the base still can" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    inline for (.{
+        .{ .proved, "u8", 0 },
+        .{ .proved, "u16", 1 },
+        .{ .checked, "u8", 1 },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, "export fn at(p:[*]const " ++ case[1] ++ ",i:usize) " ++ case[1] ++ " {return p[i];}", case[0], &out.writer);
+        try std.testing.expectEqual(case[2], std.mem.count(u8, out.written(), "call {i64, i1} @llvm.umul.with.overflow.i64"));
+        try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
+    }
+}
+
+test "share a checked byte offset only for adjacent unit-stride addresses" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    inline for (.{
+        .{ .proved, "u8", 1, 2 },
+        .{ .checked, "u8", 0, 5 },
+        .{ .proved, "u16", 0, 4 },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, "export fn transfer(p:[*]" ++ case[1] ++ ",q:[*]" ++ case[1] ++ ",n:usize) void {" ++
+            "for(p[0..n],q[0..n]) |*x,*y| {y.* = x.*;}}", case[0], &out.writer);
+        try std.testing.expectEqual(case[2], std.mem.count(u8, out.written(), "call i64 @llvm.umax.i64"));
+        // Both slice starts still need their own checks outside the loop.
+        try std.testing.expectEqual(case[3], std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
+    }
+}
+
+test "outline both copy directions once but not a transform or a swap" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var out = Writer.Allocating.init(a);
+    const loop = "(p:[*]u8,q:[*]u8,n:usize) void {for(p[0..n],q[0..n]) |*x,*y| {";
+    try compile(a, "export fn left" ++ loop ++ "x.*=y.*;}}" ++
+        "export fn right" ++ loop ++ "y.*=x.*;}}" ++
+        "export fn invert" ++ loop ++ "y.*=~x.*;}}" ++
+        "export fn swap" ++ loop ++ "const t=x.*;x.*=y.*;y.*=t;}}", .proved, &out.writer);
+    try std.testing.expectEqual(2, std.mem.count(u8, out.written(), "call i64 @\"bs2:copy\""));
+    try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "define private i64 @\"bs2:copy\""));
+    try std.testing.expectEqual(3, std.mem.count(u8, out.written(), "call i64 @llvm.umax.i64"));
 }
 
 test "skip only effect-free equal prefixes with matching comparisons" {
