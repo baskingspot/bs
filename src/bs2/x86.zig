@@ -2972,6 +2972,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     if (from != .qword) {
                         if (c.sign == .signed) try e.signExtend(from) else try e.widen(from);
                     }
+                    // Legacy CVTSI2SS/SD merges the upper lanes. Break the
+                    // dependency on the previous iteration's scalar result.
+                    try e.packedOp(.pxor, .xmm0, .xmm0);
                     try e.put(.{ .cvtsi2scalar_xmm0_rax = size });
                     if (from == .qword and c.sign == .unsigned) {
                         // Above i64 max, halve with a sticky low bit so an odd
@@ -4388,6 +4391,10 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
             const code = try emit(arena.allocator(), f);
+            if (result.kind == .float_from_int) {
+                const convert = if (F == f32) "\xf3\x48\x0f\x2a\xc0" else "\xf2\x48\x0f\x2a\xc0";
+                try testing.expect(std.mem.find(u8, code.bytes, "\x66\x0f\xef\xc0" ++ convert) != null);
+            }
             const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
             defer std.posix.munmap(page);
             @memcpy(page, code.bytes);
