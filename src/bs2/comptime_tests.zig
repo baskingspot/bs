@@ -5111,6 +5111,47 @@ test "array layout observes the executed field stores at the query across edits"
     try tests.checkSource(&s, head ++ "3" ++ tail, "start", 24);
 }
 
+test "sibling layout probes reuse storage even with only the wrapper arena supplied" {
+    const source =
+        \\const State = struct { n: u32 };
+        \\inline fn size() usize {
+        \\    comptime {
+        \\        var state: State = undefined;
+        \\        state.n = 2;
+        \\        const a = @sizeOf([state.n]u16);
+        \\        state.n = 7;
+        \\        const b = @sizeOf([state.n]u32);
+        \\        state.n = 10;
+        \\        return a + b + @sizeOf([state.n]u8);
+        \\    }
+        \\}
+        \\export fn start() usize { return size(); }
+    ;
+    var counts: [2]usize = undefined;
+    for (&counts, 1..) |*count, n| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var files = Files.empty;
+        defer files.releaseExcept(gpa, &.empty);
+        const file = try analysisRoot(&files, a, source);
+        var backing = testing.FailingAllocator.init(gpa, .{});
+        var pool: [2]std.heap.ArenaAllocator = @splat(.init(backing.allocator()));
+        defer for (&pool) |*item| item.deinit();
+        var evaluation = Comptime.init(backing.allocator(), a, a);
+        evaluation.spares = pool[0..n];
+        var sema = Sema.init(a, a, &files, file.declaration(file.program.decls.getIndex("start").?), &evaluation);
+        _ = try sema.analyze(null);
+        try testing.expectEqual(n, evaluation.spares.len);
+        try testing.expect(evaluation.spares.ptr == &pool);
+        count.* = backing.allocations;
+    }
+    try testing.expectEqual(counts[1], counts[0]);
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session, source, "start", 42);
+}
+
 test "a layout query runs calls against private storage without charging the prefix twice" {
     var s = Session.init(gpa);
     defer s.deinit();

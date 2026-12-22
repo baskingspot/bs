@@ -1416,6 +1416,16 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     var local: std.heap.ArenaAllocator = undefined;
     const arena = ctx.takeArena(&local);
     defer ctx.returnArena(arena, &local);
+    // Even beyond the queue's spare depth, sibling probes can reuse one
+    // empty arena for the lifetime of this evaluation. Restore the original
+    // slice before returning our own arena to it.
+    const spares = ctx.spares;
+    var child = [_]std.heap.ArenaAllocator{.init(ctx.gpa)};
+    if (spares.len == 0) ctx.spares = &child;
+    defer {
+        ctx.spares = spares;
+        child[0].deinit();
+    }
     const a = arena.allocator();
     const outer_snapshots = ctx.snapshots;
     ctx.snapshots = .empty;
