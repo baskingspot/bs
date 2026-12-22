@@ -65438,6 +65438,19 @@ const PointerLayout = struct {
         }
         const def = s.typeDefinition(file, path, reached) catch |err| {
             if (err == error.ExpectedNamespace) {
+                if (path.fields.len == 0 and path.start == .decl) {
+                    const alias = p.decls.get(path.start.decl) orelse return err;
+                    if (!try Program.Factory.canAliasType(p, alias)) return err;
+                    const body = alias.value_body orelse return err;
+                    const member = (try p.result(body)).toIndex() orelse return err;
+                    if (p.tag(member) != .field_ptr_load) return err;
+                    try p.checkDecl(alias);
+                    var names_buf: [names.max_fields][]const u8 = undefined;
+                    const selector = try SetWalk.path(p, body[0 .. body.len - 1], member.toRef(), &names_buf);
+                    const e = try s.fileNamedEnum(file, selector, false) orelse return err;
+                    if (field) |dest| dest.value = try Program.Factory.capturedEnumField(e);
+                    return enumStorage(s, e, null, field);
+                }
                 const record = try factoryMember(s, file, path) orelse return err;
                 if (field) |f| f.value = .{ .record = record };
                 return record.layout;
@@ -67020,6 +67033,8 @@ const PointerLayout = struct {
             }
             if (tag == null) return null;
             if (destination != null and tag == .ptr_type) break :blk null;
+            if (output == .member and output.member.result == .enumeration and (tag == .struct_init or tag == .struct_init_empty_result))
+                break :blk .{ argument, ref.toIndex().? };
             if (destination == null or namespace.structIndex(&p.zir, ref) != null) {
                 const ty = try BoundFactory.elementType(argument, s, file, scope, i, reached);
                 const inst = namespace.structIndex(&ty.file.program.zir, ty.ref) orelse return null;
@@ -67150,7 +67165,6 @@ const PointerLayout = struct {
         var resolver: NamedParams = .{ .sema = s, .file = target.file, .enclosing = null };
         if (options) |input| {
             const argument, const initializer = input;
-            const dest = destination.?;
             // Evaluating the factory emits scratch IR. During signature resolution the
             // next value still has to be the first runtime parameter.
             const mark = s.values.items.len;
@@ -67158,6 +67172,15 @@ const PointerLayout = struct {
             const factory = try s.symbols.create(Program.Factory);
             const arg = try layoutOptions(s, file, scope, initializer, i, argument, target.file, target.index, reached);
             factory.* = try layoutFactory(resolver, target.index, try s.symbols.dupe(Program.Argument, &.{arg}));
+            if (output == .member) {
+                const child = output.member;
+                const decl = try factoryMemberDecl(child.caller orelse file, target.file, factory, child.name);
+                const enclosing = try s.factoryScope(target.file, factory.*);
+                const e = try s.factoryEnum(target.file, enclosing, decl) orelse return null;
+                child.result.enumeration.* = e;
+                return (Program.Element{ .enumeration = e }).layout();
+            }
+            const dest = destination.?;
             resolver.call = reached;
             resolver.enclosing = try s.factoryMethodScope(target.file, factory.*, i);
             const record = try factory.resolveLayout(s.symbols, callee, &resolver);

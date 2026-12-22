@@ -4899,6 +4899,30 @@ test "factory method parameters follow an enum alias through another specializat
     try tests.checkFiles(&s, &files, "start", 17);
 }
 
+test "a record field uses a file alias of an options factory enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Pool = @import("lib.zig").Pool(.{});
+        \\const Id = Pool.Id;
+        \\const enabled = true;
+        \\const Row = struct { id: Id, n: if (enabled) u8 else void };
+        \\export fn start() usize { return @sizeOf(Row); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Options = struct { wide: bool = true };
+        \\pub fn Pool(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub const wide = opts.wide;
+        \\        pub const Id = enum(u32) { ready = 42, _ };
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+}
+
 test "a nested factory alias sizes optional record elements across a fallible return and copy" {
     const head =
         \\const lib = @import("lib.zig");
