@@ -34,6 +34,20 @@ test "a comptime call can inspect a file type without materializing its fields" 
     }, "start", 42);
 }
 
+test "computed return type keeps an anytype enum distinct from its backing integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Level = enum(u32) { low = 1, high = 42 };
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn wrap(value: anytype) Box(@TypeOf(value)) {
+        \\    return Box(@TypeOf(value)){ .value = value };
+        \\}
+        \\fn run(level: Level) u32 { return @intFromEnum(wrap(level).value); }
+        \\export fn start() u32 { return run(.high); }
+    , "start", 42);
+}
+
 test "a captured width determines optional rows, slices of rows and enum defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

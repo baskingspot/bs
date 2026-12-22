@@ -27538,7 +27538,10 @@ pub const NamedParams = struct {
             .inferred_pointer => |ptr| .{ .type_value = .{ .pointer = ptr } },
             .inferred_array => |a| .{ .type_value = if (a.mode == .value) .{ .array = .{ .ty = a.ty, .sentinel = a.sentinel } } else .{ .array_pointer = a } },
             .inferred_single => |ptr| .{ .type_value = ptr.typeValue() },
-            .inferred => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
+            .inferred => |scalar| if (params.enums[index]) |e|
+                .{ .enum_type = e }
+            else
+                .{ .type_value = try scalarTypeValue(scalar) },
             .inferred_extended => |ref| .{ .type_value = .{ .ref = ref } },
             .inferred_vector => |v| .{ .type_value = .{ .vector = v } },
             .inline_vector => |v| switch (v) {
