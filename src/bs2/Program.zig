@@ -3644,6 +3644,7 @@ pub const Global = struct {
         direct,
         optional_integer,
         optional_record,
+        optional_records: Layout,
         error_union: Layout.ErrorUnion,
         pointer: struct { passing: pointer.Passing, optional: bool = false, alignment: ?std.mem.Alignment = null },
         tag: Enum.Key,
@@ -4157,6 +4158,22 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             return p.scalarGlobal(decl, steps, declared, operand);
         }
         const last = annotation[annotation.len - 2];
+        if (@TypeOf(resolver) != @TypeOf(null) and owner == null and decl.kind == .@"var" and declared == last.toRef() and p.tag(last) == .array_type) {
+            const array = try resolver.optionalRecordArray(declared);
+            var fill = operand;
+            var splat = body;
+            if (operand.toIndex()) |i| if (p.tag(i) == .as_node) {
+                const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+                const source = try resolver.optionalRecordArray(cast.dest_type);
+                if (!array.payload.sameType(source.payload) or array.layout.size != source.layout.size) return error.TypeMismatch;
+                fill = cast.operand;
+                // The cast follows the three splat instructions instead of the break.
+                if (body.len < 5) return error.UnsupportedDeclaration;
+                splat = body[body.len - 5 ..][0..4];
+            };
+            if (p.literalSplat(splat, fill) != .null_value) return error.UnsupportedDeclaration;
+            return .{ .ty = .{ .record = array.payload }, .storage = .{ .optional_records = array.layout }, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+        }
         if (decl.kind == .@"var" and annotation.len == 2 and last.toRef() == declared and p.tag(last) == .error_union_type) {
             const bin = p.zir.extraData(Inst.Bin, p.data(last).pl_node.payload_index).data;
             if (bin.lhs != .anyerror_type) return error.UnsupportedSignature;

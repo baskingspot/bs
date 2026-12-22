@@ -276,6 +276,10 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
 fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symbol: []const u8, kind: Data.Kind, addresses: *std.ArrayList(Address), tables: *std.ArrayList(GlobalTable)) !Data {
     const p = &cell.decl.file.program;
     const global = cell.global;
+    if (global.storage == .optional_records) {
+        const layout = global.storage.optional_records;
+        return .bss(symbol, @max(1, layout.size), layout.alignment);
+    }
     if (global.storage == .error_union) {
         const eu = global.storage.error_union;
         const bytes = try arena.alloc(u8, eu.layout.size);

@@ -8399,6 +8399,8 @@ fn staticArraySource(s: *Sema, query: LayoutQuery, scope: CallScope, decl: Progr
     if (ref.toIndex()) |splat| if (p.tag(splat) == .splat) {
         if (s.evaluation.depth != 0) return error.RuntimeArgument;
         if (decl.linkage != .normal) return error.UnsupportedDeclaration;
+        // Null-filled optional records use global storage, not scalar array bytes.
+        if (decl.kind == .@"var" and p.literalSplat(decl.value_body.?, ref) == .null_value) return null;
         for (decl.value_body.?) |step| switch (p.tag(step)) {
             .splat_op_result_ty, .int, .as_node, .splat, .break_inline => {},
             .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .decl_val, .struct_init => {},
@@ -13210,6 +13212,20 @@ const LayoutQuery = struct {
         const record = resolved orelse try query.globalRecord(.main_struct_inst, null);
         if (record.layout.size == 0) return error.UnsupportedSignature;
         return p.recordGlobal(record, body, .{ .file = index }, owner, false, query);
+    }
+
+    pub fn optionalRecordArray(q: LayoutQuery, ref: Inst.Ref) !@FieldType(Program.Record.FieldType, "optional_records") {
+        const p = &q.file.program;
+        const a = try p.arrayType(ref);
+        const i = a.elem_type.toIndex() orelse return error.UnsupportedSignature;
+        if (a.sentinel != .none or p.tag(i) != .optional_type) return error.UnsupportedSignature;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, p.data(i).un_node.operand, null, &fields);
+        const elem = try q.globalPayload(path, null);
+        if (elem != .record) return error.UnsupportedSignature;
+        const len = std.math.cast(u32, try q.length(a.len, 0)) orelse return error.OutOfRange;
+        const stride = try elem.record.layout.withPresence(true);
+        return .{ .payload = elem.record, .layout = try stride.array(len) };
     }
 
     pub fn globalPayload(q: LayoutQuery, path: names.Path, owner: ?Inst.Index) !Program.Element {
@@ -40940,7 +40956,7 @@ fn staticPointerBinding(s: *Sema, target: names.Path, order: u32, bound: Files.S
     var binding = try s.globalData(target, order, storage, walk.reached);
     const global = binding.dependency.kind.global;
     const ty = global.ty;
-    if (global.storage == .optional_record or global.storage == .optional_integer or global.storage == .error_union) return error.TypeMismatch;
+    if (global.storage == .optional_record or global.storage == .optional_records or global.storage == .optional_integer or global.storage == .error_union) return error.TypeMismatch;
     if (ty == .union_storage or ty == .vector) return error.UnsupportedSignature;
     if (ty == .scalar and ty.scalar != .integer) return error.UnsupportedSignature;
     if (global.storage == .pointer or underaligned(ty, global.alignment)) return error.UnsupportedSignature;
@@ -41044,6 +41060,11 @@ fn staticUnionSlot(s: *Sema, elem: Program.Element, ptr: ir.Ref) !UnionSlot {
 
 fn globalLocal(s: *Sema, binding: Binding, ref: Inst.Ref) !?Local {
     const g = binding.dependency.kind.global;
+    if (g.storage == .optional_records) {
+        var array = try s.optionalRecordArray(try s.dataAddress(binding), .{ .payload = g.ty.record, .layout = g.storage.optional_records }, false);
+        array.optional_records.writer = ref;
+        return array;
+    }
     const tag = s.file.program.tag(ref.toIndex().?);
     if (tag == .decl_val or tag == .field_ptr_load or g.storage == .pointer) {
         const value = try s.globalValue(binding, ref);
@@ -41069,6 +41090,7 @@ pub fn globalCallback(s: *Sema, g: Program.Global) ![]const u8 {
 
 fn globalValue(s: *Sema, binding: Binding, ref: Inst.Ref) !Local {
     const g = binding.dependency.kind.global;
+    if (g.storage == .optional_records) return error.UnsupportedBody;
     const ty = g.ty;
     const ptr = try s.dataAddress(binding);
     if (g.storage == .error_union) {
@@ -53980,7 +54002,15 @@ fn namedTable(s: *Sema, operand: Inst.Ref, member: ?[]const u8) !?Local {
         .decl_val => blk: {
             const type_name = try p.declName(ty);
             if (try s.caller.lookup(type_name) != .file) return null;
-            break :blk p.records.get(type_name) orelse return null;
+            const simple = p.records.get(type_name);
+            if (found == .file and member == null and (simple == null or simple.?.hasBorrow(.slice))) {
+                _ = p.recordDecl(p.decls.get(type_name).?) catch return null;
+                try p.checkDecl(decl);
+                var walk: ScalarWalk = .{};
+                const bound: Files.ScalarDecl = .{ .file = s.file, .decl = decl, .index = found.file };
+                return s.readRecordConstant(bound, &walk, s.file.declaration(found.file).symbol, null);
+            }
+            break :blk simple orelse return null;
         },
         .field_ptr_load => try s.tryImportRecord(ty) orelse return null,
         else => return null,
@@ -62207,7 +62237,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     }
     const bin = p.storeOperands(inst);
     try s.checkMemory(inst, stmt);
-    if (p.tag(inst) == .memset) if (try s.optionalArrayFieldWriter(bin.lhs)) |array| {
+    if (p.tag(inst) == .memset) if (try s.optionalArrayWriter(bin.lhs)) |array| {
         // Snapshot the optional, including its presence byte, before the first store.
         const value = try s.optionalRecordValue(array.payload, bin.rhs, null);
         const tmp = try s.stackSpace(try array.payload.layout.withPresence(true));
@@ -66217,6 +66247,10 @@ const PointerLayout = struct {
                 _ = try specializedLayout(s, file, null, decl.src_node, body, call, .{ .member = .{ .name = path.fields[0], .result = .{ .record = &record } } }, reached) orelse return error.UnsupportedSignature;
                 if (field) |f| f.value = .{ .record = record };
                 return record.layout;
+            }
+            if (try p.callbackPointerBody(body, call.toRef())) {
+                try p.checkDecl(decl);
+                return storage(s, file, null, call.toRef(), field, depth, reached);
             }
             // A pointer to an anonymous tuple needs only descriptor storage.
             // The field's own type body names the alias, not its element.
@@ -70728,7 +70762,17 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
     _ = try s.initRecordElement(slot.ptr, slot.storage.payload_offset, member.record, field.operand, scratch, components, 0);
 }
 
-fn optionalArrayFieldWriter(s: *Sema, ref: Inst.Ref) !?@FieldType(Local, "optional_records") {
+fn optionalArrayWriter(s: *Sema, ref: Inst.Ref) !?@FieldType(Local, "optional_records") {
+    const p = &s.file.program;
+    if (ref.toIndex()) |i| if (p.tag(i) == .decl_ref) {
+        const name = try p.declName(ref);
+        const decl = p.decls.get(name) orelse return null;
+        const ty = (try p.result(decl.type_body orelse return null)).toIndex() orelse return null;
+        if (p.tag(ty) != .array_type or p.tag(p.storeOperands(ty).rhs.toIndex() orelse return null) != .optional_type) return null;
+        const binding = try s.bindData(.decl(name), s.next_order) orelse return null;
+        if (binding.dependency.kind != .global or binding.dependency.kind.global.storage != .optional_records) return null;
+        return (try s.globalLocal(binding, ref)).?.optional_records;
+    };
     const proj = try s.recordProjection(ref) orelse return null;
     if (proj.field.ty != .optional_records or proj.field.ty.optional_records.wrapped) return null;
     if (!proj.record.writable(proj.base) or proj.field.fixed) return error.TypeMismatch;
@@ -70743,7 +70787,7 @@ fn assignOptionalRecordElement(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref, stores: ?
         if (base != .optional_records) return false;
         if (base.optional_records.writer != target.lhs) return error.TypeMismatch;
         break :blk base.optional_records;
-    } else try s.optionalArrayFieldWriter(target.lhs) orelse return false;
+    } else try s.optionalArrayWriter(target.lhs) orelse return false;
     const index = try s.coerce(try s.expression(target.rhs, 1, usize_type), usize_type);
     try s.checkBound(index, .lt, a.len);
     const ptr = try s.indexPtr(a.ptr, index, a.stride);
@@ -71513,6 +71557,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     };
     if (try s.globalBinding(store.lhs)) |binding| {
         const g = binding.dependency.kind.global;
+        if (g.storage == .optional_records) return error.UnsupportedBody;
         if (g.read_only) return error.TypeMismatch;
         const ptr = try s.dataAddress(binding);
         const ty = g.ty;
@@ -88450,6 +88495,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .optional_scalar) return s.optionalScalarConstant(result.optional_scalar.ty, result.optional_scalar.bits);
     if (result == .function) return .{ .function = .{ .returned = result.function } };
     if (result == .type_value) return .{ .type_value = result.type_value };
+    if (result == .error_set) return .{ .error_set = result.error_set };
     if (result == .error_union_type) return .{ .error_union_type = result.error_union_type };
     if (result == .inline_array_type) return .{ .inline_array_type = .{ .elem = result.inline_array_type.elem, .len = result.inline_array_type.len } };
     if (result == .reflected_pointer) return .{ .reflected_pointer = result.reflected_pointer };
@@ -89492,6 +89538,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             .union_slot => |slot| if (slot.writable) {
                 element.* = try s.unionCopy(slot);
             },
+            .optional_union_slot => |slot| if (use != .argument or slot.writable) return error.UnsupportedExpression,
             .captured_error, .error_identity, .error_literal, .type_info, .tuple_ref, .function => {},
             .identity_union, .slice_success => {},
             .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
@@ -89563,7 +89610,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, remaining: *
             }
             needs_expansion = true;
         },
-        .tagged_field, .union_slot => {
+        .tagged_field, .union_slot, .optional_union_slot => {
             if (is_comptime) return error.RuntimeArgument;
             needs_expansion = true;
         },
@@ -90216,6 +90263,7 @@ const CallResult = union(enum) {
     optional_scalar: struct { ty: Program.Payload, bits: ?u64 },
     optional_literal_string: ?[]const u8,
     type_value: Program.TypeValue,
+    error_set: error_sets.Set,
     error_union_type: ErrorUnionType,
     inline_array_type: @FieldType(Program.Record.FieldType, "array"),
     reflected_pointer: pointer.Reflection,
@@ -99830,6 +99878,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
             break :blk .{ .union_type = entry.value_ptr.* };
         }
         if (local == .factory) break :blk .{ .factory = local.factory };
+        if (local == .error_set) break :blk .{ .error_set = local.error_set };
         if (local != .type_value) return error.TypeMismatch;
         break :blk .{ .type_value = local.type_value };
     } else if (elem) |ty| blk: {
@@ -104195,6 +104244,15 @@ fn nominalMember(s: *Sema, site: Inst.Index, t: NominalType, name: []const u8) !
         if (p.integer(ref)) |n| return .{ .integer = .{ .literal = n } } else |_| {}
     }
     if (ref.toIndex()) |i| {
+        if (p.tag(i) == .error_set_decl or p.tag(i) == .merge_error_sets) {
+            var walk: SetWalk = .{ .sema = s };
+            var builder: Program.SetBuilder = .empty;
+            try walk.visitBound(&builder, nominalBinding(t, decl));
+            try s.visit(walk.reached.items);
+            const set: error_sets.Set = if (builder.open) .all else (try builder.finish(s.symbols)).explicit();
+            try s.registerErrors(set);
+            return .{ .error_set = set };
+        }
         if (t.index == .main_struct_inst and decl.type_body == null) {
             const root = t.file.declaration(p.decls.getIndex(name).?);
             if (try s.callInitializer(root)) |value| return value;

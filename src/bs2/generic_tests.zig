@@ -10610,6 +10610,26 @@ test "tuple expansion preserves packed and separate optional status" {
     , "start", 42);
 }
 
+test "tuple expansion keeps null and both payloads of an optional union field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const ID = union(enum) { number: i64, string: []const u8 };
+        \\const Response = struct { id: ?ID };
+        \\fn read(args: anytype) u8 {
+        \\    if (args[0]) |id| switch (id) {
+        \\        .number => |n| return @intCast(n),
+        \\        .string => |text| return text[0],
+        \\    };
+        \\    return 1;
+        \\}
+        \\fn handle(r: Response) u8 { return read(.{r.id}); }
+        \\export fn start() u8 {
+        \\    return handle(.{ .id = .{ .number = 20 } }) + handle(.{ .id = .{ .string = "\x15" } }) + handle(.{ .id = null });
+        \\}
+    , "start", 42);
+}
+
 test "tuple expansion keeps a generic record's optional self link" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

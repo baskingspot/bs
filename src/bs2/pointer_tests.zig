@@ -4629,6 +4629,22 @@ test "a list field forwards slices of imported packed records" {
     }, "start", 43);
 }
 
+test "callback aliases reserve one word apiece in a recursive record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Done = struct { ok: bool = false };
+        \\const Callback = *const fn (*Wait) anyerror!Done;
+        \\const Wait = struct { ready: Callback, close: ?Callback = null, generation: u64 = 0 };
+        \\fn read(w: *const Wait) u64 { return w.generation; }
+        \\export fn start() u8 {
+        \\    var w: Wait = undefined;
+        \\    w.generation = 27;
+        \\    return @intCast(read(&w) + @offsetOf(Wait, "generation"));
+        \\}
+    , "start", 43);
+}
+
 test "a list of pointers retains the pointee declaration for inferred constants" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

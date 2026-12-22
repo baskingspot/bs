@@ -501,6 +501,27 @@ test "inline generic arguments pass both a captured error and a fallible slice" 
     , "start", 44);
 }
 
+test "a type function merges error sets in the source namespace across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Errors = error{Wrong};
+        \\fn Combined(comptime Source: type) type { return Source.NextError || error{Extra}; }
+        \\export fn start() u8 {
+        \\    const Set = Combined(@import("api.zig"));
+        \\    return if (Set == error{Missing,Bad,Extra}) 42 else 1;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "const Errors = error{Missing}; pub const NextError = Errors || error{Bad};" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "const Errors = error{Other}; pub const NextError = Errors || error{Bad};";
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[1].bytes = "pub const NextError = error{Bad,Missing};";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "callback parameters recheck imported error sets after an edit" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -840,6 +840,60 @@ test "record arrays distinguish omitted, null and present optional integers" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "true" ++ tail, "start"));
 }
 
+test "named record pointers freeze strings and canonical empty slices across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Kind = enum(u8) { small, large };
+        \\const Item = struct { name: []const u8, kind: Kind, size: f64, ids: []const u32 = &.{} };
+        \\pub const item = Item{ .name =
+    ;
+    const tail =
+        \\, .kind = .small, .size = 42 };
+        \\const items = [_]*const Item{ &item };
+        \\fn get(i: usize) ?*const Item { if (i < items.len) return items[i]; return null; }
+        \\export fn start() u8 {
+        \\    const v = get(0).?;
+        \\    if (v.size != 42 or v.kind != .small or v.name.len != 4 or v.ids.len != 0) return 1;
+        \\    return v.name[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " \"bike\"" ++ tail, "start", 'i');
+    try tests.checkSource(&s, head ++ " \"boat\"" ++ tail, "start", 'o');
+}
+
+test "null splats initialize independent optional record globals with stable payload addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: u32 };
+        \\const Other = struct { n: u32 };
+        \\const count = 3;
+        \\var slots: [count]?Item =
+    ;
+    const tail =
+        \\;
+        \\fn get(i: usize) ?*const Item {
+        \\    if (slots[i]) |*p| return p;
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    if (get(1) != null) return 1;
+        \\    slots[1] = .{ .n = 17 };
+        \\    const p = get(1).?;
+        \\    slots[1] = .{ .n = 42 };
+        \\    if (p.n != 42 or get(0) != null or get(2) != null) return 2;
+        \\    slots[1] = null;
+        \\    if (get(1) != null) return 3;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " @as([count]?Item, @splat(null))" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ " @splat(null)" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " @as([2]?Item, @splat(null))" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " @as([3]?Other, @splat(null))" ++ tail, "start"));
+}
+
 test "global arrays of constant record pointers follow target edits and check identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

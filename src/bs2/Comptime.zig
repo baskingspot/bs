@@ -699,7 +699,7 @@ pub const RecordOutput = struct {
             if (ty == .slice) {
                 // A canonical empty slice owns no storage. Never freeze an
                 // arbitrary zero-length view's interpreter address as bits.
-                if (graph.record_argument and !sentinel and ty.slice.alignment == null and
+                if ((graph.record_argument or (graph.file_initializer != null and !ty.slice.optional)) and !sentinel and ty.slice.alignment == null and
                     try mem.load(address + base + 8, 8) == 0 and try mem.load(address + base, 8) == Sema.zeroSizeAddress(ty.slice.elem.layout().alignment))
                 {
                     try out.words.append(arena, .scalar(base, .qword, Sema.zeroSizeAddress(ty.slice.elem.layout().alignment)));
