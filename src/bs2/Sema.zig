@@ -16186,6 +16186,18 @@ fn selectScalarArm(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Scal
             return error.Uninitialized;
         }
         const value = blk: {
+            if (walk.container) |ns| if (condition.toIndex()) |root| {
+                if (ns.scope == .file and walk.captures == null and p.tag(root) == .field_call and
+                    p.zir.extraData(Inst.FieldCall, p.data(root).pl_node.payload_index).data.flags.args_len == 0)
+                {
+                    if (s.replaying) return error.UnsupportedExpression;
+                    const name = try fileContainerName(file, ns.owner);
+                    var owner = file.declaration(p.decls.getIndex(name) orelse return error.UnsupportedExpression);
+                    owner.enclosing = .{ .owner = ns.owner, .prefix = owner.symbol, .source = null, .factory = null };
+                    const node = p.data(root).pl_node.src_node.toAbsolute(baseline);
+                    break :blk try evaluatedScalar(try s.evaluateExpression(owner, root, .{ .node = node, .field_baseline = baseline }));
+                }
+            };
             if (walk.factory(file)) |f| if (condition.toIndex()) |root| {
                 if (p.tag(root) == .has_field and f.origin == .file and f.parent == null) {
                     if (s.replaying) return error.UnsupportedExpression;

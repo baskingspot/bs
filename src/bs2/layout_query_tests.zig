@@ -5023,6 +5023,27 @@ test "factory method parameters follow an enum alias through another specializat
     try tests.checkFiles(&s, &files, "start", 17);
 }
 
+test "field types evaluate imported zero argument predicates across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\pub const Mode = struct {
+        \\    pub inline fn enabled() bool { if (!active) return false; return true; }
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Mode = @import("lib.zig").Mode;
+        \\const State = struct { field: if (Mode.enabled()) u64 else u8 };
+        \\export fn start() usize { return @sizeOf(State); }
+        },
+        .{ .path = "lib.zig", .bytes = lib ++ "const active = true;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[1].bytes = lib ++ "const active = false;";
+    try tests.checkFiles(&s, &files, "start", 1);
+}
+
 test "a record field uses a file alias of an options factory enum" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
