@@ -40,7 +40,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try build.graph.locate(arena, try std.process.currentPathAlloc(io, arena));
     var s = Session.init(std.heap.page_allocator);
     defer s.deinit();
-    var out = Writer.Allocating.init(arena);
+    // Growing the module must not strand old buffers among function scratch.
+    var out = Writer.Allocating.init(std.heap.page_allocator);
+    defer out.deinit();
     compileFiles(&s, arena, io, lib, &build, executable, mode, &out.writer) catch |err| {
         if (s.diagnostic) |d| std.debug.print("{s}: {t}: ", .{ d.file, d.reason });
         std.debug.print("{s}: cannot emit LLVM: {t}\n", .{ build.root, err });
@@ -88,23 +90,67 @@ fn singleSource(arena: std.mem.Allocator, root: []const u8, dep: ?[]const u8) !c
     return parseModules(arena, &.{ "build-exe", try arena.print("-Mroot={s}", .{root}) });
 }
 
+fn sourcePath(arena: std.mem.Allocator, lib: ?[]const u8, build: *const cli.Build, path: []const u8) ![]const u8 {
+    const std_path = paths.stdRelative(path);
+    const module, const file = build.graph.source(build.root, path);
+    const base = if (std_path != null) lib orelse return error.UnsupportedImport else std.Io.Dir.path.dirname(module) orelse ".";
+    const relative = std_path orelse file;
+    if (std.mem.findScalar(u8, relative, ':') != null) return error.UnsupportedImport;
+    return std.Io.Dir.path.join(arena, &.{ base, relative });
+}
+
+// Match the native driver's cold import window. A missing library file
+// restarts the current body, which can include a large comptime expansion.
+// Session consumes a prediction only when the body asks for that exact path.
+const ColdImports = struct {
+    batch: Session.Candidates = .{},
+    seen: std.array_hash_map.String(void) = .empty,
+    cursor: usize = 0,
+    skip: usize = 2,
+    remaining: usize = 3 << 20,
+
+    fn fill(c: *ColdImports, s: *Session, arena: std.mem.Allocator, io: std.Io, lib: ?[]const u8, build: *const cli.Build) !void {
+        if (c.skip != 0) {
+            c.skip -= 1;
+            return;
+        }
+        const first = c.seen.count();
+        if (first == c.batch.items.len or c.remaining == 0) return;
+        try s.candidateImports(&c.cursor, &c.seen, arena, c.batch.items.len);
+        const cwd = std.Io.Dir.cwd();
+        for (c.seen.keys()[first..]) |name| {
+            const filename = sourcePath(arena, lib, build, name) catch continue;
+            const stat = cwd.statFile(io, filename, .{ .follow_symlinks = false }) catch continue;
+            if (stat.kind != .file or stat.size >= @min(c.remaining, 128 << 10)) continue;
+            const n: usize = @intCast(stat.size);
+            c.remaining -= n + 1;
+            const buf = try arena.alloc(u8, n + 1);
+            const bytes = cwd.readFile(io, filename, buf) catch continue;
+            if (bytes.len != n) continue;
+            buf[n] = 0;
+            c.batch.items[c.batch.len] = .{ .path = name, .input = .{ .bytes = buf[0..n :0] } };
+            c.batch.len += 1;
+        }
+        s.candidates = &c.batch;
+    }
+};
+
 fn compileFiles(s: *Session, arena: std.mem.Allocator, io: std.Io, lib: ?[]const u8, build: *const cli.Build, executable: bool, mode: reduction.Mode, w: *Writer) !void {
     const root = std.Io.Dir.path.basename(build.root);
     var next: ?[]const u8 = if (executable) try s.requestMain(root) else try s.request(root, null);
     s.setModules(build.graph.modules);
+    // Enable cold prefix tracking without reusing any native code.
+    if (executable) s.restoreDeclarations("");
+    var cold: ColdImports = .{};
+    defer s.candidates = null;
     var files: usize = 0;
     while (next) |path| {
-        // Session resolves relative paths within the package. A colon
-        // denotes a different module namespace, never a local file.
-        const std_path = paths.stdRelative(path);
-        const module, const file = build.graph.source(build.root, path);
-        const base = if (std_path != null) lib orelse return error.UnsupportedImport else std.Io.Dir.path.dirname(module) orelse ".";
-        const relative = std_path orelse file;
-        if (std.mem.findScalar(u8, relative, ':') != null) return error.UnsupportedImport;
-        if (files == 4096) return error.TooManyFiles;
+        if (files + cold.batch.consumed == 4096) return error.TooManyFiles;
         files += 1;
-        const filename = try std.Io.Dir.path.join(arena, &.{ base, relative });
+        const filename = try sourcePath(arena, lib, build, path);
         const source = try std.Io.Dir.cwd().readFileAllocOptions(io, filename, arena, .limited(16 * 1024 * 1024), .of(u8), 0);
+        if (executable and s.wantsCandidates()) try cold.fill(s, arena, io, lib, build);
+        if (files + cold.batch.len > 4096) s.candidates = null;
         next = try s.supply(source);
     }
     try emit(s, arena, mode, w);
@@ -339,31 +385,54 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
 
 const Helpers = struct { prefixes: Prefix = .{}, copy: bool = false };
 
+// Each transfer has one target, so its source block can hold the link
+// to the next predecessor. Prepend in reverse to keep block order.
+const PhiEdges = struct {
+    first: usize,
+    next: usize,
+
+    fn build(arena: std.mem.Allocator, f: ir.Function) ![]const PhiEdges {
+        const edges = try arena.alloc(PhiEdges, f.blocks.len);
+        @memset(edges, .{ .first = edges.len, .next = edges.len });
+        var i = edges.len;
+        while (i != 0) {
+            i -= 1;
+            const target = switch (f.blocks[i].exit) {
+                .enter, .repeat => |edge| edge.target,
+                .jump => |edge| edge.target,
+                else => continue,
+            };
+            edges[i].next = edges[target].first;
+            edges[target].first = i;
+        }
+        return edges;
+    }
+};
+
 // Edges carrying values have a stable exit label, even when a checked
 // operation splits the block. Phi operands name that exit as predecessor.
-fn phi(f: ir.Function, w: *Writer, block: usize, slot: usize, loop: bool) !void {
-    var count: usize = 0;
-    for (f.blocks, 0..) |pred, index| {
+fn phi(f: ir.Function, w: *Writer, edges: []const PhiEdges, block: usize, slot: usize, loop: bool) !void {
+    const first = edges[block].first;
+    if (first == edges.len) return error.UnsupportedPhi;
+    var index = first;
+    while (index != edges.len) : (index = edges[index].next) {
+        const pred = f.blocks[index];
         const ref = switch (pred.exit) {
             .enter, .repeat => |edge| blk: {
-                if (edge.target != block) continue;
                 if (!loop or slot >= edge.len) return error.UnsupportedPhi;
                 break :blk f.arguments[edge.start + slot];
             },
             .jump => |edge| blk: {
-                if (edge.target != block) continue;
                 if (loop or slot >= edge.len) return error.UnsupportedPhi;
                 break :blk if (edge.len == 1) edge.value else f.arguments[edge.value + slot];
             },
-            else => continue,
+            else => unreachable,
         };
-        if (count != 0) try w.writeAll(", ");
+        if (index != first) try w.writeAll(", ");
         if (pred.exit == .jump and needsExtension(f, index)) {
             try w.print("[ %extended{0d}, %exit{0d} ]", .{index});
         } else try w.print("[ %v{d}, %exit{d} ]", .{ ref, index });
-        count += 1;
     }
-    if (count == 0) return error.UnsupportedPhi;
     try w.writeByte('\n');
 }
 
@@ -852,6 +921,8 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
         .jump => |edge| incoming[edge.target] +|= 1,
         else => {},
     };
+    const edges = try PhiEdges.build(arena, f);
+    defer arena.free(edges);
     var start: usize = 0;
     var site: usize = 0;
     var guarded_address: ?usize = null;
@@ -891,7 +962,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         try w.print("[ %skip{0d}, %fast{0d} ], ", .{b});
                         fast_edge = false;
                     }
-                    try phi(f, w, b, i - start, v.kind == .loop_param);
+                    try phi(f, w, edges, b, i - start, v.kind == .loop_param);
                 },
                 .alloc => {
                     try w.print("  %v{0d} = ptrtoint ptr %p{0d} to i64\n", .{i});
@@ -1216,6 +1287,32 @@ test "additional exports must all lower, even when uncalled" {
     try compile(a, one ++ "export fn flip(n:u64) u64 {return @bitReverse(n);}", .proved, &out.writer);
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "call i64 @llvm.bitreverse.i64"));
     try std.testing.expectError(error.UnresolvedCall, compile(a, "extern fn missing(n:usize) usize; export fn f(n:usize) usize {return missing(n);}", .proved, &out.writer));
+}
+
+test "each loop phi includes entry, continue and fallthrough" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var out = Writer.Allocating.init(a);
+    try compile(a,
+        \\export fn count(n: u32) u32 {
+        \\    var i: u32 = 0;
+        \\    var total: u32 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        if (i == 2) { total = 0; continue; }
+        \\        total += i;
+        \\    }
+        \\    return total;
+        \\}
+    , .checked, &out.writer);
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, " = phi i32 ") == null) continue;
+        try std.testing.expectEqual(3, std.mem.count(u8, line, "%exit"));
+        count += 1;
+    }
+    try std.testing.expectEqual(2, count);
 }
 
 test "only the innermost small guard forces early inlining" {
