@@ -11814,6 +11814,30 @@ test "mutual recursion passes a union snapshot and returns a fallible tagged uni
     , "start", 42);
 }
 
+test "a switch initializer can return an error before the value join" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inc(p: *u8) void { p.* += 1; }
+        \\const Tag = enum { a, b, c };
+        \\fn pick(t: Tag) error{Bad}!u8 {
+        \\    var x: u8 = 19;
+        \\    const v = switch (t) {
+        \\        .a => blk: { inc(&x); break :blk x; },
+        \\        .b => @as(u8, 22),
+        \\        else => return error.Bad,
+        \\    };
+        \\    return v;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pick(.a) catch return 1;
+        \\    const b = pick(.b) catch return 2;
+        \\    _ = pick(.c) catch return a + b;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "a recursive method propagates errors across a by-value union call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

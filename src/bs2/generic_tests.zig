@@ -261,6 +261,41 @@ test "a nested factory record holds a mutable slice of imported member records" 
     }, "start", 42);
 }
 
+test "an imported factory exposes a captured union tag through a member alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "types.zig", .bytes =
+        \\pub const P = union(enum) { a, b };
+        \\pub fn Opt(comptime spec: P) type {
+        \\    return extern struct { pub const inner_spec = spec; value: u8 };
+        \\}
+        },
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\fn get(comptime T: type) types.P { return T.inner_spec; }
+        \\export fn start() u8 { return switch (get(types.Opt(.b))) { .a => 1, .b => 43 }; }
+        },
+    }, "start", 43);
+}
+
+test "a generic function returns an imported callback alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "types.zig", .bytes = "pub const Op = *const fn () u8;" },
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\const Kind = enum(u8) { a = 40, b = 3 };
+        \\fn make(comptime n: Kind) types.Op { return struct { fn f() u8 { return @intFromEnum(n); } }.f; }
+        \\const Row = struct { f: *const fn () u8 };
+        \\fn row(f: *const fn () u8) Row { return .{ .f = f }; }
+        \\const rows: []const Row = &.{row(make(.a)), row(make(.b))};
+        \\export fn start() u8 { var sum: u8 = 0; for (rows) |r| sum += r.f(); return sum; }
+        },
+    }, "start", 43);
+}
+
 test "a generic function returns a file callback alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -7444,6 +7479,41 @@ test "extended float fields survive assignment and a record return" {
         \\    }
         \\    return 42;
         \\}
+    , "start", 42);
+}
+
+test "a comptime loop concatenates typed tuple slices in field order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b, c, d };
+        \\export fn start() u8 {
+        \\    const result = comptime blk: {
+        \\        const KV = struct { []const u8, Kind };
+        \\        var keys: []const KV = &.{};
+        \\        for (@typeInfo(Kind).@"enum".field_names) |k| keys = keys ++ &[_]KV{.{ k, @field(Kind, k) }};
+        \\        break :blk keys[3].@"1" == .d and keys[0].@"1" == .a;
+        \\    };
+        \\    return if (result) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "a typed file receiver resolves a factory alias through its block initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        inline fn init(comptime n: T) Self { comptime { const self = Self{ .value = n }; return self; } }
+        \\        fn get(self: Self) T { return self.value; }
+        \\    };
+        \\}
+        \\const B = Box(u8);
+        \\const box: B = blk: { const n = 41; break :blk .init(n + 1); };
+        \\export fn start() u8 { return box.get(); }
     , "start", 42);
 }
 
@@ -28595,6 +28665,36 @@ test "a nested comptime assertion observes the current type factory counter" {
         \\    return u8;
         \\}
         \\export fn start() u8 { const T = Make(3); return @as(T, 42); }
+    , "start", 42);
+}
+
+test "runtime generic calls can return a selected table of sentinel slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn path(comptime T: type, v: T) []const [:0]const u8 {
+        \\    return if (v == 0) &.{"x"} else &.{"a", "*"};
+        \\}
+        \\noinline fn read(x: u8) u8 { const p = path(u8, x); return p[p.len-1][0]; }
+        \\export fn start() u8 { return read(1); }
+    , "start", 42);
+}
+
+test "a concatenated comptime string table owns its descriptors and sentinels" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn path(comptime prev: []const [:0]const u8, v: u8) []const [:0]const u8 {
+        \\    const result = prev ++ [_][:0]const u8{"bc"};
+        \\    if (v == 0) return prev;
+        \\    return result;
+        \\}
+        \\noinline fn read(x: u8) u8 {
+        \\    const p = path(&.{"a"}, x);
+        \\    if (p[0][0] != 'a') return 1;
+        \\    return if (p.len == 1) 20 else if (p[1][1] == 'c' and p[1][2] == 0) 22 else 0;
+        \\}
+        \\export fn start() u8 { return read(0) + read(1); }
     , "start", 42);
 }
 

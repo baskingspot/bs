@@ -45,6 +45,7 @@ pub const Graph = struct {
     limit: usize = initial_limit,
     wrappers: usize = 0,
     initializer: bool = false,
+    outer_array: bool = false,
 };
 
 pub const Budget = struct {
@@ -76,13 +77,17 @@ pub const Budget = struct {
 
     /// A top-level aggregate or a named record freezes its storage and releases
     /// its graph. A comptime call can request many such records. Charge each
-    /// once, but don't grant another pool inside an initializer.
+    /// once. Direct array dependencies of a top-level array also freeze
+    /// independently. Deeper initializers must share that dependency's pool.
     pub fn beginInitializer(b: *Budget, kind: enum { array, anonymous_block, named_record }, depth: usize) !Initializer {
-        const own_graph = !b.graph.initializer and (depth == 0 or kind == .named_record);
+        const own_graph = if (b.graph.initializer)
+            b.graph.outer_array and depth == 1 and kind == .array
+        else
+            depth == 0 or kind == .named_record;
         if (own_graph) try b.chargeLowering();
         const branches = b.beginDeclaration(default_quota);
         const saved: Initializer = .{ .branches = branches, .graph = if (own_graph) b.graph else null };
-        if (own_graph) b.graph = .{ .initializer = true };
+        if (own_graph) b.graph = .{ .initializer = true, .outer_array = depth == 0 and kind == .array };
         return saved;
     }
 
@@ -99,6 +104,24 @@ pub const Budget = struct {
         const saved = b.graph;
         b.graph = .{ .initializer = true };
         return saved;
+    }
+
+    /// An isolated signature discards its expression graphs. Reserve one
+    /// parent slot only if available: a pure projection needs no lowering.
+    pub fn beginSignature(b: *Budget) ?Graph {
+        if (b.graph.initializer) return null;
+        if (b.graph.remaining == 0) b.extendLowering();
+        if (b.graph.remaining == 0) return null;
+        const saved = b.graph;
+        b.graph = .{ .initializer = true };
+        return saved;
+    }
+
+    pub fn endSignature(b: *Budget, saved: ?Graph) void {
+        const outer = saved orelse return;
+        const used = b.graph.remaining != b.graph.limit or b.graph.wrappers != 0;
+        b.graph = outer;
+        if (used) b.graph.remaining -= 1;
     }
 
     pub const max_lowerings = 8192;
@@ -220,6 +243,22 @@ test "array unwind keeps the failing quota and releases only a top-level graph" 
     }
 }
 
+test "direct array dependencies release sibling graphs but deeper dependencies share the limit" {
+    var b: Budget = .{};
+    const outer = try b.beginInitializer(.array, 0);
+    b.graph.remaining = 2;
+    for (0..2) |_| {
+        const child = try b.beginInitializer(.array, 1);
+        for (0..initial_limit) |_| try b.chargeLowering();
+        const nested = try b.beginInitializer(.array, 2);
+        try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+        b.endInitializer(nested, .failure);
+        b.endInitializer(child, .failure);
+    }
+    try std.testing.expectError(error.BudgetExceeded, b.beginInitializer(.array, 1));
+    b.endInitializer(outer, .failure);
+}
+
 test "named records release sibling graphs without replenishing nested initializers" {
     var b: Budget = .{};
     b.branches.raise(1026);
@@ -232,6 +271,21 @@ test "named records release sibling graphs without replenishing nested initializ
         b.endInitializer(outer, .failure);
     }
     for (0..1024) |_| try b.chargeLowering();
+    try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+}
+
+test "only signatures that lower expressions consume a slot" {
+    var b: Budget = .{};
+    b.graph.remaining = 1;
+    const empty = b.beginSignature();
+    b.endSignature(empty);
+    try std.testing.expectEqual(1, b.graph.remaining);
+    const outer = b.beginSignature();
+    try std.testing.expect(b.beginSignature() == null);
+    try b.chargeLowering();
+    try b.chargeLowering();
+    b.endSignature(outer);
+    try std.testing.expect(b.beginSignature() == null);
     try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
 }
 

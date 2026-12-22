@@ -7626,6 +7626,29 @@ test "runtime inline bodies release explicit comptime graphs without refunding b
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "unrolled calls retain computed widths without retaining their signature graphs" {
+    const source =
+        \\const A = struct { n: u8 };
+        \\fn width(n: u8) u8 { return n + 1; }
+        \\fn Make(comptime n: u8) type {
+        \\    const bits = width(n);
+        \\    const T = @Int(.unsigned, bits);
+        \\    return T;
+        \\}
+        \\fn read(a: anytype) Make(7) { return a.n; }
+        \\export fn start() u8 {
+        \\    const x: u8 = 14;
+        \\    var out: u8 = 0;
+        \\    inline for (0..3) |_| out +%= read(A{ .n = x });
+        \\    return out;
+        \\}
+    ;
+    try checkLowerings(source, 3, 9);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "unrolled runtime calls keep each folded result and release its graph" {
     const source =
         \\fn leaf() u8 { return 7; }

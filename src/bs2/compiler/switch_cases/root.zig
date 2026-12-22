@@ -1440,7 +1440,7 @@ const Reader = struct {
             };
             // Lower the whole scope on the selected edge so that a binding's
             // initializer or a statement call runs before the break operand.
-            if (r.mode == .inferred or r.mode == .return_expression or r.mode == .return_void) {
+            if (r.mode == .expression or r.mode == .inferred or r.mode == .return_expression or r.mode == .return_void) {
                 // A terminal switch or if can bypass the implicit void break.
                 // AstGen may coerce that break to the function's return type.
                 var value = try reader.result(nested, .@"break");
@@ -1460,7 +1460,7 @@ const Reader = struct {
         }
         if (!forwarding) if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
         if (r.mode == .expression or r.mode == .inferred) {
-            if (directExit(r.zir, body, .ret_node)) |ret| {
+            if (directExit(r.zir, body, .ret_node) orelse directExit(r.zir, body, .ret_err_value)) |ret| {
                 var arm_value: Arm = .init(body, ret.toRef(), index);
                 arm_value.terminal_statements = true;
                 return arm_value;

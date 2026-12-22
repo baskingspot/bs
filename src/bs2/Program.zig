@@ -11185,6 +11185,12 @@ pub const Signature = struct {
                     break :blk try sig.scalarSlice(child, elem.scalar);
                 }
                 if (child.parameter == null and child.sentinel == null) {
+                    if (child.elem.toIndex() == null) if (try pointer.decode(&p.zir, child.elem)) |inner| {
+                        if (inner.passing.isSlice()) break :blk .{
+                            .elem = try Element.sliceType(inner),
+                            .passing = .forSlice(!child.writable, false),
+                        };
+                    };
                     if (child.elem.toIndex()) |i| if (p.tag(i) == .ptr_type) {
                         if (p.data(i).ptr_type.size == .slice) break :blk .{
                             .elem = try sig.sliceChild(p, decl, spec.params.len, (try pointer.decode(&p.zir, child.elem)).?, resolver),
