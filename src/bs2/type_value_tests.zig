@@ -18628,6 +18628,67 @@ test "destructuring a labeled block projects its array after the loop" {
     , "start", 42);
 }
 
+test "defaultValue distinguishes empty record slices from missing defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\const S = struct { rows: []const Row = &.{}, required: []const Row };
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(S).@"struct";
+        \\    if (info.field_attrs[1].defaultValue(info.field_types[1]) != null) return 1;
+        \\    const rows = info.field_attrs[0].defaultValue(info.field_types[0]) orelse return 2;
+        \\    return if (rows.len == 0) 42 else 3;
+        \\}
+    , "start", 42);
+}
+
+test "a reflected empty initializer applies the nested record's defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct {
+        \\    path: Path = .{},
+        \\    const Path = struct { rows: []const []const u8 = &.{}, n: u8 = 42 };
+        \\};
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(S).@"struct";
+        \\    const path: *const info.field_types[0] = @ptrCast(@alignCast(info.field_attrs[0].default_value_ptr.?));
+        \\    const value = info.field_attrs[0].defaultValue(info.field_types[0]) orelse return 2;
+        \\    if (value.n != 42 or path.*.rows.len != 0) return 1;
+        \\    return path.*.n;
+        \\}
+    , "start", 42);
+}
+
+test "a reflected record child accepts its absent sentinel as a comptime optional" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\const Row = struct { n: u8 };
+        \\fn check(comptime T: type, comptime v: ?T) u8 { return if (v == null) 42 else 1; }
+        \\export fn start() u8 {
+        \\    const ptr = @typeInfo([]const Row).pointer;
+        \\    return check(ptr.child, ptr.sentinel());
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "an aligned slice type retains a reflected record parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\fn Slice(comptime T: type) type { return []align(@alignOf(T)) T; }
+        \\export fn start() u8 {
+        \\    const ptr = @typeInfo([]const Row).pointer;
+        \\    const S = Slice(ptr.child);
+        \\    return if (@typeInfo(S).pointer.child == Row) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
 test "reflected slice defaults distinguish a null optional from an empty record slice" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -24204,6 +24204,24 @@ test "by-value parameter addresses are stable private copies" {
     , "start", 42);
 }
 
+test "the address of a reflected record slice field points to the descriptor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\const S = struct { x: []const Row };
+        \\fn get(out: anytype) u8 {
+        \\    if (@TypeOf(out.*) != []const Row) return 3;
+        \\    return out.*[0].n;
+        \\}
+        \\fn read(out: *S) u8 { return get(&@field(out, "x")); }
+        \\export fn start() u8 {
+        \\    var s = S{ .x = &.{.{ .n = 42 }} };
+        \\    return read(&s);
+        \\}
+    , "start", 42);
+}
+
 test "calls can return caller pointers and read-only parameter addresses" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

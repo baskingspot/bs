@@ -2122,7 +2122,7 @@ const Local = union(enum) {
     empty_struct_attrs,
     default_ptr: TupleField,
     comptime_default_payload: TupleField,
-    slice_default_payload: union(enum) { absent: pointer.Reflection, empty: pointer.Reflection },
+    aggregate_default_payload: union(enum) { absent: pointer.Reflection, empty: pointer.Reflection, record: *const Program.Record },
     record_fields: struct { owner: Program.StructFields.Declaration, record: ?*const Program.Record, attrs: bool },
     record_attrs: RecordAttributes,
     optional_literal_string: ?[]const u8,
@@ -37329,12 +37329,12 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (ptr.dest != cast.dest_type) return error.UnsupportedExpression;
                 const source = try ptr.unwrapContext(s, try ptr.operand(s, depth));
                 if (ptr.flags.addrspace_cast and source != .optional_single) return error.UnsupportedExpression;
-                if (source == .comptime_default_payload or source == .slice_default_payload) {
+                if (source == .comptime_default_payload or source == .aggregate_default_payload) {
                     const dest = try types.singlePointer(ptr.dest, depth) orelse return error.TypeMismatch;
                     if (dest.writable or dest.is_volatile or dest.allow_zero or (dest.alignment orelse .@"1") != .@"1") return error.TypeMismatch;
-                    if (source == .slice_default_payload) {
+                    if (source == .aggregate_default_payload) {
                         if (!ptr.flags.align_cast and dest.alignment == null) return error.TypeMismatch;
-                        return s.sliceDefaultPointer(source.slice_default_payload, try s.typeBinding(dest.child));
+                        return s.aggregateDefaultPointer(source.aggregate_default_payload, try s.typeBinding(dest.child));
                     }
                     if (!ptr.flags.align_cast and dest.alignment == null) {
                         if (source.comptime_default_payload.ty.scalar() catch null) |scalar|
@@ -46155,8 +46155,8 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
     const ref = try p.typeOperand(operand);
     if (try s.reflectedPointerChild(ref)) |child| return child;
     if (s.locals.get(ref)) |local| {
-        if (local == .record_type) return aggregateChild(.{ .record = local.record_type.record });
-        if (s.nominalIdentity(local)) |ty| if (ty.isTaggedUnion())
+        if (recordIdentity(local)) |record| return aggregateChild(.{ .record = record });
+        if (s.nominalIdentity(local)) |ty| if (ty.isTaggedUnion() or ty.structDeclaration() != null)
             return .{ .tuple_record = .{ .file = ty.file.path, .inst = ty.index, .layout = null } };
     }
     if (ref.toIndex()) |i| if (p.tag(i) == .optional_type)
@@ -55193,16 +55193,16 @@ fn writeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, seq: Sequence) !void {
 }
 
 fn writeEmptySliceField(s: *Sema, ptr: ir.Ref, offset: u32, slice: @FieldType(Program.Record.FieldType, "slice")) !void {
-    try s.writeSliceField(ptr, offset, try s.emptySlice(slice.elem, slice.alignment));
+    try s.writeSliceField(ptr, offset, try s.emptySliceValue(.{
+        .elem = slice.elem,
+        .passing = .forSlice(!slice.writable, false),
+        .alignment = slice.alignment,
+    }));
 }
 
-fn emptySlice(s: *Sema, elem: Program.Element, alignment: ?std.mem.Alignment) !Sequence {
-    return .{
-        .elem = elem,
-        .array = false,
-        .ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(alignmentBytes(elem, alignment)) }),
-        .len = try s.coerce(.{ .literal = 0 }, usize_type),
-    };
+fn emptySliceValue(s: *Sema, view: Program.Result.Slice) !Sequence {
+    const addr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(alignmentBytes(view.elem, view.alignment)) });
+    return .sliceValue(view, .none, addr, try s.coerce(.{ .literal = 0 }, usize_type));
 }
 
 fn callbackDefault(s: *Sema, layout: u32, field: Program.Record.Field) !Binding {
@@ -57590,7 +57590,7 @@ fn stringDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []c
 
 fn arraySliceDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index, dest: Program.Result.Slice) !Sequence {
     const p = &file.program;
-    if (dest.passing == .slice and try p.emptyReference(body)) return s.emptySlice(dest.elem, dest.alignment);
+    if (dest.sentinel() == null and try p.emptyReference(body)) return s.emptySliceValue(dest);
     const ref = try p.result(body);
     if (p.directAddressBody(body, ref)) {
         const seq = try s.namedArrayDefault(file, owner, ref);
@@ -59414,7 +59414,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         if (!member.fixed and (member.ty == .optional or member.ty == .optional_tag)) return s.memberAddress(obj.record, member, base);
         const terminated = member.ty == .sentinel_slice and member.ty.sentinel_slice.end == .zero_byte;
-        if (!member.fixed and (member.ty == .slice or terminated)) return s.memberAddress(obj.record, member, base);
+        if (!member.fixed and (member.ty == .slice or member.ty == .record_slice or terminated)) return s.memberAddress(obj.record, member, base);
         if (!member.fixed and member.ty == .packed_record) {
             const child = try s.packedChild(member.ty.packed_record);
             const natural = (Program.Scalar{ .integer = child.carrier }).layout().alignment;
@@ -97390,14 +97390,25 @@ const ArgumentBinding = struct {
             if (inner != .many_constant) return error.UnsupportedSignature;
             try pointer.checkOptionalMany(inner.many_constant.ty, ptr);
             break :blk .{ .many_payload = inner.many_constant.value };
-        } else if (param.is_comptime and param.optional and param.ty == .parameter and op.value == null and instance[param.ty.parameter] == .record_type) blk: {
-            const ty = instance[param.ty.parameter].record_type.record;
+        } else if (param.is_comptime and param.optional and param.ty == .parameter and op.value == null and
+            (instance[param.ty.parameter] == .record_type or instance[param.ty.parameter] == .inline_struct))
+        blk: {
             if (arg == .null_value) break :blk try named.inlineLocal(index, .null_value);
-            if (s.locals.get(arg)) |value| {
+            const child = instance[param.ty.parameter];
+            const ty = if (child == .record_type) child.record_type.record else try named.runtimeStruct(child.inline_struct);
+            const bound = s.locals.get(arg) orelse if (arg.toIndex()) |inst| switch (p.tag(inst)) {
+                .call, .field_call => try s.bindingValue(arg, depth + 1),
+                else => null,
+            } else null;
+            const record = if (bound) |value| record: {
+                if (value == .optional_record and ty.sameType(value.optional_record.ty) and s.knownInt(.typed(usize_type, value.optional_record.ptr)) == 0)
+                    break :blk try named.inlineLocal(index, .null_value);
                 if (value == .null_value or (value == .optional_present and value.optional_present.* == .record and ty.sameType(value.optional_present.record.ty)))
                     break :blk try named.inlineLocal(index, value);
-            }
-            const record = try s.recordInput(i, arg, .{ .record = ty }, depth + 1);
+                if (s.locals.contains(arg)) break :record try s.recordInput(i, arg, .{ .record = ty }, depth + 1);
+                if (value != .record or value.record.borrow != .none or !ty.sameType(value.record.ty)) return error.TypeMismatch;
+                break :record value.record;
+            } else try s.recordInput(i, arg, .{ .record = ty }, depth + 1);
             if (record.writer != null or record.frozen == null) return error.RuntimeArgument;
             break :blk try named.inlineLocal(index, try s.presentValue(.{ .record = record }));
         } else if (param.is_comptime and param.optional and param.ty == .parameter and op.value == null and instance[param.ty.parameter] == .type_arg) blk: {
@@ -106527,28 +106538,36 @@ fn constantOptionalAddress(s: *Sema, ref: Inst.Ref) !?Local {
     return .{ .default_ptr = .{ .ty = .{ .optional = value.optional.ty }, .fixed = .{ .bits = word.constant } } };
 }
 
-fn defaultRecord(ty: Local) !*const Program.Record {
+fn defaultRecord(s: *Sema, ty: Local) !*const Program.Record {
     if (recordIdentity(ty)) |record| return record;
-    if (ty != .nominal_type or ty.nominal_type.pointer_mutable != null) return error.TypeMismatch;
-    return try ty.nominal_type.file.program.recordType(ty.nominal_type.index) orelse error.UnsupportedSignature;
+    const t = s.nominalIdentity(ty) orelse return error.TypeMismatch;
+    const d = t.structDeclaration() orelse return error.TypeMismatch;
+    var params: NamedParams = .{ .sema = s, .file = d.file, .enclosing = s.caller.enclosing };
+    return params.declaredRecord(d);
+}
+
+fn emptyRecordInitializer(p: *const Program, body: []const Inst.Index) !bool {
+    return body.len == 2 and p.tag(body[0]) == .struct_init_empty_result and try p.result(body) == body[0].toRef();
 }
 
 // A fixed field need not have a runtime address. Recover its value only
 // after the erased pointer has been cast back to the original type.
 // Keep only the type in reflection metadata. The descriptor belongs to the
 // frame that reads the default, which need not be the one that reflected it.
-fn sliceDefaultPointer(s: *Sema, field: @FieldType(Local, "slice_default_payload"), child: Local) !Local {
+fn aggregateDefaultPointer(s: *Sema, field: @FieldType(Local, "aggregate_default_payload"), child: Local) !Local {
     const payload = try s.arena.create(Local);
     switch (field) {
+        .record => |record| {
+            if (!record.sameType(try s.defaultRecord(child))) return error.TypeMismatch;
+            payload.* = try s.recordInit(.{ .record = record }, &.{}, null, 0);
+        },
         .absent => |ptr| {
             if (child != .optional_pointer_type or !try s.sameReflectedPointer(ptr, child.optional_pointer_type)) return error.TypeMismatch;
             payload.* = .{ .optional_slice = try s.nullSlice(try s.reflectedSliceType(ptr), .none) };
         },
         .empty => |ptr| {
             if (child != .reflected_pointer or !try s.sameReflectedPointer(ptr, child.reflected_pointer)) return error.TypeMismatch;
-            const view = try s.reflectedSliceType(ptr);
-            const addr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(alignmentBytes(view.elem, view.alignment)) });
-            payload.* = .{ .sequence = .sliceValue(view, .none, addr, try s.coerce(.{ .literal = 0 }, usize_type)) };
+            payload.* = .{ .sequence = try s.emptySliceValue(try s.reflectedSliceType(ptr)) };
         },
     }
     return .{ .constant_pointer = payload };
@@ -106562,7 +106581,7 @@ fn defaultPointer(s: *Sema, field: TupleField, child: Local) !Local {
         if (t.pointer_mutable != null or t.file != key.file or t.index != key.index) return error.TypeMismatch;
         payload.* = try s.tupleDefault(field);
     } else if (field.ty == .tuple_record) {
-        const record = try defaultRecord(child);
+        const record = try s.defaultRecord(child);
         if (!std.meta.eql(field.ty, Program.TypeValue.tupleRecord(record))) return error.TypeMismatch;
         if (record.kind == .tuple) {
             const fields = try s.parameterFields(record);
@@ -106817,24 +106836,22 @@ const RecordAttributes = struct {
                 const bits = if (body) |initializer| try a.enumDefaultBits(s, e, initializer) else null;
                 return .{ .inline_optional = try s.constantOptionalTag(e, bits) };
             }
-            if (body != null) return error.UnsupportedSignature;
+            if (body) |b| {
+                if (!try emptyRecordInitializer(p, b)) return error.UnsupportedSignature;
+                const record = try s.defaultRecord(expected);
+                return .{ .inline_optional = try s.presentValue(try s.recordInit(.{ .record = record }, &.{}, null, 0)) };
+            }
             if (t.pointer_mutable != null) return .{ .inline_optional = .null_value };
             if (t.isTaggedUnion()) {
                 const u = try s.namedUnion(t.file, t.index);
                 return .{ .inline_optional = .{ .optional_union_slot = try s.unionSlot(u, try s.coerce(.{ .literal = 0 }, usize_type)) } };
             }
             if (t.pointer_mutable == null and isPacked(&t.file.program, t.index.toRef())) return .{ .inline_optional = .null_value };
-            const record = recordIdentity(expected) orelse blk: {
-                const d = t.structDeclaration() orelse return error.UnsupportedSignature;
-                var params: NamedParams = .{ .sema = s, .file = d.file, .enclosing = s.caller.enclosing };
-                break :blk try params.declaredRecord(d);
-            };
+            const record = try s.defaultRecord(expected);
             return .{ .inline_optional = .{ .optional_record = try s.optionalRecordValue(record, .null_value, null) } };
         }
-        if (expected == .reflected_pointer and expected.reflected_pointer.size == .slice and
-            (body == null or expected.reflected_pointer.child == .pointer))
-        {
-            if (binding != .reflected_pointer or !std.meta.eql(expected.reflected_pointer, binding.reflected_pointer)) return error.TypeMismatch;
+        if (expected == .reflected_pointer and expected.reflected_pointer.size == .slice) {
+            if (binding != .reflected_pointer or !try s.sameReflectedPointer(expected.reflected_pointer, binding.reflected_pointer)) return error.TypeMismatch;
             const slice = try s.reflectedSliceType(expected.reflected_pointer);
             const seq = if (body) |b| try s.arraySliceDefault(a.owner.file, a.owner.inst, b, slice) else try s.optionalSliceValue(slice, .null_value, 0);
             return .{ .inline_optional = .{ .optional_slice = seq } };
@@ -108193,7 +108210,8 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             };
             if (ty == .nominal_type or ty == .struct_type) {
                 const owner = &obj.record_attrs.owner.file.program;
-                const record = try defaultRecord(ty);
+                const record = try s.defaultRecord(ty);
+                if (try emptyRecordInitializer(owner, body)) return s.presentValue(.{ .aggregate_default_payload = .{ .record = record } });
                 const initializer = (try owner.result(body)).toIndex() orelse return error.UnsupportedExpression;
                 const fields = if (record.kind == .tuple) try s.tupleFields(owner, record, initializer, null) else (try s.readStruct(owner, initializer)).fields;
                 if (fields.len != record.fields.len) return error.UnsupportedExpression;
@@ -108210,9 +108228,9 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             }
             const owner = &obj.record_attrs.owner.file.program;
             if (ty == .optional_pointer_type and ty.optional_pointer_type.size == .slice and try owner.scalarBody(body) == .null_value)
-                return s.presentValue(.{ .slice_default_payload = .{ .absent = ty.optional_pointer_type } });
+                return s.presentValue(.{ .aggregate_default_payload = .{ .absent = ty.optional_pointer_type } });
             if (ty == .reflected_pointer and ty.reflected_pointer.size == .slice and ty.reflected_pointer.sentinel == null and try owner.emptyReference(body))
-                return s.presentValue(.{ .slice_default_payload = .{ .empty = ty.reflected_pointer } });
+                return s.presentValue(.{ .aggregate_default_payload = .{ .empty = ty.reflected_pointer } });
             if (ty != .type_value) return error.UnsupportedSignature;
             if (ty.type_value == .array and ty.type_value.array.sentinel == null and try obj.record_attrs.owner.file.program.undefinedDefault(body))
                 return .{ .default_ptr = .{ .ty = ty.type_value } };
