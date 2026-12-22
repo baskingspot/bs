@@ -37,12 +37,17 @@ test "switch arms initialize slices of records" {
         \\    const items: []const Item = switch (k) {
         \\        0, 4 => &.{.{ .n = if (k == 0) 12 else 24 }},
         \\        1, 2 => (&[_]Item{.{ .n = 9 }, .{ .n = 30 }})[if (k == 1) 1 else 0..],
+        \\        5, 6 => {
+        \\            const v = k + 27;
+        \\            switch (k) { 5 => return v, else => return 7 }
+        \\        },
         \\        else => &.{.{ .n = 30 }, .{ .n = 9 }},
         \\    };
         \\    return items[0].n;
         \\}
         \\export fn start() u8 {
         \\    if (pick(2) != 9 or pick(3) != 30 or pick(4) != 24) return 1;
+        \\    if (pick(5) != 32 or pick(6) != 7) return 2;
         \\    return pick(0) + pick(1);
         \\}
     , "start", 42);

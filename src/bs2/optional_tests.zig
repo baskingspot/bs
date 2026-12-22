@@ -39,6 +39,7 @@ test "explicit error set wraps a computed optional slice of tagged unions" {
         \\export fn start() u8 {
         \\    if (fetch(true)) |_| return 1 else |e| if (e != error.Bad) return 2;
         \\    const r = fetch(false) catch return 3;
+        \\    if (@TypeOf(r) != Result()) @compileError("wrong slice type");
         \\    return if (r == null) 42 else 4;
         \\}
     , "start", 42);

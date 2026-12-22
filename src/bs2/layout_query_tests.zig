@@ -4860,6 +4860,26 @@ test "record assignment copies an imported factory field without a default" {
     }, "start", 42);
 }
 
+test "a qualified field factory selects storage from an integer argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const A = struct { bits: lib.Static(32), flag: bool };
+        \\const B = struct { bits: lib.Static(96), flag: bool };
+        \\export fn start() usize { return @sizeOf(A) + @sizeOf(B); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Static(comptime size: usize) type {
+        \\    if (size <= @bitSizeOf(usize)) return Small(size) else return Large(size);
+        \\}
+        \\fn Small(comptime size: u16) type { return packed struct { mask: @Int(.unsigned, size) }; }
+        \\fn Large(comptime size: usize) type { return struct { words: [size / 32]u32 }; }
+        },
+    }, "start", 24);
+}
+
 test "a qualified factory alias initializes its nested factory defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -67388,6 +67388,11 @@ const PointerLayout = struct {
             const argument = (try names.setCall(&p.zir, i)).argument;
             const ref = try Program.generic.operand(p.zir, i, argument[argument.len - 1]);
             const tag = if (ref.toIndex()) |idx| p.tag(idx) else null;
+            if (destination) |dest| if (p.integer(ref)) |_| {
+                const record = try directFactoryRecord(s, file, body, i, reached);
+                dest.value = .{ .record = record };
+                return record.layout;
+            } else |_| {};
             // The capture belongs to the enclosing specialization. Only the
             // wrapper's fixed arguments should resolve in the wrapper's file.
             if (output == .nested and argument.len == 2 and Program.generic.captureSlot(p.zir, argument[0]) != null) {
@@ -78466,7 +78471,9 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
                 const target = if (i == block) try switch_cases.statement(dest.arm.index, p.tree, node) else node;
                 var buf: [2]Ast.Node.Index = undefined;
                 const stmts = p.tree.blockStatements(&buf, target) orelse return error.UnsupportedBody;
-                if (i == block) break :val try s.valueBody(i, stmts, body, result, depth) orelse return error.UnsupportedBody;
+                // A nested switch can return from every prong. That edge
+                // contributes neither a value nor locals to the outer join.
+                if (i == block) break :val try s.valueBody(i, stmts, body, result, depth) orelse break :blk true;
                 break :val try s.valueBlock(i, stmts, result, depth) orelse return error.UnsupportedBody;
             } else val: {
                 if (dest.arm.result.toIndex()) |i| if (p.tag(i) == .block) {
@@ -85075,7 +85082,7 @@ const PointerPeer = struct {
             const leaf = addr.child orelse return error.UnsupportedSignature;
             if (leaf != .integer) return error.UnsupportedSignature;
             break :blk .{ .optional_many = try .fromPassing(leaf.integer, addr.passing, null) };
-        } else if (peer.elem == .slice or (peer.elem == .record and peer.facts.size() == .slice)) blk: {
+        } else if (peer.elem == .slice or ((peer.elem == .record or peer.elem == .union_storage) and peer.facts.size() == .slice)) blk: {
             if (peer.facts.len != null) return error.UnsupportedSignature;
             break :blk try aggregateChild(peer.elem);
         } else if (peer.elem == .packed_record) blk: {
