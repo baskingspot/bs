@@ -1050,6 +1050,23 @@ pub fn capturedExit(tree: Ast, zir: Zir, baseline: Node, label: Inst.Index, stat
     return false;
 }
 
+/// Whether a guarded break precedes a statement that can return, as in
+/// `if (done) break :blk false; try step(); break :blk true;`.
+pub fn guardedReturn(tree: Ast, statements: []const Node) bool {
+    if (statements.len < 3 or tree.nodeTag(statements[statements.len - 1]) != .@"break") return false;
+    for (statements[0 .. statements.len - 2], 1..) |stmt, next| {
+        if (!guardedExit(tree, stmt)) continue;
+        const action = singleAction(tree, tree.ifSimple(stmt).ast.then_expr) orelse continue;
+        if (tree.nodeTag(action) != .@"break") continue;
+        for (tree.firstToken(statements[next])..tree.firstToken(statements[statements.len - 1])) |token| switch (tree.tokenTag(@intCast(token))) {
+            .keyword_try, .keyword_return => return true,
+            else => {},
+        };
+        return false;
+    }
+    return false;
+}
+
 /// Whether a block ends in an `if` chain where every arm leaves the block and
 /// some arm can return before its final break.
 pub fn exitChain(tree: Ast, statements: []const Node) bool {

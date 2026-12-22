@@ -9,6 +9,724 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a declared union constant is a record field default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\const Seg = struct { n: u32, ty: z.Val = .funcref, k: z.Val = .i32 };
+        \\export fn start() u8 {
+        \\    const a: Seg = .{ .n = 21 };
+        \\    var s = [_]Seg{ a, .{ .n = 21, .ty = .i32 } };
+        \\    s[0].n += 0;
+        \\    if (s[1].ty != .i32 or s[0].k != .i32) return 3;
+        \\    const r = switch (s[0].ty) {
+        \\        .ref => |r| r,
+        \\        .i32 => return 2,
+        \\    };
+        \\    if (!r.nullable or r.heap.abstract != .func) return 1;
+        \\    return @intCast(s[0].n + s[1].n);
+        \\}
+        },
+        .{ .path = "z.zig", .bytes =
+        \\pub const Heap = enum(u8) { func, ext };
+        \\pub const Ref = struct {
+        \\    nullable: bool,
+        \\    heap: union(enum) { abstract: Heap, concrete: u32 },
+        \\    pub const funcref: Ref = .{ .nullable = true, .heap = .{ .abstract = .func } };
+        \\    pub fn abs(h: Heap, nullable: bool) Ref {
+        \\        return .{ .nullable = nullable, .heap = .{ .abstract = h } };
+        \\    }
+        \\};
+        \\pub const Val = union(enum) {
+        \\    i32,
+        \\    ref: Ref,
+        \\    pub const funcref: Val = .{ .ref = Ref.abs(.func, true) };
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "a constant tagged union with a record payload initializes a field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\const Val = z.Val;
+        \\const NN: Val = .{ .ref = z.Ref.abs(.func, false) };
+        \\const Seg = struct { n: u32, off: []const u8 = &.{}, ty: Val = .funcref };
+        \\fn fill(s: []Seg) void {
+        \\    for (s) |*e| e.* = .{ .n = 21, .ty = NN };
+        \\}
+        \\export fn start() u8 {
+        \\    var s: [2]Seg = undefined;
+        \\    fill(&s);
+        \\    const r = s[1].ty.ref;
+        \\    if (r.nullable or r.heap.abstract != .func) return 1;
+        \\    return @intCast(s[0].n + s[1].n);
+        \\}
+        },
+        .{ .path = "z.zig", .bytes =
+        \\pub const Heap = enum(u8) { func, ext };
+        \\pub const Ref = struct {
+        \\    nullable: bool,
+        \\    heap: union(enum) { abstract: Heap, concrete: u32 },
+        \\    pub const funcref: Ref = .{ .nullable = true, .heap = .{ .abstract = .func } };
+        \\    pub fn abs(h: Heap, nullable: bool) Ref {
+        \\        return .{ .nullable = nullable, .heap = .{ .abstract = h } };
+        \\    }
+        \\};
+        \\pub const Val = union(enum) {
+        \\    i32,
+        \\    ref: Ref,
+        \\    pub const funcref: Val = .{ .ref = Ref.abs(.func, true) };
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "a record points to a list of optional records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const t = @import("t.zig");
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        len: usize,
+        \\        fn append(l: *@This(), v: T) void {
+        \\            l.items[l.len] = v;
+        \\            l.len += 1;
+        \\        }
+        \\    };
+        \\}
+        \\const Acc = struct { n: u32, items: *List(?t.D) };
+        \\fn put(acc: Acc, v: ?t.D) void {
+        \\    acc.items.append(v);
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]?t.D{ null, null, null };
+        \\    var items: List(?t.D) = .{ .items = &buf, .len = 0 };
+        \\    const acc: Acc = .{ .n = 34, .items = &items };
+        \\    put(acc, .{ .a = 6 });
+        \\    put(acc, null);
+        \\    if (items.items[1] != null) return 1;
+        \\    const d = items.items[0] orelse return 2;
+        \\    return @intCast(acc.n + d.a + items.len);
+        \\}
+        },
+        .{ .path = "t.zig", .bytes =
+        \\pub const D = struct { a: u32, b: []const u8 = &.{} };
+        },
+    }, "start", 42);
+}
+
+test "a record stores mutable slices of 128-bit integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const s = @import("s.zig");
+        \\export fn start() u8 {
+        \\    var a = [_]u128{ (5 << 100) | 4, 30 };
+        \\    var m: s.M = .{ .n = 1, .m = &a };
+        \\    m.m[1] += m.n;
+        \\    const p = &m;
+        \\    p.m[1] += 11;
+        \\    if (p.m[0] >> 100 != 5) return 1;
+        \\    return @intCast(a[1]);
+        \\}
+        },
+        .{ .path = "s.zig", .bytes =
+        \\pub const In = struct { n: u32, globals: []const u128 = &.{} };
+        \\pub const B = struct { n: u32, b: []const []const u8 };
+        \\pub const M = struct { n: u32, m: []u128 };
+        },
+    }, "start", 42);
+}
+
+test "slices of 128-bit integers cross calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn mk(g: []i128, n: usize) []i128 {
+        \\    return g[0..n];
+        \\}
+        \\fn opt(g: []i128, n: usize) ?[]i128 {
+        \\    return if (n > g.len) null else g[0..n];
+        \\}
+        \\fn many(g: []const u128) u128 {
+        \\    return g[1];
+        \\}
+        \\export fn start() u8 {
+        \\    var g = [_]i128{ -1, 7, 36 };
+        \\    const s = mk(&g, 3);
+        \\    s[0] *= -1;
+        \\    if (opt(&g, 4) != null) return 1;
+        \\    const o = opt(&g, 2) orelse return 2;
+        \\    var u = [_]u128{ 0, 5 };
+        \\    o[1] = @intCast(many(&u));
+        \\    return @intCast(s[2] + s[0] + g[1]);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "an optional slice of rows survives record copies" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const S = struct { n: u32, c: ?[]const [2]u8 = null };
+        \\fn get(s: *const S) u8 {
+        \\    return if (s.c) |c| c[c.len - 1][1] else 0;
+        \\}
+        \\fn cnt(s: S) usize {
+        \\    return (s.c orelse return 1).len;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_][2]u8{ .{ 1, 2 }, .{ 3, 37 } };
+        \\    var s: S = .{ .n = 1 };
+        \\    if (get(&s) != 0 or cnt(s) != 1) return 1;
+        \\    const p = &s;
+        \\    p.c = &a;
+        \\    a[1][1] += 1;
+        \\    if (cnt(s) != 2) return 2;
+        \\    const t = get(&s);
+        \\    var all = [_]S{ s, .{ .n = 5 } };
+        \\    all[1].c = all[0].c;
+        \\    var k: u8 = 0;
+        \\    for (all) |x| {
+        \\        const c = x.c orelse continue;
+        \\        k += @intCast(c.len);
+        \\    }
+        \\    p.c = null;
+        \\    return t + k + get(&s);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a captured element type gives a factory method its slice layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const h = @import("h.zig");
+        \\var store: [32]u8 align(8) = undefined;
+        \\fn pool(comptime T: type, mem: []align(8) u8, n: usize) []T {
+        \\    const p: [*]T = @ptrCast(@alignCast(mem.ptr));
+        \\    return p[0..n];
+        \\}
+        \\fn Ops(comptime E: type, comptime V: type) type {
+        \\    return struct {
+        \\        fn new(out: ?*V, size: usize, src: ?[*]const ?*E) void {
+        \\            const o = out orelse return;
+        \\            if (size == 0 or src == null) {
+        \\                o.* = .{ .size = 0, .data = null };
+        \\                return;
+        \\            }
+        \\            const buf = pool(?*E, &store, size);
+        \\            @memcpy(buf, src.?[0..size]);
+        \\            o.* = .{ .size = size, .data = buf.ptr };
+        \\        }
+        \\    };
+        \\}
+        \\const O = Ops(h.El, h.Vec);
+        \\export fn start() u8 {
+        \\    var a: h.El = .{ .n = 41 };
+        \\    const arr = [_]?*h.El{ null, &a };
+        \\    var v: h.Vec = undefined;
+        \\    O.new(&v, 2, null);
+        \\    if (v.data != null or v.size != 0) return 1;
+        \\    O.new(&v, 2, &arr);
+        \\    O.new(null, 2, &arr);
+        \\    var r: u32 = 0;
+        \\    for (v.data.?[0..v.size]) |o| r += if (o) |e| e.n else 1;
+        \\    return @intCast(r);
+        \\}
+        },
+        .{ .path = "h.zig", .bytes =
+        \\const h = @This();
+        \\pub const El = extern struct { n: u32, live: bool = true };
+        \\pub const Vec = extern struct { size: usize, data: ?[*]?*El };
+        },
+    }, "start", 42);
+}
+
+test "a loop's element pointer selects a wide imported union payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const v = @import("v.zig");
+        \\fn clear(s: []v.V) void { for (s) |*l| l.* = .{ .bits128 = 0 }; }
+        \\fn set(s: []v.V, x: u128) void { s[1] = .{ .bits128 = x }; }
+        \\export fn start() u8 {
+        \\    var a: [3]v.V = undefined;
+        \\    for (&a) |*x| x.* = .{ .u64 = 0xffff_ffff_ffff_ffff };
+        \\    clear(&a);
+        \\    if (a[2].u64 != 0) return 1;
+        \\    set(&a, (@as(u128, 7) << 64) | 41);
+        \\    if (a[0].bits128 != 0 or a[2].bits128 != 0) return 2;
+        \\    if (a[1].bits128 >> 64 != 7) return 3;
+        \\    a[2] = .{ .i32 = 1 };
+        \\    return @intCast(a[1].u64 + @as(u32, @bitCast(a[2].i32)));
+        \\}
+        },
+        .{ .path = "v.zig", .bytes =
+        \\pub const V = extern union { i32: i32, u64: u64, bits128: u128, ref: ?*anyopaque };
+        },
+    }, "start", 42);
+}
+
+test "a nullable many-pointer parameter passes nullable imported records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const h = @import("h.zig");
+        \\export fn sum(src: ?[*]const ?*h.El, n: usize) callconv(.c) u32 {
+        \\    const p = src orelse return 7;
+        \\    var r: u32 = 0;
+        \\    for (p[0..n]) |o| r += if (o) |e| e.n else 1;
+        \\    return r;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: h.El = .{ .n = 34 };
+        \\    const arr = [_]?*h.El{ null, &a };
+        \\    return @intCast(sum(&arr, 2) + sum(null, 0));
+        \\}
+        },
+        .{ .path = "h.zig", .bytes =
+        \\const h = @This();
+        \\pub const El = extern struct { n: u32, live: bool = true };
+        \\pub const Vec = extern struct { size: usize, data: ?[*]?*El };
+        },
+    }, "start", 42);
+}
+
+test "a loop exit from a value switch runs the arm's cleanup first" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn run(items: []const u32) u32 {
+        \\    var n: u32 = 0;
+        \\    var cleaned: u32 = 0;
+        \\    for (items) |x| {
+        \\        const t = switch (x) {
+        \\            0...9 => x * 2,
+        \\            10 => {
+        \\                cleaned += 1;
+        \\                continue;
+        \\            },
+        \\            else => {
+        \\                cleaned += 10;
+        \\                break;
+        \\            },
+        \\        };
+        \\        n += t;
+        \\    }
+        \\    return n + cleaned;
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(run(&.{ 6, 10, 9, 10, 77, 5 }));
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "casting away const stores an unwrapped pointer in a nullable record field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const h = @import("h.zig");
+        \\const K = enum { a, b };
+        \\const Ext = struct { kind: K, inst: ?*h.Inst, n: u32 = 0 };
+        \\fn fill(i: ?*const h.Inst, out: *Ext) void {
+        \\    const inst = i orelse return;
+        \\    out.* = .{ .kind = .b, .inst = @constCast(inst) };
+        \\}
+        \\export fn start() u8 {
+        \\    var i: h.Inst = .{ .n = 40 };
+        \\    var e: Ext = .{ .kind = .a, .inst = null };
+        \\    fill(null, &e);
+        \\    if (e.inst != null) return 1;
+        \\    fill(&i, &e);
+        \\    const p = e.inst orelse return 2;
+        \\    p.n += 2;
+        \\    if (e.kind != .b) return 3;
+        \\    return @intCast(i.n);
+        \\}
+        },
+        .{ .path = "h.zig", .bytes =
+        \\pub const Inst = struct { n: u32, items: []const u8 = "" };
+        },
+    }, "start", 42);
+}
+
+test "a slice of nullable record pointers keeps its element type through a generic allocation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const h = @import("h.zig");
+        \\fn view(comptime T: type, mem: []align(8) u8) []T {
+        \\    const p: [*]T = @ptrCast(@alignCast(mem.ptr));
+        \\    return p[0 .. mem.len / @sizeOf(T)];
+        \\}
+        \\fn size(memory: anytype) usize {
+        \\    return memory.len * @sizeOf(@typeInfo(@TypeOf(memory)).pointer.child);
+        \\}
+        \\fn use(mem: []align(8) u8, x: *h.Ref) u32 {
+        \\    const s = view(?*h.Ref, mem);
+        \\    @memset(s, x);
+        \\    s[0] = null;
+        \\    for (s, 0..) |*p, i| if (i == 1) {
+        \\        p.* = null;
+        \\    };
+        \\    var n: u32 = 0;
+        \\    for (s) |p| n += if (p) |r| r.n else 1;
+        \\    @memset(s, null);
+        \\    if (s[2] != null) return 100;
+        \\    return n + @as(u32, @intCast(size(s)));
+        \\}
+        \\var storage: [24]u8 align(8) = undefined;
+        \\export fn start() u8 {
+        \\    var a: h.Ref = .{ .n = 16 };
+        \\    return @intCast(use(&storage, &a));
+        \\}
+        },
+        .{ .path = "h.zig", .bytes =
+        \\pub const Ref = extern struct { n: u32, next: ?*Ref = null };
+        },
+    }, "start", 42);
+}
+
+test "a pointer writes nullable addresses inside its nested records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const h = @import("h.zig");
+        \\fn twice(x: u32) callconv(.c) u32 { return x * 2; }
+        \\fn put(i: *h.Inst, w: []const u32) void {
+        \\    i.owned.rt.cb = twice;
+        \\    i.owned.rt.words = w.ptr;
+        \\}
+        \\fn clear(i: *h.Inst) void {
+        \\    i.owned.rt.cb = null;
+        \\    i.owned.rt.words = null;
+        \\}
+        \\export fn start() u8 {
+        \\    var i: h.Inst = .{ .owned = .{ .rt = .{} }, .own_flag = .init(12) };
+        \\    const w = [_]u32{ 1, 40 };
+        \\    put(&i, &w);
+        \\    const r = i.owned.rt.cb.?(1) + i.owned.rt.words.?[1];
+        \\    clear(&i);
+        \\    if (i.owned.rt.cb != null or i.owned.rt.words != null) return 1;
+        \\    return @intCast(r);
+        \\}
+        },
+        .{ .path = "h.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        pub fn init(v: T) @This() { return .{ .raw = v }; }
+        \\        pub fn get(c: *const @This()) T { return c.raw; }
+        \\    };
+        \\}
+        \\pub const Rt = extern struct {
+        \\    n: u32 = 1,
+        \\    flag: ?*const Cell(u32) = null,
+        \\    cb: ?*const fn (u32) callconv(.c) u32 = null,
+        \\    words: ?[*]const u32 = null,
+        \\};
+        \\pub const Owned = struct { rt: Rt, k: u32 = 0 };
+        \\pub const Inst = struct {
+        \\    owned: Owned,
+        \\    own_flag: Cell(u32),
+        \\    pub fn set(self: *Inst, flag: ?*const Cell(u32)) void {
+        \\        self.owned.rt.flag = flag;
+        \\    }
+        \\    pub fn arm(self: *Inst) void {
+        \\        self.owned.rt.flag = &self.own_flag;
+        \\    }
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "assigning a nullable callback field through a pointer replaces or clears the function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const h = @import("t.zig");
+        \\fn add(p: ?*anyopaque) callconv(.c) void {
+        \\    const n: *u32 = @ptrCast(@alignCast(p orelse return));
+        \\    n.* += 20;
+        \\}
+        \\fn set(t: ?*h.Trap, f: ?*const fn (?*anyopaque) callconv(.c) void) void {
+        \\    const handle = t orelse return;
+        \\    handle.fin = f;
+        \\}
+        \\fn drop(t: ?*h.Trap) void {
+        \\    const handle = t orelse return;
+        \\    if (handle.fin) |fin| fin(handle.info);
+        \\    handle.fin = null;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 2;
+        \\    var t: h.Trap = .{ .n = 0, .info = &n };
+        \\    drop(&t);
+        \\    set(&t, add);
+        \\    drop(&t);
+        \\    drop(&t);
+        \\    set(&t, &add);
+        \\    drop(&t);
+        \\    set(&t, add);
+        \\    set(&t, null);
+        \\    drop(&t);
+        \\    return @intCast(n);
+        \\}
+        },
+        .{ .path = "t.zig", .bytes =
+        \\pub const Finalizer = ?*const fn (?*anyopaque) callconv(.c) void;
+        \\pub const Trap = extern struct {
+        \\    n: u32,
+        \\    info: ?*anyopaque = null,
+        \\    fin: ?*const fn (?*anyopaque) callconv(.c) void = null,
+        \\};
+        \\pub const Named = extern struct { info: ?*anyopaque = null, fin: Finalizer = null };
+        },
+    }, "start", 42);
+}
+
+test "a nullable many-pointer field to imported records loads through its owner's pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const f = @import("f.zig");
+        \\const T = extern struct { trace: ?[*]f.Frame = null, len: usize = 0 };
+        \\fn sum(t: ?*T) u32 {
+        \\    const h = t orelse return 1;
+        \\    var n: u32 = 0;
+        \\    if (h.trace) |p| for (p[0..h.len]) |*x| {
+        \\        n += x.f + x.pc;
+        \\        x.f = 0;
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var arr = [_]f.Frame{ .{ .f = 1, .pc = 2 }, .{ .f = 10, .pc = 28 } };
+        \\    var a: T = .{ .trace = &arr, .len = 2 };
+        \\    var b: T = .{};
+        \\    if (sum(&b) != 0) return 3;
+        \\    const r = sum(&a) + sum(null);
+        \\    return @intCast(r + arr[1].f);
+        \\}
+        },
+        .{ .path = "f.zig", .bytes =
+        \\pub const Frame = extern struct { f: u32, pc: u32 };
+        },
+    }, "start", 42);
+}
+
+test "optional pointer elements survive a foreign array cast into a nullable record field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const h = @import("h.zig");
+        \\const Vec = extern struct { size: usize, data: ?[*]?*h.Ref };
+        \\const Build = struct { items: ?[]const ?*const h.Ref };
+        \\fn sum(b: Build) u32 {
+        \\    const s = b.items orelse return 100;
+        \\    var n: u32 = 0;
+        \\    for (s) |r| n += if (r) |x| x.n else 1;
+        \\    return n;
+        \\}
+        \\fn run(p: ?*const anyopaque) u32 {
+        \\    const arr: ?[]const ?*const h.Ref = if (p) |q| blk: {
+        \\        const v: *const Vec = @ptrCast(@alignCast(q));
+        \\        const d = v.data orelse break :blk null;
+        \\        const a: [*]const ?*const h.Ref = @ptrCast(d);
+        \\        break :blk a[0..v.size];
+        \\    } else null;
+        \\    return sum(.{ .items = arr });
+        \\}
+        \\export fn start() u8 {
+        \\    var a: h.Ref = .{ .n = 20 };
+        \\    var b: h.Ref = .{ .n = 21 };
+        \\    var arr = [3]?*h.Ref{ &a, null, &b };
+        \\    var v: Vec = .{ .size = 3, .data = &arr };
+        \\    if (run(null) != 100) return 1;
+        \\    const r = run(&v);
+        \\    v.size = 2;
+        \\    if (run(&v) != 21) return 2;
+        \\    v.data = null;
+        \\    if (run(&v) != 100) return 3;
+        \\    return @intCast(r);
+        \\}
+        },
+        .{ .path = "h.zig", .bytes =
+        \\pub const Ref = extern struct { n: u32, next: ?*Ref = null };
+        },
+    }, "start", 42);
+}
+
+test "an imported optional pointer defaults to null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const h = @import("h.zig");
+        \\const Module = extern struct {
+        \\    store: ?*u32,
+        \\    len: usize,
+        \\    info: ?*anyopaque = null,
+        \\    fin: ?*const fn (?*anyopaque) callconv(.c) void = null,
+        \\    view: ?*h.Ref = null,
+        \\    borrow: u32 = 0,
+        \\    jit: ?*const anyopaque = null,
+        \\};
+        \\fn set(m: *Module, s: *u32, j: ?*const u32) void {
+        \\    m.* = .{ .store = s, .len = 20, .jit = if (j) |c| @ptrCast(c) else null };
+        \\}
+        \\fn put(m: *Module, r: ?*h.Ref) void { m.view = r; }
+        \\fn peek(m: *const Module) u32 { return if (m.view) |v| v.n else 0; }
+        \\fn lazy(m: ?*Module) ?*h.Ref { const o = m orelse return null; if (o.view) |v| return v; return null; }
+        \\export fn start() u8 {
+        \\    var n: u32 = 22;
+        \\    var r: h.Ref = .{ .n = 1 };
+        \\    var m: Module = undefined;
+        \\    set(&m, &n, &n);
+        \\    if (peek(&m) != 0 or lazy(&m) != null or m.jit == null) return 1;
+        \\    put(&m, &r);
+        \\    if (peek(&m) != 1 or lazy(&m) != &r) return 2;
+        \\    set(&m, &n, null);
+        \\    if (peek(&m) != 0 or m.jit != null or m.fin != null or m.borrow != 0) return 3;
+        \\    return @intCast(m.len + m.store.?.*);
+        \\}
+        },
+        .{ .path = "h.zig", .bytes =
+        \\pub const Ref = extern struct { n: u32, next: ?*Ref = null };
+        },
+    }, "start", 42);
+}
+
+test "a captured pointer converts to an optional opaque field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Store = struct { n: u32 = 0, host: ?*anyopaque = null, ro: ?*const anyopaque = null };
+        \\const Host = struct { n: u32 };
+        \\var calls: u32 = 0;
+        \\var g: ?*Host = null;
+        \\noinline fn next(h: ?*Host) ?*Host { calls += 1; return h; }
+        \\fn set(st: *Store, h: ?*Host) void { st.host = if (next(h)) |hp| @ptrCast(hp) else null; }
+        \\fn global(st: *Store) void { st.host = if (g) |hp| @as(*anyopaque, @ptrCast(hp)) else null; }
+        \\fn keep(st: *Store, h: ?*Host) void { st.host = if (h) |hp| hp else st.host; }
+        \\fn both(st: *Store, h: ?*Host, d: *Host) void { st.ro = if (h) |hp| @as(*const anyopaque, @ptrCast(hp)) else @ptrCast(d); }
+        \\fn read(p: ?*const anyopaque) u32 { const h: *const Host = @ptrCast(@alignCast(p orelse return 0)); return h.n; }
+        \\export fn start() u8 {
+        \\    var s: Store = .{};
+        \\    var a: Host = .{ .n = 10 };
+        \\    var b: Host = .{ .n = 21 };
+        \\    set(&s, &a);
+        \\    if (calls != 1 or read(s.host) != 10) return 1;
+        \\    keep(&s, null);
+        \\    if (read(s.host) != 10) return 2;
+        \\    keep(&s, &b);
+        \\    if (read(s.host) != 21) return 3;
+        \\    global(&s);
+        \\    if (s.host != null) return 4;
+        \\    g = &b;
+        \\    global(&s);
+        \\    both(&s, null, &a);
+        \\    const x = read(s.ro);
+        \\    both(&s, &b, &a);
+        \\    set(&s, null);
+        \\    if (s.host != null or calls != 2) return 5;
+        \\    return @intCast(x + read(s.ro) + 11);
+        \\}
+    , "start", 42);
+}
+
+test "a pointer stores an optional record that borrows memory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const v = @import("v.zig");
+        \\var cell: u32 = 30;
+        \\fn get(p: ?*anyopaque) u32 { const q: *u32 = @ptrCast(@alignCast(p.?)); return q.*; }
+        \\const vt: v.Io.VTable = .{ .get = get };
+        \\fn make(p: *u32) v.Io { return .{ .userdata = p, .vtable = &vt }; }
+        \\fn set(h: ?*v.Host, p: ?*u32) void {
+        \\    if (h) |hp| {
+        \\        if (p) |q| {
+        \\            if (hp.io == null) hp.io = make(q);
+        \\        }
+        \\    }
+        \\}
+        \\fn drop(h: *v.Host) void { h.io = null; }
+        \\export fn start() u8 {
+        \\    var h: v.Host = .{};
+        \\    set(&h, null);
+        \\    if (h.io != null) return 1;
+        \\    set(&h, &cell);
+        \\    var other: u32 = 5;
+        \\    set(&h, &other);
+        \\    const io = h.io orelse return 2;
+        \\    const r = io.vtable.get(io.userdata);
+        \\    drop(&h);
+        \\    if (h.io != null) return 3;
+        \\    set(&h, &other);
+        \\    const j = h.io.?;
+        \\    return @intCast(r + j.vtable.get(j.userdata) + h.n + 5);
+        \\}
+        },
+        .{ .path = "v.zig", .bytes =
+        \\pub const Io = struct { userdata: ?*anyopaque, vtable: *const VTable, pub const VTable = struct { get: *const fn (?*anyopaque) u32 }; };
+        \\pub const Host = struct { n: u32 = 2, io: ?Io = null, exit: ?u32 = null };
+        },
+    }, "start", 42);
+}
+
+test "a generic argument takes an imported extern union slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const v = @import("v.zig");
+        \\fn len(x: anytype) usize { return x.len + @sizeOf(@typeInfo(@TypeOf(x)).pointer.child); }
+        \\fn second(x: anytype) u64 { return x[1].u64; }
+        \\fn go(p: *anyopaque) u64 {
+        \\    const t: *v.Table = @ptrCast(@alignCast(p));
+        \\    return len(t.refs) + second(t.refs);
+        \\}
+        \\export fn start() u8 {
+        \\    var m: [2]v.Value = .{ .{ .u64 = 1 }, .{ .u64 = 24 } };
+        \\    var t: v.Table = .{ .refs = &m };
+        \\    return @intCast(go(&t));
+        \\}
+        },
+        .{ .path = "v.zig", .bytes =
+        \\pub const Value = extern union { i32: i32, u64: u64, u128: u128 };
+        \\pub const Table = struct { refs: []Value, max: ?u32 = null };
+        },
+    }, "start", 42);
+}
+
 test "factory slice fields resolve captured optional records through a member alias" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -319,6 +1037,61 @@ test "an optional tuple result resolves a qualified index and a named record" {
         \\    return @intCast(span(loc) + token);
         \\}
         \\export fn start() u8 { return read(0) + read(7); }
+    , "start", 42);
+}
+
+test "an inline cast addresses an imported union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const v = @import("v.zig");
+        \\const Back = struct { ptr: *anyopaque, kind: enum { a, b } };
+        \\fn read(p: *v.Value) u64 { return p.u64; }
+        \\fn peek(p: *const v.Tag) u32 { return switch (p.*) { .n => |n| n, .none => 0 }; }
+        \\fn go(b: Back) u64 {
+        \\    return switch (b.kind) {
+        \\        .a => blk: {
+        \\            const q: *v.Value = @ptrCast(@alignCast(b.ptr));
+        \\            q.* = .{ .u64 = q.u64 + 1 };
+        \\            q.u64 += 1;
+        \\            break :blk read(@as(*v.Value, @ptrCast(@alignCast(b.ptr))));
+        \\        },
+        \\        .b => peek(@as(*const v.Tag, @ptrCast(@alignCast(b.ptr)))),
+        \\    };
+        \\}
+        \\fn slot(p: *anyopaque, k: u8) u64 { return go(.{ .ptr = p, .kind = if (k == 0) .a else .b }); }
+        \\export fn start() u8 {
+        \\    var x: v.Value = .{ .u64 = 30 };
+        \\    var t: v.Tag = .{ .n = 10 };
+        \\    return @intCast(slot(&x, 0) + slot(&t, 1));
+        \\}
+        },
+        .{ .path = "v.zig", .bytes =
+        \\pub const Value = extern union { i32: i32, u64: u64, u128: u128 };
+        \\pub const Rec = extern struct { n: u32 };
+        \\pub const Tag = union(enum) { n: u32, none };
+        },
+    }, "start", 42);
+}
+
+test "copying a record preserves fields around a captured pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { n: u32 };
+        \\fn Value(comptime V: type) type { return extern struct { raw: V }; }
+        \\const T = struct { a: u32, head: Value(?*Node), b: u32 };
+        \\fn copy(p: *T, q: *const T) void { p.* = q.*; }
+        \\export fn start() u8 {
+        \\    var t: T = undefined;
+        \\    var u: T = undefined;
+        \\    t.a = 20;
+        \\    t.b = 22;
+        \\    copy(&u, &t);
+        \\    t.a = 0;
+        \\    return @intCast(u.a + u.b);
+        \\}
     , "start", 42);
 }
 
@@ -5794,7 +6567,7 @@ test "an optional record loaded through a pointer snapshots the slice and scalar
     gpa.free(try s.compileFiles(&files, "start"));
 }
 
-test "caching a record with a slice keeps its borrow on the same receiver" {
+test "caching a record copies its fields and preserves the slice's backing storage" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -5814,25 +6587,29 @@ test "caching a record with a slice keeps its borrow on the same receiver" {
         \\    return vm.cached.?.offset + vm.cached.?.bytes[1];
         \\}
     , "start", 41);
-    try testing.expectError(error.UnsupportedSignature, s.begin(head ++
+    try tests.checkSource(&s, head ++
         \\    const other = raw;
+        \\    raw.words[4] = 1;
         \\    return save(@ptrCast(&raw), @ptrCast(&other));
         \\}
         \\fn save(vm: *Vm, src: *const Vm) u64 {
         \\    vm.cached = src.current;
-        \\    return 0;
+        \\    return vm.cached.?.offset + vm.cached.?.bytes[1];
         \\}
-    , "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin(head ++
+    , "start", 41);
+    try tests.checkSource(&s, head ++
         \\    return save(@ptrCast(&raw));
         \\}
         \\fn save(vm: *Vm) u64 {
         \\    var local = [_]u8{ 3, 4 };
         \\    const row = Row{ .offset = 1, .bytes = &local };
         \\    vm.cached = row;
-        \\    return 0;
+        \\    local[1] = 41;
+        \\    const n = vm.cached.?.offset + vm.cached.?.bytes[1];
+        \\    vm.cached = null;
+        \\    return n;
         \\}
-    , "start"));
+    , "start", 42);
 }
 
 test "reset through a pointer restores nested defaults and clears a cached record" {
@@ -8662,7 +9439,23 @@ test "nested optional storage snapshots a dereferenced record through an incompl
     s.cancel();
 
     files[2].bytes = "data: []const u8,";
-    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+    const View = struct { data: []const u8 };
+    const WithView = struct { pad: i96, stats: struct { guard: u64, usage: ?View } };
+    const field = @offsetOf(WithView, "stats") + @offsetOf(@FieldType(WithView, "stats"), "usage");
+    try s.beginFiles(&files, "start");
+    mem = memory.Memory.init(&cells);
+    const copy = try tests.prepareGraph(&s, "root.zig:save", &mem);
+    const out = try mem.alloc(@sizeOf(WithView), @alignOf(WithView));
+    const view = try mem.alloc(@sizeOf(View), @alignOf(View));
+    const data = try mem.alloc(3, 1);
+    try mem.store(view, 8, data);
+    try mem.store(view + 8, 8, 3);
+    _ = try copy.execute(&.{ out, view }, &frames, &scratch, .{ .blocks = 32 }, &mem);
+    try mem.store(view + 8, 8, 0);
+    try testing.expectEqual(data, try mem.load(out + field, 8));
+    try testing.expectEqual(3, try mem.load(out + field + 8, 8));
+    try testing.expectEqual(1, try mem.load(out + field + @sizeOf(View), 1));
+    s.cancel();
 }
 
 test "null initializer lays out a sibling record payload" {
@@ -12762,7 +13555,7 @@ test "write an optional scalar through nested record pointers" {
     , "start", 42);
 }
 
-test "an optional record stored through a pointer can retain incoming pointers but not locals" {
+test "an optional record stored through a pointer can refer to incoming and live local values" {
     var s = Session.init(gpa);
     defer s.deinit();
     const header =
@@ -12780,13 +13573,17 @@ test "an optional record stored through a pointer can retain incoming pointers b
         \\    return view.v.n;
         \\}
     , "start", 42);
-    try testing.expectError(error.UnsupportedSignature, s.begin(header ++
-        \\fn set(h: *Host) void {
-        \\    const v = V{ .n = 42 };
+    try tests.checkSource(&s, header ++
+        \\fn set(h: *Host) u8 {
+        \\    var v = V{ .n = 37 };
         \\    h.view = View{ .ctx = null, .v = &v };
+        \\    v.n += 5;
+        \\    const n = h.view.?.v.n;
+        \\    h.view = null;
+        \\    return n;
         \\}
-        \\export fn start() u8 { var h = Host{}; set(&h); return 42; }
-    , "start"));
+        \\export fn start() u8 { var h = Host{}; return set(&h); }
+    , "start", 42);
 }
 
 test "store and clear an optional factory pointer through a borrowed record" {

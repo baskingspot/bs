@@ -1419,6 +1419,19 @@ const Reader = struct {
         // AstGen saves the error trace at entry to each catch switch prong.
         var body = if (first.tag == .save_err_ret_index) raw[1..] else raw[skip..];
         var reader = r;
+        // Cleanup before a transfer runs on this edge alone, so the arm
+        // supplies no value. A bare transfer keeps its own direct path.
+        const evaluates = r.mode == .expression or r.mode == .initializer or r.mode == .return_expression or r.mode == .break_operand;
+        if (evaluates and !forwarding and directExit(r.zir, raw, .@"break") == null) {
+            const exit = raw[raw.len - 1];
+            const end = r.zir.instructions.get(@backingInt(exit));
+            const returns = r.mode == .break_operand and (end.tag == .ret_node or end.tag == .ret_err_value);
+            if (returns or (end.tag == .@"break" and end.data.@"break".operand == .void_value and !r.breaksToTarget(raw))) {
+                var terminal: Arm = .init(body, exit.toRef(), index);
+                terminal.terminal_statements = true;
+                return terminal;
+            }
+        }
         if (r.mode == .inferred) {
             const exit = raw[raw.len - 1];
             const end = r.zir.instructions.get(@backingInt(exit));

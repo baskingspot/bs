@@ -19382,3 +19382,565 @@ test "a fallible union result resolves an imported integer alias as its payload"
         .{ .path = "types.zig", .bytes = "pub const Index = u32;" },
     }, "start", 42);
 }
+
+test "a for body returns an aggregate after a guard" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { file: []const u8, line: u32 };
+        \\const Frame = struct { file: []const u8, line: u32 };
+        \\fn dup(f: []const u8, ok: bool) error{Bad}![]const u8 {
+        \\    if (!ok) return error.Bad;
+        \\    return f[1..];
+        \\}
+        \\fn first(frames: []const Frame, ok: bool) ?Loc {
+        \\    for (frames) |f| {
+        \\        if (f.line == 0) continue;
+        \\        const file = dup(f.file, ok) catch return null;
+        \\        return .{ .file = file, .line = f.line };
+        \\    }
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    const frames = [_]Frame{ .{ .file = "x", .line = 0 }, .{ .file = "abc", .line = 40 }, .{ .file = "z", .line = 9 } };
+        \\    if (first(&frames, false) != null or first(frames[0..1], true) != null) return 1;
+        \\    const loc = first(&frames, true) orelse return 2;
+        \\    return @intCast(loc.line + loc.file.len);
+        \\}
+    , "start", 42);
+}
+
+test "a serializer walks nested optional record slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Note = struct {
+        \\    kind: u8,
+        \\    message: ?[]const u8 = null,
+        \\    diagnostics: ?[]const Diagnostic = null,
+        \\    files: ?[]const []const u8 = null,
+        \\
+        \\    pub const Kind = enum { @"error", warning };
+        \\    pub const Diagnostic = struct {
+        \\        file: []const u8,
+        \\        line: u32,
+        \\        kind: Kind,
+        \\        source: ?[]const u8 = null,
+        \\    };
+        \\};
+        \\fn count(v: anytype) u32 {
+        \\    const T = @TypeOf(v);
+        \\    switch (@typeInfo(T)) {
+        \\        .int => return v,
+        \\        .@"enum" => return @backingInt(v),
+        \\        .optional => return if (v) |x| count(x) else 1,
+        \\        .pointer => |p| {
+        \\            if (p.child == u8) return @intCast(v.len);
+        \\            var sum: u32 = 0;
+        \\            for (v) |x| sum += count(x);
+        \\            return sum;
+        \\        },
+        \\        .@"struct" => |s| {
+        \\            var sum: u32 = 0;
+        \\            inline for (s.field_names, s.field_types) |name, F| {
+        \\                if (F == void) continue;
+        \\                var emit = true;
+        \\                if (@typeInfo(F) == .optional) {
+        \\                    if (@field(v, name) == null) emit = false;
+        \\                }
+        \\                if (emit) sum += count(@field(v, name));
+        \\            }
+        \\            return sum;
+        \\        },
+        \\        else => comptime unreachable,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const n: Note = .{ .kind = 20, .diagnostics = &.{.{ .file = "abc", .line = 10, .kind = .warning, .source = "12345678" }} };
+        \\    return @intCast(count(n));
+        \\}
+    , "start", 42);
+}
+
+test "a generic consumer reads an optional nested record slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Note = struct {
+        \\    items: ?[]const Item = null,
+        \\    const Item = struct { a: u32, s: []const u8 };
+        \\};
+        \\fn sum(n: anytype) u32 {
+        \\    var t: u32 = 0;
+        \\    if (n.items == null) t += 1;
+        \\    if (n.items) |list| {
+        \\        for (list) |x| t += x.a + @as(u32, @intCast(x.s.len));
+        \\    }
+        \\    return t;
+        \\}
+        \\export fn start() u8 {
+        \\    const a: Note = .{ .items = &.{ .{ .a = 30, .s = "xyz" }, .{ .a = 8, .s = "" } } };
+        \\    return @intCast(sum(a) + sum(Note{}));
+        \\}
+    , "start", 42);
+}
+
+test "a tagged result carries an optional byte slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Req = struct {
+        \\    key: ?[]const u8,
+        \\    name: ?[]const u8,
+        \\    pub const Upgrade = union(enum) {
+        \\        websocket: ?[]const u8,
+        \\        other: []const u8,
+        \\        none,
+        \\    };
+        \\    pub fn upgrade(r: *const Req) Upgrade {
+        \\        const name = r.name orelse return .none;
+        \\        if (name.len == 9) return .{ .websocket = r.key };
+        \\        return .{ .other = name };
+        \\    }
+        \\};
+        \\fn score(r: Req) u8 {
+        \\    switch (r.upgrade()) {
+        \\        .websocket => |opt| {
+        \\            const key = opt orelse return 5;
+        \\            return @intCast(key.len + 10);
+        \\        },
+        \\        .other => |n| return @intCast(n.len),
+        \\        .none => return 1,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Req = .{ .key = "0123456789", .name = "websocket" };
+        \\    _ = &a;
+        \\    return score(a) + score(.{ .key = null, .name = "websocket" }) + score(.{ .key = null, .name = "0123456789abcdef" })
+        \\        + score(.{ .key = "x", .name = null }) - 0;
+        \\}
+    , "start", 42);
+}
+
+test "different kinds of types compare unequal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { a, b };
+        \\const Info = struct { n: u8, mode: ?Mode, inner: ?struct { x: u8 }, m2: Mode };
+        \\fn recursive(comptime T: type, comptime prev: []const type) bool {
+        \\    for (prev) |V| {
+        \\        if (V == T) return true;
+        \\    }
+        \\    const visited = prev ++ .{T};
+        \\    return switch (@typeInfo(T)) {
+        \\        .optional => |o| recursive(o.child, visited),
+        \\        .@"struct" => |s| for (s.field_types) |F| {
+        \\            if (recursive(F, visited)) break true;
+        \\        } else false,
+        \\        else => false,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return if (comptime recursive(Info, &.{})) 1 else 42;
+        \\}
+    , "start", 42);
+}
+
+test "an optional enum field publishes its default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { a, b, c };
+        \\const Info = struct { mode: ?Mode = null, other: ?Mode = .b, n: u8 = 3 };
+        \\fn defaults(v: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(v)).@"struct";
+        \\    var n: u8 = 0;
+        \\    inline for (info.field_names, info.field_types, info.field_attrs) |name, T, attrs| {
+        \\        n *= 2;
+        \\        if (attrs.default_value_ptr) |ptr| {
+        \\            const default: *const T = @ptrCast(@alignCast(ptr));
+        \\            if (@field(v, name) == default.*) n += 1;
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var v: Info = .{};
+        \\    if (defaults(v) != 7) return 1;
+        \\    v.mode = .a;
+        \\    if (defaults(v) != 3) return 2;
+        \\    v = .{ .other = null };
+        \\    if (defaults(v) != 5) return 3;
+        \\    v.other = .c;
+        \\    return if (defaults(v) == 5) 42 else 4;
+        \\}
+    , "start", 42);
+}
+
+test "an optional enum supplies its peer type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { a, b, c };
+        \\fn same(a: anytype, b: @TypeOf(a)) bool {
+        \\    if (a) |x| {
+        \\        if (b) |y| return x == y;
+        \\        return false;
+        \\    }
+        \\    return b == null;
+        \\}
+        \\export fn start() u8 {
+        \\    var v: ?Mode = null;
+        \\    const w: ?Mode = .b;
+        \\    if (!same(v, null) or same(v, w)) return 1;
+        \\    v = .b;
+        \\    if (!same(v, w) or !same(w, v) or same(v, .a)) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "an optional enum type crosses nested comptime frames" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { a, b, c };
+        \\const Info = struct { mode: ?Mode = null, n: u8 = 3 };
+        \\inline fn check(T: type) void {
+        \\    if (!can(T)) @compileError("no");
+        \\}
+        \\inline fn can(T: type) bool {
+        \\    comptime return inner(T, false);
+        \\}
+        \\fn inner(T: type, nested: bool) bool {
+        \\    return switch (@typeInfo(T)) {
+        \\        .int, .@"enum" => true,
+        \\        .optional => |o| !nested and inner(o.child, true),
+        \\        .@"struct" => |s| for (s.field_types) |F| {
+        \\            if (!inner(F, false)) break false;
+        \\        } else true,
+        \\        else => false,
+        \\    };
+        \\}
+        \\fn count(v: anytype) u8 {
+        \\    comptime check(@TypeOf(v));
+        \\    switch (@typeInfo(@TypeOf(v))) {
+        \\        .@"struct" => |s| {
+        \\            var n: u8 = 0;
+        \\            inline for (s.field_names) |name| n += count(@field(v, name));
+        \\            return n;
+        \\        },
+        \\        .optional => return if (v) |x| count(x) else 20,
+        \\        .@"enum" => return @backingInt(v),
+        \\        else => return v,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var v: Info = .{};
+        \\    const n = count(v);
+        \\    v.mode = .c;
+        \\    return n + count(v) + 14;
+        \\}
+    , "start", 42);
+}
+
+test "fallible slice arms join across a conditional chain" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{OutOfMemory};
+        \\fn make(buf: []u8, v: u8, n: usize) E![]u8 {
+        \\    if (n > buf.len) return error.OutOfMemory;
+        \\    @memset(buf[0..n], v);
+        \\    return buf[0..n];
+        \\}
+        \\fn pick(buf: []u8, k: u8) usize {
+        \\    const message = if (k > 5)
+        \\        make(buf, 10, k)
+        \\    else if (k > 1)
+        \\        make(buf, 20, 2)
+        \\    else
+        \\        make(buf, 1, 3);
+        \\    const m = message catch return 7;
+        \\    return m[0] + m.len;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [8]u8 = @splat(0);
+        \\    if (pick(&buf, 8) != 18 or pick(&buf, 9) != 7) return 1;
+        \\    return @intCast(pick(&buf, 2) + pick(&buf, 0) + 16);
+        \\}
+    , "start", 42);
+}
+
+test "memmove copies tagged union elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { a: u32, b: struct { x: u16, y: u16 }, none };
+        \\fn shift(items: []Item) void {
+        \\    @memmove(items[1..], items[0 .. items.len - 1]);
+        \\}
+        \\fn val(i: Item) u32 {
+        \\    return switch (i) {
+        \\        .a => |n| n,
+        \\        .b => |p| p.x * 2 + p.y,
+        \\        .none => 0,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [_]Item{ .{ .a = 7 }, .{ .b = .{ .x = 3, .y = 4 } }, .none, .none };
+        \\    shift(&items);
+        \\    return @intCast(val(items[0]) + val(items[1]) * 2 + val(items[2]) + val(items[3]) + 11);
+        \\}
+    , "start", 42);
+}
+
+test "a record field uses a type function declared in a container" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = enum {
+        \\    list,
+        \\    pub fn P(comptime E: type) type {
+        \\        return struct { slice: []const E };
+        \\    }
+        \\};
+        \\const D = struct { steps: S.P(u32) };
+        \\fn sum(a: D) u32 {
+        \\    var n: u32 = 0;
+        \\    for (a.steps.slice) |x| n += x;
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a: D = .{ .steps = .{ .slice = &.{ 12, 30 } } };
+        \\    return @intCast(sum(a));
+        \\}
+    , "start", 42);
+}
+
+test "a factory slice element names its type argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u32) { _ };
+        \\fn List(comptime ElemArg: type) type {
+        \\    return struct {
+        \\        slice: []const Elem,
+        \\        const Elem = ElemArg;
+        \\        fn init(s: []const u32) @This() {
+        \\            return .{ .slice = @ptrCast(s) };
+        \\        }
+        \\    };
+        \\}
+        \\const D = struct { steps: List(Kind) };
+        \\fn get(d: D) []const Kind {
+        \\    return d.steps.slice;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 0;
+        \\    for (get(.{ .steps = .init(&.{ 12, 30 }) })) |k| n += @backingInt(k);
+        \\    return @intCast(n);
+        \\}
+    , "start", 42);
+}
+
+test "a factory slice element alias can name an integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = u32;
+        \\fn List(comptime ElemArg: type) type {
+        \\    return struct {
+        \\        slice: []const Elem,
+        \\        const Elem = ElemArg;
+        \\        fn init(s: []const u32) @This() {
+        \\            return .{ .slice = @ptrCast(s) };
+        \\        }
+        \\    };
+        \\}
+        \\const D = struct { steps: List(Kind) };
+        \\fn get(d: D) []const Kind {
+        \\    return d.steps.slice;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 0;
+        \\    for (get(.{ .steps = .init(&.{ 12, 30 }) })) |k| n += k;
+        \\    return @intCast(n);
+        \\}
+    , "start", 42);
+}
+
+test "factory enum constant selects a switch arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { prefixed, optional };
+        \\fn Prefixed(comptime E: type) type {
+        \\    return struct {
+        \\        slice: []const E,
+        \\        pub const storage: Kind = .prefixed;
+        \\    };
+        \\}
+        \\fn kind(comptime T: type) u8 {
+        \\    return switch (T.storage) {
+        \\        .prefixed => 42,
+        \\        .optional => 1,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return kind(Prefixed(u32));
+        \\}
+    , "start", 42);
+}
+
+test "factory exposes a captured enum literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Opt(comptime flag_arg: @EnumLiteral()) type {
+        \\    return struct {
+        \\        value: u32,
+        \\        pub const flag = flag_arg;
+        \\    };
+        \\}
+        \\const Flags = struct { x: u8, y: u8 };
+        \\fn get(comptime T: type, f: Flags) u8 {
+        \\    return @field(f, @tagName(T.flag));
+        \\}
+        \\export fn start() u8 {
+        \\    const f: Flags = .{ .x = 2, .y = 40 };
+        \\    return get(Opt(.x), f) + get(Opt(.y), f);
+        \\}
+    , "start", 42);
+}
+
+test "record field passes an enum literal to a factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const F = enum { a, b };
+        \\fn Opt(comptime flag_arg: @EnumLiteral(), comptime V: type) type {
+        \\    return struct {
+        \\        value: ?V,
+        \\        pub const flag = flag_arg;
+        \\    };
+        \\}
+        \\fn Pl(comptime n: u32, comptime V: type) type {
+        \\    return struct { value: ?V, pub const k = n; };
+        \\}
+        \\const Info = struct { b: Opt(.b, u32), n: u32 };
+        \\fn make(comptime T: type) T { return .{ .b = .{ .value = 2 }, .n = 40 }; }
+        \\export fn start() u8 { const x = make(Info); return @intCast(x.n + x.b.value.?); }
+    , "start", 42);
+}
+
+test "optional field through a renamed factory argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { a = 9, b };
+        \\fn Opt(comptime V: type) type {
+        \\    return struct { value: ?Value, pub const Value = V; };
+        \\}
+        \\const P = struct { x: u32, y: u32 };
+        \\const Info = struct { k: Opt(Kind), p: Opt(P), s: Opt([]const u8), b: Opt(bool), w: Opt(u64) };
+        \\fn get(i: Info) u32 {
+        \\    if (!i.b.value.?) return 1;
+        \\    return @backingInt(i.k.value.?) + i.p.value.?.y + @as(u32, @intCast(i.s.value.?.len)) + @as(u32, @intCast(i.w.value orelse 5));
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(get(.{ .k = .{ .value = .b }, .p = .{ .value = .{ .x = 1, .y = 24 } }, .s = .{ .value = "abc" }, .b = .{ .value = true }, .w = .{ .value = null } }));
+        \\}
+    , "start", 42);
+}
+
+test "generic decoder selects storage from each field type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Storage = enum {
+        \\    prefixed,
+        \\    optional,
+        \\    pub fn Prefixed(comptime ElemArg: type) type {
+        \\        return struct {
+        \\            slice: []const Elem,
+        \\            pub const storage: Storage = .prefixed;
+        \\            pub const Elem = ElemArg;
+        \\        };
+        \\    }
+        \\    pub fn Optional(comptime flag_arg: @EnumLiteral(), comptime ValueArg: type) type {
+        \\        return struct {
+        \\            value: ?Value,
+        \\            pub const storage: Storage = .optional;
+        \\            pub const flag = flag_arg;
+        \\            pub const Value = ValueArg;
+        \\        };
+        \\    }
+        \\    fn data(buffer: []const u32, i: *usize, comptime T: type) T {
+        \\        const info = @typeInfo(T).@"struct";
+        \\        var result: T = undefined;
+        \\        inline for (info.field_names, info.field_types) |name, F| {
+        \\            @field(result, name) = dataField(buffer, i, &result, F);
+        \\        }
+        \\        return result;
+        \\    }
+        \\    fn dataField(buffer: []const u32, i: *usize, container: anytype, comptime Field: type) Field {
+        \\        switch (@typeInfo(Field)) {
+        \\            .int => {
+        \\                defer i.* += 1;
+        \\                return buffer[i.*];
+        \\            },
+        \\            .@"enum" => {
+        \\                defer i.* += 1;
+        \\                return @fromBackingInt(@intCast(buffer[i.*]));
+        \\            },
+        \\            .@"struct" => |info| switch (info.layout) {
+        \\                .@"packed" => {
+        \\                    defer i.* += 1;
+        \\                    return @bitCast(buffer[i.*]);
+        \\                },
+        \\                .auto => switch (Field.storage) {
+        \\                    .optional => {
+        \\                        const on = @field(container.flags, @tagName(Field.flag));
+        \\                        return .{ .value = if (on) dataField(buffer, i, container, Field.Value) else null };
+        \\                    },
+        \\                    .prefixed => {
+        \\                        const n = @divExact(@sizeOf(Field.Elem), @sizeOf(u32));
+        \\                        const first = i.* + 1;
+        \\                        const len = buffer[first - 1] * n;
+        \\                        defer i.* = first + len;
+        \\                        return .{ .slice = @ptrCast(buffer[first..][0..len]) };
+        \\                    },
+        \\                },
+        \\                else => comptime unreachable,
+        \\            },
+        \\            else => comptime unreachable,
+        \\        }
+        \\    }
+        \\};
+        \\const Step = struct {
+        \\    const Index = enum(u32) { _ };
+        \\};
+        \\const Deps = struct { steps: Storage.Prefixed(Step.Index) };
+        \\const Info = struct {
+        \\    flags: packed struct(u32) { a: bool, b: bool, _: u30 = 0 },
+        \\    a: Storage.Optional(.a, u32),
+        \\    b: Storage.Optional(.b, u32),
+        \\    n: u32,
+        \\};
+        \\fn slice(d: Deps) []const Step.Index {
+        \\    return d.steps.slice;
+        \\}
+        \\export fn start() u8 {
+        \\    var i: usize = 1;
+        \\    const buf = [_]u32{ 9, 2, 12, 5, 2, 7, 10 };
+        \\    const d = Storage.data(&buf, &i, Deps);
+        \\    var n: u32 = 0;
+        \\    for (slice(d)) |x| n += @backingInt(x);
+        \\    const f = Storage.data(&buf, &i, Info);
+        \\    if (f.a.value != null or i != 7) return 1;
+        \\    return @intCast(n + f.b.value.? + f.n + 8);
+        \\}
+    , "start", 42);
+}

@@ -4328,3 +4328,244 @@ test "runner hooks follow the selected allocator, environment and I/O cells acro
         if (helpers.native) try helpers.executeEnv(image, .{ .exited = status }, output, &env);
     }
 }
+
+test "a record stores an optional pointer to an imported file struct" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Spin = @import("spin.zig");
+        \\const Runner = struct {
+        \\    const State = struct {
+        \\        name: []const u8,
+        \\        spinner: ?*Spin,
+        \\        kind: union(enum) { none, list: []const ?[]const u8 } = .none,
+        \\    };
+        \\};
+        \\fn forward(state: *Runner.State, n: u8) u8 {
+        \\    if (state.spinner) |spinner| {
+        \\        spinner.tick(n);
+        \\        return 1;
+        \\    } else return 2;
+        \\}
+        \\fn length(state: *const Runner.State) usize {
+        \\    const spinner = state.spinner orelse return 10;
+        \\    if (!spinner.on()) return 0;
+        \\    return spinner.count;
+        \\}
+        \\export fn start() u8 {
+        \\    var spin: Spin = .{ .frames = &.{"a"} };
+        \\    var state: Runner.State = .{ .name = "abc", .spinner = null };
+        \\    var n = forward(&state, 4) + length(&state);
+        \\    state.spinner = &spin;
+        \\    n += forward(&state, 29) + length(&state);
+        \\    return @intCast(n);
+        \\}
+        },
+        .{ .path = "spin.zig", .bytes =
+        \\const Spin = @This();
+        \\frames: []const []const u8,
+        \\count: u8 = 0,
+        \\thread: ?struct { id: u32 } = null,
+        \\pub fn tick(s: *Spin, n: u8) void {
+        \\    s.count += n;
+        \\}
+        \\pub fn on(s: *const Spin) bool {
+        \\    return s.count != 0;
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a loop break joins an imported record with its declared type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const m = @import("mod.zig");
+        \\fn connect(try_no: *u32, ok_at: u32) error{Refused}!m.net.Stream {
+        \\    try_no.* += 1;
+        \\    if (try_no.* < ok_at) return error.Refused;
+        \\    return .{ .socket = .{ .handle = 30 + try_no.*, .address = .{ .ip4 = .{ .bytes = .{ 1, 2, 3, 4 }, .port = 9 } } } };
+        \\}
+        \\fn dial(ok_at: u32) !u32 {
+        \\    var n: u32 = 0;
+        \\    var waits: u32 = 0;
+        \\    const s: m.net.Stream = for (0..5) |_| {
+        \\        if (connect(&n, ok_at)) |s| break s else |_| waits += 0;
+        \\    } else return error.ConnectionRefused;
+        \\    return s.socket.handle + waits + switch (s.socket.address) { .ip4 => |a| a.port, .ip6 => 100 };
+        \\}
+        \\export fn start() u8 {
+        \\    if (dial(6)) |_| return 1 else |err| if (err != error.ConnectionRefused) return 2;
+        \\    return @intCast(dial(3) catch return 3);
+        \\}
+        },
+        .{ .path = "mod.zig", .bytes =
+        \\pub const net = @import("net.zig");
+        },
+        .{ .path = "net.zig", .bytes =
+        \\const Address = union(enum) {
+        \\    ip4: Ip4,
+        \\    ip6: Ip6,
+        \\    const Ip4 = struct { bytes: [4]u8, port: u16 };
+        \\    const Ip6 = struct { port: u16, bytes: [16]u8, flow: u32 = 0, interface: Interface = .none };
+        \\    const Interface = struct { index: u32, const none: Interface = .{ .index = 0 }; };
+        \\};
+        \\const Socket = struct { handle: u32, address: Address };
+        \\pub const Stream = struct { socket: Socket };
+        },
+    }, "start", 42);
+}
+
+test "a record stores pointers to imported opaque types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const ts = @import("ts.zig");
+        \\const E = error{OutOfMemory};
+        \\const Alloc = struct {
+        \\    cap: usize,
+        \\    fn create(a: Alloc, comptime T: type) E!*T {
+        \\        if (@sizeOf(T) > a.cap) return error.OutOfMemory;
+        \\        return @ptrCast(&bytes);
+        \\    }
+        \\};
+        \\const Cache = struct {
+        \\    parser: *ts.Parser,
+        \\    language: *const ts.Language,
+        \\    state: u32 = 7,
+        \\
+        \\    var instance: ?*Cache = null;
+        \\
+        \\    fn get(a: Alloc) !*Cache {
+        \\        if (instance) |cache| return cache;
+        \\        const parser = ts.Parser.create();
+        \\        const cache = try a.create(Cache);
+        \\        cache.* = .{ .parser = parser, .language = @ptrCast(&ts.lang) };
+        \\        instance = cache;
+        \\        return cache;
+        \\    }
+        \\};
+        \\var bytes: [64]u8 align(8) = undefined;
+        \\export fn start() u8 {
+        \\    const a: Alloc = .{ .cap = 64 };
+        \\    const c = Cache.get(a) catch return 1;
+        \\    const d = Cache.get(a) catch return 1;
+        \\    if (c != d) return 2;
+        \\    return c.parser.id() + d.language.id() + @as(u8, @intCast(d.state));
+        \\}
+        },
+        .{ .path = "ts.zig", .bytes =
+        \\pub const Parser = opaque {
+        \\    pub fn create() *Parser { return @ptrCast(&store); }
+        \\    pub fn id(p: *Parser) u8 { return @as(*const u8, @ptrCast(p)).*; }
+        \\};
+        \\pub const Language = opaque {
+        \\    pub fn id(p: *const Language) u8 { return @as(*const u8, @ptrCast(p)).*; }
+        \\};
+        \\pub var store: u8 = 20;
+        \\pub var lang: u8 = 15;
+        },
+    }, "start", 42);
+}
+
+test "a nested default calls a method on its initializer block's constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const o = @import("opts.zig");
+        \\const Config = struct { options: o.Options = .single };
+        \\var c: Config = .{};
+        \\export fn start() u8 {
+        \\    return c.options.size + c.options.extra + @as(u8, if (c.options.ready) 11 else 0);
+        \\}
+        },
+        .{ .path = "opts.zig", .bytes =
+        \\const Table = struct {
+        \\    rows: []const u8,
+        \\    const empty: Table = .{ .rows = &.{} };
+        \\    fn isEmpty(t: Table) bool {
+        \\        return t.rows.len == 0;
+        \\    }
+        \\    fn get(t: Table, i: usize) u8 {
+        \\        return t.rows[i];
+        \\    }
+        \\};
+        \\const table: Table = .{ .rows = &.{ 5, 30, 7 } };
+        \\pub const Options = struct {
+        \\    size: u8 = table.get(1),
+        \\    extra: u8 = 2,
+        \\    ready: bool = false,
+        \\    pub const single: Options = init: {
+        \\        const t: Table = .empty;
+        \\        break :init .{ .size = 30, .extra = 1, .ready = t.isEmpty() };
+        \\    };
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "a container factory's enum outlives the declaration that resolves it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const c = @import("lib.zig");
+        \\fn first(d: *const c.Deps) u32 {
+        \\    const at: c.Deps.Index = @fromBackingInt(1);
+        \\    return at.get(d);
+        \\}
+        \\fn second() u32 {
+        \\    return c.Storage.width(c.Deps);
+        \\}
+        \\fn noise(a: u32) u32 {
+        \\    const E = enum(u8) { a = 200, b, c, d, e, f, g };
+        \\    const e: E = @fromBackingInt(@as(u8, @truncate(a)));
+        \\    return if (e == .b) 0 else 1;
+        \\}
+        \\export fn start() u8 {
+        \\    const raw = [_]c.Step.Index{ @fromBackingInt(3), @fromBackingInt(40) };
+        \\    const d: c.Deps = .{ .steps = .{ .slice = &raw } };
+        \\    return @intCast(first(&d) + noise(201) + second());
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Storage = enum {
+        \\    prefixed,
+        \\    pub fn List(comptime ElemArg: type) type {
+        \\        return struct {
+        \\            slice: []const Elem,
+        \\            pub const storage: Storage = .prefixed;
+        \\            pub const Elem = ElemArg;
+        \\        };
+        \\    }
+        \\    pub fn width(comptime T: type) u32 {
+        \\        const info = @typeInfo(T).@"struct";
+        \\        var n: u32 = 0;
+        \\        inline for (info.field_types) |F| n += one(F);
+        \\        return n;
+        \\    }
+        \\    fn one(comptime Field: type) u32 {
+        \\        return switch (Field.storage) {
+        \\            .prefixed => @divExact(@sizeOf(Field.Elem), @sizeOf(u16)),
+        \\        };
+        \\    }
+        \\};
+        \\pub const Step = struct {
+        \\    pub const Index = enum(u32) { _ };
+        \\};
+        \\pub const Deps = struct {
+        \\    steps: Storage.List(Step.Index),
+        \\    pub const Index = enum(u32) {
+        \\        _,
+        \\        pub fn get(i: Index, d: *const Deps) u32 {
+        \\            return @backingInt(d.steps.slice[@backingInt(i)]);
+        \\        }
+        \\    };
+        \\};
+        },
+    }, "start", 42);
+}
