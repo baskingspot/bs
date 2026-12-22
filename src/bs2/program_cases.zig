@@ -42,6 +42,8 @@ pub const Family = enum {
     descriptors,
     paths,
     buffer,
+    duration,
+    state,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -72,6 +74,8 @@ pub const Family = enum {
             .descriptors => Descriptors,
             .paths => Paths,
             .buffer => Buffer,
+            .duration => Duration,
+            .state => State,
         };
     }
 
@@ -999,6 +1003,71 @@ const Buffer = packed struct(u4) {
         try w.writeAll("}\npub fn main() u8 {\n    buffer[2] = 7;\n");
         const opts = if (r.default) ".{}" else ".{ .buf = &buffer }";
         if (r.bind) try w.print("    const o: Options = {s};\n    return use(o);\n", .{opts}) else try w.print("    return use({s});\n", .{opts});
+        try w.writeAll("}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// std.Progress constructs a duration in a field default. An i96 needs two
+// words even when the argument fits in one. Check the sign and both halves.
+const Duration = packed struct(u4) {
+    high: bool,
+    negative: bool,
+    qualified: bool,
+    bind: bool,
+
+    fn render(r: Duration, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const sign = if (r.negative) "-" else "";
+        try w.print(
+            \\const D = struct {{
+            \\    ns: i96,
+            \\    pub fn from(x: i64) D {{ return .{{ .ns = @as(i96, x) * {s} }}; }}
+            \\}};
+            \\const Options = struct {{ duration: D = {s}.from({s}21) }};
+            \\fn get(opts: Options) u8 {{ return if (opts.duration.ns == {s}{s}) 42 else 1; }}
+            \\pub fn main() u8 {{
+            \\    {s}
+            \\}}
+            \\
+        , .{ if (r.high) "0x10000000000000003" else "2", if (r.qualified) "D" else "", sign, sign, if (r.high) "0x15000000000000003f" else "42", if (r.bind) "const opts: Options = .{}; return get(opts);" else "return get(.{});" });
+        return single(a, &source, 42);
+    }
+};
+
+// A mutable global initialized from a type member owns its own copy, even
+// when the type and the member's initializer depend on a factory capture.
+const State = packed struct(u4) {
+    factory: bool,
+    typed: bool,
+    rows: bool,
+    second: bool,
+
+    fn render(r: State, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.factory) "fn make(comptime n: u8) type { return struct {\n" else "const T = struct {\n");
+        if (r.rows) {
+            try w.print("    rows: [{s}][]const u8,\n    pub const init: @This() = .{{ .rows = undefined }};\n", .{if (r.factory) "n" else "3"});
+        } else {
+            try w.print("    value: u8,\n    pub const init: @This() = .{{ .value = {s} }};\n", .{if (r.factory) "n" else "41"});
+        }
+        try w.writeAll("};\n");
+        if (r.factory) try w.print("}}\nconst T = make({d});\n", .{if (r.rows) @as(u8, 3) else 41});
+        const annotation = if (r.typed) ": T" else "";
+        try w.print("var first{s} = T.init;\n", .{annotation});
+        if (r.second) try w.print("var other{s} = T.init;\n", .{annotation});
+        try w.writeAll("pub fn main() u8 {\n");
+        if (r.rows) {
+            try w.writeAll("    first.rows[2] = \"a*\";\n");
+            if (r.second) try w.writeAll("    other.rows[2] = \"xx\";\n");
+            try w.writeAll("    return first.rows[2][1];\n");
+        } else {
+            try w.writeAll("    first.value += 1;\n");
+            if (r.second) try w.writeAll("    if (other.value != 41) return 2;\n");
+            try w.writeAll("    return first.value;\n");
+        }
         try w.writeAll("}\n");
         return single(a, &source, 42);
     }

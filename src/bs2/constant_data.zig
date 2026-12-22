@@ -347,7 +347,7 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
     }
     const record = global.ty.record;
     const defaults = files.by_path.get(record.file).?;
-    const writer: GlobalWriter = .{ .files = files, .decl = cell.decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema };
+    const writer: GlobalWriter = .{ .files = files, .decl = cell.decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema, .scope = if (global.initializer != null) record else null };
     // Only factory constructors need the captured arguments. A literal
     // initializes the resolved fields just like a non-generic record.
     const operand = global.operand.toIndex();
@@ -742,9 +742,11 @@ const GlobalWriter = struct {
                 const method = source.zir.extraData(Inst.FieldCall, source.data(call).pl_node.payload_index).data;
                 const receiver = method.obj_ptr;
                 const ref = receiver.toIndex() orelse return error.TypeMismatch;
-                if (child.factory == null and source.tag(ref) == .field_ptr and method.flags.args_len == 0 and method.flags.packed_modifier == 0) {
-                    // A qualified constructor has no runtime receiver. Only
-                    // the namespace path may precede the call.
+                if (child.factory == null and method.flags.packed_modifier == 0 and
+                    (source.tag(ref) == .field_ptr or (source.tag(ref) == .decl_ref and method.flags.args_len != 0)))
+                {
+                    // Arguments live inside the call. Only the namespace path
+                    // may precede a qualified constructor in the default.
                     for (body[0 .. body.len - 2]) |step| switch (source.tag(step)) {
                         .decl_ref, .field_ptr, .dbg_stmt => {},
                         else => return error.UnsupportedExpression,
@@ -884,6 +886,7 @@ const GlobalWriter = struct {
             const decl = try w.member(owner, child, name);
             if (call) |c| {
                 const argument = c.argument orelse return next.construct(scratch, bytes, child, owner, decl, .none);
+                if (child.factory == null and w.sema != null) return next.evaluateRecord(scratch, bytes, child, i, null);
                 return w.construct(scratch, bytes, child, owner, decl, try argumentValue(source, i, argument));
             }
             const ty = decl.type_body orelse return error.UnsupportedDeclaration;
@@ -1312,7 +1315,7 @@ fn writeTagged(p: *const Program, bytes: []u8, tagged: *const Program.Record.Tag
 fn writeField(global: ?GlobalWriter, p: *const Program, dest: []u8, field: Program.Record.Field, ref: Ref, default: ?*const Program.Record) !void {
     const ty = field.ty.scalar;
     if (global) |w| if (w.sema) |s| if (ref.toIndex()) |i| switch (p.tag(i)) {
-        .decl_val, .field_ptr_load, .call, .field_call, .block, .add, .sub, .mul, .div => {
+        .extended, .decl_val, .field_ptr_load, .call, .field_call, .block, .add, .sub, .mul, .div => {
             const bits = try s.globalScalarBits(w.decl, default orelse w.scope, field, i, default != null);
             return writeBits(dest[0..ty.layout().size], bits);
         },

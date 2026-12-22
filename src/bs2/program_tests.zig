@@ -153,3 +153,17 @@ test "generated slice defaults borrow the original mutable global buffer" {
     try regression(.buffer, 9);
     try regression(.buffer, 11);
 }
+
+test "generated duration defaults preserve both halves of a signed field" {
+    try regression(.duration, 0);
+    try regression(.duration, 3);
+    try regression(.duration, 5);
+    try regression(.duration, 15);
+}
+
+test "generated globals copy singleton fields into independent writable storage" {
+    try regression(.state, 0);
+    try regression(.state, 9);
+    try regression(.state, 10);
+    try regression(.state, 15);
+}

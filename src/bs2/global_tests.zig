@@ -6,6 +6,27 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "singleton globals track the factory argument and reject different specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Counter(comptime initial: u8) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        pub const init: @This() = .{ .n = initial };
+        \\    };
+        \\}
+        \\const A = Counter(30);
+        \\const B = Counter(11);
+        \\var a = A.init;
+        \\export fn start() u8 { a.n += 1; return a.n + b.n; }
+        \\
+    ;
+    try tests.checkSource(&s, head ++ "var b: B = B.init;", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var b: B = A.init;", "start"));
+    try tests.checkSource(&s, head ++ "var b: A = A.init;", "start", 61);
+}
+
 test "a global record slice aliases its named backing array across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

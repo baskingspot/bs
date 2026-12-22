@@ -3972,7 +3972,11 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
             if (block == null) return error.UnsupportedExpression;
             _ = try p.globalOperand(i.toRef());
         },
-        .extended => if (!names.isThis(&p.zir, i.toRef())) return error.UnsupportedExpression,
+        .extended => if (!names.isThis(&p.zir, i.toRef())) {
+            if (record.factory == null or generic.captureSlot(p.zir, i) == null) return error.UnsupportedExpression;
+            const field = try p.globalInitField(record, value, i.toRef()) orelse return error.UnsupportedExpression;
+            if (field.ty != .scalar) return error.UnsupportedExpression;
+        },
         else => return error.UnsupportedExpression,
     };
     return .{ .operand = value, .evaluated = evaluated };
@@ -4333,14 +4337,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             return p.scalarGlobal(decl, body[0 .. body.len - 2], cast.dest_type, cast.operand);
         };
         if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var") {
-            if (operand.toIndex()) |i| if (owner == null and p.tag(i) == .field_ptr_load) {
-                if ((try names.setPrefix(&p.zir, body, operand)).len != 1) return error.UnsupportedDeclaration;
-                var fields: [names.max_fields][]const u8 = undefined;
-                var path = try names.read(&p.zir, operand, null, &fields);
-                const member = path.fields[path.fields.len - 1];
-                path.fields = path.fields[0 .. path.fields.len - 1];
-                return resolver.globalEnum(path, member, operand, try p.declAlignment(decl));
-            };
+            if (operand.toIndex()) |i| if (owner == null and p.tag(i) == .field_ptr_load) break :blk .none;
             if (operand.toIndex()) |i| if (p.tag(i) == .field_call) {
                 const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
                 const addr = call.obj_ptr.toIndex() orelse return error.UnsupportedDeclaration;
@@ -4368,6 +4365,16 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (p.tag(body[0]) != .decl_val and !p.selfInitializer(decl)) return error.UnsupportedDeclaration;
         break :blk body[0].toRef();
     };
+    if (@TypeOf(resolver) != @TypeOf(null) and owner == null and decl.kind == .@"var") {
+        if (operand.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+            if ((try names.setPrefix(&p.zir, body, operand)).len != 1) return error.UnsupportedDeclaration;
+            var fields: [names.max_fields][]const u8 = undefined;
+            var path = try names.read(&p.zir, operand, null, &fields);
+            const member = path.fields[path.fields.len - 1];
+            path.fields = path.fields[0 .. path.fields.len - 1];
+            return resolver.memberInitializer(path, member, operand, ty, try p.declAlignment(decl));
+        };
+    }
     const resolved: ?Element = if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var" and decl.type_body != null)
         try resolver.staticContainer(ty, owner, .global)
     else
@@ -4396,7 +4403,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (decl.kind == .@"var" and decl.type_body != null and body.len == 2 and operand == body[0].toRef() and p.tag(body[0]) == .decl_literal) {
             if (namespace.container(&p.zir, binding)) |child| if (p.data(child).extended.opcode == .enum_decl) {
                 const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
-                return resolver.globalEnum(.decl(name), p.zir.nullTerminatedString(field.field_name_start), operand, try p.declAlignment(decl));
+                return resolver.memberInitializer(.decl(name), p.zir.nullTerminatedString(field.field_name_start), operand, .none, try p.declAlignment(decl));
             };
         }
         const container = try p.recordDecl(binding);

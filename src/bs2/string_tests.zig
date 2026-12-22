@@ -12,14 +12,15 @@ test "an array of string slices relocates computed rows after an imported edit" 
     defer s.deinit();
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const paths = @import("paths.zig");
-        \\const rows = [_][]const u8{ "x", "a" ++ paths.sep ++ "*" };
+        \\const rows = [_][]const u8{ paths.path, "a" ++ paths.sep ++ "*" };
         \\export fn start() u8 {
+        \\    if (rows[0][0] != rows[1][1]) return 2;
         \\    for (rows) |row| if (row.len == 3) return row[1];
         \\    return 1;
         \\}
     };
     inline for (.{ "/", ":" }, .{ '/', ':' }) |sep, expected| {
-        const data: Session.Source = .{ .path = "paths.zig", .bytes = "pub const sep = \"" ++ sep ++ "\";" };
+        const data: Session.Source = .{ .path = "paths.zig", .bytes = "pub const sep = \"" ++ sep ++ "\"; pub const path = \"" ++ sep ++ "x\";" };
         try tests.checkFiles(&s, &.{ root, data }, "start", expected);
     }
 }

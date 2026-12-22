@@ -13730,15 +13730,33 @@ const LayoutQuery = struct {
         return .{ .union_storage = u };
     }
 
-    // The dependency outlives this lowering. Keep the declaration identity,
-    // not the scratch enum or a pointer into its tag map.
-    pub fn globalEnum(q: LayoutQuery, path: names.Path, member: []const u8, operand: Inst.Ref, alignment: ?std.mem.Alignment) !Program.Global {
+    fn memberContainer(q: LayoutQuery, path: names.Path) !Program.Element {
         const s = q.sema;
-        const def = try s.typeDefinition(q.file, path, &q.scalar.?.walk.reached);
+        const def = s.typeDefinition(q.file, path, &q.scalar.?.walk.reached) catch |err| {
+            if (err != error.UnsupportedSignature) return err;
+            return try PointerLayout.factoryAliasElement(s, q.file, null, path, .sibling) orelse return err;
+        };
         const index = def.extended() orelse return error.UnsupportedDeclaration;
-        if (def.file.program.data(index).extended.opcode != .enum_decl) return error.UnsupportedDeclaration;
-        const e = try s.fileEnum(def.file, index, def.enum_name);
-        return q.enumStorage(e, member, operand, alignment);
+        return switch (def.file.program.data(index).extended.opcode) {
+            .enum_decl => .{ .enumeration = try s.fileEnum(def.file, index, def.enum_name) },
+            .struct_decl => .{ .record = try s.globalTargetRecord(q.file, null, path) },
+            else => error.UnsupportedDeclaration,
+        };
+    }
+
+    pub fn memberInitializer(q: LayoutQuery, path: names.Path, member: []const u8, operand: Inst.Ref, declared: Inst.Ref, alignment: ?std.mem.Alignment) !Program.Global {
+        const ty = try q.memberContainer(path);
+        if (declared != .none) {
+            var fields: [names.max_fields][]const u8 = undefined;
+            const expected = try q.memberContainer(try names.read(&q.file.program.zir, declared, null, &fields));
+            if (ty == .record and expected == .record) {
+                if (!ty.record.sameType(expected.record)) return error.TypeMismatch;
+            } else if (!ty.same(expected)) return error.TypeMismatch;
+        }
+        if (ty == .enumeration) return q.enumStorage(ty.enumeration, member, operand, alignment);
+        var cell = try q.recordSingleton(ty.record, member);
+        cell.alignment = alignment;
+        return cell;
     }
 
     pub fn declaredEnum(q: LayoutQuery, e: *const Enum, decl: Program.Decl) !Program.Global {
@@ -17496,6 +17514,9 @@ pub fn globalScalarBits(s: *Sema, decl: Files.Decl, record: ?*const Program.Reco
     }
     const file = owner.file;
     const ty = field.ty.scalar;
+    if (record) |r| if (r.factory) |factory| if (Program.generic.captureSlot(file.program.zir, i)) |slot| {
+        return s.scalarBits(try scalarArgumentValue(try factory.capture(&file.program, slot)), ty);
+    };
     const baseline = if (is_default) record.?.baseline else owner.decl.src_node;
     var walk: ScalarWalk = .{ .container = if (owner.enclosing) |e| e.container() else null, .default_record = if (is_default) record else null };
     const evaluate_field = switch (file.program.tag(i)) {
@@ -26476,6 +26497,7 @@ pub const NamedParams = struct {
             const record = try f.memberRecord(params.sema.symbols, p, try p.declName(ptr.elem), params) orelse return error.UnsupportedSignature;
             break :blk .{ .optional_record_address = record };
         } else if (try pointer.decode(&p.zir, array.elem_type)) |ptr| blk: {
+            if (ptr.passing.isSlice()) break :blk try Program.Element.sliceType(ptr);
             if (ptr.passing != .many and ptr.passing != .mutable_many) return error.UnsupportedSignature;
             break :blk .{ .address = .init(try Program.intType(ptr.elem), ptr.passing) };
         } else blk: {
