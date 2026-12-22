@@ -5,6 +5,24 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory field inferred from a sibling initializer keeps its method receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime enabled: bool) type {
+        \\    return struct {
+        \\        item: @TypeOf(initial) = initial,
+        \\        const initial = if (enabled) @as(u8, 1) else Empty{};
+        \\        const Empty = struct {
+        \\            pub fn read(_: *Empty, n: u8) u8 { return n + 2; }
+        \\        };
+        \\        pub fn run(self: *@This()) u8 { return self.item.read(40); }
+        \\    };
+        \\}
+        \\export fn start() u8 { var box: Box(false) = .{}; return box.run(); }
+    , "start", 42);
+}
+
 test "a conditional field uses the selected factory call body" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

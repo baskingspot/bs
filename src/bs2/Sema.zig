@@ -16300,6 +16300,13 @@ fn qualifiedRecordConstant(s: *Sema, file: *const Files.File, body: []const Inst
         ref = try s.selectedInitializer(bound, walk, &depth);
         if (ref.toIndex()) |literal| if (p.tag(literal) == .struct_init_empty) {
             const ty = try p.typeOperand(p.data(literal).un_node.operand);
+            if (walk.factory(file)) |parent| if (p.tag(ty.toIndex() orelse return null) == .decl_val) {
+                const name = try p.declName(ty);
+                if (try parent.memberStruct(p, name)) |child| {
+                    var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = &walk.reached };
+                    return .{ .empty = try parent.childRecord(s.symbols, p, child, name, &params) };
+                }
+            };
             const record = try p.siblingRecord(bound.owner orelse return null, ty) orelse return null;
             return .{ .empty = record };
         };

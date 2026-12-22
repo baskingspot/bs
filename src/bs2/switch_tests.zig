@@ -15,12 +15,16 @@ test "switch arms initialize slices of records" {
         \\const Item = struct { n: u8 };
         \\fn pick(k: u8) u8 {
         \\    const items: []const Item = switch (k) {
-        \\        0 => &.{.{ .n = 12 }},
+        \\        0, 4 => &.{.{ .n = if (k == 0) 12 else 24 }},
+        \\        1, 2 => (&[_]Item{.{ .n = 9 }, .{ .n = 30 }})[if (k == 1) 1 else 0..],
         \\        else => &.{.{ .n = 30 }, .{ .n = 9 }},
         \\    };
         \\    return items[0].n;
         \\}
-        \\export fn start() u8 { return pick(0) + pick(1); }
+        \\export fn start() u8 {
+        \\    if (pick(2) != 9 or pick(3) != 30 or pick(4) != 24) return 1;
+        \\    return pick(0) + pick(1);
+        \\}
     , "start", 42);
 }
 

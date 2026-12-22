@@ -1280,7 +1280,11 @@ const Reader = struct {
                 .array_init, .array_init_ref => {
                     const init = r.zir.extraData(Inst.MultiOp, inst.data.pl_node.payload_index);
                     const operands = r.zir.refSlice(init.end, init.data.operands_len);
-                    if (std.mem.findScalar(Inst.Ref, operands[1..], ref) != null) ref = user.toRef();
+                    if (std.mem.findScalar(Inst.Ref, operands, ref) != null) ref = user.toRef();
+                },
+                .slice_start => {
+                    const slice = r.zir.extraData(Inst.SliceStart, inst.data.pl_node.payload_index).data;
+                    if (slice.lhs == ref or slice.start == ref) ref = user.toRef();
                 },
                 .struct_init => {
                     const init = r.zir.extraData(Inst.StructInit, inst.data.pl_node.payload_index);
@@ -1569,7 +1573,13 @@ const Reader = struct {
                     if (check.tag == .validate_array_init_ref_ty) destination = r.zir.extraData(Inst.ArrayInitRefTy, check.data.pl_node.payload_index).data.ptr_ty;
                 }
             }
-            if (inst.tag == .slice_start) array = r.zir.extraData(Inst.SliceStart, inst.data.pl_node.payload_index).data.lhs;
+            if (inst.tag == .slice_start) {
+                array = r.zir.extraData(Inst.SliceStart, inst.data.pl_node.payload_index).data.lhs;
+                if (array.toIndex()) |ptr| {
+                    const lhs = r.zir.instructions.get(@backingInt(ptr));
+                    if (lhs.tag == .ref) array = lhs.data.un_tok.operand;
+                }
+            }
             if (inst.tag == .elem_ptr_load) {
                 const lhs = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data.lhs;
                 if (lhs.toIndex()) |ptr| if (r.zir.instructions.items(.tag)[@backingInt(ptr)] == .array_init_ref) {
@@ -1656,6 +1666,10 @@ const Reader = struct {
                         r.zir.getSwitchBlock(user).main_operand == i.toRef()) continue;
                 }
                 if (tag == .block) {
+                    if (source.toIndex()) |idx| switch (tags[@backingInt(idx)]) {
+                        .slice_start, .array_init_ref, .array_init => if (r.feedsResult(i.toRef(), body[next..], source)) continue,
+                        else => {},
+                    };
                     const block = r.zir.extraData(Inst.Block, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
                     const nested = r.zir.bodySlice(block.end, block.data.body_len);
                     if (nested.len == 0) return error.UnsupportedExpression;
