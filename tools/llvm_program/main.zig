@@ -1,18 +1,24 @@
 //! x86-64 Linux backend for the closed set of Session jobs.
+
 const std = @import("std");
-const Session = @import("session");
-const ir = @import("ir");
+const Writer = std.Io.Writer;
+const builtin = @import("builtin");
+
 const byte_loop = @import("byte_loop");
-const Prefix = @import("Prefix.zig");
+const cli = @import("cli");
 const cursor_window = @import("cursor_window");
 const paths = @import("import_path");
-const cli = @import("cli");
+const ir = @import("ir");
 const reduction = @import("reduction");
-const trace = @import("trace.zig");
-const vectors = @import("vectors.zig");
+const Session = @import("session");
+
+const atomics = @import("atomics.zig");
 const floats = @import("floats.zig");
 const integers = @import("integers.zig");
-const Writer = std.Io.Writer;
+const naked = @import("naked.zig");
+const Prefix = @import("Prefix.zig");
+const trace = @import("trace.zig");
+const vectors = @import("vectors.zig");
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var storage = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -154,7 +160,7 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     while (try s.next(arena)) |job| {
         const index = job.ticket.index;
         const name = units.keys()[index];
-        errdefer if (!@import("builtin").is_test) std.debug.print("function {s}: ", .{name});
+        errdefer if (!builtin.is_test) std.debug.print("function {s}: ", .{name});
         const unit = units.values()[index];
         if (unit.alignment != null) return error.UnsupportedSymbolAttributes;
         const f = job.input;
@@ -301,7 +307,7 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     }
     var prefixes: Prefix = .{};
     for (functions) |func| {
-        errdefer if (!@import("builtin").is_test) std.debug.print("function {s}: ", .{func.name});
+        errdefer if (!builtin.is_test) std.debug.print("function {s}: ", .{func.name});
         try emitFunction(arena, func, functions, mode, &prefixes, w);
     }
     if ((prefixes.scan and symbols.contains("bs2:prefix")) or (prefixes.order and symbols.contains("bs2:order"))) return error.UnsupportedSymbolName;
@@ -586,25 +592,44 @@ fn address(w: *Writer, f: ir.Function, mode: reduction.Mode, i: usize, name: []c
     } else try w.print("  %{s}{d} = inttoptr i64 %v{d} to ptr\n", .{ name, i, ref });
 }
 
-// Match i < n followed immediately by s[i] for a byte slice. Only the
-// redundant bounds check and multiplication by one may precede the add.
 fn guardedByte(f: ir.Function, b: usize) ?ir.Ref {
     const br = f.blocks[b].exit.branch;
     if (br.signed or br.op != .lt or br.yes != b + 1 or f.values[br.lhs].width != .qword) return null;
     const start = f.blocks[b].end;
-    return byteIndex(f, start, f.blocks[br.yes].end, br.lhs, br.rhs);
+    const body = f.blocks[br.yes];
+    if (start == body.end) return null;
+    // For loops omit the element bounds check. Limit fusion to scans
+    // with a branch, leaving straight-line copies to the byte-loop pass.
+    if (f.values[start].kind != .bounds and body.exit != .branch) return null;
+    return byteIndex(f, start, body.end, br.lhs, br.rhs);
 }
 
 fn byteIndex(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Ref) ?ir.Ref {
-    const arm = f.values[start..end];
-    if (arm.len < 4 or arm[0].kind != .bounds or arm[1].kind != .constant or arm[2].kind != .binary or arm[3].kind != .binary) return null;
-    const check = arm[0].kind.bounds;
-    if (check.index != index or check.len != len or check.inclusive or arm[1].kind.constant != 1) return null;
-    const mul = arm[2].kind.binary;
-    if (mul.op != .mul or mul.bits != 0 or mul.lhs != index or mul.rhs != start + 1 or mul.pointer_check != .none) return null;
-    const add = arm[3].kind.binary;
-    if (add.op != .add or add.bits != 0 or add.lhs >= start or add.rhs != start + 2 or add.pointer_check != .offset) return null;
+    var stride = start;
+    if (f.values[start].kind == .bounds) {
+        const check = f.values[start].kind.bounds;
+        if (check.index != index or check.len != len or check.inclusive) return null;
+        stride += 1;
+    }
+    const arm = f.values[stride..end];
+    if (arm.len < 3 or arm[0].kind != .constant or arm[0].kind.constant != 1 or arm[1].kind != .binary or arm[2].kind != .binary) return null;
+    const mul = arm[1].kind.binary;
+    if (mul.op != .mul or mul.bits != 0 or mul.lhs != index or mul.rhs != stride or mul.pointer_check != .none) return null;
+    const add = arm[2].kind.binary;
+    if (add.op != .add or add.bits != 0 or add.lhs >= start or add.rhs != stride + 1 or add.pointer_check != .offset) return null;
     return add.lhs;
+}
+
+// On the true edge of i < end - start, checked subtraction guarantees
+// start + i < end, including when end is the largest usize.
+fn suffixIndex(f: ir.Function, b: usize, op: anytype) bool {
+    if (b == 0 or op.op != .add or op.bits != 0 or op.pointer_check != .none) return false;
+    const exit = f.blocks[b - 1].exit;
+    if (exit != .branch) return false;
+    const br = exit.branch;
+    if (br.signed or br.op != .lt or br.yes != b or br.lhs != op.rhs) return false;
+    const len = f.values[br.rhs].kind;
+    return len == .binary and len.binary.op == .sub and len.binary.bits == 0 and len.binary.pointer_check == .none and len.binary.rhs == op.lhs;
 }
 
 // As in x86.byteLoop, both last bytes must fit, and shifting the modular
@@ -650,7 +675,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
     const f = func.body;
     if (f.naked) |ops| {
         if (func.bindings.len != 0) return error.UnusedBinding;
-        return @import("naked.zig").emit(func.name, ops, w);
+        return naked.emit(func.name, ops, w);
     }
     try w.writeAll(if (f.floats == null) "define internal " else "define ");
     try func.signature(w);
@@ -717,7 +742,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
         try w.print("b{d}:\n", .{b});
         for (f.values[start..block.end], start..) |v, i| {
             const bits = @backingInt(v.width);
-            errdefer if (!@import("builtin").is_test) std.debug.print("value {d} ({s}): ", .{ i, @tagName(v.kind) });
+            errdefer if (!builtin.is_test) std.debug.print("value {d} ({s}): ", .{ i, @tagName(v.kind) });
             switch (v.kind) {
                 .constant => |n| try w.print("  %v{d} = add i{d} 0, {d}\n", .{ i, bits, n }),
                 .merge, .loop_param => {
@@ -770,7 +795,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                     try floats.emit(f, i, w);
                 },
                 .float_cast, .float_binary, .float_compare, .float_from_int, .int_from_float => try floats.emit(f, i, w),
-                .atomic_load, .atomic_store, .atomic_rmw, .cmpxchg => try @import("atomics.zig").emit(f, i, w),
+                .atomic_load, .atomic_store, .atomic_rmw, .cmpxchg => try atomics.emit(f, i, w),
                 .copy_bytes => |c| {
                     if (c.bytes > 65536) return error.CopyTooLarge;
                     try address(w, f, mode, i, "src", c.src);
@@ -853,7 +878,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         try w.print("  %v{0d} = extractvalue {{i{1d}, i1}} %pair{0d}, 0\n", .{ i, bits });
                         continue;
                     }
-                    if (guarded_address == i or cursor_window.fits(window, f.values, i) or (mode == .proved and bits == 64 and incoming[b] == 1 and stackElement(f, b, op))) {
+                    if (guarded_address == i or cursor_window.fits(window, f.values, i) or (mode == .proved and bits == 64 and incoming[b] == 1 and (stackElement(f, b, op) or suffixIndex(f, b, op)))) {
                         try w.print("  %v{d} = add nuw i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
                     } else if ((mode == .flags or mode == .proved) and boundedIncrement(f, i, op.lhs, mode)) {
                         try w.print("  %v{d} = add nuw i{d} %v{d}, 1\n", .{ i, bits, op.lhs });
@@ -964,7 +989,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                 if (mode == .proved and incoming[br.yes] == 1) if (guardedByte(f, b)) |base| {
                     // min(n, 2^64 - base) fits even when base is zero. On
                     // failure distinguish normal termination from overflow.
-                    guarded_address = start + 3;
+                    guarded_address = if (f.values[start].kind == .bounds) start + 3 else start + 2;
                     // When the loop index is defined in this header, its
                     // SSA uses in later blocks are dominated by %address_fits too.
                     if (b != 0 and br.lhs >= f.blocks[b - 1].end and f.values[br.lhs].kind == .loop_param) scan = .{ .header = b, .base = base };
@@ -1146,6 +1171,27 @@ test "only fuse an immediate byte index guarded by its own length" {
             "const s=p[0..n];if(" ++ case[1] ++ "){" ++ case[2] ++ "return @intFromPtr(&s[i]);}return m;}", .proved, &out.writer);
         try std.testing.expectEqual(case[3], std.mem.count(u8, out.written(), "call i64 @llvm.umin.i64"));
     }
+}
+
+test "only checked suffix lengths bound the matching parallel index" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    inline for (.{ "n-start", "n-%start", "n-other" }, 0..) |len, k| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, "export fn at(n:usize,start:usize,i:usize,other:usize) usize {if(i<" ++ len ++ ")return start+i;return other;}", .proved, &out.writer);
+        try std.testing.expectEqual(if (k == 0) 0 else 1, std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
+    }
+    var out = Writer.Allocating.init(a);
+    try compile(a,
+        \\export fn find(p:[*]const u8,n:usize,start:usize) usize {
+        \\    const s=p[0..n];
+        \\    for(s[start..],start..) |v,i| {if(v==42)return i;}
+        \\    return n;
+        \\}
+    , .proved, &out.writer);
+    try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "br i1 %address_fits"));
+    try std.testing.expectEqual(2, std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
 }
 
 test "reuse a scan guard only for the same slice and cursor" {
