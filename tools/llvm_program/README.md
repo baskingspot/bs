@@ -1,0 +1,158 @@
+# Whole programs through LLVM 23
+
+`emit-program` turns a Zig root and its imports into one LLVM module.
+The same Debug emitter builds four standalone x86-64-v2 Linux applications.
+None links a benchmark harness, libc or a precompiled kernel in production.
+
+`paths.zig` sends batches of file names to [globlin](https://github.com/The-King-of-Toasters/globlin/tree/61924270127713e3b4fa5b6ace27abdaf73ef34d).
+Its unmodified `match` handles wildcard backtracking, classes, negation and
+nested alternatives. The driver reads a sequence of frames on stdin. Each
+frame contains a pattern followed by zero or more paths. Prefix the frame
+and each string with its byte length as a little-endian u16, excluding the
+prefix. Frame payloads can be at most 32766 bytes. Each path produces one
+byte, 0 or 1, in order. Read errors, invalid frames and write errors exit
+with 1, 2 and 3. Use trusted patterns within globlin's ten-level brace limit.
+
+`adler.zig` streams stdin through Zig 0.17.1's unmodified
+`lib/std/hash/Adler32.zig` and writes the checksum as a little-endian u32.
+Only the entry point and Linux I/O are ours. The runner copies the module
+from the repository's `upstream/` checkout next to the driver in its work
+directory and prints its SHA256. Both compilers compile `Adler32.permute`
+from that file, including the slice argument, nested loops and inline
+unrolling. It needs no other module at runtime. Read and write errors exit
+with 1 and 3 respectively.
+
+`lines.zig` counts LF bytes from stdin like `wc -l` and prints the count in
+decimal. Four functions handle streaming, counting, formatting and Linux I/O.
+The count excludes a final unterminated line. It accepts binary files and
+short reads and writes. Read and write failures exit with 1 and 3 respectively.
+
+`match.zig` finds a 256-byte pattern in a noisy 4096-byte signal. Feed it
+binary records on stdin, pattern first. For each record it writes the earliest
+zero-based offset minimizing the sum of squared byte differences, as one
+little-endian u64. It tries all 3841 overlapping windows. Exit status is 0
+at a record boundary, 1 on read error, 2 on truncated input and 3 on a failed
+or short write. Use blocking files. It accepts short reads but does not retry
+interrupted syscalls or handle signals.
+
+## Run from the repository root
+
+Use Zig 0.17.1, Python 3.10+, GNU binutils, `wc`, `cc` (Zig Debug panic
+support only), and LLVM 23 `opt` and `llc` on PATH, optionally suffixed `-23`.
+
+```sh
+# Debug emitter and unit tests only, no LLVM tools required
+ZIG_DEBUG_CMD=1 zig build test-bs2-llvm-program
+# Debug verification, including native execution
+python3 tools/llvm_program/run.py
+# Debug verification followed by the production benchmark
+python3 tools/llvm_program/run.py --benchmark --rounds 11
+```
+
+The third-party workload runs separately. Supply the pinned source file;
+the runner checks its SHA256 before copying it byte for byte. It uses the
+repository's Zig 0.17.1 `upstream/` source tree for std and the path corpus.
+
+```sh
+git clone https://github.com/The-King-of-Toasters/globlin .zig-cache/globlin
+git -C .zig-cache/globlin checkout --detach 61924270127713e3b4fa5b6ace27abdaf73ef34d
+python3 tools/llvm_program/run.py --globlin .zig-cache/globlin/src/glob.zig --benchmark --rounds 11
+```
+
+Without `--benchmark`, only Debug runs. The driver replays 1232 active
+literal assertions from globlin's tests, including its two `matchSame`
+cases. It also checks ten queries on every file under `lib`, `src` and
+`test`, sorted by relative path. Zig Debug supplies the expected result
+byte for every query and path. The benchmark times only the tree queries,
+including framing and I/O, and compares every byte after each run. All
+production variants link the same freestanding `memset` because Zig emits
+a call to initialize aggregate storage. No filesystem traversal is timed.
+
+To keep a standalone Debug binary, set `app` to `lines` or `match`:
+
+```sh
+app=lines
+zig-out/bin/emit-program tools/llvm_program/$app.zig proved app.ll
+opt-23 -passes=verify -disable-output app.ll
+llc-23 -O0 -mcpu=x86-64-v2 -filetype=obj app.ll -o app.o
+as tools/llvm_program/start.s -o start.o
+ld --defsym=entry=$app start.o app.o -o $app
+./lines < README.md
+wc -l < README.md
+```
+
+## The backend lowers the whole call graph
+
+A fresh session supplies every body through `Session.next`. The emitter
+indexes jobs by ticket and looks up their direct relocations in the same
+revision. It checks each call's argument and result widths against the
+resolved definition. The shared assembly entry calls the linker's choice of
+export (`fn () usize`) and exits with its result. Other programs can use the
+same stub or supply their own. No application names are built into the emitter.
+
+The scalar subset includes 8/16/32/64-bit integer carriers, checked signed
+and unsigned arithmetic, wrapping arithmetic, unsigned division and remainder,
+bitwise operations, ordinary left and signed and unsigned right shifts,
+comparisons, casts, branches, loops and joins, stack
+slots, loads and stores, direct calls and single Linux syscalls. Pointers use
+64-bit carriers. Valid memory and pointer ranges are the source's obligation.
+Checks trap without Zig panic text. The emitter targets closed programs, not
+interoperation with arbitrary C objects. Pass a std directory after the
+output path to resolve `std:` imports. The emitter also supports private
+read-only bytes without relocations, disjoint fixed copies, partial Debug
+fills, and 8/16-byte snapshots, address-based equality and mask reductions.
+It rejects other module namespaces, exact and saturating IR shifts, mutable data,
+external, indirect or variadic calls, floating-point ABIs, error tracing
+instructions and other unimplemented IR before writing the output file.
+Limits: 64 files of up to 512 KiB each, 1024 blocks and 8192 values per
+function, 64 KiB per stack slot or fixed copy, no stack probing.
+
+`checked` always lowers ordinary IR. Other modes try the [reduction
+recognizer](../llvm_reduction/) on each leaf with a u16 length and a proven
+u32 bound. `unchecked` keeps a wide sum without overflow checks,
+`flags` adds no-wrap flags, and `proved` also narrows to u32. In the matcher,
+65,535 squared differences of at most 65,025 each fit.
+
+In ordinary IR, `flags` and `proved` also recognize counters that start at
+zero and advance at most once per iteration of an unsigned `i < n` loop.
+Since the counter never exceeds `i`, adding one cannot overflow. LLVM can
+then turn a conditional increment into a comparison and an addition without
+a branch. `proved` also expresses indexed memory addresses as `getelementptr`
+after the checked address calculation. This lets the vectorizer see the
+stride. Compare `checked`, `flags`, `proved-scalar` and `proved` on `lines`.
+
+Debug checks compare all applications with Zig Debug and independent Python
+oracles. They cover binary data, ties, boundary offsets, decimal transitions,
+I/O errors, an overflow trap, repeated same-signature calls, and a renamed
+stride-two reduction that must fall back to checked code.
+
+## What the benchmark measures
+
+The line counter and checksum read the same seeded 64 MiB file and must
+match `wc -l` and Python's `zlib.adler32` respectively. Debug also checks
+lengths on either side of the 16-byte unroll, the 5552-byte reduction
+interval and the 16384-byte read buffer.
+The matcher reads 384 distinct records from a cached
+file, compares 377,585,664 byte pairs and writes 3072 bytes to a pipe. A
+seeded generator flips one bit in every eighth pattern byte. It checks that
+no other window can tie or win using a partial sum lower bound, falling back
+to exhaustive search when needed. Every run must return the exact expected
+bytes. Run time includes launch, I/O and exit. Input preparation and output comparison are outside the timer.
+
+The driver pins to one CPU, warms each variant once, shuffles builds and
+runs separately with seed 430, and prints medians and inclusive quartiles.
+Full build wall time includes assembling the entry, reading source, frontend,
+proof and IR emission where applicable, optimization, object generation and
+`ld -s`. Zig gets a fresh local cache per build; global and OS caches are warm.
+Both target x86-64-v2 without stack probing or stack protectors. Compiler
+installation and building the Debug emitter itself are outside the timer.
+The experimental path pays for separate `opt -O3` and `llc -O3` processes
+and intermediate files. The Zig baseline uses `zig build-obj -OReleaseFast
+-fllvm -fstrip` and the same assembler and linker. Compare `.text` as well as
+ELF size: Zig's unwind table can cost a page. `zig-no-unwind` disables it.
+
+`replay` uses Zig's unoptimized ReleaseFast bitcode in the same external LLVM
+pipeline. It measures runtime and size only. Both `-scalar` rows turn off
+loop vectorization as Zig 0.17.1 does; other passes may still use SIMD.
+Replay may warn about unrecognized disabled CPU features. Results apply to
+these workloads only.

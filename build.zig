@@ -1031,6 +1031,19 @@ pub fn build(b: *std.Build) void {
     const reductions = b.step("test-bs2-reduction", "Test and install the Debug reduction emitter without LLVM");
     reductions.dependOn(&b.addInstallArtifact(emit_reduction, .{}).step);
     reductions.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = reduction_tool })).step);
+    const llvm_program = b.createModule(.{
+        .root_source_file = b.path("tools/llvm_program/main.zig"),
+        .target = target,
+        .optimize = .debug,
+        .imports = &.{ .{ .name = "session", .module = bs2 }, .{ .name = "ir", .module = ir } },
+    });
+    llvm_program.addAnonymousImport("reduction", .{
+        .root_source_file = b.path("tools/llvm_reduction/reduction.zig"),
+        .imports = &.{.{ .name = "ir", .module = ir }},
+    });
+    const llvm_program_step = b.step("test-bs2-llvm-program", "Test and install the Debug whole-program emitter without LLVM");
+    llvm_program_step.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "emit-program", .root_module = llvm_program }), .{}).step);
+    llvm_program_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = llvm_program })).step);
     const run_step = b.step("test-run", "Build and run test/run's programs and test/language/zig016.zig");
     const edit_step = b.step("test-edit", "Edit and donor builds: test/run's programs with those headers, test/run's scripts, test/diag's edit builds");
     const cache_step = b.step("test-cache", "Link inputs, objects, lint configs and languages through the cache");

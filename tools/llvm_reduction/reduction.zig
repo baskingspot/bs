@@ -177,13 +177,34 @@ pub const Loop = struct {
     }
 
     fn emitBody(loop: *const Loop, w: *std.Io.Writer, mode: Mode, signature: []const u8) !void {
+        const dynamic = loop.values[2].width == .qword;
+        try w.print("{s}(ptr %a0, ptr %a1, {s} %n) {{\n", .{ signature, if (dynamic) "i64" else "i16 zeroext" });
+        try w.writeAll("entry:\n");
+        try loop.emitLoop(w, mode);
+    }
+
+    /// After a scalar function header with arguments %v0, %v1, %v2. Leave
+    /// the writer untouched on a miss so the caller can lower ordinary IR.
+    pub fn emitBounded(loop: *const Loop, w: *std.Io.Writer, mode: Mode) !bool {
+        if (mode == .checked or loop.values[2].width != .word) return false;
+        _ = loop.maxSum() catch return false;
+        try w.writeAll(
+            \\entry:
+            \\  %a0 = inttoptr i64 %v0 to ptr
+            \\  %a1 = inttoptr i64 %v1 to ptr
+            \\  %n = add i16 %v2, 0
+            \\
+        );
+        try loop.emitLoop(w, mode);
+        return true;
+    }
+
+    fn emitLoop(loop: *const Loop, w: *std.Io.Writer, mode: Mode) !void {
         const proven = mode == .flags or mode == .proved;
         const ty: []const u8 = if (mode == .proved) "i32" else "i64";
         const dynamic = loop.values[2].width == .qword;
         const index_ty: []const u8 = if (dynamic) "i64" else "i16";
-        try w.print("{s}(ptr %a0, ptr %a1, {s} %n) {{\n", .{ signature, if (dynamic) "i64" else "i16 zeroext" });
         try w.writeAll(
-            \\entry:
             \\  br label %header
             \\header:
             \\
