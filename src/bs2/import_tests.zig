@@ -9,6 +9,32 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "copied result with an optional union and an imported nested optional payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const State = @import("state.zig");
+        \\const Node = struct {
+        \\    const Iter = struct { state: State };
+        \\    fn iter(x: u8) Iter { return .{ .state = .{ .value = x } }; }
+        \\};
+        \\export fn start() u8 { return Node.iter(42).state.value; }
+        },
+        .{ .path = "state.zig", .bytes =
+        \\const Token = union(enum) { id: Id, other: void };
+        \\const Id = struct {
+        \\    value: ?Value,
+        \\    const Value = struct { kind: enum { a, b }, loc: Loc };
+        \\};
+        \\const Loc = @import("loc.zig");
+        \\value: u8,
+        \\pending: ?Token = null,
+        },
+        .{ .path = "loc.zig", .bytes = "offset: u32," },
+    }, "start", 42);
+}
+
 test "qualified file record initialized by a conditional with a fallible arm" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -25585,6 +25585,11 @@ pub const NamedParams = struct {
             .record_slice => |view| if (view.writable or view.optional_element or view.target == null) return false,
             .optional_storage => |opt| {
                 const member = try PointerLayout.recordMember(s, record, index);
+                if (member.tagged_union) |u| {
+                    var params: NamedParams = .{ .sema = s, .file = u.file, .enclosing = null };
+                    if (!try copyableUnion(s, try params.declaredTagged(u.file, "", u.owner))) return false;
+                    continue;
+                }
                 if (member.optional_child == null or (!opt.has_slice and (try member.optionalLayout(s)).publishesBorrow())) return false;
             },
             .record => |child| if (!try copyableResult(s, child)) return false,
@@ -25592,17 +25597,33 @@ pub const NamedParams = struct {
             // copyRecordFields checks the element before copying live storage.
             .array_storage => {},
             .array => |a| if (a.elem != .record and (a.elem != .scalar or a.elem.scalar != .integer)) return false,
-            // A copied result outlives its slot. Layout alone cannot rule
-            // out a borrow in an opaque variant or error payload.
-            .tagged => |t| for (t.variants, 0..) |_, i| {
-                switch (try s.variantType(t, i)) {
-                    .void_value, .tag => {},
+            .tagged => |t| if (!try copyableUnion(s, t)) return false,
+            else => return false,
+        };
+        return true;
+    }
+
+    // A copied result outlives its slot. Layout alone cannot rule
+    // out a borrow in an opaque variant or error payload.
+    fn copyableUnion(s: *Sema, t: *const Program.Record.Tagged) !bool {
+        for (t.variants, 0..) |_, i| switch (try s.variantType(t, i)) {
+            .void_value, .tag => {},
+            .scalar => |ty| if (ty == .optional_context) return false,
+            .record, .optional_record => |r| if (r.hasBorrow(.any)) {
+                // A shallow optional record layout conservatively assumes a slice.
+                // Check its resolved payload before accepting the copy.
+                for (r.fields, 0..) |field, index| switch (field.ty) {
                     .scalar => |ty| if (ty == .optional_context) return false,
-                    .record, .optional_record => |r| if (r.hasBorrow(.any)) return false,
-                    .error_union => |eu| if (eu.integer == null and (eu.record orelse return false).hasBorrow(.any)) return false,
+                    .tag, .optional, .optional_tag => {},
+                    .record => |child| if (child.publishesBorrow()) return false,
+                    .optional_storage => {
+                        const member = try PointerLayout.recordMember(s, r, index);
+                        if (member.optional_child == null or (try member.optionalLayout(s)).publishesBorrow()) return false;
+                    },
                     else => return false,
-                }
+                };
             },
+            .error_union => |eu| if (eu.integer == null and (eu.record orelse return false).hasBorrow(.any)) return false,
             else => return false,
         };
         return true;
