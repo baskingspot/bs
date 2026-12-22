@@ -7,6 +7,27 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a value loop runs its exhaustion statements before continuing the outer loop" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(input: []const u8, tags: []const u8) usize {
+        \\    var total: usize = 0;
+        \\    for (input) |item| {
+        \\        const index = for (tags, 0..) |tag, i| {
+        \\            if (tag == item) break i;
+        \\        } else {
+        \\            total += 20;
+        \\            continue;
+        \\        };
+        \\        total += index;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() usize { return sum("xcy", "abc"); }
+    , "start", 42);
+}
+
 test "a record field pointer joined with null still aliases the original field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -955,14 +955,23 @@ pub fn returnsOnExhaustion(tree: Ast, other: Node) bool {
     return tree.nodeTag(action) == .@"return";
 }
 
-/// Runtime loops lower the entire else block, including hints and work
-/// before the return. Unrolled loops require a single action instead.
-pub fn endsInReturn(tree: Ast, other: Node) bool {
+/// Runtime loops lower the entire else block, including work before
+/// the transfer. Unrolled loops require a single action instead.
+fn finalAction(tree: Ast, other: Node) ?Node {
     const node = ungroup(tree, other);
     var buf: [2]Node = undefined;
-    const body = tree.blockStatements(&buf, node) orelse return tree.nodeTag(node) == .@"return";
-    if (body.len == 0 or tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon })) return false;
-    return tree.nodeTag(ungroup(tree, body[body.len - 1])) == .@"return";
+    const body = tree.blockStatements(&buf, node) orelse return node;
+    if (body.len == 0 or tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon })) return null;
+    return ungroup(tree, body[body.len - 1]);
+}
+
+pub fn endsInReturn(tree: Ast, other: Node) bool {
+    return tree.nodeTag(finalAction(tree, other) orelse return false) == .@"return";
+}
+
+pub fn endsInContinue(tree: Ast, other: Node) bool {
+    const action = finalAction(tree, other) orelse return false;
+    return tree.nodeTag(action) == .@"continue" and tree.nodeData(action).opt_token_and_opt_node[1] == .none;
 }
 
 pub fn continuesOuter(tree: Ast, other: Node) bool {
