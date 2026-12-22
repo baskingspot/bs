@@ -22424,6 +22424,27 @@ test "void parameters leave captured record pointers in the first runtime slot" 
     , "start", 43);
 }
 
+test "a callback parameter specialized to a slice table checks the inner element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn call(comptime T: type, comptime f: fn(T) u8) u8 { return f(&.{"*"}); }
+        \\export fn start() u8 { return call([]const []const u8, first); }
+    ;
+    try tests.checkSource(&s, body ++ "\nfn first(rows: []const []const u8) u8 { return rows[0][0]; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(body ++ "\nfn first(rows: []const []const u16) u8 { return @intCast(rows[0][0]); }", "start"));
+}
+
+test "a factory stores a captured slice table as a field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { data: T }; }
+        \\fn wrap(rows: []const []const u8) Box([]const []const u8) { return .{ .data = rows }; }
+        \\export fn start() u8 { return wrap(&.{"*"}).data[0][0]; }
+    , "start", 42);
+}
+
 test "callback parameter and result types are checked even when unused" {
     const body =
         \\fn apply(comptime _: fn (void, u8) bool) u8 { return 42; }

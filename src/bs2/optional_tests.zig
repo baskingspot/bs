@@ -1119,6 +1119,22 @@ test "pointer capture of an optional record call evaluates it once" {
     , "start", 42);
 }
 
+test "optional callback parameter stores a checked function or null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var saved: ?*const fn () u8 = null;
+        \\fn set(f: ?*const fn () u8) void { saved = f; }
+        \\fn answer() u8 { return 42; }
+        \\export fn start() u8 {
+        \\    set(answer);
+        \\    const n = saved.?();
+        \\    set(null);
+        \\    return if (saved == null) n else 1;
+        \\}
+    , "start", 42);
+}
+
 test "optional callback accepts a boolean slice" {
     var s = Session.init(gpa);
     defer s.deinit();

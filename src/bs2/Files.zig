@@ -777,6 +777,7 @@ pub const Decl = struct {
             .const_slice_table => |child| switch (child) {
                 .nested => |int| try writer.print("SS{d};", .{@backingInt(int)}),
                 .packed_record => |r| try writer.print("SP{d}:{s}:{d};", .{ r.decl.file.path.len, r.decl.file.path, @backingInt(r.decl.inst) }),
+                .incomplete => return error.UnsupportedSignature,
                 .record => |r| {
                     if (r.factory != null) return error.UnsupportedSignature;
                     try writer.print("SR{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });

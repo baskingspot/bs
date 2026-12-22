@@ -25715,3 +25715,43 @@ test "a cast into a record pointer field checks the child alignment" {
     try tests.checkSource(&s, head ++ "@alignCast(s.table.?)" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "s.table.?" ++ tail, "start"));
 }
+
+test "optional slices keep their declaration through reflected field addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct {
+        \\    items: ?[]const Child = null,
+        \\    const Child = union(enum) { n: u8, empty };
+        \\};
+        \\fn get(out: anytype) u8 {
+        \\    if (@TypeOf(out.*) != ?[]const S.Child) return 3;
+        \\    return if (out.* != null) 1 else 21;
+        \\}
+        \\fn read(out: anytype) u8 { return get(&@field(out, "items")); }
+        \\fn typed(out: *S) u8 { return get(&@field(out, "items")); }
+        \\export fn start() u8 {
+        \\    var s: S = .{};
+        \\    return read(&s) + typed(&s);
+        \\}
+    , "start", 42);
+}
+
+test "an expanded generic reads and updates the caller's union slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, empty };
+        \\fn get(out: anytype) u8 {
+        \\    if (@TypeOf(out.*) != []const U) return 3;
+        \\    const n = out.*.len;
+        \\    out.* = &.{};
+        \\    return @intCast(n + 41);
+        \\}
+        \\export fn start() u8 {
+        \\    var items: []const U = &.{.empty};
+        \\    const result = get(&items);
+        \\    return if (items.len == 0) result else 1;
+        \\}
+    , "start", 42);
+}

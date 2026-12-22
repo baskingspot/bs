@@ -234,6 +234,8 @@ const Descriptor = struct {
     fn fieldSlice(slice: @FieldType(Program.Record.FieldType, "slice"), terminated: bool) !Program.Element.Slice {
         const child: @FieldType(Program.Element.Slice, "child") = switch (slice.elem) {
             .scalar => |scalar| if (scalar == .integer) .{ .integer = scalar.integer } else return error.UnsupportedSignature,
+            .record => |record| .{ .record = record },
+            .incomplete => |id| .{ .incomplete = id orelse return error.UnsupportedSignature },
             .slice => |row| blk: {
                 // The nested representation describes an ordinary []const T row.
                 if (row.child != .integer or row.writable or row.optional or row.alignment != null or row.sentinel != null) return error.UnsupportedSignature;
@@ -25045,12 +25047,11 @@ pub const NamedParams = struct {
     }
 
     pub fn callbackSlice(params: *NamedParams, sig: *const Program.Signature, ty: Program.generic.Type) !?Program.Result.Slice {
-        if (ty == .type_of) return (params.record_slices[ty.type_of] orelse return null).*;
-        if (ty != .parameter or sig.instance[ty.parameter] != .inline_local) return null;
-        const binding = params.inline_locals[ty.parameter].*;
-        if (binding != .reflected_pointer or binding.reflected_pointer.size != .slice) return null;
-        const slice = try params.sema.reflectedSliceType(binding.reflected_pointer);
-        return slice;
+        return switch (ty) {
+            .type_of => |n| if (params.record_slices[n]) |slice| slice.* else null,
+            .parameter => |n| try params.sliceArgument(n, sig.instance[n]),
+            else => null,
+        };
     }
 
     pub fn callbackArray(params: *NamedParams, sig: *const Program.Signature, ty: Program.generic.Type) !?Program.Parameter {
@@ -43520,6 +43521,8 @@ fn localOptionalPointer(s: *Sema, ref: Inst.Ref) !?Program.Result {
 // AstGen also takes the payload address for field and element access.
 // Those projections consume the pointer stored there, not the slot itself.
 fn projectionBase(s: *Sema, ref: Inst.Ref, storage: Local) !Local {
+    if (storage == .slice_address and s.file.program.tag(ref.toIndex().?) == .ref_deref)
+        return storage.slice_address.load(s);
     if (storage == .record_slot_ptr and storage.record_slot_ptr.depth == 1) {
         const tag = s.file.program.tag(ref.toIndex().?);
         if (tag == .ref_deref or tag == .optional_payload_safe_ptr) return s.loadRecordSlot(storage.record_slot_ptr.slot);
@@ -88897,7 +88900,8 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             for (args[index + 1 ..]) |other| {
                 try pointers.addQuery(s, try s.addressOperand(try s.queryOperand(other)));
             }
-            const peer = try pointers.result();
+            var peer = try pointers.result();
+            if (peer.facts.size() == .slice) peer.elem = try s.sliceElement(peer.elem);
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             if (peer.facts.kind == .single) return .{ .type_value = .{ .single_pointer = .{
                 .child = .{ .scalar = peer.elem.scalar },
@@ -98752,10 +98756,11 @@ const ArgumentBinding = struct {
         if (!param.is_comptime and value == .slice_address and value.slice_address.part == .whole) {
             const addr = value.slice_address;
             const cursor = s.cursorAt(addr.base) orelse return error.UnsupportedSignature;
-            if ((cursor.elem == .slice or cursor.elem.same(.{ .scalar = .boolean })) and addr.writable) {
+            if (cursor.elem != .scalar or cursor.elem.scalar != .integer) {
+                if (!addr.writable) return error.UnsupportedSignature;
                 return named.inlineLocal(index, .{ .cursor = cursor });
             }
-            if (cursor.elem != .scalar or cursor.elem.scalar != .integer or cursor.passing.allowZero()) return error.UnsupportedSignature;
+            if (cursor.passing.allowZero()) return error.UnsupportedSignature;
             value = .{ .descriptor = .{
                 .ptr = cursor.slot,
                 .alignment = addr.alignment,
@@ -100039,6 +100044,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             var record_pointer: ?Program.Argument.InferredRecord = null;
             if (param.ty == .parameter and instance[param.ty.parameter] == .inline_local) binding_type: {
                 const binding = named.inline_locals[param.ty.parameter].*;
+                if (param.is_comptime and param.optional) {
+                    const value = if (op.value) |v| v.* else try s.bindingValue(arg, depth + 1);
+                    if (value != .null_value) return error.UnsupportedSignature;
+                    instance[index] = try named.inlineLocal(index, value);
+                    continue;
+                }
                 if (param.is_comptime or param.optional or op.value != null) return error.UnsupportedSignature;
                 if (binding == .function_type) {
                     const key = try s.functionArgument(arg, depth + 1);
@@ -108595,6 +108606,17 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         if (s.file.program.tag(i) == .field_ptr_named) {
             if (f.value == .packed_record) return f.packedAddress(s, ptr);
             if (try f.arrayAddress(s, ptr, i.toRef())) |array| return array;
+            const ty = try f.sliceType(s);
+            if (ty == .slice) {
+                if (ptr.optional or f.field.raw.fixed or f.field.underaligned or ptr.alignment != null) return error.UnsupportedSignature;
+                return .{ .descriptor = .{
+                    .ptr = try s.fieldPtr(ptr.ptr, f.offset),
+                    .child = try Descriptor.fieldSlice(ty.slice, false),
+                    .writable = ptr.writable,
+                    .ownership = .field,
+                    .local_storage = ptr.local,
+                } };
+            }
         }
         if (try f.field.loadFunction(s, f.file, ptr.ptr, f.offset, ptr.writable, i.toRef())) |value| return value;
         if (f.value == .void_value) return if (ptr.optional) error.TypeMismatch else .void_value;

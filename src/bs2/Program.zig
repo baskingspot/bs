@@ -3351,7 +3351,7 @@ pub const Element = union(enum) {
     };
 
     pub const Slice = struct {
-        child: union(enum) { integer: Int, nested: Int, record: *const Record, packed_record: *const PackedElement },
+        child: union(enum) { integer: Int, nested: Int, record: *const Record, packed_record: *const PackedElement, incomplete: *const Inst.Data },
         writable: bool,
         alignment: ?std.mem.Alignment = null,
         sentinel: ?u64 = null,
@@ -3363,6 +3363,7 @@ pub const Element = union(enum) {
                 .nested => |int| .{ .slice = .{ .child = .{ .integer = int }, .writable = false, .optional = false } },
                 .record => |record| .{ .record = record },
                 .packed_record => |r| .{ .packed_record = r.* },
+                .incomplete => |id| .{ .incomplete = id },
             };
         }
 
@@ -7740,6 +7741,10 @@ pub const Factory = struct {
                         const child = namespace.structIndex(&schema.file.program.zir, schema.child) orelse return error.UnsupportedSignature;
                         return .{ .optional_record = try resolver.declaredRecord(.{ .file = schema.file, .inst = child }) };
                     }
+                    if (arg.type_arg == .const_slice_table) {
+                        const slice = (try capturedElement(arg)).slice;
+                        return .{ .slice = .{ .elem = slice.element(), .writable = false } };
+                    }
                     if (arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice) {
                         const ptr = arg.type_arg.pointer;
                         if (ptr.passing() != .slice and ptr.passing() != .mutable_slice) return error.UnsupportedSignature;
@@ -11488,6 +11493,10 @@ pub const Signature = struct {
                 sig.packed_tables.set(index);
                 sig.aggregate_info[index] = .{ .packed_record = r };
             },
+            .incomplete => |id| {
+                sig.incomplete.set(index);
+                sig.aggregate_info[index] = .{ .incomplete = id };
+            },
         }
         if (child.sentinel) |bits| {
             assert(child.child == .integer);
@@ -11633,6 +11642,8 @@ pub const Signature = struct {
                     .{ .nested = sig.scalars[index].integer }
                 else if (sig.packed_tables.isSet(index))
                     .{ .packed_record = sig.aggregate_info[index].packed_record }
+                else if (sig.incomplete.isSet(index))
+                    .{ .incomplete = sig.aggregate_info[index].incomplete.? }
                 else if (!sig.sentinel_slices.isSet(index) and sig.aggregate_info[index].record != null)
                     .{ .record = sig.aggregate_info[index].record.? }
                 else
@@ -14036,10 +14047,12 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             // Imported error sets belong to this signature, not the file's syntax cache.
             break :resolved try p.resolveCallback(param, param_body, resolver, resolver.sema.symbols, null);
         }) orelse blk: {
-            if (external) if (try p.optionalCallbackBody(param_body)) |ptr| {
+            if (try p.optionalCallbackBody(param_body)) |ptr| {
+                const arena = if (@TypeOf(resolver) == @TypeOf(null)) p.local_records.arena else resolver.sema.symbols;
+                const callback = try p.resolveCallback(ptr, null, resolver, arena, null) orelse return error.UnsupportedSignature;
                 sig.optional_pointers.set(index);
-                break :blk try p.callbackType(ptr, null) orelse return error.UnsupportedSignature;
-            };
+                break :blk callback;
+            }
             if (external or param_body.len == 2) {
                 const scope: ?names.Container = if (context) |ctx| .{ .owner = ctx.factory.owner, .scope = ctx.factory.scope } else null;
                 break :blk try p.scopedCallbackAlias(ref, scope, resolver);

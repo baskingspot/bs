@@ -19834,3 +19834,17 @@ test "union arguments and captures preserve the presence byte of optional words"
     };
     try tests.checkFiles(&s, &.{ root, item }, "start", 42);
 }
+
+test "a reflected union child accepts its absent sentinel as a comptime optional" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\const U = union(enum) { n: u8, empty };
+        \\fn check(comptime T: type, comptime v: ?T) u8 { return if (v == null) 42 else 1; }
+        \\export fn start() u8 {
+        \\    const ptr = @typeInfo([]const U).pointer;
+        \\    return check(ptr.child, ptr.sentinel());
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 42);
+}
