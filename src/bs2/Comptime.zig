@@ -811,19 +811,29 @@ pub const RecordOutput = struct {
                         try out.words.append(arena, .scalar(base + 8, .qword, len));
                         continue;
                     }
-                    const input = graph.constants.get(ptr) orelse return error.UnsupportedBody;
-                    const kind = input.dependency.kind;
-                    if (kind != .data or kind.data.storage != .snapshot or !kind.data.elem.same(elem)) return error.UnsupportedBody;
-                    if (len > kind.data.len()) return error.OutOfBounds;
+                    const bytes = if (graph.constants.get(ptr)) |input| blk: {
+                        const kind = input.dependency.kind;
+                        if (kind != .data or kind.data.storage != .snapshot or !kind.data.elem.same(elem)) return error.UnsupportedBody;
+                        if (len > kind.data.len()) return error.OutOfBounds;
+                        break :blk kind.data.storage.snapshot;
+                    } else null;
+                    // Concatenation reads the relocated slice inside a frozen row.
+                    const interior = if (bytes == null) blk: {
+                        const data = graph.interiors.get(ptr) orelse return error.UnsupportedBody;
+                        const size = try std.math.mul(u64, len, elem.layout().size);
+                        if (size > data.len) return error.OutOfBounds;
+                        break :blk data[0..size];
+                    } else &.{};
                     const entry = try storage.offsets.getOrPut(graph.arena, ptr);
                     if (!entry.found_existing) {
                         const alignment = elem.layout().alignment;
                         const target = std.mem.alignForward(u32, @intCast(storage.bytes.items.len), alignment);
-                        const bytes = kind.data.storage.snapshot;
-                        if (bytes.len > max_values -| target) return error.NoSpaceLeft;
+                        if ((if (bytes) |data| data.len else interior.len) > max_values -| target) return error.NoSpaceLeft;
                         storage.alignment = @max(storage.alignment, alignment);
                         try storage.bytes.appendNTimes(graph.arena, 0, target - storage.bytes.items.len);
-                        for (bytes) |byte| try storage.bytes.append(graph.arena, byte orelse 0xaa);
+                        if (bytes) |data| {
+                            for (data) |byte| try storage.bytes.append(graph.arena, byte orelse 0xaa);
+                        } else try storage.bytes.appendSlice(graph.arena, interior);
                         entry.value_ptr.* = target;
                     }
                     try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .interior = entry.value_ptr.* } });
@@ -2306,6 +2316,8 @@ const Graph = struct {
                             if (g.inputs.get(literal.symbol.?)) |ptr| break :blk ptr;
                         }
                         const ptr = try g.mem.input(literal.bytes, literal.alignment);
+                        if (g.outputs.result == .records and literal.slots.len == 0 and binding.sealed_array == null)
+                            try g.interiors.put(a, ptr, literal.bytes);
                         if (binding.named_record != null) {
                             try g.inputs.put(a, literal.symbol.?, ptr);
                             try g.named_records.put(a, ptr, &sema.bindings.items[cursor]);
@@ -2369,6 +2381,8 @@ const Graph = struct {
                         break :blk g.error_strings.?;
                     },
                     .data => |array| blk: {
+                        if (array.storage == .snapshot and array.storage.snapshot.len == 0)
+                            break :blk Sema.zeroSizeAddress(array.elem.layout().alignment);
                         const slot = try g.inputs.getOrPut(a, decl.symbol);
                         if (slot.found_existing) break :blk slot.value_ptr.*;
                         if (array.storage == .snapshot) {
@@ -2406,7 +2420,13 @@ const Graph = struct {
                             g.relocate(input.bytes.len, ptr.offset, base + ptr.target_offset);
                         }
                         if (array.storage == .frozen) for (array.storage.frozen.table.slots) |entry| {
-                            if (!entry.string_descriptor) continue;
+                            if (!entry.string_descriptor) {
+                                if (entry.target == .interior and g.outputs.result == .records) {
+                                    const start = entry.target.interior;
+                                    try g.interiors.put(a, base + start, input.bytes[start..]);
+                                }
+                                continue;
+                            }
                             const len = std.mem.readInt(u64, input.bytes[entry.offset + 8 ..][0..8], .little);
                             const start = entry.target.interior;
                             try g.strings.put(a, base + start, input.bytes[start..][0 .. len + 1]);

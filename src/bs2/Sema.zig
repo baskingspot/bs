@@ -3999,7 +3999,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             if (tagged.has_slice or tagged.mayBorrowPointer() or !std.meta.eql(elem.union_storage.storage, array.first.storage)) return error.UnsupportedSignature;
             const len = s.knownInt(.typed(usize_type, array.len)) orelse return error.RuntimeArgument;
             const size = (try tagged.layout.array(@intCast(len))).size;
-            if (size == 0 or size > Comptime.max_values) return error.NoSpaceLeft;
+            if (tagged.layout.size == 0 or size > Comptime.max_values) return error.NoSpaceLeft;
             outputs.result = .{ .array = .{ .elem = elem, .len = @intCast(len), .size = size } };
             try s.endReturn(array.first.ptr);
             return s.finish(.qword);
@@ -7821,6 +7821,35 @@ fn computedMemberType(s: *Sema, file: *const Files.File, scope: ?names.Container
     } else try s.files.bindScoped(.scalar, s.arena, file, scope, path, reached, &origin);
     const value = try s.computedTypeAlias(target, depth) orelse return null;
     return if (value == .type_value) .{ .type_arg = value.type_value } else null;
+}
+
+fn projectedFactoryValue(s: *Sema, source: Files.Decl) !?Local {
+    const p = &source.file.program;
+    const body = source.decl.value_body orelse return null;
+    const load = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(load) != .field_ptr_load) return null;
+    const field = p.zir.extraData(Inst.Field, p.data(load).pl_node.payload_index).data;
+    const call = referenceBase(p, field.lhs).toIndex() orelse return null;
+    if (p.tag(call) != .call and p.tag(call) != .field_call) return null;
+    const slice = if (source.decl.type_body) |ty| blk: {
+        const ptr = try pointer.decode(&p.zir, try p.scalarBody(ty)) orelse return null;
+        if (ptr.passing != .slice) return null;
+        break :blk ptr;
+    } else null;
+    _ = try p.scalarBody(body);
+    const container = try s.initializerTypeCall(source, call, 0) orelse return null;
+    if (container != .factory) return null;
+    var child = init(s.arena, s.symbols, s.files, source, s.evaluation);
+    child.baseline = source.decl.src_node;
+    child.inline_depth = s.inline_depth + 1;
+    child.resumeOutput(s);
+    defer s.resumeOutput(&child);
+    errdefer s.childFailure(&child);
+    const value = try child.loadLocalMember(load, field.lhs, container, p.zir.nullTerminatedString(field.field_name_start));
+    const ptr = slice orelse return value;
+    if (value != .sequence) return error.TypeMismatch;
+    const query: LayoutQuery = .{ .sema = &child, .file = source.file };
+    return .{ .sequence = try child.coerceSequence(.none, value.sequence, .{ .elem = try query.element(ptr.elem), .passing = .slice }) };
 }
 
 fn computedTypeAlias(s: *Sema, target: Files.ScalarDecl, depth: u32) !?Local {
@@ -13900,7 +13929,7 @@ const LayoutQuery = struct {
                     };
                 }
             };
-            if (q.scalar) |scalar| if (p.tag(i) == .field_ptr_load) {
+            if (q.scalar) |scalar| if (scalar.walk.captures != null and p.tag(i) == .field_ptr_load) {
                 var fields: [names.max_fields][]const u8 = undefined;
                 const path = try names.read(&p.zir, ref, null, &fields);
                 return q.globalPayload(path, if (scalar.walk.container) |scope| scope.owner else null);
@@ -20698,6 +20727,12 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (bound.field == null) if (try PointerLayout.constantUnion(s, bound, &walk, 0)) |value| {
             try s.visit(walk.reached.items);
             return value.local(s);
+        };
+    }
+    if (s.evaluation.depth != 0 and bound.field == null and bound.receiver == null and bound.decl.kind == .@"const") {
+        if (bound.index) |index| if (try s.projectedFactoryValue(bound.file.declaration(index))) |local| {
+            try s.visit(walk.reached.items);
+            return local;
         };
     }
     const projected = s.bindingProjection(bound, &walk, 0, false) catch |err| {
@@ -95886,27 +95921,30 @@ const ArgumentBinding = struct {
             const previous = s.comptime_argument;
             defer s.comptime_argument = previous;
             s.comptime_argument = true;
-            const value = try s.infer(arg, depth + 1, null);
+            const inferred_literal = if (arg.toIndex()) |inst| try aggregate.referenceOperands(&p.zir, inst) != null else false;
+            const union_elem = if (inferred_literal) try named.taggedResult(param.ty.slice.elem) else null;
+            const value = if (union_elem) |tagged|
+                try s.borrowSource(arg, .{ .elem = try named.taggedElement(tagged), .passing = .slice }, depth + 1)
+            else
+                try s.infer(arg, depth + 1, null);
             if (value == .sequence and (value.sequence.elem == .record or value.sequence.elem == .union_storage)) {
                 const slice = param.ty.slice;
                 if (param.optional or slice.writable or slice.is_volatile or slice.sentinel != null or slice.aligned != null) return error.UnsupportedSignature;
                 const elem: Program.Element = if (value.sequence.elem == .record)
                     .{ .record = try named.fileRecord(slice.elem, .value) orelse return error.TypeMismatch }
                 else
-                    try named.taggedElement(try named.taggedResult(slice.elem) orelse return error.TypeMismatch);
+                    try named.taggedElement(union_elem orelse try named.taggedResult(slice.elem) orelse return error.TypeMismatch);
                 const seq = try s.coerceSequence(arg, value.sequence, .{ .elem = elem, .passing = .slice });
                 const len = try seq.fixedLen(s);
                 // A literal can escape the constructor in a returned slice. Freeze
                 // its tags, never a mutable array or a payload containing pointers.
                 if (elem == .union_storage and value.sequence.array_ptr and len != 0 and s.evaluation.depth != 0 and
-                    p.tag(referenceBase(p, arg).toIndex() orelse return error.RuntimeArgument) == .array_init)
+                    (inferred_literal or p.tag(referenceBase(p, arg).toIndex() orelse return error.RuntimeArgument) == .array_init))
                 {
                     const tagged = elem.union_storage.tagged.?;
                     for (tagged.variants) |variant| if (variant.ty != .void_type) return error.UnsupportedSignature;
                     const bytes = try s.evaluation.prefixBytes(s, seq.ptr, @as(usize, len) * tagged.layout.size);
-                    const snapshot = try s.symbols.alloc(?u8, bytes.len);
-                    for (snapshot, bytes) |*dest, b| dest.* = b;
-                    const ptr = try s.dataAddress(s.inlineData(.{ .data = .{ .elem = elem, .storage = .{ .snapshot = snapshot }, .sentinel = null } }));
+                    const ptr = try s.frozenArrayAddress(elem, bytes);
                     break :blk try ctx.staticSequence(index, .{ .elem = elem, .ptr = ptr, .len = seq.len, .array = false });
                 }
                 break :blk try ctx.staticSequence(index, seq);

@@ -21,6 +21,56 @@ test "a global record slice aliases its named backing array across edits" {
     try tests.checkSource(&s, source ++ "\nvar backing: [8]u8 = undefined;", "start", 47);
 }
 
+test "a global constructor uses an imported projection of a factory array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "items.zig", .bytes =
+        \\pub const Item = struct { n: u8 };
+        \\fn entries(comptime n: u8) type {
+        \\    return struct {
+        \\        const list: [1]Item = blk: {
+        \\            var result: [1]Item = undefined;
+        \\            result[0] = .{ .n = n };
+        \\            break :blk result;
+        \\        };
+        \\        pub const val: *const [1]Item = &list;
+        \\    };
+        \\}
+        \\pub const items = entries(40).val;
+        \\pub const typed: []const Item = entries(3).val;
+        },
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("items.zig").Item;
+        \\const Row = struct { list: []const Item };
+        \\fn wrap(list: []const Item) Row { return .{ .list = list }; }
+        \\const all: []const Row = &.{wrap(@import("items.zig").items), wrap(@import("items.zig").typed)};
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    for (all) |r| { for (r.list) |x| n += x.n; }
+        \\    return n;
+        \\}
+        },
+    }, "start", 43);
+}
+
+test "global record rows evaluate constructors in conditional fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Row = struct { name: []const u8, item: Item };
+        \\fn make(n: u8) Item { return .{ .n = n }; }
+        \\const enabled = false;
+        \\const rows: []const Row = &.{.{ .name = "abc", .item = if (enabled) make(3) else make(40) }};
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    for (rows) |r| sum += r.item.n + @as(u8, @intCast(r.name.len));
+        \\    return sum;
+        \\}
+    , "start", 43);
+}
+
 test "a global constructor returns empty and nonempty comptime union slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -28,7 +78,8 @@ test "a global constructor returns empty and nonempty comptime union slices" {
         \\const Param = union(enum) { a, b };
         \\const Entry = struct { list: []const Param, n: usize };
         \\fn make(comptime types: []const Param) Entry { return .{ .list = types, .n = types.len }; }
-        \\const all: []const Entry = &.{make(&[_]Param{.b, .a}), make(&[_]Param{})};
+        \\const head: []const Entry = &.{make(&.{.b, .a}), make(&[_]Param{.a})};
+        \\const all: []const Entry = head ++ &[_]Entry{make(&[_]Param{})};
         \\export fn start() u8 {
         \\    var sum: u8 = 0;
         \\    for (all) |entry| {
@@ -37,7 +88,7 @@ test "a global constructor returns empty and nonempty comptime union slices" {
         \\    }
         \\    return sum;
         \\}
-    , "start", 43);
+    , "start", 45);
 }
 
 test "global rows keep different function captures in the same wrapper" {
@@ -75,16 +126,15 @@ test "a global record slice retains a local constant tagged union array" {
         \\    const Storage = struct {
         \\        const specs: [n]Param = blk: {
         \\            var result: [n]Param = undefined;
-        \\            result[0] = .a;
-        \\            result[1] = .b;
+        \\            for (0..n) |i| result[i] = .b;
         \\            break :blk result;
         \\        };
         \\    };
         \\    return .{ .params = &Storage.specs, .f = answer };
         \\}
-        \\const all: []const Row = &.{make(2)};
+        \\const all: []const Row = &.{make(0), make(1)};
         \\export fn start() u8 {
-        \\    var sum: u8 = 0;
+        \\    var sum: u8 = 40;
         \\    for (all) |row| {
         \\        for (row.params) |param| sum += switch (param) { .a => @as(u8, 40), .b => @as(u8, 3) };
         \\    }

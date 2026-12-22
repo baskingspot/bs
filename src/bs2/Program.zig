@@ -4575,6 +4575,12 @@ pub fn arrayBlock(p: *const Program, decl: Decl, scope: ?names.Container) ?Inst.
         const refs = (aggregate.referenceOperands(&p.zir, root) catch return null) orelse return null;
         for (refs) |ref| if (ref.toIndex()) |i| {
             if (error_flow.isCall(p.tag(i))) return root;
+            // A constructor can initialize a field of a row, including in
+            // a conditional arm. The static table writer only sees literals.
+            if (p.tag(i) == .struct_init and ptr.elem.toIndex() != null) {
+                for (init_body) |step| if (error_flow.isCall(p.tag(step)) or p.tag(step) == .block) return root;
+                break;
+            }
         };
     }
     if (init_body.len == 4 and p.tag(init_body[0]) == .decl_val and p.tag(init_body[1]) == .dbg_stmt and p.tag(init_body[2]) == .call) {
