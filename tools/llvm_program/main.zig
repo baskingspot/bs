@@ -1180,8 +1180,34 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                     try w.writeAll(")\n");
                 },
                 .call => |c| {
-                    if (c.variadic or c.abi.extended_result != null or !std.meta.eql(c.abi.floats, ir.FloatAbi.empty)) return error.UnsupportedCallAbi;
-                    const refs = f.arguments[c.start..][0..c.len];
+                    // No emitted function returns a second word in RDX.
+                    if (c.variadic or c.abi.extended_result != null or c.abi.high_result != null or !std.meta.eql(c.abi.floats, ir.FloatAbi.empty)) return error.UnsupportedCallAbi;
+                    var slots: [2 * ir.max_arguments]struct { width: ir.Width, ref: ?ir.Ref } = undefined;
+                    var count: usize = 0;
+                    for (f.arguments[c.start..][0..c.len], 0..) |ref, j| {
+                        const bytes = if (c.abi.memory.len == 0) 0 else c.abi.memory[j];
+                        if (bytes == 0) {
+                            slots[count] = .{ .width = f.values[ref].width, .ref = ref };
+                            count += 1;
+                            continue;
+                        }
+                        // The operand is the record's address. Pass its two words,
+                        // except when only R9 is free: SysV then puts the whole record
+                        // on the stack, but LLVM would split them.
+                        const high = ir.recordHigh(bytes) orelse return error.UnsupportedCallAbi;
+                        if (count == 5) return error.UnsupportedCallAbi;
+                        for ([_]ir.Width{ .qword, high }, 0..) |width, k| {
+                            try w.print(
+                                \\  %record{0d}_{1d} = inttoptr i64 %v{2d} to ptr
+                                \\  %at{0d}_{1d} = getelementptr i8, ptr %record{0d}_{1d}, i64 {3d}
+                                \\  %word{0d}_{1d} = load i{4d}, ptr %at{0d}_{1d}, align 1
+                                \\
+                            , .{ i, count, ref, 8 * k, @backingInt(width) });
+                            slots[count] = .{ .width = width, .ref = null };
+                            count += 1;
+                        }
+                    }
+                    const args = slots[0..count];
                     if (c.target) |ref| {
                         try w.print("  %fn{0d} = inttoptr i64 %v{1d} to ptr\n  %v{0d} = call i{2d} %fn{0d}(", .{ i, ref, bits });
                     } else {
@@ -1189,14 +1215,15 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         const callee = functions[func.bindings[site].call];
                         site += 1;
                         const params = callee.parameters();
-                        if (v.width != callee.body.result or params.len != c.len) return error.CallSignatureMismatch;
-                        for (refs, params) |ref, param| if (f.values[ref].width != param.width) return error.CallSignatureMismatch;
+                        if (v.width != callee.body.result or params.len != args.len) return error.CallSignatureMismatch;
+                        for (args, params) |arg, param| if (arg.width != param.width) return error.CallSignatureMismatch;
                         try w.print("  %v{d} = call ", .{i});
                         try callee.signature(w);
                     }
-                    for (refs, 0..) |ref, j| {
+                    for (args, 0..) |arg, j| {
                         if (j != 0) try w.writeAll(", ");
-                        try w.print("i{d} %v{d}", .{ @backingInt(f.values[ref].width), ref });
+                        const bits_in = @backingInt(arg.width);
+                        if (arg.ref) |ref| try w.print("i{d} %v{d}", .{ bits_in, ref }) else try w.print("i{d} %word{d}_{d}", .{ bits_in, i, j });
                     }
                     try w.writeAll(")\n");
                 },
@@ -1313,6 +1340,41 @@ test "each loop phi includes entry, continue and fallthrough" {
         count += 1;
     }
     try std.testing.expectEqual(2, count);
+}
+
+test "pass small extern records as two words but reject other record transfers" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const pair = "const R = extern struct { a: u64, b: u64 };";
+    const triple = "const R = extern struct { a: u32, b: u32, c: u32 };";
+    const big = "const R = extern struct { a: u64, b: u64, c: u64 };";
+    // Each export has the register and stack layout of the extern it defines.
+    inline for (.{
+        .{ pair, "R", "r.*", "x: u64, y: u64", "i64" },
+        .{ triple, "R", "r.*", "x: u64, y: u32", "i32" },
+        .{ pair, "u64, u64, u64, u64, R", "1, 2, 3, 4, r.*", "_: u64, _: u64, _: u64, _: u64, x: u64, y: u64", "i64" },
+        .{ pair, "u64, u64, u64, u64, u64, u64, R", "1, 2, 3, 4, 5, 6, r.*", "_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, x: u64, y: u64", "i64" },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, case[0] ++ "extern fn probe(" ++ case[1] ++ ") u64; export fn wrap(r: *const R) u64 { return probe(" ++ case[2] ++ "); }" ++
+            "const callee = struct { export fn probe(" ++ case[3] ++ ") u64 { return x ^ y; } }; comptime { _ = callee; }", .checked, &out.writer);
+        try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, ", i64 8\n  %word"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, " = load " ++ case[4] ++ ", ptr %at"));
+    }
+    inline for (.{
+        // One free register, MEMORY, and a callee expecting the address.
+        .{ pair, "u64, u64, u64, u64, u64, R", "1, 2, 3, 4, 5, r.*", "_: u64, _: u64, _: u64, _: u64, _: u64, x: u64, _: u64", error.UnsupportedCallAbi },
+        .{ big, "R", "r.*", "x: u64", error.UnsupportedCallAbi },
+        .{ pair, "R", "r.*", "x: u64", error.CallSignatureMismatch },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try std.testing.expectError(case[4], compile(a, case[0] ++ "extern fn probe(" ++ case[1] ++ ") u64; export fn wrap(r: *const R) u64 { return probe(" ++ case[2] ++ "); }" ++
+            "const callee = struct { export fn probe(" ++ case[3] ++ ") u64 { return x; } }; comptime { _ = callee; }", .checked, &out.writer));
+    }
+    var out = Writer.Allocating.init(a);
+    try std.testing.expectError(error.UnsupportedCallAbi, compile(a, pair ++ "extern fn probe(u64) R; export fn wrap(n: u64) u64 { return probe(n).b; }" ++
+        "const callee = struct { export fn probe(x: u64) u64 { return x; } }; comptime { _ = callee; }", .checked, &out.writer));
 }
 
 test "only the innermost small guard forces early inlining" {

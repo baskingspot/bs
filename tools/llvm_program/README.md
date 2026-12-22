@@ -282,6 +282,12 @@ before `runtime.o` on the link line for programs that use them:
 zig build-obj -Odebug -target x86_64-linux -mcpu=x86_64_v2 src/bs2/math_runtime.zig -femit-bin=math.o
 ```
 
+Calls pass an `extern struct` of 9, 10, 12 or 16 integer bytes as two words,
+in registers or, once all six are taken, on the stack. The callee must be an
+export with those two parameters. The emitter rejects such a record when
+only R9 is free, because SysV then puts all of it on the stack and LLVM
+would split it. It also rejects records over 16 bytes and two-register results.
+
 The emitter rejects unresolved
 strong calls, variadic calls, floating-point register ABIs and other
 unimplemented IR before writing the output file.

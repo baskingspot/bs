@@ -670,6 +670,28 @@ def verify(opt, llc, globlin, livia, tail, stock):
         build_debug("batches.zig", "batches", "proved")
         observe("proved", b"", status, b"")
 
+    # Records of 9 to 16 bytes travel in two registers, or on the stack once
+    # all six are taken. Each export spells out the layout of its extern.
+    for elem, count, high in (("u8", 9, "u8"), ("u16", 5, "u16"), ("u32", 3, "u32"), ("u64", 2, "u64")):
+        size = int(elem[1:]) // 8
+        data = bytes(range(129, 129 + size * count))
+        words = [int.from_bytes(data[i : i + size], "little") for i in range(0, len(data), size)]
+        for before in (0, 4, 6):
+            Path("records.zig").write_text(
+                f"const R = extern struct {{ a: [{count}]{elem} }};\n"
+                f"extern fn probe({'u64, ' * before}R, u64) u64;\n"
+                f"const callee = struct {{ export fn probe({''.join(f'p{i}: u64, ' for i in range(before))}"
+                f"lo: u64, hi: {high}, tail: u64) u64 {{\n"
+                + "".join(f"if (p{i} != {i + 40}) return 1;\n" for i in range(before))
+                + f"if (lo != {int.from_bytes(data[:8], 'little')} or tail != 99) return 2;\n"
+                "return @as(u8, @truncate(hi)); } };\ncomptime { _ = callee; }\n"
+                f"export fn records() usize {{ const r: R = .{{ .a = .{{ {', '.join(map(str, words))} }} }};\n"
+                f"return probe({''.join(f'{i + 40}, ' for i in range(before))}r, 99); }}\n"
+            )
+            for mode in ("debug", "checked", "proved"):
+                build_debug("records.zig", "records", mode)
+                observe(mode, b"", data[8], b"")
+
     # Signed division must trap before LLVM sees either invalid operand pair.
     for divisor, status in ((0, -signal.SIGILL), (-1, -signal.SIGILL), (3, 214)):
         Path("quotient.zig").write_text(
