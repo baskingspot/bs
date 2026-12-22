@@ -327,6 +327,17 @@ def verify(opt, llc, globlin, livia, tail):
     build_debug("overflow.zig", "lines", "proved")
     observe("proved", b"\n", -signal.SIGILL, b"")
 
+    # Form addresses without dereferencing them. The last byte fits, the
+    # next wraps, and a failed guard must not check an unused address.
+    for index, status in ((1, 255), (2, -signal.SIGILL), (3, 19)):
+        Path("address.zig").write_text(
+            "fn at(s:[]const u8,i:usize) usize {if(i<s.len)return @intFromPtr(&s[i]);return 19;}\n"
+            "export fn probe() usize {const p:[*]const u8=@ptrFromInt(0xfffffffffffffffe);"
+            f"return at(p[0..3],{index});}}\n"
+        )
+        build_debug("address.zig", "probe", "proved")
+        observe("proved", b"", status, b"")
+
     # Three batches reach exactly 255. Check both the total's overflow
     # and a counter that can overflow independently of a wrapping total.
     for n, update, limit, status in (

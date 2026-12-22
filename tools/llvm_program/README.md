@@ -224,6 +224,13 @@ u32 bound. `unchecked` keeps a wide sum without overflow checks,
 `flags` adds no-wrap flags, and `proved` also narrows to u32. In the matcher,
 65,535 squared differences of at most 65,025 each fit.
 
+For a byte slice indexed immediately on the true edge of `i < len`,
+`proved` compares `i` with `min(len, 2^64 - base)`. Saturating the second
+operand at `maxInt(usize)` leaves the minimum unchanged even at base zero.
+LLVM can compute that limit once before a scan. A failed comparison exits
+normally when `i >= len` and traps otherwise. This checks only addresses
+actually formed, even if the scan stops before the end of the slice.
+
 For dynamically indexed stack slots, `proved` tells LLVM that the base
 address has a clear sign bit on x86-64 Linux. After inlining, LLVM can
 combine that fact with an index range to prove that addition cannot wrap.

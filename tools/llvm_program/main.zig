@@ -135,6 +135,7 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     try w.writeAll("declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64 immarg, i1 immarg)\n");
     if (mode == .proved) {
         try w.writeAll("declare void @llvm.assume(i1)\n");
+        try w.writeAll("declare i64 @llvm.umin.i64(i64, i64)\ndeclare i64 @llvm.uadd.sat.i64(i64, i64)\n");
         try w.writeAll("declare void @llvm.memset.inline.p0.i64(ptr, i8, i64 immarg, i1 immarg)\n");
     }
     // Preserve Session's literal identity and suffix sharing. Numbered
@@ -457,6 +458,23 @@ fn address(w: *Writer, f: ir.Function, mode: reduction.Mode, i: usize, name: []c
     } else try w.print("  %{s}{d} = inttoptr i64 %v{d} to ptr\n", .{ name, i, ref });
 }
 
+// Match i < n followed immediately by s[i] for a byte slice. Only the
+// redundant bounds check and multiplication by one may precede the add.
+fn guardedByte(f: ir.Function, b: usize) ?ir.Ref {
+    const br = f.blocks[b].exit.branch;
+    if (br.signed or br.op != .lt or br.yes != b + 1 or f.values[br.lhs].width != .qword) return null;
+    const start = f.blocks[b].end;
+    const arm = f.values[start..f.blocks[br.yes].end];
+    if (arm.len < 4 or arm[0].kind != .bounds or arm[1].kind != .constant or arm[2].kind != .binary or arm[3].kind != .binary) return null;
+    const check = arm[0].kind.bounds;
+    if (check.index != br.lhs or check.len != br.rhs or check.inclusive or arm[1].kind.constant != 1) return null;
+    const mul = arm[2].kind.binary;
+    if (mul.op != .mul or mul.bits != 0 or mul.lhs != br.lhs or mul.rhs != start + 1 or mul.pointer_check != .none) return null;
+    const add = arm[3].kind.binary;
+    if (add.op != .add or add.bits != 0 or add.lhs >= start or add.rhs != start + 2 or add.pointer_check != .offset) return null;
+    return add.lhs;
+}
+
 fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mode, w: *Writer) !void {
     const f = func.body;
     try w.writeAll(if (f.floats == null) "define internal " else "define ");
@@ -500,6 +518,7 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
     };
     var start: usize = 0;
     var site: usize = 0;
+    var guarded_address: ?usize = null;
     for (f.blocks, 0..) |block, b| {
         const window = if (mode == .proved) cursor_window.body(f, b) else null;
         var checked_until: usize = 0;
@@ -630,7 +649,7 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                         try w.print("  %v{0d} = extractvalue {{i{1d}, i1}} %pair{0d}, 0\n", .{ i, bits });
                         continue;
                     }
-                    if (cursor_window.fits(window, f.values, i) or (mode == .proved and bits == 64 and incoming[b] == 1 and stackElement(f, b, op))) {
+                    if (guarded_address == i or cursor_window.fits(window, f.values, i) or (mode == .proved and bits == 64 and incoming[b] == 1 and stackElement(f, b, op))) {
                         try w.print("  %v{d} = add nuw i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
                     } else if ((mode == .flags or mode == .proved) and boundedIncrement(f, i, op.lhs, mode)) {
                         try w.print("  %v{d} = add nuw i{d} %v{d}, 1\n", .{ i, bits, op.lhs });
@@ -714,6 +733,23 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
             .ret => |ref| try w.print("  ret i{d} %v{d}\n", .{ @backingInt(f.result), ref }),
             .trap => try w.writeAll("  br label %trap\n"),
             .branch => |br| {
+                if (mode == .proved and incoming[br.yes] == 1) if (guardedByte(f, b)) |base| {
+                    // min(n, 2^64 - base) fits even when base is zero. On
+                    // failure distinguish normal termination from overflow.
+                    guarded_address = start + 3;
+                    try w.print(
+                        \\  %inv{0d} = xor i64 %v{1d}, -1
+                        \\  %cap{0d} = call i64 @llvm.uadd.sat.i64(i64 %inv{0d}, i64 1)
+                        \\  %limit{0d} = call i64 @llvm.umin.i64(i64 %v{2d}, i64 %cap{0d})
+                        \\  %fits{0d} = icmp ult i64 %v{3d}, %limit{0d}
+                        \\  br i1 %fits{0d}, label %b{4d}, label %slow{0d}
+                        \\slow{0d}:
+                        \\  %cond{0d} = icmp ult i64 %v{3d}, %v{2d}
+                        \\  br i1 %cond{0d}, label %trap, label %b{5d}
+                        \\
+                    , .{ b, base, br.rhs, br.lhs, br.yes, br.no });
+                    continue;
+                };
                 const op: []const u8 = switch (br.op) {
                     .eq => "eq",
                     .neq => "ne",
@@ -760,6 +796,24 @@ test "private bytes retain escapes and the sentinel, mutable state has writable 
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "\\22\\5C\\00\\FF\\00"));
     try compile(a, "var cell:u64=1; export fn bump() usize {cell += 1;return cell;}", .checked, &out.writer);
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "private global [8 x i8] c\"\\01"));
+}
+
+test "only fuse an immediate byte index guarded by its own length" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    inline for (.{
+        .{ "u8", "i < s.len", "", 1 },
+        .{ "u16", "i < s.len", "", 0 },
+        .{ "u8", "i < m", "", 0 },
+        .{ "u8", "i <= s.len", "", 0 },
+        .{ "u8", "i < s.len", "p[0] = 7;", 0 },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, "export fn at(p:[*]" ++ case[0] ++ ",n:usize,i:usize,m:usize) usize {" ++
+            "const s=p[0..n];if(" ++ case[1] ++ "){" ++ case[2] ++ "return @intFromPtr(&s[i]);}return m;}", .proved, &out.writer);
+        try std.testing.expectEqual(case[3], std.mem.count(u8, out.written(), "call i64 @llvm.umin.i64"));
+    }
 }
 
 test "indexed aggregate copies keep checked strides on both addresses" {
