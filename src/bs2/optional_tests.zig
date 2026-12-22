@@ -9947,3 +9947,19 @@ test "a guarded optional slice break runs the fallible arm only when selected" {
         \\}
     , "run", 42);
 }
+
+test "forward a fallible optional tagged capture as a generic argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { number: u8, other };
+        \\fn get(n: u8) error{Bad}!?U { if (n == 0) return null; return .{ .number = n }; }
+        \\fn send(comptime T: type, value: T) u8 {
+        \\    return if (value) |r| r.number else 2;
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    if (get(n)) |item| return send(?U, item) else |_| return 5;
+        \\}
+        \\export fn start() u8 { return run(0) + run(40); }
+    , "start", 42);
+}

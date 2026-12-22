@@ -13248,6 +13248,24 @@ test "a reflected fallible result binds a qualified payload call" {
     , "start", 42);
 }
 
+test "a factory union stores a captured optional tagged payload by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { number: u8, other };
+        \\fn get(n: u8) error{Bad}!?U { if (n == 0) return null; return .{ .number = n }; }
+        \\fn Reply(comptime T: type) type { return struct { body: union(enum) { result: T, failed } }; }
+        \\fn send(comptime T: type, value: T) u8 {
+        \\    const msg: Reply(T) = .{ .body = .{ .result = value } };
+        \\    return if (msg.body.result) |r| r.number else 2;
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    if (get(n)) |item| return send(?U, item) else |_| return 5;
+        \\}
+        \\export fn start() u8 { return run(0) + run(40); }
+    , "start", 42);
+}
+
 test "a stored tuple parameter concatenates into call arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

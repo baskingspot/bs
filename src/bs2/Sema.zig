@@ -26609,7 +26609,7 @@ pub const NamedParams = struct {
         enclosing: ?Program.Enclosing = null,
         specialization: ?*const Program.Factory = null,
 
-        pub fn siblingPayload(v: Variants, arena: Allocator, owner: Inst.Index, variant: *Program.Record.Tagged.Variant) !void {
+        pub fn siblingPayload(v: Variants, arena: Allocator, owner: Inst.Index, variant: *Program.Record.Tagged.Variant) anyerror!void {
             const slot = Program.generic.captureSlot(v.file.program.zir, variant.ty.toIndex().?) orelse {
                 variant.ty = try v.sema.unionPayloadType(v.file, owner, variant.ty);
                 return;
@@ -26617,6 +26617,18 @@ pub const NamedParams = struct {
             const factory = v.specialization orelse return error.UnsupportedCapture;
             const arg = try factory.capture(&v.file.program, slot);
             var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = v.enclosing };
+            if (arg == .type_arg and arg.type_arg == .optional_schema) {
+                const child = try v.sema.schemaChild(arg.type_arg.optional_schema);
+                if (child != .union_type) return error.UnsupportedCapture;
+                const u = child.union_type;
+                const tagged = try params.declaredTagged(u.file, try unionStorageName(u), u.owner);
+                return variant.resolve(arena, .{ .optional_storage = .{
+                    .layout = try tagged.layout.withPresence(true),
+                    .presence = tagged.layout.size,
+                    .tagged = tagged,
+                    .has_slice = tagged.has_slice,
+                } });
+            }
             if (try Program.Factory.resultRecord(arg, &params)) |record| return variant.resolve(arena, .{ .record = record });
             if (arg != .type_arg or arg.type_arg != .ref or arg.type_arg.ref.toIndex() != null) return error.UnsupportedCapture;
             variant.ty = arg.type_arg.ref;
@@ -31624,9 +31636,13 @@ fn unionCopy(s: *Sema, src: UnionSlot) !Local {
 }
 
 fn loadOptionalUnion(s: *Sema, src: ir.Ref, u: *const PointerLayout.TaggedUnion, borrows_local: bool) !Local {
+    return s.snapshotOptionalUnion(.{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = src, .borrows_local = borrows_local });
+}
+
+fn snapshotOptionalUnion(s: *Sema, src: UnionSlot) !Local {
     // Snapshot only the present arm. A null field has no readable tag.
-    const split = (try s.optionalPresent(src, u.storage.layout.size)).runtime;
-    const copy = try s.unionCopy(.{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = src, .borrows_local = borrows_local });
+    const split = (try s.optionalPresent(src.ptr, src.storage.layout.size)).runtime;
+    const copy = try s.unionCopy(src);
     var slot = copy.union_slot;
     const yes = try s.endArm(slot.ptr);
     try s.beginElse(split);
@@ -54536,6 +54552,22 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
     }
     const ty = try s.variantType(tagged, index);
     switch (ty) {
+        .optional_storage => |opt| {
+            const inner = opt.tagged orelse return error.UnsupportedUnionType;
+            const dst = try s.fieldPtr(ptr, base);
+            const value = try s.infer(item.operand, depth + 1, null);
+            if (value == .null_value) {
+                try s.storePresence(dst, inner.layout, .{ .known = false });
+                return false;
+            }
+            if (value != .optional_union_slot) return error.TypeMismatch;
+            const slot = value.optional_union_slot;
+            try slot.checkTagged(inner);
+            const present = try s.optionalCompare(.neq, value);
+            if (present == .runtime or present.known) try s.copyVariant(dst, slot.ptr, inner.layout);
+            try s.storePresence(dst, inner.layout, present);
+            return slot.borrows_local;
+        },
         .record => |r| {
             payload: {
                 const site = item.result_location.toIndexAllowNone() orelse break :payload;
@@ -85074,6 +85106,12 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             continue;
         }
         const local = if (args.len > 1) try s.addressOperand(inferred.?) else inferred.?;
+        if (args.len == 1 and local == .optional_union and local.optional_union.ty == .error_tagged) {
+            const value = try s.taggedCallValue(local.optional_union);
+            const u = try s.unionShapeOf(value) orelse return error.UnsupportedSignature;
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .optional_tagged_type = u };
+        }
         // Literals contribute no nominal site. Only a coercion to the
         // resulting type needs to check that the member exists.
         var container = try s.unionShapeOf(local);
@@ -92085,9 +92123,9 @@ fn optionalUnionArgument(s: *Sema, call: Emitted) !Local {
     const payload = try s.taggedCallValue(call);
     const ty = try s.unionShapeOf(payload) orelse return error.UnsupportedSignature;
     var slot = if (payload == .union_slot) payload.union_slot else try s.taggedSlot(ty, payload.tagged_field);
-    // The result buffer exists even on null. Only the returned address
-    // distinguishes a present payload from absence.
-    slot.ptr = call.value;
+    // Fallible calls carry presence in the unpacked status. Plain optional
+    // calls already return the nullable address expected by the parameter.
+    slot.ptr = if (call.ty == .error_tagged) try s.optionalCallAddress(call) else call.value;
     return .{ .optional_union_slot = slot };
 }
 
@@ -92096,6 +92134,8 @@ fn unionInput(s: *Sema, call: Inst.Index, ref: Inst.Ref, u: *const NamedParams.U
     // A null address distinguishes absence from every possible union tag.
     if (u.optional and operand == .null_value) return s.unionSlot(u.fields, try s.coerce(.{ .literal = 0 }, usize_type));
     if (u.optional and operand == .optional_tagged) operand = try s.optionalUnionArgument(operand.optional_tagged);
+    if (u.optional and operand == .optional_union and operand.optional_union.ty == .error_tagged)
+        operand = try s.optionalUnionArgument(operand.optional_union);
     if (u.optional and operand == .optional_union_slot) {
         if (operand.optional_union_slot.ty != u.fields) return error.TypeMismatch;
         return operand.optional_union_slot;
@@ -97807,6 +97847,11 @@ fn factoryUnionArg(s: *Sema, local: Local) anyerror!Program.Argument {
     if (local == .nominal_type and local.nominal_type.isTaggedUnion()) {
         const t = local.nominal_type;
         return .{ .inline_union = .{ .file = t.file, .index = t.index } };
+    }
+    if (local == .optional_tagged_type) {
+        const u = local.optional_tagged_type;
+        if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
+        return .{ .type_arg = .{ .optional_schema = .{ .file = u.file, .owner = null, .child = u.owner.toRef() } } };
     }
     if (local != .union_type) return error.UnsupportedSignature;
     const u = local.union_type;
@@ -104358,6 +104403,13 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
         return s.loadExtended(try s.fieldPtr(field.ptr, pos), target.ref);
     }
     const payload = try s.variantType(tagged, index);
+    if (payload == .optional_storage) {
+        const inner = payload.optional_storage.tagged orelse return error.UnsupportedUnionType;
+        const file = s.files.by_path.get(inner.file).?;
+        const u = try s.namedUnion(file, inner.inst);
+        const slot = try s.taggedSlot(u, .{ .ptr = field.ptr, .offset = pos, .ty = inner, .borrows_local = field.borrows_local });
+        return s.snapshotOptionalUnion(slot);
+    }
     if (payload == .packed_record) {
         if (field.frozen != null) return error.UnsupportedBody;
         return s.loadPackedField(field.ptr, pos, payload.packed_record);

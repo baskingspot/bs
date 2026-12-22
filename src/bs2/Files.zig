@@ -698,9 +698,10 @@ pub const Decl = struct {
             .record_array => |a| try writer.print("AR{d}:{d}:{s}:{d};", .{ a.len, a.file.len, a.file, @backingInt(a.inst) }),
             .optional_schema => |schema| {
                 const zir = &schema.file.program.zir;
-                const child = namespace.structIndex(zir, schema.child) orelse return error.UnsupportedSignature;
-                if (schema.owner != null or zir.getStructDecl(child).captures.len != 0) return error.UnsupportedSignature;
-                try writer.print("?S{d}:{s}:{d};", .{ schema.file.path.len, schema.file.path, @backingInt(child) });
+                const child = namespace.ownerIndex(zir, schema.child) orelse return error.UnsupportedSignature;
+                if (schema.owner != null or namespace.captures(zir, child).len != 0) return error.UnsupportedSignature;
+                const kind: u8 = if (namespace.structIndex(zir, schema.child) != null) 'S' else 'U';
+                try writer.print("?{c}{d}:{s}:{d};", .{ kind, schema.file.path.len, schema.file.path, @backingInt(child) });
             },
             .ref => |ref| try writer.print("t{d}", .{@backingInt(ref)}),
             .small => |int| try writer.print("p{d}", .{@backingInt(int)}),

@@ -1291,6 +1291,10 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
                 has_slice = has_slice or t.has_slice;
                 break :blk t.layout;
             },
+            .optional_storage => |opt| blk: {
+                has_slice = has_slice or opt.has_slice;
+                break :blk opt.layout;
+            },
             .error_union => |eu| eu.layout,
             .record_pointer => .{ .size = 8, .alignment = 8 },
             else => unreachable,
@@ -2554,6 +2558,7 @@ pub const Record = struct {
             layout: Layout,
             presence: ?u32,
             array: ?FieldArray = null,
+            tagged: ?*const Tagged = null,
             has_slice: bool = false,
             factory_call: ?Inst.Index = null,
             view: enum { none, read_only_bytes, opaque_error } = .none,
@@ -2649,6 +2654,10 @@ pub const Record = struct {
             if (a == .tagged) {
                 return b == .tagged and std.mem.eql(u8, a.tagged.file, b.tagged.file) and
                     std.mem.eql(u8, a.tagged.name, b.tagged.name) and a.tagged.sameStorage(b.tagged);
+            }
+            if (a == .optional_storage and a.optional_storage.tagged != null) {
+                if (b != .optional_storage) return false;
+                return FieldType.same(.{ .tagged = a.optional_storage.tagged.? }, .{ .tagged = b.optional_storage.tagged orelse return false });
             }
             if (a == .record) return b == .record and a.record.same(b.record);
             if (a == .indirect_optional) return b == .indirect_optional and a.indirect_optional.same(b.indirect_optional);

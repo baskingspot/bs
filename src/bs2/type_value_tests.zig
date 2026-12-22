@@ -18236,3 +18236,19 @@ test "a fallible slice result uses the reflected named record layout" {
         \\}
     , "start", 42);
 }
+
+test "a successful fallible optional tagged capture retains its nominal type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { number: u8, other };
+        \\const V = union(enum) { number: u8, other };
+        \\fn get(n: u8) error{Bad}!?U { return .{ .number = n }; }
+        \\export fn start() u8 {
+        \\    if (get(42)) |item| {
+        \\        if (@TypeOf(item) != ?U or @TypeOf(item) == ?V) @compileError("wrong payload");
+        \\        return item.?.number;
+        \\    } else |_| return 5;
+        \\}
+    , "start", 42);
+}
