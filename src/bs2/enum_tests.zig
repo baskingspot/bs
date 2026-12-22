@@ -64,6 +64,30 @@ test "a union payload factory accepts an enum with an inferred tag width" {
     }, "start", 43);
 }
 
+test "file enum computes its backing array length outside the runtime caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const data = [_][]const u8{ "left", "right" };
+        \\fn keys() []const []const u8 { return &data; }
+        \\const E = blk: {
+        \\    const labels = keys();
+        \\    var names: [labels.len][]const u8 = undefined;
+        \\    var values: [labels.len]u8 = undefined;
+        \\    for (labels, &names, &values, 0..) |label, *name, *value, i| {
+        \\        name.* = @ptrCast(label);
+        \\        value.* = 1 + 40 * i;
+        \\    }
+        \\    break :blk @Enum(u8, .exhaustive, &names, &values);
+        \\};
+        \\fn read(b: bool) u8 {
+        \\    const e: E = if (b) .left else .right;
+        \\    return @intFromEnum(e);
+        \\}
+        \\export fn start() u8 { return read(true) + read(false); }
+    , "start", 42);
+}
+
 test "enum reflection recognizes a method projected from a factory" {
     var s = Session.init(gpa);
     defer s.deinit();

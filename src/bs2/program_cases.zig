@@ -70,6 +70,10 @@ pub const Family = enum {
     context,
     tasks,
     options,
+    dispatch,
+    snapshot,
+    receiver,
+    recursive,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -128,6 +132,10 @@ pub const Family = enum {
             .context => Context,
             .tasks => Tasks,
             .options => OptionsPair,
+            .dispatch => Dispatch,
+            .snapshot => Snapshot,
+            .receiver => Receiver,
+            .recursive => Recursive,
         };
     }
 
@@ -1893,6 +1901,127 @@ const OptionsPair = packed struct(u4) {
             try w.writeAll("    if (c) return @intCast(opts.name.?.len + opts.level);\n    return if (opts.name == null) opts.level else 1;\n");
         } else try w.writeAll("    return @intCast(opts.name.len + opts.level);\n");
         try w.writeAll("}\npub fn main() u8 {\n    if (pick(false) != 40) return 2;\n    return pick(true);\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// ZLS asks whether a runtime value supplies a method before calling it.
+// A declaration of the right name is not necessarily a function.
+const Dispatch = packed struct(u5) {
+    tagged: bool,
+    guarded: bool,
+    mutable: bool,
+    member: enum(u2) { method, external, factory, data },
+
+    fn render(r: Dispatch, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("inline fn hasFn(comptime T: type, comptime name: []const u8) bool {\n");
+        if (r.guarded) try w.writeAll("    switch (@typeInfo(T)) { .@\"struct\", .@\"union\", .@\"enum\", .@\"opaque\" => {}, else => return false }\n");
+        try w.writeAll(
+            \\    if (!@hasDecl(T, name)) return false;
+            \\    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+            \\}
+            \\fn write(value: anytype) u8 {
+            \\    if (hasFn(@TypeOf(value), "show")) return value.show();
+            \\    return 3;
+            \\}
+            \\
+        );
+        if (r.member == .external) try w.writeAll("fn render(v: Item) u8 { return v.n + 20; }\n");
+        if (r.member == .factory or r.member == .data) try w.writeAll("fn Methods(comptime T: type) type { return struct { pub fn render(v: T) u8 { return v.n + 20; } pub const other: u8 = 7; }; }\n");
+        try w.writeAll(if (r.tagged) "const Item = union(enum) { absent, n: u8, " else "const Item = struct { n: u8, ");
+        try w.writeAll(switch (r.member) {
+            .method => "pub fn show(v: @This()) u8 { return v.n + 20; }",
+            .external => "pub const show = render;",
+            .factory => "pub const show = Methods(@This()).render;",
+            .data => "pub const show = Methods(@This()).other;",
+        });
+        try w.writeAll(" };\npub fn main() u8 {\n");
+        try w.writeAll(if (r.mutable) "    var v: Item = .{ .n = 21 };\n    v.n += 1;\n    return write(v);\n" else "    return write(Item{ .n = 22 });\n");
+        try w.writeAll("}\n");
+        return single(a, &source, if (r.member == .data) 3 else 42);
+    }
+};
+
+// A block result must snapshot the chosen union before defers run and
+// before later writes to the source. Check both exits independently.
+const Snapshot = packed struct(u4) {
+    cleanup: bool,
+    extra: bool,
+    known: bool,
+    wide: bool,
+
+    fn render(r: Snapshot, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const State = union(enum) {{ empty, value: {s} }};\nfn get({s}key: u8) u8 {{\n", .{ if (r.wide) "u32" else "u8", if (r.known) "comptime " else "" });
+        try w.writeAll("    var outer: State = .{ .value = 20 };\n    const saved: State = blk: {\n        if (key == 0) break :blk outer;\n");
+        try w.writeAll(if (r.cleanup) "        var inner: State = .{ .value = 22 };\n        defer inner = .{ .value = 99 };\n" else "        const inner: State = .{ .value = 22 };\n");
+        if (r.extra) try w.writeAll("        if (key == 2) break :blk .empty;\n");
+        try w.writeAll("        break :blk inner;\n    };\n    outer = .{ .value = 77 };\n    return switch (saved) { .value => |v| @intCast(v), .empty => 9 };\n}\npub fn main() u8 {\n");
+        if (r.extra) try w.writeAll("    if (get(2) != 9) return 1;\n");
+        try w.writeAll("    if (get(0) != 20) return 2;\n    return get(1);\n}\n");
+        return single(a, &source, 22);
+    }
+};
+
+// TinyVG passes a pointer to a function-local sink through a generic renderer.
+// Two renderers can have the same layout and still need different methods.
+const Receiver = packed struct(u5) {
+    capture: bool,
+    forward: bool,
+    loop: bool,
+    inferred: bool,
+    second: bool,
+
+    fn render(r: Receiver, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const result = if (r.inferred) "!void" else "error{Full}!void";
+        try w.print("fn draw(sink: anytype) {s} {{\n", .{result});
+        try w.writeAll(if (r.loop) "    for (0..2) |_| try sink.append(3);\n" else "    try sink.append(6);\n");
+        try w.writeAll("}\n");
+        if (r.forward) try w.print("fn send(sink: anytype) {s} {{ try draw(sink); }}\n", .{result});
+        for (0..@as(usize, if (r.second) 2 else 1)) |i| {
+            try w.print("fn render{d}(out: *u8) {s} {{\n    const Sink = struct {{\n        n: {s},\n", .{ i, result, if (r.capture) "@TypeOf(out)" else "*u8" });
+            try w.print("        fn append(self: *@This(), v: u8) {s} {{ self.n.* {s}= v; }}\n", .{ result, if (i == 0) "+" else "-" });
+            try w.print("    }};\n    var sink: Sink = .{{ .n = out }};\n    try {s}(&sink);\n}}\n", .{if (r.forward) "send" else "draw"});
+        }
+        try w.writeAll("pub fn main() u8 {\n    var out: u8 = 36;\n    render0(&out) catch return 1;\n");
+        if (r.second) try w.writeAll("    if (out != 42) return 2;\n    render1(&out) catch return 3;\n");
+        try w.writeAll("    return out;\n}\n");
+        return single(a, &source, if (r.second) 36 else 42);
+    }
+};
+
+// Recursive union slices can be literal-backed. Follow the child tag at
+// each level until the leaf signals the expected error.
+const Recursive = packed struct(u5) {
+    local: bool,
+    inferred: bool,
+    extra: bool,
+    capture: bool,
+    empty: bool,
+
+    fn render(r: Recursive, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const entry = "pub fn main() u8 {\n";
+        if (r.local) try w.writeAll(entry);
+        try w.writeAll("const Tree = union(enum) {\n    children: []const @This(), leaf,\n");
+        try w.print("    fn walk(node: @This()) {s}!void {{\n", .{if (r.inferred) "" else "error{Found}"});
+        if (r.empty) try w.writeAll("        if (node.children.len == 0) return error.Found;\n");
+        try w.writeAll("        switch (node.children[0]) {\n");
+        try w.writeAll(if (r.capture) "            .children => |items| return try walk(.{ .children = items }),\n" else "            .children => return try walk(node.children[0]),\n");
+        try w.writeAll(if (r.empty) "            .leaf => return,\n" else "            .leaf => return error.Found,\n");
+        try w.writeAll("        }\n    }\n};\n");
+        if (!r.local) try w.writeAll(entry);
+        try w.writeAll("    const root = Tree{ .children = &[1]Tree{");
+        if (r.extra) try w.writeAll(".{ .children = &[1]Tree{");
+        try w.writeAll(if (r.empty) ".{ .children = &[0]Tree{} }" else ".{ .children = &[1]Tree{.{ .leaf = {} }} }");
+        if (r.extra) try w.writeAll("} }");
+        try w.writeAll("} };\n    Tree.walk(root) catch |err| return if (err == error.Found) 42 else 1;\n    return 2;\n}\n");
         return single(a, &source, 42);
     }
 };

@@ -469,6 +469,44 @@ test "undefined memset on a slice table preserves adjacent descriptors" {
     , "start", 25);
 }
 
+test "a labeled break preserves an optional writable slice after memset and a store" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn update(dst: []u8, enabled: bool) u8 {
+        \\    const result: ?[]u8 = if (enabled) blk: {
+        \\        const buf = dst[1..];
+        \\        @memset(buf, 0);
+        \\        buf[0] = 39;
+        \\        break :blk buf;
+        \\    } else null;
+        \\    if (result) |buf| {
+        \\        buf[0] += 1;
+        \\        return buf[0];
+        \\    }
+        \\    return dst[0];
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 2, 0 };
+        \\    const answer = update(&bytes, true) + update(&bytes, false);
+        \\    return if (bytes[1] == 40) answer else 1;
+        \\}
+    , "start", 42);
+}
+
+test "memset infers a packed literal from the destination element" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Flags = packed struct(u8) { active: bool, padding: u3 = 0, count: u4 };
+        \\export fn start() u8 {
+        \\    var flags: [3]Flags = undefined;
+        \\    @memset(&flags, .{ .active = true, .count = 3 });
+        \\    return if (@as(u8, @bitCast(flags[2])) == 49) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
 test "undefined memset on an enum slice preserves adjacent elements" {
     var session = Session.init(gpa);
     defer session.deinit();

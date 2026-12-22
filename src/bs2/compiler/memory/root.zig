@@ -14,6 +14,10 @@ pub const Cell = struct {
 };
 
 pub const Memory = struct {
+    // A graph can hold the immutable inputs, working copy and result of
+    // the same large table. Grow on demand, independently of fixed buffers.
+    const arena_limit = 4 * 1024 * 1024;
+
     cells: []Cell,
     base: u64,
     used: usize,
@@ -78,9 +82,8 @@ pub const Memory = struct {
         if (m.tagged and (end >= 1 << 31 or address + size > 1 << 32)) return error.Exhausted;
         if (end > m.cells.len) {
             const arena = m.arena orelse return error.Exhausted;
-            const limit = 1024 * 1024;
-            if (end > limit) return error.Exhausted;
-            m.cells = try arena.realloc(m.cells, @max(end, 4096, @min(limit, m.cells.len * 2)));
+            if (end > arena_limit) return error.Exhausted;
+            m.cells = try arena.realloc(m.cells, @max(end, 4096, @min(arena_limit, m.cells.len * 2)));
         }
 
         if (m.used == 0) m.base = address;
@@ -284,7 +287,8 @@ test "arena growth preserves tagged addresses and sealed snapshots" {
     try testing.expectEqual(42, try m.load(dst + 39999, 1));
     try testing.expectError(error.ReadOnly, m.store(dst, 1, 1));
     try testing.expectError(error.OutOfBounds, m.load(src + 40000, 1));
-    try testing.expectError(error.Exhausted, m.alloc(1024 * 1024, 1));
+    _ = try m.alloc(1024 * 1024, 1);
+    try testing.expectError(error.Exhausted, m.alloc(Memory.arena_limit - m.used + 1, 1));
     try testing.expectEqual(13, try m.load(src + 39999, 1));
 }
 

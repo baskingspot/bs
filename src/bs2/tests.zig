@@ -1405,11 +1405,13 @@ test "extern parameters resolve imported enum, array and record aliases" {
         \\const Tag = types.Tag;
         \\const Set = types.Set;
         \\const Vec = types.Vec;
-        \\extern fn submit(Tag, *Set, [*]const Vec) types.Status;
+        \\extern fn submit(Tag, *Set, [*]const Vec, *Tag, *const Tag) types.Status;
         \\export fn wrap() c_int {
         \\    var set: Set = undefined;
         \\    var vec: [1]Vec = undefined;
-        \\    return submit(.read, &set, &vec);
+        \\    var output: Tag = undefined;
+        \\    var input: Tag = .read;
+        \\    return submit(.read, &set, &vec, &output, &input);
         \\}
     )).?);
     try testing.expectEqual(null, try s.supply(
@@ -4501,6 +4503,58 @@ test "a guarded break from a nested loop supplies the outer loop value" {
         \\}
         \\export fn start() u8 { return scan("\x01\x05\x07", 4) + scan("\x01\x05\x07", 8); }
     , "start", 8);
+}
+
+test "nested guards carry a captured value past the fallback break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn scan(x: ?u8) u8 {
+        \\    const result: u8 = blk: {
+        \\        if (x) |n| {
+        \\            const limit = n + 1;
+        \\            if (limit < 20) {
+        \\                const score = limit * 2;
+        \\                if (score > 10) {
+        \\                    break :blk score;
+        \\                }
+        \\            }
+        \\        }
+        \\        break :blk 2;
+        \\    };
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    return scan(null) + scan(20) + scan(4) + scan(17);
+        \\}
+    , "start", 42);
+}
+
+test "a nested loop's else arm supplies the enclosing block value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn scan(xs: []const u8) u8 {
+        \\    const found: u8 = blk: {
+        \\        for (xs) |count| {
+        \\            if (count == 1) break :blk 10;
+        \\            var j: u8 = 0;
+        \\            while (j < count) : (j += 1) {
+        \\                if (j < 2) {
+        \\                    if (count == 5) break :blk 20;
+        \\                } else {
+        \\                    break :blk count;
+        \\                }
+        \\            }
+        \\        }
+        \\        break :blk 9;
+        \\    };
+        \\    return found;
+        \\}
+        \\export fn start() u8 {
+        \\    return scan(&.{ 2, 3, 1 }) + scan(&.{ 5, 1 }) + scan(&.{ 0, 1 }) + scan(&.{ 0, 2 });
+        \\}
+    , "start", 42);
 }
 
 test "either arm can break to the loop's value label" {

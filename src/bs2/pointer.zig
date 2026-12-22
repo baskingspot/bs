@@ -244,7 +244,7 @@ pub fn plainChild(zir: *const Zir, ptr: @FieldType(Inst.Data, "ptr_type")) !Inst
     return zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
 }
 
-pub const AddressUse = enum(u8) { absent, implicit, explicit, whole, field, as_integer };
+pub const AddressUse = enum(u8) { absent, stored, implicit, explicit, whole, field, as_integer };
 
 // One byte per ZIR ref, including the static refs. The syntax cache can
 // borrow this column without rebuilding a hash table or walking the ZIR.
@@ -255,8 +255,18 @@ pub const Addresses = struct {
 
     pub fn get(a: Addresses, ref: Inst.Ref) ?AddressUse {
         const i = @backingInt(ref);
-        if (i >= a.uses.len or a.uses[i] == .absent) return null;
-        return a.uses[i];
+        if (i >= a.uses.len) return null;
+        return switch (a.uses[i]) {
+            .absent, .stored => null,
+            else => |use| use,
+        };
+    }
+
+    /// Assigning through a field takes no address that outlives the store,
+    /// but a union needs somewhere to keep the payload between branches.
+    pub fn storesField(a: Addresses, ref: Inst.Ref) bool {
+        const i = @backingInt(ref);
+        return i < a.uses.len and a.uses[i] == .stored;
     }
 
     pub fn contains(a: Addresses, ref: Inst.Ref) bool {
@@ -281,6 +291,19 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
     const uses = try arena.alloc(AddressUse, Inst.Ref.static_len + tags.len);
     @memset(uses, .absent);
     for (tags, 0..) |tag, i| {
+        if (tag == .store_node) {
+            // A whole assignment replaces the binding instead.
+            var target = zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data.lhs;
+            var projected = false;
+            while (target.toIndex()) |parent| {
+                if (tags[@backingInt(parent)] != .field_ptr) {
+                    if (projected and (tags[@backingInt(parent)] == .alloc_mut or tags[@backingInt(parent)] == .resolve_inferred_alloc)) markRef(uses, target, .stored);
+                    break;
+                }
+                target = zir.extraData(Inst.Field, data[@backingInt(parent)].pl_node.payload_index).data.lhs;
+                projected = true;
+            }
+        }
         var stride: usize = 1;
         const refs: []const Inst.Ref = switch (tag) {
             .try_ptr => &.{zir.extraData(Inst.Try, data[i].pl_node.payload_index).data.operand},

@@ -45,8 +45,7 @@ pub const Graph = struct {
     limit: usize = initial_limit,
     wrappers: usize = 0,
     initializer: bool = false,
-    outer_array: bool = false,
-    signature: bool = false,
+    independent_child: enum { none, array, signature, named_record } = .none,
     file_dependency: bool = false,
 };
 
@@ -59,10 +58,14 @@ pub const Budget = struct {
     /// comptime blocks share one bounded scratch graph per expansion.
     pub fn beginInlineBlock(b: *Budget) !?Graph {
         if (b.graph.initializer) return null;
-        const blocks = b.runtime_blocks orelse return b.beginTemporaryExpression();
-        if (!blocks.initializer) return b.beginTemporaryExpression();
-        const saved = b.graph;
-        b.graph = blocks;
+        if (b.runtime_blocks) |blocks| if (blocks.initializer) {
+            const saved = b.graph;
+            b.graph = blocks;
+            return saved;
+        };
+        const saved = try b.beginTemporaryExpression();
+        // A block can read named constants without retaining their constructor graphs.
+        b.graph.independent_child = .named_record;
         return saved;
     }
 
@@ -97,8 +100,7 @@ pub const Budget = struct {
 
     /// A top-level aggregate or a named record freezes its storage and releases
     /// its graph. A comptime call can request many such records. Charge each
-    /// once. Direct dependencies of a file table, outer array or isolated
-    /// signature may freeze independently. Deeper initializers share the pool.
+    /// once. An independent child cannot renew the same allowance recursively.
     /// A file table outside any other table's evaluation always owns a graph,
     /// so a reader pays the same whether or not an earlier one built it.
     pub fn beginInitializer(b: *Budget, kind: enum { array, anonymous_block, named_record, file_table, file_dependency }, depth: usize) !Initializer {
@@ -108,16 +110,18 @@ pub const Budget = struct {
             true
         else if (kind == .file_dependency)
             !b.graph.file_dependency and depth != 0
-        else if (b.graph.initializer)
-            depth == 1 and ((b.graph.outer_array and kind == .array) or (b.graph.signature and kind == .named_record))
-        else
-            depth == 0 or kind == .named_record;
+        else if (b.graph.initializer) switch (b.graph.independent_child) {
+            .none => false,
+            .array => depth == 1 and kind == .array,
+            .signature => depth == 1 and kind == .named_record,
+            .named_record => kind == .named_record,
+        } else depth == 0 or kind == .named_record;
         if (own_graph) try b.chargeLowering();
         const branches = b.beginDeclaration(default_quota);
         const saved: Initializer = .{ .branches = branches, .graph = if (own_graph) b.graph else null };
         if (own_graph) b.graph = .{
             .initializer = true,
-            .outer_array = depth == 0 and kind == .array,
+            .independent_child = if (depth == 0 and kind == .array) .array else .none,
             .file_dependency = kind == .file_dependency,
         };
         return saved;
@@ -145,7 +149,7 @@ pub const Budget = struct {
         if (b.graph.remaining == 0) b.extendLowering();
         if (b.graph.remaining == 0) return null;
         const saved = b.graph;
-        b.graph = .{ .initializer = true, .signature = true };
+        b.graph = .{ .initializer = true, .independent_child = .signature };
         return saved;
     }
 

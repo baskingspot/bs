@@ -7,6 +7,33 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "labeled breaks snapshot the union unwrapped from either a call or a field" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { port: u16 };
+        \\const U = union(enum) { a: Item, b: Item };
+        \\const Sock = struct { remote: ?U };
+        \\fn read(n: u16) error{Bad}!?U { return .{ .a = .{ .port = n } }; }
+        \\fn run(sock: *Sock, flag: bool) error{Bad}!u16 {
+        \\    const dest: U = blk: {
+        \\        if (flag) {
+        \\            const a = (try read(17)) orelse return 1;
+        \\            break :blk a;
+        \\        }
+        \\        break :blk sock.remote orelse return 2;
+        \\    };
+        \\    sock.remote = null;
+        \\    return switch (dest) { .a => |a| a.port, .b => |b| b.port };
+        \\}
+        \\export fn start() u8 {
+        \\    var sock = Sock{ .remote = .{ .b = .{ .port = 25 } } };
+        \\    const b = run(&sock, false) catch return 3;
+        \\    return @intCast(b + (run(&sock, true) catch return 4));
+        \\}
+    , "start", 42);
+}
+
 test "an optional slice catch can leave a tuple initializer by break or error return" {
     var s: Session = .init(testing.allocator);
     defer s.deinit();
@@ -58,6 +85,65 @@ test "an outer break skips tuple publication after a guarded destructure" {
         \\    return 3;
         \\}
         \\export fn start() u8 { return choose(21, true) + choose(null, true) + choose(null, false); }
+    , "start", 42);
+}
+
+test "loop breaks widen to later integer peers and signed fallbacks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(x: u32, n: usize) usize {
+        \\    const a = while (true) { if (x != 0) break x; break n; };
+        \\    return a;
+        \\}
+        \\fn choose(x: i8, n: i32) i32 {
+        \\    const a = while (x != 0) { break x; } else n;
+        \\    return a;
+        \\}
+        \\export fn start() u8 {
+        \\    const n: usize = 0x100000000;
+        \\    if (size(0, n) != n or size(0xffffffff, n) != 0xffffffff) return 0;
+        \\    return if (choose(-100, 1234) == -100 and choose(0, 1234) == 1234) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "a switch in an optional capture breaks past the fallback inside a loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u32 };
+        \\fn read(n: u32) u32 {
+        \\    var sum: u32 = 0;
+        \\    var i: u32 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        const row = blk: {
+        \\            const idx: ?u32 = if (i < 3) i else null;
+        \\            if (idx) |x| {
+        \\                switch (x) {
+        \\                    0, 1 => { sum += 2; continue; },
+        \\                    else => break :blk Row{ .n = 3 },
+        \\                }
+        \\            }
+        \\            const other: ?Row = if (i == 3) .{ .n = 35 } else null;
+        \\            break :blk other orelse continue;
+        \\        };
+        \\        sum += row.n;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u32 { return read(5); }
+    , "start", 42);
+}
+
+test "packed literal arms use the parameter type without re-entering the call" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct { a: bool = false, b: bool = false, const none: Flags = .{}; };
+        \\fn get(f: Flags) u8 { return if (f.a) 30 else 12; }
+        \\fn read(b: bool) u8 { return get(if (b) .{ .a = true } else .none); }
+        \\export fn start() u8 { return read(true) + read(false); }
     , "start", 42);
 }
 
@@ -113,6 +199,36 @@ test "undefined peers with the record payload of try" {
         \\    return read(false, 40) catch unreachable;
         \\}
     , "start", 42);
+}
+
+test "guarded tuple breaks select a slice-bearing row or continue the loop" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Model = struct { name: []const u8 };
+        \\const Row = struct { model: Model };
+        \\fn index(x: u32, y: u32) ?u32 { return if (x == y) 0 else null; }
+        \\fn sum(rows: []const Row) usize {
+        \\    var i: u32 = 0;
+        \\    var total: usize = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        const model, const idx = blk: {
+        \\            if (index(i, 0)) |j| {
+        \\                const a = rows[j];
+        \\                break :blk .{ a.model, rows.len + j };
+        \\            }
+        \\            if (index(i, 2)) |j| {
+        \\                const b = rows[j + 1];
+        \\                break :blk .{ b.model, j };
+        \\            }
+        \\            continue;
+        \\        };
+        \\        total += model.name.len + idx;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() usize { return sum(&.{ .{ .model = .{ .name = "red" } }, .{ .model = .{ .name = "green" } } }); }
+    , "start", 10);
 }
 
 test "a tuple break from a while snapshots the record before the loop step" {

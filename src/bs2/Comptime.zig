@@ -195,6 +195,7 @@ overflow_sites: std.ArrayList(Sema.OverflowSite),
 frame_errors: std.StringHashMapUnmanaged(Files.FrameErrors),
 frame_parent: ?*Comptime = null,
 frame_root: ?*const Sema,
+frame_helpers: std.array_hash_map.String(Files.Decl) = .empty,
 frame_recursive: bool,
 frame_dynamic: bool,
 retry: ?*Sema.Initializers = null,
@@ -233,8 +234,8 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
 // gets one offset, even if one of the fields is in a nested record.
 const FrozenStorage = struct {
     // Bound the serialized bytes separately from the number of values.
-    // The interpreter budgets one machine word per value.
-    const max_bytes = max_values * @sizeOf(u64);
+    // A slice occupies two words before its backing bytes are appended.
+    const max_bytes = max_values * 2 * @sizeOf(u64);
 
     contains_types: bool = false,
     offsets: std.AutoHashMapUnmanaged(u64, u32) = .empty,
@@ -581,7 +582,13 @@ pub const RecordOutput = struct {
                 remaining.* -= count;
                 for (0..count) |j| {
                     const offset = base + @as(u32, @intCast(j)) * 16;
-                    const ptr = try mem.load(address + offset, 8);
+                    const ptr = mem.load(address + offset, 8) catch |err| {
+                        if (err != error.Uninitialized) return err;
+                        // A sparse string table has no relocation for an unwritten slot.
+                        try out.words.append(arena, try undefinedWord(mem, address, offset, .qword));
+                        try out.words.append(arena, try undefinedWord(mem, address, offset + 8, .qword));
+                        continue;
+                    };
                     const len = try mem.load(address + offset + 8, 8);
                     const borrowed = if (graph.outputs.static_slices) try graph.staticSlice(parent, offset, ptr, len) else null;
                     var word = borrowed orelse Word.scalar(offset, .qword, 0);
@@ -628,10 +635,9 @@ pub const RecordOutput = struct {
                     continue;
                 }
             };
-            const freeze_record = graph.outputs.result == .records or graph.file_initializer != null;
-            if (freeze_record and ty == .optional_storage)
+            if (ty == .optional_storage)
                 ty = .{ .optional_record = try parent.comptimeOptionalRecord(record, field_index) };
-            if ((ty == .optional_records and !ty.optional_records.wrapped) or (freeze_record and ty == .optional_record)) {
+            if ((ty == .optional_records and !ty.optional_records.wrapped) or ty == .optional_record) {
                 const payload = if (ty == .optional_record) ty.optional_record else ty.optional_records.payload;
                 const stride = (try payload.layout.withPresence(true)).size;
                 const count = if (ty == .optional_record) 1 else blk: {
@@ -726,7 +732,7 @@ pub const RecordOutput = struct {
                 .scalar => if (ty.scalar == .optional_context) return error.UnsupportedBody,
                 .array => if (ty.array.elem != .wide_integer and ty.array.elem != .packed_record and try ty.array.scalar() == .optional_context) return error.UnsupportedBody,
                 .callback => if (graph.outputs.result != .records and graph.file_initializer == null) return error.UnsupportedBody,
-                .tag, .optional_tag, .optional, .slice, .sentinel_slice => {},
+                .packed_record, .tag, .optional_tag, .optional, .slice, .sentinel_slice => {},
                 else => return error.UnsupportedBody,
             };
             if (ty == .callback) {
@@ -833,9 +839,6 @@ pub const RecordOutput = struct {
                 continue;
             }
             const sentinel = ty == .sentinel_slice and ty.sentinel_slice.end == .zero_byte;
-            // Mutable receiver snapshots cannot relocate optional payloads
-            // across successive calls. A returned record freezes its own strings.
-            if (ty == .slice and ty.slice.optional and graph.outputs.receiver != null) return error.UnsupportedBody;
             const nullable_slice = if (sentinel) ty.sentinel_slice.optional else ty == .slice and ty.slice.optional;
             if (nullable_slice and try mem.load(address + base, 8) == 0) {
                 // A null slice has no initialized length. Materialize a complete
@@ -844,6 +847,9 @@ pub const RecordOutput = struct {
                 try out.words.append(arena, .scalar(base + 8, .qword, 0));
                 continue;
             }
+            // A present optional needs a relocation that mutable receiver
+            // snapshots cannot preserve across successive calls.
+            if (ty == .slice and ty.slice.optional and graph.outputs.receiver != null) return error.UnsupportedBody;
             if (sentinel) ty = .{ .slice = .{ .elem = .byte, .writable = false } };
             if (ty == .slice) {
                 // A canonical empty slice owns no storage. Never freeze an
@@ -857,8 +863,12 @@ pub const RecordOutput = struct {
                 }
                 // Child rows start past the outer table's reserved bytes.
                 // Only the outer table may add another level of rows.
-                const outer = if (rows_base) |offset| (graph.outputs.result == .records or graph.file_initializer != null or graph.record_argument) and offset == 0 else graph.file_initializer != null;
                 const elem = ty.slice.elem;
+                const outer = if (rows_base) |offset|
+                    (graph.outputs.result == .records or graph.file_initializer != null or graph.record_argument) and offset == 0
+                else
+                    graph.file_initializer != null or (graph.outputs.result == .record and elem == .record and
+                        graph.table_inputs.contains((try mem.load(address + base, 8)) >> 32));
                 const table = elem == .slice and !elem.slice.optional and !elem.slice.writable and elem.slice.child == .record;
                 // A sealed array may follow other allocations in this result.
                 // Its nested rows must still point into immutable input data.
@@ -895,11 +905,16 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .scalar(base + 8, .qword, len));
                     continue;
                 }
-                if ((graph.outputs.result == .record or graph.record_argument) and rows_base == null and field.ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem.same(Sema.string_element)) {
+                if ((graph.outputs.result == .record or graph.record_argument) and field.ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem.same(Sema.string_element)) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
                     var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(8) else 0);
-                    if (len != 0) word.interior = try storage.stringSlice(graph, ptr, len);
+                    if (len != 0) {
+                        const target = try storage.stringSlice(graph, ptr, len);
+                        if (rows_base) |offset| {
+                            try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .interior = target } });
+                        } else word.interior = target;
+                    }
                     try out.words.append(arena, word);
                     try out.words.append(arena, .scalar(base + 8, .qword, len));
                     continue;
@@ -1325,7 +1340,7 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     // Only execution storage is temporary. The full run owns the visits,
     // queued queries and branch charges; both runs spend lowering fuel.
     var graph: Graph = .{ .arena = s.arena, .mem = .initArena(a), .seals = .init(a), .file_initializer = null };
-    graph.record_argument = mode == .record;
+    graph.record_argument = mode == .record or mode == .rows or mode == .table;
     graph.mem.seals = &graph.seals;
     // A folded constructor has no later runtime execution. Commit its
     // dependencies and quota once, including work after the last probe.
@@ -1378,16 +1393,12 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
         mode.slice.bytes.* = try readBytes(s.symbols, &graph.mem, run.bits, len);
     }
     if (mode == .record) try mode.record.read(s.arena, parent, &graph, run.bits);
-    if (mode == .table) {
-        graph.record_argument = true;
-        mode.table.out.* = try graph.freezeRows(parent, run.bits, mode.table.ty, mode.table.len);
-    }
+    if (mode == .table) mode.table.out.* = try graph.freezeRows(parent, run.bits, mode.table.ty, mode.table.len);
     if (mode == .rows) {
         const rows = mode.rows;
         const len = run.slots[rows.len];
         if (len > max_values / @max(1, rows.ty.fields.len)) return error.NoSpaceLeft;
         if (!rows.by_value and len != 0 and !graph.mem.immutableBacking(run.bits)) return error.RuntimeArgument;
-        graph.record_argument = true;
         const outputs = try s.arena.alloc(RecordOutput, len);
         for (outputs, 0..) |*out, i| {
             out.* = .{ .ty = rows.ty, .words = .empty };
@@ -1590,7 +1601,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
     // Keep the forward-work limit independent of the source quota. Cap
     // branch-paid entries too, even for @setEvalBranchQuota(maxInt(u32)).
-    const budget: ir.Budget = .{ .blocks = 65536, .branch_blocks = 32768, .branches = &ctx.budget.branches };
+    const budget: ir.Budget = .{ .blocks = 1 << 20, .branch_blocks = 32768, .branches = &ctx.budget.branches };
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, budget, &graph.mem);
     var fold: ir.Machine.Fold = .{ .arena = a };
     machine.fold = &fold;
@@ -2590,6 +2601,9 @@ const Graph = struct {
             else => false,
         } else false;
         const scratch = g.seals.arena;
+        // A projected record can read through a borrowed table before the
+        // result is frozen, even when the optional unwrap is inside the path.
+        const read_tables = !alias and (g.file_initializer != null or g.outputs.result == .record);
         for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure);
         if (g.prefix != sema) {
             try g.instruction_sites.ensureUnusedCapacity(scratch, @intCast(sema.instruction_sites.items.len));
@@ -2648,7 +2662,7 @@ const Graph = struct {
                     .literal_aggregate => |literal| if ((binding.frozen_record == null or g.outputs.result == .table_slice or
                         (!binding.returned_storage and (g.outputs.result == .direct or g.outputs.result == .wide or g.outputs.result == .array or
                             (!alias and binding.frozen_record.?.contains_types) or
-                            (!alias and (g.file_initializer != null or g.outputs.unwrap_record) and literal.capturable())))) and
+                            (read_tables and literal.capturable())))) and
                         (literal.slots.len == 0 or literal.slots[0].target == .interior or binding.named_record != null or
                             (binding.frozen_record != null and literal.slots[0].target == .evaluated)))
                     blk: {
@@ -2663,7 +2677,7 @@ const Graph = struct {
                             };
                         }
                         const ptr = try g.mem.input(literal.bytes, literal.alignment);
-                        if (binding.frozen_record != null and !binding.frozen_record.?.contains_types and (g.file_initializer != null or g.outputs.unwrap_record) and !alias and !binding.returned_storage) {
+                        if (binding.frozen_record != null and !binding.frozen_record.?.contains_types and read_tables and !binding.returned_storage) {
                             const token = table_base + (@as(u64, g.tables.items.len) << 32);
                             try g.tables.append(a, .{ .binding = &sema.bindings.items[cursor], .queries = sema.queries.items });
                             try g.table_inputs.put(a, ptr >> 32, .{ .base = ptr, .token = token });
@@ -2710,7 +2724,7 @@ const Graph = struct {
                             {
                                 try g.interiors.put(a, address, literal.bytes[slot.target.interior..]);
                             }
-                            if ((slot.string_descriptor or binding.string_descriptors) and (g.outputs.result == .records or g.outputs.result == .record)) {
+                            if ((slot.string_descriptor or binding.string_descriptors) and (g.outputs.result == .records or g.outputs.result == .record or g.record_argument)) {
                                 const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
                                 try g.putString(address, literal.bytes[slot.target.interior..][0 .. len + 1]);
                             }

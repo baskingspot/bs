@@ -325,10 +325,17 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 arms.enclosing_block = inst;
                 arms.parts = .{ p.blockBody(inst), &.{} };
             } else if (iteration.fallbackTag(p.tree, node) == .@"break") {
-                if (updates.enclosing_block) |label| {
+                if (updates.enclosing_block != null or input.outer_block != null) {
                     const fallback = (try p.conditional(inst)).no;
                     const exit = fallback[fallback.len - 1];
-                    if (p.tag(exit) == .@"break" and try p.breakTarget(exit) == label) continue;
+                    if (p.tag(exit) == .@"break") {
+                        const target = try p.breakTarget(exit);
+                        if (target == updates.enclosing_block) continue;
+                        if (target == input.outer_block) {
+                            w.outer_break = true;
+                            continue;
+                        }
+                    }
                 }
                 has_break = true;
                 continue;

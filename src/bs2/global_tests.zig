@@ -42,6 +42,23 @@ test "a global record slice aliases its named backing array across edits" {
     try tests.checkSource(&s, source ++ "\nvar backing: [8]u8 = undefined;", "start", 47);
 }
 
+test "returning an optional global copies its payload before deferred clearing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\threadlocal var last: ?R = null;
+        \\fn take() ?R { defer last = null; return last; }
+        \\export fn start() u8 {
+        \\    last = .{ .n = 42 };
+        \\    const r = take() orelse return 1;
+        \\    if (take() != null) return 2;
+        \\    last = .{ .n = 9 };
+        \\    return r.n;
+        \\}
+    , "start", 42);
+}
+
 test "an imported integer splat shares mutable storage with its defining file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -428,6 +445,114 @@ test "a qualified file record resolves its singleton in the defining file" {
     try tests.checkFiles(&s, &files, "start", 14);
     files[2].bytes = "n: u8, const initial: @This() = .{ .n = 9 };";
     try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
+test "inferred globals copy record members with their own factory captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Counter(comptime initial: u8) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        pub const init: @This() = .{ .n = initial };
+        \\    };
+        \\}
+        \\const A = Counter(30);
+        \\const B = Counter(11);
+        \\var a = A.init;
+        \\var b = B.init;
+        \\export fn start() u8 { a.n += 1; return a.n + b.n; }
+    , "start", 42);
+}
+
+test "assign a payload-free variant through a global record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = union(enum) { off, on, value: u32 };
+        \\const State = struct { mode: Mode };
+        \\var state: State = .{ .mode = .off };
+        \\export fn start() u8 {
+        \\    state.mode = .on;
+        \\    return if (state.mode == .on) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "memset writes the declared enum tag into a global array field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct {
+        \\    const Parent = enum(u8) { unused = 254, none = 255, _ };
+        \\};
+        \\const State = struct { parents: [3]Node.Parent };
+        \\var state: State = undefined;
+        \\export fn start() u8 {
+        \\    @memset(&state.parents, .unused);
+        \\    return if (state.parents[2] == .unused) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "a sibling boolean selects the width of a factory field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Counter(comptime on: bool) type {
+        \\    return struct {
+        \\        const enabled = on;
+        \\        const Index = if (enabled) u8 else u16;
+        \\        index: Index,
+        \\        pub const init: @This() = .{ .index = 41 };
+        \\    };
+        \\}
+        \\const Narrow = Counter(true);
+        \\const Wide = Counter(false);
+        \\var narrow = Narrow.init;
+        \\var wide = Wide.init;
+        \\export fn start() u8 {
+        \\    wide.index += 256;
+        \\    if (wide.index != 297) return 1;
+        \\    narrow.index += 1;
+        \\    return narrow.index;
+        \\}
+    , "start", 42);
+}
+
+test "a factory singleton stores slice descriptors in a dependent array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Notes(comptime n: usize) type {
+        \\    return struct {
+        \\        rows: [n][]const u8,
+        \\        pub const init: @This() = .{ .rows = undefined };
+        \\    };
+        \\}
+        \\const Table = Notes(3);
+        \\var table = Table.init;
+        \\export fn start() u8 {
+        \\    table.rows[2] = "*";
+        \\    return table.rows[2][0];
+        \\}
+    , "start", 42);
+}
+
+test "an inferred constructor default computes both words of a wide field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const D = struct {
+        \\    ns: i96,
+        \\    pub fn from(x: i64) D { return .{ .ns = @as(i96, x) * 0x10000000000000003 }; }
+        \\};
+        \\const Options = struct { duration: D = .from(21) };
+        \\fn get(opts: Options) u8 {
+        \\    return if (opts.duration.ns == 0x15000000000000003f) 42 else 1;
+        \\}
+        \\export fn start() u8 { return get(.{}); }
+    , "start", 42);
 }
 
 test "a record field default calls a constructor in a nested namespace" {
@@ -4014,6 +4139,24 @@ test "a sibling method initializes a static array of records in place" {
         \\};
         \\export fn start() u32 { Pair.reset(41); return Pair.read(); }
     , "start", 42);
+}
+
+test "named global records honor explicit storage alignment across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ 16, 4096 }) |alignment| {
+        const source = std.fmt.comptimePrint(
+            \\const Table = struct {{ n: u8 }};
+            \\var storage: Table align({d}) = undefined;
+            \\export fn start() u8 {{
+            \\    storage = .{{ .n = 42 }};
+            \\    if (@intFromPtr(&storage) % {d} != 0) return 1;
+            \\    return storage.n;
+            \\}}
+        , .{ alignment, alignment });
+        try tests.checkSource(&s, source, "start", 42);
+        try testing.expectEqual(alignment, s.committed.?.data.get("root.zig:storage").?.alignment);
+    }
 }
 
 test "undefined global arrays retain storage and follow imported alignment edits" {

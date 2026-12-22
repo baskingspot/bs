@@ -10,6 +10,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "named indexed field stores use the selected optional field as result location" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { a: ?u64, b: ?u64 };
+        \\fn set(comptime field: []const u8, items: []R, i: u32, disc: u32, val: i64) error{Bad}!u32 {
+        \\    @field(items[i], field) = if (disc != 0) @bitCast(val) else null;
+        \\    return 0;
+        \\}
+        \\fn clear(comptime field: []const u8, item: *R) void {
+        \\    @field(item.*, field) = null;
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [_]R{ .{ .a = 17, .b = 7 }, .{ .a = 3, .b = 1 } };
+        \\    _ = set("b", &items, 1, 1, 25) catch return 2;
+        \\    _ = set("a", &items, 1, 0, 123) catch return 3;
+        \\    clear("b", &items[0]);
+        \\    if (items[1].a != null or items[0].b != null) return 4;
+        \\    return @intCast(items[0].a.? + items[1].b.?);
+        \\}
+    , "start", 42);
+}
+
 test "borrowing through a table of many pointers resolves the captured record stride" {
     var s: Session = .init(gpa);
     defer s.deinit();
@@ -10087,11 +10110,12 @@ test "copying a record preserves a qualified many pointer" {
 }
 
 test "an extern many pointer field retains the qualified record target" {
-    var s = Session.init(gpa);
-    defer s.deinit();
-    try tests.checkSource(&s,
+    const head =
         \\const Ns = struct { pub const Entry = extern struct { tag: u8, pad: usize }; };
-        \\const Info = extern struct { entries: [*]Ns.Entry };
+        \\const Info = extern struct { entries:
+    ;
+    const tail =
+        \\Ns.Entry };
         \\fn sum(items: []Ns.Entry) u8 {
         \\    const info: Info = .{ .entries = items.ptr };
         \\    return info.entries[0].tag + info.entries[1].tag;
@@ -10101,6 +10125,31 @@ test "an extern many pointer field retains the qualified record target" {
         \\    a[0].tag = 7;
         \\    a[1].tag = 35;
         \\    return sum(&a);
+        \\}
+    ;
+    inline for (.{ "[*]", "[*c]const ", "[*c]" }) |ptr| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s, head ++ ptr ++ tail, "start", 42);
+    }
+}
+
+test "a borrowed extern field slices a C pointer to qualified records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ns = opaque { pub const Entry = extern struct { n: u32 }; };
+        \\const Raw = extern struct { n: u16, ptr: [*c]const Ns.Entry };
+        \\fn read(r: *Raw) []const Ns.Entry {
+        \\    return if (r.n == 0) &[_]Ns.Entry{} else r.ptr[0..r.n];
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = [_]Ns.Entry{.{ .n = 41 }};
+        \\    var r: Raw = undefined;
+        \\    r = .{ .n = 1, .ptr = &rows };
+        \\    const first = read(&r)[0].n;
+        \\    r.n = 0;
+        \\    return @intCast(first + @as(u32, @intFromBool(read(&r).len == 0)));
         \\}
     , "start", 42);
 }

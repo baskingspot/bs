@@ -11,6 +11,73 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime return wrapper can continue its own loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn get() u8 {
+        \\    comptime {
+        \\        var n: u8 = 0;
+        \\        for (0..7) |i| {
+        \\            if (i == 3) continue;
+        \\            n += 7;
+        \\        }
+        \\        return n;
+        \\    }
+        \\}
+        \\export fn start() u8 { return get(); }
+    , "start", 42);
+}
+
+test "a comptime table pairs names with factory selected callbacks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\fn twice(x: u8) u8 { return x * 2; }
+        \\fn op(comptime T: type) type { return *const fn (T) u8; }
+        \\inline fn sum(comptime T: type) u8 { comptime {
+        \\    var rows: [2]struct { []const u8, op(T) } = undefined;
+        \\    rows[0] = .{ "inc", inc };
+        \\    rows[1] = .{ "twice", twice };
+        \\    var n: u8 = 0;
+        \\    for (rows) |r| n += r[1](10) + @as(u8, @intCast(r[0].len));
+        \\    return n;
+        \\} }
+        \\export fn start() u8 { return sum(u8) + 3; }
+    , "start", 42);
+}
+
+test "a declared tuple stores a runtime callback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\fn twice(x: u8) u8 { return x * 2; }
+        \\fn run(f: *const fn (u8) u8) u8 {
+        \\    const r: struct { *const fn (u8) u8, u8 } = .{ f, 20 };
+        \\    return r[0](r[1]);
+        \\}
+        \\export fn start() u8 { return run(twice) + run(inc) - 19; }
+    , "start", 42);
+}
+
+test "comptime calls agree on a nested union type's identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct {
+        \\    const Params = union(enum) { ok, other };
+        \\    const Other = union(enum) { ok, other };
+        \\};
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\fn size(comptime T: type) usize { comptime check(T == R.Params); return @sizeOf(T); }
+        \\fn differ(comptime T: type) usize { return if (T == R.Params) 1 else 2; }
+        \\inline fn get(comptime T: type) usize { comptime { return size(T) + differ(R.Other); } }
+        \\export fn start() usize { return get(R.Params) + 39; }
+    , "start", 42);
+}
+
 test "a comptime optional record lookup reads a frozen constructor table" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4749,6 +4816,37 @@ test "labeled inline body keeps its break target and named field" {
     , "start", 42);
 }
 
+test "inline for reflects imported record slice names across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const header =
+        \\pub const Row = struct { name: []const u8, kind: enum { a, b }, active: bool };
+        \\pub const rows: []const Row = &.{
+        \\    .{ .name = "one", .kind = .a, .active = false },
+        \\    .{ .name =
+    ;
+    const tail = ", .kind = .b, .active = true }, };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const config = @import("rows.zig");
+        \\export fn start() u8 {
+        \\    const Values = struct { one: u8 = 7, two: u8 = 35 };
+        \\    var values: Values = .{};
+        \\    var sum: u8 = 0;
+        \\    inline for (config.rows) |row| {
+        \\        const field = &@field(values, row.name);
+        \\        sum += field.*;
+        \\    }
+        \\    return sum;
+        \\}
+        },
+        .{ .path = "rows.zig", .bytes = header ++ "\"two\"" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = header ++ "\"one\"" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 14);
+}
+
 test "comptime loops read a file constant slice of named records" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -7585,6 +7683,22 @@ test "comptime record array returns freeze string slices but reject local storag
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var buf = [2]u8{ 120, 7 }; const text = &buf;" ++ tail, "start"));
 }
 
+test "a sparse file initializer relocates strings on both sides of an undefined descriptor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct { values: [3][]const u8 = undefined };
+        \\fn init() Table {
+        \\    var t: Table = .{};
+        \\    t.values[0] = "ab";
+        \\    t.values[2] = "(";
+        \\    return t;
+        \\}
+        \\const table = init();
+        \\export fn start() u8 { return table.values[2][0] + @as(u8, @intCast(table.values[0].len)); }
+    , "start", 42);
+}
+
 test "an undefined comptime array receives writes through a slice before return" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -8681,6 +8795,49 @@ test "namespace checks neither spend nor raise a sibling's branch quota" {
     try tests.checkSource(&s, prefix ++ "600" ++ suffix, "start", 7);
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "1350" ++ suffix, "start"));
     try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
+}
+
+test "expanded comptime blocks release named row constructor graphs" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { T: type, n: u8 };
+        \\const Config = struct { name: @EnumLiteral(), rows: []const Row };
+        \\fn make(comptime T: type) Row { return .{ .T = T, .n = 42 }; }
+        \\const cfg: Config = .{ .name = .bar, .rows = &.{
+        \\    make(u8), make(u8), make(u8), make(u8),
+        \\    make(u8), make(u8), make(u8), make(u8),
+        \\} };
+        \\fn matches(comptime v: Config) bool { return v.name == .bar; }
+        \\fn run(comptime arg: Row, x: u8) u8 {
+        \\    inline for (0..160) |_| {
+        \\        if (comptime !matches(cfg)) return 1;
+        \\    }
+        \\    return x + arg.n;
+        \\}
+        \\export fn start() u8 { return run(.{ .T = u8, .n = 2 }, 40); }
+    , "start", 42);
+}
+
+test "a comptime record constant spends its own quota constructing rows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { T: type, n: u8 };
+        \\const Config = struct { name: @EnumLiteral(), rows: []const Row };
+        \\fn make(comptime T: type) Row {
+        \\    var i: u32 = 0;
+        \\    while (i < 520) : (i += 1) {}
+        \\    return .{ .T = T, .n = 42 };
+        \\}
+        \\const cfg: Config = .{ .name = .bar, .rows = &.{make(u8)} };
+        \\export fn start() u8 {
+        \\    inline for (0..520) |_| {}
+        \\    const v = cfg;
+        \\    if (comptime v.name == .bar) return 42;
+        \\    return 1;
+        \\}
+    , "start", 42);
 }
 
 test "a constant receiver spends its own branches but its method charges the caller" {

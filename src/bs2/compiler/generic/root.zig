@@ -307,6 +307,10 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     const wrapper = body[body.len - 2];
                     if (try operand(zir, param, body[body.len - 1]) != wrapper.toRef()) return error.UnsupportedSignature;
                     const child = zir.instructions.items(.data)[@backingInt(wrapper)].un_node.operand;
+                    // A concrete ?*?*T output slot uses the ordinary parameter
+                    // decoder even when another argument is generic.
+                    if (inst.tag == .param and pointer_payload and child == body[body.len - 3].toRef() and
+                        try optionalPointerSlot(zir, body[0 .. body.len - 2])) break :blk .{ .ref = wrapper.toRef() };
                     var ty = try typeExpr(zir, body[0 .. body.len - 2], child, params[0..i]);
                     if (inst.tag == .param) {
                         if (qualified_payload and ty == .ref) break :blk .{ .ref = wrapper.toRef() };
@@ -975,6 +979,7 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
     if (array.tag != .array_type) return null;
     const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
     var named_len = false;
+    var computed_field = false;
     var in_length = false;
     var child = bin.rhs;
     var it = std.mem.reverseIterator(body[0..index]);
@@ -998,6 +1003,10 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
                 if (in_length) named_len = true;
             },
             .shl, .typeof_log2_int_type, .as_shift_operand => {},
+            .field_ptr_named, .field_ptr_named_load => {
+                if (!in_length or context != .result) return error.UnsupportedSignature;
+                computed_field = true;
+            },
             .int, .int_type, .typeof_builtin, .type_info, .ref, .field_ptr, .field_ptr_load, .div, .div_exact, .div_ceil, .add, .sub, .mul, .size_of, .bit_size_of => {},
             else => return error.UnsupportedSignature,
         }
@@ -1007,6 +1016,7 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
         .params = params,
         .len = bin.lhs,
         .named_len = named_len,
+        .computed = if (computed_field) root else null,
         .elem = bin.rhs,
         .elem_call = elem_call,
     };
@@ -1033,6 +1043,20 @@ pub fn typeInfoOperand(zir: Zir, field: Inst.Field) ?Inst.Ref {
     const info = zir.instructions.get(@backingInt(ref.data.un_tok.operand.toIndex() orelse return null));
     if (info.tag != .type_info) return null;
     return info.data.un_node.operand;
+}
+
+fn optionalPointerSlot(zir: Zir, body: []const Inst.Index) !bool {
+    if (body.len < 4) return false;
+    const outer = zir.instructions.get(@backingInt(body[body.len - 1])).data.ptr_type;
+    const opt = body[body.len - 2];
+    const inner = body[body.len - 3];
+    if (outer.size != .one or zir.extraData(Inst.PtrType, outer.payload_index).data.elem_type != opt.toRef()) return false;
+    const slot = zir.instructions.get(@backingInt(opt));
+    if (slot.tag != .optional_type or slot.data.un_node.operand != inner.toRef()) return false;
+    const ptr = zir.instructions.get(@backingInt(inner));
+    if (ptr.tag != .ptr_type or ptr.data.ptr_type.size != .one) return false;
+    const leaf = zir.extraData(Inst.PtrType, ptr.data.ptr_type.payload_index).data.elem_type;
+    return (try names.setPrefix(&zir, body, leaf)).len == 3;
 }
 
 pub fn pointerChildBlock(zir: Zir, body: []const Inst.Index, result: Inst.Ref) bool {
@@ -1163,6 +1187,16 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         return .{ .ref = result };
     }
     if (body.len == 2 and inst.tag == .block) return addressChoice(zir, body[0], last, params);
+    if (inst.tag == .optional_payload_safe and body.len >= 4 and captureSlot(zir, body[0]) != null) {
+        const load = body[body.len - 2];
+        const tags = zir.instructions.items(.tag);
+        if (tags[@backingInt(load)] != .elem_ptr_load or inst.data.un_node.operand != load.toRef()) return error.UnsupportedSignature;
+        for (body[1 .. body.len - 2]) |step| switch (tags[@backingInt(step)]) {
+            .ref, .field_ptr, .add, .int => {},
+            else => return error.UnsupportedSignature,
+        };
+        return .{ .ref = result };
+    }
     if (body.len != 1 and inst.tag != .ptr_type) return error.UnsupportedSignature;
     if (inst.tag == .ptr_type and inst.data.ptr_type.flags.has_sentinel and (inst.data.ptr_type.size == .many or inst.data.ptr_type.size == .slice)) {
         const ptr = inst.data.ptr_type;
@@ -1316,6 +1350,11 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 if (field or try Callback.factoryPointer(&zir, body, result)) {
                     if (field) _ = try typeExpr(zir, child_expr, elem, params);
                     return .{ .pointer = .{ .child = .{ .named = end }, .writable = ptr.flags.is_mutable } };
+                }
+                if (tag == .ptr_type and body.len > 2) {
+                    const inner = try typeExpr(zir, child_expr, elem, params);
+                    if (inner == .pointer and inner.pointer.child == .named) return .{ .ref = result };
+                    if (inner == .slice and inner.slice.parameter == null) return .{ .pointer = .{ .child = .{ .ref = elem }, .writable = ptr.flags.is_mutable } };
                 }
                 if (body.len != 2) return error.UnsupportedSignature;
                 const child = zir.instructions.get(@backingInt(body[0]));

@@ -65,6 +65,12 @@ const builtin_source = blk: {
     break :blk std.fmt.comptimePrint(
         \\pub const zig_version: @import("std").SemanticVersion = .{{ .major = {d}, .minor = {d}, .patch = {d} }};
         \\pub const zig_version_string = "{s}";
+        \\pub const target = struct {{
+        \\    pub fn linuxTriple(allocator: @import("std").mem.Allocator) ![]u8 {{
+        \\        const b = @import("builtin");
+        \\        return @import("std").Target.linuxTripleSimple(allocator, b.cpu.arch, b.os.tag, b.abi);
+        \\    }}
+        \\}};
     , .{ v.major, v.minor, v.patch, builtin.zig_version_string });
 };
 

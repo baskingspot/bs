@@ -25,6 +25,41 @@ test "global packed elements track omitted defaults without accepting missing fi
     try tests.checkSource(&s, head ++ " = 9" ++ tail, "start", 154);
 }
 
+test "packed bit stores through two ordinary record fields preserve neighbors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct { a: bool = true, b: bool = false, c: bool = false };
+        \\const Meta = struct { num: u32, flags: Flags };
+        \\const Row = struct { name: []const u8, meta: Meta };
+        \\export fn start() u32 {
+        \\    var r = Row{ .name = "abc", .meta = .{ .num = 42, .flags = .{} } };
+        \\    r.meta.flags.c = true;
+        \\    if (!r.meta.flags.a or r.meta.flags.b or !r.meta.flags.c) return 0;
+        \\    return r.meta.num;
+        \\}
+    , "start", 42);
+}
+
+test "constant rows preserve packed defaults and overrides alongside strings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mask = packed struct { a: bool = true, b: bool = true };
+        \\const first: Mask = .{ .b = false };
+        \\const Row = struct { name: []const u8, flags: Mask = .{} };
+        \\const rows = [_]Row{ .{ .name = "ab" }, .{ .name = "c", .flags = first } };
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    for (rows) |r| {
+        \\        if (r.flags.a) n += 20;
+        \\        if (r.flags.b) n += @intCast(r.name.len);
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
 test "a packed method uses a sibling backing integer alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

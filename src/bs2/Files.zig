@@ -602,17 +602,11 @@ pub const Decl = struct {
                         const ptr = field.ty.tuple_pointer;
                         try name.writer.print("*{d}:{d}:{d}:{s}:{d}", .{ @intFromBool(ptr.mutable), if (ptr.alignment) |a| a.toByteUnits() else 0, ptr.file.len, ptr.file, @backingInt(ptr.inst) });
                         if (ptr.specialization) |r| try name.writer.print(":{d}:{s}", .{ r.symbol.len, r.symbol });
-                    } else if (field.ty == .tuple_record) {
-                        const r = field.ty.tuple_record;
-                        try name.writer.print("R{d}:{s}:{d}", .{ r.file.len, r.file, @backingInt(r.inst) });
                     } else if (field.ty == .tuple_optional_record) {
                         const r = field.ty.tuple_optional_record;
                         if (!r.fileOwned() or r.reified != null) return error.UnsupportedSignature;
                         try name.writer.print("?R{d}:{s}:{d}", .{ r.file.len, r.file, @backingInt(r.inst) });
-                    } else if (field.ty == .tuple_enum) {
-                        const key = field.ty.tuple_enum.key;
-                        try name.writer.print("E{d}:{s}:{d}", .{ key.file.path.len, key.file.path, @backingInt(key.index) });
-                    } else try writeType(&name.writer, field.ty);
+                    } else try writeTupleField(&name.writer, field.ty);
                     if (field.fixed) |fixed| {
                         if (fixed == .spill) {
                             try name.writer.writeAll("=L");
@@ -714,11 +708,23 @@ pub const Decl = struct {
         try writeScalar(writer, array.ty.elem);
     }
 
+    fn writeTupleField(writer: *Io.Writer, ty: Program.TypeValue) !void {
+        switch (ty) {
+            .tuple_record => |r| try writer.print("R{d}:{s}:{d}", .{ r.file.len, r.file, @backingInt(r.inst) }),
+            .tuple_enum => |e| try writer.print("E{d}:{s}:{d}", .{ e.key.file.path.len, e.key.file.path, @backingInt(e.key.index) }),
+            .tuple_callback => |cb| {
+                const symbol = cb.symbol orelse return error.UnsupportedSignature;
+                try writer.print("Fn{d}:{s}", .{ symbol.len, symbol });
+            },
+            else => try writeType(writer, ty),
+        }
+    }
+
     pub fn tupleArgument(arena: Allocator, record: *const Program.Record, fields: []const Program.TupleField) !Program.Argument.RecordType {
         var name: Io.Writer.Allocating = .init(arena);
         try name.writer.writeAll(":tuple:");
         for (fields) |field| {
-            try writeType(&name.writer, field.ty);
+            try writeTupleField(&name.writer, field.ty);
             try name.writer.writeByte(';');
         }
         return .{ .record = record, .symbol = try name.toOwnedSlice() };
@@ -1791,7 +1797,8 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
             const path = if (std.mem.eql(u8, literal, "std"))
                 import_path.std_prefix ++ "std.zig"
             else if (std.mem.eql(u8, literal, "builtin") and rest < fields.len and
-                (std.mem.eql(u8, fields[rest], "zig_version") or std.mem.eql(u8, fields[rest], "zig_version_string")))
+                (std.mem.eql(u8, fields[rest], "zig_version") or std.mem.eql(u8, fields[rest], "zig_version_string") or
+                    (fields.len - rest == 2 and std.mem.eql(u8, fields[rest], "target") and std.mem.eql(u8, fields[rest + 1], "linuxTriple"))))
                 import_path.builtin
             else if (std.mem.eql(u8, literal, "root")) blk: {
                 // File zero owns test discovery, but the runner owns the root namespace.

@@ -603,6 +603,28 @@ test "constant array with an imported element type" {
     try helpers.checkFiles(&s, &files, "start", 42);
 }
 
+test "imported record slices keep their strings across returns and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\pub const Item = struct { label: []const u8, text: []const u8 };
+        \\pub const rows: []const Item = &.{
+        \\    .{ .label = "a", .text = "foo" },
+        \\    .{ .label = "b", .text =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const m = @import("rows.zig");
+        \\noinline fn get() []const m.Item { return m.rows; }
+        \\export fn start() u8 { return get()[1].text[0]; }
+        },
+        .{ .path = "rows.zig", .bytes = head ++ "\"*\" }, };" },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = head ++ "\"!\" }, };";
+    try helpers.checkFiles(&s, &files, "start", 33);
+}
+
 test "imported rows relocate slices of records" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1664,6 +1686,29 @@ test "a comptime anytype argument retains a ZON tuple slice across edits" {
     };
     try helpers.checkFiles(&s, &.{ root, data }, "main", 5);
     try helpers.checkFiles(&s, &.{ root, edit }, "main", 4);
+}
+
+test "ZON record slices relocate nested optional strings and string lists" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Data = struct { desc: ?[]const u8, prefixes: []const []const u8 };
+        \\const Row = struct { name: []const u8, data: Data };
+        \\const Table = struct { rows: []const Row };
+        \\const table: Table = @import("data.zon");
+        \\export fn start() usize {
+        \\    const rows = table.rows;
+        \\    if (rows[0].data.desc != null) return 0;
+        \\    return rows[1].data.desc.?.len + rows[1].data.prefixes[1].len + rows[0].name.len;
+        \\}
+    };
+    const data: Session.Source = .{ .path = "data.zon", .bytes =
+        \\.{ .rows = .{
+        \\    .{ .name = "aa", .data = .{ .desc = null, .prefixes = .{} } },
+        \\    .{ .name = "b", .data = .{ .desc = "four", .prefixes = .{ "a", "xyz" } } },
+        \\} }
+    };
+    try helpers.checkFiles(&s, &.{ root, data }, "start", 9);
 }
 
 test "ZON file constants rebind string slices and tagged tuple rows across edits" {

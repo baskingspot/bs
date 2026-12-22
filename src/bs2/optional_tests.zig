@@ -9,6 +9,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory slice fields resolve captured optional records through a member alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Slice = []T;
+        \\        items: Slice,
+        \\        view: []const T,
+        \\        pub const empty: @This() = .{ .items = &.{}, .view = &.{} };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const list: List(?R) = .empty;
+        \\    return @intCast(42 + list.items.len + list.view.len);
+        \\}
+    , "start", 42);
+}
+
 test "a loop replaces a nested optional snapshot and preserves its pointer field" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -44,6 +64,122 @@ test "a loop replaces an optional record containing a wide integer" {
         \\        t = now(i);
         \\    }
         \\    return @intCast(t.?.n);
+        \\}
+    , "start", 42);
+}
+
+test "checked unwrap through a nested pointer borrows the embedded record in place" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const V = struct { major: u8 };
+        \\const M = struct { pad: [3]i96, exe: ?struct { path: []const u8, version: V } };
+        \\const S = struct { pad: [3]i96, m: *M };
+        \\noinline fn check(v: V) u8 { return v.major; }
+        \\noinline fn run(s: *S) u8 {
+        \\    const v = &s.m.exe.?.version;
+        \\    v.major += 2;
+        \\    return check(s.m.exe.?.version);
+        \\}
+        \\export fn start() u8 {
+        \\    var m = M{ .pad = undefined, .exe =
+    ;
+    const tail =
+        \\    };
+        \\    var s = S{ .pad = undefined, .m = &m };
+        \\    return run(&s);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ ".{ .path = \"x\", .version = .{ .major = 40 } }" ++ tail, "start", 42);
+    try tests.checkSource(&s, source ++ "null" ++ tail, "start", error.ReachedUnreachable);
+}
+
+test "a factory capturing an optional bool distinguishes false from null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn wrap(v: anytype) Box(@TypeOf(v)) { return .{ .value = v }; }
+        \\noinline fn get(v: ?bool) u8 {
+        \\    const b = wrap(v);
+        \\    const flag = b.value orelse return 3;
+        \\    return if (flag) 37 else 2;
+        \\}
+        \\export fn start() u8 { return get(null) + get(false) + get(true); }
+    , "start", 42);
+}
+
+test "a factory capturing an optional slice preserves a present empty value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn wrap(v: anytype) Box(@TypeOf(v)) { return .{ .value = v }; }
+        \\noinline fn get(v: ?[]const u8) u8 {
+        \\    const b = wrap(v);
+        \\    const str = b.value orelse return 3;
+        \\    return if (str.len == 0) 2 else str[0];
+        \\}
+        \\export fn start() u8 { return get(null) + get("") + get("%"); }
+    , "start", 42);
+}
+
+test "loop exits destructure a nullable index and a captured slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Change = union(enum) { full: struct { text: []const u8 }, partial };
+        \\fn find(changes: []const Change, text: []const u8) u8 {
+        \\    const idx, const last = blk: {
+        \\        var i: usize = changes.len;
+        \\        while (i != 0) {
+        \\            i -= 1;
+        \\            switch (changes[i]) {
+        \\                .full => |c| break :blk .{ i, c.text },
+        \\                .partial => continue,
+        \\            }
+        \\        }
+        \\        break :blk .{ null, text };
+        \\    };
+        \\    return @intCast((idx orelse 10) + last[0]);
+        \\}
+        \\export fn start() u8 {
+        \\    const a = [_]Change{ .{ .full = .{ .text = "A" } }, .{ .full = .{ .text = "B" } }, .partial };
+        \\    return find(&a, "C") + find(a[2..], "C");
+        \\}
+    , "start", 144);
+}
+
+test "inline record breaks close the continuation's fallible exits before the label" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\const E = error{Bad};
+        \\noinline fn get(n: u8) E!Row {
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .n = n };
+        \\}
+        \\noinline fn opt(n: u8) E!?u8 {
+        \\    if (n == 0) return null;
+        \\    if (n == 4) return error.Bad;
+        \\    if (n == 5) return 1;
+        \\    return n + 1;
+        \\}
+        \\inline fn choose(a: bool, n: u8) E!?Row {
+        \\    const response = blk: {
+        \\        if (a and n != 0) { break :blk try get(n); }
+        \\        const next = (try opt(n)) orelse return null;
+        \\        break :blk try get(next);
+        \\    };
+        \\    return response;
+        \\}
+        \\noinline fn run(a: bool, n: u8) u8 {
+        \\    const row = (choose(a, n) catch return 1) orelse return 2;
+        \\    return row.n;
+        \\}
+        \\export fn start() u8 {
+        \\    return run(false, 0) + run(true, 1) + run(false, 2) + run(true, 34) + run(false, 4) + run(false, 5);
         \\}
     , "start", 42);
 }
@@ -184,6 +320,54 @@ test "an optional tuple result resolves a qualified index and a named record" {
         \\}
         \\export fn start() u8 { return read(0) + read(7); }
     , "start", 42);
+}
+
+test "store an unwrapped record with a caller-owned slice through a pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn first(items: []const api.Info.Ref) ?api.Info.Ref {
+        \\    if (items.len == 0) return null;
+        \\    return items[0];
+        \\}
+        \\const Binding = struct {
+        \\    ref: ?api.Info.Ref = null,
+        \\    fn set(self: *Binding, items: []const api.Info.Ref) void {
+        \\        const ref = first(items) orelse return;
+        \\        self.ref = ref;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var b = Binding{};
+        \\    b.set(&.{.{ .n = 40, .name = "ab" }});
+        \\    const ref = b.ref orelse return 1;
+        \\    return @intCast(ref.n + ref.name.len);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Info = struct { pub const Ref = struct { n: u32, name: []const u8 }; };" },
+    }, "start", 42);
+}
+
+test "a local method reads an optional slice of imported unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn run(items: []const api.Item) u8 {
+        \\    const View = struct {
+        \\        slice: ?[]const api.Item,
+        \\        fn read(s: *@This()) u8 { return if (s.slice) |v| @intCast(v.len) else 40; }
+        \\    };
+        \\    var view: View = .{ .slice = if (items.len == 0) null else items };
+        \\    return view.read();
+        \\}
+        \\export fn start() u8 { return run(&.{}) + run(&.{ .other, .other }); }
+        },
+        .{ .path = "api.zig", .bytes = "pub const Item = union(enum) { n: u8, other: void };" },
+    }, "start", 42);
 }
 
 test "slice parameters accept optional records from another file" {
@@ -365,6 +549,146 @@ test "labeled switch arms initialize optional union elements through a slice fie
         \\export fn start() u8 {
         \\    const choices = [_]Choice{ .{ .a = 11 }, .{ .b = 31 } };
         \\    return fill(&choices);
+        \\}
+    , "start", 42);
+}
+
+test "assign a record field from a loop over optional tagged values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { x: u32 };
+        \\const Token = union(enum) { skip, tag: Loc };
+        \\const It = struct {
+        \\    n: u32 = 0, name: Loc = undefined,
+        \\    fn next(it: *It) ?Token {
+        \\        it.n += 1;
+        \\        if (it.n == 1) return .skip;
+        \\        if (it.n == 2) return .{ .tag = .{ .x = 42 } };
+        \\        return null;
+        \\    }
+        \\};
+        \\fn make() It {
+        \\    var it: It = .{};
+        \\    it.name = while (it.next()) |tok| {
+        \\        if (tok == .tag) break tok.tag;
+        \\    } else unreachable;
+        \\    return it;
+        \\}
+        \\export fn start() u32 { return make().name.x; }
+    , "start", 42);
+}
+
+test "an optional tuple snapshots its imported record and integer on assignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Loc = @import("loc.zig").Loc;
+        \\fn read(n: usize) usize {
+        \\    var min: ?struct { Loc, usize } = null;
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        const loc: Loc = .{ .start = i, .end = i + 38 };
+        \\        min = .{ loc, n };
+        \\    }
+        \\    if (min) |m| return m[0].end + m[1];
+        \\    return 1;
+        \\}
+        \\export fn start() usize { return read(0) + read(2); }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "loc.zig", .bytes = "pub const Loc = struct { start: usize, end: usize };" },
+    }, "start", 42);
+}
+
+test "enum breaks after an orelse join before the absent edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Value = struct { n: u32 };
+        \\const Attr = struct { value: ?Value };
+        \\fn select(input: ?Attr) u32 {
+        \\    var attrs: [2]?Attr = @splat(null);
+        \\    attrs[1] = input;
+        \\    const kind: enum { js, module, mime } = if (attrs[1]) |attr| blk: {
+        \\        const v = attr.value orelse break :blk .js;
+        \\        const n = v.n;
+        \\        if (n == 1) { break :blk .module; }
+        \\        if (n == 2) { break :blk .mime; }
+        \\        if (n == 5) return 2;
+        \\        break :blk .mime;
+        \\    } else .js;
+        \\    return switch (kind) { .js => 1, .module => 10, .mime => 30 };
+        \\}
+        \\export fn missing() u32 { return select(null) + select(.{ .value = null }); }
+        \\export fn present() u32 {
+        \\    return select(.{ .value = .{ .n = 5 } }) + select(.{ .value = .{ .n = 1 } }) + select(.{ .value = .{ .n = 3 } });
+        \\}
+    ;
+    try tests.checkSource(&s, source, "missing", 2);
+    try tests.checkSource(&s, source, "present", 42);
+}
+
+test "an orelse break runs its try instead of the trailing switch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b };
+        \\const Match = union(enum) { none, list: u8, other };
+        \\const Attr = struct { value: ?u8 };
+        \\fn get(i: u8) ?Attr {
+        \\    if (i == 0) return null;
+        \\    return .{ .value = if (i == 1 or i == 5) null else i };
+        \\}
+        \\fn match(i: u8) !Match {
+        \\    if (i == 3) return .none;
+        \\    return .{ .list = 1 };
+        \\}
+        \\fn warn(i: u8) !void { if (i == 5 or i == 2) return error.Oops; }
+        \\fn read(i: u8) !u8 {
+        \\    const kind: Kind = if (get(i)) |attr| blk: {
+        \\        const v = attr.value orelse { try warn(i); break :blk .a; };
+        \\        const m = try match(v);
+        \\        switch (m) {
+        \\            .none => return 9,
+        \\            .list => |n| break :blk @fromBackingInt(@intCast(n)),
+        \\            else => unreachable,
+        \\        }
+        \\    } else .a;
+        \\    return if (kind == .a) 1 else 42;
+        \\}
+        \\export fn start() u32 {
+        \\    if ((read(5) catch 17) != 17 or (read(1) catch 0) != 1 or (read(3) catch 0) != 9) return 0;
+        \\    return read(2) catch 0;
+        \\}
+    , "start", 42);
+}
+
+test "nested while captures can break a slice out past returning else arms" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(i: u8) ?[]const u8 {
+        \\    if (i == 0) return null;
+        \\    return "a*";
+        \\}
+        \\fn read(i: u8) ?u8 {
+        \\    const cls = blk: {
+        \\        while (get(i)) |a| {
+        \\            if (a.len > 0) {
+        \\                while (get(i - 1)) |b| {
+        \\                    if (i == 3) return null;
+        \\                    if (i == 2) break :blk b;
+        \\                } else return null;
+        \\            }
+        \\        } else return null;
+        \\    };
+        \\    return cls[1];
+        \\}
+        \\export fn start() u32 {
+        \\    if (read(0) != null or read(1) != null or read(3) != null) return 1;
+        \\    return read(2).?;
         \\}
     , "start", 42);
 }
@@ -1943,6 +2267,36 @@ test "an optional payload alias survives its factory method and updates the orig
         .{ .path = "child.zig", .bytes = "const Inner = struct { bytes: []const u8 }; inner: Inner, count: u8," },
     };
     try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a local optional capture preserves a record slice and nested handle" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\const Methods = struct { delta: u8 };
+        \\const Handle = struct { ptr: *anyopaque, methods: *const Methods };
+        \\const Table = struct { rows: []Row, handle: Handle };
+        \\const Result = struct { table: ?Table };
+        \\fn write(rows: []Row, handle: Handle, present: bool) u8 {
+        \\    var result = Result{ .table = if (present) .{ .rows = rows, .handle = handle } else null };
+        \\    if (result.table) |*t| {
+        \\        if (@intFromPtr(t.handle.ptr) != @intFromPtr(handle.ptr)) return 3;
+        \\        t.rows[0].n += t.handle.methods.delta;
+        \\        return t.rows[0].n;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var rows = [_]Row{.{ .n = 40 }};
+        \\    const methods = Methods{ .delta = 2 };
+        \\    var ctx: u8 = 0;
+        \\    const h = Handle{ .ptr = &ctx, .methods = &methods };
+        \\    if (write(&rows, h, false) != 0) return 1;
+        \\    if (write(&rows, h, true) != 42) return 2;
+        \\    return rows[0].n;
+        \\}
+    , "start", 42);
 }
 
 test "a local optional field pointer capture updates the nested slice owner in place" {
@@ -4131,6 +4485,46 @@ test "pointer capture borrows each optional field selected by an inline loop" {
         \\    return total;
         \\}
         \\export fn start() u32 { return sum(.{ .a = 37, .b = null, .c = 5 }); }
+    , "start", 42);
+}
+
+test "replacing a captured union payload preserves the optional field's presence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { left, right, other: []u8 };
+        \\const R = struct { scheme: ?Choice };
+        \\fn reset(r: *R) void {
+        \\    if (r.scheme) |*old| old.* = .left;
+        \\    if (r.scheme) |*old| old.* = .{ .right = {} };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = R{ .scheme = .left };
+        \\    var b = R{ .scheme = null };
+        \\    reset(&a);
+        \\    reset(&b);
+        \\    return if (a.scheme.? == .right and b.scheme == null) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "a fallible pointer result lends its optional slice field to a setter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { bytes: ?[]u8 };
+        \\fn clear(slot: *?[]u8) void { slot.* = null; }
+        \\fn fetch(r: *R) error{Bad}!*R { return r; }
+        \\fn update(r: *R) error{Bad}!void {
+        \\    const ptr = try fetch(r);
+        \\    clear(&ptr.bytes);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 17, 25 };
+        \\    var r = R{ .bytes = &a };
+        \\    update(&r) catch return 2;
+        \\    return if (r.bytes == null) 42 else 1;
+        \\}
     , "start", 42);
 }
 
@@ -7531,6 +7925,30 @@ test "optional pointer fields check null, child type and const across copies" {
     }
 }
 
+test "loop element assignments initialize conditional optional union fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Content = struct { value: []const u8 };
+        \\const Doc = union(enum) { text: []const u8, markup: Content };
+        \\const Item = struct { label: []const u8, doc: ?Doc };
+        \\fn fill(items: []Item, labels: []const []const u8) void {
+        \\    for (items, labels) |*it, c| {
+        \\        it.* = .{ .label = c, .doc = if (c.len == 0) null else .{ .markup = .{ .value = c } } };
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var out: [2]Item = undefined;
+        \\    fill(&out, &.{ "", "hi" });
+        \\    const x = out[0];
+        \\    const y = out[1];
+        \\    if (x.doc != null) return 0;
+        \\    if (y.doc) |d| return d.markup.value.len;
+        \\    return 1;
+        \\}
+    , "start", 2);
+}
+
 test "conditional optional field initializes only the selected record payload" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -10106,6 +10524,28 @@ test "breaking an optional tagged union loop skips the next poll" {
     , "start", 42);
 }
 
+test "a saved fallible optional record keeps failure separate from absence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8 };
+        \\fn get(x: u8) !?R {
+        \\    if (x == 0) return error.Bad;
+        \\    if (x == 1) return null;
+        \\    return .{ .x = x };
+        \\}
+        \\fn read(x: u8) !u8 {
+        \\    const r = get(x);
+        \\    const value = r catch |e| return e;
+        \\    if (value) |v| return v.x;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    return (read(38) catch 0) + (read(1) catch 0) + (read(0) catch 3);
+        \\}
+    , "start", 43);
+}
+
 test "breaking an optional while preserves the original parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -11089,6 +11529,178 @@ test "optional wide integer peers supply the type of a generic parameter" {
     , "start", 42);
 }
 
+test "a named tuple of imported records is cached through an optional field and returned" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\const Mode = enum { a, b };
+        \\const Result = struct { types.Range, types.Range, Mode };
+        \\const Builder = struct { n: u8, cached: ?Result = null };
+        \\noinline fn prepare(b: *Builder) Result {
+        \\    if (b.cached) |r| return r;
+        \\    const x: types.Range = .{ .start = b.n, .end = 3 };
+        \\    const y: types.Range = .{ .start = 5, .end = b.n * 2 };
+        \\    var mode: Mode = .a;
+        \\    if (b.n == 4) mode = .b;
+        \\    b.cached = .{ x, y, mode };
+        \\    return b.cached.?;
+        \\}
+        \\noinline fn swap(b: *Builder) void {
+        \\    b.cached = .{ b.cached.?[1], b.cached.?[0], .a };
+        \\}
+        \\export fn start() u8 {
+        \\    var b: Builder = .{ .n = 4 };
+        \\    const x, const y, const mode = prepare(&b);
+        \\    if (x.start != 4 or x.end != 3 or y.start != 5 or y.end != 8 or mode != .b) return 1;
+        \\    b.n = 9;
+        \\    swap(&b);
+        \\    // Zig writes the literal into the field element by element.
+        \\    const p, const q, const next = prepare(&b);
+        \\    if (p.start != 5 or q.start != 5 or q.end != 8 or next != .a) return 2;
+        \\    return 42;
+        \\}
+        },
+        .{ .path = "types.zig", .bytes = "pub const Range = struct { start: usize, end: usize };" },
+    }, "start", 42);
+}
+
+test "a failing field initializer leaves its optional destination present" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tuple = struct { u32, u32 };
+        \\const Pair = struct { a: u32, b: u32 };
+        \\const Owner = struct { n: u32, tuple: ?Tuple = null, pair: ?Pair = null };
+        \\noinline fn next(o: *Owner) error{Full}!u32 {
+        \\    o.n += 1;
+        \\    return if (o.n > 100) error.Full else o.n;
+        \\}
+        \\noinline fn setTuple(o: *Owner) !void { o.tuple = .{ 77, try next(o) }; }
+        \\noinline fn setPair(o: *Owner) !void { o.pair = .{ .a = 77, .b = try next(o) }; }
+        \\export fn start() u8 {
+        \\    var o: Owner = .{ .n = 100 };
+        \\    setTuple(&o) catch { o.n = 100; };
+        \\    if (o.tuple == null or o.tuple.?[0] != 77) return 1;
+        \\    setPair(&o) catch { o.n = 0; };
+        \\    if (o.pair == null or o.pair.?.a != 77) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a pointer field of an imported map constant projects its row count" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const data = @import("data.zig");
+        \\noinline fn reserve(n: usize) error{Full}!usize { return if (n > 3) error.Full else n + 39; }
+        \\fn run() !u8 { return @intCast(try reserve(data.map.kvs.len)); }
+        \\export fn start() u8 { return run() catch 1; }
+        },
+        .{ .path = "data.zig", .bytes =
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        kvs: *const KVs = &empty,
+        \\        max: u32 = 0,
+        \\        const Self = @This();
+        \\        const KVs = struct { values: [*]const V, len: u32 };
+        \\        const none = [0]V{};
+        \\        const empty = KVs{ .values = &none, .len = 0 };
+        \\        pub inline fn init(comptime rows: anytype) Self {
+        \\            comptime {
+        \\                var self = Self{};
+        \\                var values: [rows.len]V = undefined;
+        \\                for (rows, 0..) |row, i| values[i] = row;
+        \\                const final = values;
+        \\                self.kvs = &.{ .values = &final, .len = @intCast(rows.len) };
+        \\                self.max = 3;
+        \\                return self;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\pub const map: Map(u8) = .init(.{ 1, 2, 3 });
+        },
+    }, "start", 42);
+}
+
+test "a projected factory field preserves the nominal identity of an optional argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn List(comptime T: type) type {
+        \\    return struct { items: []T, pub const empty: @This() = .{ .items = &.{} }; };
+        \\}
+        \\const R = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const Table = struct { slots: List(?R) };
+        \\fn init() !Table {
+        \\    const slots: List(?
+    ;
+    const tail =
+        \\) = .empty;
+        \\    return .{ .slots = slots };
+        \\}
+        \\export fn start() u8 {
+        \\    const t = init() catch return 1;
+        \\    return if (t.slots.items.len == 0) 42 else 2;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "R" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "R" ++ tail, "start", 42);
+}
+
+test "a fallible factory method returns the address of optional record storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        item: T,
+        \\        pub fn get(self: *@This(), i: usize) error{Bounds}!*T {
+        \\            if (i != 1) return error.Bounds;
+        \\            return &self.item;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var b = Box(?R){ .item = null };
+        \\    const p = b.get(1) catch return 2;
+        \\    p.* = .{ .n = 42 };
+        \\    const x = b.item orelse return 1;
+        \\    return x.n;
+        \\}
+    , "start", 42);
+}
+
+test "factory method accepts both states of a captured optional record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        pub fn put(self: *@This(), x: T) void {
+        \\            self.value = x;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var b = Box(?R){ .value = null };
+        \\    b.put(.{ .n = 42 });
+        \\    const x = b.value orelse return 1;
+        \\    b.put(null);
+        \\    return if (b.value == null) x.n else 2;
+        \\}
+    , "start", 42);
+}
+
 test "an argument tuple preserves a nullable wide integer in expansion" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -11277,6 +11889,66 @@ test "typed null breaks preserve the guarded tail and its defer" {
         \\    read("(", &n) catch return 2;
         \\    return n;
         \\}
+    , "start", 42);
+}
+
+test "a null guard skips the nested optional union switch and its effects" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var seen: u8 = 0;
+        \\const U = union(enum) { y: u16, z, x: u8 };
+        \\fn choose(b: u8) u8 {
+        \\    const u: U = if (b == 0) .{ .x = 40 } else .{ .y = 5 };
+        \\    const result: U = outer: {
+        \\        if (b == 2) { seen += 1; break :outer null; }
+        \\        break :outer switch (u) {
+        \\            .y => |n| blk: { seen += @intCast(n); break :blk null; },
+        \\            else => u,
+        \\        };
+        \\    } orelse return 1;
+        \\    return result.x;
+        \\}
+        \\export fn start() u8 { return choose(0) + choose(1) + choose(2) + seen; }
+    , "start", 48);
+}
+
+test "a leading null switch block runs its captured payload effect only on that edge" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var seen: u8 = 0;
+        \\const U = union(enum) { y: u16, z, x: u8 };
+        \\fn choose(b: u8) u8 {
+        \\    const u: U = if (b == 0) .{ .x = 40 } else .{ .y = 5 };
+        \\    const result: U = switch (u) {
+        \\        .y => |n| blk: { seen += @intCast(n); break :blk null; },
+        \\        else => u,
+        \\    } orelse return 1;
+        \\    return result.x;
+        \\}
+        \\export fn start() u8 { return choose(0) + choose(1) + choose(2) + seen; }
+    , "start", 52);
+}
+
+test "nested switches join a tagged union with null in either arm order" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { x: u8, y: u16, z };
+        \\fn choose(b: u8) u8 {
+        \\    const u: U = if (b == 0) .{ .x = 40 } else .{ .y = 5 };
+        \\    const result: U = switch (b) {
+        \\        2 => null,
+        \\        else => switch (u) {
+        \\            .x => u,
+        \\            .z => null,
+        \\            else => null,
+        \\        },
+        \\    } orelse return 1;
+        \\    return result.x;
+        \\}
+        \\export fn start() u8 { return choose(0) + choose(1) + choose(2); }
     , "start", 42);
 }
 
@@ -11544,6 +12216,40 @@ test "typed loop exits preserve full width optional indices and null exhaustion"
     , "start", 42);
 }
 
+test "returning an optional tuple preserves the snapshot before the element is poisoned" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = struct { u16, u8 };
+        \\fn take(a: []T) ?T {
+        \\    if (a.len == 0) return null;
+        \\    const val = a[0];
+        \\    a[0] = undefined;
+        \\    return val;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]T{.{ 31, 11 }};
+        \\    const v = take(&a) orelse return 1;
+        \\    return @intCast(v[0] + v[1]);
+        \\}
+    , "start", 42);
+}
+
+test "typed pointers to optional slice fields alias their descriptor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Values = struct { text: ?[]const u8 };
+        \\export fn start() u8 {
+        \\    var values: Values = .{ .text = "!" };
+        \\    const field: *?[]const u8 = &values.text;
+        \\    const first = field.*.?[0];
+        \\    field.* = "\x09";
+        \\    return first + values.text.?[0];
+        \\}
+    , "start", 42);
+}
+
 test "const slices of optional tagged unions preserve presence and payload stride" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -11710,6 +12416,28 @@ test "forward a nullable output slot and replace its optional pointer" {
     , "start", 42);
 }
 
+test "a generic call can fill and clear a nullable pointer output slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn put(n: anytype, out: ?*?*Item, src: ?*Item) u8 {
+        \\    if (out) |p| p.* = src;
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var t = Item{ .n = 40 };
+        \\    var v: ?*Item = null;
+        \\    const a = put(@as(u8, 2), null, &t);
+        \\    _ = put(a, &v, &t);
+        \\    const r = v orelse return 1;
+        \\    _ = put(a, &v, null);
+        \\    if (v != null) return 3;
+        \\    return r.n + a;
+        \\}
+    , "start", 42);
+}
+
 test "lend a local factory value to a borrowed record for the duration of a call" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -11789,7 +12517,13 @@ test "an optional capture with nested imported plain fields can be copied" {
         \\    var n: Node = .{};
         \\    while (get(i)) |a| {
         \\        const v = a.value orelse return 9;
-        \\        n.attr = a;
+        \\        var attrs: [3]?Attr = @splat(null);
+        \\        var active: [attrs.len]bool = @splat(false);
+        \\        active[1] = true;
+        \\        if (!active[1] or active[2]) return 2;
+        \\        attrs[1] = a;
+        \\        if (attrs[0] != null or attrs[2] != null) return 1;
+        \\        n.attr = attrs[1].?;
         \\        return v.loc.start + n.attr.?.value.?.loc.end;
         \\    }
         \\    return 0;

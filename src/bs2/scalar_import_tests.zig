@@ -52,6 +52,35 @@ test "an imported tagged union member freezes its record constructor" {
     }, "start", 42);
 }
 
+test "a forwarding factory keeps a captured slice of imported records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("model.zig");
+        \\fn Inner(comptime Value: type) type {
+        \\    return struct {
+        \\        items: Value,
+        \\        noinline fn read(self: @This(), other: Value) u8 {
+        \\            return self.items[0].id + other[1].id;
+        \\        }
+        \\    };
+        \\}
+        \\fn Forward(comptime T: type) type { return Inner(T); }
+        \\fn Wrap(comptime T: type) type { return struct { map: Forward(T) }; }
+        \\export fn start() u8 {
+        \\    const rows = [_]types.Edit{ .{ .id = 17 }, .{ .id = 13 } };
+        \\    const other = [_]types.Edit{ .{ .id = 10 }, .{ .id = 25 } };
+        \\    const m: Wrap([]const types.Edit) = .{ .map = .{ .items = &rows } };
+        \\    return m.map.read(&other);
+        \\}
+        },
+        .{ .path = "model.zig", .bytes =
+        \\pub const Edit = struct { id: u8 };
+        },
+    }, "start", 42);
+}
+
 test "captured import projects an enum from an inline struct type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2014,6 +2043,28 @@ test "namespace selectors short-circuit chained boolean operands" {
     , "start", 28);
 }
 
+test "a scalar predicate rebinds a file-level conditional import across edits" {
+    const root =
+        \\const opts = @import("options.zig");
+        \\const enabled = @backingInt(opts.level) >= @backingInt(@as(@TypeOf(opts.level), .second));
+        \\const api = if (enabled) @import("left.zig") else @import("right.zig");
+        \\export fn start() u8 { return api.read(); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "options.zig", .bytes = undefined },
+        .{ .path = "left.zig", .bytes = "pub fn read() u8 { return 42; }" },
+        .{ .path = "right.zig", .bytes = "pub fn read() u8 { return 17; }" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "second", "first", "third", "third" }, .{ 42, 17, 42, 42 }) |level, expected| {
+        files[1].bytes = "pub const Level = enum { first, second, third }; pub const level: Level = ." ++ level ++ ";";
+        try tests.checkFiles(&s, &files, "start", expected);
+    }
+    try testing.expectEqual(s.committed.?.units.count(), s.committed.?.reused);
+}
+
 test "a local conditional namespace rebinds fields and calls across edits" {
     const root =
         \\const api = @import("api.zig");
@@ -2525,4 +2576,75 @@ test "a contextual constructor with imported fields calls its parent's helper" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = head ++ "fn add(x: u8) u8 { return x + 2; }" ++ tail;
     try tests.checkFiles(&s, &files, "start", 37);
+}
+
+test "a loop-local context resolves a slice of an imported scalar alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("index.zig");
+        \\fn use(ctx: anytype) u8 { return @intCast(ctx.names[1]); }
+        \\export fn start() u8 {
+        \\    const names = [_]u32{ 11, 42 };
+        \\    for (0..1) |_| {
+        \\        const Context = struct { names: []const api.Index };
+        \\        return use(Context{ .names = &names });
+        \\    }
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "index.zig", .bytes = "pub const Index = u32;" },
+    }, "start", 42);
+}
+
+test "a contextual initializer follows a re-export to its factory call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\fn run() error{Bad}!u8 {
+        \\    var v: api.Value = try .init(41);
+        \\    v.n += 1;
+        \\    return v.n;
+        \\}
+        \\export fn start() u8 { return run() catch 0; }
+    ;
+    const factory =
+        \\pub fn Box(comptime T: type) type { return struct {
+        \\    n: T,
+        \\    pub fn init(x: T) error{Bad}!@This() {
+        \\        if (x == 0) return error.Bad;
+        \\        return .{ .n = x };
+        \\    }
+        \\}; }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = "pub const Value = @import(\"impl.zig\").Value;" },
+        .{ .path = "impl.zig", .bytes = "const f = @import(\"factory.zig\"); pub const Value = f.Box(u8);" },
+        .{ .path = "factory.zig", .bytes = factory },
+    }, "start", 42);
+}
+
+test "a factory slice reflects its tuple of imported enum and record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const t = @import("types.zig");
+        \\fn List(comptime T: type) type { return struct {
+        \\    items: []T,
+        \\    const empty: @This() = .{ .items = &.{} };
+        \\    fn width(self: @This()) usize { return @sizeOf(@typeInfo(@TypeOf(self.items)).pointer.child); }
+        \\}; }
+        \\export fn start() u8 {
+        \\    const list: List(struct { t.Index, t.Loc }) = .empty;
+        \\    return @intCast(list.width());
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "types.zig", .bytes = "pub const Index = enum(u32) { root, other, _ }; pub const Loc = struct { start: u32, end: u32 };" },
+    }, "start", 12);
 }

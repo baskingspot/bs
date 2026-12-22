@@ -1011,13 +1011,25 @@ pub fn needsBreakJoin(tree: Ast, statements: []const Node) bool {
             seen_break = true;
             continue;
         }
-        for (inner) |node| {
-            if (guardedExit(tree, node)) return true;
-            if (tree.nodeTag(node) != .if_simple) continue;
-            var nested_buf: [2]Node = undefined;
-            const body = tree.blockStatements(&nested_buf, tree.ifSimple(node).ast.then_expr) orelse continue;
-            if (body.len != 0 and tree.nodeTag(body[body.len - 1]) == .@"break") return true;
-        }
+        if (nestedGuardExit(tree, inner, 0)) return true;
+    }
+    return false;
+}
+
+fn nestedGuardExit(tree: Ast, statements: []const Node, depth: u32) bool {
+    if (depth >= 64) return false;
+    for (statements) |node| {
+        if (tree.fullIf(node)) |nested| if (nested.ast.else_expr.unwrap()) |other| {
+            if (tree.nodeTag(other) == .@"break") return true;
+        };
+        if (tree.nodeTag(node) != .if_simple) continue;
+        const arm = tree.ifSimple(node).ast.then_expr;
+        if (tree.isTokenPrecededByTags(tree.nodeMainToken(arm), &.{ .identifier, .colon })) continue;
+        if (guardedExit(tree, node)) return true;
+        var buf: [2]Node = undefined;
+        const body = tree.blockStatements(&buf, arm) orelse &.{arm};
+        if (body.len != 0 and tree.nodeTag(body[body.len - 1]) == .@"break") return true;
+        if (nestedGuardExit(tree, body, depth + 1)) return true;
     }
     return false;
 }

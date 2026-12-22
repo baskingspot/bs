@@ -11,6 +11,94 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returned callbacks check the nominal record and mutability of slice parameters" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const R = struct { a: ?u64, b: ?u64 };
+        \\const S = struct { a: ?u64, b: ?u64 };
+        \\fn setter(comptime field: []const u8) fn (
+    ;
+    const tail =
+        \\, u32, u32, i64) error{Bad}!u32 {
+        \\    return struct {
+        \\        fn set(items: []R, i: u32, disc: u32, val: i64) error{Bad}!u32 {
+        \\            @field(items[i], field) = if (disc != 0) @bitCast(val) else null;
+        \\            return 0;
+        \\        }
+        \\    }.set;
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [_]R{ .{ .a = 17, .b = null }, .{ .a = null, .b = 1 } };
+        \\    _ = setter("b")(&items, 1, 1, 25) catch return 2;
+        \\    return @intCast(items[0].a.? + items[1].b.?);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[]R" ++ tail, "start", 42);
+    inline for (.{ "[]const R", "[]S" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ ty ++ tail, "start"));
+    }
+}
+
+test "an imported union literal resolves narrow payload widths in the declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const mod = @import("code.zig");
+        \\fn run(n: u32) u32 {
+        \\    const x = mod.Code{ .stopped = @intCast(n) };
+        \\    return x.encode() + (mod.Code{ .done = @intCast(n) }).encode();
+        \\}
+        \\export fn start() u8 { return @intCast(run(1)); }
+        },
+        .{ .path = "code.zig", .bytes =
+        \\pub const Code = union(enum) {
+        \\    idle, done: u28, stopped: u28,
+        \\    pub fn encode(self: Code) u32 {
+        \\        return switch (self) { .idle => 0, .done => |n| @as(u32, n) << 4, .stopped => |n| (@as(u32, n) << 4) | 10 };
+        \\    }
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "a conditional field name is selected in each factory specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pick(comptime T: type) type {
+        \\    return struct {
+        \\        const name: []const u8 = if (@hasField(T, "other")) "other" else "custom";
+        \\        pub fn get(v: T) u8 { return @field(v, name); }
+        \\    };
+        \\}
+        \\const A = struct { other: u8, custom: u8 };
+        \\const B = struct { custom: u8 };
+        \\export fn start() u8 { return Pick(A).get(.{ .other = 40, .custom = 3 }) + Pick(B).get(.{ .custom = 2 }); }
+    , "start", 42);
+}
+
+test "conditional tag constants use the factory's captured union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Tag(comptime T: type) type { return @typeInfo(T).@"union".tag_type.?; }
+        \\fn Parser(comptime T: type) type {
+        \\    return struct {
+        \\        const special: Tag(T) = if (@hasField(T, "other")) T.other else T.custom;
+        \\        pub fn testTag(v: T) u8 {
+        \\            const tag: Tag(T) = v;
+        \\            return if (tag == special) 40 else 2;
+        \\        }
+        \\    };
+        \\}
+        \\const B = union(enum) { custom: []const u8, first };
+        \\const A = union(enum) { first, other: []const u8 };
+        \\export fn start() u8 { return Parser(A).testTag(.{ .other = "x" }) + Parser(B).testTag(.first); }
+    , "start", 42);
+}
+
 test "callbacks read and write slices of imported extern unions" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -8309,6 +8397,24 @@ test "@Struct optional defaults retain the captured value and allow overrides" {
     , "start", 42);
 }
 
+test "@Struct uses the erased optional slice default in inline attributes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime T: type, comptime initial: ?T) type {
+        \\    const ptr: ?*const anyopaque = if (initial) |v| @ptrCast(&v) else null;
+        \\    return @Struct(.auto, null, &.{ "first", "last" }, &@splat(T), &@splat(.{ .default_value_ptr = ptr }));
+        \\}
+        \\export fn start() u8 {
+        \\    const a: Row(?[]const u8, @as(?[]const u8, null)) = .{ .last = "*" };
+        \\    if (a.first != null) return 1;
+        \\    if (@field(a, "first")) |*v| return @intCast(v.len);
+        \\    if (@field(a, "last")) |*v| { const text = v.*; return text[0]; }
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "extern record padding from a type function shares offsets with the next field when empty" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -8360,6 +8466,43 @@ test "@Struct keeps declaration order separate from storage order and type ident
         \\    const E = @Struct(.auto, null, &.{}, &.{}, &.{});
         \\    if (@sizeOf(E) != 0 or @typeInfo(E).@"struct".is_tuple) return 8;
         \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "@Struct boolean defaults preserve true and false under overrides" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = @Struct(.auto, null, &.{ "x", "y", "z" }, &@splat(bool), &.{
+        \\    .{ .default_value_ptr = &false }, .{ .default_value_ptr = &true }, .{ .default_value_ptr = &true },
+        \\});
+        \\export fn start() u8 {
+        \\    const flags: Flags = .{ .y = false };
+        \\    return if (!flags.x and !flags.y and flags.z) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "reified packed flags survive default initialization and record returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { x: u8, y: u16, z: usize };
+        \\const Flags = @Struct(.@"packed", null, @typeInfo(Options).@"struct".field_names,
+        \\    &@splat(bool), &@splat(.{ .default_value_ptr = &false }));
+        \\const Result = struct { flags: Flags, value: u8 };
+        \\noinline fn make(b: bool) Result {
+        \\    if (!b) return .{ .flags = .{}, .value = 2 };
+        \\    var flags: Flags = .{};
+        \\    flags.y = b;
+        \\    return .{ .flags = flags, .value = 40 };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(false);
+        \\    const b = make(true);
+        \\    if (a.flags.y or !b.flags.y or b.flags.x or b.flags.z) return 1;
+        \\    return a.value + b.value;
         \\}
     , "start", 42);
 }
@@ -11842,6 +11985,33 @@ test "slice reflection keeps the child, sentinel and mutability through speciali
     try tests.checkFiles(&session, &reflectionFiles(source), "start", 42);
 }
 
+test "a reflected slice child keeps the enum's factory scope across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const P = @import("pool.zig").Pool(.{});
+        \\const Index = P.Index;
+        \\fn get(raw: []const u32) []const Index { return @ptrCast(raw); }
+        \\fn Child(comptime T: type) type { return @typeInfo(T).pointer.child; }
+        \\fn first(slice: anytype) Child(@TypeOf(slice)) { return slice[0]; }
+        \\export fn start() u8 {
+        \\    const a = [_]u32{ 17, 25 };
+        \\    const x: []const u32 = &a;
+        \\    const i = first(get(x));
+        \\    return if (i == .special) 42 else 1;
+        \\}
+    ;
+    const factory =
+        \\pub fn Pool(comptime cfg: Config) type {
+        \\    return struct { pub const Index = enum(u32) { special = cfg.n, _, }; value: u32 = cfg.n };
+        \\}
+    ;
+    var files = reflectionFiles(root) ++ [_]Session.Source{.{ .path = "pool.zig", .bytes = "pub const Config = struct { n: u32 = 17 };\n" ++ factory }};
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[3].bytes = "pub const Config = struct { n: u32 = 25 };\n" ++ factory;
+    try tests.checkFiles(&s, &files, "start", 1);
+}
+
 test "slice reflection checks the active payload and computed optional type" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -11852,6 +12022,15 @@ test "slice reflection checks the active payload and computed optional type" {
         \\fn end(comptime T: type) ?Child(T) { return @typeInfo(T).pointer.sentinel(); }
         \\export fn start() u8 {
     ;
+    try tests.checkFiles(&session, &reflectionFiles(
+        \\const Code = enum(u16) { answer = 42, other = 1000 };
+        \\fn choose(comptime T: type, b: bool) Child(T) { return if (b) .answer else .other; }
+    ++ "\n" ++ prefix ++
+        \\    if (end([]const Code) != null) return 1;
+        \\    if (choose([]Code, false) != Code.other) return 2;
+        \\    return @intCast(@backingInt(choose([]Code, true)));
+        \\}
+    ), "start", 42);
     try tests.checkFiles(&session, &reflectionFiles(prefix ++
         \\    const Pair = extern struct { x: u8, y: u8 };
         \\    if (end([]Pair) != null) return 4;
@@ -13356,6 +13535,21 @@ test "switch on a dereferenced union uses the pointee's nominal tag" {
     try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
 }
 
+test "a loop carries a slice variant and keeps the initial tag for zero trips" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Choice = union(enum) { left, right, other: []u8 };
+        \\fn read(n: u8) u8 {
+        \\    var bytes = [_]u8{25};
+        \\    var v: Choice = .left;
+        \\    for (0..n) |_| v = .{ .other = &bytes };
+        \\    return switch (v) { .left => 17, .right => 1, .other => |s| s[0] };
+        \\}
+        \\export fn start() u8 { return read(0) + read(2); }
+    , "start", 42);
+}
+
 test "a tagged union can leave its empty state on a loop back edge" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -13925,6 +14119,27 @@ test "recursive reflection follows anonymous fields, arrays and union self point
         \\fn count(T: type) usize { return @typeInfo(T).@"struct".field_types.len; }
         \\export fn start() usize { return count(struct { a: struct { b: @This() } }); }
     , "start"));
+}
+
+test "a generic slice differs from its reflected record element in a visited type list" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { name: []const u8 };
+        \\fn seen(comptime T: type, comptime visited: []const type) bool {
+        \\    for (visited) |V| if (V == T) return true;
+        \\    return false;
+        \\}
+        \\fn check(items: anytype) u8 {
+        \\    const S = @TypeOf(items);
+        \\    const T = @typeInfo(S).pointer.child;
+        \\    if (comptime S == T) return 1;
+        \\    if (comptime seen(T, &.{S})) return 2;
+        \\    return if (comptime seen(S, &.{ T, S })) 42 else 3;
+        \\}
+        \\fn call(items: []const Item) u8 { return check(items); }
+        \\export fn start() u8 { return call(&.{}); }
+    , "start", 42);
 }
 
 test "recursive reflection preserves optionals through pointers and the declaring self type" {
@@ -19209,6 +19424,56 @@ test "destructuring a labeled block projects its array after the loop" {
     , "start", 42);
 }
 
+test "a reified union payload keeps pointers inside its tagged field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { none, number: u8, next: *const u8 };
+        \\const Config = struct { settings: Value };
+        \\const Open = struct { name: []const u8 };
+        \\const Tag = enum { config, open, exit };
+        \\fn Pick(comptime i: usize) type { return switch (i) { 0 => Config, 1 => Open, else => void }; }
+        \\fn Make() type {
+        \\    const names: []const []const u8 = &.{ "config", "open", "exit" };
+        \\    var types: [names.len]type = undefined;
+        \\    for (&types, 0..) |*ty, i| ty.* = Pick(i);
+        \\    return @Union(.auto, Tag, names, &types, &@splat(.{}));
+        \\}
+        \\const Params = Make();
+        \\fn Message(comptime P: type) type {
+        \\    return union(enum) {
+        \\        notice: Notice,
+        \\        id: u8,
+        \\        const Msg = @This();
+        \\        const Notice = struct { params: P };
+        \\        fn parse(kind: u8, text: []const u8) error{Bad}!Msg {
+        \\            return switch (kind) {
+        \\                0 => error.Bad,
+        \\                1 => .{ .notice = .{ .params = .{ .config = .{ .settings = .{ .number = 31 } } } } },
+        \\                2 => .{ .notice = .{ .params = .{ .open = .{ .name = text } } } },
+        \\                3 => .{ .notice = .{ .params = .{ .config = .{ .settings = .{ .next = &three } } } } },
+        \\                else => .{ .id = 0 },
+        \\            };
+        \\        }
+        \\    };
+        \\}
+        \\const three: u8 = 3;
+        \\const Packet = Message(Params);
+        \\fn score(kind: u8) u8 {
+        \\    const msg = Packet.parse(kind, "open!!!") catch return 1;
+        \\    return switch (msg) {
+        \\        .id => |v| v,
+        \\        .notice => |n| switch (n.params) {
+        \\            .exit => 0,
+        \\            .open => |o| @intCast(o.name.len),
+        \\            .config => |c| switch (c.settings) { .number => |v| v, .next => |v| v.*, .none => 0 },
+        \\        },
+        \\    };
+        \\}
+        \\export fn start() u8 { return score(0) + score(1) + score(2) + score(3) + score(4); }
+    , "start", 42);
+}
+
 test "defaultValue distinguishes empty record slices from missing defaults" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -19340,6 +19605,29 @@ test "indexed writes through a receiver use the imported extern union array stri
         },
         .{ .path = "item.zig", .bytes = "pub const Item = extern union { n: u32, bits: u128 };" },
     }, "start", 42);
+}
+
+test "factory methods pass and return a captured opaque pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        item: T,
+        \\        pub fn set(self: *@This(), x: T) T {
+        \\            self.item = x;
+        \\            return self.item;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 42;
+        \\    var other: u8 = 3;
+        \\    var box = Box(*anyopaque){ .item = &other };
+        \\    const p: *u8 = @ptrCast(box.set(&n));
+        \\    return p.*;
+        \\}
+    , "start", 42);
 }
 
 test "a comptime inline loop guard evaluates calls with reflected field names" {
@@ -20039,6 +20327,234 @@ test "a generic union slice preserves a nonstandard integer payload width" {
         \\    items[1] = .{ .n = 42 };
         \\    if (items[0].char != 0x10001) return 2;
         \\    return items[1].n;
+        \\}
+    , "start", 42);
+}
+
+test "returned thunks retain distinct captured function types after expansion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime Sig: type) type {
+        \\    return struct { f: *const Sig, n: u16 };
+        \\}
+        \\fn thunk(comptime Sig: type) *const fn (*anyopaque) anyerror!void {
+        \\    return struct {
+        \\        fn run(ctx: *anyopaque) anyerror!void {
+        \\            const b: *Box(Sig) = @ptrCast(@alignCast(ctx));
+        \\            b.n = b.f(@intCast(b.n));
+        \\        }
+        \\    }.run;
+        \\}
+        \\fn inc(n: u8) u8 { return n + 1; }
+        \\fn half(n: u16) u16 { return n / 2; }
+        \\export fn start() u8 {
+        \\    var b = Box(@TypeOf(inc)){ .f = inc, .n = 1 };
+        \\    const first = thunk(@TypeOf(inc));
+        \\    first(&b) catch return 1;
+        \\    var c = Box(@TypeOf(half)){ .f = half, .n = 592 };
+        \\    const second = thunk(@TypeOf(half));
+        \\    second(&c) catch return 2;
+        \\    return @intCast(b.n + c.n - 256);
+        \\}
+    , "start", 42);
+}
+
+test "indexed stores populate reflected pointer arguments for a call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\const Caller = struct { n: u8 };
+        \\fn add(p: *Caller, delta: *const u8) void { p.n += delta.*; }
+        \\export fn start() u8 {
+        \\    var args: Args(@TypeOf(add)) = undefined;
+        \\    const delta: u8 = 7;
+        \\    args[1] = &delta;
+        \\    var caller = Caller{ .n = 35 };
+        \\    args[0] = &caller;
+        \\    @call(.auto, add, args);
+        \\    return caller.n;
+        \\}
+    , "start", 42);
+}
+
+test "a captured callback signature supplies nominal pointers to a reflected tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\const Caller = struct { n: u8 };
+        \\fn Box(comptime Sig: type) type {
+        \\    return struct { f: *const Sig, n: u8 };
+        \\}
+        \\fn thunk(comptime Sig: type) *const fn (*anyopaque) anyerror!void {
+        \\    return struct {
+        \\        fn run(ctx: *anyopaque) anyerror!void {
+        \\            const b: *Box(Sig) = @ptrCast(@alignCast(ctx));
+        \\            var args: Args(Sig) = undefined;
+        \\            var caller: Caller = .{ .n = b.n };
+        \\            args[0] = &caller;
+        \\            b.n = @call(.auto, b.f, args);
+        \\        }
+        \\    }.run;
+        \\}
+        \\fn inc(p: *Caller) u8 { return p.n + 1; }
+        \\export fn start() u8 {
+        \\    var b = Box(@TypeOf(inc)){ .f = inc, .n = 41 };
+        \\    const call = thunk(@TypeOf(inc));
+        \\    call(&b) catch return 1;
+        \\    return b.n;
+        \\}
+    , "start", 42);
+}
+
+test "an error union type differs from void and its payload in either operand order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime R: type) u8 {
+        \\    if (R == void or void == R) return 1;
+        \\    if (u8 != R and R != u8) return 42;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return check(error{Bad}!u8); }
+    , "start", 42);
+}
+
+test "generic functions return extern unions through a type switch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = extern union { byte: u8, word: u32, wide: u128 };
+        \\fn pack(comptime T: type, v: T) Value {
+        \\    return switch (T) {
+        \\        u8 => .{ .byte = v },
+        \\        u32 => .{ .word = v },
+        \\        else => @compileError("bad type"),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pack(u8, 17);
+        \\    const b = pack(u32, 25);
+        \\    return @intCast(a.byte + b.word);
+        \\}
+    , "start", 42);
+}
+
+test "a qualified extern union can be filled after an undefined declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Lib = struct { pub const Cell = extern union { small: u8, word: u32 }; };
+        \\export fn start() u8 {
+        \\    var v: Lib.Cell = undefined;
+        \\    v.small = 42;
+        \\    return v.small;
+        \\}
+    , "start", 42);
+}
+
+test "anonymous constant rows retain tags computed by an imported function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const meta = @import("meta.zig");
+        \\const Choice = union(enum) {
+        \\    left, right, other: []u8,
+        \\    pub const entries = [_]struct { name: []const u8, tag: meta.Tag(Choice) }{
+        \\        .{ .name = "a", .tag = .left },
+        \\        .{ .name = "books", .tag = .right },
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (Choice.entries) |entry| {
+        \\        n += @intCast(entry.name.len + @tagName(entry.tag).len * 4);
+        \\    }
+        \\    return n;
+        \\}
+        },
+        .{ .path = "meta.zig", .bytes =
+        \\pub fn Tag(comptime T: type) type { return @typeInfo(T).@"union".tag_type.?; }
+        },
+    }, "start", 42);
+}
+
+test "inline iterations retain replacement union tags across nested loops" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { left, right, other: []u8 };
+        \\export fn start() u8 {
+        \\    var v: Choice = .left;
+        \\    var seen: u8 = 0;
+        \\    inline for (0..3) |_| {
+        \\        if (v == .right) seen += 1;
+        \\        inline for (0..1) |_| v = .right;
+        \\    }
+        \\    return if (v == .right) seen + 40 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "a union switch evaluates its fallible pointer once and propagates failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const U = union(enum) { item: Item, empty };
+        \\fn fetch(p: *U, count: *u8, fail: bool) error{Bad}!*U {
+        \\    count.* += 1;
+        \\    if (fail) return error.Bad;
+        \\    return p;
+        \\}
+        \\fn update(p: *U, count: *u8, fail: bool) error{Bad}!void {
+        \\    switch ((try fetch(p, count, fail)).*) {
+        \\        .item => |*it| it.n += 10,
+        \\        else => {},
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var u = U{ .item = .{ .n = 30 } };
+        \\    var count: u8 = 0;
+        \\    update(&u, &count, false) catch return 1;
+        \\    update(&u, &count, true) catch return u.item.n + count;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "compound field assignment evaluates a fallible pointer once before writing" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn fetch(p: *Item, count: *u8, fail: bool) error{Bad}!*Item {
+        \\    count.* += 1;
+        \\    if (fail) return error.Bad;
+        \\    return p;
+        \\}
+        \\fn update(p: *Item, count: *u8, fail: bool) error{Bad}!void {
+        \\    (try fetch(p, count, fail)).n += 10;
+        \\}
+        \\export fn start() u8 {
+        \\    var item = Item{ .n = 30 };
+        \\    var count: u8 = 0;
+        \\    update(&item, &count, false) catch return 1;
+        \\    update(&item, &count, true) catch return item.n + count;
+        \\    return 2;
         \\}
     , "start", 42);
 }

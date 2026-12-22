@@ -7,6 +7,7 @@ const print = std.debug.print;
 
 const Family = @import("program_cases.zig").Family;
 const check = @import("program_check.zig");
+const File = @import("ProgramFamily.zig").File;
 const tests = @import("tests.zig");
 
 fn regression(comptime family: Family, comptime mask: usize) !void {
@@ -17,6 +18,16 @@ fn regression(comptime family: Family, comptime mask: usize) !void {
     const program = try family.render(arena.allocator(), mask);
     errdefer print("replay with -Dcase={t}-{d}\n", .{ family, mask });
     if (try check.run(heap.allocator(), program, .propagate)) |mismatch| {
+        print("{any}\n", .{mismatch});
+        return error.ProgramMismatch;
+    }
+}
+
+// Shapes outside a family's feature matrix still run through the same check.
+fn written(files: []const File, expected: u8) !void {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    if (try check.run(heap.allocator(), .{ .files = files, .expected = expected }, .propagate)) |mismatch| {
         print("{any}\n", .{mismatch});
         return error.ProgramMismatch;
     }
@@ -329,4 +340,145 @@ test "generated task slots preserve adjacent tags through payload writes" {
     try regression(.tasks, 4);
     try regression(.tasks, 15);
     try regression(.tasks, 31);
+}
+
+test "generated dispatch calls union methods that name their receiver with @This" {
+    try regression(.dispatch, 1);
+    try regression(.dispatch, 3);
+}
+
+test "generated dispatch reads a union after a direct payload update" {
+    try regression(.dispatch, 5);
+    try regression(.dispatch, 21);
+}
+
+test "generated dispatch follows a declaration alias to a file function" {
+    try regression(.dispatch, 8);
+    try regression(.dispatch, 15);
+}
+
+test "generated dispatch skips factory members that are not functions" {
+    try regression(.dispatch, 24);
+    try regression(.dispatch, 31);
+}
+
+test "dispatch follows chained, sibling and Self aliases across files" {
+    try written(&.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\fn hasFn(comptime T: type, comptime name: []const u8) bool {
+        \\    if (!@hasDecl(T, name)) return false;
+        \\    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+        \\}
+        \\fn call(v: anytype) u8 {
+        \\    const T = @TypeOf(v);
+        \\    if (hasFn(T, "data")) return 100;
+        \\    if (!hasFn(T, "chained") or !hasFn(T, "sibling") or !hasFn(T, "made")) return 101;
+        \\    return v.chained() + v.sibling() + v.made();
+        \\}
+        \\pub fn main() u8 { return call(Item{ .n = 10 }); }
+        },
+        .{ .path = "item.zig", .bytes =
+        \\fn render(v: Item) u8 { return v.n + 1; }
+        \\const again = render;
+        \\fn Methods(comptime T: type) type {
+        \\    return struct { pub fn draw(v: T) u8 { return v.n + 4; } };
+        \\}
+        \\const limit: u8 = 7;
+        \\pub const Item = union(enum) {
+        \\    absent,
+        \\    n: u8,
+        \\    const Self = @This();
+        \\    pub const chained = again;
+        \\    pub const sibling = hidden;
+        \\    pub const made = Methods(Self).draw;
+        \\    pub const data = limit;
+        \\    fn hidden(v: Self) u8 { return v.n + 2; }
+        \\};
+        },
+    }, 37);
+}
+
+test "union copies keep the payload written before them" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const Item = union(enum) { absent, n: u8, pair: struct { x: u8, y: u8 } };
+        \\const Row = struct { item: Item };
+        \\fn update(c: bool) Item {
+        \\    var v: Item = .{ .n = 1 };
+        \\    if (c) v.n += 1;
+        \\    return v;
+        \\}
+        \\pub fn main() u8 {
+        \\    if (update(true).n != 2 or update(false).n != 1) return 1;
+        \\    var v: Item = .{ .n = 1 };
+        \\    const first = v;
+        \\    v.n = 9;
+        \\    const second = v;
+        \\    const row: Row = .{ .item = v };
+        \\    v.n = 50;
+        \\    if (v.n == 50) v = .absent;
+        \\    if (v != .absent) return 4;
+        \\    v = .{ .n = 50 };
+        \\    if (first.n != 1 or second.n != 9 or row.item.n != 9 or v.n != 50) return 2;
+        \\    var p: Item = .{ .pair = .{ .x = 1, .y = 2 } };
+        \\    p.pair.x = 9;
+        \\    const copy = p;
+        \\    p.pair.x = 50;
+        \\    if (copy.pair.x != 9 or copy.pair.y != 2 or p.pair.x != 50) return 3;
+        \\    return 42;
+        \\}
+    }}, 42);
+}
+
+test "a union payload update still checks the active field" {
+    const program: []const File = &.{.{ .path = "root.zig", .bytes =
+        \\const Item = union(enum) { m: u8, n: u8 };
+        \\pub fn main() u8 {
+        \\    var v: Item = .{ .m = 1 };
+        \\    v.n = 5;
+        \\    return v.n;
+        \\}
+    }};
+    const mismatch = try check.run(std.testing.allocator, .{ .files = program, .expected = 5 }, .propagate);
+    try std.testing.expectEqual(error.ReachedUnreachable, mismatch.?.trap);
+}
+
+test "generated union breaks snapshot the payload before cleanup and later writes" {
+    try regression(.snapshot, 0);
+    try regression(.snapshot, 1);
+    try regression(.snapshot, 3);
+    try regression(.snapshot, 15);
+}
+
+test "generated local sink methods keep the captured pointer and declaring scope" {
+    try regression(.receiver, 1);
+    try regression(.receiver, 16);
+    try regression(.receiver, 31);
+}
+
+test "generated recursive calls follow literal children with explicit and inferred errors" {
+    try regression(.recursive, 0);
+    try regression(.recursive, 2);
+    try regression(.recursive, 8);
+    try regression(.recursive, 15);
+    try regression(.recursive, 16);
+    try regression(.recursive, 31);
+}
+
+test "an empty captured child slice still names its original union" {
+    const program: []const File = &.{.{ .path = "root.zig", .bytes =
+        \\const A = union(enum) { children: []const @This(), leaf };
+        \\const B = union(enum) { children: []const @This(), leaf };
+        \\pub fn main() u8 {
+        \\    const tree = A{ .children = &[0]A{} };
+        \\    switch (tree) {
+        \\        .children => |items| {
+        \\            const other = B{ .children = items };
+        \\            return @intCast(other.children.len);
+        \\        },
+        \\        .leaf => return 1,
+        \\    }
+        \\}
+    }};
+    try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 0 }, .propagate));
 }

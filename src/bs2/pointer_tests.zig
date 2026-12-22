@@ -147,6 +147,48 @@ test "a callback distinguishes error, null and tagged payload" {
     , "start", 42);
 }
 
+test "fallible slices of qualified pointers resolve explicit and inferred error sets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "error{Bad}", "" }) |set| {
+        try tests.checkSource(&s,
+            \\const Store = struct { const Handle = struct { n: u8 }; };
+            \\fn get(fail: bool)
+        ++ set ++
+            \\![]*Store.Handle {
+            \\    if (fail) return error.Bad;
+            \\    return &.{};
+            \\}
+            \\export fn start() u8 {
+            \\    const items = get(false) catch return 1;
+            \\    _ = get(true) catch return @intCast(items.len + 42);
+            \\    return 3;
+            \\}
+        , "start", 42);
+    }
+}
+
+test "aligned many fields keep pointee alignment without padding the record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn read(p: *const api.Region) u8 { return p.base[p.len - 1]; }
+        \\export fn start() u8 {
+        \\    var data: [2]u8 align(16) = .{ 1, 42 };
+        \\    const r = api.Region{ .base = &data, .len = 2 };
+        \\    if (@sizeOf(api.Memory) != 32 or @alignOf(api.Region) != 8) return 1;
+        \\    return read(&r);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Region = struct { base: [*]align(16) const u8, len: usize };
+        \\pub const Memory = struct { region: ?Region, n: u8 };
+        },
+    }, "start", 42);
+}
+
 test "a pointer type argument needs no layout for its captured pointee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -440,6 +482,28 @@ test "factory records capture a function prototype and default nullable pointers
         \\    return @intCast(b.cb(&c) catch return 3);
         \\}
         \\export fn start() u8 { return apply(fn (*Caller) Fault!u32, incr); }
+    , "start", 42);
+}
+
+test "an optional callback result preserves the alias's record and context parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\const F = *const fn (*R, *anyopaque) anyerror!void;
+        \\fn set(r: *R, p: *anyopaque) anyerror!void {
+        \\    const n: *u8 = @ptrCast(p);
+        \\    r.n = n.*;
+        \\}
+        \\fn lookup(ok: bool) ?F { if (ok) return set; return null; }
+        \\export fn start() u8 {
+        \\    var r = R{ .n = 0 };
+        \\    var n: u8 = 42;
+        \\    if (lookup(false) != null) return 1;
+        \\    const f = lookup(true) orelse return 2;
+        \\    f(&r, &n) catch return 3;
+        \\    return r.n;
+        \\}
     , "start", 42);
 }
 
@@ -1356,6 +1420,45 @@ test "an anytype slice preserves its named pointer child during reflection" {
         \\fn read(xs: []const *const Item) u8 { return count(xs); }
         \\export fn start() u8 { return read(&.{ &.{ .n = 4 }, &.{ .n = 7 } }); }
     , "start", 10);
+}
+
+test "external bytes recover records containing scalar arrays and opaque handles" {
+    const head =
+        \\const Row = extern struct { ids: [4]u32, data: *const anyopaque };
+        \\fn cast(bytes: []u8) []Row {
+    ;
+    const tail =
+        \\}
+        \\export fn start() u8 {
+        \\    const x: u8 = 2;
+        \\    var rows = [_]Row{.{ .ids = .{ 1, 2, 3, 41 }, .data = &x }};
+        \\    const bytes: []u8 = @ptrCast(&rows);
+        \\    const result = cast(bytes);
+        \\    return @intCast(result[0].ids[3] + result.len);
+        \\}
+    ;
+    inline for (.{
+        "return @ptrCast(@alignCast(bytes));",
+        "const ptr: [*]Row = @ptrCast(@alignCast(bytes.ptr)); return ptr[0..bytes.len / @sizeOf(Row)];",
+    }) |body| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try tests.checkSource(&s, head ++ body ++ tail, "start", 42);
+    }
+}
+
+test "an external byte view retains its storage class inside nested records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Inner = extern struct { ids: [4]u32, data: *const anyopaque };
+        \\const Row = struct { name: []const u8, value: Inner };
+        \\fn cast(bytes: []u8) []Row { return @ptrCast(@alignCast(bytes)); }
+        \\export fn start() u8 {
+        \\    var bytes: [80]u8 align(8) = undefined;
+        \\    return @intCast(cast(&bytes).len);
+        \\}
+    , "start", 2);
 }
 
 test "external bytes recover the stride of records with mutable pointers and packed flags" {
@@ -13140,6 +13243,68 @@ test "extern output slots preserve imported opaque pointer aliases" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a mutable optional snapshots extern records with an opaque context pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = extern struct { context: [4]u32, id: *const anyopaque };
+        \\fn same(ptr: *const anyopaque) bool {
+        \\    var selected: ?Node = null;
+        \\    var i: u8 = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        const node = Node{ .context = undefined, .id = ptr };
+        \\        selected = node;
+        \\    }
+        \\    return @intFromPtr(selected.?.id) == @intFromPtr(ptr);
+        \\}
+        \\export fn start() u8 {
+        \\    const byte: u8 = 1;
+        \\    return if (same(&byte)) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "optional const slice parameters resolve imported record elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Range = @import("lib.zig").Range;
+        \\fn first(ranges: ?[]const Range) u32 {
+        \\    if (ranges) |r| return r[0].end;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    const r = [_]Range{.{ .start = 11, .end = 40 }};
+        \\    return @intCast(first(&r) + first(null));
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Range = extern struct { start: u32, end: u32 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a record field forwards a pointer to an imported opaque type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { buf: lib.Buffer(*lib.Handle) };
+        \\fn init() !State { return .{ .buf = .{ .items = &.{} } }; }
+        \\export fn start() u8 {
+        \\    const state = init() catch return 1;
+        \\    return @intCast(42 + state.buf.items.len);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Handle = opaque {};
+        \\pub fn Buffer(comptime T: type) type { return struct { items: []T }; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "an extern pointer parameter keeps the opaque declaration's identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -14452,6 +14617,103 @@ test "layout queries demand callback defaults even when a scalar keeps the same 
     try tests.checkSource(&s, layout ++ "fn fallback(x: u8) u8 { return x; }", "start", 8);
     try tests.checkSource(&s, literal, "start", 8);
     try testing.expectError(error.ComptimeError, s.begin(record ++ invalid ++ "export fn start() u8 { return @sizeOf(T); }", "start"));
+}
+
+test "generic pointer stores snapshot nested tags, wide halves and optional presence" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Inner = union(enum) { a: u32, b: u32 };
+        \\const Other = union(enum) { a: u32, b: u32 };
+        \\const Item = union(enum) { n: u128, inner: Inner, m: ?u64 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: []T,
+        \\        fn one(self: *Self, i: usize) error{Bad}!*
+    ;
+    const body =
+        \\T { return &self.items[i]; }
+        \\        fn set(self: *Self, i: usize, value: T) error{Bad}!void {
+        \\            const p = try self.one(i);
+        \\            p.* = value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [2]Item = undefined;
+        \\    var list: List(Item) = .{ .items = &data };
+        \\    list.set(1, .{ .inner =
+    ;
+    const tail =
+        \\{ .b = 17 } }) catch return 3;
+        \\    const v = list.items[1];
+        \\    const a: u8 = switch (v) { .inner => |x| @intCast(x.b), else => return 5 };
+        \\    list.set(1, .{ .n = (@as(u128, 9) << 64) + 2 }) catch return 3;
+        \\    const n = list.items[1].n;
+        \\    const b: u8 = @intCast((n >> 64) + @as(u8, @truncate(n)));
+        \\    list.set(1, .{ .m = 14 }) catch return 3;
+        \\    const c: u8 = @intCast(list.items[1].m.?);
+        \\    list.set(1, .{ .m = null }) catch return 3;
+        \\    if (list.items[1].m != null) return 1;
+        \\    return a + b + c;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ body ++ " ." ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ body ++ " Other" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ body ++ " ." ++ tail, "start"));
+}
+
+test "a generic store accepts a nested union field only from its declaring type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Inner = union(enum) { a: struct { name: []const u8 }, b: u32 };
+        \\const Other = union(enum) { a: struct { name: []const u8 }, b: u32 };
+        \\const U = union(enum) { n: u32, inner: Inner };
+        \\const Row = struct { target:
+    ;
+    const tail =
+        \\ };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: []T,
+        \\        fn one(self: *Self, i: usize) error{Bad}!*T { return &self.items[i]; }
+        \\        fn set(self: *Self, i: usize, value: T) error{Bad}!void {
+        \\            const p = try self.one(i);
+        \\            p.* = value;
+        \\        }
+        \\    };
+        \\}
+        \\fn push(list: *List(U), row: Row) !void { try list.set(1, .{ .inner = row.target }); }
+        \\export fn start() u8 {
+        \\    var data: [2]U = undefined;
+        \\    var list: List(U) = .{ .items = &data };
+        \\    push(&list, .{ .target = .{ .b = 42 } }) catch return 1;
+        \\    const v = list.items[1];
+        \\    return switch (v) { .inner => |x| @intCast(x.b), else => 2 };
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " Inner" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ tail, "start"));
+}
+
+test "a nested payload read through a pointer checks both active tags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Inner = union(enum) { a: u32, b: u32 };
+        \\const U = union(enum) { n: u32, inner: Inner };
+        \\fn read(p: *const U) u8 { return @intCast(p.inner.b); }
+        \\export fn start() u8 {
+        \\    var data: [1]U = undefined;
+        \\    data[0] =
+    ;
+    const tail = "; return read(&data[0]); }";
+    try tests.checkSource(&s, head ++ " .{ .inner = .{ .b = 42 } }" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ " .{ .inner = .{ .a = 42 } }" ++ tail, "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ " .{ .n = 42 }" ++ tail, "start", error.ReachedUnreachable);
 }
 
 test "factory value parameters distinguish captured unions with the same layout" {
@@ -19221,10 +19483,10 @@ test "callbacks check parameter identity, argument mutability and expanded slot 
         \\export fn start() u8 { return apply(put); }
         \\fn apply(cb: *const fn (
     ;
-    inline for (.{ "*V, []u8", "*const W, []u8", "*W, []const u8", "*W, [:0]const u8", "*W, []i8", "*W, *u8" }) |params| {
+    inline for (.{ "*V, []u8", "*const W, []u8", "*W, []const u8", "*W, [:0]const u8", "*W, []i8", "*W, *u8", "*W, [*]u8" }) |params| {
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ params ++ ") void) u8 { _ = cb; return 1; }", "start"));
     }
-    inline for (.{ "*W, [*]u8", "*W, [][][]u8", "*W" ++ tests.repeat(", []u8", 32) }) |params| {
+    inline for (.{ "*W, [][][]u8", "*W" ++ tests.repeat(", []u8", 32) }) |params| {
         try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ params ++ ") void) u8 { _ = cb; return 1; }", "start"));
     }
     const apply = prefix ++ "*W, []u8) void) u8 { var w = W{ .n = 1 };";
@@ -20249,6 +20511,53 @@ test "erased callback queries the tuple parameter type at the cast" {
         \\}
         \\fn run(text: []const u8, level: Level) u8 { return read(.{ text, level }); }
         \\export fn start() u8 { return run("x*", .high); }
+    , "start", 42);
+}
+
+test "an erased tuple copies record descriptors and shares their pointees" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { data: []u8, extra: ?[]const u8 };
+        \\fn invoke(f: *const fn (*const anyopaque) u8, p: *const anyopaque) u8 { return f(p); }
+        \\fn read(args: anytype) u8 {
+        \\    return invoke(struct {
+        \\        fn entry(raw: *const anyopaque) u8 {
+        \\            const tuple = @as(*const @TypeOf(args), @ptrCast(@alignCast(raw))).*;
+        \\            const r = tuple[0];
+        \\            r.data[1] += 2;
+        \\            return (r.extra orelse return 1)[0];
+        \\        }
+        \\    }.entry, &args);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 5, 3 };
+        \\    const r = R{ .data = &a, .extra = "%" };
+        \\    const n = read(.{r});
+        \\    return n + a[1];
+        \\}
+    , "start", 42);
+}
+
+test "an erased anytype tuple preserves the active union tag and payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { small: u8, large: u16 };
+        \\fn invoke(f: *const fn (*const anyopaque) u8, p: *const anyopaque) u8 { return f(p); }
+        \\fn read(args: anytype) u8 {
+        \\    return invoke(struct {
+        \\        fn entry(raw: *const anyopaque) u8 {
+        \\            const tuple = @as(*const @TypeOf(args), @ptrCast(@alignCast(raw))).*;
+        \\            return switch (tuple[0]) { .small => |n| n, .large => |n| @intCast(n >> 8) };
+        \\        }
+        \\    }.entry, &args);
+        \\}
+        \\fn choose(b: bool) u8 {
+        \\    const u: U = if (b) .{ .small = 40 } else .{ .large = 513 };
+        \\    return read(.{u});
+        \\}
+        \\export fn start() u8 { return choose(true) + choose(false); }
     , "start", 42);
 }
 
@@ -22837,6 +23146,22 @@ test "a many byte pointer recovers records with nested inline union state" {
     try tests.checkSource(&s, head ++ "[3]u8" ++ body, "start", 42);
     try tests.checkSource(&s, head ++ "struct { value: *const Style }, name: []const u8" ++ body, "start", 42);
     try testing.expectError(error.TypeMismatch, s.compile(head ++ "*u8" ++ body, "start"));
+}
+
+test "external byte ranges recover slice records with nested scalar coordinates" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u32, y: u32 };
+        \\const Row = struct { name: []const u8, range: struct { a: Point, b: Point } };
+        \\fn restore(bytes: []u8) ?[]Row { return @ptrCast(@alignCast(bytes)); }
+        \\export fn start() usize {
+        \\    var data = [_]Row{.{ .name = "abc", .range = .{ .a = .{ .x = 2, .y = 3 }, .b = .{ .x = 4, .y = 39 } } }};
+        \\    const r = restore(@ptrCast(&data)).?;
+        \\    if (r.len != 1) return 1;
+        \\    return r[0].range.b.y + r[0].name.len;
+        \\}
+    , "start", 42);
 }
 
 test "a remapped byte range recovers records with nested writable slices" {

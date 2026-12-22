@@ -294,6 +294,118 @@ test "a generic factory method receives its captured union by value" {
     , "start", 42);
 }
 
+test "factory methods distinguish captured callback parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime F: type) type {
+        \\    return struct {
+        \\        pub fn size() usize { return if (F == *const fn (u8) u8) 8 else 9; }
+        \\    };
+        \\}
+        \\fn callback(comptime T: type) type { return *const fn (T) u8; }
+        \\export fn start() usize {
+        \\    const M = Box(callback(u8));
+        \\    const N = Box(callback(u16));
+        \\    return M.size() + N.size() + 25;
+        \\}
+    , "start", 42);
+}
+
+test "a factory captures a callback returning a fallible computed union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Params = @Union(.auto, enum(u8) { ok, other }, &.{ "ok", "other" }, &.{ u8, void }, &@splat(.{}));
+        \\const Source = struct { x: u8 };
+        \\fn Parser(comptime T: type, comptime S: type) type {
+        \\    const Error = if (S == u8) error{Other} else error{Bad};
+        \\    return *const fn (S) Error!T;
+        \\}
+        \\fn Box(comptime F: type) type {
+        \\    return struct { pub fn size() usize { return @sizeOf(F); } };
+        \\}
+        \\export fn start() usize {
+        \\    const M = Box(Parser(Params, *Source));
+        \\    return M.size() + 34;
+        \\}
+    , "start", 42);
+}
+
+test "a file factory result keeps its nested record declaration and string lists" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Data = struct {
+        \\    rows: []const Row,
+        \\    const Row = struct { name: []const u8, words: []const []const u8 };
+        \\};
+        \\const input: Data = @import("rows.zon");
+        \\fn Box(comptime T: type) type { return struct { items: []const T }; }
+        \\fn make() Box(Data.Row) { return .{ .items = input.rows }; }
+        \\const box = make();
+        \\export fn start() u8 { return box.items[0].words[1][0]; }
+        },
+        .{ .path = "rows.zon", .bytes =
+        \\.{ .rows = .{ .{ .name = "a", .words = .{ "first", "*" } } } }
+        },
+    }, "start", 42);
+}
+
+test "a pointer field forwards a factory parameter with fixed arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Loc = struct { v: u32 };
+        \\const It = struct { seen: *lib.Map(Loc) };
+        \\fn make(p: *lib.Map(Loc)) It { return .{ .seen = p }; }
+        \\export fn start() u32 {
+        \\    var map: lib.Map(Loc) = .{ .count = 42 };
+        \\    const it = make(&map);
+        \\    return it.seen.count;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const Context = struct {};
+        \\pub fn Map(comptime V: type) type { return Custom([]const u8, V, Context, 80); }
+        \\fn Custom(comptime K: type, comptime V: type, comptime C: type, comptime n: u64) type {
+        \\    return struct { pub const Key = K; pub const Value = V; pub const Ctx = C; pub const size = n; count: u32 };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a comptime field name selects the generic result array length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const R = struct { a: []const u8, b: []const u8 };
+        \\const r: R = @import("data.zon");
+        \\fn make(comptime key: []const u8) [@field(r, key).len]u8 { return @splat(5); }
+        \\export fn start() usize { return make("a").len + make("b").len; }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "data.zon", .bytes = ".{ .a = \"one\", .b = \"two!\" }" },
+    }, "start", 7);
+}
+
+test "anonymous anytype arguments keep nested read-only byte views" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Doc = struct { uri: []const u8 };
+        \\const Pos = struct { offset: u32 };
+        \\const Request = struct { doc: Doc, pos: Pos };
+        \\fn read(value: anytype) u8 { return value.doc.uri[value.pos.offset]; }
+        \\fn check(req: Request) u8 { return read(.{ .doc = req.doc, .pos = req.pos }); }
+        \\export fn start() u8 { return check(.{ .doc = .{ .uri = "a*" }, .pos = .{ .offset = 1 } }); }
+    , "start", 42);
+}
+
 test "a generic function returns a fallible optional slice of imported records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -359,6 +471,36 @@ test "a file block builds a factory receiver by assigning its rows" {
         \\    break :blk ac;
         \\};
         \\export fn start() u32 { return all.get(1).n; }
+    , "start", 42);
+}
+
+test "a slice of a file block's array field retains the strings in its rows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type { return struct { values: [2]T }; }
+        \\const Item = struct { n: ?[]const u8 };
+        \\const all = blk: {
+        \\    var ac: Table(Item) = undefined;
+        \\    ac.values[1] = .{ .n = "x*" };
+        \\    break :blk ac;
+        \\};
+        \\fn items() []const Item { return all.values[1..]; }
+        \\const Rule = union(enum) { again, first, last };
+        \\fn count(r: Rule) usize {
+        \\    const view = loop: switch (r) {
+        \\        .again => continue :loop .first,
+        \\        .first => items(),
+        \\        .last => { break :loop all.values[0..]; },
+        \\    };
+        \\    return view.len;
+        \\}
+        \\export fn start() u32 {
+        \\    if (count(.again) != 1 or count(.last) != 2) return 2;
+        \\    const x = items();
+        \\    if (x.len != 1) return 1;
+        \\    return x[0].n.?[1];
+        \\}
     , "start", 42);
 }
 
@@ -1467,6 +1609,27 @@ test "generic method mixes captured factory parameters with anytype" {
         \\export fn start() u8 {
         \\    const a = Box(u8){ .value = 14 };
         \\    return Calc(u8).sum(a, a, a);
+        \\}
+    , "start", 42);
+}
+
+test "explicit factory methods initialize nested extern fields with runtime arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return extern struct {
+        \\        n: T,
+        \\        fn init(n: T) @This() { return .{ .n = n }; }
+        \\    };
+        \\}
+        \\const Pair = struct { first: Box(bool), second: Box(u8) };
+        \\fn make(x: u8) Pair {
+        \\    return Pair{ .first = Box(bool).init(false), .second = Box(u8).init(x) };
+        \\}
+        \\export fn start() u8 {
+        \\    const p = make(42);
+        \\    return if (p.first.n) 1 else p.second.n;
         \\}
     , "start", 42);
 }
@@ -9745,6 +9908,25 @@ test "a forwarded factory alias binds its static constructor without a receiver"
         \\const A = List(u8);
         \\export fn start() u8 { const a = A.init(37); return a.n; }
     , "start", 37);
+}
+
+test "an optional method result resolves a sibling alias of a captured slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Value = T;
+        \\        fn get(ok: bool) ?Value { return if (ok) "*" else null; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const B = Box([]const u8);
+        \\    if (B.get(false) != null) return 1;
+        \\    const text = B.get(true) orelse return 2;
+        \\    return text[0];
+        \\}
+    , "start", 42);
 }
 
 test "factory slice alias selects the optional enum alignment for fields and results" {
@@ -20602,6 +20784,27 @@ test "anytype incoming record slices preserve borrowed byte fields and child lay
     try tests.checkSource(&s, source ++ "return measure(items); }", "start", @sizeOf([2]Symbol) + @alignOf(Symbol));
 }
 
+test "a factory header captures optional records behind many pointers and slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Value = struct { n: u32 };
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        const Header = struct { values:
+    ;
+    const tail =
+        \\V, cap: u32 };
+        \\        pub fn size() u8 { return @sizeOf(Header); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Map(?Value).size(); }
+    ;
+    try tests.checkSource(&s, head ++ "[*]" ++ tail, "start", 16);
+    try tests.checkSource(&s, head ++ "[*]const " ++ tail, "start", 16);
+    try tests.checkSource(&s, head ++ "[]" ++ tail, "start", 24);
+}
+
 test "aligned many pointers can back records with const pointers and union arrays" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -28429,6 +28632,92 @@ test "pointer parameter resolves a factory alias with a qualified dimension in i
     }, "start", 42);
 }
 
+test "factory array captures bool elements at the specialized length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type, comptime n: usize) type {
+        \\    return struct { items: [n]T };
+        \\}
+        \\export fn start() u8 {
+        \\    const t: Table(bool, 3) = .{ .items = .{ true, false, true } };
+        \\    return if (t.items[0] and !t.items[1] and t.items[2]) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "an optional comptime factory alias distinguishes false from null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Value = T;
+        \\        fn get(comptime initial: ?Value) u8 {
+        \\            return if (initial) |v| (if (v) @as(u8, 36) else 5) else 1;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return Table(bool).get(null) + Table(bool).get(false) + Table(bool).get(true);
+        \\}
+    , "start", 42);
+}
+
+test "a typed null slice supplies the inner optional of a comptime argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, comptime v: ?T) u8 {
+        \\    return if (v) |inner| (if (inner == null) @as(u8, 39) else 1) else 2;
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const V = T;
+        \\        fn get() u8 {
+        \\            return read(?V, @as(?V, null)) + read(?V, null) + read(?V, @as(?V, "x"));
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table([]const u8).get(); }
+    , "start", 42);
+}
+
+test "comptime loop projections reuse the enclosing enum factory layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bump(n: usize) usize { return n + 1; }
+        \\fn Indexer(comptime E: type) type {
+        \\    const n = @typeInfo(E).@"enum".field_names.len;
+        \\    _ = bump(bump(n));
+        \\    return struct {
+        \\        const count: comptime_int = n * 100;
+        \\        fn value(i: usize) usize { return i + count; }
+        \\    };
+        \\}
+        \\fn Table(comptime E: type, comptime T: type) type {
+        \\    return struct {
+        \\        const Index = Indexer(E);
+        \\        const len = Index.count;
+        \\        const Self = @This();
+        \\        values: [Index.count]T,
+        \\        fn init() Self {
+        \\            var result: Self = .{ .values = undefined };
+        \\            inline for (0..len) |i| {
+        \\                const v = comptime Index.value(i);
+        \\                result.values[i] = @intCast(v);
+        \\            }
+        \\            return result;
+        \\        }
+        \\    };
+        \\}
+        \\const Key = enum { one, two, three };
+        \\const table: Table(Key, u16) = .init();
+        \\export fn start() u8 { return @intCast(table.values[2] - 260); }
+    , "start", 42);
+}
+
 test "factory array captures both length and record type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -30129,6 +30418,54 @@ test "a reflected scalar default crosses a runtime pointer parameter" {
         \\export fn start() u8 {
         \\    inline for (@typeInfo(A).@"struct".field_attrs) |a| return check(u8, a.default_value_ptr);
         \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "a separate helper calls methods on locals whose fields capture a parameter type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u8 };
+        \\fn List(comptime T: type, comptime n: usize) type {
+        \\    return struct {
+        \\        items: [n]T = undefined,
+        \\        len: usize = 0,
+        \\        fn append(self: *@This(), item: T) !void {
+        \\            if (self.len == n) return error.Full;
+        \\            self.items[self.len] = item;
+        \\            self.len += 1;
+        \\        }
+        \\    };
+        \\}
+        \\fn put(sink: anytype, p: Point) !void { try sink.append(p); }
+        \\fn once(list: *List(Point, 4)) !void {
+        \\    const Sink = struct {
+        \\        list: @TypeOf(list),
+        \\        last: Point,
+        \\        fn append(self: *@This(), p: Point) !void { try self.list.append(p); }
+        \\    };
+        \\    var sink = Sink{ .list = list, .last = .{ .x = 0 } };
+        \\    try put(&sink, .{ .x = 2 });
+        \\}
+        \\fn twice(list: *List(Point, 4)) !void {
+        \\    const Sink = struct {
+        \\        last: Point,
+        \\        list: @TypeOf(list),
+        \\        fn append(self: *@This(), p: Point) !void {
+        \\            try self.list.append(p);
+        \\            try self.list.append(self.last);
+        \\        }
+        \\    };
+        \\    var sink = Sink{ .last = .{ .x = 30 }, .list = list };
+        \\    try put(&sink, .{ .x = 10 });
+        \\}
+        \\export fn start() u8 {
+        \\    var list: List(Point, 4) = .{};
+        \\    once(&list) catch return 1;
+        \\    twice(&list) catch return 2;
+        \\    if (list.len != 3) return 3;
+        \\    return list.items[0].x + list.items[1].x + list.items[2].x;
         \\}
     , "start", 42);
 }

@@ -755,7 +755,7 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     const closed_tags: ?[]const i130 = if (named and !catching) labels.closedTags() else null;
     const value_operand = scalar or closed_tags != null or (named and labels.openTags() != null);
     const by_value = mode == .dispatch or (value_operand and mode != .inline_loop);
-    const specialize = value_operand and mode != .dispatch;
+    const specialize = value_operand and (mode != .dispatch or closed_tags != null);
     // Explicit items are finite even when an open enum's unnamed values
     // prevent enumerating `else`. Only `_` takes those values out of `else`.
     const inline_else = specialize and (scalar or closed_tags != null or open_tags != null) and block.else_case != null and block.else_case.?.is_inline;
@@ -910,7 +910,7 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
             .cases = cases[0..explicit],
             .fallback = fallback orelse cases[explicit].arm,
             .ranges = ranges[0..used],
-            .capture = if (captured and mode != .dispatch) .{ .ref = (block.payload_capture_placeholder.unwrap() orelse i).toRef(), .boolean = boolean } else null,
+            .capture = if (captured and (mode != .dispatch or closed_tags != null)) .{ .ref = (block.payload_capture_placeholder.unwrap() orelse i).toRef(), .boolean = boolean } else null,
         };
     }
     // `_` also owns any names grouped with it. They count for duplicate
@@ -1338,6 +1338,7 @@ const Reader = struct {
                     ref = user.toRef();
                 },
                 .array_type,
+                .array_cat,
                 .coerce_ptr_elem_ty,
                 .error_union_type,
                 .cmp_eq,
@@ -1413,7 +1414,9 @@ const Reader = struct {
                 // A break to the switch label has no enclosing block instruction.
                 // Sema must execute the entire prong before reading its value.
                 for (body) |step| switch (r.zir.instructions.items(.tag)[@backingInt(step)]) {
-                    .dbg_var_val, .dbg_var_ptr => {
+                    .dbg_var_val, .dbg_var_ptr, .store_node, .ensure_result_used => |tag| {
+                        // A for expression stores its own index before the loop.
+                        if (tag == .store_node) if (ref.toIndex()) |i| if (r.zir.instructions.items(.tag)[@backingInt(i)] == .loop) continue;
                         var a: Arm = .init(body, ref, index);
                         a.value_block = r.target;
                         return a;
@@ -1662,7 +1665,7 @@ const Reader = struct {
             .@"defer", .ret_is_non_err => if (!catching or !exits) return error.UnsupportedExpression,
             .call, .field_call => if (r.statementCall(i)) return error.UnsupportedExpression,
             .builtin_call => if (i.toRef() != source) return error.UnsupportedExpression,
-            .tag_name => if (i.toRef() != source) return error.UnsupportedExpression,
+            .tag_name => if (i.toRef() != source and !r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
             .bool_br_and, .bool_br_or, .reify_int, .vector_type, .reduce, .splat => |tag| {
                 if ((tag == .splat or tag == .bool_br_and or tag == .bool_br_or) and r.feedsResult(i.toRef(), body[next..], value)) continue;
                 if (tag == .vector_type) {
@@ -1772,7 +1775,7 @@ const Reader = struct {
                         .float_from_int, .int_from_float, .bitcast, .int_cast, .from_backing_int => {
                             if (r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data.rhs == ref) ref = user.toRef();
                         },
-                        .add, .sub, .mul, .div, .addwrap, .subwrap, .mulwrap => {
+                        .add, .sub, .mul, .div, .addwrap, .subwrap, .mulwrap, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {
                             const bin = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
                             if (bin.lhs == ref or bin.rhs == ref) ref = user.toRef();
                         },
@@ -1809,7 +1812,7 @@ const Reader = struct {
             .field_ptr_named => if (!r.projectionResult(i.toRef(), body[next..], source)) return error.UnsupportedExpression,
             .coerce_ptr_elem_ty => if (coercion != i.toRef()) return error.UnsupportedExpression,
             .array_init, .array_init_ref, .array_init_anon => if (!r.arrayResult(i.toRef(), body[next..], array)) return error.UnsupportedExpression,
-            .slice_start, .slice_end, .slice_length => if (source != i.toRef()) return error.UnsupportedExpression,
+            .slice_start, .slice_end, .slice_length => if (!r.arrayResult(i.toRef(), body[next..], source)) return error.UnsupportedExpression,
             .splat_op_result_ty => {},
             .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init_field_type => if (record_type != .none) {
                 const inst = r.zir.instructions.get(@backingInt(i));

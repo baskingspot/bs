@@ -55,6 +55,145 @@ test "extern records align long double after an integer with and without explici
     , "start", 16);
 }
 
+test "an anonymous callback survives an inline switch label querying its table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { name: []const u8, cb: *const fn (u8) u8 };
+        \\const Box = struct {
+        \\    items: []const Row,
+        \\    fn init(items: []const Row) Box { return .{ .items = items }; }
+        \\    inline fn index(b: Box, name: []const u8) u32 {
+        \\        inline for (b.items, 0..) |r, i| { if (r.name.ptr == name.ptr) return i; }
+        \\        @compileError("missing");
+        \\    }
+        \\};
+        \\fn add(x: u8) u8 { return x + 1; }
+        \\const global: Box = .init(&.{
+        \\    .{ .name = "a", .cb = add },
+        \\    .{ .name = "b", .cb = struct { fn custom(x: u8) u8 { return x + 2; } }.custom },
+        \\});
+        \\fn check(i: u32) u8 {
+        \\    switch (i) { global.index("b") => return global.items[i].cb(40), else => return 0 }
+        \\}
+        \\export fn start() u8 { return check(1); }
+    , "start", 42);
+}
+
+test "a comptime loop with a raised branch quota can execute multiple blocks per row" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn total() usize {
+        \\    @setEvalBranchQuota(50000);
+        \\    var i: usize = 0;
+        \\    var n: usize = 0;
+        \\    while (i < 40000) : (i += 1) {
+        \\        if (i % 2 == 0) n += 2;
+        \\    }
+        \\    return n;
+        \\}
+        \\const sum = total();
+        \\export fn start() usize { return sum; }
+    , "start", 40000);
+}
+
+test "a captured tuple array stays indexable in a nested comptime loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { []const u8, usize };
+        \\inline fn count(comptime rows: anytype) usize {
+        \\    comptime {
+        \\        var n: usize = 0;
+        \\        for (rows) |row| { n += row.@"0".len + row.@"1"; }
+        \\        return n;
+        \\    }
+        \\}
+        \\fn make() usize {
+        \\    @setEvalBranchQuota(30000);
+        \\    var rows: [4096]Row = undefined;
+        \\    for (&rows, 0..) |*r, i| r.* = .{ "aa", i };
+        \\    return count(rows);
+        \\}
+        \\const sum = make();
+        \\export fn start() usize { return sum; }
+    , "start", 4096 * 2 + 4095 * 4096 / 2);
+}
+
+test "a frozen array can hold 512 KiB of descriptors plus their strings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const Row = struct { a: []const u8, b: []const u8, c: []const u8, label: []const u8 };
+        \\fn make() [8192]Row {
+        \\    @setEvalBranchQuota(20000);
+        \\    var rows: [8192]Row = undefined;
+        \\    for (&rows, 0..) |*row, i| row.* = .{
+        \\        .a = "aa", .b = "bb", .c = "cc", .label = if (i == 8191) "last" else "one",
+        \\    };
+        \\    return rows;
+        \\}
+        \\const list = make();
+        \\fn get(i: usize) usize { return list[i].label.len; }
+        \\export fn start() usize { return get(0) + get(8191); }
+    , "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 7 });
+}
+
+test "comptime projection through an optional row returns a nested record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Name = struct { text: []const u8 };
+        \\const Rule = union(enum) {
+        \\    none, list: List,
+        \\    const List = struct { names: []const Name };
+        \\};
+        \\const Item = struct { rule: Rule };
+        \\const Box = struct {
+        \\    items: []const Item,
+        \\    fn init(items: []const Item) Box { return .{ .items = items }; }
+        \\    fn get(b: Box, i: usize) ?Item { if (i >= b.items.len) return null; return b.items[i]; }
+        \\};
+        \\const box: Box = .init(&.{ .{ .rule = .none }, .{ .rule = .{ .list = .{ .names = &.{ .{ .text = "a" }, .{ .text = "bye" } } } } } });
+        \\export fn start() usize {
+        \\    const list = comptime box.get(1).?.rule.list;
+        \\    return list.names[1].text.len;
+        \\}
+    , "start", 3);
+}
+
+test "a constant table row's active union payload sizes an array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { label: []const u8 };
+        \\const List = struct {
+        \\    completions: []const Row,
+        \\    inline fn size(list: *const List) usize { return comptime list.completions.len; }
+        \\};
+        \\fn callback(n: u32) u32 { return n + 1; }
+        \\const Item = struct { rule: union(enum) { cb: *const fn (u32) u32, list: List } };
+        \\const Box = struct {
+        \\    items: []const Item,
+        \\    fn init(items: []const Item) Box { return .{ .items = items }; }
+        \\};
+        \\const a: Box = .init(&.{ .{ .rule = .{ .cb = callback } }, .{ .rule = .{ .list = .{
+        \\    .completions = &.{ .{ .label = "hi" }, .{ .label = "bye" } },
+        \\} } } });
+        \\fn read(i: usize) usize {
+        \\    const list = a.items[1].rule.list;
+        \\    var flags: [list.completions.len]bool = @splat(false);
+        \\    if (list.size() != flags.len) return 9;
+        \\    flags[i] = true;
+        \\    return if (flags[1]) flags.len else 0;
+        \\}
+        \\export fn start() usize { return read(0) + read(1); }
+    , "start", 2);
+}
+
 test "an optional factory field sizes a sibling from the captured enum" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -83,6 +222,14 @@ test "an optional factory field sizes a sibling from the captured enum" {
     try tests.checkFiles(&s, &files, "start", 20);
     files[0].bytes = root ++ "const K = enum { a, b };";
     try tests.checkFiles(&s, &files, "start", 16);
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\const K = enum { a, b, c };
+        \\fn Identity(comptime T: type) type { return T; }
+        \\const S = struct { items: ?api.Set(Identity(K)), marker: u8 };
+        \\export fn start() u8 { return @sizeOf(S); }
+    ;
+    try tests.checkFiles(&s, &files, "start", 20);
 }
 
 test "sibling factories bind type arguments separately for each field layout" {
