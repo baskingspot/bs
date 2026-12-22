@@ -12648,6 +12648,13 @@ fn optionalError(p: *const Program, i: Inst.Index, resolver: anytype) !?Result {
     return .{ .optional_error = set };
 }
 
+fn checkTupleResultPrefix(p: *const Program, prefix: []const Inst.Index) !void {
+    for (prefix) |step| switch (p.tag(step)) {
+        .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .error_set_decl, .merge_error_sets, .optional_type => {},
+        else => return error.UnsupportedSignature,
+    };
+}
+
 fn optionalResult(p: *const Program, i: Inst.Index, resolver: anytype, context: ?Context) !Result {
     if (try p.optionalError(i, resolver)) |ty| return ty;
     if (try p.decodeOptionalPointer(i.toRef(), resolver, null, &.{})) |ty| return ty;
@@ -12991,8 +12998,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             (body.len == 2 or p.tag(body[body.len - 3]) != .error_union_type))
         {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
-            if (@TypeOf(resolver) != @TypeOf(null) and body.len == 3 and p.data(last).un_node.operand == body[0].toRef() and p.isTupleDecl(body[0]))
-                return .{ .optional_record = try resolver.tupleResult(body[0], null, &.{}, &.{}) };
+            if (@TypeOf(resolver) != @TypeOf(null) and body.len >= 3) {
+                const tuple = body[body.len - 3];
+                if (p.data(last).un_node.operand == tuple.toRef() and p.isTupleDecl(tuple)) {
+                    try p.checkTupleResultPrefix(body[0 .. body.len - 3]);
+                    return .{ .optional_record = try resolver.tupleResult(tuple, null, &.{}, &.{}) };
+                }
+            }
             if (@TypeOf(resolver) != @TypeOf(null) and !c_abi) {
                 const child = p.data(last).un_node.operand;
                 if (try p.optionalFactoryPointer(decl, body, child, resolver)) |ptr| return ptr;
@@ -13091,10 +13103,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 return .{ .record = try resolver.signatureRecord(decl, last, &.{}) };
             }
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .extended and p.data(last).extended.opcode == .tuple_decl) {
-                for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
-                    .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .error_set_decl, .merge_error_sets, .optional_type => {},
-                    else => return error.UnsupportedSignature,
-                };
+                try p.checkTupleResultPrefix(body[0 .. body.len - 2]);
                 return .{ .record = try resolver.tupleResult(last, null, &.{}, &.{}) };
             }
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .merge_error_sets) {

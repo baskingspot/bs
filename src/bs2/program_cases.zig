@@ -24,6 +24,9 @@ const Family = enum {
     cleanup,
     saved,
     reflected,
+    destructure,
+    guarded,
+    join,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -36,6 +39,9 @@ const Family = enum {
             .cleanup => Cleanup,
             .saved => Saved,
             .reflected => Reflected,
+            .destructure => Destructure,
+            .guarded => Guarded,
+            .join => Join,
         };
     }
 };
@@ -385,6 +391,108 @@ const Reflected = packed struct(u4) {
         try w.print("            {s} => {s},\n", .{ label, if (r.guard) "if (p.child == u8) \"string\" else comptime unreachable" else "\"string\"" });
         try w.writeAll("            else => \"single\",\n        },\n        else => \"value\",\n    };\n}\n");
         try w.print("pub fn main() u8 {{ return if (name([{s}]const u8)[1] == 't') 42 else 1; }}\n", .{if (r.many) "*" else ""});
+        return single(a, &source, 42);
+    }
+};
+
+// ZLS passes a destructured location on to another function. The two fields
+// must remain independent values, even when one is discarded.
+const Destructure = packed struct(u4) {
+    optional: bool,
+    discard: bool,
+    pair: bool,
+    wide: bool,
+
+    fn render(r: Destructure, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const number = if (r.wide) "usize" else "u8";
+        try w.print("const Loc = struct {{ n: {s} }};\n", .{number});
+        try w.print("fn get(n: u8) {s}struct {{ {s}, Loc }} {{\n", .{ if (r.optional) "?" else "", if (r.pair) "Loc" else number });
+        if (r.optional) try w.writeAll("    if (n == 0) return null;\n");
+        try w.print("    return .{{ {s}, .{{ .n = 42 - n }} }};\n}}\n", .{if (r.pair) ".{ .n = n }" else "n"});
+        try w.writeAll("fn end(loc: Loc) u8 { return @intCast(loc.n); }\nfn read(n: u8) u8 {\n");
+        try w.print("    {s}, const loc = get(n){s};\n", .{ if (r.discard) "_" else "const start", if (r.optional) " orelse return 1" else "" });
+        const first = if (r.discard) "" else if (r.pair) "end(start) + " else "@as(u8, @intCast(start)) + ";
+        try w.print("    return {s}end(loc);\n}}\npub fn main() u8 {{\n", .{first});
+        if (r.optional) try w.writeAll("    if (read(0) != 1) return 2;\n");
+        try w.writeAll("    return read(7);\n}\n");
+        return single(a, &source, if (r.discard) 35 else 42);
+    }
+};
+
+// The hover result can fail, be absent, or carry a slice. The initializer
+// supplies the destination type even when the guard exits the function.
+const Guarded = packed struct(u4) {
+    nested: bool,
+    literal: bool,
+    guard: bool,
+    forward: bool,
+
+    fn render(r: Guarded, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.nested) "const Row = struct { data: union(enum) { yes: struct { bytes: []const u8 }, no } };\n" else "const Row = struct { bytes: []const u8 };\n");
+        try w.writeAll(
+            \\fn get(n: u8) error{Bad}!?[]const u8 {
+            \\    if (n == 0) return error.Bad;
+            \\    if (n == 1) return null;
+            \\    return "abc";
+            \\}
+            \\
+        );
+        if (r.forward) try w.writeAll("fn fetch(n: u8) error{Bad}!?[]const u8 { return get(n); }\n");
+        try w.writeAll("fn choose(n: u8) error{Bad}!?Row {\n");
+        const guard = if (r.forward) "(try fetch(n)) orelse return null" else "(try get(n)) orelse return null";
+        if (!r.guard) try w.print("    const bytes = {s};\n", .{guard});
+        try w.print("    return {s}{{ {s}.bytes = {s}{s} }};\n}}\n", .{ if (r.literal) "Row" else ".", if (r.nested) ".data = .{ .yes = .{ " else "", if (r.guard) guard else "bytes", if (r.nested) " } }" else "" });
+        try w.writeAll("fn read(n: u8) u8 {\n    const row = (choose(n) catch return 10) orelse return 29;\n");
+        try w.print("    return @intCast(row.{s}bytes.len);\n}}\n", .{if (r.nested) "data.yes." else ""});
+        try w.writeAll("pub fn main() u8 { return read(0) + read(1) + read(2); }\n");
+        return single(a, &source, 42);
+    }
+};
+
+// Only the break edges reach the join. Check sign extension and widening in
+// either direction as well as both exits that bypass the joined value.
+const Join = packed struct(u4) {
+    first_wide: bool,
+    second_wide: bool,
+    signed: bool,
+    inlined: bool,
+
+    fn render(r: Join, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const wide = if (r.signed) "i64" else "u64";
+        const small = if (r.signed) "i16" else "u21";
+        const first = if (r.first_wide) wide else small;
+        try w.print("const A = union(enum) {{ some: {s}, none }};\n", .{first});
+        try w.print("const B = union(enum) {{ some: {s}, none }};\n", .{if (r.second_wide) wide else small});
+        const value = if (r.signed) try a.print("-@as({s}, n)", .{first}) else "n";
+        try w.print("fn left(n: u8) A {{ if (n == 0) return .none; return .{{ .some = {s} }}; }}\n", .{value});
+        try w.writeAll("fn right(n: u8) B { if (n == 0) return .none; return .{ .some = n }; }\n");
+        try w.writeAll(if (r.inlined) "inline " else "noinline ");
+        try w.writeAll(
+            \\fn pick(a: bool, n: u8) ?u8 {
+            \\    const v = blk: {
+            \\        if (a) {
+            \\            switch (left(n)) { .some => |x| break :blk x, else => return null }
+            \\        }
+            \\        switch (right(n)) { .some => |x| break :blk x + 10, else => return null }
+            \\    };
+            \\
+        );
+        try w.print("    return @intCast({s} + 1);\n}}\n", .{if (r.signed) "@abs(v)" else "v"});
+        try w.writeAll(
+            \\fn run(a: bool, n: u8) u8 { return pick(a, n) orelse 1; }
+            \\pub fn main() u8 {
+            \\    if (run(true, 0) != 1 or run(false, 0) != 1) return 2;
+            \\    if (run(true, 8) != 9) return 3;
+            \\    return run(false, 31);
+            \\}
+            \\
+        );
         return single(a, &source, 42);
     }
 };

@@ -10554,6 +10554,12 @@ fn nullableBreak(s: *Sema, target: Inst.Index, node: Ast.Node.Index, body: []con
     return error.UnsupportedBody;
 }
 
+fn terminalSwitch(tree: Ast, node: Ast.Node.Index) bool {
+    const sw = tree.fullSwitch(node) orelse return false;
+    for (sw.ast.cases) |case| if (!tailExits(tree, tree.fullSwitchCase(case).?.ast.target_expr, 0)) return false;
+    return true;
+}
+
 fn guardedValueBreak(tree: Ast, stmts: []const Ast.Node.Index) ?Ast.full.If {
     if (stmts.len == 0) return null;
     const branch_ast = tree.fullIf(stmts[0]) orelse return null;
@@ -10563,9 +10569,10 @@ fn guardedValueBreak(tree: Ast, stmts: []const Ast.Node.Index) ?Ast.full.If {
         var buf: [2]Ast.Node.Index = undefined;
         const arm = tree.blockStatements(&buf, fallback) orelse &.{fallback};
         if (arm.len == 0 or tree.nodeTag(arm[arm.len - 1]) != .@"break") return null;
-    } else if (tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return null;
+    } else if (tree.nodeTag(stmts[stmts.len - 1]) != .@"break" and !terminalSwitch(tree, stmts[stmts.len - 1])) return null;
     var buf: [2]Ast.Node.Index = undefined;
     const arm = tree.blockStatements(&buf, branch_ast.ast.then_expr) orelse &.{branch_ast.ast.then_expr};
+    if (arm.len == 1 and stmts.len == 2 and branch_ast.payload_token == null and branch_ast.ast.else_expr == .none and terminalSwitch(tree, arm[0])) return branch_ast;
     if (arm.len == 1 and stmts.len == 2 and branch_ast.payload_token != null and tree.fullIf(arm[0]) != null and tailExits(tree, arm[0], 0)) return branch_ast;
     if (stmts.len > 1 and branch_ast.payload_token == null and arm.len <= 1) return null;
     return if (arm.len != 0 and tree.nodeTag(arm[arm.len - 1]) == .@"break") branch_ast else null;
@@ -10630,11 +10637,21 @@ fn nestedValueBreak(s: *const Sema, body: []const Inst.Index, target: Inst.Index
 fn nestedGuardExit(s: *const Sema, body: []const Inst.Index, target: Inst.Index) bool {
     const p = &s.file.program;
     for (body) |i| {
+        if (p.tag(i) == .switch_block and switch_cases.exitArm(p.zir, p.zir.getSwitchBlock(i), target) != null) return true;
         if (p.tag(i) != .block) continue;
         const inner = p.conditional(i) catch continue;
         if (valueTarget(p, inner.yes) == @backingInt(target) and exitsFunction(p.tag(inner.no[inner.no.len - 1]))) return true;
     }
     return false;
+}
+
+// Multi-word edges cannot extend an individual operand. Replace the copy
+// reserved in the earlier arm once both arms establish the peer type.
+fn widenArm(s: *Sema, ref: ir.Ref, from: Int, to: Int) void {
+    if (Program.storageWidth(from) == Program.storageWidth(to)) return;
+    const slot = &s.values.items[ref];
+    const src = slot.kind.copy;
+    slot.* = .{ .width = Program.storageWidth(to), .kind = if (from.signedness() == .signed) .{ .widen_signed = src } else .{ .widen = src } };
 }
 
 fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!?Local {
@@ -10763,7 +10780,7 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         const a = if (pointer_value) try records.arm(s, left) else try peers.join(s, left);
         const address = pointer_value or peers.slice != null or peers.aggregate != null;
         const left_returns = pending != s.early_returns.items.len;
-        const supplied: [3]ir.Ref = if (left_returns and !address) words: {
+        var supplied: [3]ir.Ref = if (left_returns and !address) words: {
             const scalar = peers.ty orelse return error.UnsupportedBody;
             s.values.items[left_exit.?.unused].width = scalar.storage();
             break :words try AddressArmExit.words(s, 1, .{a}, left_exit);
@@ -10773,7 +10790,14 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, result.storage().integer()), a }
         else
             undefined;
-        const yes = try s.endArm(if (left_returns) supplied[2] else a);
+        // The right break can widen the left one. Reserve its conversion
+        // after any return join, while still on the left edge.
+        var first = if (left_returns) supplied[2] else a;
+        if (left == .integer and left.integer == .value and s.values.items[first].width != .qword) {
+            first = try s.add(.{ .width = s.values.items[first].width, .kind = .{ .copy = first } });
+            if (s.inline_depth != 0) supplied[2] = first;
+        }
+        const yes = try s.endArm(first);
         try s.beginElse(edge.runtime);
         // The early exit can precede the last break. Its unused value must
         // dominate every return split, even before peer resolution.
@@ -10791,6 +10815,13 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             if (statements.len > 1 and !try s.lowerStatements(statements[1..], body[pos + 1 ..], result, depth + 1)) return error.UnsupportedBody;
             const value = s.locals.get(inst.toRef()) orelse return error.UnsupportedBody;
             if (pointer_value) break :blk try records.arm(s, value);
+            if (left == .integer and left.integer == .value and value == .integer and value.integer == .value) {
+                const from = left.integer.value.ty;
+                const to = try from.peer(value.integer.value.ty);
+                s.widenArm(first, from, to);
+                peers.ty = .{ .integer = to };
+                break :blk try s.coerce(value.integer, to);
+            }
             break :blk try peers.join(s, value);
         };
         const ty: Program.Scalar = if (pointer_value) .{ .integer = usize_type } else try peers.resolveLiterals(s);
@@ -10804,7 +10835,7 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             break :blk merged[2];
         } else if (!left_returns and !right_returns) blk: {
             const no = try s.endArm(right);
-            try s.mergeDefinitions(edge.runtime, yes, no, &plan, &.{.{ a, right }});
+            try s.mergeDefinitions(edge.runtime, yes, no, &plan, &.{.{ first, right }});
             break :blk try s.merge(edge.runtime, yes, no, ty.storage());
         } else blk: {
             if (plan.len != 0 or returning == null) return error.UnsupportedBody;
@@ -61497,7 +61528,7 @@ fn projectDestructure(s: *Sema, base: Local, fields: []const Destructure.FieldSt
         const value: Local = switch (base) {
             .overflow => try s.overflowField(base, index),
             .tuple => base.tuple.values[index],
-            .record => |r| try s.recordField(r, r.ty.fields[index], .none, field.rhs),
+            .record => |r| try s.recordFieldValue(r, r.ty.fields[index], .none, field.rhs),
             .sequence => |seq| try s.elementValue(seq, try s.coerce(.{ .literal = @intCast(index) }, usize_type), field.rhs),
             .int_vector, .byte_vector, .selected_lanes, .float_vector, .bool_lanes => .typed(s.vectorElement(base).scalar, try s.vectorLane(base, @intCast(index))),
             else => unreachable,
@@ -76792,11 +76823,16 @@ fn guardPayload(s: *Sema, block: Inst.Index, result: Program.Result, depth: u32)
     // The enclosing call, initializer or indexed store checks coercion after the guard.
     if (payload.toIndex()) |i| if (p.tag(i) == .as_node) {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-        if (cast.dest_type.toIndex()) |dest| if (error_flow.isCall(p.tag(dest)) or p.tag(dest) == .struct_init_field_type or
-            (p.tag(dest) == .elem_type and s.elementTarget(s.resultLocationPtr(dest) catch .none) != null))
-        {
-            payload = cast.operand;
-        };
+        if (cast.dest_type.toIndex()) |dest| {
+            if (error_flow.isCall(p.tag(dest)) or p.tag(dest) == .struct_init_field_type) payload = cast.operand;
+            if (p.tag(dest) == .elem_type) {
+                const ptr = try s.resultLocationPtr(dest);
+                if (ptr.toIndex()) |target| {
+                    const tag = p.tag(target);
+                    if (tag == .struct_init_field_ptr or tag == .array_init_elem_ptr or s.elementTarget(ptr) != null) payload = cast.operand;
+                }
+            }
+        }
     };
     try s.bindConst(block.toRef(), try s.infer(payload, depth + 1, null));
     return false;
@@ -109051,6 +109087,10 @@ fn containerField(s: *Sema, base: @FieldType(Local, "container_pointer"), name: 
 fn recordMember(s: *Sema, record: RecordValue, name: []const u8, base: Inst.Ref, owner: Inst.Ref) !Local {
     const ty = record.ty;
     const member = ty.fields[ty.fieldIndex(name) catch |err| return s.fieldFailure(owner, ty, name, err)];
+    return s.recordFieldValue(record, member, base, owner);
+}
+
+fn recordFieldValue(s: *Sema, record: RecordValue, member: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Local {
     const value = try s.recordField(record, member, base, owner);
     if (!member.fixed and s.borrowedLoop() and member.ty == .scalar and (value == .boolean or (value == .integer and value.integer == .value))) {
         const scalar, const word = try s.localWord(value);
@@ -116360,13 +116400,9 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             switch (value) {
                 .literal => |n| s.values.items[jump.value] = try s.constant(n, result.integer),
                 .value => |v| if (Program.storageWidth(v.ty) != result.storage()) {
-                    const signed = v.ty.signedness() == .signed;
                     if (words != null) {
-                        // Multi-word edges cannot extend an individual operand.
-                        const slot = &s.values.items[jump.value];
-                        const src = slot.kind.copy;
-                        slot.* = .{ .width = result.storage(), .kind = if (signed) .{ .widen_signed = src } else .{ .widen = src } };
-                    } else jump.sign_extend = signed;
+                        s.widenArm(jump.value, v.ty, result.integer);
+                    } else jump.sign_extend = v.ty.signedness() == .signed;
                 },
             }
         }
