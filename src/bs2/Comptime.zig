@@ -89,6 +89,22 @@ pub const Result = union(enum) {
     record: *RecordOutput,
 };
 pub const Metadata = struct { site: Program.StructFields.Declaration, fields: []const MetadataField };
+pub const LiteralAttrs = struct {
+    alignment: ?std.mem.Alignment = null,
+    default: ?*const constant_data.Table = null,
+
+    pub fn clone(attrs: LiteralAttrs, a: Allocator) !LiteralAttrs {
+        const src = attrs.default orelse return attrs;
+        const dst = try a.create(constant_data.Table);
+        dst.* = .{
+            .bytes = try a.dupe(u8, src.bytes),
+            .alignment = src.alignment,
+            .slots = try a.dupe(constant_data.Table.Slot, src.slots),
+            .symbol = if (src.symbol) |name| try a.dupe(u8, name) else null,
+        };
+        return .{ .alignment = attrs.alignment, .default = dst };
+    }
+};
 pub const MetadataField = union(enum) {
     type_value: Program.TypeValue,
     union_type: struct { site: Program.StructFields.Declaration, optional: bool },
@@ -96,12 +112,14 @@ pub const MetadataField = union(enum) {
     nominal: Program.StructFields.Declaration,
     optional_type: ?*const MetadataField,
     optional_bytes: ?[]const u8,
+    enum_literal: []const u8,
     enumeration: struct { site: Program.StructFields.Declaration, bits: u64 },
     literal: Number,
     scalar: struct { ty: Program.Scalar, bits: u64 },
     record: Metadata,
     pointer_type: struct { reflection: pointer.Reflection, optional: bool },
     attrs: struct { owner: Program.StructFields.Declaration, index: usize },
+    literal_attrs: LiteralAttrs,
     string: struct { bytes: []const u8, sentinel: ?u64 },
 };
 pub const Vector = union(enum) {

@@ -11,6 +11,38 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a named comptime record preserves enum literal fields and imported defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("cfg.zig");
+        \\export fn start() u8 { return api.pick(config); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const config: api.Config = .{ .name = .foo };" },
+        .{ .path = "cfg.zig", .bytes =
+        \\pub const Config = struct { name: @EnumLiteral(), other: @EnumLiteral() = .bar };
+        \\pub fn pick(comptime cfg: Config) u8 { return if (cfg.name == .foo and cfg.other == .bar) 42 else 5; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "const config: api.Config = .{ .name = .bar };";
+    try tests.checkFiles(&s, &files, "start", 5);
+}
+
+test "a comptime record slice mixes literals with rows returned by calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { name: @EnumLiteral() };
+        \\fn make() Item { return .{ .name = .bar }; }
+        \\const Config = struct { items: []const Item = &.{}, T: type };
+        \\const config: Config = .{ .T = u8, .items = &.{ .{ .name = .foo }, make() } };
+        \\fn pick(comptime cfg: Config) u8 { return if (cfg.items[1].name == .bar) 42 else 5; }
+        \\export fn start() u8 { return pick(config); }
+    , "start", 42);
+}
+
 test "explicit comptime tag names require a known tag in the caller" {
     var s = Session.init(gpa);
     defer s.deinit();

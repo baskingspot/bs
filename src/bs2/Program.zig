@@ -2071,6 +2071,10 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         } else if (context != null and f.default_body != null and ty == .slice) {
             empty_slice_default = try p.emptyCapturedSlice(f);
             if (!empty_slice_default and (ty.slice.writable or !ty.slice.elem.same(.byte)) and !try p.undefinedDefault(f.default_body.?)) return null;
+        } else if (context != null and f.default_body != null and ty == .sentinel_slice and ty.sentinel_slice.passing == .slice_z) {
+            const body = f.default_body.?;
+            if (body.len != 2 or p.tag(body[0]) != .str or try p.result(body) != body[0].toRef()) return null;
+            observe_source = true;
         } else if (context != null and f.default_body != null and ty != .scalar and ty != .wide and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
             if (ty != .many and (ty != .record_pointer or ty.record_pointer.target == null)) return null;
             const body = f.default_body.?;
@@ -6837,7 +6841,7 @@ fn findComptimeField(p: *const Program, owner: Inst.Index, path: ?*FieldPath, de
             ty = p.data(i).un_node.operand;
         }
         if (path) |out| out[depth] = .{ .owner = owner, .index = field.idx, .ty = ty };
-        if (ty == .type_type or ty == .comptime_int_type or p.isPrototype(ty)) return depth + 1;
+        if (ty == .type_type or ty == .comptime_int_type or ty == .enum_literal_type or p.isPrototype(ty)) return depth + 1;
         if (ty.toIndex()) |i| if (p.tag(i) == .array_type and p.storeOperands(i).rhs == .type_type) return depth + 1;
         const decl = p.decls.get(p.declName(ty) catch continue) orelse continue;
         const child = p.recordDecl(decl) catch continue;
@@ -7588,6 +7592,7 @@ pub const Factory = struct {
                     if (f.origin == .local and f.origin.local.signature_slot != null) {
                         if (try resolver.siblingResult(field.ty)) |ty| return switch (ty) {
                             .record => .{ .record = ty.record },
+                            .enum_type => capturedEnumField(ty.enum_type),
                             .array => .{ .array = .{ .elem = ty.array.element(), .len = ty.array.len } },
                             .integer => if (ty.integer.bits() > 64) .{ .wide = ty.integer } else .{ .scalar = .{ .integer = ty.integer } },
                             else => error.UnsupportedSignature,
@@ -7704,6 +7709,12 @@ pub const Factory = struct {
             const child = try f.capturedArgument(p, body[0]);
             if (child.is(.void_type)) return .{ .optional = .void_value };
             if (child.is(.noreturn_type)) return .{ .optional = .never };
+            if (child.is(.bool_type)) return .{ .optional = .boolean };
+            if (child == .pointer and child.pointer.size == .slice) {
+                const ptr = child.pointer;
+                if (ptr.attrs.is_volatile or ptr.attrs.allow_zero or ptr.sentinel != null) return error.UnsupportedSignature;
+                return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .writable = !ptr.attrs.is_const, .alignment = ptr.attrs.alignment, .optional = true } };
+            }
             return .{ .optional = .{ .integer = try child.integer() } };
         }
         if (body.len == 4 and p.tag(body[2]) == .optional_type and p.data(body[2]).un_node.operand == body[1].toRef()) {

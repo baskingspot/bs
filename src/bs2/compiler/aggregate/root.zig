@@ -66,7 +66,7 @@ test "literal inference preserves explicit widths" {
 
 /// Only direct type expressions. Named or computed types need resolution.
 pub fn requiresComptime(zir: *const Zir, ref: Inst.Ref) bool {
-    if (ref == .type_type or ref == .comptime_int_type or ref == .comptime_float_type) return true;
+    if (ref == .type_type or ref == .comptime_int_type or ref == .comptime_float_type or ref == .enum_literal_type) return true;
     const i = ref.toIndex() orelse return false;
     const inst = zir.instructions.get(@backingInt(i));
     return switch (inst.tag) {

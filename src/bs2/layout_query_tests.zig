@@ -5,6 +5,22 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a conditional factory local selects its declaration literal before initialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct { x: T = 40, pub const init: @This() = .{}; };
+        \\}
+        \\const flag = true;
+        \\export fn start() u8 {
+        \\    var b: if (flag) Box(u8) else void = if (flag) .init else {};
+        \\    b.x += 2;
+        \\    return b.x;
+        \\}
+    , "start", 42);
+}
+
 test "a factory field inferred from a sibling initializer keeps its method receiver" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

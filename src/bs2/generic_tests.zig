@@ -28351,6 +28351,124 @@ test "a generic function takes an optional erased pointer" {
     , "start", 42);
 }
 
+test "captured options preserve sibling enums, sentinel slices and present false" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct {
+        \\    const Mode = enum { low, high };
+        \\    fn pick(comptime T: type, comptime opts: struct { mode: Mode = .high, label: [:0]const u8 = "", x: ?T = null, short: ?u8 = null }) u8 {
+        \\        if (opts.mode == .low) return 1;
+        \\        return if (opts.x orelse true) 0 else opts.short.? + @as(u8, @intCast(opts.label.len));
+        \\    }
+        \\};
+        \\export fn start() u8 { return S.pick(bool, .{ .x = false, .label = "ab", .short = 40 }); }
+    , "start", 42);
+}
+
+test "a named comptime result keeps its typed integer after folding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { T: type, n: u8 };
+        \\fn make(comptime T: type, comptime opts: struct { x: ?T = null }) Row {
+        \\    return .{ .T = T, .n = opts.x orelse 13 };
+        \\}
+        \\export fn start() u8 { return make(u8, .{ .x = 42 }).n; }
+    , "start", 42);
+}
+
+test "a folded boolean capture has an address and returns a usable boolean" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { T: type, n: bool };
+        \\fn make(comptime T: type, comptime opts: struct { x: ?T = null }) Row {
+        \\    const ptr: ?*const anyopaque = if (opts.x) |v| @ptrCast(@alignCast(&v)) else null;
+        \\    return .{ .T = T, .n = ptr != null };
+        \\}
+        \\export fn start() u8 { return if (make(bool, .{ .x = false }).n) 42 else 1; }
+    , "start", 42);
+}
+
+test "an optional erased pointer takes an aligned payload address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn erase(x: ?u8) bool {
+        \\    const ptr: ?*const anyopaque = if (x) |v| @ptrCast(@alignCast(&v)) else null;
+        \\    return ptr != null;
+        \\}
+        \\export fn start() u8 { return if (erase(9) and !erase(null)) 42 else 1; }
+    , "start", 42);
+}
+
+test "a target switch selects a named slice of comptime rows with defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { name: @EnumLiteral(), label: [:0]const u8 = "hi", hidden: bool = false };
+        \\const Config = struct { items: []const Item, T: type };
+        \\const all: []const Item = &.{ .{ .name = .foo }, .{ .name = .bar } };
+        \\const items: []const Item = switch (@import("builtin").os.tag) { .wasi => &.{}, else => all };
+        \\const config: Config = .{ .T = u8, .items = items };
+        \\fn pick(comptime cfg: Config) u8 {
+        \\    return if (!cfg.items[1].hidden and cfg.items[1].label.len == 2 and cfg.items[1].name == .bar) 42 else 5;
+        \\}
+        \\export fn start() u8 { return pick(config); }
+    , "start", 42);
+}
+
+test "folded rows preserve enum and optional projections" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    const Mode = enum { low, high };
+        \\    T: type, mode: Mode, short: ?u8,
+        \\    fn make(comptime T: type, comptime opts: struct { mode: Mode = .high, x: ?T = null, short: ?u8 = null }) Row {
+        \\        return .{ .T = T, .mode = opts.mode, .short = opts.short };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const row = Row.make(bool, .{ .mode = .low, .short = 42 });
+        \\    return if (row.mode == .low) row.short orelse 1 else 2;
+        \\}
+    , "start", 42);
+}
+
+test "field attribute literals retain erased defaults across comptime calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\const Row = struct { T: type, attrs: std.lang.Type.Struct.FieldAttributes };
+        \\fn make(comptime T: type, comptime opts: struct { x: ?T = null }) Row {
+        \\    const ptr: ?*const anyopaque = if (opts.x) |v| @ptrCast(@alignCast(&v)) else null;
+        \\    return .{ .T = T, .attrs = .{ .default_value_ptr = ptr, .@"align" = null, .@"comptime" = false } };
+        \\}
+        \\const Config = struct { items: []const Row, T: type };
+        \\const config: Config = .{ .T = u8, .items = &.{ make(bool, .{ .x = false }), make(bool, .{}), make([]const u8, .{ .x = "a*" }) } };
+        \\noinline fn read(p: *const anyopaque) u8 {
+        \\    return @as(*const []const u8, @ptrCast(@alignCast(p))).*[1];
+        \\}
+        \\fn pick(comptime cfg: Config) u8 {
+        \\    if (cfg.items[0].attrs.default_value_ptr == null or cfg.items[1].attrs.default_value_ptr != null) return 5;
+        \\    return read(cfg.items[2].attrs.default_value_ptr.?);
+        \\}
+        \\export fn start() u8 { return pick(config); }
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { default_value_ptr: ?*const anyopaque = null, @"comptime": bool = false, @"align": ?usize = null }; };
+        \\};
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a reflected scalar default crosses a runtime pointer parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
