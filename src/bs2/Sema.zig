@@ -19719,7 +19719,8 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
             try s.visit(walk.reached.items);
             var child = try s.constantRowContext(owner);
             defer s.resumeOutput(&child);
-            return try child.recordSlice(row, operand, 0);
+            const slice = try child.recordSlice(row, operand, 0);
+            return slice;
         }
         const refs = try aggregate.referenceOperands(&p.zir, initializer) orelse return null;
         if (try pointer.decode(&p.zir, ptr.elem)) |inner| {
@@ -19829,7 +19830,8 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
                 try s.visit(walk.reached.items);
                 var child = try s.constantRowContext(owner);
                 defer s.resumeOutput(&child);
-                return try child.typeRecord(&row_type.file.program, row_type.index, literal.fields, 0);
+                const value = try child.typeRecord(&row_type.file.program, row_type.index, literal.fields, 0);
+                return value;
             }
         };
     }
@@ -24449,7 +24451,8 @@ pub const NamedParams = struct {
         if (ty != .parameter or sig.instance[ty.parameter] != .inline_local) return null;
         const binding = params.inline_locals[ty.parameter].*;
         if (binding != .reflected_pointer or binding.reflected_pointer.size != .slice) return null;
-        return try params.sema.reflectedSliceType(binding.reflected_pointer);
+        const slice = try params.sema.reflectedSliceType(binding.reflected_pointer);
+        return slice;
     }
 
     pub fn callbackArray(params: *NamedParams, sig: *const Program.Signature, ty: Program.generic.Type) !?Program.Parameter {

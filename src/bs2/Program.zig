@@ -3428,7 +3428,7 @@ pub const Element = union(enum) {
         return std.meta.eql(a, b);
     }
 
-    const PackedElement = struct {
+    pub const PackedElement = struct {
         decl: StructFields.Declaration,
         layout: Layout,
         factory: ?*const Factory = null,
