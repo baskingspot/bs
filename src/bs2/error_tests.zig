@@ -1716,6 +1716,279 @@ test "an if arm cannot widen a union's error set or payload" {
     }
 }
 
+test "a catch switch joins the locals its prongs write" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Set = error{ Mid, Zed, Low };
+        \\fn flag(n: u32) Set!bool {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\    if (n == 3) return error.Low;
+        \\    return n == 0;
+        \\}
+        \\fn invert(x: bool) bool {
+        \\    return !x;
+        \\}
+        \\fn condition(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    if (flag(n) catch |e| switch (e) {
+        \\        error.Mid => blk: {
+        \\            k += 4;
+        \\            break :blk true;
+        \\        },
+        \\        error.Zed => return k + 70,
+        \\        else => blk: {
+        \\            k += 2;
+        \\            break :blk k == 1;
+        \\        },
+        \\    }) k *= 10;
+        \\    return k;
+        \\}
+        \\fn argument(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    const x = invert(flag(n) catch |e| switch (e) {
+        \\        error.Mid => false,
+        \\        error.Zed, error.Low => blk: {
+        \\            k = k * 3 + n;
+        \\            break :blk k > 5;
+        \\        },
+        \\    });
+        \\    return k * 10 + @intFromBool(x);
+        \\}
+        \\fn loop(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    var i: u32 = 0;
+        \\    while (flag(n + i) catch |e| switch (e) {
+        \\        error.Mid => blk: {
+        \\            k += 4;
+        \\            break :blk k < 9;
+        \\        },
+        \\        else => |x| blk: {
+        \\            k += 2;
+        \\            break :blk x == error.Zed;
+        \\        },
+        \\    }) : (i += 1) {
+        \\        if (k == 7) break;
+        \\        k += 1;
+        \\    }
+        \\    return i * 100 + k;
+        \\}
+        \\export fn conditionOk() u32 {
+        \\    return condition(0);
+        \\}
+        \\export fn conditionTrue() u32 {
+        \\    return condition(1);
+        \\}
+        \\export fn conditionReturns() u32 {
+        \\    return condition(2);
+        \\}
+        \\export fn conditionFalse() u32 {
+        \\    return condition(3);
+        \\}
+        \\export fn argumentOk() u32 {
+        \\    return argument(0);
+        \\}
+        \\export fn argumentPlain() u32 {
+        \\    return argument(1);
+        \\}
+        \\export fn argumentWrites() u32 {
+        \\    return argument(3);
+        \\}
+        \\export fn loopFails() u32 {
+        \\    return loop(0);
+        \\}
+        \\export fn loopFailsLate() u32 {
+        \\    return loop(2);
+        \\}
+        \\export fn loopFailsFirst() u32 {
+        \\    return loop(3);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "conditionOk", 10);
+    try tests.checkSource(&s, source, "conditionTrue", 50);
+    try tests.checkSource(&s, source, "conditionReturns", 71);
+    try tests.checkSource(&s, source, "conditionFalse", 3);
+    try tests.checkSource(&s, source, "argumentOk", 10);
+    try tests.checkSource(&s, source, "argumentPlain", 11);
+    try tests.checkSource(&s, source, "argumentWrites", 60);
+    try tests.checkSource(&s, source, "loopFails", 312);
+    try tests.checkSource(&s, source, "loopFailsLate", 106);
+    try tests.checkSource(&s, source, "loopFailsFirst", 3);
+}
+
+test "a loop keeps what its failing test wrote" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn plain(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    var i: u32 = 0;
+        \\    while (blk: {
+        \\        k += 2;
+        \\        break :blk k < n;
+        \\    }) i += 1;
+        \\    return i * 100 + k;
+        \\}
+        \\fn broken(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    var i: u32 = 0;
+        \\    while (i < 9 and blk: {
+        \\        k += 2;
+        \\        break :blk k < n;
+        \\    }) {
+        \\        i += 1;
+        \\        if (i == 3) break;
+        \\    }
+        \\    return i * 100 + k;
+        \\}
+        \\fn nested(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    for (0..3) |i| {
+        \\        while (switch (k % 4) {
+        \\            1 => blk: {
+        \\                k += n;
+        \\                break :blk true;
+        \\            },
+        \\            2 => k < 9,
+        \\            else => blk: {
+        \\                k += 1;
+        \\                break :blk false;
+        \\            },
+        \\        }) k += 1;
+        \\        k += @intCast(i);
+        \\    }
+        \\    return k;
+        \\}
+        \\fn labels(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    var i: u32 = 0;
+        \\    for (0..5) |q| {
+        \\        const hit = q < 4 and blk: {
+        \\            k += 1;
+        \\            break :blk q == n;
+        \\        };
+        \\        if (hit) i = k;
+        \\    }
+        \\    return i * 100 + k;
+        \\}
+        \\fn read(n: u32) error{Bad}!bool {
+        \\    return if (n == 2) error.Bad else n < 5;
+        \\}
+        \\fn chosen(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    var i: u32 = 0;
+        \\    while (if (i + n == 3) blk: {
+        \\        k += 4;
+        \\        break :blk n != 3;
+        \\    } else i < 2) i += 1;
+        \\    return i * 100 + k;
+        \\}
+        \\fn caught(n: u32) u32 {
+        \\    var k: u32 = 1;
+        \\    var i: u32 = 0;
+        \\    while (read(n + i) catch blk: {
+        \\        k += 4;
+        \\        break :blk n == 1;
+        \\    }) i += 1;
+        \\    return i * 100 + k;
+        \\}
+        \\fn first(n: u32) u32 {
+        \\    var last: u32 = undefined;
+        \\    var i: u32 = 0;
+        \\    while (blk: {
+        \\        last = i * 3;
+        \\        break :blk last < n;
+        \\    }) i += 1;
+        \\    return i * 100 + last;
+        \\}
+        \\export fn chosenFails() u32 {
+        \\    return chosen(3);
+        \\}
+        \\export fn chosenWrites() u32 {
+        \\    return chosen(1);
+        \\}
+        \\export fn caughtFails() u32 {
+        \\    return caught(2);
+        \\}
+        \\export fn caughtWrites() u32 {
+        \\    return caught(1);
+        \\}
+        \\export fn firstWrites() u32 {
+        \\    return first(7);
+        \\}
+        \\export fn plainFails() u32 {
+        \\    return plain(8);
+        \\}
+        \\export fn plainFailsFirst() u32 {
+        \\    return plain(2);
+        \\}
+        \\export fn brokenFails() u32 {
+        \\    return broken(6);
+        \\}
+        \\export fn brokenBreaks() u32 {
+        \\    return broken(50);
+        \\}
+        \\export fn nestedTwo() u32 {
+        \\    return nested(2);
+        \\}
+        \\export fn nestedFive() u32 {
+        \\    return nested(5);
+        \\}
+        \\export fn labelsHit() u32 {
+        \\    return labels(3);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "chosenFails", 5);
+    try tests.checkSource(&s, source, "chosenWrites", 305);
+    try tests.checkSource(&s, source, "caughtFails", 5);
+    try tests.checkSource(&s, source, "caughtWrites", 405);
+    try tests.checkSource(&s, source, "firstWrites", 309);
+    try tests.checkSource(&s, source, "plainFails", 309);
+    try tests.checkSource(&s, source, "plainFailsFirst", 3);
+    try tests.checkSource(&s, source, "brokenFails", 207);
+    try tests.checkSource(&s, source, "brokenBreaks", 307);
+    try tests.checkSource(&s, source, "nestedTwo", 12);
+    try tests.checkSource(&s, source, "nestedFive", 12);
+    try tests.checkSource(&s, source, "labelsHit", 505);
+}
+
+test "handlers and loop tests that write locals still check each prong" {
+    const prefix =
+        \\const Set = error{ Mid, Zed };
+        \\fn flag(n: u32) Set!bool {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\    return n == 0;
+        \\}
+        \\fn number(n: u32) Set!u32 {
+        \\    return if (n == 1) error.Mid else n;
+        \\}
+        \\export fn start() u32 {
+        \\    var k: u32 = 1;
+        \\
+    ;
+    var valid = Session.init(gpa);
+    defer valid.deinit();
+    try tests.checkSource(&valid, prefix ++ "if (flag(k) catch |e| switch (e) { error.Mid => blk: { k += 1; break :blk true; }, error.Zed => true }) return k + 7; return k; }", "start", 9);
+    for ([_][]const u8{
+        "if (flag(k) catch |e| switch (e) { error.Mid => blk: { k += 1; break :blk 3; }, error.Zed => true }) return 9;",
+        "if (flag(k) catch |e| switch (e) { error.Mid => blk: { k += 1; break :blk true; } }) return 9;",
+        "if (flag(k) catch |e| switch (e) { error.Mid => blk: { k += 1; break :blk true; }, error.Mid => false, else => true }) return 9;",
+        "if (flag(k) catch |e| switch (e) { error.Low => blk: { k += 1; break :blk true; }, else => true }) return 9;",
+        "if (number(k) catch |e| switch (e) { error.Mid => blk: { k += 1; break :blk 4; }, error.Zed => 5 }) return 9;",
+        "while (blk: { k += 1; break :blk k; }) k += 1;",
+        "const c: u32 = 1; while (blk: { c += 1; break :blk k < 4; }) k += 1;",
+        "var w: u64 = 1; while (blk: { w += 1; k += w; break :blk k < 4; }) k += 1;",
+    }) |body| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        const source = try std.mem.concatWithSentinel(gpa, u8, &.{ prefix, body, " return k; }" }, 0);
+        defer gpa.free(source);
+        if (s.begin(source, "start")) |_| return error.TestExpectedError else |_| {}
+    }
+}
+
 test "a union compares its dynamic error with a named one" {
     var s = Session.init(gpa);
     defer s.deinit();

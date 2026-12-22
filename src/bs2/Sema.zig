@@ -14214,6 +14214,11 @@ fn fallbackInitializerStep(s: *Sema, w: *StatementList, ref: Inst.Ref, init_node
             try s.bindLocal(ref);
             return .next;
         };
+        // A loop exit supplies its value to the loop, not this label.
+        if (s.loop_continue) |loop| if (loop.targets.contains(try p.breakTarget(cond.no[cond.no.len - 1]))) {
+            try s.bindLocal(ref);
+            return .next;
+        };
         if (s.deferred.items.len != s.value_base) return unsupported;
         if (valueTarget(p, cond.yes) != @backingInt(block) or valueTarget(p, cond.no) != @backingInt(target)) return unsupported;
         // Both breaks reach the label. Keep the unwrap on the success
@@ -15024,7 +15029,8 @@ fn instancePointer(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?NominalType {
     const elem = try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type);
     const child = try TypeInstance.fromRef(s, elem) orelse return null;
     const alignment = if (ptr.flags.has_align) (try (LayoutQuery{ .sema = s, .file = s.file }).singlePointer(ref, depth)).?.alignment else null;
-    return try child.nominal(s, ptr.flags.is_mutable, alignment);
+    const instance = try child.nominal(s, ptr.flags.is_mutable, alignment);
+    return instance;
 }
 
 // An address that names a declaration alone fits all of its instances.
@@ -40673,15 +40679,7 @@ fn inferSwitch(s: *Sema, i: Inst.Index, ref: Inst.Ref, depth: u32, expected: ?Pr
         return s.unionExpression(i, operand, depth, .{ .scalar = expected });
     if (operand == .tagged_field) return s.taggedExpression(i, operand, depth, .{ .scalar = expected });
     const exit = s.labelExit(block);
-    const mode: switch_cases.Mode = mode: {
-        if (exit) |label| break :mode .{ .break_operand = label.target };
-        if (s.loop_continue) |loop| if (loop.targets.exit) |target| {
-            // A break without an operand is a transfer, not a peer.
-            if (switch_cases.exitArm(p.zir, block, target)) |body| if (try p.result(body) != .void_value)
-                break :mode .{ .break_operand = target };
-        };
-        break :mode if (expected == null) .inferred else .initializer;
-    };
+    const mode: switch_cases.Mode = if (exit) |label| .{ .break_operand = label.target } else if (expected == null) .inferred else .initializer;
     const key, var sw = try s.typedSwitch(i, depth, mode, operand);
     if (exit) |label| {
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
@@ -81609,7 +81607,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         }
         break :blk addr.variable;
     } else store.lhs;
-    const current = s.variables.getPtr(lhs) orelse {
+    var current = s.variables.getPtr(lhs) orelse {
         const p = &s.file.program;
         if (s.localProjection(lhs)) |field| if (field.obj == .union_value) {
             const u = field.obj.union_value;
@@ -81797,8 +81795,12 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
     const scalar = current.enum_type == null and current.error_type == null;
     const names_before = if (current.error_type) |slot| slot.codes else ErrorNames.empty;
     if (current.error_type) |slot| slot.frozen = slot.codes.dynamic and slot.codes.identity_slot != null and slot.carriedRead(s, lhs);
-    const updated = if (conditional == null and (scalar or store.rhs == .undef) and current.packed_type == null)
-        try s.initialScalar(current.ty, store.rhs) orelse {
+    // A switch or a loop on the right can grow the table that holds the
+    // target, so look the target up again after each evaluation.
+    const target = current.*;
+    const updated = if (conditional == null and (scalar or store.rhs == .undef) and target.packed_type == null)
+        try s.initialScalar(target.ty, store.rhs) orelse {
+            current = s.variables.getPtr(lhs).?;
             if (current.comptime_depth) |depth| if (depth != s.runtime_depth) return error.UnsupportedBody;
             // Only carried definitions have a back edge pointing into ref.
             // A local declared inside the loop dies before the next header.
@@ -81816,7 +81818,8 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             return current.syncReturnStorage(s);
         }
     else
-        try current.operand(s, store.rhs);
+        try target.operand(s, store.rhs);
+    current = s.variables.getPtr(lhs).?;
     // A runtime branch cannot conditionally change a comptime binding.
     if (current.comptime_depth) |depth| {
         if (conditional != null or depth != s.runtime_depth or s.values.items[updated].kind != .constant) return error.UnsupportedBody;
@@ -81826,12 +81829,13 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         try s.beginElse(cond.split);
         // Both arms read the incoming definition. Publish only the join.
         const other = if (cond.fallback) |rhs|
-            try current.operand(s, rhs)
+            try target.operand(s, rhs)
         else if (current.uninitialized_slot != null and current.ref != null)
             (try s.localWord(try s.loadVariable(lhs)))[1]
         else
             current.ref orelse current.skippedValue(s, cond.split) orelse return error.UnsupportedBody;
         const no = try s.endArm(other);
+        current = s.variables.getPtr(lhs).?;
         const selected = if (s.evaluation.depth != 0 and current.plainInteger()) try s.selectAssignment(cond.split, yes, no) else null;
         current.ref = selected orelse try s.merge(cond.split, yes, no, current.ty.storage());
     } else current.ref = updated;
@@ -82854,8 +82858,14 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
     if (call.ty == .error_scalar and !call.nominalPayload()) {
         var plan: StatementSwitch = .{ .node = handler, .key = key, .cases = sw, .failure = original, .payload = call };
         const joined = try s.arena.dupe(switch_cases.Case, sw.cases);
-        joined[0].arm = .init(success.body, payload, null);
+        joined[0].arm = .init(success.body, s.armOperand(payload), null);
         plan.cases.cases = joined;
+        // An argument casts every prong to the parameter's type, which the
+        // call checks again. The join needs the operands under those casts.
+        for (joined[1..]) |*case| {
+            if (case.arm.value_block == null) case.arm.result = s.armOperand(case.arm.result);
+        }
+        if (sw.fallback.value_block == null) plan.cases.fallback.result = s.armOperand(sw.fallback.result);
         if (try s.switchBlocks(block, plan, depth, null)) |value| {
             try s.bindConst(ref, value);
             return false;
@@ -83257,6 +83267,8 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         const aggregate_label = if (use == .statement) try s.aggregateSwitchExit(sw) else null;
         const labeled_binding = use == .binding and s.catch_label != null and blk: {
             const target = s.catch_label.?.target;
+            // A loop inside the label carries a void exit through its header.
+            if (s.loop_continue) |loop| if (loop.targets.contains(target)) break :blk false;
             if (use.binding) |tail| break :blk tail.scope.target == target;
             // A mutable initializer has no statement tail. Its handler can
             // still leave the enclosing label across an inner value block.
@@ -86512,7 +86524,6 @@ const LoopHeader = struct {
     parent: ?*const LoopHeader,
     header: ir.Ref,
     targets: switch_cases.Loop,
-    mixed_label: ?Inst.Index,
     value: ?*LoopValue,
     field: ?*ForField,
     flow: iteration.Flow,
@@ -86548,7 +86559,7 @@ const LoopHeader = struct {
     fn find(start: *const LoopHeader, target: Inst.Index) ?*const LoopHeader {
         var current: ?*const LoopHeader = start;
         while (current) |loop| : (current = loop.parent) {
-            if (loop.targets.step == target or loop.targets.exit == target) return loop;
+            if (loop.targets.step == target or loop.targets.exit == target or loop.targets.label == target) return loop;
         }
         return null;
     }
@@ -86828,6 +86839,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     // variable table. Only definitions live on entry cross this header.
     const outer = s.variables.count();
     try s.variables.ensureUnusedCapacity(s.arena, writes.locals);
+    const table = s.variables.values().ptr;
     defer s.variables.shrinkRetainingCapacity(outer);
     for (writes.scalars.slice()) |key| {
         if (len == carried.len) {
@@ -86988,8 +87000,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     // On exhaustion the last test has run, but its body has not.
     var tested_refs: [ir.max_loop_values]ir.Ref = undefined;
     const tested = if (writes.condition) tested_refs[0..len] else null;
-    if (tested) |refs| for (carried[0..len], refs) |current, *ref| {
+    if (tested) |refs| for (carried[0..len], refs, end..) |current, *ref, param| {
         ref.* = current.*;
+        // The joins of an early return don't cover writes in its condition.
+        if (poll_failure != null and has_break and ref.* != param) return error.UnsupportedBody;
     };
     // The header already owns loop parameters and any condition effects.
     // Keep its guard, but never analyze the body or step of a dead loop.
@@ -87040,7 +87054,6 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const current_loop: LoopHeader = .{
         .parent = enclosing,
         .header = header,
-        .mixed_label = if (mixed) outer_label else null,
         .base = base,
         .keys = writes.scalars.slice(),
         .outputs = outputs,
@@ -87049,6 +87062,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         .step = parts[1],
         .targets = .{
             .step = updates.continue_block,
+            .label = if (mixed) outer_label else null,
             .exit = if (writes.local_break) updates.block else if (writes.outer_break) outer_block orelse outer_label else null,
             .parent = if (enclosing) |loop| &loop.targets else null,
         },
@@ -87571,6 +87585,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         for (writes.cursors.slice()) |other| s.cursorAt(other).?.local_storage = true;
         break;
     }
+    // A table that grew left the carried references pointing at old values.
+    if (writes.scalars.len != 0 and s.variables.values().ptr != table) return error.UnsupportedBody;
     try s.closeLoop(carried[0..len], tested, end, header, edge.runtime, back);
     s.trace_targets = outer_trace;
     s.trace_scope = outer_scope;
@@ -90151,14 +90167,13 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
         }
     };
     // The first arm leaving the conditional can supply an enclosing loop's
-    // value, or transfer past the innermost loop.
+    // value, or leave or continue any enclosing loop.
     const arm_exit = if (s.loop_continue) |loop| exit: {
         for ([_]Inst.Index{ then_last, last }) |end| {
             if (p.tag(end) != .@"break") break;
             const target = try p.breakTarget(end);
             if (target == block) continue;
-            const owner = loop.find(target) orelse break;
-            if (owner != loop or (owner.value != null and target == owner.targets.exit)) break :exit target;
+            if (loop.targets.contains(target)) break :exit target;
             break;
         }
         break :exit loop.targets.exit;
@@ -90229,7 +90244,7 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
             const end = taken[taken.len - 1];
             const sibling = other[other.len - 1];
             // A loop carrying the label's exit must stop before the label joins.
-            const loop_exit = s.loop_continue != null and s.loop_continue.?.targets.exit == l.target;
+            const loop_exit = s.loop_continue != null and s.loop_continue.?.targets.contains(l.target);
             if (!loop_exit and p.tag(end) == .@"break" and try p.breakTarget(end) == l.target and p.tag(sibling) == .@"break" and try p.breakTarget(sibling) == block) {
                 try l.breakArm(s, edge.runtime, first, taken, ty, depth);
                 const live = second orelse return false;
@@ -90714,9 +90729,9 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         if (label.target == block and label.record_exit != null)
             return s.lowerStatements(inner[0 .. inner.len - 1], body, result orelse return error.UnsupportedBody, depth + 1);
     };
-    const leaves_label = s.loop_continue != null and dest != null and dest == s.loop_continue.?.mixed_label;
-    const destination = if (leaves_label) s.loop_continue else if (s.loop_continue != null and p.tag(last) == .@"break") s.loop_continue.?.find(try p.breakTarget(last)) else null;
+    const destination = if (s.loop_continue != null and p.tag(last) == .@"break") s.loop_continue.?.find(try p.breakTarget(last)) else null;
     const exits = terminal == .@"break" and destination != null;
+    const leaves_label = exits and dest != null and dest == destination.?.targets.label;
     const skips = terminal == .@"break" and s.loop_continue != null and s.loop_continue.?.field != null and s.catch_label != null and
         p.tag(last) == .@"break" and try p.breakTarget(last) == s.catch_label.?.target;
     if (exits or skips or terminal == .@"continue") {
@@ -92888,11 +92903,15 @@ fn unionCases(s: *Sema, i: Inst.Index, arms: []const switch_cases.UnionArm, mode
             };
             // In `break :out switch (...)`, a prong breaking directly to
             // `out` supplies the same peer. Its calls still belong to that edge.
-            if (s.value_block) |label| if (sel.body.len != 0 and p.tag(label) == .block) {
+            if (s.value_block) |label| if (sel.body.len != 0 and p.tag(label) == .block) transfer: {
                 const last = sel.body[sel.body.len - 1];
                 if (p.tag(last) == .@"break" and try p.breakTarget(last) == label) {
                     const body = p.blockBody(label);
-                    if (body.len == 0 or valueTarget(p, body) != @backingInt(label) or try p.result(body) != i.toRef()) return error.UnsupportedExpression;
+                    if (body.len == 0 or valueTarget(p, body) != @backingInt(label) or try p.result(body) != i.toRef()) {
+                        // A loop inside the block carries this exit instead.
+                        if (targets != null and targets.?.contains(label)) break :transfer;
+                        return error.UnsupportedExpression;
+                    }
                     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
                     const expr = try switch_cases.statement(sel.index, p.tree, node);
                     var buf: [2]Ast.Node.Index = undefined;
@@ -98956,7 +98975,10 @@ fn optionalAggregateType(s: *Sema, child: Inst.Ref) !?Local {
     if (try s.contextRecordType(child) orelse try s.tryImportRecord(child)) |r| return .{ .optional_record_type = r };
     if (child.toIndex()) |idx| if (s.file.program.callBodies(idx) != null) {
         try s.bindLocal(child);
-        if (s.locals.get(child)) |local| if (local == .factory) return try s.optionalInstance(local);
+        if (s.locals.get(child)) |local| if (local == .factory) {
+            const instance = try s.optionalInstance(local);
+            return instance;
+        };
     };
     if (child.toIndex()) |idx| if (s.file.program.tag(idx) == .array_type) return .{ .optional_array_type = child };
     return null;
@@ -127210,6 +127232,8 @@ fn taggedExpression(s: *Sema, owner: Inst.Index, operand: Local, depth: u32, con
 // A break to the surrounding statement skips the initializer and its tail.
 fn labelExit(s: *Sema, block: frontend.Zir.UnwrappedSwitchBlock) ?*CatchLabel {
     const label = s.catch_label orelse return null;
+    // A loop inside the label carries the exit through its header instead.
+    if (label.loop != s.loop_continue) return null;
     return if (switch_cases.exitArm(s.file.program.zir, block, label.target) != null) label else null;
 }
 
@@ -127282,7 +127306,7 @@ fn switchGuard(s: *Sema, split: ir.Ref, exit: Inst.Index) !void {
             v.ref = try v.arm(s, p.data(exit).@"break".operand);
         } else try s.voidBreakOperand(exit);
         try s.leaveScope(loop.base);
-        try s.repeatFromArm(loop, if (dest == loop.targets.step) .advance else .exit, s.body_result orelse return error.UnsupportedBody);
+        try s.repeatFromArm(loop, if (dest == loop.targets.label) .leave_label else if (dest == loop.targets.step) .advance else .exit, s.body_result orelse return error.UnsupportedBody);
     }
     try s.beginElse(split);
 }
@@ -128319,6 +128343,19 @@ fn valueExit(s: *Sema, block: Inst.Index, node: Ast.Node.Index, edge: Edge, body
     try s.afterGuard(edge.runtime);
 }
 
+// The break in `orelse break` can leave past the value block. Its edge then
+// supplies no peer, so only the statement path can follow it.
+fn fallbackLeaves(s: *const Sema, owner: Inst.Index, body: []const Inst.Index) !bool {
+    const p = &s.file.program;
+    for (body) |inst| {
+        if (p.tag(inst) != .block) continue;
+        const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+        if (p.tree.nodeTag(node) != .@"orelse" or fallbackTag(p.tree, node) != .@"break") continue;
+        if (valueTarget(p, (try p.conditional(inst)).no) != @backingInt(owner)) return true;
+    }
+    return false;
+}
+
 fn breakGuards(tree: Ast, stmts: []const Ast.Node.Index) ?[]const Ast.Node.Index {
     if (stmts.len < 2 or tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return null;
     var guards = stmts[0 .. stmts.len - 1];
@@ -129114,7 +129151,7 @@ fn blockConditional(s: *Sema, i: Inst.Index, all: []const Ast.Node.Index, depth:
             }
         };
     };
-    if (!loop_guard) if (breakGuards(p.tree, stmts)) |guards| {
+    if (!loop_guard) if (breakGuards(p.tree, stmts)) |guards| if (!try s.fallbackLeaves(i, body)) {
         // An address-backed local needs the stores in the block, not
         // just the result operand consumed by expression lowering.
         if (s.body_result != null and arg_type == null and slice == null) for (body) |inst| {

@@ -160,9 +160,10 @@ fn memorySlot(input: *const Input, dest: Inst.Ref, bindings: anytype) !bool {
     return false;
 }
 
-// Only a braced block, alone or in a switch prong, can store from a
-// condition. A prong can also return, or leave or continue the loop being
-// summarized. Other breaks supply the condition's value.
+// Only a braced block can store from a condition: alone, in a switch prong,
+// in an arm of an `if` or as the fallback of a catch or an orelse. A prong
+// can also return, or leave or continue the loop being summarized. Other
+// breaks supply the condition's value.
 fn walkCondition(w: *LoopWrites, input: *const Input, updates: Body, body: []const Inst.Index, bindings: anytype, depth: u32) anyerror!struct { stores: bool, breaks: bool } {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = input.program;
@@ -175,9 +176,7 @@ fn walkCondition(w: *LoopWrites, input: *const Input, updates: Body, body: []con
             stores = stores or nested.stores;
             breaks = breaks or nested.breaks;
         },
-        .block, .switch_block, .switch_block_ref, .switch_block_err_union => |tag| {
-            var buf: [2]Ast.Node.Index = undefined;
-            if (tag == .block and p.tree.blockStatements(&buf, p.data(inst).pl_node.src_node.toAbsolute(input.baseline)) == null) continue;
+        .block, .switch_block, .switch_block_ref, .switch_block_err_union => {
             var inner = updates;
             inner.ends_break = false;
             inner.parts = .{ &.{inst}, &.{} };
@@ -192,6 +191,7 @@ fn walkCondition(w: *LoopWrites, input: *const Input, updates: Body, body: []con
                 try w.record(key, if (discarded) .discarded else .scalar);
             }
             for (writes.scratch.slice()) |key| try w.record(key, .scratch);
+            for (writes.nested_scratch.slice()) |key| try w.nested_scratch.add(key);
             for (writes.cursors.slice()) |key| try w.record(key, .cursor);
             if (writes.scalars.len + writes.scratch.len != 0) stores = true;
         },
@@ -363,6 +363,9 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             w.has_return = w.has_return or prior_return;
         },
         .block => {
+            // A label or a catch can join its value and its error status in
+            // the variable table too.
+            w.locals += 2;
             if (bindings.returnGuard(inst.toRef()) != null) w.has_return = true;
             const node = p.data(inst).pl_node.src_node.toAbsolute(input.baseline);
             var buf: [2]Ast.Node.Index = undefined;
@@ -385,17 +388,16 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 arms.enclosing_block = inst;
                 arms.parts = .{ p.blockBody(inst), &.{} };
             } else if (iteration.fallbackTag(p.tree, node) == .@"break") {
-                if (updates.enclosing_block != null or input.outer_block != null) {
-                    const fallback = (try p.conditional(inst)).no;
-                    const exit = fallback[fallback.len - 1];
-                    if (p.tag(exit) == .@"break") {
-                        const target = try p.breakTarget(exit);
-                        if (target == updates.enclosing_block) continue;
-                        if (target == input.outer_block) {
-                            w.outer_break = true;
-                            continue;
-                        }
+                const fallback = (try p.conditional(inst)).no;
+                const exit = fallback[fallback.len - 1];
+                if (p.tag(exit) == .@"break") {
+                    const target = try p.breakTarget(exit);
+                    if (target == updates.enclosing_block) continue;
+                    if (target == input.outer_block) {
+                        w.outer_break = true;
+                        continue;
                     }
+                    if (target == updates.root) w.local_break = true;
                 }
                 has_break = true;
                 continue;

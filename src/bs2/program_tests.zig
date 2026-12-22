@@ -912,7 +912,7 @@ test "each accepted union pointer shape checks its type and payload" {
 }
 
 fn expectRun(comptime source: [:0]const u8, expected: ?anyerror) !void {
-    errdefer std.debug.print("{s}\n", .{source});
+    errdefer print("{s}\n", .{source});
     const result = check.run(std.testing.allocator, .{ .files = &.{.{ .path = "root.zig", .bytes = source }}, .expected = 42 }, .propagate);
     if (expected) |err| try std.testing.expectError(err, result) else try std.testing.expectEqual(null, try result);
 }
@@ -942,6 +942,147 @@ test "generated conditions carry writes through a prong that leaves the loop" {
     try regression(.leaving, 33);
     try regression(.leaving, 34);
     try regression(.leaving, 127);
+}
+
+test "generated conditions leave with a loop's value or past its enclosing block" {
+    try regression(.yielding, 0);
+    try regression(.yielding, 6);
+    try regression(.yielding, 11);
+    try regression(.yielding, 12);
+    try regression(.yielding, 37);
+    try regression(.yielding, 127);
+}
+
+test "a prong's break supplies the loop's value, not the condition's" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const Step = enum { idle, check, stop };
+        \\fn run(steps: []const Step) u8 {
+        \\    var total: u8 = 0;
+        \\    var hits: u8 = 0;
+        \\    const high = for (steps) |step| {
+        \\        if (switch (step) {
+        \\            .idle => false,
+        \\            .check => total > 2,
+        \\            .stop => break total > 9,
+        \\        }) hits += 1;
+        \\        total += 3;
+        \\    } else true;
+        \\    return total * 4 + hits * 2 + @intFromBool(high);
+        \\}
+        \\pub fn main() u8 {
+        \\    return run(&.{ .check, .idle, .check, .stop, .check }) + run(&.{ .stop, .check }) * 3 + run(&.{ .check, .check }) * 5;
+        \\}
+    }}, 173);
+}
+
+test "an error recovery in a condition breaks with the loop's value" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn even(n: usize) error{ Odd, Last }!bool {
+        \\    if (n % 2 == 1) return error.Odd;
+        \\    if (n == 4) return error.Last;
+        \\    return true;
+        \\}
+        \\fn run(from: usize, to: usize) u8 {
+        \\    var sum: u8 = 0;
+        \\    var hits: u8 = 0;
+        \\    const last: u8 = for (from..to) |i| {
+        \\        if (i > 0 and (even(i) catch |err| switch (err) {
+        \\            error.Odd => arm: {
+        \\                sum += 4;
+        \\                break :arm sum > 4;
+        \\            },
+        \\            error.Last => break sum + 50,
+        \\        })) hits += 1;
+        \\        sum += 1;
+        \\    } else 7;
+        \\    return last * 2 + sum + hits;
+        \\}
+        \\pub fn main() u8 {
+        \\    return run(0, 6) ^ run(1, 3) ^ run(3, 9);
+        \\}
+    }}, 237);
+}
+
+test "a condition leaves the block around a loop that also breaks" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn find(n: usize) ?u8 {
+        \\    return if (n == 4) null else @intCast(n);
+        \\}
+        \\fn run(from: usize, last: u8) u8 {
+        \\    var sum: u8 = 0;
+        \\    out: {
+        \\        for (from..7) |i| {
+        \\            const big = look: {
+        \\                const n = find(i) orelse {
+        \\                    sum += 40;
+        \\                    break :out;
+        \\                };
+        \\                if (n == last) break :look true;
+        \\                sum += n;
+        \\                break :look sum > 5;
+        \\            };
+        \\            if (big) break;
+        \\            sum += 1;
+        \\        }
+        \\        sum += 100;
+        \\    }
+        \\    return sum;
+        \\}
+        \\pub fn main() u8 {
+        \\    return run(0, 9) ^ (run(3, 9) *% 3) ^ (run(1, 2) *% 5) ^ (run(4, 0) *% 7);
+        \\}
+    }}, 15);
+}
+
+test "an orelse in a value block leaves or continues an outer loop" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn find(n: usize) ?u8 {
+        \\    return if (n == 5) null else @intCast(n);
+        \\}
+        \\pub fn main() u8 {
+        \\    var sum: u8 = 0;
+        \\    var hits: u8 = 0;
+        \\    rounds: for (0..3) |round| {
+        \\        for (round..6) |i| {
+        \\            if (i > 0 and look: {
+        \\                sum += 3;
+        \\                const n = find(i) orelse break :rounds;
+        \\                break :look n > 1;
+        \\            }) hits += 1;
+        \\            const odd = look: {
+        \\                const n = find(i + 1) orelse continue;
+        \\                break :look n % 2 == 1;
+        \\            };
+        \\            if (odd) sum += 5;
+        \\        }
+        \\        sum += 20;
+        \\    }
+        \\    return sum * 2 + hits;
+        \\}
+    }}, 53);
+}
+
+test "an optional if in a value block continues its loop" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn find(n: usize) ?u8 {
+        \\    return if (n == 2) null else @intCast(n);
+        \\}
+        \\pub fn main() u8 {
+        \\    var sum: u8 = 0;
+        \\    var hits: u8 = 0;
+        \\    for (0..5) |i| {
+        \\        if (look: {
+        \\            sum += 3;
+        \\            if (find(i)) |n| {
+        \\                sum += n;
+        \\            } else continue;
+        \\            break :look sum % 2 == 0;
+        \\        }) hits += 1;
+        \\        sum += 10;
+        \\    }
+        \\    return sum * 2 + hits;
+        \\}
+    }}, 127);
 }
 
 test "an error recovery in a condition can leave an outer loop after a write" {

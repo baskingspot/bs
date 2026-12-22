@@ -21416,7 +21416,7 @@ test "equality rejects a wrapped type whose captures it lost" {
     inline for (.{ "enum(T) { x, y }", "opaque { const k = T; }" }) |decl| inline for (.{ "*U", "?*U" }) |wrapped| {
         var s = Session.init(gpa);
         defer s.deinit();
-        try std.testing.expectError(error.UnsupportedExpression, s.compile("fn read(comptime Outer: type, comptime T: type, comptime Next: type) u8 {\n    const U = " ++ decl ++ ";\n" ++
+        try testing.expectError(error.UnsupportedExpression, s.compile("fn read(comptime Outer: type, comptime T: type, comptime Next: type) u8 {\n    const U = " ++ decl ++ ";\n" ++
             "    if (Outer == void) return read(" ++ wrapped ++ ", Next, Next);\n    return if (Outer == " ++ wrapped ++ ") 1 else 2;\n}\n" ++
             "export fn start() u8 { return read(void, u8, u16); }", "start"));
     };

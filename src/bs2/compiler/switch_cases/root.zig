@@ -334,7 +334,7 @@ pub const Selection = struct {
             const exit = sel.body[sel.body.len - 1];
             if (zir.instructions.items(.tag)[@backingInt(exit)] == .@"break") {
                 const br = zir.instructions.items(.data)[@backingInt(exit)].@"break";
-                if (targets.accepts(zir.extraData(Inst.Break, br.payload_index).data.block_inst, br.operand)) {
+                if (targets.contains(zir.extraData(Inst.Break, br.payload_index).data.block_inst)) {
                     var arm: Arm = .init(sel.body, exit.toRef(), sel.index);
                     arm.terminal_statements = directExit(zir, sel.body, .@"break") == null;
                     return arm;
@@ -732,13 +732,18 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
 pub const Loop = struct {
     exit: ?Inst.Index,
     step: Inst.Index,
+    /// The enclosing void label, when the loop leaves both itself and it.
+    label: ?Inst.Index = null,
     parent: ?*const Loop = null,
 
     fn accepts(loop: Loop, dest: Inst.Index, operand: Inst.Ref) bool {
-        if (operand != .void_value) return false;
+        return operand == .void_value and loop.contains(dest);
+    }
+
+    pub fn contains(loop: Loop, dest: Inst.Index) bool {
         var current: ?*const Loop = &loop;
         while (current) |l| : (current = l.parent) {
-            if (dest == l.exit or dest == l.step) return true;
+            if (dest == l.exit or dest == l.step or dest == l.label) return true;
         }
         return false;
     }
@@ -1186,7 +1191,7 @@ const Reader = struct {
                 const dest = r.zir.extraData(Inst.Break, br.payload_index).data.block_inst;
                 return switch (r.mode) {
                     .catch_label => |label| dest == label,
-                    .catch_loop => |loop| loop.accepts(dest, br.operand),
+                    .catch_loop => |loop| loop.contains(dest),
                     .catch_record => |loop| if (loop) |l| l.accepts(dest, br.operand) else false,
                     else => false,
                 };
@@ -1197,6 +1202,15 @@ const Reader = struct {
 
     fn breaksToTarget(r: Reader, body: []const Inst.Index) bool {
         return r.exitsWith(body, null);
+    }
+
+    // A break past the switch supplies its operand to that destination. Only
+    // in `break :out switch (...)` does it join the switch's own peers.
+    fn transfers(r: Reader, body: []const Inst.Index) bool {
+        if (r.breaksToTarget(body)) return false;
+        const br = r.zir.instructions.items(.data)[@backingInt(body[body.len - 1])].@"break";
+        return br.operand == .void_value or r.mode != .break_operand or
+            r.zir.extraData(Inst.Break, br.payload_index).data.block_inst != r.mode.break_operand;
     }
 
     fn exitsWith(r: Reader, body: []const Inst.Index, operand: ?Inst.Ref) bool {
@@ -1525,7 +1539,7 @@ const Reader = struct {
             const exit = raw[raw.len - 1];
             const end = r.zir.instructions.get(@backingInt(exit));
             const returns = r.mode == .break_operand and (end.tag == .ret_node or end.tag == .ret_err_value);
-            if (returns or (end.tag == .@"break" and end.data.@"break".operand == .void_value and !r.breaksToTarget(raw))) {
+            if (returns or (end.tag == .@"break" and r.transfers(raw))) {
                 var terminal: Arm = .init(body, exit.toRef(), index);
                 terminal.terminal_statements = true;
                 return terminal;
@@ -1537,7 +1551,6 @@ const Reader = struct {
             // A loop transfer has no peer value. Sema checks the target
             // and executes the entire prong, including preceding stores.
             if (end.tag == .switch_continue or (end.tag == .@"break" and !r.breaksToTarget(raw))) {
-                if (end.tag == .@"break" and end.data.@"break".operand != .void_value) return error.UnsupportedExpression;
                 var terminal: Arm = .init(body, exit.toRef(), index);
                 terminal.terminal_statements = true;
                 return terminal;
@@ -1639,13 +1652,10 @@ const Reader = struct {
             }
             // Statements can precede a transfer to an enclosing loop. A bare
             // transfer has none to lower.
-            if (tag == .@"break" and !reader.breaksToTarget(body) and !r.breaksToTarget(body)) {
-                const br = r.zir.instructions.items(.data)[@backingInt(ret)].@"break";
-                if (br.operand == .void_value) {
-                    var exit: Arm = .init(body, ret.toRef(), index);
-                    exit.terminal_statements = directExit(r.zir, body, .@"break") == null;
-                    return exit;
-                }
+            if (tag == .@"break" and !reader.breaksToTarget(body) and r.transfers(body)) {
+                var exit: Arm = .init(body, ret.toRef(), index);
+                exit.terminal_statements = directExit(r.zir, body, .@"break") == null;
+                return exit;
             }
         }
         // A break past the value label leaves the initializer. Keep its
@@ -2380,8 +2390,13 @@ test "a break operand joins only the switch and its immediate destination" {
     const dest: Inst.Index = for (f.zir.instructions.items(.tag), 0..) |tag, i| {
         if (tag == .block) break @fromBackingInt(@intCast(i));
     } else return error.MissingBlock;
-    try testing.expectError(error.UnsupportedExpression, decodeCases(a, f.zir, f.index, 1, null, .expression));
-    try testing.expectError(error.UnsupportedExpression, decodeCases(a, f.zir, f.index, 1, null, .{ .break_operand = .main_struct_inst }));
+    // For any other destination the break is an exit, never the prong's value.
+    for ([_]Mode{ .expression, .initializer, .{ .break_operand = .main_struct_inst } }) |mode| {
+        const exits = try decodeCases(a, f.zir, f.index, 1, null, mode);
+        const end = f.zir.instructions.get(@backingInt(exits.fallback.result.toIndex().?));
+        try testing.expectEqual(.@"break", end.tag);
+        try testing.expectEqual(dest, f.zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst);
+    }
     const sw = try decodeCases(a, f.zir, f.index, 1, null, .{ .break_operand = dest });
     try testing.expectEqual(2, (try f.expectOp(sw.cases[0].arm.result, .int)).int);
     try testing.expectEqual(3, (try f.expectOp(sw.fallback.result, .int)).int);

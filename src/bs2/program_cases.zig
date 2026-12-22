@@ -130,6 +130,7 @@ pub const Family = enum {
     union_pointer,
     namespace_call,
     shaped,
+    yielding,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -244,6 +245,7 @@ pub const Family = enum {
             .union_pointer => UnionPointer,
             .namespace_call => NamespaceCall,
             .shaped => Shaped,
+            .yielding => Yielding,
         };
     }
 
@@ -4530,6 +4532,102 @@ const Shaped = packed struct(u7) {
         } else try w.print("    if (before != {s}) return 5;\n", .{name});
         try w.print("    if (read(before) != {d}) return 6;\n    return 42;\n}}\n", .{shape.first.expected});
         return single(a, &source, 42);
+    }
+};
+
+// A condition can leave its loop with the loop's value, or leave the block
+// around the loop. That edge skips the rest of the condition, and its operand
+// is never the condition's own result.
+const Yielding = packed struct(u7) {
+    exit: enum(u2) { loop_value, block_value, block, block_or_loop },
+    source: enum(u2) { payload, tag, recovery, fallback },
+    guarded: bool,
+    stores: bool,
+    /// Run at comptime. Zig rejects a store from a recovery's prong there, so
+    /// a recovery reads a saved error union at run time instead.
+    varied: bool,
+
+    const Op = union(enum) { skip, add: u8, stop };
+    const ops = [_]Op{ .{ .add = 2 }, .skip, .{ .add = 1 }, .stop, .{ .add = 4 } };
+
+    fn render(r: Yielding, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.source == .payload) "const Op = union(enum) { skip, add: u32, stop };\n" else "const Op = enum { skip, add, stop };\n");
+        switch (r.source) {
+            .payload, .tag => {},
+            .recovery => try w.writeAll("fn read(op: Op) error{ Add, Stop }!bool {\n    return switch (op) {\n        .skip => false,\n        .add => error.Add,\n        .stop => error.Stop,\n    };\n}\n"),
+            .fallback => try w.writeAll("fn find(op: Op, n: u32) ?u32 {\n    return switch (op) {\n        .skip => 0,\n        .add => n,\n        .stop => null,\n    };\n}\n"),
+        }
+        try w.writeAll("fn run(ops: []const Op) u32 {\n    var hits: u32 = 0;\n    var sum: u32 = 0;\n    ");
+        try w.writeAll(switch (r.exit) {
+            .loop_value => "const result: u32 = ",
+            .block_value => "const result: u32 = out: {\n    ",
+            .block, .block_or_loop => "out: {\n    ",
+        });
+        const saved = r.varied and r.source == .recovery;
+        const indexed = r.guarded or r.source != .payload or r.exit == .block_or_loop;
+        try w.print("for (ops{s}| {{\n{s}{s}        if ({s}(", .{
+            if (indexed) ", 0..) |op, i" else ") |op",
+            if (r.exit == .block_or_loop) "        if (ops.len == 3 and i == 2) break;\n" else "",
+            if (saved) "        const got = read(op);\n" else "",
+            if (r.guarded) "i > 0 and " else "",
+        });
+        const leave = try a.print("{{\n{s}                {s};\n            }}", .{
+            if (r.stores) "                sum += 5;\n" else "",
+            switch (r.exit) {
+                .loop_value => "break sum + 30",
+                .block_value => "break :out sum + 30",
+                .block, .block_or_loop => "break :out",
+            },
+        });
+        const add = "sum += n;\n                break :arm sum % 2 == 0;\n            }";
+        const index = "const n: u32 = @intCast(i);\n                ";
+        switch (r.source) {
+            .payload => try w.print("switch (op) {{\n            .skip => false,\n            .add => |n| arm: {{\n                {s},\n            .stop => {s},\n        }}", .{ add, leave }),
+            .tag => try w.print("switch (op) {{\n            .skip => false,\n            .add => arm: {{\n                {s}{s},\n            .stop => {s},\n        }}", .{ index, add, leave }),
+            .recovery => try w.print("{s} catch |err| switch (err) {{\n            error.Add => arm: {{\n                {s}{s},\n            error.Stop => {s},\n        }}", .{ if (saved) "got" else "read(op)", index, add, leave }),
+            .fallback => try w.print("arm: {{\n                const n = find(op, @intCast(i)) orelse {s};\n                {s}", .{ leave, add }),
+        }
+        try w.writeAll(")) hits += 1;\n        sum += 1;\n    }");
+        try w.writeAll(switch (r.exit) {
+            .loop_value => " else 40;\n    return sum * 2 + hits + result;\n",
+            .block_value => "\n    break :out 40;\n    };\n    return sum * 2 + hits + result;\n",
+            .block, .block_or_loop => "\n    hits += 9;\n    }\n    return sum * 2 + hits;\n",
+        });
+        const call = if (r.varied and !saved) "comptime run" else "run";
+        try w.print("}}\npub fn main() u8 {{\n    const whole = {s}(&.{{ ", .{call});
+        try r.list(w, &ops);
+        try w.print("}});\n    const part = {s}(&.{{ ", .{call});
+        try r.list(w, ops[0..3]);
+        try w.writeAll("});\n    return @truncate(whole * 3 + part);\n}\n");
+        return single(a, &source, @truncate(r.model(&ops) * 3 + r.model(ops[0..3])));
+    }
+
+    fn list(r: Yielding, w: *Io.Writer, items: []const Op) !void {
+        for (items) |op| if (r.source == .payload and op == .add) try w.print(".{{ .add = {d} }}, ", .{op.add}) else try w.print(".{t}, ", .{op});
+    }
+
+    fn model(r: Yielding, items: []const Op) u32 {
+        const yields = r.exit == .loop_value or r.exit == .block_value;
+        var hits: u32 = 0;
+        var sum: u32 = 0;
+        for (items, 0..) |op, i| {
+            if (r.exit == .block_or_loop and items.len == 3 and i == 2) break;
+            if (i > 0 or !r.guarded) switch (op) {
+                .skip => hits += @intFromBool(r.source == .fallback and sum % 2 == 0),
+                .add => |n| {
+                    sum += if (r.source == .payload) n else @as(u32, @intCast(i));
+                    hits += @intFromBool(sum % 2 == 0);
+                },
+                .stop => {
+                    if (r.stores) sum += 5;
+                    return sum * 2 + hits + if (yields) sum + 30 else 0;
+                },
+            };
+            sum += 1;
+        }
+        return sum * 2 + hits + @as(u32, if (yields) 40 else 9);
     }
 };
 
