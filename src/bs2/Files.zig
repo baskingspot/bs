@@ -671,14 +671,20 @@ pub const Decl = struct {
         var name: Io.Writer.Allocating = .init(arena);
         try name.writer.print(":reified:{d}:{s}:{d}:", .{ site.file.path.len, site.file.path, @backingInt(site.inst) });
         for (info.fields) |field| {
-            if (field.ty != .scalar or field.default != null) return error.UnsupportedSignature;
             try name.writer.print("{d}:{s}=", .{ field.name.len, field.name });
             if (field.alignment) |a| try name.writer.print("a{d}:", .{a.toByteUnits()});
-            if (field.ty.scalar == .tuple_enum) {
+            if (field.ty == .slice or field.ty == .optional_slice) {
+                const ptr = if (field.ty == .slice) field.ty.slice else field.ty.optional_slice;
+                if (ptr.size != .slice or ptr.attrs.is_volatile or ptr.attrs.allow_zero or ptr.sentinel != null) return error.UnsupportedSignature;
+                try name.writer.print("L{d}{d}:{d}:", .{ @intFromBool(field.ty == .optional_slice), @intFromBool(ptr.attrs.is_const), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0 });
+                try writeType(&name.writer, ptr.child);
+            } else if (field.ty != .scalar) return error.UnsupportedSignature else if (field.ty.scalar == .tuple_enum) {
                 const key = field.ty.scalar.tuple_enum.key;
                 if (key.capture != null or key.file.program.tag(key.index) != .extended or key.file.program.data(key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
                 try name.writer.print("E{d}:{s}:{d}", .{ key.file.path.len, key.file.path, @backingInt(key.index) });
             } else try writeType(&name.writer, field.ty.scalar);
+            if (field.default) |bits| try name.writer.print("={d}", .{bits});
+            if (field.bytes_default) |bytes| try name.writer.print("B{x}", .{bytes});
             try name.writer.writeByte(';');
         }
         return .{ .record = info.storage.record, .symbol = try name.toOwnedSlice() };

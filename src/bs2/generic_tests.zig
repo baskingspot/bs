@@ -28451,6 +28451,130 @@ test "an inferred file constant preserves metadata returned by a call" {
     }, "start", 42);
 }
 
+test "@Union retains specialized payload types and accepts a typed attribute splat" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\fn Box(comptime T: type) type { return struct { n: T }; }
+        \\fn Make(comptime T: type) type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = Box(T);
+        \\    types[1] = Box(u8);
+        \\    const E = @Enum(u1, .exhaustive, &.{"a", "b"}, &.{0, 1});
+        \\    const attrs: [2]std.lang.Type.Union.FieldAttributes = @splat(.{});
+        \\    return @Union(.auto, E, &.{"a", "b"}, &types, &attrs);
+        \\}
+        \\export fn start() u8 { const U = Make(u32); return if (@sizeOf(U) == 8 and @typeInfo(U).@"union".field_types[0] == Box(u32)) 42 else 1; }
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Union = struct { pub const FieldAttributes = struct { @"align": ?usize = null }; };
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "factory records can hold absent and present reified union fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { n: T }; }
+        \\fn Make(comptime T: type) type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = Box(T);
+        \\    types[1] = Box(u8);
+        \\    const E = @Enum(u1, .exhaustive, &.{"a", "b"}, &.{0, 1});
+        \\    const U = @Union(.auto, E, &.{"a", "b"}, &types, &.{.{}, .{}});
+        \\    return struct { x: ?U };
+        \\}
+        \\export fn start() u8 {
+        \\    const R = Make(u32);
+        \\    const empty: R = .{ .x = null };
+        \\    const full: R = .{ .x = .{ .b = .{ .n = 42 } } };
+        \\    if (empty.x != null or @sizeOf(R) != 12) return 1;
+        \\    return full.x.?.b.n;
+        \\}
+    , "start", 42);
+}
+
+test "@Enum reads the tag array written by a comptime loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Make(comptime n: usize) type {
+        \\    const Tag = @Int(.unsigned, n);
+        \\    comptime var values: [3]Tag = undefined;
+        \\    comptime for (0..values.len) |i| { values[i] = @intCast(3 - i); };
+        \\    return @Enum(Tag, .exhaustive, &.{"a", "b", "c"}, &values);
+        \\}
+        \\export fn start() u8 { const E = Make(2); return @as(u8, @intFromEnum(E.a)) * 14; }
+    , "start", 42);
+}
+
+test "an optional empty reified union adds no storage to a factory record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    const E = @Enum(noreturn, .exhaustive, &.{}, &.{});
+        \\    const U = @Union(.auto, E, &.{}, &.{}, &.{});
+        \\    return struct { n: T, x: ?U };
+        \\}
+        \\export fn start() u8 { return if (@sizeOf(Box(u8)) == 1 and @sizeOf(Box(u32)) == 4) 42 else 5; }
+    , "start", 42);
+}
+
+test "computed return width evaluates nested comptime rows without caller parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { T: type, n: u8 };
+        \\const Config = struct { T: type, rows: []const Row };
+        \\fn width(n: u8) u8 { return n + 1; }
+        \\fn Make(comptime c: Config) type {
+        \\    const bits = if (c.rows.len != 0) width(c.rows[0].n) else 0;
+        \\    const T = @Int(.unsigned, bits);
+        \\    return T;
+        \\}
+        \\fn read(comptime c: Config, n: u8) Make(c) { return n; }
+        \\const c0: Config = .{ .T = u8, .rows = &.{.{ .T = u8, .n = 7 }} };
+        \\noinline fn testIt(x: u8) u8 { return read(c0, x); }
+        \\export fn start() u8 { return testIt(42); }
+    , "start", 42);
+}
+
+test "factory tagged payloads retain a captured reified record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    const Value = @Struct(.auto, null, &.{"n"}, &.{T}, &.{.{}});
+        \\    return struct { kind: union(enum) { none, data: Value } };
+        \\}
+        \\export fn start() u8 { return if (@sizeOf(Box(u32)) == 8) 42 else 1; }
+    , "start", 42);
+}
+
+test "factory identity uses the captured type derived from a comptime record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { T: type, n: u8 };
+        \\const Config = struct { T: type, items: []const Row };
+        \\fn Box(comptime cfg: Config) type {
+        \\    const Value = cfg.items[0].T;
+        \\    return struct { value: Value };
+        \\}
+        \\const a: Config = .{ .T = u8, .items = &.{.{ .T = u8, .n = 4 }} };
+        \\const b: Config = .{ .T = u8, .items = &.{.{ .T = u8, .n = 2 }} };
+        \\const c: Config = .{ .T = u8, .items = &.{.{ .T = u16, .n = 4 }} };
+        \\export fn start() u8 { return if (Box(a) == Box(b) and Box(a) != Box(c)) 42 else 1; }
+    , "start", 42);
+}
+
 test "computed return types receive declared comptime records with value fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

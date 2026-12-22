@@ -2585,6 +2585,7 @@ pub const Record = struct {
             presence: ?u32,
             array: ?FieldArray = null,
             tagged: ?*const Tagged = null,
+            reified: ?*const UnionInfo.Frozen = null,
             has_slice: bool = false,
             factory_call: ?Inst.Index = null,
             view: enum { none, read_only_bytes, opaque_error } = .none,
@@ -6342,6 +6343,7 @@ pub const UnionInfo = struct {
     pub const PayloadOwner = union(enum) {
         scope: ?names.Container,
         declared: StructFields.Declaration,
+        specialized: Argument.RecordType,
 
         pub fn at(owners: []const PayloadOwner, index: usize) PayloadOwner {
             return if (owners.len == 0) .{ .scope = null } else owners[index];
@@ -7753,6 +7755,17 @@ pub const Factory = struct {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
                 if (try Factory.resultRecord(arg, resolver)) |record| return .{ .optional_record = record };
+                // The capture retains identity. An uninhabited payload needs no presence bit.
+                if (arg == .frozen_union and arg.frozen_union.info.types.len == 0) return .{ .optional = .never };
+                if (@TypeOf(resolver) != @TypeOf(null) and arg == .frozen_union) {
+                    const u = (try resolver.reifiedUnionField(arg.frozen_union)).reified_union;
+                    return .{ .optional_storage = .{
+                        .layout = try u.storage.layout.withPresence(true),
+                        .presence = u.storage.layout.size,
+                        .reified = u.schema,
+                        .has_slice = u.borrows,
+                    } };
+                }
                 if (arg == .inline_enum and arg.inline_enum.tag == zero_bit) return .{ .optional = .{ .zero_enum = arg.inline_enum } };
                 if (arg == .inline_enum) return .{ .optional_tag = (try capturedEnumField(arg.inline_enum)).tag };
             }

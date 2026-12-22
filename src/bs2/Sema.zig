@@ -1246,6 +1246,7 @@ const UnionType = struct {
 
     fn aggregatePayload(ty: *const UnionType, s: *Sema, index: usize) !?Program.Record.FieldType {
         const owner = ty.payloadOwner(index);
+        if (owner == .specialized) return .{ .record = owner.specialized.record };
         if (owner == .declared) {
             const d = owner.declared;
             return .{ .record = try s.resolveValueRecord(.init(s.files.by_path.getIndex(d.file.path).?, d.inst, null)) };
@@ -5735,7 +5736,7 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
     remaining.* -= source.len;
     const values = try s.arena.dupe(Local, source);
     for (values) |*field| {
-        if (field.* == .tuple or field.* == .anonymous or field.* == .tuple_ref) {
+        if (field.* == .tuple or field.* == .anonymous or field.* == .tuple_ref or field.* == .record_list) {
             field.* = try s.captureTuple(outer, field.*, remaining, depth + 1);
             continue;
         }
@@ -14741,6 +14742,7 @@ const LayoutQuery = struct {
             if (ref == .noreturn_type) continue;
             const field = blk: {
                 const owner = ty.payloadOwner(index);
+                if (owner == .specialized) break :blk owner.specialized.record.layout;
                 if (owner == .declared) break :blk try query.payloadLayout(owner.declared.file, owner.declared.inst, depth + 1);
                 if (ty.factory_layouts.len != 0) if (ty.factory_layouts[index]) |layout| break :blk layout;
                 if (try ty.payloadEnum(q.sema, ref)) |e| break :blk q.integerShape(e.tag.bits()).layout;
@@ -27190,8 +27192,8 @@ pub const NamedParams = struct {
         var borrowed = false;
         for (schema.info.types, 0..) |ref, i| {
             const owner = Program.UnionInfo.PayloadOwner.at(schema.info.payload_owners, i);
-            if (owner == .declared) {
-                const record = try params.declaredRecord(owner.declared);
+            if (owner != .scope) {
+                const record = if (owner == .specialized) owner.specialized.record else try params.declaredRecord(owner.declared);
                 if (record.publishesBorrow()) {
                     if (record.hasBorrow(.writable) or record.hasBorrow(.context) or record.hasBorrow(.table)) return error.UnsupportedSignature;
                     if ((record.hasBorrow(.record_address) or record.hasBorrow(.scalar_pointer)) and !byteViewPayload(record)) return error.UnsupportedSignature;
@@ -27300,7 +27302,7 @@ pub const NamedParams = struct {
                 v.* = .{ .name = try s.symbols.dupe(u8, key), .ty = ty };
                 switch (u.payloadOwner(i)) {
                     .scope => |scope| v.layout_only = try PointerLayout.resultPayload(s, u.file, scope, v, reached),
-                    .declared => {
+                    .declared, .specialized => {
                         const member = try s.symbols.create(Program.Record.FieldType);
                         member.* = (try u.aggregatePayload(s, i)).?;
                         v.resolved = member;
@@ -27700,20 +27702,21 @@ pub const NamedParams = struct {
     }
 
     fn computedReturnType(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) anyerror!CallResult {
-        if (params.canIsolateType(instance)) return params.isolatedType(decl, call, instance, null);
+        if (params.canIsolateType(call.params, instance)) return params.isolatedType(decl, call, instance, null);
         return params.computedType(decl, call, instance);
     }
 
-    fn canIsolateType(params: *const NamedParams, instance: []const Program.Argument) bool {
+    fn canIsolateType(params: *const NamedParams, refs: []const Inst.Index, instance: []const Program.Argument) bool {
         const s = params.sema;
         if (s.values.items.len == 0 or params.enclosing != null) return false;
-        // Borrowed locals still need the original frame. Only literal views
-        // with a constant extent can move into a fresh interpreter graph.
+        // Fixed runtime parameters have no value in a computed signature.
+        // Copy the comptime inputs so their IR never refers to the caller.
         for (instance, 0..) |arg, i| switch (arg) {
-            .type_arg, .record_type, .string, .enum_arg, .value_arg, .literal => {},
+            .fixed, .type_arg, .record_type, .string, .enum_arg, .value_arg, .literal => {},
             .inline_local => {
                 const local = params.inline_locals[i].*;
                 if (local == .function_record) continue;
+                if (local == .anonymous and params.file.program.tag(refs[i]) == .param_comptime and local.anonymous.ty.site != null and local.anonymous.scope == null and local.anonymous.address == null) continue;
                 if (local != .sequence) break;
                 const seq = local.sequence;
                 if (seq.writer != .none or seq.present != null or seq.backing != null or seq.borrow != null or seq.sentinel_binding != null or seq.table != null) break;
@@ -27735,7 +27738,7 @@ pub const NamedParams = struct {
         var frame = init(s.arena, s.symbols, s.files, s.caller, s.evaluation);
         frame.inline_depth = s.inline_depth;
         for (instance, 0..) |arg, i| {
-            if (arg != .inline_local or params.inline_locals[i].* != .sequence) continue;
+            if (arg != .inline_local or params.inline_locals[i].* == .function_record) continue;
             const copy = try s.arena.create(Local);
             copy.* = try frame.captureLocal(s, refs[i].toRef(), params.inline_locals[i].*);
             params.inline_locals[i] = copy;
@@ -30745,10 +30748,10 @@ fn buildUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*UnionType {
     return ty;
 }
 
-fn unionList(s: *Sema, ref: Inst.Ref, count: usize) ![]const Inst.Ref {
+fn unionList(s: *Sema, ref: Inst.Ref, count: usize, attrs: bool) ![]const Inst.Ref {
     const p = &s.file.program;
     const i = try aggregate.reifyOperand(&p.zir, ref);
-    if (p.tag(i) == .ref) return s.reifiedSplat(i, count);
+    if (p.tag(i) == .ref) return s.reifiedSplat(i, count, if (attrs) "Union" else null);
     const refs = try aggregate.referenceOperands(&p.zir, i) orelse return error.TypeMismatch;
     if (refs.len != count) return error.ArrayLengthMismatch;
     return refs;
@@ -30846,6 +30849,20 @@ fn reifiedTags(s: *Sema, operand: Inst.Ref, tag: Int) ![]const Int.Literal {
         for (tags, items.values) |*dest, bits| dest.* = decode(tag, bits orelse return error.Uninitialized);
         return tags;
     }
+    if (s.type_result and s.runtime_depth == 0 and s.query_depth == 0 and !s.replaying) array: {
+        const index = aggregate.reifyOperand(&p.zir, operand) catch break :array;
+        const local = s.locals.get(index.toRef()) orelse break :array;
+        if (!local.arrayValue()) break :array;
+        const seq = local.sequence;
+        if (!seq.elem.same(.{ .scalar = .{ .integer = tag } }) or seq.sentinel != null) return error.TypeMismatch;
+        const len = try seq.fixedLen(s);
+        const layout = seq.elem.layout();
+        if (len > Comptime.max_values or layout.size > 8) return error.NoSpaceLeft;
+        const bytes = try s.evaluation.prefixBytes(s, seq.ptr, (try layout.array(len)).size);
+        const tags = try s.arena.alloc(Int.Literal, len);
+        for (tags, 0..) |*dest, i| dest.* = decode(tag, std.mem.readVarInt(u64, bytes[i * layout.size ..][0..layout.size], .little));
+        return tags;
+    }
     const ptr = try p.typeOperand(operand);
     if (ptr.toIndex()) |index| if (p.tag(index) == .ref) {
         const root = referenceBase(p, ptr).toIndex() orelse return error.TypeMismatch;
@@ -30893,7 +30910,11 @@ fn sameBareFields(a: *const UnionType, b: *const UnionType) bool {
     if (a.fields.count() != b.fields.count() or !std.mem.eql(?std.mem.Alignment, a.alignments, b.alignments)) return false;
     for (a.fields.keys(), b.fields.keys(), a.fields.values(), b.fields.values(), 0..) |x, y, left, right, i| {
         if (!std.mem.eql(u8, x, y)) return false;
-        if (!std.meta.eql(a.payloadOwner(i), b.payloadOwner(i))) return false;
+        const lhs = a.payloadOwner(i);
+        const rhs = b.payloadOwner(i);
+        if (lhs == .specialized) {
+            if (rhs != .specialized or !std.mem.eql(u8, lhs.specialized.symbol, rhs.specialized.symbol)) return false;
+        } else if (!std.meta.eql(lhs, rhs)) return false;
         if (left == right and (a.file == b.file or left.toIndex() == null)) continue;
         const l = (pointer.decode(&a.file.program.zir, left) catch return false) orelse return false;
         const r = (pointer.decode(&b.file.program.zir, right) catch return false) orelse return false;
@@ -30950,6 +30971,11 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
                     owner.* = .{ .scope = operand.scope };
                 },
                 .declared, .record => {
+                    if (item == .record and item.record.record.factory != null) {
+                        ref.* = .generic_poison_type;
+                        owner.* = .{ .specialized = item.record };
+                        continue;
+                    }
                     const d = if (item == .declared) item.declared else record: {
                         const nominal = s.nominalIdentity(.{ .record_type = item.record }) orelse return error.UnsupportedUnionType;
                         break :record nominal.structDeclaration() orelse return error.UnsupportedUnionType;
@@ -30975,14 +31001,14 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
         if (info.file != s.file) return error.UnsupportedUnionType;
         payload_owners = info.payload_owners;
         break :blk info.types;
-    } else try s.unionList(args.field_types, labels.len);
+    } else try s.unionList(args.field_types, labels.len, false);
     var alignments: []?std.mem.Alignment = &.{};
     if (try s.reflectedOperand(args.field_attrs)) |list| {
         if (list != .union_fields or !list.union_fields.attrs) return error.TypeMismatch;
         if (list.len() != labels.len) return error.ArrayLengthMismatch;
         alignments = try s.arena.dupe(?std.mem.Alignment, list.union_fields.info.alignments);
     } else {
-        const attrs = try s.unionList(args.field_attrs, labels.len);
+        const attrs = try s.unionList(args.field_attrs, labels.len, true);
         for (attrs, 0..) |attr, index| {
             const ref = try aggregate.unionAlignment(&p.zir, attr) orelse continue;
             if (alignments.len == 0) {
@@ -31024,11 +31050,14 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
     try ty.fields.ensureTotalCapacity(s.arena, labels.len);
     for (labels, types, 0..) |label, ref, index| {
         const owner = ty.payloadOwner(index);
-        if (owner == .declared) {
-            const d = owner.declared;
-            if (layout != .auto or d.schema().layout != .auto) return error.UnsupportedUnionType;
-            ty.tag_only = ty.tag_only and d.schema().field_names.len == 0;
-            if (comptimeField(&d.file.program, d.inst.toRef())) ty.comptime_payload = true;
+        if (owner != .scope) {
+            if (layout != .auto) return error.UnsupportedUnionType;
+            if (owner == .declared) {
+                const d = owner.declared;
+                if (d.schema().layout != .auto) return error.UnsupportedUnionType;
+                ty.tag_only = ty.tag_only and d.schema().field_names.len == 0;
+                if (comptimeField(&d.file.program, d.inst.toRef())) ty.comptime_payload = true;
+            } else ty.tag_only = ty.tag_only and owner.specialized.record.layout.size == 0;
             const entry = ty.fields.getOrPutAssumeCapacity(label);
             if (entry.found_existing) return error.DuplicateName;
             entry.value_ptr.* = ref;
@@ -34667,7 +34696,10 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 const previous = s.comptime_argument;
                 defer s.comptime_argument = previous;
                 s.comptime_argument = true;
-                break :width s.knownInt(try s.expression(operand, depth + 1, null)) orelse return error.RuntimeArgument;
+                const value = try s.expression(operand, depth + 1, null);
+                if (s.knownInt(value)) |known| break :width known;
+                if (!s.type_result or s.runtime_depth != 0 or s.query_depth != 0 or s.replaying) return error.RuntimeArgument;
+                break :width try s.evaluation.prefixWord(s, try s.coerce(value, usize_type));
             };
             const bits = std.math.cast(u16, width) orelse return error.OutOfRange;
             return .{ .type_value = try reifyInt(signedness, bits) };
@@ -43060,7 +43092,7 @@ fn optionalAggregateField(s: *Sema, i: Inst.Index) !?OptionalProjection {
             if (member.ty != .optional_storage or member.ty.optional_storage.presence == null or member.fixed or frozenAbsent(r, member)) return null;
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(r.ty.file).?, r.ty.inst, r.ty.name);
             if (r.ty.factory) |factory| {
-                if (member.ty.optional_storage.array != null or member.ty.optional_storage.factory_call != null) return null;
+                if (member.ty.optional_storage.array != null or member.ty.optional_storage.factory_call != null or member.ty.optional_storage.reified != null) return null;
                 const layout = try PointerLayout.factoryFields(s, ns, factory, null);
                 const f = try s.layoutField(ns, layout, name);
                 if (f.value != .optional_storage or f.field.tagged_union == null or f.field.underaligned) return null;
@@ -43094,6 +43126,21 @@ fn optionalAggregateField(s: *Sema, i: Inst.Index) !?OptionalProjection {
 }
 
 fn optionalAggregateBorrow(s: *Sema, source: Inst.Index, checked: bool) !?Local {
+    const p = &s.file.program;
+    const field = p.zir.extraData(Inst.Field, p.data(source).pl_node.payload_index).data;
+    if (s.locals.get(referenceBase(p, field.lhs))) |base| if (base == .record) {
+        const r = base.record;
+        const member = r.ty.fields[try r.ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start))];
+        if (member.ty == .optional_storage) if (member.ty.optional_storage.reified) |schema| {
+            if (r.field_alignment != null or member.alignment != null) return error.UnsupportedUnionAlignment;
+            const ptr = try s.fieldPtr(r.ptr, member.offset);
+            if (checked) try s.checkOptionalPayload(ptr, member.ty.optional_storage.presence.?);
+            var slot = try s.unionSlot((try s.thawUnion(schema)).union_type, ptr);
+            slot.writable = r.writable(field.lhs);
+            slot.borrows_local = r.local_projection or r.borrows_local;
+            return .{ .union_slot = slot };
+        };
+    };
     const projection = try s.optionalAggregateField(source) orelse return null;
     const f = projection.field;
     const ptr = try s.fieldPtr(projection.base.ptr, f.offset);
@@ -55500,6 +55547,11 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             };
         }
         if (field.ty == .optional_storage and init_field.operand != .null_value) {
+            if (field.ty.optional_storage.reified) |schema| {
+                const slot = try s.unionSlot((try s.thawUnion(schema)).union_type, try s.fieldPtr(ptr, offset + field.offset));
+                try s.initUnionFieldSlot(slot, .optional, init_field, stores, depth, &borrows_local);
+                continue;
+            }
             // Use the specialized shape before asking for a shallow layout:
             // sibling captures belong to the enclosing factory, not this record.
             const fixed = field.ty.optional_storage.array;
@@ -70743,7 +70795,7 @@ fn initUnionFieldSlot(s: *Sema, slot: UnionSlot, kind: UnionFieldKind, field: ag
     if (slot.ty.reified()) {
         // Copying a union snapshots descriptors, not the storage they name.
         const local = switch (value) {
-            .union_slot => |src| src.borrows_local,
+            .union_slot, .optional_union_slot => |src| src.borrows_local,
             .union_value => |v| v.payload.* == .record and v.payload.record.borrows_local,
             else => false,
         };
@@ -93699,7 +93751,7 @@ const PendingExpansion = struct {
         // A closed runtime prefix can still contain effects. Give the type
         // constructor a private graph unless finishFold can replay the prefix.
         if (pending.kind == .type_value and !pending.inline_result and inputs.len == 0 and (s.evaluation.depth == 0 or s.type_result) and
-            pending.decl.enclosing == null and named.canIsolateType(pending.instance) and
+            pending.decl.enclosing == null and named.canIsolateType(pending.info.param_body, pending.instance) and
             (s.blocks.items.len != 0 or !immutablePrefix(s.values.items)))
         {
             const saved = named.inline_locals;
@@ -98585,6 +98637,10 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) anyer
         const r = value.struct_type.record;
         if (r.symbol) |symbol| return .{ .record_type = .{ .record = r.ty, .symbol = symbol } };
     }
+    if (value == .struct_type and value.struct_type == .reified and value.struct_type.reified.storage == .record)
+        return .{ .record_type = try Files.Decl.reifiedArgument(s.symbols, value.struct_type.reified) };
+    if (value == .union_type and value.union_type.reified() and value.union_type.tag != null)
+        return s.freezeUnion(value.union_type);
     if (value == .nominal_type and value.nominal_type.factory == null) {
         if (value.nominal_type.structDeclaration()) |d| {
             if (d.schema().captures.len == 0) return .{ .inline_struct = .{ .declared = d } };
@@ -98988,6 +99044,10 @@ fn freezeUnion(s: *Sema, u: *const UnionType) !Program.Argument {
         e.fields.putAssumeCapacityNoClobber(try a.dupe(u8, name), value);
         try key.writer.print("{d}:{s}:{d}:", .{ name.len, name, value });
         switch (u.payloadOwner(i)) {
+            .specialized => |r| {
+                if (borrowsRecordScope(.{ .record_type = r })) return error.UnsupportedCapture;
+                try key.writer.print("R{d}:{s};", .{ r.symbol.len, r.symbol });
+            },
             .scope => |scope| {
                 if (scope != null or ref.toIndex() != null) return error.UnsupportedSignature;
                 try key.writer.print("T{d};", .{@backingInt(ref)});
@@ -99803,16 +99863,22 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
             (p.data(inst).extended.opcode == .union_decl and child.capturesType(inst))))
         {
             if (input_count != 0) return error.UnsupportedSignature;
-            // A reflected prototype borrows this frame. Only the types
-            // computed from it can survive as frozen captures.
+            // Derived captures are frozen separately. A prototype or metadata
+            // record used only to compute them is not part of the type identity.
             const frozen = try s.symbols.dupe(Program.Argument, decl.instance);
             for (decl.instance, 0..) |arg, index| {
-                if (arg != .inline_local or named.inline_locals[index].* != .function_type) continue;
+                if (arg != .inline_local) continue;
+                const local = named.inline_locals[index].*;
+                if (local != .function_type and local != .anonymous) continue;
                 for (namespace.captures(&p.zir, inst)) |capture| {
                     const item = capture.unwrap();
-                    if (item == .instruction and item.instruction == params[index]) return error.UnsupportedCapture;
-                }
-                frozen[index] = .fixed;
+                    if ((item == .instruction and item.instruction == params[index]) or
+                        (item == .instruction_load and item.instruction_load == params[index]))
+                    {
+                        if (local == .function_type) return error.UnsupportedCapture;
+                        break;
+                    }
+                } else frozen[index] = .fixed;
             }
             const origin: Program.Factory.Origin = if (decl.enclosing != null)
                 .{ .local = .{ .prefix = decl.symbol, .source = decl.source() } }
@@ -102381,14 +102447,23 @@ fn structOperands(s: *Sema, ref: Inst.Ref, kind: enum { labels, types, attrs }, 
         }
     }
     if (kind == .labels) return error.UnsupportedSignature;
-    return s.reifiedSplat(i, count);
+    return s.reifiedSplat(i, count, if (kind == .attrs) "Struct" else null);
 }
 
 // &@splat(...) takes its element count from the preceding slice.
-fn reifiedSplat(s: *Sema, i: Inst.Index, count: usize) ![]const Inst.Ref {
+fn reifiedSplat(s: *Sema, i: Inst.Index, count: usize, attrs: ?[]const u8) ![]const Inst.Ref {
     const p = &s.file.program;
     if (p.tag(i) != .ref) return error.UnsupportedSignature;
-    const splat = referenceBase(p, i.toRef()).toIndex() orelse return error.TypeMismatch;
+    var splat = referenceBase(p, i.toRef()).toIndex() orelse return error.TypeMismatch;
+    if (p.tag(splat) == .as_node) {
+        const cast = p.zir.extraData(Inst.As, p.data(splat).pl_node.payload_index).data;
+        const local = s.locals.get(splat.toRef()) orelse return error.TypeMismatch;
+        if (!local.arrayValue()) return error.TypeMismatch;
+        const array = try p.arrayType(cast.dest_type);
+        if (!try s.isFieldAttrs(try p.typeOperand(array.elem_type), attrs orelse return error.TypeMismatch)) return error.TypeMismatch;
+        if (try local.sequence.fixedLen(s) != count) return error.ArrayLengthMismatch;
+        splat = cast.operand.toIndex() orelse return error.TypeMismatch;
+    }
     if (p.tag(splat) != .splat) return error.TypeMismatch;
     const repeated = try s.arena.alloc(Inst.Ref, count);
     @memset(repeated, p.splatOperand(p.storeOperands(splat).rhs));
@@ -102667,7 +102742,7 @@ fn reifyFn(s: *Sema, i: Inst.Index, baseline: Ast.Node.Index) !*const FunctionTy
     const types = try aggregate.referenceOperands(&p.zir, types_inst) orelse return error.UnsupportedSignature;
     if (types.len > Program.max_parameters) return error.UnsupportedSignature;
     const attrs_inst = (try fnOperand(p, args.param_attrs)).toIndex() orelse return error.TypeMismatch;
-    const attrs = try aggregate.referenceOperands(&p.zir, attrs_inst) orelse try s.reifiedSplat(attrs_inst, types.len);
+    const attrs = try aggregate.referenceOperands(&p.zir, attrs_inst) orelse try s.reifiedSplat(attrs_inst, types.len, null);
     if (attrs.len != types.len) return error.TypeMismatch;
     const params = try s.arena.alloc(FunctionType.Param, types.len);
     for (params, types, attrs) |*param, ty, attr| {
@@ -103341,6 +103416,7 @@ fn projectedErrorUnion(s: *Sema, file: *const Files.File, scope: names.Container
 
 fn unionFieldType(s: *Sema, src: Program.UnionInfo, index: usize) !Local {
     const payload = Program.UnionInfo.PayloadOwner.at(src.payload_owners, index);
+    if (payload == .specialized) return .{ .record_type = payload.specialized };
     if (payload == .declared) return .{ .nominal_type = .{ .file = payload.declared.file, .index = payload.declared.inst } };
     const ref = src.types[index];
     const zir = &src.file.program.zir;
@@ -106282,6 +106358,12 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             });
         },
         .optional_storage => blk: {
+            if (f.ty.optional_storage.reified) |schema| {
+                if (record.field_alignment != null) return error.UnsupportedUnionAlignment;
+                var slot = try s.unionSlot((try s.thawUnion(schema)).union_type, try s.fieldPtr(record.ptr, f.offset));
+                slot.borrows_local = record.borrows_local;
+                break :blk s.snapshotOptionalUnion(slot);
+            }
             if (f.ty.optional_storage.array) |a| {
                 if (record.field_alignment != null) return error.UnsupportedSignature;
                 break :blk s.loadOptionalArray(try s.fieldPtr(record.ptr, f.offset), a, false);
