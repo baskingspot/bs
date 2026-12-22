@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline prongs capture the declared tag of a stored optional union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Make(comptime T: type) type {
+        \\    const E = @Enum(u1, .exhaustive, &.{"a", "b"}, &.{0, 1});
+        \\    const U = @Union(.auto, E, &.{"a", "b"}, &.{T, u8}, &.{.{}, .{}});
+        \\    return struct { x: ?U };
+        \\}
+        \\noinline fn pick(flag: bool) u8 {
+        \\    var x: @FieldType(Make(u8), "x") = null;
+        \\    if (flag) x = .{ .a = 19 } else x = .{ .b = 20 };
+        \\    if (x) |v| {
+        \\        switch (v) {
+        \\            inline else => |value, tag| { return value + (if (tag == .a) @as(u8, 1) else 2); },
+        \\        }
+        \\    } else return 0;
+        \\}
+        \\export fn start() u8 { return if (pick(true) == 20 and pick(false) == 22) 42 else 0; }
+    , "start", 42);
+}
+
 test "runtime membership predicates expand across label edits but respect noinline" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1826,6 +1848,19 @@ test "a loop initializes a tagged field from a payload or a void variant" {
         \\}
         \\export fn start() u8 { return check(true) + check(false); }
     , "start", 25);
+}
+
+test "runtime branches can replace a mutable union's initial void variant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn read(x: u8) u8 {
+        \\    var value: union(enum) { found: bool, missing } = .missing;
+        \\    if (x == 7) value = .{ .found = true } else if (x == 4) value = .{ .found = false };
+        \\    return switch (value) { .missing => 2, .found => |b| if (b) 32 else 8 };
+        \\}
+        \\export fn start() u8 { return read(7) + read(4) + read(5); }
+    , "start", 42);
 }
 
 test "runtime loop switches on payloads in a tagged union literal slice" {

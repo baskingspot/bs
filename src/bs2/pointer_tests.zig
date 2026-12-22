@@ -11170,6 +11170,23 @@ test "nested pointer projections follow imported scalar aliases across layout ed
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "an explicitly typed nested field pointer reaches a record parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const W = struct { buf: []u8, end: usize };
+        \\const Outer = struct { stamp: i96, interface: W };
+        \\noinline fn read(w: *W) u8 { return @intCast(w.end); }
+        \\export fn start() u8 {
+        \\    var buf: [64]u8 = undefined;
+        \\    var outer: Outer = .{ .stamp = 1, .interface = .{ .buf = &buf, .end = 3 } };
+        \\    const writer: *W = &outer.interface;
+        \\    writer.end = 42;
+        \\    return read(writer);
+        \\}
+    , "start", 42);
+}
+
 test "incomplete pointer field addresses retain identity and constness" {
     const head =
         \\const R = @import("state.zig");

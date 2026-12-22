@@ -2691,6 +2691,15 @@ pub const Record = struct {
                 if (b != .optional_storage) return false;
                 return FieldType.same(.{ .tagged = a.optional_storage.tagged.? }, .{ .tagged = b.optional_storage.tagged orelse return false });
             }
+            if (a == .optional_storage and a.optional_storage.reified != null) {
+                if (b != .optional_storage) return false;
+                const schema = b.optional_storage.reified orelse return false;
+                // Separate evaluations own distinct snapshots of the same union.
+                if (!std.mem.eql(u8, a.optional_storage.reified.?.symbol, schema.symbol)) return false;
+                var normalized = a.optional_storage;
+                normalized.reified = schema;
+                return std.meta.eql(normalized, b.optional_storage);
+            }
             if (a == .record) return b == .record and a.record.same(b.record);
             if (a == .indirect_optional) return b == .indirect_optional and a.indirect_optional.same(b.indirect_optional);
             if (a == .record_storage) return b == .record_storage and a.record_storage.same(b.record_storage);

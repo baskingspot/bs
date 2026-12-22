@@ -5639,6 +5639,26 @@ test "selected compile errors concatenate a comptime slice after tuple reflectio
     try tests.checkSource(&s, head ++ "1" ++ tail, "start", 42);
 }
 
+test "deferred diagnostics concatenate optional captures and record fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Row = struct { name: []const u8 };
+        \\fn check(comptime row: Row) void {
+        \\    var last: ?[]const u8 = null;
+        \\    if (row.name.len ==
+    ;
+    const tail =
+        \\    ) last = "first";
+        \\    if (last) |prev| @compileError("duplicate " ++ prev ++ " " ++ row.name);
+        \\}
+        \\export fn start() u8 { comptime check(.{ .name = "ok" }); return 42; }
+    ;
+    try testing.expectError(error.ComptimeError, s.begin(head ++ " 2" ++ tail, "start"));
+    try testing.expectEqualStrings("duplicate first ok", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ " 0" ++ tail, "start", 42);
+}
+
 test "comptime loops concatenate diagnostics only on the failing iteration" {
     var s = Session.init(gpa);
     defer s.deinit();

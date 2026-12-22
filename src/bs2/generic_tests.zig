@@ -28542,6 +28542,9 @@ test "a reflected optional union local snapshots the payload before reset" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\fn Child(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) { .optional => |info| info.child, else => unreachable };
+        \\}
         \\fn Make(comptime T: type) type {
         \\    const E = @Enum(u1, .exhaustive, &.{"a", "b"}, &.{0, 1});
         \\    const U = @Union(.auto, E, &.{"a", "b"}, &.{T, u8}, &.{.{}, .{}});
@@ -28550,7 +28553,9 @@ test "a reflected optional union local snapshots the payload before reset" {
         \\export fn start() u8 {
         \\    var x: @FieldType(Make(u32), "x") = null;
         \\    if (x != null) return 1;
-        \\    x = .{ .b = 42 };
+        \\    x = .{ .b = 3 };
+        \\    const U = Child(@TypeOf(x));
+        \\    x = @unionInit(U, "b", 42);
         \\    const saved = x;
         \\    x = null;
         \\    if (x != null) return 2;
@@ -28568,7 +28573,12 @@ test "an optional empty reified union adds no storage to a factory record" {
         \\    const U = @Union(.auto, E, &.{}, &.{}, &.{});
         \\    return struct { n: T, x: ?U };
         \\}
-        \\export fn start() u8 { return if (@sizeOf(Box(u8)) == 1 and @sizeOf(Box(u32)) == 4) 42 else 5; }
+        \\export fn start() u8 {
+        \\    var x: @FieldType(Box(u8), "x") = null;
+        \\    x = null;
+        \\    const r: Box(u8) = .{ .n = 42, .x = x };
+        \\    return if (r.x == null and @sizeOf(Box(u8)) == 1 and @sizeOf(Box(u32)) == 4) r.n else 5;
+        \\}
     , "start", 42);
 }
 
@@ -28585,6 +28595,49 @@ test "a nested comptime assertion observes the current type factory counter" {
         \\    return u8;
         \\}
         \\export fn start() u8 { const T = Make(3); return @as(T, 42); }
+    , "start", 42);
+}
+
+test "a comptime sentinel slice keeps the terminator after concatenating enum names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { red, blue };
+        \\fn label(comptime T: type) [:0]const u8 {
+        \\    comptime var s: [:0]const u8 = "";
+        \\    inline for (@typeInfo(T).@"enum".field_names, 0..) |name, i| {
+        \\        if (i == 0) { s = s ++ name; continue; }
+        \\        s = s ++ "|" ++ name;
+        \\    }
+        \\    return s;
+        \\}
+        \\export fn start() u8 {
+        \\    const v = label(E);
+        \\    return if (v.len == 8 and v[3] == '|' and v[7] == 'e' and v[8] == 0) 42 else 1;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    comptime var s: [:0]const u8 = "abc";
+        \\    s = &[_]u8{ 'a', 'b' };
+        \\    return s[0];
+        \\}
+    , "start"));
+}
+
+test "computed parameter width excludes the caller's runtime arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(n: u8) u8 { return n + 1; }
+        \\fn Make(comptime n: u8) type {
+        \\    const bits = width(n);
+        \\    const T = @Int(.unsigned, bits);
+        \\    return T;
+        \\}
+        \\fn read(comptime n: u8, v: Make(n)) u8 { return v; }
+        \\noinline fn testIt(x: u8) u8 { return read(7, x); }
+        \\export fn start() u8 { return testIt(42); }
     , "start", 42);
 }
 
@@ -28852,7 +28905,11 @@ test "field attribute literals retain erased defaults across comptime calls" {
         \\    return .{ .T = T, .attrs = .{ .default_value_ptr = ptr, .@"align" = null, .@"comptime" = false } };
         \\}
         \\const Config = struct { items: []const Row, T: type };
-        \\const config: Config = .{ .T = u8, .items = &.{ make(bool, .{ .x = false }), make(bool, .{}), make([]const u8, .{ .x = "a*" }) } };
+        \\fn opt(comptime T: type) Row {
+        \\    return .{ .T = T, .attrs = .{ .default_value_ptr = &@as(T, null) } };
+        \\}
+        \\const E = enum { a, b };
+        \\const config: Config = .{ .T = u8, .items = &.{ make(bool, .{ .x = false }), make(bool, .{}), make([]const u8, .{ .x = "a*" }), opt(?[]const u8), make(?[]const u8, .{}), make(E, .{ .x = .b }), make(E, .{}) } };
         \\noinline fn read(p: *const anyopaque) u8 {
         \\    return @as(*const []const u8, @ptrCast(@alignCast(p))).*[1];
         \\}
@@ -28861,6 +28918,11 @@ test "field attribute literals retain erased defaults across comptime calls" {
         \\    if (cfg.items[0].attrs.defaultValue(bool) orelse true) return 6;
         \\    if (cfg.items[1].attrs.defaultValue(bool) != null) return 7;
         \\    if (cfg.items[2].attrs.defaultValue([]const u8).?[1] != 42) return 8;
+        \\    if (cfg.items[4].attrs.defaultValue(cfg.items[4].T) != null) return 9;
+        \\    const value = cfg.items[3].attrs.defaultValue(cfg.items[3].T) orelse return 10;
+        \\    if (value != null) return 11;
+        \\    if (cfg.items[5].attrs.defaultValue(cfg.items[5].T) != .b) return 12;
+        \\    if (cfg.items[6].attrs.defaultValue(cfg.items[6].T) != null) return 13;
         \\    return read(cfg.items[2].attrs.default_value_ptr.?);
         \\}
         \\export fn start() u8 { return pick(config); }
@@ -28976,6 +29038,115 @@ test "a callback factory binds the argument and fallible payload per instantiati
         \\    const n = f(42) catch return 1;
         \\    return g(n) catch return 2;
         \\}
+    , "start", 42);
+}
+
+test "optional reified fields preserve factory result identity across calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Make(comptime T: type) type {
+        \\    const E = @Enum(u1, .exhaustive, &.{"a", "b"}, &.{0, 1});
+        \\    const U = @Union(.auto, E, &.{"a", "b"}, &.{T, u8}, &.{.{}, .{}});
+        \\    return struct { n: u8, x: ?U };
+        \\}
+        \\fn make() Make(u32) { return .{ .n = 42, .x = null }; }
+        \\export fn start() u8 {
+        \\    const r: Make(u32) = make();
+        \\    return r.n;
+        \\}
+    , "start", 42);
+}
+
+test "reified record defaults freeze a constant in the declaring specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        pub const initial: @This() = .{ .n = 42 };
+        \\    };
+        \\}
+        \\fn Make(comptime T: type) type {
+        \\    var types: [1]type = undefined;
+        \\    types[0] = Box(T);
+        \\    var attrs: [1]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    attrs[0] = .{ .default_value_ptr = &Box(T).initial };
+        \\    return @Struct(.auto, null, &.{"box"}, &types, &attrs);
+        \\}
+        \\export fn start() u8 { const r: Make(u8) = .{}; return r.box.n; }
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "a local union captures the enum supplied by its caller" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b };
+        \\fn read(comptime T: type, input: T) u8 {
+        \\    var x: union(enum) { data: T, none } = .none;
+        \\    x = .{ .data = input };
+        \\    return switch (x) { .data => |v| if (v == .b) 42 else 1, .none => 0 };
+        \\}
+        \\export fn start() u8 { return read(E, .b); }
+    , "start", 42);
+}
+
+test "a local union captures a structural slice type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, input: T) u8 {
+        \\    var x: union(enum) { data: T, none } = .none;
+        \\    x = .{ .data = input };
+        \\    return switch (x) { .data => |v| v[1], .none => 0 };
+        \\}
+        \\export fn start() u8 { return read([]const u8, "a*"); }
+    , "start", 42);
+}
+
+test "a selected orelse continue ends the binding in each inline iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(comptime x: ?u8) u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (0..2) |_| {
+        \\        n += 1;
+        \\        const short = x orelse continue;
+        \\        n += short;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return sum(null) + sum(19); }
+    , "start", 42);
+}
+
+test "an inline continue skips both the slice store and the remaining statements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { name: []const u8 = "a" };
+        \\fn sum(comptime x: ?[]const u8) u8 {
+        \\    var row: Row = .{};
+        \\    var n: u8 = 0;
+        \\    inline for (0..2) |_| {
+        \\        row.name = x orelse continue;
+        \\        n += 1;
+        \\    }
+        \\    return n + @as(u8, @intCast(row.name.len));
+        \\}
+        \\export fn start() u8 { return sum(null) + sum("123456789012345678901234567890123456789"); }
     , "start", 42);
 }
 
