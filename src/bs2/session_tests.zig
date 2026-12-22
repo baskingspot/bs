@@ -27,6 +27,7 @@ test {
     _ = @import("numeric_tests.zig");
     _ = @import("overflow_tests.zig");
     _ = @import("packed_tests.zig");
+    _ = @import("program_tests.zig");
     _ = @import("scalar_arithmetic_tests.zig");
     _ = @import("scalar_import_tests.zig");
     _ = @import("revision_tests.zig");

@@ -3,6 +3,7 @@
 const std = @import("std");
 const print = std.debug.print;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
 const diagnostic = @import("diagnostic");
 const ir = @import("ir");
@@ -12,14 +13,14 @@ const ProgramFamily = @import("ProgramFamily.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
-const Mismatch = union(enum) {
+pub const Mismatch = union(enum) {
     compile_error: struct { err: anyerror, reason: ?std.meta.Tag(diagnostic.Reason) },
     trap: anyerror,
     wrong: struct { expected: u8, actual: u64 },
 };
 
-fn run(program: ProgramFamily.Program) !?Mismatch {
-    var s = Session.init(std.heap.smp_allocator);
+pub fn run(allocator: Allocator, program: ProgramFamily.Program) !?Mismatch {
+    var s = Session.init(allocator);
     defer s.deinit();
     var next: ?[]const u8 = try s.requestMain("root.zig");
     while (next) |path| {
@@ -75,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
                 if (!std.mem.eql(u8, args[2], name)) continue;
             }
             total += 1;
-            result.* = run(program) catch |err| {
+            result.* = run(std.heap.smp_allocator, program) catch |err| {
                 print("{s}-{d}: could not check program: {t}\n", .{ family.name, mask, err });
                 return err;
             };

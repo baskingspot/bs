@@ -1,0 +1,79 @@
+//! Keep the reduced cases on the ordinary edit loop. Only the full sweep
+//! needs the upstream oracle, source files and JSON transport.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
+
+const Family = @import("program_cases.zig").Family;
+const check = @import("program_check.zig");
+const tests = @import("tests.zig");
+
+fn regression(comptime family: Family, comptime mask: usize) !void {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var arena = std.heap.ArenaAllocator.init(heap.allocator());
+    defer arena.deinit();
+    const program = try family.render(arena.allocator(), mask);
+    if (try check.run(heap.allocator(), program)) |mismatch| {
+        print("-Dcase={t}-{d}: {any}\n", .{ family, mask, mismatch });
+        return error.ProgramMismatch;
+    }
+}
+
+test "generated reflection recognizes a returned function" {
+    try regression(.returned, 0);
+}
+
+test "generated singleton resolves an imported field type" {
+    try regression(.singleton, 1);
+}
+
+test "generated nullable union preserves error, absent and present states" {
+    try regression(.failure, 3);
+    try regression(.absent, 3);
+    try regression(.present, 3);
+}
+
+test "generated error switch ignores impossible single and grouped labels" {
+    try regression(.recovery, 1);
+    try regression(.recovery, 2);
+}
+
+test "generated pop keeps the outer optional of a nullable pointer" {
+    try regression(.pop, 2);
+}
+
+test "generated bucket can be filled locally and copied before mutation" {
+    try regression(.bucket, 34);
+    try regression(.bucket, 66);
+}
+
+test "generated cleanup unwinds block and loop error defers in order" {
+    try regression(.cleanup, 1);
+    try regression(.cleanup, 2);
+}
+
+test "generated optional transfer snapshots a global before the source changes" {
+    try regression(.saved, 1);
+}
+
+test "generated nested reflection selects the inner switch prong" {
+    try regression(.reflected, 10);
+}
+
+test "generated destructuring passes a record from a plain or optional tuple by value" {
+    try regression(.destructure, 0);
+    try regression(.destructure, 1);
+}
+
+test "generated slice guards preserve the enclosing field type" {
+    try regression(.guarded, 4);
+    try regression(.guarded, 5);
+}
+
+test "generated switch breaks join only live values and widen signed peers" {
+    try regression(.join, 0);
+    try regression(.join, 8);
+    try regression(.join, 14);
+}

@@ -9,7 +9,7 @@ const ProgramFamily = @import("ProgramFamily.zig");
 const File = ProgramFamily.File;
 const Program = ProgramFamily.Program;
 
-const Family = enum {
+pub const Family = enum {
     value,
     method,
     returned,
@@ -43,6 +43,11 @@ const Family = enum {
             .guarded => Guarded,
             .join => Join,
         };
+    }
+
+    pub fn render(comptime family: Family, a: Allocator, mask: @Int(.unsigned, @bitSizeOf(family.Options()))) !Program {
+        const options: family.Options() = @bitCast(mask);
+        return options.render(a, family);
     }
 };
 
@@ -508,14 +513,11 @@ pub fn main(init: std.process.Init) !void {
     const families = std.enums.values(Family);
     var groups: [families.len]ProgramFamily = undefined;
     inline for (families, &groups) |family, *group| {
-        const Options = family.Options();
-        const Mask = @Int(.unsigned, @bitSizeOf(Options));
-        const programs = try a.alloc(Program, 1 << @bitSizeOf(Options));
+        const programs = try a.alloc(Program, 1 << @bitSizeOf(family.Options()));
         group.* = .{ .name = @tagName(family), .programs = programs };
         for (programs, 0..) |*program, mask| {
             const name = try a.print("{t}-{d}", .{ family, mask });
-            const options: Options = @bitCast(@as(Mask, @intCast(mask)));
-            program.* = try options.render(a, family);
+            program.* = try family.render(a, @intCast(mask));
             try dir.createDirPath(init.io, name);
             for (program.files) |file| try dir.writeFile(init.io, .{ .sub_path = try a.print("{s}/{s}", .{ name, file.path }), .data = file.bytes });
             try suite.writer.print("test \"{0s}\" {{ try @import(\"std\").testing.expectEqual(@as(u8, {1d}), @import(\"{0s}/root.zig\").main()); }}\n", .{ name, program.expected });
