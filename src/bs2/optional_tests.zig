@@ -162,6 +162,27 @@ test "switch arm coerces null into an optional record field during initializatio
     , "start", 42);
 }
 
+test "an optional anonymous options field carries a const slice argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct {
+        \\    indent: usize = 4,
+        \\    trailing: ?struct { name: ?[]const u8 = null } = .{},
+        \\};
+        \\fn render(opts: Options) u8 {
+        \\    const trailing = opts.trailing orelse return 0;
+        \\    const name = trailing.name orelse return 1;
+        \\    return name[0];
+        \\}
+        \\fn run(path: []const u8) u8 { return render(.{ .trailing = .{ .name = path } }); }
+        \\export fn start() u8 {
+        \\    if (render(.{}) != 1) return 2;
+        \\    return run("*");
+        \\}
+    , "start", 42);
+}
+
 test "optional union conditional distinguishes a null tag from absence" {
     var s = Session.init(gpa);
     defer s.deinit();

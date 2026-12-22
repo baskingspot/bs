@@ -122,6 +122,24 @@ test "a guarded return in a redispatching switch exits the surrounding loop" {
     , "start", 42);
 }
 
+test "type switches distinguish optional primitives from optional record slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\fn val(x: anytype) u8 {
+        \\    switch (@TypeOf(x)) {
+        \\        void, ?void => return 1,
+        \\        ?u8 => return 2,
+        \\        else => return 39,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    return val(@as(?[]const Row, null)) + val(@as(?void, null)) + val(@as(?u8, 0));
+        \\}
+    , "start", 42);
+}
+
 test "switch on a comptime enum literal selects a grouped label or else" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

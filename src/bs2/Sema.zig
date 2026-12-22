@@ -26793,9 +26793,7 @@ pub const NamedParams = struct {
                     const arg = try child.capture(p, slot);
                     if (arg != .frozen_union) return error.UnsupportedSignature;
                     var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = null };
-                    const ty = try params.reifiedUnionField(arg.frozen_union);
-                    variant.layout_only = ty.reified_union.storage.layout;
-                    return .layout_only;
+                    return params.reifiedUnionField(arg.frozen_union);
                 }
             };
             var fields: [names.max_fields][]const u8 = undefined;
@@ -27946,6 +27944,7 @@ pub const NamedParams = struct {
         if (ref.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
             key.wrapper = .optional;
             key.ref = try p.typeOperand(p.data(idx).un_node.operand);
+            if (@backingInt(key.ref) <= @backingInt(Inst.Ref.enum_literal_type)) return key;
             if (try pointer.decode(&p.zir, key.ref)) |ptr| {
                 if (ptr.passing.isSlice()) return .{ .ref = .none, .wrapper = .optional, .slice = try .fromPassing(try Program.intType(ptr.elem), ptr.passing, null) };
                 key.wrapper = switch (ptr.passing) {
@@ -54705,6 +54704,11 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
     }
     const ty = try s.variantType(tagged, index);
     switch (ty) {
+        .reified_union => |u| {
+            const slot: UnionSlot = .{ .ty = (try s.thawUnion(u.schema)).union_type, .storage = u.storage, .ptr = try s.fieldPtr(ptr, base) };
+            try s.initUnionFieldSlot(slot, .plain, item, stores, depth);
+            return false;
+        },
         .optional_storage => |opt| {
             const inner = opt.tagged orelse return error.UnsupportedUnionType;
             const dst = try s.fieldPtr(ptr, base);
@@ -104744,6 +104748,15 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
         return s.loadExtended(try s.fieldPtr(field.ptr, pos), target.ref);
     }
     const payload = try s.variantType(tagged, index);
+    if (payload == .reified_union) {
+        const u = payload.reified_union;
+        return s.unionCopy(.{
+            .ty = (try s.thawUnion(u.schema)).union_type,
+            .storage = u.storage,
+            .ptr = try s.fieldPtr(field.ptr, pos),
+            .borrows_local = u.borrows and field.borrows_local,
+        });
+    }
     if (payload == .optional_storage) {
         const inner = payload.optional_storage.tagged orelse return error.UnsupportedUnionType;
         const file = s.files.by_path.get(inner.file).?;
@@ -107875,8 +107888,10 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         if (s.generatedType(local)) |ty|
             return s.selectNominal(i, .{ .file = ty.file, .ref = ty.factory.owner.toRef(), .factory = ty.factory });
         if (local == .optional_pointer_type and local.optional_pointer_type.size == .slice) {
-            const ty = local.optional_pointer_type.runtimeType() orelse return error.UnsupportedSignature;
-            return s.selectNominal(i, .{ .ref = .none, .wrapper = .optional, .slice = ty.pointer });
+            // Only integer slices have a compact pointer.Info. Other slices
+            // are still distinct from every primitive optional label.
+            const ty = local.optional_pointer_type.runtimeType();
+            return s.selectNominal(i, .{ .ref = .none, .wrapper = .optional, .slice = if (ty) |t| t.pointer else null });
         }
         if (local == .nominal_type or local == .enum_type) if (s.nominalIdentity(local)) |ty| {
             return s.selectNominal(i, .nominal(ty));
@@ -108031,11 +108046,20 @@ fn typeArm(p: *const Program, i: Inst.Index, ty: Program.TypeValue) !switch_case
 fn selectType(s: *Sema, i: Inst.Index, ty: Program.TypeValue) !switch_cases.Selection {
     try s.switchTarget(i, .type, "type");
     const zir = s.file.program.zir;
+    const key: NamedParams.TypeKey = if (ty == .optional) .{
+        .wrapper = .optional,
+        .ref = switch (ty.optional) {
+            .void_value => .void_type,
+            .never => .noreturn_type,
+            .zero_enum, .optional_integer => .none,
+            else => primitiveKey(&s.file.program, try scalarTypeValue(ty.optional.scalar())),
+        },
+    } else .{
+        .ref = primitiveKey(&s.file.program, ty),
+        .slice = if (ty == .pointer and ty.pointer.size == .slice) ty.pointer else null,
+    };
     const selected = typeArm(&s.file.program, i, ty) catch |err| switch (err) {
-        error.DuplicateSwitchValue, error.UnsupportedExpression => try s.resolvedTypeArm(i, .{
-            .ref = primitiveKey(&s.file.program, ty),
-            .slice = if (ty == .pointer and ty.pointer.size == .slice) ty.pointer else null,
-        }),
+        error.DuplicateSwitchValue, error.UnsupportedExpression => try s.resolvedTypeArm(i, key),
         else => return err,
     };
     if (selected.capture != .none) {

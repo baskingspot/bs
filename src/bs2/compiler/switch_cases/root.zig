@@ -580,7 +580,7 @@ pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, 
                 } else if (steps.len == 3 and first.tag == .ptr_type) {
                     const wrapper = zir.instructions.get(@backingInt(steps[1]));
                     if (wrapper.tag != .optional_type or wrapper.data.un_node.operand != steps[0].toRef() or steps[1].toRef() != label) return error.UnsupportedExpression;
-                } else if (steps.len == 2 and (first.tag == .ptr_type or (first.tag == .extended and first.data.extended.opcode == .closure_get))) {
+                } else if (steps.len == 2 and (first.tag == .ptr_type or first.tag == .optional_type or (first.tag == .extended and first.data.extended.opcode == .closure_get))) {
                     if (steps[0].toRef() != label) return error.UnsupportedExpression;
                 } else if (first.tag == .decl_val and steps.len >= 3) {
                     const call = steps[steps.len - 2];

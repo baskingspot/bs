@@ -955,7 +955,13 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         const child = steps[steps.len - 2];
         if (p.data(steps[steps.len - 1]).un_node.operand != child.toRef()) return error.UnsupportedSignature;
         if (steps.len == 2) if (try p.fieldRecordChild(container, child, parent)) |r| {
-            if (r.hasBorrow(.any)) return error.UnsupportedSignature;
+            if (r.hasBorrow(.any)) {
+                // An empty literal default needs the child's defaults and a
+                // present tag. Null and absent defaults can use shallow storage.
+                const body = f.default_body orelse return error.UnsupportedSignature;
+                if (body.len != 2 or p.tag(body[0]) != .struct_init_empty_result or
+                    try p.result(body) != body[0].toRef() or !r.readOnlyBytes()) return error.UnsupportedSignature;
+            }
             return .{ .optional_record = r };
         };
         if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
@@ -1300,6 +1306,10 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
             .tagged => |t| blk: {
                 has_slice = has_slice or t.has_slice;
                 break :blk t.layout;
+            },
+            .reified_union => |u| blk: {
+                has_slice = has_slice or u.borrows;
+                break :blk u.storage.layout;
             },
             .optional_storage => |opt| blk: {
                 has_slice = has_slice or opt.has_slice;

@@ -426,6 +426,34 @@ test "a reified factory field reads its payload from the declaring file" {
     }, "start", 42);
 }
 
+test "a switch forwards a reified sibling payload from a factory union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request, none,
+        \\        pub const Request = struct { n: Params, pub const Params = T; };
+        \\        const State = union(enum) { request: Request.Params, unknown };
+        \\        pub fn get(n: u8) error{Bad}!@This() {
+        \\            var state: State = .unknown;
+        \\            state = .{ .request = .{ .num = n } };
+        \\            switch (state) {
+        \\                .request => |params| return .{ .request = .{ .n = params } },
+        \\                .unknown => return error.Bad,
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const U = @Union(.auto, enum(u8) { num = 9, other = 2 }, &.{"num", "other"}, &.{u32, void}, &@splat(.{}));
+        \\    const msg = Message(U).get(42) catch return 1;
+        \\    if (msg.request.n != .num) return 2;
+        \\    return @intCast(msg.request.n.num);
+        \\}
+    , "start", 42);
+}
+
 test "a reified union field retains its tag values through a factory result" {
     var s = Session.init(gpa);
     defer s.deinit();
