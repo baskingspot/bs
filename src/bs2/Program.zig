@@ -2215,6 +2215,15 @@ pub fn isTypeQuery(p: *const Program, i: Inst.Index) bool {
     return p.tag(i) == .typeof_builtin or (p.tag(i) == .extended and p.data(i).extended.opcode == .typeof_peer);
 }
 
+fn resultQuery(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Inst.Index {
+    const i = ref.toIndex() orelse return null;
+    if (body.len < 2 or body[body.len - 2] != i) return null;
+    if (p.isTypeQuery(i) and body.len == 2) return i;
+    if (p.tag(i) != .field_type_ref) return null;
+    _ = try p.scalarResult(body, ref);
+    return i;
+}
+
 fn isTypeParameterMember(p: *const Program, i: Inst.Index, params: []const generic.Parameter) bool {
     if (p.tag(i) != .field_ptr_load) return false;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -3941,7 +3950,7 @@ fn globalInitField(p: *const Program, record: *const Record, value: Inst.Ref, ta
 
 // AstGen refers directly to a const's initializer at each use. Check the
 // entire executed body first, including instructions no field refers to.
-pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype, record: *const Record) !struct { operand: Inst.Ref, evaluated: ?[]const aggregate.InitField } {
+pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype, record: *const Record) !struct { operand: Inst.Ref, evaluated: ?[]aggregate.InitField } {
     const result_ref = try p.result(body);
     const block = if (body.len == 2 and body[0].toRef() == result_ref and p.tag(body[0]) == .block) body[0] else null;
     var init = if (block) |i| p.blockBody(i) else body;
@@ -7476,6 +7485,15 @@ pub const Factory = struct {
         return body[0];
     }
 
+    /// In `const Elem = T; items: []const Elem`, Elem names the argument, not a declaration.
+    pub fn aliasedSlice(f: *const Factory, p: *const Program, ptr: pointer.Type) !?Record.FieldType {
+        if (ptr.passing != .slice and ptr.passing != .mutable_slice) return null;
+        const idx = try f.signatureMember(p, ptr.elem) orelse return null;
+        const arg = try f.capturedAlias(p, idx) orelse return null;
+        if (arg != .inline_enum and arg != .type_arg) return null;
+        return .{ .slice = .{ .elem = try capturedElement(arg), .writable = ptr.passing == .mutable_slice } };
+    }
+
     pub fn capturedAlias(f: *const Factory, p: *const Program, idx: Inst.Index) !?Argument {
         if (try memberInitializer(p, idx)) |rhs| if (generic.captureSlot(p.zir, rhs)) |slot| {
             if (namespace.captures(&p.zir, f.owner)[slot].unwrap() == .instruction) {
@@ -8027,7 +8045,9 @@ pub const Factory = struct {
             return p.autoField(arena, field, f.owner, "", null);
         if (body.len == 3 and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
             if (p.tag(body[0]) == .ptr_type or p.tag(body[0]) == .int_type) return p.autoField(arena, field, f.owner, "", resolver);
-            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val) {
+            // In `const Value = T; value: ?Value`, Value names the argument.
+            const renamed = if (p.tag(body[0]) == .decl_val) if (try f.signatureMember(p, body[0].toRef())) |member| try f.capturedAlias(p, member) else null else null;
+            if (@TypeOf(resolver) != @TypeOf(null) and renamed == null and p.tag(body[0]) == .decl_val) {
                 const child = if (try f.signatureMember(p, body[0].toRef())) |member| blk: {
                     const arg = try resolver.projectedArgument(f, p.zir.getDeclaration(member)) orelse return error.UnsupportedSignature;
                     break :blk try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature;
@@ -8042,8 +8062,8 @@ pub const Factory = struct {
                 if (child.hasBorrow(.any)) return error.UnsupportedSignature;
                 return .{ .optional_record = child };
             }
-            if (generic.captureSlot(p.zir, body[0])) |slot| {
-                const arg = try f.capture(p, slot);
+            const slot = generic.captureSlot(p.zir, body[0]);
+            if (renamed orelse if (slot) |n| try f.capture(p, n) else null) |arg| {
                 if (try Factory.resultRecord(arg, resolver)) |record| return .{ .optional_record = record };
                 // The capture retains identity. An uninhabited payload needs no presence bit.
                 if (arg == .frozen_union and arg.frozen_union.info.types.len == 0) return .{ .optional = .never };
@@ -8059,7 +8079,7 @@ pub const Factory = struct {
                 if (arg == .inline_enum and arg.inline_enum.tag == zero_bit) return .{ .optional = .{ .zero_enum = arg.inline_enum } };
                 if (arg == .inline_enum) return .{ .optional_tag = (try capturedEnumField(arg.inline_enum)).tag };
             }
-            const child = try f.capturedArgument(p, body[0]);
+            const child = if (renamed) |arg| if (arg == .type_arg) arg.type_arg else return error.UnsupportedSignature else try f.capturedArgument(p, body[0]);
             if (child == .const_slice_table and child.const_slice_table == .nested) {
                 const elem: Element = .{ .slice = .{ .child = .{ .integer = child.const_slice_table.nested }, .writable = false, .optional = false } };
                 return .{ .slice = .{ .elem = elem, .writable = false, .optional = true } };
@@ -8098,6 +8118,7 @@ pub const Factory = struct {
         if (body.len == 3 and p.tag(body[0]) == .decl_val) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
             if (ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+            if (try f.aliasedSlice(p, ptr)) |ty| return ty;
             if (@TypeOf(resolver) != @TypeOf(null) and ptr.passing == .mutable_slice)
                 return .{ .slice = .{ .elem = try resolver.mutableSliceElement(ptr.elem), .writable = true } };
             return try f.memberPointerField(p, ptr) orelse p.namedPointerField(arena, f.owner, ptr);
@@ -11493,7 +11514,7 @@ pub const Signature = struct {
             };
             if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.isTypeQuery(i) or p.tag(i) == .optional_payload_safe or p.tag(i) == .array_type or p.isTypeParameterMember(i, spec.params)) {
                 if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .fallible and p.tag(i) == .optional_payload_safe) {
-                    const ty = try resolver.queryResult(decl, i, spec.params, sig.instance);
+                    const ty = try resolver.queryResult(decl, i, spec.params, sig.instance, false);
                     if (ty != .record) return error.UnsupportedSignature;
                     sig.result = .{ .error_record = .{ .payload = ty.record, .errors = set } };
                     return;
@@ -11502,7 +11523,7 @@ pub const Signature = struct {
                 sig.result = if (p.tag(i) == .switch_block)
                     try resolver.switchResult(decl, i)
                 else
-                    try resolver.queryResult(decl, i, spec.params, sig.instance);
+                    try resolver.queryResult(decl, i, spec.params, sig.instance, false);
                 return;
             };
             if (spec.wrapper == .fallible) {
@@ -13289,6 +13310,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     }
                 }
             }
+            if (@TypeOf(resolver) != @TypeOf(null)) if (try p.resultQuery(body[0 .. body.len - 1], p.data(last).un_node.operand)) |query|
+                return resolver.queryResult(decl, query, &.{}, &.{}, true);
             const ty = try p.optionalResult(last, resolver, context);
             if (ty == .optional_single or ty == .optional_slice) {
                 var prefix = body[0 .. body.len - 2];
@@ -13466,8 +13489,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .ptr_type and body.len >= 5) {
                 if (try p.factoryPointerResult(decl, body[0 .. body.len - 1], resolver)) |ty| return ty;
             }
-            if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and p.isTypeQuery(last))
-                return resolver.queryResult(decl, last, &.{}, &.{});
+            if (@TypeOf(resolver) != @TypeOf(null)) if (try p.resultQuery(body, last.toRef())) |query|
+                return resolver.queryResult(decl, query, &.{}, &.{}, false);
             if (@TypeOf(resolver) != @TypeOf(null) and !c_abi) if (try p.reflectedUnionTag(body)) |target| {
                 const ty = try resolver.signatureType(target);
                 if (ty != .union_type) return error.TypeMismatch;
@@ -16259,7 +16282,22 @@ pub fn membershipType(p: *const Program, body: []const Inst.Index, ref: Inst.Ref
     return true;
 }
 
+// @TypeOf(@as(T, undefined).name) names the same type as @FieldType(T, "name").
+// Return that projection when i reads one field of an undefined value.
+pub fn undefinedField(p: *const Program, i: Inst.Index) ?struct { owner: Inst.Ref, name: []const u8 } {
+    if (p.tag(i) != .field_ptr_load) return null;
+    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    const ptr = field.lhs.toIndex() orelse return null;
+    if (p.tag(ptr) != .ref) return null;
+    const cast = p.data(ptr).un_tok.operand.toIndex() orelse return null;
+    if (p.tag(cast) != .as_node) return null;
+    const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+    if (as.operand != .undef) return null;
+    return .{ .owner = as.dest_type, .name = p.zir.nullTerminatedString(field.field_name_start) };
+}
+
 pub fn memberArgs(p: *const Program, i: Inst.Index) !struct { kind: aggregate.Query.Kind, owner: Inst.Ref, name: Inst.Ref, literal: ?[]const u8 } {
+    if (p.undefinedField(i)) |field| return .{ .kind = .field_type, .owner = try p.typeOperand(field.owner), .name = .none, .literal = field.name };
     const args = if (p.tag(i) != .field_type_ref) p.storeOperands(i) else blk: {
         const ty = p.zir.extraData(Inst.FieldTypeRef, p.data(i).pl_node.payload_index).data;
         break :blk Inst.Bin{ .lhs = ty.container_type, .rhs = ty.field_name };

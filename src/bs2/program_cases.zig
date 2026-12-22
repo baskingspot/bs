@@ -74,6 +74,10 @@ pub const Family = enum {
     snapshot,
     receiver,
     recursive,
+    wrapper,
+    kinds,
+    queried,
+    children,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -136,6 +140,10 @@ pub const Family = enum {
             .snapshot => Snapshot,
             .receiver => Receiver,
             .recursive => Recursive,
+            .wrapper => Wrapper,
+            .kinds => Kinds,
+            .queried => Queried,
+            .children => Children,
         };
     }
 
@@ -2022,6 +2030,123 @@ const Recursive = packed struct(u5) {
         try w.writeAll(if (r.empty) ".{ .children = &[0]Tree{} }" else ".{ .children = &[1]Tree{.{ .leaf = {} }} }");
         if (r.extra) try w.writeAll("} }");
         try w.writeAll("} };\n    Tree.walk(root) catch |err| return if (err == error.Found) 42 else 1;\n    return 2;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// zx's option parser stores an optional payload behind a factory declaration.
+// A present zero is different from no value, even through the alias.
+const Wrapper = packed struct(u5) {
+    alias: bool,
+    missing: bool,
+    capture: bool,
+    payload: enum(u2) { number, tag, record, slice },
+
+    fn render(r: Wrapper, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty, const literal, const read = switch (r.payload) {
+            .number => .{ "u32", "0", "@intCast(x + 42)" },
+            .tag => .{ "Kind", ".second", "@backingInt(x) + 32" },
+            .record => .{ "Point", ".{ .x = 13, .y = 29 }", "x.x + x.y" },
+            .slice => .{ "[]const u8", "\"abc\"", "@intCast(x.len + 39)" },
+        };
+        try w.writeAll("const Kind = enum(u8) { first = 9, second };\nconst Point = struct { x: u8, y: u8 };\n");
+        try w.print("fn Opt(comptime V: type) type {{ return struct {{ value: ?{s}, pub const Value = V; }}; }}\n", .{if (r.alias) "Value" else "V"});
+        try w.print("const Row = struct {{ option: Opt({s}) }};\nfn read(row: Row) u8 {{\n", .{ty});
+        if (r.capture) {
+            try w.print("    if (row.option.value) |x| return {s};\n    return 7;\n", .{read});
+        } else try w.print("    const x = row.option.value orelse return 7;\n    return {s};\n", .{read});
+        try w.print("}}\npub fn main() u8 {{ return read(.{{ .option = .{{ .value = {s} }} }}); }}\n", .{if (r.missing) "null" else literal});
+        return single(a, &source, if (r.missing) 7 else 42);
+    }
+};
+
+// revo initializes a comptime table of payload-free unions, then selects
+// entries with both known and runtime indices. A local copy may change tag.
+const Kinds = packed struct(u5) {
+    tagged: bool,
+    block: bool,
+    member: bool,
+    known: bool,
+    rewrite: bool,
+
+    fn render(r: Kinds, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const Kind = {s} {{ a, b, c }};\n", .{if (r.tagged) "union(enum)" else "enum"});
+        if (r.member) try w.writeAll("const Table = struct {\n");
+        try w.writeAll("const kinds: [3]Kind = ");
+        try w.writeAll(if (r.block) "blk: { var t: [3]Kind = undefined; t[0] = .a; t[1] = .c; t[2] = .b; break :blk t; };\n" else ".{ .a, .c, .b };\n");
+        if (r.member) try w.writeAll("};\n");
+        try w.print("fn at({s}i: usize) u8 {{\n    {s} k = {s}kinds[i];\n", .{ if (r.known) "comptime " else "", if (r.rewrite) "var" else "const", if (r.member) "Table." else "" });
+        if (r.rewrite) try w.writeAll("    if (k == .a) k = .b;\n");
+        try w.writeAll("    return switch (k) { .a => 1, .b => 2, .c => 39 };\n}\npub fn main() u8 { return at(0) + at(1) + at(2); }\n");
+        return single(a, &source, if (r.rewrite) 43 else 42);
+    }
+};
+
+// zwasm's union accessors name the payload without evaluating a value.
+// Exercise both spellings of the query and both arms of the accessor.
+const Queried = packed struct(u5) {
+    imported: bool,
+    typeof: bool,
+    capture: bool,
+    payload: enum(u2) { signed, tag, record, slice },
+
+    fn render(r: Queried, a: Allocator, _: Family) !Program {
+        const ty, const literal, const read = switch (r.payload) {
+            .signed => .{ "i16", "-300", "@intCast(v + 342)" },
+            .tag => .{ "Tag", ".second", "@backingInt(v) + 32" },
+            .record => .{ "struct { n: u8, name: []const u8 }", ".{ .n = 39, .name = \"abc\" }", "@intCast(v.n + v.name.len)" },
+            .slice => .{ "[]const u8", "\"xyz\"", "@intCast(v.len + 39)" },
+        };
+        const types = try a.printSentinel("const Tag = enum(u8) {{ first = 9, second }};\npub const Item = union(enum) {{ value: {s}, other }};\n", .{ty}, 0);
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.imported) "const api = @import(\"api.zig\");\n" else types);
+        const item = if (r.imported) "api.Item" else "Item";
+        try w.print("fn get(it: {s}) ?", .{item});
+        if (r.typeof) {
+            try w.print("@TypeOf(@as({s}, undefined).value)", .{item});
+        } else try w.print("@FieldType({s}, \"value\")", .{item});
+        try w.writeAll(" { return switch (it) { .value => |v| v, .other => null }; }\npub fn main() u8 {\n    if (get(.other) != null) return 1;\n");
+        if (r.capture) {
+            try w.print("    if (get(.{{ .value = {s} }})) |v| return {s};\n    return 2;\n", .{ literal, read });
+        } else try w.print("    const v = get(.{{ .value = {s} }}) orelse return 2;\n    return {s};\n", .{ literal, read });
+        try w.writeAll("}\n");
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "api.zig", .bytes = types };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// DocumentScope in ZLS mutates a child in the union's inline storage.
+// A write to a captured array must reach the field, not a temporary copy.
+const Children = packed struct(u4) {
+    member: bool,
+    tagged: bool,
+    dynamic: bool,
+    capture: bool,
+
+    fn render(r: Children, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("const Id = enum(u32) { none = 0xffffffff, _ };\nconst Nodes = union(enum) {\n");
+        try w.print("    data: [{s}]{s}, empty,\n", .{ if (r.member) "capacity" else "3", if (r.tagged) "Id" else "u32" });
+        if (r.member) try w.writeAll("    const capacity = 3;\n");
+        const absent = if (r.tagged) ".none" else "0xffffffff";
+        const value = if (r.tagged) "@fromBackingInt(42)" else "42";
+        try w.print("}};\nfn set(nodes: *Nodes{s}) void {{\n", .{if (r.dynamic) ", index: usize" else ""});
+        const index = if (r.dynamic) "index" else "1";
+        if (r.capture) {
+            try w.print("    switch (nodes.*) {{ .data => |*items| items[{s}] = {s}, .empty => unreachable }}\n", .{ index, value });
+        } else try w.print("    nodes.data[{s}] = {s};\n", .{ index, value });
+        try w.print("}}\npub fn main() u8 {{\n    var nodes = Nodes{{ .data = @splat({s}) }};\n    set(&nodes{s});\n", .{ absent, if (r.dynamic) ", 1" else "" });
+        try w.print("    if (nodes.data[0] != {0s} or nodes.data[2] != {0s}) return 1;\n", .{absent});
+        try w.print("    return @intCast({s});\n}}\n", .{if (r.tagged) "@backingInt(nodes.data[1])" else "nodes.data[1]"});
         return single(a, &source, 42);
     }
 };

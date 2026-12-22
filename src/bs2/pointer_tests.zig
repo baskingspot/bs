@@ -26279,6 +26279,36 @@ test "an imported callback table can default an optional function pointer to nul
     try tests.checkFiles(&s, &.{ root, api }, "start", 42);
 }
 
+test "a union array length names a constant the union declares" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Opt = enum(u32) { none = 0xffffffff, _ };
+        \\const S = struct {
+        \\    head: packed struct(u32) { tag: Tag, _: u30 = undefined },
+        \\    ch: Ch,
+        \\    pub const Tag = enum(u2) { a, b, c };
+        \\    pub const Ch = union {
+        \\        pub const len = 4;
+        \\        small: [len]Opt,
+        \\        other: struct { start: u32, end: u32 },
+        \\    };
+        \\};
+        \\noinline fn fill(s: *S, tag: S.Tag) void {
+        \\    s.* = .{ .head = .{ .tag = tag }, .ch = .{ .small = @splat(.none) } };
+        \\}
+        \\export fn start() u8 {
+        \\    var s: S = undefined;
+        \\    fill(&s, .c);
+        \\    if (s.head.tag != .c or s.ch.small[0] != .none or s.ch.small[3] != .none) return 1;
+        \\    s.ch.small[2] = @fromBackingInt(9);
+        \\    if (s.ch.small[1] != .none or @backingInt(s.ch.small[2]) != 9) return 2;
+        \\    s.ch = .{ .other = .{ .start = 5, .end = 37 } };
+        \\    return @intCast(s.ch.other.start + s.ch.other.end);
+        \\}
+    , "start", 42);
+}
+
 test "nested extern records resolve nullable callback aliases" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -829,6 +829,7 @@ const GlobalWriter = struct {
         const file = w.decl.file;
         const source = &file.program;
         var value = try source.globalOperand(operand);
+        var evaluated: ?[]aggregate.InitField = null;
         if (value == .undef) {
             // The interpreter must not treat the Debug fill pattern as a pointer.
             if (w.poison) |ranges| try ranges.append(scratch, .{ .offset = next.offset, .size = child.layout.size });
@@ -898,7 +899,10 @@ const GlobalWriter = struct {
                 if (!try factory.isSelf(defaults, ref)) return error.TypeMismatch;
             } else try w.checkType(scratch, owner, .{ .owner = child.inst, .scope = .file }, ref, child);
             next.tags = .{ .nested = child.inst };
-            value = (try defaults.globalInit(decl.value_body orelse return error.UnsupportedDeclaration, null, child)).operand;
+            const body = decl.value_body orelse return error.UnsupportedDeclaration;
+            if (w.sema) |s| {
+                value, evaluated = try s.globalRecordInit(owner, child, decl.src_node, body);
+            } else value = (try defaults.globalInit(body, null, child)).operand;
             next.scope = child;
             if (child.inst == .main_struct_inst) {
                 next.source = .file_decl;
@@ -909,10 +913,13 @@ const GlobalWriter = struct {
             }
         }
         if (child.factory != null and child.factory.?.nominal != null) return error.TypeMismatch;
-        const fields = try scratch.alloc(aggregate.InitField, child.fields.len);
         const p = &next.decl.file.program;
-        const items = try p.recordFields(.{ .record = child }, value, fields, if (source.tag(i) == .decl_literal) null else default_owner);
-        if (next.scope) |scope| for (fields[0..items.len]) |*item| {
+        const items = evaluated orelse items: {
+            const fields = try scratch.alloc(aggregate.InitField, child.fields.len);
+            const init = try p.recordFields(.{ .record = child }, value, fields, if (source.tag(i) == .decl_literal) null else default_owner);
+            break :items fields[0..init.len];
+        };
+        if (next.scope) |scope| for (items) |*item| {
             const index = item.operand.toIndex() orelse continue;
             if (p.tag(index) != .block) continue;
             const sema = next.sema orelse return error.UnsupportedExpression;

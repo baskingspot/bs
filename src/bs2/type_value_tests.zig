@@ -11,6 +11,36 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "function results name union fields read from undefined" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn lift(c: api.Canon) ?@TypeOf(@as(api.Canon, undefined).lift) { return switch (c) { .lift => |v| v, else => null }; }
+        \\fn flag(c: api.Canon) ?@TypeOf(@as(api.Canon, undefined).flag) { return switch (c) { .flag => |v| v, else => null }; }
+        \\fn wide(c: api.Canon) ?@TypeOf(@as(api.Canon, undefined).wide) { return switch (c) { .wide => |v| v, else => null }; }
+        \\fn sig(c: api.Canon) ?@TypeOf(@as(api.Canon, undefined).sig) { return switch (c) { .sig => |v| v, else => null }; }
+        \\fn plain(c: api.Canon) @TypeOf(@as(api.Canon, undefined).sig) { return switch (c) { .sig => |v| v, else => -1 }; }
+        \\export fn start() u8 {
+        \\    if (lift(.{ .flag = true }) != null) return 1;
+        \\    const v = lift(.{ .lift = .{ .n = 40, .name = "ab" } }) orelse return 2;
+        \\    if (flag(.{ .wide = 1 }) != null) return 3;
+        \\    if (flag(.{ .flag = false }) orelse return 4) return 5;
+        \\    if ((wide(.{ .wide = 1 << 40 }) orelse 0) != 1 << 40) return 6;
+        \\    if ((sig(.{ .sig = -300 }) orelse 0) != -300) return 7;
+        \\    if (plain(.{ .sig = -300 }) != -300 or plain(.{ .flag = true }) != -1) return 8;
+        \\    return @intCast(v.n + v.name.len);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Mode = enum(u8) { a, b };
+        \\pub const Inner = union(enum) { x: u8, y: void };
+        \\pub const Canon = union(enum) { lift: struct { n: u32, name: []const u8 }, mode: Mode, flag: bool, deep: Inner, wide: u64, sig: i16 };
+        },
+    }, "start", 42);
+}
+
 test "returned callbacks check the nominal record and mutability of slice parameters" {
     var s = Session.init(gpa);
     defer s.deinit();

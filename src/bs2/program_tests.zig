@@ -465,6 +465,67 @@ test "generated recursive calls follow literal children with explicit and inferr
     try regression(.recursive, 31);
 }
 
+test "generated optional factory fields retain their captured payload through an alias" {
+    try regression(.wrapper, 1);
+    try regression(.wrapper, 8);
+    try regression(.wrapper, 17);
+    try regression(.wrapper, 24);
+    try regression(.wrapper, 31);
+}
+
+test "generated tag tables preserve enum and union identity on lookup and local copy" {
+    try regression(.kinds, 0);
+    try regression(.kinds, 1);
+    try regression(.kinds, 4);
+    try regression(.kinds, 6);
+    try regression(.kinds, 31);
+}
+
+test "generated union field queries retain optional results across files" {
+    try regression(.queried, 0);
+    try regression(.queried, 9);
+    try regression(.queried, 21);
+    try regression(.queried, 24);
+    try regression(.queried, 26);
+    try regression(.queried, 31);
+}
+
+test "generated union array writes reach the original field through a pointer" {
+    try regression(.children, 0);
+    try regression(.children, 2);
+    try regression(.children, 7);
+    try regression(.children, 15);
+}
+
+test "generated union array writes still check the active field" {
+    const program: []const File = &.{.{ .path = "root.zig", .bytes =
+        \\const Nodes = union(enum) { data: [3]u32, empty };
+        \\fn set(nodes: *Nodes) void { nodes.data[1] = 42; }
+        \\pub fn main() u8 {
+        \\    var nodes: Nodes = .empty;
+        \\    set(&nodes);
+        \\    return 0;
+        \\}
+    }};
+    const mismatch = try check.run(std.testing.allocator, .{ .files = program, .expected = 0 }, .propagate);
+    try std.testing.expectEqual(error.ReachedUnreachable, mismatch.?.trap);
+}
+
+test "a computed tag table cannot change enum type at the declaration" {
+    const program: []const File = &.{.{ .path = "root.zig", .bytes =
+        \\const A = enum { a, b };
+        \\const B = enum { a, b };
+        \\const kinds: [2]B = blk: {
+        \\    var t: [2]A = undefined;
+        \\    t[0] = .a;
+        \\    t[1] = .b;
+        \\    break :blk t;
+        \\};
+        \\pub fn main() u8 { return @backingInt(kinds[0]); }
+    }};
+    try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 0 }, .propagate));
+}
+
 test "an empty captured child slice still names its original union" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const A = union(enum) { children: []const @This(), leaf };
