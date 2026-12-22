@@ -4216,6 +4216,31 @@ test "factory field methods keep their inline struct argument and receiver acces
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a factory field keeps a null optional type in its options" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { vm: lib.Machine(.{}) };
+        \\export fn start() u8 {
+        \\    var state: State = undefined;
+        \\    return state.vm.width();
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Options = struct { Word: ?type = null };
+        \\pub fn Machine(comptime opts: Options) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        pub fn width(_: *const @This()) u8 { return if (opts.Word == null) 4 else 8; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 4);
+}
+
 test "methods on an options factory field share the projected storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -4247,6 +4272,34 @@ test "methods on an options factory field share the projected storage" {
     try tests.checkFiles(&s, &files, "start", 43);
     // Both calls to each method share one runtime specialization.
     try testing.expectEqual(4, s.committed.?.units.count());
+}
+
+test "a factory alias selects a record using captured options" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { vm: lib.Machine(.{ .wide =
+    ;
+    const tail = " }) }; export fn start() usize { return @sizeOf(State); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = body ++ "true" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Options = struct { wide: bool };
+        \\pub fn Machine(comptime opts: Options) type {
+        \\    return struct {
+        \\        value: Word,
+        \\        const Word = if (opts.wide) api.Wide else Small;
+        \\        const Small = struct { n: u16 };
+        \\    };
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Wide = struct { n: u64 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[0].bytes = body ++ "false" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 2);
 }
 
 test "a list method receives a union specialized by its caller's factory" {
@@ -4983,6 +5036,24 @@ test "factory methods read and write present and absent record elements through 
     try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", 42);
 }
 
+test "a file factory alias takes a qualified type and count in a field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const List = @import("lib.zig").List;
+        \\const Types = struct { pub const Row = struct { n: u32 }; };
+        \\const enabled = true;
+        \\const State = struct { items: List(Types.Row, 3), flag: if (enabled) u8 else void };
+        \\export fn start() usize { return @sizeOf(State); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn List(comptime T: type, comptime n: usize) type { return struct { slots: [n]T }; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 16);
+}
+
 test "factory array lengths reflect the captured enum's declared names" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -5194,6 +5265,29 @@ test "factory array layout follows a CPU-selected import's named record" {
     try tests.checkFiles(&s, &files, "start", 48);
     files[2].bytes = "const Cell = u32;" ++ body;
     try tests.checkFiles(&s, &files, "start", 12);
+}
+
+test "an options factory lays out a nested multi-argument field call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { data: lib.Buffer(.{}) };
+        \\export fn start() usize { return @sizeOf(State); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\pub const Options = struct { count: usize = 3 };
+        \\pub fn Buffer(comptime opts: Options) type {
+        \\    return struct { entries: api.Table(u32, opts.count), flag: u8 };
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub fn Table(comptime T: type, comptime n: usize) type { return struct { slots: [n]T }; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 16);
 }
 
 test "factory array defaults fit the receiver element type" {

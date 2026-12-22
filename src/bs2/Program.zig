@@ -5694,6 +5694,7 @@ pub const Option = struct {
     pub const Value = union(enum) {
         declared: StructFields.Declaration,
         factory_type: *const Enclosing,
+        null_type,
         boolean: bool,
         literal: wide_literal.Number,
         integer: struct { ty: Int, number: Int.Literal },
@@ -7530,6 +7531,8 @@ pub const Factory = struct {
                     return .{ .tagged = try resolver.specializedTagged(key, expr[0], f) };
                 const record = if (expr.len == 3 and rhs == expr[1].toRef() and p.tag(expr[1]) == .field_ptr_load)
                     try resolver.projectedMemberRecord(f, rhs) orelse return error.UnsupportedSignature
+                else if (expr.len == 2 and rhs == expr[0].toRef() and p.tag(expr[0]) == .block)
+                    try resolver.conditionalMemberRecord(f, decl)
                 else blk: {
                     const call = try generic.factoryCall(p.zir, expr[0 .. expr.len - 1], rhs);
                     break :blk try resolver.generatedRecord(decl, call.inst, f, null);
@@ -8330,7 +8333,7 @@ fn scalarArgument(p: *const Program, target: TypeValue, ref: Inst.Ref) !Argument
     const bits: u64 = switch (try p.scalarOption(ty, ref)) {
         .boolean => |b| @intFromBool(b),
         .integer => |v| @intCast(v.number & ty.storage().mask()),
-        .literal, .tag, .optional_tag, .bytes, .byte_array, .optional_bytes, .declared, .factory_type => unreachable,
+        .literal, .tag, .optional_tag, .bytes, .byte_array, .optional_bytes, .declared, .factory_type, .null_type => unreachable,
     };
     return .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
 }

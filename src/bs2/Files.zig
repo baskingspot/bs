@@ -576,6 +576,7 @@ pub const Decl = struct {
                     switch (field.value) {
                         .declared => |dcl| try name.writer.print("D{d}:{s}:{d};", .{ dcl.file.path.len, dcl.file.path, @backingInt(dcl.inst) }),
                         .factory_type => |e| try name.writer.print("U{d}:{s};", .{ e.prefix.len, e.prefix }),
+                        .null_type => try name.writer.writeAll("?T"),
                         .boolean => |v| try name.writer.writeByte(if (v) 't' else 'f'),
                         .literal => |v| switch (v) {
                             .small => |n| try name.writer.print("L{d};", .{n}),

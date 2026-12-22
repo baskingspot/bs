@@ -25733,6 +25733,18 @@ pub const NamedParams = struct {
         return .{ .record = record };
     }
 
+    pub fn conditionalMemberRecord(params: *NamedParams, outer: *const Program.Factory, decl: Program.Decl) anyerror!*const Program.Record {
+        const s = params.sema;
+        const scope = try s.factoryScope(params.file, outer.*);
+        const ty = try s.armAlias(params.file, scope, decl, 0);
+        if (ty.* == .namespace_ref) {
+            var nested = params.*;
+            nested.enclosing = scope;
+            return try nested.fileRecord(ty.namespace_ref, .value) orelse error.UnsupportedSignature;
+        }
+        return recordIdentity(ty.*) orelse error.UnsupportedSignature;
+    }
+
     pub fn projectedMemberRecord(params: *NamedParams, outer: *const Program.Factory, ref: Inst.Ref) !?*const Program.Record {
         const s = params.sema;
         var walk: ScalarWalk = .specialization(params.file, outer);
@@ -66432,7 +66444,17 @@ const PointerLayout = struct {
             if (field.align_body != null) return error.UnsupportedDeclaration;
             option.name = field.name;
             const ref = try schema.scalarBody(field.type_body);
-            if (ref.toIndex() != null) {
+            if (ref.toIndex()) |type_inst| {
+                if (schema.tag(type_inst) == .optional_type and schema.data(type_inst).un_node.operand == .type_type) {
+                    const value = for (supplied) |item| {
+                        if (!std.mem.eql(u8, item.name, field.name)) continue;
+                        used += 1;
+                        break item.operand;
+                    } else try schema.scalarBody(field.default_body orelse return error.MissingMember);
+                    if (value != .null_value) return error.UnsupportedSignature;
+                    option.value = .null_type;
+                    continue;
+                }
                 const b = field.default_body orelse return error.UnsupportedSignature;
                 const operand = try schema.scalarBody(b);
                 if (try names.lookup(&schema.zir, &schema.decls, walk.container, try schema.declName(operand)) != .file) return error.UnsupportedSignature;
@@ -67128,6 +67150,7 @@ const PointerLayout = struct {
             const arg = try layoutOptions(s, file, scope, initializer, i, argument, target.file, target.index, reached);
             factory.* = try layoutFactory(resolver, target.index, try s.symbols.dupe(Program.Argument, &.{arg}));
             resolver.call = reached;
+            resolver.enclosing = try s.factoryMethodScope(target.file, factory.*, i);
             const record = try factory.resolveLayout(s.symbols, callee, &resolver);
             try bindUnionFields(s, target.file, factory);
             if (p.tag(initializer) == .field_call) {
@@ -67683,6 +67706,23 @@ const PointerLayout = struct {
         return .{ scope.owner, member, .{ .name = name, .inst = i, .start = c.end, .count = c.data.flags.args_len, .params = &.{} } };
     }
 
+    // Resolve the alias in its declaring namespace, but evaluate arguments
+    // where the field type was written.
+    fn aliasFactoryLayout(s: *Sema, ns: Files.Namespace, scope: ?names.Container, call: Program.generic.Call, field: *Field, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        const file = s.files.by_path.values()[ns.file];
+        var origin: Files.Origin = .empty;
+        const target = s.files.bindScoped(.factory, s.arena, file, scope, .decl(call.name), reached, &origin) catch |err| switch (err) {
+            error.ExpectedNamespace => return error.ExpectedFunction,
+            else => return err,
+        };
+        const baseline = file.program.zir.getStructDecl(ns.container).fields_baseline_src_node;
+        const args = try mixedArguments(s, file, .{ .owner = ns.container, .scope = .file }, baseline, call, target.file.declaration(target.index), null, null, reached);
+        const factory = try layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
+        const record = try s.factoryLayout(&try s.factoryScope(target.file, factory));
+        field.value = .{ .record = record };
+        return record.layout;
+    }
+
     // A sibling factory's declaration isn't a file-level symbol. Bind its
     // parameters by ZIR identity, and keep the layout local to this call.
     fn siblingFactoryLayout(s: *Sema, ns: Files.Namespace, ref: Inst.Ref, field: *Field, use: enum { direct, element }, reached: *std.ArrayList(Files.Namespace)) !?Layout {
@@ -67691,19 +67731,8 @@ const PointerLayout = struct {
         const scope, const member, const call = try siblingCall(p, ns.container, ref) orelse return null;
         const method = namespace.method(&p.zir, member) orelse {
             if (use == .element) return error.ExpectedFunction;
-            // Resolve a sibling alias in its declaring namespace, but evaluate
-            // the arguments where the field type was written.
-            var origin: Files.Origin = .empty;
-            const target = s.files.bindScoped(.factory, s.arena, file, .{ .owner = scope, .scope = .file }, .decl(call.name), reached, &origin) catch |err| switch (err) {
-                error.ExpectedNamespace => return error.ExpectedFunction,
-                else => return err,
-            };
-            const baseline = p.zir.getStructDecl(ns.container).fields_baseline_src_node;
-            const args = try mixedArguments(s, file, .{ .owner = ns.container, .scope = .file }, baseline, call, target.file.declaration(target.index), null, null, reached);
-            const factory = try layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
-            const record = try s.factoryLayout(&try s.factoryScope(target.file, factory));
-            field.value = .{ .record = record };
-            return record.layout;
+            const layout = try aliasFactoryLayout(s, ns, .{ .owner = scope, .scope = .file }, call, field, reached);
+            return layout;
         };
         const info = p.zir.getFnInfo(method.function);
         const owner = p.returnedOwner(info) orelse return error.UnsupportedSignature;
@@ -67898,9 +67927,10 @@ const PointerLayout = struct {
                 else
                     try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), field, .direct, &reached);
                 layout.* = specialized orelse blk: {
-                    if (tag == .call and factory != null) {
+                    if (tag == .call and (factory != null or order == .auto)) {
                         const call = try Program.generic.directCall(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{});
                         if (call.count > 1) {
+                            if (factory == null) break :blk try aliasFactoryLayout(s, ns, null, call, field, &reached);
                             const inner = try nestedFieldFactory(s, file, ns.container, factory, call, &reached);
                             if (p.zir.getStructDecl(inner.owner).layout != .@"packed") return error.UnsupportedSignature;
                             var nested: ScalarWalk = .specialization(file, inner.factory.?);
@@ -102816,6 +102846,7 @@ fn optionMember(s: *Sema, i: Inst.Index, fields: []const Program.Option, name: [
         if (!std.mem.eql(u8, name, item.name)) continue;
         return switch (item.value) {
             .factory_type => |e| .{ .factory = e },
+            .null_type => .{ .reflected_type = null },
             .declared => |d| .{ .nominal_type = .{ .file = d.file, .index = d.inst } },
             .boolean => |v| .{ .boolean = try s.add(try s.constant(@intFromBool(v), byte)) },
             .literal => |v| numberLocal(v),
