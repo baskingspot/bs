@@ -426,7 +426,8 @@ fn checkTargetImage(target: ?*const Session, files: []const Session.Source, entr
         fresh.glibc = s.glibc;
         try beginFresh(&fresh, s, files, entry);
     } else try fresh.beginFiles(files, entry);
-    var frames: [8]ir.Frame = undefined;
+    // Mutually recursive functions can now take a frame on both edges.
+    var frames: [16]ir.Frame = undefined;
     var scratch: [512]u64 = undefined;
     // Replay retains every call's storage, including batched multiword operands.
     var cells: [4096]memory.Cell = undefined;

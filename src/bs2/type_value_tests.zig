@@ -19428,3 +19428,97 @@ test "recursive integer results use a call frame for tagged union arguments" {
         \\}
     , "start", 42);
 }
+
+test "a union argument can borrow a slice of its own elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { n: u8, group: []const Item };
+        \\fn read(out: *u8, x: Item) error{Bad}!void {
+        \\    switch (x) {
+        \\        .group => |g| out.* = g[1].n,
+        \\        .n => return error.Bad,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [2]Item = undefined;
+        \\    data[0] = .{ .n = 12 };
+        \\    data[1] = .{ .n = 42 };
+        \\    var out: u8 = 0;
+        \\    read(&out, .{ .group = &data }) catch return 1;
+        \\    return out;
+        \\}
+    , "start", 42);
+}
+
+test "imported union slices keep optional primitive payloads in the defining file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const item: Session.Source = .{ .path = "item.zig", .bytes =
+        \\pub const Item = union(enum) { n: u8, bits: u128, other: ?u64 };
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("item.zig");
+        \\const S = struct {
+        \\    fn invoke(_: *S, args: []const lib.Item, results: []lib.Item) error{Bad}!void {
+        \\        results[0] = .{ .n = args[0].n };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var s = S{};
+        \\    var data: [1]lib.Item = undefined;
+        \\    data[0] = .{ .n = 42 };
+        \\    var out: [1]lib.Item = undefined;
+        \\    s.invoke(&data, &out) catch return 1;
+        \\    return out[0].n;
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}
+
+test "forwarded factory fields accept opaque pointer elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = enum { byte, word };
+        \\fn List(comptime T: type) type { return Aligned(T, null); }
+        \\fn Aligned(comptime T: type, comptime a: ?A) type {
+        \\    if (a) |_| unreachable;
+        \\    return struct { items: []T };
+        \\}
+        \\const Store = struct { list: List(*anyopaque), depth: u32 };
+        \\export fn start() u8 {
+        \\    var store: Store = undefined;
+        \\    store.depth = 42;
+        \\    return @intCast(store.depth);
+        \\}
+    , "start", 42);
+}
+
+test "nested factory records capture an opaque pointer field during comptime checks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const helper: Session.Source = .{ .path = "helper.zig", .bytes =
+        \\const Ctx = struct {};
+        \\const limit = 80;
+        \\pub fn Map(comptime V: type) type { return Table([]const u8, V, Ctx, limit); }
+        \\fn Table(comptime K: type, comptime V: type, comptime C: type, comptime n: u64) type {
+        \\    _ = C;
+        \\    _ = n;
+        \\    return struct {
+        \\        count: usize,
+        \\        const Entry = struct { key: K, value: V };
+        \\        comptime { _ = @as(Entry, undefined); }
+        \\    };
+        \\}
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Store = struct { map: @import("helper.zig").Map(*anyopaque), depth: u32 };
+        \\export fn start() u8 {
+        \\    var store: Store = undefined;
+        \\    store.depth = 42;
+        \\    return @intCast(store.depth);
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, helper }, "start", 42);
+}

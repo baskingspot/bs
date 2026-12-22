@@ -17686,3 +17686,24 @@ test "an inline switch arm can initialize the return slot with unionInit" {
         \\}
     , "start", 42);
 }
+
+test "noinline fallible calls pass tagged unions alongside scalar and pointer arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { n: u8, stop };
+        \\const State = struct { count: u8 };
+        \\noinline fn add(delta: u8, t: Item, s: *State) error{Stop}!void {
+        \\    switch (t) {
+        \\        .n => |v| s.count += delta + v,
+        \\        .stop => return error.Stop,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var s = State{ .count = 1 };
+        \\    add(3, .{ .n = 38 }, &s) catch return 1;
+        \\    add(5, .stop, &s) catch return s.count;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}

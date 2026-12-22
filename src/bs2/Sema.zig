@@ -1359,6 +1359,13 @@ const UnionType = struct {
                 const elem = try params.packedAliasElement(binding.file) orelse return err;
                 return .{ .elem = elem, .writable = ptr.passing == .mutable_slice };
             };
+            if (namespace.containerIndex(&member.file.program.zir, member.ref)) |index| {
+                const child: NominalType = .{ .file = member.file, .index = index };
+                if (child.isTaggedUnion()) {
+                    try s.visit(reached.items);
+                    return .{ .elem = try s.reflectedUnionElement(child), .writable = ptr.passing == .mutable_slice };
+                }
+            }
             return .{ .elem = try s.recordSliceElement(member, &reached), .writable = ptr.passing == .mutable_slice };
         }
         return .{ .elem = .{ .scalar = .{ .integer = try Program.intType(ptr.elem) } }, .writable = ptr.passing == .mutable_slice };
@@ -25513,7 +25520,7 @@ pub const NamedParams = struct {
             const record = try s.factoryLayout(&try s.factoryScope(bound.file, factory));
             break :inner .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
         };
-        if (nested orelse try PointerLayout.BoundFactory.sliceArgument(p, body, ref)) |arg| {
+        if (nested orelse try PointerLayout.BoundFactory.pointerArgument(p, body, ref)) |arg| {
             try s.visit(reached.items);
             const specialized = try s.factoryScope(target.file, try target.specialize(s, arg));
             return .{ .record = try s.factoryLayout(&specialized) };
@@ -30155,7 +30162,10 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
                     if (def.file.program.countType(field) != null) continue;
                     if (def.file.program.tag(inst) == .ptr_type or ty.arrayPayload(field)) continue;
                     if (def.file.program.tag(inst) == .import) continue;
-                    if (ty.kind == .tagged and def.file.program.tag(inst) == .optional_type and try UnionType.qualifiedOptional(&def.file.program, inst)) continue;
+                    if (ty.kind == .tagged and def.file.program.tag(inst) == .optional_type) {
+                        const child = try def.file.program.typeOperand(def.file.program.data(inst).un_node.operand);
+                        if (child.toIndex() == null or try UnionType.qualifiedOptional(&def.file.program, inst)) continue;
+                    }
                     if (try ty.payloadEnum(s, field) != null) continue;
                     if (def.file.program.tag(inst) == .decl_val and try ty.packedPayload(s, field) != null) continue;
                     if (try ty.optionalRecord(s, field) != null) continue;
@@ -68859,7 +68869,7 @@ const PointerLayout = struct {
         fn forwardedArgument(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) anyerror!Program.Argument {
             const p = &file.program;
             const ref = try Program.generic.operand(p.zir, i, body[body.len - 1]);
-            if (try sliceArgument(p, body, ref)) |slice| return slice;
+            if (try pointerArgument(p, body, ref)) |arg| return arg;
             // A factory alias names a specialization, not just its returned struct declaration.
             if (scope == null and body.len == 2 and body[0].toRef() == ref and p.tag(body[0]) == .decl_val) {
                 if (try s.constantFactoryRecord(file, ref, reached)) |record| {
@@ -68934,7 +68944,7 @@ const PointerLayout = struct {
             return try actual.file.program.recordType(owner) orelse try valueRecord(s, actual.container(s.files, owner), reached) orelse error.UnsupportedSignature;
         }
 
-        fn sliceArgument(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Program.Argument {
+        fn pointerArgument(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Program.Argument {
             if (body.len == 3 and body[1].toRef() == ref and p.tag(body[1]) == .ptr_type and p.tag(body[0]) == .ptr_type) {
                 const outer = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
                 const inner = try pointer.decode(&p.zir, body[0].toRef()) orelse return error.UnsupportedSignature;
@@ -68945,6 +68955,8 @@ const PointerLayout = struct {
             const child = if (optional) p.data(body[1]).un_node.operand else ref;
             if ((!optional and body.len != 2) or body[0].toRef() != child or p.tag(body[0]) != .ptr_type) return null;
             const ptr = try pointer.decode(&p.zir, child) orelse return error.UnsupportedSignature;
+            if (!optional and ptr.elem == .anyopaque_type and (ptr.passing == .writable or ptr.passing == .read_only))
+                return .{ .type_arg = Program.Result.Single.init(.{ .incomplete = null }, ptr.passing).typeValue() };
             if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
             const info: pointer.Info = try .fromPassing(try Program.intType(ptr.elem), ptr.passing, null);
             return .{ .type_arg = if (optional) .{ .optional_slice = info } else .{ .pointer = info } };
@@ -69565,8 +69577,8 @@ const PointerLayout = struct {
                 arg.* = try BoundFactory.forwardedArgument(argument, s, file, scope, call.inst, reached);
                 continue;
             };
-            if (try BoundFactory.sliceArgument(p, argument, ref)) |slice| {
-                arg.* = slice;
+            if (try BoundFactory.pointerArgument(p, argument, ref)) |ptr| {
+                arg.* = ptr;
                 continue;
             }
             const result = try BoundFactory.elementTypeOrCall(argument, s, file, scope, call.inst, reached);
@@ -69682,8 +69694,10 @@ const PointerLayout = struct {
         }
         if (arg == .type_arg and arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .incomplete) {
             const ptr = arg.type_arg.single_pointer;
-            const n = s.incomplete_types.get(ptr.child.incomplete.?) orelse return error.UnsupportedSignature;
-            factory.field_scope = .{ .prefix = try s.pointerFactorySymbol(wrapper.symbol, ptr.writable, n) };
+            if (ptr.child.incomplete) |identity| {
+                const n = s.incomplete_types.get(identity) orelse return error.UnsupportedSignature;
+                factory.field_scope = .{ .prefix = try s.pointerFactorySymbol(wrapper.symbol, ptr.writable, n) };
+            }
         }
         const enclosing = try s.factoryScope(target, factory);
         if (enclosing.factory.?.field_scope == null) enclosing.factory.?.field_scope = .{ .prefix = enclosing.prefix };
@@ -69989,13 +70003,13 @@ const PointerLayout = struct {
                 } } };
                 continue;
             }
-            if (try BoundFactory.sliceArgument(p, argument, ref)) |slice| {
+            if (try BoundFactory.pointerArgument(p, argument, ref)) |ptr| {
                 if (args.len == 1) {
                     const info = try typeFactoryInfo(s, callee, target.index);
                     const inner = tailCall(callee, info) catch null;
                     if (inner != null and inner.?.count == 2) return null;
                 }
-                arg.* = slice;
+                arg.* = ptr;
                 continue;
             }
             if (ref.toIndex()) |idx| if (p.tag(idx) == .field_call) {
@@ -99240,8 +99254,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         const u = param orelse {
             if (record_method and n == 0) continue;
             if ((record_method or tagged_result) and sig.passing[n] == .value and named.vectors[n] == null) continue;
-            // A recursive edge needs a frame even with other runtime arguments.
-            if (named.vectors[n] != null or !recursive_call) break false;
+            // A declared error set fixes the status ABI even with mixed runtime arguments.
+            if (named.vectors[n] != null or !(recursive_call or (sig.result == .error_void and stable_codes))) break false;
             continue;
         };
         if (sig.passing[n] != .value or u.optional or u.fields.kind != .tagged or u.fields.comptime_payload) break false;
