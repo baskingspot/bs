@@ -33,6 +33,24 @@ test "a global record slice selects an empty array or a concatenation" {
     try tests.checkSource(&s, "const empty = true;" ++ body, "start", 0);
 }
 
+test "a pointer to a file struct defers imported field layout for method dispatch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "num.zig", .bytes = "pub const N = u8;" },
+        .{ .path = "single.zig", .bytes =
+        \\const S = @This();
+        \\n: @import("num.zig").N,
+        \\var instance: S = .{ .n = 42 };
+        \\pub const global: *S = &instance;
+        \\pub fn get(self: *S) u8 { return self.n; }
+        },
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 { return @import("single.zig").global.get(); }
+        },
+    }, "start", 42);
+}
+
 test "a global constructor uses an imported projection of a factory array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

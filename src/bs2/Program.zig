@@ -3819,7 +3819,8 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
         // A field can require imports. Check the nominal type against the
         // storage once Sema has resolved its layout in the declaring file.
         if (address == .null_value) return null;
-        const owner = namespace.container(&p.zir, p.decls.get(name) orelse return null) orelse return null;
+        const decl_ty = p.decls.get(name) orelse return null;
+        const owner = if (try p.thisAliasDecl(decl_ty)) Inst.Index.main_struct_inst else namespace.container(&p.zir, decl_ty) orelse return null;
         if (p.data(owner).extended.opcode != .struct_decl) return null;
         return .{
             .access = .{ .writable = ptr.passing == .writable, .optional = false },
