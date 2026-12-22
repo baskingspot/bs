@@ -44,6 +44,12 @@ pub const Family = enum {
     buffer,
     duration,
     state,
+    counter,
+    parents,
+    fill,
+    variant,
+    recover,
+    fatal,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -76,6 +82,12 @@ pub const Family = enum {
             .buffer => Buffer,
             .duration => Duration,
             .state => State,
+            .counter => Counter,
+            .parents => Parents,
+            .fill => Fill,
+            .variant => Variant,
+            .recover => Recover,
+            .fatal => Fatal,
         };
     }
 
@@ -1069,6 +1081,179 @@ const State = packed struct(u4) {
             try w.writeAll("    return first.value;\n");
         }
         try w.writeAll("}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// A progress counter chooses its index type from a captured switch. Use
+// both specializations so accidentally reusing the first layout is visible.
+const Counter = packed struct(u4) {
+    sibling: bool,
+    typed: bool,
+    reverse: bool,
+    wide_first: bool,
+
+    fn render(r: Counter, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("fn make(comptime on: bool) type { return struct {\n");
+        if (r.sibling) try w.writeAll("    const enabled = on;\n");
+        try w.print("    const Index = if ({s}) {s};\n", .{ if (r.sibling) "enabled" else "on", if (r.reverse) "u16 else u8" else "u8 else u16" });
+        try w.writeAll("    index: Index,\n    pub const init: @This() = .{ .index = 41 };\n}; }\n");
+        for (0..2) |i| {
+            const wide = (i == 0) == r.wide_first;
+            const ty = if (wide) "Wide" else "Narrow";
+            try w.print("const {s} = make({});\nvar {s}{s} = {s}.init;\n", .{ ty, wide == r.reverse, if (wide) "wide" else "narrow", if (r.typed) try a.print(": {s}", .{ty}) else "", ty });
+        }
+        try w.writeAll("pub fn main() u8 {\n    wide.index += 256;\n    if (wide.index != 297 or @sizeOf(Narrow) != 1) return 1;\n    narrow.index += 1;\n    return narrow.index;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// The parent array in std.Progress stores non-exhaustive enum values, not
+// declaration indices. Check both ends of the fill and its neighboring field.
+const Parents = packed struct(u4) {
+    qualified: bool,
+    global: bool,
+    wide: bool,
+    second: bool,
+
+    fn render(r: Parents, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (r.qualified) try w.writeAll("const Node = struct { ");
+        try w.print("const Parent = enum({s}) {{ unused = {s}, none = 253, _ }};\n", .{ if (r.wide) "u16" else "u8", if (r.wide) "510" else "254" });
+        if (r.qualified) try w.writeAll("};\n");
+        try w.print("const State = struct {{ parents: [3]{s}Parent, n: u8 }};\n", .{if (r.qualified) "Node." else ""});
+        const state = "var state: State = undefined;\n";
+        if (r.global) try w.writeAll(state);
+        try w.writeAll("pub fn main() u8 {\n");
+        if (!r.global) try w.writeAll(state);
+        try w.print("    state.n = 42;\n    @memset(&state.parents, .{0s});\n    if (state.parents[0] != .{0s} or state.parents[2] != .{0s}) return 1;\n    return state.n;\n}}\n", .{if (r.second) "none" else "unused"});
+        return single(a, &source, 42);
+    }
+};
+
+const Fill = packed struct(u4) {
+    inferred: bool,
+    padding: bool,
+    global: bool,
+    subrange: bool,
+
+    fn render(r: Fill, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("const Flags = packed struct(u8) { active: bool, padding: u3 = 0, count: u4 };\n");
+        const storage = "var flags: [3]Flags = undefined;\n";
+        if (r.global) try w.writeAll(storage);
+        try w.writeAll("pub fn main() u8 {\n");
+        if (!r.global) try w.writeAll(storage);
+        if (r.subrange) try w.writeAll("    flags[0] = .{ .active = false, .count = 1 };\n");
+        try w.print("    @memset({s}, {s}{{ .active = true, {s}.count = 3 }});\n", .{ if (r.subrange) "flags[1..]" else "&flags", if (r.inferred) "." else "Flags", if (r.padding) ".padding = 5, " else "" });
+        const byte: u8 = if (r.padding) 59 else 49;
+        try w.print("    if (@as(u8, @bitCast(flags[0])) != {d}) return 1;\n    return if (@as(u8, @bitCast(flags[2])) == {d}) 42 else 2;\n}}\n", .{ if (r.subrange) 16 else byte, byte });
+        return single(a, &source, 42);
+    }
+};
+
+const Variant = packed struct(u4) {
+    global: bool,
+    initial_payload: bool,
+    padded: bool,
+    reset: bool,
+
+    fn render(r: Variant, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const Mode = union(enum) {{ off, on, value: u32 }};\nconst State = struct {{ {s}mode: Mode }};\n", .{if (r.padded) "n: u64 = 42, " else ""});
+        const state = try a.print("var state: State = .{{ .mode = {s} }};\n", .{if (r.initial_payload) ".{ .value = 123 }" else ".off"});
+        if (r.global) try w.writeAll(state);
+        try w.writeAll("pub fn main() u8 {\n");
+        if (!r.global) try w.writeAll(state);
+        try w.writeAll("    state.mode = .on;\n    if (state.mode != .on) return 1;\n");
+        if (r.reset) try w.writeAll("    state.mode = .off;\n    if (state.mode != .off) return 2;\n");
+        if (r.padded) try w.writeAll("    if (state.n != 42) return 3;\n");
+        try w.writeAll("    return 42;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// zx recovers missing-file metadata but forwards other errors. The success
+// and recovery arms join ordinary records, with no optional tag between them.
+const Recover = packed struct(u4) {
+    fallback: bool,
+    explicit: bool,
+    typed: bool,
+    call: bool,
+
+    fn render(r: Recover, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(
+            \\const Info = struct { size: u64, kind: u8 };
+            \\fn read(n: u8) error{Missing,Denied}!Info {
+            \\    if (n == 0) return error.Missing;
+            \\    if (n == 1) return error.Denied;
+            \\    return .{ .size = n, .kind = 2 };
+            \\}
+            \\
+        );
+        const literal = "Info{ .size = 0, .kind = 40 }";
+        if (r.call) try w.print("fn missing() Info {{ return {s}; }}\n", .{literal});
+        try w.print("fn get(n: u8) {s}!u8 {{\n    const info{s} = read(n) catch |err| switch (err) {{\n", .{ if (r.explicit) "error{Missing,Denied}" else "", if (r.typed) ": Info" else "" });
+        const value = if (r.call) "missing()" else literal;
+        if (r.fallback) {
+            try w.print("        error.Denied => return err,\n        else => {s},\n", .{value});
+        } else try w.print("        error.Missing => {s},\n        else => return err,\n", .{value});
+        try w.writeAll(
+            \\    };
+            \\    if (info.size != n) return 3;
+            \\    return info.kind;
+            \\}
+            \\pub fn main() u8 {
+            \\    if (get(1)) |_| return 1 else |err| if (err != error.Denied) return 2;
+            \\    return (get(0) catch return 4) + (get(2) catch return 5);
+            \\}
+            \\
+        );
+        return single(a, &source, 42);
+    }
+};
+
+// std.zon.parse recovers one error with a noreturn method. A method that
+// returns a record instead must supply a value on precisely the same edge.
+const Fatal = packed struct(u4) {
+    method: bool,
+    typed: bool,
+    fallback: bool,
+    returns: bool,
+
+    fn render(r: Fatal, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(
+            \\const Info = struct { n: u8 };
+            \\fn read(n: u8) error{Missing,Denied}!Info {
+            \\    if (n == 0) return error.Missing;
+            \\    if (n == 1) return error.Denied;
+            \\    return .{ .n = n };
+            \\}
+            \\
+        );
+        if (r.method) try w.writeAll("const Handler = struct { bias: u8,\n");
+        try w.print("fn handle({s}) {s} {{ {s} }}\n", .{
+            if (r.method) (if (r.returns) "h: *const Handler" else "_: *const Handler") else "",
+            if (r.returns) "Info" else "noreturn",
+            if (!r.returns) "unreachable;" else if (r.method) "return .{ .n = h.bias };" else "return .{ .n = 40 };",
+        });
+        if (r.method) try w.writeAll("};\n");
+        try w.writeAll("fn get(n: u8) !u8 {\n");
+        if (r.method) try w.writeAll("    const h = Handler{ .bias = 40 };\n");
+        try w.print("    const info{s} = read(n) catch |err| switch (err) {{\n        error.Denied => return err,\n        {s} => {s}handle(),\n    }};\n    return info.n;\n}}\n", .{
+            if (r.typed) ": Info" else "", if (r.fallback) "else" else "error.Missing", if (r.method) "h." else "",
+        });
+        try w.writeAll("pub fn main() u8 {\n    if (get(1)) |_| return 1 else |err| if (err != error.Denied) return 2;\n");
+        try w.writeAll(if (r.returns) "    return (get(0) catch return 3) + (get(2) catch return 4);\n}\n" else "    return get(42) catch return 5;\n}\n");
         return single(a, &source, 42);
     }
 };

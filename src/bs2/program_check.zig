@@ -19,7 +19,9 @@ pub const Mismatch = union(enum) {
     wrong: struct { expected: u8, actual: u64 },
 };
 
-pub fn run(allocator: Allocator, program: ProgramFamily.Program) !?Mismatch {
+// A sweep needs comparable errors for reduction. A replay keeps the original
+// Zig error trace so a compiler rejection points straight at its source.
+pub fn run(allocator: Allocator, program: ProgramFamily.Program, errors: enum { collect, propagate }) !?Mismatch {
     var s = Session.init(allocator);
     defer s.deinit();
     var next: ?[]const u8 = try s.requestMain("root.zig");
@@ -28,7 +30,7 @@ pub fn run(allocator: Allocator, program: ProgramFamily.Program) !?Mismatch {
             if (std.mem.eql(u8, file.path, path)) break file.bytes;
         } else return error.MissingInput;
         next = s.supply(bytes) catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (errors == .propagate or err == error.OutOfMemory) return err;
             return .{ .compile_error = .{ .err = err, .reason = if (s.diagnostic) |d| d.reason else null } };
         };
     }
@@ -74,24 +76,23 @@ pub fn main(init: std.process.Init) !void {
             if (args.len > 2) {
                 const name = try a.print("{s}-{d}", .{ family.name, mask });
                 if (!std.mem.eql(u8, args[2], name)) continue;
+                for (program.files) |file| print("// {s}\n{s}", .{ file.path, file.bytes });
             }
             total += 1;
-            result.* = run(std.heap.smp_allocator, program) catch |err| {
+            result.* = run(std.heap.smp_allocator, program, if (args.len > 2) .propagate else .collect) catch |err| {
                 print("{s}-{d}: could not check program: {t}\n", .{ family.name, mask, err });
                 return err;
             };
             if (result.* != null) {
                 failed += 1;
                 counts[reduce(results, mask)] += 1;
-            } else if (args.len > 2) {
-                for (program.files) |file| print("// {s}\n{s}", .{ file.path, file.bytes });
             }
         }
         for (counts, 0..) |count, mask| {
             if (count == 0) continue;
             reduced += 1;
             print("{s}-{d} ({d} case{s}): {any}\n", .{ family.name, mask, count, if (count == 1) "" else "s", results[mask].? });
-            for (family.programs[mask].files) |file| print("// {s}\n{s}", .{ file.path, file.bytes });
+            if (args.len <= 2) for (family.programs[mask].files) |file| print("// {s}\n{s}", .{ file.path, file.bytes });
         }
     }
     if (total == 0) return error.UnknownCase;

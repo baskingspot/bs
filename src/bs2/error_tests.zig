@@ -9,6 +9,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a typed catch recovery keeps the result record's nominal identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Info = struct { kind: u8 };
+        \\const Other = struct { kind: u8 };
+        \\fn read(n: u8) error{Missing,Denied}!Info {
+        \\    if (n == 0) return error.Missing;
+        \\    if (n == 1) return error.Denied;
+        \\    return .{ .kind = n };
+        \\}
+        \\fn get(n: u8) !u8 {
+        \\    const info: Info = read(n) catch |err| switch (err) {
+        \\        error.Missing =>
+    ;
+    const tail =
+        \\{ .kind = 42 },
+        \\        else => return err,
+        \\    };
+        \\    return info.kind;
+        \\}
+        \\export fn start() u8 { return get(0) catch 1; }
+    ;
+    try tests.checkSource(&s, head ++ "Info" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "a reflected function prototype discovers the last imported error set in a merge" {
     var s = Session.init(gpa);
     defer s.deinit();

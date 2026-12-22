@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "global packed elements track omitted defaults without accepting missing fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Flags = packed struct(u8) { lo: u4, hi: u4";
+    const tail =
+        \\};
+        \\var items: [2]Flags = undefined;
+        \\export fn start() u8 {
+        \\    items[1] = .{ .lo = 10 };
+        \\    return @bitCast(items[1]);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " = 2" ++ tail, "start", 42);
+    try testing.expectError(error.MissingMember, s.begin(head ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " = 9" ++ tail, "start", 154);
+}
+
 test "a packed method uses a sibling backing integer alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

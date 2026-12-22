@@ -7867,9 +7867,11 @@ pub const Factory = struct {
                     return .{ .tagged = try resolver.specializedTagged(key, expr[0], f) };
                 const record = if (expr.len == 3 and rhs == expr[1].toRef() and p.tag(expr[1]) == .field_ptr_load)
                     try resolver.projectedMemberRecord(f, rhs) orelse return error.UnsupportedSignature
-                else if (expr.len == 2 and rhs == expr[0].toRef() and p.tag(expr[0]) == .block)
-                    try resolver.conditionalMemberRecord(f, decl)
-                else blk: {
+                else if (expr.len == 2 and rhs == expr[0].toRef() and p.tag(expr[0]) == .block) blk: {
+                    const selected = try resolver.conditionalMemberField(f, decl);
+                    if (selected != .record) return selected;
+                    break :blk selected.record;
+                } else blk: {
                     const call = try generic.factoryCall(p.zir, expr[0 .. expr.len - 1], rhs);
                     break :blk try resolver.generatedRecord(decl, call.inst, f, null);
                 };

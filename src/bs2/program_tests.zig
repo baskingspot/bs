@@ -15,8 +15,9 @@ fn regression(comptime family: Family, comptime mask: usize) !void {
     var arena = std.heap.ArenaAllocator.init(heap.allocator());
     defer arena.deinit();
     const program = try family.render(arena.allocator(), mask);
-    if (try check.run(heap.allocator(), program)) |mismatch| {
-        print("-Dcase={t}-{d}: {any}\n", .{ family, mask, mismatch });
+    errdefer print("replay with -Dcase={t}-{d}\n", .{ family, mask });
+    if (try check.run(heap.allocator(), program, .propagate)) |mismatch| {
+        print("{any}\n", .{mismatch});
         return error.ProgramMismatch;
     }
 }
@@ -166,4 +167,46 @@ test "generated globals copy singleton fields into independent writable storage"
     try regression(.state, 9);
     try regression(.state, 10);
     try regression(.state, 15);
+}
+
+test "generated counters select the widths of both captured field aliases" {
+    try regression(.counter, 0);
+    try regression(.counter, 15);
+}
+
+test "generated enum fills respect declared tags in local and global records" {
+    try regression(.parents, 0);
+    try regression(.parents, 7);
+}
+
+test "generated packed array fills infer the destination type" {
+    try regression(.fill, 1);
+}
+
+test "generated packed array fills work on global storage" {
+    try regression(.fill, 4);
+    try regression(.fill, 15);
+}
+
+test "generated packed array subranges leave earlier elements unchanged" {
+    try regression(.fill, 8);
+}
+
+test "generated global variants can switch tags without a payload" {
+    try regression(.variant, 1);
+    try regression(.variant, 15);
+}
+
+test "generated record recovery joins a literal or call and forwards other errors" {
+    try regression(.recover, 0);
+    try regression(.recover, 8);
+    try regression(.recover, 4);
+    try regression(.recover, 15);
+}
+
+test "generated catch excludes noreturn calls but keeps record-returning methods" {
+    try regression(.fatal, 1);
+    try regression(.fatal, 2);
+    try regression(.fatal, 7);
+    try regression(.fatal, 15);
 }
