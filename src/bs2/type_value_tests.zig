@@ -1793,6 +1793,43 @@ test "a projected union sizes a qualified factory and checks its forwarded membe
     }, "start", 42);
 }
 
+test "a qualified pointer factory binds an earlier type argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Lib = struct { fn Box(comptime T: type) type { return struct { value: T }; } };
+        \\fn get(comptime T: type, p: *Lib.Box(T)) T { return p.value; }
+        \\export fn start() u8 { var p = Lib.Box(
+    ;
+    const tail = "){ .value = 43 }; return get(u8, &p); }";
+    try tests.checkSource(&s, head ++ "u8" ++ tail, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u16" ++ tail, "start"));
+    try tests.checkSource(&s,
+        \\const Lib = struct { fn Box(comptime T: type) type { return struct { value: T }; } };
+        \\fn get(comptime T: type, p: *Lib.Box(?*T)) T { return p.value.?.*; }
+        \\export fn start() u8 {
+        \\    var x: u8 = 43;
+        \\    var p = Lib.Box(?*u8){ .value = &x };
+        \\    return get(u8, &p);
+        \\}
+    , "start", 43);
+}
+
+test "a pointer factory distinguishes optional pointers to same-layout declarations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Lib = struct { fn List(comptime T: type) type { return struct { const E = T; x: u8 }; } };
+        \\fn get(comptime T: type, p: *Lib.List(?*T)) u8 { return p.x; }
+        \\export fn start() u8 { var p: Lib.List(?*Item) = .{ .x = 43 }; return get(
+    ;
+    inline for (.{ "struct { x: u8 }", "union(enum) { x: u8, y }" }) |ty| {
+        const source = "const Item = " ++ ty ++ "; const Other = " ++ ty ++ ";" ++ body;
+        try tests.checkSource(&s, source ++ "Item, &p); }", "start", 43);
+        try testing.expectError(error.TypeMismatch, s.begin(source ++ "Other, &p); }", "start"));
+    }
+}
+
 test "a factory method accepts a captured slice of records" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -8306,6 +8343,27 @@ test "a typed namespace function alias checks the imported result across edits" 
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[1].bytes = "pub const Mode = enum(u8) { on = 12 }; pub fn read() Mode { return .on; }";
     try tests.checkFiles(&s, &files, "start", 12);
+}
+
+test "widening a bare function error set preserves nominal inputs and payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Key = union(enum) { first, second };
+        \\const Other = union(enum) { first, second };
+        \\const Node = struct { x: u8 };
+        \\const F = fn (Key, *Node) anyerror!Node;
+        \\fn apply(f: F, k: Key, n: *Node) !u8 { const r = try f(k, n); return r.x; }
+        \\export fn start() u8 {
+        \\    var n = Node{ .x = 43 };
+        \\    if ((apply(get, .second, &n) catch 44) != 44) return 1;
+        \\    return apply(get, .first, &n) catch 2;
+        \\}
+        \\fn get(k:
+    ;
+    const tail = ", n: *Node) !Node { if (k == .second) return error.Bad; return n.*; }";
+    try tests.checkSource(&s, body ++ "Key" ++ tail, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ "Other" ++ tail, "start"));
 }
 
 test "a bare function type alias makes its parameter implicitly comptime" {

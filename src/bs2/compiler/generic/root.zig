@@ -389,15 +389,26 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     }
                 }
                 var ty = try typeBody(zir, param, body, params[0..i]);
-                if (ty == .pointer and ty.pointer.child == .named and tags[@backingInt(ty.pointer.child.named)] == .call and i != 0) {
+                if (ty == .pointer and ty.pointer.child == .named and i != 0) {
                     const child = ty.pointer.child.named;
-                    const call = try directCall(zir, body[0 .. body.len - 2], child.toRef(), params[0..i]);
+                    const expr = body[0 .. body.len - 2];
+                    const call = switch (tags[@backingInt(child)]) {
+                        .call => try directCall(zir, expr, child.toRef(), params[0..i]),
+                        .field_call => qualifiedCall(zir, expr, child.toRef(), params[0..i]) catch break :blk ty,
+                        else => break :blk ty,
+                    };
                     // A dependent pointer needs the earlier parameter bindings.
                     // Leave independent and recursive pointees lazy.
                     for (0..call.count) |index| {
                         const arg = call.argument(zir, index);
-                        if (arg.len != 1) continue;
-                        const source = (try operand(zir, child, arg[0])).toIndex() orelse continue;
+                        var ref = try operand(zir, child, arg[arg.len - 1]);
+                        if (ref.toIndex()) |opt| if (tags[@backingInt(opt)] == .optional_type) {
+                            ref = zir.instructions.items(.data)[@backingInt(opt)].un_node.operand;
+                        };
+                        if (ref.toIndex()) |ptr| if (tags[@backingInt(ptr)] == .ptr_type) {
+                            ref = zir.extraData(Inst.PtrType, zir.instructions.items(.data)[@backingInt(ptr)].ptr_type.payload_index).data.elem_type;
+                        };
+                        const source = ref.toIndex() orelse continue;
                         const slot = std.mem.findScalar(Inst.Index, params[0..i], source) orelse continue;
                         if (!buf[slot].is_comptime) continue;
                         ty.pointer.child = .{ .computed = call };

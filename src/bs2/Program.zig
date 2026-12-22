@@ -6641,8 +6641,8 @@ pub const Argument = union(enum) {
         // The source still owns the body and comptime flags. Only the
         // exposed slots change when a generic function is coerced.
         pub const View = struct {
+            // Null keeps the original slot, including its nominal identity.
             params: []const ?TypeValue,
-            // Null widens only the error set, keeping the source slots.
             result: ?TypeValue,
             errors: ?error_sets.Set,
 

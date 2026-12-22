@@ -35269,7 +35269,7 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
             if (!one.writable and !one.is_volatile and one.alignment == null and wrappedPointee(p, one.child))
                 return .{ .type_value = .{ .ref = ref } };
             if (!one.is_volatile) if ((try p.typeOperand(one.child)).toIndex()) |child| {
-                if (Program.generic.captureSlot(p.zir, child) != null or Program.generic.typeInfoMember(p.zir, child, "pointer", "child") != null) {
+                if (p.tag(child) == .param_comptime or Program.generic.captureSlot(p.zir, child) != null or Program.generic.typeInfoMember(p.zir, child, "pointer", "child") != null) {
                     if (try s.nominalPointee(child)) |ty| if (ty.pointer_mutable == null) {
                         var result = ty;
                         result.pointer_mutable = one.writable;
@@ -100730,22 +100730,22 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             kind = if (sig.result.error_comptime.payload == .comptime_int_type) .literal else .float_literal;
         }
     };
-    if (view) |v| if (v.result) |payload_type| {
+    if (view) |v| {
         if (kind != .emitted or computed != null) return error.UnsupportedSignature;
         if ((v.errors != null) != sig.result.fallible()) return error.TypeMismatch;
-        if (v.errors) |set| if (set.members != null) {
+        if (v.errors) |set| if (set.members != null and v.result != null) {
             const actual = sig.result.errors() orelse return error.TypeMismatch;
             if (!actual.explicit().subsetOf(set)) return error.TypeMismatch;
         };
-        switch (sig.result) {
+        if (v.result) |payload_type| switch (sig.result) {
             .plain_void, .error_void => if (!payload_type.is(.void_type)) return error.TypeMismatch,
             .scalar, .error_scalar => {
                 const scalar = if (sig.result == .scalar) sig.result.scalar else sig.result.error_scalar.payload;
                 if (!std.meta.eql(try payload_type.scalar(), scalar)) return error.TypeMismatch;
             },
             else => return error.UnsupportedSignature,
-        }
-    } else if (sig.result != .error_tagged or sig.result.error_tagged.payload.reified == null) return error.TypeMismatch;
+        };
+    }
     // A direct `try` or forwarding return of our own inferred set contributes no new names.
     // Keep the runtime call and status test. Only the outer capture needs
     // the completed frame's names to translate that status.
@@ -103044,6 +103044,15 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                     frozen[index] = try child.factoryCallbackType(arg.inline_callback_type.sig);
                     continue;
                 }
+                if (arg == .type_arg and arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .incomplete) {
+                    if (arg.type_arg.single_pointer.child.incomplete) |identity| {
+                        const owner = child.instructionOwner(identity) orelse return error.UnsupportedCapture;
+                        const zir = &owner.file.program.zir;
+                        if (namespace.ownerIndex(zir, owner.index.toRef()) == null or namespace.captures(zir, owner.index).len != 0) return error.UnsupportedCapture;
+                        frozen[index].type_arg.single_pointer.child = .{ .declared = .{ .file = owner.file, .inst = owner.index } };
+                        continue;
+                    }
+                }
                 if (arg == .type_arg and arg.type_arg == .record_array) {
                     const row = try child.recordArraySpec(arg.type_arg.record_array);
                     if (!row.elem.record.fileOwned()) return error.UnsupportedCapture;
@@ -105018,12 +105027,10 @@ fn functionView(s: *Sema, key: *const Program.Argument.Callback, expected: *cons
     const params = try s.symbols.alloc(?Program.TypeValue, expected.params.len);
     for (expected.params, actual.params, params) |dst, src, *param| {
         if (dst.is_comptime != src.is_comptime or dst.is_noalias != src.is_noalias) return error.TypeMismatch;
-        param.* = if (dst.ty) |ty| blk: {
-            if (ty.* == .type_value) break :blk ty.type_value;
-            if (!try FunctionType.sameSlot(s, i, src.ty, dst.ty)) return error.TypeMismatch;
-            return error.UnsupportedSignature;
-        } else null;
+        param.* = if (dst.ty != null and dst.ty.?.* == .type_value) dst.ty.?.type_value else null;
+        if (param.* == null and dst.ty != null and src.ty == null) return error.TypeMismatch;
         if (src.ty == null or dst.ty == null or try FunctionType.sameSlot(s, i, src.ty, dst.ty)) continue;
+        if (param.* == null) return error.TypeMismatch;
         if (src.ty.?.* == .optional_pointer_type and param.*.? == .pointer and param.*.?.pointer.size == .c) {
             // The caller supplies a C pointer. Its zero is null, and Zig
             // permits the callee to assume a sentinel on a non-null address.
@@ -105059,8 +105066,8 @@ fn functionView(s: *Sema, key: *const Program.Argument.Callback, expected: *cons
         } else if (errors != null) return error.TypeMismatch;
         if (!try FunctionType.sameSlot(s, i, payload, result)) return error.TypeMismatch;
     }
-    if (result.* != .type_value) return error.UnsupportedSignature;
-    return s.withFunctionView(key, .{ .params = params, .result = result.type_value, .errors = errors });
+    if (result.* != .type_value and (actual.result == null or actual.result.?.* != .error_union_type)) return error.UnsupportedSignature;
+    return s.withFunctionView(key, .{ .params = params, .result = if (result.* == .type_value) result.type_value else null, .errors = errors });
 }
 
 fn withFunctionView(s: *Sema, key: *const Program.Argument.Callback, value: Program.Argument.Callback.View) !*const Program.Argument.Callback {
@@ -105087,13 +105094,11 @@ fn functionType(s: *Sema, value: Callback) anyerror!*const FunctionType {
     const key = try s.callbackKey(value);
     const source = try s.sourcePrototype(try s.callback(key));
     const view = key.view orelse return source;
-    var params = source.params;
-    var result = if (view.result) |payload| blk: {
-        const slots = try s.arena.dupe(FunctionType.Param, source.params);
-        for (slots, view.params) |*param, ty| param.ty = if (ty) |t| try s.typeSlot(t) else null;
-        params = slots;
-        break :blk try s.typeSlot(payload);
-    } else source.result.?.error_union_type.payload;
+    const params = try s.arena.dupe(FunctionType.Param, source.params);
+    for (params, view.params) |*param, ty| if (ty) |t| {
+        param.ty = try s.typeSlot(t);
+    };
+    var result = if (view.result) |ty| try s.typeSlot(ty) else source.result.?.error_union_type.payload;
     if (view.errors) |set| {
         const wrapped = try s.arena.create(Local);
         wrapped.* = .{ .error_union_type = .{ .set = .{ .explicit = set }, .payload = result } };
