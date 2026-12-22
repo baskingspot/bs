@@ -6,6 +6,33 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline for retains imports in a target-selected tuple across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const builtin = @import("builtin");
+        \\const a = @import("a.zig");
+        \\const b = @import("b.zig");
+        \\const modules = switch (builtin.os.tag) { .wasi => .{b}, else => .{a, b} };
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (modules) |m| {
+        \\        if (comptime m.meta.value != 0) n = 10 * n + m.value;
+        \\    }
+        \\    return n;
+        \\}
+        },
+        .{ .path = "a.zig", .bytes = "pub const value: u8 = 4; pub const meta = struct { pub const value = 1; };" },
+        .{ .path = "b.zig", .bytes = "pub const value: u8 = 2; const Meta = struct { value: u8 }; pub const meta = Meta{ .value = 3 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const value: u8 = 7; pub const meta = struct { pub const value = 1; };";
+    try tests.checkFiles(&s, &files, "start", 72);
+    files[2].bytes = "pub const value: u8 = 2; const Meta = struct { value: u8 }; pub const meta = Meta{ .value = 0 };";
+    try tests.checkFiles(&s, &files, "start", 7);
+}
+
 test "file record literal uses both comptime lengths of an imported factory alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

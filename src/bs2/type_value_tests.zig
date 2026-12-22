@@ -7529,6 +7529,62 @@ test "address of runtime field in comptime-only record" {
     , "start", 42);
 }
 
+test "a fixed record flag skips the dead tail of a destructure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = struct { stop: bool };
+        \\const S = struct { comptime flags: Flags = .{ .stop = true }, n: u8 };
+        \\fn bad() u8 { @compileError("unreachable fallback"); }
+        \\fn run(s: *S, a: ?u8) u8 {
+        \\    fallback: {
+        \\        const n: u8, const owned: bool = val: {
+        \\            if (a) |x| break :val .{ x, false };
+        \\            if (s.flags.stop) break :fallback;
+        \\            break :val .{ bad(), true };
+        \\        };
+        \\        return if (owned) 1 else n;
+        \\    }
+        \\    return s.n;
+        \\}
+        \\export fn start() u8 { var s: S = .{ .n = 23 }; return run(&s,19)+run(&s,null); }
+    , "start", 42);
+}
+
+test "a guarded outer break skips the consumer of a destructured slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(a: ?[]const u8, b: bool) u8 {
+        \\    fallback: {
+        \\        const n: []const u8, var owned: bool = val: {
+        \\            if (a) |x| break :val .{ x, false };
+        \\            if (b) break :fallback;
+        \\            break :val .{ "\x0a", true };
+        \\        };
+        \\        if (owned) { owned = false; return n[0]+1; }
+        \\        return n[0];
+        \\    }
+        \\    return 12;
+        \\}
+        \\export fn start() u8 { return run("\x13",true)+run(null,true)+run(null,false); }
+    , "start", 42);
+}
+
+test "a comptime record field selects a named configuration and fills omitted flags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const root = @import("root");
+        \\const Config = struct { yes: bool = false, other: bool = false };
+        \\const S = struct { comptime cfg: Config = if (@hasDecl(root, "config")) root.config else .{}, n: u8 };
+        \\fn get(s: *S) u8 { return if (s.cfg.yes and !s.cfg.other) s.n else 1; }
+        \\export fn start() u8 { var s: S = .{ .n = 42 }; return get(&s); }
+    ;
+    try tests.checkSource(&s, source ++ "pub const config: Config = .{ .yes = true };", "start", 42);
+    try tests.checkSource(&s, source, "start", 1);
+}
+
 test "equal stores preserve inferred defaults across global, local and captured tuples" {
     var s = Session.init(gpa);
     defer s.deinit();

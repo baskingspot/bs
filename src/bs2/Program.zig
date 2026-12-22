@@ -14708,6 +14708,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             const addr = result_ref.toIndex() orelse return error.UnsupportedExpression;
             switch (p.tag(addr)) {
                 .decl_ref, .field_ptr, .struct_init, .array_init_ref, .struct_init_empty_ref_result => {},
+                .as_node => if (p.tag(i) != .validate_ref_ty or p.elementOperand(result_ref) == result_ref) return error.UnsupportedExpression,
                 else => return error.UnsupportedExpression,
             }
         },

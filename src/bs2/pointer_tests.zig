@@ -432,6 +432,22 @@ test "ptrFromInt preserves the reflected slice element with an imported field ty
     }, "start", 42);
 }
 
+test "a conditional pointer field writes through to the selected local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Foo = struct { n: u8 };
+        \\const Ctx = struct { f: *Foo };
+        \\fn run(comptime skip: bool, x: u8) u8 {
+        \\    var f: Foo = .{ .n = x };
+        \\    const ctx: Ctx = .{ .f = if (skip) {} else &f };
+        \\    ctx.f.n += 2;
+        \\    return f.n;
+        \\}
+        \\export fn start() u8 { return run(false, 40); }
+    , "start", 42);
+}
+
 test "try resolves a constructor through a qualified pointer destination" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
