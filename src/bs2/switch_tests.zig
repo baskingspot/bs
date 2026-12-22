@@ -86,6 +86,45 @@ test "inline prongs capture the declared tag of a stored optional union payload"
     , "start", 42);
 }
 
+test "switch breaks to an inferred slice label or returns an error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Id = enum { close, sep, other };
+        \\fn parse(id: Id, name: []const u8) ![]const u8 {
+        \\    const url = blk: {
+        \\        const tok = id;
+        \\        switch (tok) {
+        \\            .close => break :blk name,
+        \\            .sep => {
+        \\                const i: usize = 1;
+        \\                break :blk name[i..];
+        \\            },
+        \\            else => return error.Invalid,
+        \\        }
+        \\    };
+        \\    return url;
+        \\}
+        \\export fn start() u8 { return (parse(.sep, "a*") catch return 1)[0]; }
+    , "start", 42);
+}
+
+test "return switch prong ends in two explicit conditional returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn parse(c: u8) ?u8 {
+        \\    return switch (c) {
+        \\        '0'...'7' => {
+        \\            if (c <= '3') { return 10; } else { return 20; }
+        \\        },
+        \\        else => null,
+        \\    };
+        \\}
+        \\export fn start() u8 { return parse('3').? + parse('4').? + (parse('8') orelse 12); }
+    , "start", 42);
+}
+
 test "runtime membership predicates expand across label edits but respect noinline" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

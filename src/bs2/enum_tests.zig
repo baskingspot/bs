@@ -2897,6 +2897,25 @@ test "a peer error union keeps the enum declaration through success and failure"
     , "start", 34);
 }
 
+test "a tuple tag initializes the success payload of a fallible union return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { first, second, bytes: []const u8 };
+        \\fn pick(n: u8) !U {
+        \\    const table = .{ .{ 3, U.first }, .{ 7, U.second } };
+        \\    inline for (table) |entry| {
+        \\        if (n == entry[0]) return entry[1];
+        \\    }
+        \\    return error.Missing;
+        \\}
+        \\export fn start() u8 {
+        \\    const value = pick(7) catch return 1;
+        \\    return if (value == .second) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "an imported union tag peers with a returned union in either order" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anytype receives a union slice returned by a generic list" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = union(enum) { text: []const u8, byte: u8 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn take(b: @This()) ![]T { return b.items; }
+        \\    };
+        \\}
+        \\fn len(items: anytype) u8 { return @intCast(items.len); }
+        \\fn use(b: List(Node)) !u8 { const data = try b.take(); return len(data); }
+        \\export fn start() u8 {
+        \\    var a = [_]Node{.{ .byte = 42 }};
+        \\    return use(.{ .items = &a }) catch 0;
+        \\}
+    , "start", 1);
+}
+
 test "a comptime call can inspect a file type without materializing its fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

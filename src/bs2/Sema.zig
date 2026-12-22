@@ -12084,7 +12084,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         // A terminal switch can break directly to the value block.
                         // Keep the whole prong so its statements and cleanups run
                         // before joining only the edges that reach the label.
-                        var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = owner };
+                        var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = owner, .allow_descriptor = true };
                         var dest: InlineLoop = .{ .parent = s.inline_loop, .target = owner, .step = null, .base = s.value_base, .value = &value, .runtime_depth = s.runtime_depth };
                         var plan = if (operand == .tagged_field) try s.taggedDispatch(block, &operand, stmt, depth) else plan: {
                             const key, const sw = try s.typedSwitch(block, depth, .known_statement, operand);
@@ -12103,7 +12103,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             if (try s.dispatchStatements(block, plan, result, depth)) return true;
                             _ = try value.resolveLiterals(s);
                             value.ref = s.variables.get(block.toRef()).?.ref.?;
-                            try s.bindConst(owner.toRef(), value.result());
+                            try s.bindConst(owner.toRef(), try value.loadResult(s, owner));
                             return true;
                         }
                         plan.label = &dest;
@@ -12113,7 +12113,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             if (!exitsFunction(p.tag(last))) return unsupported;
                             s.exit_defers = cleanups.firstRun(p.zir, body[index + 1 ..]);
                             try dest.terminate(s, last, result);
-                            try s.bindConst(owner.toRef(), value.result());
+                            try s.bindConst(owner.toRef(), try value.loadResult(s, owner));
                             return true;
                         }
                         const exit = s.inline_transfer orelse {
@@ -12124,7 +12124,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         s.inline_transfer = null;
                         value.ref = exit.ref.?;
                         try dest.finish(s);
-                        try s.bindConst(owner.toRef(), value.result());
+                        try s.bindConst(owner.toRef(), try value.loadResult(s, owner));
                         return true;
                     }
                     if (operand == .tagged_field) {
@@ -55876,6 +55876,14 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
                 } });
             break :blk try s.infer(source, depth + 1, null);
         };
+        if ((value == .enum_value or value == .enum_literal) and tagged.factory == null and !tagged.safety_only and !tagged.bare) {
+            const ty = try s.namedUnion(s.files.by_path.get(tagged.file).?, tagged.inst);
+            const variant = try s.unionFromTag(ty, value, depth, null);
+            const slot = try s.unionSlot(ty, try s.fieldPtr(ptr, offset));
+            try slot.checkTagged(tagged);
+            try s.storeUnion(slot, variant);
+            return false;
+        }
         if (value == .union_slot) {
             const slot = value.union_slot;
             try slot.checkTagged(tagged);
@@ -61863,8 +61871,10 @@ fn sliceElement(s: *Sema, elem: Program.Element) !Program.Element {
         // A generic sibling can receive a factory field without inheriting
         // the factory's bindings. Only a capture-free declaration stands alone.
         const owner = s.instructionOwner(key) orelse return error.UnsupportedSignature;
-        if (key.extended.opcode != .struct_decl or namespace.captures(&owner.file.program.zir, owner.index).len != 0)
-            return error.UnsupportedSignature;
+        if (key.extended.opcode != .struct_decl and key.extended.opcode != .union_decl) return error.UnsupportedSignature;
+        if (namespace.captures(&owner.file.program.zir, owner.index).len != 0) return error.UnsupportedSignature;
+        if (key.extended.opcode == .union_decl)
+            return try s.resolveUnionElement(owner.file, owner.index, null) orelse error.UnsupportedSignature;
         break :blk Files.Namespace.init(s.files.by_path.getIndex(owner.file.path).?, owner.index, null);
     };
     if (key.extended.opcode != .struct_decl) return error.UnsupportedSignature;
@@ -70818,6 +70828,7 @@ const PointerField = struct {
         const ty = try pointer.decode(&f.file.program.zir, f.ty) orelse return null;
         if (!f.field.underaligned and (ty.passing == .slice or ty.passing == .mutable_slice)) {
             const value = try s.loadRecordPointer(f.owner, f.ty, ptr.ptr, f.offset, ptr.local, ref) orelse return null;
+            if (value == .union_array) return try s.unionViewPeer(value.union_array, ref);
             return if (value == .sequence) value else error.UnsupportedSignature;
         }
         if (ty.passing != .writable and ty.passing != .read_only) return null;
@@ -76163,6 +76174,10 @@ fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, use: CatchResultU
             },
             .chain => unreachable,
         };
+        // A bare error has no success edge. Its identity need not fit in
+        // the status byte used by an error union.
+        if (use == .statement and unwrap.trap == null and (call.ty == .bare_error or call.ty == .bare_status))
+            return .{ .ty = call.ty, .payload_enum = null, .ref = call.value };
         try s.checkCatchResult(call, use);
         if (call.ty != .error_never and s.emptyCatch(call)) return null;
         return .{ .ty = call.ty, .payload_enum = call.payload_enum, .ref = try s.errorStatus(call) };
@@ -76173,6 +76188,7 @@ fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, use: CatchResultU
     const inner = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
     if (inner.capture or try p.result(cond.yes) != inner.payload) return error.UnsupportedBody;
     const first = try s.catchStatus(inner, depth + 1, use) orelse return null;
+    if (!first.ty.fallible()) return error.UnsupportedBody;
     const failed = try s.failureEdge(first.ty, first.ref);
     if (failed == .known and !failed.known) return null;
     const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
@@ -76249,7 +76265,7 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
         return false;
     }
     if (result == null) return false;
-    const failed = try s.failureEdge(status.ty, status.ref);
+    const failed: Edge = if (status.ty.fallible()) try s.failureEdge(status.ty, status.ref) else .{ .known = true };
     if (guard) return s.guardReturn(failed, cond.no, result.?, true, depth);
     if (failed == .known and !failed.known) return s.resumeTrace(saved, false);
     if (use == .returned and result.? == .error_void and s.evaluation.depth != 0) {
@@ -76689,6 +76705,8 @@ const LoopValue = struct {
             return cursor.slot;
         };
         if (returnOperand(&s.file.program, operand) == .null_value and v.allow_descriptor) {
+            // A switch label has no loop exhaustion edge to supply the null tag.
+            if (s.inline_loop) |loop| if (loop.value == v and v.outer == loop.target) return error.UnsupportedExpression;
             v.null_break = true;
             return s.coerce(.{ .literal = 0 }, usize_type);
         }
@@ -84946,6 +84964,7 @@ fn checkPayloadOperand(s: *Sema, use: error_flow.PayloadTest.Use, ref: Inst.Ref,
                     break :known try s.typeSpelling(try s.projectionOperand(ref, local) orelse return);
                 },
             };
+            if (ty == .anyerror_type and use == .error_union) return;
             if (@backingInt(ty) < @backingInt(Inst.Ref.noreturn_type)) break :known try s.typeSpelling(.{ .ref = ty });
             const t = ty.toIndex() orelse return;
             switch (p.tag(t)) {

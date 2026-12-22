@@ -1533,6 +1533,11 @@ const Reader = struct {
             return .init(body, value, index);
         // AstGen appends a void break even when every branch exits. Only
         // a typed result adds a coercion. Sema proves no fallthrough.
+        if (r.mode == .return_expression and source == .void_value and body.len > 2 and body[body.len - 2].toRef() == value) {
+            var terminal: Arm = .init(body, value, index);
+            terminal.terminal_statements = true;
+            return terminal;
+        }
         const suffix: usize = if (value == .void_value) 2 else 3;
         if ((r.mode == .catch_return or r.mode == .catch_loop) and source == .void_value and body.len > suffix) {
             const check = body[body.len - suffix - 1];

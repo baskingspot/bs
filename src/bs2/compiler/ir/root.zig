@@ -3778,6 +3778,7 @@ test "nested sole jumps must match their own terminating else arms" {
         returns(1, 0),
     };
     const f: Function = .{ .values = &.{.{ .width = .byte, .kind = .{ .constant = 0 } }}, .arguments = &.{}, .blocks = &blocks, .result = .byte };
+    try f.validate();
     try f.validatePath(0, 6);
     try testing.expectError(error.InvalidRef, f.validatePath(1, 6));
     blocks[1].exit.branch.no = 5;

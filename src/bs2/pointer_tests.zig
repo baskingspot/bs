@@ -85,6 +85,28 @@ test "an outer pointer stores an optional record link in a nested field" {
     , "start", 42);
 }
 
+test "iterate a tagged union slice through a record pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = union(enum) { text: []const u8, byte: u8 };
+        \\const Box = struct { items: []Node };
+        \\fn sum(b: *Box) u8 {
+        \\    var n: u8 = 0;
+        \\    for (b.items) |item| switch (item) {
+        \\        .text => |a| n += a[0],
+        \\        .byte => |v| n += v,
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]Node{ .{ .byte = 10 }, .{ .text = " " } };
+        \\    var b: Box = .{ .items = &a };
+        \\    return sum(&b);
+        \\}
+    , "start", 42);
+}
+
 test "a fallible whole-record store follows a rebound pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
