@@ -1,8 +1,39 @@
 # Whole programs through LLVM 23
 
 `emit-program` turns a Zig root and its imports into one LLVM module.
-The same Debug emitter builds nine standalone x86-64-v2 Linux applications.
-None links a benchmark harness, libc or a precompiled kernel in production.
+The Debug emitter builds the unchanged Zig 0.17.1 `zig init` executable
+and nine standalone x86-64-v2 Linux workloads.
+
+## A stock Linux main
+
+Run `BS_FALLBACK=off python3 tools/llvm_program/run.py --main` to compare
+exit status, stdout and stderr with Zig Debug across three argument and
+environment combinations. This check needs LLVM 23 `opt`, `llc` and
+`ld.lld` (optionally suffixed `-23`), GNU `as`, and GCC's static libgcc
+for `__udivmodti4`. Zig builds the reference separately. Only bs2's
+Session supplies functions to the LLVM emitter.
+
+```sh
+export BS_FALLBACK=off
+zig build test-bs2-llvm-program
+mkdir hello && (cd hello && zig init)
+zig-out/bin/emit-program --main hello/src/main.zig checked hello.ll upstream/lib/std --dep=hello=root.zig
+opt-23 -passes=verify -disable-output hello.ll
+llc-23 -O0 -mcpu=x86-64-v2 -filetype=obj hello.ll -o hello.o
+as tools/llvm_program/{main,strings,memset}.s -o start.o
+ld.lld-23 --eh-frame-hdr -static start.o hello.o "$(gcc -print-libgcc-file-name)" -o app
+./app one 'two words'
+```
+
+`--main` selects `Session.requestMain`, including bs2's normal process
+initializer for `std.process.Init`. `main.s` reads the kernel vectors,
+installs the static ELF TLS image and calls the generated wrapper, which
+passes the arguments and decodes the result according to Session. The
+executable needs `PT_PHDR` for std's stack unwinder. GNU ld can omit it
+in static binaries, causing a trap during environment initialization.
+Without `--main` the emitter keeps the export-based entry convention.
+
+## Standalone workloads
 
 [KiBi sort](https://github.com/neverclear86/KiBi-Computers/blob/b8efc300b988cf34d72eb3cda412325d5c0a7755/os/bin/sort.zig)
 merges two arrays of line records, switching source and destination slices
@@ -189,8 +220,8 @@ and sizes on both sides of the 8192-record allocation boundary.
 
 A fresh session supplies every body through `Session.next`. The emitter
 indexes jobs by ticket and looks up their direct relocations in the same
-revision. It checks each call's argument and result widths against the
-resolved definition. The shared assembly entry calls the linker's choice of
+revision. It checks each direct call's argument and result widths against the
+resolved definition. For the workloads the shared assembly entry calls the linker's choice of
 export (`fn () usize`) and exits with its result. Other programs can use the
 same stub or supply their own. No application names are built into the emitter.
 
@@ -199,23 +230,27 @@ and unsigned arithmetic, wrapping arithmetic with optional overflow flags,
 signed truncating division, unsigned division and remainder,
 bitwise operations, ordinary left and signed and unsigned right shifts,
 comparisons, casts, branches, loops and joins, stack
-slots, loads and stores, direct calls and single Linux syscalls. Pointers use
+slots, loads and stores, integer atomics, direct and indirect calls and
+Linux syscalls. Pointers use
 64-bit carriers. Valid memory and pointer ranges are the source's obligation.
 Checks trap without Zig panic text. The emitter targets closed programs, not
 interoperation with arbitrary C objects. Pass a std directory after the
 output path to resolve `std:` imports and optionally `--dep=name` to bind
-one named module to a sibling `name.zig`. Either can stand alone. Error statuses use normal returns. The
-emitter discards trace bookkeeping and rejects programs that read the trace.
+one named module to a sibling `name.zig` or `--dep=name=file.zig` for a
+different path relative to the source directory. Error statuses use normal
+returns. The active error trace follows calls through a thread-local pointer
+in executables and a global pointer in single-threaded standalone workloads.
 The emitter supports private read-only, writable and zero-filled storage,
-including absolute 64-bit data pointers with offsets. Packed LLVM fields
+including absolute 64-bit data pointers with offsets and callback tables. Packed LLVM fields
 preserve the original byte layout. Dynamic `@memcpy` retains Sema's length
 and overlap checks: two unsigned saturating subtractions give the absolute
 distance between addresses. The emitter also supports disjoint fixed copies,
-partial Debug fills, 8/16-byte snapshots, address-based equality and mask reductions.
-It rejects other module namespaces, exact and saturating IR shifts, thread-local data,
-external, indirect or variadic calls, floating-point ABIs and other
+partial Debug fills, 8/16-byte snapshots, byte equality, mask reductions
+and scans, packed dword arithmetic, exact shifts and saturating left shifts.
+It rejects other module namespaces, unresolved strong calls, variadic
+calls, floating-point ABIs and other
 unimplemented IR before writing the output file.
-Limits: 64 files of up to 512 KiB each, 1024 blocks and 8192 values per
+Limits: 4096 files of up to 16 MiB each, 4096 blocks and 8192 values per
 function, 64 KiB per stack slot or fixed copy, no stack probing.
 
 `checked` always lowers ordinary IR. Other modes try the [reduction

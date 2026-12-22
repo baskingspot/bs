@@ -31,7 +31,7 @@ def llvm(name):
     if not exe:
         raise SystemExit(f"Need LLVM 23 {name}")
     version = subprocess.check_output([exe, "--version"], text=True)
-    if not re.search(r"LLVM version 23\.", version):
+    if not re.search(r"LLD 23\." if name == "ld.lld" else r"LLVM version 23\.", version):
         raise SystemExit(f"Expected LLVM 23 from {exe}")
     print(exe, version.splitlines()[0])
     return exe
@@ -180,17 +180,6 @@ def verify_livia(module, build_debug):
             observe(mode, None, 1, b"", stdin=unreadable)
         with open("records", "rb") as stream:
             observe(mode, None, 0, expected, stdin=stream)
-    Path("trace.zig").write_text(
-        "fn get(n:usize) error{Empty}!usize {if(n==0) return error.Empty; return n;}\n"
-        "export fn f(n:usize) usize {return get(n) catch return @errorReturnTrace().?.index;}\n"
-    )
-    rejected = subprocess.run(
-        ["bin/emit-program", "trace.zig", "checked", "trace.ll", ROOT / "upstream/lib/std"],
-        capture_output=True,
-        check=False,
-    )
-    if rejected.returncode != 1 or b"(error_trace)" not in rejected.stderr or Path("trace.ll").exists():
-        raise SystemExit("expected rejection of observable error trace")
     print("Debug: Livia wc, read failure, boundary cases and 16 MiB GNU wc:", expected.decode().strip())
     return expected
 
@@ -246,7 +235,9 @@ def verify_tail(module, build_debug):
 
 def imports_for(source):
     std = ROOT / "upstream/lib/std"
-    return {"livia": ["--dep=sys"], "paths": [std], "equal": [std], "tail": [std, "--dep=sys"]}.get(source.stem, [])
+    if source.stem in ("paths", "equal", "trace"):
+        return [std]
+    return {"livia": ["--dep=sys"], "tail": [std, "--dep=sys"]}.get(source.stem, [])
 
 
 def zig_object(source, *flags):
@@ -256,11 +247,73 @@ def zig_object(source, *flags):
     return (*command, source)
 
 
-def verify(opt, llc, globlin, livia, tail):
+def verify_main(opt, llc):
+    # Static GNU ld omits PT_PHDR. std.posix.dl_iterate_phdr needs it when
+    # SafeAllocator captures a stack trace, even in a program that never fails.
+    linker = llvm("ld.lld")
+    runtime = subprocess.check_output(["gcc", "-print-libgcc-file-name"], text=True).strip()
+    run("as", HERE / "main.s", HERE / "strings.s", HERE / "memset.s", "-o", "start.o")
+
+    def build(source, *imports):
+        run("bin/emit-program", "--main", source, "checked", "app.ll", ROOT / "upstream/lib/std", *imports)
+        run(opt, "-passes=verify", "-disable-output", "app.ll")
+        run(llc, "-O0", CPU, "-filetype=obj", "app.ll", "-o", "app.o")
+        run(linker, "--eh-frame-hdr", "-static", "start.o", "app.o", runtime, "-o", "app")
+
+    def execute(exe, args, env):
+        # Preserve argv[0] across the two executables. The template logs it.
+        result = subprocess.run(
+            ["./hello", *args], executable=exe, env=env, capture_output=True, timeout=10, check=False
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    Path("hello").mkdir()
+    subprocess.run(["zig", "init"], cwd="hello", check=True)
+    subprocess.run(["zig", "build", "-Doptimize=Debug"], cwd="hello", check=True)
+    build("hello/src/main.zig", "--dep=hello=root.zig")
+    for args, env in (([], {}), (["one", "two words", "", "λ"], {"A": "1", "B": "two"}), (["x"], None)):
+        expected = execute("hello/zig-out/bin/hello", args, env)
+        actual = execute("./app", args, env)
+        if expected[0] != 0 or not expected[1] or not expected[2] or actual != expected:
+            raise SystemExit(f"zig init: expected {expected}, got {actual}")
+    print("Debug: unchanged zig init matched Zig on exit status, stdout and stderr for three argv/environment pairs")
+
+    Path("callback.zig").write_text(
+        "threadlocal var x: u8 = 17; threadlocal var y: u8 = 0;\n"
+        "fn plus(n: u8) u8 { y += n; return x + y; }\n"
+        "const Table = struct { apply: *const fn (u8) u8 };\n"
+        "const table = Table{ .apply = plus };\n"
+        "pub fn main() !u8 { return table.apply(4); }\n"
+    )
+    build("callback.zig")
+    observe("app", b"", 21, b"")
+
+    # A child must start from the ELF template, not a copy of the parent's
+    # mutated TLS. This also exercises the naked clone body and child exit.
+    Path("thread.zig").write_text(
+        'const std = @import("std");\n'
+        "threadlocal var number: u8 = 11;\n"
+        "fn child(ptr: *u8) void { ptr.* = number; number = 7; }\n"
+        "pub fn main() !u8 {\n"
+        "    number = 22;\n"
+        "    var result: u8 = 0;\n"
+        "    const t = try std.Thread.spawn(.{}, child, .{&result});\n"
+        "    t.join();\n"
+        "    return result + number;\n"
+        "}\n"
+    )
+    build("thread.zig")
+    observe("app", b"", 33, b"")
+    print("Debug: callback relocation, fallible status and independent parent/child TLS passed")
+
+
+def verify(opt, llc, globlin, livia, tail, stock):
     work = Path.cwd()
     subprocess.run(["zig", "build", "test-bs2-llvm-program", "--prefix", work], cwd=ROOT, check=True)
-    run("as", HERE / ("argv.s" if tail else "start.s"), "-o", "start.o")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if stock:
+        return verify_main(opt, llc)
+    run("as", HERE / ("argv.s" if tail else "start.s"), "-o", "start.o")
 
     def build_debug(source, entry, mode):
         source = Path(source)
@@ -280,6 +333,13 @@ def verify(opt, llc, globlin, livia, tail):
         return verify_livia(livia, build_debug)
     if globlin:
         return verify_paths(globlin, build_debug)
+
+    Path("trace.zig").write_text(
+        "fn get(n:usize) error{Empty}!usize {if(n==0) return error.Empty; return n;}\n"
+        "export fn f() usize {return get(0) catch return @errorReturnTrace().?.index;}\n"
+    )
+    build_debug("trace.zig", "f", "checked")
+    observe("checked", b"", 1, b"")
 
     rng = random.Random(SEED)
     data = rng.randbytes(4096)
@@ -530,11 +590,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--benchmark", action="store_true")
     project = parser.add_mutually_exclusive_group()
+    project.add_argument("--main", action="store_true", help="verify stock zig init using Linux startup and LLD 23")
     project.add_argument("--globlin", type=Path, help="run only the path workload with this globlin src/glob.zig")
     project.add_argument("--livia", type=Path, help="run only Livia's user/wc.zig")
     project.add_argument("--tail", type=Path, help="run Livia's user/tail.zig on stdin")
     parser.add_argument("--rounds", type=int, default=11)
     args = parser.parse_args()
+    if args.main and args.benchmark:
+        parser.error("--main is a Debug check only")
     if args.rounds < 2 or (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         parser.error("need x86_64 Linux and at least two rounds")
     if subprocess.check_output(["zig", "version"], text=True).strip() != "0.17.1":
@@ -547,7 +610,7 @@ def main():
     (ROOT / ".zig-cache").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / ".zig-cache") as directory:
         os.chdir(directory)
-        expected = verify(opt, llc, globlin, livia, tail)
+        expected = verify(opt, llc, globlin, livia, tail, args.main)
         if args.benchmark and tail:
             benchmark(opt, llc, args.rounds, Path("tail.zig"), expected)
         elif args.benchmark and livia:

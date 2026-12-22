@@ -5,14 +5,20 @@ const ir = @import("ir");
 const cursor_window = @import("cursor_window");
 const paths = @import("import_path");
 const reduction = @import("reduction");
+const trace = @import("trace.zig");
+const vectors = @import("vectors.zig");
+const integers = @import("integers.zig");
 const Writer = std.Io.Writer;
 const max_values = 8192;
+const max_blocks = 4096;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var storage = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    const args = try init.args.toSlice(arena);
+    const argv = try init.args.toSlice(arena);
+    const executable = argv.len > 1 and std.mem.eql(u8, argv[1], "--main");
+    const args = argv[@intFromBool(executable)..];
     if (args.len < 4 or args.len > 6) return error.ExpectedSourceModeOutputAndOptionalImports;
     const mode = std.meta.stringToEnum(reduction.Mode, args[2]) orelse return error.UnknownMode;
     var threaded: std.Io.Threaded = .init_single_threaded;
@@ -27,7 +33,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var s = Session.init(std.heap.page_allocator);
     defer s.deinit();
     var out = Writer.Allocating.init(arena);
-    compileFiles(&s, arena, io, dir, lib, dep, std.Io.Dir.path.basename(args[1]), mode, &out.writer) catch |err| {
+    compileFiles(&s, arena, io, dir, lib, dep, std.Io.Dir.path.basename(args[1]), executable, mode, &out.writer) catch |err| {
         if (s.diagnostic) |d| std.debug.print("{s}: {t}: ", .{ d.file, d.reason });
         std.debug.print("{s}: cannot emit LLVM: {t}\n", .{ args[1], err });
         std.process.exit(1);
@@ -35,13 +41,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try cwd.writeFile(io, .{ .sub_path = args[3], .data = out.written() });
 }
 
-fn compileFiles(s: *Session, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, lib: ?std.Io.Dir, dep: ?[]const u8, root: []const u8, mode: reduction.Mode, w: *Writer) !void {
-    var next: ?[]const u8 = try s.request(root, null);
-    if (dep) |name| {
+fn compileFiles(s: *Session, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, lib: ?std.Io.Dir, dep: ?[]const u8, root: []const u8, executable: bool, mode: reduction.Mode, w: *Writer) !void {
+    var next: ?[]const u8 = if (executable) try s.requestMain(root) else try s.request(root, null);
+    if (dep) |spec| {
+        const parts = std.mem.cutScalar(u8, spec, '=');
+        const name = if (parts) |p| p[0] else spec;
         if (!std.zig.isValidId(name) or std.mem.eql(u8, name, "root")) return error.InvalidDependency;
+        const file = if (parts) |p| p[1] else try arena.print("{s}.zig", .{name});
+        if (!paths.canonical(file) or std.mem.findScalar(u8, file, ':') != null) return error.InvalidDependency;
         var modules: paths.Modules = .empty;
         try modules.put(arena, "root", .{ .root = root, .deps = .empty });
-        try modules.put(arena, name, .{ .root = try arena.print("mod:{s}:{s}.zig", .{ name, name }), .deps = .empty });
+        try modules.put(arena, name, .{ .root = try arena.print("mod:{s}:{s}", .{ name, file }), .deps = .empty });
         try modules.getPtr("root").?.deps.put(arena, name, name);
         s.setModules(modules);
     }
@@ -53,9 +63,9 @@ fn compileFiles(s: *Session, arena: std.mem.Allocator, io: std.Io, dir: std.Io.D
         const base = if (std_path != null) lib orelse return error.UnsupportedImport else dir;
         const relative = std_path orelse if (paths.named(path)) |n| n.relative else path;
         if (std.mem.findScalar(u8, relative, ':') != null) return error.UnsupportedImport;
-        if (files == 64) return error.TooManyFiles;
+        if (files == 4096) return error.TooManyFiles;
         files += 1;
-        const source = try base.readFileAllocOptions(io, relative, arena, .limited(512 * 1024), .of(u8), 0);
+        const source = try base.readFileAllocOptions(io, relative, arena, .limited(16 * 1024 * 1024), .of(u8), 0);
         next = try s.supply(source);
     }
     try emit(s, arena, mode, w);
@@ -63,7 +73,10 @@ fn compileFiles(s: *Session, arena: std.mem.Allocator, io: std.Io, dir: std.Io.D
 
 const Binding = union(enum) {
     call: usize,
-    data: struct { index: usize, offset: u32 },
+    code: usize,
+    divmod,
+    weak: i64,
+    data: struct { index: usize, offset: u32, tls: bool },
 };
 
 const Function = struct {
@@ -96,6 +109,15 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     const units = s.state.building.units;
     if (units.count() == 0) return error.NoFunctions;
     const functions = try arena.alloc(Function, units.count());
+    var symbols: std.StringHashMapUnmanaged(usize) = .empty;
+    for (units.keys(), 0..) |name, index| try symbols.put(arena, name, index);
+    for ([_][]const u8{ "bs2:trace", "bs2:trace:push", "__bs_main", "__bs_tls_desc", "__udivmodti4" }) |reserved| {
+        if (symbols.contains(reserved)) return error.UnsupportedSymbolName;
+    }
+    for (units.values(), 0..) |unit, index| for (unit.aliases.items) |alias| {
+        const slot = try symbols.getOrPut(arena, alias.name);
+        if (!slot.found_existing) slot.value_ptr.* = index else if (!alias.weak) return error.DuplicateSymbol;
+    };
     var count: usize = 0;
     // Keep jobs indexed by their issuing revision, not scheduler order.
     // Forward calls and recursive cycles have signatures before emission.
@@ -104,24 +126,32 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
         const name = units.keys()[index];
         errdefer if (!@import("builtin").is_test) std.debug.print("function {s}: ", .{name});
         const unit = units.values()[index];
-        if (unit.aliases.items.len != 0 or unit.alignment != null) return error.UnsupportedSymbolAttributes;
+        if (unit.alignment != null) return error.UnsupportedSymbolAttributes;
         const f = job.input;
-        if (f.naked != null) return error.UnsupportedNakedBody;
-        if (f.blocks.len > 1024 or f.values.len > max_values) return error.FunctionTooLarge;
+        if (f.blocks.len > max_blocks or f.values.len > max_values) return error.FunctionTooLarge;
         if (!std.meta.eql(f.floats orelse ir.FloatAbi.empty, ir.FloatAbi.empty)) return error.UnsupportedFloatAbi;
         try f.validate();
         const targets = try arena.alloc(Binding, unit.relocations.len);
         for (unit.relocations, targets) |r, *target| {
-            if (r.weak_addend != null) return error.UnsupportedRelocation;
+            if (r.weak_addend) |addend| if (!symbols.contains(r.target) and !data.contains(r.target)) {
+                if (r.kind != .data and r.kind != .code_address) return error.UnsupportedRelocation;
+                target.* = .{ .weak = addend };
+                continue;
+            };
             switch (r.kind) {
-                .call => {
+                .call, .code_address => {
                     if (r.target_offset != 0) return error.UnsupportedRelocation;
-                    target.* = .{ .call = units.getIndex(r.target) orelse return error.UnresolvedCall };
+                    if (symbols.get(r.target)) |id| {
+                        target.* = if (r.kind == .call) .{ .call = id } else .{ .code = id };
+                    } else if (r.kind == .call and std.mem.eql(u8, r.target, "__udivmodti4")) {
+                        target.* = .divmod;
+                    } else return error.UnresolvedCall;
                 },
-                .data => {
+                .data, .tpoff32 => {
                     const id = data.getIndex(r.target) orelse return error.UnresolvedData;
-                    if (r.target_offset > data.values()[id].size()) return error.UnsupportedRelocation;
-                    target.* = .{ .data = .{ .index = id, .offset = r.target_offset } };
+                    const cell = data.values()[id];
+                    if ((r.kind == .tpoff32) != cell.is_tls or r.target_offset > cell.size()) return error.UnsupportedRelocation;
+                    target.* = .{ .data = .{ .index = id, .offset = r.target_offset, .tls = cell.is_tls } };
                 },
                 else => return error.UnsupportedRelocation,
             }
@@ -133,6 +163,9 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     if (count != functions.len) return error.MissingBody;
     try w.writeAll("target triple = \"x86_64-pc-linux-gnu\"\ndeclare void @llvm.trap()\n");
     try w.writeAll("declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64 immarg, i1 immarg)\n");
+    try trace.declarations(w, s.state.building.entry != null);
+    try vectors.declarations(w);
+    try integers.declarations(w);
     if (mode == .proved) {
         try w.writeAll("declare void @llvm.assume(i1)\n");
         try w.writeAll("declare i64 @llvm.umin.i64(i64, i64)\ndeclare i64 @llvm.uadd.sat.i64(i64, i64)\n");
@@ -142,26 +175,35 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     // globals cannot collide with the quoted function symbols.
     for (data.values(), 0..) |cell, id| {
         try cell.validate();
-        if (cell.is_tls or cell.public != null or cell.aliases.len != 0 or cell.alignment > 1 << 32) return error.UnsupportedGlobalData;
+        if (cell.public != null or cell.aliases.len != 0 or cell.alignment > 1 << 32) return error.UnsupportedGlobalData;
+        if (cell.is_tls and s.state.building.entry == null) return error.UnsupportedGlobalData;
+        try w.print("@{d} = private ", .{id});
+        if (cell.is_tls) try w.writeAll("thread_local(localexec) ");
         if (cell.kind == .bss) {
-            try w.print("@{d} = private global [{d} x i8] zeroinitializer, align {d}\n", .{ id, cell.size(), cell.alignment });
+            try w.print("global [{d} x i8] zeroinitializer, align {d}\n", .{ cell.size(), cell.alignment });
             continue;
         }
         const storage: []const u8 = if (cell.kind == .rodata) "constant" else "global";
         if (cell.pointers.len != 0) {
             // Packed fields leave every relocation at its exact byte offset,
             // including adjacent and unaligned pointers. Data.validate checks order.
-            try w.print("@{d} = private {s} ", .{ id, storage });
+            try w.print("{s} ", .{storage});
             for ([_]bool{ false, true }) |initializer| {
                 try w.writeAll("<{");
                 var pos: usize = 0;
                 for (cell.pointers) |ptr| {
-                    if (ptr.encoding != .abs64 or ptr.weak_addend != null) return error.UnsupportedRelocation;
-                    const target = data.getIndex(ptr.target) orelse return error.UnresolvedData;
-                    if (ptr.target_offset > data.values()[target].size()) return error.UnsupportedRelocation;
+                    if (ptr.encoding == .pc32 or ptr.weak_addend != null) return error.UnsupportedRelocation;
                     try byteField(w, cell.bytes[pos..ptr.offset], initializer);
                     try w.writeAll(", ptr");
-                    if (initializer) try w.print(" getelementptr (i8, ptr @{d}, i64 {d})", .{ target, ptr.target_offset });
+                    if (initializer) {
+                        if (data.getIndex(ptr.target)) |target| {
+                            if (ptr.encoding == .callback64 or data.values()[target].is_tls or ptr.target_offset > data.values()[target].size()) return error.UnsupportedRelocation;
+                            try w.print(" getelementptr (i8, ptr @{d}, i64 {d})", .{ target, ptr.target_offset });
+                        } else if (symbols.get(ptr.target)) |target| {
+                            if (ptr.target_offset != 0) return error.UnsupportedRelocation;
+                            try w.print(" @\"{s}\"", .{functions[target].name});
+                        } else return error.UnresolvedData;
+                    }
                     try w.writeAll(", ");
                     pos = ptr.offset + 8;
                 }
@@ -172,7 +214,7 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
             try w.print(", align {d}\n", .{cell.alignment});
             continue;
         }
-        try w.print("@{d} = private {s} ", .{ id, storage });
+        try w.print("{s} ", .{storage});
         try byteField(w, cell.bytes, true);
         try w.print(", align {d}\n", .{cell.alignment});
     }
@@ -181,6 +223,47 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
         for ([_][]const u8{ "uadd", "usub", "umul", "sadd", "ssub", "smul" }) |op| {
             try w.print("declare {{i{0d}, i1}} @llvm.{1s}.with.overflow.i{0d}(i{0d}, i{0d})\n", .{ bits, op });
         }
+    }
+    if (s.state.building.entry) |name| {
+        const entry = functions[units.getIndex(name) orelse return error.MissingEntry];
+        const startup = s.state.building.startup;
+        if (symbols.contains("_start") or entry.parameters().len != @as(usize, if (startup.args) 4 else 0)) return error.UnsupportedEntry;
+        for (entry.parameters()) |v| if (v.width != .qword) return error.UnsupportedEntry;
+        try w.writeAll("@__bs_tls_desc = constant ptr ");
+        // As in bs2's static ELF linker, std.Thread needs prepareArea's
+        // descriptor for the very same PT_TLS image used by the first thread.
+        if (data.getIndex("std:os/linux/tls.zig:area_desc")) |id| {
+            const cell = data.values()[id];
+            if (cell.kind != .data or cell.is_tls or cell.size() != 72 or cell.pointers.len != 0) return error.UnsupportedTlsDescriptor;
+            try w.print("@{d}\n", .{id});
+        } else try w.writeAll("null\n");
+        try w.writeAll("define i8 @__bs_main(i64 %argv, i64 %argc, i64 %envp, i64 %envc, ptr %auxv) {\n");
+        var owner = entry.body;
+        owner.trace = .owner;
+        try trace.enter(owner, w);
+        if (startup.auxv) |symbol| {
+            const id = data.getIndex(symbol) orelse return error.UnresolvedData;
+            const cell = data.values()[id];
+            if (cell.kind == .rodata or cell.is_tls or cell.size() != 8) return error.UnsupportedAuxv;
+            try w.print("  store ptr %auxv, ptr @{d}, align 1\n", .{id});
+        }
+        try w.writeAll("  %result = call ");
+        try entry.signature(w);
+        if (startup.args) try w.writeAll("i64 %argv, i64 %argc, i64 %envp, i64 %envc");
+        try w.writeAll(")\n");
+        try trace.leave(owner, w);
+        const width = @backingInt(entry.body.result);
+        if (width == 8) try w.writeAll("  %lo = add i8 %result, 0\n") else try w.print("  %lo = trunc i{d} %result to i8\n", .{width});
+        switch (startup.result) {
+            .status => try w.writeAll("  ret i8 %lo\n"),
+            .error_void => try w.writeAll("  %failed = icmp ne i8 %lo, 0\n  %status = zext i1 %failed to i8\n  ret i8 %status\n"),
+            .error_status => {
+                if (width < 16) return error.UnsupportedEntry;
+                try w.print("  %hi = lshr i{0d} %result, 8\n  %payload = trunc i{0d} %hi to i8\n", .{width});
+                try w.writeAll("  %ok = icmp eq i8 %lo, 0\n  %status = select i1 %ok, i8 %payload, i8 1\n  ret i8 %status\n");
+            },
+        }
+        try w.writeAll("}\n");
     }
     for (functions) |func| {
         errdefer if (!@import("builtin").is_test) std.debug.print("function {s}: ", .{func.name});
@@ -350,7 +433,7 @@ fn boundedIncrement(f: ir.Function, site: usize, count: ir.Ref, mode: reduction.
 }
 
 fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: reduction.Mode) !void {
-    if (op.bits != 0) return error.UnsupportedPaddedArithmetic;
+    if (op.bits != 0 or op.pointer_check == .distance) return integers.emit(f, i, w);
     if (op.pointer_check != .none and !(op.pointer_check == .offset and op.op == .add and bits == 64)) return error.UnsupportedPointerArithmetic;
     if (mode == .proved and op.op == .add and bits == 64) {
         const base = f.values[op.lhs].kind;
@@ -405,7 +488,7 @@ fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: red
             , .{ i, checked, op.lhs, op.rhs, bits });
             return trapIf(w, i);
         },
-        else => return error.UnsupportedBinaryOperation,
+        else => return integers.emit(f, i, w),
     };
     try w.print("  %v{d} = {s} i{d} %v{d}, %v{d}\n", .{ i, instruction, bits, op.lhs, op.rhs });
 }
@@ -477,13 +560,22 @@ fn guardedByte(f: ir.Function, b: usize) ?ir.Ref {
 
 fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mode, w: *Writer) !void {
     const f = func.body;
+    if (f.naked) |ops| {
+        if (func.bindings.len != 0) return error.UnusedBinding;
+        return @import("naked.zig").emit(func.name, ops, w);
+    }
     try w.writeAll(if (f.floats == null) "define internal " else "define ");
     try func.signature(w);
     for (func.parameters(), 0..) |v, i| {
         if (i != 0) try w.writeAll(", ");
         try w.print("i{d} %v{d}", .{ @backingInt(v.width), i });
     }
-    try w.writeAll(") {\n");
+    try w.writeByte(')');
+    for (f.values) |v| if (v.kind == .return_address) {
+        try w.writeAll(" noinline");
+        break;
+    };
+    try w.writeAll(" {\n");
     if (mode != .checked and func.bindings.len == 0) {
         const loop = reduction.recognize(f) catch |err| switch (err) {
             error.UnsupportedReduction => null,
@@ -491,6 +583,7 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
         };
         if (loop) |l| if (try l.emitBounded(w, mode)) return;
     }
+    try trace.enter(f, w);
     // Materializing a ptrtoint for an assumption can block scalar replacement.
     // Restrict it to bases already needed by dynamic address checks.
     var indexed: std.bit_set.Static(max_values) = .empty;
@@ -502,11 +595,11 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
     // Each IR allocation has a frame slot, even in a loop.
     for (f.values, 0..) |v, i| if (v.kind == .alloc) {
         const a = v.kind.alloc;
-        if (a.size > 65536 or a.alignment > 16 or v.width != .qword) return error.UnsupportedStackSlot;
+        if (a.size > 65536 or a.alignment > 4096 or v.width != .qword) return error.UnsupportedStackSlot;
         try w.print("  %p{d} = alloca i8, i64 {d}, align {d}\n", .{ i, a.size, a.alignment });
     };
     try w.writeAll("  br label %b0\n");
-    var incoming: [1024]u8 = @splat(0);
+    var incoming: [max_blocks]u8 = @splat(0);
     if (mode == .proved) for (f.blocks) |pred| switch (pred.exit) {
         .branch => |br| {
             incoming[br.yes] +|= 1;
@@ -543,11 +636,18 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                         \\
                     , .{i});
                 },
-                .data => |slot| {
-                    if (site != slot or site >= func.bindings.len or func.bindings[site] != .data) return error.MissingBinding;
-                    const d = func.bindings[site].data;
+                .thread_pointer => try w.print("  %v{d} = load i64, ptr addrspace(257) null, align 8\n", .{i}),
+                .data, .tls_address => |slot| {
+                    if (site != slot or site >= func.bindings.len) return error.MissingBinding;
+                    const binding = func.bindings[site];
+                    if ((v.kind == .tls_address) != (binding == .data and binding.data.tls)) return error.MissingBinding;
+                    switch (binding) {
+                        .data => |d| try w.print("  %v{d} = ptrtoint ptr getelementptr (i8, ptr @{d}, i64 {d}) to i64\n", .{ i, d.index, d.offset }),
+                        .code => |id| try w.print("  %v{d} = ptrtoint ptr @\"{s}\" to i64\n", .{ i, functions[id].name }),
+                        .weak => |n| try w.print("  %v{d} = add i64 0, {d}\n", .{ i, n }),
+                        else => return error.MissingBinding,
+                    }
                     site += 1;
-                    try w.print("  %v{d} = ptrtoint ptr getelementptr (i8, ptr @{d}, i64 {d}) to i64\n", .{ i, d.index, d.offset });
                 },
                 .snapshot_bytes => |c| {
                     try w.print(
@@ -559,23 +659,8 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                         \\
                     , .{ i, c.src, c.dst, @backingInt(c.mask_width) });
                 },
-                .eq_bytes => |c| {
-                    if (c.lhs.kind != .address or c.rhs.kind != .address) return error.UnsupportedSplat;
-                    try w.print(
-                        \\  %left{0d} = inttoptr i64 %v{1d} to ptr
-                        \\  %right{0d} = inttoptr i64 %v{2d} to ptr
-                        \\  %a{0d} = load <{3d} x i8>, ptr %left{0d}, align 1
-                        \\  %bvec{0d} = load <{3d} x i8>, ptr %right{0d}, align 1
-                        \\  %eq{0d} = icmp eq <{3d} x i8> %a{0d}, %bvec{0d}
-                        \\  %v{0d} = bitcast <{3d} x i1> %eq{0d} to i{3d}
-                        \\
-                    , .{ i, c.lhs.ref, c.rhs.ref, bits });
-                },
-                .reduce_mask => |r| {
-                    const width = f.values[r.mask].width;
-                    try w.print("  %test{d} = icmp {s} i{d} %v{d}, {d}\n", .{ i, if (r.op == .And) "eq" else "ne", @backingInt(width), r.mask, if (r.op == .And) width.mask() else 0 });
-                    try w.print("  %v{0d} = zext i1 %test{0d} to i8\n", .{i});
-                },
+                .binary_dwords, .register_stores, .eq_bytes, .reduce_mask, .scan_mask => try vectors.emit(f, i, w),
+                .atomic_load, .atomic_store, .atomic_rmw, .cmpxchg => try @import("atomics.zig").emit(f, i, w),
                 .copy_bytes => |c| {
                     if (c.bytes > 65536) return error.CopyTooLarge;
                     try address(w, f, mode, i, "src", c.src);
@@ -606,12 +691,21 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     , .{ p.dst, p.bytes, i });
                 },
                 .parameter => {},
+                .unary, .bit_count, .narrow_signed, .check_overflow, .check_exact, .pair_high => try integers.emit(f, i, w),
+                .divmod => {
+                    if (site >= func.bindings.len or func.bindings[site] != .divmod) return error.MissingBinding;
+                    site += 1;
+                    try integers.emit(f, i, w);
+                },
                 .shift => |shift| {
                     const op: []const u8 = switch (shift.op) {
                         .left => "shl",
                         .right => "lshr",
                         .right_signed => "ashr",
-                        else => return error.UnsupportedShift,
+                        else => {
+                            try integers.emit(f, i, w);
+                            continue;
+                        },
                     };
                     // IR validation guarantees an i8 count. An out-of-range
                     // dynamic count must trap before LLVM can produce poison.
@@ -692,12 +786,19 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                         try w.print("  store {0s}i{1d} %v{2d}, ptr %addr{3d}, align 1\n  %v{3d} = add i{1d} 0, %v{2d}\n", .{ vol, bits, mem.value, i });
                     } else try w.print("  %v{0d} = load {1s}i{2d}, ptr %addr{0d}, align 1\n", .{ i, vol, bits });
                 },
-                // The closed module cannot observe trace bookkeeping: an
-                // actual .error_trace read still rejects the whole program.
-                .trace_save, .trace_push, .trace_restore => try w.print("  %v{d} = add i64 0, 0\n", .{i}),
+                .error_trace, .trace_save, .trace_restore, .trace_push, .return_address, .client_request => try trace.emit(f, i, w),
                 .syscall => |sc| {
                     const regs = [_][]const u8{ "{rdi}", "{rsi}", "{rdx}", "{r10}", "{r8}", "{r9}" };
-                    if (bits != 64 or sc.len == 0 or sc.len > 7 or sc.pair != null) return error.UnsupportedSyscall;
+                    if (bits != 64 or sc.len == 0 or sc.len > 7) return error.UnsupportedSyscall;
+                    if (sc.pair) |numbers| {
+                        // The first call may unmap this stack. Never return to LLVM
+                        // between the two syscalls, even for a register spill.
+                        const refs = f.arguments[sc.start..][0..sc.len];
+                        if (refs.len != 2) return error.UnsupportedSyscall;
+                        try w.print("  %pair{d} = call {{i64,i64}} asm sideeffect \"movl $${d}, %eax; syscall; movl $${d}, %eax; xorl %edi, %edi; syscall\", \"={{rax}},={{rdi}},1,{{rsi}},~{{rcx}},~{{r11}},~{{memory}},~{{flags}}\"(i64 %v{d}, i64 %v{d})\n", .{ i, numbers[0], numbers[1], refs[0], refs[1] });
+                        try w.print("  %v{0d} = extractvalue {{i64,i64}} %pair{0d}, 0\n", .{i});
+                        continue;
+                    }
                     try w.print("  %v{d} = call i64 asm sideeffect \"syscall\", \"={{rax}},0", .{i});
                     for (regs[0 .. sc.len - 1]) |reg| try w.print(",{s}", .{reg});
                     try w.writeAll(",~{rcx},~{r11},~{memory},~{flags}\"(");
@@ -709,18 +810,23 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     try w.writeAll(")\n");
                 },
                 .call => |c| {
-                    if (c.target != null or c.variadic or c.abi.extended_result != null or !std.meta.eql(c.abi.floats, ir.FloatAbi.empty)) return error.UnsupportedCallAbi;
-                    if (site >= func.bindings.len or func.bindings[site] != .call) return error.MissingBinding;
-                    const callee = functions[func.bindings[site].call];
-                    site += 1;
-                    const params = callee.parameters();
-                    if (v.width != callee.body.result or params.len != c.len) return error.CallSignatureMismatch;
-                    try w.print("  %v{d} = call ", .{i});
-                    try callee.signature(w);
-                    for (f.arguments[c.start..][0..c.len], params, 0..) |ref, param, j| {
-                        if (f.values[ref].width != param.width) return error.CallSignatureMismatch;
+                    if (c.variadic or c.abi.extended_result != null or !std.meta.eql(c.abi.floats, ir.FloatAbi.empty)) return error.UnsupportedCallAbi;
+                    const refs = f.arguments[c.start..][0..c.len];
+                    if (c.target) |ref| {
+                        try w.print("  %fn{0d} = inttoptr i64 %v{1d} to ptr\n  %v{0d} = call i{2d} %fn{0d}(", .{ i, ref, bits });
+                    } else {
+                        if (site >= func.bindings.len or func.bindings[site] != .call) return error.MissingBinding;
+                        const callee = functions[func.bindings[site].call];
+                        site += 1;
+                        const params = callee.parameters();
+                        if (v.width != callee.body.result or params.len != c.len) return error.CallSignatureMismatch;
+                        for (refs, params) |ref, param| if (f.values[ref].width != param.width) return error.CallSignatureMismatch;
+                        try w.print("  %v{d} = call ", .{i});
+                        try callee.signature(w);
+                    }
+                    for (refs, 0..) |ref, j| {
                         if (j != 0) try w.writeAll(", ");
-                        try w.print("i{d} %v{d}", .{ @backingInt(param.width), ref });
+                        try w.print("i{d} %v{d}", .{ @backingInt(f.values[ref].width), ref });
                     }
                     try w.writeAll(")\n");
                 },
@@ -730,7 +836,10 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
         start = block.end;
         try w.print("  br label %exit{0d}\nexit{0d}:\n", .{b});
         switch (block.exit) {
-            .ret => |ref| try w.print("  ret i{d} %v{d}\n", .{ @backingInt(f.result), ref }),
+            .ret => |ref| {
+                try trace.leave(f, w);
+                try w.print("  ret i{d} %v{d}\n", .{ @backingInt(f.result), ref });
+            },
             .trap => try w.writeAll("  br label %trap\n"),
             .branch => |br| {
                 if (mode == .proved and incoming[br.yes] == 1) if (guardedByte(f, b)) |base| {
@@ -781,7 +890,8 @@ test "additional exports must all lower, even when uncalled" {
     var out = Writer.Allocating.init(a);
     const one = "export fn first() usize { return 11; }\n";
     try compile(a, one, .proved, &out.writer);
-    try std.testing.expectError(error.UnsupportedInstruction, compile(a, one ++ "export fn flip(n:u64) u64 {return @bitReverse(n);}", .proved, &out.writer));
+    try compile(a, one ++ "export fn flip(n:u64) u64 {return @bitReverse(n);}", .proved, &out.writer);
+    try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "call i64 @llvm.bitreverse.i64"));
     try std.testing.expectError(error.UnresolvedCall, compile(a, "extern fn missing(n:usize) usize; export fn f(n:usize) usize {return missing(n);}", .proved, &out.writer));
 }
 
@@ -832,13 +942,14 @@ test "indexed aggregate copies keep checked strides on both addresses" {
     try std.testing.expectEqual(2, std.mem.count(u8, out.written(), "getelementptr i8, ptr %base"));
 }
 
-test "ordinary shifts do not silently accept exact shifts" {
+test "exact shifts check discarded bits" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const a = storage.allocator();
     var out = Writer.Allocating.init(a);
     try compile(a, "export fn high(x:u16) u16 {return x >> 15;}", .checked, &out.writer);
-    try std.testing.expectError(error.UnsupportedShift, compile(a, "export fn high(x:u16) u16 {return @shrExact(x,15);}", .checked, &out.writer));
+    try compile(a, "export fn high(x:u16) u16 {return @shrExact(x,15);}", .checked, &out.writer);
+    try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "icmp ne i16 %back"));
 }
 
 test "two renamed reductions in one module" {
