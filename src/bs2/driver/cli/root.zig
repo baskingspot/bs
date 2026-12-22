@@ -15,7 +15,7 @@ pub const usage =
     \\Usage: bs2 build-exe <root.zig> [options] [--cache-dir <dir>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 build [steps] [options] [-- args...]
     \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
-    \\       bs2 build-lib [root.zig] [file.o]... [-static] [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
+    \\       bs2 build-lib [root.zig] [file.c | file.cpp | file.o]... [-static] [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 (build-exe | build-obj | build-lib) <root.zig> [options] [--name <name>] [--listen=- [--cache-dir <dir>]]
     \\       bs2 run <root.zig> [options] [--cache-dir <dir>] [--name <name>] [-fno-emit-bin | -femit-bin[=<path>]] [-- args...]
     \\       bs2 translate-c <header.h> [-lc] [-I dir] [-isystem dir] [-idirafter dir] [-D name[=value]] [-target <triple>] [-O Debug]
@@ -369,14 +369,14 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             rdynamic = true;
         } else if (library and std.mem.eql(u8, arg, "-static")) {
             continue;
-        } else if (executable and std.mem.eql(u8, arg, "-cflags")) {
+        } else if ((executable or library) and std.mem.eql(u8, arg, "-cflags")) {
             i += 1;
             const start = i;
             while (i < args.len and !std.mem.eql(u8, args[i], "--")) : (i += 1) {}
             if (i == args.len) return error.MissingArgument;
             c_flags = args[start..i];
             try cc.validateFlags(c_flags);
-        } else if (executable and (std.mem.eql(u8, arg, "-isystem") or std.mem.eql(u8, arg, "-idirafter"))) {
+        } else if ((executable or library) and (std.mem.eql(u8, arg, "-isystem") or std.mem.eql(u8, arg, "-idirafter"))) {
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-' or args[i][0] == '@') return error.MissingArgument;
             try c_options.append(arena, if (std.mem.eql(u8, arg, "-isystem")) .{ .system = args[i] } else .{ .after = args[i] });
@@ -399,9 +399,14 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             try deps.put(arena, alias, id);
         } else if (std.mem.cutPrefix(u8, arg, "-M")) |spec| {
             if (root != null and graph.modules.count() == 0) return error.UnsupportedOption;
-            try graph.add(arena, spec, deps, pending.single_threaded);
-            root = graph.roots.items[0];
-            deps = .empty;
+            // Maker emits a pathless root for a library of C sources or objects.
+            if (library and root == null and std.mem.eql(u8, spec, "root")) {
+                root = "";
+            } else {
+                try graph.add(arena, spec, deps, pending.single_threaded);
+                root = graph.roots.items[0];
+                deps = .empty;
+            }
             // Either flag replaces the whole inherited query. A session can
             // represent only the root's platform, with baseline CPU by default.
             if (root_target) |fixed| {
@@ -437,12 +442,12 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
                 try objects.append(arena, arg);
                 continue;
             }
-            if (executable) {
+            if (executable or library) {
                 if (cc.language(arg) != null) {
                     try c_sources.append(arena, .{ .path = arg, .flags = c_flags });
                     continue;
                 }
-                if (std.mem.endsWith(u8, arg, ".a")) {
+                if (executable and std.mem.endsWith(u8, arg, ".a")) {
                     // Zig links generated C objects after all explicit inputs.
                     try archives.append(arena, .{ .path = arg, .objects_before = objects.items.len });
                     continue;
@@ -453,7 +458,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             root = arg;
         }
     }
-    const file = root orelse if (library and objects.items.len != 0) "" else return error.MissingRoot;
+    const file = root orelse "";
+    if (file.len == 0 and (!library or (objects.items.len == 0 and c_sources.items.len == 0))) return error.MissingRoot;
     const platform = root_target orelse pending;
     const triple = platform.triple orelse "native";
     if (translate) return .{ .translate_c = .{ .header = file, .target = triple, .options = options.items } };
@@ -491,7 +497,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
     var listener: ?Listen = null;
     if (listen or emit == .default) {
-        const implicit = if (is_test) "test" else Io.Dir.path.stem(root orelse objects.items[0]);
+        const first = if (file.len != 0) file else if (objects.items.len != 0) objects.items[0] else c_sources.items[0].path;
+        const implicit = if (is_test) "test" else Io.Dir.path.stem(first);
         const name = provided_name orelse if (graph.modules.count() != 0) graph.modules.keys()[0] else implicit;
         const basename = if (object) try arena.print("{s}.o", .{name}) else if (library) try arena.print("lib{s}.a", .{name}) else name;
         if (basename.len == 0 or std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..")) return error.InvalidOutput;
@@ -555,6 +562,24 @@ test "translate-c plans one header and forwards ordered preprocessor and Maker o
     try testing.expectError(error.ExpectedDebug, parse(a, &.{ "translate-c", "a.h", "-O", "ReleaseFast" }));
 }
 
+test "Maker forwards a pathless C library root with its own target and flags" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lib = (try parse(a, &.{
+        "build-lib", "-cflags",    "-std=c90",          "-DUNITY", "--",      "src/foo.c", "src/bar.c",
+        "-Odebug",   "-target",    "x86_64-linux-musl", "-I",      "Headers", "-Mroot",    "-lc",
+        "-static",   "--listen=-",
+    })).build_lib;
+    try testing.expectEqualStrings("", lib.root);
+    try testing.expectEqualStrings("x86_64-linux-musl", lib.target);
+    try testing.expect(lib.link_libc);
+    try testing.expectEqualStrings("Headers", lib.c_options[0].include);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "-std=c90", "-DUNITY" }), lib.c_sources[1].flags);
+    try testing.expectEqualStrings("libfoo.a", (try parse(a, &.{ "build-lib", "src/foo.c" })).build_lib.emit.path);
+    try testing.expectError(error.MissingRoot, parse(a, &.{ "build-lib", "-Mroot", "-lc" }));
+}
+
 test "executables accept C, object and archive paths, libraries accept objects in input order" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -562,7 +587,7 @@ test "executables accept C, object and archive paths, libraries accept objects i
     const b = (try parse(a, &.{ "build-exe", "a.c", "x.a", "a.o", "root.zig", "b.o", "y.a", "b.c", "--listen=-" })).build_exe;
     try testing.expectEqualDeep(@as([]const cc.Source, &.{ .{ .path = "a.c", .flags = &.{} }, .{ .path = "b.c", .flags = &.{} } }), b.c_sources);
     try testing.expectEqualStrings("a.c", (try parse(a, &.{ "run", "root.zig", "a.c" })).run.c_sources[0].path);
-    for ([_][]const u8{ "build-lib", "build-obj" }) |cmd| try testing.expectError(error.UnexpectedArgument, parse(a, &.{ cmd, "root.zig", "a.c" }));
+    try testing.expectError(error.UnexpectedArgument, parse(a, &.{ "build-obj", "root.zig", "a.c" }));
     try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.c" }));
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.o", "b.o" }), b.objects);
     try testing.expectEqualDeep(@as([]const Archive, &.{
@@ -743,9 +768,9 @@ test "Maker links a Debug static Zig library with its generated include director
     for ([_][]const u8{ "-dynamic", "-fentry=start", "-Iheaders", "-DX" }) |flag| {
         try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-lib", "offset.zig", flag }));
     }
-    for ([_][]const u8{ "a.c", "a.a" }) |input| {
-        try testing.expectError(error.UnexpectedArgument, parse(a, &.{ "build-lib", "offset.zig", input }));
-    }
+    const mixed = (try parse(a, &.{ "build-lib", "offset.zig", "a.c" })).build_lib;
+    try testing.expectEqualStrings("a.c", mixed.c_sources[0].path);
+    try testing.expectError(error.UnexpectedArgument, parse(a, &.{ "build-lib", "offset.zig", "a.a" }));
     try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "build-lib", "offset.zig", "--listen=-", "-femit-bin=x.a" }));
 }
 

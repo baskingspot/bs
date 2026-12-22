@@ -369,7 +369,13 @@ const Revision = struct {
     }
 
     fn analyze(r: *Revision, host: anytype, session: *Session, command: cli.Command) !void {
-        if (r.root.len == 0) return host.linkInputs(r, &command.build_lib);
+        const opts = switch (command) {
+            .build_exe, .build_obj, .build_lib, .run, .@"test" => |*b| b,
+            else => unreachable,
+        };
+        const listen = opts.listen != null;
+        if (listen) for (opts.c_sources) |source| try r.watch(source.path);
+        if (r.root.len == 0) return host.linkInputs(r, opts, .Lib);
         const basename = Dir.path.basename(r.root);
         session.collect_object_errors = command == .build_obj;
         var requested: ?[]const u8 = switch (command) {
@@ -401,10 +407,6 @@ const Revision = struct {
         };
         // supply rolls back its own failures and leaves the diagnostic for us.
         errdefer if (session.state != .idle) session.cancel();
-        const opts = switch (command) {
-            .build_exe, .build_obj, .build_lib, .run, .@"test" => |*b| b,
-            else => unreachable,
-        };
         r.graph = opts.graph;
         session.setModules(r.graph.modules);
         if (r.input_hash != null) {
@@ -418,8 +420,6 @@ const Revision = struct {
         errdefer if (session.diagnostic) |d| if (r.zig_lib_dir == null and Session.library(d.file) != null) {
             r.zig_lib_dir = host.library(r, opts.zig_lib_dir) catch null;
         };
-        const listen = opts.listen != null;
-        if (listen) for (opts.c_sources) |source| try r.watch(source.path);
         var slots: Session.SyntaxCache.Slots = .{};
         var prefetched_prefix = false;
         var batch: Session.Candidates = .{};
@@ -494,7 +494,7 @@ const Revision = struct {
             }
             requested = try next;
         }
-        if (opts.objects.len + opts.archives.len + opts.c_sources.len != 0) try host.linkInputs(r, opts);
+        if (opts.objects.len + opts.archives.len + opts.c_sources.len != 0) try host.linkInputs(r, opts, outputMode(command));
     }
 
     fn link(r: *Revision, host: anytype, session: *Session, command: cli.Command) ![]u8 {
@@ -682,7 +682,7 @@ const Host = struct {
         return all.toOwnedSliceSentinel(gpa, 0);
     }
 
-    fn linkInputs(h: Host, r: *Revision, b: *const cli.Build) !void {
+    fn linkInputs(h: Host, r: *Revision, b: *const cli.Build, mode: std.builtin.OutputMode) !void {
         const io = h.process.io;
         const listen = b.listen != null;
         const objects = try r.arena.alloc(Session.LinkInput, b.objects.len + b.c_sources.len);
@@ -703,7 +703,8 @@ const Host = struct {
             const batch = c_sources.compile(r.arena, io, zig, .{ .triple = triple, .cpu = b.cpu, .host = &builtin.target }, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers, h.history);
             if (listen) for (headers.items) |header| try r.watch(header);
             for (objects[b.objects.len..], b.c_sources, try batch) |*input, source, bytes| {
-                input.* = .{ .name = source.path, .bytes = bytes };
+                const name = if (mode == .Lib) try r.arena.print("{s}.o", .{Dir.path.stem(source.path)}) else source.path;
+                input.* = .{ .name = name, .bytes = bytes };
             }
         }
         r.objects = objects;
@@ -1674,7 +1675,7 @@ test "a test root under std conflicts only when both modules claim the same sour
             return gpa.dupeSentinel(u8, "test \"hidden\" { @compileError(\"filtered\"); }", 0);
         }
 
-        fn linkInputs(_: Self, _: *Revision, _: *const cli.Build) !void {
+        fn linkInputs(_: Self, _: *Revision, _: *const cli.Build, _: std.builtin.OutputMode) !void {
             unreachable;
         }
     };
@@ -1748,7 +1749,7 @@ test "listener retries publication after an edit, independent of earlier diagnos
             unreachable;
         }
 
-        fn linkInputs(_: *Self, _: *Revision, _: *const cli.Build) !void {
+        fn linkInputs(_: *Self, _: *Revision, _: *const cli.Build, _: std.builtin.OutputMode) !void {
             unreachable;
         }
 
@@ -1894,7 +1895,7 @@ test "check-only replies replace watches across failed updates and hash bytes af
             unreachable;
         }
 
-        fn linkInputs(_: Self, _: *Revision, _: *const cli.Build) !void {
+        fn linkInputs(_: Self, _: *Revision, _: *const cli.Build, _: std.builtin.OutputMode) !void {
             unreachable;
         }
 
