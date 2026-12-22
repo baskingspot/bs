@@ -67231,6 +67231,22 @@ const PointerLayout = struct {
                 arg.* = slice;
                 continue;
             }
+            // A factory member's enum identity includes its enclosing instance.
+            // Resolving the field through the declaration alone loses that scope.
+            if (argument.len == 2 and argument[0].toRef() == ref and p.tag(argument[0]) == .decl_val) alias: {
+                const alias_name = try p.declName(ref);
+                if (scope) |owner| if (try namespace.lexicalScope(&p.zir, &p.decls, owner.owner, .decl(alias_name)) != null) break :alias;
+                if (try names.lookup(&p.zir, &p.decls, scope, alias_name) != .file) break :alias;
+                const decl = p.decls.get(alias_name) orelse break :alias;
+                if (!try Program.Factory.canAliasType(p, decl)) break :alias;
+                const init_body = decl.value_body orelse break :alias;
+                if (init_body.len != 3 or p.tag(init_body[0]) != .decl_ref or p.tag(init_body[1]) != .field_ptr_load) break :alias;
+                const selector = try SetWalk.path(p, init_body[0..2], try p.result(init_body), &fields);
+                const e = try s.fileNamedEnum(file, selector, true) orelse break :alias;
+                try p.checkDecl(decl);
+                arg.* = .{ .inline_enum = e };
+                continue;
+            }
             if (ref.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
                 if ((destination == null and output != .local) or argument.len < 3 or argument[argument.len - 2] != idx) return error.UnsupportedSignature;
                 const child = p.data(idx).un_node.operand;

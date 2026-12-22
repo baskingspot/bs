@@ -4893,6 +4893,29 @@ test "nested fields bind both factory arguments in the declaring scope across ed
     try testing.expectError(error.MissingMember, s.beginFiles(&graph, "start"));
 }
 
+test "a two-type factory field takes an alias of another factory's enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Pool = lib.Pool(struct { n: u32 });
+        \\const Id = Pool.Id;
+        \\const State = struct { pair: lib.Pair(Id, u8) };
+        \\export fn start() usize { return @sizeOf(State); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Pool(comptime T: type) type {
+        \\    return struct { value: T, pub const Id = enum(u32) { ready, _ }; };
+        \\}
+        \\pub fn Pair(comptime Key: type, comptime Value: type) type {
+        \\    return struct { key: Key, value: Value };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+}
+
 test "factory method parameters follow an enum alias through another specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
