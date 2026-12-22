@@ -7354,6 +7354,20 @@ test "type factories evaluate quota calls before spending the budget on inline l
     try testing.expectError(error.RuntimeArgument, s.begin(head ++ "len + runtime" ++ tail, "start"));
 }
 
+test "an unrolled field name loop checks its branch quota statement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Item = struct { first: u8, second: u8 };
+        \\comptime {
+        \\    for (@typeInfo(Item).@"struct".field_names) |_| {
+        \\        @setEvalBranchQuota(
+    ;
+    const suffix = "); } } export fn start() u8 { return 42; }";
+    try tests.checkSource(&s, prefix ++ "2000" ++ suffix, "start", 42);
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "1 << 32" ++ suffix, "start"));
+}
+
 test "generic format calls compute the branch quota from the specialized slice" {
     const prefix =
         \\fn render(comptime fmt: []const u8, args: anytype) u8 {
