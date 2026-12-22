@@ -8,6 +8,19 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a packed method uses a sibling backing integer alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct {
+        \\    a: u3, b: u4,
+        \\    const Tag = @typeInfo(Flags).@"struct".backing_integer.?;
+        \\    fn bits(f: Flags) u8 { const int: Tag = @bitCast(f); return int; }
+        \\};
+        \\export fn start() u8 { const f = Flags{ .a = 2, .b = 5 }; return f.bits(); }
+    , "start", 42);
+}
+
 test "an imported packed field default follows edits to its private member" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

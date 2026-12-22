@@ -496,6 +496,27 @@ test "ptrFromInt preserves the reflected slice element with an imported field ty
     }, "start", 42);
 }
 
+test "a file pointer stores a slice of re-exported records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const List = @import("List.zig");
+        \\export fn start() u8 {
+        \\    var list: List = .{};
+        \\    list.set(&.{ .{ .a = 15 }, .{ .a = 27 } });
+        \\    return list.rows[0].a + list.rows[1].a;
+        \\}
+        },
+        .{ .path = "List.zig", .bytes =
+        \\pub const Row = @import("row.zig").Row;
+        \\rows: []const Row = &.{},
+        \\pub noinline fn set(list: *@This(), rows: []const Row) void { list.rows = rows; }
+        },
+        .{ .path = "row.zig", .bytes = "pub const Row = struct { a: u8 };" },
+    }, "start", 42);
+}
+
 test "a conditional pointer field writes through to the selected local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

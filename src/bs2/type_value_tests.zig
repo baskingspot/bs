@@ -8048,6 +8048,23 @@ test "identical factory files own distinct declarations" {
     }, "start", 42);
 }
 
+test "visited types distinguish a union from a record and a different union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: void };
+        \\const V = union(enum) { a: u8, b: void };
+        \\const R = struct { u: U };
+        \\fn seen(comptime T: type, comptime visited: []const type) bool {
+        \\    for (visited) |Prev| if (T == Prev) return true;
+        \\    return false;
+        \\}
+        \\export fn start() u8 {
+        \\    return if (comptime !seen(U, &.{R, V}) and seen(U, &.{R, U})) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "record array children compare unequal to primitive types in either order" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -18556,6 +18573,26 @@ test "destructuring a labeled block projects its array after the loop" {
         \\        break :label r;
         \\    };
         \\    return a + b * 2 + 1;
+        \\}
+    , "start", 42);
+}
+
+test "reflected slice defaults distinguish a null optional from an empty record slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\const S = struct { bytes: ?[]const u8 = null, rows: []const Row = &.{} };
+        \\fn matches(a: anytype, b: @TypeOf(a)) bool {
+        \\    return (a == null) == (b == null);
+        \\}
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(S).@"struct";
+        \\    const bytes: *const info.field_types[0] = @ptrCast(@alignCast(info.field_attrs[0].default_value_ptr.?));
+        \\    const rows: *const info.field_types[1] = @ptrCast(@alignCast(info.field_attrs[1].default_value_ptr.?));
+        \\    const some: ?[]const u8 = "x";
+        \\    if (matches(some, bytes.*) or !matches(bytes.*, null)) return 1;
+        \\    return if (rows.*.len == 0) 42 else 2;
         \\}
     , "start", 42);
 }

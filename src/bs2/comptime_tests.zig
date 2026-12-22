@@ -11,6 +11,26 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an inline receiver finds a pooled literal in frozen rows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { name: []const u8 };
+        \\const Box = struct {
+        \\    list: []const Row,
+        \\    fn init(items: []const Row) Box { return .{ .list = items }; }
+        \\    inline fn idx(b: Box, name: []const u8) u32 {
+        \\        inline for (b.list, 0..) |r, i| {
+        \\            if (r.name.ptr == name.ptr) return i;
+        \\        }
+        \\        @compileError("missing");
+        \\    }
+        \\};
+        \\const a: Box = .init(&.{ .{ .name = "abc" }, .{ .name = "foo" } });
+        \\export fn start() u32 { return a.idx("foo") + 41; }
+    , "start", 42);
+}
+
 test "a constructor freezes inline child rows with more than 64 KiB of strings" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -31,7 +51,7 @@ test "a constructor freezes inline child rows with more than 64 KiB of strings" 
         \\export fn start() u8 { return a.items[0].rule.list.rows[1].label[0]; }
     ;
     try tests.checkSource(&s, head ++ "abc" ++ tail, "start", 42);
-    // The replay harness uses a fixed 64 KiB address space.
+    // The large image exceeds the replay harness's fixed memory.
     const label: [65536]u8 = @splat('a');
     try tests.checkCompileOnly(&s, head ++ label ++ tail, "start");
 }
@@ -154,6 +174,26 @@ test "comptime tuple concatenation retains the first slice and the last index" {
         \\const result: Result = make(&.{ .{ .label = "abc" }, .{ .label = "ab" } });
         \\export fn start() u32 { return result.n; }
     , "start", 100);
+}
+
+test "a subscript reads a slice field of an imported constructed record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("data.zig");
+        \\fn get(i: u32) u8 { return api.global.list[i].n; }
+        \\export fn start() u8 { return get(1); }
+        },
+        .{ .path = "data.zig", .bytes =
+        \\const Row = struct { n: u8 };
+        \\const Box = struct {
+        \\    list: []const Row,
+        \\    fn init(items: []const Row) Box { return .{ .list = items }; }
+        \\};
+        \\pub const global: Box = .init(&.{ .{ .n = 7 }, .{ .n = 42 } });
+        },
+    }, "start", 42);
 }
 
 test "an imported receiver keeps the rows passed to its constructor" {

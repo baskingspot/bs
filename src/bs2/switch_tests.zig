@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an imported anonymous union payload calls its own file's default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("rule.zig");
+        \\fn limit() u8 { return 7; }
+        \\fn read(i: api.Item) u8 { return i.rule.get(); }
+        \\export fn start() u8 { return read(.{ .rule = .{ .small = .{} } }); }
+        },
+        .{ .path = "rule.zig", .bytes =
+        \\fn limit() u8 { return 42; }
+        \\pub const Rule = union(enum) {
+        \\    small: struct { max: u8 = limit() },
+        \\    none,
+        \\    pub fn get(r: Rule) u8 { return switch (r) { .small => |s| s.max, .none => 0 }; }
+        \\};
+        \\pub const Item = struct { rule: Rule };
+        },
+    }, "start", 42);
+}
+
 test "a nested union copies a dereferenced record payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -12365,4 +12387,95 @@ test "an inferred union pointer can rebind without copying the pointee" {
         \\    return link(&a, &b);
         \\}
     , "run", 42);
+}
+
+test "a by-value switch loop snapshots wide payloads on entry and redispatch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u64, b: []const u8 };
+        \\const fallback = Pair{ .a = 12, .b = "!" };
+        \\const Rule = union(enum) {
+        \\    pair: Pair, empty,
+        \\    fn read(r: Rule) u64 {
+        \\        loop: switch (r) {
+        \\            .empty => continue :loop .{ .pair = fallback },
+        \\            .pair => |p| return p.a + p.b.len,
+        \\        }
+        \\    }
+        \\};
+        \\const Item = struct { rule: Rule };
+        \\fn get(i: Item) u64 { return i.rule.read(); }
+        \\export fn start() u64 {
+        \\    return get(.{ .rule = .empty }) + get(.{ .rule = .{ .pair = .{ .a = 27, .b = "xx" } } });
+        \\}
+    , "start", 42);
+}
+
+test "a union member constructor resolves its sibling payload type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Rule = union(enum) {
+        \\    pair: Pair, empty,
+        \\    const Pair = struct {
+        \\        a: u64, b: []const u8,
+        \\        fn init(a: u64) Pair { return .{ .a = a, .b = "!" }; }
+        \\    };
+        \\    const fallback: Pair = .init(41);
+        \\    fn read(r: Rule) u64 {
+        \\        loop: switch (r) {
+        \\            .empty => continue :loop .{ .pair = fallback },
+        \\            .pair => |p| return p.a + p.b.len,
+        \\        }
+        \\    }
+        \\};
+        \\const Item = struct { rule: Rule };
+        \\fn get(i: Item) u64 { return i.rule.read(); }
+        \\export fn start() u64 { return get(.{ .rule = .empty }); }
+    , "start", 42);
+}
+
+test "call a function pointer in a nested tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { custom: *const fn (u8) u8, none };
+        \\const Box = struct { extra: U };
+        \\fn get(b: Box) u8 { return b.extra.custom(40); }
+        \\fn plus(x: u8) u8 { return x + 2; }
+        \\export fn start() u8 { return get(.{ .extra = .{ .custom = plus } }); }
+    , "start", 42);
+}
+
+test "an empty union payload initializer retains its default slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { custom: struct { reason: []const u8 = "*" }, none };
+        \\const Box = struct { extra: U };
+        \\fn get(b: Box) u8 { return b.extra.custom.reason[0]; }
+        \\export fn start() u8 { return get(.{ .extra = .{ .custom = .{} } }); }
+    , "start", 42);
+}
+
+test "a switch loop try prong propagates failure and finishes on success" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inc(n: *u8) error{Bad}!void {
+        \\    if (n.* == 0) return error.Bad;
+        \\    n.* += 2;
+        \\}
+        \\fn f(x: u8, n: *u8) error{Bad}!void {
+        \\    loop: switch (x) { 0 => continue :loop 1, 1 => try inc(n), else => {} }
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 40;
+        \\    f(0, &n) catch return 1;
+        \\    var m: u8 = 0;
+        \\    f(1, &m) catch return n;
+        \\    return 2;
+        \\}
+    , "start", 42);
 }

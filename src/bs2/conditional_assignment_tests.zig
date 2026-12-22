@@ -61,6 +61,21 @@ test "an outer break skips tuple publication after a guarded destructure" {
     , "start", 42);
 }
 
+test "a single tuple exit mixes an inferred slice with a typed integer" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(raw: []const u8) u32 {
+        \\    const value, const spaces: u32 = blk: {
+        \\        const left = raw[1..];
+        \\        break :blk .{ left, @intCast(raw.len - left.len) };
+        \\    };
+        \\    return value[0] + spaces;
+        \\}
+        \\export fn start() u32 { return get("x)"); }
+    , "start", 42);
+}
+
 test "a value loop runs its exhaustion statements before continuing the outer loop" {
     var s: Session = .init(testing.allocator);
     defer s.deinit();
@@ -3139,6 +3154,29 @@ test "conditional destructure joins reflected fields with defaults" {
         \\}
         \\export fn start() usize { return read(true) * 10 + read(false); }
     , "start", 97);
+}
+
+test "destructure peer queries discard try payloads and inline exits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn text(s: []const u8) error{Empty}![]const u8 {
+        \\    if (s.len == 0) return error.Empty;
+        \\    return s;
+        \\}
+        \\inline fn run(flag: bool, maybe: ?[]const u8) error{Empty}!u8 {
+        \\    const name, const url = if (flag) blk: {
+        \\        const x = try text("a");
+        \\        const y = if (maybe) |m| try text(m) else "";
+        \\        break :blk .{ x, y };
+        \\    } else .{ "bb", "x" };
+        \\    return @intCast(10 * name.len + url.len);
+        \\}
+        \\noinline fn check(flag: bool, maybe: ?[]const u8) u8 { return run(flag, maybe) catch 5; }
+        \\export fn start() u8 {
+        \\    return check(true, "xy") + check(false, "") + check(true, null) + check(true, "");
+        \\}
+    , "start", 48);
 }
 
 test "conditional destructure peers slices with array pointers in field order" {
