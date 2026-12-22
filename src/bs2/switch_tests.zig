@@ -203,6 +203,26 @@ test "a slice argument switches on a large tagged field with an else capture" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "a nested union payload uses a sibling alias of a declared union argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Payload = union(enum) { a: u32, b: u8 };
+        \\fn Message(comptime T: type) type {
+        \\    return struct {
+        \\        const Request = struct { const Params = T; };
+        \\        const State = union(enum) { req: Request.Params, unknown };
+        \\        fn testState() u8 {
+        \\            var state: State = .unknown;
+        \\            state = .{ .req = .{ .b = 42 } };
+        \\            return state.req.b;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Message(Payload).testState(); }
+    , "start", 42);
+}
+
 test "type switch labels call a qualified factory with distinct captures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

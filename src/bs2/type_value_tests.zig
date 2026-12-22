@@ -611,6 +611,29 @@ test "a factory result carries a declared union with an inactive record arm" {
     , "start", 42);
 }
 
+test "a factory result initializes a sibling record whose nested pointer arm is inactive" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { name: []const u8, ptr: *u8 };
+        \\const Params = union(enum) { row: Row, empty };
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        none,
+        \\        pub const Request = struct { params: T, id: u8 };
+        \\        pub fn get() error{Bad}!@This() {
+        \\            return .{ .request = .{ .params = .empty, .id = 42 } };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const msg = Message(Params).get() catch return 1;
+        \\    return msg.request.id;
+        \\}
+    , "start", 42);
+}
+
 test "a factory result reserves inactive storage for a nested pointer record" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -8186,6 +8209,35 @@ test "callback reflection compares record slices and fallible record results by 
         \\    return 42;
         \\}
         \\export fn start() u8 { return check(undefined); }
+    , "start", 42);
+}
+
+test "callback parameters distinguish equal-sized union specializations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn Message(comptime T: type) type { return union(enum) { a: T, b: u32 }; }
+        \\const Msg = Message(u8);
+        \\fn callback(_: Other) void {}
+        \\fn Wrapper(comptime T: type, comptime cb: fn(T) void) type {
+        \\    return struct { data: u8, const func = cb; };
+        \\}
+        \\fn wrap(m: Msg) Wrapper(Msg, callback) { _ = m; return .{ .data = 42 }; }
+        \\export fn start() u8 { return wrap(.{ .a = 42 }).data; }
+    ;
+    try tests.checkSource(&s, "const Other = Message(u8);" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("const Other = Message(i8);" ++ body, "start"));
+}
+
+test "a generic record field retains a union factory specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Message(comptime T: type) type { return union(enum) { a: T, b: u32 }; }
+        \\const Msg = Message(u8);
+        \\fn Wrapper(comptime T: type) type { return struct { data: T }; }
+        \\fn wrap(m: Msg) Wrapper(Msg) { return .{ .data = m }; }
+        \\export fn start() u8 { return wrap(.{ .a = 42 }).data.a; }
     , "start", 42);
 }
 

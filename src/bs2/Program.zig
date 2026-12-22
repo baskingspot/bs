@@ -7658,6 +7658,13 @@ pub const Factory = struct {
                     const u = arg.inline_union;
                     return .{ .tagged = try resolver.declaredTagged(u.file, "", u.index) };
                 }
+                if (@TypeOf(resolver) != @TypeOf(null) and arg == .factory_type and field.ty == body[0].toRef()) {
+                    const scope = arg.factory_type;
+                    const file = scope.factory_file.?;
+                    if (file.program.data(scope.owner).extended.opcode != .union_decl) return error.UnsupportedSignature;
+                    var nested: @TypeOf(resolver.*) = .{ .sema = resolver.sema, .file = file, .enclosing = scope.* };
+                    return .{ .tagged = try nested.factoryTagged("", scope.factory.?) };
+                }
                 if (@TypeOf(resolver) != @TypeOf(null) and arg == .frozen_union and field.ty == body[0].toRef() and field.default_body == null)
                     return resolver.reifiedUnionField(arg.frozen_union);
                 if (arg == .type_arg and field.ty == body[0].toRef() and arg.type_arg == .array) return arg.type_arg.array.asField();
@@ -9247,6 +9254,15 @@ pub const Signature = struct {
             if (actual.callbacks.isSet(i)) return error.TypeMismatch;
             // A union and a usize share a carrier, not a source type.
             if (try resolver.checkCallbackUnion(sig, ty, resolved.unions[i], actual.passing[i])) continue;
+            if (ty == .parameter and sig.instance[ty.parameter] == .factory_type) {
+                const scope = sig.instance[ty.parameter].factory_type;
+                const got = actual.parameter(i);
+                if (got.passing != .value or got.elem != .union_storage) return error.TypeMismatch;
+                const tagged = got.elem.union_storage.tagged orelse return error.TypeMismatch;
+                if (!tagged.declaredBy(scope.factory_file.?.path, scope.owner) or
+                    !try (tagged.factory orelse return error.TypeMismatch).sameType(scope.factory.?, &scope.factory_file.?.program)) return error.TypeMismatch;
+                continue;
+            }
             if (ty == .parameter and sig.instance[ty.parameter].packedDeclaration()) {
                 const expected = sig.instance[ty.parameter].inline_struct.declared;
                 const got = resolved.records[i] orelse return error.TypeMismatch;

@@ -19,6 +19,10 @@ test "borrowing through a table of many pointers resolves the captured record st
         \\    return struct {
         \\        rows: [][*]T,
         \\        fn get(self: *@This(), i: usize, j: usize) *T { return &self.rows[i][j]; }
+        \\        fn read(self: *@This(), i: usize, j: usize) u8 {
+        \\            const p = &self.rows[i][j];
+        \\            return p.y;
+        \\        }
         \\    };
         \\}
         \\export fn start() u8 {
@@ -27,6 +31,7 @@ test "borrowing through a table of many pointers resolves the captured record st
         \\    var data = [2]usize{ @intFromPtr(&row), 1 };
         \\    var table: Table(Item) = undefined;
         \\    @memcpy(@as([*]u8, @ptrCast(&table))[0..16], @as([*]const u8, @ptrCast(&data))[0..16]);
+        \\    if (table.read(0, 0) != 3) return 1;
         \\    return table.get(0, 1).y;
         \\}
     , "start", 42);

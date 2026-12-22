@@ -27473,9 +27473,12 @@ pub const NamedParams = struct {
                 if (try capturedSibling(p, fac, field.lhs)) |sibling| {
                     const outer, const name = sibling;
                     const arg = try siblingAlias(p, outer, name, p.zir.nullTerminatedString(field.field_name_start)) orelse return error.UnsupportedSignature;
-                    if (arg != .frozen_union) return error.UnsupportedSignature;
                     var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = null };
-                    return params.reifiedUnionField(arg.frozen_union);
+                    return switch (arg) {
+                        .inline_union => |u| .{ .tagged = try params.declaredTagged(u.file, "", u.index) },
+                        .frozen_union => |u| params.reifiedUnionField(u),
+                        else => error.UnsupportedSignature,
+                    };
                 }
             };
             var fields: [names.max_fields][]const u8 = undefined;
@@ -58258,17 +58261,20 @@ fn capturedElementStruct(s: *Sema, arg: Program.Argument, key: *const Inst.Data)
 
 const ElementLayout = struct { ns: Files.Namespace, layout: PointerLayout };
 
+fn incompleteNamespace(s: *Sema, key: *const Inst.Data) ?Files.Namespace {
+    if (s.incomplete_types.get(key)) |ns| return ns;
+    // A separately analyzed factory method inherits the element identity,
+    // not the caller's map of incomplete types.
+    if (s.caller.context(s.symbols)) |ctx| {
+        for (ctx.factory.args) |arg| if (s.capturedElementStruct(arg, key)) |ns| return ns;
+    }
+    // A generic consumer of a factory field has no factory context.
+    const owner = s.uncapturedStruct(key) orelse return null;
+    return .init(s.files.by_path.getIndex(owner.file.path).?, owner.index, null);
+}
+
 fn incompleteRecordLayout(s: *Sema, key: *const Inst.Data) !ElementLayout {
-    const ns = s.incomplete_types.get(key) orelse blk: {
-        // A separately analyzed factory method inherits the element identity,
-        // not the caller's map of incomplete types.
-        if (s.caller.context(s.symbols)) |ctx| {
-            for (ctx.factory.args) |arg| if (s.capturedElementStruct(arg, key)) |ns| break :blk ns;
-        }
-        // A generic consumer of a factory field has no factory context.
-        const owner = s.uncapturedStruct(key) orelse return error.UnsupportedBody;
-        break :blk Files.Namespace.init(s.files.by_path.getIndex(owner.file.path).?, owner.index, null);
-    };
+    const ns = s.incompleteNamespace(key) orelse return error.UnsupportedBody;
     const layout = try PointerLayout.resolve(s, ns, 1);
     try s.visit(layout.reached);
     return .{ .ns = ns, .layout = layout };
@@ -70922,7 +70928,7 @@ const PointerField = struct {
 };
 
 fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !PointerField {
-    const ns = s.incomplete_types.get(identity orelse return error.UnsupportedExpression) orelse return error.UnsupportedExpression;
+    const ns = s.incompleteNamespace(identity orelse return error.UnsupportedExpression) orelse return error.UnsupportedExpression;
     return s.layoutField(ns, try PointerLayout.resolve(s, ns, 0), name);
 }
 
@@ -107751,7 +107757,13 @@ pub fn variantType(s: *Sema, tagged: *const Program.Record.Tagged, index: usize)
             }
         };
         if (v.layout_only != null) if (namespace.structIndex(&file.program.zir, v.ty)) |inst| {
-            const record = try s.unionRecord(file, tagged.inst, inst);
+            const record = if (tagged.factory) |parent| blk: {
+                var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+                // A nested union stores its enclosing factory on the tag.
+                const scope = if (parent.owner == tagged.inst) parent else try params.unionFactory(tagged.inst, parent);
+                const child = try params.unionFactory(inst, scope);
+                break :blk try child.resolveLayout(s.symbols, &file.program, &params);
+            } else try s.unionRecord(file, tagged.inst, inst);
             if (!std.meta.eql(record.layout, v.layout_only.?)) return error.UnsupportedUnionType;
             return .{ .record = record };
         };
