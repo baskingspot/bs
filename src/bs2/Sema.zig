@@ -70582,6 +70582,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         }
         if (field.ty == .record) {
+            if (store.rhs == .undef) return s.poisonElement(try s.fieldPtr(field.ptr, field.offset), .{ .record = field.ty.record });
             const rhs = store.rhs.toIndex() orelse return error.TypeMismatch;
             const src = if (p.tag(rhs) == .struct_init_empty_result and !s.locals.contains(store.rhs))
                 null

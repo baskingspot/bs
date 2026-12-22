@@ -39,6 +39,21 @@ test "try resolves a constructor through a qualified pointer destination" {
     }, "start", 42);
 }
 
+test "assigning undefined to a nested record preserves surrounding fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Style = struct { x: u32, y: u32 };
+        \\const Renderer = struct { before: u32, style: Style, after: u32 };
+        \\fn reset(r: *Renderer) void { r.style = undefined; }
+        \\export fn start() u8 {
+        \\    var r: Renderer = .{ .before = 13, .style = .{ .x = 7, .y = 9 }, .after = 29 };
+        \\    reset(&r);
+        \\    return @intCast(r.before + r.after);
+        \\}
+    , "start", 42);
+}
+
 test "fieldParentPtr resolves the enclosing type of an embedded base in a generic cast" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
