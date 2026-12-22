@@ -8107,6 +8107,7 @@ pub const Factory = struct {
             if (arg == .inline_struct and arg.inline_struct == .declared) return arg;
             if (arg == .tuple_layout and arg.tuple_layout.record != null) return arg;
             if (arg == .explicit_error_record) return arg;
+            if (arg == .record_pointer_type and arg.record_pointer_type.passing == .slice) return arg;
             if (arg != .type_arg and arg != .record_type and arg != .factory_type and arg != .inline_union and arg != .inline_enum) return error.UnsupportedSignature;
             return arg;
         }

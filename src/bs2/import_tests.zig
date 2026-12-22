@@ -9,6 +9,27 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "optional imported factory forwards a captured record slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Key = []const u8;
+        \\const Item = struct { id: u8 };
+        \\const Edit = struct { changes: ?lib.Table(Key, []const Item) = null };
+        \\export fn start() u8 { return @sizeOf(Edit); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Table(comptime K: type, comptime V: type) type {
+        \\    if (K != []const u8) @compileError("unsupported key");
+        \\    return Box(V);
+        \\}
+        \\fn Box(comptime V: type) type { return struct { values: V }; }
+        },
+    }, "start", 24);
+}
+
 test "copied result with an optional union and an imported nested optional payload" {
     var s = Session.init(gpa);
     defer s.deinit();

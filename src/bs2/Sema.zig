@@ -65289,6 +65289,11 @@ const PointerLayout = struct {
 
     fn capturedStorage(s: *Sema, arg: Program.Argument, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
         if (arg == .inline_enum) return enumStorage(s, arg.inline_enum, arg.inline_enum.name, field);
+        if (arg == .record_pointer_type and arg.record_pointer_type.passing == .slice) {
+            const ptr = arg.record_pointer_type;
+            if (field) |f| f.value = .{ .slice = .{ .elem = .{ .record = ptr.ty.record }, .optional = ptr.optional, .writable = false, .alignment = ptr.alignment } };
+            return .{ .size = 16, .alignment = 8 };
+        }
         if (arg == .type_arg) {
             const scalar = try arg.type_arg.scalar();
             if (field) |f| f.value = .{ .scalar = scalar };
@@ -65391,6 +65396,29 @@ const PointerLayout = struct {
             }
             if (LayoutQuery.optionalFactory(p, i)) |call| {
                 const f = field orelse return error.UnsupportedSignature;
+                if (p.tag(call) == .field_call and p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index).data.flags.args_len > 1) {
+                    const body = f.raw.type_body;
+                    if (body.len < 2 or body[body.len - 2] != i) return error.UnsupportedSignature;
+                    _ = try Program.generic.factoryCall(p.zir, body[0 .. body.len - 2], child);
+                    // Evaluate all arguments in the field's lexical scope. A
+                    // forwarding factory can return a record from another file.
+                    const owner = (scope orelse return error.UnsupportedSignature).owner;
+                    if (p.data(owner).extended.opcode != .struct_decl) return error.UnsupportedSignature;
+                    const name = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), owner) orelse return error.UnsupportedSignature;
+                    var root = file.declaration(p.decls.getIndex(p.zir.nullTerminatedString(name)) orelse return error.UnsupportedSignature);
+                    root.enclosing = .{ .prefix = root.symbol, .source = null, .owner = owner, .factory = null };
+                    root.decl.src_node = p.zir.getStructDecl(owner).fields_baseline_src_node;
+                    const mark = s.values.items.len;
+                    defer s.rewindValues(mark);
+                    const value = try s.initializerTypeCall(root, call, depth) orelse return error.UnsupportedSignature;
+                    const generated = s.generatedType(value) orelse return error.UnsupportedSignature;
+                    const ns: Files.Namespace = .init(s.files.by_path.getIndex(generated.file.path).?, generated.factory.owner, null);
+                    var instance = generated.factory.*;
+                    const payload = (try factoryFields(s, ns, &instance, reached)).layout;
+                    const layout = try optionalStorage(payload, f);
+                    f.value.optional_storage.has_slice = true;
+                    return layout;
+                }
                 const tail = try names.setPrefix(&p.zir, f.raw.type_body, child);
                 if (tail.len != 2 or tail[0] != i) return error.UnsupportedSignature;
                 const layout = try optionalStorage(try factoryStorage(s, file, scope, call, depth, reached), f);
@@ -99016,12 +99044,17 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                         .anonymous => |r| try child.comptimeFactoryOptions(r),
                         .record => |r| try child.factoryOptions(r.frozen orelse return error.RuntimeArgument),
                         .sequence => |seq| try child.factoryRecords(seq, null),
-                        .reflected_pointer => |ptr| table: {
+                        .reflected_pointer => |ptr| slice_arg: {
                             const slice = try child.reflectedSliceType(ptr);
-                            if (slice.passing != .slice or slice.alignment != null or slice.elem != .slice) return error.UnsupportedSignature;
+                            if (slice.passing != .slice) return error.UnsupportedSignature;
+                            if (slice.elem == .record and slice.elem.record.fileOwned()) {
+                                const ty = try child.recordTypeArgument(slice.elem.record) orelse return error.UnsupportedSignature;
+                                break :slice_arg .{ .record_pointer_type = .{ .ty = ty, .passing = .slice, .optional = false, .alignment = slice.alignment } };
+                            }
+                            if (slice.alignment != null or slice.elem != .slice) return error.UnsupportedSignature;
                             const row = slice.elem.slice;
                             if (row.child != .integer or row.writable or row.alignment != null or row.sentinel != null) return error.UnsupportedSignature;
-                            break :table .{ .type_arg = .{ .const_slice_table = .{ .nested = row.child.integer } } };
+                            break :slice_arg .{ .type_arg = .{ .const_slice_table = .{ .nested = row.child.integer } } };
                         },
                         .function_record => |row| try child.factoryFunctions(row),
                         else => try child.factoryUnionArg(local),
