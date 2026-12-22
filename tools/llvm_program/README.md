@@ -282,6 +282,13 @@ before `runtime.o` on the link line for programs that use them:
 zig build-obj -Odebug -target x86_64-linux -mcpu=x86_64_v2 src/bs2/math_runtime.zig -femit-bin=math.o
 ```
 
+`proved` passes a parameter as `float` or `double` if a scalar float
+operation reads it, or if its function only hands it on to such a parameter.
+Integer bits would cross register files on both sides of the call. Exports
+and functions whose address is taken keep integer parameters, because an
+indirect call knows only widths. The choice cannot change a value: LLVM's
+bitcasts keep every bit, including those of signaling NaNs.
+
 Calls pass an `extern struct` of integers over 8 bytes as separate words.
 Up to 16 bytes, the record uses two registers if both are free, otherwise
 the stack. Larger records always use the stack. The callee must be an export
@@ -381,8 +388,10 @@ Compare `checked`, `flags`, `proved-scalar` and `proved` on `lines`.
 The native and LLVM backends share one recognizer for byte copies and swaps
 in either direction, and one set of conditions for widening those of a small
 fixed size. In `proved` mode, LLVM can load and store a full vector when both
-ranges fit the address space and do not overlap. If either condition fails,
-the original loop still runs. This preserves the effect of earlier stores
+ranges fit the address space and no byte is read again after it changed. A
+copy may overlap a source above its destination. A swap needs disjoint ranges
+or one range swapped with itself, as sorting often does. Otherwise the
+original loop still runs. This preserves the effect of earlier stores
 on later reads, including when the two ranges differ by only one byte.
 
 `proved` can carry a counter across batches. It starts at zero, bounded by

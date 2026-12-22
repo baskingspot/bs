@@ -27,7 +27,7 @@ pub const Table = struct {
             callback: usize,
             evaluated: []const u8,
             interior: u32,
-            named: *const Table,
+            named: struct { table: *const Table, offset: u32 = 0 },
             data: struct { symbol: []const u8, offset: u32 },
             // A function's other constant, rebound by dependency order on replay.
             sibling: struct { order: u32, offset: u32, named: bool },
@@ -89,7 +89,10 @@ pub const Table = struct {
 
     fn emitEvaluated(table: Table, arena: Allocator, atoms: *std.array_hash_map.String(Data), target: []const u8) !void {
         // Insert children before taking a slot that growth could invalidate.
-        for (table.slots) |entry| if (entry.target == .named) try entry.target.named.emitEvaluated(arena, atoms, entry.target.named.symbol.?);
+        for (table.slots) |entry| if (entry.target == .named) {
+            const child = entry.target.named.table;
+            try child.emitEvaluated(arena, atoms, child.symbol.?);
+        };
         const slot = try atoms.getOrPut(arena, target);
         if (!slot.found_existing) {
             const callbacks = try arena.alloc(Pointer, table.slots.len);
@@ -97,7 +100,7 @@ pub const Table = struct {
                 .evaluated => |symbol| .{ .offset = entry.offset, .target = symbol, .target_offset = 0, .encoding = .callback64 },
                 .data => |data| .{ .offset = entry.offset, .target = data.symbol, .target_offset = data.offset, .encoding = .abs64 },
                 .interior => |offset| .{ .offset = entry.offset, .target = target, .target_offset = offset, .encoding = .abs64 },
-                .named => |child| .{ .offset = entry.offset, .target = child.symbol.?, .target_offset = 0, .encoding = .abs64 },
+                .named => |child| .{ .offset = entry.offset, .target = child.table.symbol.?, .target_offset = child.offset, .encoding = .abs64 },
                 .callback, .sibling => return error.UnsupportedSignature,
             };
             slot.value_ptr.* = try table.encodeTable(arena, target, callbacks);
@@ -238,6 +241,11 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
                         const base = binding.decl;
                         if (!atoms.contains(base.symbol)) {
                             const section: Data.Kind = if (base.decl.kind == .@"var") .data else .rodata;
+                            if (array.storage == .frozen) for (array.storage.frozen.table.slots) |link| {
+                                if (link.target != .named) continue;
+                                const child = link.target.named.table;
+                                try child.emitEvaluated(arena, atoms, child.symbol.?);
+                            };
                             try atoms.put(arena, base.symbol, try encode(arena, scratch, &base.file.program, base.symbol, section, array));
                         }
                         break :blk base.symbol;
@@ -530,6 +538,7 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
                     .interior => |offset| .{ .offset = slot.offset, .target = symbol, .target_offset = offset, .encoding = .abs64 },
                     .evaluated => |target| .{ .offset = slot.offset, .target = target, .target_offset = 0, .encoding = .callback64 },
                     .data => |target| .{ .offset = slot.offset, .target = target.symbol, .target_offset = target.offset, .encoding = .abs64 },
+                    .named => |child| .{ .offset = slot.offset, .target = child.table.symbol.?, .target_offset = child.offset, .encoding = .abs64 },
                     else => return error.UnsupportedSignature,
                 };
             }

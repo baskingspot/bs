@@ -296,14 +296,14 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                 {
                     const child = zir.instructions.get(@backingInt(body[0]));
                     const pointer = child.tag == .ptr_type and (child.data.ptr_type.size == .slice or child.data.ptr_type.size == .one);
-                    // ?[]const T depends on an earlier type argument.
-                    if (inst.tag == .param and child.tag == .ptr_type and child.data.ptr_type.size == .slice) dependent: {
+                    // ?[]const T and ?*T depend on an earlier type argument.
+                    if (inst.tag == .param and pointer) dependent: {
                         const elem = zir.extraData(Inst.PtrType, child.data.ptr_type.payload_index).data.elem_type.toIndex() orelse break :dependent;
                         if (std.mem.findScalar(Inst.Index, params[0..i], elem) == null) break :dependent;
-                        const slice = try typeExpr(zir, body[0..1], body[0].toRef(), params[0..i]);
-                        if (slice != .slice) return error.UnsupportedSignature;
+                        const ty = try typeExpr(zir, body[0..1], body[0].toRef(), params[0..i]);
+                        if (ty != .slice and ty != .pointer) return error.UnsupportedSignature;
                         optional = true;
-                        break :blk slice;
+                        break :blk ty;
                     }
                     if (child.tag == .int_type or (inst.tag == .param and (child.tag == .decl_val or pointer)))
                         break :blk .{ .ref = body[1].toRef() };

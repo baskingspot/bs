@@ -774,6 +774,7 @@ const Snapshot = struct {
         fn linkedArray(q: *Queue, s: *Snapshot, writer: *Sema, array: Program.Array) !void {
             const a = s.arena.allocator();
             var addresses: std.ArrayList(constant_data.Address) = .empty;
+            try q.namedTables(s, array);
             var data = try constant_data.linkedArray(writer, &addresses, &q.tables, array);
             if (addresses.items.len == 0) {
                 try data.validate();
@@ -805,6 +806,15 @@ const Snapshot = struct {
             try s.data.put(a, writer.caller.symbol, data);
         }
 
+        fn namedTables(q: *Queue, s: *Snapshot, array: Program.Array) !void {
+            if (array.storage != .frozen) return;
+            for (array.storage.frozen.table.slots) |slot| {
+                if (slot.target != .named) continue;
+                const child = slot.target.named.table;
+                try q.table(s, child.symbol.?, child.*, &.{}, null);
+            }
+        }
+
         // The constants of the function that owns a table.
         const Siblings = struct {
             key: []const u8,
@@ -827,7 +837,7 @@ const Snapshot = struct {
             const a = s.arena.allocator();
             // Insert children before taking a slot that growth could invalidate.
             for (init_data.slots) |field| if (field.target == .named) {
-                const child = field.target.named;
+                const child = field.target.named.table;
                 try q.table(s, child.symbol.?, child.*, &.{}, null);
             };
             const slot = try s.data.getOrPut(a, symbol);
@@ -849,7 +859,7 @@ const Snapshot = struct {
                     },
                     .evaluated => |target| .{ .offset = field.offset, .target = target, .target_offset = 0, .encoding = .callback64 },
                     .data => |target| .{ .offset = field.offset, .target = target.symbol, .target_offset = target.offset, .encoding = .abs64 },
-                    .named => |child| .{ .offset = field.offset, .target = child.symbol.?, .target_offset = 0, .encoding = .abs64 },
+                    .named => |child| .{ .offset = field.offset, .target = child.table.symbol.?, .target_offset = child.offset, .encoding = .abs64 },
                     .sibling => |other| .{ .offset = field.offset, .target = try (siblings orelse return error.UnsupportedSignature).symbol(q, a, other.order), .target_offset = other.offset, .encoding = .abs64 },
                     .interior => |offset| blk: {
                         if (field.string_descriptor) {
@@ -1857,6 +1867,7 @@ const Snapshot = struct {
                     .global => {},
                     .data => |array| {
                         // Code depends on shape alone. Always link this revision's bytes.
+                        try queue.namedTables(s, array);
                         const slot = try s.data.getOrPut(a, symbol);
                         if (!slot.found_existing) {
                             const program = &binding.decl.file.program;

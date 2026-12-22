@@ -4495,7 +4495,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     if (@TypeOf(resolver) != @TypeOf(null)) if (resolved) |elem| if (elem == .enumeration) return resolver.declaredEnum(elem.enumeration, decl);
     if (resolved) |elem| if (elem == .scalar) return p.scalarGlobal(decl, body[0 .. body.len - 1], try intRef(elem.scalar.integer), operand);
     if (resolved) |elem| if (elem == .union_storage) {
-        return .{ .ty = elem, .storage = .direct, .operand = try p.scalarBody(body), .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
+        return .{ .ty = elem, .storage = .direct, .operand = try p.scalarBody(body), .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
     };
     const record = (if (resolved) |elem|
         elem.record
@@ -6715,7 +6715,7 @@ pub const Argument = union(enum) {
     inferred_extended: Inst.Ref,
     inferred_vector: Vector,
     inferred_record: InferredRecord,
-    inferred_union: struct { file: *const Files.File, index: Inst.Index, scope: ?Inst.Index = null },
+    inferred_union: struct { file: *const Files.File, index: Inst.Index, scope: ?Inst.Index = null, passing: pointer.Passing = .value, alignment: ?std.mem.Alignment = null },
     record_pointer_type: InferredRecord,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
@@ -9049,7 +9049,12 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
             continue;
         }
         if (param.isEnumLiteralArgument() or Signature.namedComptime(callee, param)) {
-            const arm = try p.selectedSwitch(expr, files.platform());
+            // Only platform switches can be selected here. Leave ordinary
+            // comptime switches to Sema with the other computed arguments.
+            const arm = p.selectedSwitch(expr, files.platform()) catch |err| switch (err) {
+                error.UnsupportedExpression => return null,
+                else => return err,
+            };
             if (param.optional and arm.len == 1 and try p.result(arm) == .null_value) {
                 arg.* = .null_enum;
                 continue;
@@ -10752,6 +10757,11 @@ pub const Signature = struct {
         if (arg == .inferred_union) {
             if (@TypeOf(resolver) == @TypeOf(null) or param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
             const u = arg.inferred_union;
+            if (u.passing != .value) {
+                sig.passing[index] = u.passing;
+                sig.alignments[index] = u.alignment;
+                return sig.setElement(index, try resolver.capturedPointee(.{ .file = u.file, .inst = u.index }));
+            }
             return sig.setElement(index, try resolver.inferredUnion(index, u.file, u.index));
         }
         if (arg == .inferred_record) {
@@ -10786,6 +10796,7 @@ pub const Signature = struct {
             const ptr = param.ty.pointer;
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             sig.passing[index] = if (ptr.many) .forMany(!ptr.writable, ptr.many_sentinel != null) else .forSingle(ptr.writable, false);
+            if (param.optional) sig.optional_pointers.set(index);
             if (ptr.child == .ref and !param.optional and !ptr.many and ptr.aligned == null and !sig.c_abi) if (ptr.child.ref.toIndex()) |i| if (p.tag(i) == .ptr_type) {
                 const inner = try pointer.decode(&p.zir, ptr.child.ref) orelse return error.UnsupportedSignature;
                 const elem = try p.recordSliceElement(inner, resolver, null);
@@ -10810,7 +10821,6 @@ pub const Signature = struct {
             };
             if (ptr.child == .computed) {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
-                if (param.optional) sig.optional_pointers.set(index);
                 if (!param.optional and !ptr.many) return sig.setElement(index, try resolver.computedPointee(index, decl, ptr.child.computed, sig.instance[0..index]));
                 const ty = try resolver.computedResult(decl, ptr.child.computed, sig.instance[0..index]);
                 if (ty != .record) return error.UnsupportedSignature;
@@ -10865,14 +10875,18 @@ pub const Signature = struct {
                 if (arg_type == .inline_struct and !ptr.many and @TypeOf(resolver) != @TypeOf(null))
                     return sig.setElement(index, try resolver.structPointee(index, ptr.child.parameter, sig.instance, param.optional));
                 if (arg_type == .inline_local and !ptr.many and @TypeOf(resolver) != @TypeOf(null)) {
-                    if (!param.optional) if (try resolver.inlinePointee(sig, index, ptr.child.parameter)) |elem| {
+                    if (param.optional) {
+                        if (try resolver.optionalPointee(ptr.child.parameter)) |elem| return sig.setElement(index, elem);
+                    } else if (try resolver.inlinePointee(sig, index, ptr.child.parameter)) |elem| {
                         if (elem == .prototype or elem == .callback) return sig.prototypeElement(index, resolver.sema.symbols, elem);
                         return sig.setElement(index, elem);
-                    };
+                    }
                     var child_slice = try Element.Slice.fromInfo(try resolver.optionalSliceInfo(ptr.child.parameter));
                     child_slice.optional = true;
                     return sig.nestedSlice(index, child_slice);
                 }
+                if (@TypeOf(resolver) != @TypeOf(null) and arg_type == .inline_union and arg_type.inline_union.storage == null and !ptr.many)
+                    return sig.setElement(index, try resolver.capturedPointee(.{ .file = arg_type.inline_union.file, .inst = arg_type.inline_union.index }));
                 if (arg_type == .inline_union and !ptr.many and !param.optional)
                     return sig.setElement(index, .{ .union_storage = arg_type.inline_union.storage orelse return error.UnsupportedSignature });
                 if (arg_type != .type_arg) return error.UnsupportedSignature;
@@ -10935,7 +10949,16 @@ pub const Signature = struct {
         }
         if (param.optional and param.ty == .parameter) {
             const child = sig.instance[param.ty.parameter];
+            if (@TypeOf(resolver) != @TypeOf(null)) if (child == .inline_union)
+                return sig.setElement(index, try resolver.optionalUnion(index, child.inline_union.file, child.inline_union.index));
             if (child != .type_arg) return error.UnsupportedSignature;
+            if (@TypeOf(resolver) != @TypeOf(null) and child.type_arg == .single_pointer and child.type_arg.single_pointer.child == .declared and !child.type_arg.single_pointer.optional) {
+                const ptr = child.type_arg.single_pointer;
+                sig.optional_pointers.set(index);
+                sig.passing[index] = .forSingle(ptr.writable, false);
+                sig.alignments[index] = ptr.alignment;
+                return sig.setElement(index, try resolver.declaredPointee(ptr.child.declared));
+            }
             sig.scalars[index] = .{ .optional = try Payload.fromScalar(try child.type_arg.scalar()) };
             return;
         }
@@ -10975,6 +10998,13 @@ pub const Signature = struct {
                     break :blk sig.scalars[i];
                 }
                 if (source == .inferred_pointer and !param.optional) return sig.pointerParameter(index, source.inferred_pointer);
+                if (@TypeOf(resolver) != @TypeOf(null) and source == .inferred_union and !param.optional) {
+                    const u = source.inferred_union;
+                    if (u.passing == .value) return sig.setElement(index, try resolver.inferredUnion(index, u.file, u.index));
+                    sig.passing[index] = u.passing;
+                    sig.alignments[index] = u.alignment;
+                    return sig.setElement(index, try resolver.capturedPointee(.{ .file = u.file, .inst = u.index }));
+                }
                 if (source == .inferred_single and !param.optional) return sig.singleParameter(index, source.inferred_single);
                 if (source == .inferred_record and sig.passing[i].isSingle() and !param.optional) {
                     sig.passing[index] = sig.passing[i];
@@ -11018,6 +11048,12 @@ pub const Signature = struct {
                 }
                 if (ty == .type_arg and ty.type_arg == .single_pointer and !param.optional) {
                     const ptr = ty.type_arg.single_pointer;
+                    if (@TypeOf(resolver) != @TypeOf(null) and ptr.child == .declared and !param.is_comptime) {
+                        if (ptr.optional) sig.optional_pointers.set(index);
+                        sig.passing[index] = .forSingle(ptr.writable, false);
+                        sig.alignments[index] = ptr.alignment;
+                        return sig.setElement(index, try resolver.declaredPointee(ptr.child.declared));
+                    }
                     if (ptr.child == .scalar or (ptr.child == .incomplete and ptr.child.incomplete == null and !ptr.optional)) {
                         if (ptr.optional) sig.optional_pointers.set(index);
                         return sig.singleParameter(index, ptr);
@@ -11495,8 +11531,11 @@ pub const Signature = struct {
             } else switch (sig.instance[ptr.child.parameter]) {
                 .record_type => |ty| Result.Single.init(.{ .record = ty.record }, passing),
                 .inline_enum => |ty| Result.Single.init(.{ .enumeration = ty }, passing),
+                .inline_union => |u| if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else Result.Single.init(try resolver.capturedPointee(.{ .file = u.file, .inst = u.index }), passing),
                 .inline_struct => |fields| blk: {
                     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                    if (fields == .declared and fields.declared.schema().layout == .@"packed")
+                        break :blk Result.Single.init(try resolver.capturedPointee(fields.declared), passing);
                     const record = if (fields == .tuple)
                         try resolver.parameterTuple(spec.params[ptr.child.parameter].inst, decl.src_node, fields.tuple.fields orelse return error.UnsupportedSignature)
                     else
@@ -11654,6 +11693,7 @@ pub const Signature = struct {
                         .{ .optional_slice = slice },
                     .record => .{ .optional_record = payload.record },
                     .scalar => try Result.optionalScalar(payload.scalar),
+                    .tagged => |tagged| .{ .optional_tagged = tagged },
                     .single => |one| if (one.allow_zero or one.is_volatile or one.array_len != null) return error.UnsupportedSignature else .{ .optional_single = .{
                         .child = one.child,
                         .passing = .forSingle(one.writable, false),
@@ -12967,7 +13007,11 @@ fn optionalChild(p: *const Program, ref: Inst.Ref, resolver: anytype) !Element {
     if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
     const i = ref.toIndex() orelse return p.pointerElement(ref);
     if (@TypeOf(resolver) != @TypeOf(null)) {
-        if (generic.captureSlot(p.zir, i)) |slot| return .{ .record = try resolver.capturedRecord(slot) orelse return error.UnsupportedSignature };
+        if (generic.captureSlot(p.zir, i)) |slot| {
+            if (try resolver.capturedUnionPointee(slot)) |elem| return elem;
+            return .{ .record = try resolver.capturedRecord(slot) orelse return error.UnsupportedSignature };
+        }
+        if (p.tag(i) == .param_comptime) if (try resolver.boundPointee(ref)) |elem| return elem;
         if (p.tag(i) == .decl_val) {
             // Only the pointer crosses the frame, not a copy of the sibling record.
             if (try resolver.siblingType(ref, .parameter)) |ty| return switch (ty) {

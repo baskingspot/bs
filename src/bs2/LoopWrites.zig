@@ -415,7 +415,16 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             } else if (p.tree.fullIf(node) == null) {
                 continue;
             } else if (iteration.guardedExit(p.tree, node)) {
-                const action = (try p.ifBlock(inst)).action;
+                const guard = try p.ifBlock(inst);
+                const action = guard.action;
+                // The operand can store on its way out of the loop.
+                for (guard.yes, 0..) |step, i| switch (p.tag(step)) {
+                    .block, .switch_block, .switch_block_ref, .switch_block_err_union, .bool_br_and, .bool_br_or => {
+                        arms.parts = .{ guard.yes[i..][0..1], &.{} };
+                        if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
+                    },
+                    else => {},
+                };
                 if (p.tag(action) == .break_inline or p.tag(action) == .switch_continue) continue;
                 const target = try p.breakTarget(action);
                 // A guarded break can yield a local initializer without exiting the loop.

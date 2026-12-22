@@ -119,6 +119,8 @@ pub const Family = enum {
     stored,
     overridden,
     opened,
+    pointed,
+    nullable_arg,
     fallback,
     carried,
     tested,
@@ -128,6 +130,9 @@ pub const Family = enum {
     wrapped_instance,
     zon_pointer,
     enum_address,
+    type_argument,
+    forwarded_union,
+    recursive_tag,
     direct_instance,
     handler,
     named_error,
@@ -137,13 +142,18 @@ pub const Family = enum {
     shaped,
     yielding,
     escaping,
+    recovering,
+    converting,
     anchored,
     chosen,
+    redispatch,
     nullable,
     address,
     static_array,
     static_field,
     comptime_view,
+    comptime_rows,
+    measured,
     private,
 
     fn Options(comptime family: Family) type {
@@ -248,6 +258,8 @@ pub const Family = enum {
             .stored => Stored,
             .overridden => Overridden,
             .opened => Opened,
+            .pointed => Pointed,
+            .nullable_arg => NullableArg,
             .fallback => Fallback,
             .carried => Carried,
             .tested => Tested,
@@ -257,6 +269,9 @@ pub const Family = enum {
             .wrapped_instance => WrappedInstance,
             .zon_pointer => ZonPointer,
             .enum_address => EnumAddress,
+            .type_argument => TypeArgument,
+            .forwarded_union => ForwardedUnion,
+            .recursive_tag => RecursiveTag,
             .direct_instance => DirectInstance,
             .handler => Handler,
             .named_error => NamedError,
@@ -266,13 +281,18 @@ pub const Family = enum {
             .shaped => Shaped,
             .yielding => Yielding,
             .escaping => Escaping,
+            .recovering => Recovering,
+            .converting => Converting,
             .anchored => Anchored,
             .chosen => Chosen,
+            .redispatch => Redispatch,
             .nullable => Nullable,
             .address => Address,
             .static_array => StaticArray,
             .static_field => StaticField,
             .comptime_view => ComptimeView,
+            .comptime_rows => ComptimeRows,
+            .measured => Measured,
             .private => Private,
         };
     }
@@ -3108,6 +3128,61 @@ const Addressed = packed struct(u6) {
     }
 };
 
+// A nullable pointer to a type argument must keep null apart from an address
+// in every branch, and a write through it must reach the caller's value.
+const NullableArg = packed struct(u9) {
+    shape: enum(u2) { record, tagged, foreign, bits },
+    branch: enum(u2) { capture, fallback, compared, copied },
+    source: enum(u2) { literal, selected, stored, forwarded },
+    returned: bool,
+    read_only: bool,
+    inlined: bool,
+
+    fn render(r: NullableArg, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const body = if (r.inlined) "fn" else "noinline fn";
+        const ty = if (r.read_only) "?*const T" else "?*T";
+        try w.print("const H = {s};\n", .{switch (r.shape) {
+            .record => "struct { tail: u64 = 1, n: u16 }",
+            .tagged => "union(enum) { none, n: u16 }",
+            .foreign => "extern struct { n: u16, m: u32 = 2 }",
+            .bits => "packed struct { a: u4 = 1, n: u12 }",
+        }});
+        // A packed field cannot be written through a nullable pointer yet.
+        const writes = !r.read_only and r.shape != .bits;
+        const read = if (!writes) "return v.n" else "v.n += 1; return v.n";
+        try w.print("{s} read(comptime T: type, p: {s}) u32 {{\n", .{ body, ty });
+        switch (r.branch) {
+            .capture => try w.print("    if (p) |v| {{ {s}; }} else return 1;\n", .{read}),
+            .fallback => try w.print("    const v = p orelse return 1;\n    {s};\n", .{read}),
+            .compared => try w.print("    if (p == null) return 1;\n    const v = p.?;\n    {s};\n", .{read}),
+            .copied => try w.print("    const q: {s} = p;\n    if (q) |v| {{ {s}; }}\n    return 1;\n", .{ ty, read }),
+        }
+        try w.writeAll("}\n");
+        if (r.returned) try w.print("{0s} same(comptime T: type, p: {1s}) {1s} {{ return p; }}\n", .{ body, ty });
+        const name = if (r.source == .forwarded) "forward" else "read";
+        if (r.source == .forwarded) try w.print("{s} forward(comptime T: type, p: {s}) u32 {{ return read(T, p); }}\n", .{ body, ty });
+        try w.writeAll("pub fn main() u8 {\n    var h: H = .{ .n = 39 };\n    var k: u32 = 0;\n    _ = .{ &h, &k };\n");
+        const some, const none = switch (r.source) {
+            .literal, .forwarded => .{ "&h", "null" },
+            .selected => .{ "if (k == 0) &h else null", "if (k == 1) &h else null" },
+            .stored => .{ "some", "none" },
+        };
+        if (r.source == .stored) try w.writeAll("    var some: ?*H = null;\n    const none = some;\n    some = &h;\n");
+        const open, const close = if (r.returned) .{ "same(H, ", ")" } else .{ "", "" };
+        try w.print(
+            \\    if ({0s}(H, {1s}{3s}{2s}) != 1) return 1;
+            \\    if ({0s}(H, {1s}{4s}{2s}) != {5d}) return 2;
+            \\    h.n = 41;
+            \\    return @intCast({0s}(H, {1s}{4s}{2s}){6s});
+            \\}}
+            \\
+        , .{ name, open, close, none, some, @as(u8, if (writes) 40 else 39), if (!writes) " + 1" else "" });
+        return single(a, &source, 42);
+    }
+};
+
 // In revo a union variant names a generic diagnostic through the module
 // that also defines the factory. Even the other variant needs its layout.
 const Issue = packed struct(u6) {
@@ -4405,14 +4480,133 @@ const Splat = packed struct(u6) {
     }
 };
 
+// std.testing.Smith asks the same generic function for a different result
+// type. The tag's backing integer must survive the second specialization.
+const RecursiveTag = packed struct(u7) {
+    tag: enum(u2) { inferred, narrow, byte, word },
+    wide: bool,
+    separate: bool,
+    literal: bool,
+    assigned: bool,
+    sole: bool,
+
+    fn render(r: RecursiveTag, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const int = if (r.wide) "u64" else "u8";
+        const tag, const number: u32 = switch (r.tag) {
+            .inferred => .{ if (r.assigned) "enum(u32)" else "enum", 65539 },
+            .narrow => .{ "enum(u2)", 3 },
+            .byte => .{ "enum(u8)", 219 },
+            .word => .{ "enum(u16)", 513 },
+        };
+        const init = if (r.literal) "T{ .b = n }" else "@unionInit(T, \"b\", n)";
+        const value = if (r.assigned) try a.print(" = {d}", .{number}) else "";
+        try w.print("const U = union({s}) {{ ", .{tag});
+        if (!r.sole) try w.print("a: {s}, ", .{int});
+        try w.print("b: {s}{s} }};\n", .{ int, value });
+        if (r.separate) try w.print("fn make(T: type, n: {s}) T {{ return {s}; }}\n", .{ int, init });
+        try w.print("fn value(T: type, n: {0s}) T {{\n    if (T == {0s}) {{\n        const v = {1s}(U, n);\n", .{ int, if (r.separate) "make" else "value" });
+        try w.print("        if (@intFromEnum(v) != {d}) return 0;\n        return v.b;\n    }}\n    return {s};\n}}\n", .{ if (r.assigned) number else @intFromBool(!r.sole), init });
+        try w.print("pub fn main() u8 {{ return if (value({s}, 37) == 37) 42 else 1; }}\n", .{int});
+        return single(a, &source, 42);
+    }
+};
+
+// Both Ziggy and SuperHTML wrap another module's message factory. Forwarding
+// the type must preserve its methods and the original specialization.
+const ForwardedUnion = packed struct(u5) {
+    imported: bool,
+    pair: bool,
+    nested: bool,
+    alias: bool,
+    compare: bool,
+
+    fn render(r: ForwardedUnion, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("pub fn Message(comptime A: type{s}) type {{\n    return union(enum) {{\n", .{if (r.pair) ", comptime B: type" else ""});
+        if (r.nested) {
+            try w.writeAll("        first: First, second: Second,\n        pub const First = struct { params: A };\n");
+            try w.print("        pub const Second = struct {{ params: {s} }};\n", .{if (r.pair) "B" else "u8"});
+        } else try w.print("        first: A, second: {s},\n", .{if (r.pair) "B" else "u8"});
+        try w.writeAll("        pub fn code() u8 { return 42; }\n    };\n}\n");
+        const files = try a.alloc(File, if (r.imported) 2 else 1);
+        if (r.imported) {
+            files[1] = .{ .path = "msg.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+            try w.writeAll("const msg = @import(\"msg.zig\");\n");
+        }
+        const factory = if (r.imported) "msg.Message" else "Message";
+        const second = if (r.pair) ", u8" else "";
+        try w.writeAll("fn Pick(comptime T: type) type {\n");
+        try w.print("    {s}{s}(T{s});\n", .{ if (r.alias) "const U = " else "return ", factory, second });
+        if (r.alias) try w.writeAll("    return U;\n");
+        try w.writeAll("}\npub fn main() u8 {\n    const M = Pick(u32);\n");
+        if (r.compare) try w.print("    if (M != {s}(u32{s})) return 1;\n    if (M == Pick(u16)) return 2;\n", .{ factory, second });
+        try w.writeAll("    return M.code();\n}\n");
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// Like std.fs.path's iterator: the call is the result location of its
+// argument. Resolving a branch's destination must not evaluate that call.
+const TypeArgument = packed struct(u6) {
+    selection: enum(u2) { labeled, conditional, dispatch, nested },
+    second: bool,
+    imported: bool,
+    explicit: bool,
+    enumeration: bool,
+
+    fn render(r: TypeArgument, a: Allocator, _: Family) !Program {
+        const factory = try a.printSentinel(
+            \\{s}pub fn It({s}k: {s}) type {{
+            \\    return struct {{
+            \\        n: usize,
+            \\        pub fn init() @This() {{ return .{{ .n = {s} }}; }}
+            \\    }};
+            \\}}
+            \\
+        , .{
+            if (r.enumeration) "const K = enum(u8) { first = 3, other = 11 };\n" else "",
+            if (r.explicit) "comptime " else "",
+            if (r.enumeration) "K" else "u8",
+            if (r.enumeration) "@intFromEnum(k)" else "k",
+        }, 0);
+        const first = if (r.enumeration) ".first" else "3";
+        const other = if (r.enumeration) ".other" else "11";
+        const arg = switch (r.selection) {
+            .labeled => try a.print("blk: {{ break :blk {s}; }}", .{if (!r.enumeration) "n" else if (r.second) other else first}),
+            .conditional => try a.print("if (n == 3) {s} else {s}", .{ first, other }),
+            .dispatch => try a.print("switch (n) {{ 3 => {s}, else => {s} }}", .{ first, other }),
+            .nested => try a.print("blk: {{ break :blk if (n == 3) {s} else {s}; }}", .{ first, other }),
+        };
+        const n: u8 = if (r.second) 11 else 3;
+        var source: Io.Writer.Allocating = .init(a);
+        try source.writer.writeAll(if (r.imported) "const api = @import(\"it.zig\");\n" else factory);
+        try source.writer.print(
+            \\const n: u8 = {d};
+            \\const I = {s}It({s});
+            \\pub fn main() u8 {{ return @intCast(I.init().n); }}
+            \\
+        , .{ n, if (r.imported) "api." else "", arg });
+        if (!r.imported) return single(a, &source, n);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "it.zig", .bytes = factory };
+        return .{ .files = files, .expected = n };
+    }
+};
+
 // Like a hash map entry: the container and a method's result resolve K in
 // different scopes. Its address must still name the original field.
-const EnumAddress = packed struct(u5) {
+const EnumAddress = packed struct(u6) {
     wide: bool,
     open: bool,
     read_only: bool,
     compare: bool,
     imported: bool,
+    plain: bool,
 
     fn render(r: EnumAddress, a: Allocator, _: Family) !Program {
         var source: Io.Writer.Allocating = .init(a);
@@ -4420,7 +4614,15 @@ const EnumAddress = packed struct(u5) {
         const decl = try a.printSentinel("pub const E = enum({s}) {{ empty = 0, full = 42{s} }};\n", .{ if (r.wide) "u32" else "u8", if (r.open) ", _" else "" }, 0);
         try w.writeAll(if (r.imported) "const E = @import(\"types.zig\").E;\n" else decl);
         const qualifier = if (r.read_only) "const " else "";
-        try w.print(
+        const args = .{ qualifier, if (r.read_only) "const" else "var" };
+        if (r.plain) try w.print(
+            \\const Entry = struct {{ p: *{0s}E }};
+            \\const Map = struct {{ k: E }};
+            \\pub fn main() u8 {{
+            \\    {1s} m: Map = .{{ .k = .empty }};
+            \\    const entry: Entry = .{{ .p = &m.k }};
+            \\
+        , args) else try w.print(
             \\fn Map(K: type) type {{
             \\    return struct {{
             \\        k: K,
@@ -4432,7 +4634,7 @@ const EnumAddress = packed struct(u5) {
             \\    {1s} m: Map(E) = .{{ .k = .empty }};
             \\    const entry = m.get();
             \\
-        , .{ qualifier, if (r.read_only) "const" else "var" });
+        , args);
         if (r.compare) try w.writeAll("    if (entry.p != &m.k) return 1;\n");
         try w.writeAll("    if (entry.p.* != .empty) return 2;\n");
         if (r.read_only) try w.writeAll("    return 42;\n}\n") else try w.writeAll("    entry.p.* = .full;\n    return if (m.k == .full) 42 else 3;\n}\n");
@@ -5282,6 +5484,142 @@ const ComptimeView = packed struct(u7) {
     }
 };
 
+// An array returned by value holds slices of other constants. Every element
+// keeps its source address, even when both sources have the same bytes.
+const ComptimeRows = packed struct(u7) {
+    shape: enum(u3) { bytes, words, byte_rows, word_rows, record_rows, tag_rows, nested, unions },
+    source: enum(u3) { twin, file, member, same, chained, element, loop, file_result },
+    empty: bool,
+
+    fn render(r: ComptimeRows, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const elem, const items, const last = switch (r.shape) {
+            .bytes, .byte_rows, .unions => .{ "u8", "{ 7, 8, 9, 10 }", " != 10" },
+            .words, .word_rows, .nested => .{ "u32", "{ 7, 8, 9, 10 }", " != 10" },
+            .record_rows => .{ "struct { x: u32 }", "{ .{ .x = 7 }, .{ .x = 8 }, .{ .x = 9 }, .{ .x = 10 } }", ".x != 10" },
+            .tag_rows => .{ "enum { a, b, c, d }", "{ .a, .b, .c, .d }", " != .d" },
+        };
+        // bs2 cannot yet pass a file array of an aliased integer to a comptime call.
+        const child = if (elem[0] == 'u') elem else "T";
+        const row, const open, const close, const path = switch (r.shape) {
+            .bytes, .words => .{ try a.print("[]const {s}", .{child}), "", "", "" },
+            .byte_rows, .word_rows, .record_rows, .tag_rows => .{ "S", ".{ .n = 3, .s = ", " }", ".s" },
+            .nested => .{ "N", ".{ .m = 5, .i = .{ .n = 3, .s = ", " } }", ".i.s" },
+            .unions => .{ "S", ".{ .n = 3, .u = .{ .s = ", " } }", ".u.s" },
+        };
+        const left: usize, const right: usize = if (r.empty) .{ 4, 4 } else .{ 1, 2 };
+        try w.print("const T = {s};\n", .{elem});
+        switch (r.shape) {
+            .bytes, .words => {},
+            .unions => try w.writeAll("const S = struct { n: u8, u: union(enum) { n: u8, s: []const T } };\n"),
+            else => try w.writeAll("const S = struct { n: u8, s: []const T };\n"),
+        }
+        if (r.shape == .nested) try w.writeAll("const N = struct { m: u8, i: S };\n");
+        try w.print("fn pair(a: []const {0s}, b: []const {0s}) [2]{1s} {{ return .{{ {2s}a[{4d}..]{3s}, {2s}b[{5d}..]{3s} }}; }}\n", .{ child, row, open, close, left, right });
+        const j = try a.print("const j: [4]{s} = .{s};\n", .{ child, items });
+        const k = try a.print("const k: [4]{s} = .{s};\n", .{ child, items });
+        const one = if (r.source == .member) "M.j" else "j";
+        const two = if (r.source == .same) "j" else "k";
+        const call = try a.print("pair(&{s}, &{s})", .{ one, two });
+        switch (r.source) {
+            .member => try w.print("const M = struct {{ {s} }};\n{s}", .{ j, k }),
+            .file, .file_result => try w.print("{s}{s}", .{ j, k }),
+            .chained => try w.print("fn flip(v: [2]{0s}) [2]{0s} {{ return .{{ v[1], v[0] }}; }}\n", .{row}),
+            .element => try w.print("fn second(v: [2]{s}) []const {s} {{ return v[1]{s}; }}\n", .{ row, child, path }),
+            else => {},
+        }
+        if (r.source == .file_result) try w.print("const r = {s};\n", .{call});
+        try w.writeAll("pub fn main() u8 {\n");
+        switch (r.source) {
+            .member, .file, .file_result => {},
+            .same => try w.writeAll(j),
+            else => try w.print("{s}{s}", .{ j, k }),
+        }
+        if (r.source == .loop) try w.writeAll("var n: u8 = 0;\nwhile (n < 2) : (n += 1) {\n");
+        switch (r.source) {
+            .file_result => {},
+            .chained => try w.print("const v = comptime {s};\nconst r = comptime flip(v);\n", .{call}),
+            .element => try w.print("const v = comptime {s};\nconst r = comptime second(v);\n", .{call}),
+            else => try w.print("const r = comptime {s};\n", .{call}),
+        }
+        if (r.source == .element) {
+            try w.print("if (r.ptr != k[{d}..].ptr or r.len != {d}) return 1;\n", .{ right, 4 - right });
+        } else {
+            const first: u8, const second: u8 = if (r.source == .chained) .{ 1, 0 } else .{ 0, 1 };
+            try w.print("if (r[{d}]{s}.ptr != {s}[{d}..].ptr) return 1;\n", .{ first, path, one, left });
+            try w.print("if (r[{d}]{s}.ptr != {s}[{d}..].ptr) return 2;\n", .{ second, path, two, right });
+            try w.print("if (r[{0d}]{2s}.len != {3d} or r[{1d}]{2s}.len != {4d}) return 3;\n", .{ first, second, path, 4 - left, 4 - right });
+            if (!r.empty) try w.print("if (r[{d}]{s}[2]{s}) return 4;\n", .{ first, path, last });
+        }
+        if (r.source == .loop) try w.writeAll("}\n");
+        try w.writeAll("return 42;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// A type function takes the length of a constant array. The array can stand
+// beside the type, in a container reached through @This(), or in another file.
+const Measured = packed struct(u7) {
+    scope: enum(u2) { file, member, self, imported },
+    use: enum(u2) { literal, sized, parameter, returned },
+    computed: bool,
+    bytes: bool,
+    scaled: bool,
+
+    fn render(r: Measured, a: Allocator, _: Family) !Program {
+        var types: Io.Writer.Allocating = .init(a);
+        var source: Io.Writer.Allocating = .init(a);
+        const imported = r.scope == .imported;
+        const w = if (imported) &types.writer else &source.writer;
+        try w.writeAll("const Cell = struct { n: u8 };\n");
+        if (!r.bytes) try w.writeAll("fn Row(comptime len: usize) type {\n    return [len]Cell;\n}\n");
+        try w.print("fn Table(comptime len: usize) type {{\n    return struct {{ {s}, pad: usize = 0 }};\n}}\n", .{
+            if (r.bytes) "bytes: [len]u8 = @splat(19)" else "header: ?Row(len) = null",
+        });
+        const contained = r.scope == .member or r.scope == .self;
+        if (contained) try w.writeAll("const Loc = struct {\n");
+        if (r.scope == .self) try w.writeAll("    const Self = @This();\n");
+        const access = if (imported) "pub " else "";
+        try w.print("{s}const header = {s};\n{s}const T = Table({s}header.len{s});\n", .{
+            access,
+            if (r.computed)
+                "b: {\n    var h: [3]Cell = undefined;\n    for (0..3) |i| h[i] = .{ .n = i * 9 + 1 };\n    break :b h;\n}"
+            else
+                "[_]Cell{ .{ .n = 1 }, .{ .n = 10 }, .{ .n = 19 } }",
+            access,
+            if (r.scope == .self) "Self." else "",
+            if (r.scaled) " * 5" else "",
+        });
+        if (contained) try w.writeAll("};\n");
+        const out = &source.writer;
+        if (imported) try out.writeAll("const dep = @import(\"dep.zig\");\n");
+        const path = if (imported) "dep." else if (contained) "Loc." else "";
+        // A scaled row can't hold the header, so its length shows in its size.
+        const filled = !r.bytes and !r.scaled;
+        const init = if (filled) try a.print(".{{ .header = {s}header, .pad = 23 }}", .{path}) else ".{ .pad = 23 }";
+        const read = if (r.bytes) "t.bytes[n]" else if (r.scaled) "(if (t.header == null) 19 else n)" else "t.header.?[n].n";
+        switch (r.use) {
+            .parameter => try out.print("fn read(t: {s}T, n: usize) usize {{\n    return t.pad + {s};\n}}\n", .{ path, read }),
+            .returned => try out.print("fn make(n: usize) {s}T {{\n    var t: {s}T = {s};\n    t.pad += n;\n    return t;\n}}\n", .{ path, path, init }),
+            .literal, .sized => {},
+        }
+        try out.writeAll("pub fn main() u8 {\n    var n: usize = 2;\n    _ = &n;\n");
+        const size: u8 = if (r.scaled) 24 else 16;
+        switch (r.use) {
+            .literal => try out.print("    const t: {s}T = {s};\n    return @intCast(t.pad + {s});\n}}\n", .{ path, init, read }),
+            .sized => try out.print("    return if (@sizeOf({s}T) == {d} and @alignOf({s}T) == 8) 42 else 1;\n}}\n", .{ path, size, path }),
+            .parameter => try out.print("    return @intCast(read({s}, n));\n}}\n", .{init}),
+            .returned => try out.print("    const t = make(n);\n    if (@sizeOf(@TypeOf(t)) != {d}) return 2;\n    return @intCast(t.pad + {s} - n);\n}}\n", .{ size, read }),
+        }
+        if (!imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "dep.zig", .bytes = try types.toOwnedSliceSentinel(0) };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
 // Each call owns an array with a runtime element, and each variable owns its
 // copy of a constant. Neither may share the constant's static storage.
 const Private = packed struct(u4) {
@@ -5457,6 +5795,183 @@ const ReturnedUnion = packed struct(u6) {
     }
 };
 
+// A guarded break can supply its block's value with another conditional whose
+// recovery stores to an outer variable. The store happens only on that path,
+// so every join on the way out carries it beside the value.
+const Recovering = packed struct(u7) {
+    outer: enum(u2) { failure, absence, always, branch },
+    inner: enum(u2) { failure, absence, block, guarded },
+    last: bool,
+    optional: bool,
+    chained: bool,
+
+    // One modulo 4 fails or is absent. Only inputs below 8 take the first break.
+    const inputs = [_]u32{ 1, 2, 5, 9, 13 };
+
+    fn render(r: Recovering, a: Allocator, _: Family) !Program {
+        const storing = switch (r.inner) {
+            .failure => "read(b + 4) catch inner: { sum += 3; break :inner sum; }",
+            .absence => "find(b + 4) orelse inner: { sum += 3; break :inner sum; }",
+            .block => "inner: { sum += 3; break :inner sum; }",
+            .guarded => "read(b + 4) catch inner: { if (b == 5) break :inner 2; sum += 3; break :inner sum; }",
+        };
+        const plain = if (r.optional) "null" else "7";
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(
+            \\fn read(n: u32) error{Odd}!u32 {
+            \\    return if (n % 4 == 1) error.Odd else n;
+            \\}
+            \\fn find(n: u32) ?u32 {
+            \\    return if (n % 4 == 1) null else n;
+            \\}
+            \\fn run(b: u32) u32 {
+            \\    var sum: u32 = 1;
+            \\
+        );
+        try w.print("    const got: {s}u32 = {s}outer: {{\n        if (b < 8) break :outer {s};\n", .{
+            if (r.optional) "?" else "",
+            switch (r.outer) {
+                .failure => "read(b) catch ",
+                .absence => "find(b) orelse ",
+                .always => "",
+                .branch => "if (b % 4 == 1) ",
+            },
+            if (r.last) plain else storing,
+        });
+        if (r.chained) try w.writeAll("        if (b == 13) break :outer 4;\n");
+        try w.print("        break :outer {s};\n    }}{s};\n    return sum * 5 + {s};\n}}\n", .{
+            if (r.last) storing else plain,
+            if (r.outer == .branch) " else b" else "",
+            if (r.optional) "(got orelse 50)" else "got",
+        });
+        try w.writeAll("pub fn main() u8 {\n    var total: u32 = comptime run(5) + run(9);\n    for ([_]u32{ ");
+        for (inputs) |b| try w.print("{d}, ", .{b});
+        try w.writeAll("}) |b| total = total * 3 + run(b);\n    return @truncate(total);\n}\n");
+        var total = r.model(5) + r.model(9);
+        for (inputs) |b| total = total * 3 + r.model(b);
+        return single(a, &source, @truncate(total));
+    }
+
+    fn model(r: Recovering, b: u32) u32 {
+        const odd = b % 4 == 1;
+        if (r.outer != .always and !odd) return 5 + b;
+        const first = b < 8;
+        if (r.chained and b == 13) return 5 + 4;
+        if (first == r.last) return 5 + @as(u32, if (r.optional) 50 else 7);
+        return switch (r.inner) {
+            .failure, .absence => if (odd) 4 * 5 + 4 else 5 + b + 4,
+            .block => 4 * 5 + 4,
+            .guarded => if (!odd) 5 + b + 4 else if (b == 5) 5 + 2 else 4 * 5 + 4,
+        };
+    }
+};
+
+// A typed destination converts both the payload and whatever a captured
+// error's handler yields. The handler can be any expression, not only a block.
+const Converting = packed struct(u7) {
+    dest: enum(u2) { same, wider, optional, boolean },
+    handler: enum(u2) { branch, call, block, nested },
+    place: enum(u2) { local, operand, repeated, arm },
+    evaluated: bool,
+
+    // One modulo 4 fails, as Late above 12 and Early below.
+    const inputs = [_]u32{ 1, 2, 5, 13 };
+    const rounds = 3;
+
+    fn render(r: Converting, a: Allocator, _: Family) !Program {
+        const boolean = r.dest == .boolean;
+        const dest = switch (r.dest) {
+            .same => "u32",
+            .wider => "u64",
+            .optional => "?u32",
+            .boolean => "bool",
+        };
+        const early, const late = if (boolean) .{ "false", "true" } else .{ if (r.dest == .optional) "null" else "3", "4" };
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print(
+            \\const Error = error{{ Early, Late }};
+            \\fn read(n: u32) Error!{0s} {{
+            \\    if (n % 4 == 1) return if (n > 12) error.Late else error.Early;
+            \\    return {1s};
+            \\}}
+            \\fn rate(err: Error) {0s} {{
+            \\    return {2s};
+            \\}}
+            \\fn run(start: u32) u32 {{
+            \\    var sum: u32 = 0;
+            \\    var hits: u32 = 0;
+            \\    hits += 1;
+            \\    for (0..{3d}) |round| {{
+            \\        const n = start + @as(u32, @intCast(round));
+            \\
+        , .{
+            if (boolean) "bool" else "u32",
+            if (boolean) "n > 5" else "n",
+            if (boolean) "err == error.Late" else "if (err == error.Late) 6 else 5",
+            @as(u32, if (r.place == .repeated) rounds else 1),
+        });
+        switch (r.place) {
+            .operand => try w.print("        const got = @as({s}, ", .{dest}),
+            .arm => try w.print("        const got: {s} = if (n != 2) (", .{dest}),
+            else => try w.print("        const got: {s} = ", .{dest}),
+        }
+        try w.writeAll("read(n) catch |err| ");
+        switch (r.handler) {
+            .branch => try w.print("if (err == error.Early) {s} else {s}", .{ early, late }),
+            .call => try w.writeAll("rate(err)"),
+            .block => try w.print("found: {{\n            if (err == error.Early) break :found {s};\n            hits += 2;\n            break :found {s};\n        }}", .{ early, late }),
+            .nested => try w.print("if (err == error.Late) {s} else read(n + 8) catch |again| if (again == error.Late) {s} else {s}", .{ early, late, early }),
+        }
+        switch (r.place) {
+            .operand => try w.writeAll(")"),
+            .arm => try w.print(") else {s}", .{late}),
+            else => {},
+        }
+        try w.print(";\n        sum = sum * 3 + {s};\n    }}\n    return sum * 5 + hits;\n}}\npub fn main() u8 {{\n    var total: u32 = 0;\n", .{switch (r.dest) {
+            .same => "got",
+            .wider => "@as(u32, @intCast(got))",
+            .optional => "(got orelse 50)",
+            .boolean => "@intFromBool(got)",
+        }});
+        var total: u32 = 0;
+        for (inputs) |n| {
+            try w.print("    total = total * 3 + {s}run({d});\n", .{ if (r.evaluated) "comptime " else "", n });
+            total = total * 3 + r.model(n);
+        }
+        try w.writeAll("    return @truncate(total);\n}\n");
+        return single(a, &source, @truncate(total));
+    }
+
+    fn model(r: Converting, start: u32) u32 {
+        const boolean = r.dest == .boolean;
+        const early: u32 = if (boolean) 0 else if (r.dest == .optional) 50 else 3;
+        const late: u32 = if (boolean) 1 else 4;
+        var sum: u32 = 0;
+        var hits: u32 = 1;
+        for (0..if (r.place == .repeated) rounds else 1) |round| {
+            const n = start + @as(u32, @intCast(round));
+            const got = if (r.place == .arm and n == 2)
+                late
+            else if (n % 4 != 1)
+                if (boolean) @intFromBool(n > 5) else n
+            else switch (r.handler) {
+                .branch => if (n > 12) late else early,
+                .call => if (boolean) @intFromBool(n > 12) else @as(u32, if (n > 12) 6 else 5),
+                .block => blk: {
+                    if (n <= 12) break :blk early;
+                    hits += 2;
+                    break :blk late;
+                },
+                .nested => if (n > 4 and n <= 12) late else early,
+            };
+            sum = sum * 3 + got;
+        }
+        return sum * 5 + hits;
+    }
+};
+
 // Compile the same files together under upstream Debug. A generator error
 // or wrong prediction must stop the sweep before bs2 gets any blame.
 pub fn main(init: std.process.Init) !void {
@@ -5484,6 +5999,65 @@ pub fn main(init: std.process.Init) !void {
     try std.json.Stringify.value(&groups, .{}, &cases.writer);
     try dir.writeFile(init.io, .{ .sub_path = "cases.json", .data = cases.written() });
 }
+
+// A noinline specialization keeps its own frame. Pass a declared type, or a
+// pointer to one, as the type argument, and name the error of the result
+// after a second body has saved and returned it.
+const Pointed = packed struct(u8) {
+    shape: enum(u2) { writable, read_only, optional, value },
+    errors: enum(u2) { inferred, open, closed, none },
+    tagged: bool,
+    inlined: bool,
+    saved: bool,
+    passed: bool,
+
+    fn render(r: Pointed, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const body = if (r.inlined) "fn" else "noinline fn";
+        const ty = switch (r.shape) {
+            .value => "H",
+            .writable => "*H",
+            .read_only => "*const H",
+            .optional => "?*H",
+        };
+        const set = switch (r.errors) {
+            .none => "",
+            .inferred => "!",
+            .open => "anyerror!",
+            .closed => "error{ Mid, Big }!",
+        };
+        const address = if (r.shape == .value) "held" else "&held";
+        const read = if (r.shape == .optional) "p.?.n" else "p.n";
+        try w.writeAll(if (r.tagged) "const H = union(enum) { n: u8, none };\n" else "const H = struct { n: u8, tail: u64 = 1 };\n");
+        try w.print("var held: H = .{{ .n = 7 }};\n{s} pick(comptime T: type, x: T, k: u32) {s}T {{\n", .{ body, set });
+        if (r.errors != .none) try w.writeAll("    if (k > 9) return error.Mid;\n    if (k > 7) return error.Big;\n");
+        if (r.passed) {
+            try w.print("{s}    return x;\n}}\n", .{if (r.errors == .none) "    _ = k;\n" else ""});
+        } else {
+            try w.print("    _ = x;\n{s}    return {s};\n}}\n", .{ if (r.errors == .none) "    _ = k;\n" else "", address });
+        }
+        if (r.saved) try w.print("{s} call(comptime T: type, x: T, k: u32) {s}T {{\n    const out = pick(T, x, k);\n    return out;\n}}\n", .{ body, set });
+        const name = if (r.saved) "call" else "pick";
+        try w.writeAll("fn code(k: u32) u8 {\n");
+        if (r.errors == .none) {
+            try w.print("    const p = {s}({s}, {s}, k);\n    return {s};\n}}\n", .{ name, ty, address, read });
+        } else {
+            try w.print("    const out = {s}({s}, {s}, k);\n    return if (out) |p| {s} else |e| if (e == error.Mid) 1 else if (e == error.Big) 2 else 3;\n}}\n", .{ name, ty, address, read });
+        }
+        try w.print(
+            \\pub fn main() u8 {{
+            \\    if (code(10) != {d}) return 1;
+            \\    if (code(8) != {d}) return 2;
+            \\    if (code(0) != 7) return 3;
+            \\    held = .{{ .n = 42 }};
+            \\    return code(1);
+            \\}}
+            \\
+        , .{ @as(u8, if (r.errors == .none) 7 else 1), @as(u8, if (r.errors == .none) 7 else 2) });
+        return single(a, &source, 42);
+    }
+};
 
 // A file record keeps the address of another global. The address can come
 // from a literal, a field default or a pointer global that already holds it.
@@ -5576,6 +6150,96 @@ const Chosen = packed struct(u8) {
         }
         if (r.written) try w.print("    {s}{s} += 2;\n", .{ expr, read }) else try w.writeAll("    large.size += 2;\n");
         if (r.passed) try w.print("    return @intCast(load({s}));\n}}\n", .{expr}) else try w.print("    return @intCast({s}{s});\n}}\n", .{ expr, read });
+        return single(a, &source, 42);
+    }
+};
+
+// ZLS follows a type through the payload pointers of a tagged union. The
+// next key is read through a capture, so it must be copied before dispatch.
+const Redispatch = packed struct(u8) {
+    operand: enum(u2) { value, pointer, key, copied },
+    next: enum(u3) { field, whole, bound, variable, call, pointer, literal, branch },
+    conditional: bool,
+    returned: bool,
+    nullable: bool,
+
+    fn render(r: Redispatch, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const unwrap = if (r.nullable) ".?" else "";
+        try w.print(
+            \\const Ty = struct {{ data: Data, val: bool }};
+            \\const Data = union(enum) {{
+            \\    ptr: struct {{ elem: {0s}*const Ty, one: bool }},
+            \\    array: struct {{ elem: {0s}*const Ty, len: ?u64 }},
+            \\    other: u32,
+            \\}};
+            \\
+        , .{if (r.nullable) "?" else ""});
+        if (r.next == .call) try w.writeAll("fn load(p: *const Ty) Data {\n    return p.data;\n}\n");
+        const param, const key, const arg = switch (r.operand) {
+            .value => .{ "t: Ty", "t.data", "" },
+            .pointer => .{ "t: *const Ty", "t.data", "&" },
+            .key => .{ "d: Data", "d", "" },
+            .copied => .{ "t: *const Ty", "d", "&" },
+        };
+        try w.print("fn elem({s}) ?*const Ty {{\n", .{param});
+        if (r.operand == .copied) try w.writeAll("    const d = t.data;\n");
+        const setup, const operand = switch (r.next) {
+            .field => .{ "", try a.print("info.elem{s}.data", .{unwrap}) },
+            .whole => .{ try a.print("const next = info.elem{s}.*; ", .{unwrap}), "next.data" },
+            .bound => .{ try a.print("const next = info.elem{s}.data; ", .{unwrap}), "next" },
+            .variable => .{ try a.print("var next = info.elem{s}.data; _ = &next; ", .{unwrap}), "next" },
+            .call => .{ "", try a.print("load(info.elem{s})", .{unwrap}) },
+            .pointer => .{ try a.print("const next = info.elem{s}; ", .{unwrap}), "next.data" },
+            .literal => .{ "", ".{ .array = .{ .elem = info.elem, .len = 3 } }" },
+            .branch => .{ "", try a.print("if (info.one) info.elem{s}.data else .{{ .other = 1 }}", .{unwrap}) },
+        };
+        const redispatch = if (setup.len == 0)
+            try a.print("continue :sw {s}", .{operand})
+        else
+            try a.print("{{ {s}continue :sw {s}; }}", .{ setup, operand });
+        try w.print("    {s} sw: switch ({s}) {{\n", .{ if (r.returned) "return" else "const e =", key });
+        if (r.conditional) {
+            try w.print(
+                \\        .ptr => |info| {{
+                \\            if (!info.one) break :sw info.elem;
+                \\            if (info.elem{s}.data == .other) return null;
+                \\            {s}continue :sw {s};
+                \\        }},
+                \\
+            , .{ unwrap, setup, operand });
+        } else try w.print(
+            \\        .ptr => |info| switch (info.one) {{
+            \\            true => switch (info.elem{s}.data) {{
+            \\                .array, .ptr => {s},
+            \\                else => return null,
+            \\            }},
+            \\            false => break :sw info.elem,
+            \\        }},
+            \\
+        , .{ unwrap, redispatch });
+        try w.writeAll("        .array => |info| break :sw info.elem,\n        .other => return null,\n    };\n");
+        if (!r.returned) try w.writeAll("    return e;\n");
+        const field = if (r.operand == .key) ".data" else "";
+        // The literal wraps the first element instead of following it.
+        const end, const link = if (r.next == .literal) .{ "arr", "one" } else .{ "base", "base" };
+        try w.print(
+            \\}}
+            \\pub fn main() u8 {{
+            \\    const base: Ty = .{{ .data = .{{ .other = 7 }}, .val = true }};
+            \\    const arr: Ty = .{{ .data = .{{ .array = .{{ .elem = &base, .len = 3 }} }}, .val = false }};
+            \\    const one: Ty = .{{ .data = .{{ .ptr = .{{ .elem = &arr, .one = true }} }}, .val = false }};
+            \\    const two: Ty = .{{ .data = .{{ .ptr = .{{ .elem = &one, .one = true }} }}, .val = false }};
+            \\    const many: Ty = .{{ .data = .{{ .ptr = .{{ .elem = &arr, .one = false }} }}, .val = false }};
+            \\    const bad: Ty = .{{ .data = .{{ .ptr = .{{ .elem = &base, .one = true }} }}, .val = false }};
+            \\    if (elem({0s}base{1s}) != null or elem({0s}bad{1s}) != null) return 1;
+            \\    if (elem({0s}one{1s}).? != &{2s}) return 2;
+            \\    if (elem({0s}two{1s}).? != &{3s}) return 3;
+            \\    return if (elem({0s}many{1s}).? == &arr) 42 else 4;
+            \\}}
+            \\
+        , .{ arg, field, end, link });
         return single(a, &source, 42);
     }
 };

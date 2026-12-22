@@ -13162,6 +13162,182 @@ test "a by-value switch loop snapshots wide payloads on entry and redispatch" {
     , "start", 42);
 }
 
+test "a labeled switch continues with a union read through its payload pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ty = struct { data: Data, val: bool };
+        \\const Data = union(enum) {
+        \\    ptr: struct { elem: *const Ty, one: bool },
+        \\    array: struct { elem: *const Ty, len: ?u64 },
+        \\    other: u32,
+        \\};
+        \\fn elem(t: Ty) ?*const Ty {
+        \\    const e = sw: switch (t.data) {
+        \\        .ptr => |info| switch (info.one) {
+        \\            true => switch (info.elem.data) {
+        \\                .array => continue :sw info.elem.data,
+        \\                else => return null,
+        \\            },
+        \\            false => break :sw info.elem,
+        \\        },
+        \\        .array => |info| break :sw info.elem,
+        \\        .other => return null,
+        \\    };
+        \\    return e;
+        \\}
+        \\export fn start() u8 {
+        \\    const base: Ty = .{ .data = .{ .other = 7 }, .val = true };
+        \\    const arr: Ty = .{ .data = .{ .array = .{ .elem = &base, .len = 3 } }, .val = false };
+        \\    const one: Ty = .{ .data = .{ .ptr = .{ .elem = &arr, .one = true } }, .val = false };
+        \\    const many: Ty = .{ .data = .{ .ptr = .{ .elem = &arr, .one = false } }, .val = false };
+        \\    const bad: Ty = .{ .data = .{ .ptr = .{ .elem = &base, .one = true } }, .val = false };
+        \\    if (elem(base) != null or elem(bad) != null) return 1;
+        \\    if (elem(one).? != &base) return 2;
+        \\    return if (elem(many).? == &arr) 42 else 3;
+        \\}
+    , "start", 42);
+}
+
+test "a labeled switch copies its key before an arm writes the source" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ty = struct { data: Data, val: bool };
+        \\const Data = union(enum) {
+        \\    ptr: struct { elem: *const Ty, one: bool },
+        \\    pair: struct { a: *const Ty, b: *const Ty, n: u32 },
+        \\    other: u32,
+        \\};
+        \\fn read(q: *Ty, z: *const Ty) u32 {
+        \\    var d: Data = .{ .ptr = .{ .elem = q, .one = true } };
+        \\    return sw: switch (d) {
+        \\        .ptr => |p| {
+        \\            d = .{ .other = 5 };
+        \\            if (!p.one) break :sw p.elem.data.other;
+        \\            continue :sw p.elem.data;
+        \\        },
+        \\        .pair => |p| {
+        \\            q.data = .{ .ptr = .{ .elem = z, .one = true } };
+        \\            if (p.n == 7) continue :sw .{ .pair = .{ .a = p.b, .b = p.a, .n = p.n - 1 } };
+        \\            break :sw p.a.data.other * 10 + p.b.data.other + p.n;
+        \\        },
+        \\        .other => |n| n,
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const x: Ty = .{ .data = .{ .other = 6 }, .val = true };
+        \\    const y: Ty = .{ .data = .{ .other = 3 }, .val = true };
+        \\    var q: Ty = .{ .data = .{ .pair = .{ .a = &x, .b = &y, .n = 7 } }, .val = true };
+        \\    const n = read(&q, &x);
+        \\    return if (q.data == .ptr) n else 1;
+        \\}
+    , "start", 42);
+}
+
+test "a pointer captured after redispatch sees later writes to its local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ty = struct { data: Data, val: bool };
+        \\const Data = union(enum) {
+        \\    ptr: struct { elem: *const Ty, one: bool },
+        \\    pair: struct { a: *const Ty, b: *const Ty, n: u32 },
+        \\    other: u32,
+        \\};
+        \\fn read(q: *const Ty, w: *Ty) u32 {
+        \\    const d: Data = .{ .ptr = .{ .elem = q, .one = true } };
+        \\    return sw: switch (d) {
+        \\        .ptr => |p| continue :sw p.elem.data,
+        \\        .pair => |p| {
+        \\            const before = p.a.data.other;
+        \\            w.data = .{ .other = 12 };
+        \\            break :sw before * 10 + p.a.data.other;
+        \\        },
+        \\        .other => |n| n,
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var w: Ty = .{ .data = .{ .other = 3 }, .val = false };
+        \\    const q: Ty = .{ .data = .{ .pair = .{ .a = &w, .b = &w, .n = 7 } }, .val = true };
+        \\    return read(&q, &w);
+        \\}
+    , "start", 42);
+}
+
+test "a redispatched key preserves undefined payload fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ty = struct { data: Data, val: bool };
+        \\const Data = union(enum) {
+        \\    ptr: struct { elem: *const Ty, one: bool },
+        \\    pair: struct { a: *const Ty, b: *const Ty, n: u32 },
+        \\    other: u32,
+        \\};
+        \\fn read(q: *const Ty) u32 {
+        \\    return sw: switch (q.data) {
+        \\        .ptr => |p| continue :sw p.elem.data,
+        \\        .pair => |p| p.n,
+        \\        .other => |n| n,
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var w: Ty = .{ .data = .{ .pair = .{ .a = undefined, .b = undefined, .n = 42 } }, .val = true };
+        \\    _ = &w;
+        \\    const q: Ty = .{ .data = .{ .ptr = .{ .elem = &w, .one = true } }, .val = true };
+        \\    return read(&q);
+        \\}
+    , "start", 42);
+}
+
+test "a labeled switch joins optional pointers with null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = struct { n: u32 };
+        \\fn pick(k: u8, x: ?*T, y: ?*const T) ?*const T {
+        \\    const e = sw: switch (k) {
+        \\        0 => break :sw y,
+        \\        1 => break :sw x,
+        \\        9 => continue :sw 1,
+        \\        else => break :sw null,
+        \\    };
+        \\    return e;
+        \\}
+        \\export fn start() u32 {
+        \\    var x: T = .{ .n = 20 };
+        \\    const y: T = .{ .n = 21 };
+        \\    const p = pick(9, &x, &y).?;
+        \\    x.n += 1;
+        \\    if (pick(0, &x, null) != null or pick(2, &x, &y) != null) return 1;
+        \\    return p.n + pick(0, &x, &y).?.n;
+        \\}
+    , "start", 42);
+}
+
+test "a labeled switch returns slices from redispatched arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(k: u8, x: []const u8, y: []u8) []const u8 {
+        \\    return sw: switch (k) {
+        \\        0 => x,
+        \\        1 => y,
+        \\        2 => "z",
+        \\        else => continue :sw 1,
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var y = [_]u8{ 7, 8, 38 };
+        \\    if (pick(0, "ab", &y).len != 2 or pick(2, "ab", &y)[0] != 'z') return 1;
+        \\    const s = pick(5, "ab", &y);
+        \\    y[2] += 1;
+        \\    return s[2] + @as(u32, @intCast(s.len));
+        \\}
+    , "start", 42);
+}
+
 test "a union member constructor resolves its sibling payload type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

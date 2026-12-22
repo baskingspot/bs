@@ -172,6 +172,8 @@ const Function = struct {
     name: []const u8,
     body: ir.Function,
     bindings: []const Binding,
+    /// Parameters passed in vector registers. Both sides convert the bits.
+    floats: floats.Parameters = .empty,
 
     fn parameters(self: Function) []const ir.Value {
         for (self.body.values, 0..) |v, i| if (v.kind != .parameter) return self.body.values[0..i];
@@ -183,6 +185,42 @@ const Function = struct {
         try w.print("{s}i{d} @\"{s}\"(", .{ ext, @backingInt(self.body.result), self.name });
     }
 };
+
+/// A float operand kept in an integer register crosses register files on
+/// both sides of a call. Mark parameters read by float operations, then
+/// those only passed on as marked ones.
+fn floatParameters(arena: std.mem.Allocator, functions: []Function, direct: []const bool) !void {
+    const Edge = struct { caller: usize, param: usize, callee: usize, arg: usize };
+    var edges: std.ArrayList(Edge) = .empty;
+    for (functions, direct, 0..) |*func, private, caller| {
+        if (!private) continue;
+        const params = func.parameters().len;
+        func.floats = floats.parameters(func.body, params);
+        var site: usize = 0;
+        for (func.body.values) |v| {
+            if (v.kind != .call or v.kind.call.target != null) continue;
+            while (site < func.bindings.len and func.bindings[site] != .call) site += 1;
+            if (site == func.bindings.len) return error.MissingBinding;
+            const callee = func.bindings[site].call;
+            site += 1;
+            // Only a C call passes records, which shift later arguments.
+            if (!direct[callee]) continue;
+            const c = v.kind.call;
+            for (func.body.arguments[c.start..][0..c.len], 0..) |ref, arg| {
+                if (ref < params) try edges.append(arena, .{ .caller = caller, .param = ref, .callee = callee, .arg = arg });
+            }
+        }
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (edges.items) |e| {
+            if (!functions[e.callee].floats.isSet(e.arg) or functions[e.caller].floats.isSet(e.param)) continue;
+            functions[e.caller].floats.set(e.param);
+            changed = true;
+        }
+    }
+}
 
 fn compile(arena: std.mem.Allocator, source: [:0]const u8, mode: reduction.Mode, w: *Writer) !void {
     var s = Session.init(std.heap.page_allocator);
@@ -259,6 +297,19 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
         count += 1;
     }
     if (count != functions.len) return error.MissingBody;
+    if (mode == .proved) {
+        // An indirect call knows only integer widths.
+        const direct = try arena.alloc(bool, functions.len);
+        for (functions, direct) |func, *d| d.* = func.body.floats == null;
+        for (functions) |func| for (func.bindings) |binding| if (binding == .code) {
+            direct[binding.code] = false;
+        };
+        for (data.values()) |cell| for (cell.pointers) |ptr| if (symbols.get(ptr.target)) |id| {
+            direct[id] = false;
+        };
+        if (s.state.building.entry) |name| direct[symbols.get(name) orelse return error.MissingEntry] = false;
+        try floatParameters(arena, functions, direct);
+    }
     try w.writeAll("target triple = \"x86_64-pc-linux-gnu\"\ndeclare void @llvm.trap()\n");
     try w.writeAll("declare void @llvm.debugtrap()\n");
     try w.writeAll("declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64 immarg, i1 immarg)\n");
@@ -689,24 +740,36 @@ fn indexBase(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Re
 
 // Transfer whole vectors if the shared guard holds. Otherwise retain the
 // original loop, including any stores before an address overflow.
-fn byteLoop(w: *Writer, loop: byte_loop.Loop, header: usize) !void {
+fn byteLoop(w: *Writer, loop: byte_loop.Loop, entry: usize, header: usize) !void {
     const n = loop.bytes;
     const guard = loop.guard();
     try w.print(
-        \\  %fits_a{0d} = icmp ule i64 %v{1d}, {6d}
-        \\  %fits_b{0d} = icmp ule i64 %v{2d}, {6d}
+        \\  %fits_a{0d} = icmp ule i64 %v{1d}, {5d}
+        \\  %fits_b{0d} = icmp ule i64 %v{2d}, {5d}
         \\  %fits{0d} = and i1 %fits_a{0d}, %fits_b{0d}
         \\  %delta{0d} = sub i64 %v{1d}, %v{2d}
-        \\  %shifted{0d} = add i64 %delta{0d}, {4d}
-        \\  %apart{0d} = icmp uge i64 %shifted{0d}, {5d}
+        \\  %shifted{0d} = add i64 %delta{0d}, {3d}
+        \\  %apart{0d} = icmp uge i64 %shifted{0d}, {4d}
         \\  %wide{0d} = and i1 %fits{0d}, %apart{0d}
-        \\  br i1 %wide{0d}, label %fast{0d}, label %b{0d}
+        \\
+    , .{ header, loop.src, loop.dst, guard.bias, guard.apart, @as(i64, @bitCast(guard.last_base)) });
+    // Test equality only once the ranges are close. Without the weights LLVM
+    // folds both tests into every transfer.
+    if (guard.same) try w.print(
+        \\  br i1 %wide{0d}, label %fast{0d}, label %close{0d}, !prof !{{!"branch_weights", i32 2000, i32 1}}
+        \\close{0d}:
+        \\  %same{0d} = icmp eq i64 %v{1d}, %v{2d}
+        \\  %whole{0d} = and i1 %fits{0d}, %same{0d}
+        \\  br i1 %whole{0d}, label %fast{0d}, label %exit{3d}
+        \\
+    , .{ header, loop.src, loop.dst, entry }) else try w.print("  br i1 %wide{0d}, label %fast{0d}, label %exit{1d}\n", .{ header, entry });
+    try w.print(
         \\fast{0d}:
         \\  %swap_a{0d} = inttoptr i64 %v{1d} to ptr
         \\  %swap_b{0d} = inttoptr i64 %v{2d} to ptr
         \\  %left{0d} = load <{3d} x i8>, ptr %swap_a{0d}, align 1
         \\
-    , .{ header, loop.src, loop.dst, n, guard.bias, guard.apart, @as(i64, @bitCast(guard.last_base)) });
+    , .{ header, loop.src, loop.dst, n });
     if (loop.swap) try w.print(
         \\  %right{0d} = load <{1d} x i8>, ptr %swap_b{0d}, align 1
         \\  store <{1d} x i8> %right{0d}, ptr %swap_a{0d}, align 1
@@ -772,7 +835,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
     try func.signature(w);
     for (func.parameters(), 0..) |v, i| {
         if (i != 0) try w.writeAll(", ");
-        try w.print("i{d} %v{d}", .{ @backingInt(v.width), i });
+        if (func.floats.isSet(i)) try w.print("{s} %float{d}", .{ try floats.scalar(v.width), i }) else try w.print("i{d} %v{d}", .{ @backingInt(v.width), i });
     }
     try w.writeByte(')');
     for (f.values) |v| {
@@ -787,6 +850,11 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
         } else try w.writeAll(" alwaysinline");
     }
     try w.writeAll(" {\n");
+    var carried = func.floats.iterator(.{});
+    while (carried.next()) |i| {
+        const width = f.values[i].width;
+        try w.print("  %v{0d} = bitcast {1s} %float{0d} to i{2d}\n", .{ i, try floats.scalar(width), @backingInt(width) });
+    }
     if (mode != .checked and func.bindings.len == 0) {
         const loop = reduction.recognize(f) catch |err| switch (err) {
             error.UnsupportedReduction => null,
@@ -1143,6 +1211,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                     // A free register would swallow a stack word.
                     if (cursor.stack != 0 and cursor.gp != registers.len) return error.UnsupportedCallAbi;
                     const args = words[0 .. cursor.gp + cursor.stack];
+                    var carried_args: floats.Parameters = .empty;
                     if (c.target) |ref| {
                         try w.print("  %fn{0d} = inttoptr i64 %v{1d} to ptr\n  %v{0d} = call i{2d} %fn{0d}(", .{ i, ref, bits });
                     } else {
@@ -1152,11 +1221,18 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         const params = callee.parameters();
                         if (v.width != callee.body.result or params.len != args.len) return error.CallSignatureMismatch;
                         for (args, params) |arg, param| if (arg.width != param.width) return error.CallSignatureMismatch;
+                        carried_args = callee.floats;
+                        var carried_arg = carried_args.iterator(.{});
+                        while (carried_arg.next()) |j| try w.print("  %float{d}_{d} = bitcast i{d} %v{d} to {s}\n", .{ i, j, @backingInt(args[j].width), args[j].id, try floats.scalar(args[j].width) });
                         try w.print("  %v{d} = call ", .{i});
                         try callee.signature(w);
                     }
                     for (args, 0..) |arg, j| {
                         if (j != 0) try w.writeAll(", ");
+                        if (carried_args.isSet(j)) {
+                            try w.print("{s} %float{d}_{d}", .{ try floats.scalar(arg.width), i, j });
+                            continue;
+                        }
                         try w.print("i{d} ", .{@backingInt(arg.width)});
                         if (arg.loaded) try w.print("%word{d}_{d}", .{ i, arg.id }) else try w.print("%v{d}", .{arg.id});
                     }
@@ -1170,7 +1246,12 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
             inline .jump, .enter, .repeat => |edge| edge.len != 0,
             else => false,
         };
-        if (carries) try w.print("  br label %exit{0d}\nexit{0d}:\n", .{b});
+        const transfer = if (mode == .proved and block.exit == .enter) byte_loop.match(f, block) else null;
+        if (transfer) |loop| {
+            try byteLoop(w, loop, b, block.exit.enter.target);
+            fast_edge = true;
+            try w.print("exit{d}:\n", .{b});
+        } else if (carries) try w.print("  br label %exit{0d}\nexit{0d}:\n", .{b});
         switch (block.exit) {
             .ret => |ref| {
                 try trace.leave(f, w);
@@ -1223,15 +1304,10 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                 try w.print("  br label %b{d}\n", .{edge.target});
             },
             .enter, .repeat => |edge| {
-                if (mode == .proved and block.exit == .enter) {
-                    if (byte_loop.match(f, block)) |loop| {
-                        try byteLoop(w, loop, edge.target);
-                        fast_edge = true;
-                    } else if (byte_loop.Prefix.match(f, block)) |loop| {
-                        fast_edge = try helpers.prefixes.call(w, f, loop, edge.target);
-                        continue;
-                    }
-                }
+                if (mode == .proved and block.exit == .enter and transfer == null) if (byte_loop.Prefix.match(f, block)) |loop| {
+                    fast_edge = try helpers.prefixes.call(w, f, loop, edge.target);
+                    continue;
+                };
                 if (block.exit == .enter and (mode == .flags or mode == .proved)) {
                     sums = if (mode == .proved and !fast_edge) bounded_sums.guardedBody(f, b + 2) else bounded_sums.body(f, b + 2);
                     guarded_entry = b;
@@ -1246,7 +1322,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         }
                     };
                 }
-                if (!fast_edge) try w.print("  br label %b{d}\n", .{edge.target});
+                if (transfer != null or !fast_edge) try w.print("  br label %b{d}\n", .{edge.target});
             },
         }
     }
@@ -1366,6 +1442,48 @@ test "scalar math consumes only its own runtime calls and preserves float widths
         try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, instruction));
     }
     try std.testing.expectError(error.MissingBinding, compile(a, "extern fn sinf(x:u32) u32; export fn f(x:u32) u32 {return sinf(x);}", .checked, &out.writer));
+}
+
+test "floats cross direct calls in vector registers but indirect and C calls in integers" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const source =
+        \\fn leaf(n: u32, x: f32) f32 { return if (n == 0) x else x * 0.5; }
+        \\fn forward(x: f32, n: u32) f32 { return leaf(n, x); }
+        \\fn again(y: f64, x: f32, n: u32) f32 { return if (1 > y) 0 else forward(x, n); }
+        \\fn passed(x: f32) f32 { return x + 1; }
+        \\fn stored(x: f32) f32 { return x + 2; }
+        \\fn invoke(g: *const fn (f32) f32, x: f32) f32 { return g(x); }
+        \\const Table = struct { apply: *const fn (f32) f32 };
+        \\const table = Table{ .apply = stored };
+        \\fn bits(x: f32) u32 { return @bitCast(x); }
+        \\export fn f(a: u32, b: u64, n: u32) u32 {
+        \\    const x: f32 = @bitCast(a);
+        \\    const y: f64 = @bitCast(b);
+        \\    const z = again(y, x, n);
+        \\    const p = invoke(passed, z);
+        \\    const w = table.apply(p);
+        \\    return bits(w);
+        \\}
+    ;
+    var proved = Writer.Allocating.init(a);
+    try compile(a, source, .proved, &proved.writer);
+    for ([_][]const u8{
+        "leaf\"(i32 %v0, float %float1)",
+        "forward\"(float %float0, i32 %v1)",
+        "again\"(double %float0, float %float1, i32 %v2)",
+        "passed\"(i32 %v0)",
+        "stored\"(i32 %v0)",
+        "bits\"(i32 %v0)",
+        "@\"f\"(i32 %v0, i64 %v1, i32 %v2)",
+    }) |signature| {
+        errdefer std.debug.print("{s}\n", .{signature});
+        try std.testing.expectEqual(1, std.mem.count(u8, proved.written(), signature));
+    }
+    var checked = Writer.Allocating.init(a);
+    try compile(a, source, .checked, &checked.writer);
+    try std.testing.expect(std.mem.find(u8, checked.written(), "%float") == null);
 }
 
 test "private bytes retain escapes and the sentinel, mutable state has writable storage" {

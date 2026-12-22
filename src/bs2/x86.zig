@@ -1440,11 +1440,14 @@ const Emitter = struct {
             if (i == 0) try e.put(.mov_rcx_rax);
         }
         try e.put(.sub_rcx_rax);
+        if (guard.same) try e.put(.{ .je_rel8 = 0 });
+        const differ = e.bytes.items.len;
         try e.put(.mov_rax_rcx);
         try e.put(.{ .add_rax = @intCast(guard.bias) });
         try e.put(.{ .cmp_rax = @intCast(guard.apart) });
         try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
         slow[2] = e.bytes.items.len;
+        if (guard.same) e.bytes.items[differ - 1] = @intCast(slow[2] - differ);
 
         try e.load(loop.src);
         try e.put(.mov_rcx_rax);

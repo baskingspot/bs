@@ -367,10 +367,10 @@ const Writer = struct {
                 // A mutable global belongs to its own unit, not to this record.
                 .data => return error.UnsupportedTable,
                 .named => |named| {
-                    if (child) return error.UnsupportedTable;
+                    if (child or named.offset != 0) return error.UnsupportedTable;
                     try w.put(SlotKind.named);
-                    try w.put(named.symbol orelse return error.UnsupportedTable);
-                    try w.table(named, true);
+                    try w.put(named.table.symbol orelse return error.UnsupportedTable);
+                    try w.table(named.table, true);
                 },
                 .sibling => return error.UnsupportedTable,
             }
@@ -456,7 +456,7 @@ const Reader = struct {
                 .named => blk: {
                     const symbol = try r.get([]const u8);
                     if (name != null or symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidRecord;
-                    break :blk .{ .named = try r.table(symbol) };
+                    break :blk .{ .named = .{ .table = try r.table(symbol) } };
                 },
             } };
         }

@@ -1,4 +1,5 @@
-//! Private scalar floats travel as integer bit patterns, including across calls.
+//! Private scalar floats travel as integer bit patterns. Across calls, proved
+//! mode passes the parameters that float operations read as floats.
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -34,7 +35,25 @@ pub fn declarations(w: *Writer) !void {
     };
 }
 
-fn scalar(width: ir.Width) ![]const u8 {
+pub const Parameters = std.bit_set.Static(ir.max_arguments);
+
+/// The leading parameters that a scalar float operation reads.
+pub fn parameters(f: ir.Function, len: usize) Parameters {
+    var set: Parameters = .empty;
+    for (f.values) |v| {
+        const refs: [2]ir.Ref = switch (v.kind) {
+            .float_unary => |u| @splat(u.operand),
+            .float_cast => |ref| @splat(ref),
+            .int_from_float => |c| @splat(c.operand),
+            inline .float_binary, .float_compare => |b| .{ b.lhs, b.rhs },
+            else => continue,
+        };
+        for (refs) |ref| if (ref < len) set.set(ref);
+    }
+    return set;
+}
+
+pub fn scalar(width: ir.Width) ![]const u8 {
     return switch (width) {
         .dword => "float",
         .qword => "double",

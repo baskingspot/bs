@@ -1,5 +1,6 @@
-//! Byte loops in validated IR. Copies and swaps require disjoint,
-//! non-wrapping ranges. Prefix scans require page-bounded reads.
+//! Byte loops in validated IR. Copies and swaps require non-wrapping
+//! ranges in which no byte is read again after it changed. Prefix scans
+//! require page-bounded reads.
 //! Backends only translate these facts: a new condition belongs here.
 
 const std = @import("std");
@@ -17,20 +18,24 @@ pub const Loop = struct {
 
     /// Unsigned 64-bit conditions under which loading each whole view and
     /// then storing it equals the original loop, in memory and in traps:
-    /// `src <= last_base`, `dst <= last_base` and
-    /// `src -% dst +% bias >= apart`. If any fails, run the original loop:
-    /// it can trap after some stores, or read bytes it has just written.
+    /// `src <= last_base`, `dst <= last_base` and either
+    /// `src -% dst +% bias >= apart` or, with `same`, `src == dst`.
+    /// Otherwise run the original loop: it can trap after some stores, or
+    /// read bytes it has just written.
     pub const Guard = struct {
         /// The highest base whose last byte still has an address.
         last_base: u64,
-        /// Shifts the overlapping differences [1-n, n-1] to [0, 2n-2].
+        /// Shifts the overlapping differences to start at zero. A copy only
+        /// rereads its stores if dst is ahead of src: [1-n, -1]. A swap does
+        /// so in both directions, [1-n, n-1], except from one range to itself.
         bias: u64,
         apart: u64,
+        same: bool,
     };
 
     pub fn guard(loop: Loop) Guard {
         const n: u64 = loop.bytes;
-        return .{ .last_base = 0 -% n, .bias = n - 1, .apart = 2 * n - 1 };
+        return .{ .last_base = 0 -% n, .bias = n - 1, .apart = if (loop.swap) 2 * n - 1 else n - 1, .same = loop.swap };
     }
 };
 
@@ -317,25 +322,41 @@ pub fn repeatsComparison(input: ir.Function, index: usize, start: usize, guard: 
     return true;
 }
 
-test "the wide transfer guard is exactly two addressable, disjoint ranges" {
-    var n: u8 = 4;
-    while (n <= 64) : (n += 4) {
-        const g = (Loop{ .src = 0, .dst = 0, .bytes = n, .swap = false }).guard();
-        const span: i128 = @as(i128, n) + 2;
-        for ([_]i128{ 0, 1 << 63, 1 << 64 }) |center| {
-            var i = -span;
-            while (i <= span) : (i += 1) {
-                var gap = -span;
-                while (gap <= span) : (gap += 1) {
-                    // Wide integers state the ranges without wrapping. The
-                    // addresses themselves can lie on either side of zero.
-                    const src = @mod(center + i, 1 << 64);
-                    const dst = @mod(center + i + gap, 1 << 64);
-                    const fits = src + n <= 1 << 64 and dst + n <= 1 << 64;
-                    const disjoint = src + n <= dst or dst + n <= src;
-                    const a: u64 = @intCast(src);
-                    const b: u64 = @intCast(dst);
-                    try testing.expectEqual(fits and disjoint, a <= g.last_base and b <= g.last_base and a -% b +% g.bias >= g.apart);
+test "the wide transfer guard is exact for every overlap and address limit" {
+    // Tag each byte with its first offset, then compare the byte loop with
+    // reading both whole views before storing either.
+    for ([_]bool{ false, true }) |swap| {
+        var n: u8 = 4;
+        while (n <= 64) : (n += 4) {
+            const g = (Loop{ .src = 0, .dst = 0, .bytes = n, .swap = swap }).guard();
+            const span: u8 = n + 2;
+            for (0..2 * @as(usize, span) + 1) |src| {
+                const dst = span;
+                var stream: [3 * 66 + 1]u8 = undefined;
+                for (&stream, 0..) |*byte, i| byte.* = @intCast(i);
+                const before = stream;
+                var whole = before;
+                for (0..n) |i| {
+                    const byte = stream[src + i];
+                    if (swap) stream[src + i] = stream[dst + i];
+                    stream[dst + i] = byte;
+                }
+                if (swap) @memcpy(whole[src..][0..n], before[dst..][0..n]);
+                @memcpy(whole[dst..][0..n], before[src..][0..n]);
+                const equal = std.mem.eql(u8, &stream, &whole);
+                for ([_]i128{ 0, 1 << 63, 1 << 64 }) |center| {
+                    var i = -@as(i128, span);
+                    while (i <= span) : (i += 1) {
+                        // Wide integers state the limits without wrapping. The
+                        // addresses themselves can lie on either side of zero.
+                        const x = @mod(center + i + @as(i128, @intCast(src)) - dst, 1 << 64);
+                        const y = @mod(center + i, 1 << 64);
+                        const fits = x + n <= 1 << 64 and y + n <= 1 << 64;
+                        const from: u64 = @intCast(x);
+                        const to: u64 = @intCast(y);
+                        const clear = from -% to +% g.bias >= g.apart or (g.same and from == to);
+                        try testing.expectEqual(fits and equal, from <= g.last_base and to <= g.last_base and clear);
+                    }
                 }
             }
         }

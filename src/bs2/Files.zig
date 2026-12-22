@@ -536,7 +536,7 @@ pub const Decl = struct {
                 for (r.table.slots) |slot| switch (slot.target) {
                     .interior => |offset| try name.writer.print("{d}:{d}:{d};", .{ slot.offset, offset, @intFromBool(slot.string_descriptor) }),
                     .evaluated => |symbol| try name.writer.print("{d}:F{d}:{s};", .{ slot.offset, symbol.len, symbol }),
-                    .callback, .named, .data, .sibling => unreachable,
+                    .callback, .named, .data, .sibling => return error.UnsupportedSignature,
                 };
                 try name.writer.writeByte(']');
             },
@@ -663,7 +663,10 @@ pub const Decl = struct {
                 try writeType(&name.writer, .{ .vector = v });
             },
             .inferred_array => |array| try writeArray(&name.writer, array),
-            .inferred_union => |u| try name.writer.print("U{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.index) }),
+            .inferred_union => |u| {
+                if (u.passing != .value) try name.writer.print("P{s}:{d}:", .{ @tagName(u.passing), if (u.alignment) |a| a.toByteUnits() else 0 });
+                try name.writer.print("U{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.index) });
+            },
             .inferred_record, .record_pointer_type => |r| try name.writer.print("{s}R{s}{s}{s}:{d}:{d}:{s}", .{ if (arg == .record_pointer_type) "T" else "", if (r.optional) "?" else "", if (r.slice_rows) "[]" else "", @tagName(r.passing), if (r.alignment) |a| a.toByteUnits() else 0, r.ty.symbol.len, r.ty.symbol }),
             .inferred_pointer => |ptr| try writeType(&name.writer, .{ .pointer = ptr }),
             .inferred_single => |ptr| try writeType(&name.writer, ptr.typeValue()),
