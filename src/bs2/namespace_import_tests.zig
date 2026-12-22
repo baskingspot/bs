@@ -5,6 +5,26 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a local comparator parameter names a record in the enclosing method's container" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct {
+        \\    pub const Entry = struct { ts: i64, pos: u64 };
+        \\    fn find(entries: []const Entry, ts: i64) usize {
+        \\        const Context = struct {
+        \\            fn compare(key: i64, entry: Entry) bool { return key < entry.ts; }
+        \\        };
+        \\        return @intFromBool(Context.compare(ts, entries[1]));
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    const a = [_]Table.Entry{ .{ .ts = 3, .pos = 1 }, .{ .ts = 9, .pos = 2 } };
+        \\    return Table.find(&a, 7);
+        \\}
+    , "start", 1);
+}
+
 test "a field follows the selected factory through a re-export" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

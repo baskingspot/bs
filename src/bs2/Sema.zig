@@ -25824,7 +25824,7 @@ pub const NamedParams = struct {
             }
             if (try params.generatedResult(decl)) |record| return .{ .record = record };
         }
-        if (e.source == null and e.factory == null) {
+        if (e.factory == null and (e.source == null or (sibling == null and e.parent != null))) {
             if (try params.lexicalType(e, ref)) |ty| return ty;
         }
         const index = sibling orelse return null;
@@ -25945,11 +25945,14 @@ pub const NamedParams = struct {
 
     fn lexicalType(params: *const NamedParams, scope: Program.Enclosing, ref: Inst.Ref) !?NamedType {
         const p = &params.file.program;
-        if (p.tag(scope.owner) != .extended) return null;
+        // A function-local container isn't a named child in the file tree.
+        // Start at the method's owner, keeping the local type as the receiver.
+        const owner = if (scope.source != null and scope.factory == null) scope.parent orelse return null else scope.owner;
+        if (p.tag(owner) != .extended) return null;
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, ref, null, &fields);
-        const outer = switch (p.data(scope.owner).extended.opcode) {
-            .enum_decl, .struct_decl, .union_decl => try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path) orelse return null,
+        const outer = switch (p.data(owner).extended.opcode) {
+            .enum_decl, .struct_decl, .union_decl => try namespace.lexicalScope(&p.zir, &p.decls, owner, path) orelse return null,
             else => return null,
         };
         const s = params.sema;
@@ -97351,7 +97354,21 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const ranked = spec == null and rankedFrame(sig.result, decl);
     const propagated_void = receiver != null and sig.result == .error_void and call_context.propagate and codes != null and !forward_error and
         s.query_depth == 0 and sig.count > 1;
-    if (ordinary and !inline_only and ranked and sig.result == .error_void and call_context.propagate and std.mem.eql(u8, decl.symbol, s.caller.symbol)) {
+    const probe_edge = if (s.evaluation.frame_root) |probe| blk: {
+        if (codes == null or codes != probe.error_names or !call_context.propagate or sig.result != .error_void) break :blk false;
+        var ancestor: ?*Sema = s;
+        while (ancestor) |parent| : (ancestor = parent.inline_parent) {
+            if (parent.error_names != codes) break;
+            if (std.mem.eql(u8, decl.symbol, parent.caller.symbol)) break :blk true;
+        }
+        break :blk false;
+    } else false;
+    if (ordinary and !inline_only and spec == null and !narrow and probe_edge) {
+        // An expanded helper can propagate the very set we are collecting.
+        // The back edge contributes no names to that probe.
+        expansion = null;
+        infer_frame = false;
+    } else if (ordinary and !inline_only and ranked and sig.result == .error_void and call_context.propagate and std.mem.eql(u8, decl.symbol, s.caller.symbol)) {
         expansion = null;
         infer_frame = narrow;
     } else if (ordinary and !inline_only and spec == null and call_context.propagate and (codes != null or (ranked and narrow)) and
@@ -97890,6 +97907,9 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
     var root = s.evaluation;
     var depth: usize = 0;
     while (root.frame_parent) |parent| : (root = parent) {
+        // Expand an unfinished ancestor in this query rather than starting
+        // another query for it. Only completed sets can be shared.
+        if (std.mem.eql(u8, decl.symbol, root.frame_root.?.caller.symbol)) return null;
         depth += 1;
         if (depth >= 16) return error.DepthExceeded;
     }
@@ -97931,6 +97951,7 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
     }
     evaluation.frame_parent = s.evaluation;
     var child = init(scratch, s.symbols, s.files, decl, &evaluation);
+    evaluation.frame_root = &child;
     var inferred: ErrorNames = .empty;
     child.error_names = &inferred;
     _ = child.analyze(null) catch |err| {

@@ -176,6 +176,63 @@ test "try in a continue condition exits the inline loop on error" {
     , "start", 42);
 }
 
+test "mutually recursive methods propagate through an open error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Sink = struct { fn flush(_: Sink) !void {} };
+        \\const State = struct {
+        \\    n: u8,
+        \\    sink: Sink = .{},
+        \\    fn flush(self: *State) anyerror!void {
+        \\        if (self.n == 0) return error.Empty;
+        \\        try self.sink.flush();
+        \\        self.n -= 1;
+        \\        try self.step(self.n);
+        \\    }
+        \\    fn step(self: *State, n: u8) !void {
+        \\        if (n == 0) return;
+        \\        try self.flush();
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var s = State{ .n = 2 };
+        \\    s.flush() catch return 1;
+        \\    s.flush() catch return 42 - s.n;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "a frame query can enter a separate cycle of fallible helpers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct {
+        \\    n: u8,
+        \\    fn startWork(self: *State, work: bool) !void {
+        \\        if (!work) try self.startWork(true);
+        \\        try self.flush();
+        \\    }
+        \\    fn flush(self: *State) anyerror!void {
+        \\        if (self.n == 0) return error.Empty;
+        \\        self.n -= 1;
+        \\        try self.step(self.n);
+        \\    }
+        \\    fn step(self: *State, n: u8) anyerror!void {
+        \\        if (n == 0) return;
+        \\        try self.flush();
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var s = State{ .n = 2 };
+        \\    s.startWork(true) catch return 1;
+        \\    s.flush() catch return 42 - s.n;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "recursive anyerror propagation preserves distinct failures across frames" {
     var s = Session.init(gpa);
     defer s.deinit();
