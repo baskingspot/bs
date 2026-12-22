@@ -1,7 +1,9 @@
 //! Private scalar floats travel as integer bit patterns, including across calls.
+
 const std = @import("std");
-const ir = @import("ir");
 const Writer = std.Io.Writer;
+
+const ir = @import("ir");
 
 const unary = [_]ir.FloatUnary{ .sin, .cos, .exp, .log, .sqrt, .trunc, .floor, .ceil };
 const widths = [_]ir.Width{ .dword, .qword };
@@ -14,6 +16,11 @@ pub fn isLibcall(name: []const u8) bool {
 }
 
 pub fn declarations(w: *Writer) !void {
+    try w.writeAll(
+        \\declare i32 @llvm.x86.sse.cvttss2si(<4 x float>)
+        \\declare i32 @llvm.x86.sse2.cvttsd2si(<2 x double>)
+        \\
+    );
     for (unary) |op| for (widths) |width| {
         try w.print("declare {0s} @llvm.{1s}.f{2d}({0s})\n", .{ try scalar(width), @tagName(op), @backingInt(width) });
     };
@@ -87,14 +94,45 @@ pub fn emit(f: ir.Function, i: usize, w: *Writer) !void {
             try w.print("  %fp{0d} = {1s}itofp i{2d} %v{3d} to {4s}\n  %v{0d} = bitcast {4s} %fp{0d} to i{5d}\n", .{ i, if (c.sign == .signed) "s" else "u", @backingInt(f.values[c.operand].width), c.operand, ty, bits });
         },
         .int_from_float => |c| {
-            const from = f.values[c.operand].width;
-            if (from == .dword) {
-                try w.print("  %single{0d} = bitcast i32 %v{1d} to float\n  %fp{0d} = fpext float %single{0d} to double\n", .{ i, c.operand });
-            } else try w.print("  %fp{d} = bitcast i64 %v{d} to double\n", .{ i, c.operand });
-            // Check the truncated value before LLVM can produce poison.
-            // Widening f32 is exact. Only i64.min - 1 rounds back to min.
+            // The bounds and the conversion depend only on the integer part.
+            // Truncation also preserves NaN and infinity classifications.
+            const source = f.values[c.operand];
+            const operand = if (source.kind == .float_unary and source.kind.float_unary.op == .trunc)
+                source.kind.float_unary.operand
+            else
+                c.operand;
+            const from = source.width;
             const signed = c.sign == .signed;
-            const inclusive = signed and bits == 64;
+            if (bits < 32) {
+                // CVTT returns i32.min for overflow, infinities and NaNs. It
+                // cannot fit a narrow destination, so a round trip catches
+                // every failure. Only an admitted NaN may keep its low bits.
+                const single = from == .dword;
+                try w.print(
+                    \\  %fp{0d} = bitcast i{1d} %v{2d} to {3s}
+                    \\  %vec{0d} = insertelement <{4d} x {3s}> poison, {3s} %fp{0d}, i32 0
+                    \\  %wide{0d} = call i32 @llvm.x86.{5s}(<{4d} x {3s}> %vec{0d})
+                    \\  %v{0d} = trunc i32 %wide{0d} to i{6d}
+                    \\  %back{0d} = {7s}ext i{6d} %v{0d} to i32
+                    \\  %bad{0d} = icmp ne i32 %back{0d}, %wide{0d}
+                    \\
+                , .{ i, @backingInt(from), operand, try scalar(from), @as(u8, if (single) 4 else 2), if (single) "sse.cvttss2si" else "sse2.cvttsd2si", bits, if (signed) "s" else "z" });
+                if (c.reject_nan) return w.print("  br i1 %bad{0d}, label %trap, label %ok{0d}\nok{0d}:\n", .{i});
+                return w.print(
+                    \\  br i1 %bad{0d}, label %nancheck{0d}, label %ok{0d}
+                    \\nancheck{0d}:
+                    \\  %nan{0d} = fcmp uno {1s} %fp{0d}, %fp{0d}
+                    \\  br i1 %nan{0d}, label %ok{0d}, label %trap
+                    \\ok{0d}:
+                    \\
+                , .{ i, try scalar(from) });
+            }
+            if (from == .dword) {
+                try w.print("  %single{0d} = bitcast i32 %v{1d} to float\n  %fp{0d} = fpext float %single{0d} to double\n", .{ i, operand });
+            } else try w.print("  %fp{d} = bitcast i64 %v{d} to double\n", .{ i, operand });
+            // Check the truncated value before LLVM can produce poison.
+            // When min - 1 rounds back to min there is no intervening input.
+            const inclusive = signed and (bits == 64 or (bits == 32 and from == .dword));
             const limit = v.width.floatLimit(c.sign);
             const lower = if (inclusive) -limit else if (signed) -limit - 1 else -1;
             try w.print(

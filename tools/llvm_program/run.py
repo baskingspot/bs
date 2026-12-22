@@ -326,6 +326,8 @@ def verify_main(opt, llc):
         "    if (@max(nan, x) != x or @min(x, nan) != x) return 4;\n"
         "    if (@as(u32, @bitCast(@min(neg, pos))) != 0x80000000) return 5;\n"
         "    if (@as(u32, @bitCast(@max(nan, other))) != 0x7fc00002) return 6;\n"
+        "    if (@as(u8, @intFromFloat(@trunc(nan))) != 0) return 7;\n"
+        "    if (@as(i16, @intFromFloat(@trunc(-32767.5 - y))) != -32768) return 8;\n"
         "    return 0;\n"
         "}\n"
         "pub fn main() u8 {\n"
@@ -337,10 +339,17 @@ def verify_main(opt, llc):
     for exe in ("oracle", "app"):
         observe(exe, b"", 0, b"")
 
-    # Truncating -0.75 and 255.75 fits u8, but -1 and 256 must trap.
-    for quarters, status in ((-3, 0), (-4, -signal.SIGILL), (1023, 255), (1024, -signal.SIGILL)):
+    # Truncating -0.75 and 255.75 fits u8. Overflow of CVTT's i32 result
+    # must trap even though the indefinite integer has a zero low byte.
+    for quarters, status in (
+        (-3, 0),
+        (-4, -signal.SIGILL),
+        (1023, 255),
+        (1024, -signal.SIGILL),
+        (1 << 34, -signal.SIGILL),
+    ):
         Path("cast.zig").write_text(
-            f"var n: i16 = {quarters};\n"
+            f"var n: i64 = {quarters};\n"
             "pub fn main() u8 { const x: f32 = @floatFromInt(n); return @intFromFloat(x / 4.0); }\n"
         )
         build("cast.zig")
