@@ -3,7 +3,7 @@ const std = @import("std");
 const ir = @import("ir");
 const Writer = std.Io.Writer;
 
-const unary = [_]ir.FloatUnary{ .sin, .exp, .log, .sqrt, .trunc };
+const unary = [_]ir.FloatUnary{ .sin, .cos, .exp, .log, .sqrt, .trunc, .floor, .ceil };
 const widths = [_]ir.Width{ .dword, .qword };
 
 pub fn isLibcall(name: []const u8) bool {
@@ -70,6 +70,15 @@ pub fn emit(f: ir.Function, i: usize, w: *Writer) !void {
                 try w.print("  %fc{0d} = fcmp {1s} {2s} %fl{0d}, %fr{0d}\n  %v{0d} = zext i1 %fc{0d} to i8\n", .{ i, pred, ty });
             } else switch (b.op) {
                 .add, .sub, .mul, .div => try w.print("  %fp{0d} = f{1s} {2s} %fl{0d}, %fr{0d}\n  %v{0d} = bitcast {2s} %fp{0d} to i{3d}\n", .{ i, @tagName(b.op), ty, bits }),
+                // Match ir.keepFloatLeft at runtime: ties keep the left bits,
+                // including signed zero. Two NaNs keep the right payload.
+                .min, .max => try w.print(
+                    \\  %ordered{0d} = fcmp ord {1s} %fl{0d}, %fl{0d}
+                    \\  %wins{0d} = fcmp {2s} {1s} %fl{0d}, %fr{0d}
+                    \\  %left{0d} = and i1 %ordered{0d}, %wins{0d}
+                    \\  %v{0d} = select i1 %left{0d}, i{3d} %v{4d}, i{3d} %v{5d}
+                    \\
+                , .{ i, ty, if (b.op == .min) "ule" else "uge", bits, b.lhs, b.rhs }),
                 else => return error.UnsupportedFloatOperation,
             }
         },

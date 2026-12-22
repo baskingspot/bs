@@ -252,14 +252,26 @@ def verify_main(opt, llc):
     # SafeAllocator captures a stack trace, even in a program that never fails.
     linker = llvm("ld.lld")
     runtime = subprocess.check_output(["gcc", "-print-libgcc-file-name"], text=True).strip()
-    run("as", HERE / "main.s", HERE / "strings.s", HERE / "memset.s", "-o", "start.o")
+    run("as", HERE / "main.s", HERE / "memset.s", "-o", "start.o")
+    # LLVM lowers scalar math intrinsics such as cos to compiler-rt calls.
+    run(
+        "zig",
+        "build-obj",
+        "-ODebug",
+        "-target",
+        "x86_64-linux",
+        "-mcpu=x86_64_v2",
+        "-fcompiler-rt",
+        HERE / "strings.s",
+        "-femit-bin=runtime.o",
+    )
 
     def build(source, *imports):
         root = [source] if source else []
         run("bin/emit-program", "--main", *root, "checked", "app.ll", ROOT / "upstream/lib/std", *imports)
         run(opt, "-passes=verify", "-disable-output", "app.ll")
         run(llc, "-O0", CPU, "-filetype=obj", "app.ll", "-o", "app.o")
-        run(linker, "--eh-frame-hdr", "-static", "start.o", "app.o", runtime, "-o", "app")
+        run(linker, "--eh-frame-hdr", "-static", "start.o", "app.o", "runtime.o", runtime, "-o", "app")
 
     def execute(exe, args, env):
         # Preserve argv[0] across the two executables. The template logs it.
@@ -304,6 +316,26 @@ def verify_main(opt, llc):
     build(None, *graph)
     for exe in ("oracle", "app"):
         observe(exe, b"", 41, b"")
+
+    # Keep both operands dynamic. Comptime extrema break ties differently.
+    Path("extrema.zig").write_text(
+        "fn check(x: f32, y: f64, neg: f32, pos: f32, nan: f32, other: f32) u8 {\n"
+        "    if (@floor(x) != -2 or @ceil(x) != -1 or @floor(y) != 1 or @ceil(y) != 2) return 1;\n"
+        "    if (@cos(neg) != 1 or @cos(y) < 0.31 or @cos(y) > 0.32) return 2;\n"
+        "    if (@min(x, neg) != x or @max(x, neg) != 0) return 3;\n"
+        "    if (@max(nan, x) != x or @min(x, nan) != x) return 4;\n"
+        "    if (@as(u32, @bitCast(@min(neg, pos))) != 0x80000000) return 5;\n"
+        "    if (@as(u32, @bitCast(@max(nan, other))) != 0x7fc00002) return 6;\n"
+        "    return 0;\n"
+        "}\n"
+        "pub fn main() u8 {\n"
+        "    return check(-1.25, 1.25, -0.0, 0.0, @bitCast(@as(u32, 0x7fc00001)), @bitCast(@as(u32, 0x7fc00002)));\n"
+        "}\n"
+    )
+    run("zig", "build-exe", "-ODebug", "extrema.zig", "-femit-bin=oracle")
+    build("extrema.zig")
+    for exe in ("oracle", "app"):
+        observe(exe, b"", 0, b"")
 
     # Truncating -0.75 and 255.75 fits u8, but -1 and 256 must trap.
     for quarters, status in ((-3, 0), (-4, -signal.SIGILL), (1023, 255), (1024, -signal.SIGILL)):

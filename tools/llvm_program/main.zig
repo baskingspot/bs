@@ -49,11 +49,20 @@ fn parseModules(arena: std.mem.Allocator, args: []const []const u8) !cli.Build {
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--dep")) {
+        if (std.mem.eql(u8, arg, "--dep") or std.mem.eql(u8, arg, "-O")) {
             i += 1;
-        } else if (!std.mem.startsWith(u8, arg, "-M") and !std.mem.eql(u8, arg, "-Odebug") and !std.mem.eql(u8, arg, "-ODebug")) return error.UnsupportedOption;
+        } else if (!std.mem.startsWith(u8, arg, "-M") and !std.mem.startsWith(u8, arg, "-O")) return error.UnsupportedOption;
     }
     return (try cli.parse(arena, args)).build_exe;
+}
+
+test "module graphs accept split Debug but reject release modes" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    _ = try parseModules(a, &.{ "build-exe", "-O", "Debug", "-Mroot=root.zig" });
+    try std.testing.expectError(error.ExpectedDebug, parseModules(a, &.{ "build-exe", "-O", "ReleaseFast", "-Mroot=root.zig" }));
+    try std.testing.expectError(error.UnsupportedOption, parseModules(a, &.{ "build-exe", "-OReleaseFast", "-Mroot=root.zig" }));
 }
 
 fn singleSource(arena: std.mem.Allocator, root: []const u8, dep: ?[]const u8) !cli.Build {

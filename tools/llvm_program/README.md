@@ -262,8 +262,9 @@ distance between addresses. The emitter also supports disjoint fixed copies,
 partial Debug fills, 8/16-byte snapshots, byte equality, mask reductions
 and scans, byte-vector AND, packed dword arithmetic, exact shifts and
 saturating left shifts. Scalar f32 and f64 arithmetic, comparisons, casts,
-`@trunc`, `@sqrt`, `@sin`, `@exp` and `@log` use integer carriers. For the
-last three, LLVM can emit calls to the math runtime. To supply Zig 0.17.1's
+`@min`, `@max`, `@floor`, `@ceil`, `@trunc`, `@sqrt`, `@sin`, `@cos`, `@exp`
+and `@log` use integer carriers. For the last four, LLVM can emit calls to
+the math runtime. To supply Zig 0.17.1's
 Debug compiler-rt, replace the assembly and link steps above with:
 
 ```sh
