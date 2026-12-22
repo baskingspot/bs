@@ -6,6 +6,29 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const repeat = tests.repeat;
 
+test "a callback alias in a record with a union slice resolves imported result payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Value = @import("val.zig").Value;
+        \\const Err = union(enum) { item: @import("val.zig").RunError, other: []const u8 };
+        \\const Result = union(enum) { ok: Value, err: Err };
+        \\const Fn = *const fn(u8) anyerror!Result;
+        \\const Param = union(enum) { a, b };
+        \\const Entry = struct { list: []const Param, f: Fn };
+        \\fn ok(n: u8) anyerror!Result { return .{ .ok = .{ .n = n } }; }
+        \\fn make(comptime unused: bool, f: Fn) Entry { _ = unused; return .{ .list = &.{}, .f = f }; }
+        \\export fn start() u8 {
+        \\    const entry = make(true, ok);
+        \\    return if (entry.list.len == 0) 43 else 1;
+        \\}
+        },
+        .{ .path = "val.zig", .bytes = "pub const Value = struct { n: u64 }; pub const RunError = @import(\"err.zig\").RunError;" },
+        .{ .path = "err.zig", .bytes = "pub const RunError = error{Oops, Wrong};" },
+    }, "start", 43);
+}
+
 test "a captured function signature exposes a slice of parameter types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

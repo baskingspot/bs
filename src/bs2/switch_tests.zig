@@ -90,11 +90,15 @@ test "a type info switch only checks declarations on containers" {
         \\}
         \\const Some = struct { pub const inner_spec = true; };
         \\const None = struct {};
+        \\fn pick(comptime P: type) u8 {
+        \\    if (check(P)) return P.inner_spec;
+        \\    return 43;
+        \\}
         \\export fn start() u8 {
         \\    if (!check(Some)) return 1;
         \\    if (check(None)) return 2;
         \\    if (check(u8)) return 3;
-        \\    return 43;
+        \\    return comptime pick(u8);
         \\}
     , "start", 43);
 }

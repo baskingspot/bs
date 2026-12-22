@@ -6337,6 +6337,10 @@ fn cloneResultFactory(s: *Sema, f: *const Program.Factory, depth: u32) anyerror!
             owned.factory = nested;
             dest.* = .{ .factory_type = owned };
         },
+        .function => |key| {
+            if (key.factory_args != null) return error.UnsupportedSignature;
+            dest.* = (try Program.Argument.cloneArgs(s.symbols, arg[0..1], null, true))[0];
+        },
         else => dest.* = (try Program.Argument.clone(s.symbols, arg[0..1]))[0],
     };
     const factory = try s.symbols.create(Program.Factory);
@@ -8094,7 +8098,7 @@ fn memberArrayAddress(s: *Sema, file: *const Files.File, scope: Program.Enclosin
     const array = try s.blockArray(bound, root, query);
     if (expected) |ref| {
         const spec = try query.arraySpec(ref);
-        if (array.len() != spec.len or !array.elem.same(spec.elem) or array.sentinel != spec.sentinel) return error.TypeMismatch;
+        if (!spec.matchesStorage(array) or array.sentinel != spec.sentinel) return error.TypeMismatch;
     }
     try s.visit(walk.reached.items);
     var binding = s.inlineData(.{ .data = array });
@@ -8444,7 +8448,7 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
                 !array.elem.union_storage.tagged.?.declaredBy(def.file.path, def.extended().?)) return error.TypeMismatch;
         } else {
             const spec = try query.arraySpec(ref);
-            if (spec.len != array.len() or !spec.elem.same(array.elem)) return error.TypeMismatch;
+            if (!spec.matchesStorage(array)) return error.TypeMismatch;
         }
     }
     array.alignment = try bound.file.program.declAlignment(bound.decl);
@@ -13896,6 +13900,11 @@ const LayoutQuery = struct {
                     };
                 }
             };
+            if (q.scalar) |scalar| if (p.tag(i) == .field_ptr_load) {
+                var fields: [names.max_fields][]const u8 = undefined;
+                const path = try names.read(&p.zir, ref, null, &fields);
+                return q.globalPayload(path, if (scalar.walk.container) |scope| scope.owner else null);
+            };
             if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .field_ptr_load) {
                 if (try q.sema.tryImportRecord(ref)) |record| return .{ .record = record };
                 if (try q.unionElement(ref)) |elem| return elem;
@@ -14362,7 +14371,17 @@ const LayoutQuery = struct {
         return .{ .type_value = .{ .array = .{ .ty = .{ .len = len, .elem = elem }, .sentinel = try q.sentinel(ty, depth + 1) } } };
     }
 
-    const ArraySpec = struct { elem: Program.Element, len: u64, sentinel: ?u64 };
+    const ArraySpec = struct {
+        elem: Program.Element,
+        len: u64,
+        sentinel: ?u64,
+
+        fn matchesStorage(spec: ArraySpec, data: Program.Array) bool {
+            if (spec.len != data.len()) return false;
+            if (spec.elem == .record and data.elem == .record) return spec.elem.record.sameType(data.elem.record);
+            return spec.elem.same(data.elem);
+        }
+    };
 
     // Both ?*T and *?*T need T's identity without resolving its layout.
     fn optionalAddress(q: LayoutQuery, elem: Inst.Ref) !?Program.Element {
@@ -40508,19 +40527,19 @@ pub fn freezeCallback(s: *Sema, original: Files.Decl) !*const Binding {
     if (decl.instance.len != 0) return error.UnsupportedBody;
     if (decl.enclosing) |*scope| {
         if (scope.local_record != null or scope.factory_parent != null or scope.element_owner != null) return error.UnsupportedBody;
-        scope.prefix = try s.symbols.dupe(u8, scope.prefix);
+        scope.prefix = try s.evaluation.symbols.dupe(u8, scope.prefix);
         if (scope.factory) |f| {
             // Rebuild a local method's captures without the evaluation graph's layout caches.
             if (f.origin != .local or f.scope != .checked or f.origin.local.enclosing != null or f.origin.local.method != null or
                 f.origin.local.signature_slot != null or f.parent != null) return error.UnsupportedBody;
             for (f.args) |arg| switch (arg) {
-                .string, .value_arg, .fixed => {},
+                .string, .value_arg, .fixed, .function, .factory_type => {},
                 else => return error.UnsupportedBody,
             };
-            const saved = try s.symbols.create(Program.Factory);
-            saved.* = .init(.{ .local = .{ .prefix = scope.prefix, .source = f.origin.local.source } }, f.owner, try s.symbols.dupe(Inst.Index, f.params), try Program.Argument.cloneForQuery(s.symbols, f.args, null));
-            saved.scope = .checked;
-            scope.factory = saved;
+            const symbols = s.symbols;
+            defer s.symbols = symbols;
+            s.symbols = s.evaluation.symbols;
+            scope.factory = try s.cloneResultFactory(f, 0);
         }
     }
     const binding = try s.arena.create(Binding);
@@ -54951,6 +54970,9 @@ pub fn comptimeFactoryField(s: *Sema, record: *const Program.Record, index: usiz
         if (field.option_record) |child| return .{ .record = child };
         if (field.value == .record or field.value == .error_union or field.value == .void_value) return field.value;
         if (try field.recordSlice(s, record)) |slice| return slice;
+        if (try field.callback(s)) |cb| if (!cb.optional) {
+            return .{ .callback = .{ .known = .{ .signature = cb.signature, .default_name = "" } } };
+        };
     }
     const child = field.factory orelse return error.UnsupportedBody;
     const factory = child.factory orelse return error.UnsupportedBody;
@@ -56407,7 +56429,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     try s.initUnionField(try s.fieldPtr(ptr, offset + field.offset), u, if (info.underaligned) .underaligned else .plain, init_field, stores, depth);
                     continue;
                 }
-                if (try info.callback()) |cb| {
+                if (try info.callback(s)) |cb| {
                     const address = try s.callbackAddress(init_field.operand, cb.signature, depth, cb.optional);
                     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = address } } });
                     continue;
@@ -65551,14 +65573,17 @@ const PointerLayout = struct {
             return .{ .sequence = .{ .elem = elem, .array = true, .ptr = try s.fieldPtr(base, offset), .len = try s.coerce(.{ .literal = len }, usize_type), .local_storage = local, .writer = writer } };
         }
 
-        fn callback(f: Field) !?struct { signature: *const Program.Signature, optional: bool } {
+        fn callback(f: Field, s: *Sema) !?struct { signature: *const Program.Signature, optional: bool } {
             const alias = f.callback_alias orelse return null;
-            const signature = try alias.program.callbackType(alias.child, null) orelse return null;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            var params: NamedParams = .{ .sema = s, .file = s.files.by_path.get(alias.program.file_path).?, .enclosing = null, .call = &reached };
+            const signature = try alias.program.resolveCallback(alias.child, null, &params, s.arena, null) orelse return null;
+            try s.visit(reached.items);
             return .{ .signature = signature, .optional = alias.optional };
         }
 
         fn loadFunction(f: Field, s: *Sema, file: *const Files.File, ptr: ir.Ref, offset: u32, writable: bool, access: Inst.Ref) !?Local {
-            if (try f.callback()) |cb| {
+            if (try f.callback(s)) |cb| {
                 const fp: FunctionPointer = .{ .signature = cb.signature, .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } }) };
                 return if (cb.optional) .{ .optional_callback = fp } else .{ .function_pointer = fp };
             }
@@ -67355,16 +67380,22 @@ const PointerLayout = struct {
                     };
                     const member = s.files.memberType(s.arena, file, scope, path, reached, &origin) catch |failure| {
                         if (failure != error.ExpectedNamespace or err != error.ExpectedNamespace) return failure;
-                        // Resolve the call and its arguments in the alias's file.
+                        // Decode instruction refs in the alias's file.
                         const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
                         if (bound.index == null or bound.field != null or bound.receiver != null or bound.decl.kind != .@"const" or bound.decl.type_body != null or bound.decl.linkage != .normal) return failure;
                         const source = &bound.file.program;
                         const body = bound.decl.value_body orelse return failure;
                         const ty = try source.result(body);
-                        const call = ty.toIndex() orelse return failure;
-                        if (source.tag(call) != .call or (try names.setPrefix(&source.zir, body, ty)).len != 1) return failure;
+                        const index = ty.toIndex() orelse return failure;
+                        if (source.tag(index) != .call) {
+                            _ = try fieldErrors(s, p, scope, path, reached);
+                            if (variants) |items| items[seen.count() - 1].layout_only = Program.ErrorSet.layout;
+                            payload.add(Program.ErrorSet.layout, null);
+                            continue;
+                        }
+                        if ((try names.setPrefix(&source.zir, body, ty)).len != 1) return failure;
                         try source.checkDecl(bound.decl);
-                        factory.layout = try forwardedUnionLayout(s, bound.file, call, reached);
+                        factory.layout = try forwardedUnionLayout(s, bound.file, index, reached);
                         break :qualified;
                     };
                     const inst = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return err;
@@ -95856,12 +95887,28 @@ const ArgumentBinding = struct {
             defer s.comptime_argument = previous;
             s.comptime_argument = true;
             const value = try s.infer(arg, depth + 1, null);
-            if (value == .sequence and value.sequence.elem == .record) {
+            if (value == .sequence and (value.sequence.elem == .record or value.sequence.elem == .union_storage)) {
                 const slice = param.ty.slice;
                 if (param.optional or slice.writable or slice.is_volatile or slice.sentinel != null or slice.aligned != null) return error.UnsupportedSignature;
-                const record = try named.fileRecord(slice.elem, .value) orelse return error.TypeMismatch;
-                const seq = try s.coerceSequence(arg, value.sequence, .{ .elem = .{ .record = record }, .passing = .slice });
-                _ = try seq.fixedLen(s);
+                const elem: Program.Element = if (value.sequence.elem == .record)
+                    .{ .record = try named.fileRecord(slice.elem, .value) orelse return error.TypeMismatch }
+                else
+                    try named.taggedElement(try named.taggedResult(slice.elem) orelse return error.TypeMismatch);
+                const seq = try s.coerceSequence(arg, value.sequence, .{ .elem = elem, .passing = .slice });
+                const len = try seq.fixedLen(s);
+                // A literal can escape the constructor in a returned slice. Freeze
+                // its tags, never a mutable array or a payload containing pointers.
+                if (elem == .union_storage and value.sequence.array_ptr and len != 0 and s.evaluation.depth != 0 and
+                    p.tag(referenceBase(p, arg).toIndex() orelse return error.RuntimeArgument) == .array_init)
+                {
+                    const tagged = elem.union_storage.tagged.?;
+                    for (tagged.variants) |variant| if (variant.ty != .void_type) return error.UnsupportedSignature;
+                    const bytes = try s.evaluation.prefixBytes(s, seq.ptr, @as(usize, len) * tagged.layout.size);
+                    const snapshot = try s.symbols.alloc(?u8, bytes.len);
+                    for (snapshot, bytes) |*dest, b| dest.* = b;
+                    const ptr = try s.dataAddress(s.inlineData(.{ .data = .{ .elem = elem, .storage = .{ .snapshot = snapshot }, .sentinel = null } }));
+                    break :blk try ctx.staticSequence(index, .{ .elem = elem, .ptr = ptr, .len = seq.len, .array = false });
+                }
                 break :blk try ctx.staticSequence(index, seq);
             }
             if (value != .record_array_address) return error.TypeMismatch;
@@ -98747,7 +98794,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (arg == .inferred_record and arg.inferred_record.passing == .value and arg.inferred_record.ty.record.hasInlineArray()) break true;
     } else false;
     if ((local_arrays or aliased) and expansion != null) inline_only = true;
-    if ((inline_only or (can_expand and discard_result) or local_arrays or aliased) and expansion == null) {
+    // A type predicate can guard a member that doesn't exist on the other arm.
+    // Keep its answer available before the interpreter executes the caller.
+    const type_predicate = can_expand and s.evaluation.depth != 0 and s.inline_depth < 16 and slots == 0 and
+        spec != null and spec.?.params.len == 1 and spec.?.params[0].isTypeArgument() and
+        sig.result == .scalar and sig.result.scalar == .boolean;
+    if ((inline_only or (can_expand and discard_result) or local_arrays or aliased or type_predicate) and expansion == null) {
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
         if (Program.generic.isNoInline(callee.zir, func)) {
             if (inline_only) return error.UnsupportedSignature;

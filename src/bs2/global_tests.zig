@@ -21,12 +21,56 @@ test "a global record slice aliases its named backing array across edits" {
     try tests.checkSource(&s, source ++ "\nvar backing: [8]u8 = undefined;", "start", 47);
 }
 
+test "a global constructor returns empty and nonempty comptime union slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Param = union(enum) { a, b };
+        \\const Entry = struct { list: []const Param, n: usize };
+        \\fn make(comptime types: []const Param) Entry { return .{ .list = types, .n = types.len }; }
+        \\const all: []const Entry = &.{make(&[_]Param{.b, .a}), make(&[_]Param{})};
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    for (all) |entry| {
+        \\        sum += @intCast(entry.n);
+        \\        for (entry.list) |param| sum += switch (param) { .a => @as(u8, 1), .b => @as(u8, 40) };
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 43);
+}
+
+test "global rows keep different function captures in the same wrapper" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first() u8 { return 1; }
+        \\fn second() u8 { return 8; }
+        \\const Row = struct { f: *const fn() u8 };
+        \\fn make(comptime impl: anytype) Row {
+        \\    const n: u8 = 17;
+        \\    const Storage = struct { pub const offset: u8 = n; };
+        \\    return .{ .f = struct {
+        \\        fn call() u8 { return impl() + Storage.offset; }
+        \\    }.call };
+        \\}
+        \\const rows: []const Row = &.{make(first), make(second)};
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    for (rows) |row| sum += row.f();
+        \\    return sum;
+        \\}
+    , "start", 43);
+}
+
 test "a global record slice retains a local constant tagged union array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
         \\const Param = union(enum) { a, b };
-        \\const Row = struct { params: []const Param };
+        \\const Fn = *const fn() u8;
+        \\fn answer() u8 { return 1; }
+        \\const Row = struct { params: []const Param, f: Fn };
         \\fn make(comptime n: usize) Row {
         \\    const Storage = struct {
         \\        const specs: [n]Param = blk: {
@@ -36,7 +80,7 @@ test "a global record slice retains a local constant tagged union array" {
         \\            break :blk result;
         \\        };
         \\    };
-        \\    return .{ .params = &Storage.specs };
+        \\    return .{ .params = &Storage.specs, .f = answer };
         \\}
         \\const all: []const Row = &.{make(2)};
         \\export fn start() u8 {
@@ -52,23 +96,26 @@ test "a global record slice retains a local constant tagged union array" {
 test "factory array aliases keep distinct callbacks through concatenation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
-        \\const Item = struct { name: []const u8, f: *const fn() u8 };
+    try tests.checkFiles(&s, &.{
+        .{ .path = "types.zig", .bytes = "pub const Item = struct { name: []const u8, f: *const fn() u8 };" },
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\const Item = types.Item;
         \\const A = struct { pub fn foo() u8 { return 40; } };
         \\const B = struct { pub fn foo() u8 { return 11; } };
         \\fn entries(comptime T: type) type {
         \\    const names = @typeInfo(T).@"struct".decl_names;
         \\    const count = names.len;
         \\    return struct {
-        \\        const list: [count]Item = blk: {
-        \\            var result: [count]Item = undefined;
+        \\        const list: [count]types.Item = blk: {
+        \\            var result: [count]types.Item = undefined;
         \\            for (names, 0..) |name, i| {
         \\                const f = @field(T, name);
         \\                result[i] = .{ .name = name, .f = f };
         \\            }
         \\            break :blk result;
         \\        };
-        \\        pub const val: *const [count]Item = &list;
+        \\        pub const val: *const [count]types.Item = &list;
         \\    };
         \\}
         \\const items: []const Item = entries(A).val ++ entries(B).val;
@@ -77,7 +124,8 @@ test "factory array aliases keep distinct callbacks through concatenation" {
         \\    for (items) |item| { n += item.f(); n += @intCast(item.name.len); }
         \\    return n;
         \\}
-    , "start", 57);
+        },
+    }, "start", 57);
 }
 
 test "a global record slice concatenates callback and string relocations" {

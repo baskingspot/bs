@@ -10498,6 +10498,15 @@ pub const Signature = struct {
                 if (try p.optionalPayload(param.ty.ref)) |payload| break :blk .{ .optional = payload };
             };
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
+                if (!param.optional and !param.is_comptime and arg == .fixed) {
+                    const scope = if (resolver.enclosing) |e| e.container() else null;
+                    if (try p.scopedCallbackAlias(param.ty.ref, scope, resolver)) |callback| {
+                        sig.callbacks.set(index);
+                        sig.aggregate_info[index] = .{ .callback = callback };
+                        sig.passing[index] = .value;
+                        return;
+                    }
+                }
                 if (!param.optional) if (try p.tupleParameter(param.ty.ref, resolver)) |tuple|
                     return sig.setElement(index, .{ .record = tuple });
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or p.tag(i) == .field_type_ref or names.isThis(&p.zir, param.ty.ref) or generic.captureSlot(p.zir, i) != null) {
@@ -11044,7 +11053,7 @@ pub const Signature = struct {
         if (spec.result == .ref) {
             if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .plain) {
                 const scope = if (resolver.enclosing) |e| e.container() else null;
-                if (try p.scopedCallbackAlias(spec.result.ref, scope)) |cb| {
+                if (try p.scopedCallbackAlias(spec.result.ref, scope, resolver)) |cb| {
                     sig.result = .{ .callback = cb };
                     return;
                 }
@@ -13289,16 +13298,19 @@ pub fn callbackType(p: *const Program, key: Inst.Index, body: ?[]const Inst.Inde
 }
 
 pub fn callbackAlias(p: *const Program, ref: Inst.Ref) !?*const Signature {
-    return p.scopedCallbackAlias(ref, null);
+    return p.scopedCallbackAlias(ref, null, null);
 }
 
-fn scopedCallbackAlias(p: *const Program, ref: Inst.Ref, scope: ?names.Container) !?*const Signature {
+fn scopedCallbackAlias(p: *const Program, ref: Inst.Ref, scope: ?names.Container, resolver: anytype) !?*const Signature {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .decl_val) return null;
     const decl = p.decls.get(try p.declName(ref)) orelse return null;
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
     if (scope) |ns| if (try p.signatureMember(ns, ref) != null) return null;
-    const sig = try p.callbackType(i, decl.value_body) orelse return null;
+    const sig = (p.callbackType(i, decl.value_body) catch |err| resolved: {
+        if (@TypeOf(resolver) == @TypeOf(null) or (err != error.IncompleteResult and err != error.UnsupportedSignature)) return err;
+        break :resolved try p.resolveCallback(i, decl.value_body, resolver, resolver.sema.symbols, null);
+    }) orelse return null;
     try p.checkDecl(decl);
     return sig;
 }
@@ -13781,7 +13793,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             };
             if (external or param_body.len == 2) {
                 const scope: ?names.Container = if (context) |ctx| .{ .owner = ctx.factory.owner, .scope = ctx.factory.scope } else null;
-                break :blk try p.scopedCallbackAlias(ref, scope);
+                break :blk try p.scopedCallbackAlias(ref, scope, resolver);
             }
             if (@TypeOf(resolver) == @TypeOf(null) or param_body.len < 3) break :blk null;
             break :blk try resolver.namedCallback(param_body, ref);

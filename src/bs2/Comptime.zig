@@ -407,6 +407,10 @@ const FrozenStorage = struct {
 pub fn demand(ctx: *Comptime, decl: *Files.Decl, owner: *const Program) !void {
     // Captured factory caches belong to this graph, not the queued unit.
     if (decl.enclosing) |e| if (e.factory != null and e.factory.?.scope == .checked) return error.UnsupportedSignature;
+    try ctx.queueSnapshot(decl, owner);
+}
+
+fn queueSnapshot(ctx: *Comptime, decl: *Files.Decl, owner: *const Program) !void {
     if (decl.enclosing) |*e| e.prefix = try ctx.symbols.dupe(u8, e.prefix);
     decl.symbol = try ctx.symbols.dupe(u8, decl.symbol);
     decl.instance = try Program.Argument.cloneForQuery(ctx.symbols, decl.instance, owner);
@@ -617,7 +621,8 @@ pub const RecordOutput = struct {
                 word.global = try parent.freezeCallback(decl);
                 if (rows_base) |offset| {
                     var target = word.global.?.decl;
-                    try parent.evaluation.demand(&target, &parent.file.program);
+                    // freezeCallback has already rebuilt the captured factory.
+                    try parent.evaluation.queueSnapshot(&target, &parent.file.program);
                     try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .evaluated = target.symbol } });
                     continue;
                 }
@@ -801,6 +806,11 @@ pub const RecordOutput = struct {
                     if (tagged.has_slice or tagged.mayBorrowPointer()) return error.UnsupportedBody;
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
+                    if (len == 0 and ptr == Sema.zeroSizeAddress(elem.layout().alignment)) {
+                        try out.words.append(arena, .scalar(base, .qword, ptr));
+                        try out.words.append(arena, .scalar(base + 8, .qword, len));
+                        continue;
+                    }
                     const input = graph.constants.get(ptr) orelse return error.UnsupportedBody;
                     const kind = input.dependency.kind;
                     if (kind != .data or kind.data.storage != .snapshot or !kind.data.elem.same(elem)) return error.UnsupportedBody;
