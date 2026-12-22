@@ -135,6 +135,37 @@ test "an optional field copies the nested slice in a successful try result" {
     , "start", 42);
 }
 
+test "optional factory fields capture the payload by value before a later store" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Payload = struct { n: u8 };
+        \\const Box = struct { item: ?lib.Wrap(Payload) };
+        \\fn take(b: *Box) u8 {
+        \\    if (b.item) |v| {
+        \\        b.item = lib.Wrap(Payload){ .data = .{ .n = 5 } };
+        \\        return v.read();
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var b: Box = undefined;
+        \\    b.item = lib.Wrap(Payload){ .data = .{ .n = 41 } };
+        \\    const n = take(&b);
+        \\    b.item = null;
+        \\    return n + take(&b);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Wrap(comptime T: type) type {
+        \\    return struct { data: T, pub fn read(self: @This()) u8 { return self.data.n; } };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "an imported union result initializes an optional payload field" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -328,6 +359,26 @@ test "assign an optional record containing a nullable opaque pointer" {
         \\    return read(.{ .ptr = &x, .n = 42 });
         \\}
     , "start", 42);
+}
+
+test "an optional output pointer can fill an optional imported record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const m = @import("report.zig");
+        \\fn fill(p: ?*?m.Report) void {
+        \\    if (p) |out| out.* = .{ .n = 43 };
+        \\}
+        \\export fn start() u8 {
+        \\    var value: ?m.Report = null;
+        \\    fill(null);
+        \\    fill(&value);
+        \\    return value.?.n;
+        \\}
+        },
+        .{ .path = "report.zig", .bytes = "pub const Report = struct { n: u8 };" },
+    }, "start", 43);
 }
 
 test "optional slice alias of tagged unions defaults to null in a returned record" {

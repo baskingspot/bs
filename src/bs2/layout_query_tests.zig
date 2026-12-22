@@ -5117,6 +5117,22 @@ test "record assignment copies an imported factory field without a default" {
     }, "start", 42);
 }
 
+test "bitCast reads a packed factory field by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Holder = struct { flags: lib.Small(32) };
+        \\fn get(x: Holder) u32 { return @bitCast(x.flags); }
+        \\export fn start() u8 { return @intCast(get(.{ .flags = .{ .mask = 42 } })); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Small(comptime size: u16) type { return packed struct { mask: @Int(.unsigned, size) }; }
+        },
+    }, "start", 42);
+}
+
 test "a qualified field factory selects storage from an integer argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -240,6 +240,24 @@ test "a slice argument switches on a large tagged field with an else capture" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "type switches distinguish nested slices from flat slices and scalars" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime T: type, val: T) u8 {
+        \\    switch (@TypeOf(val)) {
+        \\        [][]const u8 => return 1,
+        \\        []const []const u8 => return 7,
+        \\        []const u8 => return 11,
+        \\        else => return 24,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    return pick([]const []const u8, &.{"hi"}) + pick([]const u8, "hi") + pick(bool, true);
+        \\}
+    , "start", 42);
+}
+
 test "a nested union payload uses a sibling alias of a declared union argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -303,6 +321,57 @@ test "returning a void union switch runs captured effects and propagates errors"
         \\    return 3;
         \\}
     , "start", 42);
+}
+
+test "a union switch can break to the returned block and run its defer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b, c };
+        \\var n: u8 = 0;
+        \\noinline fn get() U { return .b; }
+        \\fn f(k: bool) u8 {
+        \\    defer n += 1;
+        \\    return switch (k) {
+        \\        true => blk: {
+        \\            const v: u8 = switch (get()) {
+        \\                .a => |x| inner: {
+        \\                    if (x > 30) { n += 2; break :inner 40; }
+        \\                    break :inner x;
+        \\                },
+        \\                .b => { break :blk 43; },
+        \\                .c => { break :blk 31; },
+        \\            };
+        \\            break :blk v + 2;
+        \\        },
+        \\        false => 1,
+        \\    };
+        \\}
+        \\export fn start() u8 { const x = f(true); return x + n; }
+    , "start", 44);
+}
+
+test "a returned switch forwards fallible record pointers and errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { n: u8 };
+        \\const Kind = enum { a, b, c };
+        \\fn get(x: *Node) anyerror!*Node { return x; }
+        \\fn parse(k: Kind, x: *Node) anyerror!*Node {
+        \\    return switch (k) {
+        \\        .a => get(x),
+        \\        .b => blk: { x.n += 1; break :blk get(x); },
+        \\        .c => error.Bad,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var x = Node{ .n = 42 };
+        \\    const r = parse(.b, &x) catch return 2;
+        \\    _ = parse(.c, &x) catch |err| return if (err == error.Bad) r.n else 3;
+        \\    return 4;
+        \\}
+    , "start", 43);
 }
 
 test "a type info switch only checks declarations on containers" {

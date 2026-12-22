@@ -25370,3 +25370,45 @@ test "a pointer captured by value in a switch retains its pointee in a returned 
         \\}
     , "start", 42);
 }
+
+test "an imported tagged union can spell an optional self pointer with its declaration name" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const tree = @import("tree.zig");
+        \\export fn start() u8 {
+        \\    const leaf = tree.Tree{ .n = 7 };
+        \\    if (tree.read(.{ .next = null }) != 1) return 2;
+        \\    return tree.read(.{ .next = &leaf });
+        \\}
+    };
+    const tree: Session.Source = .{ .path = "tree.zig", .bytes =
+        \\pub const Tree = union(enum) { n: u8, next: ?*const Tree };
+        \\pub fn read(t: Tree) u8 {
+        \\    switch (t) {
+        \\        .n => |v| return v,
+        \\        .next => |p| return if (p == null) 1 else 42,
+        \\    }
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, tree }, "start", 42);
+}
+
+test "switch arms take their union tag from the destination slice element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b };
+        \\const Value = union(enum) { b, a, n: u32 };
+        \\fn fill(items: []Value, kinds: []const Kind) void {
+        \\    for (kinds, 0..) |k, i| items[i] = switch (k) { .a => .a, .b => .b };
+        \\}
+        \\export fn start() u8 {
+        \\    var items: [2]Value = undefined;
+        \\    fill(&items, &.{ .b, .a });
+        \\    if (items[0] != .b) return 1;
+        \\    if (items[1] != .a) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}

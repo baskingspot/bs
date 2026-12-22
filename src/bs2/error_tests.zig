@@ -17203,3 +17203,34 @@ test "a fallible optional qualified union preserves null, error and payload" {
         \\}
     , "start", 42);
 }
+
+test "mutually recursive fallible calls snapshot union arguments alongside pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { n: u8, stop };
+        \\const State = struct { count: u8 };
+        \\const E = error{Bad};
+        \\fn even(s: *State, t: Item) E!void {
+        \\    switch (t) {
+        \\        .n => |v| try odd(s, .{ .n = v }),
+        \\        .stop => return,
+        \\    }
+        \\}
+        \\fn odd(s: *State, t: Item) E!void {
+        \\    switch (t) {
+        \\        .n => |v| {
+        \\            if (v == 0) return;
+        \\            s.count += 7;
+        \\            try even(s, .{ .n = v - 1 });
+        \\        },
+        \\        .stop => return error.Bad,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var s = State{ .count = 0 };
+        \\    even(&s, .{ .n = 6 }) catch return 1;
+        \\    return s.count;
+        \\}
+    , "start", 42);
+}

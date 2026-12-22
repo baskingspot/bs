@@ -9072,6 +9072,7 @@ pub const Signature = struct {
     enum_slices: std.bit_set.Static(max_parameters),
     union_slices: std.bit_set.Static(max_parameters),
     error_record_slices: std.bit_set.Static(max_parameters),
+    optional_record_children: std.bit_set.Static(max_parameters),
     nested_slices: std.bit_set.Static(max_parameters),
     optional_descriptors: std.bit_set.Static(max_parameters),
     slice_tables: std.bit_set.Static(max_parameters),
@@ -9186,6 +9187,7 @@ pub const Signature = struct {
             .enum_slices = .empty,
             .union_slices = .empty,
             .error_record_slices = .empty,
+            .optional_record_children = .empty,
             .nested_slices = .empty,
             .optional_descriptors = .empty,
             .slice_tables = .empty,
@@ -11489,6 +11491,11 @@ pub const Signature = struct {
             sig.aggregate_info[index] = .{ .error_record = elem.error_record };
             return;
         }
+        if (elem == .optional_record) {
+            sig.optional_record_children.set(index);
+            sig.aggregate_info[index] = .{ .record = elem.optional_record };
+            return;
+        }
         if (elem == .address) {
             sig.address_params.set(index);
             if (elem.address.child) |scalar| sig.scalars[index] = scalar else sig.incomplete.set(index);
@@ -11570,6 +11577,7 @@ pub const Signature = struct {
         if (sig.enum_slices.isSet(index)) return .{ .elem = .{ .enumeration = sig.aggregate_info[index].enumeration }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.union_slices.isSet(index)) return .{ .elem = .{ .union_storage = sig.aggregate_info[index].union_storage }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.error_record_slices.isSet(index)) return .{ .elem = .{ .error_record = sig.aggregate_info[index].error_record }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
+        if (sig.optional_record_children.isSet(index)) return .{ .elem = .{ .optional_record = sig.aggregate_info[index].record.? }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.nested_slices.isSet(index)) return .{
             .elem = .{ .slice = .{
                 .child = if (sig.slice_tables.isSet(index))
@@ -12474,6 +12482,12 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
     }
     if (ptr.passing.isVolatile()) return error.UnsupportedSignature;
     const pointee = try p.typeOperand(generic.Callback.Binding.substitute(outer, ptr.elem));
+    if (@TypeOf(resolver) != @TypeOf(null) and parameter != null and !nested and alignment == null and ptr.passing.isSingle()) {
+        if (pointee.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
+            if (try p.resultRecord(p.data(idx).un_node.operand, resolver, null)) |record|
+                return .{ .optional_single = .{ .child = .{ .optional_record = record }, .passing = ptr.passing, .nested = false } };
+        };
+    }
     if (parameter == null and !nested and alignment == null and ptr.passing == .read_only) {
         if (try pointer.decode(&p.zir, pointee)) |inner| if (inner.passing == .read_only or inner.passing == .writable) {
             return .{ .optional_single = .{ .child = .{ .address = try .decode(inner) }, .passing = ptr.passing, .nested = false } };
