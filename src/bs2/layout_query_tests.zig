@@ -4820,6 +4820,23 @@ test "a factory field default calls an inferred constructor with a scalar argume
     }, "start", 42);
 }
 
+test "an explicit declaration literal initializes an imported factory field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { pair: lib.Pair(u32, u8) };
+        \\export fn start() u8 { const s: State = .{ .pair = .initial }; return s.pair.value; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Pair(comptime K: type, comptime V: type) type {
+        \\    return struct { key: K, value: V, pub const initial: @This() = .{ .key = 31, .value = 42 }; };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "record assignment copies an imported factory field without a default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

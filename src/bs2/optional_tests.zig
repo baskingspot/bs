@@ -10115,6 +10115,18 @@ test "typed null breaks preserve the guarded tail and its defer" {
     , "start", 42);
 }
 
+test "optional slice of an anonymous tagged union defaults to null" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Edit = struct { changes: ?[]const union(enum) { a: u8, b: u16 } = null, x: u8 };
+        \\export fn run() u8 {
+        \\    const e: Edit = .{ .x = 42 };
+        \\    return if (e.changes == null) e.x else 1;
+        \\}
+    , "run", 42);
+}
+
 test "a guarded optional slice break runs the fallible arm only when selected" {
     var s: Session = .init(gpa);
     defer s.deinit();

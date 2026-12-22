@@ -55486,6 +55486,12 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     if ((try s.initRecordElement(ptr, offset + field.offset, view, init_field.operand, try s.arena.alloc(aggregate.InitField, view.fields.len), stores, depth + 1)).local) return error.UnsupportedBody;
                     continue;
                 }
+                if (!info.underaligned and p.tag(initializer) == .decl_literal) {
+                    const child = info.factory orelse info.scratch_factory orelse return error.UnsupportedBody;
+                    const value = try s.factoryDefault(p, field, child, initializer, depth);
+                    try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), value.ptr, child.layout.size);
+                    continue;
+                }
                 if (info.factory == null and !info.underaligned) {
                     const addr = if (s.namedRecordLocal(init_field.operand)) blk: {
                         borrows_local = true;
@@ -64585,7 +64591,7 @@ const PointerLayout = struct {
             if (f.sibling_factory) |alias| return .{ .record = try alias.receiver(s, null) };
             if (f.specialization) |spec| return .{ .record = try spec.receiver(s) };
             // Only borrowed methods expand before the scratch arguments expire.
-            if (f.raw.default_body != null) if (f.scratch_factory) |child| if (borrowsScope(child.factory.?)) return .{ .record = child };
+            if (f.scratch_factory) |child| if (borrowsScope(child.factory.?)) return .{ .record = child };
             return .{ .record = if (f.value == .record) f.value.record else f.factory orelse f.factory_alias orelse f.option_record orelse f.array_view orelse return null };
         }
     };
@@ -64643,6 +64649,11 @@ const PointerLayout = struct {
             if (namespace.structIndex(&p.zir, ptr.elem)) |inst| if (p.zir.getStructDecl(inst).captures.len == 0) {
                 const record = try q.sema.resolveValueRecord(.init(q.sema.files.by_path.getIndex(q.file.path).?, inst, null));
                 return .{ .slice = .{ .elem = .{ .record = record }, .writable = ptr.passing.isMutableSlice(), .optional = true } };
+            };
+            if (namespace.containerIndex(&p.zir, ptr.elem)) |inst| if (p.data(inst).extended.opcode == .union_decl and namespace.captures(&p.zir, inst).len == 0) {
+                var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null };
+                const elem = try params.unionElementType(q.file, inst);
+                return .{ .slice = .{ .elem = elem, .writable = ptr.passing.isMutableSlice(), .optional = true } };
             };
             // fieldType already checked the selector. A null or empty slice
             // needs the selected element's identity, not its recursive layout.
