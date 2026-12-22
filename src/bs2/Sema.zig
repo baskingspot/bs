@@ -46757,7 +46757,8 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
         if (proof.allow_zero) return error.UnsupportedExpression;
         const remaining = if (seq.array or seq.array_ptr) blk: {
-            const offset = s.knownInt(operand) orelse return error.RuntimeArgument;
+            // The bounds check proves this access, not the length of a later array cast.
+            const offset = s.knownInt(operand) orelse break :blk 0;
             break :blk try seq.fixedLen(s) -| offset;
         } else 0;
         return .{ .scalar = .{
@@ -67738,12 +67739,27 @@ const PointerLayout = struct {
         array_len: u64 = 0,
         explicit_alignment: ?std.mem.Alignment = null,
 
-        fn singleScalar(f: Field, p: *const Program) !?Program.Record.FieldType {
+        fn singleScalar(f: Field, s: *Sema, ns: Files.Namespace) !?Program.Record.FieldType {
             if (f.underaligned) return null;
+            const owner = s.files.by_path.values()[ns.file];
+            const p = &owner.program;
             const i = f.raw.ty.toIndex() orelse return null;
             if (p.tag(i) != .ptr_type or p.data(i).ptr_type.size != .one) return null;
             const ptr = try pointer.decode(&p.zir, f.raw.ty) orelse return null;
             if (ptr.passing != .read_only and ptr.passing != .writable) return null;
+            if (ptr.elem.toIndex()) |opt| {
+                if (p.tag(opt) != .optional_type or p.data(i).ptr_type.flags.has_align) return null;
+                var walk: ScalarWalk = .{ .container = if (ns.container == .main_struct_inst) null else .{ .owner = ns.container, .scope = .file } };
+                const query = try PointerLayout.fieldQuery(s, owner, &walk);
+                const ty = query.resolveType(p.data(opt).un_node.operand, 0) catch |err| switch (err) {
+                    error.OutOfMemory, error.MissingFile => return err,
+                    else => return null,
+                };
+                const payload = Program.Payload.fromScalar(ty.scalar() catch return null) catch return null;
+                const elem = Program.optionalScalarElement(payload) catch return null;
+                try s.visit(walk.reached.items);
+                return .{ .single = .{ .child = elem.scalar, .passing = ptr.passing } };
+            }
             const child = Program.Scalar.fromElementRef(ptr.elem) catch return null;
             return .{ .single = .{ .child = child, .passing = ptr.passing } };
         }
@@ -68336,7 +68352,7 @@ const PointerLayout = struct {
                         ty = .layout_only;
                     },
                     .layout_only => if (body.len == 1 and try p.result(body) == .undef) {
-                        ty = try f.singleScalar(p) orelse .layout_only;
+                        ty = try f.singleScalar(s, ns) orelse .layout_only;
                     },
                     else => ty = .layout_only,
                 }
@@ -68345,7 +68361,7 @@ const PointerLayout = struct {
             } else if (ty == .layout_only) {
                 // A value copy needs the address, not the pointee's layout.
                 if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
-                    ty = try f.singleScalar(p) orelse named: {
+                    ty = try f.singleScalar(s, ns) orelse named: {
                         const ptr = (try pointer.decode(&p.zir, f.raw.ty)).?;
                         // Keep the array address visible to the frame borrow checks.
                         if (!f.underaligned and layout.factory == null and ptr.passing == .read_only) {
@@ -73671,7 +73687,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = .layout_only };
         }
-        if (!intermediate and f.value == .layout_only) if (try f.field.singleScalar(&f.file.program)) |single| {
+        if (!intermediate and f.value == .layout_only) if (try f.field.singleScalar(s, f.owner)) |single| {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = single };
         };
@@ -80027,6 +80043,7 @@ const ForInputs = struct {
                     if (item.borrow != .none and seq.elem != .record) {
                         if (seq.elem.rowInfo() != null) break :blk arrayAddress(try s.rowElement(seq, item.borrow, index, item.capture));
                         if (seq.elem == .incomplete) break :blk (try s.incompleteElementAddress(seq, item.borrow, index)).value();
+                        if (seq.elem == .wide_optional or seq.elem == .optional_record) break :blk (try s.optionalElementAddress(seq, item.borrow, index)).value();
                         if (seq.elem == .enumeration) break :blk .{ .enum_slot = try s.enumElement(seq, item.borrow, index) };
                         if (seq.elem == .packed_record) break :blk .{ .packed_ptr = try s.packedElement(seq, item.borrow, index) };
                         if (seq.elem == .slice) {
@@ -80046,7 +80063,7 @@ const ForInputs = struct {
                             .writable = writableElement(seq, item.borrow),
                             .alignment = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index).alignment,
                         } };
-                        if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float or seq.elem.scalar == .void_value))
+                        if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float or seq.elem.scalar == .void_value or seq.elem.scalar == .optional))
                             break :blk .{ .scalar_ptr = try s.scalarElement(seq, item.borrow, index) };
                         break :blk .{ .pointer = try s.integerElement(seq, item.borrow, index) };
                     }
@@ -92266,8 +92283,15 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, expected: ?Program.Scalar) !Pr
     if (try s.inlineElement(ptr)) |elem| if (elem.array.slots == .scalars) return elem.array.slots.scalars.lane;
     if (s.pointerLocal(ptr)) |v| switch (v) {
         .scalar_ptr => |addr| return addr.ty,
+        .optional_slot => |addr| return .{ .optional = addr.ty },
         .lane_ptr => |addr| return addr.slot.ty,
         else => {},
+    };
+    const base = s.pointerBase(ptr);
+    if (base != ptr) if (s.localProjection(base)) |proj| if (proj.obj == .record) {
+        const record = proj.obj.record.ty;
+        const field = record.fields[try record.fieldIndex(proj.name)];
+        if (field.ty == .single) return field.ty.single.child;
     };
     if (try s.packedSlot(ptr)) |field| return switch (field.ty) {
         .integer => |ty| .{ .integer = ty },
@@ -97623,12 +97647,11 @@ const CallArguments = struct {
                 },
                 .scalar => |child| {
                     if (child == .optional) {
-                        const obj = s.pointerLocal(arg) orelse return error.TypeMismatch;
-                        if (obj != .optional_slot) return error.TypeMismatch;
-                        const opt = obj.optional_slot;
-                        if (!std.meta.eql(opt.ty, child.optional) or (writable and !opt.writable)) return error.TypeMismatch;
-                        try checkAlignment(.{ .scalar = opt.ty.scalar() }, opt.alignment, ty.alignment);
-                        a.inputs[slot] = opt.ptr;
+                        const obj = s.pointerLocal(arg) orelse try s.infer(arg, depth + 1, null);
+                        var dest = Program.Result.Single.scalar(child, ty.passing);
+                        dest.writable = writable;
+                        dest.alignment = ty.alignment;
+                        a.inputs[slot] = (try ScalarPointer.coerce(obj, dest)).ptr;
                         return;
                     }
                     if (op.enum_type) |expected| {
@@ -104185,7 +104208,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
             .small, .array, .array_pointer, .vector, .const_slice_table => {},
             .optional => |payload| {
                 if (payload != .integer and payload != .void_value) return error.UnsupportedSignature;
-                _ = try Program.optionalScalarElement(payload);
+                _ = try Program.optionalStorageElement(payload);
             },
             .layout_int => |int| if (!int.isWordPair()) return error.UnsupportedSignature,
             .pointer => |ptr| if (ptr.size != .slice) return error.UnsupportedSignature,
@@ -111723,9 +111746,14 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             if (record.ty.factory != null or record.frozen != null) return error.UnsupportedBody;
             const index = try record.ty.fieldIndex(f.name);
             const member = try PointerLayout.recordMember(s, record.ty, index);
+            const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.ty.file).?, record.ty.inst, record.ty.name);
+            if (try member.singleScalar(s, ns)) |single| {
+                f.ty = single;
+                return s.recordField(record, f, base, owner);
+            }
             if (!member.underaligned) if (member.enumeration) |e| return s.loadTag(record.ptr, f.offset, e);
             if (!member.underaligned and (member.value == .record or member.nested != null or member.factory != null)) {
-                f.ty = if (member.value == .record) member.value else .{ .record = if (member.nested) |ns| try s.resolveValueRecord(ns) else member.factory.? };
+                f.ty = if (member.value == .record) member.value else .{ .record = if (member.nested) |nested| try s.resolveValueRecord(nested) else member.factory.? };
                 return s.recordCopy((try s.recordField(record, f, base, owner)).record);
             }
             if (try s.constArrayField(s.files.by_path.get(record.ty.file).?, record.ty.inst, member.raw.ty)) |array| return s.loadArrayField(array, record.ptr, f.offset, record.borrows_local);
@@ -111735,13 +111763,12 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             }
             if (try member.loadFunction(s, s.files.by_path.get(record.ty.file).?, record.ptr, f.offset, record.borrow == .writable, owner)) |value| break :blk value;
             if (member.value == .error_union) {
-                const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.ty.file).?, record.ty.inst, record.ty.name);
                 return s.loadErrorRecord(ns, &member, record.ptr, f.offset, record.borrows_local);
             }
             if (optionalSentinelBytes(member.value) and !member.underaligned) return s.loadOptionalSlice(record.ptr, f.offset, record.borrows_local, .byte, 0, if (member.value.sentinel_slice.passing.isMutableSlice()) owner else .none);
             // A later argument can mutate the field before the callee runs.
             if (try s.recordUnionSlot(record, f, member, base)) |slot| break :blk try s.unionCopy(slot);
-            const file = s.files.by_path.getIndex(record.ty.file).?;
+            const file = ns.file;
             const p = &s.files.by_path.values()[file].program;
             if (!member.underaligned) if (p.typeValue(member.raw.ty).indirectInt()) |int| {
                 return s.loadWide(try s.fieldPtr(record.ptr, f.offset), int);
@@ -111755,7 +111782,6 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 };
             }
             if (p.tag(i) == .ptr_type and (p.data(i).ptr_type.size == .slice or p.data(i).ptr_type.size == .many)) {
-                const ns: Files.Namespace = .init(file, record.ty.inst, record.ty.name);
                 break :blk try s.loadRecordPointer(ns, member.raw.ty, record.ptr, f.offset, record.borrows_local, owner) orelse return error.UnsupportedBody;
             }
             const ty = try s.factoryFieldPointer(record.ty, index, .layout);

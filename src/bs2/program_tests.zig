@@ -296,3 +296,24 @@ test "generated nested defaults retain string storage across adjacent tag update
     try regression(.project, 8);
     try regression(.project, 15);
 }
+
+test "generated optional slice captures preserve wide payloads and write through" {
+    try regression(.slots, 0);
+    try regression(.slots, 1);
+    try regression(.slots, 5);
+    try regression(.slots, 29);
+}
+
+test "generated conditional stores through optional pointers retain the destination type" {
+    try regression(.replace, 0);
+    try regression(.replace, 4);
+    try regression(.replace, 8);
+    try regression(.replace, 15);
+}
+
+test "generated optional records keep pointers to nullable array elements" {
+    try regression(.context, 0);
+    try regression(.context, 1);
+    try regression(.context, 4);
+    try regression(.context, 15);
+}

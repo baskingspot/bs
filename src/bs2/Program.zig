@@ -7657,6 +7657,7 @@ pub const Factory = struct {
         if (ty == .vector and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .vector = ty.vector }, .passing = ptr.passing } };
         if (ty.extendedFloat() and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .extended = ty.ref }, .passing = ptr.passing } };
         if (ty.is(.type_type) and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .type_value, .passing = ptr.passing } };
+        if (ty == .optional and !ptr.passing.terminated()) return .{ .slice = .{ .elem = try optionalStorageElement(ty.optional), .passing = ptr.passing } };
         const scalar: Scalar = if (ptr.passing.terminated()) try ty.scalar() else if (ty.is(.void_type)) .void_value else try ty.valueScalar();
         return .{ .slice = .{ .elem = .{ .scalar = scalar }, .passing = ptr.passing } };
     }
@@ -11655,7 +11656,7 @@ pub const Signature = struct {
     }
 
     pub fn sliceElement(sig: *Signature, index: usize, p: *const Program, elem: Element) !void {
-        if (elem != .row and elem != .enum_row and elem != .record_row and elem != .packed_record and elem != .vector and elem != .named_address and elem != .optional_address and elem != .optional_tagged) return sig.setElement(index, elem);
+        if (elem != .row and elem != .enum_row and elem != .record_row and elem != .packed_record and elem != .vector and elem != .named_address and elem != .optional_address and elem != .optional_tagged and elem != .wide_optional) return sig.setElement(index, elem);
         const shape: NestedArray = .{ .len = 0, .elem = elem };
         sig.nested_arrays.set(index);
         sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
@@ -12098,7 +12099,7 @@ fn tableElement(p: *const Program, ptr: pointer.Type) !?Element {
     if (ptr.elem.toIndex()) |i| if (p.tag(i) == .optional_type) {
         if (try p.optionalName(ptr.elem) != null) return null;
         const elem = try p.optionalElement(ptr.elem) orelse return null;
-        return if (elem == .address or (elem == .scalar and elem.scalar == .optional)) elem else null;
+        return if (elem == .address or elem == .wide_optional or (elem == .scalar and elem.scalar == .optional)) elem else null;
     };
     if (ptr.passing.terminated()) return null;
     const child = try pointer.decode(&p.zir, ptr.elem) orelse return null;

@@ -65,6 +65,9 @@ pub const Family = enum {
     waiting,
     project,
     selected,
+    slots,
+    replace,
+    context,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -118,6 +121,9 @@ pub const Family = enum {
             .waiting => Waiting,
             .project => Project,
             .selected => Selected,
+            .slots => Slots,
+            .replace => Replace,
+            .context => Context,
         };
     }
 
@@ -1732,6 +1738,95 @@ const Fatal = packed struct(u4) {
         });
         try w.writeAll("pub fn main() u8 {\n    if (get(1)) |_| return 1 else |err| if (err != error.Denied) return 2;\n");
         try w.writeAll(if (r.returns) "    return (get(0) catch return 3) + (get(2) catch return 4);\n}\n" else "    return get(42) catch return 5;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// zwasm visits nullable slots through a slice. Exercise both ways of
+// getting an element address and distinguish an absent slot from zero.
+const Slots = packed struct(u5) {
+    wide: bool,
+    indexed: bool,
+    generic: bool,
+    replace: bool,
+    capture: bool,
+
+    fn render(r: Slots, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty = if (r.wide) "u64" else "u8";
+        if (r.generic) {
+            try w.writeAll("fn List(comptime T: type) type { return struct { items: []T,\n    fn visit(self: *@This()) u64 {\n    const items = self.items;\n");
+        } else try w.print("fn visit(items: []?{s}) u64 {{\n", .{ty});
+        try w.writeAll("    var sum: u64 = 0;\n");
+        try w.writeAll(if (r.indexed) "    for (0..items.len) |i| {\n        const p = &items[i];\n" else "    for (items) |*p| {\n");
+        try w.writeAll(if (r.capture) "        if (p.*) |v| sum += v else sum += 2;\n" else "        sum += p.* orelse 2;\n");
+        if (r.replace) try w.writeAll("        p.* = if (p.*) |v| v + 1 else 9;\n");
+        try w.writeAll("    }\n    return sum;\n}\n");
+        if (r.generic) try w.writeAll("}; }\n");
+        try w.print("pub fn main() u8 {{\n    var a = [_]?{s}{{ 9, null, 0, {s} }};\n", .{ ty, if (r.wide) "(1 << 40) + 31" else "31" });
+        if (r.generic) try w.print("    var list = List(?{s}){{ .items = &a }};\n", .{ty});
+        try w.print("    const n = {s};\n", .{if (r.generic) "list.visit()" else "visit(&a)"});
+        if (r.replace) try w.writeAll("    if (a[0] != 10 or a[1] != 9 or a[2] != 1) return 1;\n");
+        try w.print("    return @intCast(n{s});\n}}\n", .{if (r.wide) " - (1 << 40)" else ""});
+        return single(a, &source, 42);
+    }
+};
+
+// revo stores a conditional result through a pointer to a nullable scalar.
+// Select both arms and reread from the original storage between calls.
+const Replace = packed struct(u4) {
+    signed: bool,
+    clear: bool,
+    field: bool,
+    record: bool,
+
+    fn render(r: Replace, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty = if (r.signed) "?i16" else "?u8";
+        const x = if (r.signed) "-5" else "5";
+        const y = if (r.clear) "null" else if (r.signed) "300" else "99";
+        if (r.record) try w.print("const Ref = struct {{ p: *{s} }};\n", .{ty});
+        try w.print("fn set({s}, first: bool) void {{ {s}p.* = if (first) {s} else {s}; }}\n", .{
+            if (r.record) "r: Ref" else try a.print("p: *{s}", .{ty}), if (r.record) "r." else "", x, y,
+        });
+        try w.writeAll("pub fn main() u8 {\n");
+        if (r.field) {
+            try w.print("    var box = struct {{ v: {s}, n: u8 }}{{ .v = 3, .n = 71 }};\n", .{ty});
+        } else try w.print("    var v: {s} = 3;\n", .{ty});
+        const slot = if (r.field) "box.v" else "v";
+        const arg = if (r.record) try a.print(".{{ .p = &{s} }}", .{slot}) else try a.print("&{s}", .{slot});
+        try w.print("    set({0s}, false);\n    if ({1s} != {2s}) return 1;\n    set({0s}, true);\n    if ({1s} != {3s}) return 2;\n", .{ arg, slot, y, x });
+        if (r.field) try w.writeAll("    if (box.n != 71) return 3;\n");
+        try w.writeAll("    return 42;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+const Context = packed struct(u4) {
+    global: bool,
+    wide: bool,
+    array: bool,
+    alias: bool,
+
+    fn render(r: Context, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty = if (r.wide) "u32" else "u8";
+        if (r.alias) try w.print("const Item = {s};\n", .{ty});
+        try w.print("const Ctx = struct {{ n: u8, last: *?{s} }};\n", .{if (r.alias) "Item" else ty});
+        if (r.global) try w.writeAll("var ctx: ?Ctx = null;\n");
+        try w.print("fn step({s}) void {{\n    const c = ctx orelse return;\n    c.last.* = (c.last.* orelse 30) + c.n;\n}}\n", .{if (r.global) "" else "ctx: ?Ctx"});
+        try w.writeAll("pub fn main() u8 {\n");
+        if (r.array) {
+            try w.print("    var a = [_]?{s}{{ 7, null, 11 }};\n    var i: usize = 1;\n    _ = &i;\n", .{ty});
+        } else try w.print("    var v: ?{s} = null;\n", .{ty});
+        const slot = if (r.array) "a[i]" else "v";
+        try w.print("    {s}ctx = Ctx{{ .n = 6, .last = &{s} }};\n", .{ if (r.global) "" else "const ", slot });
+        try w.writeAll(if (r.global) "    step();\n    step();\n    ctx = null;\n    step();\n" else "    step(ctx);\n    step(ctx);\n    step(null);\n");
+        if (r.array) try w.writeAll("    if (a[0] != 7 or a[2] != 11) return 1;\n");
+        try w.print("    return @intCast({s}.?);\n}}\n", .{slot});
         return single(a, &source, 42);
     }
 };
