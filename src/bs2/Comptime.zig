@@ -1146,19 +1146,20 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     return finish(ctx, parent, &graph, run.bits, run.slots);
 }
 
-// Only memoize a wrapper's final call. Its specialization owns immutable
-// strings and tuple literals; integer tuple slots are the only other inputs.
+// Only memoize a wrapper's final call. The specialization owns comptime
+// strings and tuple literals. Include the remaining tuple inputs in the key.
 // An indirect record result has one extra, fresh destination address.
 const Memo = struct {
     bits: u64,
     words: ?[]const RecordOutput.Word,
     branches: u32,
 
-    const Pending = struct { key: []const u8, left: u32, quota: u32, log: usize };
+    const Pending = struct { key: []const u8, spent: u32, log: usize };
 
-    fn key(a: Allocator, parent: *Sema, decl: Files.Decl, args: []const u64, record: bool) !?[]const u8 {
+    fn key(a: Allocator, parent: *Sema, decl: Files.Decl, args: []const u64, record: bool, graph: *const Graph) !?[]const u8 {
         if (decl.instance.len == 0) return null;
         var n: usize = 0;
+        var literal: []const u8 = &.{};
         for (decl.instance) |arg| switch (arg) {
             .string => {},
             .tuple => |fields| for (fields) |field| switch (field) {
@@ -1166,6 +1167,17 @@ const Memo = struct {
                 .runtime => |ty| if (ty == .integer and ty.integer.bits() <= 64) {
                     n += 1;
                 } else return null,
+                .array_ptr => |array| {
+                    // Virtual addresses repeat across graphs. In these output
+                    // modes strings holds immutable literals, not table views.
+                    if (graph.outputs.result != .direct and graph.outputs.result != .array) return null;
+                    if (literal.len != 0 or n >= args.len) return null;
+                    if (array.mode != .read_only or array.sentinel != 0 or array.ty.elem != .integer or array.ty.elem.integer != ir.Width.byte.integer()) return null;
+                    literal = graph.strings.get(args[n]) orelse return null;
+                    // Bound the extra storage to 4 MiB across 1024 memo entries.
+                    if (literal.len != @as(usize, array.ty.len) + 1 or literal.len > 4096) return null;
+                    n += 1;
+                },
                 else => return null,
             },
             else => return null,
@@ -1183,7 +1195,7 @@ const Memo = struct {
             break :blk parent.memo_scope;
         } else 0;
         // A quota increase that was a no-op here may matter in another declaration.
-        const bytes = try a.print("{d}:{d}:{d}:{s}{s}", .{ ctx.budget.branches.quota, scope, decl.symbol.len, decl.symbol, words });
+        const bytes = try a.print("{s}{d}:{d}:{s}{s}{s}", .{ std.mem.asBytes(&ctx.budget.branches.quota), scope, decl.symbol.len, decl.symbol, words, literal });
         return bytes;
     }
 
@@ -1196,7 +1208,7 @@ const Memo = struct {
     }
 
     fn save(ctx: *Comptime, pending: Pending, bits: u64, result: Result) !void {
-        if (pending.quota != ctx.budget.branches.quota or pending.log != ctx.log.text.items.len) return;
+        if (pending.log != ctx.log.text.items.len) return;
         var words: ?[]RecordOutput.Word = null;
         if (result == .record) {
             const out = result.record;
@@ -1204,7 +1216,12 @@ const Memo = struct {
             for (out.words.items) |w| if (w.global != null or w.interior != null) return;
             words = try copyWords(ctx.scratch, out.words.items);
         }
-        try ctx.memo.put(ctx.scratch, try ctx.scratch.dupe(u8, pending.key), .{ .bits = if (words == null) bits else 0, .words = words, .branches = pending.left - ctx.budget.branches.left });
+        // At the final quota every raise in the call is a no-op. Reuse only
+        // there, charging the work independently of any increase in allowance.
+        const branches = ctx.budget.branches;
+        const saved = try ctx.scratch.dupe(u8, pending.key);
+        @memcpy(saved[0..@sizeOf(u32)], std.mem.asBytes(&branches.quota));
+        try ctx.memo.put(ctx.scratch, saved, .{ .bits = if (words == null) bits else 0, .words = words, .branches = branches.quota - branches.left - pending.spent });
     }
 };
 
@@ -1368,7 +1385,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 const exit = body.blocks[0].exit;
                 const final = requirement != null and body.blocks.len == 1 and call.site + 1 == body.values.len and exit == .ret and exit.ret == call.site;
                 const record = final and graph.outputs.result == .record;
-                const key = try Memo.key(a, parent, decl, call.arguments, record) orelse break :memo;
+                const key = try Memo.key(a, parent, decl, call.arguments, record, graph) orelse break :memo;
                 defer if (!final) a.free(key);
                 if (ctx.memo.get(key)) |hit| {
                     // The machine has already charged the call. Run normally
@@ -1385,7 +1402,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 if (!final or ctx.memo.count() >= 1024) break :memo;
                 const output = graph.outputs.result;
                 if (!record and (output != .direct or output.direct != .word or output.direct.word != .scalar or output.direct.word.scalar != .integer)) break :memo;
-                graph.pending = .{ .key = key, .left = ctx.budget.branches.left, .quota = ctx.budget.branches.quota, .log = ctx.log.text.items.len };
+                graph.pending = .{ .key = key, .spent = ctx.budget.branches.quota - ctx.budget.branches.left, .log = ctx.log.text.items.len };
             }
             const shared = graph.shared.getPtr(target);
             const words = if (shared) |entry| entry.key(call.arguments) else call.arguments;

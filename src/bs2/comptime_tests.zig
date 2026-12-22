@@ -8213,6 +8213,27 @@ test "closed tuple calls distinguish integer slots and charge nested branches on
     try tests.checkSource(&s, source, "start", 17);
 }
 
+test "closed tuple calls distinguish immutable bytes and reuse at the raised quota" {
+    const source =
+        \\fn plus(x: usize) usize { return x + 1; }
+        \\fn read(args: anytype) usize {
+        \\    @setEvalBranchQuota(2000);
+        \\    return plus(args[0][1] - 'a');
+        \\}
+        \\export fn start() usize {
+        \\    const a = comptime read(.{"ab"});
+        \\    const b = comptime read(.{"ac"});
+        \\    const c = comptime read(.{"ab"}) + 3;
+        \\    return a + b + c;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 10);
+    // Three wrappers, two read/plus pairs. All six calls still spend quota.
+    try checkLowerings(source, 7, 6);
+}
+
 test "closed calls cannot reuse a local method across inline captures" {
     const head =
         \\const Item = struct { x: u8 };
