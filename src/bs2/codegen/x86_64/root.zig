@@ -15,6 +15,7 @@ test {
 // Jcc and SETcc share the low opcode nibble.
 pub const Condition = enum(u8) { overflow = 0, below = 2, above_equal = 3, eq = 4, ne = 5, below_equal = 6, above = 7, less = 12, greater_equal = 13, less_equal = 14, greater = 15 };
 pub const Scalar = enum(u8) { single = 0xf3, double = 0xf2 };
+pub const ScalarOp = memory.ScalarOp;
 pub const RoundMode = enum(u8) { floor = 1, ceil = 2, trunc = 3 };
 pub const Xmm = enum(u8) { xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7 };
 pub const Packed = enum(u8) {
@@ -136,7 +137,7 @@ pub const Instruction = union(enum) {
     round_scalar_xmm0: struct { size: Scalar, mode: RoundMode },
     ucomi_xmm1_xmm1: Scalar,
     cmovp_rax_rcx,
-    scalar_xmm0_xmm1: struct { size: Scalar, op: enum(u8) { add = 0x58, sub = 0x5c, mul = 0x59, div = 0x5e, min = 0x5d, max = 0x5f } },
+    scalar_xmm0_xmm1: struct { size: Scalar, op: ScalarOp },
     comi_xmm1_xmm0: Scalar,
     cmp_scalar_xmm0_xmm1: struct { size: Scalar, predicate: enum(u8) { eq = 0, neq = 4 } },
     cmp_rcx: u8,

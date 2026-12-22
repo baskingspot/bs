@@ -6,6 +6,7 @@ const testing = std.testing;
 pub const Address = struct { base: u4, displacement: i32 };
 pub const Source = union(enum) { reg: u4, rbp: i32 };
 pub const AccumulatorOp = enum(u8) { add = 0x03, cmp = 0x3b };
+pub const ScalarOp = enum(u8) { add = 0x58, sub = 0x5c, mul = 0x59, div = 0x5e, min = 0x5d, max = 0x5f };
 pub const Chunk = struct { offset: i32, size: enum(u8) { four = 4, eight = 8, sixteen = 16 } };
 
 pub const Instruction = union(enum) {
@@ -22,6 +23,8 @@ pub const Instruction = union(enum) {
     load_eax: Address,
     load_rax: Address,
     load_scalar_xmm: struct { src: Address, reg: u3, wide: bool },
+    scalar_xmm0: struct { op: ScalarOp, src: Address, wide: bool },
+    store_scalar_xmm: struct { dst: Address, reg: u3, wide: bool },
     load_xmm0_rcx: Chunk,
     load_xmm1_rax: Chunk,
     store_rax_xmm0: Chunk,
@@ -73,6 +76,18 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
             const n = try based(out, "\xf3\x0f\x10", a.src.base, a.src.displacement);
             if (a.wide) out[0] = 0xf2;
             out[3 + @as(usize, @intFromBool(a.src.base >= 8))] |= @as(u8, a.reg) << 3;
+            return n;
+        },
+        .scalar_xmm0 => |a| {
+            const n = try based(out, "\xf3\x0f\x58", a.src.base, a.src.displacement);
+            if (a.wide) out[0] = 0xf2;
+            out[2 + @as(usize, @intFromBool(a.src.base >= 8))] = @backingInt(a.op);
+            return n;
+        },
+        .store_scalar_xmm => |a| {
+            const n = try based(out, "\xf3\x0f\x11", a.dst.base, a.dst.displacement);
+            if (a.wide) out[0] = 0xf2;
+            out[3 + @as(usize, @intFromBool(a.dst.base >= 8))] |= @as(u8, a.reg) << 3;
             return n;
         },
         inline .load_xmm0_rcx, .load_xmm1_rax, .store_rax_xmm0, .store_rcx_xmm1 => |c, tag| {
@@ -140,6 +155,10 @@ test "GNU as --64 memory encodings and exact buffer bounds" {
     const cases = [_]struct { Instruction, []const u8 }{
         .{ .{ .load_scalar_xmm = .{ .src = .{ .base = 5, .displacement = -4 }, .reg = 1, .wide = false } }, "\xf3\x0f\x10\x4d\xfc" },
         .{ .{ .load_scalar_xmm = .{ .src = .{ .base = 12, .displacement = 128 }, .reg = 2, .wide = true } }, "\xf2\x41\x0f\x10\x94\x24\x80\x00\x00\x00" },
+        .{ .{ .scalar_xmm0 = .{ .op = .mul, .src = .{ .base = 5, .displacement = -4 }, .wide = false } }, "\xf3\x0f\x59\x45\xfc" },
+        .{ .{ .scalar_xmm0 = .{ .op = .div, .src = .{ .base = 12, .displacement = 128 }, .wide = true } }, "\xf2\x41\x0f\x5e\x84\x24\x80\x00\x00\x00" },
+        .{ .{ .store_scalar_xmm = .{ .dst = .{ .base = 9, .displacement = 0 }, .reg = 1, .wide = false } }, "\xf3\x41\x0f\x11\x09" },
+        .{ .{ .store_scalar_xmm = .{ .dst = .{ .base = 12, .displacement = 128 }, .reg = 2, .wide = true } }, "\xf2\x41\x0f\x11\x94\x24\x80\x00\x00\x00" },
         .{ .{ .lea_rax_rbp = 0 }, "\x48\x8d\x45\x00" },
         .{ .{ .lea_rax_rbp = -128 }, "\x48\x8d\x45\x80" },
         .{ .{ .lea_rax_rbp = -129 }, "\x48\x8d\x85\x7f\xff\xff\xff" },
