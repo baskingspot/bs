@@ -230,6 +230,10 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
 // One atom for the whole result. An allocation reached through two fields
 // gets one offset, even if one of the fields is in a nested record.
 const FrozenStorage = struct {
+    // Bound the serialized bytes separately from the number of values.
+    // The interpreter budgets one machine word per value.
+    const max_bytes = max_values * @sizeOf(u64);
+
     contains_types: bool = false,
     offsets: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     bytes: std.ArrayList(u8) = .empty,
@@ -265,7 +269,7 @@ const FrozenStorage = struct {
         if (len > view.len or (sentinel and (len == view.len or view[len] != 0))) return error.OutOfBounds;
         const target = try f.offsets.getOrPut(g.arena, ptr - start);
         if (!target.found_existing) {
-            if (input.len > max_values - f.bytes.items.len) return error.NoSpaceLeft;
+            if (input.len > max_bytes - f.bytes.items.len) return error.NoSpaceLeft;
             target.value_ptr.* = @intCast(f.bytes.items.len);
             try f.bytes.appendSlice(g.arena, input);
         }
@@ -285,16 +289,16 @@ const FrozenStorage = struct {
     // allocation together and rebase its interior links only once.
     fn forward(f: *FrozenStorage, g: *Graph, address: u64, table: constant_data.Table) !u32 {
         if (f.offsets.get(address)) |offset| return offset;
-        if (!table.selfContained()) return error.UnsupportedBody;
+        if (!table.capturable()) return error.UnsupportedBody;
         const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), table.alignment);
-        if (table.bytes.len > max_values -| base) return error.NoSpaceLeft;
+        if (table.bytes.len > max_bytes -| base) return error.NoSpaceLeft;
         f.alignment = @max(f.alignment, table.alignment);
         try f.bytes.appendNTimes(g.arena, 0, base - f.bytes.items.len);
         try f.bytes.appendSlice(g.arena, table.bytes);
         for (table.slots) |slot| {
             var copy = slot;
             copy.offset += base;
-            copy.target.interior += base;
+            if (copy.target == .interior) copy.target.interior += base;
             try f.slots.append(g.arena, copy);
         }
         try f.offsets.put(g.arena, address, base);
@@ -303,7 +307,7 @@ const FrozenStorage = struct {
 
     fn descriptors(f: *FrozenStorage, g: *Graph, len: usize) !u32 {
         const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), 8);
-        if (len > (max_values -| base) / 16) return error.NoSpaceLeft;
+        if (len > (max_bytes -| base) / 16) return error.NoSpaceLeft;
         f.alignment = @max(f.alignment, 8);
         try f.bytes.appendNTimes(g.arena, 0, base + len * 16 - f.bytes.items.len);
         return base;
@@ -355,7 +359,7 @@ const FrozenStorage = struct {
         slot.value_ptr.* = base;
         f.alignment = @max(f.alignment, layout.alignment);
         const end = base + layout.size;
-        if (end > max_values) return error.NoSpaceLeft;
+        if (end > max_bytes) return error.NoSpaceLeft;
         try f.bytes.appendNTimes(g.arena, 0, end - f.bytes.items.len);
         switch (obj) {
             .integer => unreachable,
@@ -527,7 +531,7 @@ pub const RecordOutput = struct {
     fn readRows(storage: *FrozenStorage, parent: *Sema, graph: *Graph, ptr: u64, record: *const Program.Record, count: usize, remaining: *usize) anyerror!u32 {
         if (record.layout.size == 0) return error.UnsupportedBody;
         const base = std.mem.alignForward(u32, @intCast(storage.bytes.items.len), record.layout.alignment);
-        if (count > (max_values -| base) / record.layout.size or count > remaining.*) return error.NoSpaceLeft;
+        if (count > (FrozenStorage.max_bytes -| base) / record.layout.size or count > remaining.*) return error.NoSpaceLeft;
         remaining.* -= count;
         storage.alignment = @max(storage.alignment, record.layout.alignment);
         try storage.bytes.appendNTimes(graph.arena, 0, base + count * record.layout.size - storage.bytes.items.len);
@@ -663,7 +667,7 @@ pub const RecordOutput = struct {
             if (rows_base != null and graph.file_initializer != null and
                 ((ty == .many and ty.many.passing == .many) or (ty == .record_pointer and !ty.record_pointer.writable) or
                     (ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem == .record)))
-            {
+            forward: {
                 const ptr = try mem.load(address + base, 8);
                 const target = if (ptr >= Graph.table_base) blk: {
                     const index = (ptr - Graph.table_base) >> 32;
@@ -673,6 +677,10 @@ pub const RecordOutput = struct {
                     const table = source.storage orelse return error.UnsupportedBody;
                     if (offset >= table.bytes.len or source.contains_types) return error.UnsupportedBody;
                     break :blk try storage.forward(graph, ptr - offset, table) + offset;
+                } else if (graph.constants.get(ptr)) |binding| blk: {
+                    if (binding.dependency.kind != .literal_aggregate) return error.UnsupportedBody;
+                    const table = binding.dependency.kind.literal_aggregate;
+                    break :blk try storage.forward(graph, ptr, table);
                 } else blk: {
                     var it = graph.named_records.iterator();
                     while (it.next()) |entry| {
@@ -681,6 +689,8 @@ pub const RecordOutput = struct {
                         const offset = ptr -% origin;
                         if (offset < table.bytes.len) break :blk try storage.forward(graph, origin, table) + @as(u32, @intCast(offset));
                     }
+                    // Inline child rows have no backing table. Copy them below.
+                    if (ty == .slice) break :forward;
                     return error.UnsupportedBody;
                 };
                 try storage.slots.append(graph.arena, .{ .offset = rows_base.? + base, .target = .{ .interior = target } });
@@ -809,7 +819,7 @@ pub const RecordOutput = struct {
                 }
                 // Child rows start past the outer table's reserved bytes.
                 // Only the outer table may add another level of rows.
-                const outer = if (rows_base) |offset| graph.outputs.result == .records and offset == 0 else graph.file_initializer != null;
+                const outer = if (rows_base) |offset| (graph.outputs.result == .records or graph.file_initializer != null) and offset == 0 else graph.file_initializer != null;
                 const elem = ty.slice.elem;
                 const table = elem == .slice and !elem.slice.optional and !elem.slice.writable and elem.slice.child == .record;
                 if (outer and !ty.slice.writable and !ty.slice.optional and (elem == .record or table)) {
@@ -1349,6 +1359,15 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     // discovers belong to this graph, including on a failed evaluation.
     const factory = if (owner.enclosing) |e| e.factory else null;
     const saved = if (factory) |f| f.* else null;
+    // A copied method scope can still share the original record. Pointer
+    // defaults resolve nested declarations through that record's factory.
+    const layout = if (factory) |f| if (f.record) |r| r.factory else null else null;
+    const borrowed = if (layout != factory) layout else null;
+    const members = if (borrowed) |f| f.members else null;
+    if (borrowed) |f| f.members = .empty;
+    defer if (borrowed) |f| {
+        f.members = members.?;
+    };
     if (factory) |f| f.members = .empty;
     defer if (factory) |f| {
         f.* = saved.?;

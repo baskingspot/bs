@@ -11,6 +11,56 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a constructor freezes inline child rows with more than 64 KiB of strings" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Row = struct { label: []const u8, value: ?[]const u8 = null };
+        \\const List = struct { rows: []const Row };
+        \\const Item = struct { rule: union(enum) { none, list: List } };
+        \\const Box = struct {
+        \\    items: []const Item,
+        \\    fn init(items: []const Item) Box { return .{ .items = items }; }
+        \\};
+        \\const a: Box = .init(&.{.{ .rule = .{ .list = .{ .rows = &.{
+        \\    .{ .label = "
+    ;
+    const tail =
+        \\" }, .{ .label = "*" },
+        \\} } } }});
+        \\export fn start() u8 { return a.items[0].rule.list.rows[1].label[0]; }
+    ;
+    try tests.checkSource(&s, head ++ "abc" ++ tail, "start", 42);
+    // The replay harness uses a fixed 64 KiB address space.
+    const label: [65536]u8 = @splat('a');
+    try tests.checkCompileOnly(&s, head ++ label ++ tail, "start");
+}
+
+test "two inline constructors retain their factory's nested pointer default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        data: *const Data = &empty,
+        \\        const Data = struct { n: T };
+        \\        const empty = Data{ .n = 21 };
+        \\        inline fn init() @This() { comptime { return @This(){}; } }
+        \\    };
+        \\}
+        \\const List = struct { map: Make(u32) };
+        \\const Box = struct {
+        \\    items: []const List,
+        \\    fn init(items: []const List) Box { return .{ .items = items }; }
+        \\};
+        \\const a: Box = .init(&.{
+        \\    .{ .map = blk: { break :blk .init(); } },
+        \\    .{ .map = blk: { break :blk .init(); } },
+        \\});
+        \\export fn start() u32 { return a.items[0].map.data.n + a.items[1].map.data.n; }
+    , "start", 42);
+}
+
 test "a constructor sizes and fills a tuple array before passing it by value" {
     var s = Session.init(gpa);
     defer s.deinit();

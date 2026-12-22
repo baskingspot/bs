@@ -391,7 +391,7 @@ fn optionalSentinelBytes(p: *const Program, field: aggregate.Field) !bool {
 }
 
 pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Record.FieldType {
-    if (body.len == 4 and body[2].toRef() == ref and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
+    if (body.len == 4 and body[2].toRef() == ref and p.tag(body[0]) == .ptr_type and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
         if (try pointer.decode(&p.zir, ref)) |view| if (view.passing == .writable and view.elem == body[1].toRef()) {
             if (try p.optionalElement(view.elem)) |elem| if (elem == .slice) return .{ .descriptor_ptr = elem.slice };
         };
@@ -2877,6 +2877,8 @@ pub const Record = struct {
         var found = false;
         for (r.fields) |field| switch (field.ty) {
             .scalar => {},
+            // Striding over external storage does not access an opaque field.
+            .layout_only => if (view != .external_many) return false,
             .reified_union => |u| if (use != .read_only or u.borrows) return false,
             .anyerror_value => if (use != .relocate) return false,
             .void_value => if (use != .many) return false,
@@ -2891,7 +2893,7 @@ pub const Record = struct {
             .packed_record => if (use == .read_only) return false,
             .optional_record => |child| if (!moving or !child.scalarFields()) return false,
             .optional_single => |ptr| {
-                if (use != .many or ptr.nested or ptr.child != .scalar or ptr.passing.isVolatile()) return false;
+                if ((use != .many and view != .external_many) or ptr.nested or ptr.child != .scalar or ptr.passing.isVolatile()) return false;
                 found = true;
             },
             .optional_many => {
@@ -2902,6 +2904,10 @@ pub const Record = struct {
                 .read_only => return false,
                 .cast => if (!ptr.optional or ptr.writable) return false,
                 .relocate, .external_slice, .external_many => {
+                    if (view == .external_many and !ptr.is_volatile and !ptr.optional and ptr.optional_child == null and ptr.array_len == null) {
+                        found = true;
+                        continue;
+                    }
                     if (ptr.writable) return false;
                     if (!ptr.optional and (ptr.is_volatile or ptr.array_len != null or ptr.optional_child != null)) return false;
                 },

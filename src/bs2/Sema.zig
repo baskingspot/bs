@@ -19541,8 +19541,12 @@ fn enumConstant(s: *Sema, target: ?names.Path, order: u32, bound: Files.ScalarDe
         member = path.fields[path.fields.len - 1];
         path.fields = path.fields[0 .. path.fields.len - 1];
     }
-    const parent = if (bound.owner) |container| fileContainerName(bound.file, container) catch return null else "";
-    const local = if (bound.owner) |container| blk: {
+    var enum_scope = bound.owner;
+    if (bound.owner) |container| if (target == null and bound.factory == null and !path.explicit_container) {
+        if (try namespace.lexicalScope(&p.zir, &p.decls, container, path)) |scope| enum_scope = scope.owner;
+    };
+    const parent = if (enum_scope) |container| fileContainerName(bound.file, container) catch return null else "";
+    const local = if (enum_scope) |container| blk: {
         if (path.start != .decl or path.fields.len != 0) return null;
         break :blk try names.findMember(&p.zir, .file, p.zir.typeDecls(container), path.start.decl);
     } else null;
@@ -76281,6 +76285,12 @@ fn fallbackStatementCall(p: *const Program, body: []const Inst.Index) bool {
     var last = body.len - 2;
     const result = p.result(body) catch return false;
     if (last > 0 and p.tag(body[last]) == .extended and p.data(body[last]).extended.opcode == .restore_err_ret_index) last -= 1;
+    // A captured catch can put a noreturn call directly on the break.
+    // terminalStatements still has to prove that the call exits.
+    if (result == body[last].toRef() and error_flow.isCall(p.tag(body[last]))) {
+        const first: usize = @intFromBool(p.tag(body[0]) == .save_err_ret_index);
+        return p.tag(body[first]) == .err_union_code;
+    }
     // An assignment can coerce the implicit void after the terminal call.
     if (result != .void_value) {
         if (last == 0 or result != body[last].toRef() or iteration.voidDestination(p.zir, body[last]) == null) return false;
@@ -78248,8 +78258,11 @@ fn writesComptimeLocal(s: *Sema, body: []const Inst.Index) bool {
         if (p.tag(action) != .store_node) continue;
         const store = p.storeOperands(action);
         const lhs = store.lhs;
-        // Concatenation produces a new array type on each trip.
-        if (s.evaluation.depth != 0) if (store.rhs.toIndex()) |rhs| if (p.tag(rhs) == .array_cat) return true;
+        // Byte concatenation needs a fixed length on each trip. The
+        // interpreter can concatenate tuple rows with a dynamic prefix.
+        if (s.evaluation.depth != 0) if (store.rhs.toIndex()) |rhs| if (p.tag(rhs) == .array_cat) {
+            if (s.cursorAt(lhs)) |cursor| if (cursor.elem.same(.byte)) return true;
+        };
         if (s.type_result) if (s.elementTarget(lhs)) |elem| {
             if (s.locals.get(elem.lhs)) |base| if (base == .comptime_array) return true;
         };
@@ -82226,6 +82239,7 @@ const CatchLabel = struct {
     has_returns: bool = false,
     record_exit: ?RecordExit = null,
     errors_only: bool = false,
+    error_peers: ?*ErrorNames = null,
     target: Inst.Index,
     loop: ?*const LoopHeader = null,
     base: usize,
@@ -82318,7 +82332,11 @@ const CatchLabel = struct {
             for (arm.fields, tuple.fields) |field, dest| if (field.lhs != dest.lhs) return error.UnsupportedBody;
             try s.storeTupleArm(arm, tuple.peers, depth);
         }
-        if (label.errors_only) {
+        if (label.error_peers) |codes| {
+            const value = try s.infer(try p.result(body), depth + 1, null);
+            const status = try s.errorPeerCode(value, codes);
+            s.variables.getPtr(label.target.toRef()).?.ref = status;
+        } else if (label.errors_only) {
             const value = try s.infer(try p.result(body), depth + 1, null);
             if (value != .error_literal and value != .captured_error) return error.UnsupportedBody;
         } else try s.voidBreakOperand(body[body.len - 1]);
@@ -82388,7 +82406,7 @@ fn loopValueExit(s: *const Sema) ?Inst.Index {
     return loop.targets.exit;
 }
 
-const LabelExit = union(enum) { record: CatchLabel.RecordExit, variant: CatchLabel.UnionExit, errors };
+const LabelExit = union(enum) { record: CatchLabel.RecordExit, variant: CatchLabel.UnionExit, errors, error_peers: *ErrorNames };
 
 fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32, exit: ?LabelExit) !bool {
     return s.labeledBody(block, statements, s.file.program.blockBody(block), result, depth, exit);
@@ -82418,6 +82436,7 @@ fn labeledBody(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, 
         var label: CatchLabel = .{ .target = block, .loop = s.loop_continue, .base = s.deferred.items.len, .depth = s.runtime_depth, .errors_only = errors_only };
         if (exit != null and exit.? == .record) label.record_exit = exit.?.record;
         if (exit != null and exit.? == .variant) label.union_exit = exit.?.variant;
+        if (exit != null and exit.? == .error_peers) label.error_peers = exit.?.error_peers;
         if (previous) |parent| label.slice_exit = parent.slice_exit;
         s.catch_label = &label;
         defer {
@@ -82515,6 +82534,20 @@ fn labeledBody(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, 
 fn valueStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!bool {
     const p = &s.file.program;
     const target = s.value_block.?;
+    // An inferred block can fall through with void after an inner catch
+    // breaks out with an error. Keep its status live across nested scopes.
+    if (body.len != 0 and valueTarget(p, body) == @backingInt(target) and try p.result(body) == .void_value and
+        (statements.len == 0 or p.tree.nodeTag(statements[statements.len - 1]) != .@"break"))
+    {
+        var codes: ErrorNames = .empty;
+        const zero = try s.coerce(.{ .literal = 0 }, byte);
+        try s.variables.put(s.arena, target.toRef(), .{ .ty = .{ .integer = byte }, .ref = zero });
+        defer _ = s.variables.orderedRemove(target.toRef());
+        if (try s.labeledBody(target, statements, body, result, depth, .{ .error_peers = &codes })) return true;
+        const status = s.variables.get(target.toRef()).?.ref.?;
+        try s.bindConst(target.toRef(), if (codes.count() == 0) .void_value else try s.finishPeerCodes(.{ .ty = .{ .error_void = null }, .value = status }, &codes));
+        return true;
+    }
     const dest_type = blk: {
         if (statements.len < 2 or body.len == 0 or valueTarget(p, body) != @backingInt(target)) break :blk null;
         const last = breakCast(p, try p.result(body)) orelse break :blk null;

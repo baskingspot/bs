@@ -105,6 +105,22 @@ test "an outer pointer stores an optional record link in a nested field" {
     , "start", 42);
 }
 
+test "external many pointer strides over nested records and mutable pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct {
+        \\    tag: enum { a, b },
+        \\    const Row = struct { base: Scope, parent: *Scope, used: ?*bool, n: u8 };
+        \\};
+        \\fn distance(bytes: [*]align(8) u8) usize {
+        \\    const ptr: [*]Scope.Row = @ptrCast(bytes);
+        \\    return @intFromPtr(&ptr[1]) - @intFromPtr(bytes);
+        \\}
+        \\export fn start() usize { var b: [48]u8 align(8) = undefined; return distance(&b); }
+    , "start", 24);
+}
+
 test "iterate a tagged union slice through a record pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -89,6 +89,53 @@ test "a fallible slice callback keeps the imported element identity" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "a captured noreturn call leaves the successful record as the break value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn get(n: u8) error{Oops}!R { if (n == 0) return error.Oops; return .{ .n = n }; }
+        \\fn fail(e: anyerror) noreturn { _ = @errorName(e); @panic("failed"); }
+        \\fn run(n: u8) u8 {
+        \\    const x = inner: {
+        \\        const a = n + 1;
+        \\        break :inner get(a) catch |e| fail(e);
+        \\    };
+        \\    return x.n;
+        \\}
+        \\export fn start() u8 { return run(41); }
+    , "start", 42);
+}
+
+test "a nested catch can break an inferred void block with an error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(n: u8) error{Stop,Fail}!u8 { if (n == 1) return error.Stop; if (n == 2) return error.Fail; return n; }
+        \\fn run(n: u8, p: *u8) !void {
+        \\    const status = outer: {
+        \\        const x = inner: {
+        \\            const a = get(n) catch |err| switch (err) {
+        \\                error.Stop => |e| return e,
+        \\                else => |e| { p.* += 2; break :outer e; },
+        \\            };
+        \\            p.* += 1;
+        \\            break :inner a;
+        \\        };
+        \\        p.* += x;
+        \\    };
+        \\    p.* += 3;
+        \\    try status;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    run(2, &n) catch |e| { if (e != error.Fail) return 0; };
+        \\    run(33, &n) catch return 0;
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
 test "record catch switch joins the retry result and runs its defer only on failure" {
     var s = Session.init(gpa);
     defer s.deinit();

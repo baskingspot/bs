@@ -34,6 +34,19 @@ test "a type switch recognizes reflected factory enum fields and aliases" {
     }, "start", 42);
 }
 
+test "type parameter member constant names its enclosing enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkSource(&s,
+        \\const Scope = struct {
+        \\    const Tag = enum(u8) { a = 1, b = 42 };
+        \\    const Child = struct { const kind: Tag = .b; };
+        \\};
+        \\fn kind(comptime T: type) u8 { return @backingInt(T.kind); }
+        \\export fn start() u8 { return kind(Scope.Child); }
+    , "start", 42);
+}
+
 test "a constant record can have an inactive slice variant" {
     var s = Session.init(gpa);
     defer s.deinit();
