@@ -857,7 +857,21 @@ const Frame = struct {
                                 try f.use(ref, true);
                             } else f.relocations += 1;
                         }
-                        for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
+                        // GP transfers write their destinations in order. Only a
+                        // large immediate goes through RAX before the call.
+                        var direct = tag == .call and args.abi.floats.args.count() == 0 and args.abi.floats.snapshots().count() == 0;
+                        for (input.arguments[args.start..][0..args.len], 0..) |ref, arg| {
+                            if (direct and arg < gp.len) {
+                                const kind = f.values[ref].kind;
+                                if (kind == .constant and kind.constant > std.math.maxInt(u32)) direct = false;
+                                if (f.slots[ref] == 0 and f.rax == ref) continue;
+                                if (kind == .parameter and f.incoming[ref] == .gp and f.incoming[ref].gp >= arg) {
+                                    try f.use(ref, false);
+                                    continue;
+                                }
+                            }
+                            try f.use(ref, true);
+                        }
                         if (tag == .call) {
                             f.temps = @splat(.{ .until = i });
                             if (args.abi.extended_result) |result| try f.use(result.ptr, true);
@@ -2946,9 +2960,12 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         // Earlier transfers in this call write distinct destinations.
                         const forwarded = index == 0 and offset_before == here and value.kind == .parameter and
                             e.frame.incoming[ref] == .gp and e.frame.incoming[ref].gp == reg;
-                        const src = if (forwarded) gp[reg] else Frame.register(displacement);
+                        const src: ?u4 = if (forwarded) gp[reg] else if (displacement == 0 and value.kind != .constant)
+                            (if (value.kind == .parameter) gp[e.frame.incoming[ref].gp] else 0)
+                        else
+                            Frame.register(displacement);
                         if (src != null and (value.width == .dword or value.width == .qword)) {
-                            if (!forwarded) try e.move(ref, src.?, gp[reg]);
+                            if (src.? != gp[reg]) try e.move(ref, src.?, gp[reg]);
                             continue;
                         }
                         switch (value.kind) {
@@ -4644,6 +4661,48 @@ test "Debug Zig calls through a SysV wrapper into Debug Zig with three stack arg
     defer std.posix.munmap(page);
     const run: *const fn (u64, u8, u16, u32, u64, u64, u64, u16, u8) callconv(.c) u64 = @ptrCast(page.ptr);
     try testing.expectEqual(high - 1, run(high - 1, 202, 300, 0x80000004, 5, 6, high, 50000, 209));
+}
+
+test "GP calls forward intact parameters and RAX until an earlier transfer overwrites them" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const Callee = struct {
+        fn check(a: u64, b: u64, c: u64) callconv(.c) u64 {
+            return a +% 3 *% b +% 7 *% c;
+        }
+    };
+    const x = 0x1234567800000042;
+    const y = 0xabcdef0000000011;
+    const sources = [_]u64{ x, y, 17, 0x100000000, x + 17 };
+    for (0..125) |n| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const args = [_]ir.Ref{ @intCast(n / 25), @intCast(n / 5 % 5), @intCast(n % 5) };
+        const input: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .constant = sources[2] } },
+                .{ .width = .qword, .kind = .{ .constant = sources[3] } },
+                .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 0, .rhs = 2 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 3 } } },
+            },
+            .arguments = &args,
+            .blocks = &.{.{ .end = 6, .exit = .{ .ret = 5 } }},
+            .result = .qword,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        if (std.mem.eql(ir.Ref, &args, &.{ 0, 1, 4 })) {
+            var slots: [6]i32 = undefined;
+            var frame: Frame = .{ .values = input.values, .slots = &slots };
+            try frame.plan(input);
+            for (args) |ref| try std.testing.expectEqual(0, slots[ref]);
+        }
+        const page = try testWrapper(code, @intFromPtr(&Callee.check));
+        defer std.posix.munmap(page);
+        const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+        try std.testing.expectEqual(Callee.check(sources[args[0]], sources[args[1]], sources[args[2]]), run(x, y));
+    }
 }
 
 test "entry call extends narrow arguments in place and from shuffled homes" {
