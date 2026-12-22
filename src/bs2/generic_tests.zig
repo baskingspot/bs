@@ -12670,7 +12670,11 @@ test "a nested column recovers plain and borrowed records from a copied pointer 
         \\const Detail = struct { next: ?*u8 };
         \\const Row = struct { item: U, detail: Detail, n: u32 };
     ;
-    inline for (.{ plain, errors, nested, types }) |schema| {
+    const strings =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { names: ?[]const []const u8, n: u32 };
+    ;
+    inline for (.{ plain, errors, nested, strings, types }) |schema| {
         files[0].bytes = schema ++ escape;
         testing.allocator.free(try s.compileFiles(&files, "start"));
         files[0].bytes = schema ++ "fn run(state: *State) u8 {" ++ storage ++ bytes ++ read ++ edited;

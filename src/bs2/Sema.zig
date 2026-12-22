@@ -45833,7 +45833,11 @@ fn backedField(s: *Sema, column: Many.Column, elem: Program.Element) !bool {
         // The identity check below preserves nested layouts in place. No
         // child record or active union payload is relocated by this cast.
         .scalar, .tag, .tagged, .record, .packed_record, .anyerror_value => {},
-        .slice => |slice| if (slice.writable or !slice.elem.same(.byte)) return false,
+        .slice => |slice| {
+            if (slice.writable) return false;
+            if (slice.elem.same(.byte)) continue;
+            if (slice.elem != .slice or slice.elem.slice.writable or !slice.elem.slice.element().same(.byte)) return false;
+        },
         .optional_storage => |opt| if (!opt.has_slice) return false,
         else => return false,
     };
