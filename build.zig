@@ -1037,6 +1037,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
         .imports = &.{ .{ .name = "session", .module = bs2 }, .{ .name = "ir", .module = ir } },
     });
+    llvm_program.addImport("import_path", import_path);
     llvm_program.addAnonymousImport("reduction", .{
         .root_source_file = b.path("tools/llvm_reduction/reduction.zig"),
         .imports = &.{.{ .name = "ir", .module = ir }},

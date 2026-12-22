@@ -1,8 +1,14 @@
 # Whole programs through LLVM 23
 
 `emit-program` turns a Zig root and its imports into one LLVM module.
-The same Debug emitter builds four standalone x86-64-v2 Linux applications.
+The same Debug emitter builds five standalone x86-64-v2 Linux applications.
 None links a benchmark harness, libc or a precompiled kernel in production.
+
+Livia's freestanding `user/wc.zig` reads stdin in 512-byte chunks and
+counts lines, words and bytes. Both compilers use the entire file unchanged,
+including `main`. A one-line entry calls it. `sys.zig` replaces Livia's
+RISC-V OS interface with Linux read and the one three-decimal print format
+used here. Read failure exits 1. Printing is best effort; use blocking I/O.
 
 `paths.zig` sends batches of file names to [globlin](https://github.com/The-King-of-Toasters/globlin/tree/61924270127713e3b4fa5b6ace27abdaf73ef34d).
 Its unmodified `match` handles wildcard backtracking, classes, negation and
@@ -49,9 +55,21 @@ python3 tools/llvm_program/run.py
 python3 tools/llvm_program/run.py --benchmark --rounds 11
 ```
 
-The third-party workload runs separately. Supply the pinned source file;
+The third-party workloads run separately. Supply the pinned source file;
 the runner checks its SHA256 before copying it byte for byte. It uses the
 repository's Zig 0.17.1 `upstream/` source tree for std and the path corpus.
+
+```sh
+git clone https://github.com/SparkBubble/livia-kernel .zig-cache/livia
+git -C .zig-cache/livia checkout --detach 8942d294f6a0357a1e36e8f9c7f349f749048b1e
+python3 tools/llvm_program/run.py --livia .zig-cache/livia/user/wc.zig --benchmark --rounds 11
+```
+
+Omit `--benchmark` for Debug only. The runner checks Zig Debug and the
+emitted programs against GNU `wc -lwc` in the C locale on 16 MiB of
+repeated Zig `src/Sema.zig`. It replaces VT and FF with spaces in this
+corpus because Livia separates words only on space, tab, CR and LF. A
+Python regex checks this distinction, binary input and split words.
 
 ```sh
 git clone https://github.com/The-King-of-Toasters/globlin .zig-cache/globlin
@@ -98,12 +116,15 @@ slots, loads and stores, direct calls and single Linux syscalls. Pointers use
 64-bit carriers. Valid memory and pointer ranges are the source's obligation.
 Checks trap without Zig panic text. The emitter targets closed programs, not
 interoperation with arbitrary C objects. Pass a std directory after the
-output path to resolve `std:` imports. The emitter also supports private
+output path to resolve `std:` imports, or `--dep=name` to bind one named
+module to a sibling `name.zig`. Error statuses use normal returns. The
+emitter discards trace bookkeeping and rejects programs that read the trace.
+The emitter also supports private
 read-only bytes without relocations, disjoint fixed copies, partial Debug
 fills, and 8/16-byte snapshots, address-based equality and mask reductions.
 It rejects other module namespaces, exact and saturating IR shifts, mutable data,
-external, indirect or variadic calls, floating-point ABIs, error tracing
-instructions and other unimplemented IR before writing the output file.
+external, indirect or variadic calls, floating-point ABIs and other
+unimplemented IR before writing the output file.
 Limits: 64 files of up to 512 KiB each, 1024 blocks and 8192 values per
 function, 64 KiB per stack slot or fixed copy, no stack probing.
 

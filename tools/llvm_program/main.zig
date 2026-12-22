@@ -2,6 +2,7 @@
 const std = @import("std");
 const Session = @import("session");
 const ir = @import("ir");
+const paths = @import("import_path");
 const reduction = @import("reduction");
 const Writer = std.Io.Writer;
 
@@ -13,12 +14,13 @@ pub fn main(init: std.process.Init) !void {
     const cwd = std.Io.Dir.cwd();
     const dir = try cwd.openDir(init.io, std.Io.Dir.path.dirname(args[1]) orelse ".", .{});
     defer dir.close(init.io);
-    const lib = if (args.len == 5) try cwd.openDir(init.io, args[4], .{}) else null;
+    const dep = if (args.len == 5) std.mem.cutPrefix(u8, args[4], "--dep=") else null;
+    const lib = if (args.len == 5 and dep == null) try cwd.openDir(init.io, args[4], .{}) else null;
     defer if (lib) |d| d.close(init.io);
     var s = Session.init(std.heap.page_allocator);
     defer s.deinit();
     var out = Writer.Allocating.init(arena);
-    compileFiles(&s, arena, init.io, dir, lib, std.Io.Dir.path.basename(args[1]), mode, &out.writer) catch |err| {
+    compileFiles(&s, arena, init.io, dir, lib, dep, std.Io.Dir.path.basename(args[1]), mode, &out.writer) catch |err| {
         if (s.diagnostic) |d| std.debug.print("{s}: {t}: ", .{ d.file, d.reason });
         std.debug.print("{s}: cannot emit LLVM: {t}\n", .{ args[1], err });
         std.process.exit(1);
@@ -26,15 +28,23 @@ pub fn main(init: std.process.Init) !void {
     try cwd.writeFile(init.io, .{ .sub_path = args[3], .data = out.written() });
 }
 
-fn compileFiles(s: *Session, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, lib: ?std.Io.Dir, root: []const u8, mode: reduction.Mode, w: *Writer) !void {
+fn compileFiles(s: *Session, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, lib: ?std.Io.Dir, dep: ?[]const u8, root: []const u8, mode: reduction.Mode, w: *Writer) !void {
     var next: ?[]const u8 = try s.request(root, null);
+    if (dep) |name| {
+        if (!std.zig.isValidId(name) or std.mem.eql(u8, name, "root")) return error.InvalidDependency;
+        var modules: paths.Modules = .empty;
+        try modules.put(arena, "root", .{ .root = root, .deps = .empty });
+        try modules.put(arena, name, .{ .root = try arena.print("mod:{s}:{s}.zig", .{ name, name }), .deps = .empty });
+        try modules.getPtr("root").?.deps.put(arena, name, name);
+        s.setModules(modules);
+    }
     var files: usize = 0;
     while (next) |path| {
         // Session resolves relative paths within the package. A colon
         // denotes a different module namespace, never a local file.
         const std_path = std.mem.cutPrefix(u8, path, "std:");
         const base = if (std_path != null) lib orelse return error.UnsupportedImport else dir;
-        const relative = std_path orelse path;
+        const relative = std_path orelse if (paths.named(path)) |n| n.relative else path;
         if (std.mem.findScalar(u8, relative, ':') != null) return error.UnsupportedImport;
         if (files == 64) return error.TooManyFiles;
         files += 1;
@@ -218,9 +228,19 @@ fn boundedIncrement(f: ir.Function, site: usize, count: ir.Ref) bool {
     return (yes.value == count and no.value == site) or (no.value == count and yes.value == site);
 }
 
-fn binary(w: *Writer, i: usize, bits: u8, op: anytype) !void {
+fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: reduction.Mode) !void {
     if (op.bits != 0) return error.UnsupportedPaddedArithmetic;
     if (op.pointer_check != .none and !(op.pointer_check == .offset and op.op == .add and bits == 64)) return error.UnsupportedPointerArithmetic;
+    if (mode == .proved and op.op == .add and bits == 64) {
+        const base = f.values[op.lhs].kind;
+        const offset = f.values[op.rhs].kind;
+        // A byte strictly inside a live stack slot cannot wrap its address.
+        // Keep the allocation visible to LLVM's scalar replacement pass.
+        if (base == .alloc and offset == .constant and offset.constant < base.alloc.size) {
+            try w.print("  %field{0d} = getelementptr inbounds i8, ptr %p{1d}, i64 %v{2d}\n  %v{0d} = ptrtoint ptr %field{0d} to i64\n", .{ i, op.lhs, op.rhs });
+            return;
+        }
+    }
     const instruction: []const u8 = switch (op.op) {
         .add_wrap => "add",
         .sub_wrap => "sub",
@@ -282,7 +302,7 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
     var start: usize = 0;
     var site: usize = 0;
     for (f.blocks, 0..) |block, b| {
-        if (block.returns_error) return error.UnsupportedErrorReturn;
+        // Error status already travels in the ordinary .ret operand.
         try w.print("b{d}:\n", .{b});
         for (f.values[start..block.end], start..) |v, i| {
             const bits = @backingInt(v.width);
@@ -367,7 +387,7 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                 .binary => |op| {
                     if ((mode == .flags or mode == .proved) and boundedIncrement(f, i, op.lhs)) {
                         try w.print("  %v{d} = add nuw i{d} %v{d}, 1\n", .{ i, bits, op.lhs });
-                    } else try binary(w, i, bits, op);
+                    } else try binary(w, i, bits, op, f, mode);
                 },
                 .widen, .widen_signed => |ref| try w.print("  %v{d} = {s} i{d} %v{d} to i{d}\n", .{ i, if (v.kind == .widen) "zext" else "sext", @backingInt(f.values[ref].width), ref, bits }),
                 .narrow => |n| {
@@ -404,6 +424,9 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                         try w.print("  store {0s}i{1d} %v{2d}, ptr %addr{3d}, align 1\n  %v{3d} = add i{1d} 0, %v{2d}\n", .{ vol, bits, mem.value, i });
                     } else try w.print("  %v{0d} = load {1s}i{2d}, ptr %addr{0d}, align 1\n", .{ i, vol, bits });
                 },
+                // The closed module cannot observe trace bookkeeping: an
+                // actual .error_trace read still rejects the whole program.
+                .trace_save, .trace_push, .trace_restore => try w.print("  %v{d} = add i64 0, 0\n", .{i}),
                 .syscall => |sc| {
                     const regs = [_][]const u8{ "{rdi}", "{rsi}", "{rdx}", "{r10}", "{r8}", "{r9}" };
                     if (bits != 64 or sc.len == 0 or sc.len > 7 or sc.pair != null) return error.UnsupportedSyscall;
@@ -506,6 +529,18 @@ test "two renamed reductions in one module" {
     var out = Writer.Allocating.init(a);
     try compile(a, "export fn left" ++ leaf ++ "export fn right" ++ leaf, .proved, &out.writer);
     try std.testing.expectEqual(2, std.mem.count(u8, out.written(), "%sum = phi i32"));
+}
+
+test "only constant offsets inside the stack slot avoid checked addition" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const prefix = "export fn address(n:usize) usize {var buf:[16]u8=undefined; return @intFromPtr(&buf)+";
+    inline for (.{ "15", "16" }, 0..) |offset, i| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, prefix ++ offset ++ "+n;}", .proved, &out.writer);
+        try std.testing.expectEqual(1 + i, std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
+    }
 }
 
 test "prove conditional increments independent of the predicate but check every back edge" {
