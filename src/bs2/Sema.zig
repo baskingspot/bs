@@ -2001,6 +2001,7 @@ const Local = union(enum) {
     union_slot: UnionSlot,
     optional_union_slot: UnionSlot,
     union_pointer: UnionValue,
+    error_array: struct { ptr: ir.Ref, len: ir.Ref, codes: *ErrorNames },
     union_array: struct { first: UnionSlot, len: ir.Ref, view: bool = false },
     optional_union_array: struct { first: UnionSlot, len: ir.Ref, stride: u32 },
     optional_records: struct { ptr: ir.Ref, len: ir.Ref, stride: u32, payload: *const Program.Record, local: bool, writer: Inst.Ref = .none },
@@ -49606,6 +49607,16 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
                 for (literal.operands, 0..) |operand, index| try s.storeTag(storage.ptr, @intCast(index * stride), e, operand, depth);
                 return .{ .enum_array = .{ .ty = e, .storage = storage } };
             }
+            if (try s.errorSetType(try p.typeOperand(array.elem_type))) |errors| {
+                const set = closedSet(errors) orelse return error.UnsupportedSignature;
+                const codes = try set.fieldCodes(s.arena);
+                const len = try query.length(array.len, 0);
+                try query.checkInit(node, .{ .array = len }, literal.operands.len);
+                const storage = try s.arrayStorage(.{ .scalar = .{ .integer = error_int } }, len, null);
+                for (literal.operands, 0..) |operand, index|
+                    try s.storeField(storage.ptr, @intCast(index * storage.elem.layout().size), null, .{ .bare_error = codes }, operand, depth);
+                return .{ .error_array = .{ .ptr = storage.ptr, .len = storage.len, .codes = codes } };
+            }
         };
     }
     if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .positional = .{ .owner = i, .items = literal.operands } }, declared, depth);
@@ -74862,6 +74873,7 @@ const ForInput = struct {
         counter: ?ir.Ref,
         sequence: Sequence,
         optional_records: @FieldType(Local, "optional_records"),
+        error_array: @FieldType(Local, "error_array"),
         union_array: UnionSlot,
         union_view: UnionSlot,
         many: Many,
@@ -74973,6 +74985,11 @@ const ForInputs = struct {
                     if (elem.by_ref) return error.TypeMismatch;
                     item.len = a.len;
                     item.value = .{ .optional_records = try s.snapshotOptionalRecords(a) };
+                },
+                .error_array => |array| {
+                    if (elem.by_ref) return error.UnsupportedBody;
+                    item.len = array.len;
+                    item.value = .{ .error_array = array };
                 },
                 .union_array => |array| {
                     item.len = array.len;
@@ -75239,6 +75256,10 @@ const ForInputs = struct {
             if (item.capture == .none) continue;
             const local: Local = switch (item.value) {
                 .optional_records => |a| try s.optionalRecordElement(a, try s.coerce(position, usize_type)),
+                .error_array => |a| blk: {
+                    const ptr = try s.indexPtr(a.ptr, try s.coerce(position, usize_type), 2);
+                    break :blk .{ .captured_error = try s.loadFieldError(ptr, 0, a.codes) };
+                },
                 .union_array => |first| blk: {
                     var slot = first;
                     slot.ptr = try s.indexPtr(first.ptr, try s.coerce(position, usize_type), first.storage.layout.size);

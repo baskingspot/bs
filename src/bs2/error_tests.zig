@@ -9,6 +9,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "zipped error array captures compare by name across distinct sets" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ Red, Blue, Green };
+        \\fn find(e: error{Green, Red, Other}) u8 {
+        \\    for ([_]E{error.Green, error.Red}, [_]u8{40, 2}) |candidate, n| {
+        \\        if (candidate == e) return n;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    if (find(error.Red) != 2 or find(error.Other) != 0) return 1;
+        \\    return find(error.Green) + 2;
+        \\}
+    , "start", 42);
+}
+
 test "a fallible union factory method returns its specialized Self" {
     var s = Session.init(gpa);
     defer s.deinit();
