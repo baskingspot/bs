@@ -13387,3 +13387,380 @@ test "an inline switch converts between tagged and untagged unions" {
         \\}
     , "start", 42);
 }
+
+test "a switch arm unwraps, compares or tries before its value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = struct { d: union(enum) { ip: u32, any: u32 }, v: bool };
+        \\fn res(n: u32) error{M}!?T { if (n == 0) return null; if (n == 99) return error.M; return .{ .d = .{ .ip = n }, .v = false }; }
+        \\fn go(a: ?u32, b: ?u32) error{M}!?T {
+        \\    const te = a orelse {
+        \\        const at = b orelse return null;
+        \\        if (at == 6) return null;
+        \\        return .{ .d = .{ .any = at }, .v = true };
+        \\    };
+        \\    const pt = try res(te) orelse return null;
+        \\    return pt;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 6;
+        \\    _ = &n;
+        \\    if ((go(null, n) catch return 1) != null) return 2;
+        \\    const x = (go(null, n + 1) catch return 1).?;
+        \\    const y = (go(n + 29, n + 1) catch return 1).?;
+        \\    return @intCast(x.d.any + y.d.ip);
+        \\}
+    , "start", 42);
+}
+
+test "a labeled block's inner switch supplies its value or returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn go(a: ?u32, b: ?u32) ?u32 {
+        \\    const r = blk: {
+        \\        const te = a orelse {
+        \\            const at = b orelse return null;
+        \\            break :blk at;
+        \\        };
+        \\        break :blk te + 1;
+        \\    };
+        \\    return r + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 6;
+        \\    _ = &n;
+        \\    if (go(null, null) != null) return 3;
+        \\    return @intCast(go(null, n + 13).? + go(n + 14, n + 1).?);
+        \\}
+    , "start", 42);
+}
+
+test "a loop switch ends in an unreachable default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = enum { a, b, c };
+        \\fn f(items: []const T, vals: []const u32) ?u32 {
+        \\    var i: u32 = 0;
+        \\    while (i < items.len) {
+        \\        defer i += 1;
+        \\        switch (items[i]) {
+        \\            .a => {
+        \\                const v = vals[i];
+        \\                if (i == 0 and vals.len > 5) continue; if (v == 0) continue;
+        \\                return v;
+        \\            },
+        \\            .b => {
+        \\                const n = i;
+        \\
+        \\                return n + 100;
+        \\            },
+        \\            else => unreachable,
+        \\        }
+        \\    }
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    const q: [3]u32 = .{ 0, 3, 9 };
+        \\    const t: [3]T = .{ .a, .a, .b };
+        \\    if ((f(&t, &q) orelse 0) != 3) return 1;
+        \\    if ((f(t[2..], &q) orelse 0) != 100) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a labeled switch by reference continues through its operand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Opt = enum(u32) { none = 0xffff_ffff, _,
+        \\    fn unwrap(o: Opt) ?u32 { return if (o == .none) null else @backingInt(o); }
+        \\};
+        \\const It = union(enum) {
+        \\    array: [3]Opt,
+        \\    one: struct { n: u32, k: u32 },
+        \\    fn initArray(a: Opt, b: Opt) It { return .{ .array = .{ a, b, .none } }; }
+        \\    fn next(it: *It) ?u32 {
+        \\        sw: switch (it.*) {
+        \\            .array => |*array| {
+        \\                const result = array[0].unwrap() orelse return null;
+        \\                @memmove(array[0 .. array.len - 1], array[1..]);
+        \\                array[array.len - 1] = .none;
+        \\                return result;
+        \\            },
+        \\            .one => |*o| {
+        \\                if (o.k > 0) {
+        \\                    o.k -= 1;
+        \\                    return o.n;
+        \\                }
+        \\                it.* = .initArray(@fromBackingInt(o.n + 1), @fromBackingInt(o.n + 2));
+        \\                continue :sw it.*;
+        \\            },
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var it: It = .{ .one = .{ .n = 5, .k = 2 } };
+        \\    var s: u32 = 0;
+        \\    var n: u8 = 0;
+        \\    while (it.next()) |v| : (n += 1) s = s * 10 + v;
+        \\    if (n != 4 or s != 5567) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a destructured switch arm holds a conditional tuple" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn pre(s: []const u8) bool { return s.len != 0 and s[0] == '@'; }
+        \\noinline fn f(k: enum { str, id, other }, raw: []const u8) usize {
+        \\    const strategy: enum { raw, smart }, const name = switch (k) {
+        \\        .str => .{ .raw, raw[1 .. raw.len - 1] },
+        \\        .id => if (pre(raw)) .{ .raw, raw[2 .. raw.len - 1] } else .{ .smart, raw },
+        \\        else => unreachable,
+        \\    };
+        \\    switch (strategy) { .raw => return name.len, .smart => return name.len + 100 }
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(.str, "\"abc\"") != 3) return 1;
+        \\    if (f(.id, "@\"abcd\"") != 4) return 2;
+        \\    if (f(.id, "abcde") != 105) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a captured loop switch can run statements before continuing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ev = union(enum) { open: u32, close: u32 };
+        \\const St = struct { items: []u32 };
+        \\fn next(i: *usize, evs: []const Ev) error{Bad}!?Ev { if (i.* == evs.len) return null; if (i.* > 9) return error.Bad; i.* += 1; return evs[i.* - 1]; }
+        \\fn go(evs: []const Ev, st: *St, buf: []u32) !u32 {
+        \\    var i: usize = 0;
+        \\    var sum: u32 = 0;
+        \\    while (try next(&i, evs)) |event| {
+        \\        const node = switch (event) {
+        \\            .open => |node| node,
+        \\            .close => {
+        \\                st.items.len -= 1;
+        \\                continue;
+        \\            },
+        \\        };
+        \\        st.items = buf[0 .. st.items.len + 1];
+        \\        st.items[st.items.len - 1] = node;
+        \\        sum += node * @as(u32, @intCast(st.items.len));
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [4]u32 = undefined;
+        \\    var st: St = .{ .items = buf[0..0] };
+        \\    const n = go(&.{ .{ .open = 10 }, .{ .open = 5 }, .{ .close = 5 }, .{ .open = 11 }, .{ .close = 0 }, .{ .close = 1 } }, &st, &buf) catch return 1;
+        \\    if (st.items.len != 0) return 2;
+        \\    return @intCast(n);
+        \\}
+    , "start", 42);
+}
+
+test "switch arms can run statements before leaving a loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const K = enum { a, b, c };
+        \\fn go(ks: []const K, seen: *u32) u32 {
+        \\    var sum: u32 = 0;
+        \\    for (ks) |k| {
+        \\        const n: u32 = switch (k) {
+        \\            .a => 10,
+        \\            .b => {
+        \\                seen.* += 1;
+        \\                continue;
+        \\            },
+        \\            .c => {
+        \\                seen.* += 5;
+        \\                break;
+        \\            },
+        \\        };
+        \\        sum += n;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+        \\    var seen: u32 = 0;
+        \\    const n = go(&.{ .a, .b, .a, .b, .a, .c, .a }, &seen);
+        \\    return @intCast(n + seen + 5);
+        \\}
+    , "start", 42);
+}
+
+test "a const record comes from a switch that can continue" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const K = enum { v, t, f, c, o };
+        \\const S = struct { n: u32, d: ?[]const u8 = null, k: enum { x, y }, loc: struct { a: usize, b: usize } };
+        \\fn mark(x: u32) ?u32 { return if (x == 0) null else x; }
+        \\fn go(ks: []const K, xs: []const u32, skipped: *u32) u32 {
+        \\    var sum: u32 = 0;
+        \\    for (ks, xs) |k, x| {
+        \\        const s: S = switch (k) {
+        \\            .v => blk: {
+        \\                if (x == 9) continue;
+        \\                const n = x + 1;
+        \\                break :blk .{ .n = n, .d = null, .k = .x, .loc = .{ .a = x, .b = 1 } };
+        \\            },
+        \\            .t => blk: {
+        \\                const n = mark(x) orelse continue;
+        \\                break :blk .{ .n = n, .k = .y, .loc = .{ .a = 0, .b = n } };
+        \\            },
+        \\            .f => .{ .n = x, .d = "abc", .k = .y, .loc = .{ .a = 2, .b = 2 } },
+        \\            .c => {
+        \\                skipped.* += x;
+        \\                continue;
+        \\            },
+        \\            else => continue,
+        \\        };
+        \\        sum += s.n + @as(u32, @intCast(s.loc.a + s.loc.b)) + (if (s.d) |d| @as(u32, @intCast(d.len)) else 0) + @backingInt(s.k);
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+        \\    var skipped: u32 = 0;
+        \\    const n = go(&.{ .v, .v, .t, .t, .f, .c, .o }, &.{ 9, 2, 0, 3, 5, 6, 100 }, &skipped);
+        \\    if (skipped != 6) return 1;
+        \\    if (n != 6 + 7 + 13) return 2;
+        \\    return @intCast(n + 16);
+        \\}
+    , "start", 42);
+}
+
+test "a record initializer dispatches a union parameter and a local union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum(u8) { s, int, ptr, arr };
+        \\const Item = struct { tag: Tag, data: u32 };
+        \\const PtrT = struct { e: u32, f: struct { c: bool = false, n: u8 = 1 } = .{} };
+        \\const Key = union(enum) { s: Tag, int: struct { neg: bool, bits: u16 }, ptr: PtrT, arr: struct { len: u64, child: u32 } };
+        \\const Pool = struct { extra: [8]u32 = undefined, n: u32 = 0, last: Item = undefined,
+        \\    fn add(p: *Pool, v: u32) error{Oom}!u32 { if (p.n == 8) return error.Oom; p.extra[p.n] = v; p.n += 1; return p.n - 1; }
+        \\    fn get(p: *Pool, key: Key) error{Oom}!u32 {
+        \\        const item: Item = switch (key) {
+        \\            .s => |t| .{ .tag = .s, .data = @backingInt(t) },
+        \\            .int => |i| switch (i.neg) {
+        \\                true => .{ .tag = .int, .data = i.bits },
+        \\                false => .{ .tag = .int, .data = @as(u32, i.bits) + 1 },
+        \\            },
+        \\            .ptr => |x| .{ .tag = .ptr, .data = try p.add(x.e + x.f.n) },
+        \\            .arr => |x| .{ .tag = .arr, .data = try p.add(@intCast(x.len)) },
+        \\        };
+        \\        p.last = item;
+        \\        return item.data + @backingInt(item.tag);
+        \\    }
+        \\};
+        \\fn all(p: *Pool) !u32 {
+        \\    var sum: u32 = 0;
+        \\    sum += try p.get(.{ .s = .arr });
+        \\    sum += try p.get(.{ .int = .{ .neg = true, .bits = 8 } });
+        \\    sum += try p.get(.{ .ptr = .{ .e = 4 } });
+        \\    sum += try p.get(.{ .arr = .{ .len = 9, .child = 1 } });
+        \\    return sum + p.extra[0] + p.extra[1];
+        \\}
+        \\export fn start() u8 {
+        \\    var p: Pool = .{};
+        \\    const n = all(&p) catch return 1;
+        \\    var k: Key = .{ .int = .{ .neg = false, .bits = 5 } };
+        \\    _ = &k;
+        \\    const m = p.get(k) catch return 2;
+        \\    if (m != 7 or p.last.tag != .int) return 3;
+        \\    return @intCast(n + m + 3);
+        \\}
+    , "start", 42);
+}
+
+test "a record initializer dispatches a factory result union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u32, b: []const u8, c };
+        \\const R = struct { n: u32, s: []const u8 };
+        \\fn mk(i: u32) U { return if (i == 0) .c else if (i < 5) .{ .a = i } else .{ .b = "abc" }; }
+        \\fn f(i: u32) u32 {
+        \\    const u: U = mk(i);
+        \\    const r: R = switch (u) { .a => |x| .{ .n = x, .s = "q" }, .b => |y| .{ .n = 9, .s = y }, .c => return 100 };
+        \\    return r.n * 2 + @as(u32, @intCast(r.s.len));
+        \\}
+        \\fn g(i: u32) u32 {
+        \\    const H = union(enum) { a: u32, c: struct { x: u32, y: u32 } };
+        \\    const u: H = if (i == 1) .{ .a = i } else .{ .c = .{ .x = i, .y = 2 } };
+        \\    const r: R = switch (u) { .a => |x| .{ .n = x, .s = "q" }, .c => |c| .{ .n = c.x, .s = "zz" } };
+        \\    return r.n + @as(u32, @intCast(r.s.len));
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(0) != 100 or f(3) != 7 or f(7) != 21 or g(1) != 2 or g(4) != 6) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a destructured if gives a local union and index or two nulls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const D = union(enum) { a: struct { i: u32, c: u32 }, o: struct { i: u32, c: u32 }, l: u32 };
+        \\fn go(tok: ?u32, err: bool, out: *D) u32 {
+        \\    const decl, const name = if (tok) |t| blk: {
+        \\        const n = t + @intFromBool(t == 5);
+        \\        const d: D = if (err) .{ .a = .{ .i = n, .c = 1 } } else .{ .o = .{ .i = n, .c = 2 } };
+        \\        break :blk .{ d, n };
+        \\    } else .{ null, null };
+        \\    if (decl) |d| {
+        \\        out.* = d;
+        \\        return name.? + 1;
+        \\    }
+        \\    return if (name == null) 0 else 99;
+        \\}
+        \\export fn start() u8 {
+        \\    var d: D = .{ .l = 3 };
+        \\    if (go(null, true, &d) != 0 or d.l != 3) return 1;
+        \\    if (go(5, true, &d) != 7 or d.a.i != 6 or d.a.c != 1) return 2;
+        \\    if (go(8, false, &d) != 9 or d.o.i != 8 or d.o.c != 2) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "destructured nulls pair with a record, a word and a flag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { a: u32, s: []const u8 };
+        \\const E = enum { x, y };
+        \\fn go(tok: ?u32, hits: *u32) u32 {
+        \\    var seen: u32 = 0;
+        \\    const r, const wide, const p = if (tok) |t| blk: {
+        \\        seen += t;
+        \\        hits.* += 1;
+        \\        const r: R = .{ .a = t, .s = if (t > 4) "abc" else "z" };
+        \\        const w: u64 = @as(u64, t) << 33;
+        \\        break :blk .{ r, w, t > 4 };
+        \\    } else .{ null, null, null };
+        \\    if (r) |v| return v.a + @as(u32, @intCast(v.s.len)) + @as(u32, @intCast(wide.? >> 33)) + @intFromBool(p.?) + seen;
+        \\    if (wide != null or p != null or seen != 0) return 99;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var hits: u32 = 0;
+        \\    const n = go(null, &hits) + go(3, &hits) + go(8, &hits);
+        \\    if (hits != 2) return 1;
+        \\    return @intCast(n + 42 - 10 - 28);
+        \\}
+    , "start", 42);
+}

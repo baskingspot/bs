@@ -1755,6 +1755,18 @@ fn capturedPointerField(p: *const Program, owner: Inst.Index, f: aggregate.Field
     return .{ .record_pointer = .{ .target = null, .local_child = child, .writable = ptr.flags.is_mutable, .is_volatile = ptr.flags.is_volatile } };
 }
 
+/// The type call behind a `*F(T)` field.
+fn calledPointee(p: *const Program, f: aggregate.Field) ?Inst.Ref {
+    const i = f.ty.toIndex() orelse return null;
+    if (f.default_body != null or f.fixed or p.tag(i) != .ptr_type or f.type_body.len < 3 or f.type_body[f.type_body.len - 2] != i) return null;
+    const ptr = p.data(i).ptr_type;
+    if (ptr.size != .one or ptr.flags.is_volatile or ptr.flags.is_allowzero) return null;
+    const child = pointer.plainChild(&p.zir, ptr) catch return null;
+    const call = f.type_body[f.type_body.len - 3];
+    if (child != call.toRef() or (p.tag(call) != .call and p.tag(call) != .field_call)) return null;
+    return child;
+}
+
 pub fn undefinedDefault(p: *const Program, body: []const Inst.Index) !bool {
     return body.len == 1 and try p.result(body) == .undef;
 }
@@ -2052,7 +2064,20 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         } else if (@TypeOf(resolver) != @TypeOf(null) and (value == .main_struct_inst or context != null or query_fields) and f.ty.toIndex() != null and
             (p.tag(f.ty.toIndex().?) == .field_call or (query_fields and p.tag(f.ty.toIndex().?) == .call)))
             try resolver.factoryField(arena, value, f)
-        else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
+        else if (@TypeOf(resolver) != @TypeOf(null) and query_fields and p.calledPointee(f) != null) blk: {
+            const body = try arena.dupe(Inst.Index, f.type_body[0 .. f.type_body.len - 1]);
+            body[body.len - 1] = f.type_body[f.type_body.len - 1];
+            var pointee = f;
+            pointee.type_body = body;
+            pointee.ty = p.calledPointee(f).?;
+            const target = try resolver.factoryField(arena, value, pointee);
+            if (target != .record) return error.UnsupportedSignature;
+            break :blk .{ .record_pointer = .{
+                .target = null,
+                .captured = target.record,
+                .writable = p.data(f.ty.toIndex().?).ptr_type.flags.is_mutable,
+            } };
+        } else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
             if (context) |c| if (f.type_body.len == 3 and f.type_body[1] == f.ty.toIndex().?) {
                 const selector = p.zir.extraData(Inst.Field, p.data(f.type_body[1]).pl_node.payload_index).data;
                 if (selector.lhs == f.type_body[0].toRef() and try c.isSelf(p, selector.lhs))
@@ -2336,6 +2361,7 @@ pub const Payload = union(enum) {
     boolean,
     integer: Int,
     optional_integer: Int,
+    optional_void,
     float: ir.Width,
 
     pub fn fromScalar(ty: Scalar) !Payload {
@@ -2360,6 +2386,7 @@ pub const Payload = union(enum) {
             .boolean => .boolean,
             .integer => |int| .{ .integer = int },
             .optional_integer => |int| .{ .optional = .{ .integer = int } },
+            .optional_void => .{ .optional = .void_value },
             .float => |width| .{ .float = width },
         };
     }
@@ -3471,6 +3498,9 @@ pub const Element = union(enum) {
         if (a == .const_indirect and b == .const_indirect) return a.const_indirect.depth == b.const_indirect.depth and a.const_indirect.writable == b.const_indirect.writable and a.const_indirect.record.same(b.const_indirect.record);
         if (a == .callback and b == .callback) return a.callback.eql(b.callback);
         if (a == .prototype and b == .prototype) return std.mem.eql(u8, a.prototype.symbol, b.prototype.symbol);
+        // Each lowering can build its own view of one enum declaration.
+        if (a == .enumeration and b == .enumeration) return a.enumeration.sameType(b.enumeration);
+        if (a == .enum_row and b == .enum_row) return a.enum_row.len == b.enum_row.len and a.enum_row.elem.sameType(b.enum_row.elem);
         if (a == .record and b == .record) return a.record.same(b.record);
         if (a == .packed_record and b == .packed_record) {
             const x = a.packed_record;
@@ -5765,6 +5795,7 @@ pub const TypeValue = union(enum) {
         tagged: ?*const Record.Tagged = null,
     },
     tuple_optional_record: *const Record,
+    tuple_record_slice: RecordSlice,
     tuple_pointer: struct { file: []const u8, inst: Inst.Index, mutable: bool, alignment: ?std.mem.Alignment, specialization: ?*const Argument.RecordType = null },
     optional_comptime_int,
     // Reflection can inspect an optional without a runtime payload layout.
@@ -5787,6 +5818,19 @@ pub const TypeValue = union(enum) {
     record_array: struct { file: []const u8, inst: Inst.Index, len: u32, record: ?*const Record = null },
     array_pointer: ArrayInfo,
     packed_pointer: PackedPointer,
+
+    pub const RecordSlice = struct {
+        record: *const Record,
+        mutable: bool,
+
+        pub fn slice(r: RecordSlice) Result.Slice {
+            return .{ .elem = .{ .record = r.record }, .passing = .forSlice(!r.mutable, false) };
+        }
+
+        pub fn sameType(a: RecordSlice, b: RecordSlice) bool {
+            return a.mutable == b.mutable and a.record.sameType(b.record);
+        }
+    };
 
     pub const PackedPointer = struct {
         child: @FieldType(Element, "packed_record"),
@@ -5890,7 +5934,7 @@ pub const TypeValue = union(enum) {
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
             .const_slice_table, .optional_slice, .many_address => return error.UnsupportedSignature,
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_record_slice, .tuple_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -5953,7 +5997,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_record_slice, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
         };
     }
 };
@@ -6052,6 +6096,7 @@ pub const TupleField = struct {
         if (a.ty == .tuple_callback) return b.ty == .tuple_callback and a.ty.tuple_callback.sig.eql(b.ty.tuple_callback.sig);
         if (a.ty == .tuple_prototype) return b.ty == .tuple_prototype and std.mem.eql(u8, a.ty.tuple_prototype.symbol, b.ty.tuple_prototype.symbol);
         if (a.ty == .tuple_optional_record) return b.ty == .tuple_optional_record and a.ty.tuple_optional_record.sameType(b.ty.tuple_optional_record);
+        if (a.ty == .tuple_record_slice) return b.ty == .tuple_record_slice and a.ty.tuple_record_slice.sameType(b.ty.tuple_record_slice);
         if (a.ty == .tuple_error_set) return b.ty == .tuple_error_set and a.ty.tuple_error_set.sameNames(b.ty.tuple_error_set);
         if (a.ty.nestedTuple()) |record| return record.sameType(b.ty.nestedTuple() orelse return false);
         return std.meta.eql(a.ty, b.ty);
@@ -6077,7 +6122,7 @@ pub const TupleField = struct {
         if (field.ty.nestedTuple()) |record| return record.layout;
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout orelse error.EmptyUnion;
         if (field.ty == .tuple_optional_record) return field.ty.tuple_optional_record.layout.withPresence(true);
-        if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
+        if (field.ty == .tuple_record_slice or (field.ty == .pointer and field.ty.pointer.size == .slice)) return .{ .size = 16, .alignment = 8 };
         if (field.ty == .pointer or field.ty == .single_pointer or field.ty == .array_pointer or field.ty == .tuple_pointer or field.ty == .tuple_callback or field.ty == .tuple_prototype) return .{ .size = 8, .alignment = 8 };
         return (try field.ty.scalar()).layout();
     }
@@ -7604,6 +7649,7 @@ pub const Factory = struct {
 
     pub fn capturedElement(arg: Argument) !Element {
         return switch (arg) {
+            .inline_callback_type => |cb| .{ .callback = cb.sig },
             .inline_enum => |e| .{ .enumeration = e },
             .record_type => |r| .{ .record = r.record },
             .record_pointer_type => |ptr| if ((ptr.passing == .slice or ptr.passing == .mutable_slice) and !ptr.slice_rows) .{ .slice = .{
@@ -7664,7 +7710,7 @@ pub const Factory = struct {
         }
         if (ptr.passing == .writable or ptr.passing == .read_only) {
             if (arg == .record_type) return .{ .single = .init(.{ .record = arg.record_type.record }, ptr.passing) };
-            if (arg == .inline_enum) return .{ .single = .init(.{ .enumeration = arg.inline_enum }, ptr.passing) };
+            if (arg == .inline_enum or arg == .inline_callback_type) return .{ .single = .init(try capturedElement(arg), ptr.passing) };
             if (arg == .record_pointer_type and ptr.passing == .writable) return .{ .descriptor_ptr = (try capturedElement(arg)).slice };
             if (arg == .inline_union) {
                 const u = arg.inline_union;
@@ -7681,7 +7727,7 @@ pub const Factory = struct {
         }
         if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
             if (arg == .explicit_error_record) return .{ .slice = .{ .elem = .{ .error_record = arg.explicit_error_record.elem }, .passing = ptr.passing } };
-            if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum)
+            if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum or arg == .inline_callback_type)
                 return .{ .slice = .{ .elem = try capturedElement(arg), .passing = ptr.passing } };
             if (arg == .inline_union or (arg == .inline_struct and arg.inline_struct == .declared)) {
                 // Only the slice descriptor has storage here. Keep its nominal
@@ -7872,6 +7918,10 @@ pub const Factory = struct {
                 if (@TypeOf(resolver) != @TypeOf(null) and arg == .frozen_union and field.ty == body[0].toRef() and field.default_body == null)
                     return resolver.reifiedUnionField(arg.frozen_union);
                 if (arg == .type_arg and field.ty == body[0].toRef() and arg.type_arg == .array) return arg.type_arg.array.asField();
+                if (arg == .record_pointer_type and field.ty == body[0].toRef() and field.default_body == null) {
+                    const slice = (try capturedElement(arg)).slice;
+                    return .{ .slice = .{ .elem = slice.element(), .writable = slice.writable, .alignment = slice.alignment, .optional = slice.optional } };
+                }
                 if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
                     if (arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
                     if (arg.type_arg == .const_slice_table) return .{ .slice = .{
@@ -8090,6 +8140,11 @@ pub const Factory = struct {
             if (child.is(.void_type)) return .{ .optional = .void_value };
             if (child.is(.noreturn_type)) return .{ .optional = .never };
             if (child.is(.bool_type)) return .{ .optional = .boolean };
+            if (child == .optional and child.optional == .void_value) return .{ .optional = .optional_void };
+            if (child == .optional and child.optional == .integer) {
+                _ = try optionalScalarElement(child.optional);
+                return .{ .optional = .{ .optional_integer = child.optional.integer } };
+            }
             if (child == .optional_many and child.optional_many.size == .slice and !child.optional_many.attrs.allow_zero) {
                 // The inner optional uses a null pointer, so the outer one needs a tag.
                 const payload: Layout = .{ .size = 16, .alignment = 8 };
@@ -8958,6 +9013,10 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
                 arg.* = ty;
                 continue;
             }
+            if (expr.len == 2 and ref == expr[0].toRef()) if (try p.optionalPayload(ref)) |payload| {
+                arg.* = .{ .type_arg = .{ .optional = payload } };
+                continue;
+            };
             if (expr.len == 1 or (expr.len == 2 and ref == expr[0].toRef())) if (try pointer.decode(&p.zir, ref)) |ptr| {
                 if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
                 arg.* = .{ .type_arg = .{ .pointer = try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null) } };
@@ -10533,6 +10592,10 @@ pub const Signature = struct {
             if (param.ty.slice.parameter) |i| {
                 const ty = sig.instance[i];
                 if (@TypeOf(resolver) != @TypeOf(null) and param.ty.slice.sentinel == null) {
+                    if (ty == .inline_callback_type) {
+                        sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                        return sig.prototypeElement(index, resolver.sema.symbols, .{ .callback = ty.inline_callback_type.sig });
+                    }
                     if (ty == .inline_local) {
                         sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                         return sig.sliceElement(index, p, try resolver.inlineSliceElement(i));
@@ -11504,7 +11567,7 @@ pub const Signature = struct {
             return;
         }
         if (spec.optional_payload and spec.result == .parameter) return error.UnsupportedSignature;
-        if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(spec.result, sig.instance)) |e| {
+        if (@TypeOf(resolver) != @TypeOf(null)) if (if (spec.result == .enum_decl) try resolver.anonymousEnumType(spec.result.enum_decl) else try resolver.enumOf(spec.result, sig.instance)) |e| {
             if (spec.optional_payload) return error.UnsupportedSignature;
             if (spec.wrapper == .fallible and e.tag.isWordPair()) return error.UnsupportedSignature;
             const payload = try resolver.enumResult(e, spec.wrapper == .optional);
@@ -13565,6 +13628,11 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     if ((named or qualified) and @TypeOf(resolver) != @TypeOf(null)) {
                         const elem = try resolver.nestedSelfPointer(ptr.elem) orelse try resolver.pointerIdentity(ptr.elem);
                         if (elem == .incomplete or elem == .enumeration) return .{ .single = .init(elem, ptr.passing) };
+                        if (elem == .enum_row) {
+                            var array: Result.Single = .init(.{ .enumeration = elem.enum_row.elem }, ptr.passing);
+                            array.array_len = elem.enum_row.len;
+                            return .{ .single = array };
+                        }
                     }
                     const child = try p.optionalChild(ptr.elem, resolver);
                     if (child.isOpaque()) return .{ .single = .init(child, ptr.passing) };

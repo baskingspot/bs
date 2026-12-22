@@ -4913,3 +4913,60 @@ test "a nested packed field resolves sibling aliases and runs its layout check" 
     try tests.checkSource(&s, "const expected = 1;" ++ source, "start", 42);
     try testing.expectError(error.ComptimeError, s.begin("const expected = 2;" ++ source, "start"));
 }
+
+test "a method declares a packed struct naming sibling types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const F = struct {
+        \\    pub const Fp = enum(u8) { none = 255, _ };
+        \\    pub const Ix = enum(u32) { _ };
+        \\    pub const Tr = struct {
+        \\        f: Fp,
+        \\        i: Ix,
+        \\        fn init(h: u64, len: u32) Tr {
+        \\            const split: packed struct {
+        \\                f: Fp,
+        \\                pad: u24,
+        \\                i: u32,
+        \\            } = @bitCast(h);
+        \\            const i: Ix = @fromBackingInt(split.i % len);
+        \\            const f: Fp = if (split.f == .none) @fromBackingInt(1) else split.f;
+        \\            const t: Tr = .{ .f = f, .i = i };
+        \\            return t;
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const a: F.Tr = .init(0x0000_0009_0000_00ff, 7);
+        \\    const b: F.Tr = .init(0x0000_0009_0000_0028, 7);
+        \\    if (@backingInt(a.f) != 1 or @backingInt(a.i) != 2) return 1;
+        \\    return @intCast(@backingInt(b.f) + @backingInt(b.i));
+        \\}
+    , "start", 42);
+}
+
+test "packed union fields keep one identity across declarations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum(u4) { a, b, c };
+        \\const Idx = enum(u32) { root, _ };
+        \\const Scope = struct {
+        \\    const Data = packed union(u32) { ast_node: Idx, tok: u32 };
+        \\    data: packed struct(u64) { tag: Tag, x: bool, y: bool, _: u26 = undefined, data: Data },
+        \\    loc: u32,
+        \\};
+        \\fn begin(out: *Scope, tag: Tag, data: Scope.Data, loc: u32) void {
+        \\    out.* = .{ .data = .{ .tag = tag, .x = true, .y = false, .data = data }, .loc = loc };
+        \\}
+        \\fn go(out: *Scope, n: Idx) void { begin(out, .c, .{ .ast_node = n }, 7); }
+        \\export fn start() u8 {
+        \\    var s: Scope = undefined;
+        \\    go(&s, @fromBackingInt(9));
+        \\    if (s.data.tag != .c or !s.data.x or s.data.y or @backingInt(s.data.data.ast_node) != 9) return 1;
+        \\    begin(&s, .b, .{ .tok = 30 }, 5);
+        \\    return @intCast(s.data.data.tok + s.loc + 7);
+        \\}
+    , "start", 42);
+}

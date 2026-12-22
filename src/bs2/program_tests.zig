@@ -539,6 +539,19 @@ test "generated slice growth updates the descriptor beside a copied record array
     try regression(.grow, 31);
 }
 
+test "generated union arguments distinguish declared constants from tags" {
+    try regression(.member, 1);
+    try regression(.member, 19);
+    try regression(.member, 30);
+    try regression(.member, 31);
+}
+
+test "generated loop errors unwind only the taken path of a slice block" {
+    try regression(.rollback, 5);
+    try regression(.rollback, 6);
+    try regression(.rollback, 15);
+}
+
 test "a pointer to an explicit union literal keeps its nominal type" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const A = union(enum) { x: u8, y: u8 };

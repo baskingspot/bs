@@ -216,6 +216,7 @@ pub fn build(b: *std.Build) void {
     bs2.import_table.get("expression_site").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
     bs2.import_table.get("expression_site").?.addImport("iteration", bs2.import_table.get("iteration").?);
     bs2.import_table.get("iteration").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
+    bs2.import_table.get("iteration").?.addImport("cleanups", bs2.import_table.get("cleanups").?);
     bs2.import_table.get("local_namespace").?.addImport("iteration", bs2.import_table.get("iteration").?);
     const comptime_budget = domains.add("compiler/comptime_budget");
     bs2.addImport("comptime_budget", comptime_budget);
@@ -284,8 +285,8 @@ pub fn build(b: *std.Build) void {
         const deps = component.import_table;
         for (deps.keys(), deps.values()) |name, dep| components.addImport(name, dep);
     }
-    // Both names and aggregate are dependencies of the
-    // syntax group, so their own tests need a different root module.
+    // Syntax imports names, aggregate and cleanups as dependencies.
+    // Run their own tests under another root to avoid duplicate modules.
     domains.group("declaration_tests").addImport(frontend.name, frontend.module);
     const syntax = domains.group("syntax_tests");
     syntax.addImport("aggregate", bs2.import_table.get("aggregate").?);

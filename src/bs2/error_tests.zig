@@ -19944,3 +19944,31 @@ test "generic decoder selects storage from each field type" {
         \\}
     , "start", 42);
 }
+
+test "a guarded break crosses a deferred statement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var lock: u32 = 0;
+        \\fn go(x: u32) ?u32 {
+        \\    const q: u32 = lbl: {
+        \\        lock += 1;
+        \\        defer lock -= 1;
+        \\        if (x > 0) {
+        \\            if (x > 1) { lock += 0; break :lbl x + 40; } else { if (x == 7) return null; }
+        \\        }
+        \\        lock += 0;
+        \\        break :lbl 9 + lock;
+        \\    };
+        \\    return q;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u32 = 0;
+        \\    _ = &x;
+        \\    if (go(x).? != 10 or lock != 0) return 1;
+        \\    if (go(x + 1).? != 10 or lock != 0) return 2;
+        \\    if (go(x + 2).? != 42 or lock != 0) return 3;
+        \\    return @intCast(go(x + 2).? + lock);
+        \\}
+    , "start", 42);
+}

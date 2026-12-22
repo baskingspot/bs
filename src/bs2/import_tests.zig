@@ -4569,3 +4569,75 @@ test "a container factory's enum outlives the declaration that resolves it" {
         },
     }, "start", 42);
 }
+
+test "a type factory reads an imported file after runtime effects" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn wanted(name: []const u8) bool { return name[0] == 'p'; }
+        \\fn MessageType(comptime T: type) type {
+        \\    var methods: []const [:0]const u8 = &.{};
+        \\    for (@typeInfo(T).@"struct".decl_names) |n| {
+        \\        if (wanted(n)) methods = methods ++ [1][:0]const u8{n};
+        \\    }
+        \\    const field_names: []const []const u8 = methods ++ .{"other"};
+        \\    var field_types: [methods.len + 1]type = undefined;
+        \\    for (field_types[0 .. field_types.len - 1]) |*ty| ty.* = u32;
+        \\    field_types[methods.len] = u32;
+        \\    const Tag = @Enum(u8, .exhaustive, field_names, &.{ 0, 1, 2 });
+        \\    const U = @Union(.auto, Tag, field_names, &field_types, &@splat(.{}));
+        \\    return Holder(U);
+        \\}
+        \\fn Holder(comptime P: type) type {
+        \\    return struct {
+        \\        params: P,
+        \\        fn pong(n: u32) error{Bad}!@This() { if (n == 7) return error.Bad; return .{ .params = .{ .pong = n } }; }
+        \\        fn value(self: @This()) u32 { return switch (self.params) { .pong => |n| n + 2, else => 0 }; }
+        \\    };
+        \\}
+        \\const M = MessageType(@import("h.zig"));
+        \\fn touch(p: *u32) void { p.* += 30; }
+        \\export fn start() u32 {
+        \\    var word: u32 = 10;
+        \\    touch(&word);
+        \\    const m = M.pong(word) catch return 1;
+        \\    return m.value();
+        \\}
+        },
+        .{ .path = "h.zig", .bytes =
+        \\pub fn ping() u32 { return 1; }
+        \\pub fn pong() u32 { return 2; }
+        },
+    }, "start", 42);
+}
+
+test "reflection visits an optional field built by an imported type factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const m = @import("m2.zig");
+        \\const Uri = []const u8;
+        \\const Edit = struct { n: u32, text: []const u8 };
+        \\const W = struct { changes: ?m.Map(Uri, []const Edit) = null };
+        \\fn count(comptime T: type, v: T) u32 { var n: u32 = 0; inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, F| { if (@typeInfo(F) != .optional) return 0; if (@field(v, name)) |c| n += c.sum(); } return n; }
+        \\export fn start() u32 {
+        \\    const e = [_][]const Edit{ &.{ .{ .n = 1, .text = "a" } }, &.{} };
+        \\    const w: W = .{ .changes = .{ .items = .{ .rows = &e } } };
+        \\    return count(W, w) + 40 + count(W, .{});
+        \\}
+        },
+        .{ .path = "m2.zig", .bytes =
+        \\const l = @import("l.zig");
+        \\pub fn Map(comptime Key: type, comptime Value: type) type {
+        \\    if (Key != []const u8) @compileError("no");
+        \\    return l.inner.List(Value);
+        \\}
+        },
+        .{ .path = "l.zig", .bytes =
+        \\pub const inner = struct { pub fn List(comptime T: type) type { return struct { items: Map(T) = .empty, pub fn sum(self: @This()) u32 { return @intCast(self.items.rows.len); } }; } };
+        \\fn Map(comptime T: type) type { return struct { rows: []const T, pub const empty: @This() = .{ .rows = &.{} }; }; }
+        },
+    }, "start", 42);
+}

@@ -30565,3 +30565,72 @@ test "an erased tuple keeps string literals and error values" {
         \\}
     , "start", 42);
 }
+
+test "a factory parameter captures an array type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const K3 = [3]u8;
+        \\fn Ctx(comptime K: type) type {
+        \\    return struct {
+        \\        fn eql(self: @This(), a: K, b: K, i: usize) bool { _ = self; _ = i; return a[0] == b[0] and a[2] == b[2]; }
+        \\    };
+        \\}
+        \\fn Map(comptime K: type, comptime V: type, comptime C: type) type {
+        \\    return struct {
+        \\        keys: []const K,
+        \\        vals: []const V,
+        \\        const Self = @This();
+        \\        fn find(self: Self, key: K) ?V { return self.findA(key, C{}); }
+        \\        fn findA(self: Self, key: anytype, ctx: anytype) ?V {
+        \\            for (self.keys, 0..) |*k, i| {
+        \\                if (checkedEql(ctx, key, k.*, i)) return self.vals[i];
+        \\            }
+        \\            return null;
+        \\        }
+        \\        inline fn checkedEql(ctx: anytype, a: anytype, b: K, i: usize) bool {
+        \\            return ctx.eql(a, b, i);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const k: [2]K3 = .{ .{ 1, 2, 3 }, .{ 4, 5, 6 } };
+        \\    const v: [2]u32 = .{ 40, 42 };
+        \\    const m: Map(K3, u32, Ctx(K3)) = .{ .keys = &k, .vals = &v };
+        \\    if (m.find(.{ 1, 5, 6 }) != null) return 1;
+        \\    return @intCast(m.find(.{ 4, 5, 6 }) orelse 0);
+        \\}
+    , "start", 42);
+}
+
+test "a local record points to a specialized list" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type {
+        \\    return struct { items: []T, cap: usize,
+        \\        const empty: @This() = .{ .items = &.{}, .cap = 0 };
+        \\        fn add(l: *@This(), buf: []T, x: T) void { if (l.cap == 0) { l.* = .{ .items = buf[0..0], .cap = buf.len }; } l.items.len += 1; l.items[l.items.len - 1] = x; }
+        \\        fn lastPtr(l: @This()) ?*T { if (l.items.len == 0) return null; return &l.items[l.items.len - 1]; }
+        \\    };
+        \\}
+        \\const Opt = enum(u32) { none = 0xffffffff, _ };
+        \\const Node = enum(u32) { root = 0, _ };
+        \\const Symbol = struct { a: u32, children: List(Symbol) };
+        \\fn run(sbuf: []Symbol) usize {
+        \\    var symbols: List(Symbol) = .empty;
+        \\    const StackEntry = struct { cur: *List(Symbol), last: Opt, parent: Node };
+        \\    var buf: [4]StackEntry = undefined;
+        \\    var stack: List(StackEntry) = .empty;
+        \\    stack.add(&buf, .{ .cur = &symbols, .last = .none, .parent = .root });
+        \\    const e = stack.lastPtr().?;
+        \\    e.cur.add(sbuf, .{ .a = 40, .children = .empty });
+        \\    e.last = @fromBackingInt(3);
+        \\    return symbols.items[0].a + symbols.items.len + @backingInt(stack.items[0].last) - 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var sbuf: [2]Symbol = undefined;
+        \\    return @intCast(run(&sbuf));
+        \\}
+    , "start", 42);
+}

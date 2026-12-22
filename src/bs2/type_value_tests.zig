@@ -21001,3 +21001,20 @@ test "a reflected union child accepts its absent sentinel as a comptime optional
     );
     try tests.checkFiles(&s, &files, "start", 42);
 }
+
+test "a sentinel slice initializes a union payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = union(enum) { text: [:0]const u8, uri };
+        \\fn f(s: S) usize { return switch (s) { .text => |t| t.len + t[t.len], .uri => 5 }; }
+        \\fn g(s: S) ?[:0]const u8 { switch (s) { .text => |t| return t, .uri => return null } }
+        \\export fn start() u8 {
+        \\    var n: usize = 0; _ = &n;
+        \\    const a = "hello";
+        \\    const w: [:0]const u8 = a[n..];
+        \\    if (g(.uri) != null) return 1;
+        \\    return @intCast(f(.{ .text = w }) + f(.{ .text = "abc" }) + f(.uri) + g(.{ .text = w }).?.len + 24);
+        \\}
+    , "start", 42);
+}

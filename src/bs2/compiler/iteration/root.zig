@@ -6,6 +6,7 @@ const print = std.debug.print;
 const testing = std.testing;
 
 const Stores = @import("aggregate").Stores;
+const cleanups = @import("cleanups");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Node = Ast.Node.Index;
@@ -436,8 +437,12 @@ pub const Branch = struct {
 
     pub const Order = enum { then_first, else_first, invalid_value };
 
-    fn terminatesArm(tag: Inst.Tag) bool {
-        return exitsFunction(tag) or tag == .switch_continue;
+    fn terminatesArm(z: Reader, last: Inst.Index) bool {
+        const tag = z.tag(last);
+        if (tag != .condbr) return exitsFunction(tag) or tag == .switch_continue;
+        // An errdefer can split a single return into two cleanup paths.
+        _ = cleanups.conditionalReturn(z.zir, last) catch return false;
+        return true;
     }
 
     /// Isolate a terminating arm so the live arm can bind the enclosing value.
@@ -447,10 +452,10 @@ pub const Branch = struct {
         const first = b.yes[b.yes.len - 1];
         const last = b.no[b.no.len - 1];
         if (z.tag(first) != .@"break") {
-            if (targets.value_block and !targets.inline_loop and !terminatesArm(z.tag(first))) return .invalid_value;
+            if (targets.value_block and !targets.inline_loop and !terminatesArm(z, first)) return .invalid_value;
             return .then_first;
         }
-        if (fallback != null and terminatesArm(z.tag(last))) return .else_first;
+        if (fallback != null and terminatesArm(z, last)) return .else_first;
 
         const yes = z.breakTarget(first);
         const no = if (z.tag(last) == .@"break") z.breakTarget(last) else null;
@@ -1094,6 +1099,56 @@ fn exitArm(tree: Ast, arm: Node) ?bool {
         if (tree.nodeTag(action) == .@"return" and last == .@"break") return true;
     }
     return false;
+}
+
+// A declaration's `orelse` block runs statements of its own before breaking
+// to the enclosing value label, so the break crosses the declaration.
+pub fn fallbackExit(tree: Ast, statements: []const Node) bool {
+    if (statements.len < 2) return false;
+    for (statements[0 .. statements.len - 1]) |stmt| {
+        if (tree.nodeTag(stmt) != .simple_var_decl) continue;
+        const init = tree.simpleVarDecl(stmt).ast.init_node.unwrap() orelse continue;
+        if (tree.nodeTag(init) != .@"orelse") continue;
+        var buf: [2]Node = undefined;
+        const arm = tree.blockStatements(&buf, tree.nodeData(init).node_and_node[1]) orelse continue;
+        if (arm.len >= 2 and tree.nodeTag(arm[arm.len - 1]) == .@"break") return true;
+    }
+    return false;
+}
+
+// An `if` arm of one of the block's statements holds another `if` whose arm
+// breaks to the label while its sibling falls through both joins.
+pub fn innerExit(tree: Ast, node: Node, statements: []const Node) bool {
+    const label = blockLabel(tree, node) orelse return false;
+    if (statements.len < 2) return false;
+    for (statements[0 .. statements.len - 1]) |stmt| {
+        const outer = tree.fullIf(stmt) orelse continue;
+        for ([2]?Node{ outer.ast.then_expr, outer.ast.else_expr.unwrap() }) |arm| {
+            var buf: [2]Node = undefined;
+            for (tree.blockStatements(&buf, arm orelse continue) orelse continue) |inner| {
+                const branch = tree.fullIf(inner) orelse continue;
+                const other = branch.ast.else_expr.unwrap() orelse continue;
+                if (endsInLabel(tree, branch.ast.then_expr, label) != endsInLabel(tree, other, label)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn endsInLabel(tree: Ast, node: Node, label: []const u8) bool {
+    var buf: [2]Node = undefined;
+    const statements = tree.blockStatements(&buf, node) orelse return false;
+    if (statements.len == 0) return false;
+    const last = statements[statements.len - 1];
+    if (tree.nodeTag(last) != .@"break") return false;
+    const token = tree.nodeData(last).opt_token_and_opt_node[0].unwrap() orelse return false;
+    return std.mem.eql(u8, tree.tokenSlice(token), label);
+}
+
+fn blockLabel(tree: Ast, node: Node) ?[]const u8 {
+    const open = tree.nodeMainToken(node);
+    if (tree.tokenTag(open) != .l_brace or open < 2 or tree.tokenTag(open - 1) != .colon) return null;
+    return tree.tokenSlice(open - 2);
 }
 
 pub fn guardedComptimeBreak(tree: Ast, node: Node) ?Node {

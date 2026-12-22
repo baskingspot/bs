@@ -721,6 +721,11 @@ pub const Decl = struct {
                 const symbol = cb.symbol orelse return error.UnsupportedSignature;
                 try writer.print("Fn{d}:{s}", .{ symbol.len, symbol });
             },
+            .tuple_record_slice => |v| {
+                const r = v.record;
+                if (!r.fileOwned() or r.reified != null) return error.UnsupportedSignature;
+                try writer.print("[{d}R{d}:{s}:{d}", .{ @intFromBool(v.mutable), r.file.len, r.file, @backingInt(r.inst) });
+            },
             else => try writeType(writer, ty),
         }
     }
@@ -771,7 +776,7 @@ pub const Decl = struct {
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_pointer, .enum_row, .packed_pointer, .many_address => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_record_slice, .tuple_pointer, .enum_row, .packed_pointer, .many_address => return error.UnsupportedSignature,
             .tuple_optional_record => |r| {
                 if (!r.fileOwned() or r.reified != null) return error.UnsupportedSignature;
                 try writer.print("?R{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });

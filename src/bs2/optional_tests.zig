@@ -6594,6 +6594,7 @@ test "caching a record copies its fields and preserves the slice's backing stora
         \\}
         \\fn save(vm: *Vm, src: *const Vm) u64 {
         \\    vm.cached = src.current;
+        \\    vm.current.offset = 9;
         \\    return vm.cached.?.offset + vm.cached.?.bytes[1];
         \\}
     , "start", 41);
@@ -13754,4 +13755,104 @@ test "an optional capture with nested imported plain fields can be copied" {
         .{ .path = "token.zig", .bytes = token },
         .{ .path = "loc.zig", .bytes = "pub const Loc = struct { start: u32, end: u32 };" },
     }, "start", 42);
+}
+
+test "an optional array result unwraps through an alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = [3]u8;
+        \\const It = struct {
+        \\    s: []const u8,
+        \\    i: usize,
+        \\    b: T,
+        \\    n: u2,
+        \\    fn init(s: []const u8) It {
+        \\        return .{ .s = s, .i = 0, .b = @splat(0), .n = 0 };
+        \\    }
+        \\    pub fn next(t: *It) ?T {
+        \\        while (t.i < t.s.len) {
+        \\            defer t.i += 1;
+        \\            const c = t.s[t.i];
+        \\            if (c == '_') continue;
+        \\            if (t.n < 3) {
+        \\                t.b[t.n] = c;
+        \\                t.n += 1;
+        \\                continue;
+        \\            }
+        \\            defer {
+        \\                @memmove(t.b[0..2], t.b[1..3]);
+        \\                t.b[2] = c;
+        \\            }
+        \\            return t.b;
+        \\        } else if (t.n > 0) {
+        \\            t.n = 0;
+        \\            return t.b;
+        \\        } else {
+        \\            return null;
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var it: It = .init("ab_cd");
+        \\    var n: u8 = 0;
+        \\    while (it.next()) |g| : (n += 1) {
+        \\        if (g[0] != "abc"[n] or g[2] != "cd"[n]) return n + 1;
+        \\    }
+        \\    return if (n == 2) 42 else 12;
+        \\}
+    , "start", 42);
+}
+
+test "a factory field wraps an optional payload again" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn R(comptime P: type) type {
+        \\    return struct {
+        \\        id: u8,
+        \\        p: ?P,
+        \\        fn go(r: @This()) u8 {
+        \\            if (r.p) |x| {
+        \\                switch (@TypeOf(x)) {
+        \\                    void, ?void => return r.id,
+        \\                    else => return @intCast(x),
+        \\                }
+        \\            }
+        \\            return 1;
+        \\        }
+        \\    };
+        \\}
+        \\fn w(comptime P: type, p: P) u8 {
+        \\    const r: R(P) = .{ .id = 40, .p = p };
+        \\    return r.go();
+        \\}
+        \\export fn start() u8 {
+        \\    if (w(void, {}) != 40) return 2;
+        \\    if (w(u16, 9) != 9) return 3;
+        \\    return w(?void, null) + 2;
+        \\}
+    , "start", 42);
+}
+
+test "a factory field distinguishes the two nulls from a present integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime T: type) type {
+        \\    return struct { value: ?T, id: u8 };
+        \\}
+        \\const R = Row(?u16);
+        \\fn read(r: R) u16 {
+        \\    if (r.id != 7) return 3;
+        \\    const inner = r.value orelse return 1;
+        \\    return inner orelse 2;
+        \\}
+        \\fn wrap(p: ?u16) u16 { return read(.{ .id = 7, .value = p }); }
+        \\export fn start() u8 {
+        \\    if (read(.{ .id = 7, .value = null }) != 1) return 4;
+        \\    if (wrap(null) != 2 or wrap(0) != 0 or wrap(0x8123) != 0x8123) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
 }

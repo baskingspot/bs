@@ -85,6 +85,8 @@ pub const Family = enum {
     config,
     selection,
     grow,
+    member,
+    rollback,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -158,6 +160,8 @@ pub const Family = enum {
             .config => Config,
             .selection => Selection,
             .grow => Grow,
+            .member => Member,
+            .rollback => Rollback,
         };
     }
 
@@ -2401,6 +2405,75 @@ const Grow = packed struct(u5) {
         } else try w.writeAll("    return 42;\n");
         try w.writeAll("}\n");
         return single(a, &source, 42);
+    }
+};
+
+// zwasm passes a constant declared inside a tagged union as `.funcref`.
+// An actual tag still denotes the variant and must not read a declaration.
+const Member = packed struct(u5) {
+    declared: bool,
+    self: bool,
+    imported: bool,
+    expanded: bool,
+    qualified: bool,
+
+    fn render(r: Member, a: Allocator, _: Family) !Program {
+        const types = try a.printSentinel("pub const V = union(enum) {{ n: u8, empty, pub const answer: {s} = .{{ .n = 42 }}; }};\n", .{if (r.self) "@This()" else "V"}, 0);
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.imported) "const V = @import(\"types.zig\").V;\n" else types);
+        if (r.expanded) try w.writeAll("inline ");
+        try w.writeAll("fn read(v: V) u8 { return switch (v) { .n => |n| n, .empty => 17 }; }\n");
+        try w.print("pub fn main() u8 {{ return read({s}.{s}); }}\n", .{ if (r.qualified) "V" else "", if (r.declared) "answer" else "empty" });
+        const expected: u8 = if (r.declared) 42 else 17;
+        if (!r.imported) return single(a, &source, expected);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "types.zig", .bytes = types };
+        return .{ .files = files, .expected = expected };
+    }
+};
+
+// zwasm rolls back allocations when decoding fails in the middle of a loop.
+// The empty and successful paths both leave the block without rolling back.
+const Rollback = packed struct(u4) {
+    qualified: bool,
+    early: bool,
+    cleanup: bool,
+    braced: bool,
+
+    fn render(r: Rollback, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("const E = error{Bad, Worse};\nvar undone: u8 = 0;\nfn undo() void { undone += 1; }\n");
+        try w.writeAll("fn fill(out: []u8, input: []const u8) E![]u8 {\n    const result: []u8 = blk: {\n");
+        if (r.early) try w.writeAll("        if (input.len == 0) break :blk out;\n");
+        if (r.cleanup) try w.writeAll("        errdefer undo();\n");
+        try w.writeAll("        for (input, 0..) |x, i| {\n            if (x >= 9) ");
+        if (r.braced) try w.writeAll("{ ");
+        try w.writeAll(if (r.qualified) "return E.Bad;" else "return error.Bad;");
+        if (r.braced) try w.writeAll(" }");
+        try w.writeAll(
+            \\
+            \\            out[i] = x + 1;
+            \\        }
+            \\        break :blk out;
+            \\    };
+            \\    return result;
+            \\}
+            \\pub fn main() u8 {
+            \\    var buf = [2]u8{ 2, 3 };
+            \\    const empty = fill(&buf, &.{}) catch return 1;
+            \\    if (empty[0] != 2 or undone != 0) return 2;
+            \\    const ok = fill(&buf, &.{ 4, 5 }) catch return 3;
+            \\    if (ok[1] != 6 or undone != 0) return 4;
+            \\    if (fill(&buf, &.{ 7, 9 })) |_| return 5 else |_| {}
+            \\    if (buf[0] != 8 or buf[1] != 6) return 6;
+            \\    return 41 + undone;
+            \\}
+            \\
+        );
+        return single(a, &source, if (r.cleanup) 42 else 41);
     }
 };
 

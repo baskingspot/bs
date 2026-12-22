@@ -84,6 +84,17 @@ pub const Switch = struct {
         return index;
     }
 
+    /// The last case to lower after a default that only traps.
+    pub fn afterTrap(sw: Switch, zir: Zir) ?usize {
+        if (directExit(zir, sw.fallback.body, .@"unreachable") == null) return null;
+        var i = sw.cases.len;
+        while (i != 0) {
+            i -= 1;
+            if (directExit(zir, sw.cases[i].arm.body, .@"unreachable") == null) return i;
+        }
+        return null;
+    }
+
     /// A void catch can resume on success and on empty handlers. Include
     /// the default in the partition: coverage may have put a return there.
     pub fn forwarding(sw: Switch, arena: Allocator, zir: Zir, owner: Inst.Index) !?[]const Arm {
@@ -281,6 +292,25 @@ fn findExit(zir: Zir, block: Zir.UnwrappedSwitchBlock, target: Inst.Index, opera
         }
     }
     return null;
+}
+
+/// A prong can end in an inner switch whose arms supply the outer label's
+/// value or return. AstGen still appends an unreachable void break.
+pub fn nestedExit(zir: Zir, sw: Inst.Index) bool {
+    const block = zir.getSwitchBlock(sw);
+    var reader: Reader = .{ .zir = zir, .target = sw, .offset = block.end };
+    if (block.else_case) |fallback| if (reader.endsInExit(fallback.body)) return true;
+    var it = block.iterateCases();
+    while (it.next()) |case| {
+        const body = reader.take(case.prong_info.body_len);
+        if (reader.endsInExit(body)) return true;
+        for (case.item_infos) |item| reader.offset += item.bodyLen() orelse 0;
+        for (case.range_infos) |range| {
+            reader.offset += range[0].bodyLen() orelse 0;
+            reader.offset += range[1].bodyLen() orelse 0;
+        }
+    }
+    return false;
 }
 
 pub const Selection = struct {
@@ -1302,6 +1332,18 @@ const Reader = struct {
         return cast.tag == .as_node and r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand == i.toRef();
     }
 
+    fn endsInExit(r: Reader, body: []const Inst.Index) bool {
+        if (body.len < 2) return false;
+        const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
+        if (end.tag != .@"break" or end.data.@"break".operand != .void_value or
+            r.zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != r.target) return false;
+        var last = body.len - 2;
+        while (last != 0 and r.zir.instructions.items(.tag)[@backingInt(body[last])] != .switch_block) last -= 1;
+        const inner = body[last];
+        if (r.zir.instructions.items(.tag)[@backingInt(inner)] != .switch_block) return false;
+        return exitArm(r.zir, r.zir.getSwitchBlock(inner), r.target) != null;
+    }
+
     fn feedsResult(r: Reader, initial: Inst.Ref, users: []const Inst.Index, value: Inst.Ref) bool {
         var ref = initial;
         for (users) |user| {
@@ -1323,6 +1365,12 @@ const Reader = struct {
                 .has_decl, .has_field => {
                     const bin = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
                     if (bin.lhs == ref or bin.rhs == ref) ref = user.toRef();
+                },
+                .@"try", .try_ptr => if (r.zir.extraData(Inst.Try, inst.data.pl_node.payload_index).data.operand == ref) {
+                    ref = user.toRef();
+                },
+                .call => if (r.zir.extraData(Inst.Call, inst.data.pl_node.payload_index).data.callee == ref) {
+                    ref = user.toRef();
                 },
                 .extended => if (inst.data.extended.opcode == .select) {
                     const select = r.zir.extraData(Inst.Select, inst.data.extended.operand).data;
@@ -1356,7 +1404,24 @@ const Reader = struct {
                 .ptr_type => if (r.zir.extraData(Inst.PtrType, inst.data.ptr_type.payload_index).data.elem_type == ref) {
                     ref = user.toRef();
                 },
-                .optional_type, .struct_init_empty, .bit_not => if (inst.data.un_node.operand == ref) {
+                .optional_type,
+                .struct_init_empty,
+                .bit_not,
+                .bool_not,
+                .negate,
+                .negate_wrap,
+                .deref,
+                .load,
+                .is_non_null,
+                .is_non_null_ptr,
+                .is_non_err,
+                .is_non_err_ptr,
+                .optional_payload_safe,
+                .optional_payload_safe_ptr,
+                .int_from_enum,
+                .backing_int,
+                .int_from_bool,
+                => if (inst.data.un_node.operand == ref) {
                     ref = user.toRef();
                 },
                 .array_type,
@@ -1365,6 +1430,19 @@ const Reader = struct {
                 .error_union_type,
                 .cmp_eq,
                 .cmp_neq,
+                .cmp_lt,
+                .cmp_lte,
+                .cmp_gt,
+                .cmp_gte,
+                .elem_ptr_node,
+                .elem_ptr_load,
+                .int_cast,
+                .bitcast,
+                .truncate,
+                .float_from_int,
+                .from_backing_int,
+                .shl,
+                .shr,
                 .bit_and,
                 .bit_or,
                 .xor,
@@ -1528,13 +1606,22 @@ const Reader = struct {
             body = nested;
         }
         if (!forwarding) if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
-        if ((r.mode == .expression or r.mode == .inferred) and body.len != 0) {
+        if ((r.mode == .expression or r.mode == .inferred or r.mode == .break_operand) and body.len != 0) {
             const ret = body[body.len - 1];
             const tag = r.zir.instructions.items(.tag)[@backingInt(ret)];
             if (tag == .ret_node or tag == .ret_load or tag == .ret_err_value) {
                 var arm_value: Arm = .init(body, ret.toRef(), index);
                 arm_value.terminal_statements = true;
                 return arm_value;
+            }
+            // Statements can precede a transfer to an enclosing loop.
+            if (tag == .@"break" and body.len > 1 and !reader.breaksToTarget(body) and !r.breaksToTarget(body)) {
+                const br = r.zir.instructions.items(.data)[@backingInt(ret)].@"break";
+                if (br.operand == .void_value) {
+                    var exit: Arm = .init(body, ret.toRef(), index);
+                    exit.terminal_statements = true;
+                    return exit;
+                }
             }
         }
         // A break past the value label leaves the initializer. Keep its
@@ -1822,9 +1909,10 @@ const Reader = struct {
                         else => {},
                     }
                 }
-                if (ref != value) return error.UnsupportedExpression;
+                if (ref != value and !r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression;
             },
             .optional_payload_safe_ptr => {
+                if (r.feedsResult(i.toRef(), body[next..], value)) continue;
                 // The unwrap can trap. Follow the field address chain through
                 // the final load so an unrelated unwrap cannot disappear.
                 var ptr = i.toRef();
@@ -1945,7 +2033,7 @@ const Reader = struct {
             .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .min, .max => {},
             .abs, .sqrt, .floor, .ceil, .trunc, .round, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10 => {},
             .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => {},
-            else => return error.UnsupportedExpression,
+            else => if (!r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
         };
         // Validate the operand as usual, but leave a loop exit out of peer inference.
         if (r.mode == .break_value and reader.target == r.mode.break_value.outer)

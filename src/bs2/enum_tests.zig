@@ -6030,3 +6030,102 @@ test "a generic cast recovers an enum pointer from erased runtime storage" {
         \\}
     , "start", 42);
 }
+
+test "rows of an enum array pass through slices and pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const F = struct {
+        \\    pub const Fp = enum(u8) { none = 255, _ };
+        \\    pub const Bucket = [4]Fp;
+        \\    fn go(b: []Bucket, i: usize) Fp {
+        \\        comptime if (@typeInfo(Bucket).array.len != 4 or @typeInfo(Bucket).array.child != Fp or @typeInfo(Bucket) != .array) unreachable;
+        \\        return b[i][@typeInfo(Bucket).array.len - 1];
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var b: [2]F.Bucket = undefined;
+        \\    @memset(&b, @splat(.none));
+        \\    b[1][3] = @fromBackingInt(42);
+        \\    if (F.go(&b, 0) != .none) return 1;
+        \\    return @backingInt(F.go(&b, 1));
+        \\}
+    , "start", 42);
+}
+
+test "a function returns an anonymous enum chosen from its argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn parity(n: anytype) enum(u1) { even, odd } { return @fromBackingInt(@intCast(n & 1)); }
+        \\fn step(i: i64, h: i64) i64 {
+        \\    return switch (parity(i)) { .even => i + h, .odd => i - h };
+        \\}
+        \\export fn start() u8 {
+        \\    const x: u32 = @intCast(step(4, 41));
+        \\    if (parity(x) == parity(@as(i64, 4))) return 1;
+        \\    if (parity(x) != .odd) return 2;
+        \\    return @intCast(step(45, 3));
+        \\}
+    , "start", 42);
+}
+
+test "an enum array splats, defaults and reflects its element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ast = struct {
+        \\    const Index = enum(u32) { root = 0, _,
+        \\        fn toOptional(i: Index) OptionalIndex { return @fromBackingInt(@backingInt(i)); }
+        \\    };
+        \\    const OptionalIndex = enum(u32) { root = 0, none = 0xffff_ffff, _ };
+        \\};
+        \\const It = union(enum) {
+        \\    array: [3]Ast.OptionalIndex,
+        \\    one: struct { node: Ast.Index, i: u32 },
+        \\    fn initArray(tuple: anytype) It {
+        \\        var array: @FieldType(It, "array") = @splat(.none);
+        \\        comptime if (tuple.len > array.len) unreachable;
+        \\        var i: usize = 0;
+        \\        inline for (tuple) |item| {
+        \\            if (item == .root) unreachable;
+        \\            switch (@TypeOf(item)) {
+        \\                Ast.OptionalIndex => {
+        \\                    if (item != .none) {
+        \\                        array[i] = item;
+        \\                        i += 1;
+        \\                    }
+        \\                },
+        \\                Ast.Index => {
+        \\                    array[i] = item.toOptional();
+        \\                    i += 1;
+        \\                },
+        \\                else => comptime unreachable,
+        \\            }
+        \\        }
+        \\        return .{ .array = array };
+        \\    }
+        \\};
+        \\fn pick(k: u8, a: Ast.Index, b: Ast.OptionalIndex, c: Ast.OptionalIndex) It {
+        \\    switch (k) {
+        \\        0 => return .initArray(.{ a, b, c }),
+        \\        1 => return .{ .one = .{ .node = a, .i = 4 } },
+        \\        else => return .initArray(.{ b, a }),
+        \\    }
+        \\}
+        \\fn at(it: *const It, i: usize) u32 {
+        \\    return switch (it.*) { .array => |a| @backingInt(a[i]), .one => |o| o.i };
+        \\}
+        \\export fn start() u8 {
+        \\    const a: Ast.Index = @fromBackingInt(5);
+        \\    const c: Ast.OptionalIndex = @fromBackingInt(9);
+        \\    const x = pick(0, a, .none, c);
+        \\    if (at(&x, 0) != 5 or at(&x, 1) != 9 or at(&x, 2) != 0xffff_ffff) return 1;
+        \\    const z = pick(1, a, .none, c);
+        \\    if (at(&z, 0) != 4) return 2;
+        \\    const y = pick(2, a, c, .none);
+        \\    if (at(&y, 0) != 9 or at(&y, 1) != 5) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
