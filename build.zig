@@ -1024,6 +1024,29 @@ pub fn build(b: *std.Build) void {
         listen.stdio = .zig_test;
         bs2_step.dependOn(&listen.step);
     }
+    const programs = b.addRunArtifact(b.addExecutable(.{ .name = "program-cases", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/bs2/program_cases.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+    }) }));
+    const sources = programs.addOutputDirectoryArg2("programs", .{});
+    const oracle = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = sources.path(b, "oracle.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+    }) }));
+    const replay = b.createModule(.{
+        .root_source_file = b.path("src/bs2/program_check.zig"),
+        .target = target,
+        .optimize = .debug,
+    });
+    for (bs2.import_table.keys(), bs2.import_table.values()) |name, dep| replay.addImport(name, dep);
+    const sweep = b.addRunArtifact(b.addExecutable(.{ .name = "check-programs", .root_module = replay }));
+    sweep.addFileArg(sources.path(b, "cases.json"));
+    if (b.option([]const u8, "case", "Replay one generated Zig program by name")) |name| sweep.addArg(name);
+    sweep.has_side_effects = true;
+    sweep.step.dependOn(&oracle.step);
+    b.step("test-bs2-programs", "Compare small legal Zig programs with upstream Debug").dependOn(&sweep.step);
     const bench_bs2 = b.addExecutable(.{ .name = "bench-bs2", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bs2/bench.zig"),
         .target = target,

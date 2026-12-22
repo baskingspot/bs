@@ -6317,7 +6317,8 @@ fn receiverFactory(s: *Sema, file: *const Files.File, decl: Program.Decl, enclos
     if (enclosing) |e| if (e.factory != null and (p.tag(annotation) == .call or p.tag(annotation) == .field_call)) {
         const ty = try s.scopedTypeCall(file, e, decl, annotation, 0) orelse return null;
         if (ty != .factory) return null;
-        return try PointerLayout.factoryElementRecord(s, ty.factory);
+        const element = try PointerLayout.factoryElementRecord(s, ty.factory);
+        return element;
     };
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const record = switch (p.tag(annotation)) {
@@ -42555,7 +42556,10 @@ fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
         const ty = try s.typeQuery(i, .{});
         return ty;
     };
-    if (referenceBase(p, ref).toIndex()) |i| if (p.tag(i) == .decl_literal) return try s.infer(i.toRef(), depth + 1, null);
+    if (referenceBase(p, ref).toIndex()) |i| if (p.tag(i) == .decl_literal) {
+        const literal = try s.infer(i.toRef(), depth + 1, null);
+        return literal;
+    };
     if (try s.typeQueryMember(ref)) |member| return member;
     if (try s.packedConstantReceiver(ref)) |member| return member;
     const i = ref.toIndex() orelse return null;
@@ -62555,8 +62559,9 @@ fn capturedUnionElement(s: *Sema, identity: ?*const Inst.Data) !?Program.Element
 
 fn resolveUnionElement(s: *Sema, file: *const Files.File, index: Inst.Index, outer: ?*const Program.Factory) !?Program.Element {
     var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
-    if (file.program.zir.getUnionDecl(index).kind.layout() == .@"extern") return try params.unionElement(file, index);
-    const elem = if (namespace.captures(&file.program.zir, index).len == 0)
+    const elem = if (file.program.zir.getUnionDecl(index).kind.layout() == .@"extern")
+        try params.unionElement(file, index)
+    else if (namespace.captures(&file.program.zir, index).len == 0)
         try params.unionElementType(file, index)
     else
         try params.taggedElement(try params.specializedTagged("", index, outer orelse return error.UnsupportedCapture));
@@ -97810,7 +97815,8 @@ const ArgumentBinding = struct {
             if (peer == .optional_slice and op.value == null) {
                 const slice = try peer.optional_slice.sliceType(s);
                 const seq = try s.optionalSliceValue(slice, arg, depth + 1);
-                return try named.inlineLocal(index, .{ .optional_slice = seq });
+                const bound = try named.inlineLocal(index, .{ .optional_slice = seq });
+                return bound;
             }
             if (UnionType.of(peer)) |ty| {
                 const value = if (op.value) |v|
@@ -108054,7 +108060,8 @@ fn capturedMember(s: *Sema, i: Inst.Index, scope: Program.Enclosing, decl: Progr
                 const prev = s.baseline;
                 defer s.baseline = prev;
                 s.baseline = decl.src_node;
-                return try s.enumValue(i, ty.enum_type, try s.initializerOperand(body[0].toRef()));
+                const tag = try s.enumValue(i, ty.enum_type, try s.initializerOperand(body[0].toRef()));
+                return tag;
             };
         };
         if (Program.generic.captureSlot(p.zir, body[0])) |slot| {
@@ -109477,10 +109484,15 @@ fn variantAddress(s: *Sema, obj: Local, index: usize) !Local {
 
 fn loadUnionPrimitive(s: *Sema, p: *const Program, ty: Inst.Ref, ptr: ir.Ref, offset: u32) !?Local {
     const value_type = p.typeValue(ty);
-    if (value_type == .layout_int and value_type.layout_int.bits() > 64)
-        return try s.loadWide(try s.fieldPtr(ptr, offset), value_type.layout_int);
+    if (value_type == .layout_int and value_type.layout_int.bits() > 64) {
+        const wide = try s.loadWide(try s.fieldPtr(ptr, offset), value_type.layout_int);
+        return wide;
+    }
     if (ty.toIndex()) |i| if (p.tag(i) == .optional_type and p.data(i).un_node.operand.toIndex() == null) {
-        if (try p.optionalPayload(ty)) |child| return try s.loadOptional(ptr, offset, child);
+        if (try p.optionalPayload(ty)) |child| {
+            const optional = try s.loadOptional(ptr, offset, child);
+            return optional;
+        }
     };
     return null;
 }

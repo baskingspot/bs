@@ -12331,7 +12331,8 @@ fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: 
             return .{ .error_tagged = .{ .payload = try resolver.reifiedUnionResult(arg.frozen_union), .errors = set } };
         if (arg == .type_arg and (arg.type_arg == .ref or arg.type_arg == .small)) {
             if (arg.type_arg.is(.void_type)) return .{ .error_void = set };
-            return try Result.errorScalar(try arg.type_arg.scalar(), set);
+            const scalar_result = try Result.errorScalar(try arg.type_arg.scalar(), set);
+            return scalar_result;
         }
     };
     if (context) |c| if (c.factory.capturedErrorRecord(p, ref)) |inner|

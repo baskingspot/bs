@@ -1,0 +1,251 @@
+//! Small legal Zig programs. Each family has a fixed operation and a set of
+//! independent complications. Clearing any subset still gives a legal program.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const ProgramFamily = @import("ProgramFamily.zig");
+const File = ProgramFamily.File;
+const Program = ProgramFamily.Program;
+
+const Family = enum {
+    value,
+    method,
+    returned,
+    projected,
+    singleton,
+    absent,
+    failure,
+    present,
+    recovery,
+    pop,
+
+    fn Options(comptime family: Family) type {
+        return switch (family) {
+            .value, .method, .returned, .projected => Reflection,
+            .singleton => Singleton,
+            .absent, .failure, .present => Fallible,
+            .recovery => Recovery,
+            .pop => Pop,
+        };
+    }
+};
+
+fn single(a: Allocator, source: *Io.Writer.Allocating, expected: u8) !Program {
+    const files = try a.alloc(File, 1);
+    files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+    return .{ .files = files, .expected = expected };
+}
+
+// revo collects functions by reflecting on declarations. Ziggy exposes
+// methods through a field of a type returned by a generic function.
+const Reflection = packed struct(u4) {
+    tagged: bool,
+    quoted: bool,
+    bind: bool,
+    iterate: bool,
+
+    fn render(r: Reflection, a: Allocator, family: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        switch (family) {
+            .returned => try w.writeAll("fn make(comptime U: type) fn(U) u8 { return struct { fn f(_: U) u8 { return 9; } }.f; }\n"),
+            .projected => try w.writeAll("fn Make(comptime U: type) type { return struct { pub fn f(_: U) u8 { return 9; } }; }\n"),
+            .method, .value => {},
+            else => unreachable,
+        }
+        try w.writeAll(if (r.tagged) "const Impl = union(enum) { a, b, " else "const Impl = struct { ");
+        const name = if (r.quoted) "@\"fs.stat\"" else "f";
+        if (family == .method) {
+            try w.print("pub fn {s}(_: u8) u8 {{ return 9; }}", .{name});
+        } else {
+            const init = switch (family) {
+                .value => "9",
+                .returned => "make(u8)",
+                .projected => "Make(@This()).f",
+                else => unreachable,
+            };
+            try w.print("pub const {s} = {s};", .{ name, init });
+        }
+        if (r.iterate) try w.writeAll(" pub const other = 1;");
+        try w.writeAll(" };\nfn count(comptime T: type) comptime_int {\n    comptime {\n");
+        if (r.iterate) {
+            try w.print("        var n: u8 = 0;\n        for (@typeInfo(T).@\"{s}\".decl_names) |name| {{\n", .{if (r.tagged) "union" else "struct"});
+        }
+        const key = if (r.iterate) "name" else if (r.quoted) "\"fs.stat\"" else "\"f\"";
+        const member = try a.print("@field(T, {s})", .{key});
+        const indent = if (r.iterate) "            " else "        ";
+        if (r.bind) try w.print("{s}const item = {s};\n", .{ indent, member });
+        try w.print("{s}{s}(@typeInfo(@TypeOf({s})) == .@\"fn\")", .{ indent, if (r.iterate) "if " else "return @intFromBool", if (r.bind) "item" else member });
+        if (r.iterate) try w.writeAll(" n += 1;\n        }\n        return n");
+        try w.writeAll(";\n    }\n}\npub fn main() u8 { return count(Impl); }\n");
+        return single(a, &source, @intFromBool(family != .value));
+    }
+};
+
+// zx exposes a pointer to a file-level struct whose field type comes
+// from a different file. Each alias must resolve in its defining scope.
+const Singleton = packed struct(u4) {
+    imported: bool,
+    alias: bool,
+    read_only: bool,
+    bind: bool,
+
+    fn render(r: Singleton, a: Allocator, _: Family) !Program {
+        const files = try a.alloc(File, if (r.imported) 3 else 2);
+        files[0] = .{ .path = "root.zig", .bytes = if (r.bind)
+            "const S = @import(\"single.zig\");\npub fn main() u8 { return S.global.get(); }\n"
+        else
+            "pub fn main() u8 { return @import(\"single.zig\").global.get(); }\n" };
+        if (r.imported) files[2] = .{ .path = "num.zig", .bytes = "pub const N = u8;\n" };
+        const ty = if (r.imported) "@import(\"num.zig\").N" else "u8";
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (r.alias) try w.print("const Number = {s};\n", .{ty});
+        try w.print(
+            \\const S = @This();
+            \\n: {0s},
+            \\var instance: S = .{{ .n = 42 }};
+            \\pub const global: {1s} = &instance;
+            \\pub fn get(self: {1s}) u8 {{ return self.n; }}
+            \\
+        , .{ if (r.alias) "Number" else ty, if (r.read_only) "*const S" else "*S" });
+        files[1] = .{ .path = "single.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// zwasm returns a nullable tagged payload through an error union. Keep
+// error, null and a present payload observable even after shrinking.
+const Fallible = packed struct(u4) {
+    tagged: bool,
+    mutable: bool,
+    propagate: bool,
+    forward: bool,
+
+    fn render(r: Fallible, a: Allocator, family: Family) !Program {
+        const input: u8, const expected: u8 = switch (family) {
+            .absent => .{ 0, 5 },
+            .failure => .{ 1, 2 },
+            .present => .{ 42, 42 },
+            else => unreachable,
+        };
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.tagged) "const T = union(enum) { n: u8, empty };\n" else "const T = struct { n: u8 };\n");
+        if (r.propagate) try w.writeAll("fn get(n: u8) error{Bad}!T { if (n == 1) return error.Bad; return .{ .n = n }; }\n");
+        try w.writeAll("fn read(n: u8) error{Bad}!?T {\n");
+        if (!r.propagate) try w.writeAll("    if (n == 1) return error.Bad;\n");
+        const value = if (r.propagate) "try get(n)" else "T{ .n = n }";
+        if (r.mutable) {
+            try w.print("    var out: ?T = null;\n    if (n != 0) out = {s};\n    return out;\n", .{value});
+        } else {
+            try w.print("    if (n == 0) return null;\n    return {s};\n", .{value});
+        }
+        try w.writeAll("}\n");
+        if (r.forward) try w.writeAll("fn forward(n: u8) error{Bad}!?T { return read(n); }\n");
+        try w.print(
+            \\pub fn main() u8 {{
+            \\    const v = {s}({d}) catch return 2;
+            \\    const item = v orelse return 5;
+            \\    return item.n;
+            \\}}
+            \\
+        , .{ if (r.forward) "forward" else "read", input });
+        return single(a, &source, expected);
+    }
+};
+
+// An error set can shrink without requiring callers to remove labels whose
+// entire prong is `comptime unreachable`. Exercise both possible outcomes.
+const Recovery = packed struct(u4) {
+    extra: bool,
+    grouped: bool,
+    capture: bool,
+    fallback: bool,
+
+    fn render(r: Recovery, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(
+            \\fn read(n: u8) error{A,B}!u8 {
+            \\    if (n == 0) return error.A;
+            \\    if (n == 1) return error.B;
+            \\    return n;
+            \\}
+            \\fn run(n: u8) u8 {
+            \\
+        );
+        try w.writeAll(if (r.capture) "    return if (read(n)) |v| v else |err| switch (err) {\n" else "    return read(n) catch |err| switch (err) {\n");
+        if (r.extra) try w.writeAll("        error.C => comptime unreachable,\n");
+        try w.writeAll("        error.A => 13,\n");
+        if (r.grouped) try w.writeAll("        error.D, error.E => comptime unreachable,\n");
+        try w.writeAll(if (r.fallback) "        else => 27,\n" else "        error.B => 27,\n");
+        try w.writeAll("    };\n}\npub fn main() u8 { return run(0) + run(1) + run(2); }\n");
+        return single(a, &source, 42);
+    }
+};
+
+// revo pops a nullable pointer. A missing element and a present null must
+// survive the return boundary as different values, even when T is captured.
+const Pop = packed struct(u4) {
+    record: bool,
+    factory: bool,
+    read_only: bool,
+    bind: bool,
+
+    fn render(r: Pop, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (r.record) try w.writeAll("const Item = struct { x: u8 };\n");
+        const ty = try a.print("?*{s}{s}", .{ if (r.read_only) "const " else "", if (r.record) "Item" else "u8" });
+        if (r.factory) try w.writeAll("fn Box(comptime T: type) type { return struct {\n");
+        try w.print("fn get(v: {0s}, yes: bool) ?{0s} {{\n    if (!yes) return null;\n", .{if (r.factory) "T" else ty});
+        try w.writeAll(if (r.bind) "    const item = v;\n    return item;\n}\n" else "    return v;\n}\n");
+        if (r.factory) try w.print("}}; }}\nconst B = Box({s});\n", .{ty});
+        try w.print(
+            \\pub fn main() u8 {{
+            \\    {0s} n{1s};
+            \\    if ({2s}get(&n, false) != null) return 1;
+            \\    const empty = {2s}get(null, true) orelse return 2;
+            \\    if (empty != null) return 3;
+            \\    const some = {2s}get(&n, true) orelse return 4;
+            \\    return some.?.{3s};
+            \\}}
+            \\
+        , .{ if (r.read_only) "const" else "var", if (r.record) " = Item{ .x = 43 }" else ": u8 = 43", if (r.factory) "B." else "", if (r.record) "x" else "*" });
+        return single(a, &source, 43);
+    }
+};
+
+// Compile the same files together under upstream Debug. A generator error
+// or wrong prediction must stop the sweep before bs2 gets any blame.
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    var dir = try Io.Dir.cwd().createDirPathOpen(init.io, args[1], .{});
+    defer dir.close(init.io);
+    var suite: Io.Writer.Allocating = .init(a);
+    const families = std.enums.values(Family);
+    var groups: [families.len]ProgramFamily = undefined;
+    inline for (families, &groups) |family, *group| {
+        const Options = family.Options();
+        const Mask = @Int(.unsigned, @bitSizeOf(Options));
+        const programs = try a.alloc(Program, 1 << @bitSizeOf(Options));
+        group.* = .{ .name = @tagName(family), .programs = programs };
+        for (programs, 0..) |*program, mask| {
+            const name = try a.print("{t}-{d}", .{ family, mask });
+            const options: Options = @bitCast(@as(Mask, @intCast(mask)));
+            program.* = try options.render(a, family);
+            try dir.createDirPath(init.io, name);
+            for (program.files) |file| try dir.writeFile(init.io, .{ .sub_path = try a.print("{s}/{s}", .{ name, file.path }), .data = file.bytes });
+            try suite.writer.print("test \"{0s}\" {{ try @import(\"std\").testing.expectEqual(@as(u8, {1d}), @import(\"{0s}/root.zig\").main()); }}\n", .{ name, program.expected });
+        }
+    }
+    try dir.writeFile(init.io, .{ .sub_path = "oracle.zig", .data = suite.written() });
+    // Pass the same inputs as data so editing a generator cannot rebuild Sema.
+    var cases: Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(&groups, .{}, &cases.writer);
+    try dir.writeFile(init.io, .{ .sub_path = "cases.json", .data = cases.written() });
+}
