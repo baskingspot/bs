@@ -511,7 +511,7 @@ fn selectNamed(arena: ?Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, mem
             } else {
                 if (members.values()[index] != key) continue;
                 if (info.has_tag_capture) return error.UnsupportedExpression;
-                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .array and key != .float and key != .pointer and key != .optional and key != .error_union and key != .error_set and key != .@"struct" and key != .@"enum" and key != .@"union" and key != .@"opaque") or
+                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .array and key != .float and key != .pointer and key != .optional and key != .error_union and key != .error_set and key != .@"struct" and key != .@"enum" and key != .@"union" and key != .@"opaque" and key != .@"fn") or
                     info.capture != .by_val or (!info.is_inline and c.item_infos.len != 1))) return error.UnsupportedExpression;
             }
             // An inline group binds the active field alone, without peer resolution.
@@ -1292,6 +1292,7 @@ const Reader = struct {
                     ref = user.toRef();
                 },
                 .array_type,
+                .error_union_type,
                 .cmp_eq,
                 .cmp_neq,
                 .bit_and,
@@ -1625,7 +1626,7 @@ const Reader = struct {
                 if (user.tag == .switch_block and r.zir.getSwitchBlock(result_inst).main_operand == i.toRef()) continue;
                 if (!r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression;
             },
-            .optional_type => if (!r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
+            .optional_type, .error_union_type => if (!r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
             .ptr_type, .ptr_from_int => |tag| {
                 if (tag == .ptr_type and r.feedsResult(i.toRef(), body[next..], value)) continue;
                 if (tag == .ptr_from_int and r.suppliesResult(i, body[next], value)) continue;

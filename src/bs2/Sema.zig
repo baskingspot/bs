@@ -27956,6 +27956,17 @@ pub const NamedParams = struct {
     }
 
     fn typeCallResult(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, result: CallResult) !Program.Result {
+        if (result == .error_union_type) {
+            const eu = result.error_union_type;
+            if (eu.set != .explicit) return error.UnsupportedSignature;
+            const errors = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature;
+            const record = switch (eu.payload.*) {
+                .struct_type => |fields| try params.runtimeStruct(fields),
+                .record_type => |ty| ty.record,
+                else => return error.UnsupportedSignature,
+            };
+            return .{ .error_record = .{ .payload = record, .errors = errors } };
+        }
         if (result == .struct_type and result.struct_type == .declared and result.struct_type.declared.schema().layout == .@"packed")
             return params.capturedPackedResult(result.struct_type.declared);
         if (result == .struct_type and result.struct_type == .tuple) {
@@ -36724,7 +36735,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             if (dest == .type_type) {
                 const value = try s.infer(cast.operand, depth + 1, null);
                 return switch (value) {
-                    .type_value, .type_id, .enum_type, .struct_type, .record_type, .function_type, .factory, .nominal_type, .error_set, .inferred_set, .optional_error_type => value,
+                    .type_value, .type_id, .enum_type, .struct_type, .record_type, .function_type, .factory, .nominal_type, .error_set, .inferred_set, .error_union_type, .optional_error_type => value,
                     else => error.TypeMismatch,
                 };
             }
@@ -64880,9 +64891,12 @@ const PointerLayout = struct {
         return .{ .set = set, .child = bin.rhs, .storage = try Layout.errorUnion(layout, Program.ErrorSet.layout) };
     }
 
-    fn scalarSliceAlias(ptr: pointer.Type, field: ?*Field, optional: bool) !Layout {
-        const elem = try Program.Scalar.fromElementRef(ptr.elem);
-        if (field) |f| f.value = .{ .slice = .{ .elem = .{ .scalar = elem }, .writable = ptr.passing.isMutableSlice(), .optional = optional } };
+    fn sliceAlias(ptr: pointer.Type, field: ?*Field, optional: bool) !Layout {
+        // A named element needs no scalar representation to lay out the descriptor.
+        if (field) |f| if (ptr.elem.toIndex() == null) {
+            const elem = try Program.Scalar.fromElementRef(ptr.elem);
+            f.value = .{ .slice = .{ .elem = .{ .scalar = elem }, .writable = ptr.passing.isMutableSlice(), .optional = optional } };
+        };
         return (try LayoutQuery.pointerShape(true, false)).layout;
     }
 
@@ -65275,7 +65289,7 @@ const PointerLayout = struct {
                 return namedArray(s, .{ .file = member.file, .ref = member.ref, .baseline = member.baseline }, container, field, depth, reached);
             }
             if (try pointer.decode(&member.file.program.zir, member.ref)) |ptr| {
-                if (ptr.passing == .slice or ptr.passing == .mutable_slice) return scalarSliceAlias(ptr, field, child != ref);
+                if (ptr.passing == .slice or ptr.passing == .mutable_slice) return sliceAlias(ptr, field, child != ref);
             }
             const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
             switch (member.file.program.data(index).extended.opcode) {
@@ -65338,7 +65352,7 @@ const PointerLayout = struct {
                     return optionalEnumStorage(s, e, name, field);
                 }
                 if (try pointer.decode(&member.file.program.zir, member.ref)) |ptr| {
-                    if (ptr.passing == .slice or ptr.passing == .mutable_slice) return scalarSliceAlias(ptr, field, true);
+                    if (ptr.passing == .slice or ptr.passing == .mutable_slice) return sliceAlias(ptr, field, true);
                     if (field != null and member.file == file and member.parent == .main_struct_inst) field.?.pointer_alias = ptr;
                     return optionalPointer(ptr, field) orelse error.UnsupportedSignature;
                 }
@@ -96375,6 +96389,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 sig.result = try named.enumResult(ty.enum_type, false);
             } else {
                 sig.result = named.typeCallResult(decl.decl, g.result.type_call, ty) catch |err| return s.signatureFailure(decl, .result, err);
+                // Only now do we know that the plain type call returns a closed error union.
+                if (sig.result.fallible()) codes = call_context.names;
                 if (!ordinary and sig.result == .extended and slots == 0) kind = .extended_float;
             }
         } else sig.specializeResult(callee, decl.decl, g, &named, context) catch |err| return s.signatureFailure(decl, .result, err);

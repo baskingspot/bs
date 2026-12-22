@@ -18111,6 +18111,74 @@ test "a method passes a slice of a sibling tagged union as a type argument" {
     , "start", 42);
 }
 
+test "a function type switch captures the signature by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(n: u16) u8 { return @intCast(n + 2); }
+        \\export fn start() u8 {
+        \\    const sig = switch (@typeInfo(@TypeOf(add))) {
+        \\        .@"fn" => |info| info,
+        \\        else => unreachable,
+        \\    };
+        \\    if (sig.param_types[0].? != u16 or sig.return_type.? != u8) return 1;
+        \\    return add(40);
+        \\}
+    , "start", 42);
+}
+
+test "a type switch returns a new or existing error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Result(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) {
+        \\        .error_union => T,
+        \\        else => error{}!T,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (@typeInfo(Result(u16)).error_union.payload != u16) return 1;
+        \\    if (@typeInfo(Result(error{Bad}!u8)).error_union.payload != u8) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a computed error union result preserves the record and error paths" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { a: u8, b: u16 };
+        \\fn Result(comptime T: type) type { return error{Bad}!T; }
+        \\fn load(comptime T: type, bad: bool) Result(T) {
+        \\    if (bad) return error.Bad;
+        \\    return .{ .a = 2, .b = 40 };
+        \\}
+        \\export fn start() u8 {
+        \\    if (load(Row, true)) |_| return 1 else |err| if (err != error.Bad) return 2;
+        \\    const row = load(Row, false) catch return 3;
+        \\    return @intCast(row.a + row.b);
+        \\}
+    , "start", 42);
+}
+
+test "an optional alias of a union slice occupies two words" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Filter = union(enum) { pattern: []const u8, id: u32 };
+        \\const Filters = []const Filter;
+        \\const Row = struct { filters: ?Filters, enabled: bool };
+        \\fn read(p: *const Row) bool { return p.enabled; }
+        \\export fn start() u8 {
+        \\    var bytes: [24]u8 align(8) = @splat(0);
+        \\    bytes[16] = 1;
+        \\    return if (read(@ptrCast(&bytes))) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "a fallible slice result uses the reflected named record layout" {
     var s = Session.init(gpa);
     defer s.deinit();
