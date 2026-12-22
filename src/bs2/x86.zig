@@ -3819,6 +3819,64 @@ test "a checked suffix length protects only addition to the same start" {
     };
 }
 
+test "a step after joins drops its trap only when a dominating comparison excludes overflow" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // if (x op limit) { twice: if (y != 0) 1 else 2; return x +- amount; }
+    const Case = struct { op: ir.Op, signed: bool, compare: std.math.CompareOperator, lhs: ir.Ref = 0, amount: u8 };
+    for ([_]Case{
+        .{ .op = .add, .signed = false, .compare = .lt, .amount = 1 },
+        .{ .op = .add, .signed = false, .compare = .lt, .amount = 2 },
+        .{ .op = .add, .signed = false, .compare = .lte, .amount = 1 },
+        .{ .op = .add, .signed = false, .compare = .lt, .lhs = 1, .amount = 1 },
+        .{ .op = .sub, .signed = false, .compare = .gt, .amount = 1 },
+        .{ .op = .sub, .signed = false, .compare = .gte, .amount = 1 },
+        .{ .op = .add_signed, .signed = true, .compare = .lt, .amount = 1 },
+        .{ .op = .add_signed, .signed = false, .compare = .lt, .amount = 1 },
+        .{ .op = .sub_signed, .signed = true, .compare = .gt, .amount = 1 },
+    }) |c| {
+        const limit: ir.Ref = 1 - c.lhs;
+        const f: ir.Function = .{
+            .values = &.{
+                .{ .width = .byte, .kind = .{ .parameter = 0 } },
+                .{ .width = .byte, .kind = .{ .parameter = 1 } },
+                .{ .width = .byte, .kind = .{ .constant = 0 } },
+                .{ .width = .byte, .kind = .{ .constant = c.amount } },
+                .{ .width = .byte, .kind = .{ .copy = 1 } },
+                .{ .width = .byte, .kind = .{ .merge = .{ .branch = 1, .yes = 2, .no = 3 } } },
+                .{ .width = .byte, .kind = .{ .copy = 1 } },
+                .{ .width = .byte, .kind = .{ .merge = .{ .branch = 4, .yes = 5, .no = 6 } } },
+                .{ .width = .byte, .kind = .{ .binary = .{ .op = c.op, .lhs = 0, .rhs = 3 } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{
+                .{ .end = 4, .exit = .{ .branch = .{ .op = c.compare, .signed = c.signed, .lhs = c.lhs, .rhs = limit, .yes = 1, .no = 8 } } },
+                .{ .end = 4, .exit = .{ .branch = .{ .op = .neq, .signed = false, .lhs = 1, .rhs = 2, .yes = 2, .no = 3 } } },
+                .{ .end = 5, .exit = .{ .jump = .{ .target = 4, .value = 4 } } },
+                .{ .end = 5, .exit = .{ .jump = .{ .target = 4, .value = 2 } } },
+                .{ .end = 6, .exit = .{ .branch = .{ .op = .neq, .signed = false, .lhs = 5, .rhs = 2, .yes = 5, .no = 6 } } },
+                .{ .end = 7, .exit = .{ .jump = .{ .target = 7, .value = 6 } } },
+                .{ .end = 7, .exit = .{ .jump = .{ .target = 7, .value = 2 } } },
+                .{ .end = 9, .exit = .{ .ret = 8 } },
+                .{ .end = 9, .exit = .{ .ret = 2 } },
+            },
+            .result = .byte,
+        };
+        const replay = try f.prepareReplay();
+        var overflow = false;
+        var scratch: [9]u64 = undefined;
+        for (0..256) |x| for (0..256) |y| {
+            _ = replay.execute(&.{ x, y }, &.{}, &scratch, 16) catch |err| {
+                if (err != error.Overflow) return err;
+                overflow = true;
+            };
+        };
+        const code = try emit(arena.allocator(), f);
+        try testing.expectEqual(overflow, std.mem.endsWith(u8, code.bytes, "\x0f\x0b"));
+    }
+}
+
 test "arithmetic guards require both short-circuit fallbacks to exclude underflow" {
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     const testing = std.testing;

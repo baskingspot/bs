@@ -1632,15 +1632,19 @@ test "prove conditional increments independent of the predicate but check every 
     const loop = "u32 {var i:u32=0;var hits:u32=0;while(i<n):(i+=1){";
     const tail = "if(i>threshold) hits+=1;}return hits;}";
     inline for (.{
-        .{ prefix ++ loop ++ tail, 2 },
-        .{ prefix ++ "u8 {var i:u32=0;var hits:u8=0;while(i<n):(i+=1){" ++ tail, 1 },
-        .{ prefix ++ loop ++ "if(i>threshold) hits+=1 else hits+=2;}return hits;}", 1 },
-        // The edge with i == 2 proves i+1. It also invalidates the bound on hits.
-        .{ prefix ++ loop ++ "if(i==2){hits=0xffffffff;continue;}" ++ tail, 1 },
+        .{ prefix ++ loop ++ tail, 2, 0 },
+        .{ prefix ++ "u8 {var i:u32=0;var hits:u8=0;while(i<n):(i+=1){" ++ tail, 1, 1 },
+        .{ prefix ++ loop ++ "if(i>threshold) hits+=1 else hits+=2;}return hits;}", 1, 2 },
+        // i < n dominates both copies of i+1. The continue resets hits
+        // to its maximum, so the next increment must still trap.
+        .{ prefix ++ loop ++ "if(i==2){hits=0xffffffff;continue;}" ++ tail, 2, 1 },
     }) |case| {
         var out = Writer.Allocating.init(a);
         try compile(a, case[0], .proved, &out.writer);
         try std.testing.expectEqual(case[1], std.mem.count(u8, out.written(), "add nuw i"));
+        const checked = std.mem.count(u8, out.written(), "call {i8, i1} @llvm.uadd.with.overflow.i8") +
+            std.mem.count(u8, out.written(), "call {i32, i1} @llvm.uadd.with.overflow.i32");
+        try std.testing.expectEqual(case[2], checked);
     }
 }
 
@@ -1653,6 +1657,12 @@ test "shared range facts annotate fitting operations and preserve observable ove
         \\export fn narrow(x:i8,y:i8) i8 {return x*y;}
         \\export fn guarded(x:u32,y:u32) u32 {if(x<y)return x+1;return y;}
         \\export fn maybe(x:u32,y:u32) u32 {if(x<=y)return x+1;return y;}
+        \\export fn joined(x:i32,y:i32) i32 {
+        \\    if(x>=y)return y;
+        \\    const a:i32=if(y==0) 1 else 3;
+        \\    const b:i32=if(a==1) y else a;
+        \\    return (x+1) ^ b;
+        \\}
         \\export fn wrapped(x:u32) u32 {return x+%1;}
         \\export fn flag(x:u32) u8 {return @addWithOverflow(x,1)[1];}
     ;
@@ -1662,6 +1672,8 @@ test "shared range facts annotate fitting operations and preserve observable ove
         const proofs: usize = @intFromBool(mode == .proved);
         try std.testing.expectEqual(proofs, std.mem.count(u8, out.written(), "mul nsw i16"));
         try std.testing.expectEqual(proofs, std.mem.count(u8, out.written(), "add nuw i32"));
+        try std.testing.expectEqual(proofs, std.mem.count(u8, out.written(), "add nsw i32"));
+        try std.testing.expectEqual(1 - proofs, std.mem.count(u8, out.written(), "call {i32, i1} @llvm.sadd.with.overflow.i32"));
         try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "call {i8, i1} @llvm.smul.with.overflow.i8"));
         try std.testing.expectEqual(3 - proofs, std.mem.count(u8, out.written(), "call {i32, i1} @llvm.uadd.with.overflow.i32"));
     }

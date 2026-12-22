@@ -8,10 +8,12 @@ const cursor_window = @import("cursor_window");
 const ir = @import("ir");
 
 pub fn forBlock(f: *const ir.Function, block: usize) Block {
+    const parent = if (block == 0) 0 else f.parent(block) catch unreachable;
     return .{
         .function = f,
         .block = block,
-        .guard = incomingBranch(f.*, block),
+        .parent = parent,
+        .guard = incomingBranch(f.*, parent, block),
         .window = cursor_window.body(f.*, block),
     };
 }
@@ -19,6 +21,7 @@ pub fn forBlock(f: *const ir.Function, block: usize) Block {
 pub const Block = struct {
     function: *const ir.Function,
     block: usize,
+    parent: usize,
     guard: ?ir.Branch,
     window: ?cursor_window.Window,
 
@@ -29,22 +32,36 @@ pub const Block = struct {
         const v = f.values[i];
         const op = v.kind.binary;
         if (op.pointer_check == .distance) return false;
-        if (cursor_window.fits(facts.window, f.values, i) or arithmeticFits(f.values, i, facts.stepGuard(i))) return true;
+        if (cursor_window.fits(facts.window, f.values, i) or facts.stepFits(i)) return true;
         if (op.op != .add or op.bits != 0) return false;
         if (v.width == .qword and (stackElement(f, facts.block, op) or suffixIndex(f, facts.block, op))) return true;
         return boundedIncrement(f, i, .including_batches);
     }
 
-    fn stepGuard(facts: Block, index: usize) ?ir.Branch {
-        const direct = facts.guard orelse return null;
+    // A join has no incoming comparison of its own, but every branch arm
+    // dominating the split still holds. Stop at the operand's definition.
+    fn stepFits(facts: Block, index: usize) bool {
         const f = facts.function.*;
         const b = f.values[index].kind.binary;
-        if ((b.op != .add and b.op != .sub) or f.values[b.rhs].kind != .constant) return direct;
-        const inner = arithmeticGuard(f, direct, b.lhs);
-        if (inner.lhs == b.lhs or inner.rhs == b.lhs) return inner;
-        // A break or early return can separate the step from its guard.
-        const outer = incomingBranch(f, f.parent(facts.block) catch unreachable) orelse return direct;
-        return arithmeticGuard(f, outer, b.lhs);
+        const step = switch (b.op) {
+            .add, .sub, .add_signed, .sub_signed => f.values[b.rhs].kind == .constant,
+            else => false,
+        };
+        const guard = if (step and facts.guard != null) arithmeticGuard(f, facts.guard.?, b.lhs) else facts.guard;
+        if (arithmeticFits(f.values, index, guard)) return true;
+        if (!step) return false;
+        var child = facts.parent;
+        for (0..16) |_| {
+            if (child == 0) break;
+            const parent = f.parent(child) catch unreachable;
+            if (b.lhs >= f.blocks[parent].end) break;
+            if (incomingBranch(f, parent, child)) |direct| {
+                const bound = arithmeticGuard(f, direct, b.lhs);
+                if ((bound.lhs == b.lhs or bound.rhs == b.lhs) and arithmeticFits(f.values, index, bound)) return true;
+            }
+            child = parent;
+        }
+        return false;
     }
 
     pub fn bounds(facts: Block, i: usize) bool {
@@ -85,9 +102,9 @@ pub fn inverse(op: std.math.CompareOperator) std.math.CompareOperator {
 
 // Validated branch arms have a single predecessor. A merge's parent is
 // the split, but neither edge targets the merge itself.
-fn incomingBranch(f: ir.Function, block: usize) ?ir.Branch {
+fn incomingBranch(f: ir.Function, parent: usize, block: usize) ?ir.Branch {
     if (block == 0) return null;
-    const exit = f.blocks[f.parent(block) catch unreachable].exit;
+    const exit = f.blocks[parent].exit;
     if (exit != .branch) return null;
     var b = exit.branch;
     if (b.no == block) b.op = inverse(b.op) else if (b.yes != block) return null;
