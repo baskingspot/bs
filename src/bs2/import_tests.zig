@@ -9,6 +9,31 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "optional imported factory field initializes and loads through a pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Edit = struct { changes: ?lib.Pair(u8, u16) = null };
+        \\fn get(e: *const Edit) u8 {
+        \\    const pair = e.changes orelse return 1;
+        \\    return pair.key;
+        \\}
+        \\export fn start() u8 {
+        \\    const e: Edit = .{ .changes = .{ .key = 41, .value = 3 } };
+        \\    const empty: Edit = .{};
+        \\    return get(&e) + get(&empty);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Pair(comptime K: type, comptime V: type) type {
+        \\    return struct { key: K, value: V };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "optional imported factory forwards a captured record slice" {
     var s = Session.init(gpa);
     defer s.deinit();

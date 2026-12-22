@@ -10769,7 +10769,7 @@ fn pointerGuard(s: *Sema, split: ir.Ref, yes: ValueArm, no: ValueArm, statements
     var peers: RecordPointerPeers = .{};
     var pointers: PointerPeers = .{};
     const fallback = try s.inferBreak(no.ref, depth + 1, null);
-    const slice = if (fallback == .sequence and !fallback.sequence.array) try pointers.arm(s, fallback) else null;
+    const slice = if (fallback == .optional_slice or (fallback == .sequence and !fallback.sequence.array)) try pointers.arm(s, fallback) else null;
     const a = if (slice) |arm| arm.ptr else try peers.arm(s, fallback);
     const left = s.variables;
     const taken = try s.endArm(a);
@@ -10792,8 +10792,9 @@ fn pointerGuard(s: *Sema, split: ir.Ref, yes: ValueArm, no: ValueArm, statements
     s.variables = left;
     if (slice) |arm| {
         const peer = try pointers.result();
-        if (pending != s.early_returns.items.len or peer.facts.optional or peer.facts.is_volatile or peer.facts.addressOnly()) return error.UnsupportedBody;
+        if (pending != s.early_returns.items.len or peer.facts.is_volatile or peer.facts.addressOnly()) return error.UnsupportedBody;
         const seq = try s.mergeSequence(split, taken, tail, arm, right.?, peer, target, &plan);
+        if (peer.facts.optional) return s.bindConst(target, .{ .optional_slice = seq });
         return s.bindConst(target, .{ .sequence = seq });
     }
     try s.mergeDefinitions(split, taken, tail, &plan, &.{.{ a, b }});
@@ -65432,11 +65433,12 @@ const PointerLayout = struct {
                     const value = try s.initializerTypeCall(root, call, depth) orelse return error.UnsupportedSignature;
                     const generated = s.generatedType(value) orelse return error.UnsupportedSignature;
                     const ns: Files.Namespace = .init(s.files.by_path.getIndex(generated.file.path).?, generated.factory.owner, null);
-                    var instance = generated.factory.*;
-                    const payload = (try factoryFields(s, ns, &instance, reached)).layout;
-                    const layout = try optionalStorage(payload, f);
-                    f.value.optional_storage.has_slice = true;
-                    return layout;
+                    const instance = try s.symbols.create(Program.Factory);
+                    instance.* = generated.factory.*;
+                    const payload = try factoryFields(s, ns, instance, reached);
+                    instance.record = try payload.materialize(s, ns, .value);
+                    f.value = .{ .optional_record = instance.record.? };
+                    return payload.layout.withPresence(true);
                 }
                 const tail = try names.setPrefix(&p.zir, f.raw.type_body, child);
                 if (tail.len != 2 or tail[0] != i) return error.UnsupportedSignature;
@@ -104321,11 +104323,11 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             if (ptr.optional or ptr.alignment != null or f.field.underaligned) return error.TypeMismatch;
             return s.loadWide(try s.fieldPtr(ptr.ptr, f.offset), int);
         };
-        if (f.field.optional_child != null) {
+        if (f.field.optional_child != null or f.value == .optional_record) {
             if (ptr.optional or ptr.alignment != null) return error.TypeMismatch;
             // loadOptionalRecord snapshots the payload, so only descriptors
             // inside the copy can still borrow the original storage.
-            const child = try f.field.optionalLayout(s);
+            const child = if (f.value == .optional_record) f.value.optional_record else try f.field.optionalLayout(s);
             var value = try s.loadOptionalRecord(try s.fieldPtr(ptr.ptr, f.offset), child);
             value.optional_record.borrows_local = ptr.local and child.publishesBorrow();
             return value;

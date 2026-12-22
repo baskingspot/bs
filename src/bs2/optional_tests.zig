@@ -10092,6 +10092,29 @@ test "optional slice array elements distinguish an empty slice from null" {
     , "start", 42);
 }
 
+test "typed null breaks preserve the guarded tail and its defer" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(input: ?[]const u8) error{Bad}!?[]const u8 { return input; }
+        \\fn read(input: ?[]const u8, n: *u8) error{Bad}!void {
+        \\    const text: ?[]const u8 = blk: {
+        \\        const message = try get(input) orelse break :blk null;
+        \\        defer n.* += 2;
+        \\        n.* += message[0];
+        \\        break :blk null;
+        \\    };
+        \\    if (text != null) return error.Bad;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    read(null, &n) catch return 1;
+        \\    read("(", &n) catch return 2;
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
 test "a guarded optional slice break runs the fallible arm only when selected" {
     var s: Session = .init(gpa);
     defer s.deinit();

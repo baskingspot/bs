@@ -8,6 +8,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch arms initialize slices of records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn pick(k: u8) u8 {
+        \\    const items: []const Item = switch (k) {
+        \\        0 => &.{.{ .n = 12 }},
+        \\        else => &.{.{ .n = 30 }, .{ .n = 9 }},
+        \\    };
+        \\    return items[0].n;
+        \\}
+        \\export fn start() u8 { return pick(0) + pick(1); }
+    , "start", 42);
+}
+
 test "a union field switch runs local bindings before a nested switch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

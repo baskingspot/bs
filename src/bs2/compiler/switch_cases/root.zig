@@ -1277,6 +1277,11 @@ const Reader = struct {
                     const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
                     if (cast.operand == ref or cast.dest_type == ref) ref = user.toRef();
                 },
+                .array_init, .array_init_ref => {
+                    const init = r.zir.extraData(Inst.MultiOp, inst.data.pl_node.payload_index);
+                    const operands = r.zir.refSlice(init.end, init.data.operands_len);
+                    if (std.mem.findScalar(Inst.Ref, operands[1..], ref) != null) ref = user.toRef();
+                },
                 .struct_init => {
                     const init = r.zir.extraData(Inst.StructInit, inst.data.pl_node.payload_index);
                     var pos = init.end;
@@ -1756,8 +1761,11 @@ const Reader = struct {
                     inst.data.un_node.operand;
                 if (ty != record_type) return error.UnsupportedExpression;
             } else if (r.mode != .return_expression) {
-                const init = source.toIndex() orelse return error.UnsupportedExpression;
-                if (r.zir.instructions.items(.tag)[@backingInt(init)] != .struct_init) return error.UnsupportedExpression;
+                const init = array.toIndex() orelse return error.UnsupportedExpression;
+                switch (r.zir.instructions.items(.tag)[@backingInt(init)]) {
+                    .struct_init, .array_init, .array_init_ref => {},
+                    else => return error.UnsupportedExpression,
+                }
             },
             .union_init => if (source != i.toRef()) return error.UnsupportedExpression,
             .field_type_ref => {
