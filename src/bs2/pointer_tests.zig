@@ -10,6 +10,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "unwrapping a const parent permits writes through its mutable child only" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Child = struct { x: u8 }; const Parent = struct { child: ";
+    const body = " }; fn update(opt: ?*const Parent) void { const p = opt orelse return; ";
+    const tail =
+        \\}
+        \\export fn start() u8 {
+        \\    var c: Child = .{ .x = 7 };
+        \\    const p: Parent = .{ .child = &c };
+        \\    update(&p);
+        \\    return c.x;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "*Child" ++ body ++ "p.child.x = 42;" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const Child" ++ body ++ "p.child.x = 42;" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*Child" ++ body ++ "p.child = undefined;" ++ tail, "start"));
+}
+
 test "a pointer type argument needs no layout for its captured pointee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

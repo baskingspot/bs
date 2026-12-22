@@ -1996,11 +1996,9 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
             if (kind == .alias or kind == .scalar or kind == .projection or rest < fields.len) {
                 const first = rest;
                 const owner = if (body.len == 2 and ref == body[0].toRef()) blk: {
-                    // Reflection visits any namespace without requiring a record layout.
-                    if (request == .reflection and rest == fields.len) break :blk namespace.containerIndex(&p.zir, ref);
                     if (request == .alias and rest == fields.len) break :blk namespace.structIndex(&p.zir, ref);
-                    if (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
-                    break :blk namespace.ownerIndex(&p.zir, ref);
+                    // Looking up a declaration does not require a record layout.
+                    break :blk namespace.containerIndex(&p.zir, ref);
                 } else null;
                 var container = owner;
                 var parent: Inst.Index = .main_struct_inst;

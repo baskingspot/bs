@@ -7391,6 +7391,40 @@ test "reassign a record pointer to an indexed global array field" {
     , "start"));
 }
 
+test "an optional global pointer preserves the imported factory specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const api = @import("api.zig");
+        \\const State = struct {
+        \\    var flag: ?*const api.Cell(bool) = null;
+        \\    fn reset() void { flag = null; }
+        \\    fn set(p: *const api.Cell(bool)) void { flag = p; }
+        \\    fn check() bool { const p = flag orelse return false; return p.value; }
+        \\};
+        \\export fn start() u8 {
+        \\    State.set(&val);
+        \\    if (!State.check()) return 1;
+        \\    State.reset();
+        \\    return if (State.check()) 2 else 42;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source ++ "var val: api.Cell(bool) = .init(true);" },
+        .{ .path = "api.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        value: T,
+        \\        pub fn init(v: T) @This() { return .{ .value = v }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = source ++ "var val: api.Cell(u8) = .init(1);";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "an undefined record array tracks imported element alignment and stride across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

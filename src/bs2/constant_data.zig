@@ -348,9 +348,12 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
     const record = global.ty.record;
     const defaults = files.by_path.get(record.file).?;
     const writer: GlobalWriter = .{ .files = files, .decl = cell.decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema };
-    // A named singleton already supplies the record initializer in its declaring file.
-    if (record.factory != null and global.initializer == null) {
-        const i = global.operand.toIndex() orelse return error.UnsupportedDeclaration;
+    // Only factory constructors need the captured arguments. A literal
+    // initializes the resolved fields just like a non-generic record.
+    const operand = global.operand.toIndex();
+    const tag = if (operand) |i| p.tag(i) else null;
+    if (record.factory != null and global.initializer == null and (tag == .call or tag == .field_call)) {
+        const i = operand.?;
         const call = try names.setCall(&p.zir, i);
         const name = call.field orelse blk: {
             const callee = call.callee.toIndex() orelse return error.UnsupportedDeclaration;
@@ -360,8 +363,8 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
         };
         const method = try writer.member(defaults, record, name);
         try writer.construct(scratch, bytes, record, defaults, method, try argumentValue(p, i, call.argument));
-    } else if (global.operand.toIndex() != null and p.tag(global.operand.toIndex().?) == .field_call) {
-        const i = global.operand.toIndex().?;
+    } else if (tag == .field_call) {
+        const i = operand.?;
         const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
         // Preserve the empty slice relocation instead of copying a borrowed slice.
         const empty_string = if (call.flags.args_len == 1 and record.hasBorrow(.slice)) blk: {
@@ -374,8 +377,8 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
             const method = try writer.member(defaults, record, p.zir.nullTerminatedString(call.field_name_start));
             try writer.construct(scratch, bytes, record, defaults, method, if (empty_string) .empty_slice else .none);
         }
-    } else if (global.operand.toIndex() != null and p.tag(global.operand.toIndex().?) == .call) {
-        try writer.evaluateRecord(scratch, bytes, record, global.operand.toIndex().?, null);
+    } else if (tag == .call) {
+        try writer.evaluateRecord(scratch, bytes, record, operand.?, null);
     } else {
         const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
         try writeRecord(scratch, p, &defaults.program, bytes, record, init, writer);

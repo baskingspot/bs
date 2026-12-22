@@ -13557,7 +13557,10 @@ const LayoutQuery = struct {
 
     pub fn globalPointee(q: LayoutQuery, ref: Inst.Ref, owner: ?Inst.Index) !Program.Element {
         var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null };
-        return params.scopedPointerIdentity(ref, if (owner) |i| .{ .owner = i, .scope = .file } else null);
+        const scope: ?names.Container = if (owner) |i| .{ .owner = i, .scope = .file } else null;
+        if (ref.toIndex()) |i| if (q.file.program.tag(i) == .call or q.file.program.tag(i) == .field_call)
+            return params.scopedFactoryPointee(i, scope);
+        return params.scopedPointerIdentity(ref, scope);
     }
 
     pub fn recordSingleton(q: LayoutQuery, record: *const Program.Record, name: []const u8) !Program.Global {
@@ -25584,8 +25587,11 @@ pub const NamedParams = struct {
     }
 
     pub fn factoryPointee(params: *NamedParams, i: Inst.Index) !Program.Element {
+        return params.scopedFactoryPointee(i, if (params.enclosing) |e| e.container() else null);
+    }
+
+    fn scopedFactoryPointee(params: *NamedParams, i: Inst.Index, scope: ?names.Container) !Program.Element {
         const s = params.sema;
-        const scope = if (params.enclosing) |e| e.container() else null;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const p = &params.file.program;
         const target = PointerLayout.bindFactory(s, params.file, scope, i, &reached) catch |err| {
@@ -72576,7 +72582,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
                 const member = try PointerLayout.recordMember(s, ty, index);
                 return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = try member.optionalRecord(s) };
             }
-            if (f.ty != .tag and f.ty != .slice and f.ty != .record_slice and f.ty != .record and f.ty != .tagged and f.ty != .optional and !optionalSentinelBytes(f.ty)) return error.UnsupportedUnionType;
+            if (f.ty != .tag and f.ty != .optional_tag and f.ty != .slice and f.ty != .record_slice and f.ty != .record and f.ty != .tagged and f.ty != .optional and !optionalSentinelBytes(f.ty)) return error.UnsupportedUnionType;
         }
         const projected = try FieldTarget.member(s, .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = f.ty }, index, intermediate);
         return projected;
@@ -72601,12 +72607,20 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
     };
     if (dest == .incomplete_pointer) {
         const ptr = dest.incomplete_pointer;
-        if (!ptr.writable) return error.TypeMismatch;
         if (try s.pointedUnion(ptr)) |slot| {
+            if (!ptr.writable) return error.TypeMismatch;
             if (obj == .cursor and p.tag(parent) != .make_ptr_const) return error.UnsupportedBody;
             return .{ .base = base, .ptr = slot.ptr, .offset = slot.storage.payload_offset, .record = null, .ty = try s.unionMember(slot, name) };
         }
         const f = try s.pointerField(ptr.identity, name);
+        if (!ptr.writable) {
+            // Reading a pointer through a const parent does not rebind the field.
+            if (!intermediate or ptr.optional) return error.TypeMismatch;
+            const ty = f.ty.toIndex() orelse return error.TypeMismatch;
+            if (f.file.program.tag(ty) != .ptr_type) return error.TypeMismatch;
+            const child = f.file.program.data(ty).ptr_type;
+            if (child.size != .one or !child.flags.is_mutable) return error.TypeMismatch;
+        }
         const link = f.value == .record_pointer and f.value.record_pointer.optional and !f.value.record_pointer.is_volatile;
         if (obj == .cursor and p.tag(parent) != .make_ptr_const and (intermediate or (!link and f.value != .scalar))) return error.UnsupportedBody;
         if (!intermediate and f.value == .layout_only and f.field.tagged_union != null) {
@@ -95119,8 +95133,7 @@ fn recordAddressFor(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bo
         if (g.storage == .pointer) return error.TypeMismatch;
         if (writable and g.read_only) return error.TypeMismatch;
         if (elem.incomplete) |identity| {
-            const ns = s.incomplete_types.get(identity) orelse return error.TypeMismatch;
-            if (g.storage != .direct or g.ty != .record or !ns.identifies(s.files, g.ty.record)) return error.TypeMismatch;
+            if (g.storage != .direct or g.ty != .record or !s.identifiesRecord(identity, g.ty.record)) return error.TypeMismatch;
             try checkAlignment(g.ty, g.alignment, null);
         }
         return .{ .ptr = try s.dataAddress(binding) };
@@ -105297,17 +105310,19 @@ fn acceptsConstParameter(incoming: Program.TypeValue, target: Local) bool {
 
 fn functionView(s: *Sema, key: *const Program.Argument.Callback, expected: *const FunctionType, actual: *const FunctionType, i: Inst.Index) !*const Program.Argument.Callback {
     if (actual.generic() != expected.generic() or actual.convention != expected.convention or actual.varargs != expected.varargs or actual.params.len != expected.params.len) return error.TypeMismatch;
-    if (expected.result) |dst| if (dst.* == .error_union_type and dst.error_union_type.payload.* == .union_type and dst.error_union_type.payload.union_type.reified()) {
-        const src = actual.result orelse return error.TypeMismatch;
-        if (src.* != .error_union_type or dst.error_union_type.set != .explicit) return error.TypeMismatch;
+    // Widening an error set alone needs no argument or payload conversion.
+    // In particular, a slice cannot go through the scalar argument path.
+    if (expected.result) |dst| if (dst.* == .error_union_type and dst.error_union_type.set == .explicit) widen: {
+        const src = actual.result orelse break :widen;
+        if (src.* != .error_union_type) break :widen;
         var adjusted = actual.*;
         var result = src.*;
         result.error_union_type.set = dst.error_union_type.set;
         adjusted.result = &result;
-        if (!try expected.same(adjusted, s, i)) return error.TypeMismatch;
-        const set = closedSet(dst.error_union_type.set.explicit) orelse return error.UnsupportedSignature;
-        switch (src.error_union_type.set) {
-            .explicit => |errors| if (!errors.subsetOf(set.explicit())) return error.TypeMismatch,
+        if (!try expected.same(adjusted, s, i)) break :widen;
+        const errors = dst.error_union_type.set.explicit;
+        if (closedSet(errors)) |set| switch (src.error_union_type.set) {
+            .explicit => |from| if (!from.subsetOf(errors)) return error.TypeMismatch,
             .inferred => |inferred| {
                 try s.visit(&.{});
                 const decl = inferred.decl;
@@ -105317,10 +105332,13 @@ fn functionView(s: *Sema, key: *const Program.Argument.Callback, expected: *cons
                 };
                 if (missing != null) return error.TypeMismatch;
             },
-        }
-        const params = try s.symbols.alloc(?Program.TypeValue, expected.params.len);
-        @memset(params, null);
-        return s.withFunctionView(key, .{ .params = params, .result = null, .errors = try set.explicit().sorted(s.symbols) });
+        };
+        const params = if (key.view) |v| v.params else unchanged: {
+            const slots = try s.symbols.alloc(?Program.TypeValue, expected.params.len);
+            @memset(slots, null);
+            break :unchanged slots;
+        };
+        return s.withFunctionView(key, .{ .params = params, .result = if (key.view) |v| v.result else null, .errors = try errors.sorted(s.symbols) });
     };
     const params = try s.symbols.alloc(?Program.TypeValue, expected.params.len);
     for (expected.params, actual.params, params) |dst, src, *param| {

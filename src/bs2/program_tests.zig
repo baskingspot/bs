@@ -92,3 +92,29 @@ test "generated callback results refer to the original local or imported field" 
     try regression(.accessor, 0);
     try regression(.accessor, 15);
 }
+
+test "generated optional pointer names the global's factory specialization" {
+    try regression(.flag, 1);
+}
+
+test "generated const parent still permits mutation through a child pointer" {
+    try regression(.child, 3);
+}
+
+test "generated nested optional enum preserves neighboring fields" {
+    try regression(.offset, 13);
+}
+
+test "generated callbacks keep slice arguments and results across error set coercions" {
+    try regression(.widen, 1);
+    try regression(.widen, 2);
+}
+
+test "generated generic callback specializes its fallible result at the call" {
+    try regression(.specialize, 1);
+    try regression(.specialize, 15);
+}
+
+test "generated opaque cursor exposes its declaring namespace" {
+    try regression(.cursor, 1);
+}

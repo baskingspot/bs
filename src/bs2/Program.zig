@@ -4310,7 +4310,10 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             if ((try names.setPrefix(&p.zir, annotation, declared)).len != 1) return error.UnsupportedDeclaration;
             if (p.tag(last) == .field_ptr_load) break :blk declared;
             const singleton = body.len == 2 and operand == body[0].toRef() and p.tag(body[0]) == .decl_literal;
-            if (!singleton and operand != .undef and p.tag(operand.toIndex() orelse return error.UnsupportedDeclaration) != .call) return error.UnsupportedDeclaration;
+            if (!singleton and operand != .undef) switch (p.tag(operand.toIndex() orelse return error.UnsupportedDeclaration)) {
+                .call, .struct_init, .struct_init_empty_result => {},
+                else => return error.UnsupportedDeclaration,
+            };
             const record = try resolver.globalFactory(last, owner, operand);
             var cell = if (singleton) named: {
                 const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;

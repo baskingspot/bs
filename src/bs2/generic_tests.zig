@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a slice callback's closed error set follows edits to the inferred body" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn apply(f: fn ([]const u8) error{Bad,Empty}![]const u8) u8 {
+        \\    const out = f("") catch |err| return if (err == error.Empty) 42 else 3;
+        \\    return out[0];
+        \\}
+        \\export fn start() u8 { return apply(copy); }
+        \\fn copy(src: []const u8) ![]const u8 { if (src.len == 0) return error.
+    ;
+    const tail = "; return src; }";
+    try tests.checkSource(&s, head ++ "Empty" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Missing" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "Bad" ++ tail, "start", 3);
+}
+
 test "factory method reads a scalar call initializer using the captured type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

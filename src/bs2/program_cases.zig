@@ -30,6 +30,12 @@ pub const Family = enum {
     retry,
     rows,
     accessor,
+    flag,
+    child,
+    offset,
+    widen,
+    specialize,
+    cursor,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -48,6 +54,12 @@ pub const Family = enum {
             .retry => Retry,
             .rows => Rows,
             .accessor => Accessor,
+            .flag => Flag,
+            .child => Child,
+            .offset => Offset,
+            .widen => Widen,
+            .specialize => Specialize,
+            .cursor => Cursor,
         };
     }
 
@@ -607,6 +619,188 @@ const Accessor = packed struct(u4) {
         const files = try a.alloc(File, 2);
         files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
         files[1] = .{ .path = "api.zig", .bytes = item };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// zx stores a global pointer to a factory specialization. Its identity
+// must agree at the declaration, the setter and the later dereference.
+const Flag = packed struct(u4) {
+    generic: bool,
+    imported: bool,
+    nested: bool,
+    read_only: bool,
+
+    fn render(r: Flag, a: Allocator, _: Family) !Program {
+        const api = if (r.generic)
+            "pub fn Cell(comptime T: type) type { return extern struct { value: T }; }\n"
+        else
+            "pub const Cell = extern struct { value: bool };\n";
+        const ty = try a.print("{s}Cell{s}", .{ if (r.imported) "api." else "", if (r.generic) "(bool)" else "" });
+        const ptr = try a.print("*{s}{s}", .{ if (r.read_only) "const " else "", ty });
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.imported) "const api = @import(\"api.zig\");\n" else api);
+        try w.print("var val: {s} = .{{ .value = true }};\n", .{ty});
+        if (r.nested) try w.writeAll("const State = struct {\n");
+        try w.print(
+            \\var flag: ?{0s} = null;
+            \\fn set(p: {0s}) void {{ flag = p; }}
+            \\fn check() bool {{ const p = flag orelse return false; return p.value; }}
+            \\fn reset() void {{ flag = null; }}
+            \\
+        , .{ptr});
+        if (r.nested) try w.writeAll("};\n");
+        try w.print(
+            \\pub fn main() u8 {{
+            \\    {0s}set(&val);
+            \\    if (!{0s}check()) return 1;
+            \\    {0s}reset();
+            \\    return if ({0s}check()) 2 else 42;
+            \\}}
+            \\
+        , .{if (r.nested) "State." else ""});
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "api.zig", .bytes = api };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// A const pointer prevents replacing the parent's field, not following
+// the mutable pointer it stores. Exercise both the empty and live paths.
+const Child = packed struct(u4) {
+    read_only: bool,
+    optional: bool,
+    bind: bool,
+    add: bool,
+
+    fn render(r: Child, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("const Item = struct { n: u8 };\nconst Parent = struct { child: *Item };\n");
+        try w.print("fn update(arg: {s}*{s}Parent) void {{\n", .{ if (r.optional) "?" else "", if (r.read_only) "const " else "" });
+        try w.writeAll(if (r.optional) "    const p = arg orelse return;\n" else "    const p = arg;\n");
+        if (r.bind) try w.writeAll("    const c = p.child;\n");
+        try w.print("    {s}.n {s};\n}}\npub fn main() u8 {{\n", .{ if (r.bind) "c" else "p.child", if (r.add) "+= 35" else "= 42" });
+        try w.print("    var item: Item = .{{ .n = 7 }};\n    {s} parent: Parent = .{{ .child = &item }};\n", .{if (r.read_only) "const" else "var"});
+        if (r.optional) try w.writeAll("    update(null);\n");
+        try w.writeAll("    update(&parent);\n    return item.n;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// Nested optional tags have a payload and a separate presence byte. A
+// write must account for both offsets without disturbing either neighbor.
+const Offset = packed struct(u4) {
+    nested: bool,
+    wide: bool,
+    tagged: bool,
+    through_call: bool,
+
+    fn render(r: Offset, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const int = if (r.wide) "u32" else "u8";
+        try w.print("const Index = {s}{s}{s};\n", .{ if (r.tagged) "enum(" else "", int, if (r.tagged) ") { _ }" else "" });
+        try w.writeAll("const Cycle = struct { tag: u32 = 9, step: ?Index = null };\n");
+        try w.writeAll(if (r.nested) "const State = struct { id: u64 = 7, cycle: Cycle = .{} };\n" else "const State = Cycle;\n");
+        const field = if (r.nested) "cycle." else "";
+        if (r.through_call) try w.print("fn set(p: *State, i: Index) void {{ p.{0s}step = i; }}\nfn clear(p: *State) void {{ p.{0s}step = null; }}\n", .{field});
+        const value = if (r.tagged) "@fromBackingInt(42)" else "42";
+        try w.writeAll("pub fn main() u8 {\n    var s: State = .{};\n");
+        if (r.through_call) try w.print("    set(&s, {s});\n", .{value}) else try w.print("    s.{s}step = {s};\n", .{ field, value });
+        try w.print("    const v = s.{s}step orelse return 1;\n", .{field});
+        if (r.through_call) try w.writeAll("    clear(&s);\n") else try w.print("    s.{s}step = null;\n", .{field});
+        if (r.nested) try w.writeAll("    if (s.id != 7) return 2;\n");
+        try w.print("    if (s.{0s}step != null or s.{0s}tag != 9) return 3;\n", .{field});
+        try w.print("    return @intCast({s});\n}}\n", .{if (r.tagged) "@backingInt(v)" else "v"});
+        return single(a, &source, 42);
+    }
+};
+
+// Changing the callback's error set must preserve both slice descriptors.
+// Check the error name and the bytes in the caller's original buffer.
+const Widen = packed struct(u4) {
+    inferred: bool,
+    open: bool,
+    read_only: bool,
+    optional: bool,
+
+    fn render(r: Widen, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const slice = if (r.read_only) "[]const u8" else "[]u8";
+        try w.print(
+            \\fn copy(buf: []u8, src: []const u8) {s}!{s} {{
+            \\    if (src.len == 0) return error.Empty;
+            \\    buf[0] = src[0];
+            \\    return buf[0..1];
+            \\}}
+            \\
+        , .{ if (r.inferred) "" else "error{Empty}", slice });
+        try w.print("fn run(buf: []u8, src: []const u8, f: fn ([]u8, []const u8) {0s}!{1s}) !{2s}{1s} {{ return try f(buf, src); }}\n", .{ if (r.open) "anyerror" else "error{Empty}", slice, if (r.optional) "?" else "" });
+        try w.writeAll(
+            \\pub fn main() u8 {
+            \\    var buf: [2]u8 = .{ 9, 11 };
+            \\    if (run(&buf, "", copy)) |_| return 1 else |e| if (e != error.Empty) return 2;
+            \\    if (buf[0] != 9) return 3;
+            \\    const out = run(&buf, "*", copy) catch return 4;
+            \\    if (buf[0] != 42 or buf[1] != 11) return 5;
+            \\
+        );
+        try w.print("    return {s}[0];\n}}\n", .{if (r.optional) "(out orelse return 6)" else "out"});
+        return single(a, &source, 42);
+    }
+};
+
+// std.math.add has a result type that is only known once the caller
+// supplies T. Passing the callback and invoking it are distinct checks.
+const Specialize = packed struct(u4) {
+    dependent: bool,
+    widen: bool,
+    signed: bool,
+    invoke: bool,
+
+    fn render(r: Specialize, a: Allocator, _: Family) !Program {
+        const ty = if (r.signed) "i32" else "u8";
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("fn id(comptime T: type, x: T) error{{Overflow}}!{s} {{ return x; }}\n", .{if (r.dependent) "T" else ty});
+        try w.print("fn use(comptime {s}: fn (comptime type, {s}) {s}!{s}) u8 {{\n", .{ if (r.invoke) "f" else "_", ty, if (r.widen) "error{Overflow,Other}" else "error{Overflow}", ty });
+        if (r.invoke) {
+            try w.print("    return @intCast(f({s}, 42) catch return 1);\n", .{ty});
+        } else try w.writeAll("    return 42;\n");
+        try w.writeAll("}\npub fn main() u8 { return use(id); }\n");
+        return single(a, &source, 42);
+    }
+};
+
+// Opaque types have a namespace but no value layout. Re-exporting the
+// type must leave both qualified calls and method syntax usable.
+const Cursor = packed struct(u4) {
+    opaque_type: bool,
+    reexport: bool,
+    method: bool,
+    read_only: bool,
+
+    fn render(r: Cursor, a: Allocator, _: Family) !Program {
+        const files = try a.alloc(File, if (r.reexport) 3 else 2);
+        const path = if (r.reexport) "api.zig" else "cursor.zig";
+        files[0] = .{ .path = "root.zig", .bytes = try a.printSentinel(
+            \\const api = @import("{s}");
+            \\pub fn main() u8 {{ const p = api.Cursor.create(); return {s}; }}
+            \\
+        , .{ path, if (r.method) "p.value()" else "api.Cursor.value(p)" }, 0) };
+        files[1] = .{ .path = "cursor.zig", .bytes = try a.printSentinel(
+            \\pub const Cursor = {0s} {{
+            \\    pub fn create() *{1s}Cursor {{ return @ptrFromInt(8); }}
+            \\    pub fn value(self: *{1s}Cursor) u8 {{ return @intCast(@intFromPtr(self) + 34); }}
+            \\}};
+            \\
+        , .{ if (r.opaque_type) "opaque" else "struct", if (r.read_only) "const " else "" }, 0) };
+        if (r.reexport) files[2] = .{ .path = "api.zig", .bytes = "pub const Cursor = @import(\"cursor.zig\").Cursor;\n" };
         return .{ .files = files, .expected = 42 };
     }
 };
