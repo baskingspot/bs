@@ -78,6 +78,9 @@ pub const Family = enum {
     kinds,
     queried,
     children,
+    delimiter,
+    decode,
+    host,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -144,6 +147,9 @@ pub const Family = enum {
             .kinds => Kinds,
             .queried => Queried,
             .children => Children,
+            .delimiter => Delimiter,
+            .decode => Decode,
+            .host => Host,
         };
     }
 
@@ -2147,6 +2153,108 @@ const Children = packed struct(u4) {
         try w.print("}}\npub fn main() u8 {{\n    var nodes = Nodes{{ .data = @splat({s}) }};\n    set(&nodes{s});\n", .{ absent, if (r.dynamic) ", 1" else "" });
         try w.print("    if (nodes.data[0] != {0s} or nodes.data[2] != {0s}) return 1;\n", .{absent});
         try w.print("    return @intCast({s});\n}}\n", .{if (r.tagged) "@backingInt(nodes.data[1])" else "nodes.data[1]"});
+        return single(a, &source, 42);
+    }
+};
+
+// revo reads a slice and the delimiter that followed it. Absence, a
+// present zero and a failed read must remain distinct across the call.
+const Delimiter = packed struct(u5) {
+    optional: bool,
+    wide: bool,
+    unpack: bool,
+    propagate: bool,
+    alias: bool,
+
+    fn render(r: Delimiter, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const pair = try a.print("struct {{ []const u8, {s}{s} }}", .{ if (r.optional) "?" else "", if (r.wide) "u32" else "u8" });
+        if (r.alias) try w.print("const Pair = {s};\n", .{pair});
+        try w.print("fn until(data: []const u8, len: usize) error{{Short}}!{s} {{\n", .{if (r.alias) "Pair" else pair});
+        try w.writeAll("    if (len > data.len) return error.Short;\n");
+        try w.print("    if (len == data.len) return .{{ data, {s} }};\n", .{if (r.optional) "null" else "7"});
+        try w.writeAll("    return .{ data[0..len], data[len] };\n}\nfn read(len: usize) error{Short}!u8 {\n");
+        try w.writeAll(if (r.unpack) "    const data, const sep = " else "    const pair = ");
+        if (r.propagate) try w.writeAll("try ");
+        try w.writeAll("until(\"ab\\x00\\x1c\", len)");
+        if (!r.propagate) try w.writeAll(" catch return error.Short");
+        try w.writeAll(";\n");
+        if (!r.unpack) try w.writeAll("    const data = pair[0];\n    const sep = pair[1];\n");
+        try w.print("    return @intCast(data.len + {s});\n}}\n", .{if (r.optional) "(sep orelse 7)" else "sep"});
+        try w.writeAll(
+            \\pub fn main() u8 {
+            \\    if (read(5)) |_| return 1 else |err| if (err != error.Short) return 2;
+            \\    if ((read(2) catch return 3) != 2) return 4;
+            \\    return (read(3) catch return 5) + (read(4) catch return 6);
+            \\}
+            \\
+        );
+        return single(a, &source, 42);
+    }
+};
+
+// The JSON decoder mixes successful record literals and calls that can
+// propagate an error. A scalar payload and a recursive arm share the join.
+const Decode = packed struct(u4) {
+    literal: bool,
+    external: bool,
+    recursive: bool,
+    inferred: bool,
+
+    fn render(r: Decode, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const Value = {s}struct {{ bits: u64 }};\n", .{if (r.external) "extern " else ""});
+        try w.writeAll("const Item = union(enum) { num: u32, pair: u32, empty };\nfn make(n: u32) Value { return .{ .bits = n }; }\n");
+        try w.writeAll("fn pair(n: u32) error{Deep}!Value {\n    if (n > 20) return error.Deep;\n");
+        try w.writeAll(if (r.recursive) "    const child = try decode(.{ .num = n });\n" else "    const child = make(n);\n");
+        try w.writeAll("    return .{ .bits = child.bits * 2 };\n}\n");
+        try w.print("fn decode(item: Item) {s}!Value {{\n    return switch (item) {{\n", .{if (r.inferred) "" else "error{Deep}"});
+        try w.writeAll(if (r.literal) "        .num => |n| .{ .bits = n }, .empty => .{ .bits = 2 },\n" else "        .num => |n| make(n), .empty => make(2),\n");
+        try w.writeAll(
+            \\        .pair => |n| try pair(n),
+            \\    };
+            \\}
+            \\pub fn main() u8 {
+            \\    if (decode(.{ .pair = 21 })) |_| return 1 else |err| if (err != error.Deep) return 2;
+            \\    const a = decode(.empty) catch return 3;
+            \\    const b = decode(.{ .pair = 19 }) catch return 4;
+            \\    const c = decode(.{ .num = 2 }) catch return 5;
+            \\    return @intCast(a.bits + b.bits + c.bits);
+            \\}
+            \\
+        );
+        return single(a, &source, 42);
+    }
+};
+
+// A host-function table can hold a plain callback or the method of a
+// generated adapter. Observe the runtime index, argument and error path.
+const Host = packed struct(u4) {
+    adapter: bool,
+    named: bool,
+    nested: bool,
+    dynamic: bool,
+
+    fn render(r: Host, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty = "*const fn (u32) anyerror!Out";
+        try w.writeAll("const Value = extern struct { bits: u64 };\n");
+        try w.print("const Out = struct {{ ok: bool, value: {s} }};\n", .{if (r.nested) "Value" else "u64"});
+        try w.print("fn get(n: u32) anyerror!Out {{\n    if (n == 0) return error.Missing;\n    return .{{ .ok = true, .value = {s} }};\n}}\n", .{if (r.nested) ".{ .bits = n }" else "n"});
+        try w.writeAll("fn other(_: u32) anyerror!Out { return error.Wrong; }\n");
+        if (r.named) try w.print("const Callback = {s};\n", .{ty});
+        const callback = if (r.named) "Callback" else ty;
+        if (r.adapter) try w.print("fn wrap(comptime f: anytype) {s} {{\n    return struct {{ fn call(n: u32) anyerror!Out {{ return f(n); }} }}.call;\n}}\n", .{callback});
+        try w.print("const Entry = struct {{ name: []const u8, call: {s} }};\n", .{callback});
+        try w.print("const table = [_]Entry{{ .{{ .name = \"other\", .call = other }}, .{{ .name = \"get\", .call = {s} }} }};\n", .{if (r.adapter) "wrap(get)" else "get"});
+        try w.print("fn run({s}) u8 {{\n", .{if (r.dynamic) "i: usize" else ""});
+        const index = if (r.dynamic) "i" else "1";
+        try w.print("    if (table[{s}].call(0)) |_| return 1 else |err| if (err != error.Missing) return 2;\n", .{index});
+        try w.print("    const result = table[{s}].call(42) catch return 3;\n    if (!result.ok) return 4;\n", .{index});
+        try w.print("    return @intCast(result.value{s});\n}}\npub fn main() u8 {{ return run({s}); }}\n", .{ if (r.nested) ".bits" else "", if (r.dynamic) "1" else "" });
         return single(a, &source, 42);
     }
 };

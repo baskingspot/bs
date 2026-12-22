@@ -497,6 +497,21 @@ test "generated union array writes reach the original field through a pointer" {
     try regression(.children, 15);
 }
 
+test "generated tuple destructuring keeps a zero delimiter distinct from null" {
+    try regression(.delimiter, 5);
+    try regression(.delimiter, 31);
+}
+
+test "generated record switch results propagate errors alongside literal prongs" {
+    try regression(.decode, 1);
+    try regression(.decode, 15);
+}
+
+test "generated callback tables preserve the selected target and adapter captures" {
+    try regression(.host, 0);
+    try regression(.host, 15);
+}
+
 test "generated union array writes still check the active field" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const Nodes = union(enum) { data: [3]u32, empty };

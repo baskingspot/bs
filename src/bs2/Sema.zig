@@ -9455,6 +9455,14 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
                     break :blk try s.blockArray(bound, (try p.result(decl.value_body.?)).toIndex().?, query);
             }
         }
+        // Freeze callback targets together with their rows. A method returned
+        // by a comptime adapter needs its captures as well as its symbol.
+        if (array.elem == .record and decl.kind == .@"const" and !literal.pointer and array.sentinel == null and array.len() != 0) {
+            for (array.elem.record.fields) |field| if (field.ty == .callback) {
+                const root = (try p.result(decl.value_body.?)).toIndex() orelse return error.UnsupportedExpression;
+                if (p.tag(root) == .array_init) break :blk try s.blockArray(bound, root, query);
+            };
+        }
         if (array.len() == 0 or !needsEvaluation(p, array)) break :blk array;
         // A literal edited into a call needs fresh analysis in source order.
         if (array.elem == .record and s.replaying) return error.UnsupportedExpression;
@@ -12441,9 +12449,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     // A prong can store an error directly instead of initializing fields.
                     const call = (result == .error_record or result == .error_tagged) and error_flow.isCall(tag);
-                    if (call or (result.fallible() and tag == .error_value) or (result.taggedPayload() != null and (tag == .decl_literal or tag == .enum_literal or tag == .switch_block or tag == .field_ptr_load or tag == .union_init))) {
+                    const tried = result == .error_record and (tag == .@"try" or tag == .try_ptr);
+                    if (call or tried or (result.fallible() and tag == .error_value) or (result.taggedPayload() != null and (tag == .decl_literal or tag == .enum_literal or tag == .switch_block or tag == .field_ptr_load or tag == .union_init))) {
                         if (components.values.count() != 0) return unsupported;
-                        const expr = if (call or tag == .switch_block) p.data(rhs).pl_node.src_node.toAbsolute(s.baseline) else node;
+                        const expr = if (call or tried or tag == .switch_block) p.data(rhs).pl_node.src_node.toAbsolute(s.baseline) else node;
                         try s.returnExpr(bin.rhs, result, expr, depth + 1);
                         return true;
                     }
@@ -63631,7 +63640,7 @@ fn storeDestructureArm(s: *Sema, fields: []const Destructure.FieldStore, peers: 
 
 fn destructurable(value: Local) bool {
     return value == .integer or value == .wide or value == .boolean or value == .float or value == .float_literal or value.extendedType() != null or
-        value == .void_value or value == .enum_value or value == .optional_error or
+        value == .void_value or value == .enum_value or value == .optional or value == .optional_error or
         (value == .sequence and !value.sequence.array and !value.sequence.array_ptr);
 }
 
