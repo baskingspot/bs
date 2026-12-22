@@ -222,6 +222,41 @@ test "a sibling union sizes a projected alias in each factory specialization" {
     , "start", 54);
 }
 
+test "an imported union factory alias is a by-value parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Message = lib.Message(u8, u32, .{});
+        \\fn read(msg: Message) u8 { return msg.request.n; }
+        \\export fn start() u8 { return read(Message.get() catch return 0); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Options = struct {};
+        \\pub fn Message(comptime T: type, comptime U: type, opts: Options) type {
+        \\    _ = opts;
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        response: Response,
+        \\        pub const Request = struct { n: T };
+        \\        pub const Response = struct { n: U };
+        \\        pub fn get() error{Bad}!@This() { return .{ .request = .{ .n = 42 } }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\const Message = lib.Message(u8, u32, .{});
+        \\const Other = lib.Message(i8, u32, .{});
+        \\fn read(msg: Message) u8 { return msg.request.n; }
+        \\export fn start() u8 { return read(Other.get() catch return 0); }
+    ;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "a mutable optional resolves a qualified union alias before its first assignment" {
     var s = Session.init(gpa);
     defer s.deinit();

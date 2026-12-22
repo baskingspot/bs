@@ -1263,7 +1263,9 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
     tagged.has_pointer = has_pointer;
     tagged.has_slice = tagged.has_slice or has_pointer;
     if (@TypeOf(resolver) != @TypeOf(null)) if (resolver.specialization) |scope| {
-        tagged.factory = scope.parent;
+        // A factory returning the union itself has no enclosing record.
+        // Its own arguments still distinguish equal-sized specializations.
+        tagged.factory = scope.parent orelse scope;
     };
     return tagged;
 }

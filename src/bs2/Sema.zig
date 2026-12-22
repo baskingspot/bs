@@ -26214,6 +26214,11 @@ pub const NamedParams = struct {
                 // A wrapper can compute or reorder arguments to the returned factory.
                 const value = try s.fileTypeCall(params.file.declaration(index), call) orelse return failure;
                 if (value != .factory) return failure;
+                const file = value.factory.factory_file.?;
+                if (file.program.data(value.factory.owner).extended.opcode == .union_decl) {
+                    var nested: NamedParams = .{ .sema = s, .file = file, .enclosing = value.factory.* };
+                    return .{ .factory_union = try nested.factoryTagged("", value.factory.factory.?) };
+                }
                 return .{ .record = try s.factoryLayout(value.factory) };
             };
             if (target.params.len != 2) return err;
@@ -28672,6 +28677,10 @@ pub const NamedParams = struct {
         }
         const value = try params.signatureTypeFor(ref, .parameter);
         const int = switch (value) {
+            .factory_union => |tagged| {
+                if (passing.* != .value or sig.c_abi) return error.UnsupportedSignature;
+                return params.taggedElement(tagged);
+            },
             .minimal => blk: {
                 passing.* = .minimal;
                 break :blk usize_type;
@@ -28822,7 +28831,7 @@ const PackedType = struct {
         return slot orelse error.MissingMember;
     }
 };
-pub const NamedType = union(enum) { integer: Int, parameter_scalar: Program.Scalar, vector: Program.Vector, vector_array: Program.TypeValue.VectorArray, array: Program.FixedArray, record_array: @FieldType(Program.TypeValue, "record_array"), slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, packed_type: PackedType, record: *const Program.Record, file_record, minimal };
+pub const NamedType = union(enum) { integer: Int, parameter_scalar: Program.Scalar, vector: Program.Vector, vector_array: Program.TypeValue.VectorArray, array: Program.FixedArray, record_array: @FieldType(Program.TypeValue, "record_array"), slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, factory_union: *const Program.Record.Tagged, packed_type: PackedType, record: *const Program.Record, file_record, minimal };
 
 fn sequencePointer(p: *const Program, ref: Inst.Ref) !?pointer.Type {
     const ty = try pointer.decode(&p.zir, ref) orelse return null;
