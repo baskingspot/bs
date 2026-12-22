@@ -3982,6 +3982,22 @@ test "a returned block joins loop breaks but not a direct return" {
     , "start", 9);
 }
 
+test "early literal break takes its width from the trailing labeled block value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn calc(b: bool, n: u16) u16 {
+        \\    const x = blk: {
+        \\        if (b) break :blk 1;
+        \\        if (n == 0) unreachable;
+        \\        break :blk n + 2;
+        \\    };
+        \\    return x;
+        \\}
+        \\export fn start() u16 { return calc(true, 0) + calc(false, 39); }
+    , "start", 42);
+}
+
 test "terminal break supplies a labeled block value after a loop retry" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

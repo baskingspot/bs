@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional enum fallback breaks with a literal or returns from the function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b };
+        \\fn note(n: *u8) void { n.* += 1; }
+        \\fn pick(v: ?E, use_default: bool, n: *u8) u8 {
+        \\    const result = v orelse blk: {
+        \\        if (use_default) break :blk .b;
+        \\        note(n);
+        \\        return 11;
+        \\    };
+        \\    return if (result == .a) 13 else 17;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    const sum = pick(.a, false, &n) + pick(null, true, &n) + pick(null, false, &n);
+        \\    return sum + n;
+        \\}
+    , "start", 42);
+}
+
 test "a guarded return in a redispatching switch exits the surrounding loop" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

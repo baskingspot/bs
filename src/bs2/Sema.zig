@@ -111613,13 +111613,15 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
     var pointers: PointerPeers = .{};
     const single = first == .pointer or first == .address_slot or first == .optional_slot;
     const slice = if (single or (first == .sequence and !first.sequence.array)) try pointers.arm(s, first) else null;
-    const word: struct { Program.Scalar, ir.Ref } = switch (first) {
+    // Reserve the literal in its own arm. Only the trailing break knows its width.
+    const literal = first == .integer and first.integer == .literal;
+    var word: struct { Program.Scalar, ir.Ref } = if (literal) .{ undefined, try s.add(undefined) } else switch (first) {
         .record => .{ .{ .integer = usize_type }, try records.arm(s, first) },
         .enum_value => |e| .{ .{ .integer = try e.ty.runtimeTag() }, e.ref },
         .tagged_field => |field| .{ .{ .integer = usize_type }, try s.fieldPtr(field.ptr, field.offset) },
         else => if (slice == null) try s.localWord(first) else undefined,
     };
-    if (slice == null and word[0] != .integer and word[0] != .boolean) return error.UnsupportedBody;
+    if (!literal and slice == null and word[0] != .integer and word[0] != .boolean) return error.UnsupportedBody;
     const width = if ((slice != null or first == .record) and s.inline_depth != 0) result.storage().integer() else null;
     const supplied: [4]ir.Ref = if (width) |w| .{
         try s.coerce(.{ .literal = 0 }, byte),
@@ -111635,7 +111637,7 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
     const stays = if (label != null and slice == null) try s.coerce(.{ .literal = 0 }, byte) else undefined;
     const yes = try s.endArm(if (slice) |a| a.ptr else word[1]);
     try s.beginElse(split);
-    const dummy = if (label != null and slice == null) try s.coerce(.{ .literal = 0 }, word[0].storage().integer()) else undefined;
+    const dummy = if (label != null and slice == null) try s.add(undefined) else undefined;
     const taken = if (width != null) try s.coerce(.{ .literal = 1 }, byte) else undefined;
     const unused = if (width != null) try s.coerce(.{ .literal = 0 }, usize_type) else undefined;
     const incoming = s.variables;
@@ -111649,7 +111651,7 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
         s.variables = try incoming.clone(s.arena);
         if (payload_var) |binding| if (try s.inferVariable(binding.lhs, binding.rhs)) |variable| try s.bindVariable(binding.lhs, variable);
         const p = &s.file.program;
-        if (tail.len == 1 and p.tree.fullSwitch(tail[0]) != null and slice == null and first != .record and first != .enum_value and first != .tagged_field) {
+        if (!literal and tail.len == 1 and p.tree.fullSwitch(tail[0]) != null and slice == null and first != .record and first != .enum_value and first != .tagged_field) {
             for (body) |inst| if (p.tag(inst) == .switch_block and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == tail[0]) {
                 // Tagged prongs need statement dispatch to bind their captures.
                 if (s.locals.get(p.zir.getSwitchBlock(inst).main_operand)) |input| if (input == .tagged_field) break;
@@ -111676,10 +111678,18 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
             if (first.tagged_field.borrows_local or value.tagged_field.borrows_local) return error.UnsupportedBody;
             break :blk try s.fieldPtr(value.tagged_field.ptr, value.tagged_field.offset);
         }
+        if (literal) {
+            const rhs = try s.expression(fallback, depth + 1, null);
+            const ty = try commonType(first.integer, rhs) orelse return error.UnsupportedExpression;
+            word[0] = .{ .integer = ty };
+            s.values.items[word[1]] = try s.constant(first.integer.literal, ty);
+            break :blk try s.coerce(rhs, ty);
+        }
         if (slice == null) break :blk try s.scalarValue(word[0], fallback, depth + 1);
         other = try pointers.arm(s, try s.infer(fallback, depth + 1, null));
         break :blk other.ptr;
     };
+    if (label != null and slice == null) s.values.items[dummy] = try s.constant(0, word[0].storage().integer());
     // Carry the outer exit alongside the value across the inner join. The
     // dummy word is never consumed: its edge resumes at the outer label.
     var escaped: ?ir.Ref = null;
@@ -112075,8 +112085,10 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
                 return ValueArm.branchValue(s, &label, block);
             };
         }
-        if (stmts.len != 0 and body.len != 0 and p.tree.nodeTag(stmts[stmts.len - 1]) == .@"continue")
-            return s.scopedValueBlock(i, all, depth);
+        if (stmts.len != 0 and body.len != 0) switch (p.tree.nodeTag(stmts[stmts.len - 1])) {
+            .@"continue", .@"return" => return s.scopedValueBlock(i, all, depth),
+            else => {},
+        };
         if (stmts.len == 0 or body.len == 0 or try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedExpression;
         const fallback = try p.result(body);
         if (p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break") {
