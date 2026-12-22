@@ -15683,6 +15683,26 @@ test "a type function merges errors in the helper and argument namespaces by nam
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "generic error set comes directly from the pointee namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Sink = @import("sink.zig");
+        \\fn write(p: anytype) @TypeOf(p.*).Failure!void { return error.Full; }
+        \\export fn start() u8 {
+        \\    var sink = Sink{ .n = 0 };
+        \\    write(&sink) catch return 42;
+        \\    return 1;
+        \\}
+        },
+        .{ .path = "sink.zig", .bytes = "n: u8, pub const Failure = error{Full};" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "n: u8, pub const Failure = error{Other};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "an error set factory takes the pointee of an anytype parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

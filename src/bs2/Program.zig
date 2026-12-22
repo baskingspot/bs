@@ -10605,6 +10605,10 @@ pub const Signature = struct {
         const set = if (spec.error_parameter) |slot| blk: {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
             const i = spec.error_set.toIndex().?;
+            if (p.tag(i) == .field_ptr_load) {
+                const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+                break :blk try resolver.pointeeSet(sig.instance[slot], p.zir.nullTerminatedString(field.field_name_start));
+            }
             if (p.tag(i) == .switch_block) {
                 const arg = sig.instance[slot];
                 if (arg != .enum_arg) return error.UnsupportedSignature;

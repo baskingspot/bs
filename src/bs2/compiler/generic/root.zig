@@ -460,6 +460,19 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
         var set_param = if (bin.lhs.toIndex()) |i| std.mem.findScalar(Inst.Index, params, i) else null;
         if (set_param) |slot| {
             if (!buf[slot].isTypeArgument()) return error.UnsupportedSignature;
+        } else if (payload.len >= 3 and tags[@backingInt(payload[0])] == .typeof_builtin and
+            tags[@backingInt(payload[1])] == .ref and tags[@backingInt(payload[2])] == .field_ptr_load and payload[2].toRef() == bin.lhs)
+        {
+            // @TypeOf(p.*).E depends on the specialized pointee, not p's value.
+            const data = zir.instructions.items(.data);
+            const field = zir.extraData(Inst.Field, data[@backingInt(payload[2])].pl_node.payload_index).data;
+            if (field.lhs != payload[1].toRef() or data[@backingInt(payload[1])].un_tok.operand != payload[0].toRef()) return error.UnsupportedSignature;
+            const block = zir.extraData(Inst.Block, data[@backingInt(payload[0])].pl_node.payload_index);
+            const steps = zir.bodySlice(block.end, block.data.body_len);
+            if (steps.len != 2 or tags[@backingInt(steps[0])] != .deref or try operand(zir, payload[0], steps[1]) != steps[0].toRef()) return error.UnsupportedSignature;
+            const ptr = data[@backingInt(steps[0])].un_node.operand.toIndex() orelse return error.UnsupportedSignature;
+            set_param = std.mem.findScalar(Inst.Index, params, ptr) orelse return error.UnsupportedSignature;
+            payload = payload[3..];
         } else if (payload.len >= 2 and tags[@backingInt(payload[0])] == .dbg_stmt and
             tags[@backingInt(payload[1])] == .switch_block and payload[1].toRef() == bin.lhs)
         {

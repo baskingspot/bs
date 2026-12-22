@@ -24393,6 +24393,18 @@ pub const NamedParams = struct {
         return params.specializedSet(ref, &.{}, &.{});
     }
 
+    pub fn pointeeSet(params: *NamedParams, arg: Program.Argument, name: []const u8) !Program.ErrorSet {
+        if (arg != .inferred_record or arg.inferred_record.optional or !arg.inferred_record.passing.isSingle()) return error.UnsupportedSignature;
+        const record = arg.inferred_record.ty.record;
+        if (!record.fileOwned()) return error.UnsupportedSignature;
+        const s = params.sema;
+        var walk: SetWalk = .{ .sema = s };
+        var builder: Program.SetBuilder = .empty;
+        try walk.recordMember(&builder, params.file, record, name);
+        if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+        return builder.finish(s.symbols);
+    }
+
     pub fn specializedSet(params: *NamedParams, ref: Inst.Ref, formals: []const Program.generic.Parameter, args: []const Program.Argument) !Program.ErrorSet {
         const s = params.sema;
         const p = &params.file.program;
@@ -28783,6 +28795,17 @@ const SetWalk = struct {
         return names.read(&p.zir, ref, null, fields) catch return error.UnsupportedSignature;
     }
 
+    fn recordMember(w: *SetWalk, builder: *Program.SetBuilder, caller: *const Files.File, r: *const Program.Record, name: []const u8) !void {
+        const s = w.sema;
+        const file = s.files.by_path.get(r.file).?;
+        const z = &file.program.zir;
+        const index = try names.findMember(z, .file, z.typeDecls(r.inst), name) orelse return error.MissingMember;
+        const member = z.getDeclaration(index);
+        if (file != caller and !member.is_pub) return error.PrivateFunction;
+        try w.reached.append(s.arena, .init(s.files.by_path.getIndex(r.file).?, r.inst, if (r.inst == .main_struct_inst) null else r.name));
+        try builder.visit(&file.program, member, if (r.inst == .main_struct_inst) null else .{ .owner = r.inst, .scope = .file }, w);
+    }
+
     // AstGen wraps each named operand of a type-level merge in a comptime
     // block. Resolve the argument in the caller and other names in the helper.
     fn apply(w: *SetWalk, builder: *Program.SetBuilder, owner: *const Files.File, target: names.Path, arg: union(enum) { named: names.Path, record: *const Program.Record }) !void {
@@ -28826,14 +28849,7 @@ const SetWalk = struct {
                     if (p.tag(base) != .ref or p.data(base).un_tok.operand != params[0].inst.toRef()) return error.UnsupportedSignature;
                     const name = p.zir.nullTerminatedString(field.field_name_start);
                     if (arg == .record) {
-                        const r = arg.record;
-                        const file = s.files.by_path.get(r.file).?;
-                        const z = &file.program.zir;
-                        const index = try names.findMember(z, .file, z.typeDecls(r.inst), name) orelse return error.MissingMember;
-                        const member = z.getDeclaration(index);
-                        if (file != bound.file and !member.is_pub) return error.PrivateFunction;
-                        try w.reached.append(s.arena, .init(s.files.by_path.getIndex(r.file).?, r.inst, if (r.inst == .main_struct_inst) null else r.name));
-                        try builder.visit(&file.program, member, if (r.inst == .main_struct_inst) null else .{ .owner = r.inst, .scope = .file }, w);
+                        try w.recordMember(builder, bound.file, arg.record, name);
                         continue;
                     }
                     const argument = arg.named;
