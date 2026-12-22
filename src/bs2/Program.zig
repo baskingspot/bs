@@ -9240,11 +9240,39 @@ pub const Signature = struct {
     }
 
     pub fn cRecordScalar(record: *const Record) !Scalar {
-        if (record.kind != .@"extern" or record.fields.len != 1) return error.UnsupportedSignature;
-        const field = record.fields[0];
-        if (field.ty != .scalar or field.ty.scalar != .integer or
-            !sysv.integerRecord(record.layout.size, record.layout.alignment, field.offset, field.ty.scalar.integer.bits())) return error.UnsupportedSignature;
-        return field.ty.scalar;
+        const size = record.layout.size;
+        if (record.kind == .@"extern" and record.fields.len == 1) {
+            const field = record.fields[0];
+            if (field.ty == .scalar and field.ty.scalar == .integer and
+                sysv.integerRecord(size, record.layout.alignment, field.offset, field.ty.scalar.integer.bits())) return field.ty.scalar;
+        }
+        if (size > 8 or !sysv.integerSlot(@intCast(size * 8)) or !integerRecord(record)) return error.UnsupportedSignature;
+        return .{ .integer = try Int.init(.unsigned, @intCast(size * 8)) };
+    }
+
+    // Transfer whole eightbytes only when natural INTEGER fields cover every
+    // byte. A Point has alignment four even though its carrier is a qword.
+    fn integerRecord(record: *const Record) bool {
+        if (record.kind != .@"extern") return false;
+        var offset: u32 = 0;
+        var alignment: u32 = 1;
+        for (record.fields) |field| {
+            const scalar = switch (field.ty) {
+                .scalar => |ty| ty,
+                .array => |a| if (a.elem == .scalar) a.elem.scalar else return false,
+                else => return false,
+            };
+            if (scalar != .integer or !sysv.integerSlot(scalar.integer.bits())) return false;
+            const bytes = scalar.integer.bits() / 8;
+            if (field.offset != offset or offset % bytes != 0) return false;
+            alignment = @max(alignment, bytes);
+            offset += bytes * if (field.ty == .array) field.ty.array.count() else @as(u32, 1);
+        }
+        return offset == record.layout.size and alignment == record.layout.alignment;
+    }
+
+    fn integerPair(record: *const Record) bool {
+        return ir.recordHigh(record.layout.size) != null and integerRecord(record);
     }
 
     // More than two eightbytes without a vector carrier is SysV MEMORY.
@@ -14010,7 +14038,9 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
     if (c_abi) sig.useCConvention();
     if (c_abi and result_type == .record) {
         errdefer site.* = .result;
-        if (!external or variadic or !Signature.memoryRecord(result_type.record))
+        if (external and !variadic and Signature.integerPair(result_type.record)) {
+            sig.record_result = .qword;
+        } else if (!external or variadic or !Signature.memoryRecord(result_type.record))
             sig.record_result = (try Signature.cRecordScalar(result_type.record)).storage();
     }
     var layout: CallLayout = .empty;
@@ -14685,7 +14715,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         };
         if (c_abi and elem == .record and passing == .value) {
             if (sig.optional_records.isSet(index) or layout.count != index) return error.UnsupportedSignature;
-            if (!external or variadic or elem.record.layout.alignment > 8 or !Signature.memoryRecord(elem.record))
+            if (!external or variadic or elem.record.layout.alignment > 8 or
+                (!Signature.memoryRecord(elem.record) and !Signature.integerPair(elem.record)))
                 sig.scalars[index] = try Signature.cRecordScalar(elem.record);
             sig.record_slots.set(index);
         } else if (decl.linkage == .@"export" and elem == .record and !passing.isMany()) return error.UnsupportedSignature;

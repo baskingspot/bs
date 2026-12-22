@@ -1643,7 +1643,16 @@ test "extern declarations enforce the supported C signature before linking" {
         try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f" ++ sig ++ ";" ++ caller, "main"));
     }
     try testing.expectError(error.ArgumentCount, s.begin("extern fn f(u32) u8;" ++ caller, "main"));
-    inline for (.{ "struct { x: u8 }", "extern struct { a: i8, b: i16 }", "extern struct { x: f32 }", "extern struct { x: u24 }", "extern struct { x: u128 }" }) |record| {
+    inline for (.{
+        "struct { x: u8 }",
+        "extern struct { a: i8, b: i16 }",
+        "extern struct { x: f32 }",
+        "extern struct { x: u24 }",
+        "extern struct { x: u128 }",
+        "extern struct { x: f32, y: f32 }",
+        "extern struct { x: u64, y: f64 }",
+        "extern struct { x: u16, y: u32 align(1), z: u16 }",
+    }) |record| {
         const prefix = "const R = " ++ record ++ "; extern fn f";
         try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "(R) u8;" ++ caller, "main"));
         try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "() R;" ++ caller, "main"));
@@ -1658,6 +1667,80 @@ test "extern declarations enforce the supported C signature before linking" {
     try testing.expectError(error.UnsupportedSignature, s.begin(large ++ "export fn f() R { unreachable; }" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern const f: u8;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern \"c\" fn f() u8;" ++ caller, "main"));
+}
+
+test "SysV Point occupies one INTEGER slot alongside a MEMORY Node" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\const Point = extern struct { row: u32, column: u32 };
+        \\const Node = extern struct { context: [4]u32, id: ?*const anyopaque, tree: ?*const anyopaque };
+        \\extern fn probe(Node, Point) Point;
+        \\export fn wrap(p: Point) Point {
+        \\    const n = Node{ .context = .{ p.column, 7, 9, p.row }, .id = null, .tree = null };
+        \\    const r = probe(n, p);
+        \\    return .{ .row = r.column + 1, .column = r.row + 3 };
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    try testing.expectEqualSlices(u32, &.{ 32, 0 }, for (job.input.values) |v| {
+        if (v.kind == .call) break v.kind.call.abi.memory;
+    } else return error.MissingCall);
+    if (!native) return;
+    const Point = extern struct { row: u32, column: u32 };
+    const Probe = struct {
+        const Node = extern struct { context: [4]u32, id: ?*const anyopaque, tree: ?*const anyopaque };
+        fn probe(n: Node, p: Point) callconv(.c) Point {
+            if (n.context[0] != p.column or n.context[3] != p.row) return .{ .row = 0, .column = 0 };
+            return .{ .row = p.row + 10, .column = p.column + 20 };
+        }
+    };
+    const page = try x86.testWrapper((try job.run()).code, @intFromPtr(&Probe.probe));
+    defer std.posix.munmap(page);
+    const run: *const fn (Point) callconv(.c) Point = @ptrCast(page.ptr);
+    try testing.expectEqual(Point{ .row = 0xeacb1035, .column = 0x81234574 }, run(.{ .row = 0x81234567, .column = 0xeacb1020 }));
+}
+
+test "SysV INTEGER pair spills whole and leaves R9 available" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\const Triple = extern struct { a: u32, b: u32, c: u32 };
+        \\const Pair = extern struct { a: u64, b: u64 };
+        \\extern fn probe(Pair, u64, u64, u64, Triple, u64, u64) Triple;
+        \\export fn wrap(n: u32) u32 {
+        \\    const p = Pair{ .a = 0xf0123456789abcde, .b = n };
+        \\    const t = Triple{ .a = n, .b = 77, .c = 99 };
+        \\    const r = probe(p, 11, 12, 13, t, 14, 15);
+        \\    return r.a + 3 * r.b + 5 * r.c;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    for (job.input.values) |v| {
+        if (v.kind != .call) continue;
+        try testing.expectEqualSlices(u32, &.{ 16, 0, 0, 0, 12, 0, 0 }, v.kind.call.abi.memory);
+        try testing.expectEqual(.dword, v.kind.call.abi.high_result.?);
+        break;
+    } else return error.MissingCall;
+    if (!native) return;
+    const Probe = struct {
+        const Pair = extern struct { a: u64, b: u64 };
+        const Triple = extern struct { a: u32, b: u32, c: u32 };
+        fn probe(p: Pair, a: u64, b: u64, c: u64, t: Triple, d: u64, e: u64) callconv(.c) Triple {
+            if (p.a != 0xf0123456789abcde or p.b != 55 or a != 11 or b != 12 or c != 13 or d != 14 or e != 15) return std.mem.zeroes(Triple);
+            return t;
+        }
+    };
+    const page = try x86.testWrapper((try job.run()).code, @intFromPtr(&Probe.probe));
+    defer std.posix.munmap(page);
+    const run: *const fn (u32) callconv(.c) u32 = @ptrCast(page.ptr);
+    try testing.expectEqual(781, run(55));
 }
 
 test "SysV memory arguments interleave with spills after the hidden result" {

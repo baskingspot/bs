@@ -71,6 +71,13 @@ pub const Arguments = struct {
         return .{ .stack = a.stack };
     }
 
+    /// Both INTEGER eightbytes must fit. Leave a lone GP for the next argument.
+    pub fn record(a: *Arguments, bytes: u32) Location {
+        if (bytes > 16 or a.gp + 2 > gp_count) return a.memory(bytes);
+        defer a.gp += 2;
+        return .{ .gp = a.gp };
+    }
+
     pub fn next(a: *Arguments, float: bool) Location {
         if (float and a.xmm < xmm_count) {
             defer a.xmm += 1;

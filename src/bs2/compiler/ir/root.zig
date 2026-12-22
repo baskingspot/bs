@@ -579,6 +579,17 @@ pub const Ref = u32;
 /// aligned stack slots, the SysV cursor still fits in a byte.
 pub const max_arguments = 64;
 
+/// Require an exact high load/store so a partial eightbyte never crosses the object.
+pub fn recordHigh(bytes: u32) ?Width {
+    return switch (bytes) {
+        9 => .byte,
+        10 => .word,
+        12 => .dword,
+        16 => .qword,
+        else => null,
+    };
+}
+
 /// Save XMM0 (binary128) or ST(0) (binary80) here and yield the low word.
 pub const ExtendedResult = struct { ptr: Ref, quad: bool };
 
@@ -588,8 +599,9 @@ pub const CallAbi = struct {
     floats: FloatAbi,
     signed: std.bit_set.Static(max_arguments),
     extended_result: ?ExtendedResult,
-    /// Empty unless a SysV MEMORY argument occurs. Nonzero entries give
-    /// the exact byte count at the corresponding snapshot address.
+    /// A second INTEGER result follows the call as pair_high (RDX).
+    high_result: ?Width = null,
+    /// Snapshot byte counts: two INTEGER eightbytes up to 16, MEMORY above.
     memory: []const u32 = &.{},
 
     pub const empty: CallAbi = .{ .floats = .empty, .signed = .empty, .extended_result = null };
@@ -1507,6 +1519,10 @@ pub const Function = struct {
                 },
                 .call => |call| {
                     if (call.variadic and (call.target != null or call.abi.floats.snapshots().count() != 0)) return error.InvalidRef;
+                    if (call.abi.high_result != null) {
+                        if (call.variadic or call.target != null or call.abi.floats.result or v.width != .qword) return error.InvalidRef;
+                        if (i + 1 >= f.blocks[index].end or f.values[i + 1].kind != .pair_high) return error.InvalidRef;
+                    }
                     if (call.target) |ref| {
                         if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
                     }
@@ -1523,7 +1539,7 @@ pub const Function = struct {
                     if (call.abi.signed.intersectWith(call.abi.floats.snapshots().unionWith(call.abi.floats.args)).count() != 0) return error.InvalidRef;
                     for (f.arguments[call.start..][0..call.len], 0..) |ref, slot| {
                         if (sizes.len != 0 and sizes[slot] != 0) {
-                            if (sizes[slot] <= 16 or call.abi.signed.isSet(slot) or call.abi.floats.args.isSet(slot) or
+                            if ((sizes[slot] <= 16 and recordHigh(sizes[slot]) == null) or call.abi.signed.isSet(slot) or call.abi.floats.args.isSet(slot) or
                                 call.abi.floats.snapshots().isSet(slot)) return error.InvalidRef;
                             if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
                             const ptr = f.values[ref].kind;
@@ -1593,12 +1609,13 @@ pub const Function = struct {
                     if (i + 1 >= f.blocks[index].end or f.values[i + 1].kind != .pair_high) return error.InvalidRef;
                 },
                 .pair_high => {
-                    if (v.width != .qword) return error.WidthMismatch;
                     if (i == f.start(index)) return error.InvalidRef;
-                    switch (f.values[i - 1].kind) {
-                        .divmod, .extended_binary, .extended_unary, .extended_mul_add, .extended_cast, .extended_widen => {},
+                    const width: Width = switch (f.values[i - 1].kind) {
+                        .call => |call| call.abi.high_result orelse return error.InvalidRef,
+                        .divmod, .extended_binary, .extended_unary, .extended_mul_add, .extended_cast, .extended_widen => .qword,
                         else => return error.InvalidRef,
-                    }
+                    };
+                    if (v.width != width) return error.WidthMismatch;
                 },
 
                 .shift => |s| {
@@ -1967,7 +1984,7 @@ pub const Function = struct {
                         break :blk 0;
                     },
                     .call => |call| {
-                        if (call.abi.extended_result != null or call.abi.memory.len != 0) return error.UnsupportedExecution;
+                        if (call.abi.extended_result != null or call.abi.high_result != null or call.abi.memory.len != 0) return error.UnsupportedExecution;
                         try budget.chargeBranch();
                         frame.block = index;
                         frame.next = @intCast(i + 1);
@@ -3174,6 +3191,8 @@ test "MEMORY arguments require a distinct slot and a complete snapshot" {
     abi.memory = &.{ 0, 17 };
     try testing.expectError(error.InvalidRef, f.validate());
     abi.memory = &.{16};
+    try f.validate();
+    abi.memory = &.{11};
     try testing.expectError(error.InvalidRef, f.validate());
 }
 

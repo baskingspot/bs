@@ -161,7 +161,7 @@ fn argument(cursor: *sysv.Arguments, abi: *const ir.FloatAbi, index: usize) sysv
 }
 
 fn callArgument(cursor: *sysv.Arguments, abi: *const ir.CallAbi, index: usize) sysv.Location {
-    if (abi.memory.len != 0 and abi.memory[index] != 0) return cursor.memory(abi.memory[index]);
+    if (abi.memory.len != 0 and abi.memory[index] != 0) return cursor.record(abi.memory[index]);
     return argument(cursor, &abi.floats, index);
 }
 
@@ -2786,7 +2786,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     var stack_args: sysv.Arguments = .empty;
                     for (args.abi.memory, 0..) |bytes, arg| {
                         const loc = callArgument(&stack_args, args.abi, arg);
-                        if (bytes == 0) continue;
+                        if (bytes == 0 or loc != .stack) continue;
                         const offset: i32 = @intCast(e.frame.size - loc.stack * 8);
                         try e.load(operands[arg]);
                         try e.put(.{ .mov_arg_rax = 1 });
@@ -2825,6 +2825,16 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                                 continue;
                             },
                         };
+                        if (args.abi.memory.len != 0 and args.abi.memory[arg] != 0) {
+                            const high = ir.recordHigh(args.abi.memory[arg]).?;
+                            try e.load(ref);
+                            try e.loadScalar(.qword, .{ .base = 0, .displacement = 0 });
+                            try e.put(.{ .mov_arg_rax = reg });
+                            try e.load(ref);
+                            try e.loadScalar(high, .{ .base = 0, .displacement = 8 });
+                            try e.put(.{ .mov_arg_rax = reg + 1 });
+                            continue;
+                        }
                         const displacement = e.frame.slots[ref];
                         if (e.frame.object(ref)) |d| {
                             try e.memory(.{ .lea_reg_rbp = .{ .reg = gp[reg], .displacement = d } });

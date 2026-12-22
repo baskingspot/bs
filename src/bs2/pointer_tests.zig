@@ -25051,11 +25051,11 @@ test "C signatures distinguish extern integer pointers from non-ABI borrows and 
     inline for (.{ "*R", "[*c]R" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, s.begin("const R = struct { x: u8 }; extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }
-    inline for (.{ "[*]u8", "**u8", "[*]const *const u16", "*align(1) u32" }) |ty| {
-        try s.begin("extern fn f(" ++ ty ++ ") u8; export fn relay(p: " ++ ty ++ ") u8 { return f(p); }" ++ start, "start");
+    inline for (.{ "R", "[*]u8", "**u8", "[*]const *const u16", "*align(1) u32" }) |ty| {
+        try s.begin(record ++ "extern fn f(" ++ ty ++ ") u8; export fn relay(p: " ++ ty ++ ") u8 { return f(p); }" ++ start, "start");
         s.cancel();
     }
-    inline for (.{ "[]const u8", "R", "*bool", "[*]bool", "[*c]volatile u8", "*volatile R", "*allowzero u8", "?*allowzero u8", "??*u8" }) |ty| {
+    inline for (.{ "[]const u8", "*bool", "[*]bool", "[*c]volatile u8", "*volatile R", "*allowzero u8", "?*allowzero u8", "??*u8" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: " ++ ty ++ ") u8 { return 0; }" ++ start, "start"));
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }

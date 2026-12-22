@@ -95214,6 +95214,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     s.traceCall(sig);
     const floats: ir.FloatAbi = .{ .args = sig.floats.args.unionWith(frame.variadic_floats), .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 };
     var abi: ir.CallAbi = .{ .floats = floats, .signed = frame.signed, .extended_result = frame.extended_result, .memory = memory };
+    if (sig.record_result != null) abi.high_result = ir.recordHigh(sig.result.record.layout.size);
     if (sret) {
         // The private frame ends with the destination. SysV passes it in RDI
         // and returns it in RAX. Keep source slots intact for alias tracking.
@@ -95257,6 +95258,10 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     }
     if (sig.record_result == null) return raw;
     const dest = words[inputs.len];
+    if (abi.high_result) |high| {
+        const hi = try s.add(.{ .width = high, .kind = .pair_high });
+        _ = try s.add(.{ .width = high, .kind = .{ .store = .{ .ptr = dest, .offset = 8, .value = hi } } });
+    }
     try s.storeRecordBits(dest, raw);
     return dest;
 }
