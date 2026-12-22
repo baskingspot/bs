@@ -9,6 +9,31 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "a type switch recognizes reflected factory enum fields and aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Pool = @import("lib.zig").Make(.{});
+        \\const Id = Pool.Id;
+        \\const R = struct { a: u32, b: Id, c: Pool.Id };
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (@typeInfo(R).@"struct".field_types) |T| {
+        \\        switch (T) { Pool.Id => n += 15, u32 => n += 12, else => n += 1 }
+        \\    }
+        \\    return n;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const Config = struct { wide: bool = true };
+        \\pub fn Make(comptime config: Config) type {
+        \\    return struct { pub const Id = enum(u32) { _ }; wide: bool = config.wide, };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a slice result names an enum through an imported factory alias" {
     var s = Session.init(gpa);
     defer s.deinit();

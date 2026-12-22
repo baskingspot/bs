@@ -7,6 +7,60 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an optional slice catch can leave a tuple initializer by break or error return" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(n: u8) E!u8 {
+        \\    fallback: {
+        \\        if (n == 5) break :fallback;
+        \\        const x: []const u8, const owned: bool = pair: {
+        \\            if (n == 4) break :pair .{ "#", false };
+        \\            const v = lookup(n) catch |err| switch (err) {
+        \\                error.Bad => |e| return e,
+        \\                else => break :fallback,
+        \\            } orelse break :fallback;
+        \\            break :pair .{ v, true };
+        \\        };
+        \\        if (!owned) return x[0] - 34;
+        \\        return x[0];
+        \\    }
+        \\    return 3;
+        \\}
+        \\const E = error{Bad, Skip};
+        \\fn lookup(n: u8) E!?[]const u8 {
+        \\    if (n == 0) return error.Skip;
+        \\    if (n == 1) return error.Bad;
+        \\    if (n == 2) return null;
+        \\    return "!";
+        \\}
+        \\fn run(n: u8) u8 { return pick(n) catch 2; }
+        \\export fn start() u8 { return run(0) + run(1) + run(2) + run(3) + run(4) + run(5) - 3; }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, "inline " ++ source, "start", 42);
+}
+
+test "an outer break skips tuple publication after a guarded destructure" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(v: ?u8, cancel: bool) u8 {
+        \\    fallback: {
+        \\        const n: u8, var owned: bool = pair: {
+        \\            if (v) |x| break :pair .{ x, false };
+        \\            if (cancel) break :fallback;
+        \\            break :pair .{ 17, true };
+        \\        };
+        \\        if (owned) { owned = false; return n + 1; }
+        \\        return n;
+        \\    }
+        \\    return 3;
+        \\}
+        \\export fn start() u8 { return choose(21, true) + choose(null, true) + choose(null, false); }
+    , "start", 42);
+}
+
 test "a value loop runs its exhaustion statements before continuing the outer loop" {
     var s: Session = .init(testing.allocator);
     defer s.deinit();

@@ -918,7 +918,23 @@ pub fn platform(files: *Files) backend.Platform {
 }
 
 pub fn platformComparison(files: *Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {
-    var query = backend.query(&p.zir, i) orelse return null;
+    var query = backend.query(&p.zir, i) orelse {
+        if (p.tag(i) != .cmp_eq and p.tag(i) != .cmp_neq) return null;
+        const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+        for ([_]Inst.Ref{ bin.lhs, bin.rhs }, [_]Inst.Ref{ bin.rhs, bin.lhs }) |member, subject| {
+            var fields: [3][]const u8 = undefined;
+            const path = names.read(&p.zir, member, null, &fields) catch continue;
+            if (path.fields.len != 3 or !p.stdNamespace(path.start)) continue;
+            if (!std.mem.eql(u8, fields[0], "lang") and !std.mem.eql(u8, fields[0], "builtin")) continue;
+            if (!std.mem.eql(u8, fields[1], "Optimize") and !std.mem.eql(u8, fields[1], "OptimizeMode")) continue;
+            const mode = std.lang.Optimize.fromString(fields[2]) orelse return null;
+            const operand = (p.platformOperand(files.platform(), subject, aliases) catch return null) orelse return null;
+            if (operand.field != .optimize) return null;
+            if (aliases) |list| if (path.start == .decl) list.appendBounded(p.decls.getIndex(path.start.decl).?) catch return null;
+            return .{ .namespace = operand.namespace, .kind = .{ .boolean = (operand.field.optimize == mode) != (p.tag(i) == .cmp_neq) } };
+        }
+        return null;
+    };
     query.subject = p.unalias(query.subject, aliases) catch return null;
     var target = files.platform();
     if (import_path.named(p.file_path)) |n| {

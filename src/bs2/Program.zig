@@ -13082,6 +13082,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         }
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .optional_type) {
             const child = p.data(i).un_node.operand;
+            if (ty.sentinel_body.len != 0) {
+                const ptr = try p.literalSentinelSlice(ty.sentinel_body, child) orelse return error.UnsupportedSignature;
+                break :blk .{ .error_slice = .{ .payload = Result.fromSlice(ptr).slice, .errors = set, .optional = true } };
+            }
             if (child.toIndex()) |idx| if (p.tag(idx) == .decl_val or p.tag(idx) == .field_ptr_load) {
                 if (try p.taggedResult(child, resolver)) |tagged|
                     break :blk .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = true } };

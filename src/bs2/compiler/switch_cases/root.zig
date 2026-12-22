@@ -594,8 +594,12 @@ pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, 
                     for (steps[1 .. steps.len - 1]) |step| {
                         const inst = zir.instructions.get(@backingInt(step));
                         if (inst.tag == .dbg_stmt) continue;
-                        const expected: Inst.Tag = if (step.toRef() == label) .field_ptr_load else .field_ptr;
-                        if (inst.tag != expected or zir.extraData(Inst.Field, inst.data.pl_node.payload_index).data.lhs != path) return error.UnsupportedExpression;
+                        if (step.toRef() == label and inst.tag == .field_call) {
+                            if (zir.extraData(Inst.FieldCall, inst.data.pl_node.payload_index).data.obj_ptr != path) return error.UnsupportedExpression;
+                        } else {
+                            const expected: Inst.Tag = if (step.toRef() == label) .field_ptr_load else .field_ptr;
+                            if (inst.tag != expected or zir.extraData(Inst.Field, inst.data.pl_node.payload_index).data.lhs != path) return error.UnsupportedExpression;
+                        }
                         path = step.toRef();
                     }
                     if (path != label) return error.UnsupportedExpression;

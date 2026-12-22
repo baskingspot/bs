@@ -75,6 +75,25 @@ test "loop assignment carries a nested union field and preserves the zero-trip t
     , "start", 42);
 }
 
+test "a conditional comptime record default reads omitted boolean fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Config = struct { enabled: bool = false, other: bool = true };
+        \\const Root = struct {};
+        \\const S = struct {
+        \\    comptime config: Config = if (@hasDecl(Root, "config")) Root.config else .{},
+        \\    n: *const u8,
+        \\};
+        \\fn read(s: *const S) u8 { return if (!s.config.enabled and s.config.other) s.n.* else 1; }
+        \\export fn start() u8 {
+        \\    const n: u8 = 40;
+        \\    var s: S = .{ .n = &n };
+        \\    return read(&s) + 2;
+        \\}
+    , "start", 42);
+}
+
 test "nested extern union reads a nullable opaque pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

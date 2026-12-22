@@ -10,6 +10,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an outer pointer stores an optional record link in a nested field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = struct { value: u8 };
+        \\const Inner = struct { ptr: ?*T = null };
+        \\const Outer = struct { n: u64 = 71, inner: Inner = .{} };
+        \\fn set(o: *Outer, t: *T) void { o.inner.ptr = t; }
+        \\export fn start() u8 {
+        \\    var t = T{ .value = 42 };
+        \\    var o: Outer = .{};
+        \\    set(&o, &t);
+        \\    if (o.n != 71) return 1;
+        \\    return o.inner.ptr.?.value;
+        \\}
+    , "start", 42);
+}
+
 test "a fallible whole-record store follows a rebound pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

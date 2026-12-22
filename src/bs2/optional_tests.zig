@@ -135,6 +135,50 @@ test "an optional field copies the nested slice in a successful try result" {
     , "start", 42);
 }
 
+test "a fallible optional slice retains a nonzero sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\    if (!v) return null;
+        \\    const bytes = "*\n";
+        \\    return bytes[0..1 :'\n'];
+        \\}
+        \\export fn start() u8 {
+        \\    if ((get(false) catch return 1) != null) return 2;
+        \\    const line = (get(true) catch return 3) orelse return 4;
+        \\    if (line[line.len] != '\n') return 5;
+        \\    return line[0];
+        \\}
+    ;
+    try tests.checkSource(&s, "fn get(v: bool) error{Bad}!?[:'\\n']const u8 {\n" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile("fn get(v: bool) error{Bad}!?[:7]const u8 {\n" ++ body, "start"));
+}
+
+test "an anonymous union payload lends an optional record containing a slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { bytes: []const u8, n: u8 };
+        \\const K = union(enum) { a: struct { value: ?R }, b };
+        \\fn touch(k: *K) u8 {
+        \\    switch (k.*) {
+        \\        .a => |*a| if (a.value) |*r| {
+        \\            r.n += 1;
+        \\            return r.n + r.bytes[0];
+        \\        },
+        \\        .b => {},
+        \\    }
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var k: K = .{ .a = .{ .value = .{ .bytes = "!", .n = 6 } } };
+        \\    var z: K = .{ .a = .{ .value = null } };
+        \\    if (touch(&k) != 40) return 1;
+        \\    return touch(&k) + touch(&z) - 1;
+        \\}
+    , "start", 42);
+}
+
 test "optional capture initializes a contextual optional record" {
     var s = Session.init(gpa);
     defer s.deinit();

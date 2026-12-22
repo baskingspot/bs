@@ -6810,6 +6810,26 @@ test "discarded catch ends only the failed path in a generic noreturn handler" {
     try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ " comptime read(false)" ++ suffix, "start"));
 }
 
+test "a loop errdefer diagnoses only errors after registration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn run(n: u8) error{Bad}!u8 {
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        if (i == 50) return error.Bad;
+        \\        errdefer @compileError("reachable");
+    ;
+    const tail =
+        \\    }
+        \\    return i;
+        \\}
+        \\export fn start() u8 { return (run(2) catch 0) + 40; }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "if (i == 51) return error.Bad;" ++ tail, "start"));
+}
+
 test "try skips error cleanup only for a proven empty callee" {
     var s = Session.init(gpa);
     defer s.deinit();

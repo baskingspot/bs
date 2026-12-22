@@ -127,6 +127,20 @@ test "a slice argument switches on a large tagged field with an else capture" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "type switch labels call a qualified factory with distinct captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Lib = struct {
+        \\    pub fn Box(comptime T: type) type { return struct { value: T }; }
+        \\};
+        \\fn pick(comptime T: type) u8 {
+        \\    return switch (T) { Lib.Box(u32) => 30, Lib.Box(u8) => 12, else => 1 };
+        \\}
+        \\export fn start() u8 { return pick(Lib.Box(u32)) + pick(Lib.Box(u8)); }
+    , "start", 42);
+}
+
 test "returning a void union switch runs captured effects and propagates errors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2263,6 +2277,31 @@ test "typed union switch joins a record literal, capture and call" {
     , "start", 42);
 }
 
+test "an inline record switch propagates try from a case or the fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8, y: u8 };
+        \\fn read(x: u8) error{Bad}!R {
+        \\    if (x == 0) return error.Bad;
+        \\    return .{ .x = x, .y = 2 };
+        \\}
+        \\inline fn inner(k: u8, x: u8) error{Bad}!u8 {
+        \\    const r = switch (k) {
+        \\        0 => try read(x),
+        \\        1 => R{ .x = 9, .y = 3 },
+        \\        else => try read(x),
+        \\    };
+        \\    return r.x + r.y;
+        \\}
+        \\fn f(k: u8, x: u8) error{Bad}!u8 { return inner(k, x); }
+        \\export fn start() u8 {
+        \\    if ((f(0, 0) catch 7) != 7 or (f(2, 0) catch 9) != 9) return 1;
+        \\    return (f(0, 8) catch 0) + (f(1, 0) catch 0) + (f(2, 18) catch 0);
+        \\}
+    , "start", 42);
+}
+
 test "a nested switch prong initializes the outer record destination" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2411,6 +2450,21 @@ test "switch assignment replaces a union using its previous payload" {
         \\    const boxes = [_]Box{ .{ .next = .stop }, .{ .next = .{ .right = 7 } } };
         \\    if (step(.stop, &boxes, b) != 1) return 0;
         \\    return step(.{ .left = 1 }, &boxes, b) + step(a, &boxes, b);
+        \\}
+    , "start", 42);
+}
+
+test "builtin mode compares with qualified Optimize tags and deprecated aliases" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const builtin = @import("builtin");
+        \\const std = @import("std");
+        \\export fn start() u8 {
+        \\    if (std.lang.Optimize.fast == builtin.mode) return 1;
+        \\    if (std.lang.Optimize.debug != builtin.mode) return 2;
+        \\    if (builtin.mode == std.builtin.OptimizeMode.Debug) return 42;
+        \\    return 3;
         \\}
     , "start", 42);
 }

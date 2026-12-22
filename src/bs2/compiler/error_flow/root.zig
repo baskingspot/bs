@@ -161,6 +161,7 @@ pub const ReturnType = struct {
     error_set: Inst.Ref,
     payload: Inst.Ref,
     array_body: []const Inst.Index,
+    sentinel_body: []const Inst.Index = &.{},
     optional: bool,
     // In E!?anyerror!T the inner union has its own status after the optional tag.
     nested_payload: ?Inst.Ref = null,
@@ -250,6 +251,13 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
                 if (bin.lhs != .anyerror_type or bin.rhs != prefix[0].toRef()) return error.UnsupportedSignature;
                 if (!names.isThis(&zir, bin.rhs) and zir.instructions.items(.tag)[@backingInt(prefix[0])] != .decl_val) return error.UnsupportedSignature;
                 return .{ .error_set = set, .payload = ref, .array_body = &.{}, .optional = false, .nested_payload = bin.rhs };
+            };
+            // Program checks the literal and its coercion against the element type.
+            if (child.toIndex()) |i| if (zir.instructions.items(.tag)[@backingInt(i)] == .ptr_type) {
+                const ptr = zir.instructions.items(.data)[@backingInt(i)].ptr_type;
+                if (ptr.size == .slice and ptr.flags.has_sentinel and !ptr.flags.is_mutable and
+                    zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type.toIndex() == null)
+                    return .{ .error_set = set, .payload = ref, .array_body = &.{}, .optional = false, .sentinel_body = body };
             };
             try optionalChild(zir, prefix, child);
         },
