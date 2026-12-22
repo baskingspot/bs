@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
 const Row = @import("atom").Atom.Row;
+const byte_loop = @import("byte_loop");
 const cursor_window = @import("cursor_window");
 const ir = @import("ir");
 const copies = @import("parallel_copies");
@@ -32,15 +33,6 @@ fn isAdd(op: ir.Op) bool {
 fn ecxImmediate(v: ir.Value) ?u32 {
     if (v.kind != .constant) return null;
     return std.math.cast(u32, v.kind.constant);
-}
-
-// A byte index already is its offset. Only checked full-width MUL is
-// eligible: wrapping products can supply flags to a following overflow.
-fn unitStride(values: []const ir.Value, index: usize) bool {
-    const v = values[index];
-    const b = v.kind.binary;
-    return v.width == .qword and b.op == .mul and b.bits == 0 and
-        values[b.rhs].kind == .constant and values[b.rhs].kind.constant == 1;
 }
 
 fn poisonWidth(count: ir.Value) ?ir.Width {
@@ -178,80 +170,6 @@ const Trace = struct {
     const saved = pcs + capacity * 8;
 };
 
-const ByteLoop = struct {
-    src: ir.Ref,
-    dst: ir.Ref,
-    bytes: u8,
-    swap: bool,
-
-    // Match a complete zero-based loop over two fixed byte views. Only
-    // widen one source line, with no other effects or carried values.
-    fn match(input: ir.Function, entry: ir.Block) ?ByteLoop {
-        if (entry.exit != .enter or entry.exit.enter.len != 1) return null;
-        const header = entry.exit.enter.target;
-        const guard = input.blocks[header];
-        const index = entry.end;
-        if (guard.end != index + 1 or guard.exit != .branch) return null;
-        const b = guard.exit.branch;
-        if (b.signed or b.op != .lt or b.lhs != index or b.yes != header + 1) return null;
-        const body = input.blocks[b.yes];
-        if (body.exit != .repeat or body.exit.repeat.target != header or body.exit.repeat.exits) return null;
-        const ops = input.values[guard.end..body.end];
-        if (ops.len != 10 and ops.len != 12) return null;
-        const start = input.values[input.arguments[entry.exit.enter.start]].kind;
-        const stop = input.values[b.rhs].kind;
-        if (start != .constant or start.constant != 0 or stop != .constant) return null;
-        if (stop.constant < 4 or stop.constant > 64 or stop.constant % 4 != 0) return null;
-        if (guard.line != entry.line or body.line != entry.line or input.values[index].line != entry.line) return null;
-        for (ops) |v| if (v.line != entry.line) return null;
-
-        // Both addresses must be invariant base + index * 1.
-        var bases: [2]ir.Ref = undefined;
-        for (&bases, [_]u32{ 0, 3 }) |*base, i| {
-            base.* = byteBase(input.values, guard.end + i, index) orelse return null;
-            if (base.* >= index) return null;
-        }
-        if (!increments(input, body, index)) return null;
-
-        const swap = ops.len == 12;
-        const src = guard.end + 2;
-        const dst = guard.end + 5;
-        if (!reads(ops[6], src) or !writes(ops[ops.len - 3], dst, guard.end + 6)) return null;
-        if (swap and (!reads(ops[7], dst) or !writes(ops[8], src, guard.end + 7))) return null;
-        return .{ .src = bases[0], .dst = bases[1], .bytes = @intCast(stop.constant), .swap = swap };
-    }
-
-    fn increments(input: ir.Function, back: ir.Block, index: ir.Ref) bool {
-        const last = back.end - 1;
-        const inc = input.values[last].kind;
-        const one = input.values[last - 1].kind;
-        return input.arguments[back.exit.repeat.start] == last and one == .constant and one.constant == 1 and
-            inc == .binary and inc.binary.op == .add and inc.binary.bits == 0 and inc.binary.pointer_check == .none and
-            inc.binary.lhs == index and inc.binary.rhs == last - 1;
-    }
-
-    fn byteBase(values: []const ir.Value, first: ir.Ref, i: ir.Ref) ?ir.Ref {
-        const mul = values[first + 1].kind;
-        const add = values[first + 2].kind;
-        if (mul != .binary or mul.binary.lhs != i or mul.binary.rhs != first or mul.binary.pointer_check != .none or
-            !unitStride(values, first + 1) or add != .binary or add.binary.op != .add or add.binary.bits != 0 or
-            add.binary.pointer_check != .offset or add.binary.rhs != first + 1) return null;
-        return add.binary.lhs;
-    }
-
-    fn reads(v: ir.Value, ptr: ir.Ref) bool {
-        if (v.width != .byte or v.kind != .load) return false;
-        const l = v.kind.load;
-        return !l.is_volatile and l.offset == 0 and l.ptr == ptr;
-    }
-
-    fn writes(v: ir.Value, ptr: ir.Ref, value: ir.Ref) bool {
-        if (v.width != .byte or v.kind != .store) return false;
-        const s = v.kind.store;
-        return !s.is_volatile and s.offset == 0 and s.ptr == ptr and s.value == value;
-    }
-};
-
 // A byte search can do arbitrary work on a hit. On a miss only the
 // cursor may change, including through a join with the hit arm.
 const ByteScan = struct {
@@ -267,8 +185,8 @@ const ByteScan = struct {
         const body = input.blocks[b.yes];
         if (body.end != guard.end + 4 or body.exit != .branch) return null;
         const cmp = body.exit.branch;
-        if (cmp.lhs != body.end - 1 or cmp.rhs >= i or !ByteLoop.reads(input.values[cmp.lhs], cmp.lhs - 1)) return null;
-        const base = ByteLoop.byteBase(input.values, guard.end, i) orelse return null;
+        if (cmp.lhs != body.end - 1 or cmp.rhs >= i or !byte_loop.reads(input.values[cmp.lhs], cmp.lhs - 1)) return null;
+        const base = byte_loop.byteBase(input.values, guard.end, i) orelse return null;
         if (base >= i) return null;
         const miss = switch (cmp.op) {
             .eq => cmp.no,
@@ -282,7 +200,7 @@ const ByteScan = struct {
         const first = input.blocks[next - 1].end;
         const back = input.blocks[next];
         if (back.exit != .repeat or back.exit.repeat.target != header or back.exit.repeat.exits or
-            back.end != first + 2 + @as(u32, @intFromBool(join)) or !ByteLoop.increments(input, back, i)) return null;
+            back.end != first + 2 + @as(u32, @intFromBool(join)) or !byte_loop.increments(input, back, i)) return null;
         if (join and input.values[first].kind != .merge) return null;
         const t = back.exit.repeat;
         for (input.arguments[t.start..][1..t.len], i + 1..) |ref, param| {
@@ -316,9 +234,9 @@ const Prefix = struct {
         if (body.exit != .branch or (body.end != first + 9 and body.end != first + 11)) return null;
         const cmp = body.exit.branch;
         if (cmp.lhs != first + 3 or cmp.rhs != body.end - 1) return null;
-        for ([_]ir.Ref{ cmp.lhs, cmp.rhs }) |ref| if (!ByteLoop.reads(input.values[ref], ref - 1)) return null;
-        const lhs = ByteLoop.byteBase(input.values, first, i) orelse return null;
-        const rhs = ByteLoop.byteBase(input.values, body.end - 4, i) orelse return null;
+        for ([_]ir.Ref{ cmp.lhs, cmp.rhs }) |ref| if (!byte_loop.reads(input.values[ref], ref - 1)) return null;
+        const lhs = byte_loop.byteBase(input.values, first, i) orelse return null;
+        const rhs = byte_loop.byteBase(input.values, body.end - 4, i) orelse return null;
         const check = input.values[body.end - 5].kind;
         if (lhs >= i or check != .bounds or check.bounds.inclusive or check.bounds.index != i) return null;
         const limit = check.bounds.len;
@@ -341,7 +259,7 @@ const Prefix = struct {
         }
         const back = input.blocks[next];
         if (back.exit != .repeat or back.exit.repeat.target != header or back.exit.repeat.exits or
-            back.end != input.blocks[next - 1].end + 2 or !ByteLoop.increments(input, back, i)) return null;
+            back.end != input.blocks[next - 1].end + 2 or !byte_loop.increments(input, back, i)) return null;
         return .{ .lhs = lhs, .len = b.rhs, .rhs = rhs, .limit = limit, .indirect = indirect };
     }
 
@@ -1588,7 +1506,7 @@ const Emitter = struct {
         try e.bind(found, e.bytes.items.len);
     }
 
-    fn byteLoop(e: *Emitter, loop: ByteLoop) !void {
+    fn byteLoop(e: *Emitter, loop: byte_loop.Loop) !void {
         // Fall back to the original checked loop on address wrap or overlap.
         // In particular a partial overlap observes earlier byte stores.
         const n: i32 = loop.bytes;
@@ -2202,7 +2120,7 @@ const Emitter = struct {
                 try e.put(.inc_rax);
             }
         } else if (isMultiply(op)) {
-            if (unitStride(e.frame.values, index)) return e.load(lhs);
+            if (byte_loop.unitStride(e.frame.values, index)) return e.load(lhs);
             // An unreserved nonconstant rhs is already in RAX. MUL is commutative.
             const swap = operand != .constant and e.frame.slots[rhs] == 0;
             try e.load(if (swap) rhs else lhs);
@@ -3215,7 +3133,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 e.spilled = @intCast(i);
             }
             if (v.line) |line| {
-                if (offset_before == e.bytes.items.len and v.kind == .binary and unitStride(input.values, i))
+                if (offset_before == e.bytes.items.len and v.kind == .binary and byte_loop.unitStride(input.values, i))
                     try e.rowAt(offset_before, line)
                 else
                     try e.record(offset_before, line);
@@ -3283,7 +3201,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 patches[if (j.len == 0) j.target else index] = try e.jump(j.target, index + 1);
             },
             .enter, .repeat => |t| {
-                if (ByteLoop.match(input, block)) |loop| {
+                if (byte_loop.match(input, block)) |loop| {
                     try e.byteLoop(loop);
                 } else if (Prefix.match(input, block, &e.frame)) |loop| {
                     try e.prefix(loop);
@@ -5334,10 +5252,10 @@ test "fixed byte loops stream overlaps in order and stop exactly at a guard page
             try testing.expectEqual(7, code.rows[0].line_delta);
             try testing.expectEqual(9, code.rows[1].line_delta);
             values[11].kind.load.is_volatile = true;
-            try testing.expect(ByteLoop.match(input, input.blocks[0]) == null);
+            try testing.expect(byte_loop.match(input, input.blocks[0]) == null);
             values[11].kind.load.is_volatile = false;
             values[11].line = 8;
-            try testing.expect(ByteLoop.match(input, input.blocks[0]) == null);
+            try testing.expect(byte_loop.match(input, input.blocks[0]) == null);
         }
         const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         defer std.posix.munmap(page);

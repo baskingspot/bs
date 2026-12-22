@@ -2,6 +2,7 @@
 const std = @import("std");
 const Session = @import("session");
 const ir = @import("ir");
+const byte_loop = @import("byte_loop");
 const cursor_window = @import("cursor_window");
 const paths = @import("import_path");
 const cli = @import("cli");
@@ -593,6 +594,34 @@ fn byteIndex(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Re
     return add.lhs;
 }
 
+// As in x86.byteLoop, both last bytes must fit, and shifting the modular
+// difference by n-1 maps every overlap to [0, 2n-2]. Otherwise retain the
+// original loop, including any stores before an address overflow.
+fn byteLoop(w: *Writer, loop: byte_loop.Loop, header: usize) !void {
+    const n: u64 = loop.bytes;
+    try w.print(
+        \\  %fits_a{0d} = icmp ule i64 %v{1d}, -{3d}
+        \\  %fits_b{0d} = icmp ule i64 %v{2d}, -{3d}
+        \\  %fits{0d} = and i1 %fits_a{0d}, %fits_b{0d}
+        \\  %delta{0d} = sub i64 %v{1d}, %v{2d}
+        \\  %shifted{0d} = add i64 %delta{0d}, {4d}
+        \\  %apart{0d} = icmp uge i64 %shifted{0d}, {5d}
+        \\  %wide{0d} = and i1 %fits{0d}, %apart{0d}
+        \\  br i1 %wide{0d}, label %fast{0d}, label %b{0d}
+        \\fast{0d}:
+        \\  %swap_a{0d} = inttoptr i64 %v{1d} to ptr
+        \\  %swap_b{0d} = inttoptr i64 %v{2d} to ptr
+        \\  %left{0d} = load <{3d} x i8>, ptr %swap_a{0d}, align 1
+        \\
+    , .{ header, loop.src, loop.dst, n, n - 1, 2 * n - 1 });
+    if (loop.swap) try w.print(
+        \\  %right{0d} = load <{1d} x i8>, ptr %swap_b{0d}, align 1
+        \\  store <{1d} x i8> %right{0d}, ptr %swap_a{0d}, align 1
+        \\
+    , .{ header, n });
+    try w.print("  store <{1d} x i8> %left{0d}, ptr %swap_b{0d}, align 1\n  br label %b{0d}\n", .{ header, n });
+}
+
 fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Function, mode: reduction.Mode, w: *Writer) !void {
     const f = func.body;
     if (f.naked) |ops| {
@@ -649,6 +678,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
     var site: usize = 0;
     var guarded_address: ?usize = null;
     var scan: ?struct { header: usize, base: ir.Ref } = null;
+    var fast_count: ?u8 = null;
     for (f.blocks, 0..) |block, b| {
         const window = if (mode == .proved) cursor_window.body(f, b) else null;
         var checked_until: usize = 0;
@@ -661,6 +691,10 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                 .constant => |n| try w.print("  %v{d} = add i{d} 0, {d}\n", .{ i, bits, n }),
                 .merge, .loop_param => {
                     try w.print("  %v{d} = phi i{d} ", .{ i, bits });
+                    if (fast_count) |n| {
+                        try w.print("[ {d}, %fast{d} ], ", .{ n, b });
+                        fast_count = null;
+                    }
                     try phi(f, w, b, i - start, v.kind == .loop_param);
                 },
                 .alloc => {
@@ -933,7 +967,14 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                 }
                 try w.print("  br label %b{d}\n", .{edge.target});
             },
-            .enter, .repeat => |edge| try w.print("  br label %b{d}\n", .{edge.target}),
+            .enter, .repeat => |edge| {
+                if (mode == .proved) if (byte_loop.match(f, block)) |loop| {
+                    try byteLoop(w, loop, edge.target);
+                    fast_count = loop.bytes;
+                    continue;
+                };
+                try w.print("  br label %b{d}\n", .{edge.target});
+            },
         }
     }
     if (site != func.bindings.len) return error.UnusedBinding;
@@ -983,6 +1024,25 @@ test "private bytes retain escapes and the sentinel, mutable state has writable 
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "\\22\\5C\\00\\FF\\00"));
     try compile(a, "var cell:u64=1; export fn bump() usize {cell += 1;return cell;}", .checked, &out.writer);
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "private global [8 x i8] c\"\\01"));
+}
+
+test "only widen complete streaming byte copies and exchanges in proved mode" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const swap = "const tmp = x.*; x.* = y.*; y.* = tmp;";
+    inline for (.{
+        .{ .proved, "y.* = x.*;", 1 },
+        .{ .proved, swap, 2 },
+        .{ .checked, swap, 0 },
+        .{ .proved, "const tmp = x.*; x.* = y.*; x.* = tmp;", 0 },
+        .{ .proved, "const tmp = x.*; x.* = y.*; y.* = tmp + 1;", 0 },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, "export fn stream(a: *[24]u8, b: *[24]u8) void {for (a,b) |*x,*y| {" ++ case[1] ++ "}}", case[0], &out.writer);
+        try std.testing.expectEqual(case[2], std.mem.count(u8, out.written(), "load <24 x i8>"));
+        try std.testing.expectEqual(case[2], std.mem.count(u8, out.written(), "store <24 x i8>"));
+    }
 }
 
 test "only fuse an immediate byte index guarded by its own length" {

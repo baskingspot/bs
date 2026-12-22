@@ -238,7 +238,7 @@ pub fn build(b: *std.Build) void {
     integer_ir.addImport("types", types);
     integer_ir.addImport("ir", ir);
     bs2.addImport("integer_ir", integer_ir);
-    inline for (.{ "assignment_join", "atomic_rules", "call_outputs", "cursor_window", "float_coercion" }) |name| {
+    inline for (.{ "assignment_join", "atomic_rules", "byte_loop", "call_outputs", "cursor_window", "float_coercion" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport("ir", ir);
         bs2.addImport(name, module);
@@ -1048,6 +1048,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
         .imports = &.{ .{ .name = "session", .module = bs2 }, .{ .name = "ir", .module = ir } },
     });
+    llvm_program.addImport("byte_loop", bs2.import_table.get("byte_loop").?);
     llvm_program.addImport("cursor_window", bs2.import_table.get("cursor_window").?);
     llvm_program.addImport("import_path", import_path);
     llvm_program.addImport("cli", cli);

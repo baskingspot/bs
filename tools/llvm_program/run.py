@@ -434,6 +434,31 @@ def verify(opt, llc, globlin, livia, tail, stock):
         build_debug("address.zig", "probe", "proved")
         observe("proved", b"", status, b"")
 
+    # An overlapping byte loop sees its own earlier writes. Compare all
+    # bytes, including the untouched margins, against a streaming model.
+    for swap in (False, True):
+        body = "const tmp=x.*; x.*=y.*; y.*=tmp;" if swap else "y.*=x.*;"
+        Path("stream.zig").write_text(
+            lines.read_text().split("fn count(")[0]
+            + "fn stream(a:*[24]u8,b:*[24]u8) void {for(a,b) |*x,*y| {"
+            + body
+            + "}}\n"
+            "export fn probe() usize {var buf:[54]u8=undefined;"
+            "if(transfer(0,@intFromPtr(&buf),54)!=54)return 1;"
+            "stream(buf[buf[0]..][0..24],buf[buf[1]..][0..24]);"
+            "return transfer(1,@intFromPtr(&buf),54);}\n"
+        )
+        build_debug("stream.zig", "probe", "proved")
+        for a, b in ((3, 3), (3, 4), (4, 3), (3, 26), (26, 3), (3, 27), (27, 3), (3, 30)):
+            data = bytes([a, b, *range(52)])
+            expected_bytes = bytearray(data)
+            for i in range(24):
+                old = expected_bytes[b + i]
+                expected_bytes[b + i] = expected_bytes[a + i]
+                if swap:
+                    expected_bytes[a + i] = old
+            observe("proved", data, 54, expected_bytes)
+
     # The same index after a scan can be in range or at the end. Even
     # on exhaustion the write must happen before the second access traps.
     Path("scan.zig").write_text(
