@@ -867,10 +867,15 @@ const Emitter = struct {
         e.bytes.items.len += try x86.memory.encode(e.bytes.unusedCapacitySlice(), inst);
     }
 
-    const Live = enum { none, lhs, flags };
+    const Live = union(enum) { none, lhs, flags, predicate: x86.Condition };
 
     fn compare(e: *Emitter, b: ir.Branch, invert: bool, live: Live) !x86.Condition {
         if (live == .flags) return branchCondition(b, invert);
+        if (live == .predicate) {
+            // The low bit of an x86 condition selects its complement.
+            const flip = invert != (b.op == .eq);
+            return @fromBackingInt(@backingInt(live.predicate) ^ @as(u8, @intFromBool(flip)));
+        }
         if (compareImmediate(e.frame.values[b.rhs])) |inst| {
             if (live != .lhs) try e.load(b.lhs);
             try e.put(inst);
@@ -2182,6 +2187,18 @@ fn loadedInRax(block: []const ir.Value, index: usize) bool {
     };
 }
 
+// Only constants can intervene: even an instruction preserving RAX may
+// clobber the flags. A used result on another edge also needs its byte.
+fn branchesOnPredicate(values: []const ir.Value, block: ir.Block, i: usize, slot: i32) bool {
+    if (slot != 0 or block.exit != .branch) return false;
+    const b = block.exit.branch;
+    if (b.lhs != i or (b.op != .eq and b.op != .neq)) return false;
+    const rhs = values[b.rhs];
+    if (rhs.kind != .constant or rhs.kind.constant != 0) return false;
+    for (values[i + 1 .. block.end]) |v| if (v.kind != .constant) return false;
+    return true;
+}
+
 // Two constant-only arms delivering opposite booleans to a byte merge
 // need only SETcc. Keep any distinct arm lines and all executable work.
 fn booleanMerge(input: ir.Function, index: usize, b: ir.Branch) ?bool {
@@ -2299,6 +2316,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             start = block.end;
         }
         var live_xmm0 = false;
+        var predicate: ?x86.Condition = null;
         for (input.values[start..block.end], start..) |v, i| {
             const offset_before = e.bytes.items.len;
             const slot = e.frame.slots[i];
@@ -2885,24 +2903,33 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     if (restore) try e.put(.cmovp_rax_rcx);
                     if (v.width == .word) try e.narrowHalf(.dword);
                 },
-                .float_compare => |b| if (floatImmediate(input.values[b.rhs], b.op)) |inst| {
-                    try e.load(b.lhs);
-                    try e.put(inst);
-                    try e.put(.{ .setcc_al = if (b.op == .eq) .eq else .ne });
-                } else {
-                    // Swap rather than negate: unordered operands satisfy neither < nor >=.
-                    const size = try e.floatOperands(b.lhs, b.rhs, b.op == .gt or b.op == .gte, floatPair(input.values, start, i) != null, false);
-                    switch (b.op) {
-                        .eq, .neq => {
+                .float_compare => |b| {
+                    const condition: ?x86.Condition = cond: {
+                        if (b.lhs == b.rhs and input.values[b.lhs].width == .dword and (b.op == .eq or b.op == .neq)) {
+                            // Only NaNs have magnitude greater than infinity.
+                            try e.load(b.lhs);
+                            try e.put(.{ .shl_eax = 1 });
+                            try e.put(.{ .cmp_eax = 0xff000000 });
+                            break :cond if (b.op == .neq) .above else .below_equal;
+                        }
+                        if (floatImmediate(input.values[b.rhs], b.op)) |inst| {
+                            try e.load(b.lhs);
+                            try e.put(inst);
+                            break :cond if (b.op == .eq) .eq else .ne;
+                        }
+                        const size = try e.floatOperands(b.lhs, b.rhs, b.op == .gt or b.op == .gte, floatPair(input.values, start, i) != null, false);
+                        if (b.op == .eq or b.op == .neq) {
                             try e.put(.{ .cmp_scalar_xmm0_xmm1 = .{ .size = size, .predicate = if (b.op == .eq) .eq else .neq } });
                             try e.fromXmm(.dword, .xmm0);
                             try e.put(.{ .shr_eax = 31 });
-                        },
-                        .lt, .gt, .lte, .gte => {
-                            // Compare in reverse so both predicates reject unordered (CF=1).
-                            try e.put(.{ .comi_xmm1_xmm0 = size });
-                            try e.put(.{ .setcc_al = if (b.op == .lt or b.op == .gt) .above else .above_equal });
-                        },
+                            break :cond null; // Already materialized in AL.
+                        }
+                        // Compare in reverse so both predicates reject unordered (CF=1).
+                        try e.put(.{ .comi_xmm1_xmm0 = size });
+                        break :cond if (b.op == .lt or b.op == .gt) .above else .above_equal;
+                    };
+                    if (condition) |cc| {
+                        if (branchesOnPredicate(input.values, block, i, slot)) predicate = cc else try e.put(.{ .setcc_al = cc });
                     }
                 },
                 .int_from_float => |c| {
@@ -3078,12 +3105,12 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 }
                 // CMP leaves the discriminant in RAX on both edges. Only a
                 // direct arm with no intervening code can reuse it.
-                const live: Emitter.Live = if (flags) .flags else if (here == exit_offset and guard != null and guard.?.lhs == b.lhs) .lhs else .none;
+                const live: Emitter.Live = if (predicate) |cc| .{ .predicate = cc } else if (flags) .flags else if (here == exit_offset and guard != null and guard.?.lhs == b.lhs) .lhs else .none;
                 if (booleanMerge(input, index, b)) |invert| {
                     // A float comparison already produced a canonical byte.
                     const lhs = input.values[b.lhs];
                     const rhs = input.values[b.rhs];
-                    if (lhs.kind == .float_compare and rhs.kind == .constant and rhs.kind.constant == 0 and
+                    if (predicate == null and lhs.kind == .float_compare and rhs.kind == .constant and rhs.kind.constant == 0 and
                         b.op == (if (invert) std.math.CompareOperator.eq else .neq) and (block.line == null or block.line == lhs.line))
                     {
                         if (live == .none) try e.load(b.lhs);
@@ -4212,6 +4239,47 @@ test "scalar float chains stay in XMM0 through checked conversion" {
         try testing.expectEqual(8, code.rows[1].line_delta);
         try testing.expectEqual(2, std.mem.count(u8, code.bytes[code.rows[1].offset..], "\x0f\x0b"));
         try testing.expectEqual(0, std.mem.count(u8, code.bytes, if (F == f32) "\x66\x0f\x7e\xc0" else "\x66\x48\x0f\x7e\xc0"));
+    }
+}
+
+test "float predicate branches preserve unordered results and both source lines" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const edges = [_]f32{ 0, -0.0, 1, -1, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), -std.math.snan(f32), std.math.floatTrueMin(f32) };
+    for (std.enums.values(std.math.CompareOperator)) |op| {
+        for ([_]bool{ false, true }) |invert| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            // Equality exercises both the self-test and the signed-zero immediate.
+            const self = (op == .eq or op == .neq) and invert;
+            const f: ir.Function = .{
+                .values = &.{
+                    .{ .width = .dword, .kind = .{ .parameter = 0 } },
+                    .{ .width = .dword, .kind = .{ .constant = 0 } },
+                    .{ .width = .byte, .line = 7, .kind = .{ .float_compare = .{ .op = op, .lhs = 0, .rhs = if (self) 0 else 1 } } },
+                    .{ .width = .byte, .kind = .{ .constant = 0 } },
+                    .{ .width = .byte, .kind = .{ .constant = 1 } },
+                },
+                .arguments = &.{},
+                .blocks = &.{
+                    .{ .end = 5, .line = 8, .exit = .{ .branch = .{ .lhs = 2, .op = if (invert) .eq else .neq, .rhs = 3, .signed = false, .yes = 1, .no = 2 } } },
+                    .{ .end = 5, .exit = .{ .ret = 4 } },
+                    .{ .end = 5, .exit = .{ .ret = 3 } },
+                },
+                .result = .byte,
+            };
+            try f.validate();
+            const code = try emit(arena.allocator(), f);
+            try testing.expectEqual(7, code.rows[0].line_delta);
+            try testing.expectEqual(8, code.rows[1].line_delta);
+            try testing.expectEqual(0x0f, code.bytes[code.rows[1].offset]); // Jcc, no CMP AL.
+            const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            defer std.posix.munmap(page);
+            @memcpy(page, code.bytes);
+            try std.process.protectMemory(page, .{ .read = true, .execute = true });
+            const run: *const fn (u32) callconv(.c) u8 = @ptrCast(page.ptr);
+            for (edges) |x| try testing.expectEqual(@intFromBool(std.math.compare(x, op, if (self) x else 0) != invert), run(@bitCast(x)));
+        }
     }
 }
 
