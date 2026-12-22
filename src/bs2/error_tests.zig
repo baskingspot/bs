@@ -48,6 +48,26 @@ test "zipped error array captures compare by name across distinct sets" {
     , "start", 42);
 }
 
+test "a reflected inferred result keeps distinct errors through a generic wrapper" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { x: u8 };
+        \\fn make(x: u8) !Item {
+        \\    if (x == 0) return error.Bad;
+        \\    if (x == 1) return error.Other;
+        \\    return .{ .x = x };
+        \\}
+        \\fn Result(comptime F: type) type { return @typeInfo(F).@"fn".return_type.?; }
+        \\fn call(f: anytype, x: u8) Result(@TypeOf(f)) { return f(x); }
+        \\export fn start() u8 {
+        \\    if (call(make, 0)) |_| return 1 else |e| if (e != error.Bad) return 2;
+        \\    if (call(make, 1)) |_| return 3 else |e| if (e != error.Other) return 4;
+        \\    return (call(make, 42) catch return 5).x;
+        \\}
+    , "start", 42);
+}
+
 test "a fallible union factory method returns its specialized Self" {
     var s = Session.init(gpa);
     defer s.deinit();
