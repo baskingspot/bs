@@ -1670,6 +1670,30 @@ pub fn emptyReference(p: *const Program, body: []const Inst.Index) !bool {
         p.tag(body[1]) == .struct_init_empty_ref_result and try p.result(body) == body[1].toRef();
 }
 
+// Match &[_]T{} or &[_][*]T{} against the field's captured element.
+// The default and field type use separate instructions for the same slot.
+fn emptyCapturedSlice(p: *const Program, field: aggregate.Field) !bool {
+    const body = field.default_body.?;
+    const ty = field.type_body;
+    if ((ty.len != 3 and ty.len != 4) or body.len != ty.len + 4 or p.tag(body[0]) != .validate_ref_ty) return false;
+    const slot = generic.captureSlot(p.zir, ty[0]) orelse return false;
+    if (generic.captureSlot(p.zir, body[1]) != slot) return false;
+    const slice = try pointer.decode(&p.zir, field.ty) orelse return false;
+    if (slice.elem != ty[ty.len - 3].toRef()) return false;
+    if (ty.len == 4) {
+        const child = try pointer.decode(&p.zir, slice.elem) orelse return false;
+        const elem = try pointer.decode(&p.zir, body[2].toRef()) orelse return false;
+        if (child.passing != elem.passing or child.elem != ty[0].toRef() or elem.elem != body[1].toRef()) return false;
+    }
+    const tail = body[body.len - 5 ..];
+    if (p.tag(tail[0]) != .array_type or p.tag(tail[1]) != .struct_init_empty or p.tag(tail[2]) != .coerce_ptr_elem_ty or
+        p.tag(tail[3]) != .ref or try p.result(body) != tail[3].toRef()) return false;
+    const array = try p.arrayType(tail[0].toRef());
+    return (array.len == .zero_usize or array.len == .zero) and array.elem_type == body[ty.len - 2].toRef() and
+        p.data(tail[1]).un_node.operand == tail[0].toRef() and p.storeOperands(tail[2]).rhs == tail[1].toRef() and
+        p.data(tail[3]).un_tok.operand == tail[2].toRef();
+}
+
 pub fn fixedByteView(p: *const Program, f: aggregate.Field) !?Record.FieldType {
     const body = f.default_body orelse return null;
     if (!f.fixed or f.align_body != null or body.len != 2 or p.tag(body[0]) != .str) return null;
@@ -2007,6 +2031,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         // Inline enums and unions have no declaration of their own to observe on replay.
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
+        var empty_slice_default = false;
         if (context != null and f.default_body != null and ((ty == .record_pointer and ty.record_pointer.optional) or
             (ty == .slice and ty.slice.optional) or (ty == .sentinel_slice and ty.sentinel_slice.optional) or
             ty == .optional or ty == .optional_record or ty == .optional_storage or ty == .optional_anyerror))
@@ -2018,7 +2043,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (body.len != 2 or p.tag(body[0]) != .decl_literal or try p.result(body) != body[0].toRef()) return null;
             observe_source = true;
         } else if (context != null and f.default_body != null and ty == .slice) {
-            if ((ty.slice.writable or !ty.slice.elem.same(.byte)) and !try p.undefinedDefault(f.default_body.?)) return null;
+            empty_slice_default = try p.emptyCapturedSlice(f);
+            if (!empty_slice_default and (ty.slice.writable or !ty.slice.elem.same(.byte)) and !try p.undefinedDefault(f.default_body.?)) return null;
         } else if (context != null and f.default_body != null and ty != .scalar and ty != .wide and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
             if (ty != .many and (ty != .record_pointer or ty.record_pointer.target == null)) return null;
             const body = f.default_body.?;
@@ -2032,7 +2058,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         }
         if (f.fixed and ty != .scalar and ty != .array and ty != .record and ty != .callback) return null;
         if (f.fixed and ty == .array) observe_source = true;
-        field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body, .fixed = f.fixed, .empty_slice_default = false };
+        field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body, .fixed = f.fixed, .empty_slice_default = empty_slice_default };
         layout.* = if (f.fixed) .{ .size = 0, .alignment = 1 } else switch (ty) {
             .record, .record_storage => |r| r.layout,
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
@@ -7550,6 +7576,30 @@ pub const Factory = struct {
         }
         if (body.len == 5 and p.tag(body[3]) == .optional_type and p.tag(body[1]) == .field_ptr_load)
             return try p.optionalRecordPointer(arena, field, f.owner, resolver) orelse error.UnsupportedSignature;
+        if (body.len == 4 and p.tag(body[1]) == .ptr_type and p.tag(body[2]) == .ptr_type) {
+            const outer = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
+            const inner = try pointer.decode(&p.zir, body[1].toRef()) orelse return error.UnsupportedSignature;
+            if (outer.elem != body[1].toRef() or inner.elem != body[0].toRef() or
+                (outer.passing != .slice and outer.passing != .mutable_slice) or
+                (inner.passing != .many and inner.passing != .mutable_many)) return error.UnsupportedSignature;
+            const arg = try f.capture(p, generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature);
+            const address: Element.Address = switch (arg) {
+                .type_arg => |ty| try .fromScalar(try ty.scalar(), inner.passing, false),
+                .inline_struct, .record_type => blk: {
+                    const d: StructFields.Declaration = if (arg == .inline_struct)
+                        arg.inline_struct.declaration() orelse return error.UnsupportedSignature
+                    else if (@TypeOf(resolver) != @TypeOf(null) and arg.record_type.record.factory == null and arg.record_type.record.reified == null)
+                        .{ .file = resolver.sema.files.by_path.get(arg.record_type.record.file) orelse return error.MissingFile, .inst = arg.record_type.record.inst }
+                    else
+                        return error.UnsupportedSignature;
+                    if (d.packed_scope != null or namespace.captures(&d.file.program.zir, d.inst).len != 0) return error.UnsupportedSignature;
+                    const key = &d.file.program.zir.instructions.items(.data)[@backingInt(d.inst)];
+                    break :blk .{ .child = null, .identity = key, .passing = inner.passing, .optional = false };
+                },
+                else => return error.UnsupportedSignature,
+            };
+            return .{ .slice = .{ .elem = .{ .address = address }, .writable = outer.passing == .mutable_slice } };
+        }
         if ((body.len == 3 or body.len == 4) and p.tag(body[body.len - 2]) == .ptr_type) {
             const ty = p.data(body[body.len - 2]).ptr_type;
             if (ty.size == .slice and ty.flags.has_align) {

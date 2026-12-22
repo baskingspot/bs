@@ -3218,6 +3218,21 @@ test "layout-only demand rechecks exports after an equal-layout edit" {
     try testing.expectError(error.OutOfRange, s.begin("const R = struct { n: u8, export fn bad() u8 { return 256; } };" ++ body, "start"));
 }
 
+test "a factory slice defaults to an empty array of the captured type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn List(comptime T: type) type {
+        \\    return struct { items: []T = &[_]T{} };
+        \\}
+        \\export fn start() usize {
+        \\    const list: List(u32) = .{};
+        \\    return list.items.len + 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "field defaults query the layout of each factory instance" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -4140,6 +4155,26 @@ test "array assignment copies a specialized field without reading its undefined 
         },
     };
     try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a factory stores slices of many pointers to its captured row" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { n: u32 };
+        \\const Table = lib.Table(Row, 2);
+        \\const State = struct { table: Table, flag: if (true) u8 else void };
+        \\export fn start() usize { return @sizeOf(State); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Table(comptime T: type, comptime n: usize) type {
+        \\    return struct { rows: [n]T, pages: [][*]T };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 32);
 }
 
 test "factory field unwraps an optional many pointer to sibling packed metadata" {
