@@ -27,6 +27,9 @@ pub const Family = enum {
     destructure,
     guarded,
     join,
+    retry,
+    rows,
+    accessor,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -42,6 +45,9 @@ pub const Family = enum {
             .destructure => Destructure,
             .guarded => Guarded,
             .join => Join,
+            .retry => Retry,
+            .rows => Rows,
+            .accessor => Accessor,
         };
     }
 
@@ -499,6 +505,109 @@ const Join = packed struct(u4) {
             \\
         );
         return single(a, &source, 42);
+    }
+};
+
+// zx retries a fallible load. An error must leave the destination alone,
+// both before and after a successful load has supplied the payload.
+const Retry = packed struct(u4) {
+    caught: bool,
+    nested: bool,
+    slice: bool,
+    forward: bool,
+
+    fn render(r: Retry, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const Inner = struct {{ value: {s} }};\n", .{if (r.slice) "[]const u8" else "u8"});
+        try w.writeAll(if (r.nested) "const Item = struct { inner: Inner };\n" else "const Item = Inner;\n");
+        try w.writeAll("const State = struct { item: ?Item = null };\nfn load(ok: bool) error{Bad}!Item {\n    if (!ok) return error.Bad;\n");
+        try w.print("    return .{{ {s}.value = {s}{s} }};\n}}\n", .{ if (r.nested) ".inner = .{ " else "", if (r.slice) "\"*\"" else "42", if (r.nested) " }" else "" });
+        if (r.forward) try w.writeAll("fn fetch(ok: bool) error{Bad}!Item { return load(ok); }\n");
+        const call = if (r.forward) "fetch(ok)" else "load(ok)";
+        try w.print("fn set(s: *State, ok: bool) void {{ {s}{s} catch return;{s} }}\n", .{ if (r.caught) "s.item = " else "const value = ", call, if (r.caught) "" else " s.item = value;" });
+        try w.writeAll(
+            \\pub fn main() u8 {
+            \\    var s: State = .{};
+            \\    set(&s, false);
+            \\    if (s.item != null) return 1;
+            \\    set(&s, true);
+            \\    set(&s, false);
+            \\
+        );
+        try w.print("    return s.item.?.{s}value{s};\n}}\n", .{ if (r.nested) "inner." else "", if (r.slice) "[0]" else "" });
+        return single(a, &source, 42);
+    }
+};
+
+// A table's two slices have independent element types. Distinguish
+// nominally different rows even when both have the same layout.
+const Rows = packed struct(u4) {
+    generic: bool,
+    read_only: bool,
+    bind: bool,
+    slice: bool,
+
+    fn render(r: Rows, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const elem = if (r.slice) "[]const u8" else "u8";
+        try w.print("const Entry = struct {{ value: {0s} }};\nconst Other = struct {{ value: {0s} }};\n", .{elem});
+        const outer = if (r.read_only) "[]const " else "[]";
+        if (r.generic) try w.print("fn Table(comptime R: type) type {{ return {s}R; }}\n", .{outer});
+        try w.writeAll("fn inspect(comptime T: type) u8 {\n");
+        if (r.bind) try w.writeAll("    const row = @typeInfo(T).pointer.child;\n");
+        try w.print("    return if (@typeInfo({s}).pointer.child == Entry) 42 else 1;\n}}\npub fn main() u8 {{\n", .{if (r.bind) "row" else "@typeInfo(T).pointer.child"});
+        try w.print("    if (inspect({0s}[]const Other{1s}) != 1) return 2;\n    return inspect({0s}[]const Entry{1s});\n}}\n", .{ if (r.generic) "Table(" else outer, if (r.generic) ")" else "" });
+        return single(a, &source, 42);
+    }
+};
+
+// The handle hides its owner behind an opaque pointer. A callback can
+// return the address of a field, even when its type lives in another file.
+const Accessor = packed struct(u4) {
+    imported: bool,
+    nullable: bool,
+    read_only: bool,
+    bind: bool,
+
+    fn render(r: Accessor, a: Allocator, _: Family) !Program {
+        const item = "pub const Item = struct { n: u8 };\n";
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.imported) "const api = @import(\"api.zig\");\n" else item);
+        const ty = if (r.imported) "api.Item" else "Item";
+        const ptr = if (r.nullable) "?*anyopaque" else "*anyopaque";
+        const result = try a.print("*{s}{s}", .{ if (r.read_only) "const " else "", ty });
+        try w.print(
+            \\const VTable = struct {{ get: *const fn ({0s}) {1s} }};
+            \\const Box = struct {{ ptr: {0s}, vtable: *const VTable }};
+            \\const State = struct {{ item: {2s} }};
+            \\fn get(ctx: {0s}) {1s} {{
+            \\    const s: *State = @ptrCast(@alignCast(ctx));
+            \\    return &s.item;
+            \\}}
+            \\
+        , .{ ptr, result, ty });
+        try w.writeAll(
+            \\fn box(s: *State) Box { return .{ .ptr = s, .vtable = &.{ .get = &get } }; }
+            \\pub fn main() u8 {
+            \\    var s = State{ .item = .{ .n = 41 } };
+            \\    const b = box(&s);
+            \\
+        );
+        if (r.bind) try w.writeAll("    const p = b.vtable.get(b.ptr);\n");
+        const access = if (r.bind) "p" else "b.vtable.get(b.ptr)";
+        if (r.read_only) {
+            try w.print("    s.item.n += 1;\n    return {s}.n;\n}}\n", .{access});
+        } else {
+            try w.print("    {s}.n += 1;\n    return s.item.n;\n}}\n", .{access});
+        }
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "api.zig", .bytes = item };
+        return .{ .files = files, .expected = 42 };
     }
 };
 

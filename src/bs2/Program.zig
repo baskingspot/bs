@@ -13405,6 +13405,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
 }
 
 fn errorSingle(p: *const Program, ptr: pointer.Type, set: ?ErrorSet, resolver: anytype, owner: ?Inst.Index) !Result {
+    return .{ .error_single = .{ .payload = try p.singleResult(ptr, resolver, owner), .errors = set } };
+}
+
+fn singleResult(p: *const Program, ptr: pointer.Type, resolver: anytype, owner: ?Inst.Index) !Result.Single {
     const child: Element = child: {
         if (ptr.passing == .read_only or ptr.passing == .writable) if (ptr.elem.toIndex()) |elem| {
             if (generic.captureSlot(p.zir, elem)) |slot| {
@@ -13413,7 +13417,7 @@ fn errorSingle(p: *const Program, ptr: pointer.Type, set: ?ErrorSet, resolver: a
                 if (resolver.file != resolver.sema.file or !resolver.sema.capturedSelf(container, slot)) return error.UnsupportedSignature;
                 break :child try p.optionalChild(container.toRef(), resolver);
             }
-            // A caught pointer can be a method receiver. Register its namespace
+            // A returned pointer can be a method receiver. Register its namespace
             // for file declarations as well as siblings of the callee.
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(elem) == .decl_val) {
                 if (try resolver.nestedSelfPointer(ptr.elem)) |self| break :child self;
@@ -13423,7 +13427,7 @@ fn errorSingle(p: *const Program, ptr: pointer.Type, set: ?ErrorSet, resolver: a
         };
         break :child .{ .scalar = try singleChild(ptr.elem, ptr.passing) };
     };
-    return .{ .error_single = .{ .payload = .init(child, ptr.passing), .errors = set } };
+    return .init(child, ptr.passing);
 }
 
 pub fn singleChild(ref: Inst.Ref, passing: pointer.Passing) !Scalar {
@@ -13516,7 +13520,7 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     }
     if (ref == .void_type) return .plain_void;
     if (try pointer.decode(&p.zir, ref)) |ptr| {
-        if (ptr.passing.isSingle()) return .{ .single = .scalar(try singleChild(ptr.elem, ptr.passing), ptr.passing) };
+        if (ptr.passing.isSingle()) return .{ .single = try p.singleResult(ptr, resolver, owner) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         return .fromSlice(try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null));
     }

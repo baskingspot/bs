@@ -46323,6 +46323,8 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
     const ref = try p.typeOperand(operand);
     if (try s.reflectedPointerChild(ref)) |child| return child;
     if (s.locals.get(ref)) |local| {
+        if (local == .reflected_pointer and local.reflected_pointer.size == .slice)
+            return s.sliceChildType(local.reflected_pointer);
         if (recordIdentity(local)) |record| return aggregateChild(.{ .record = record });
         if (s.nominalIdentity(local)) |ty| if (ty.isTaggedUnion() or ty.structDeclaration() != null)
             return .{ .tuple_record = .{ .file = ty.file.path, .inst = ty.index, .layout = null } };
@@ -46345,6 +46347,8 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
         break :child try query.resolveType(operand, 0);
     };
     if (child == .ref and literalType(p, child.ref) == null) {
+        if (child.ref.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice)
+            return s.sliceChildType(try s.pointerReflection(p.data(i).ptr_type));
         const named = try s.nominalLocal(child.ref) orelse return error.UnsupportedSignature;
         const t = named.nominal_type;
         if (t.structDeclaration() == null) return error.UnsupportedSignature;
@@ -46435,6 +46439,11 @@ fn reflectedUnionElement(s: *Sema, ty: NominalType) anyerror!Program.Element {
     // Array views carry the byte slice's pointer loan as well as its length.
     if (element.union_storage.tagged.?.read_only_bytes) return params.unionElement(ty.file, ty.index);
     return element;
+}
+
+fn sliceChildType(s: *Sema, row: pointer.Reflection) !Program.TypeValue {
+    if (!row.attrs.is_const or row.attrs.alignment != null) return error.UnsupportedSignature;
+    return aggregateChild(try s.reflectedSliceElement(row));
 }
 
 fn reflectedSliceElement(s: *Sema, ptr: pointer.Reflection) !Program.Element {
@@ -73627,6 +73636,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         .param => if (s.locals.get(store.rhs)) |src| src == .record and !src.record.borrows_local and
             !src.record.ty.hasBorrow(.writable) and !src.record.ty.hasBorrow(.context) else false,
         .@"try", .try_ptr, .struct_init => true,
+        .block => p.tree.nodeTag(p.data(rhs).pl_node.src_node.toAbsolute(s.baseline)) == .@"catch",
         else => false,
     }) {
         const lhs = store.lhs.toIndex() orelse return error.TypeMismatch;
@@ -73651,7 +73661,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 return;
             }
             const ty = try dest.field.field.optionalLayout(s);
-            try s.storeOptionalRecordValue(ptr, ty, store.rhs, null);
+            if (try s.initOptionalRecordValue(ptr, ty, store.rhs, null)) return error.UnsupportedBody;
             return;
         };
     };
@@ -108512,7 +108522,10 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (std.mem.eql(u8, name, "child")) {
                 if (ptr.child == .nested_struct) return .{ .struct_type = ptr.child.nested_struct.* };
                 if (ptr.child == .tuple_error_set) return .{ .error_set = ptr.child.tuple_error_set };
-                if (ptr.child == .nested_struct) return .{ .struct_type = ptr.child.nested_struct.* };
+                if (ptr.child == .const_slice_table and ptr.child.const_slice_table != .incomplete and ptr.child.const_slice_table != .integer) {
+                    const row = try Program.Factory.capturedElement(.{ .type_arg = ptr.child });
+                    return aggregatePointerType(row.slice.element(), .slice, null, .{ .is_const = true, .is_volatile = false, .allow_zero = false, .alignment = null });
+                }
                 if (ptr.child == .ref) if (namespace.containerIndex(&p.zir, ptr.child.ref)) |owner|
                     return .{ .nominal_type = .{ .file = s.file, .index = owner } };
                 if (ptr.child == .tuple_record) {

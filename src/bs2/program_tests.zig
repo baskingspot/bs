@@ -77,3 +77,18 @@ test "generated switch breaks join only live values and widen signed peers" {
     try regression(.join, 8);
     try regression(.join, 14);
 }
+
+test "generated retry preserves the last successful optional payload" {
+    try regression(.retry, 4);
+    try regression(.retry, 7);
+}
+
+test "generated nested slices reflect the row type through a factory" {
+    try regression(.rows, 0);
+    try regression(.rows, 1);
+}
+
+test "generated callback results refer to the original local or imported field" {
+    try regression(.accessor, 0);
+    try regression(.accessor, 15);
+}
