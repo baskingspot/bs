@@ -18179,6 +18179,40 @@ test "an optional alias of a union slice occupies two words" {
     , "start", 42);
 }
 
+test "an anonymous union resolves a qualified record in its enclosing namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Options = struct { const Delta = struct { count: u64 }; };
+        \\    const Entry = struct { opt: ?union(enum) { off, delta: Options.Delta }, n: u8 };
+        \\};
+        \\fn read(p: *const Outer.Entry) u8 { return p.n; }
+        \\export fn start() u8 {
+        \\    var bytes: [32]u8 align(8) = @splat(0);
+        \\    bytes[24] = 42;
+        \\    return read(@ptrCast(&bytes));
+        \\}
+    , "start", 42);
+}
+
+test "a reflected parameter switch distinguishes value and receiver pointer types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const H = struct { n: u8, fn add(_: *H, _: *const H, _: H) void {} };
+        \\export fn start() u8 {
+        \\    const Handler = H;
+        \\    const info = @typeInfo(@TypeOf(H.add)).@"fn";
+        \\    switch (info.param_types[0].?) { *Handler => {}, else => return 1 }
+        \\    switch (info.param_types[1].?) { *const Handler => {}, else => return 2 }
+        \\    return switch (info.param_types[2].?) {
+        \\        Handler => 42, *Handler, *const Handler => 3, else => 4,
+        \\    };
+        \\}
+    , "start", 42);
+}
+
 test "a fallible slice result uses the reflected named record layout" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -563,16 +563,20 @@ pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, 
             } else {
                 const first = zir.instructions.get(@backingInt(steps[0]));
                 if (steps.len == 1) {
-                    if (@backingInt(label) >= primitive_count) return error.UnsupportedExpression;
+                    // A local type can be referenced directly by the break.
+                    if (label == .none) return error.UnsupportedExpression;
                 } else if ((steps.len == 3 or steps.len == 4) and first.tag == .block_comptime) {
-                    // AstGen isolates the optional child's type expression.
-                    if (steps.len == 4) {
+                    // AstGen isolates the pointer or optional child's type expression.
+                    if (steps.len == 4 or zir.instructions.items(.tag)[@backingInt(steps[1])] == .ptr_type) {
                         const ptr = zir.instructions.get(@backingInt(steps[1]));
                         if (ptr.tag != .ptr_type or zir.extraData(Inst.PtrType, ptr.data.ptr_type.payload_index).data.elem_type != steps[0].toRef()) return error.UnsupportedExpression;
                     }
                     const last = steps.len - 2;
                     const wrapper = zir.instructions.get(@backingInt(steps[last]));
-                    if (wrapper.tag != .optional_type or wrapper.data.un_node.operand != steps[last - 1].toRef() or steps[last].toRef() != label) return error.UnsupportedExpression;
+                    if (steps[last].toRef() != label) return error.UnsupportedExpression;
+                    if (steps.len == 4 or wrapper.tag != .ptr_type) {
+                        if (wrapper.tag != .optional_type or wrapper.data.un_node.operand != steps[last - 1].toRef()) return error.UnsupportedExpression;
+                    }
                 } else if (steps.len == 3 and first.tag == .ptr_type) {
                     const wrapper = zir.instructions.get(@backingInt(steps[1]));
                     if (wrapper.tag != .optional_type or wrapper.data.un_node.operand != steps[0].toRef() or steps[1].toRef() != label) return error.UnsupportedExpression;
@@ -1537,6 +1541,7 @@ const Reader = struct {
         var record_type: Inst.Ref = .none;
         if (source.toIndex()) |i| {
             const inst = r.zir.instructions.get(@backingInt(i));
+            if (inst.tag == .builtin_call) array = r.zir.extraData(Inst.BuiltinCall, inst.data.pl_node.payload_index).data.args;
             // `&.{}` carries the expected pointer type on the initializer itself.
             if (inst.tag == .struct_init_empty_ref_result) destination = inst.data.un_node.operand;
             // For &.{ .field = ... } AstGen puts the child type on each field.
@@ -1600,6 +1605,7 @@ const Reader = struct {
             .save_err_ret_index, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (!exits) return error.UnsupportedExpression,
             .@"defer", .ret_is_non_err => if (!catching or !exits) return error.UnsupportedExpression,
             .call, .field_call => if (r.statementCall(i)) return error.UnsupportedExpression,
+            .builtin_call => if (i.toRef() != source) return error.UnsupportedExpression,
             .tag_name => if (i.toRef() != source) return error.UnsupportedExpression,
             .bool_br_and, .bool_br_or, .reify_int, .vector_type, .reduce, .splat => |tag| {
                 if ((tag == .splat or tag == .bool_br_and or tag == .bool_br_or) and r.feedsResult(i.toRef(), body[next..], value)) continue;
@@ -1770,7 +1776,7 @@ const Reader = struct {
                         const init = union_init orelse return error.UnsupportedExpression;
                         if (!r.feedsResult(i.toRef(), body[next..], init.init)) return error.UnsupportedExpression;
                     },
-                    .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness) and ext.small != @backingInt(Inst.StdLangValue.reduce_op)) return error.UnsupportedExpression,
+                    .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness) and ext.small != @backingInt(Inst.StdLangValue.reduce_op) and ext.small != @backingInt(Inst.StdLangValue.call_modifier)) return error.UnsupportedExpression,
                     .select => if (!r.suppliesResult(i, body[next], value) and !r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
                     .closure_get => if (!r.suppliesResult(i, body[next], value)) {
                         if (union_init) |init| if (init.union_type == i.toRef()) continue;

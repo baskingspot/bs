@@ -27823,7 +27823,16 @@ pub const NamedParams = struct {
         factory: ?*const Program.Factory = null,
         reified: ?*const Reified = null,
         slice: ?pointer.Info = null,
-        wrapper: enum { plain, optional, optional_const_ptr, optional_ptr } = .plain,
+        wrapper: enum { plain, ptr, const_ptr, optional, optional_const_ptr, optional_ptr } = .plain,
+
+        fn nominal(ty: NominalType) TypeKey {
+            return .{
+                .file = ty.file,
+                .ref = ty.index.toRef(),
+                .factory = ty.factory,
+                .wrapper = if (ty.pointer_mutable) |mutable| if (mutable) .ptr else .const_ptr else .plain,
+            };
+        }
     };
 
     pub fn typeIdentity(params: *NamedParams, ref: Inst.Ref) !TypeKey {
@@ -65805,7 +65814,7 @@ const PointerLayout = struct {
                     };
                     const inst = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return err;
                     switch (member.file.program.data(inst).extended.opcode) {
-                        .enum_decl, .union_decl => break :member_type member.container(s.files, inst),
+                        .struct_decl, .enum_decl, .union_decl => break :member_type member.container(s.files, inst),
                         else => return err,
                     }
                 } orelse return error.UnsupportedUnionType;
@@ -106866,6 +106875,21 @@ const TypeLabels = struct {
     reified: std.ArrayList(*const Reified) = .empty,
 
     pub fn typeIdentity(labels: *TypeLabels, ref: Inst.Ref) anyerror!NamedParams.TypeKey {
+        const program = &labels.named.file.program;
+        if (try pointer.decode(&program.zir, ref)) |ptr| {
+            if (ptr.passing == .writable or ptr.passing == .read_only) {
+                var child = try labels.baseIdentity(try program.typeOperand(ptr.elem));
+                if (child.wrapper != .plain) return error.UnsupportedExpression;
+                child.wrapper = if (ptr.passing == .writable) .ptr else .const_ptr;
+                return child;
+            }
+        }
+        return labels.baseIdentity(ref);
+    }
+
+    fn baseIdentity(labels: *TypeLabels, ref: Inst.Ref) anyerror!NamedParams.TypeKey {
+        const sema = labels.named.sema;
+        if (sema.locals.get(ref)) |local| if (sema.nominalIdentity(local)) |ty| return .nominal(ty);
         return labels.named.typeIdentity(ref) catch |err| {
             const s = labels.named.sema;
             const p = &s.file.program;
@@ -107329,6 +107353,13 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         return selected;
     };
     if (by_ref) return null;
+    if (p.tag(operand) == .optional_payload_safe) {
+        const src = p.data(operand).un_node.operand;
+        if (src.toIndex()) |idx| if (p.tag(idx) == .elem_ptr_load) {
+            const elem = subscript.read(&p.zir, idx).?.elem_ptr_load;
+            if (s.localProjection(elem.lhs)) |field| if (field.obj == .function_info) try s.bindLocal(block.main_operand);
+        };
+    }
     const bound = try s.findLocal(block.main_operand);
     if (bound) |local| {
         if (local == .struct_type and local.struct_type == .reified) return s.selectNominal(i, .{ .ref = .none, .reified = local.struct_type.reified });
@@ -107343,7 +107374,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             return s.selectNominal(i, .{ .ref = .none, .wrapper = .optional, .slice = ty.pointer });
         }
         if (local == .nominal_type or local == .enum_type) if (s.nominalIdentity(local)) |ty| {
-            if (ty.pointer_mutable == null) return s.selectNominal(i, .{ .file = ty.file, .ref = ty.index.toRef(), .factory = ty.factory });
+            return s.selectNominal(i, .nominal(ty));
         };
         if (local == .struct_type and local.struct_type == .declared) {
             const decl = local.struct_type.declared;

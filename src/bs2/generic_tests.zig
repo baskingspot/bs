@@ -13155,6 +13155,21 @@ test "immediate and stored concatenations pass the same handle to a callback" {
     try tests.checkSource(&s, head ++ "_ = " ++ invoke ++ tail ++ " Handle { _ = n; return h; }", "start", 40);
 }
 
+test "a selected type switch arm calls with concatenated tuple arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(a: u8, b: u8) u8 { return a + b; }
+        \\fn dispatch(comptime T: type, args: anytype) u8 {
+        \\    return switch (@typeInfo(T)) {
+        \\        .int => @call(.auto, add, .{@as(u8, 40)} ++ args),
+        \\        else => 0,
+        \\    };
+        \\}
+        \\export fn start() u8 { return dispatch(u8, .{@as(u8, 2)}); }
+    , "start", 42);
+}
+
 test "a stored tuple parameter concatenates into call arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
