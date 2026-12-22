@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a mutable record receives the selected labeled switch break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { n: u8 };
+        \\const Tag = enum { first, second, third };
+        \\fn read(tag: Tag) u8 {
+        \\    var v: S = node: switch (tag) {
+        \\        .first => continue :node .second,
+        \\        .third => break :node .{ .n = 10 },
+        \\        .second => break :node .{ .n = 40 },
+        \\    };
+        \\    v.n += 2;
+        \\    return v.n;
+        \\}
+        \\export fn start() u8 { return if (read(.third) == 12) read(.first) else 0; }
+    , "start", 42);
+}
+
 test "inline prongs capture the declared tag of a stored optional union payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -67,6 +86,45 @@ test "anonymous union results select payloads in the declaring method's scope" {
         \\};
         \\export fn start() u8 { return Impl.use(false) + Impl.use(true); }
     , "start", 37);
+}
+
+test "a switch initializes an optional slice field from null or a payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = union(enum) { none, bytes: []const u8 };
+        \\const D = struct { v: ?[]const u8 };
+        \\fn read(k: Tag) u8 {
+        \\    var d: D = undefined;
+        \\    d = .{ .v = switch (k) { else => null, .bytes => |v| v } };
+        \\    return if (d.v) |v| v[0] else 2;
+        \\}
+        \\export fn start() u8 { return read(.{ .bytes = "(" }) + read(.none); }
+    , "start", 42);
+}
+
+test "a slice argument switches on a large tagged field with an else capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const Kind = union(enum) {
+        \\    a0,a1,a2,a3,a4,a5,a6,a7,a8,a9, b0,b1,b2,b3,b4,b5,b6,b7,b8,b9,
+        \\    c0,c1,c2,c3,c4,c5,c6,c7,c8,c9, d0,d1,d2,d3,d4,d5,d6,d7,d8,d9,
+        \\    e0,e1,e2,e3,e4,e5,e6,e7,e8,e9, f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,
+        \\    g0,g1,g2,html,custom: []const u8,
+        \\};
+        \\const Doc = struct { kind: Kind };
+        \\fn size(bytes: []const u8) u8 { return @intCast(bytes.len); }
+        \\fn read(d: Doc) u8 {
+        \\    return size(switch (d.kind) {
+        \\        else => |tag| @tagName(tag),
+        \\        .custom => |cv| cv,
+        \\    });
+        \\}
+        \\export fn start() u8 { return read(.{.kind = .html}) * 10 + read(.{.kind = .{.custom = "ab"}}); }
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
 test "returning a void union switch runs captured effects and propagates errors" {

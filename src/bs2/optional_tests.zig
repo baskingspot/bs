@@ -113,6 +113,28 @@ test "labeled switch arms initialize optional union elements through a slice fie
     , "start", 42);
 }
 
+test "an optional field copies the nested slice in a successful try result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const List = struct { items: []const u8 };
+        \\const Tree = struct { list: List };
+        \\const Doc = struct { tree: ?Tree = null };
+        \\fn make(v: []const u8) error{Bad}!Tree {
+        \\    if (v.len == 0) return error.Bad;
+        \\    return .{ .list = .{ .items = v } };
+        \\}
+        \\fn read(v: []const u8) !u8 {
+        \\    var d: Doc = .{};
+        \\    const tree = try make(v);
+        \\    d.tree = tree;
+        \\    if (d.tree) |t| return t.list.items[0];
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return read("*") catch 1; }
+    , "start", 42);
+}
+
 test "optional capture initializes a contextual optional record" {
     var s = Session.init(gpa);
     defer s.deinit();

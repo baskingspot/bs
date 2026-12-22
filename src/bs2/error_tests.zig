@@ -14591,6 +14591,22 @@ test "fallible pointer table edits preserve optional entries, constness and sent
     , "start", 42);
 }
 
+test "a panicking errdefer terminates only the failing try exit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn read(n: u8) error{Bad}!u8 { if (n == 0) return error.Bad; return n; }
+        \\fn load(n: u8) !u8 {
+        \\    errdefer @panic("failed");
+        \\    const value = try read(n);
+        \\    return value;
+        \\}
+        \\export fn start() u8 { return load(input) catch 0; }
+    ;
+    try tests.checkSource(&s, "const input = 42;" ++ body, "start", 42);
+    try tests.checkSource(&s, "const input = 0;" ++ body, "start", error.ReachedUnreachable);
+}
+
 test "a slice return panics only on the failing catch arm" {
     var s = Session.init(gpa);
     defer s.deinit();

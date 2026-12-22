@@ -2536,6 +2536,33 @@ test "a file constant rebinds its factory receiver after comptime initialization
     , "start", 42);
 }
 
+test "a typed file receiver preserves enum and record factory arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Item = struct { n: u8 };
+        \\const table: @import("box.zig").Box(K, Item) = .init(.{ .n = 42 });
+        \\export fn start() u8 { return table.get(.b).n; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const K = enum { a, b };" },
+        .{ .path = "box.zig", .bytes =
+        \\pub fn Box(comptime E: type, comptime T: type) type {
+        \\    return struct {
+        \\        item: T,
+        \\        pub fn init(item: T) @This() { return .{ .item = item }; }
+        \\        pub fn get(self: @This(), key: E) T {
+        \\            return if (@backingInt(key) == 1) self.item else .{ .n = 7 };
+        \\        }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "const K = enum { b, a };";
+    try tests.checkFiles(&s, &files, "start", 7);
+}
+
 test "a file initializer preserves a factory local result's captures" {
     var s = Session.init(gpa);
     defer s.deinit();

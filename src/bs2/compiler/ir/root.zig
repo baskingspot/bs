@@ -1212,7 +1212,8 @@ pub const Function = struct {
         // Collapse nested diamonds, loops and guards. A checked unwrap
         // traps and a failed try returns; only the other edge can continue.
         var arm = last;
-        var skipped_else: ?usize = null;
+        var skipped: [64]Ref = undefined;
+        var depth: usize = 0;
         while (arm > first) {
             if (f.split(arm)) |branch| {
                 arm = branch;
@@ -1235,14 +1236,15 @@ pub const Function = struct {
                 .jump => {
                     // The live arm may contain merges and early returns.
                     // Walk it back to the branch that owns the skipped else.
-                    if (skipped_else != null or start_skip >= arm) return error.InvalidRef;
-                    skipped_else = start_skip;
+                    if (depth == skipped.len or start_skip >= arm) return error.InvalidRef;
+                    skipped[depth] = @intCast(start_skip);
+                    depth += 1;
                 },
                 .branch => |guard| {
                     if (guard.yes != start_skip) return error.InvalidRef;
                     if (guard.yes == arm) {
-                        if (skipped_else != guard.no) return error.InvalidRef;
-                        skipped_else = null;
+                        if (depth == 0 or skipped[depth - 1] != guard.no) return error.InvalidRef;
+                        depth -= 1;
                         arm = predecessor;
                         continue;
                     }
@@ -1270,7 +1272,7 @@ pub const Function = struct {
             };
             arm = predecessor;
         }
-        if (arm != first or skipped_else != null) return error.InvalidRef;
+        if (arm != first or depth != 0) return error.InvalidRef;
     }
 
     fn validateArm(f: Function, chain: Chain, first: Ref, last: Ref, join: usize, params: []const Value) !void {
@@ -3763,6 +3765,23 @@ test "a sole forward jump carries only its own reaching definitions" {
     blocks[3].exit.ret = 2;
     blocks[1].exit.jump.value = 1;
     try testing.expectError(error.InvalidRef, f.validate());
+}
+
+test "nested sole jumps must match their own terminating else arms" {
+    var blocks = [_]Block{
+        branches(1, 0, .eq, 0, 1, 5),
+        branches(1, 0, .eq, 0, 2, 3),
+        .{ .end = 1, .exit = .{ .jump = .{ .target = 4, .value = 0, .len = 0 } } },
+        returns(1, 0),
+        .{ .end = 1, .exit = .{ .jump = .{ .target = 6, .value = 0, .len = 0 } } },
+        returns(1, 0),
+        returns(1, 0),
+    };
+    const f: Function = .{ .values = &.{.{ .width = .byte, .kind = .{ .constant = 0 } }}, .arguments = &.{}, .blocks = &blocks, .result = .byte };
+    try f.validatePath(0, 6);
+    try testing.expectError(error.InvalidRef, f.validatePath(1, 6));
+    blocks[1].exit.branch.no = 5;
+    try testing.expectError(error.InvalidRef, f.validatePath(0, 6));
 }
 
 test "nested merges carry only the chosen value and skip calls and traps" {

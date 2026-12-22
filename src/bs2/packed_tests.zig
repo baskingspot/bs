@@ -8,6 +8,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an imported packed field default follows edits to its private member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "true", "false" }, .{ 42, 0 }) |on, expected| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes =
+            \\const Item = @import("flags.zig").Item;
+            \\fn read(i: Item) u8 { return if (i.flags.on) 42 else 0; }
+            \\export fn start() u8 { return read(.{}); }
+            },
+            .{ .path = "flags.zig", .bytes =
+            \\pub const Flags = packed struct {
+            \\    on: bool = false,
+            \\    const preset: Flags = .{ .on =
+            ++ on ++
+                \\    };
+                \\};
+                \\pub const Item = struct { flags: Flags = .preset };
+            },
+        }, "start", expected);
+    }
+}
+
 test "a packed field uses the explicit width of an imported reflected union tag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
