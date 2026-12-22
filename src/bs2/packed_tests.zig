@@ -8,6 +8,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a packed field uses the explicit width of an imported reflected union tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Flags = packed struct(u16) { kind: lib.Value.Tag, count: u8 };
+        \\export fn start() u16 {
+        \\    const flags: Flags = .{ .kind = .second, .count = 3 };
+        \\    return @bitCast(flags);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Value = union(enum(u8)) {
+        \\    first, second: usize,
+        \\    pub const Tag = @typeInfo(Value).@"union".tag_type.?;
+        \\};
+        },
+    }, "start", 769);
+}
+
 test "generic result takes the packed factory type of a switch payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

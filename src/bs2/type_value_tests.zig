@@ -510,6 +510,31 @@ test "a mutable factory union forwards a reified record containing a byte view" 
     , "start", 42);
 }
 
+test "a nested comptime assertion sees the captured union identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct { pub fn Identity(comptime U: type) type { return U; } };
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request, none,
+        \\        pub const Request = struct { n: Params, pub const Params = T; };
+        \\        fn choose(comptime U: type) type {
+        \\            comptime check(U == Request.Params);
+        \\            return u8;
+        \\        }
+        \\        inline fn helper(comptime U: type) Box.Identity(choose(U)) { return 42; }
+        \\        pub fn get() u8 { return helper(Request.Params); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const U = @Union(.auto, enum(u8) { num = 9, other = 2 }, &.{"num", "other"}, &.{u32, void}, &@splat(.{}));
+        \\    return Message(U).get();
+        \\}
+    , "start", 42);
+}
+
 test "a sibling alias passes its captured union to a generic function" {
     var s = Session.init(gpa);
     defer s.deinit();

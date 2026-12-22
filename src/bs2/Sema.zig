@@ -29120,17 +29120,21 @@ fn importSet(s: *Sema, owner: *const Files.File, target: names.Path, argument: ?
     return set;
 }
 
+fn reflectedUnionEnum(s: *Sema, owner: *const Files.File, target: names.Path) !?*const Enum {
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    const bound = try s.files.bind(.scalar, s.arena, owner, target, &reached, &origin);
+    _ = try PointerLayout.reflectedOwner(bound) orelse return null;
+    try s.visit(reached.items);
+    const ty = try s.namedUnion(bound.file, bound.owner.?);
+    return ty.tag orelse error.UnsupportedUnionTag;
+}
+
 fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*std.ArrayList(Files.Namespace)) anyerror!NamedType {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const def = s.typeDefinition(owner, target, &reached) catch |err| {
         if (err != error.UnsupportedSignature or target.fields.len == 0) return err;
-        reached.clearRetainingCapacity();
-        var origin: Files.Origin = .empty;
-        const bound = try s.files.bind(.scalar, s.arena, owner, target, &reached, &origin);
-        _ = try PointerLayout.reflectedOwner(bound) orelse return err;
-        try s.visit(reached.items);
-        const ty = try s.namedUnion(bound.file, bound.owner.?);
-        return .{ .enum_type = ty.tag orelse return error.UnsupportedUnionTag };
+        return .{ .enum_type = try s.reflectedUnionEnum(owner, target) orelse return err };
     };
     return s.resolvedType(owner, target, call, def, reached);
 }
@@ -50456,7 +50460,14 @@ fn packedField(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
         };
         const def: TypeDefinition = if (p.tag(i) == .extended) .{ .file = file, .ref = ref } else blk: {
             walk.named_type = true;
-            break :blk try s.packedDefinition(file, ref, walk);
+            break :blk s.packedDefinition(file, ref, walk) catch |err| {
+                if (!qualified or err != error.UnsupportedSignature) return err;
+                var fields: [names.max_fields][]const u8 = undefined;
+                const target = try names.read(&p.zir, ref, null, &fields);
+                const e = try s.reflectedUnionEnum(file, target) orelse return err;
+                if (!walk.packed_layout_only) _ = try e.runtimeTag();
+                return .{ .tag = e };
+            };
         };
         if (def.reified_int) |int| return .{ .integer = int };
         if (isPacked(&def.file.program, def.ref)) return .{ .record = try s.packedLayout(def, walk, depth + 1) };
@@ -98263,7 +98274,12 @@ fn freezeUnion(s: *Sema, u: *const UnionType) !Program.Argument {
 
 fn thawUnion(s: *Sema, saved: *const Program.UnionInfo.Frozen) !Local {
     const eval = s.evaluation;
-    if (s.frozen_unions.get(saved.symbol)) |u| return .{ .union_type = u };
+    // A comptime wrapper borrows its caller's type arguments. Reuse their
+    // identity without inserting wrapper-owned types into the caller's map.
+    var frame: ?*const Sema = s;
+    while (frame) |f| : (frame = f.graph_parent) {
+        if (f.frozen_unions.get(saved.symbol)) |u| return .{ .union_type = u };
+    }
     const info = saved.info;
     const e = info.tag.?;
     const tag = if (e.hasDeclarationIdentity()) try s.fileEnum(e.key.file, e.key.index, e.name) else blk: {
