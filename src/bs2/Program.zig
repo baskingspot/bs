@@ -796,7 +796,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         };
     };
     const anonymous = prefix.len == 0 and container != .main_struct_inst and p.zir.getStructDecl(container).name_strategy == .anon;
-    if (f.default_body == null and !f.fixed) if (try p.optionalCallbackBody(f.type_body)) |ptr| return .{ .callback = .{ .optional = ptr } };
+    if (!f.fixed) if (try p.optionalCallbackBody(f.type_body)) |ptr| {
+        if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
+        return .{ .callback = .{ .optional = ptr } };
+    };
     if (!f.fixed and f.type_body.len == 3) if (try p.optionalName(f.ty)) |child| {
         if (child == f.type_body[0].toRef() and try p.scopedCallbackAlias(child, .{ .owner = container, .scope = .file }, resolver) != null) {
             if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;

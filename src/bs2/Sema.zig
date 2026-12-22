@@ -13031,6 +13031,12 @@ const NominalType = struct {
         return t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .opaque_decl;
     }
 
+    fn isDeclaredEnum(t: NominalType) bool {
+        const p = &t.file.program;
+        return t.pointer_mutable == null and p.tag(t.index) == .extended and p.data(t.index).extended.opcode == .enum_decl and
+            namespace.captures(&p.zir, t.index).len == 0;
+    }
+
     fn isTaggedUnion(t: NominalType) bool {
         const p = &t.file.program;
         if (t.pointer_mutable != null or p.tag(t.index) != .extended or p.data(t.index).extended.opcode != .union_decl) return false;
@@ -13191,8 +13197,12 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
     defer walk.container = previous;
     walk.container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
     // Reflection can run outside the namespace that declared the field.
-    if (ref.toIndex()) |i| if (p.tag(i) == .decl_val and walk.container != null) {
-        const name = try p.declName(ref);
+    const lookup = if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .optional_type => try p.typeOperand(p.data(i).un_node.operand),
+        else => ref,
+    } else ref;
+    if (lookup.toIndex()) |i| if (p.tag(i) == .decl_val and walk.container != null) {
+        const name = try p.declName(lookup);
         if (try names.lookup(&p.zir, &p.decls, walk.container, name) == .missing) {
             var stack: [64]Inst.Index = undefined;
             if (namespace.ancestry(&p.zir, .main_struct_inst, owner, &stack, .lexical)) |chain| {
@@ -13224,7 +13234,7 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
     if (pointer.decode(&p.zir, ref) catch null) |view| if (view.passing == .slice or view.passing == .mutable_slice) {
         if (try s.nominalType(def.file, try p.typeOperand(view.elem), walk)) |t| {
             const record = if (t.structDeclaration()) |d| d.schema().captures.len == 0 else false;
-            if (record or t.isTaggedUnion()) {
+            if (record or t.isTaggedUnion() or t.isDeclaredEnum()) {
                 const child: Program.TypeValue = .{ .tuple_record = .{ .file = t.file.path, .inst = t.index, .layout = null } };
                 const local = try s.arena.create(Local);
                 local.* = pointerTypeValue(try .init(child, .slice, .{ .is_const = view.passing == .slice, .is_volatile = false, .allow_zero = false }, null));
@@ -14366,7 +14376,7 @@ const LayoutQuery = struct {
             if (q.scalar) |ctx| {
                 const mark = ctx.walk.reached.items.len;
                 if (try q.sema.nominalType(q.file, try p.typeOperand(ptr.elem), ctx.walk)) |t| {
-                    if (t.isTaggedUnion())
+                    if (t.isTaggedUnion() or t.isDeclaredEnum())
                         break :blk .{ .tuple_record = .{ .file = t.file.path, .inst = t.index, .layout = null } };
                 }
                 ctx.walk.reached.shrinkRetainingCapacity(mark);
@@ -20890,6 +20900,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                     }
                     if (def.union_name != null and !def.is_info) {
                         const child = def.extended().?;
+                        if (def.file.program.zir.getUnionDecl(child).kind.layout() == .@"extern") {
+                            try s.visit(reached.items);
+                            return .{ .union_type = try s.namedUnion(def.file, child) };
+                        }
                         if (taggedUnionDecl(&def.file.program, child)) {
                             try s.visit(reached.items);
                             return s.taggedTypeBinding(def.file, child);
@@ -27513,9 +27527,11 @@ pub const NamedParams = struct {
         pub fn variantType(v: Variants, arena: Allocator, owner: Inst.Index, variant: *Program.Record.Tagged.Variant) anyerror!Program.Record.FieldType {
             const ref = variant.ty;
             const p = &v.file.program;
-            // Array bounds and explicit integer widths need the storage resolver, not
-            // a lookup of the payload as a declaration name.
-            if (v.slice_element and (p.tag(ref.toIndex().?) == .array_type or p.tag(ref.toIndex().?) == .int_type)) return error.UnsupportedSignature;
+            // These payloads need the storage resolver, not a declaration lookup.
+            if (v.slice_element) switch (p.tag(ref.toIndex().?)) {
+                .array_type, .int_type, .optional_type => return error.UnsupportedSignature,
+                else => {},
+            };
             if (v.slice_element and v.file == v.sema.file) {
                 if (p.tag(ref.toIndex().?) == .vector_type) {
                     const vector = try p.literalVector(ref.toIndex().?);
@@ -28373,12 +28389,15 @@ pub const NamedParams = struct {
         const p = &params.file.program;
         // Only types and comptime constants enter the declaration's scope. The ordinary
         // comptime call records every helper read in the requesting atom.
-        if (s.inline_depth >= 16) return error.DepthExceeded;
+        // Runtime expansion does not consume the signature's comptime
+        // recursion budget. Nested type calls still count against it.
+        const depth = if (s.evaluation.depth == 0) 0 else s.inline_depth;
+        if (depth >= 16) return error.DepthExceeded;
         var child = init(s.arena, s.symbols, s.files, .init(params.file, decl, p.zir.nullTerminatedString(decl.name)), s.evaluation);
         child.caller.enclosing = params.enclosing;
         child.beginFunction();
         if (baseline) |node| child.baseline = node;
-        child.inline_depth = s.inline_depth + 1;
+        child.inline_depth = depth + 1;
         child.resumeOutput(s);
         defer s.resumeOutput(&child);
         const start = child.values.items.len;
@@ -66691,10 +66710,15 @@ const PointerLayout = struct {
             // fieldType already checked the selector. A null or empty slice
             // needs the selected element's identity, not its recursive layout.
             _ = try p.scalarBody(f.type_body);
-            const elem = if (try pointer.decode(&p.zir, ptr.elem)) |inner|
+            var elem = if (try pointer.decode(&p.zir, ptr.elem)) |inner|
                 try Program.Element.sliceType(inner)
             else
                 try q.globalPointee(ptr.elem, owner);
+            // The field can outlive the body that resolved the enum.
+            if (elem == .enumeration) {
+                if (!elem.enumeration.canQueue()) return error.UnsupportedSignature;
+                elem.enumeration = try TypeCall.copyEnum(q.sema.symbols, elem.enumeration);
+            }
             return .{ .slice = .{ .elem = elem, .writable = ptr.passing == .mutable_slice, .optional = true } };
         }
         for (f.type_body) |i| switch (p.tag(i)) {
@@ -89584,7 +89608,7 @@ fn boundTypeArgument(s: *Sema, ty: Local, use: TypeUse, saved: **const Local) !P
         .type_value => |value| if (value == .optional_schema) s.inlineTypeArgument(ty, saved) else .{ .type_arg = value },
         .function_type, .nominal_type, .reflected_pointer, .optional_pointer_type, .record_pointer_type, .indirect_type, .union_type, .optional_tagged_type, .optional_enum_type, .optional_record_type, .error_union_type, .error_set, .inline_array_type, .enum_array_type => s.inlineTypeArgument(ty, saved),
         .record_type => |r| .{ .record_type = r },
-        .tagged_type => |u| .{ .inline_union = .{ .file = s.files.by_path.get(u.tagged.?.file).?, .index = u.inst, .storage = u } },
+        .tagged_type => |u| .{ .inline_union = .{ .file = s.files.by_path.get(u.ordinary_file orelse u.tagged.?.file).?, .index = u.inst, .storage = u } },
         .factory => |e| if (e.factory_file.?.program.data(e.owner).extended.opcode == .union_decl)
             .{ .factory_type = e }
         else if (use == .namespace and !borrowsScope(e.factory.?)) blk: {
@@ -97063,7 +97087,7 @@ const ArgumentBinding = struct {
                 if (ty == .inline_local and named.inline_locals[index].* == .union_type) {
                     const u = named.inline_locals[index].union_type;
                     if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
-                    const elem = try named.unionElementType(u.file, u.owner);
+                    const elem = if (u.kind == .@"extern") try s.ordinaryUnionElement(u) else try named.unionElementType(u.file, u.owner);
                     break :blk .{ .inline_union = .{ .file = u.file, .index = u.owner, .storage = elem.union_storage } };
                 }
                 if (ty != .inline_struct or ty.inline_struct != .declared) break :blk ty;

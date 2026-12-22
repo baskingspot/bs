@@ -9574,6 +9574,45 @@ test "optional type arguments retain their type and spelling through an anytype 
     , "start", 42);
 }
 
+test "reflected optional fields look up siblings in the enclosing namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Namespace = struct {
+        \\    pub const Options = struct { n: u8 };
+        \\    pub const Obj = struct { tag: ?Options = null };
+        \\};
+        \\fn check(comptime T: type) u8 {
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| {
+        \\        if (@typeInfo(F).optional.child == Namespace.Options) return 42;
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return check(Namespace.Obj); }
+    , "start", 42);
+}
+
+test "reflected slices keep an enum with declarations across a field store" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u32) { a = 2, b = 40, _, pub const count = 2; };
+        \\const Obj = struct { kinds: ?[]const Kind = null };
+        \\const Input = struct { items: []const Kind };
+        \\fn set(obj: *Obj, values: []const Kind) void { obj.kinds = values; }
+        \\export fn start() u8 {
+        \\    const Slice = @typeInfo(@FieldType(Obj, "kinds")).optional.child;
+        \\    const E = @typeInfo(Slice).pointer.child;
+        \\    if (E != @typeInfo(@FieldType(Input, "items")).pointer.child) return 1;
+        \\    var o: Obj = .{};
+        \\    set(&o, &.{ .a, .b });
+        \\    const v = o.kinds orelse return 2;
+        \\    if (v.len != E.count) return 3;
+        \\    return @intCast(@backingInt(v[0]) + @backingInt(v[1]));
+        \\}
+    , "start", 42);
+}
+
 test "reflected optional slice follows the field's element view alias" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -19151,6 +19190,46 @@ test "an imported union slice parameter accepts an explicit integer payload widt
         \\pub const Item = union(enum) { n: u8, char: u21 };
         \\pub fn read(items: []const Item) u8 {
         \\    return if (items[0].char == 0x10001) items[1].n else 1;
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}
+
+test "generic slice stride includes an optional recursive union pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { n: u8, next: ?*const Item };
+        \\fn view(comptime T: type, bytes: [*]align(8) u8) error{Failed}![]T {
+        \\    const p: [*]T = @ptrCast(bytes);
+        \\    return p[0..2];
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [32]u8 align(8) = undefined;
+        \\    const items = view(Item, &data) catch return 1;
+        \\    const stride = @intFromPtr(&items[1]) - @intFromPtr(&items[0]);
+        \\    return @intCast(stride);
+        \\}
+    , "start", 16);
+}
+
+test "generic slice results retain imported extern union storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const item: Session.Source = .{ .path = "item.zig", .bytes =
+        \\pub const Item = extern union { n: u8, bits: u128, bytes: [16]u8 };
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\fn view(comptime T: type, bytes: [*]align(16) u8) error{Failed}![]T {
+        \\    const p: [*]T = @ptrCast(bytes);
+        \\    return p[0..2];
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [32]u8 align(16) = undefined;
+        \\    const items = view(Item, &data) catch return 1;
+        \\    items[1] = .{ .n = 42 };
+        \\    return items[1].n;
         \\}
     };
     try tests.checkFiles(&s, &.{ root, item }, "start", 42);

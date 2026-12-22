@@ -25478,3 +25478,35 @@ test "switch arms take their union tag from the destination slice element" {
         \\}
     , "start", 42);
 }
+
+test "an imported callback table can default an optional function pointer to null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api: Session.Source = .{ .path = "api.zig", .bytes =
+        \\pub const E = error{Bad};
+        \\pub const Cb = *const fn (*anyopaque, u32) E!u32;
+        \\pub const Context = struct {
+        \\    ptr: *anyopaque,
+        \\    get: Cb,
+        \\    extra: ?*const fn (*anyopaque, u32) E!u32 = null,
+        \\};
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Obj = struct { n: u8 };
+        \\fn get(p: *anyopaque, x: u32) api.E!u32 {
+        \\    const obj: *Obj = @ptrCast(@alignCast(p));
+        \\    return obj.n + x;
+        \\}
+        \\fn make(obj: *Obj) error{Fail}!api.Context {
+        \\    return .{ .ptr = @ptrCast(obj), .get = get };
+        \\}
+        \\export fn start() u8 {
+        \\    var obj = Obj{ .n = 41 };
+        \\    const ctx = make(&obj) catch return 1;
+        \\    if (ctx.extra != null) return 3;
+        \\    return @intCast(ctx.get(ctx.ptr, 1) catch return 2);
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, api }, "start", 42);
+}

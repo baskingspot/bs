@@ -1931,6 +1931,14 @@ test "declared and forced inline leaves share the last expansion frame" {
     try tests.checkSource(&s, prefix ++ "leaf(x + 1); } inline " ++ leaf, "start", 42);
     try tests.checkSource(&s, prefix ++ "@call(.always_inline, leaf, .{x + 1}); } " ++ leaf, "start", 42);
     try tests.checkSource(&s, prefix ++ "@call(if (debug) .auto else .always_inline, leaf, .{x + 1}); } const debug = false; " ++ leaf, "start", 42);
+    try tests.checkSource(&s, prefix ++
+        \\x + @as(u8, @intCast(read(@as([]const u8, "ab")).len)); }
+        \\fn Result(comptime T: type) type {
+        \\    const info = @typeInfo(T).pointer;
+        \\    return @Pointer(.slice, info.attrs, info.child, null);
+        \\}
+        \\fn read(bytes: anytype) Result(@TypeOf(bytes)) { return bytes; }
+    , "start", 42);
     try testing.expectError(error.DepthExceeded, s.begin(prefix ++ "extra(x); } inline fn extra(x: u8) u8 { return leaf(x); } inline " ++ leaf, "start"));
 }
 
