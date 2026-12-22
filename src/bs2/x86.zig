@@ -447,6 +447,15 @@ fn floatPair(values: []const ir.Value, start: usize, i: usize) ?x86.Xmm {
     }
 }
 
+// The copy rematerializes the destination address after reading its
+// source. Keep the source in RAX through a same-line stack allocation.
+fn copyDestination(values: []const ir.Value, i: usize, end: usize) bool {
+    if (i + 1 >= end) return false;
+    const next = values[i + 1];
+    return next.kind == .copy_bytes and next.kind.copy_bytes.dst == i and
+        (values[i].line == null or next.line == null or next.line == values[i].line);
+}
+
 const gp = [_]u4{ 7, 6, 2, 1, 8, 9 };
 
 // Calls, arithmetic and widening replace RAX. Constants can be rematerialized
@@ -500,6 +509,15 @@ const Frame = struct {
     // stricter alignments need a saved, dynamically rounded pointer.
     fn object(f: *const Frame, ref: usize) ?i32 {
         const k = f.values[ref].kind;
+        // A scalar copy returns its destination. Give it the same home so
+        // later field loads can use RBP without materializing the pointer.
+        if (k == .copy_bytes) {
+            const r = k.copy_bytes;
+            if (r.bytes == 1 or r.bytes == 2 or r.bytes == 4 or r.bytes == 8) {
+                const dst = f.values[r.dst].kind;
+                if (dst == .alloc and dst.alloc.alignment <= 16) return f.slots[r.dst];
+            }
+        }
         return if (k == .alloc and k.alloc.alignment <= 16) f.slots[ref] else null;
     }
 
@@ -682,6 +700,7 @@ const Frame = struct {
                         f.size = @intCast(bottom);
                         if (a.alignment <= 16) {
                             f.slots[i] = -@as(i32, @intCast(bottom));
+                            if (copyDestination(f.values, i, block.end)) continue;
                         } else try f.reserve(@intCast(i));
                     },
                     .pause, .breakpoint, .thread_pointer, .xcr0 => {},
@@ -697,7 +716,13 @@ const Frame = struct {
                     },
                     .copy_bytes => |r| {
                         try f.reserve(r.dst);
-                        try f.reserve(r.src);
+                        // The unrolled vector sequence loads its source into RCX.
+                        if (r.bytes >= 17 and r.bytes <= 143) try f.reserve(r.src) else try f.use(r.src, false);
+                        if (f.object(i)) |d| {
+                            f.slots[i] = d;
+                            f.rax = null;
+                            continue;
+                        }
                         f.args_intact = false; // REP MOVSB advances both RDI and RSI.
                     },
                     .comptime_branch, .comptime_quota, .comptime_move, .comptime_snapshot, .comptime_field => return error.UnsupportedExecution,
@@ -2407,6 +2432,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .alloc => |a| {
                     if (e.frame.object(i)) |d| {
                         if (v.line) |line| {
+                            if (copyDestination(input.values, i, block.end)) {
+                                try e.rowAt(offset_before, line);
+                                continue;
+                            }
                             try e.memory(.{ .lea_rax_rbp = d });
                             try e.record(offset_before, line);
                         }
@@ -2462,6 +2491,13 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
                 inline .copy_bytes, .snapshot_bytes => |r, tag| {
                     const bytes: u32 = if (tag == .copy_bytes) r.bytes else @backingInt(r.mask_width);
+                    if (e.frame.object(i)) |d| {
+                        const width: ir.Width = @fromBackingInt(@as(u8, @intCast(bytes * 8)));
+                        try e.loadAt(width, r.src, 0);
+                        try e.storeScalar(width, .{ .base = 5, .displacement = d });
+                        if (v.line) |line| try e.record(offset_before, line);
+                        continue;
+                    }
                     switch (bytes) {
                         1, 2, 4 => {
                             const width: ir.Width = @fromBackingInt(@as(u8, @intCast(bytes * 8)));
@@ -2906,14 +2942,18 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .float_compare => |b| {
                     // Swap rather than negate: unordered operands satisfy neither < nor >=.
                     const size = try e.floatOperands(b.lhs, b.rhs, b.op == .gt or b.op == .gte, floatPair(input.values, start, i) != null);
-                    try e.put(.{ .cmp_scalar_xmm0_xmm1 = .{ .size = size, .predicate = switch (b.op) {
-                        .eq => .eq,
-                        .neq => .neq,
-                        .lt, .gt => .lt,
-                        .lte, .gte => .lte,
-                    } } });
-                    try e.fromXmm(.dword, .xmm0);
-                    try e.put(.{ .shr_eax = 31 });
+                    switch (b.op) {
+                        .eq, .neq => {
+                            try e.put(.{ .cmp_scalar_xmm0_xmm1 = .{ .size = size, .predicate = if (b.op == .eq) .eq else .neq } });
+                            try e.fromXmm(.dword, .xmm0);
+                            try e.put(.{ .shr_eax = 31 });
+                        },
+                        .lt, .gt, .lte, .gte => {
+                            // Compare in reverse so both predicates reject unordered (CF=1).
+                            try e.put(.{ .comi_xmm1_xmm0 = size });
+                            try e.put(.{ .setcc_al = if (b.op == .lt or b.op == .gt) .above else .above_equal });
+                        },
+                    }
                 },
                 .int_from_float => |c| try e.intFromFloat(c.operand, v.width, c.sign, c.reject_nan),
                 .float_from_int => |c| {
@@ -3087,7 +3127,14 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 // direct arm with no intervening code can reuse it.
                 const live: Emitter.Live = if (flags) .flags else if (here == exit_offset and guard != null and guard.?.lhs == b.lhs) .lhs else .none;
                 if (booleanMerge(input, index, b)) |invert| {
-                    try e.put(.{ .setcc_al = try e.compare(b, invert, live) });
+                    // A float comparison already produced a canonical byte.
+                    const lhs = input.values[b.lhs];
+                    const rhs = input.values[b.rhs];
+                    if (lhs.kind == .float_compare and rhs.kind == .constant and rhs.kind.constant == 0 and
+                        b.op == (if (invert) std.math.CompareOperator.eq else .neq) and (block.line == null or block.line == lhs.line))
+                    {
+                        if (live == .none) try e.load(b.lhs);
+                    } else try e.put(.{ .setcc_al = try e.compare(b, invert, live) });
                     // Both edges fall through with the merge value in AL.
                     patches[b.yes] = 0;
                     patches[b.no] = 0;
@@ -4050,6 +4097,28 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                 try loads.validate();
                 const body = try emit(arena.allocator(), loads);
                 try testing.expect(!std.mem.startsWith(u8, body.bytes[4..], "\x48\x83\xec"));
+                // Returning the predicate through either identity diamond
+                // must emit exactly the direct return exercised below.
+                if (compare) for ([_]bool{ false, true }) |invert| {
+                    var merged = loads;
+                    merged.values = &(loads.values[0..4].* ++ [_]ir.Value{
+                        .{ .width = .byte, .kind = .{ .constant = 0 } },
+                        .{ .width = .byte, .kind = .{ .constant = 1 } },
+                        .{ .width = .byte, .kind = .{ .merge = .{ .branch = 0, .yes = 1, .no = 2 } } },
+                    });
+                    var blocks = [_]ir.Block{
+                        .{ .end = 6, .exit = .{ .branch = .{ .lhs = 3, .rhs = 4, .op = if (invert) .eq else .neq, .signed = false, .yes = 1, .no = 2 } } },
+                        .{ .end = 6, .exit = .{ .jump = .{ .target = 3, .value = if (invert) 4 else 5 } } },
+                        .{ .end = 6, .exit = .{ .jump = .{ .target = 3, .value = if (invert) 5 else 4 } } },
+                        .{ .end = 7, .exit = .{ .ret = 6 } },
+                    };
+                    merged.blocks = &blocks;
+                    try merged.validate();
+                    try testing.expectEqualSlices(u8, body.bytes, (try emit(arena.allocator(), merged)).bytes);
+                    blocks[0].line = 7;
+                    const separate = try emit(arena.allocator(), merged);
+                    try testing.expectEqual(7, separate.rows[0].line_delta);
+                };
                 const mem = try std.posix.mmap(null, body.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
                 @memcpy(mem, body.bytes);
                 try std.process.protectMemory(mem, .{ .read = true, .execute = true });
@@ -4931,6 +5000,49 @@ test "fixed copies end at a guard page, preserve surrounding bytes and return th
         @memcpy(expected[3..][0..len], src);
         try testing.expect(run(src.ptr, dst[3..].ptr) == dst[3..].ptr);
         try testing.expectEqualSlices(u8, &expected, &dst);
+    }
+}
+
+test "stack copies consume a computed source across allocation without losing lines" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var src: [145]u8 = undefined;
+    for (&src, 0..) |*byte, i| byte.* = @truncate(i * 37 + 9);
+    const ptr = src[1..].ptr;
+    for ([_]u32{ 1, 2, 3, 4, 8, 16, 17, 143, 144 }) |len| {
+        var values = [_]ir.Value{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .line = 1, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .line = 2, .kind = .{ .alloc = .{ .size = len, .alignment = 1 } } },
+            .{ .width = .qword, .line = 2, .kind = .{ .copy_bytes = .{ .src = 1, .dst = 2, .bytes = len } } },
+            .{ .width = .byte, .kind = .{ .load = .{ .ptr = 3, .offset = len - 1 } } },
+        };
+        const input: ir.Function = .{
+            .values = &values,
+            .arguments = &.{},
+            .blocks = &.{.{ .end = values.len, .exit = .{ .ret = 4 } }},
+            .result = .byte,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        values[3].line = 3;
+        const separate = try emit(arena.allocator(), input);
+        try testing.expect(code.bytes.len < separate.bytes.len);
+        // Neither the store nor the field read through the copy result needs LEA.
+        if (len == 1 or len == 2 or len == 4 or len == 8)
+            try testing.expect(std.mem.find(u8, code.bytes, "\x48\x8d") == null);
+        try testing.expectEqual(2, code.rows[1].line_delta);
+        try testing.expectEqual(3, separate.rows[2].line_delta);
+        for ([_]Code{ code, separate }) |body| {
+            const page = try std.posix.mmap(null, body.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            defer std.posix.munmap(page);
+            @memcpy(page, body.bytes);
+            try std.process.protectMemory(page, .{ .read = true, .execute = true });
+            const run: *const fn (*const [*]const u8) callconv(.c) u8 = @ptrCast(page.ptr);
+            try testing.expectEqual(src[len], run(&ptr));
+        }
     }
 }
 
