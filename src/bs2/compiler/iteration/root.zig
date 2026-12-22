@@ -1024,6 +1024,10 @@ pub fn needsBreakJoin(tree: Ast, statements: []const Node) bool {
 fn nestedGuardExit(tree: Ast, statements: []const Node, depth: u32) bool {
     if (depth >= 64) return false;
     for (statements) |node| {
+        if (tree.fullVarDecl(node)) |decl| if (decl.ast.init_node.unwrap()) |value| {
+            if (tree.nodeTag(value) == .@"catch" and labeledBreak(tree, tree.nodeData(value).node_and_node[1])) return true;
+        };
+        if (labeledExit(tree, node, depth)) return true;
         if (tree.fullIf(node)) |nested| if (nested.ast.else_expr.unwrap()) |other| {
             if (tree.nodeTag(other) == .@"break") return true;
         };
@@ -1035,6 +1039,25 @@ fn nestedGuardExit(tree: Ast, statements: []const Node, depth: u32) bool {
         const body = tree.blockStatements(&buf, arm) orelse &.{arm};
         if (body.len != 0 and tree.nodeTag(body[body.len - 1]) == .@"break") return true;
         if (nestedGuardExit(tree, body, depth + 1)) return true;
+    }
+    return false;
+}
+
+fn labeledBreak(tree: Ast, node: Node) bool {
+    return tree.nodeTag(node) == .@"break" and tree.nodeData(node).opt_token_and_opt_node[0] != .none;
+}
+
+/// Whether either arm of a conditional ends in a labeled break, at any depth.
+fn labeledExit(tree: Ast, node: Node, depth: u32) bool {
+    if (depth >= 64) return false;
+    const branch = tree.fullIf(node) orelse return false;
+    for ([_]?Node{ branch.ast.then_expr, branch.ast.else_expr.unwrap() }) |other| {
+        const arm = other orelse continue;
+        if (tree.isTokenPrecededByTags(tree.nodeMainToken(arm), &.{ .identifier, .colon })) continue;
+        var buf: [2]Node = undefined;
+        for (tree.blockStatements(&buf, arm) orelse &.{arm}) |stmt| {
+            if (labeledBreak(tree, stmt) or labeledExit(tree, stmt, depth + 1)) return true;
+        }
     }
     return false;
 }

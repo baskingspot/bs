@@ -13809,3 +13809,319 @@ test "a switch yields a union payload pointer when other prongs return" {
     try tests.checkSource(&s, head ++ "fn get(e: *Entry) error{Bad}!*Entry {" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn get(e: *Entry) error{Bad}!*const Entry {" ++ tail, "start"));
 }
+
+test "inline switch selects a type prong for a nested tagged union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u32, b: bool };
+        \\const Body = union(enum) { result: U, failure: u32 };
+        \\fn size(b: Body) u32 {
+        \\    switch (b) {
+        \\        inline else => |value| {
+        \\            switch (@TypeOf(value)) {
+        \\                void => return 1,
+        \\                U => return 2,
+        \\                else => return 3,
+        \\            }
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    if (size(.{ .failure = 4 }) != 3) return 1;
+        \\    return if (size(.{ .result = .{ .a = 5 } }) == 2) 0 else 2;
+        \\}
+    , "start", 0);
+}
+
+test "type switch on nested union payloads tells identical declarations apart" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u32, b: bool };
+        \\const V = union(enum) { a: u32, b: bool };
+        \\const Bare = union { i: u32, f: f32 };
+        \\const Alias = V;
+        \\const Nested = union(enum) { v: V, u: U };
+        \\const Body = union(enum) { u: U, v: V, bare: Bare, nested: Nested, n: u32, none };
+        \\fn read(body: Body, seen: *u32) u32 {
+        \\    seen.* += 1;
+        \\    switch (body) {
+        \\        inline .v, .nested, .u, .bare => |value, tag| switch (@TypeOf(value)) {
+        \\            U => switch (value) {
+        \\                .a => |x| return x + 1,
+        \\                .b => |x| return if (x) 7 else 8,
+        \\            },
+        \\            Nested => switch (value) {
+        \\                inline else => |inner| switch (@TypeOf(inner)) {
+        \\                    U => return 20,
+        \\                    Alias => return 21,
+        \\                    else => return 0,
+        \\                },
+        \\            },
+        \\            Alias => return if (tag == .v) 30 else 0,
+        \\            else => return 40,
+        \\        },
+        \\        inline else => |value| return switch (@TypeOf(value)) {
+        \\            void => 50,
+        \\            U, V => 0,
+        \\            else => value,
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    var seen: u32 = 0;
+        \\    if (read(.{ .u = .{ .a = 5 } }, &seen) != 6) return 101;
+        \\    if (read(.{ .u = .{ .b = true } }, &seen) != 7) return 102;
+        \\    if (read(.{ .v = .{ .a = 5 } }, &seen) != 30) return 103;
+        \\    if (read(.{ .bare = .{ .i = 5 } }, &seen) != 40) return 104;
+        \\    if (read(.{ .nested = .{ .u = .{ .a = 5 } } }, &seen) != 20) return 105;
+        \\    if (read(.{ .nested = .{ .v = .{ .a = 5 } } }, &seen) != 21) return 106;
+        \\    if (read(.none, &seen) != 50) return 107;
+        \\    if (read(.{ .n = 9 }, &seen) != 9) return 108;
+        \\    return seen;
+        \\}
+    , "start", 8);
+}
+
+test "type switch keeps imported unions with the same name and fields distinct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const decl = "pub const U = union(enum) { a: u32, b: bool };";
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const x = @import("x.zig");
+        \\const y = @import("y.zig");
+        \\const Body = union(enum) { x: x.U, y: y.U, n: u32 };
+        \\fn read(body: Body) u8 {
+        \\    switch (body) {
+        \\        inline else => |value| switch (@TypeOf(value)) {
+        \\            y.U => return 2,
+        \\            x.U => return 1,
+        \\            else => return 3,
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .x = .{ .a = 1 } }) * 100 + read(.{ .y = .{ .a = 1 } }) * 10 + read(.{ .n = 1 });
+        \\}
+        },
+        .{ .path = "x.zig", .bytes = decl },
+        .{ .path = "y.zig", .bytes = decl },
+    }, "start", 123);
+}
+
+test "type switch keeps local unions that capture a type distinct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type) u8 {
+        \\    const U = union(enum) { a: T, b: bool };
+        \\    const V = union(enum) { a: T, b: bool };
+        \\    var u: U = .{ .a = 1 };
+        \\    var v: V = .{ .a = 1 };
+        \\    _ = .{ &u, &v };
+        \\    const x: u8 = switch (@TypeOf(v)) { U => 1, V => 2, else => 3 };
+        \\    const y: u8 = switch (@TypeOf(u)) { V => 1, U => 2, else => 3 };
+        \\    const z: u8 = switch (@TypeOf(u)) { V, u32 => 1, else => 3 };
+        \\    return x * 100 + y * 10 + z;
+        \\}
+        \\export fn start() u8 { return if (read(u32) == read(u8)) read(u8) else 0; }
+    , "start", 223);
+}
+
+test "type switch keeps reified unions distinct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b };
+        \\const U = @Union(.auto, Tag, &.{ "a", "b" }, &.{ u32, bool }, &@splat(.{}));
+        \\const V = @Union(.auto, Tag, &.{ "a", "b" }, &.{ u32, u8 }, &@splat(.{}));
+        \\export fn start() u8 {
+        \\    var u: U = .{ .a = 1 };
+        \\    var v: V = .{ .a = 1 };
+        \\    _ = .{ &u, &v };
+        \\    const x: u8 = switch (@TypeOf(u)) { V => 1, U => 2, else => 3 };
+        \\    const y: u8 = switch (@TypeOf(v)) { U => 1, V => 2, else => 3 };
+        \\    const z: u8 = switch (@TypeOf(v)) { U, u32 => 1, else => 3 };
+        \\    return x * 100 + y * 10 + z;
+        \\}
+    , "start", 223);
+}
+
+test "type switch matches a union pointer by its pointee and constness" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u32, b: bool };
+        \\const V = union(enum) { a: u32, b: bool };
+        \\fn mutable(p: *U) u8 {
+        \\    return switch (@TypeOf(p)) { *V => 1, *const U => 4, *U => 2, else => 3 };
+        \\}
+        \\fn constant(p: *const U) u8 {
+        \\    return switch (@TypeOf(p)) { *const V => 1, *U => 4, *const U => 2, else => 3 };
+        \\}
+        \\fn other(p: *const U) u8 {
+        \\    return switch (@TypeOf(p)) { *const V => 1, *U => 4, *const u8 => 2, else => |T| if (T == *const U) 3 else 5 };
+        \\}
+        \\export fn start() u8 {
+        \\    var u: U = .{ .a = 1 };
+        \\    return mutable(&u) * 100 + constant(&u) * 10 + other(&u);
+        \\}
+    , "start", 223);
+}
+
+test "type switch rejects a pointer to a captured union" {
+    // Zig returns 2. The pointer keeps only the declaration, so a key would
+    // silently select else.
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedExpression, s.compile(
+        \\fn read(comptime T: type) u8 {
+        \\    const U = union(enum) { a: T, b: bool };
+        \\    var u: U = .{ .a = 1 };
+        \\    return switch (@TypeOf(&u)) { *U => 2, else => 3 };
+        \\}
+        \\export fn start() u8 { return read(u8); }
+    , "start"));
+}
+
+test "uncaptured prongs share one body after the fallible prongs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const Info = struct { tag: union(enum) { any, num: u32 }, w: u64 = 9 };
+        \\const Kind = union(enum) { a: u32, b: u32, c, d, e: u64, f: u8, g };
+        \\const Node = struct { kind: Kind };
+        \\fn num(n: u32) !Info {
+        \\    if (n > 90) return error.Many;
+        \\    return .{ .tag = .{ .num = n } };
+        \\}
+        \\fn load(p: *u32, n: u32) !u32 {
+        \\    p.* += 1;
+        \\    if (n == 77) return error.Seven;
+        \\    return n;
+        \\}
+        \\fn pick(node: *const Node, calls: *u32) !Info {
+        \\    return switch (node.kind) {
+        \\        .e => |x| try num(@intCast(x)),
+        \\        .c, .d => try num(try load(calls, 12)),
+        \\        inline .a, .b => |x| try num(try load(calls, x)),
+        \\        else => try num(try load(calls, 30)),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var calls: u32 = 0;
+        \\    var sum: u32 = 0;
+        \\    for ([_]Kind{ .{ .a = 1 }, .{ .b = 2 }, .c, .d, .{ .e = 5 }, .{ .f = 6 }, .g }, [_]u32{ 1, 2, 12, 12, 5, 30, 30 }) |k, want| {
+        \\        const t = pick(&.{ .kind = k }, &calls) catch return 1;
+        \\        if (t.tag.num != want or t.w != 9) return 2;
+        \\        sum += t.tag.num;
+        \\    }
+        \\    if (pick(&.{ .kind = .{ .a = 77 } }, &calls)) |_| return 3 else |e| if (e != error.Seven) return 4;
+        \\    if (pick(&.{ .kind = .{ .e = 91 } }, &calls)) |_| return 5 else |e| if (e != error.Many) return 6;
+        \\    return @intCast(sum - 56 + calls);
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 43 });
+}
+
+test "a union prong tries a call beside an error literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const Token = struct { text: []const u8, line: u32 };
+        \\const Info = struct { tag: union(enum) { any, num: u32, text: []const u8 }, doc: ?[]const u8 = null };
+        \\const Node = struct {
+        \\    kind: Kind,
+        \\    doc_tok: ?Token = null,
+        \\};
+        \\const Kind = union(enum) {
+        \\    num: u32,
+        \\    binding: struct { kind: DeclKind, name: Token, value: *const Node },
+        \\    alias: struct { segs: []const Token, value: u32 },
+        \\    fn_def: struct { params: []const Token, body: *const Node },
+        \\    decl: struct { pub_tok: ?Token = null, kind: DeclKind, inner: *const Node },
+        \\    paren: ?*const Node,
+        \\};
+        \\const DeclKind = enum { const_decl, declare_decl };
+        \\fn unwrap(node: *const Node) ?*const Node {
+        \\    var cur = node;
+        \\    while (cur.kind == .paren) {
+        \\        if (cur.kind.paren) |e| cur = e else return null;
+        \\    }
+        \\    return cur;
+        \\}
+        \\fn nodeDoc(node: *const Node) ?[]const u8 {
+        \\    const tok = node.doc_tok orelse return null;
+        \\    return tok.text;
+        \\}
+        \\const Checker = struct {
+        \\    count: u32 = 0,
+        \\    fn annotate(c: *Checker, node: *const Node, t: Info) Info {
+        \\        if (node.kind != .num) c.count += 1;
+        \\        return t;
+        \\    }
+        \\    fn binding(c: *Checker, b: @FieldType(Kind, "binding"), doc: ?[]const u8, node: *const Node) !Info {
+        \\        _ = node;
+        \\        var t = try c.analyze(b.value);
+        \\        t.doc = doc;
+        \\        return t;
+        \\    }
+        \\    fn aliasNode(c: *Checker, a: @FieldType(Kind, "alias"), doc: ?[]const u8) !Info {
+        \\        c.count += 1;
+        \\        if (a.segs.len == 0) return error.Empty;
+        \\        return .{ .tag = .{ .num = a.value }, .doc = doc };
+        \\    }
+        \\    fn fnDef(c: *Checker, params: []const Token, body: *const Node, doc: ?[]const u8) !Info {
+        \\        const t = try c.analyze(body);
+        \\        return .{ .tag = .{ .num = t.tag.num + @as(u32, @intCast(params.len)) }, .doc = doc };
+        \\    }
+        \\    fn decl(c: *Checker, d: @FieldType(Kind, "decl"), node: *const Node) !Info {
+        \\        const doc = nodeDoc(node);
+        \\        const inner = unwrap(d.inner) orelse return .{ .tag = .any };
+        \\        if (d.kind == .declare_decl and inner.kind == .alias) {
+        \\            const t = try c.aliasNode(inner.kind.alias, doc);
+        \\            return c.annotate(inner, t);
+        \\        }
+        \\        return switch (inner.kind) {
+        \\            .binding => |b| c.annotate(inner, try c.binding(b, doc, inner)),
+        \\            .alias => |a| c.annotate(inner, try c.aliasNode(a, doc)),
+        \\            .fn_def => |f| c.annotate(inner, try c.fnDef(f.params, f.body, doc)),
+        \\            else => try c.analyze(d.inner),
+        \\        };
+        \\    }
+        \\    fn analyze(c: *Checker, node: *const Node) anyerror!Info {
+        \\        return switch (node.kind) {
+        \\            .num => |n| .{ .tag = .{ .num = n } },
+        \\            .decl => |d| try c.decl(d, node),
+        \\            .binding => |b| try c.binding(b, null, node),
+        \\            .alias => |a| try c.aliasNode(a, null),
+        \\            else => .{ .tag = .any },
+        \\        };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var c: Checker = .{};
+        \\    const tok: Token = .{ .text = "doc", .line = 1 };
+        \\    const two: Node = .{ .kind = .{ .num = 2 } };
+        \\    const bind: Node = .{ .kind = .{ .binding = .{ .kind = .const_decl, .name = tok, .value = &two } } };
+        \\    const alias: Node = .{ .kind = .{ .alias = .{ .segs = &.{tok}, .value = 7 } } };
+        \\    const none: Node = .{ .kind = .{ .alias = .{ .segs = &.{}, .value = 7 } } };
+        \\    const func: Node = .{ .kind = .{ .fn_def = .{ .params = &.{ tok, tok }, .body = &two } } };
+        \\    var sum: u32 = 0;
+        \\    for ([_]*const Node{ &bind, &alias, &func, &two }, [_]u32{ 2, 7, 4, 2 }) |inner, want| {
+        \\        const d: Node = .{ .kind = .{ .decl = .{ .kind = .declare_decl, .inner = inner } }, .doc_tok = tok };
+        \\        const t = c.analyze(&d) catch return 1;
+        \\        if (t.tag.num != want) return 2;
+        \\        if (t.doc) |s| sum += @intCast(s.len);
+        \\    }
+        \\    const bad: Node = .{ .kind = .{ .decl = .{ .kind = .const_decl, .inner = &none } } };
+        \\    if (c.analyze(&bad)) |_| return 3 else |e| if (e != error.Empty) return 4;
+        \\    return @intCast(sum + c.count * 5 + 9);
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 43 });
+}

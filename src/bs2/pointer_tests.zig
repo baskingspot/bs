@@ -3255,6 +3255,7 @@ test "pointer operations diagnose the operator or projection before reading bits
         .{ "export fn f() void { const p: [*]const [7]u16 = undefined; _ = p.len; }", "type '[*]const [7]u16' does not support field access", 0 },
         .{ "const R = extern struct { n: u32 }; export fn f(p: [*]R) void { p.n += 2; }", "type '[*]tmp.R' does not support field access", 0 },
         .{ "export fn f() void { var s: []u16 = undefined; _ = s.*.len; _ = &s; }", "index syntax required to access runtime-known slice", 0 },
+        .{ "export fn f(p: **[3]u8) void { const q: *[]u8 = p; _ = q; }", "expected type '*[]u8', found '**[3]u8'", 1 },
     }) |case| {
         _ = try s.request("tmp.zig", null);
         try testing.expectError(error.TypeMismatch, s.supply(case[0]));
@@ -26585,4 +26586,186 @@ test "a slice item's imported callback field accepts the item itself" {
         },
         .{ .path = "mem.zig", .bytes = "pub const Ctx = struct { n: u8, ptr: *anyopaque };" },
     }, "start", 42);
+}
+
+test "C pointer parameters borrow records and tables of record pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const Type = extern struct { size: usize };
+        \\const Cif = extern struct { n: c_uint, sum: usize };
+        \\extern fn prep365(cif: [*c]Cif, n: c_uint, rtype: [*c]Type, types: [*c][*c]Type) c_uint;
+        \\export fn prep365impl(cif: *Cif, n: c_uint, rtype: *Type, types: [*]const *Type) c_uint {
+        \\    cif.n = n;
+        \\    cif.sum = rtype.size;
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) cif.sum += types[i].size;
+        \\    return if (n > 3) 1 else 0;
+        \\}
+        \\comptime {
+        \\    @export(&prep365impl, .{ .name = "prep365" });
+        \\}
+        \\var small: Type = .{ .size = 4 };
+        \\var big: Type = .{ .size = 16 };
+        \\fn pick(b: bool) *Type { return if (b) &big else &small; }
+        \\export fn start() u8 {
+        \\    var cif: Cif = undefined;
+        \\    var args: [4]*Type = undefined;
+        \\    for (args[0..3], 0..) |*a, i| a.* = pick(i == 1);
+        \\    args[3] = &small;
+        \\    if (prep365(&cif, 3, pick(false), @ptrCast(&args)) != 0) return 1; const first = cif.sum;
+        \\    if (cif.n != 3) return 2;
+        \\    if (prep365(&cif, 4, pick(true), @ptrCast(&args)) == 0) return 3;
+        \\    return @intCast(first + cif.sum - 29);
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 43 });
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const A = extern struct { size: usize };
+        \\const B = extern struct { size: usize };
+        \\extern fn b365(rtype: [*c]A) usize;
+        \\var small: B = .{ .size = 43 };
+        \\fn pick(b: bool) *B { return if (b) &small else unreachable; }
+        \\export fn start() u8 { return @intCast(b365(pick(true))); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const A = extern struct { size: usize };
+        \\extern fn b365(rtype: [*c][*c]A) usize;
+        \\var small: A = .{ .size = 43 };
+        \\export fn start() u8 { const args: [1]*A = .{&small}; return @intCast(b365(@ptrCast(&args))); }
+    , "start"));
+}
+
+test "an array of opaque slots keeps each address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(p: ?*anyopaque) u64 { const w: *u64 = @ptrCast(@alignCast(p.?)); return w.*; }
+        \\export fn start() u8 {
+        \\    var slots: [3]u64 = .{ 1, 43, 5 };
+        \\    var ptrs: [3]?*anyopaque = @splat(null);
+        \\    for (0..3) |i| { ptrs[i] = @ptrCast(&slots[i]); }
+        \\    slots[2] = 42;
+        \\    return @intCast(get(ptrs[1]) + get(ptrs[2]) - 42);
+        \\}
+    , "start", 43);
+    try tests.checkSource(&s,
+        \\fn get(p: ?*anyopaque) u64 { const w: *u64 = @ptrCast(@alignCast(p.?)); return w.*; }
+        \\export fn start() u8 {
+        \\    var slots: [3]u64 = .{ 1, 43, 5 };
+        \\    var ptrs: [3]?*anyopaque = .{ null, null, null };
+        \\    for (0..3) |i| { ptrs[i] = @ptrCast(&slots[i]); }
+        \\    slots[2] = 42;
+        \\    return @intCast(get(ptrs[1]) + get(ptrs[2]) - 42);
+        \\}
+    , "start", 43);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\export fn start() u8 {
+        \\    const slots: [3]u64 = .{ 1, 43, 5 };
+        \\    var ptrs: [3]?*anyopaque = @splat(null);
+        \\    for (0..3) |i| { ptrs[i] = @ptrCast(&slots[i]); }
+        \\    return if (ptrs[1] != null) 43 else 1;
+        \\}
+    , "start"));
+}
+
+test "void ** borrows a slot array or one slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    {
+        const image = try s.compile(
+            \\const Cif = extern struct { n: c_uint, sum: usize };
+            \\extern fn call368(cif: [*c]Cif, @"fn": ?*const fn () callconv(.c) void, rvalue: ?*anyopaque, avalue: [*c]?*anyopaque) void;
+            \\fn impl(cif: *Cif, f: ?*const fn () callconv(.c) void, rvalue: ?*u64, avalue: [*]const *u64) callconv(.c) void {
+            \\    if (f == null) return;
+            \\    const g: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(f.?);
+            \\    rvalue.?.* = g(avalue[0].*, avalue[1].*);
+            \\    cif.sum += 1;
+            \\}
+            \\comptime {
+            \\    @export(&impl, .{ .name = "call368" });
+            \\}
+            \\fn add(a: u64, b: u64) callconv(.c) u64 { return a + b; }
+            \\fn sub(a: u64, b: u64) callconv(.c) u64 { return a - b; }
+            \\const Box = struct { sym: ?*anyopaque };
+            \\var boxes: [2]Box = undefined;
+            \\fn set() void {
+            \\    pick(0).sym = @ptrFromInt(@intFromPtr(&add));
+            \\    pick(1).sym = @ptrFromInt(@intFromPtr(&sub));
+            \\}
+            \\fn pick(i: usize) *Box { return &boxes[i]; }
+            \\export fn start() u8 {
+            \\    var cif: Cif = .{ .n = 2, .sum = 0 };
+            \\    set();
+            \\    var slots: [2]u64 = .{ 30, 9 };
+            \\    var ptrs: [2]?*anyopaque = @splat(null);
+            \\    for (0..2) |i| { ptrs[i] = @ptrCast(&slots[i]); }
+            \\    var total: u64 = 0;
+            \\    const use = &cif;
+            \\    for (0..2) |i| {
+            \\        const box = pick(i);
+            \\        var retbuf: u64 = 0;
+            \\        call368(use, @ptrCast(@alignCast(box.sym.?)), &retbuf, &ptrs);
+            \\        total += retbuf;
+            \\        slots[1] = 28;
+            \\    }
+            \\    call368(use, null, null, &ptrs);
+            \\    if (total != 41) return 1;
+            \\    return @intCast(total + cif.sum);
+            \\}
+        , "start");
+        defer testing.allocator.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = 43 });
+    }
+    {
+        const image = try s.compile(
+            \\extern fn one(a: [*c]?*anyopaque) void;
+            \\var g: u64 = 43;
+            \\fn onei(a: *?*anyopaque) callconv(.c) void { a.* = &g; }
+            \\comptime { @export(&onei, .{ .name = "one" }); }
+            \\export fn start() u8 { var p: ?*anyopaque = null; one(&p); const q: *u64 = @ptrCast(@alignCast(p.?)); return @intCast(q.*); }
+        , "start");
+        defer testing.allocator.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = 43 });
+    }
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\extern fn call368(f: ?*const fn () callconv(.c) void, avalue: [*c]?*anyopaque) void;
+        \\export fn start() u8 {
+        \\
+        \\    const ptrs: [2]?*anyopaque = @splat(null);
+        \\    call368(null, &ptrs);
+        \\    return 43;
+        \\}
+    , "start"));
+}
+
+test "a wide result slot is read as narrower integers and addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var c: u32 = 0;
+        \\fn put(p: *u64, v: u64) void { p.* = v; }
+        \\export fn start() u8 {
+        \\    var r: u64 = 0;
+        \\    put(&r, 0xfedcba9876543210);
+        \\    const a = @as(*const u32, @ptrCast(&r)).*;
+        \\    const b = @as(*const u8, @ptrCast(&r)).*;
+        \\    const d = @as(*const i16, @ptrCast(&r)).*;
+        \\    const w = @as(*u32, @ptrCast(&r)); w.* = 7;
+        \\    if (a != 0x76543210 or b != 0x10 or d != 0x3210) return 1;
+        \\    if (r != 0xfedcba9800000007) return 2;
+        \\    put(&r, @intFromPtr(&c));
+        \\    const q = @as(*const *u32, @ptrCast(&r)).*;
+        \\    q.* = 43;
+        \\    return @intCast(c);
+        \\}
+    , "start", 43);
+    try testing.expectError(error.UnsupportedExpression, s.compile(
+        \\var small: u32 = 1;
+        \\export fn start() u8 {
+        \\    const p = @as(*const ?*anyopaque, @ptrCast(&small)).*;
+        \\    return if (p == null) 1 else 43;
+        \\}
+    , "start"));
 }

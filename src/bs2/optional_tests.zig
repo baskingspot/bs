@@ -9,6 +9,1351 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an operation dispatches over a tuple of modules" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const col = @import("col.zig");
+        \\const c = @import("ctx.zig");
+        \\noinline fn run(ops: []const c.Ins) c.Error!u32 {
+        \\    var ctx: c.Ctx = .{ .n = 1 };
+        \\    for (ops) |ins| {
+        \\        if (try col.dispatch(.arm, ins.op, .{ &ctx, &ins })) continue;
+        \\        if (try col.dispatch(.x86, ins.op, .{ &ctx, &ins })) return error.Bad;
+        \\        if (try col.dispatchCtx(ins.op, &ctx, &ins)) return error.Bad;
+        \\        ctx.n += 1;
+        \\    }
+        \\    return ctx.n;
+        \\}
+        \\export fn start() u8 {
+        \\    // 1*3+4=7, *5+5=40, mul is v2: 41, nop: 42
+        \\    const n = run(&.{ .{ .op = .add, .arg = 4 }, .{ .op = .sub, .arg = 5 }, .{ .op = .mul, .arg = 6 }, .{ .op = .nop, .arg = 0 } }) catch return 1;
+        \\    if (run(&.{.{ .op = .add, .arg = 99 }})) |_| return 2 else |e| if (e != error.Bad) return 3;
+        \\    return @intCast(n);
+        \\}
+        },
+        .{ .path = "col.zig", .bytes =
+        \\const meta = @import("meta.zig");
+        \\const reg = @import("reg.zig");
+        \\pub const none = reg.none;
+        \\pub const some = reg.some;
+        \\pub const Axis = enum { arm, x86 };
+        \\pub fn enabled(comptime mod: type) bool {
+        \\    const l = mod.wasm_level orelse return true;
+        \\    return @backingInt(l) <= @backingInt(meta.Level.v1);
+        \\}
+        \\pub fn dispatch(comptime axis: Axis, op: meta.Op, args: anytype) !bool {
+        \\    const ops = comptime switch (axis) {
+        \\        .arm => some,
+        \\        .x86 => none,
+        \\    };
+        \\    inline for (ops) |op_mod| {
+        \\        if (comptime !enabled(op_mod)) continue;
+        \\        if (op == op_mod.op_tag) {
+        \\            try @call(.auto, op_mod.emit, args);
+        \\            return true;
+        \\        }
+        \\    }
+        \\    return false;
+        \\}
+        \\pub fn dispatchCtx(op: meta.Op, ctx: anytype, ins: anytype) !bool {
+        \\    @setEvalBranchQuota(20_000);
+        \\    inline for (some) |op_mod| {
+        \\        if (comptime !enabled(op_mod)) continue;
+        \\        if (op == op_mod.op_tag) {
+        \\            try op_mod.emit(ctx, ins);
+        \\            return true;
+        \\        }
+        \\    }
+        \\    return false;
+        \\}
+        },
+        .{ .path = "ctx.zig", .bytes =
+        \\const meta = @import("meta.zig");
+        \\pub const Error = error{ Bad, OutOfMemory };
+        \\pub const Ins = struct { op: meta.Op, arg: u32 };
+        \\pub const Ctx = struct { n: u32 };
+        },
+        .{ .path = "reg.zig", .bytes =
+        \\const a = @import("add.zig");
+        \\const s = @import("sub.zig");
+        \\const m = @import("mul.zig");
+        \\pub const none = .{
+        \\    // empty
+        \\};
+        \\pub const some = .{ a, s, m };
+        },
+        .{ .path = "meta.zig", .bytes =
+        \\pub const Op = enum(u16) { add, sub, mul, div, nop };
+        \\pub const Level = enum { v1, v2 };
+        },
+        .{ .path = "add.zig", .bytes =
+        \\const m = @import("m_add.zig");
+        \\const c = @import("ctx.zig");
+        \\pub const op_tag = m.op_tag;
+        \\pub const wasm_level = m.wasm_level;
+        \\pub fn emit(ctx: *c.Ctx, ins: *const c.Ins) c.Error!void {
+        \\    if (ins.arg == 99) return error.Bad;
+        \\    ctx.n = ctx.n * 3 + ins.arg;
+        \\}
+        },
+        .{ .path = "sub.zig", .bytes =
+        \\const m = @import("m_sub.zig");
+        \\const c = @import("ctx.zig");
+        \\pub const op_tag = m.op_tag;
+        \\pub const wasm_level = m.wasm_level;
+        \\pub fn emit(ctx: *c.Ctx, ins: *const c.Ins) c.Error!void {
+        \\    if (ins.arg == 99) return error.Bad;
+        \\    ctx.n = ctx.n * 5 + ins.arg;
+        \\}
+        },
+        .{ .path = "mul.zig", .bytes =
+        \\const m = @import("m_mul.zig");
+        \\const c = @import("ctx.zig");
+        \\pub const op_tag = m.op_tag;
+        \\pub const wasm_level = m.wasm_level;
+        \\pub fn emit(ctx: *c.Ctx, ins: *const c.Ins) c.Error!void {
+        \\    if (ins.arg == 99) return error.Bad;
+        \\    ctx.n = ctx.n * 7 + ins.arg;
+        \\}
+        },
+        .{ .path = "m_add.zig", .bytes =
+        \\const meta = @import("meta.zig");
+        \\pub const op_tag: meta.Op = .add;
+        \\pub const wasm_level: ?meta.Level = .v1;
+        },
+        .{ .path = "m_sub.zig", .bytes =
+        \\const meta = @import("meta.zig");
+        \\pub const op_tag: meta.Op = .sub;
+        \\pub const wasm_level: ?meta.Level = .v1;
+        },
+        .{ .path = "m_mul.zig", .bytes =
+        \\const meta = @import("meta.zig");
+        \\pub const op_tag: meta.Op = .mul;
+        \\pub const wasm_level: ?meta.Level = .v2;
+        },
+    }, "start", 42);
+}
+
+test "an aliased tuple of modules follows edits to its registry" {
+    const revisions = [_]struct { [:0]const u8, u64 }{
+        .{ "const a = @import(\"a.zig\"); const b = @import(\"b.zig\"); pub const ops = .{ a, b };", 235 },
+        .{ "const a = @import(\"a.zig\"); const b = @import(\"b.zig\"); pub const ops = .{ b, a };", 253 },
+        .{ "const b = @import(\"b.zig\"); pub const ops = .{ b, b, b };", 3555 },
+        .{ "pub const ops = .{};", 0 },
+        .{ "const a = @import(\"a.zig\"); const b = @import(\"b.zig\"); const real = .{ a, b }; pub const ops = real;", 235 },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (revisions) |revision| try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const c = @import("c.zig");
+        \\export fn start() u64 {
+        \\    var n: u64 = c.ops.len;
+        \\    inline for (c.ops) |op| n = op.next(n);
+        \\    return n;
+        \\}
+        },
+        .{ .path = "c.zig", .bytes = "const reg = @import(\"reg.zig\"); pub const ops = reg.ops;" },
+        .{ .path = "reg.zig", .bytes = revision[0] },
+        .{ .path = "a.zig", .bytes = "pub fn next(n: u64) u64 { return n * 10 + 3; }" },
+        .{ .path = "b.zig", .bytes = "pub fn next(n: u64) u64 { return n * 10 + 5; }" },
+    }, "start", revision[1]);
+}
+
+test "an optional enum constant follows edits to its tag and type" {
+    const revisions = [_]struct { [:0]const u8, u64 }{
+        .{ "pub const Level = enum { a, b, c }; pub const level: ?Level = .b;", 11 },
+        .{ "pub const Level = enum { a, b, c }; pub const level: ?Level = .c;", 12 },
+        .{ "pub const Level = enum { c, a, b }; pub const level: ?Level = .c;", 10 },
+        .{ "pub const Level = enum { c, a, b }; pub const level: ?Level = null;", 99 },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (revisions) |revision| try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const m = @import("m.zig");
+        \\const alias = m.level;
+        \\export fn start() u64 {
+        \\    const level = alias orelse return 99;
+        \\    return @as(u64, @backingInt(level)) + 10;
+        \\}
+        },
+        .{ .path = "m.zig", .bytes = revision[0] },
+    }, "start", revision[1]);
+}
+
+test "a pointer field names a factory over an array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const l = @import("list.zig");
+        \\const Args = struct { a: *l.List([4]u32), b: ?*l.List([3]u8) = null, n: u32 };
+        \\noinline fn run(args: *const Args) error{Full}!u32 {
+        \\    try args.a.append(.{ 1, 2, 3, 4 });
+        \\    try args.a.append(.{ 5, 6, 7, 8 });
+        \\    if (args.b) |b| try b.append(.{ 9, 10, 11 });
+        \\    return args.a.items[1][2] + args.n; // 7
+        \\}
+        \\export fn start() u8 {
+        \\    var wide: [2][4]u32 = undefined;
+        \\    var narrow: [1][3]u8 = undefined;
+        \\    var a: l.List([4]u32) = .{ .items = wide[0..0], .cap = 2 };
+        \\    var b: l.List([3]u8) = .{ .items = narrow[0..0], .cap = 1 };
+        \\    const n = run(&.{ .a = &a, .b = &b, .n = 20 }) catch return 1; // 27
+        \\    if (run(&.{ .a = &a, .n = 0 })) |_| return 2 else |_| {}
+        \\    return @intCast(n + wide[0][3] + narrow[0][2]); // 27 + 4 + 11
+        \\}
+        },
+        .{ .path = "list.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: []T,
+        \\        cap: usize,
+        \\        pub fn addOne(list: *Self) error{Full}!*T {
+        \\            if (list.items.len == list.cap) return error.Full;
+        \\            list.items.len += 1;
+        \\            return &list.items[list.items.len - 1];
+        \\        }
+        \\        pub fn append(list: *Self, value: T) error{Full}!void {
+        \\            const slot = try list.addOne();
+        \\            slot.* = value;
+        \\        }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a namespace's array length follows edits to its members" {
+    const revisions = [_]struct { [:0]const u8, u64 }{
+        .{ "pub const N = struct { pub const tab = [_]E{ .a, .b, .c }; }; pub const E = enum { a, b, c };", 31 },
+        .{ "pub const N = struct { pub const tab = [_]E{ .c, .c }; }; pub const E = enum { a, b, c };", 22 },
+        .{ "pub const N = struct { pub const tab = [_]E{ .a, .c } ++ [_]E{ .b, .a }; }; pub const E = enum { a, b, c };", 42 },
+        .{ "pub const N = struct { pub const tab = [_]E{ .a, .b, .c }; }; pub const E = enum { b, a, c };", 30 },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (revisions) |revision| {
+        const source, const want = revision;
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes =
+            \\const m = @import("m.zig");
+            \\export fn start() u64 {
+            \\    var i: usize = 1;
+            \\    _ = &i;
+            \\    return m.N.tab.len * 10 + @backingInt(m.N.tab[i]);
+            \\}
+            },
+            .{ .path = "m.zig", .bytes = source },
+        }, "start", want);
+    }
+}
+
+test "qualified arrays, strings and joins expose their lengths" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const m = @import("more.zig");
+        \\const Own = struct {
+        \\    const tab = [_]u16{ 5, 6, 7, 8 };
+        \\};
+        \\export fn start() u8 {
+        \\    var n: usize = 0;
+        \\    n += m.N.all.len; // 5
+        \\    n += m.N.ptr.len; // 8
+        \\    n += m.N.recs.len; // 10
+        \\    n += m.N.typed.len; // 13
+        \\    n += m.N.str.len; // 18
+        \\    n += m.N.none.len;
+        \\    n += m.N.In.deep.len; // 20
+        \\    n += Own.tab.len; // 24
+        \\    var i: usize = 1;
+        \\    _ = &i;
+        \\    return @intCast(n + m.N.recs[i].x + m.N.all[i] + 13);
+        \\}
+        },
+        .{ .path = "more.zig", .bytes =
+        \\pub const R = enum { a, b, c };
+        \\pub const P = struct { x: u32, y: u8 };
+        \\pub const N = struct {
+        \\    const base = [_]u8{ 1, 2 };
+        \\    pub const all = base ++ [_]u8{ 3, 4, 5 };
+        \\    pub const ptr = &[_]u32{ 7, 8, 9 };
+        \\    pub const recs = [_]P{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 } };
+        \\    pub const typed: [3]u16 = .{ 1, 2, 3 };
+        \\    pub const str = "hello";
+        \\    pub const none = [_]u8{};
+        \\    pub const In = struct {
+        \\        pub const deep = [_]R{ .a, .c };
+        \\    };
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "a namespace picked by a constant enum exposes its arrays" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const abi = @import("abi.zig");
+        \\noinline fn at(i: usize) u32 {
+        \\    if (abi.current_cc == .win64 and i >= abi.current.args.len) return 77;
+        \\    return if (i >= abi.current.args.len) 9 else @backingInt(abi.current.args[i]);
+        \\}
+        \\export fn start() u8 {
+        \\    // 3 2 1 9
+        \\    var n: u32 = at(0) * 10 + at(1) + at(2) + at(3); // 42
+        \\    n += abi.current.shadow;
+        \\    n += @backingInt(abi.current.ret) + 1 - @backingInt(abi.first());
+        \\    return @intCast(n);
+        \\}
+        },
+        .{ .path = "abi.zig", .bytes =
+        \\const builtin = @import("builtin");
+        \\pub const R = enum(u4) { a, b, c, d };
+        \\pub const Cc = enum { sysv, win64 };
+        \\pub const sysv = struct {
+        \\    pub const args = [_]R{ .d, .c, .b };
+        \\    pub const ret: R = .c;
+        \\    pub const shadow: u32 = 0;
+        \\};
+        \\pub const win64 = struct {
+        \\    pub const args = [_]R{ .a, .b };
+        \\    pub const ret: R = .a;
+        \\    pub const shadow: u32 = 32;
+        \\};
+        \\pub const current_cc: Cc = switch (builtin.target.os.tag) {
+        \\    .windows => .win64,
+        \\    else => .sysv,
+        \\};
+        \\pub const current = switch (current_cc) {
+        \\    .sysv => sysv,
+        \\    .win64 => win64,
+        \\};
+        \\pub fn first() R {
+        \\    return current.args[0];
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a callback constant can be called, unwrapped and passed" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\const r = @import("r.zig");
+        \\const abi = @import("abi.zig");
+        \\const some: ?r.Fn = &abi.fence;
+        \\const none: ?r.Fn = null;
+        \\const plain: r.Fn = &own;
+        \\fn own(op: z.Op) r.Res {
+        \\    return .{ .scratch = if (op == .add) &.{ 1, 2 } else &.{} };
+        \\}
+        \\noinline fn call(f: r.Fn, op: z.Op) usize {
+        \\    return f(op).scratch.len;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: usize = 0;
+        \\    if (some) |f| n += f(.add).scratch.len; // 3
+        \\    if (none) |f| n += f(.add).scratch.len;
+        \\    const g = none orelse plain;
+        \\    n += g(.add).scratch.len; // 5
+        \\    n += plain(.add).scratch.len; // 7
+        \\    n += call(plain, .add) + call(some.?, .add); // 12
+        \\    return @intCast(n + 30);
+        \\}
+        },
+        .{ .path = "z.zig", .bytes =
+        \\pub const Op = enum(u16) { add, sub, call };
+        },
+        .{ .path = "r.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\pub const Res = struct { scratch: []const u16 = &.{}, operand: []const u16 = &.{} };
+        \\pub const Fn = *const fn (op: z.Op) Res;
+        },
+        .{ .path = "abi.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\const r = @import("r.zig");
+        \\const s1 = [_]u16{ 1, 2, 3 };
+        \\pub fn fence(op: z.Op) r.Res {
+        \\    return switch (op) {
+        \\        .add => .{ .scratch = &s1 },
+        \\        .sub => .{ .scratch = s1[0..1], .operand = s1[1..] },
+        \\        else => .{},
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "an optional callback constant selects its function by target" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\const r = @import("r.zig");
+        \\const builtin = @import("builtin");
+        \\const fence: ?r.Fn = switch (builtin.target.cpu.arch) {
+        \\    .aarch64 => &@import("none.zig").fence,
+        \\    .x86_64 => &@import("abi.zig").fence,
+        \\    else => null,
+        \\};
+        \\const none: ?r.Fn = null;
+        \\noinline fn run(op: z.Op, f: ?r.Fn) usize {
+        \\    const g = f orelse return 7;
+        \\    const x = g(op);
+        \\    return x.scratch.len * 10 + x.operand.len;
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(run(.sub, fence) + run(.add, none) + run(.call, fence) + run(.sub, fence) + 11);
+        \\}
+        },
+        .{ .path = "z.zig", .bytes =
+        \\pub const Op = enum(u16) { add, sub, call };
+        },
+        .{ .path = "r.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\pub const Res = struct { scratch: []const u16 = &.{}, operand: []const u16 = &.{} };
+        \\pub const Fn = *const fn (op: z.Op) Res;
+        },
+        .{ .path = "abi.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\const r = @import("r.zig");
+        \\const s1 = [_]u16{ 1, 2, 3 };
+        \\pub fn fence(op: z.Op) r.Res {
+        \\    return switch (op) {
+        \\        .add => .{ .scratch = &s1 },
+        \\        .sub => .{ .scratch = s1[0..1], .operand = s1[1..] },
+        \\        else => .{},
+        \\    };
+        \\}
+        },
+        .{ .path = "none.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\const r = @import("r.zig");
+        \\const s1 = [_]u16{ 9, 9 };
+        \\pub fn fence(op: z.Op) r.Res {
+        \\    return switch (op) {
+        \\        .add => .{ .scratch = &s1 },
+        \\        .sub => .{ .scratch = s1[0..1], .operand = s1[1..] },
+        \\        else => .{},
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "an optional callback parameter follows a file's prototype alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\const r = @import("r.zig");
+        \\const abi = @import("abi.zig");
+        \\const Fn = r.Fn;
+        \\noinline fn run(op: z.Op, f: ?Fn) usize {
+        \\    const g = f orelse return 7;
+        \\    const x = g(op);
+        \\    return x.scratch.len * 10 + x.operand.len;
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(run(.sub, &abi.fence) + run(.add, null) + run(.call, &abi.fence) + run(.sub, &abi.fence) + 11);
+        \\}
+        },
+        .{ .path = "z.zig", .bytes =
+        \\pub const Op = enum(u16) { add, sub, call };
+        },
+        .{ .path = "r.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\pub const Res = struct { scratch: []const u16 = &.{}, operand: []const u16 = &.{} };
+        \\pub const Fn = *const fn (op: z.Op) Res;
+        },
+        .{ .path = "abi.zig", .bytes =
+        \\const z = @import("z.zig");
+        \\const r = @import("r.zig");
+        \\const s1 = [_]u16{ 1, 2, 3 };
+        \\pub fn fence(op: z.Op) r.Res {
+        \\    return switch (op) {
+        \\        .add => .{ .scratch = &s1 },
+        \\        .sub => .{ .scratch = s1[0..1], .operand = s1[1..] },
+        \\        else => .{},
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "imported enum arrays follow edits to their members" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const abi = @import("abi.zig");
+        \\noinline fn at(i: usize) u32 { return @backingInt(abi.pool[i]); }
+        \\export fn start() u32 { return at(2) * 10 + @as(u32, @intCast(abi.pool.len)); }
+    ;
+    const revisions = [_]struct { [:0]const u8, u64 }{
+        .{ "pub const R = enum(u4) { a, b, c }; const x = [_]R{ .a, .b }; pub const pool = x ++ [_]R{.c};", 23 },
+        .{ "pub const R = enum(u4) { a, c, b }; const x = [_]R{ .a, .b }; pub const pool = x ++ [_]R{.c};", 13 },
+        .{ "pub const R = enum(u4) { a, c, b }; const x = [_]R{ .a, .b }; pub const pool = x ++ [_]R{ .b, .c };", 24 },
+        .{ "pub const R = enum(u4) { a, c, b }; const x = [_]R{ .a, .b, .a }; pub const pool = x ++ [_]R{.c};", 4 },
+    };
+    for (revisions) |revision| try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "abi.zig", .bytes = revision[0] },
+    }, "start", revision[1]);
+}
+
+test "joined arrays of an enum's members keep their declared type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const X = enum(u4) { a, b, c, const first: X = .b; };
+        \\const pick: X = .c;
+        \\const xs = [_]X{ .b, X.c, pick, .first };
+        \\const ys = xs ++ [_]X{ .a, .c };
+        \\const zs: [3]X = .{ .c, .a, .b };
+        \\const all = zs ++ ys ++ zs;
+        \\noinline fn at(i: usize) ?X {
+        \\    return if (i < all.len) all[i] else null;
+        \\}
+        \\fn find(want: X) usize {
+        \\    for (all, 0..) |x, i| if (x == want) return i;
+        \\    return 99;
+        \\}
+        \\fn slice(s: []const X) usize {
+        \\    var n: usize = 0;
+        \\    for (s) |x| n += @backingInt(x);
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    // all = c a b | b c c b a c | c a b
+        \\    var n: usize = all.len; // 12
+        \\    n += @backingInt(at(4).?); // 2 -> 14
+        \\    n += @intFromBool(at(12) == null); // 15
+        \\    n += find(.a) + find(.b); // 1 + 2 -> 18
+        \\    n += slice(&all) + slice(xs[1..3]); // 2+0+1+1+2+2+1+0+2+2+0+1=14, 4 -> 36
+        \\    n += slice(zs[0..]); // 39
+        \\    n += ys.len / 2; // 42
+        \\    return @intCast(n);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a switch arm reads a field from a tried call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const E = error{Bad};
+        \\const Sig = struct { params: []const u8, results: []const u8 };
+        \\const K = enum { a, b, c };
+        \\const sigs = [_]Sig{ .{ .params = "abcdefghij", .results = "" }, .{ .params = "xyz", .results = "q" } };
+        \\fn sigOf(i: u32) E!Sig {
+        \\    if (i >= sigs.len) return E.Bad;
+        \\    return sigs[i];
+        \\}
+        \\noinline fn count(k: K, i: u32) E!usize {
+        \\    const params: []const u8 = switch (k) {
+        \\        .a, .b => (try sigOf(i)).params,
+        \\        .c => &.{},
+        \\    };
+        \\    return params.len;
+        \\}
+        \\noinline fn next(k: K, i: u32) E!usize {
+        \\    const n: usize = switch (k) {
+        \\        .a => (try sigOf(i)).params.len + 1,
+        \\        else => 0,
+        \\    };
+        \\    return n;
+        \\}
+        \\noinline fn rest(k: K, i: u32) E![]const u8 {
+        \\    return switch (k) {
+        \\        .a => (try sigOf(i)).params[2..],
+        \\        else => "",
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: usize = count(.a, 0) catch return 1; // 10
+        \\    n += count(.b, 1) catch return 2; // 13
+        \\    n += count(.c, 9) catch return 3;
+        \\    n += count(.a, 9) catch 17; // 30
+        \\    n += next(.a, 1) catch return 4; // 34
+        \\    n += (rest(.a, 0) catch return 5).len; // 42
+        \\    if (next(.a, 2)) |_| return 6 else |_| {}
+        \\    return @intCast(n);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a captured catch returns through errdefer from a stored record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const E = error{ A, B };
+        \\const R = struct { bytes: []const u8, n: u32 };
+        \\var log: u32 = 0;
+        \\var undo: u32 = 0;
+        \\noinline fn note(n: usize) void {
+        \\    log += @intCast(n);
+        \\}
+        \\noinline fn one(i: u32) E!R {
+        \\    if (i == 7) return E.B;
+        \\    return .{ .bytes = "abc", .n = i };
+        \\}
+        \\noinline fn all(out: []R, base: u32) E!void {
+        \\    errdefer undo += 10;
+        \\    for (out, 0..) |*slot, i| {
+        \\        _ = slot;
+        \\        out[i] = one(base + @as(u32, @intCast(i))) catch |err| {
+        \\            note(i);
+        \\            return err;
+        \\        };
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var rs: [3]R = undefined;
+        \\    all(&rs, 1) catch return 1;
+        \\    var n: u32 = rs[0].n + rs[1].n + rs[2].n + @as(u32, @intCast(rs[2].bytes.len)); // 9
+        \\    if (all(&rs, 5)) |_| return 2 else |e| if (e == E.B) {
+        \\        n += 20;
+        \\    }
+        \\    return @intCast(n + undo + log + 1); // 9+20+10+2+1
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a label joins a null break with an optional record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const S = struct { id: u32, body: []const u8 };
+        \\const M = struct {
+        \\    items: []const S,
+        \\    fn find(m: *const M, id: u32) ?S {
+        \\        for (m.items) |s| if (s.id == id) return s;
+        \\        return null;
+        \\    }
+        \\};
+        \\fn pick(m: *const M, id: u32) u32 {
+        \\    const opt = blk: {
+        \\        const opt = m.find(id);
+        \\        if (opt) |s| {
+        \\            if (s.body.len == 1 and s.body[0] == 0) break :blk null;
+        \\        }
+        \\        break :blk opt;
+        \\    };
+        \\    if (opt == null) return 1;
+        \\    return opt.?.id + @as(u32, @intCast(opt.?.body.len));
+        \\}
+        \\export fn start() u8 {
+        \\    const items = [_]S{ .{ .id = 3, .body = "\x00" }, .{ .id = 7, .body = "abc" }, .{ .id = 25, .body = "abcde" } };
+        \\    const m: M = .{ .items = &items };
+        \\    return @intCast(pick(&m, 3) + pick(&m, 4) + pick(&m, 7) + pick(&m, 25));
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a nested null break takes its type from the label's other breaks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\// null under a nested guard joins each optional shape
+        \\fn word(id: u32, s: ?u16) ?u16 {
+        \\    const opt = blk: {
+        \\        if (s) |n| {
+        \\            if (n == id) break :blk null;
+        \\        }
+        \\        break :blk s;
+        \\    };
+        \\    return opt;
+        \\}
+        \\fn slice(id: u32, s: []const u8) usize {
+        \\    const opt = blk: {
+        \\        if (id > 2) {
+        \\            if (s.len == id) break :blk null;
+        \\        }
+        \\        break :blk s;
+        \\    };
+        \\    return if (opt) |v| v.len else 1;
+        \\}
+        \\const R = struct { a: u32, b: []const u8 };
+        \\fn rec(id: u32, r: R) u32 {
+        \\    const opt = blk: {
+        \\        if (id > 2) {
+        \\            if (r.a == id) break :blk null;
+        \\        }
+        \\        break :blk r;
+        \\    };
+        \\    return if (opt) |v| v.a + @as(u32, @intCast(v.b.len)) else 1;
+        \\}
+        \\const K = enum(u8) { a = 7, b };
+        \\fn en(id: u32, k: ?K) u32 {
+        \\    const opt = blk: {
+        \\        if (id > 2) {
+        \\            if (k == .b) break :blk null;
+        \\        }
+        \\        break :blk k;
+        \\    };
+        \\    return if (opt) |v| @backingInt(v) else 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = word(4, 4) orelse 1; // 1
+        \\    n += word(4, 5) orelse 100; // 6
+        \\    n += word(4, null) orelse 1; // 7
+        \\    n += @intCast(slice(3, "abc")); // 8
+        \\    n += @intCast(slice(2, "ab")); // 10
+        \\    n += @intCast(slice(3, "ab")); // 12
+        \\    n += rec(5, .{ .a = 5, .b = "x" }); // 13
+        \\    n += rec(5, .{ .a = 9, .b = "xyz" }); // 25
+        \\    n += en(5, .b) + en(5, .a) + en(1, .b) + en(5, null); // 1+7+8+1 = 42
+        \\    return @intCast(n);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a label joins null with a union on either side" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const U = union(enum) { a: u32, b: u8, c };
+        \\fn early(id: u32, u: U) u32 {
+        \\    const opt = blk: {
+        \\        if (id > 2) {
+        \\            if (id == 4) break :blk null;
+        \\        }
+        \\        break :blk u;
+        \\    };
+        \\    if (opt) |v| return num(v);
+        \\    return 5;
+        \\}
+        \\fn late(id: u32, u: U) u32 {
+        \\    const opt = blk: {
+        \\        if (id > 2) {
+        \\            if (id == 4) break :blk u;
+        \\        }
+        \\        break :blk null;
+        \\    };
+        \\    if (opt) |v| return num(v);
+        \\    return 5;
+        \\}
+        \\fn num(u: U) u32 {
+        \\    return switch (u) {
+        \\        .a => |n| n,
+        \\        .b => |n| n,
+        \\        .c => 9,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (early(4, .{ .b = 11 }) != 5 or late(4, .{ .b = 11 }) != 11) return 1;
+        \\    return @intCast(early(3, .{ .b = 11 }) + early(1, .{ .a = 17 }) + late(3, .{ .b = 11 }) + late(4, .c));
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "an expanded call's arm breaks to its label and then returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const t = @import("t.zig");
+        \\const E = error{Bad};
+        \\fn pick(imps: ?t.L, defs: []const t.Val, i: u32, n: u32) E!u32 {
+        \\    const r: u32 = blk: {
+        \\        if (i < n) {
+        \\            const l = imps orelse return E.Bad;
+        \\            const imp = l.items[1];
+        \\            if (imp.id == i) break :blk num(imp.payload.table.elem);
+        \\            return E.Bad;
+        \\        } else {
+        \\            const di = i - n;
+        \\            break :blk num(defs[di]);
+        \\        }
+        \\    };
+        \\    return r;
+        \\}
+        \\fn num(v: t.Val) u32 {
+        \\    return switch (v) {
+        \\        .i32 => 1,
+        \\        .ref => |r| r.n + @intFromBool(r.nullable),
+        \\        else => 90,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const imps = [_]t.Imp{ .{ .id = 5, .payload = .none }, .{ .id = 1, .payload = .{ .table = .{ .elem = .{ .ref = .{ .nullable = true, .n = 20 } }, .min = 1 } } } };
+        \\    const defs = [_]t.Val{ .i32, .{ .ref = .{ .nullable = false, .n = 18 } } };
+        \\    const l: t.L = .{ .items = &imps };
+        \\    const a = pick(l, &defs, 1, 2) catch return 1;
+        \\    const b = pick(l, &defs, 3, 2) catch return 2;
+        \\    const c = pick(null, &defs, 2, 2) catch return 3;
+        \\    if (pick(l, &defs, 0, 2)) |_| return 4 else |_| {}
+        \\    return @intCast(a + b + c + 2);
+        \\}
+        },
+        .{ .path = "t.zig", .bytes =
+        \\pub const Ref = struct { nullable: bool, n: u32 };
+        \\pub const Val = union(enum) { i32, i64, ref: Ref };
+        \\pub const Table = struct { elem: Val, min: u32 };
+        \\pub const Imp = struct { id: u32, payload: union(enum) { none, table: Table } };
+        \\pub const L = struct { items: []const Imp };
+        },
+    }, "start", 42);
+}
+
+test "a label joins union breaks with returns from the same arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const t = @import("t.zig");
+        \\const E = error{Bad};
+        \\fn pick(imps: ?t.L, defs: []const t.Val, i: u32, n: u32) E!t.Val {
+        \\    const r: t.Val = blk: {
+        \\        if (i < n) {
+        \\            const l = imps orelse return E.Bad;
+        \\            for (l.items) |imp| {
+        \\                if (imp.id == i) break :blk imp.payload.table.elem;
+        \\            }
+        \\            return E.Bad;
+        \\        } else {
+        \\            const di = i - n;
+        \\            break :blk defs[di];
+        \\        }
+        \\    };
+        \\    return r;
+        \\}
+        \\fn num(v: t.Val) u32 {
+        \\    return switch (v) {
+        \\        .i32 => 1,
+        \\        .ref => |r| r.n + @intFromBool(r.nullable),
+        \\        else => 90,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const imps = [_]t.Imp{ .{ .id = 5, .payload = .none }, .{ .id = 1, .payload = .{ .table = .{ .elem = .{ .ref = .{ .nullable = true, .n = 20 } }, .min = 1 } } } };
+        \\    const defs = [_]t.Val{ .i32, .{ .ref = .{ .nullable = false, .n = 18 } } };
+        \\    const l: t.L = .{ .items = &imps };
+        \\    const a = pick(l, &defs, 1, 2) catch return 1;
+        \\    const b = pick(l, &defs, 3, 2) catch return 2;
+        \\    const c = pick(null, &defs, 2, 2) catch return 3;
+        \\    if (pick(l, &defs, 0, 2)) |_| return 4 else |_| {}
+        \\    return @intCast(num(a) + num(b) + num(c) + 2);
+        \\}
+        },
+        .{ .path = "t.zig", .bytes =
+        \\pub const Ref = struct { nullable: bool, n: u32 };
+        \\pub const Val = union(enum) { i32, i64, ref: Ref };
+        \\pub const Table = struct { elem: Val, min: u32 };
+        \\pub const Imp = struct { id: u32, payload: union(enum) { none, table: Table } };
+        \\pub const L = struct { items: []const Imp };
+        },
+    }, "start", 42);
+}
+
+test "labels keep values from loops that otherwise return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const E = error{ Missing, Bad };
+        \\fn arm(xs: []const u32, t: u32, n: u32) E!u32 {
+        \\    const r: u32 = blk: {
+        \\        if (t < n) {
+        \\            for (xs) |x| if (x > t) break :blk x;
+        \\            return E.Bad;
+        \\        } else {
+        \\            break :blk xs[t - n];
+        \\        }
+        \\    };
+        \\    return r + 1;
+        \\}
+        \\fn tail(xs: []const u32, t: u32) E!u32 {
+        \\    const r: u32 = blk: {
+        \\        if (t > 90) break :blk t;
+        \\        for (xs) |x| {
+        \\            if (x == t) break :blk x * 2;
+        \\        }
+        \\        return E.Missing;
+        \\    };
+        \\    return r + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    const xs = [_]u32{ 5, 11 };
+        \\    const a = arm(&xs, 6, 9) catch return 1;
+        \\    const b = arm(&xs, 9, 9) catch return 2;
+        \\    if (arm(&xs, 12, 20)) |_| return 3 else |e| if (e != E.Bad) return 4;
+        \\    const c = tail(&xs, 11) catch return 5;
+        \\    if (tail(&xs, 4)) |_| return 6 else |e| if (e != E.Missing) return 7;
+        \\    return @intCast(a + b + c + 1);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "optional loops leave labels with values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn pick(n: ?[]const u8, m: u8, hits: *u8) u8 {
+        \\    const r = blk: {
+        \\        if (n) |s| {
+        \\            for (s) |c| {
+        \\                if (c == 7) break :blk c * 2;
+        \\                hits.* += 1;
+        \\            }
+        \\            hits.* += 5;
+        \\        }
+        \\        break :blk m;
+        \\    };
+        \\    return r + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var h: u8 = 0;
+        \\    const a = pick(&.{ 1, 7, 7 }, 3, &h);
+        \\    const b = pick(&.{4}, 9, &h);
+        \\    const c = pick(null, 1, &h);
+        \\    if (h != 7) return h;
+        \\    return a + b + c + 15;
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "union stores switch on unwrapped optional tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const t = @import("t.zig");
+        \\fn kind(v: t.Val) ?t.Kind {
+        \\    return switch (v) { .i32 => .i32, .i64 => .i64, else => null };
+        \\}
+        \\fn put(res: *t.Res, v: t.Val, r: []const u64, i: usize) t.Error!void {
+        \\    const n = r[i]; res.* = switch (kind(v) orelse return t.Error.Bad) { .i32 => .{ .i32 = @truncate(n) }, .i64 => .{ .i64 = n }, .f32 => .{ .f32 = @truncate(n) } };
+        \\}
+        \\export fn start() u8 {
+        \\    var o: [2]t.Res = undefined;
+        \\    const r = [_]u64{ (1 << 32) + 11, 31 };
+        \\    put(&o[0], .i32, &r, 0) catch return 1;
+        \\    put(&o[1], .i64, &r, 1) catch return 2;
+        \\    return @intCast(o[0].i32 + o[1].i64);
+        \\}
+        },
+        .{ .path = "t.zig", .bytes =
+        \\pub const Kind = enum { i32, i64, f32 };
+        \\pub const Res = union(enum) { i32: u32, i64: u64, f32: u32 };
+        \\pub const Val = union(enum) { i32, i64, f32, v128, ref: u32 };
+        \\pub const Error = error{Bad};
+        },
+    }, "start", 42);
+}
+
+test "generic methods return imported function pointer types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const m = @import("m.zig");
+        \\const Fn = m.Fn;
+        \\const l = @import("l.zig");
+        \\fn add(rt: *m.Rt, results: [*]u64, args: [*]const u64) callconv(.c) u32 {
+        \\    results[0] = args[0] + args[1] + rt.k;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const mod: l.Module = .{ .base = @ptrFromInt(@intFromPtr(&add)), .offs = &.{0} };
+        \\    const f = mod.entry(0, Fn);
+        \\    var rt: m.Rt = .{ .k = 2 };
+        \\    var args = [_]u64{ 17, 23 };
+        \\    var res = [_]u64{0};
+        \\    m.call(&rt, f, &args, &res) catch return 1;
+        \\    return @intCast(res[0]);
+        \\}
+        },
+        .{ .path = "m.zig", .bytes =
+        \\pub const Rt = extern struct { k: u32, trap: u32 = 0 };
+        \\pub const Err = u32;
+        \\pub const Fn = *const fn (
+        \\    rt: *Rt,
+        \\    results: [*]u64,
+        \\    args: [*]const u64,
+        \\) callconv(.c) Err;
+        \\pub const Small = *const fn (u32) callconv(.c) u32;
+        \\pub fn call(rt: *Rt, f: Fn, args: [*]const u64, results: [*]u64) error{Trap}!void {
+        \\    const code = @call(.never_inline, tramp, .{ f, rt, results, args });
+        \\    if (code != 0 or rt.trap != 0) return error.Trap;
+        \\}
+        \\fn tramp(f: Fn, rt: *Rt, results: [*]u64, args: [*]const u64) Err {
+        \\    return f(rt, results, args);
+        \\}
+        },
+        .{ .path = "l.zig", .bytes =
+        \\pub const Module = struct {
+        \\    base: [*]const u8,
+        \\    offs: ?[]const u32,
+        \\    pub fn entry(self: Module, idx: u32, comptime F: type) F {
+        \\        const offs = self.offs orelse @panic("none");
+        \\        if (idx >= offs.len) @panic("range");
+        \\        return @ptrCast(@alignCast(self.base + offs[idx]));
+        \\    }
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "record copies retain undefined external record pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const abi = @import("abi.zig");
+        \\const Owned = struct {
+        \\    rt: abi.Rt,
+        \\    xs: []usize,
+        \\    fn deinit(self: *Owned) void {
+        \\        self.xs.len = 0;
+        \\    }
+        \\};
+        \\var bytes = [_]u8{ 3, 4 };
+        \\var words = [_]usize{ 5, 6 };
+        \\fn setup(n: u32) error{Bad}!Owned {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ .rt = .{ .base = &bytes, .k = n }, .xs = &words };
+        \\}
+        \\fn run(n: u32) error{Bad}!u32 {
+        \\    var o = try setup(n);
+        \\    defer o.deinit();
+        \\    o.rt.k += 1;
+        \\
+        \\    return o.rt.k + o.rt.base[1] + @as(u32, @intCast(o.xs[1]));
+        \\}
+        \\export fn start() u8 {
+        \\    return @intCast(run(31) catch 1);
+        \\}
+        },
+        .{ .path = "abi.zig", .bytes =
+        \\pub const Entry = extern struct { pc: u32, h: u32 };
+        \\pub const Seg = extern struct { p: [*]const u8, n: u32 };
+        \\
+        \\pub const Rt = extern struct {
+        \\    base: [*]u8,
+        \\    s: [*]const Seg = undefined,
+        \\    k: u32 = 0,
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "external views stride over nested borrowed records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Buf = struct { p: []const u8, opt: ?*const u32 = null, n: u32 };
+        \\const Lst = struct { items: [][]const u8, cap: usize };
+        \\const T = struct { a: Buf, b: Lst, k: u32 };
+        \\var store: [512]u8 align(16) = undefined;
+        \\fn mk(comptime E: type, n: usize) []E {
+        \\    const p: [*]align(@alignOf(E)) E = @ptrCast(@alignCast(raw()));
+        \\    return p[0..n];
+        \\}
+        \\fn raw() [*]u8 {
+        \\    return &store;
+        \\}
+        \\export fn start() u8 {
+        \\    var names = [_][]const u8{ "ab", "cde" };
+        \\    const v: u32 = 9;
+        \\    const s = mk(T, 2);
+        \\    for (s, 0..) |*x, i| x.* = .{ .a = .{ .p = "xyz", .opt = &v, .n = @intCast(i) }, .b = .{ .items = names[i..], .cap = 4 }, .k = 7 };
+        \\    const r = s[1];
+        \\    return @intCast(r.a.p.len + r.a.opt.?.* + r.a.n + r.b.items[0].len + r.b.items.len + s[0].b.items.len + s[0].k + r.k + r.b.cap + 5);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "external allocations hold mutable record slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Fix = struct { at: u32, len: u16 };
+        \\var store: [64]u8 align(8) = undefined;
+        \\fn mk(comptime T: type, n: usize) []T {
+        \\    const p: [*]align(@alignOf(T)) T = @ptrCast(@alignCast(raw()));
+        \\    return p[0..n];
+        \\}
+        \\fn raw() [*]u8 {
+        \\    return &store;
+        \\}
+        \\fn size(memory: anytype) usize {
+        \\    const Child = @typeInfo(@TypeOf(memory)).pointer.child;
+        \\    const bytes: []u8 = @ptrCast(memory);
+        \\    return bytes.len / memory.len + @sizeOf(Child);
+        \\}
+        \\export fn start() u8 {
+        \\    var st = [_]Fix{ .{ .at = 1, .len = 2 }, .{ .at = 2, .len = 3 } };
+        \\    const fx = mk([]Fix, 2);
+        \\    fx[0] = st[0..1];
+        \\    fx[1] = st[0..];
+        \\    fx[1][0].at += 1;
+        \\    return @intCast(fx[0][0].at + fx[1][1].len + fx[1].len + fx[0].len * 3 + size(fx));
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "slice fields use computed element aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const r = @import("r.zig");
+        \\fn Child(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) {
+        \\        .pointer => |p| p.child,
+        \\        else => @compileError("pointer"),
+        \\    };
+        \\}
+        \\const F = Child(@FieldType(r.Body, "fixups"));
+        \\const L = struct { n: u32, x: []F };
+        \\export fn start() u8 {
+        \\    var st = [_]r.Fix{ .{ .at = 20 }, .{ .at = 21 } };
+        \\    const l: L = .{ .n = 1, .x = &st };
+        \\    return @intCast(l.x[0].at + l.x[1].at + l.n);
+        \\}
+        },
+        .{ .path = "r.zig", .bytes =
+        \\pub const Fix = struct { at: u32 };
+        \\pub const Meta = struct { off: u32, size: u32 };
+        \\pub const Body = struct { bytes: []const u8, fixups: []const Fix, frame: u32 = 0, stub: u32 = 0 };
+        \\pub fn parse(b: []const u8) error{Bad}!Body2 {
+        \\    if (b.len < 4) return error.Bad;
+        \\    return .{ .frame = @as(u32, b[0]) - '0' + 2, .n = 1 };
+        \\}
+        \\pub const Body2 = struct { frame: u32, n: u32 };
+        },
+    }, "start", 42);
+}
+
+test "slice fields of every element kind initialize a heap element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const K = enum(u8) { a = 3, b = 5 };
+        \\const P = struct { x: u16, s: []const u8 };
+        \\const B = struct { bytes: []const u8, ks: []const K, ps: []P, ss: []const []const u8, n: u32 = 0 };
+        \\fn L(comptime T: type) type {
+        \\    return struct { items: []const T, own: []T, n: u32 = 0 };
+        \\}
+        \\noinline fn fill(o: []B, ks: []const K, ps: []P, ss: []const []const u8) void {
+        \\    for (o, 0..) |_, i| o[i] = .{ .bytes = ss[i], .ks = ks[i..], .ps = ps[0..i], .ss = ss[i..] };
+        \\}
+        \\noinline fn list(o: []L(P), ps: []P) void {
+        \\    for (o, 0..) |_, i| o[i] = .{ .items = ps[i..], .own = ps[0..i] };
+        \\}
+        \\export fn start() u8 {
+        \\    var ps = [_]P{.{ .x = 4, .s = "abc" }};
+        \\    var o: [2]B = undefined;
+        \\    fill(&o, &.{ .a, .b }, &ps, &.{ "x", "yz" });
+        \\    o[1].ps[0].x += 1;
+        \\    var l: [2]L(P) = undefined;
+        \\    list(&l, &ps);
+        \\    l[1].own[0].x += 1; // 6
+        \\    var t: usize = l[1].own.len; // 1
+        \\    for (o) |b| {
+        \\        t += b.bytes.len + b.ss.len + b.n; // 3 + 3
+        \\        for (b.ks) |k| t += @backingInt(k); // 13
+        \\        for (b.ps) |x| t += x.x; // 6
+        \\    }
+        \\    for (l) |b| for (b.items) |x| {
+        \\        t += x.x + x.s.len; // 9
+        \\    };
+        \\    return @intCast(t + 7);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a generic function returns a slice of qualified records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const r = @import("r.zig");
+        \\const E = error{Bad};
+        \\fn get(m: anytype, xs: []const r.X, n: u32) E![]const r.X {
+        \\    const k = m.find(3) orelse return &.{};
+        \\    if (k > 5) return E.Bad;
+        \\    return xs[0..n];
+        \\}
+        \\fn plain(m: anytype, xs: []const r.X) []const r.X {
+        \\    return xs[0..m.n];
+        \\}
+        \\fn mut(m: anytype, xs: []r.X) []r.X {
+        \\    return xs[0..m.n];
+        \\}
+        \\export fn start() u8 {
+        \\    var xs = [_]r.X{ .{ .idx = 20, .name = "ab" }, .{ .idx = 18, .name = "xy" } };
+        \\    const m: r.M = .{ .n = 4 };
+        \\    const z: r.M = .{ .n = 1 };
+        \\    const w: r.M = .{ .n = 6 };
+        \\    if (get(&w, &xs, 1)) |_| return 1 else |_| {}
+        \\    if ((get(&z, &xs, 1) catch return 2).len != 0) return 3;
+        \\    mut(&z, &xs)[0].idx += 1;
+        \\    if (plain(&z, &xs)[0].idx != 21) return 4;
+        \\    var t: u32 = 0;
+        \\    for (get(&m, &xs, 2) catch return 5) |x| t += x.idx + @as(u32, @intCast(x.name.len));
+        \\    return @intCast(t - 1);
+        \\}
+        },
+        .{ .path = "r.zig", .bytes =
+        \\pub const X = struct { idx: u32, name: []const u8 };
+        \\pub const U = union(enum) { a: u32, b };
+        \\pub const M = struct {
+        \\    n: u32,
+        \\    pub fn find(m: *const M, k: u32) ?u32 {
+        \\        return if (m.n > k) m.n else null;
+        \\    }
+        \\};
+        \\pub var xs = [_]X{ .{ .idx = 20, .name = "ab" }, .{ .idx = 18, .name = "xy" } };
+        },
+    }, "start", 42);
+}
+
+test "a labeled block returns a named error past its errdefer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const E = error{Bad};
+        \\var n: u32 = 0;
+        \\fn put() void {
+        \\    n += 1;
+        \\}
+        \\fn f(b: []u32, ids: []const u32) E![]const u32 {
+        \\    const c: []const u32 = blk: {
+        \\        if (ids.len == 0) break :blk &.{};
+        \\        errdefer put();
+        \\        for (ids, 0..) |id, i| {
+        \\            if (id >= 30) return E.Bad;
+        \\            b[i] = id;
+        \\        }
+        \\        break :blk b[0..ids.len];
+        \\    };
+        \\    return c;
+        \\}
+        \\export fn start() u8 {
+        \\    var b: [4]u32 = undefined;
+        \\    if (f(&b, &.{31})) |_| return 1 else |_| {}
+        \\    if ((f(&b, &.{}) catch return 2).len != 0) return 3;
+        \\    const c = f(&b, &.{ 20, 21 }) catch return 4;
+        \\    return @intCast(c[0] + c[1] + n);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a labeled block runs its cleanups after an early break" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\var log: [8]u8 = @splat(0);
+        \\var n: usize = 0;
+        \\fn put(c: u8) void {
+        \\    log[n] = c;
+        \\    n += 1;
+        \\}
+        \\fn f(ids: []const u32) error{Bad}!u32 {
+        \\    const c: u32 = blk: {
+        \\        if (ids.len == 0) break :blk 5;
+        \\        var k: u32 = 0;
+        \\        defer {
+        \\            put('d');
+        \\            k = 100;
+        \\        }
+        \\        errdefer put('e');
+        \\        for (ids) |id| {
+        \\            if (id >= 30) return error.Bad;
+        \\            k += id;
+        \\        }
+        \\        break :blk k;
+        \\    };
+        \\    put('x');
+        \\    return c;
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(&.{31})) |_| return 1 else |_| {}
+        \\    if (n != 2 or log[0] != 'e' or log[1] != 'd') return 2;
+        \\    n = 0;
+        \\    if ((f(&.{}) catch return 3) != 5) return 4;
+        \\    if (n != 1 or log[0] != 'x') return 5;
+        \\    n = 0;
+        \\    const r = f(&.{ 20, 22 }) catch return 6;
+        \\    if (n != 2 or log[0] != 'd' or log[1] != 'x') return 7;
+        \\    return @intCast(r);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a declaration literal argument names a union constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const V = union(enum) {
+        \\    n: u8,
+        \\    s: []const u8,
+        \\    e,
+        \\    pub const ten: V = .{ .n = 10 };
+        \\    pub const hi: V = .{ .s = "hi" };
+        \\    pub const none: V = .e;
+        \\    fn get(v: V) u8 {
+        \\        return switch (v) {
+        \\            .n => |n| n,
+        \\            .s => |s| @intCast(s.len),
+        \\            .e => 30,
+        \\        };
+        \\    }
+        \\};
+        \\fn two(a: V, b: V) u8 {
+        \\    return a.get() + b.get();
+        \\}
+        \\fn same(v: V) V {
+        \\    return v;
+        \\}
+        \\export fn start() u8 {
+        \\    if (same(.ten).get() != 10) return 1;
+        \\    return two(.ten, .hi) + V.get(.none);
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a declared union constant is a record field default" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -13908,4 +15253,78 @@ test "an optional callback parameter with a record argument initializes a matchi
         \\    return b.drop.?(.{ .bias = 30 }, b.id);
         \\}
     , "start", 42);
+}
+
+test "labeled breaks at any depth supply one optional slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = union(enum) { num: u32, ident: []const u8, other };
+        \\const Node = struct { kind: Kind };
+        \\const Entry = struct { doc: ?[]const u8 };
+        \\const Checker = struct {
+        \\    entry: Entry,
+        \\    fn lookup(c: *const Checker, name: []const u8) ?Entry {
+        \\        return if (name.len == 3) c.entry else null;
+        \\    }
+        \\    fn docOf(c: *const Checker, given: ?[]const u8, value: ?*const Node) usize {
+        \\        const doc: ?[]const u8 = given orelse blk: {
+        \\            if (value) |v| {
+        \\                if (v.kind == .ident) {
+        \\                    if (c.lookup(v.kind.ident)) |src| break :blk src.doc;
+        \\                } else if (v.kind == .num) {
+        \\                    const n = v.kind.num;
+        \\                    if (n > 5) break :blk "number";
+        \\                    break :blk "no";
+        \\                }
+        \\            }
+        \\            break :blk null;
+        \\        };
+        \\        return if (doc) |d| d.len else 1;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const c: Checker = .{ .entry = .{ .doc = "docs1" } };
+        \\    const abc: Node = .{ .kind = .{ .ident = "abc" } };
+        \\    const ab: Node = .{ .kind = .{ .ident = "ab" } };
+        \\    const seven: Node = .{ .kind = .{ .num = 7 } };
+        \\    const two: Node = .{ .kind = .{ .num = 2 } };
+        \\    const other: Node = .{ .kind = .other };
+        \\    var n = c.docOf("0123456789012345678901234", null) + c.docOf(null, null);
+        \\    n += c.docOf(null, &abc) + c.docOf(null, &ab) + c.docOf(null, &seven) + c.docOf(null, &two) + c.docOf(null, &other);
+        \\    return @intCast(n + 2);
+        \\}
+    , "start", 43);
+    try tests.checkSource(&s,
+        \\fn mut(buf: []u8, n: usize) ?[]u8 {
+        \\    var used: usize = 0;
+        \\    const r: ?[]u8 = blk: {
+        \\        if (n > 2) { used += 1; if (n > 4) { used += 2; break :blk buf[1..n]; } } else if (n == 1) break :blk null;
+        \\        used += 4;
+        \\        break :blk buf;
+        \\    };
+        \\    if (r) |x| x[0] = @intCast(used);
+        \\    return r;
+        \\}
+        \\export fn start() u8 {
+        \\ var h: usize = 0;
+        \\ var buf: [6]u8 = @splat(9);
+        \\    for (0..7) |n| { const r = mut(&buf, n); h = h *% 5 +% (if (r) |x| x.len * 10 + x[0] else 3); }
+        \\    return @intCast(h % 251);
+        \\}
+    , "start", 173);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn run(a: u32, _: []const u32) ?[]const u8 {
+        \\    const r: ?[]u8 = blk: {
+        \\        if (a > 1) {
+        \\            if (a > 2) break :blk "ab";
+        \\        } else if (a == 1) {
+        \\            if (a > 0) break :blk "z";
+        \\        }
+        \\        break :blk null;
+        \\    };
+        \\    return r;
+        \\}
+        \\export fn start() u8 { return if (run(3, &.{})) |s| @intCast(s.len) else 1; }
+    , "start"));
 }

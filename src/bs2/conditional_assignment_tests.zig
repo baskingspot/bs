@@ -5139,3 +5139,147 @@ test "a nested while assigns its break value to the outer loop cursor" {
         \\export fn start() u8 { return walk(&.{ 2, 4, 1, 0, 0 }); }
     , "start", 4);
 }
+
+test "a value switch in a loop condition joins guards, catches and a search" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const Node = struct { kind: union(enum) { ident, num: u32, paren: ?*const Node, typed: u32 } };
+        \\const Matcher = union(enum) { wildcard, expr: *const Node };
+        \\fn unwrap(n: *const Node) ?*const Node {
+        \\    var cur = n;
+        \\    while (cur.kind == .paren) {
+        \\        if (cur.kind.paren) |inner| cur = inner else return null;
+        \\    }
+        \\    return cur;
+        \\}
+        \\fn evalType(n: u32) !u32 {
+        \\    if (n > 50) return error.Unknown;
+        \\    return n * 2;
+        \\}
+        \\fn lit(n: *const Node) ?u32 {
+        \\    return if (n.kind == .num) n.kind.num else null;
+        \\}
+        \\fn covers(n: u32, all: []const u32) bool {
+        \\    for (all) |c| if (c == n) return true;
+        \\    return false;
+        \\}
+        \\fn subsumes(a: *const Node, b: *const Node) bool {
+        \\    const x = lit(a) orelse return false;
+        \\    const y = lit(b) orelse return false;
+        \\    return x == y;
+        \\}
+        \\fn dead(ms: []const Matcher, prior: []const Matcher, covered: []const u32) bool {
+        \\    var all = ms.len > 0;
+        \\    for (ms) |m| {
+        \\        if (!switch (m) {
+        \\            .wildcard => covers(0, covered),
+        \\            .expr => |e| sub: {
+        \\                const eu = unwrap(e) orelse break :sub false;
+        \\                if (eu.kind == .ident)
+        \\                    break :sub covers(1, covered);
+        \\                for (prior) |p| {
+        \\                    const hit = switch (p) {
+        \\                        .wildcard => true,
+        \\                        .expr => |pe| subsumes(pe, e),
+        \\                    };
+        \\                    if (hit) break :sub true;
+        \\                }
+        \\                if (eu.kind == .typed) {
+        \\                    const t = evalType(eu.kind.typed) catch break :sub false;
+        \\                    break :sub covers(t, covered);
+        \\                }
+        \\                if (lit(e)) |n| break :sub covers(n, covered);
+        \\                break :sub false;
+        \\            },
+        \\        }) {
+        \\            all = false;
+        \\            break;
+        \\        }
+        \\    }
+        \\    return all;
+        \\}
+        \\export fn start() u8 {
+        \\    const ident: Node = .{ .kind = .ident };
+        \\    const five: Node = .{ .kind = .{ .num = 5 } };
+        \\    const six: Node = .{ .kind = .{ .num = 6 } };
+        \\    const typed: Node = .{ .kind = .{ .typed = 4 } };
+        \\    const wrong: Node = .{ .kind = .{ .typed = 60 } };
+        \\    const once: Node = .{ .kind = .{ .paren = &five } };
+        \\    const twice: Node = .{ .kind = .{ .paren = null } };
+        \\    const covered: []const u32 = &.{ 1, 5, 8 };
+        \\    var sum: u8 = 0;
+        \\    if (dead(&.{.{ .expr = &ident }}, &.{}, covered)) sum += 1;
+        \\    if (dead(&.{ .{ .expr = &five }, .{ .expr = &ident } }, &.{}, covered)) sum += 2;
+        \\    if (dead(&.{.{ .expr = &six }}, &.{}, covered)) sum += 100;
+        \\    if (dead(&.{.{ .expr = &six }}, &.{ .{ .expr = &five }, .{ .expr = &six } }, covered)) sum += 4;
+        \\    if (dead(&.{.{ .expr = &typed }}, &.{}, covered)) sum += 8;
+        \\    if (dead(&.{.{ .expr = &wrong }}, &.{}, covered)) sum += 100;
+        \\    if (dead(&.{.{ .expr = &twice }}, &.{}, covered)) sum += 100;
+        \\    if (dead(&.{.{ .expr = &once }}, &.{.wildcard}, covered)) sum += 16;
+        \\    if (!dead(&.{.wildcard}, &.{}, covered) and !dead(&.{}, &.{}, covered)) sum += 12;
+        \\    return sum;
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 43 });
+}
+
+test "an else-if chain initializes a record only in its live arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    {
+        const image = try s.compile(
+            \\const Info = struct { tag: union(enum) { any, num: u32, string }, doc: ?[]const u8 = null };
+            \\fn pick(n: u32, x: Info) Info {
+            \\    const t: Info = if (n > 5) .{ .tag = .{ .num = n } } else if (x.tag == .string) .{ .tag = .string, .doc = "abc" } else .{ .tag = .any };
+            \\    return t;
+            \\}
+            \\fn deep(n: u32) Info {
+            \\    var t: Info = if (n == 0) .{ .tag = .any } else if (n == 1) .{ .tag = .string } else if (n == 2) .{ .tag = .{ .num = 7 } } else .{ .tag = .{ .num = 9 }, .doc = "z" };
+            \\    if (t.tag == .any) t.doc = "xy";
+            \\    return t;
+            \\}
+            \\fn known(comptime k: u32, n: u32) !Info {
+            \\    if (n > 90) return error.Big;
+            \\    const t: Info = if (n > 5) .{ .tag = .string } else if (k == 1) .{ .tag = .{ .num = n } } else if (n == 2) return error.Two else .{ .tag = .any };
+            \\    return t;
+            \\}
+            \\export fn start() u8 {
+            \\    const a = pick(20, .{ .tag = .any });
+            \\    const b = pick(1, .{ .tag = .string });
+            \\    const c = pick(2, .{ .tag = .any });
+            \\    if (a.tag != .num or b.tag != .string or c.tag != .any or a.doc != null or c.doc != null) return 1;
+            \\    if ((known(1, 3) catch return 2).tag.num != 3 or (known(0, 3) catch return 3).tag != .any or (known(0, 9) catch return 3).tag != .string) return 4;
+            \\    if (known(0, 2)) |_| return 5 else |e| if (e != error.Two) return 6;
+            \\    var sum: usize = a.tag.num + b.doc.?.len;
+            \\    for (0..5) |i| {
+            \\        const t = deep(@intCast(i));
+            \\        switch (t.tag) { .any => sum += 1, .num => |n| sum += n, .string => sum -= 9 }
+            \\        if (t.doc) |d| sum += d.len;
+            \\    }
+            \\    return @intCast(sum - 1);
+            \\}
+        , "start");
+        defer testing.allocator.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = 43 });
+    }
+    {
+        const image = try s.compile(
+            \\const Pos = struct { a: u32, b: ?[]const u8 = null };
+            \\var n: u32 = 0;
+            \\fn t(v: bool) bool { n += 1; return v; }
+            \\fn mk(k: u32) !Pos {
+            \\    const p: Pos = if (t(k == 0)) .{ .a = 1 } else if (t(k == 1)) .{ .a = 2, .b = "x" } else if (t(k == 2)) return error.Two else .{ .a = k, .b = "long" };
+            \\    return .{ .a = p.a * 10 + n, .b = p.b };
+            \\}
+            \\export fn start() u8 {
+            \\    var h: u32 = 0;
+            \\    for (0..5) |k| { if (mk(@intCast(k))) |p| { h = h *% 13 +% p.a +% @as(u32, if (p.b) |b| @intCast(b.len) else 77); } else |_| h = h *% 13 +% n; }
+            \\    return @intCast(h % 251);
+            \\}
+        , "start");
+        defer testing.allocator.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = 246 });
+    }
+}

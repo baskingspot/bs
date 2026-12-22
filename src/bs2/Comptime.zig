@@ -174,9 +174,11 @@ queries: std.ArrayList(Files.Decl),
 // Publish selected definitions only after the entire file check succeeds.
 templates: std.ArrayList([]const u8),
 function_exports: ?std.ArrayList(struct { name: []const u8, target: []const u8, weak: bool }) = null,
-checked_namespaces: std.array_hash_map.String(void),
-// Checks not repeated since the last receiver table started evaluating.
-skipped_checks: std.array_hash_map.String(void) = .empty,
+// True once every block has succeeded without reaching a running check again.
+checked_namespaces: std.array_hash_map.String(bool),
+// When each check was last not repeated. A probe does not roll this back.
+skipped_checks: std.array_hash_map.String(usize) = .empty,
+skip_clock: usize = 0,
 namespace_errors: ?*NamespaceErrors = null,
 // Comptime wrappers and the enclosing lowering compare enum types by pointer.
 reified_enums: Enum.Reification.Map,
@@ -188,6 +190,9 @@ metadata_rows: std.ArrayList(Metadata) = .empty,
 // Local hits already have their rows. Discovery hits must restore them.
 receiver_tables: Sema.ReceiverTables = .empty,
 receiver_contextual: bool = false,
+// The current evaluation reached a check that its caller is still running, or
+// took a budget that depends on the active receivers.
+caller_bound: bool = false,
 probing: bool = false,
 active_layouts: std.ArrayList([]const u8),
 overflow_sites: std.ArrayList(Sema.OverflowSite),
@@ -196,10 +201,6 @@ frame_errors: std.StringHashMapUnmanaged(Files.FrameErrors),
 frame_parent: ?*Comptime = null,
 frame_root: ?*const Sema,
 frame_helpers: std.array_hash_map.String(Files.Decl) = .empty,
-// Queued to find a way back to the root. Their names stay out of its set.
-frame_captures: std.array_hash_map.String(Files.Decl) = .empty,
-frame_recursive: bool,
-frame_dynamic: bool,
 retry: ?*Sema.Initializers = null,
 memo: std.array_hash_map.String(Memo) = .empty,
 next_scope: usize = 1,
@@ -225,8 +226,6 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
         .overflow_sites = .empty,
         .frame_errors = .empty,
         .frame_root = null,
-        .frame_recursive = false,
-        .frame_dynamic = false,
         .depth = 0,
         .reads_error_codes = false,
     };
@@ -240,6 +239,7 @@ const FrozenStorage = struct {
     const max_bytes = max_values * 2 * @sizeOf(u64);
 
     contains_types: bool = false,
+    metadata: std.ArrayList(MetadataIds) = .empty,
     offsets: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     bytes: std.ArrayList(u8) = .empty,
     slots: std.ArrayList(constant_data.Table.Slot) = .empty,
@@ -337,6 +337,7 @@ const FrozenStorage = struct {
     fn add(f: *FrozenStorage, g: *Graph, parent: *Sema, ptr: u64, ty: Program.Record.FieldType, remaining: *usize) !u32 {
         const index = g.seals.types.get(ptr) orelse return error.UnsupportedBody;
         const obj = parent.evaluation.snapshots.items[index];
+        var metadata: ?u32 = null;
         const layout = switch (obj) {
             .integer => return error.UnsupportedBody,
             .array => |a| blk: {
@@ -350,6 +351,7 @@ const FrozenStorage = struct {
                 }
                 if (a.elem == .type_value or a.elem == .comptime_record) {
                     f.contains_types = true;
+                    if (a.elem == .comptime_record) metadata = a.len;
                 } else if (a.elem != .scalar and a.elem != .enumeration and a.elem != .union_storage and a.elem != .prototype and a.elem != .callback and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
                 break :blk try a.elem.layout().array(a.len);
             },
@@ -362,6 +364,7 @@ const FrozenStorage = struct {
         if (slot.found_existing) return slot.value_ptr.*;
         const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), layout.alignment);
         slot.value_ptr.* = base;
+        if (metadata) |len| try f.metadata.append(g.arena, .{ .offset = base, .len = len });
         f.alignment = @max(f.alignment, layout.alignment);
         const end = base + layout.size;
         if (end > max_bytes) return error.NoSpaceLeft;
@@ -460,6 +463,9 @@ fn queueSnapshot(ctx: *Comptime, decl: *Files.Decl, owner: *const Program) !void
     try ctx.queries.append(ctx.scratch, decl.*);
 }
 
+// Consecutive words in a frozen table that index the evaluation's metadata_rows.
+pub const MetadataIds = struct { offset: u32, len: u32 };
+
 pub const RecordOutput = struct {
     pub const Word = struct {
         offset: u32,
@@ -482,6 +488,7 @@ pub const RecordOutput = struct {
     words: std.ArrayList(Word),
     contains_types: bool = false,
     contains_loans: bool = false,
+    metadata: []const MetadataIds = &.{},
     storage: ?constant_data.Table = null,
 
     pub fn snapshot(out: *const RecordOutput, arena: Allocator) !*RecordOutput {
@@ -531,6 +538,7 @@ pub const RecordOutput = struct {
         // Never publish declaration-local identities into a runtime initializer.
         if (storage.contains_types and ((graph.file_initializer != null and parent.evaluation.depth == 1) or graph.outputs.result != .record)) return error.RuntimeArgument;
         out.contains_types = storage.contains_types;
+        out.metadata = try arena.dupe(MetadataIds, storage.metadata.items);
         if (storage.bytes.items.len != 0) out.storage = .{
             .bytes = try arena.dupe(u8, storage.bytes.items),
             .alignment = storage.alignment,
@@ -789,7 +797,9 @@ pub const RecordOutput = struct {
                             if (word.offset == base - start and word.interior == offset) break;
                         } else return error.UnsupportedBody;
                         storage.contains_types = storage.contains_types or source.contains_types;
+                        const forwarded = storage.offsets.contains(table_ptr - offset);
                         const origin = try storage.forward(graph, table_ptr - offset, source.storage.?);
+                        if (!forwarded) for (source.metadata) |ids| try storage.metadata.append(graph.arena, .{ .offset = origin + ids.offset, .len = ids.len });
                         var word = Word.scalar(base, .qword, 0);
                         word.interior = origin + offset;
                         try out.words.append(arena, word);
@@ -1296,6 +1306,11 @@ pub fn prefixLabels(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref) anyerror
     var labels: []const []const u8 = undefined;
     _ = try ctx.runPrefix(s, s, ptr, .{ .labels = .{ .len = len, .out = &labels } });
     return labels;
+}
+
+/// These only grow while no probe runs.
+pub fn cachedResults(ctx: *const Comptime) usize {
+    return ctx.memo.count() + ctx.reified_enums.count() + ctx.frame_errors.count();
 }
 
 pub fn prefixSliceLen(ctx: *Comptime, s: *Sema, slot: ir.Ref) anyerror!u64 {

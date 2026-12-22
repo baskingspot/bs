@@ -1250,6 +1250,11 @@ test "a saved anyerror union keeps a dynamic error and its payload" {
         \\    const v = pick(f, n) catch |e| switch (e) { error.Mid => |x| code(x) + 10, else => |x| code(x) + 20 };
         \\    return v;
         \\}
+        \\fn compared(f: *const fn (u32) anyerror!void, n: u32) u32 {
+        \\    var v: anyerror!u32 = error.Mid;
+        \\    v = pick(f, n);
+        \\    return if (v == error.Mid) 1 else if (error.Zed != v) 2 else 3;
+        \\}
         \\export fn handler() u32 {
         \\    var f: *const fn (u32) anyerror!void = &other;
         \\    _ = &f;
@@ -1270,6 +1275,11 @@ test "a saved anyerror union keeps a dynamic error and its payload" {
         \\    _ = &f;
         \\    return ((stored(f, 0) * 100 + stored(f, 1)) * 100 + stored(f, 2)) * 100 + stored(f, 3);
         \\}
+        \\export fn compare() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return ((compared(f, 0) * 100 + compared(f, 1)) * 100 + compared(f, 2)) * 100 + compared(f, 3);
+        \\}
         \\export fn capture() u32 {
         \\    var f: *const fn (u32) anyerror!void = &other;
         \\    _ = &f;
@@ -1281,21 +1291,345 @@ test "a saved anyerror union keeps a dynamic error and its payload" {
     try tests.checkSource(&s, source, "join", 60030204);
     try tests.checkSource(&s, source, "store", 50030104);
     try tests.checkSource(&s, source, "capture", 70132224);
+    try tests.checkSource(&s, source, "compare", 2010302);
 }
 
-test "a loop cannot add an error name behind a handler that already ran" {
+test "a saved anyerror union keeps a 64-bit payload beside its error" {
     var s = Session.init(gpa);
     defer s.deinit();
-    const head =
-        \\export fn start() u32 {
+    const source =
+        \\fn other(n: u32) anyerror!void {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\}
+        \\fn show(v: anyerror!u64) u32 {
+        \\    return if (v) |x| @intCast(x >> 36) else |e| if (e == error.Alpha) 1 else if (e == error.Zed) 2 else 3;
+        \\}
+        \\fn pick(f: *const fn (u32) anyerror!void, n: u32) anyerror!u64 {
+        \\    try f(n);
+        \\    return @as(u64, 50 + n) << 36;
+        \\}
+        \\fn joined(f: *const fn (u32) anyerror!void, n: u32) u32 {
+        \\    const v: anyerror!u64 = if (f(n)) 60 << 36 else |e| e;
+        \\    return show(v);
+        \\}
+        \\fn copied(f: *const fn (u32) anyerror!void, n: u32) u32 {
+        \\    var v: anyerror!u64 = pick(f, n);
+        \\    const a = v;
+        \\    v = 7 << 36;
+        \\    const b = v;
+        \\    v = error.Alpha;
+        \\    return show(a) * 100 + show(b) * 10 + show(v);
+        \\}
+        \\fn cast(f: *const fn (u32) anyerror!void, n: u32) u32 {
+        \\    var v: anyerror!f64 = error.Alpha;
+        \\    if (n != 2) v = if (f(n)) @floatFromInt(n + 40) else |e| e;
+        \\    return if (v) |x| @intFromFloat(x) else |e| if (e == error.Alpha) 1 else 3;
+        \\}
+        \\export fn joined_0() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return joined(f, 0);
+        \\}
+        \\export fn joined_1() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return joined(f, 1);
+        \\}
+        \\export fn joined_2() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return joined(f, 2);
+        \\}
+        \\export fn copied_0() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return copied(f, 0);
+        \\}
+        \\export fn copied_1() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return copied(f, 1);
+        \\}
+        \\export fn copied_2() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return copied(f, 2);
+        \\}
+        \\export fn cast_0() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return cast(f, 0);
+        \\}
+        \\export fn cast_1() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return cast(f, 1);
+        \\}
+        \\export fn cast_2() u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    return cast(f, 2);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "joined_0", 60);
+    try tests.checkSource(&s, source, "joined_1", 3);
+    try tests.checkSource(&s, source, "joined_2", 2);
+    try tests.checkSource(&s, source, "copied_0", 5071);
+    try tests.checkSource(&s, source, "copied_1", 371);
+    try tests.checkSource(&s, source, "copied_2", 271);
+    try tests.checkSource(&s, source, "cast_0", 40);
+    try tests.checkSource(&s, source, "cast_1", 3);
+    try tests.checkSource(&s, source, "cast_2", 1);
+}
+
+test "a union compares its dynamic error with a named one" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn other(n: u32) anyerror!void {
+        \\    if (n == 1) return error.Mid;
+        \\    if (n == 2) return error.Zed;
+        \\}
+        \\fn pick(f: *const fn (u32) anyerror!void, n: u32) anyerror!u32 {
+        \\    try f(n);
+        \\    return n;
+        \\}
+        \\fn compare(n: u32) u32 {
+        \\    var f: *const fn (u32) anyerror!void = &other;
+        \\    _ = &f;
+        \\    var v: anyerror!u32 = error.Alpha;
+        \\    v = if (f(n)) n else |e| e;
+        \\    const called: u32 = if (pick(f, n) == error.Zed) 1 else 0;
+        \\    const saved: u32 = if (v == error.Zed) 1 else 0;
+        \\    const reversed: u32 = if (error.Mid != v) 1 else 0;
+        \\    return called * 100 + saved * 10 + reversed;
+        \\}
+        \\export fn success() u32 {
+        \\    return compare(0);
+        \\}
+        \\export fn different() u32 {
+        \\    return compare(1);
+        \\}
+        \\export fn equal() u32 {
+        \\    return compare(2);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "success", 1);
+    try tests.checkSource(&s, source, "different", 0);
+    try tests.checkSource(&s, source, "equal", 111);
+}
+
+test "an error union argument can be saved, returned and caught" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn code(e: anyerror) u32 {
+        \\    return if (e == error.Zed) 2 else if (e == error.Mid) 3 else 8;
+        \\}
+        \\fn make(n: u32) anyerror!u64 {
+        \\    if (n == 1) return error.Zed;
+        \\    if (n == 2) return error.Mid;
+        \\    return 60 << 36;
+        \\}
+        \\fn show(v: anyerror!u64) u32 {
+        \\    const x = v catch |e| return code(e);
+        \\    return @intCast(x >> 36);
+        \\}
+        \\fn forward(v: anyerror!u64) anyerror!u64 {
+        \\    return v;
+        \\}
+        \\fn propagate(v: anyerror!u64) anyerror!u64 {
+        \\    return try v + (1 << 36);
+        \\}
+        \\fn save(v: anyerror!u64) u32 {
+        \\    var w = v;
+        \\    const before = show(w);
+        \\    w = error.Low;
+        \\    return before * 1000 + show(v) * 10 + show(w);
+        \\}
+        \\fn prong(v: anyerror!u64) u64 {
+        \\    return v catch |e| switch (e) {
+        \\        error.Zed => |x| code(x) + 10,
+        \\        else => |x| code(x) + 20,
+        \\    };
+        \\}
+        \\fn select(v: anyerror!u64, n: u32) u32 {
+        \\    const w = if (n == 1) v else make(2);
+        \\    return show(w);
+        \\}
+        \\const Named = error{ Mid, Zed };
+        \\fn closed(v: Named!u64) u32 {
+        \\    const x = v catch |e| switch (e) {
+        \\        error.Mid => return 11,
+        \\        error.Zed => return 12,
+        \\    };
+        \\    return @intCast(x >> 36);
+        \\}
+        \\fn named(n: u32) Named!u64 {
+        \\    if (n == 1) return error.Zed;
+        \\    return 70 << 36;
+        \\}
+        \\fn empty(v: anyerror!void) u32 {
+        \\    v catch |e| return code(e);
+        \\    return 9;
+        \\}
+        \\export fn forward_ok() u32 {
+        \\    return show(forward(make(0)));
+        \\}
+        \\export fn forward_error() u32 {
+        \\    return show(forward(make(1)));
+        \\}
+        \\export fn propagate_ok() u32 {
+        \\    return show(propagate(make(0)));
+        \\}
+        \\export fn propagate_error() u32 {
+        \\    return show(propagate(make(2)));
+        \\}
+        \\export fn save_ok() u32 {
+        \\    return save(make(0));
+        \\}
+        \\export fn save_error() u32 {
+        \\    return save(make(1));
+        \\}
+        \\export fn prong_named() u32 {
+        \\    return @intCast(prong(make(1)));
+        \\}
+        \\export fn prong_other() u32 {
+        \\    return @intCast(prong(make(2)));
+        \\}
+        \\export fn select_argument() u32 {
+        \\    return select(make(1), 1);
+        \\}
+        \\export fn select_call() u32 {
+        \\    return select(make(1), 0);
+        \\}
+        \\export fn closed_ok() u32 {
+        \\    return closed(named(0));
+        \\}
+        \\export fn closed_error() u32 {
+        \\    return closed(named(1));
+        \\}
+        \\export fn empty_ok() u32 {
+        \\    return empty({});
+        \\}
+        \\export fn empty_error() u32 {
+        \\    return empty(error.Mid);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "forward_ok", 60);
+    try tests.checkSource(&s, source, "forward_error", 2);
+    try tests.checkSource(&s, source, "propagate_ok", 61);
+    try tests.checkSource(&s, source, "propagate_error", 3);
+    try tests.checkSource(&s, source, "save_ok", 60608);
+    try tests.checkSource(&s, source, "save_error", 2028);
+    try tests.checkSource(&s, source, "prong_named", 12);
+    try tests.checkSource(&s, source, "prong_other", 23);
+    try tests.checkSource(&s, source, "select_argument", 2);
+    try tests.checkSource(&s, source, "select_call", 3);
+    try tests.checkSource(&s, source, "closed_ok", 70);
+    try tests.checkSource(&s, source, "closed_error", 12);
+    try tests.checkSource(&s, source, "empty_ok", 9);
+    try tests.checkSource(&s, source, "empty_error", 3);
+}
+
+test "an error union argument keeps its error set and payload type" {
+    const prefix =
+        \\const Named = error{ Mid, Zed };
+        \\fn make(n: u32) anyerror!u64 {
+        \\    if (n == 1) return error.Zed;
+        \\    return 80;
+        \\}
+        \\
+    ;
+    for ([_][]const u8{
+        "fn use(v: anyerror!u64) Named!u64 { return v; } export fn start() u64 { return use(make(1)) catch 0; }",
+        "fn use(v: anyerror!u64) Named!u64 { return try v; } export fn start() u64 { return use(make(1)) catch 0; }",
+        "fn use(v: anyerror!u64) anyerror!u32 { return v; } export fn start() u32 { return use(make(1)) catch 0; }",
+        "fn use(v: Named!u64) u64 { return v catch 0; } export fn start() u64 { return use(make(1)); }",
+        "fn use(v: anyerror!void) u32 { v catch return 1; return 2; } export fn start() u32 { return use(make(0)); }",
+        "fn use(v: anyerror!u64, w: anyerror!u64) bool { return v == w; } export fn start() u32 { return @intFromBool(use(make(1), make(0))); }",
+    }) |body| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        const source = try std.mem.concatWithSentinel(gpa, u8, &.{ prefix, body }, 0);
+        defer gpa.free(source);
+        try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+    }
+}
+
+test "a loop handler knows an error name that a later store adds" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn code(e: anyerror) u32 {
+        \\    return switch (e) {
+        \\        error.Alpha => 1,
+        \\        error.Zed => 2,
+        \\        error.Low => 3,
+        \\        else => 8,
+        \\    };
+        \\}
+        \\export fn name() u32 {
+        \\    var v: anyerror!u32 = error.Alpha;
+        \\    var r: u32 = 0;
+        \\    for (0..3) |i| {
+        \\        if (v) |x| { r = r * 10 + x; } else |e| { r = r * 10 + code(e); }
+        \\        v = if (i == 0) error.Zed else 5;
+        \\    }
+        \\    return r;
+        \\}
+        \\export fn prong() u32 {
+        \\    var v: anyerror!u64 = error.Alpha;
+        \\    var r: u32 = 0;
+        \\    for (0..3) |i| {
+        \\        if (v) |x| { r += @intCast(x >> 36); } else |e| switch (e) {
+        \\            error.Zed => r = r * 10 + 6,
+        \\            else => |x| r = r * 10 + code(x),
+        \\        }
+        \\        if (i == 0) v = error.Low;
+        \\        if (i == 1) v = error.Zed;
+        \\    }
+        \\    return r;
+        \\}
+        \\export fn nested() u32 {
         \\    var v: anyerror!u32 = error.Alpha;
         \\    var r: u32 = 0;
         \\    for (0..2) |_| {
-        \\        if (v) |x| { r += x; } else |e| { r = r * 10 + @as(u32, if (e == error.Zed) 2 else 1); }
-        \\        v = error.
+        \\        for (0..2) |j| {
+        \\            r = r * 10 + (if (v) |x| x else |e| code(e));
+        \\            if (j == 0) v = error.Zed;
+        \\        }
+        \\        v = error.Low;
+        \\    }
+        \\    return r;
+        \\}
+        \\fn leave() anyerror!u32 {
+        \\    var v: anyerror!u32 = error.Alpha;
+        \\    for (0..3) |i| {
+        \\        if (i == 2) return v;
+        \\        v = if (i == 0) 5 else error.Zed;
+        \\    }
+        \\    return 7;
+        \\}
+        \\export fn returned() u32 {
+        \\    return leave() catch |e| code(e);
+        \\}
+        \\export fn empty() u32 {
+        \\    var v: anyerror!void = error.Alpha;
+        \\    var r: u32 = 0;
+        \\    for (0..2) |_| {
+        \\        if (v) |_| { r = 9; } else |e| { r = r * 10 + code(e); }
+        \\        v = error.Zed;
+        \\    }
+        \\    return r;
+        \\}
     ;
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "Zed; } return r; }", "start"));
-    try tests.checkSource(&s, head ++ "Alpha; } return r; }", "start", 11);
+    try tests.checkSource(&s, source, "name", 125);
+    try tests.checkSource(&s, source, "prong", 136);
+    try tests.checkSource(&s, source, "nested", 1232);
+    try tests.checkSource(&s, source, "returned", 2);
+    try tests.checkSource(&s, source, "empty", 12);
 }
 
 test "a value catch fallback sees the whole failure after a captured prong" {
@@ -21180,4 +21514,795 @@ test "a crowded caller translates each error of a pointer helper" {
     defer gpa.free(image);
     try tests.compareFresh(gpa, source, "start", image);
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+// Each function captures the three before it, so copying a callee at every
+// call multiplies the program by about 2.5 for each one added.
+fn openFan(shape: enum { file, method, generic }, count: usize, tail: []const u8) ![:0]u8 {
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    const w = &text.writer;
+    const params, const prefix = switch (shape) {
+        .file => .{ "x: u32", "" },
+        .method => .{ "f: *Fan, x: u32", "f." },
+        .generic => .{ "x: anytype", "" },
+    };
+    if (shape == .method) try w.writeAll("const Fan = struct {\n    steps: u32 = 0,\n");
+    const step = if (shape == .method) "    f.steps += 1;\n" else "";
+    try w.print("fn g0({s}) anyerror!void {{\n{s}    return leaf(x);\n}}\n", .{ params, step });
+    for (1..count) |i| {
+        try w.print("fn g{d}({s}) anyerror!void {{\n{s}", .{ i, params, step });
+        for (1..4) |back| try w.print("    {s}g{d}(x) catch |err| return err;\n", .{ prefix, i -| back });
+        try w.print("    return {s}g{d}(x);\n}}\n", .{ prefix, i - 1 });
+    }
+    if (shape == .method) try w.writeAll("};\nvar fan: Fan = .{};\n");
+    try w.print("fn top(x: u32) anyerror!void {{ return {s}g{d}(x); }}\n{s}", .{ if (shape == .method) "fan." else "", count - 1, tail });
+    return text.toOwnedSliceSentinel(0);
+}
+
+test "captures of open calls keep each error and grow with the source" {
+    // A pointer hides one error from every name table on the way out.
+    const leaf =
+        \\
+        \\fn hidden(x: u32) anyerror!void { if (x == 4) return error.Hidden; }
+        \\fn leaf(x: u32) anyerror!void {
+        \\    if (x == 1) return error.A;
+        \\    if (x == 2) return error.B;
+        \\    if (x == 3) return error.SkipZigTest;
+        \\    var f: *const fn (u32) anyerror!void = &hidden;
+        \\    _ = &f;
+        \\    return f(x);
+        \\}
+        \\
+    ;
+    const edited = "fn leaf(x: u32) anyerror!void {\n    return if (x == 1) error.B else if (x == 2) error.Late else error.A;\n}\n";
+    const probe =
+        \\export fn probe(x: u32) u32 {
+        \\    top(x) catch |err| return @as(u32, switch (err) {
+        \\        error.A => 1,
+        \\        error.B => 2,
+        \\        error.SkipZigTest => 3,
+        \\        error.Hidden => 4,
+        \\        else => 5,
+        \\    }) + 10 * @as(u32, @intCast(@errorReturnTrace().?.index));
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return @intCast(probe(1)); }
+    ;
+    inline for (.{ .file, .method, .generic }) |shape| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        // Every one of the 12 functions, top and leaf add a return address.
+        // The pointer's target adds one more.
+        for ([_][]const u8{ leaf ++ probe, edited ++ probe }, [_][4]u64{ .{ 141, 142, 143, 154 }, .{ 142, 145, 141, 141 } }) |tail, expected| {
+            const source = try openFan(shape, 12, tail);
+            defer gpa.free(source);
+            {
+                var fresh = Session.init(gpa);
+                defer fresh.deinit();
+                try fresh.beginFiles(&traceFiles(source), "start");
+                var frames: [32]ir.Frame = undefined;
+                var scratch: [2048]u64 = undefined;
+                var cells: [4096]memory.Cell = undefined;
+                var mem = memory.Memory.init(&cells);
+                const graph = try tests.prepareGraph(&fresh, "probe", &mem);
+                for (expected, 1..) |value, x| try testing.expectEqual(value, try graph.execute(&.{x}, &frames, &scratch, .{ .blocks = 512 }, &mem));
+            }
+            const image = try s.compileFiles(&traceFiles(source), "start");
+            defer gpa.free(image);
+            var clean = Session.init(gpa);
+            defer clean.deinit();
+            const again = try clean.compileFiles(&traceFiles(source), "start");
+            defer gpa.free(again);
+            try testing.expectEqualSlices(u8, again, image);
+            if (tests.native) try tests.execute(image, .{ .exited = @intCast(expected[0]) });
+        }
+        var sizes: [3]usize = undefined;
+        for (&sizes, [_]usize{ 12, 24, 48 }) |*size, count| {
+            const source = try openFan(shape, count, leaf ++ probe);
+            defer gpa.free(source);
+            const image = try s.compileFiles(&traceFiles(source), "start");
+            defer gpa.free(image);
+            size.* = image.len;
+        }
+        // Twice as many new functions add about twice as many bytes.
+        try testing.expect(sizes[2] - sizes[1] < 3 * (sizes[1] - sizes[0]));
+    }
+}
+
+test "a reflected walk visits optional slices of inline unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { n: u32 };
+        \\const Work = struct {
+        \\    list: ?[]const union(enum) {
+        \\        a: Loc,
+        \\        b: struct { m: u32 },
+        \\    } = null,
+        \\    n: u32 = 0,
+        \\};
+        \\fn walk(value: anytype) u32 {
+        \\    const T = @TypeOf(value.*);
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| {
+        \\            var n: u32 = 0;
+        \\            inline for (info.field_names, info.field_types) |name, F| {
+        \\                if (F == []const u8) n += 100;
+        \\                n += walk(&@field(value.*, name));
+        \\            }
+        \\            return n;
+        \\        },
+        \\        .@"union" => switch (value.*) {
+        \\            inline else => |*p| return walk(p),
+        \\        },
+        \\        .optional => {
+        \\            if (value.*) |*p| return walk(p);
+        \\            return 0;
+        \\        },
+        \\        .pointer => {
+        \\            var n: u32 = 0;
+        \\            for (value.*) |*p| n += walk(p);
+        \\            return n;
+        \\        },
+        \\        .int => return value.*,
+        \\        else => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var w: Work = .{ .n = 2 };
+        \\    if (walk(&w) != 2) return 1;
+        \\    w.list = &.{ .{ .a = .{ .n = 10 } }, .{ .b = .{ .m = 30 } } };
+        \\    return @intCast(walk(&w));
+        \\}
+    , "start", 42);
+}
+
+test "a caught helper result falls back to an allocated record slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Range = struct { start: u32, end: u32 };
+        \\var pool: [4]Range = undefined;
+        \\const Allocator = struct {
+        \\    ok: bool,
+        \\    fn alloc(a: Allocator, comptime T: type, n: usize) error{Oom}![]T {
+        \\        if (!a.ok) return error.Oom;
+        \\        return pool[0..n];
+        \\    }
+        \\};
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn take(l: *@This()) error{Oom}![]T {
+        \\            return l.items;
+        \\        }
+        \\    };
+        \\}
+        \\const Handler = struct {
+        \\    allocator: Allocator,
+        \\    fn collect(h: *Handler, n: u32) ![]Range {
+        \\        if (n == 9) return error.Bad;
+        \\        const items = try h.allocator.alloc(Range, n);
+        \\        for (items, 0..) |*r, i| r.* = .{ .start = @intCast(i), .end = @intCast(i + 5) };
+        \\        var list: List(Range) = .{ .items = items };
+        \\        return try list.take();
+        \\    }
+        \\    fn total(h: *Handler, n: u32) u32 {
+        \\        const ranges = h.collect(n) catch (h.allocator.alloc(Range, 0) catch return 70);
+        \\        var t: u32 = 0;
+        \\        for (ranges) |r| t += r.end;
+        \\        return t;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var h: Handler = .{ .allocator = .{ .ok = true } };
+        \\    if (h.total(9) != 0) return 1;
+        \\    return @intCast(24 + h.total(3));
+        \\}
+    , "start", 42);
+}
+
+test "an optional record keeps its string through a fallible generic call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Hover = struct { md: []const u8, a: u32, b: u32 };
+        \\fn text(node: anytype) u32 {
+        \\    return node.n;
+        \\}
+        \\fn doc(n: u32) !?[]const u8 {
+        \\    if (n == 9) return error.Oom;
+        \\    if (n == 0) return null;
+        \\    return "abcd"[0..n];
+        \\}
+        \\fn forNode(node: anytype) !?Hover {
+        \\    const md = try doc(text(node)) orelse return null;
+        \\    return .{ .md = md, .a = 30, .b = node.n };
+        \\}
+        \\fn hover(n: u32) !?Hover {
+        \\    const N = struct { n: u32 };
+        \\    return forNode(N{ .n = n });
+        \\}
+        \\export fn start() u8 {
+        \\    if ((hover(0) catch return 1) != null) return 2;
+        \\    if (hover(9)) |_| return 3 else |_| {}
+        \\    const h = (hover(4) catch return 4) orelse return 5;
+        \\    return @intCast(h.md.len + h.a + h.b * 2);
+        \\}
+    , "start", 42);
+}
+
+test "an optional slice joins consecutive value breaks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(p: ?[]const u8, n: usize) ?[]const u8 {
+        \\    const path: ?[]const u8 = blk: {
+        \\        if (p) |q| if (q.len > 3) break :blk q; if (p) |q| if (q.len == 1) break :blk q;
+        \\        break :blk null;
+        \\    };
+        \\    return if (n < 90) path else null;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pick("0123", 7) orelse return 1;
+        \\    if (pick(null, 1) != null) return 2;
+        \\    return @intCast(a.len + 38);
+        \\}
+    , "start", 42);
+}
+
+test "an optional slice joins captured and forwarded optionals" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(p: ?[]const u8, n: usize) ?[]const u8 {
+        \\    const path: ?[]const u8 = blk: {
+        \\        if (p) |q| if (q.len > 3) break :blk p; if (n > 90) break :blk p;
+        \\        break :blk null;
+        \\    };
+        \\    return if (n < 90) path else null;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pick("0123", 7) orelse return 1;
+        \\    if (pick(null, 1) != null) return 2;
+        \\    return @intCast(a.len + 38);
+        \\}
+    , "start", 42);
+}
+
+test "a pointer cast fills optional record pointer fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = struct { n: usize, next: ?*T = null };
+        \\const O = struct { t: ?*T, c: ?*const T };
+        \\fn sum(o: O) usize { return (if (o.t) |t| t.n else 1) + (if (o.c) |t| t.n else 2); }
+        \\fn go(p: *anyopaque) usize {
+        \\    return sum(.{ .t = @ptrCast(@alignCast(p)), .c = null }) + sum(.{ .t = null, .c = @ptrCast(@alignCast(p)) });
+        \\}
+        \\export fn start() u8 {
+        \\    var t: T = .{ .n = 18 };
+        \\    return @intCast(go(&t) + 3);
+        \\}
+    , "start", 42);
+}
+
+test "inline loops specialize type functions over file string constants" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn P(comptime m: []const u8) type {
+        \\    if (!has(m)) @compileError("no " ++ m);
+        \\    return if (m.len == 1) u8 else u32;
+        \\}
+        \\fn has(m: []const u8) bool { return m.len < 4; }
+        \\const methods = [_][]const u8{ "a", "bc" };
+        \\fn go(name: []const u8, params: *const anyopaque) usize {
+        \\    inline for (methods) |m| {
+        \\        if (name[0] == m[0]) {
+        \\            const T = P(m);
+        \\            const p: *const T = @ptrCast(@alignCast(params));
+        \\            return p.*;
+        \\        }
+        \\    }
+        \\    return 7;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: u8 = 5; var b: u32 = 30;
+        \\    _ = .{ &a, &b };
+        \\    return @intCast(go("a", &a) + go("bc", &b) + go("x", &b));
+        \\}
+    , "start", 42);
+}
+
+test "a reflected walk visits an absent record pointer in a factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn walk(value: anytype) u32 {
+        \\    const T = @TypeOf(value.*);
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| {
+        \\            var n: u32 = 0;
+        \\            inline for (info.field_names, info.field_types) |name, F| {
+        \\                if (F == u32) n += 1;
+        \\                n += walk(&@field(value.*, name));
+        \\            }
+        \\            return n;
+        \\        },
+        \\        .optional => {
+        \\            if (value.*) |*p| return walk(p);
+        \\            return 5;
+        \\        },
+        \\        .int => return value.*,
+        \\        else => return 7,
+        \\    }
+        \\}
+        \\const Header = struct { bits: u8 };
+        \\fn Map(comptime K: type) type {
+        \\    return struct { head: ?*Header = null, key: K, n: u32 };
+        \\}
+        \\export fn start() u8 {
+        \\    var h: Header = .{ .bits = 3 };
+        \\    var m: Map(u8) = .{ .key = 4, .n = 10 };
+        \\    const a = walk(&m);
+        \\    m.head = &h;
+        \\    return @intCast(a + walk(&m));
+        \\}
+    , "start", 42);
+}
+
+test "optional record pointers keep their type through field addresses" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Header = struct { bits: u8 };
+        \\const M = struct { head: ?*Header = null, n: u32 };
+        \\fn A(v: anytype) u8 { return if (@TypeOf(v.*) == *Header) 1 else 0; }
+        \\fn B(v: anytype) u8 { return if (@TypeOf(v.*) == ?*Header) 2 else 0; }
+        \\fn C(v: anytype) u8 { const T = @TypeOf(v.*); return if (T == ?*Header) 4 else 0; }
+        \\fn D(v: anytype) u8 { return if (@typeInfo(@TypeOf(v.*)) == .optional) 8 else 0; }
+        \\fn X(v: anytype) u8 { if (v.*) |*q| return (if (@TypeOf(q.*) == *Header) 16 else 0) + (if (@TypeOf(q.*) == *const Header) 64 else 0) + (if (@TypeOf(q.*) == ?*Header) 64 else 0); return 0; }
+        \\fn Y(v: ?*Header) u8 { return if (@TypeOf(v) == ?*Header) 12 else 0; }
+        \\export fn start() u8 {
+        \\    var h: Header = .{ .bits = 3 };
+        \\    var m: M = .{ .head = &h, .n = 10 };
+        \\    const p = &m.head;
+        \\    return A(p) + B(p) + C(p) + D(p) + X(p) + Y(p.*);
+        \\}
+    , "start", 42);
+}
+
+test "an optional copy of a parameter type advances through a loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const N = struct {
+        \\    v: u8, k: [3]u32,
+        \\    fn parent(n: N) ?N { return if (n.v > 9) .{ .v = n.v - 7, .k = n.k } else null; }
+        \\};
+        \\fn depth(node: N) u8 {
+        \\    var k: u8 = 0;
+        \\    var current: ?@TypeOf(node) = node;
+        \\    while (current) |n| : (current = n.parent()) k += n.v;
+        \\    return k;
+        \\}
+        \\export fn start() u8 {
+        \\    return depth(.{ .v = 21, .k = @splat(1) }) + 0;
+        \\}
+    , "start", 42);
+}
+
+test "a reflected field address keeps a many pointer type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const L = struct { bytes: [*]u8, len: u32 };
+        \\fn k(v: anytype) u8 {
+        \\    return switch (@typeInfo(@TypeOf(v.*))) {
+        \\        .pointer => |p| if (p.size == .many) 40 else 1,
+        \\        .int => 2,
+        \\        else => 3,
+        \\    };
+        \\}
+        \\fn walk(v: anytype) u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (@typeInfo(@TypeOf(v.*)).@"struct".field_names) |name| {
+        \\        const p = &@field(v.*, name);
+        \\        n += k(p);
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var b = [_]u8{ 1, 2 };
+        \\    var l: L = .{ .bytes = &b, .len = 2 };
+        \\    return walk(&l);
+        \\}
+    , "start", 42);
+}
+
+test "a many pointer loads through its field address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const L = struct { bytes: [*]const u8, len: u32 };
+        \\fn k(v: anytype) u8 {
+        \\    return v.*[1];
+        \\}
+        \\export fn start() u8 {
+        \\    const b = [_]u8{ 1, 42 };
+        \\    var l: L = .{ .bytes = &b, .len = 2 };
+        \\    return k(&l.bytes);
+        \\}
+    , "start", 42);
+}
+
+test "a pointer to an optional union stores a caught call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { line: u32, uri: []const u8 };
+        \\const Def = union(enum) { loc: Loc, links: []const Loc };
+        \\var bad: u32 = 0;
+        \\fn find(n: u32, links: []const Loc) error{Bad}!?Def {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return null;
+        \\    if (n == 2) return .{ .loc = .{ .line = 9, .uri = "abc" } };
+        \\    return .{ .links = links };
+        \\}
+        \\fn request(out: *anyopaque, n: u32, links: []const Loc) void {
+        \\    const r: *?Def = @ptrCast(@alignCast(out));
+        \\    r.* = find(n, links) catch |err| {
+        \\        if (err == error.Bad) bad += 1;
+        \\        return;
+        \\    };
+        \\}
+        \\fn score(d: ?Def) u32 {
+        \\    const v = d orelse return 1;
+        \\    return switch (v) {
+        \\        .loc => |l| l.line + @as(u32, @intCast(l.uri.len)),
+        \\        .links => |s| s[1].line + @as(u32, @intCast(s.len)),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const links = [_]Loc{ .{ .line = 9, .uri = "abc" }, .{ .line = 4, .uri = "z" } };
+        \\    var d: ?Def = null;
+        \\    request(&d, 2, &links);
+        \\    request(&d, 0, &links);
+        \\    const a = score(d);
+        \\    request(&d, 1, &links);
+        \\    const b = score(d);
+        \\    request(&d, 3, &links);
+        \\    return @intCast(a + b + score(d) + bad * 23);
+        \\}
+    , "start", 42);
+}
+
+test "queued error probe helpers spend independent lowering graphs" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sq(comptime n: u32) u8 {
+        \\    return n % 3;
+        \\}
+        \\fn first(p: *u16) !void {
+        \\    inline for (0..450) |i| if (comptime sq(i) > 2) unreachable;
+        \\    p.* += 7;
+        \\}
+        \\fn second(p: *u16) !void {
+        \\    inline for (0..450) |i| if (comptime sq(i + 1000) > 2) unreachable;
+        \\    p.* += 7;
+        \\}
+        \\fn third(p: *u16) !void {
+        \\    inline for (0..450) |i| if (comptime sq(i + 2000) > 2) unreachable;
+        \\    p.* += 7;
+        \\}
+        \\fn walk(p: *u16, n: u8) anyerror!void {
+        \\    if (n != 0) try walk(p, n - 1);
+        \\    if (p.* == 42) return;
+        \\    try first(p);
+        \\    try second(p);
+        \\    try third(p);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u16 = 42;
+        \\    walk(&n, 1) catch return 1;
+        \\    return @intCast(n);
+        \\}
+    , "start", 42);
+}
+
+test "an error branch captures the address of a call result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const C = struct { name: ?[]const u8 = null, n: u32 = 0 };
+        \\fn parse(n: u32) error{ Bad, Worse }!C {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return error.Worse;
+        \\    return .{ .name = "abc", .n = n };
+        \\}
+        \\fn use(c: *const C) error{Oom}!u32 {
+        \\    if (c.n == 9) return error.Oom;
+        \\    return c.n + @as(u32, @intCast(c.name.?.len));
+        \\}
+        \\fn run(n: u32) error{Oom}!u32 {
+        \\    var t: u32 = 1;
+        \\    if (parse(n)) |*c| {
+        \\        t += try use(c);
+        \\        if (t > 100) t = 0;
+        \\    } else |err| {
+        \\        t += if (err == error.Bad) 4 else 6;
+        \\    }
+        \\    return t;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(9)) |_| return 1 else |_| {}
+        \\    const a = (run(0) catch return 2) + (run(1) catch return 3);
+        \\    return @intCast(a + (run(26) catch return 4));
+        \\}
+    , "start", 42);
+}
+
+test "a label tail keeps defers registered outside its block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var log: u32 = 0;
+        \\fn put(digit: u32) void {
+        \\    log = log * 10 + digit;
+        \\}
+        \\fn parse(n: u8) error{ Bad, Stop }!u8 {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 9) return error.Stop;
+        \\    return n * 2;
+        \\}
+        \\fn run(path: ?u8, late: bool) !u8 {
+        \\    var r: u8 = 1;
+        \\    defer put(1);
+        \\    errdefer put(2);
+        \\    if (path) |n| found: {
+        \\        const v = parse(n) catch |err| {
+        \\            put(if (err == error.Bad) 3 else 4);
+        \\            break :found;
+        \\        };
+        \\        put(5);
+        \\        if (late) return error.Late;
+        \\        r = v;
+        \\    }
+        \\    put(6);
+        \\    return r + 10;
+        \\}
+        \\export fn start() u8 {
+        \\    const skipped = run(9, false) catch return 1;
+        \\    if (skipped != 11 or log != 461) return 2;
+        \\    log = 0;
+        \\    if (run(5, true)) |_| return 3 else |_| {}
+        \\    if (log != 521) return 4;
+        \\    log = 0;
+        \\    const found = run(16, false) catch return 5;
+        \\    if (log != 561) return 6;
+        \\    return found;
+        \\}
+    , "start", 42);
+}
+
+test "a reflected field finds a slice of sibling unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Action = struct {
+        \\    pub const Context = struct { n: u32 = 0, only: ?[]const Kind = null };
+        \\    pub const Kind = union(enum) {
+        \\        empty,
+        \\        quickfix,
+        \\        custom_value: []const u8,
+        \\        pub fn len(k: Kind) usize {
+        \\            return if (k == .custom_value) k.custom_value.len else 1;
+        \\        }
+        \\    };
+        \\};
+        \\fn describe(comptime T: type) u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| {
+        \\        n += switch (@typeInfo(F)) {
+        \\            .optional => |o| switch (@typeInfo(o.child)) {
+        \\                .pointer => |p| if (p.size == .slice and p.child == Action.Kind) 40 else 0,
+        \\                else => 0,
+        \\            },
+        \\            .int => 2,
+        \\            else => 0,
+        \\        };
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    return describe(Action.Context);
+        \\}
+    , "start", 42);
+}
+
+test "fallible generics share nested file record specializations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const L0 = struct { a: u32 = 1 };
+        \\const L1 = struct { a: []const L0, b: []const L0, c: []const L0, d: []const L0 };
+        \\const L2 = struct { a: []const L1, b: []const L1, c: []const L1, d: []const L1 };
+        \\const L3 = struct { a: []const L2, b: []const L2, c: []const L2, d: []const L2 };
+        \\const L4 = struct { a: []const L3, b: []const L3, c: []const L3, d: []const L3 };
+        \\const L5 = struct { a: []const L4, b: []const L4, c: []const L4, d: []const L4 };
+        \\const L6 = struct { a: []const L5, b: []const L5, c: []const L5, d: []const L5 };
+        \\const L7 = struct { a: []const L6, b: []const L6, c: []const L6, d: []const L6 };
+        \\const L8 = struct { a: []const L7, b: []const L7, c: []const L7, d: []const L7 };
+        \\fn fill(comptime T: type, n: *u32) error{Bad}!T {
+        \\    if (n.* == 0) return error.Bad;
+        \\    n.* -= 1;
+        \\    var r: T = undefined;
+        \\    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, F| {
+        \\        if (F == u32) {
+        \\            @field(r, name) = n.*;
+        \\        } else {
+        \\            if (n.* > 40) _ = try fill(@typeInfo(F).pointer.child, n);
+        \\            @field(r, name) = &.{};
+        \\        }
+        \\    }
+        \\    return r;
+        \\}
+        \\export fn start() u8 {
+        \\    var none: u32 = 0;
+        \\    if (fill(L8, &none)) |_| return 1 else |_| {}
+        \\    var n: u32 = 42;
+        \\    const v = fill(L8, &n) catch return 2;
+        \\    return @intCast(n + v.a.len + 2);
+        \\}
+    , "start", 42);
+}
+
+test "a queued error probe charges each function alone" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    // Emission inlines direct callees, so only the probe from walk sees all
+    // 24 helpers. Together they pass both the expansion and graph limits.
+    try w.writeAll("inline fn bump(p: *u16, comptime n: u32) void { if (n == 9999) p.* += 1; }\n");
+    for (0..24) |i| try w.print(
+        \\fn help{d}(p: *u16) !void {{
+        \\    inline for (0..450) |i| {{
+        \\        bump(p, i);
+        \\        if (comptime i > 9999) unreachable;
+        \\    }}
+        \\    if (p.* == 600) return error.Bad;
+        \\}}
+        \\
+    , .{i});
+    for (0..3) |m| {
+        try w.print("fn group{d}(p: *u16) !void {{\n", .{m});
+        for (0..8) |i| try w.print("    try help{d}(p);\n", .{m * 8 + i});
+        try w.writeAll("}\n");
+    }
+    try w.writeAll(
+        \\fn walk(p: *u16, n: u8) anyerror!void {
+        \\    if (n != 0) try walk(p, n - 1);
+        \\    try group0(p);
+        \\    try group1(p);
+        \\    try group2(p);
+        \\}
+        \\export fn start() u8 { var n: u16 = 42; walk(&n, 1) catch return 1; return 0; }
+        \\
+    );
+    const wide = try gpa.printSentinel("{s}", .{out.written()}, 0);
+    defer gpa.free(wide);
+    gpa.free(try s.compile(wide, "start"));
+
+    // One function over the limit still fails, even below a raised quota.
+    try testing.expectError(error.BudgetExceeded, s.compile(
+        \\fn large(p: *u16) !void {
+        \\    inline for (0..600) |i| {
+        \\        if (comptime i > 9999) unreachable;
+        \\        if (comptime i > 9998) unreachable;
+        \\    }
+        \\    if (p.* == 600) return error.Bad;
+        \\}
+        \\fn group(p: *u16) !void { try large(p); }
+        \\fn walk(p: *u16, n: u8) anyerror!void {
+        \\    @setEvalBranchQuota(4000);
+        \\    if (n != 0) try walk(p, n - 1);
+        \\    try group(p);
+        \\}
+        \\export fn start() u8 { var n: u16 = 42; walk(&n, 1) catch return 1; return 0; }
+    , "start"));
+}
+
+test "a queued specialization keeps its caller's branch quota" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    gpa.free(try s.compile(
+        \\fn help(comptime k: u32, p: *u16) anyerror!void {
+        \\    inline for (0..1500) |i| if (comptime i + k > 9999) unreachable;
+        \\    p.* += 21;
+        \\    if (p.* > 60000) try walk(p, 0);
+        \\}
+        \\fn walk(p: *u16, n: u8) anyerror!void {
+        \\    @setEvalBranchQuota(4000);
+        \\    if (n != 0) try walk(p, n - 1);
+        \\    try help(1, p);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u16 = 0;
+        \\    walk(&n, 1) catch return 1;
+        \\    return @intCast(n);
+        \\}
+    , "start"));
+}
+
+test "a factory field reflects a slice of captured slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn L(comptime V: type) type { return struct { vals: []const V, n: u32 }; }
+        \\fn count(v: anytype) u32 {
+        \\    var n: u32 = 0;
+        \\    inline for (@typeInfo(@TypeOf(v.*)).@"struct".field_types) |F| {
+        \\        if (F == []const []const u8) n += 40;
+        \\        if (F == u32) n += 2;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    const words = [_][]const u8{ "a", "bc" };
+        \\    var l: L([]const u8) = .{ .vals = &words, .n = 1 };
+        \\    return @intCast(count(&l));
+        \\}
+    , "start", 42);
+}
+
+test "a pointer cast fills an opaque pointer field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Op = opaque {};
+        \\const O = struct { c: *Op, n: u8 };
+        \\fn go(p: *anyopaque) u8 {
+        \\    const o: O = .{ .c = @ptrCast(@alignCast(p)), .n = 2 };
+        \\    const q: *u8 = @ptrCast(o.c);
+        \\    return q.* + o.n;
+        \\}
+        \\export fn start() u8 { var x: u8 = 40; return go(&x); }
+    , "start", 42);
+}
+
+test "a generated struct defaults an optional record slice to null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\const Module = struct { name: []const u8, path: []const u8 };
+        \\const Config = struct { modules: []const Module = &.{}, snippets: bool = true };
+        \\const Unresolved = blk: {
+        \\    const info = @typeInfo(Config).@"struct";
+        \\    var types = info.field_types[0..].*;
+        \\    var attrs: [types.len]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    for (&types, &attrs) |*ty, *attr| {
+        \\        ty.* = ?ty.*;
+        \\        attr.* = .{ .default_value_ptr = &@as(ty.*, null) };
+        \\    }
+        \\    break :blk @Struct(.auto, null, info.field_names, &types, &attrs);
+        \\};
+        \\export fn start() u8 {
+        \\    const p: Unresolved = .{};
+        \\    return if (p.snippets == null and p.modules == null) 42 else 1;
+        \\}
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { @"comptime": bool = false, @"align": ?u29 = null, default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    }, "start", 42);
 }

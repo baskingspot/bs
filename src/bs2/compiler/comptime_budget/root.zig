@@ -47,6 +47,33 @@ pub const Graph = struct {
     initializer: bool = false,
     independent_child: enum { none, array, signature, named_record } = .none,
     file_dependency: bool = false,
+    // The largest limit granted on request, not on exhaustion, and the
+    // lowerings charged before that request.
+    requested: usize = initial_limit,
+    charged: usize = 0,
+    // Some work here had its own graph. An initializer that shares its graph
+    // would have paid for that work itself.
+    split: bool = false,
+};
+
+/// What an evaluation took from the graph it ran in. `first` counts the
+/// lowerings before it requested its largest limit.
+pub const Cost = struct {
+    lowerings: usize,
+    first: usize,
+    wrappers: usize,
+    requested: usize,
+    split: bool,
+
+    /// Bound the cost of also doing `other`, at any point of this work. Do
+    /// not count on a grant that `other` might request too late.
+    pub fn plus(cost: Cost, other: Cost) Cost {
+        var sum = cost;
+        sum.lowerings += other.lowerings;
+        sum.first += other.lowerings;
+        sum.wrappers += other.wrappers;
+        return sum;
+    }
 };
 
 pub const Budget = struct {
@@ -59,6 +86,7 @@ pub const Budget = struct {
     pub fn beginInlineBlock(b: *Budget) !?Graph {
         if (b.graph.initializer) return null;
         if (b.runtime_blocks) |blocks| if (blocks.initializer) {
+            b.graph.split = true;
             const saved = b.graph;
             b.graph = blocks;
             return saved;
@@ -78,7 +106,7 @@ pub const Budget = struct {
     pub fn beginDeclaration(b: *Budget, quota: u32) Branches {
         const saved = b.branches;
         // A nested declaration resets branch charges, not the graph's allowance.
-        b.extendLowering();
+        b.requestLowering();
         b.branches = .init(quota);
         b.branches.exact = saved.exact;
         return saved;
@@ -92,7 +120,7 @@ pub const Budget = struct {
     /// A closed prefix can execute @setEvalBranchQuota. Keep its one-time
     /// graph increase even when the next lowering is outside the interpreter.
     pub fn restorePrefix(b: *Budget, saved: Branches) void {
-        b.extendLowering();
+        b.requestLowering();
         b.restore(saved);
     }
 
@@ -116,7 +144,10 @@ pub const Budget = struct {
             .signature => depth == 1 and kind == .named_record,
             .named_record => kind == .named_record,
         } else depth == 0 or kind == .named_record;
-        if (own_graph) try b.chargeLowering();
+        if (own_graph) {
+            try b.chargeLowering();
+            b.graph.split = true;
+        }
         const branches = b.beginDeclaration(default_quota);
         const saved: Initializer = .{ .branches = branches, .graph = if (own_graph) b.graph else null };
         if (own_graph) b.graph = .{
@@ -137,6 +168,7 @@ pub const Budget = struct {
     pub fn beginTemporaryExpression(b: *Budget) !?Graph {
         if (b.graph.initializer) return null;
         try b.chargeLowering();
+        b.graph.split = true;
         const saved = b.graph;
         b.graph = .{ .initializer = true };
         return saved;
@@ -148,6 +180,7 @@ pub const Budget = struct {
         if (b.graph.initializer) return null;
         if (b.graph.remaining == 0) b.extendLowering();
         if (b.graph.remaining == 0) return null;
+        b.graph.split = true;
         const saved = b.graph;
         b.graph = .{ .initializer = true, .independent_child = .signature };
         return saved;
@@ -172,6 +205,64 @@ pub const Budget = struct {
         if (limit <= b.graph.limit) return;
         b.graph.remaining += limit - b.graph.limit;
         b.graph.limit = limit;
+    }
+
+    // Unlike an increase on exhaustion, this one does not depend on how much
+    // work came before it.
+    fn requestLowering(b: *Budget) void {
+        b.extendLowering();
+        if (b.loweringLimit() <= b.graph.requested) return;
+        b.graph.requested = b.loweringLimit();
+        b.graph.charged = b.graph.limit - b.graph.remaining;
+    }
+
+    /// Measure the work until `endCost` in the current graph.
+    pub fn beginCost(b: *Budget) Graph {
+        const saved = b.graph;
+        b.graph.requested = initial_limit;
+        b.graph.charged = saved.limit - saved.remaining;
+        b.graph.split = false;
+        return saved;
+    }
+
+    pub fn endCost(b: *Budget, saved: Graph) Cost {
+        const start = saved.limit - saved.remaining;
+        const cost: Cost = .{
+            .lowerings = b.graph.limit - b.graph.remaining - start,
+            .first = b.graph.charged - start,
+            .wrappers = b.graph.wrappers - saved.wrappers,
+            .requested = b.graph.requested,
+            .split = b.graph.split,
+        };
+        b.endCostFailed(saved);
+        return cost;
+    }
+
+    /// Keep only the requests. A failed evaluation has no reusable cost.
+    pub fn endCostFailed(b: *Budget, saved: Graph) void {
+        b.graph.split = b.graph.split or saved.split;
+        if (b.graph.requested > saved.requested) return;
+        b.graph.requested = saved.requested;
+        b.graph.charged = saved.charged;
+    }
+
+    /// Whether the same work would succeed in this graph.
+    pub fn affords(b: *const Budget, cost: Cost) bool {
+        const grant = cost.requested -| b.graph.limit;
+        return cost.first <= b.graph.remaining and cost.lowerings <= b.graph.remaining + grant and
+            b.graph.wrappers + cost.wrappers <= initial_limit;
+    }
+
+    /// Leave a graph that affords the measured work as that work would.
+    pub fn chargeCost(b: *Budget, cost: Cost) void {
+        const start = b.graph.limit - b.graph.remaining;
+        const grant = cost.requested -| b.graph.limit;
+        b.graph.limit += grant;
+        b.graph.remaining = b.graph.remaining + grant - cost.lowerings;
+        b.graph.wrappers += cost.wrappers;
+        if (cost.requested <= b.graph.requested) return;
+        b.graph.requested = cost.requested;
+        b.graph.charged = start + cost.first;
     }
 
     pub fn chargeLowering(b: *Budget) !void {
@@ -367,6 +458,95 @@ test "a file table costs its reader one lowering whether or not the reader owns 
         try std.testing.expectEqual(null, (b.beginInitializer(.named_record, 2) catch unreachable).graph);
         b.endInitializer(saved, .success);
         try std.testing.expectEqual(before - 1, b.graph.remaining);
+    }
+}
+
+test "a measured cost leaves any graph that affords it as the work itself would" {
+    const work = struct {
+        fn run(b: *Budget, requested: u32, first: usize, rest: usize) !void {
+            const outer = b.beginDeclaration(default_quota);
+            for (0..first) |_| try b.chargeLowering();
+            b.branches.raise(requested);
+            b.restorePrefix(outer);
+            for (0..rest) |_| try b.chargeLowering();
+            for (0..first) |_| try b.chargeWrapper();
+        }
+    }.run;
+    for ([_]u32{ 1000, 1025, 1500, 9000 }) |quota| for ([_]usize{ 0, 24, 1024 }) |first| for ([_]usize{ 0, 1, 476, 900 }) |rest| {
+        const largest = std.math.clamp(quota, initial_limit, Budget.max_lowerings);
+        var own: Budget = .{};
+        const start = own.beginCost();
+        work(&own, quota, first, rest) catch continue;
+        const cost = own.endCost(start);
+        for ([_]usize{ 0, 1, 1000, 1001 }) |prefix| for ([_]u32{ 1000, 2000 }) |granted| {
+            var before: Budget = .{};
+            for (0..prefix) |_| {
+                try before.chargeLowering();
+                try before.chargeWrapper();
+            }
+            const branches = before.branches;
+            before.branches.raise(granted);
+            before.restorePrefix(branches);
+            const limit = @max(initial_limit, granted);
+            const fits = prefix + first <= limit and prefix + first + rest <= @max(limit, largest) and prefix + first <= initial_limit;
+            try std.testing.expectEqual(fits, before.affords(cost));
+            var ran = before;
+            const outcome = work(&ran, quota, first, rest);
+            if (!fits) {
+                try std.testing.expectError(error.BudgetExceeded, outcome);
+                continue;
+            }
+            try outcome;
+            before.chargeCost(cost);
+            try std.testing.expectEqual(ran, before);
+        };
+    };
+}
+
+test "a combined cost that fits succeeds wherever the other work runs" {
+    const run = struct {
+        fn run(b: *Budget, first: usize, rest: usize, other: usize, at: ?usize) !void {
+            for (0..first + rest + 1) |step| {
+                if (step == at) for (0..other) |_| try b.chargeLowering();
+                if (step == first) {
+                    const outer = b.branches;
+                    b.branches.raise(2000);
+                    b.restorePrefix(outer);
+                }
+                if (step < first + rest) try b.chargeLowering();
+            }
+        }
+    }.run;
+    var seen: [2]bool = @splat(false);
+    for ([_]usize{ 0, 11, 600 }) |first| for ([_]usize{ 0, 424, 1400 }) |rest| for ([_]usize{ 0, 1, 424, 425, 1013, 1014 }) |other| {
+        var own: Budget = .{};
+        const start = own.beginCost();
+        try run(&own, first, rest, 0, null);
+        const sum = own.endCost(start).plus(.{ .lowerings = other, .first = 0, .wrappers = 0, .requested = initial_limit, .split = false });
+        const passed = for ([_]usize{ 0, first, @min(first + 1, first + rest), first + rest }) |at| {
+            var b: Budget = .{};
+            run(&b, first, rest, other, at) catch break false;
+        } else true;
+        const budget: Budget = .{};
+        try std.testing.expectEqual(passed, budget.affords(sum));
+        seen[@intFromBool(passed)] = true;
+    };
+    try std.testing.expectEqual([_]bool{ true, true }, seen);
+}
+
+test "only work in its own graph makes a cost depend on the graph around it" {
+    for ([_]bool{ false, true }) |initializer| {
+        var b: Budget = .{ .graph = .{ .initializer = initializer } };
+        const outer = b.beginCost();
+        try b.chargeLowering();
+        const inner = b.beginCost();
+        const saved = try b.beginInitializer(.named_record, 1);
+        b.endInitializer(saved, .success);
+        try std.testing.expectEqual(!initializer, b.endCost(inner).split);
+        const last = b.beginCost();
+        try b.chargeLowering();
+        try std.testing.expect(!b.endCost(last).split);
+        try std.testing.expectEqual(!initializer, b.endCost(outer).split);
     }
 }
 

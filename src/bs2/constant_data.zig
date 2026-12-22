@@ -751,6 +751,14 @@ const GlobalWriter = struct {
         writer.scope = record;
         const file = writer.decl.file;
         const source = &file.program;
+        // zeroes writes an extern struct through its bytes. A comptime byte
+        // view cannot replace C pointer fields, so clear the image directly.
+        if (child.kind == .@"extern") if (try source.zeroesArgument(body)) |argument| {
+            const container: ?names.Container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file };
+            try writer.checkType(scratch, file, container, try source.result(argument), child);
+            @memset(bytes[0..child.layout.size], 0);
+            return;
+        };
         // In Factory(T).method(...) the inner call supplies the receiver
         // type. It is not a second runtime initializer for the field.
         if (body.len >= 4) if ((try source.result(body)).toIndex()) |call| {

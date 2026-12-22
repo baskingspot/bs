@@ -110,10 +110,6 @@ pub const Capture = struct {
     open: bool,
     identity_slot: ?u32 = null,
     dynamic: bool = false,
-    /// Every error that can leave the frame, even though its declared set is
-    /// open. `names` also holds the reserved SkipZigTest status, which may
-    /// not be one of them.
-    exits: ?[]const []const u8 = null,
 
     pub const dynamic_status = std.math.maxInt(u8);
 

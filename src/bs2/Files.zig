@@ -721,11 +721,6 @@ pub const Decl = struct {
                 const symbol = cb.symbol orelse return error.UnsupportedSignature;
                 try writer.print("Fn{d}:{s}", .{ symbol.len, symbol });
             },
-            .tuple_record_slice => |v| {
-                const r = v.record;
-                if (!r.fileOwned() or r.reified != null) return error.UnsupportedSignature;
-                try writer.print("[{d}R{d}:{s}:{d}", .{ @intFromBool(v.mutable), r.file.len, r.file, @backingInt(r.inst) });
-            },
             else => try writeType(writer, ty),
         }
     }
@@ -776,7 +771,7 @@ pub const Decl = struct {
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_record_slice, .tuple_pointer, .enum_row, .packed_pointer, .many_address => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_callback, .tuple_prototype, .tuple_record, .tuple_pointer, .enum_row, .packed_pointer, .many_address => return error.UnsupportedSignature,
             .tuple_optional_record => |r| {
                 if (!r.fileOwned() or r.reified != null) return error.UnsupportedSignature;
                 try writer.print("?R{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });
@@ -802,6 +797,11 @@ pub const Decl = struct {
                 },
                 .union_storage => return error.UnsupportedSignature,
                 .integer => unreachable,
+            },
+            .tuple_record_slice => |v| {
+                const r = v.record;
+                if (!r.fileOwned() or r.reified != null) return error.UnsupportedSignature;
+                try writer.print("[{d}R{d}:{s}:{d};", .{ @intFromBool(v.mutable), r.file.len, r.file, @backingInt(r.inst) });
             },
             .array => |a| try writeArray(writer, .{ .ty = a.ty, .mode = .value, .sentinel = a.sentinel, .alignment = null, .allow_zero = false }),
             .array_pointer => |array| try writeArray(writer, array),
@@ -2066,8 +2066,11 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                     }
                     const nested = try files.selectedBody(scratch, p, found.value_body orelse return error.ExpectedNamespace, reached);
                     if (kind == .projection and rest + 2 == fields.len) {
-                        if ((try p.result(nested)).toIndex()) |value| if (p.tag(value) == .struct_init or p.tag(value) == .struct_init_anon or p.tag(value) == .call or p.tag(value) == .field_call)
-                            return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };
+                        if ((try p.result(nested)).toIndex()) |value| if (switch (p.tag(value)) {
+                            .struct_init, .struct_init_anon, .call, .field_call => true,
+                            .array_init, .array_init_ref, .array_cat, .str, .struct_init_empty => std.mem.eql(u8, fields[rest + 1], "len"),
+                            else => false,
+                        }) return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };
                     }
                     // Resolve a qualified alias in the member's own scope:
                     // its first name may be a private sibling import.

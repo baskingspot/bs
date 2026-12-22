@@ -4935,3 +4935,525 @@ test "a generic returns an optional imported file record it captured" {
         },
     }, "start", 42);
 }
+
+test "imported element and work types survive a reflected walk" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const c = @import("mg1c.zig");
+        \\fn walk(value: anytype) u32 {
+        \\    const T = @TypeOf(value.*);
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| {
+        \\            var n: u32 = 0;
+        \\            inline for (info.field_names, info.field_types) |name, F| {
+        \\                if (F == []const u8) n += 100;
+        \\                n += walk(&@field(value.*, name));
+        \\            }
+        \\            return n;
+        \\        },
+        \\        .@"union" => switch (value.*) {
+        \\            inline else => |*p| return walk(p),
+        \\        },
+        \\        .optional => {
+        \\            if (value.*) |*p| return walk(p);
+        \\            return 0;
+        \\        },
+        \\        .pointer => {
+        \\            var n: u32 = 0;
+        \\            for (value.*) |*p| n += walk(p);
+        \\            return n;
+        \\        },
+        \\        .int => return value.*,
+        \\        else => return 0,
+        \\    }
+        \\}
+        \\fn read(n: u32) ?c.Work {
+        \\    if (n == 0) return null;
+        \\    return .{ .n = 42 };
+        \\}
+        \\export fn start() u8 {
+        \\    var w = read(1).?;
+        \\    return @intCast(walk(&w));
+        \\}
+        },
+        .{ .path = "mg1c.zig", .bytes =
+        \\pub fn Parser(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn parse(n: u32) T {
+        \\            _ = n;
+        \\            return undefined;
+        \\        }
+        \\    };
+        \\}
+        \\pub const TextEdit = struct {
+        \\    range: u32,
+        \\    newText: []const u8,
+        \\};
+        \\pub const TextDocument = struct {
+        \\    uri: []const u8,
+        \\    pub const Edit = struct {
+        \\        n: u32,
+        \\        edits: []const union(enum) {
+        \\            text: TextEdit,
+        \\            snippet: Snippet,
+        \\            pub const parse = Parser(@This()).parse;
+        \\        },
+        \\        pub const Snippet = struct { m: u32 };
+        \\    };
+        \\};
+        \\pub const Create = struct { uri: []const u8 };
+        \\pub const Work = struct {
+        \\    list: ?[]const union(enum) {
+        \\        a: TextDocument.Edit,
+        \\        b: Create,
+        \\        pub const parse = Parser(@This()).parse;
+        \\    } = null,
+        \\    n: u32 = 0,
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "qualified type functions select fallible results" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("kl_lib.zig");
+        \\const Error = error{Bad};
+        \\fn b(comptime m: []const u8, n: usize) lib.P(m) { return @intCast(n); }
+        \\fn c(comptime m: []const u8, n: usize) Error!lib.P(m) { if (n == 0) return error.Bad; return @intCast(n); }
+        \\fn d(comptime m: []const u8, n: usize) Error!lib.R(m) { if (n == 0) return error.Bad; if (n == 1) return null; return .{ .a = @intCast(n) }; }
+        \\export fn start() u8 {
+        \\    if (c("x", 0)) |_| return 1 else |_| {}
+        \\    if ((d("x", 1) catch return 2) != null) return 3;
+        \\    return b("x", 12) + (c("x", 20) catch return 4) + @as(u8, @intCast((d("x", 10) catch return 5).?.a));
+        \\}
+        },
+        .{ .path = "kl_lib.zig", .bytes =
+        \\pub const Loc = struct { a: u32, b: ?[]const u8 = null };
+        \\pub fn P(comptime m: []const u8) type {
+        \\    if (m.len == 1) return u8;
+        \\    if (m.len == 2) return Loc;
+        \\    @compileError("unknown " ++ m);
+        \\}
+        \\pub fn R(comptime m: []const u8) type {
+        \\    if (m.len == 1) return ?Loc;
+        \\    if (m.len == 2) return ?[]const u8;
+        \\    @compileError("unknown " ++ m);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "nested factory maps reflect their fields across files" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const json = @import("nj_json.zig");
+        \\const Work = struct { changes: json.ArrayHashMap(u32), n: u32 = 10 };
+        \\fn walk(value: anytype) u32 {
+        \\    const T = @TypeOf(value.*);
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| {
+        \\            var n: u32 = 0;
+        \\            inline for (info.field_names, info.field_types) |name, F| {
+        \\                if (F == []const u8) n += 2;
+        \\                n += walk(&@field(value.*, name));
+        \\            }
+        \\            return n;
+        \\        },
+        \\        .int => return value.*,
+        \\        else => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var w: Work = .{ .changes = .{ .map = .{ .vals = &.{}, .uri = "ab", .n = 30 } } };
+        \\    return @intCast(walk(&w));
+        \\}
+        },
+        .{ .path = "nj_json.zig", .bytes =
+        \\const map = @import("nj_map.zig");
+        \\pub fn ArrayHashMap(comptime T: type) type {
+        \\    return struct {
+        \\        map: map.String(T),
+        \\        const Self = @This();
+        \\        pub fn count(s: *const Self) u32 {
+        \\            return s.map.n;
+        \\        }
+        \\    };
+        \\}
+        },
+        .{ .path = "nj_map.zig", .bytes =
+        \\pub fn String(comptime V: type) type {
+        \\    return struct {
+        \\        vals: []const V,
+        \\        uri: []const u8,
+        \\        n: u32,
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "reflected construction fills a field with a slice of unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const t = @import("qb_t.zig");
+        \\fn parse(comptime T: type, n: u8) error{Bad}!T {
+        \\    switch (@typeInfo(T)) {
+        \\        .int => return n,
+        \\        .@"struct" => |info| {
+        \\            var r: T = undefined;
+        \\            var i: usize = 0;
+        \\            while (i < info.field_names.len) : (i += 1) {
+        \\                inline for (info.field_names, info.field_types, 0..) |name, F, k| {
+        \\                    if (k == i) {
+        \\                        @field(r, name) = try parse(F, n);
+        \\                        break;
+        \\                    }
+        \\                } else return error.Bad;
+        \\            }
+        \\            return r;
+        \\        },
+        \\        .pointer => {
+        \\            if (n == 0) return error.Bad;
+        \\            return &.{ .quick, .{ .custom = "abcd" } };
+        \\        },
+        \\        else => return error.Bad,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const c = parse(t.Caps, 34) catch return 1;
+        \\    const s = c.opts.set;
+        \\    return c.n + switch (s[1]) {
+        \\        .custom => |b| @as(u8, @intCast(b.len)),
+        \\        else => 9,
+        \\    } + @as(u8, @intCast(s.len)) * 2;
+        \\}
+        },
+        .{ .path = "qb_t.zig", .bytes =
+        \\const types = @This();
+        \\pub const Action = struct {
+        \\    pub const Kind = union(enum) { empty, quick, custom: []const u8 };
+        \\};
+        \\pub const Caps = struct {
+        \\    pub const Options = struct { set: []const types.Action.Kind };
+        \\    opts: Options,
+        \\    n: u8,
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "a pointer to an imported record stores a slice of unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const t = @import("qb_t.zig");
+        \\fn kinds(n: u8) error{Bad}![]const t.Action.Kind {
+        \\    if (n == 0) return error.Bad;
+        \\    return &.{ .quick, .{ .custom = "abcd" } };
+        \\}
+        \\fn fill(o: *t.Caps.Options, n: u8) !void {
+        \\    o.set = &.{};
+        \\    o.set = try kinds(n);
+        \\}
+        \\export fn start() u8 {
+        \\    var c: t.Caps = .{ .opts = .{ .set = &.{} }, .n = 34 };
+        \\    fill(&c.opts, 0) catch {
+        \\        if (c.opts.set.len != 0) return 1;
+        \\        fill(&c.opts, 1) catch return 2;
+        \\        return c.n + @as(u8, @intCast(c.opts.set.len)) * 2 + @as(u8, @intCast(c.opts.set[1].custom.len));
+        \\    };
+        \\    return 3;
+        \\}
+        },
+        .{ .path = "qb_t.zig", .bytes =
+        \\const types = @This();
+        \\pub const Action = struct {
+        \\    pub const Kind = union(enum) { empty, quick, custom: []const u8 };
+        \\};
+        \\pub const Caps = struct {
+        \\    pub const Options = struct { set: []const types.Action.Kind };
+        \\    opts: Options,
+        \\    n: u8,
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "switch arms call declarations through inline imports" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Tag = enum { init, @"a/b", none, other };
+        \\fn R(comptime m: []const u8) type {
+        \\    return if (m.len == 4 and m[0] == 'i') u32 else ?u32;
+        \\}
+        \\fn call(n: *u32, comptime m: []const u8, p: u32) error{Bad}!R(m) {
+        \\    return switch (@field(Tag, m)) {
+        \\        .init => try begin(n, p),
+        \\        .@"a/b" => try @import("lib.zig").@"a/b"(n, p),
+        \\        .none => null,
+        \\        .other => return null,
+        \\    };
+        \\}
+        \\fn begin(n: *u32, p: u32) error{Bad}!u32 {
+        \\    n.* += p;
+        \\    return n.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 3;
+        \\    const a = call(&n, "init", 5) catch return 1;
+        \\    const b = (call(&n, "a/b", 7) catch return 2) orelse return 3;
+        \\    if (call(&n, "a/b", 0)) |_| return 4 else |_| {}
+        \\    if ((call(&n, "other", 0) catch return 5) != null) return 6;
+        \\    return @intCast(a + b + n + 8);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn @"a/b"(n: *u32, p: u32) error{Bad}!?u32 {
+        \\    n.* += 1;
+        \\    if (p == 0) return error.Bad;
+        \\    return p + n.*;
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a generic call returns a qualified record slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const l = @import("re_l.zig");
+        \\var store: [2]l.Config.Module = undefined;
+        \\fn collect(src: anytype, path: ?[]const u8) ![]const l.Config.Module {
+        \\    if (src.n == 0) return error.Empty;
+        \\    store[0] = .{ .name = "zx", .path = path orelse "none" };
+        \\    store[1] = .{ .name = "ab", .path = src.name };
+        \\    return store[0..src.n];
+        \\}
+        \\fn plain(src: anytype) []const l.Config.Module {
+        \\    return store[0..src.n];
+        \\}
+        \\export fn start() u8 {
+        \\    if (collect(.{ .n = @as(usize, 0), .name = "q" }, null)) |_| return 1 else |_| {}
+        \\    const got = blk: {
+        \\        defer store[1].name = "abc";
+        \\        break :blk collect(.{ .n = @as(usize, 2), .name = "wxyz" }, "abcde") catch return 2;
+        \\    };
+        \\    return @intCast(got[0].path.len * 4 + got[1].path.len * 3 + got[1].name.len + got.len + plain(.{ .n = @as(usize, 1) }).len * 5);
+        \\}
+        },
+        .{ .path = "re_l.zig", .bytes =
+        \\pub const Config = struct {
+        \\    pub const Module = struct { name: []const u8, path: []const u8 };
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "a fallible call returns an optional slice of imported unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const l = @import("rg_l.zig");
+        \\fn actions(room: []l.Action.Result, items: []const l.Action.Item, n: u32) error{Bad}!?[]const l.Action.Result {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return null;
+        \\    const result: []l.Action.Result = room[0..items.len];
+        \\    for (items, result) |item, *out| out.* = .{ .action = item };
+        \\    return result;
+        \\}
+        \\fn dispatch(room: []l.Action.Result, items: []const l.Action.Item, n: u32) error{Bad}!?[]const l.Action.Result {
+        \\    return switch (n) {
+        \\        9 => null,
+        \\        else => try actions(room, items, n),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var room: [2]l.Action.Result = undefined;
+        \\    const items = [_]l.Action.Item{ .{ .title = "wxyz", .kind = .fix }, .{ .title = "ab", .kind = .{ .custom = "q" } } };
+        \\    if (dispatch(&room, &items, 0)) |_| return 1 else |_| {}
+        \\    if ((dispatch(&room, &items, 1) catch return 2) != null) return 3;
+        \\    if ((dispatch(&room, &items, 9) catch return 4) != null) return 5;
+        \\    const got = (dispatch(&room, &items, 2) catch return 6) orelse return 7;
+        \\    return switch (got[1]) {
+        \\        .command => 8,
+        \\        .action => |a| switch (a.kind) {
+        \\            .fix => 9,
+        \\            .custom => |c| @as(u8, @intCast(c.len + a.title.len * 10 + got.len * 9 + 3)),
+        \\        },
+        \\    };
+        \\}
+        },
+        .{ .path = "rg_l.zig", .bytes =
+        \\pub const Action = struct {
+        \\    pub const Kind = union(enum) { fix, custom: []const u8 };
+        \\    pub const Result = union(enum) { command: u32, action: Item };
+        \\    pub const Item = struct { title: []const u8, kind: Kind };
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "type switches select slices of qualified records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Config = @import("rh_l.zig");
+        \\fn size(comptime T: type, value: T) error{Bad}!usize {
+        \\    const val = switch (@typeInfo(T)) {
+        \\        .optional => if (value) |v| v else return 1,
+        \\        else => value,
+        \\    };
+        \\    switch (@TypeOf(val)) {
+        \\        []const []const u8 => return val[0].len * 5,
+        \\        []const Config.Module => {
+        \\            var n: usize = 0;
+        \\            for (val) |m| n += m.name.len + m.path.len * 2;
+        \\            return n;
+        \\        },
+        \\        []const u8 => return val.len,
+        \\        else => return val,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const c: Config = .{ .name = "abcd", .modules = &.{ .{ .name = "x", .path = "yz" }, .{ .name = "pqr", .path = "" } }, .n = 20 };
+        \\    var n: usize = 0;
+        \\    inline for (@typeInfo(Config).@"struct".field_names, @typeInfo(Config).@"struct".field_types) |name, T|
+        \\        n += size(T, @field(c, name)) catch return 1;
+        \\    const words = [_][]const u8{"ab"};
+        \\    n += size([]const []const u8, &words) catch return 2;
+        \\    return @intCast(n);
+        \\}
+        },
+        .{ .path = "rh_l.zig", .bytes =
+        \\pub const Module = struct { name: []const u8, path: []const u8 };
+        \\name: ?[]const u8 = null,
+        \\modules: []const Module = &.{},
+        \\n: u32 = 0,
+        },
+    }, "start", 42);
+}
+
+test "a union method alias selects a factory specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("al_types.zig");
+        \\fn read(comptime T: type, n: u32) error{Bad}!T {
+        \\    if (@typeInfo(T) == .@"union" and @hasDecl(T, "parse")) return T.parse(n);
+        \\    return error.Bad;
+        \\}
+        \\fn fill(comptime T: type, n: u32) error{Bad}!T {
+        \\    var r: T = undefined;
+        \\    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, F| {
+        \\        @field(r, name) = try read(F, if (name.len == 1) n else 5);
+        \\    }
+        \\    return r;
+        \\}
+        \\const Pair = struct { a: types.Token, other: types.Token };
+        \\export fn start() u8 {
+        \\    if (fill(Pair, 0)) |_| return 1 else |_| {}
+        \\    const p = fill(Pair, 36) catch return 2;
+        \\    return @intCast(p.a.integer + p.other.text.len);
+        \\}
+        },
+        .{ .path = "al_types.zig", .bytes =
+        \\const lib = @import("al_lib.zig");
+        \\pub const Token = union(enum) {
+        \\    integer: u32,
+        \\    text: []const u8,
+        \\    pub const parse = lib.Parser(@This()).parse;
+        \\};
+        },
+        .{ .path = "al_lib.zig", .bytes =
+        \\pub fn Parser(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn parse(n: u32) error{Bad}!T {
+        \\            if (n == 0) return error.Bad;
+        \\            return if (n > 9) .{ .integer = n } else .{ .text = "abcdef" };
+        \\        }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "an imported extern variable keeps its declaration through edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const l = @import("lib.zig");
+        \\export var ev: u64 = 0x200000001;
+        \\fn pick(b: bool) *l.S {
+        \\    return switch (b) {
+        \\        true => &l.ev,
+        \\        false => &l.other,
+        \\    };
+        \\}
+        \\export var other: u64 = 0x700000006;
+        \\export fn start() u32 {
+        \\    return pick(true).b * 10 + pick(false).b;
+        \\}
+    };
+    const vars = "pub extern var ev: S; pub extern var other: S;";
+    const lib = "pub const S = extern struct { a: u32, b: u32 }; ";
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = lib ++ vars } }, "start", 27);
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = "pub const S = extern struct { b: u32, a: u32 }; " ++ vars } }, "start", 16);
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, .{ .path = "lib.zig", .bytes = lib ++ "pub extern const ev: S; pub extern var other: S;" } }, "start"));
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, .{ .path = "lib.zig", .bytes = lib ++ "pub extern var ev: T; pub extern var other: S; const T = extern struct { a: u64 };" } }, "start"));
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = lib ++ vars } }, "start", 27);
+}
+
+test "a zeroed C record default stays addressable beside a local replacement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\const Type = extern struct { size: usize, elements: [*c][*c]Type };
+        \\const Cif = extern struct { n: c_uint, args: [*c][*c]Type, rtype: [*c]Type, sum: usize };
+        \\const Raw = extern struct { n: c_uint, sum: usize };
+        \\const Box = struct { cif: Cif = std.mem.zeroes(Cif), k: u32 };
+        \\var boxed: Box = .{ .k = 2 };
+        \\fn get(b: bool) ?*Box { return if (b) &boxed else null; }
+        \\fn fill(p: *Cif, n: usize) void { p.n = 5; p.sum = n; }
+        \\fn read(p: *const Cif) usize { return p.sum + p.n; }
+        \\fn run(k: u32) usize {
+        \\    const box = get(k != 9) orelse return 100;
+        \\    var use = &box.cif;
+        \\    var local: Cif = undefined;
+        \\    if (k > box.k) {
+        \\        fill(&local, k);
+        \\        use = &local;
+        \\    }
+        \\    use.sum += 1;
+        \\    return read(use);
+        \\}
+        \\export fn start() usize {
+        \\    const fresh: Box = .{ .k = 3 };
+        \\    return run(1) * 1000 + run(5) * 10 + boxed.cif.sum + fresh.cif.sum + fresh.cif.n;
+        \\}
+    };
+    // The default is recognized by name, as for arrays; its body never runs.
+    const std_file: Session.Source = .{ .path = "std:std.zig", .bytes = "pub const mem = struct { pub fn zeroes(comptime T: type) T { return undefined; } };" };
+    try helpers.checkFiles(&s, &.{ root, std_file }, "start", 1111);
+    const bad = try gpa.dupeSentinel(u8, root.bytes, 0);
+    defer gpa.free(bad);
+    const call = "zeroes(";
+    @memcpy(bad[std.mem.find(u8, bad, call).? + call.len ..][0..3], "Raw");
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = bad }, std_file }, "start"));
+}

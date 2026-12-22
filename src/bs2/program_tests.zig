@@ -593,6 +593,13 @@ test "a managed map forwards a mutable record slice to its inner table" {
     try regression(.managed, 60);
 }
 
+test "generated maps forward scalar pointers and aliases as values after a fixed key type" {
+    try regression(.primitive, 1);
+    try regression(.primitive, 4);
+    try regression(.primitive, 8);
+    try regression(.primitive, 63);
+}
+
 test "generated catch switches inspect a saved or explicitly coerced error union" {
     try regression(.routing, 2);
     try regression(.routing, 4);
@@ -604,6 +611,49 @@ test "generated catch fallback sees the original error after a narrower capture"
     try regression(.routing, 112);
     try regression(.routing, 120);
     try regression(.routing, 127);
+}
+
+test "generated error arguments preserve a wide payload and the saved error name" {
+    try regression(.packet, 1);
+    try regression(.packet, 5);
+    try regression(.packet, 9);
+    try regression(.packet, 17);
+}
+
+test "a generated catch reads the error delivered alongside its argument" {
+    try regression(.packet, 32);
+    try regression(.packet, 63);
+}
+
+test "a generated loop recognizes errors assigned after its first read" {
+    try regression(.pending, 0);
+    try regression(.pending, 13);
+    try regression(.pending, 31);
+}
+
+test "generated comparisons use a runtime error identity in either operand order" {
+    try regression(.compared, 0);
+    try regression(.compared, 54);
+    try regression(.compared, 126);
+}
+
+test "a generated optional argument supplies the contextual record literal type" {
+    try regression(.parcel, 0);
+    try regression(.parcel, 14);
+}
+
+test "generated optional record aliases work as parameters and as type arguments" {
+    try regression(.parcel, 32);
+    try regression(.parcel, 33);
+    try regression(.parcel, 110);
+    try regression(.parcel, 119);
+}
+
+test "generated union variants preserve a factory's argument through qualified aliases" {
+    try regression(.issue, 0);
+    try regression(.issue, 3);
+    try regression(.issue, 39);
+    try regression(.issue, 63);
 }
 
 test "a pointer to an explicit union literal keeps its nominal type" {

@@ -30677,3 +30677,144 @@ test "a generic union captures slices and keeps their mutability" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "        .value => |v| v[0] = 1," ++ tail, "start"));
     try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
 }
+
+test "a computed fallible result keeps the reflected callee errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Handler = struct {
+        \\    n: u32,
+        \\    pub fn plain(h: *Handler, k: u32) u32 { return h.n + k; }
+        \\    pub fn maybe(h: *const Handler, k: u32) !u32 { if (k > 9) return error.Big; return h.n * k; }
+        \\    pub fn nothing(h: *Handler, k: u32) void { h.n += k; }
+        \\    pub fn free(k: u32) u32 { return k; }
+        \\};
+        \\fn Result(comptime H: type, comptime name: []const u8) type {
+        \\    if (!@hasDecl(H, name) and !@hasField(H, name)) @compileError("missing " ++ name);
+        \\    const func = @field(H, name);
+        \\    const Func = switch (@typeInfo(@TypeOf(func))) {
+        \\        .pointer => |info| switch (info.size) {
+        \\            .one => info.child,
+        \\            .many, .slice, .c => @TypeOf(func),
+        \\        },
+        \\        else => @TypeOf(func),
+        \\    };
+        \\    const Return = switch (@typeInfo(Func)) {
+        \\        .@"fn" => |info| info.return_type.?,
+        \\        else => @compileError("not a function"),
+        \\    };
+        \\    return switch (@typeInfo(Return)) {
+        \\        .error_union, .error_set => Return,
+        \\        else => error{}!Return,
+        \\    };
+        \\}
+        \\fn call(ptr: anytype, comptime name: []const u8, args: anytype) Result(@TypeOf(ptr.*), name) {
+        \\    const H = @TypeOf(ptr.*);
+        \\    const func = @field(H, name);
+        \\    const info = switch (@typeInfo(@TypeOf(func))) {
+        \\        .pointer => |info| switch (info.size) {
+        \\            .one => @typeInfo(info.child).@"fn",
+        \\            .many, .slice, .c => comptime unreachable,
+        \\        },
+        \\        .@"fn" => |info| info,
+        \\        else => comptime unreachable,
+        \\    };
+        \\    if (info.param_types.len >= 1) switch (info.param_types[0].?) {
+        \\        H, *H, *const H => {},
+        \\        else => return @call(.auto, func, args),
+        \\    } else return @call(.auto, func, args);
+        \\    return switch (info.param_types[0].?) {
+        \\        H => @call(.auto, func, .{ptr.*} ++ args),
+        \\        *H, *const H => @call(.auto, func, .{ptr} ++ args),
+        \\        else => comptime unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var h: Handler = .{ .n = 5 };
+        \\    var sum: u32 = 0;
+        \\    if (call(&h, "plain", .{@as(u32, 6)})) |r| sum += r else |_| return 1;
+        \\    if (call(&h, "nothing", .{@as(u32, 2)})) |r| { if (@TypeOf(r) != void) return 9; } else |_| return 2;
+        \\    if (call(&h, "maybe", .{@as(u32, 3)})) |r| sum += r else |_| return 3;
+        \\    if (call(&h, "maybe", .{@as(u32, 10)})) |_| return 4 else |e| if (e != error.Big) return 5;
+        \\    if (call(&h, "free", .{@as(u32, 11)})) |r| sum += r else |_| return 6;
+        \\    return @intCast(sum);
+        \\}
+    , "start", 43);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const Handler = struct {
+        \\    n: u32,
+        \\    pub fn plain(h: *Handler, k: u32) u32 { return h.n + k; }
+        \\    pub fn maybe(h: *const Handler, k: u32) !u32 { if (k > 9) return error.Big; return h.n * k; }
+        \\    pub fn nothing(h: *Handler, k: u32) void { h.n += k; }
+        \\    pub fn free(k: u32) u32 { return k; }
+        \\};
+        \\fn Result(comptime H: type, comptime name: []const u8) type {
+        \\    if (!@hasDecl(H, name) and !@hasField(H, name)) @compileError("missing " ++ name);
+        \\    const func = @field(H, name);
+        \\    const Func = switch (@typeInfo(@TypeOf(func))) {
+        \\        .pointer => |info| switch (info.size) {
+        \\            .one => info.child,
+        \\            .many, .slice, .c => @TypeOf(func),
+        \\        },
+        \\        else => @TypeOf(func),
+        \\    };
+        \\    const Return = switch (@typeInfo(Func)) {
+        \\        .@"fn" => |info| info.return_type.?,
+        \\        else => @compileError("not a function"),
+        \\    };
+        \\    return switch (@typeInfo(Return)) {
+        \\        .error_union, .error_set => Return,
+        \\        else => error{}!Return,
+        \\    };
+        \\}
+        \\fn call(ptr: anytype, comptime name: []const u8, args: anytype) Result(@TypeOf(ptr.*), name) {
+        \\    const H = @TypeOf(ptr.*);
+        \\    const func = @field(H, name);
+        \\    const info = switch (@typeInfo(@TypeOf(func))) {
+        \\        .pointer => |info| switch (info.size) {
+        \\            .one => @typeInfo(info.child).@"fn",
+        \\            .many, .slice, .c => comptime unreachable,
+        \\        },
+        \\        .@"fn" => |info| info,
+        \\        else => comptime unreachable,
+        \\    };
+        \\    if (info.param_types.len >= 1) switch (info.param_types[0].?) {
+        \\        H, *H, *const H => {},
+        \\        else => return @call(.auto, func, args),
+        \\    } else return @call(.auto, func, args);
+        \\    return switch (info.param_types[0].?) {
+        \\        H => @call(.auto, func, .{ptr.*} ++ args),
+        \\        *H, *const H => @call(.auto, func, .{ptr} ++ args),
+        \\        else => comptime unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var h: Handler = .{ .n = 5 };
+        \\    var sum: u32 = 0;
+        \\    if (call(&h, "plain", .{@as(u32, 6)})) |r| sum += r else |_| return 1;
+        \\    if (call(&h, "nothing", .{@as(u32, 2)})) |r| { if (@TypeOf(r) != void) return 9; } else |_| return 2;
+        \\    if (call(&h, "maybe", .{"x"})) |r| sum += r else |_| return 3;
+        \\    if (call(&h, "maybe", .{@as(u32, 10)})) |_| return 4 else |e| if (e != error.Big) return 5;
+        \\    if (call(&h, "free", .{@as(u32, 11)})) |r| sum += r else |_| return 6;
+        \\    return @intCast(sum);
+        \\}
+    , "start"));
+}
+
+test "a fallible optional result carries a captured union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u32, b: []const u8 };
+        \\fn Box(comptime T: type) type { return struct { v: u32, fn get(s: @This(), k: u32) !?T { if (k == 0) return null; if (k > 9) return error.Big; return .{ .a = s.v + k }; } }; }
+        \\fn plain(k: u32) error{Big}!?U { if (k == 0) return null; if (k > 9) return error.Big; return .{ .b = "abc" }; }
+        \\export fn start() u8 {
+        \\    const b: Box(U) = .{ .v = 30 };
+        \\    if ((b.get(0) catch return 1) != null) return 2;
+        \\    if (b.get(10)) |_| return 3 else |_| {}
+        \\    const u = (b.get(5) catch return 4) orelse return 5;
+        \\    const p = (plain(5) catch return 6) orelse return 7;
+        \\    return @intCast(u.a + p.b.len + 5);
+        \\}
+    , "start", 43);
+}

@@ -7045,7 +7045,7 @@ test "a typed file alias forwards frozen metadata only within comptime" {
     try testing.expectError(error.RuntimeArgument, s.supply(metadata_alias ++ "export fn start(i: usize) u8 { return @bitSizeOf(t.get(i).?.T); }"));
 }
 
-test "discovery replays frozen metadata at its original row offset across scratch resets" {
+test "discovery replays frozen metadata at any row offset across scratch resets" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -7060,24 +7060,35 @@ test "discovery replays frozen metadata at its original row offset across scratc
         defer scratch.deinit();
         var evaluation = Comptime.init(gpa, scratch.allocator(), a);
         // An unrelated check must not prevent reuse.
-        if (pass == 1) try evaluation.checked_namespaces.put(evaluation.scratch, "prior", {});
+        if (pass == 1) try evaluation.checked_namespaces.put(evaluation.scratch, "prior", true);
         if (offset) {
+            // An id that was not rebased would select this row instead.
             var entries = cache.valueIterator();
-            try evaluation.metadata_rows.append(evaluation.scratch, entries.next().?.items[0].rows[0]);
+            try evaluation.metadata_rows.append(evaluation.scratch, entries.next().?.items[0].rows[pass - 2]);
         }
         files.observations = .{};
         var sema = Sema.init(evaluation.scratch, a, &files, start, &evaluation);
         _ = try sema.analyze(null);
         // A rebuild would return the same rows but miss the marked observation.
-        try testing.expectEqual(pass != 0 and pass != 2, files.observations.error_codes);
+        try testing.expectEqual(pass != 0, files.observations.error_codes);
+        var tables = evaluation.receiver_tables.valueIterator();
+        while (tables.next()) |table| {
+            for (table.metadata) |ids| for (0..ids.len) |i| {
+                const id = std.mem.readInt(u64, table.storage.bytes[ids.offset + i * 8 ..][0..8], .little);
+                try testing.expectEqual(i + @intFromBool(offset), id);
+            };
+            try testing.expectEqual(1, table.metadata.len);
+        }
         const rows = evaluation.metadata_rows.items;
         try testing.expectEqual(@as(usize, if (offset) 3 else 2), rows.len);
         try testing.expectEqualStrings("first", rows[rows.len - 1].fields[0].optional_bytes.?);
-        try testing.expectEqual(1, cache.count());
+        // The alias and the table it reads each have one copy.
+        try testing.expectEqual(2, cache.count());
         var entries = cache.valueIterator();
-        const list = entries.next().?.items;
-        try testing.expectEqual(@as(usize, if (pass < 2) 1 else 2), list.len);
-        list[list.len - 1].table.observations.error_codes = true;
+        while (entries.next()) |list| {
+            try testing.expectEqual(1, list.items.len);
+            list.items[0].table.observations.error_codes = true;
+        }
     }
 }
 
@@ -7123,68 +7134,282 @@ test "each revision evaluates a file table once for all of its readers" {
     }
 }
 
-test "a reused table replays the namespace checks it made and requires those it skipped" {
+const checked_table =
+    \\const dep = @import("dep.zig");
+    \\fn Checked(comptime T: type) type {
+    \\    return struct {
+    \\        comptime { if (@sizeOf(T) != dep.size) @compileError("size"); }
+    \\        value: T,
+    \\    };
+    \\}
+    \\fn Table(comptime T: type) type {
+    \\    return struct {
+    \\        items: [*]const T,
+    \\        inline fn make(comptime rows: anytype) @This() {
+    \\            comptime {
+    \\                const c: Checked(u16) = .{ .value = 9 };
+    \\                var items: [2]T = undefined;
+    \\                items[0] = rows.@"0";
+    \\                items[1] = c.value;
+    \\                const saved = items;
+    \\                return .{ .items = &saved };
+    \\            }
+    \\        }
+    \\        fn get(self: @This(), i: usize) T { return self.items[i]; }
+    \\    };
+    \\}
+    \\const t: Table(u8) = .make(.{3});
+    \\fn only() u8 { const c: Checked(u16) = .{ .value = 9 }; return @intCast(c.value); }
+    \\fn checks() u8 { const c: Checked(u16) = .{ .value = 9 }; return if (comptime t.get(1) == 9) @intCast(c.value) else 0; }
+    \\export fn start() u8 { return if (comptime t.get(1) == 9) 42 else 0; }
+    \\const Plain = struct { items: [*]const u8, fn get(self: Plain) u8 { return self.items[0]; } };
+    \\const first: Plain = blk: { var a: [1]u8 = undefined; a[0] = t.get(1); const saved = a; break :blk .{ .items = &saved }; };
+    \\const second: Plain = blk: { var a: [1]u8 = undefined; a[0] = t.get(1); const saved = a; break :blk .{ .items = &saved }; };
+    \\fn checksFirst() u8 { const c: Checked(u16) = .{ .value = 9 }; return if (comptime first.get() == 9) @intCast(c.value) else 0; }
+    \\fn checksSecond() u8 { const c: Checked(u16) = .{ .value = 9 }; return if (comptime second.get() == 9) @intCast(c.value) else 0; }
+    \\fn onlySecond() u8 { return if (comptime second.get() == 9) 42 else 0; }
+;
+
+fn checkedFiles(files: *Files, a: std.mem.Allocator) !*const Files.File {
+    const file = try analysisRoot(files, a, checked_table);
+    try files.enqueue(a, "dep.zig");
+    var diagnostic: ?Diagnostic = null;
+    try files.observe(gpa, a, .{ .bytes = "pub const size = 2;" }, &.empty, .{ .first = &diagnostic });
+    files.discovery = .{ .arena = a };
+    return file;
+}
+
+fn visitsDependency(sema: *Sema) !bool {
+    var targets: std.ArrayList(Sema.Target) = .empty;
+    try sema.orderedTargets(&targets);
+    const dep = sema.files.by_path.getIndex("dep.zig").?;
+    for (targets.items) |target| for (target) |ns| if (ns.file == dep) return true;
+    return false;
+}
+
+test "a reused table passes the checks it needs on to the table that reads it" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var files = Files.empty;
     defer files.releaseExcept(gpa, &.empty);
-    const file = try analysisRoot(&files, a,
-        \\fn Checked(comptime T: type) type {
-        \\    return struct {
-        \\        comptime { if (@sizeOf(T) != 2) @compileError("size"); }
-        \\        value: T,
-        \\    };
-        \\}
-        \\fn Table(comptime T: type) type {
-        \\    return struct {
-        \\        items: [*]const T,
-        \\        inline fn make(comptime rows: anytype) @This() {
-        \\            comptime {
-        \\                const c: Checked(u16) = .{ .value = 9 };
-        \\                var items: [2]T = undefined;
-        \\                items[0] = rows.@"0";
-        \\                items[1] = c.value;
-        \\                const saved = items;
-        \\                return .{ .items = &saved };
-        \\            }
-        \\        }
-        \\        fn get(self: @This(), i: usize) T { return self.items[i]; }
-        \\    };
-        \\}
-        \\const t: Table(u8) = .make(.{3});
-        \\export fn start() u8 { return if (comptime t.get(1) == 9) 42 else 0; }
-    );
-    files.discovery = .{ .arena = a };
-    const start = file.declaration(file.program.decls.getIndex("start").?);
-    var name: []const u8 = "";
-    // Build with the check already made, then without it, then reuse both.
-    for ([_]bool{ true, false, false, true }, 0..) |prior, pass| {
-        var scratch = std.heap.ArenaAllocator.init(gpa);
-        defer scratch.deinit();
-        if (pass == 0) {
-            var probe = Comptime.init(gpa, scratch.allocator(), a);
-            files.discovery.?.tables.remaining = 0;
-            var sema = Sema.init(probe.scratch, a, &files, start, &probe);
-            _ = try sema.analyze(null);
-            // Without an allowance the result stays in this evaluation.
-            try testing.expectEqual(0, files.discovery.?.tables.entries.count());
-            files.discovery.?.tables = .{};
-            try testing.expectEqual(1, probe.checked_namespaces.count());
-            name = try a.dupe(u8, probe.checked_namespaces.keys()[0]);
-        }
-        var evaluation = Comptime.init(gpa, scratch.allocator(), a);
-        if (prior) try evaluation.checked_namespaces.put(evaluation.scratch, name, {});
+    const file = try checkedFiles(&files, a);
+    // The second reader's table reuses the first one's inner table, after
+    // the check that both leave to their caller.
+    for ([_][]const u8{ "checksFirst", "checksSecond", "onlySecond" }, 0..) |reader, pass| {
         files.observations = .{};
-        var sema = Sema.init(evaluation.scratch, a, &files, start, &evaluation);
+        var evaluation = Comptime.init(gpa, a, a);
+        var sema = Sema.init(a, a, &files, file.declaration(file.program.decls.getIndex(reader).?), &evaluation);
+        _ = try sema.analyze(null);
+        try testing.expectEqual(pass == 2, files.observations.error_codes);
+        try testing.expect(try visitsDependency(&sema));
+        // An observation of errors would keep the second table private.
+        var entries = files.discovery.?.tables.entries.valueIterator();
+        if (pass == 1) while (entries.next()) |list| for (list.items) |entry| {
+            entry.table.observations.error_codes = true;
+        };
+    }
+}
+
+test "a reused table replays the checks that its producer's caller had made" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try checkedFiles(&files, a);
+    for ([_][]const u8{ "checks", "start", "checks" }, 0..) |reader, pass| {
+        files.observations = .{};
+        var evaluation = Comptime.init(gpa, a, a);
+        var sema = Sema.init(a, a, &files, file.declaration(file.program.decls.getIndex(reader).?), &evaluation);
+        _ = try sema.analyze(null);
+        try testing.expectEqual(pass != 0, files.observations.error_codes);
+        try testing.expectEqualSlices(bool, &.{true}, evaluation.checked_namespaces.values());
+        // Only the check reads dep.zig, so its visit must reach each reader.
+        try testing.expect(try visitsDependency(&sema));
+        const tables = &files.discovery.?.tables;
+        try testing.expectEqual(1, tables.checks.count());
+        var entries = tables.entries.valueIterator();
+        const list = entries.next().?.items;
+        try testing.expectEqual(1, list.len);
+        list[0].table.observations.error_codes = true;
+    }
+}
+
+test "a table built during a namespace check is not reused without that check" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try checkedFiles(&files, a);
+    const start = file.declaration(file.program.decls.getIndex("start").?);
+    const tables = &files.discovery.?.tables;
+    // Without an allowance the result stays in this evaluation.
+    tables.remaining = 0;
+    var probe = Comptime.init(gpa, a, a);
+    var first = Sema.init(a, a, &files, start, &probe);
+    _ = try first.analyze(null);
+    try testing.expectEqual(0, tables.entries.count());
+    try testing.expectEqual(0, tables.checks.count());
+    const name = probe.checked_namespaces.keys()[0];
+    tables.* = .{};
+    // Another function's completed check says nothing about the running one.
+    _ = try observeFunction(&files, a, file, "only");
+    try testing.expect(tables.checks.contains(name));
+    // Build under the running check, rebuild without it, then reuse both.
+    for ([_]bool{ true, false, false, true }, 0..) |running, pass| {
+        var evaluation = Comptime.init(gpa, a, a);
+        if (running) try evaluation.checked_namespaces.put(a, name, false);
+        files.observations = .{};
+        var sema = Sema.init(a, a, &files, start, &evaluation);
         _ = try sema.analyze(null);
         try testing.expectEqual(pass >= 2, files.observations.error_codes);
         try testing.expect(evaluation.checked_namespaces.contains(name));
-        var entries = files.discovery.?.tables.entries.valueIterator();
+        var entries = tables.entries.valueIterator();
         const list = entries.next().?.items;
         try testing.expectEqual(@min(pass + 1, 2), list.len);
-        list[list.len - 1].table.observations.error_codes = true;
-        if (pass == 1) list[0].table.observations.error_codes = true;
+        if (pass == 1) for (list) |entry| {
+            entry.table.observations.error_codes = true;
+        };
+    }
+}
+
+const nested_table =
+    \\const Table = struct { items: [*]const usize, fn get(t: Table, i: usize) usize { return t.items[i]; } };
+    \\fn spin(comptime i: usize) usize { return i; }
+    \\fn work(comptime base: usize) usize { var n: usize = 0; inline for (0..400) |i| n += spin(base + i); return n; }
+    \\
+;
+
+// Every reader must finish as it does without the tables of earlier readers.
+fn expectOrderIndependent(source: [:0]const u8, readers: []const []const u8, wants: []const ?anyerror) !void {
+    for (0..readers.len * readers.len) |order| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var files = Files.empty;
+        defer files.releaseExcept(gpa, &.empty);
+        const file = try analysisRoot(&files, a, source);
+        files.discovery = .{ .arena = a };
+        for ([_]usize{ order / readers.len, order % readers.len }) |i| {
+            const got: ?anyerror = if (observeFunction(&files, a, file, readers[i])) |_| null else |err| err;
+            try testing.expectEqual(wants[i], got);
+        }
+    }
+}
+
+test "a reused table cannot hide a loop through a namespace check" {
+    // Zig postpones the check and accepts every reader. Checked at first use,
+    // a table that needs the check reaches itself, whatever ran earlier.
+    // Reaching the check through others saves its tables at a depth that
+    // serves the looping readers.
+    const source = nested_table ++
+        \\fn Third(comptime T: type) type { return struct { value: T, comptime { const c: Second(u16) = .{ .value = 1 }; if (c.value == 99) unreachable; } }; }
+        \\fn Second(comptime T: type) type { return struct { value: T, comptime { const c: First(u16) = .{ .value = 1 }; if (c.value == 99) unreachable; } }; }
+        \\fn First(comptime T: type) type { return struct { value: T, comptime { if (outer.get(0) == 99) unreachable; } }; }
+        \\const inner: Table = blk: { var a: [1]usize = undefined; const c: First(u16) = .{ .value = 3 }; a[0] = c.value; const saved = a; break :blk .{ .items = &saved }; };
+        \\const outer: Table = blk: { var a: [1]usize = undefined; a[0] = inner.get(0); const saved = a; break :blk .{ .items = &saved }; };
+        \\fn first() usize { const c: First(u16) = .{ .value = 1 }; return c.value; }
+        \\fn third() usize { const c: Third(u16) = .{ .value = 1 }; return c.value; }
+        \\fn after() usize { const c: Third(u16) = .{ .value = 1 }; return c.value + comptime inner.get(0); }
+        \\fn before() usize { return comptime inner.get(0); }
+        \\fn nested() usize { return comptime outer.get(0); }
+    ;
+    const loop = error.DependencyLoop;
+    try expectOrderIndependent(source, &.{ "first", "third", "after", "before", "nested" }, &.{ null, null, null, loop, loop });
+}
+
+// A table and a function that reads it.
+fn workTable(comptime name: []const u8, comptime quota: []const u8, comptime value: []const u8) []const u8 {
+    return "const " ++ name ++ ": Table = blk: { @setEvalBranchQuota(" ++ quota ++ "); var a: [1]usize = undefined; a[0] = " ++ value ++
+        "; const saved = a; break :blk .{ .items = &saved }; };\nfn " ++ name ++ "Reader() usize { return comptime " ++ name ++ ".get(0); }\n";
+}
+
+test "a table reused inside another initializer spends that initializer's budget" {
+    const source = comptime nested_table ++
+        workTable("small", "1000", "work(0)") ++ workTable("other", "1000", "work(400)") ++ workTable("third", "1000", "work(800)") ++
+        workTable("raised", "2000", "work(1200) + small.get(0)") ++
+        // Saved at one depth, a table serves readers at that depth or less.
+        workTable("p", "1000", "small.get(0)") ++ workTable("q", "1000", "other.get(0)") ++
+        workTable("r", "1000", "third.get(0)") ++ workTable("s", "1000", "raised.get(0)") ++
+        workTable("pair", "1000", "small.get(0) + other.get(0)") ++
+        workTable("triple", "1000", "small.get(0) + other.get(0) + third.get(0)") ++
+        workTable("granted", "1000", "raised.get(0) + other.get(0)") ++
+        // The reader's own call is free only after the table's identical one.
+        "fn named(comptime name: []const u8) usize { return work(2000) + name.len; } fn call() usize { return comptime named(\"abc\"); }\n" ++ workTable("called", "1000", "call()") ++
+        workTable("u", "1000", "called.get(0)") ++ workTable("again", "1000", "called.get(0) + call() + other.get(0)") ++
+        // So is a table's check after another table's.
+        "fn Checked(comptime T: type) type { return struct { value: T, comptime { if (work(3000) == 0) unreachable; } }; }\n" ++
+        "fn check() usize { const c: Checked(u16) = .{ .value = 1 }; return c.value; }\n" ++ workTable("early", "1000", "check()") ++
+        workTable("checked", "1000", "check()") ++ workTable("v", "1000", "checked.get(0)") ++ workTable("w", "1000", "early.get(0)") ++
+        workTable("late", "1000", "early.get(0) + checked.get(0) + other.get(0)");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try analysisRoot(&files, a, source);
+    // Three tables of 400 calls exceed the default allowance of 1024, unless
+    // one of them raised it.
+    for ([_]bool{ false, true }) |reuse| {
+        if (reuse) {
+            files.discovery = .{ .arena = a };
+            for ([_][]const u8{ "pReader", "qReader", "rReader", "sReader", "uReader", "vReader", "wReader" }) |name| _ = try observeFunction(&files, a, file, name);
+            var entries = files.discovery.?.tables.entries.valueIterator();
+            while (entries.next()) |list| for (list.items) |entry| {
+                entry.table.observations.error_codes = true;
+            };
+        }
+        for ([_][]const u8{ "pairReader", "grantedReader", "againReader", "lateReader" }) |name| {
+            const seen = try observeFunction(&files, a, file, name);
+            try testing.expectEqual(reuse, seen.error_codes);
+        }
+        try testing.expectError(error.BudgetExceeded, observeFunction(&files, a, file, "tripleReader"));
+    }
+}
+
+test "a reused table counts the checks it replays against its allowance" {
+    const prior = struct {
+        fn reader(comptime name: []const u8, comptime check: []const u8) []const u8 {
+            return "fn " ++ name ++ "Prior() usize { const c: " ++ check ++ "(u16) = .{ .value = 1 }; return c.value + comptime " ++ name ++ ".get(0); }\n";
+        }
+    }.reader;
+    const source = comptime nested_table ++
+        "fn Checked(comptime T: type) type { return struct { value: T, comptime { if (work(0) == 0) unreachable; } }; }\n" ++
+        "fn check() usize { const c: Checked(u16) = .{ .value = 1 }; return c.value; }\n" ++
+        workTable("small", "1000", "work(400)") ++ workTable("other", "1000", "work(800)") ++
+        workTable("enough", "1000", "check() + small.get(0)") ++ prior("enough", "Checked") ++
+        workTable("excess", "1000", "check() + small.get(0) + other.get(0)") ++ prior("excess", "Checked") ++
+        workTable("raised", "2000", "check() + small.get(0) + other.get(0)") ++ prior("raised", "Checked") ++
+        // Outside an initializer the table that this check reads pays for itself.
+        "fn Reading(comptime T: type) type { return struct { value: T, comptime { if (third.get(0) == 0) unreachable; } }; }\n" ++
+        "fn reading() usize { const c: Reading(u16) = .{ .value = 1 }; return c.value; }\n" ++
+        workTable("third", "1000", "work(1200)") ++ workTable("indirect", "1000", "reading() + small.get(0) + other.get(0)") ++ prior("indirect", "Reading");
+    // Each table is saved by a reader that made the check itself. The check
+    // and two tables of 400 calls exceed 1024, but any two of them do not.
+    for ([_]bool{ false, true }) |reuse| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var files = Files.empty;
+        defer files.releaseExcept(gpa, &.empty);
+        const file = try analysisRoot(&files, a, source);
+        if (reuse) files.discovery = .{ .arena = a };
+        for ([_][]const u8{ "enoughPrior", "excessPrior", "raisedPrior", "indirectPrior" }) |name| _ = try observeFunction(&files, a, file, name);
+        if (reuse) {
+            var entries = files.discovery.?.tables.entries.valueIterator();
+            while (entries.next()) |list| for (list.items) |entry| {
+                entry.table.observations.error_codes = true;
+            };
+        }
+        for ([_][]const u8{ "enoughReader", "raisedReader" }) |name| {
+            const seen = try observeFunction(&files, a, file, name);
+            try testing.expectEqual(reuse, seen.error_codes);
+        }
+        for ([_][]const u8{ "excessReader", "indirectReader" }) |name| {
+            try testing.expectError(error.BudgetExceeded, observeFunction(&files, a, file, name));
+        }
     }
 }
 
@@ -12093,6 +12318,49 @@ test "comptime builtin copies do not spend the branch quota" {
         \\    const a: u64 = n;
         \\    if (t[n] != @as(u8, @truncate(((9 ^ (a | a << 8 | a << 16)) *% 0x9e37) | 1))) return 1;
         \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "an inline row names the field behind a runtime branch through edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { a: u32 = 1, b: u32 = 2 };
+        \\const names = [_]struct { name: []const u8, field: []const u8 }{ .{ .name = "x", .field = "a" }, .{ .name = "yy", .field = "b" } };
+        \\fn set(s: *S, n: usize, v: u32) bool {
+        \\    inline for (names) |x| {
+        \\        if (n == x.name.len) {
+        \\            @field(s, x.field) = v;
+        \\            return true;
+        \\        }
+        \\    }
+        \\    return false;
+        \\}
+        \\export fn start() u8 {
+        \\    var s: S = .{};
+        \\    if (!set(&s, 2, 40)) return 1;
+        \\    if (set(&s, 3, 9)) return 2;
+        \\    return @intCast(s.a + s.b + 2);
+        \\}
+    , "start", 43);
+    try tests.checkSource(&s,
+        \\const S = struct { a: u32 = 1, b: u32 = 2 };
+        \\const names = [_]struct { name: []const u8, field: []const u8 }{ .{ .name = "x", .field = "b" }, .{ .name = "yy", .field = "a" } };
+        \\fn set(s: *S, n: usize, v: u32) bool {
+        \\    inline for (names) |x| {
+        \\        if (n == x.name.len) {
+        \\            @field(s, x.field) = v;
+        \\            return true;
+        \\        }
+        \\    }
+        \\    return false;
+        \\}
+        \\export fn start() u8 {
+        \\    var s: S = .{};
+        \\    if (!set(&s, 2, 40)) return 1;
+        \\    if (set(&s, 3, 9)) return 2;
+        \\    return @intCast(s.a + s.b + 0);
         \\}
     , "start", 42);
 }

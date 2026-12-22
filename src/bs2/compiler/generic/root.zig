@@ -722,6 +722,11 @@ pub const Call = struct {
         return zir.bodySlice(call.start + begin, zir.extra[call.start + i] - begin);
     }
 
+    pub fn forwards(call: Call, zir: Zir, i: usize, param: Inst.Index) Error!bool {
+        const body = call.argument(zir, i);
+        return body.len == 1 and try operand(zir, call.inst, body[0]) == param.toRef();
+    }
+
     pub fn typeArgument(call: Call, zir: Zir, i: usize) Error!Type {
         return typeBody(zir, call.inst, call.argument(zir, i), call.params);
     }
@@ -1406,7 +1411,8 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         },
         .extended => {
             const ext = inst.data.extended;
-            if (ext.opcode == .this) return .{ .ref = result };
+            // Sema resolves an enclosing factory's argument like a named type.
+            if (ext.opcode == .this or ext.opcode == .closure_get) return .{ .ref = result };
             if (ext.opcode == .enum_decl) return .{ .enum_decl = last };
             if (ext.opcode == .struct_decl) return .{ .struct_decl = last };
             if (ext.opcode != .typeof_peer) return error.UnsupportedSignature;

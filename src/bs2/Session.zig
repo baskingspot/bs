@@ -1787,6 +1787,7 @@ const Snapshot = struct {
                     },
                     .extern_address => |ext| {
                         bindings[index].kind.extern_address.name = symbol;
+                        bindings[index].kind.extern_address.source = try proofs.dupe(u8, ext.source);
                         if (ext.weak) relocations[index].weak_addend = 0;
                         if (binding.dependency.function_address) s.demandExtern(symbol);
                     },

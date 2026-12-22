@@ -6154,3 +6154,53 @@ test "an enum array splats, defaults and reflects its element" {
         \\}
     , "start", 42);
 }
+
+test "an enum element takes a contextual break from a nested block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const T = enum(u8) { void, boolean, f64, ptr };
+        \\const V = struct {
+        \\    n: u32,
+        \\    fn isNum(v: V) bool { return v.n < 10; }
+        \\    fn atom(v: V) ?u32 { return if (v.n >= 20 and v.n < 30) v.n - 20 else null; }
+        \\    fn isStr(v: V) bool { return v.n == 40; }
+        \\};
+        \\fn mark(xs: []const V, out: *[4]T) !u32 {
+        \\    var types: [4]T = out.*;
+        \\    for (xs, 0..) |a, i| {
+        \\        types[i] = if (a.isNum())
+        \\            .f64
+        \\        else if (a.atom()) |id| blk: {
+        \\            if (id == 1 or
+        \\                id == 2) break :blk .boolean;
+        \\            if (id == 3) break :blk .ptr;
+        \\            return error.Atom;
+        \\        } else if (a.isStr() or a.n == 41)
+        \\            .ptr
+        \\        else
+        \\            return error.Other;
+        \\    }
+        \\    out.* = types;
+        \\    return @intCast(xs.len);
+        \\}
+        \\export fn start() u8 {
+        \\    var t: [4]T = .{ .void, .void, .void, .void };
+        \\    var sum: u32 = mark(&.{ .{ .n = 1 }, .{ .n = 21 }, .{ .n = 23 }, .{ .n = 41 } }, &t) catch return 1;
+        \\    if (t[0] != .f64 or t[1] != .boolean or t[2] != .ptr or t[3] != .ptr) return 2;
+        \\    if (mark(&.{.{ .n = 29 }}, &t)) |_| return 3 else |e| if (e != error.Atom) return 4;
+        \\    if (mark(&.{ .{ .n = 1 }, .{ .n = 50 } }, &t)) |_| return 5 else |e| if (e != error.Other) return 6;
+        \\    if (t[0] != .f64) return 7;
+        \\    sum += 39;
+        \\    return @intCast(sum);
+        \\}
+    , "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 43 });
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const T = enum { a, b };
+        \\const U = enum { a, b };
+        \\fn copy(out: *[2]T, in: [2]U) void { out.* = in; }
+        \\export fn start() u8 { var t: [2]T = undefined; copy(&t, .{ .a, .b }); return @backingInt(t[1]); }
+    , "start"));
+}

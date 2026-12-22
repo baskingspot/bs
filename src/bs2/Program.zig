@@ -7677,6 +7677,7 @@ pub const Factory = struct {
                     break :blk .{ .slice = slice };
                 },
                 .const_slice_table => |child| .{ .slice = .{ .child = child, .writable = false, .optional = false } },
+                .tuple_record_slice => |v| .{ .slice = .{ .child = .{ .record = v.record }, .writable = v.mutable, .optional = false } },
                 .record_array => |a| .{ .record_row = .{ .record = a.record orelse return error.UnsupportedSignature, .len = a.len } },
                 .array => |array| array.asRow(),
                 .tuple_optional_record => |record| .{ .optional_record = record },
@@ -7763,6 +7764,11 @@ pub const Factory = struct {
             const row = (try capturedElement(arg)).record_row;
             var single = Result.Single.init(.{ .record = row.record }, ptr.passing);
             single.array_len = row.len;
+            return .{ .single = single };
+        }
+        if (ty == .array and (ptr.passing == .writable or ptr.passing == .read_only)) {
+            var single = Result.Single.scalar(ty.array.ty.elem, ptr.passing);
+            single.array_len = ty.array.ty.len;
             return .{ .single = single };
         }
         if (ptr.passing.isSingle()) {
@@ -13823,6 +13829,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 .scalar => |scalar| break :blk .{ .error_scalar = .{ .payload = scalar, .errors = set } },
                 .optional_slice => |slice| break :blk .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } },
                 .optional_single => |ptr| break :blk .{ .error_optional_single = .{ .payload = ptr, .errors = set } },
+                .optional_tagged => |tagged| break :blk .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = true } },
                 else => return error.UnsupportedSignature,
             }
         };
@@ -14355,8 +14362,8 @@ fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*co
                 saved.* = .{ .error_record = .{ .payload = record, .errors = errors } };
                 return saved;
             };
+            if (try p.typeOperand(bin.rhs) == .void_type) break :blk .{ .error_void = errors };
             const payload = try p.typeValue(bin.rhs).scalar();
-            if (payload.storage() == .qword) return error.UnsupportedSignature;
             break :blk try Result.errorScalar(payload, errors);
         },
         else => return null,
@@ -14632,6 +14639,10 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 sig.optional_pointers.setValue(index, found.optional);
                 break :blk found.signature;
             };
+            if ((external or c_abi) and @TypeOf(resolver) != @TypeOf(null)) if (try p.optionalCallbackBody(param_body)) |ptr| {
+                sig.optional_pointers.set(index);
+                break :blk try p.resolveCallback(ptr, null, resolver, resolver.sema.symbols, null);
+            };
             if (external or param_body.len == 2) {
                 const scope: ?names.Container = if (context) |ctx| .{ .owner = ctx.factory.owner, .scope = ctx.factory.scope } else null;
                 break :blk try p.scopedCallbackAlias(ref, scope, resolver);
@@ -14797,7 +14808,15 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             ref = ptr.elem;
             if (c_abi and (passing.isMany() or passing.isSingle())) {
                 if (try pointer.decode(&p.zir, ref)) |inner| {
-                    if (!inner.passing.isSlice()) nested = .{ .address = try .decode(inner) };
+                    if (!inner.passing.isSlice()) nested = .{
+                        .address = Element.Address.decode(inner) catch |err| address: {
+                            if (err != error.UnsupportedSignature or @TypeOf(resolver) == @TypeOf(null) or inner.elem.toIndex() == null) return err;
+                            // A record leaf needs only its declaration, as in ffi_type **.
+                            const leaf = resolver.pointerIdentity(inner.elem) catch |leaf_err| return if (leaf_err == error.ExpectedName) err else leaf_err;
+                            if (leaf != .incomplete or leaf.incomplete == null) return err;
+                            break :address .{ .child = null, .identity = leaf.incomplete, .passing = inner.passing, .optional = false };
+                        },
+                    };
                 }
             }
             // A pointer to a nullable record pointer borrows the address slot,
@@ -15475,6 +15494,18 @@ pub fn stdNamespace(p: *const Program, start: @FieldType(names.Path, "start")) b
         .import => |name| std.mem.eql(u8, name, "std") or (p.std_root_sibling and std.mem.eql(u8, name, "std.zig")),
         .decl => |name| p.isImport(name, "std") or (p.std_root_sibling and p.isImport(name, "std.zig")),
     };
+}
+
+/// The type operand of a field default that calls `std.mem.zeroes`.
+pub fn zeroesArgument(p: *const Program, body: []const Inst.Index) !?[]const Inst.Index {
+    if (body.len != 5 or p.tag(body[0]) != .decl_ref or p.tag(body[1]) != .field_ptr or p.tag(body[2]) != .dbg_stmt) return null;
+    if (p.tag(body[3]) != .field_call or try p.result(body) != body[3].toRef()) return null;
+    const extra = p.zir.extraData(Inst.FieldCall, p.data(body[3]).pl_node.payload_index);
+    if (extra.data.flags.args_len != 1 or !std.mem.eql(u8, p.zir.nullTerminatedString(extra.data.field_name_start), "zeroes")) return null;
+    var scratch: [1][]const u8 = undefined;
+    const path = names.read(&p.zir, extra.data.obj_ptr, null, &scratch) catch return null;
+    if (!p.stdNamespace(path.start) or path.fields.len != 1 or !std.mem.eql(u8, path.fields[0], "mem")) return null;
+    return p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end] - 1);
 }
 
 pub fn cpuParameter(p: *const Program, param: generic.Parameter) bool {

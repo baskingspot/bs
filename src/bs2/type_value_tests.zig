@@ -21018,3 +21018,108 @@ test "a sentinel slice initializes a union payload" {
         \\}
     , "start", 42);
 }
+
+test "a file's reified union equals itself through a type parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // V and W have equal schemas but separate declarations.
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b };
+        \\const V = @Union(.auto, Tag, &.{ "a", "b" }, &.{ u32, bool }, &@splat(.{}));
+        \\const W = @Union(.auto, Tag, &.{ "a", "b" }, &.{ u32, bool }, &@splat(.{}));
+        \\fn is(comptime T: type) u8 {
+        \\    return @as(u8, if (T == V) 1 else 0) + @as(u8, if (T != W) 0 else 2) + @as(u8, if (T == ?V) 4 else 0) + @as(u8, if (T == ?W) 8 else 0);
+        \\}
+        \\fn read(comptime T: type) u8 { return switch (T) { W => 2, V => 1, else => 0 }; }
+        \\export fn start() u8 {
+        \\    if (is(V) != 1 or is(W) != 2 or is(?V) != 4 or is(?W) != 8 or is(bool) != 0) return 1;
+        \\    return read(V) * 100 + read(W) * 10 + read(bool);
+        \\}
+    , "start", 120);
+}
+
+test "one reified union call site yields a type for each set of arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = enum { a, b };
+        \\const B = enum { a, b };
+        \\const R = struct { n: u8 };
+        \\const S = struct { n: u8 };
+        \\fn Make(comptime T: type, comptime P: type, comptime n: usize) type {
+        \\    return @Union(.auto, T, &.{ "a", "b" }, &.{ u32, P }, &.{ .{ .@"align" = n }, .{} });
+        \\}
+        \\fn same(comptime L: type, comptime Other: type) u8 { return if (L == Other) 1 else 0; }
+        \\export fn start() u8 {
+        \\    if (same(Make(A, u8, 8), Make(A, u8, 8)) != 1) return 1;
+        \\    if (same(Make(A, u8, 8), Make(A, i8, 8)) != 0) return 2;
+        \\    if (same(Make(A, u8, 8), Make(B, u8, 8)) != 0) return 3;
+        \\    if (same(Make(A, u8, 8), Make(A, u8, 16)) != 0) return 4;
+        \\    if (same(Make(A, R, 8), Make(A, R, 8)) != 1) return 5;
+        \\    if (same(Make(A, R, 8), Make(A, S, 8)) != 0) return 6;
+        \\    if (same(Make(A, R, 8), Make(A, u8, 8)) != 0) return 7;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a captured local union equals itself in a recursive call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime Outer: type, comptime T: type, comptime Next: type) u8 {
+        \\    const U = union(enum) { a: T, b: bool };
+        \\    const V = union(enum) { a: T, b: bool };
+        \\    if (Outer == void) return read(U, Next, Next);
+        \\    if ((Outer != U) == (Outer == U) or (?Outer == ?U) != (Outer == U) or Outer == V) return 9;
+        \\    const chosen: u8 = switch (Outer) { V => 9, U => 1, else => 2 };
+        \\    return if (Outer == U) chosen else chosen + 1;
+        \\}
+        \\export fn start() u8 { return read(void, u8, u8) * 10 + read(void, u8, u16); }
+    , "start", 13);
+}
+
+test "captures distinguish instances of a local union with equal fields" {
+    // The fields never mention the capture, so only its value can tell.
+    const cases = [_]struct { ty: [:0]const u8, first: [:0]const u8, second: [:0]const u8 }{
+        .{ .ty = "u8", .first = "3", .second = "4" },
+        .{ .ty = "comptime_int", .first = "-300", .second = "300" },
+        .{ .ty = "bool", .first = "true", .second = "false" },
+        .{ .ty = "E", .first = ".x", .second = ".y" },
+        .{ .ty = "type", .first = "[]const u8", .second = "[]u8" },
+        .{ .ty = "type", .first = "R", .second = "S" },
+        .{ .ty = "type", .first = "Make(u8)", .second = "Make(u16)" },
+    };
+    inline for (cases) |case| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s, "fn read(comptime Outer: type, comptime n: " ++ case.ty ++ ", comptime next: " ++ case.ty ++
+            \\) u8 {
+            \\    const Inner = union(enum) { x: u8, y, const k = n; };
+            \\    const U = union(enum) { a: Inner, b: bool };
+            \\    if (Outer == void) return read(U, next, next);
+            \\    return if (Outer == U) 1 else 2;
+            \\}
+            \\const E = enum { x, y };
+            \\const R = struct { n: u8 };
+            \\const S = struct { n: u8 };
+            \\fn Make(comptime P: type) type { return @Union(.auto, null, &.{ "a", "b" }, &.{ u32, P }, &@splat(.{})); }
+            \\
+        ++ "export fn start() u8 { return read(void, " ++ case.first ++ ", " ++ case.first ++ ") * 10 + read(void, " ++ case.first ++ ", " ++ case.second ++ "); }", "start", 12);
+    }
+}
+
+test "equality rejects a captured union it cannot tell from another instance" {
+    // Zig returns 1. The string's address belongs to one frame, so a guess
+    // would silently call the types different.
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedExpression, s.compile(
+        \\fn read(comptime Outer: type, comptime text: []const u8) u8 {
+        \\    const U = union(enum) { a: u8, b: bool, const k = text; };
+        \\    if (Outer == void) return read(U, text);
+        \\    return if (Outer == U) 1 else 2;
+        \\}
+        \\export fn start() u8 { return read(void, "a"); }
+    , "start"));
+}
