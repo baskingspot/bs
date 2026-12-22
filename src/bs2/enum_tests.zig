@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "enum reflection recognizes a method projected from a factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Level = @import("level.zig").Level;
+        \\fn hasFn(comptime T: type, comptime name: []const u8) bool {
+        \\    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+        \\}
+        \\fn run(level: Level) u8 { return if (hasFn(Level, "read")) level.read(@as(u8, 2)) else 1; }
+        \\export fn start() u8 { return run(.high); }
+        },
+        .{ .path = "level.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\pub const Level = enum(u8) { high = 40, pub const read = lib.Methods(@This()).read; };
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Methods(comptime T: type) type {
+        \\    return struct { pub fn read(self: T, x: anytype) u8 { return @intFromEnum(self) + x; } };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "guarded enum breaks share one initializer before a fallback return" {
     var s = Session.init(gpa);
     defer s.deinit();

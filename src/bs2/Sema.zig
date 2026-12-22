@@ -6499,6 +6499,12 @@ fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, mem
     const ref = try p.result(body);
     if (scope.factory != null and body.len == 2) return s.bindMethod(file, scope, member);
     if (try s.selectedMethod(file, scope, alias)) |method| return method;
+    if (try projectedFactoryCall(p, body)) |projection| {
+        const value = try s.scopedTypeCall(file, scope, alias, projection.call, 0) orelse return error.ExpectedNamespace;
+        if (value != .factory) return error.ExpectedNamespace;
+        var origin: Files.Origin = .empty;
+        return s.resolve(.decl(projection.name), .{ .factory = value.factory }, reached, &origin, null);
+    }
     const call = if (body.len == 2 and ref == body[0].toRef() and p.tag(body[0]) == .decl_val)
         null
     else
@@ -50382,6 +50388,7 @@ fn enumField(s: *Sema, site: Inst.Index, ty: *const Enum, name: []const u8) !Loc
     } else inferred: {
         const value = try p.scalarBody(decl.value_body orelse return error.TypeMismatch);
         const i = value.toIndex() orelse break :inferred false;
+        if (try projectedFactoryCall(p, decl.value_body.?) != null) return s.nominalMethod(try s.enumScope(ty), name);
         if (s.file.program.tag(site) == .field_ptr) if (try s.enumReceiver(ty, name, decl)) |record| return .{ .record = record };
         break :inferred p.tag(i) == .enum_literal or p.tag(i) == .field_ptr_load or backend.readEnum(&p.zir, value, null) != null;
     };
