@@ -34,6 +34,13 @@ bs2-test jobs="64":
 bs2-live jobs="12":
     zig build test-bs2 --webui=127.0.0.1:0 -fincremental --seed=0xb52 -j{{ quote(jobs) }} --summary all
 
+[doc("Keep a Debug session test compiler live. Pass one or more test name substrings and click Rebuild after edits")]
+[group("test")]
+[positional-arguments]
+bs2-focus +filters:
+    #!/usr/bin/env bash
+    exec zig build test-bs2-session "${@/#/-Dfilter=}" --webui=127.0.0.1:0 -fincremental --seed=0xb52 --summary all
+
 [doc("Unit tests, run tests, and the end-to-end checks in build.zig")]
 [group("test")]
 test *ARGS:

@@ -368,6 +368,8 @@ pub fn build(b: *std.Build) void {
         selection.addOption([]const []const u8, "filters", filters);
         root.addOptions("selection", selection);
         const run = b.addRunArtifact(b.addTest(.{ .name = "session_focus", .root_module = root, .filters = filters }));
+        // Running a few tests costs less than hashing the Debug binary for a cached result.
+        run.has_side_effects = true;
         focus.dependOn(&run.step);
     } else focus.dependOn(&b.addFail("Pass -Dfilter='test name substring'").step);
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
