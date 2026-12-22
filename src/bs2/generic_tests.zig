@@ -28875,8 +28875,18 @@ test "a callback type argument preserves a reified error payload for reflection"
         \\    types[1] = u8;
         \\    return @Union(.auto, enum { none, x }, &.{"none", "x"}, &types, &@splat(.{}));
         \\}
+        \\const Input = struct { n: u8 };
+        \\inline fn size(comptime U: type, comptime S: type) usize {
+        \\    comptime {
+        \\        var rows: [1]struct { []const u8, Func(U, S) } = undefined;
+        \\        const f = struct { fn parse(x: S) error{Other}!U { return .{ .x = x.n }; } }.parse;
+        \\        rows[0] = .{ "test", f };
+        \\        return rows[0][0].len;
+        \\    }
+        \\}
         \\export fn start() u8 {
         \\    const U = Payload();
+        \\    if (size(U, *Input) != 4) return 6;
         \\    const B = Box(Func(U, u8));
         \\    if (payload(B.Callback) != U) return 2;
         \\    if (payload(B.callback()) != U) return 3;
@@ -28884,6 +28894,13 @@ test "a callback type argument preserves a reified error payload for reflection"
         \\    const Row = struct { []const u8, F };
         \\    const Field = @typeInfo(Row).@"struct".field_types[1];
         \\    if (payload(Field) != U) return 4;
+        \\    const len = comptime blk: {
+        \\        var rows: [1]Row = undefined;
+        \\        const f = struct { fn parse(x: u8) error{Bad}!U { return .{ .x = x }; } }.parse;
+        \\        rows[0] = .{ "hello", f };
+        \\        break :blk rows[0][0].len;
+        \\    };
+        \\    if (len != 5) return 5;
         \\    return if (payload(Func(U, u8)) == U) 42 else 1;
         \\}
     , "start", 42);

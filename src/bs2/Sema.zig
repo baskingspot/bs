@@ -50110,9 +50110,21 @@ fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures
     specialize: for (captures) |capture| {
         const item = capture.unwrap();
         if (item != .instruction) continue;
-        const local = s.locals.get(item.instruction.toRef()) orelse continue;
-        const index = std.mem.findScalar(Inst.Index, params, item.instruction) orelse continue;
+        const index = std.mem.findScalar(Inst.Index, value.params, item.instruction) orelse continue;
+        // A comptime block can close over types from its parent frame.
+        // Only recover types there, never another frame's IR references.
+        var frame = s;
+        const local = while (true) {
+            if (frame.locals.get(item.instruction.toRef())) |local| break local;
+            frame = frame.outer orelse continue :specialize;
+        };
+        if (frame != s and local != .union_type and local != .nominal_type) continue;
+        if (index >= params.len and local != .union_type) continue;
         const arg: Program.Argument = switch (local) {
+            .union_type => |u| if (u.reified() and (value.args[index] == .inline_local or value.args[index] == .fixed)) s.freezeUnion(u) catch |err| switch (err) {
+                error.UnsupportedSignature, error.UnsupportedCapture => continue,
+                else => return err,
+            } else continue,
             .enum_value => |e| if (value.args[index] == .inferred) .{ .inline_enum = e.ty } else continue,
             .nominal_type => |t| blk: {
                 if (value.args[index] != .inline_local or t.pointer_mutable == null) continue;
@@ -63856,6 +63868,7 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
             // A slice can point into this interpreter frame. Only a runtime
             // body needs its bytes to be static at the point of assignment.
             if (s.evaluation.depth != 0 and field == .sequence) continue;
+            if (field == .function and field.function == .returned) continue;
             _ = try s.tupleConstant(field) orelse return error.RuntimeArgument;
         }
         rows.values[elem.index] = value;
@@ -89480,6 +89493,10 @@ fn tupleFieldRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
 }
 
 fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Local {
+    if (ty == .tuple_prototype) {
+        const expected = (try s.thawPrototype(ty.tuple_prototype)).function_pointer_type.external.ty;
+        return .{ .function = try s.functionElement(ref, expected, ref.toIndex() orelse return error.TypeMismatch) };
+    }
     if (ty == .tuple_optional_record) return .{ .optional_record = try s.optionalRecordValue(ty.tuple_optional_record, ref, null) };
     if (ty == .array_pointer) {
         const value = try s.infer(ref, depth + 1, null);
@@ -102029,6 +102046,9 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
     const slot = try s.arena.create(Local);
     const p = &s.file.program;
     slot.* = blk: {
+        // Reflection can replace a same-file pointee with a bare ZIR ref.
+        // A prototype may escape the file in which it was constructed.
+        if (s.locals.get(ref)) |local| if (local == .nominal_type and local.nominal_type.pointer_mutable != null) break :blk local;
         if (ref.toIndex()) |i| if (isTypeQuery(p, i)) break :blk try s.typeBinding(ref);
         if (ref.toIndex()) |i| switch (p.tag(i)) {
             .call, .field_call, .block => break :blk try s.infer(ref, 0, null),
@@ -102058,6 +102078,12 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
         };
         break :blk try s.reflectionBinding(ref);
     };
+    if (slot.* == .type_value and slot.type_value == .single_pointer) {
+        const ptr = slot.type_value.single_pointer;
+        if (ptr.child == .declared and !ptr.optional and !ptr.is_volatile and !ptr.allow_zero) {
+            slot.* = .{ .nominal_type = .{ .file = ptr.child.declared.file, .index = ptr.child.declared.inst, .pointer_mutable = ptr.writable, .alignment = ptr.alignment } };
+        }
+    }
     // A reflected result can travel to a factory in another file. Bind a
     // payload while its ZIR reference still belongs to this prototype.
     if (slot.* == .error_union_type) {
