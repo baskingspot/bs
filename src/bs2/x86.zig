@@ -476,6 +476,23 @@ fn floatImmediate(v: ir.Value, op: std.math.CompareOperator) ?x86.Instruction {
     return compareImmediate(v);
 }
 
+// An unspilled result needs no trip through RAX if the next instruction
+// consumes it in XMM0. Round also reads its input bits in RAX.
+fn keepFloat(values: []const ir.Value, i: usize, slot: i32) bool {
+    if (slot != 0 or values[i].width == .word) return false;
+    for (values[i + 1 ..]) |next| switch (next.kind) {
+        .constant => continue, // Materialized at use, often as the RHS.
+        .float_binary => |b| return b.lhs == i and switch (b.op) {
+            .add, .sub, .mul, .div => true,
+            else => false,
+        },
+        .float_unary => |u| return u.operand == i and u.op != .round,
+        .int_from_float => |c| return c.operand == i,
+        else => return false,
+    };
+    return false;
+}
+
 // Adjacent scalar loads can go straight to their final XMM registers.
 fn floatPair(values: []const ir.Value, start: usize, i: usize) ?x86.Xmm {
     if (i < start + 2 or values[i - 2].kind != .load or values[i - 1].kind != .load) return null;
@@ -1935,8 +1952,8 @@ const Emitter = struct {
         try e.put(.or_eax_ecx);
     }
 
-    fn floatUnary(e: *Emitter, width: ir.Width, op: ir.FloatUnary, operand: ir.Ref, rel32: []usize, relocation: *usize) !void {
-        try e.load(operand);
+    fn floatUnary(e: *Emitter, width: ir.Width, op: ir.FloatUnary, operand: ir.Ref, rel32: []usize, relocation: *usize, live: bool, keep: bool) !void {
+        if (!live) try e.load(operand);
         const work: ir.Width = if (width == .word) .dword else width;
         const size: x86.Scalar = if (work == .dword) .single else .double;
         var skip: usize = 0;
@@ -1969,7 +1986,7 @@ const Emitter = struct {
             }
             try e.widenHalf(work);
         }
-        try e.toXmm(work, .xmm0);
+        if (!live) try e.toXmm(work, .xmm0);
         switch (op) {
             .sqrt => try e.put(.{ .sqrt_scalar_xmm0 = size }),
             inline .floor, .ceil, .trunc => |mode| try e.put(.{ .round_scalar_xmm0 = .{ .size = size, .mode = @field(x86.RoundMode, @tagName(mode)) } }),
@@ -2004,7 +2021,7 @@ const Emitter = struct {
                 relocation.* += 1;
             },
         }
-        try e.fromXmm(work, .xmm0);
+        if (!keep) try e.fromXmm(work, .xmm0);
         if (width == .word) try e.narrowHalf(work);
         try e.bind(skip, e.bytes.items.len);
     }
@@ -2102,12 +2119,9 @@ const Emitter = struct {
         try e.put(.{ .movq_xmm_rax = .xmm1 });
     }
 
-    fn intFromFloat(e: *Emitter, ref: ir.Ref, width: ir.Width, sign: std.lang.Signedness, reject_nan: bool) !void {
-        try e.load(ref);
-        if (e.frame.values[ref].width == .dword) {
-            try e.put(.{ .movd_xmm_eax = .xmm0 });
-            try e.put(.cvtss2sd_xmm0_xmm0);
-        } else try e.put(.{ .movq_xmm_rax = .xmm0 });
+    fn intFromFloat(e: *Emitter, ref: ir.Ref, width: ir.Width, sign: std.lang.Signedness, reject_nan: bool, live: bool) !void {
+        if (!live) try e.floatOperand(ref, .xmm0);
+        if (e.frame.values[ref].width == .dword) try e.put(.cvtss2sd_xmm0_xmm0);
 
         // Widening f32 is exact. Only i64's min - 1 is not representable
         // in f64, so there test min inclusively.
@@ -2443,6 +2457,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             for (input.values[start..block.end]) |v| if (v.line) |line| try e.rowAt(here, line);
             start = block.end;
         }
+        var live_xmm0 = false;
         for (input.values[start..block.end], start..) |v, i| {
             const offset_before = e.bytes.items.len;
             const slot = e.frame.slots[i];
@@ -2980,7 +2995,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         }
                     } else if (args.abi.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
-                .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand, rel32, &relocation),
+                .float_unary => |u| {
+                    const keep = keepFloat(input.values[0..block.end], i, slot);
+                    try e.floatUnary(v.width, u.op, u.operand, rel32, &relocation, live_xmm0, keep);
+                    live_xmm0 = keep;
+                },
                 .mul_add => |args| {
                     for (args, 0..) |arg, reg| {
                         try e.load(arg);
@@ -2998,7 +3017,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     // MIN/MAX choose their source on ties and unordered pairs.
                     // Put lhs there, restoring rhs from RAX only if lhs is NaN.
                     const extrema = b.op == .min or b.op == .max;
-                    const size = try e.floatOperands(b.lhs, b.rhs, extrema, floatPair(input.values, start, i) != null, extrema);
+                    if (live_xmm0) try e.floatOperand(b.rhs, .xmm1);
+                    const size = try e.floatOperands(b.lhs, b.rhs, extrema, live_xmm0 or floatPair(input.values, start, i) != null, extrema);
                     const restore = extrema and switch (input.values[b.lhs].kind) {
                         .constant => |bits| std.math.isNan(ir.floatValue(v.width, bits)),
                         else => true,
@@ -3016,7 +3036,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         .min => .min,
                         .max => .max,
                     } } });
-                    try e.fromXmm(if (v.width == .word) .dword else v.width, .xmm0);
+                    live_xmm0 = !restore and keepFloat(input.values[0..block.end], i, slot);
+                    if (!live_xmm0) try e.fromXmm(if (v.width == .word) .dword else v.width, .xmm0);
                     if (restore) try e.put(.cmovp_rax_rcx);
                     if (v.width == .word) try e.narrowHalf(.dword);
                 },
@@ -3040,7 +3061,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         },
                     }
                 },
-                .int_from_float => |c| try e.intFromFloat(c.operand, v.width, c.sign, c.reject_nan),
+                .int_from_float => |c| {
+                    try e.intFromFloat(c.operand, v.width, c.sign, c.reject_nan, live_xmm0);
+                    live_xmm0 = false;
+                },
                 .float_from_int => |c| {
                     const from = input.values[c.operand].width;
                     const size: x86.Scalar = if (v.width == .dword) .single else .double;
@@ -4285,6 +4309,40 @@ test "native unaligned byte equality reduces every lane mask across a call" {
             const expected = if (op == .And) equal == 16 else equal != 0;
             try testing.expectEqual(@as(u32, @intFromBool(expected)), run(lhs, rhs));
         }
+    }
+}
+
+test "scalar float chains stay in XMM0 through checked conversion" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    inline for (.{ f32, f64 }, .{ ir.Width.dword, ir.Width.qword }) |F, width| {
+        const U = if (F == f32) u32 else u64;
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const code = try emit(arena.allocator(), .{
+            .values = &.{
+                .{ .width = width, .kind = .{ .parameter = 0 } },
+                .{ .width = width, .kind = .{ .constant = @as(U, @bitCast(@as(F, 3))) } },
+                .{ .width = width, .kind = .{ .float_binary = .{ .op = .mul, .lhs = 0, .rhs = 1 } } },
+                .{ .width = width, .kind = .{ .constant = @as(U, @bitCast(@as(F, 2))) } },
+                .{ .width = width, .kind = .{ .float_binary = .{ .op = .sub, .lhs = 2, .rhs = 3 } } },
+                .{ .width = width, .line = 7, .kind = .{ .float_unary = .{ .op = .floor, .operand = 4 } } },
+                .{ .width = .dword, .line = 8, .kind = .{ .int_from_float = .{ .operand = 5, .sign = .signed } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{.{ .end = 7, .exit = .{ .ret = 6 } }},
+            .result = .dword,
+        });
+        const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page, code.bytes);
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn (U) callconv(.c) i32 = @ptrCast(page.ptr);
+        try testing.expectEqual(-7, run(@bitCast(@as(F, -1.5))));
+        try testing.expectEqual(7, code.rows[0].line_delta);
+        try testing.expectEqual(8, code.rows[1].line_delta);
+        try testing.expectEqual(2, std.mem.count(u8, code.bytes[code.rows[1].offset..], "\x0f\x0b"));
+        try testing.expectEqual(0, std.mem.count(u8, code.bytes, if (F == f32) "\x66\x0f\x7e\xc0" else "\x66\x48\x0f\x7e\xc0"));
     }
 }
 
