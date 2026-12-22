@@ -669,7 +669,7 @@ pub const RecordOutput = struct {
                 ((ty == .many and ty.many.passing == .many) or (ty == .record_pointer and !ty.record_pointer.writable) or
                     (ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem == .record)))
             forward: {
-                const ptr = try mem.load(address + base, 8);
+                const ptr = graph.tableAddress(try mem.load(address + base, 8));
                 const target = if (ptr >= Graph.table_base) blk: {
                     const index = (ptr - Graph.table_base) >> 32;
                     if (index >= graph.tables.items.len) return error.UnsupportedBody;
@@ -739,20 +739,21 @@ pub const RecordOutput = struct {
                 if (field.ty == .layout_only and !(ty == .record_pointer and ty.record_pointer.optional and ptr == 0)) return error.UnsupportedBody;
                 // An inline constructor can forward a nested block's sealed
                 // table. Preserve its offsets together, never the graph address.
-                if (ptr >= Graph.table_base) {
-                    const index = (ptr - Graph.table_base) >> 32;
+                const table_ptr = graph.tableAddress(ptr);
+                if (table_ptr >= Graph.table_base) {
+                    const index = (table_ptr - Graph.table_base) >> 32;
                     if (index >= graph.tables.items.len) return error.UnsupportedBody;
                     const binding = graph.tables.items[index].binding;
                     if (binding.frozen_record) |source| {
                         // Copying a borrowed table would change the identity of its pointers.
                         if (graph.file_initializer == null and !binding.returned_storage) return error.UnsupportedBody;
                         if (rows_base != null or !source.ty.sameType(record)) return error.UnsupportedBody;
-                        const offset: u32 = @truncate(ptr);
+                        const offset: u32 = @truncate(table_ptr);
                         for (source.words.items) |word| {
                             if (word.offset == base - start and word.interior == offset) break;
                         } else return error.UnsupportedBody;
                         storage.contains_types = storage.contains_types or source.contains_types;
-                        const origin = try storage.forward(graph, ptr - offset, source.storage.?);
+                        const origin = try storage.forward(graph, table_ptr - offset, source.storage.?);
                         var word = Word.scalar(base, .qword, 0);
                         word.interior = origin + offset;
                         try out.words.append(arena, word);
@@ -978,7 +979,7 @@ pub const RecordOutput = struct {
             }
             const pairs = ty == .array and ty.array.elem == .wide_integer and ty.array.elem.wide_integer.ty.isWordPair();
             const width: ir.Width = if (pairs) .qword else if (ty == .array) switch (ty.array.elem) {
-                .optional_record_address => .qword,
+                .optional_record_address, .named_address => .qword,
                 .packed_record => |elem| if (elem.layout.size == 0) continue else ir.Width.forBits(@intCast(elem.layout.size * 8)) orelse return error.UnsupportedBody,
                 else => (try ty.array.scalar()).storage(),
             } else try ty.storage();
@@ -994,6 +995,16 @@ pub const RecordOutput = struct {
                 };
                 // Null needs no relocation. Never serialize an interpreter address.
                 if (ty == .array and ty.array.elem == .optional_record_address and bits != 0) return error.UnsupportedBody;
+                if (ty == .array and ty.array.elem == .named_address) {
+                    const target = ty.array.elem.named_address;
+                    if (target.writable or rows_base != null) return error.UnsupportedBody;
+                    const binding = try graph.freezeGlobal(parent, bits);
+                    if (binding.named_record != target.identity) return error.TypeMismatch;
+                    var word = Word.scalar(offset, .qword, 0);
+                    word.global = binding;
+                    try out.words.append(arena, word);
+                    continue;
+                }
                 try out.words.append(arena, .scalar(offset, width, bits));
             }
         }
@@ -1991,6 +2002,7 @@ const Graph = struct {
     strings: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     literals: std.StringHashMapUnmanaged(u64) = .empty,
     tables: std.ArrayList(struct { binding: *const Sema.Binding, queries: []const Sema.Binding }) = .empty,
+    table_inputs: std.AutoHashMapUnmanaged(u64, struct { base: u64, token: u64 }) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(Files.Namespace) = .empty,
 
@@ -1998,6 +2010,14 @@ const Graph = struct {
     // escape, never a projected address or a pointer into interpreter cells.
     const global_base = memory.Memory.runtime_start;
     const table_base = global_base + (1 << 62);
+
+    // A borrowed constructor table can be read by the next constructor.
+    // Recover the original allocation and offset when forwarding it again.
+    fn tableAddress(g: *const Graph, ptr: u64) u64 {
+        const input = g.table_inputs.get(ptr >> 32) orelse return ptr;
+        if (ptr < input.base) return ptr;
+        return input.token + (ptr - input.base);
+    }
 
     fn freezeRows(g: *Graph, parent: *Sema, ptr: u64, ty: *const Program.Record, count: usize) !constant_data.Table {
         var storage: FrozenStorage = .{};
@@ -2182,10 +2202,20 @@ const Graph = struct {
         const binding = try parent.arena.create(Sema.Binding);
         if (source.dependency.kind == .literal_aggregate) {
             const table = source.dependency.kind.literal_aggregate;
+            const slots = try parent.arena.dupe(constant_data.Table.Slot, table.slots);
+            for (slots) |*slot| if (slot.target == .named) {
+                const child = slot.target.named;
+                if (child.slots.len != 0) return error.UnsupportedBody;
+                const copy = try parent.arena.create(constant_data.Table);
+                copy.* = .{ .symbol = try parent.symbols.dupe(u8, child.symbol.?), .bytes = try parent.arena.dupe(u8, child.bytes), .alignment = child.alignment, .slots = &.{} };
+                slot.target = .{ .named = copy };
+            } else if (slot.target == .evaluated) {
+                slot.target.evaluated = try parent.symbols.dupe(u8, slot.target.evaluated);
+            };
             binding.* = parent.inlineData(.{ .literal_aggregate = .{
                 .bytes = try parent.arena.dupe(u8, table.bytes),
                 .alignment = table.alignment,
-                .slots = try parent.arena.dupe(constant_data.Table.Slot, table.slots),
+                .slots = slots,
                 .symbol = if (table.symbol) |name| try parent.symbols.dupe(u8, name) else null,
             } });
             binding.named_record = source.named_record;
@@ -2436,16 +2466,29 @@ const Graph = struct {
                         if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];
                         break :blk global_base + (@as(u64, slot.index) << 32);
                     },
-                    // A direct result can read a borrowed table, including its
-                    // interior pointers, without forwarding it into a record.
                     .literal_aggregate => |literal| if ((binding.frozen_record == null or g.outputs.result == .table_slice or
-                        (!binding.returned_storage and (g.outputs.result == .direct or (binding.frozen_record.?.contains_types and !alias)))) and
-                        (literal.slots.len == 0 or literal.slots[0].target == .interior))
+                        (!binding.returned_storage and (g.outputs.result == .direct or
+                            (!alias and binding.frozen_record.?.contains_types) or
+                            (!alias and g.file_initializer != null and literal.capturable())))) and
+                        (literal.slots.len == 0 or literal.slots[0].target == .interior or binding.named_record != null or
+                            (binding.frozen_record != null and literal.slots[0].target == .evaluated)))
                     blk: {
                         if (binding.named_record != null) {
                             if (g.inputs.get(literal.symbol.?)) |ptr| break :blk ptr;
+                            // Allocate children first: relocate patches the most recent input.
+                            for (literal.slots) |slot| if (slot.target == .named) {
+                                const child = slot.target.named;
+                                if (child.slots.len != 0) return error.UnsupportedBody;
+                                const entry = try g.inputs.getOrPut(a, child.symbol.?);
+                                if (!entry.found_existing) entry.value_ptr.* = try g.mem.input(child.bytes, child.alignment);
+                            };
                         }
                         const ptr = try g.mem.input(literal.bytes, literal.alignment);
+                        if (binding.frozen_record != null and !binding.frozen_record.?.contains_types and g.file_initializer != null and !alias and !binding.returned_storage) {
+                            const token = table_base + (@as(u64, g.tables.items.len) << 32);
+                            try g.tables.append(a, .{ .binding = &sema.bindings.items[cursor], .queries = sema.queries.items });
+                            try g.table_inputs.put(a, ptr >> 32, .{ .base = ptr, .token = token });
+                        }
                         if (g.outputs.result == .records and literal.slots.len == 0 and binding.sealed_array == null)
                             try g.interiors.put(a, ptr, literal.bytes);
                         if (binding.named_record != null) {
@@ -2460,6 +2503,18 @@ const Graph = struct {
                             try g.constants.put(a, ptr, &sema.bindings.items[cursor]);
                         if (binding.sealed_array) |index| try g.seals.types.put(a, ptr, index);
                         for (literal.slots) |slot| {
+                            if (slot.target == .named and binding.named_record != null) {
+                                g.relocate(literal.bytes.len, slot.offset, g.inputs.get(slot.target.named.symbol.?).?);
+                                continue;
+                            }
+                            if (slot.target == .evaluated and (binding.named_record != null or binding.frozen_record != null)) {
+                                for (ctx.queries.items) |target| {
+                                    if (!std.mem.eql(u8, target.symbol, slot.target.evaluated)) continue;
+                                    g.relocate(literal.bytes.len, slot.offset, ir.Program.functionToken(try g.functionIndex(target)));
+                                    break;
+                                } else return error.UnsupportedBody;
+                                continue;
+                            }
                             if (slot.target != .interior) return error.UnsupportedBody;
                             var address = ptr + slot.target.interior;
                             if (slot.string_descriptor) {

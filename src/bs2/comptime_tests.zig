@@ -11,6 +11,86 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a block supplies a slice-bearing union payload in a constructor argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn plus(n: u8) u8 { return n + 1; }
+        \\fn twice(n: u8) u8 { return n * 2; }
+        \\const Item = struct { n: u8, cb: *const fn(u8) u8 };
+        \\const List = struct {
+        \\    const Extra = union(enum) { none, cb: *const fn(u8) u8 };
+        \\    extra: Extra,
+        \\    data: []const Item,
+        \\    inline fn init(extra: Extra, data: []const Item) List {
+        \\        if (data.len == 0) unreachable;
+        \\        for (data) |v| { if (v.n == 0) unreachable; }
+        \\        return .{ .extra = extra, .data = data };
+        \\    }
+        \\};
+        \\const Rule = union(enum) { list: List, none };
+        \\const Row = struct { rule: Rule };
+        \\const Set = struct {
+        \\    rows: []const Row,
+        \\    fn init(rows: []const Row) Set { return .{ .rows = rows }; }
+        \\};
+        \\const common = struct {
+        \\    pub const target: Row = .{ .rule = .{ .list = .init(.{ .cb = twice }, &.{
+        \\        .{ .n = 20, .cb = plus }, .{ .n = 9, .cb = twice },
+        \\    }) } };
+        \\};
+        \\const a: Set = .init(&.{ .{ .rule = .{ .list = blk: {
+        \\    const target = common.target.rule.list;
+        \\    break :blk .init(target.extra, target.data[0..target.data.len-1]);
+        \\} } } });
+        \\export fn start() u8 {
+        \\    return a.rows[0].rule.list.extra.cb(a.rows[0].rule.list.data[0].cb(a.rows[0].rule.list.data[0].n));
+        \\}
+    , "start", 42);
+}
+
+test "a factory array relocates named records from reified pointer fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Args(comptime K: type, comptime V: type, comptime default: ?V) type {
+        \\    _ = default;
+        \\    return @Struct(.auto, null, @typeInfo(K).@"enum".field_names, &@splat(V), &@splat(.{}));
+        \\}
+        \\const Row = struct { cb: *const fn(u8) u8 };
+        \\fn plus(n: u8) u8 { return n + 1; }
+        \\fn twice(n: u8) u8 { return n * 2; }
+        \\const Item = struct {
+        \\    rows: []const Row,
+        \\    fn count(self: Item) usize { return self.rows.len; }
+        \\    fn init(rows: []const Row) Item { return .{ .rows = rows }; }
+        \\};
+        \\const a: Item = .init(&.{.{ .cb = plus }});
+        \\const b: *const Item = &.{ .rows = &.{.{ .cb = twice }} };
+        \\fn Table(comptime K: type, comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Value = T;
+        \\        values: [2]Value,
+        \\        fn init(args: Args(K, Value, null)) Self {
+        \\            var self: Self = undefined;
+        \\            self.values[0] = args.x;
+        \\            self.values[1] = args.y;
+        \\            return self;
+        \\        }
+        \\        fn get(self: Self, i: usize) Value { return self.values[i]; }
+        \\    };
+        \\}
+        \\const Kind = enum { x, y };
+        \\const all: Table(Kind, *const Item) = .init(.{ .x = &a, .y = b });
+        \\export fn start() u8 {
+        \\    const item = comptime all.get(0);
+        \\    const n = comptime item.count();
+        \\    return item.rows[0].cb(@intCast(n + 38)) + all.get(1).rows[0].cb(1);
+        \\}
+    , "start", 42);
+}
+
 test "an inline receiver finds a pooled literal in frozen rows" {
     var s = Session.init(gpa);
     defer s.deinit();

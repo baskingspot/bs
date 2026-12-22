@@ -12425,6 +12425,10 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
                 return .{ .array = .fixed(try .init(a.elem.integer, a.len)) };
             }
             if (wrapper == .plain and ty == .layout_int and ty.layout_int.bits() > 64) return .{ .wide = ty.layout_int };
+            if (wrapper == .plain and ty == .single_pointer and !ty.single_pointer.writable and ty.single_pointer.child != .factory) {
+                const address = try ty.single_pointer.address();
+                if (address.identity != null) return .{ .single = .init(address.pointee(), address.passing) };
+            }
             const int = try ty.integer();
             return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
         }
@@ -14774,12 +14778,12 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         },
         .error_value, .embed_file, .ptr_cast, .deref, .elem_type, .struct_init_ref, .array_init, .validate_array_init_ty, .validate_array_init_result_ty, .coerce_ptr_elem_ty, .splat_op_result_ty, .splat => {
             const init = result_ref.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(init) != .struct_init) return error.UnsupportedExpression;
+            if (p.tag(init) != .struct_init and p.tag(init) != .struct_init_ref) return error.UnsupportedExpression;
         },
         .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result, .validate_ref_ty => {
             const addr = result_ref.toIndex() orelse return error.UnsupportedExpression;
             switch (p.tag(addr)) {
-                .decl_ref, .field_ptr, .struct_init, .array_init_ref, .struct_init_empty_ref_result => {},
+                .decl_ref, .field_ptr, .struct_init, .struct_init_ref, .array_init_ref, .struct_init_empty_ref_result => {},
                 .as_node => if (p.tag(i) != .validate_ref_ty or p.elementOperand(result_ref) == result_ref) return error.UnsupportedExpression,
                 else => return error.UnsupportedExpression,
             }
