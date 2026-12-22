@@ -86525,6 +86525,13 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: 
         }
     }
     const ty = try s.typeBinding(arg);
+    // An imported file can have fields whose layout is not available yet.
+    // Keep its declaration for reflection instead of treating a caller ZIR
+    // reference as a builtin type in the callee.
+    if (ty == .type_value and ty.type_value.is(ref) and ref.toIndex() != null and use != .result) {
+        if (try s.nominalLocal(ref)) |local| if (local.nominal_type.index == .main_struct_inst)
+            return s.boundTypeArgument(local, use, saved);
+    }
     if (ty == .namespace_ref) {
         if (ty.namespace_ref == ref) return error.TypeMismatch;
         return s.typeArgument(call, ty.namespace_ref, use, saved, depth + 1);

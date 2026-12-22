@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime call can inspect a file type without materializing its fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Pool = @import("pool.zig");
+        \\const lib = @import("lib.zig");
+        \\comptime { lib.inspect(Pool); }
+        \\export fn start() u8 { return 42; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn inspect(comptime T: type) void {
+        \\    if (!@hasDecl(T, "Item")) return;
+        \\    @compileError("private");
+        \\}
+        },
+        .{ .path = "pool.zig", .bytes =
+        \\rows: List(Item, 0),
+        \\const Item = union(enum) { name: []const u8, data: u32 };
+        \\fn List(comptime T: type, comptime n: usize) type {
+        \\    return struct { items: [n]T };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a captured width determines optional rows, slices of rows and enum defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
