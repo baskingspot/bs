@@ -359,8 +359,9 @@ after the checked address calculation. This exposes the stride for scalar
 loads and stores and for both ends of fixed-size aggregate copies.
 Compare `checked`, `flags`, `proved-scalar` and `proved` on `lines`.
 
-The native and LLVM backends share a recognizer for fixed-size byte copies
-and swaps. In `proved` mode, LLVM can load and store a full vector when both
+The native and LLVM backends share one recognizer for byte copies and swaps
+in either direction, and one set of conditions for widening those of a small
+fixed size. In `proved` mode, LLVM can load and store a full vector when both
 ranges fit the address space and do not overlap. If either condition fails,
 the original loop still runs. This preserves the effect of earlier stores
 on later reads, including when the two ranges differ by only one byte.

@@ -645,23 +645,19 @@ fn indexBase(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Re
         if (check.index != index or check.len != len or check.inclusive) return null;
         stride += 1;
     }
-    const arm = f.values[stride..end];
-    if (arm.len < 3 or arm[0].kind != .constant or arm[0].kind.constant != scale or arm[1].kind != .binary or arm[2].kind != .binary) return null;
-    const mul = arm[1].kind.binary;
-    if (mul.op != .mul or mul.bits != 0 or mul.lhs != index or mul.rhs != stride or mul.pointer_check != .none) return null;
-    const add = arm[2].kind.binary;
-    if (add.op != .add or add.bits != 0 or add.lhs >= start or add.rhs != stride + 1 or add.pointer_check != .offset) return null;
-    return add.lhs;
+    if (end - stride < 3) return null;
+    const base = byte_loop.elementBase(f.values, @intCast(stride), index, scale) orelse return null;
+    return if (base < start) base else null;
 }
 
-// As in x86.byteLoop, both last bytes must fit, and shifting the modular
-// difference by n-1 maps every overlap to [0, 2n-2]. Otherwise retain the
+// Transfer whole vectors if the shared guard holds. Otherwise retain the
 // original loop, including any stores before an address overflow.
 fn byteLoop(w: *Writer, loop: byte_loop.Loop, header: usize) !void {
-    const n: u64 = loop.bytes;
+    const n = loop.bytes;
+    const guard = loop.guard();
     try w.print(
-        \\  %fits_a{0d} = icmp ule i64 %v{1d}, -{3d}
-        \\  %fits_b{0d} = icmp ule i64 %v{2d}, -{3d}
+        \\  %fits_a{0d} = icmp ule i64 %v{1d}, {6d}
+        \\  %fits_b{0d} = icmp ule i64 %v{2d}, {6d}
         \\  %fits{0d} = and i1 %fits_a{0d}, %fits_b{0d}
         \\  %delta{0d} = sub i64 %v{1d}, %v{2d}
         \\  %shifted{0d} = add i64 %delta{0d}, {4d}
@@ -673,7 +669,7 @@ fn byteLoop(w: *Writer, loop: byte_loop.Loop, header: usize) !void {
         \\  %swap_b{0d} = inttoptr i64 %v{2d} to ptr
         \\  %left{0d} = load <{3d} x i8>, ptr %swap_a{0d}, align 1
         \\
-    , .{ header, loop.src, loop.dst, n, n - 1, 2 * n - 1 });
+    , .{ header, loop.src, loop.dst, n, guard.bias, guard.apart, @as(i64, @bitCast(guard.last_base)) });
     if (loop.swap) try w.print(
         \\  %right{0d} = load <{1d} x i8>, ptr %swap_b{0d}, align 1
         \\  store <{1d} x i8> %right{0d}, ptr %swap_a{0d}, align 1
@@ -691,29 +687,6 @@ fn guardedCall(f: ir.Function) bool {
     if (f.values[fast.exit.ret].kind != .constant or f.values[slow.exit.ret].kind != .call) return false;
     for (f.values[0..fast.end]) |v| if (v.kind == .call) return false;
     return true;
-}
-
-// Only replace the whole loop when the sole carried value is the index
-// and the only effects are a byte load and its matching store, in order.
-fn copyLoop(f: ir.Function, b: usize, incoming: []const u8) ?struct { src: ir.Ref, dst: ir.Ref } {
-    if (b == 0 or incoming[b] != 2 or f.blocks[b].exit != .branch) return null;
-    const entry = f.blocks[b - 1];
-    if (entry.exit != .enter or entry.exit.enter.target != b or entry.exit.enter.len != 1) return null;
-    const i = entry.end;
-    const start = f.blocks[b].end;
-    const br = f.blocks[b].exit.branch;
-    if (start != i + 1 or br.lhs != i or br.rhs >= i or !IntegerFacts.zero(f, f.arguments[entry.exit.enter.start])) return null;
-    const pair = guardedByte(f, b) orelse return null;
-    const second = pair.second orelse return null;
-    if (pair.base >= i or second >= i or incoming[br.yes] != 1) return null;
-    const body = f.blocks[br.yes];
-    const back = body.exit.repeat;
-    if (body.end - start != 10 or back.target != b or back.exits or !byte_loop.increments(f, body, i)) return null;
-    const load = f.values[start + 6];
-    const store = f.values[start + 7];
-    if (byte_loop.reads(load, start + 2) and byte_loop.writes(store, start + 5, start + 6)) return .{ .src = pair.base, .dst = second };
-    if (byte_loop.reads(load, start + 5) and byte_loop.writes(store, start + 2, start + 6)) return .{ .src = second, .dst = pair.base };
-    return null;
 }
 
 // Let LLVM version and vectorize one loop per module. No noalias: for
@@ -821,14 +794,15 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
     var copied_body: ?usize = null;
     for (f.blocks, 0..) |block, b| {
         if (copied_body == b) continue;
-        if (mode == .proved and !fast_edge) if (copyLoop(f, b, incoming)) |copy| {
+        // Leave swaps and constant lengths to the guarded loop below.
+        if (mode == .proved and !fast_edge and b != 0) if (byte_loop.Transfer.match(f, f.blocks[b - 1])) |copy| if (!copy.swap and f.values[copy.len].kind != .constant) {
             const br = block.exit.branch;
             try w.print(
                 \\b{0d}:
                 \\  %v{1d} = call i64 @"bs2:copy"(i64 %v{2d}, i64 %v{3d}, i64 %v{4d})
                 \\  br label %b{5d}
                 \\
-            , .{ b, br.lhs, copy.src, copy.dst, br.rhs, br.no });
+            , .{ b, br.lhs, copy.src, copy.dst, copy.len, br.no });
             helpers.copy = true;
             copied_body = br.yes;
             start = f.blocks[br.yes].end;
@@ -1345,7 +1319,9 @@ test "only widen complete streaming byte copies and exchanges in proved mode" {
     const swap = "const tmp = x.*; x.* = y.*; y.* = tmp;";
     inline for (.{
         .{ .proved, "y.* = x.*;", 1 },
+        .{ .proved, "x.* = y.*;", 1 },
         .{ .proved, swap, 2 },
+        .{ .proved, "const tmp = y.*; y.* = x.*; x.* = tmp;", 2 },
         .{ .checked, swap, 0 },
         .{ .proved, "const tmp = x.*; x.* = y.*; x.* = tmp;", 0 },
         .{ .proved, "const tmp = x.*; x.* = y.*; y.* = tmp + 1;", 0 },

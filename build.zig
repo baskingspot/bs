@@ -243,6 +243,7 @@ pub fn build(b: *std.Build) void {
         module.addImport("ir", ir);
         bs2.addImport(name, module);
     }
+    bs2.import_table.get("byte_loop").?.addImport("memory", memory);
     const integer_facts = domains.add("compiler/integer_facts");
     integer_facts.addImport("ir", ir);
     integer_facts.addImport("cursor_window", bs2.import_table.get("cursor_window").?);

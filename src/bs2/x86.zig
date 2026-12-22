@@ -68,47 +68,6 @@ const Trace = struct {
     const saved = pcs + capacity * 8;
 };
 
-// A byte search can do arbitrary work on a hit. On a miss only the
-// cursor may change, including through a join with the hit arm.
-const ByteScan = struct {
-    base: ir.Ref,
-    needle: ir.Ref,
-
-    fn match(input: ir.Function, header: usize) ?ByteScan {
-        const entry = input.blocks[header - 1];
-        const i = entry.end;
-        const guard = input.blocks[header];
-        const b = guard.exit.branch;
-        if (guard.end != i + entry.exit.enter.len or b.signed or b.op != .lt or b.lhs != i or b.rhs >= i or b.yes != header + 1) return null;
-        const body = input.blocks[b.yes];
-        if (body.end != guard.end + 4 or body.exit != .branch) return null;
-        const cmp = body.exit.branch;
-        if (cmp.lhs != body.end - 1 or cmp.rhs >= i or !byte_loop.reads(input.values[cmp.lhs], cmp.lhs - 1)) return null;
-        const base = byte_loop.byteBase(input.values, guard.end, i) orelse return null;
-        if (base >= i) return null;
-        const miss = switch (cmp.op) {
-            .eq => cmp.no,
-            .neq => cmp.yes,
-            else => return null,
-        };
-        const arm = input.blocks[miss];
-        const join = arm.exit == .jump;
-        if (join and (arm.end != input.blocks[miss - 1].end or arm.exit.jump.len != 1)) return null;
-        const next = if (join) arm.exit.jump.target else miss;
-        const first = input.blocks[next - 1].end;
-        const back = input.blocks[next];
-        if (back.exit != .repeat or back.exit.repeat.target != header or back.exit.repeat.exits or
-            back.end != first + 2 + @as(u32, @intFromBool(join)) or !byte_loop.increments(input, back, i)) return null;
-        if (join and input.values[first].kind != .merge) return null;
-        const t = back.exit.repeat;
-        for (input.arguments[t.start..][1..t.len], i + 1..) |ref, param| {
-            const source = if (join and ref == first) arm.exit.jump.value else ref;
-            if (source != param) return null;
-        }
-        return .{ .base = base, .needle = cmp.rhs };
-    }
-};
-
 // A straight-line loop can test i < min(stop, len) once per trip. On
 // failure the original guard distinguishes normal exit from a bad index.
 // Both limits must already exist on entry, and nothing may precede the
@@ -1171,7 +1130,7 @@ const Emitter = struct {
         if (width == .word) try e.put(.{ .pshufd = .{ .dst = reg, .src = reg, .mask = 0 } });
     }
 
-    fn byteScan(e: *Emitter, b: ir.Branch, scan: ByteScan) !void {
+    fn byteScan(e: *Emitter, b: ir.Branch, scan: byte_loop.Scan) !void {
         // Keep the original checked loop for short tails, address wrap
         // and page crossings. A hit may stop before the next page.
         const top = e.bytes.items.len;
@@ -1304,28 +1263,26 @@ const Emitter = struct {
     }
 
     fn byteLoop(e: *Emitter, loop: byte_loop.Loop) !void {
-        // Fall back to the original checked loop on address wrap or overlap.
-        // In particular a partial overlap observes earlier byte stores.
-        const n: i32 = loop.bytes;
+        const guard = loop.guard();
         var slow: [3]usize = undefined;
         for ([_]ir.Ref{ loop.src, loop.dst }, 0..) |ref, i| {
             try e.load(ref);
-            try e.put(.{ .cmp_rax = -n });
+            try e.put(.{ .cmp_rax = @intCast(@as(i64, @bitCast(guard.last_base))) });
             try e.put(.{ .jcc_rel32 = .{ .condition = .above, .displacement = 0 } });
             slow[i] = e.bytes.items.len;
             if (i == 0) try e.put(.mov_rcx_rax);
         }
-        // Shift the overlapping differences [1-n,n-1] down to [0,2n-2].
         try e.put(.sub_rcx_rax);
         try e.put(.mov_rax_rcx);
-        try e.put(.{ .add_rax = n - 1 });
-        try e.put(.{ .cmp_rax = 2 * n - 1 });
+        try e.put(.{ .add_rax = @intCast(guard.bias) });
+        try e.put(.{ .cmp_rax = @intCast(guard.apart) });
         try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
         slow[2] = e.bytes.items.len;
 
         try e.load(loop.src);
         try e.put(.mov_rcx_rax);
         try e.load(loop.dst);
+        const n: i32 = loop.bytes;
         var offset: i32 = 0;
         while (offset < n) {
             const left = n - offset;
@@ -2999,7 +2956,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             .branch => |b| {
                 const header = index != 0 and input.blocks[index - 1].exit == .enter;
                 if (header) {
-                    if (ByteScan.match(input, index)) |scan| try e.byteScan(b, scan);
+                    if (byte_loop.Scan.match(input, input.blocks[index - 1])) |scan| try e.byteScan(b, scan);
                 }
                 if (header and loopLimit(input, index) != null) {
                     try e.load(b.lhs);
@@ -5188,7 +5145,7 @@ test "fixed byte loops stream overlaps in order and stop exactly at a guard page
     defer std.posix.munmap(pages);
     try std.process.protectMemory(@alignCast(pages[size..]), .{});
     const buf = pages[size - 140 .. size];
-    for ([_]bool{ false, true }) |swap| for (0..66) |len| {
+    for ([_]bool{ false, true }) |swap| for ([_]bool{ false, true }) |from_second| for (0..66) |len| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const one: ir.Value = .{ .width = .qword, .kind = .{ .constant = 1 } };
@@ -5213,6 +5170,11 @@ test "fixed byte loops stream overlaps in order and stop exactly at a guard page
         };
         if (!swap) @memmove(values[12..15], values[14..17]);
         const end: ir.Ref = if (swap) 17 else 15;
+        // Start from the second address instead of the first.
+        if (from_second) for (values[11 .. end - 2]) |*v| switch (v.kind) {
+            inline .load, .store => |*access| access.ptr = if (access.ptr == 7) 10 else 7,
+            else => unreachable,
+        };
         for (values[4..end]) |*v| v.line = 7;
         const input: ir.Function = .{
             .values = values[0..end],
@@ -5254,7 +5216,8 @@ test "fixed byte loops stream overlaps in order and stop exactly at a guard page
                 if (swap) expected[a + i] = expected[b + i];
                 expected[b + i] = old;
             }
-            try testing.expectEqual(len, run(buf[a..].ptr, buf[b..].ptr));
+            const views = if (from_second) [_]usize{ b, a } else [_]usize{ a, b };
+            try testing.expectEqual(len, run(buf[views[0]..].ptr, buf[views[1]..].ptr));
             try testing.expectEqualSlices(u8, &expected, buf);
         };
     };
