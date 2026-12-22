@@ -28001,6 +28001,14 @@ pub const NamedParams = struct {
         if (result == .error_union_type) {
             const eu = result.error_union_type;
             if (eu.payload.* == .type_value or eu.payload.* == .record_type) return explicitUnionResult(eu);
+            if (eu.payload.* == .optional_pointer_type) {
+                const slice = try params.runtimeResult(.{ .optional_pointer_type = eu.payload.optional_pointer_type });
+                const errors = switch (eu.set) {
+                    .explicit => |set| closedSet(set) orelse return error.UnsupportedSignature,
+                    .inferred => |source| if (source.prototype.generic()) return error.UnsupportedSignature else try params.sema.frameErrors(source.decl, true),
+                };
+                return .{ .error_slice = .{ .payload = slice.optional_slice, .errors = errors, .optional = true } };
+            }
             if (eu.set != .explicit) return error.UnsupportedSignature;
             const errors = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature;
             if (eu.payload.* == .optional_tagged_type) {

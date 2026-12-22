@@ -9983,3 +9983,27 @@ test "fallible optional const record slice preserves null, error and view" {
         \\}
     , "start", 42);
 }
+
+test "a reflected optional slice return forwards the inferred error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { number: u8 };
+        \\const rows = [_]Row{.{.number=42}};
+        \\fn get(n: u8) !?[]const Row {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Bad;
+        \\    if (n == 2) return error.Other;
+        \\    return &rows;
+        \\}
+        \\fn Result(comptime f: anytype) type { return @typeInfo(@TypeOf(f)).@"fn".return_type.?; }
+        \\fn invoke(comptime f: anytype, n: u8) Result(f) { return f(n); }
+        \\export fn start() u8 {
+        \\    if ((invoke(get, 0) catch return 1) != null) return 2;
+        \\    if (invoke(get, 1)) |_| return 3 else |e| if (e != error.Bad) return 4;
+        \\    if (invoke(get, 2)) |_| return 6 else |e| if (e != error.Other) return 7;
+        \\    const item = invoke(get, 42) catch return 5;
+        \\    return item.?[0].number;
+        \\}
+    , "start", 42);
+}
