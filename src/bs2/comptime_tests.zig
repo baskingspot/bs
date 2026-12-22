@@ -3804,6 +3804,24 @@ test "labeled inline body keeps its break target and named field" {
     , "start", 42);
 }
 
+test "comptime loops read a file constant slice of named records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { name: []const u8, kind: enum { a, b }, active: bool };
+        \\const rows: []const Row = &.{
+        \\    .{ .name = "one", .kind = .a, .active = false },
+        \\    .{ .name = "two!", .kind = .b, .active = true },
+        \\};
+        \\comptime {
+        \\    var sum: usize = 0;
+        \\    for (rows) |row| sum += row.name.len;
+        \\    if (sum != 7) @compileError("bad length");
+        \\}
+        \\export fn start() u8 { return 42; }
+    , "start", 42);
+}
+
 test "inline iteration captures each frozen row for a comptime method" {
     var s = Session.init(gpa);
     defer s.deinit();

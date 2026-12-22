@@ -19618,13 +19618,7 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
         if (try params.comptimeRowType(slice.child)) |row_type| {
             try p.checkDecl(decl);
             try s.visit(walk.reached.items);
-            if (s.inline_depth >= 16) return error.DepthExceeded;
-            var child = init(s.arena, s.symbols, s.files, owner, s.evaluation);
-            child.inline_depth = s.inline_depth + 1;
-            child.resumeOutput(s);
-            defer s.resumeOutput(&child);
-            child.comptime_argument = true;
-            const literal = try child.recordSliceLiteral(row_type, slice.refs, 0);
+            const literal = try s.constantRows(owner, row_type, slice.refs);
             return literal;
         }
         if (slice.refs.len == 0) return null;
@@ -49752,6 +49746,16 @@ fn referencedFunctionArray(p: *const Program, ty: Inst.Ref) !?Inst.Index {
     return functionPrototype(p, try pointer.plainChild(&p.zir, ptr));
 }
 
+fn constantRows(s: *Sema, owner: Files.Decl, ty: NominalType, operands: []const Inst.Ref) !Local {
+    if (s.inline_depth >= 16) return error.DepthExceeded;
+    var child = init(s.arena, s.symbols, s.files, owner, s.evaluation);
+    child.inline_depth = s.inline_depth + 1;
+    child.resumeOutput(s);
+    defer s.resumeOutput(&child);
+    child.comptime_argument = true;
+    return child.recordSliceLiteral(ty, operands, 0);
+}
+
 fn recordSliceLiteral(s: *Sema, ty: NominalType, operands: []const Inst.Ref, depth: u32) !Local {
     const p = &s.file.program;
     const count = ty.file.program.zir.getStructDecl(ty.index).field_names.len;
@@ -74709,6 +74713,22 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
     }
     if (unroll or s.comptime_argument) return s.infer(elem.iterable, 0, null);
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
+    if (s.evaluation.depth != 0 and !elem.by_ref and p.tag(i) == .decl_val) rows: {
+        const binding = try s.caller.lookup(try p.declName(ref));
+        if (binding != .file) break :rows;
+        const decl = p.decls.values()[binding.file];
+        if (decl.kind != .@"const" or decl.linkage != .normal) break :rows;
+        const ptr = try pointer.decode(&p.zir, try p.result(decl.type_body orelse break :rows)) orelse break :rows;
+        if (ptr.passing != .slice) break :rows;
+        const root = (try p.scalarBody(decl.value_body orelse break :rows)).toIndex() orelse break :rows;
+        const refs = try aggregate.referenceOperands(&p.zir, root) orelse break :rows;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = null, .call = &reached };
+        const ty = try params.rowDeclaration(ptr.elem) orelse break :rows;
+        try p.checkDecl(decl);
+        try s.visit(reached.items);
+        return s.constantRows(s.file.declaration(binding.file), ty, refs);
+    }
     if (p.tag(i) == .field_ptr_load or p.tag(i) == .deref or p.tag(i) == .elem_ptr_node) return s.infer(ref, 0, null);
     return try s.localAt(ref, 0) orelse error.UnsupportedExpression;
 }
@@ -100811,7 +100831,7 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
     const decl = p.zir.getStructDecl(owner);
     if (decl.layout != .auto) return error.UnsupportedDeclaration;
     const folded = p == &s.file.program and s.folded_record_owner == owner and decl.captures.len != 0;
-    const scope: ?*Program.Enclosing = if (folded or s.return_aggregate == owner.toRef() or comptimeField(p, owner.toRef()) or p.hasComptimeField(owner)) null else blk: {
+    const scope: ?*Program.Enclosing = if (folded or s.return_aggregate == owner.toRef() or comptimeField(p, owner.toRef()) or p.hasComptimeField(owner) or (s.comptime_argument and decl.captures.len == 0)) null else blk: {
         if (p != &s.file.program or (s.evaluation.depth == 0 and !s.comptime_argument) or decl.captures.len == 0) return error.UnsupportedDeclaration;
         const e = try s.arena.create(Program.Enclosing);
         if (s.caller.enclosing) |parent| if (parent.factory) |factory| {
@@ -100865,10 +100885,10 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
                 value.* = .typed(.{ .integer = int }, try s.coerce(.{ .literal = n }, int));
                 continue;
             };
-            if (field.ty.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
-                const container = try declaredContainer(p, .{ .owner = owner, .scope = .checked }, field.ty);
+            if (field.ty.toIndex()) |idx| if (p.tag(idx) == .decl_val or p.tag(idx) == .extended) {
+                const container = if (p.tag(idx) == .extended) idx else try declaredContainer(p, .{ .owner = owner, .scope = .checked }, field.ty);
                 if (container != null and p.data(container.?).extended.opcode == .enum_decl) {
-                    const e = try s.fileEnum(s.files.by_path.get(p.file_path).?, container.?, null);
+                    const e = try s.fileEnum(s.files.by_path.get(p.file_path).?, container.?, if (container.? == idx) field.name else null);
                     const tag = if (input) |v| try literalName(&s.file.program, v) else try literalName(p, try p.scalarBody(field.default_body orelse return error.MissingMember));
                     value.* = try s.enumValue(s.caller.decl.src_node, e, .{ .enum_literal = tag });
                     continue;
