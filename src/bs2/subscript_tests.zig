@@ -10,6 +10,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "destructuring a block result keeps both optional slices" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f(a: ?[]const u8, b: ?[]const u8) u8 {
+        \\    const x, const y = blk: {
+        \\        const left = a;
+        \\        const right = b;
+        \\        break :blk .{ left, right };
+        \\    };
+        \\    if (x != null) return 1;
+        \\    const r = y orelse return 2;
+        \\    return r[0];
+        \\}
+        \\export fn start() u8 { return f(null, "*"); }
+    , "start", 42);
+}
+
 test "a for pointer capture initializes a union field" {
     var s: Session = .init(gpa);
     defer s.deinit();

@@ -48,6 +48,26 @@ test "computed return type keeps an anytype enum distinct from its backing integ
     , "start", 42);
 }
 
+test "a generic method returns an optional pointer to its captured record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        fn get(p: *T, yes: anytype) ?*T { return if (yes) p else null; }
+        \\    };
+        \\}
+        \\const Item = struct { n: u8 };
+        \\export fn start() u8 {
+        \\    var item = Item{ .n = 11 };
+        \\    if (Box(Item).get(&item, false) != null) return 1;
+        \\    const p = Box(Item).get(&item, true) orelse return 2;
+        \\    p.n += 31;
+        \\    return item.n;
+        \\}
+    , "start", 42);
+}
+
 test "a captured width determines optional rows, slices of rows and enum defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

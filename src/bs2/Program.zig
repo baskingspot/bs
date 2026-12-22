@@ -10577,6 +10577,10 @@ pub const Signature = struct {
             const ptr = spec.result.pointer;
             if (ptr.many or ptr.aligned != null) return error.UnsupportedSignature;
             const arg = try (context orelse return error.UnsupportedSignature).factory.capture(p, ptr.child.capture);
+            if (try Factory.resultRecord(arg, resolver)) |record| {
+                sig.result = .{ .optional_single = .recordPointer(record, ptr.writable) };
+                return;
+            }
             // Only many pointers carry a nominal enum's identity through indexing.
             if (arg != .type_arg or (arg.type_arg == .array and arg.type_arg.array.sentinel != null)) return error.UnsupportedSignature;
             sig.result = .{ .optional_single = .{
@@ -12403,7 +12407,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     return .{ .optional_single = .{ .child = row, .passing = one.passing, .nested = false } };
             }
         }
-        const ptr = try c.factory.capturedPointer(p, body[0], body[1].toRef(), null);
+        const ptr = try c.factory.capturedPointer(p, body[0], body[1].toRef(), resolver);
         return switch (ptr) {
             .single => |one| if (!one.allow_zero and !one.is_volatile)
                 .{ .optional_single = .{ .child = one.child, .passing = .forSingle(one.writable, false), .nested = false } }

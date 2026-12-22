@@ -58845,7 +58845,7 @@ const Destructure = aggregate.Destructure;
 
 fn constDestructureField(value: Local) bool {
     return switch (value) {
-        .record, .packed_value, .incomplete_pointer, .tagged_field, .union_slot => true,
+        .record, .packed_value, .incomplete_pointer, .tagged_field, .union_slot, .optional_slice => true,
         else => false,
     };
 }
