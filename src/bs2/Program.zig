@@ -12730,6 +12730,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     return switch (payload) {
                         .record => |r| .{ .error_record = .{ .payload = r, .errors = errors } },
                         .optional_record => |r| .{ .error_record = .{ .payload = r, .errors = errors, .wrapper = .optional } },
+                        .slice, .optional_slice => |slice| .{ .error_slice = .{ .payload = slice, .errors = errors, .optional = payload == .optional_slice } },
                         .optional_tagged => |u| .{ .error_tagged = .{ .payload = u, .errors = errors, .optional = true } },
                         else => error.UnsupportedSignature,
                     };

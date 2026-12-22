@@ -18927,6 +18927,20 @@ test "a forwarded null coerces to its optional slice peer" {
     , "start", 42);
 }
 
+test "nested type calls bind a comptime record pointer parameter" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\fn Choose(comptime T: type) type { return if (@typeInfo(T) == .pointer) u8 else u16; }
+        \\fn Identity(comptime T: type) type { return T; }
+        \\fn get(comptime T: type) Identity(Choose(T)) { return 42; }
+        \\export fn start() u8 { return get(*Row); }
+    , "start", 42);
+}
+
 test "nested type calls preserve runtime optional slices" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

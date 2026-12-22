@@ -27560,7 +27560,7 @@ pub const NamedParams = struct {
             .inline_struct => |r| try child.locals.put(s.arena, call.params[i].toRef(), .{ .struct_type = r }),
             .inline_local => {
                 const value = params.inline_locals[i].*;
-                if (value == .union_type or value == .error_set or value == .reflected_pointer or value == .optional_pointer_type or (value == .anonymous and value.anonymous.types_only) or
+                if (value == .nominal_type or value == .union_type or value == .error_set or value == .reflected_pointer or value == .optional_pointer_type or (value == .anonymous and value.anonymous.types_only) or
                     (p.tag(call.params[i]) == .param_anytype_comptime and value == .function_record) or
                     (p.tag(call.params[i]) == .param_comptime and value == .sequence) or
                     (p.tag(call.params[i]) == .param_comptime and (value == .optional or value == .optional_present or value == .optional_slice or value == .null_value)) or

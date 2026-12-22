@@ -25,6 +25,25 @@ test "optional slice alias of tagged unions defaults to null in a returned recor
     , "start", 42);
 }
 
+test "explicit error set wraps a computed optional slice of tagged unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { id: u8, name: []const u8 };
+        \\const Table = struct { Result: type };
+        \\fn Result() type { const meta = Table{ .Result = ?[]const Item }; return meta.Result; }
+        \\fn fetch(b: bool) error{Bad}!Result() {
+        \\    if (b) return error.Bad;
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    if (fetch(true)) |_| return 1 else |e| if (e != error.Bad) return 2;
+        \\    const r = fetch(false) catch return 3;
+        \\    return if (r == null) 42 else 4;
+        \\}
+    , "start", 42);
+}
+
 test "optional record loop returns a captured payload, a null break or exhaustion" {
     var s = Session.init(gpa);
     defer s.deinit();
