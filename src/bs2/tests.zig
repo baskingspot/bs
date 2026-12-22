@@ -1648,8 +1648,67 @@ test "extern declarations enforce the supported C signature before linking" {
         try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "(R) u8;" ++ caller, "main"));
         try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "() R;" ++ caller, "main"));
     }
+    const large = "const R = extern struct { a: u64, b: u64, c: u64 }; ";
+    try testing.expectError(error.UnsupportedSignature, s.begin(large ++ "extern fn f(R) u8;" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(large ++ "extern fn f(u64, ...) R;" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(large ++ "export fn f() R { unreachable; }" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern const f: u8;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern \"c\" fn f() u8;" ++ caller, "main"));
+}
+
+test "SysV memory return with array and nullable pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\const Node = extern struct { context: [4]u32, id: ?*const anyopaque, tree: ?*const anyopaque };
+        \\extern fn node() Node;
+        \\export fn wrap() u32 { const n = node(); return n.context[3]; }
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    try testing.expectEqual(1, job.input.arguments.len);
+    try testing.expectEqual(32, job.input.values[job.input.arguments[0]].kind.alloc.size);
+}
+
+test "SysV memory return precedes mixed register and stack arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\const Row = extern struct { a: u64, b: u64, c: u64 };
+        \\extern fn probe(u64, f64, i8, u64, u64, u64, u64, f32, u64) Row;
+        \\export fn wrap(n: u64, x: f64, y: f32) u64 {
+        \\    const r = probe(n, x, -7, 13, 17, 19, 23, y, 29);
+        \\    return r.a + 2 * r.b + 3 * r.c;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const f = job.input;
+    for (f.values) |v| {
+        if (v.kind != .call) continue;
+        const call = v.kind.call;
+        try testing.expectEqual(10, call.len);
+        try testing.expectEqual(24, f.values[f.arguments[call.start]].kind.alloc.size);
+        try testing.expectEqual(0b100000100, call.abi.floats.args.mask);
+        try testing.expect(call.abi.signed.isSet(3));
+        break;
+    } else return error.MissingCall;
+    if (!native) return;
+    const Probe = struct {
+        const Row = extern struct { a: u64, b: u64, c: u64 };
+        fn probe(n: u64, x: f64, b: i8, c: u64, d: u64, e: u64, g: u64, y: f32, h: u64) callconv(.c) Row {
+            if (x != 3.5 or b != -7 or c != 13 or d != 17 or e != 19 or y != 6.25) return std.mem.zeroes(Row);
+            return .{ .a = n, .b = g, .c = h };
+        }
+    };
+    const page = try x86.testWrapper((try job.run()).code, @intFromPtr(&Probe.probe));
+    defer std.posix.munmap(page);
+    const run: *const fn (u64, f64, f32) callconv(.c) u64 = @ptrCast(page.ptr);
+    try testing.expectEqual(144, run(11, 3.5, 6.25));
 }
 
 test "a C function returns its sibling extern record by value" {

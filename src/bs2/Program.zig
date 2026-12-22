@@ -9209,6 +9209,22 @@ pub const Signature = struct {
         return field.ty.scalar;
     }
 
+    // More than two eightbytes without a vector carrier is SysV MEMORY.
+    // Keep the accepted fields to natural integers, their arrays and pointers.
+    fn memoryRecord(record: *const Record) bool {
+        if (record.kind != .@"extern" or record.layout.size <= 16) return false;
+        for (record.fields) |field| {
+            const scalar = switch (field.ty) {
+                .scalar => |ty| ty,
+                .array => |a| if (a.elem == .scalar) a.elem.scalar else return false,
+                .context, .optional_context, .record_pointer, .single => continue,
+                else => return false,
+            };
+            if (scalar != .integer or !sysv.integerSlot(scalar.integer.bits())) return false;
+        }
+        return true;
+    }
+
     fn checkFixedSlot(sig: *const Signature, ty: Scalar) !void {
         if (!sig.variadic) return checkCSlot(ty);
         // The variadic lowering supports only full-width scalar slots.
@@ -13905,7 +13921,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
     if (c_abi) sig.useCConvention();
     if (c_abi and result_type == .record) {
         errdefer site.* = .result;
-        sig.record_result = (try Signature.cRecordScalar(result_type.record)).storage();
+        if (!external or variadic or !Signature.memoryRecord(result_type.record))
+            sig.record_result = (try Signature.cRecordScalar(result_type.record)).storage();
     }
     var layout: CallLayout = .empty;
     for (params, 0..) |param, index| {

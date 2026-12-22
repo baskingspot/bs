@@ -28349,6 +28349,14 @@ pub const NamedParams = struct {
             else => return err,
         };
         if (ty == .opaque_pointer) return opaquePointerResult(ty);
+        if (ty == .record) return .{ .record = ty.record };
+        if (ty == .file_record) {
+            const record = params.fileRecord(ref, .value) catch |err| switch (err) {
+                error.UnsupportedUnionType => return error.UnsupportedSignature,
+                else => return err,
+            };
+            return .{ .record = record orelse return error.UnsupportedSignature };
+        }
         if (ty == .integer) {
             const scalar: Program.Scalar = .{ .integer = ty.integer };
             try Program.Signature.checkCSlot(scalar);
@@ -94032,16 +94040,27 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
         if (passing.writableSingle() or passing.isWritableSequence() or passing.isMutableMany()) return error.UnsupportedBody;
     };
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
-    try s.arguments.appendSlice(s.arena, inputs);
     s.traceCall(sig);
     const floats: ir.FloatAbi = .{ .args = sig.floats.args.unionWith(frame.variadic_floats), .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 };
+    var abi: ir.CallAbi = .{ .floats = floats, .signed = frame.signed, .extended_result = frame.extended_result };
+    if (frame.extern_call and sig.result == .record and sig.record_result == null) {
+        // The private frame ends with the destination. SysV passes it in RDI
+        // and returns it in RAX. Keep source slots intact for alias tracking.
+        const args = try s.arguments.addManyAsSlice(s.arena, inputs.len);
+        args[0] = inputs[inputs.len - 1];
+        @memcpy(args[1..], inputs[0 .. inputs.len - 1]);
+        abi.signed.mask <<= 1;
+        abi.floats.args.mask <<= 1;
+        abi.floats.vectors.mask <<= 1;
+        abi.floats.x87.mask <<= 1;
+    } else try s.arguments.appendSlice(s.arena, inputs);
     const width = if (target != null and sig.sharedCallbackErrors()) .qword else sig.record_result orelse sig.result.storage();
     const raw = try s.add(.{ .width = width, .kind = .{ .call = .{
         .target = target,
         .variadic = sig.variadic,
         .start = start,
         .len = @intCast(inputs.len),
-        .abi = try (ir.CallAbi{ .floats = floats, .signed = frame.signed, .extended_result = frame.extended_result }).save(s.arena),
+        .abi = try abi.save(s.arena),
     } } });
     // An extern writer or writable byte view can change the slot without
     // defining an SSA value. Leave the actual bytes to the memory load.
