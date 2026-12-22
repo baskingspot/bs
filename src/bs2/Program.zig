@@ -2872,7 +2872,8 @@ pub const Record = struct {
                 found = true;
             },
             .record => |child| {
-                if (child.scalarFields()) continue;
+                // A nested value without borrows only contributes to the stride.
+                if (child.scalarFields() or (view == .external_many and !child.hasBorrow(.any))) continue;
                 if (use == .relocate) {
                     // Inline state moves with the record without publishing a descriptor.
                     for (child.fields) |f| switch (f.ty) {

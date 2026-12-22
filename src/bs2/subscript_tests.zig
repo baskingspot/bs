@@ -10,6 +10,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "external many pointer strides over nested values beside a slice" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pos = struct { n: u32 };
+        \\const Range = struct { a: Pos, b: Pos };
+        \\const Row = struct { range: Range, text: []const u8 };
+        \\fn read(p: [*]align(@alignOf(Row)) u8) u8 {
+        \\    const rows: [*]Row = @ptrCast(p);
+        \\    return @intCast(rows[1].range.b.n);
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [@sizeOf(Row) * 2]u8 align(@alignOf(Row)) = @splat(0);
+        \\    buf[@sizeOf(Row) + @offsetOf(Row, "range") + @offsetOf(Range, "b")] = 42;
+        \\    return read(&buf);
+        \\}
+    , "start", 42);
+}
+
 test "destructuring a block result keeps both optional slices" {
     var s: Session = .init(gpa);
     defer s.deinit();
