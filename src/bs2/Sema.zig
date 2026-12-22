@@ -8533,17 +8533,11 @@ fn elementPointerGlobal(query: LayoutQuery, decl: Program.Decl) anyerror!?Progra
         else => return error.UnsupportedExpression,
     };
     const name = try p.declName(if (bin) |b| b.lhs else operand);
-    const index = p.decls.getIndex(name) orelse return error.MissingMember;
-    const base = query.file.declaration(index);
-    try p.checkDecl(base.decl);
-    if (base.decl.is_threadlocal) return error.RuntimeArgument;
-    // Only descend into array initializers, never another pointer initializer.
-    if (try p.constantArray(base.decl) == null and try p.result(base.decl.value_body orelse return error.UnsupportedDeclaration) != .undef) return error.TypeMismatch;
     const s = query.sema;
     const walk = query.scalar.?.walk;
-    const binding = try s.dataBinding(.decl(name), .lexical, s.next_order, base, .empty, null) orelse return error.TypeMismatch;
+    const binding = try s.globalArrayBinding(query.file, name);
+    const base = binding.decl;
     try walk.reached.appendSlice(s.arena, binding.reached);
-    if (binding.dependency.kind != .data or binding.dependency.sequence_form == .pointer) return error.TypeMismatch;
     const array = binding.dependency.kind.data;
     if (array.elem != .scalar and array.elem != .record) return error.UnsupportedSignature;
     const n = if (bin) |b| try query.length(b.rhs, 0) else 0;
@@ -8714,6 +8708,18 @@ fn resolvedArrayCall(s: *Sema, bound: Files.Decl, reached: *std.ArrayList(Files.
     if (!target.file.program.returnsArray(target.file.declaration(target.index).decl)) return null;
     try reached.appendSlice(s.arena, selected.items);
     return call.inst;
+}
+
+pub fn globalArrayBinding(s: *Sema, file: *const Files.File, name: []const u8) anyerror!Binding {
+    const p = &file.program;
+    const base = file.declaration(p.decls.getIndex(name) orelse return error.MissingMember);
+    try p.checkDecl(base.decl);
+    if (base.decl.is_threadlocal) return error.RuntimeArgument;
+    // Only descend into array initializers, never another pointer initializer.
+    if (try p.constantArray(base.decl) == null and try p.result(base.decl.value_body orelse return error.UnsupportedDeclaration) != .undef) return error.TypeMismatch;
+    const binding = try s.dataBinding(.decl(name), .lexical, s.next_order, base, .empty, null) orelse return error.TypeMismatch;
+    if (binding.dependency.kind != .data or binding.dependency.sequence_form == .pointer) return error.TypeMismatch;
+    return binding;
 }
 
 fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound: Files.Decl, reached: std.ArrayList(Files.Namespace), owner: ?Inst.Index) !?Binding {

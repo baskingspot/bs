@@ -6,6 +6,21 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a global record slice aliases its named backing array across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const View = struct { bytes: []u8 };
+        \\var view: View = .{ .bytes = &backing };
+        \\export fn start() u8 {
+        \\    view.bytes[1] = 39;
+        \\    return backing[1] + @as(u8, @intCast(view.bytes.len));
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "\nvar backing: [3]u8 = undefined;", "start", 42);
+    try tests.checkSource(&s, source ++ "\nvar backing: [8]u8 = undefined;", "start", 47);
+}
+
 test "a global record slice retains a local constant tagged union array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -219,6 +219,14 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
             if (entry == .evaluated) {
                 const binding = entry.evaluated.binding;
                 const target = switch (binding.dependency.kind) {
+                    .data => |array| blk: {
+                        const base = binding.decl;
+                        if (!atoms.contains(base.symbol)) {
+                            const section: Data.Kind = if (base.decl.kind == .@"var") .data else .rodata;
+                            try atoms.put(arena, base.symbol, try encode(arena, scratch, &base.file.program, base.symbol, section, array));
+                        }
+                        break :blk base.symbol;
+                    },
                     .global => |g| blk: {
                         if (binding.decl.decl.is_threadlocal) return error.RuntimeArgument;
                         try pending.append(scratch, .{ .decl = binding.decl, .global = g, .sema = current.sema });
@@ -1506,6 +1514,22 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
                 continue;
             }
             const writer = global orelse return error.UnsupportedSignature;
+            if (p.tag(i) == .decl_ref and field.ty == .slice and writer.source == .root and writer.decl.enclosing == null) {
+                const slice = field.ty.slice;
+                const sema = writer.sema orelse return error.UnsupportedSignature;
+                const binding = try scratch.create(Sema.Binding);
+                binding.* = try sema.globalArrayBinding(writer.decl.file, try p.declName(item.operand));
+                const array = binding.dependency.kind.data;
+                if (slice.writable and binding.decl.decl.kind != .@"var") return error.TypeMismatch;
+                if (array.elem != .scalar or !array.elem.same(slice.elem)) return error.TypeMismatch;
+                if (slice.alignment) |required| {
+                    const actual = if (array.alignment) |a| a.toByteUnits() else array.elem.layout().alignment;
+                    if (actual < required.toByteUnits()) return error.TypeMismatch;
+                }
+                writeBits(row[field.offset + 8 ..][0..8], array.len());
+                try writer.addresses.append(scratch, .{ .evaluated = .{ .offset = writer.offset + field.offset, .binding = binding } });
+                continue;
+            }
             if (writer.empty_slice != item.operand and p.tag(i) != .struct_init_empty_ref_result) return error.UnsupportedExpression;
             if (field.ty == .slice and field.ty.slice.elem == .incomplete) {
                 // A zero-length array needs no backing bytes. Use a non-null
