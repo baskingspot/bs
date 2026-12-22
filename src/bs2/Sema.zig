@@ -9713,6 +9713,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         try s.locals.put(s.arena, param.toRef(), local);
     }
     var result = info.signature.result;
+    var open_frame: ?Program.ErrorSet = null;
     // A recursive iterator can cross a real frame even inside an error
     // capture. Give that frame the same ranked statuses as its callers.
     if (inputs == null and s.evaluation.depth == 0 and s.evaluation.frame_parent == null and
@@ -9720,7 +9721,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     {
         const func = (try p.result(decl.value_body.?)).toIndex().?;
         if (result == .error_void or p.zir.getFnInfo(func).inferred_error_set) {
-            if (try s.inferredFrameErrors(s.caller, true)) |set| if (set.members.len > 1) switch (result) {
+            if (try s.probeFrameErrors(s.caller, true, if (result == .error_void) &open_frame else null)) |set| if (set.members.len > 1) switch (result) {
                 .error_record => |*r| r.errors = set,
                 .error_scalar => |*r| r.errors = set,
                 .error_void => result.error_void = set,
@@ -9808,6 +9809,20 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         if (inputs != null) return error.UnsupportedSignature;
         s.variadic_prefix = layout.count;
     }
+    var frame_codes: ErrorNames = .empty;
+    const previous_codes = s.error_names;
+    defer s.error_names = previous_codes;
+    if (open_frame) |set| if (set.members.len > 1) {
+        // The ABI reserves status 2 for SkipZigTest. Populate the private
+        // capture in ABI order without narrowing the declared anyerror.
+        const count = set.members.len + @as(usize, @intFromBool(!set.contains("SkipZigTest")));
+        const ordered = try s.arena.alloc([]const u8, count);
+        ordered[1] = "SkipZigTest";
+        for (set.members) |name| ordered[try set.status(name) - 1] = name;
+        for (ordered) |name| _ = try frame_codes.code(s.arena, name);
+        frame_codes.open = true;
+        s.error_names = &frame_codes;
+    };
     var input = try s.functionBody(info.body, result);
     if (deferred_abi) |slot| return s.signatureFailure(s.caller, slot, error.UnsupportedSignature);
     if (info.signature.c_abi and layout.count == 1 and input.result == .byte) {
@@ -56419,6 +56434,15 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                         continue;
                     }
                 }
+                if (p.tag(rhs) == .as_node) typed_splat: {
+                    const cast = p.zir.extraData(Inst.As, p.data(rhs).pl_node.payload_index).data;
+                    const inner = cast.operand.toIndex() orelse break :typed_splat;
+                    if (p.tag(inner) != .splat) break :typed_splat;
+                    const q: LayoutQuery = .{ .sema = s, .file = file };
+                    const spec = try q.arraySpec(cast.dest_type);
+                    if (spec.len != a.len or spec.sentinel != null or !spec.elem.same(a.elem)) return error.TypeMismatch;
+                    rhs = inner;
+                }
                 if (p.tag(rhs) == .splat and a.elem == .optional_record_address) {
                     if (overridden) continue;
                     initialized += 1;
@@ -63496,7 +63520,13 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         return true;
     };
     var target = blk: {
-        if (p.tag(lhs) == .ref_deref) if (s.pointerLocal(store.lhs)) |dest| if (dest == .record or dest == .incomplete_pointer) break :blk dest;
+        if (p.tag(lhs) == .ref_deref) {
+            if (s.pointerLocal(store.lhs)) |dest| if (dest == .record or dest == .incomplete_pointer) break :blk dest;
+            if (s.pointerBase(store.lhs).toIndex()) |i| if (p.tag(i) == .load) {
+                if (s.locals.get(p.data(i).un_node.operand)) |slot| if (slot == .record_pointer_slot)
+                    break :blk try s.loadRecordSlot(slot.record_pointer_slot);
+            };
+        }
         if (s.pointerAt(store.lhs) != null) return false;
         break :blk try s.localAt(store.lhs, 0) orelse return false;
     };
@@ -81106,7 +81136,10 @@ fn identityStatus(s: *Sema, identity: ir.Ref, result: Program.Result, status: ir
         var root = s;
         while (root.inline_parent) |parent| root = parent;
         codes.open = true;
-        if (s.evaluation.frame_parent != null and root.error_names == codes) return status;
+        if (s.evaluation.frame_parent != null and root.error_names == codes) {
+            s.evaluation.frame_dynamic = true;
+            return status;
+        }
         const slot = codes.identity_slot orelse return error.UnsupportedBody;
         if (codes.names.count() == ErrorNames.dynamic_status) return error.BudgetExceeded;
         s.values.items[slot] = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
@@ -97354,6 +97387,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const ranked = spec == null and rankedFrame(sig.result, decl);
     const propagated_void = receiver != null and sig.result == .error_void and call_context.propagate and codes != null and !forward_error and
         s.query_depth == 0 and sig.count > 1;
+    var open_frame: ?Program.ErrorSet = null;
     const probe_edge = if (s.evaluation.frame_root) |probe| blk: {
         if (codes == null or codes != probe.error_names or !call_context.propagate or sig.result != .error_void) break :blk false;
         var ancestor: ?*Sema = s;
@@ -97366,6 +97400,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (ordinary and !inline_only and spec == null and !narrow and probe_edge) {
         // An expanded helper can propagate the very set we are collecting.
         // The back edge contributes no names to that probe.
+        if (std.mem.eql(u8, decl.symbol, s.evaluation.frame_root.?.caller.symbol)) s.evaluation.frame_recursive = true;
         expansion = null;
         infer_frame = false;
     } else if (ordinary and !inline_only and ranked and sig.result == .error_void and call_context.propagate and std.mem.eql(u8, decl.symbol, s.caller.symbol)) {
@@ -97382,11 +97417,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     {
         // Shared fallible helpers need their error names, not another copy
         // of their entire call graph at each propagation site.
-        // An open set has no fixed ranking. Keep its expansion so dynamic
-        // failures can write the caller's capture slot.
+        // An open set still needs expansion for dynamic failures. A recursive
+        // frame with only named exits can instead translate its private ranks.
         // Ordinary scalar and void frames collapse every failure to one status.
         // That status is unambiguous when there is at most one error.
-        if (try s.inferredFrameErrors(decl, true)) |set| if (ranked or set.members.len <= 1) {
+        const set_or_null = try s.probeFrameErrors(decl, true, if (ranked and sig.result == .error_void and !narrow and codes != null) &open_frame else null);
+        if (open_frame != null) {
+            expansion = null;
+            codes.?.open = true;
+        } else if (set_or_null) |set| if (ranked or set.members.len <= 1) {
             expansion = null;
             infer_frame = true;
         };
@@ -97822,7 +97861,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         .error_scalar => |*r| r.errors = try s.frameErrors(decl, ranked),
         else => return error.UnsupportedSignature,
     };
-    const value = if (codes != null) try s.translateErrors(sig.result, status, sig.result.storage(), call_context) else status;
+    const status_type: Program.Result = if (open_frame) |set| .{ .error_void = set } else sig.result;
+    const value = if (codes != null) try s.translateErrors(status_type, status, sig.result.storage(), call_context) else status;
     if (named.packed_result) |ty| if (!sig.result.fallible()) {
         const captured = try CallResult.packedResult(s, ty, sig.result, value, result_ptr);
         return captured;
@@ -97904,6 +97944,10 @@ fn frameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!Program.ErrorS
 }
 
 fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Program.ErrorSet {
+    return s.probeFrameErrors(decl, ranked, null);
+}
+
+fn probeFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool, open_frame: ?*?Program.ErrorSet) anyerror!?Program.ErrorSet {
     var root = s.evaluation;
     var depth: usize = 0;
     while (root.frame_parent) |parent| : (root = parent) {
@@ -97958,10 +98002,18 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
         s.childFailure(&child);
         return err;
     };
+    const set: Program.ErrorSet = .{ .members = inferred.names.keys(), .owners = &.{} };
+    if (inferred.open) {
+        // The names describe emitted statuses, not the declared error set.
+        // Never cache them as a proof that a narrower type is sufficient.
+        if (open_frame) |out| if (evaluation.frame_recursive and !evaluation.frame_dynamic) {
+            out.* = set;
+        };
+        return null;
+    }
     // returnStatus collapses ordinary inferred failures to one. Never
     // attribute that status to one of several possible names.
-    if ((inferred.count() orelse return null) > 1 and !ranked) return error.UnsupportedSignature;
-    const set: Program.ErrorSet = .{ .members = inferred.names.keys(), .owners = &.{} };
+    if (set.members.len > 1 and !ranked) return error.UnsupportedSignature;
     try cache.put(scratch, decl.symbol, .{ .set = set, .observations = s.files.observations });
     if (shared) |d| {
         if (!d.frame_errors.contains(key)) {

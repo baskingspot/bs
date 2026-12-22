@@ -627,8 +627,11 @@ pub const FloatAbi = struct {
         if (abi.result and result == .byte) return error.WidthMismatch;
     }
 };
-pub const max_join_values = 16;
-pub const max_loop_values = max_join_values;
+pub const max_loop_values = 16;
+// Forward joins can carry a full set of assignments plus the taken flag,
+// status and payload pointer of an inlined early return. Loop transfers
+// have their own parallel-copy budget.
+pub const max_join_values = max_loop_values + 3;
 
 pub const Reduce = enum { And, Or };
 

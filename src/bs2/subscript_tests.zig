@@ -2403,6 +2403,11 @@ test "array splat defaults follow edits and leave explicit fields alone in recor
     ;
     try tests.checkSource(&s, prefix ++ "0" ++ body, "start", 152);
     try tests.checkSource(&s, prefix ++ "13" ++ body, "start", 191);
+    const typed = "const FileEntry = struct { path: []const u8, md5: [16]u8 = @as(";
+    const fill = ", @splat(13)" ++ body;
+    try tests.checkSource(&s, typed ++ "[16]u8" ++ fill, "start", 191);
+    try testing.expectError(error.TypeMismatch, s.begin(typed ++ "[15]u8" ++ fill, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(typed ++ "[16]u16" ++ fill, "start"));
 
     const set = "const Set = struct { ints: [2]u8, const empty: Set = .{ .ints = @splat(";
     const query =

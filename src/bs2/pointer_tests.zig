@@ -10,6 +10,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a fallible whole-record store follows a rebound pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { x: u64, y: u64 };
+        \\fn make(x: u64) !Item {
+        \\    if (x == 0) return error.Zero;
+        \\    return .{ .x = x, .y = 12 };
+        \\}
+        \\fn fill(a: *Item, b: *Item, x: u64) !void {
+        \\    var p = a;
+        \\    p.* = try make(x);
+        \\    p = b;
+        \\    p.* = try make(7);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Item{ .x = 4, .y = 5 };
+        \\    var b = Item{ .x = 6, .y = 8 };
+        \\    fill(&a, &b, 0) catch {};
+        \\    if (a.x != 4 or b.y != 8) return 1;
+        \\    fill(&a, &b, 23) catch return 2;
+        \\    return @intCast(a.x + b.x + b.y);
+        \\}
+    , "start", 42);
+}
+
 test "scalar pointer fields store through the pointee with named and @This receivers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

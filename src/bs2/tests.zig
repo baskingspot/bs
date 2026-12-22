@@ -6623,6 +6623,37 @@ test "loop header carries exactly the distinct entry variables written anywhere 
     };
 }
 
+test "guarded inline returns share a forward join with live assignments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]usize{ 17, 18 }) |n| {
+        var buf: [2048]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try w.writeAll("inline fn run(flag: bool, bad: bool) u8 {");
+        for (0..n) |i| try w.print("var x{d}: u8 = 0;", .{i});
+        try w.writeAll("if (flag) { if (bad) return 13;");
+        for (0..n) |i| try w.print("x{d} = {d};", .{ i, i + 2 });
+        try w.writeAll("} else { if (bad) return 17;");
+        for (0..n) |i| try w.print("x{d} = 1;", .{i});
+        try w.writeAll("} return 0");
+        for (0..n) |i| try w.print(" + x{d}", .{i});
+        try w.writeAll(
+            \\; }
+            \\fn check(a: bool, b: bool) u8 { return run(a, b); }
+            \\export fn start() u8 {
+            \\    if (check(true, true) != 13 or check(false, true) != 17) return 1;
+            \\    if (check(false, false) != 17) return 2;
+            \\    return check(true, false);
+            \\}
+        );
+        try w.writeByte(0);
+        const source = buf[0 .. w.end - 1 :0];
+        if (n == 18) {
+            try testing.expectError(error.UnsupportedBody, s.begin(source, "start"));
+        } else try checkSource(&s, source, "start", 170);
+    }
+}
+
 test "loop header carries a full transfer with duplicates but rejects one more distinct write" {
     for ([_]usize{ ir.max_loop_values, ir.max_loop_values + 1 }) |n| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);

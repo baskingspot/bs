@@ -233,6 +233,34 @@ test "a frame query can enter a separate cycle of fallible helpers" {
     , "start", 42);
 }
 
+test "recursive anyerror helpers preserve named failures in a different capture order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Sink = struct { fn flush(_: Sink) !void {} };
+        \\const State = struct {
+        \\    sink: Sink = .{},
+        \\    n: u8,
+        \\    fn flush(self: *State) anyerror!void {
+        \\        try self.sink.flush();
+        \\        if (self.n == 0) return error.Zebra;
+        \\        self.n -= 1;
+        \\        try self.step();
+        \\    }
+        \\    fn step(self: *State) anyerror!void {
+        \\        if (self.n == 1) return error.Alpha;
+        \\        try self.flush();
+        \\    }
+        \\};
+        \\fn run(n: u8) u8 {
+        \\    var s: State = .{ .n = n };
+        \\    s.flush() catch |e| return if (e == error.Zebra) 4 else if (e == error.Alpha) 2 else 3;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return 10 * run(1) + run(3); }
+    , "start", 42);
+}
+
 test "recursive anyerror propagation preserves distinct failures across frames" {
     var s = Session.init(gpa);
     defer s.deinit();
