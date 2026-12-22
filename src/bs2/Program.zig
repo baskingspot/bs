@@ -12091,11 +12091,9 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
                 const child_type = try p.typeOperand(ptr.elem);
                 const index = child_type.toIndex() orelse return error.UnsupportedSignature;
                 if (@TypeOf(resolver) == @TypeOf(null) or !p.namedSignatureType(index)) return error.UnsupportedSignature;
-                if (ptr.passing == .mutable_slice) {
-                    if (try p.resultRecord(child_type, resolver, null)) |record| break :blk .{ .record = record };
-                    break :blk try resolver.mutableSliceElement(child_type);
-                }
-                if (ptr.passing != .slice) return error.UnsupportedSignature;
+                if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
+                if (try p.resultRecord(child_type, resolver, null)) |record| break :blk .{ .record = record };
+                if (ptr.passing == .mutable_slice) break :blk try resolver.mutableSliceElement(child_type);
                 const ty = try resolver.signatureType(child_type);
                 if (ty != .enum_type) return error.UnsupportedSignature;
                 _ = try ty.enum_type.runtimeTag();

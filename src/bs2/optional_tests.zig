@@ -9963,3 +9963,23 @@ test "forward a fallible optional tagged capture as a generic argument" {
         \\export fn start() u8 { return run(0) + run(40); }
     , "start", 42);
 }
+
+test "fallible optional const record slice preserves null, error and view" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { number: u8 };
+        \\fn view(rows: []const Row) !?[]const Row {
+        \\    if (rows.len == 0) return null;
+        \\    if (rows.len > 1) return error.Many;
+        \\    return rows;
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = [_]Row{.{.number=42}, .{.number=13}};
+        \\    if ((view(rows[0..0]) catch return 1) != null) return 2;
+        \\    if (view(&rows)) |_| return 3 else |e| if (e != error.Many) return 4;
+        \\    const item = view(rows[0..1]) catch return 5;
+        \\    return item.?[0].number;
+        \\}
+    , "start", 42);
+}
