@@ -75,6 +75,38 @@ fn incomingBranch(f: ir.Function, block: usize) ?ir.Branch {
     return b;
 }
 
+fn stepGuard(f: ir.Function, block: usize, index: usize, guard: ?ir.Branch) ?ir.Branch {
+    const direct = guard orelse return null;
+    const b = f.values[index].kind.binary;
+    if ((b.op != .add and b.op != .sub) or f.values[b.rhs].kind != .constant) return direct;
+    const inner = arithmeticGuard(f, direct, b.lhs);
+    if (inner.lhs == b.lhs or inner.rhs == b.lhs) return inner;
+    // A break or early return can separate the step from its guard.
+    const outer = incomingBranch(f, f.parent(block) catch unreachable) orelse return direct;
+    return arithmeticGuard(f, outer, b.lhs);
+}
+
+// In `a and b`, the false arm supplies zero. A nonzero result proves
+// that the split took its true arm. Follow at most two scalar merges:
+// the short circuit and the comparison materialized as a boolean.
+fn arithmeticGuard(f: ir.Function, guard: ir.Branch, ref: ir.Ref) ir.Branch {
+    if (guard.op != .neq or f.values[guard.rhs].kind != .constant or f.values[guard.rhs].kind.constant != 0) return guard;
+    var result = guard.lhs;
+    for (0..2) |_| {
+        const value = f.values[result].kind;
+        if (value != .merge) break;
+        const m = value.merge;
+        const no = f.blocks[m.no].exit.jump;
+        if (no.len != 1) break;
+        const fallback = f.values[no.value].kind;
+        if (fallback != .constant or fallback.constant != 0) break;
+        const split = f.blocks[m.branch].exit.branch;
+        if (split.lhs == ref or split.rhs == ref) return split;
+        result = f.blocks[m.yes].exit.jump.value;
+    }
+    return guard;
+}
+
 // Endpoints in operand bit representation, ordered by the operation's
 // signedness. Strict comparisons can cross zero (-1 to 0 or vice versa).
 fn endpoints(values: []const ir.Value, ref: ir.Ref, signed: bool, guard: ?ir.Branch) [2]u64 {
@@ -2086,6 +2118,7 @@ const Emitter = struct {
         const wide = width == .qword;
         const add = isAdd(op);
         const operand = e.frame.values[rhs].kind;
+        const fits = arithmeticFits(e.frame.values, index, guard);
         if (op.unsignedDivision()) {
             try e.load(lhs);
             try e.loadRcx(rhs);
@@ -2141,6 +2174,11 @@ const Emitter = struct {
         } else if (add and operand == .constant and operand.constant <= 127) {
             try e.load(lhs);
             try e.put(.{ .add_rax_imm8 = @intCast(operand.constant) });
+        } else if (fits and op == .sub and operand == .constant and operand.constant <= 128) {
+            // Adding a negative immediate changes carry. Only use it when
+            // no borrow check or explicit overflow result needs the flags.
+            try e.load(lhs);
+            try e.put(.{ .add_rax_imm8 = @intCast(-@as(i16, @intCast(operand.constant))) });
         } else if (add and wide and operand != .constant) {
             const swap = e.frame.slots[lhs] == 0;
             try e.load(if (swap) lhs else rhs);
@@ -2169,7 +2207,7 @@ const Emitter = struct {
             // MOV preserves both borrow and signed overflow.
             if (op == .sub or op == .sub_signed or op == .sub_wrap or op == .sub_sat or op == .sub_sat_signed) try e.put(if (wide) .mov_rax_rcx else .mov_eax_ecx);
         }
-        if (arithmeticFits(e.frame.values, index, guard)) return;
+        if (fits) return;
         if (b.bits != 0) {
             switch (op) {
                 .add_wrap, .sub_wrap, .mul_wrap => return e.clearPadding(b.bits),
@@ -3009,7 +3047,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         const low = prev.kind.binary;
                         break :blk low.op == .mul_wrap and low.bits == 0 and low.lhs == b.lhs and low.rhs == b.rhs;
                     };
-                    if (reuse) try e.put(.mov_rax_rdx) else try e.binary(i, guard);
+                    if (reuse) try e.put(.mov_rax_rdx) else try e.binary(i, stepGuard(input, index, i, guard));
                 },
                 // Spilling the low result uses MOV, which preserves OF and CF.
                 .overflow => |sign| try e.put(.{ .setcc_al = if (sign == .signed) .overflow else .below }),
@@ -3624,6 +3662,60 @@ test "arithmetic guards match exhaustive byte replay on either branch edge" {
             }
             const code = try emit(arena.allocator(), f);
             try testing.expectEqual(overflow, std.mem.find(u8, code.bytes, "\x0f\x0b") != null);
+        };
+    }
+}
+
+test "arithmetic guards require both short-circuit fallbacks to exclude underflow" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // if (enabled != 0 and x >= 128) { if (enabled != 1) return x - 128; }
+    // Independently turn either false arm into true, admitting x == 0.
+    for (0..3) |fallback| {
+        const f: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .constant = 0 } },
+                .{ .width = .qword, .kind = .{ .constant = 128 } },
+                .{ .width = .qword, .kind = .{ .constant = 1 } },
+                .{ .width = .qword, .kind = .{ .merge = .{ .branch = 1, .yes = 2, .no = 3 } } },
+                .{ .width = .qword, .kind = .{ .merge = .{ .branch = 0, .yes = 4, .no = 5 } } },
+                .{ .width = .qword, .line = 19, .kind = .{ .binary = .{ .op = .sub, .lhs = 0, .rhs = 3 } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{
+                .{ .end = 5, .exit = .{ .branch = .{ .lhs = 1, .rhs = 2, .op = .neq, .signed = false, .yes = 1, .no = 5 } } },
+                .{ .end = 5, .exit = .{ .branch = .{ .lhs = 0, .rhs = 3, .op = .gte, .signed = false, .yes = 2, .no = 3 } } },
+                .{ .end = 5, .exit = .{ .jump = .{ .target = 4, .value = 4 } } },
+                .{ .end = 5, .exit = .{ .jump = .{ .target = 4, .value = if (fallback == 1) 4 else 2 } } },
+                .{ .end = 6, .exit = .{ .jump = .{ .target = 6, .value = 5 } } },
+                .{ .end = 6, .exit = .{ .jump = .{ .target = 6, .value = if (fallback == 2) 4 else 2 } } },
+                .{ .end = 7, .exit = .{ .branch = .{ .lhs = 6, .rhs = 2, .op = .neq, .signed = false, .yes = 7, .no = 10 } } },
+                .{ .end = 7, .exit = .{ .branch = .{ .lhs = 1, .rhs = 4, .op = .neq, .signed = false, .yes = 8, .no = 9 } } },
+                .{ .end = 8, .exit = .{ .ret = 7 } },
+                .{ .end = 8, .exit = .{ .ret = 0 } },
+                .{ .end = 8, .line = 20, .exit = .{ .ret = 0 } },
+            },
+            .result = .qword,
+        };
+        try f.validate();
+        const code = try emit(arena.allocator(), f);
+        try testing.expectEqual(fallback != 0, std.mem.endsWith(u8, code.bytes, "\x0f\x0b"));
+        const page = try std.posix.mmap(null, code.bytes.len + 2, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page[0..code.bytes.len], code.bytes);
+        if (fallback != 0) {
+            try testing.expectEqual(Row{ .offset = code.bytes.len - 2, .line_delta = 19 }, code.rows[code.rows.len - 1]);
+            @memcpy(page[code.bytes.len - 2 ..][0..4], "\x31\xc0\xc9\xc3");
+        }
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+        for (0..3) |enabled| for ([_]u64{ 7, 127, 128, 129, std.math.maxInt(u64) }) |x| {
+            const take = if (enabled == 0) fallback == 2 else x >= 128 or fallback == 1;
+            try testing.expectEqual(if (take and enabled != 1) x -| 128 else x, run(x, enabled));
         };
     }
 }
