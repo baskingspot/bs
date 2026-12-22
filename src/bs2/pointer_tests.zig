@@ -161,6 +161,28 @@ test "scalar pointer fields store through the pointee with named and @This recei
     }
 }
 
+test "a nullable opaque parameter supplies the result type of a pointer cast" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Ctx = struct { n: u8 };
+        \\fn read(p: ?*anyopaque) u8 {
+        \\    const c: *Ctx = @ptrCast(@alignCast(p orelse return 1));
+        \\    return c.n;
+        \\}
+        \\fn forward(p: *
+    ;
+    const tail =
+        \\Ctx) u8 { return read(@ptrCast(p)); }
+        \\export fn start() u8 {
+        \\    var c: Ctx = .{ .n = 42 };
+        \\    return forward(&c);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "a nullable opaque pointer argument initializes an optional context field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -211,7 +233,8 @@ test "an imported callback alias maps anyerror through a generic call" {
         \\fn maybe(comptime T: type, cb: ?api.Map, x: T) T {
         \\    return apply(T, cb orelse return 2, x);
         \\}
-        \\export fn start() u8 { return maybe(u8, map, 40) + maybe(u8, null, 99); }
+        \\fn forward(cb: ?api.Map, x: u8) u8 { return maybe(u8, cb, x); }
+        \\export fn start() u8 { return forward(map, 40) + forward(null, 99); }
         },
         .{ .path = "api.zig", .bytes = "pub const Map = *const fn (anyerror) anyerror;" },
     }, "start", 42);

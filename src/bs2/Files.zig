@@ -647,6 +647,8 @@ pub const Decl = struct {
         for (key.factory_args orelse &.{}) |binding| switch (binding) {
             .type_arg => |ty| try writeType(writer, ty),
             .inline_enum => |e| try writer.print("E{d}:{s}:{d};", .{ e.key.file.path.len, e.key.file.path, @backingInt(e.key.index) }),
+            .enum_arg => |member| try writer.print("e{d}:{s}", .{ member.len, member }),
+            .string => |str| try writer.print("s{d}:{d}:{x}:", .{ str.start, str.len, str.base }),
             .value_arg => |v| try writeValue(writer, v),
             else => unreachable,
         };

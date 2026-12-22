@@ -14249,7 +14249,7 @@ const LayoutQuery = struct {
         const def = try q.unionDefinition(ref, &reached) orelse return null;
         const owner = def.extended().?;
         const kind = def.file.program.zir.getUnionDecl(owner).kind;
-        if (kind == .auto) {
+        if (kind == .auto or kind == .@"extern") {
             try q.sema.visit(reached.items);
             const elem = try q.sema.unionSliceElement(try q.sema.namedUnion(def.file, owner));
             return elem;
@@ -20662,6 +20662,28 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     if (bound.decl.value_body) |body| {
         const owner = &bound.file.program;
         const ref = owner.result(body) catch null;
+        if (bound.index != null and bound.field == null and bound.decl.kind == .@"const" and bound.decl.type_body == null and ref != null) {
+            if (ref.?.toIndex()) |root| if (owner.tag(root) == .array_init_anon) {
+                if (s.inline_depth >= 16) return error.DepthExceeded;
+                try owner.checkDecl(bound.decl);
+                try s.visit(walk.reached.items);
+                try s.reads.append(s.arena, .declSource(owner, bound.index.?));
+                var child = init(s.arena, s.symbols, s.files, bound.file.declaration(bound.index.?), s.evaluation);
+                child.inline_depth = s.inline_depth + 1;
+                child.resumeOutput(s);
+                errdefer s.childFailure(&child);
+                const tuple = try child.infer(root.toRef(), 0, null);
+                // A declaration must never emit runtime calls or loads into
+                // the function that reads it.
+                for (child.values.items[s.values.items.len..]) |v| switch (v.kind) {
+                    .constant, .data => {},
+                    else => return error.RuntimeArgument,
+                };
+                s.resumeOutput(&child);
+                try s.reads.appendSlice(s.arena, child.reads.items);
+                return tuple;
+            };
+        }
         if (bound.owner != null and bound.field == null and bound.decl.type_body == null and ref != null) {
             if (ref.?.toIndex()) |root| if (owner.tag(root) == .struct_init_anon) {
                 try s.visit(walk.reached.items);
@@ -20810,7 +20832,22 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                     },
                     else => {},
                 }
-                if (owner.tag(result) == .decl_val or owner.tag(result) == .field_ptr_load) if (try s.probeErrorSet(target)) |set| return .{ .error_set = set };
+                if (owner.tag(result) == .decl_val or owner.tag(result) == .field_ptr_load) alias: {
+                    if (try s.probeErrorSet(target)) |set| return .{ .error_set = set };
+                    if (bound.decl.type_body != null or bound.field != null) break :alias;
+                    // A function alias denotes the original declaration, not
+                    // a scalar initializer to evaluate in the importing file.
+                    var origin: Files.Origin = .empty;
+                    const binding = s.files.bindTarget(.alias, s.arena, s.file, walk.container, target, &reached, &origin) catch |err| switch (err) {
+                        error.OutOfMemory, error.MissingFile => return err,
+                        else => break :alias,
+                    };
+                    if (binding == .function) {
+                        try s.visit(reached.items);
+                        const f = binding.function;
+                        return .{ .function = .{ .returned = try s.fileCallback(f.file.declaration(f.index)) } };
+                    }
+                }
             },
             else => {},
         };
@@ -29119,7 +29156,7 @@ pub const NamedParams = struct {
         const owner = def.extended().?;
         try s.visit(reached.items);
         return switch (def.file.program.zir.getUnionDecl(owner).kind) {
-            .auto => s.ordinaryUnionElement(try s.namedUnion(def.file, owner)),
+            .auto, .@"extern" => s.ordinaryUnionElement(try s.namedUnion(def.file, owner)),
             .tagged_enum, .tagged_explicit, .tagged_enum_explicit => params.unionElementType(def.file, owner),
             else => error.UnsupportedSignature,
         };
@@ -29179,6 +29216,7 @@ pub const NamedParams = struct {
             return .{ .enumeration = ty.enum_type };
         }
         if (ty != .union_type) return error.UnsupportedSignature;
+        if (ty.union_type.kind == .@"extern") return params.sema.ordinaryUnionElement(ty.union_type);
         return params.unionParameter(index, ty.union_type, false);
     }
 
@@ -32492,7 +32530,7 @@ fn optionalTaggedElement(s: *Sema, ty: *const UnionType) !Program.Element {
 
 fn unionSliceElement(s: *Sema, ty: *const UnionType) !Program.Element {
     if (ty.reified()) return error.UnsupportedSignature;
-    if (ty.kind == .ordinary) {
+    if (ty.kind == .ordinary or ty.kind == .@"extern") {
         if (namespace.captures(&ty.file.program.zir, ty.owner).len != 0) return error.UnsupportedSignature;
         return s.ordinaryUnionElement(ty);
     }
@@ -40722,9 +40760,9 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
             sig.setElement(index, try params.fileRecord(named.ref, .callback) orelse return error.UnsupportedSignature);
             continue;
         }
-        // Indexing a slice needs the record layout, not just pointer identity.
+        // Indexing a slice needs the element layout, not just pointer identity.
         const elem: Program.Element = if (sig.passing[index].isSlice())
-            .{ .record = try params.fileRecord(named.ref, .value) orelse return error.UnsupportedSignature }
+            if (try params.fileRecord(named.ref, .value)) |record| .{ .record = record } else try params.mutableSliceElement(named.ref)
         else if (try file.program.optionalName(named.ref)) |child|
             try params.optionalParameter(index, child)
         else
@@ -91183,7 +91221,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                 element.* = try s.unionCopy(slot);
             },
             .optional_union_slot => |slot| if (use != .argument or slot.writable) return error.UnsupportedExpression,
-            .captured_error, .error_identity, .error_literal, .type_info, .tuple_ref, .function => {},
+            .captured_error, .error_identity, .error_literal, .type_info, .tuple_ref, .function, .function_type => {},
             .identity_union, .slice_success => {},
             .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
             .packed_value => {},
@@ -99834,10 +99872,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         else
             try s.recordExpansion(order, reached.items);
         if (kind == .function and spec.?.result == .prototype and !expands_function) {
-            if (instance.len != 0) {
-                if (instance[0] != .type_arg and instance[0] != .inline_enum) return error.UnsupportedSignature;
-                for (instance[1..]) |arg| if (arg != .value_arg) return error.UnsupportedSignature;
-            }
+            for (instance) |arg| switch (arg) {
+                .type_arg, .inline_enum, .enum_arg, .value_arg, .string => {},
+                else => return error.UnsupportedSignature,
+            };
             const key = try s.symbols.create(Program.Argument.Callback);
             key.* = .{ .file = decl.file.path, .name = callee.zir.nullTerminatedString(decl.decl.name), .factory_args = instance, .local = null };
             const source = s.callback(key) catch |err| {

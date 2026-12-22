@@ -6637,7 +6637,7 @@ pub const Argument = union(enum) {
             const a = x.factory_args orelse return y.factory_args == null;
             const b = y.factory_args orelse return false;
             if (a.len != b.len) return false;
-            for (a, b) |left, right| if (!std.meta.eql(left, right)) return false;
+            for (a, b) |left, right| if (!left.sameCapture(right)) return false;
             return true;
         }
     };
@@ -6832,14 +6832,11 @@ pub const Argument = union(enum) {
                     saved.* = .{ .source = null, .factory = null, .owner = scope.owner, .prefix = try arena.dupe(u8, scope.prefix) };
                     break :blk saved;
                 } else null;
-                if (arg.function.factory_args) |bindings| for (bindings) |binding| {
-                    if (binding == .inline_enum) return error.UnsupportedSignature;
-                };
                 const key = try arena.create(Callback);
                 key.* = .{
                     .file = try arena.dupe(u8, arg.function.file),
                     .name = try arena.dupe(u8, arg.function.name),
-                    .factory_args = if (arg.function.factory_args) |bindings| try arena.dupe(Argument, bindings) else null,
+                    .factory_args = if (arg.function.factory_args) |bindings| try cloneArgs(arena, bindings, owner, snapshot_factory) else null,
                     .local = local,
                 };
                 arg.function = key;
@@ -13931,6 +13928,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 break :blk try p.scopedCallbackAlias(ref, scope, resolver);
             }
             if (@TypeOf(resolver) == @TypeOf(null) or param_body.len < 3) break :blk null;
+            if (!c_abi) if (try p.optionalName(ref)) |child| {
+                const callback = try resolver.namedCallback(&.{}, child) orelse break :blk null;
+                sig.optional_pointers.set(index);
+                break :blk callback;
+            };
             break :blk try resolver.namedCallback(param_body, ref);
         }) |callback| {
             if (external and !callback.c_abi) return error.UnsupportedSignature;

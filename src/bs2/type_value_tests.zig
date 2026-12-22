@@ -11,6 +11,33 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "callbacks read and write slices of imported extern unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const v = @import("value.zig");
+        \\const Ctx = struct { n: u32 };
+        \\const Fn = *const fn (*Ctx, []const v.Val, []v.Val) anyerror!void;
+        \\fn run(c: *Ctx, a: []const v.Val, b: []v.Val) anyerror!void {
+        \\    b[1].n = a[1].n + c.n;
+        \\}
+        \\fn apply(cb: Fn) u8 {
+        \\    var c: Ctx = .{ .n = 40 };
+        \\    var a: [2]v.Val = undefined;
+        \\    a[1].n = 2;
+        \\    var b: [2]v.Val = undefined;
+        \\    b[0].n = 9;
+        \\    cb(&c, &a, &b) catch return 1;
+        \\    if (b[0].n != 9) return 5;
+        \\    return @intCast(b[1].n);
+        \\}
+        \\export fn start() u8 { return apply(run); }
+        },
+        .{ .path = "value.zig", .bytes = "pub const Val = extern union { n: u32, wide: u64 };" },
+    }, "start", 42);
+}
+
 test "nested comptime branches bind constant arrays in the selected block" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4832,6 +4859,27 @@ test "integer type width from a fallible comptime call" {
         \\    return @bitSizeOf(Word);
         \\}
     , "start", 40);
+}
+
+test "an imported function alias supplies a generic callback pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const inc = api.inc;
+        \\fn apply(comptime Sig: type, cb: *const Sig) u8 {
+        \\    var c: api.Caller = .{ .n = 40 };
+        \\    return @intCast(cb(&c, 2) catch return 1);
+        \\}
+        \\export fn start() u8 { return apply(fn (*api.Caller, u32) api.Err!u32, inc); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Caller = struct { n: u8 };
+        \\pub const Err = error{Bad};
+        \\pub fn inc(c: *Caller, n: u32) Err!u32 { return c.n + n; }
+        },
+    }, "start", 42);
 }
 
 test "a callback field alias preserves its record result" {

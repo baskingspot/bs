@@ -27648,6 +27648,60 @@ test "factory method returns an optional generated record with an inline enum an
     , "start", 43);
 }
 
+test "a file tuple table keeps function types and callbacks with distinct string captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b };
+        \\fn make(comptime name: []const u8) fn (u8) u8 {
+        \\    return struct {
+        \\        fn f(n: u8) u8 { return n + name[0]; }
+        \\    }.f;
+        \\}
+        \\const rows = .{
+        \\    .{ Kind.a, fn (u8) u8, make("!") },
+        \\    .{ Kind.b, fn (u8) u8, make("(") },
+        \\};
+        \\fn apply(comptime Sig: type, cb: *const Sig) u8 { return cb(2); }
+        \\fn choose(k: Kind) u8 {
+        \\    inline for (rows) |row| {
+        \\        if (k == row[0]) return apply(row[1], row[2]);
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(.a) != 35) return 3;
+        \\    return choose(.b);
+        \\}
+    , "start", 42);
+}
+
+test "returned callbacks distinguish captured enum values without a type argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b };
+        \\const Caller = struct { n: u8 };
+        \\const Err = error{Bad};
+        \\fn get(comptime k: Kind) fn (*Caller, u32) Err!void {
+        \\    return struct {
+        \\        fn f(c: *Caller, n: u32) Err!void {
+        \\            if (k == .b) c.n += @intCast(n);
+        \\        }
+        \\    }.f;
+        \\}
+        \\fn apply(comptime Sig: type, cb: *const Sig) u8 {
+        \\    var c: Caller = .{ .n = 40 };
+        \\    cb(&c, 2) catch return 1;
+        \\    return c.n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (apply(fn (*Caller, u32) Err!void, get(.a)) != 40) return 3;
+        \\    return apply(fn (*Caller, u32) Err!void, get(.b));
+        \\}
+    , "start", 42);
+}
+
 test "a returned function carries its captured enum through a fallible result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
