@@ -901,6 +901,12 @@ pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
     return arrayExpr(zir, body, result, params, .fixed);
 }
 
+// A non-generic function has no parameter substitutions, but can still
+// compute its array length by calling a function in its declaration scope.
+pub fn signatureArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref) Error!?Array {
+    return arrayExpr(zir, body, result, &.{}, .parameter);
+}
+
 fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index, context: enum { fixed, parameter, result }) Error!?Array {
     if (body.len == 0) return null;
     const last = body[body.len - 1];

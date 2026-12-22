@@ -586,6 +586,15 @@ test "a union copies a record containing coerced sentinel arrays" {
 test "dereferenced strings initialize independent mutable byte arrays" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { name: [3]u8 = "a\x00b".*, n: u8 };
+        \\export fn main() u8 {
+        \\    var first = Item{ .n = 2 };
+        \\    const second = Item{ .n = 5 };
+        \\    first.name[0] = 3;
+        \\    return first.name[0] + first.name[1] + first.name[2] + second.name[0];
+        \\}
+    , "main", 198);
     var plain: [3]u8 = "a\x00b".*;
     var terminated = "a\x00b".*;
     plain[0] = 3;

@@ -6356,7 +6356,7 @@ fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []c
             const frozen = try s.frozenReceiver(root, value, record);
             const ptr = try s.materializeRecord(frozen);
             if (leaf) |field| return s.recordField(.{ .ptr = ptr, .ty = record }, field, .none, .none);
-            return .{ .record = .{ .ptr = ptr, .ty = record } };
+            return .{ .record = .{ .ptr = ptr, .ty = record, .backing = frozen } };
         }
         const part = path[index];
         const literal = if (index == 0) first else try s.readStruct(p, value);
@@ -20508,6 +20508,7 @@ fn staticOptionalReceiver(s: *Sema, path: names.Path, first: Files.ScalarDecl, i
 
 fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
+    if (s.file.program.tag(i) == .field_ptr_load) if (try s.platformEnumValue(i, i.toRef())) |value| return value;
     return s.rootMember(i, i.toRef(), null);
 }
 
@@ -23412,13 +23413,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                     },
                     else => break :table,
                 };
-                const labels = try s.arena.alloc([]const u8, fields.len);
-                const values = try s.arena.alloc(FunctionRecord.Field, fields.len);
-                for (fields, labels, values) |field, *label, *value| {
-                    label.* = field.name;
-                    value.* = .{ .function = .{ .returned = try s.functionArgument(field.operand, 0) } };
-                }
-                return .{ .function_record = .{ .names = .{ .labels = labels }, .values = values } };
+                return s.callbackFields(fields, null);
             }
             // Literal views own no runtime storage. Keep their pointers in
             // this frame, without interpreting them as integer addresses.
@@ -28889,6 +28884,12 @@ pub const NamedParams = struct {
             params.enclosing.?.owner = owner.owner;
             params.enclosing.?.factory = owner;
         }
+        // Each field keeps its type and branch charges, not the isolated frame's graph.
+        const budget = &params.sema.evaluation.budget;
+        const graph = try budget.beginTemporaryExpression();
+        defer if (graph) |saved_graph| {
+            budget.graph = saved_graph;
+        };
         const result = try params.isolatedType(decl, call, &.{}, p.zir.getStructDecl(params.enclosing.?.owner).fields_baseline_src_node);
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result == .struct_type) return .{ .record = try params.runtimeStruct(result.struct_type) };
@@ -58111,6 +58112,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                     continue;
                 }
                 if (a.sentinel != null) break :defaults;
+                if (body.len == 3 and p.tag(rhs) == .deref and p.data(rhs).un_node.operand == body[0].toRef() and p.tag(body[0]) == .str) {
+                    const bytes = p.data(body[0]).str.get(p.zir);
+                    if (!a.elem.same(.{ .scalar = .{ .integer = byte } }) or a.len != bytes.len) return error.TypeMismatch;
+                    if (overridden) continue;
+                    initialized += 1;
+                    if (a.len != 0) try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), try s.frozenArrayAddress(a.elem, bytes), a.len);
+                    continue;
+                }
                 if (try aggregate.typedInitializer(&p.zir, rhs)) |literal| {
                     const baseline = p.zir.getStructDecl(record.inst).fields_baseline_src_node;
                     const offset_node = if (p.tag(rhs) == .array_init) p.data(rhs).pl_node.src_node else p.data(rhs).un_node.src_node;
@@ -68582,7 +68591,9 @@ const PointerLayout = struct {
                             payload.add(integerLayout(s, r.carrier), null);
                             continue;
                         };
-                        if (factory.layout == null) return err;
+                        // An alias can name a qualified factory result. Let the
+                        // qualified path below resolve it in its defining file.
+                        if (factory.layout == null and (ref.toIndex() == null or p.tag(ref.toIndex().?) != .field_ptr_load)) return err;
                         break :named;
                     };
                     if (namespace.containerIndex(&def.file.program.zir, def.ref)) |inst| {
@@ -68639,6 +68650,12 @@ const PointerLayout = struct {
                         }
                         if ((try names.setPrefix(&source.zir, body, ty)).len != 1) return failure;
                         try source.checkDecl(bound.decl);
+                        const argument = (try names.setCall(&source.zir, index)).argument;
+                        if (argument.len == 2 and source.tag(argument[0]) == .int) {
+                            const r = try s.factoryRecordAt(bound.file, bound.index.?, reached) orelse return failure;
+                            factory = .{ .layout = r.layout, .field = .{ .record = r } };
+                            break :qualified;
+                        }
                         factory.layout = try forwardedUnionLayout(s, bound.file, index, reached);
                         break :qualified;
                     };
@@ -84970,8 +84987,10 @@ fn returnConverted(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.No
                 try s.callResult(call, depth, .{ .names = s.error_names, .dest = result.errors(), .forward_error = result == .error_void and result.errors() == null })
             else
                 return s.invalidVoidReturn(node, ref, depth, null);
+            if (value == .terminated) return;
             if (value != .emitted) return error.TypeMismatch;
             const returned = value.emitted;
+            if (returned.ty == .never) return s.endTrap();
             if (result == .error_void and (returned.ty == .bare_status or returned.ty == .bare_error)) return s.returnBareCall(returned, result, node);
             if (returned.ty == .error_void and result == .error_void) {
                 try s.checkPropagation(result, returned, node);
@@ -87973,7 +87992,7 @@ const PointerPeers = struct {
         if (!v.integerPeer()) return error.UnsupportedSignature;
         var next = try PointerPeer.from(s, v.payload());
         next.facts.optional = true;
-        try peers.include(next);
+        try peers.include(s, next);
     }
 
     fn add(peers: *PointerPeers, s: *Sema, value: Local) !void {
@@ -87986,19 +88005,21 @@ const PointerPeers = struct {
             return;
         }
         if (value == .tuple_pointer) peers.rules.addTuple(value.tuple_pointer.local_storage);
-        try peers.include(try PointerPeer.from(s, value));
+        try peers.include(s, try PointerPeer.from(s, value));
     }
 
-    fn include(peers: *PointerPeers, next: PointerPeer) !void {
-        if (peers.elem) |elem| {
-            if (!elem.same(next.elem)) return error.TypeMismatch;
+    fn include(peers: *PointerPeers, s: *Sema, next: PointerPeer) !void {
+        if (peers.elem) |*elem| {
+            elem.* = s.distanceElement(elem.*, next.elem);
+            const other = s.distanceElement(next.elem, elem.*);
+            if (!elem.same(other)) return error.TypeMismatch;
             if (peers.storage.record_writer != next.storage.record_writer) return error.UnsupportedSignature;
             peers.storage.remaining_bytes = @min(peers.storage.remaining_bytes, next.storage.remaining_bytes);
         } else {
             peers.elem = next.elem;
             peers.storage = next.storage;
         }
-        peers.rules.add(next.facts, .fromByteUnits(alignmentBytes(next.elem, null)));
+        peers.rules.add(next.facts, .fromByteUnits(alignmentBytes(peers.elem.?, null)));
     }
 
     fn result(peers: PointerPeers) !PointerPeer {
@@ -98298,6 +98319,9 @@ const ArgumentBinding = struct {
                 }
                 if (p.tag(idx) == .struct_init and (g.result == .type_call or (g.result == .ref and g.result.ref == .type_type))) {
                     if (try s.argumentFields(i, arg)) |entries| {
+                        if (entries.len != 0) if (try s.inferredCallback(entries[0].operand)) |first| {
+                            return named.inlineLocal(index, try s.callbackFields(entries, first));
+                        };
                         return named.inlineLocal(index, try s.typeFields(idx, entries, depth + 1));
                     }
                 }
@@ -105525,6 +105549,17 @@ fn typeRecordWithStores(s: *Sema, p: *const Program, owner: Inst.Index, fields: 
     if (supplied != fields.len) return error.MissingMember;
     const site: Program.StructFields.Declaration = .{ .file = s.files.by_path.get(p.file_path).?, .inst = owner };
     return .{ .anonymous = .{ .ty = .{ .labels = labels, .site = site }, .values = values, .scope = scope } };
+}
+
+fn callbackFields(s: *Sema, fields: []const aggregate.InitField, first: ?*const Program.Argument.Callback) !Local {
+    const labels = try s.arena.alloc([]const u8, fields.len);
+    const values = try s.arena.alloc(FunctionRecord.Field, fields.len);
+    for (fields, labels, values, 0..) |field, *label, *value, index| {
+        label.* = field.name;
+        const key = if (index == 0 and first != null) first.? else try s.functionArgument(field.operand, 0);
+        value.* = .{ .function = .{ .returned = key } };
+    }
+    return .{ .function_record = .{ .names = .{ .labels = labels }, .values = values } };
 }
 
 // A comptime anytype literal can carry nested types into an inline factory.
@@ -117362,6 +117397,22 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
         return .{ .boolean = try s.merge(split, yes, no, .byte) };
     }
     const guarded = attempt and s.early_returns.items.len != pending;
+    if (guarded and first == .boolean and second.ref != .null_value and second.ref != .undef) {
+        // A return from a boolean block bypasses the peer expression. Join
+        // its status and the live value before starting the opposite arm.
+        const width = s.body_result.?.storage().integer();
+        const live = try s.coerce(.{ .literal = 0 }, byte);
+        const empty = try s.coerce(.{ .literal = 0 }, width);
+        const lhs = try s.joinReturnArms(pending, 3, .{ taken, undefined, taken }, .{ live, empty, first.boolean }, s.variables);
+        const yes = try s.endArm(lhs[0]);
+        try second.beginElse(s, split);
+        const other = try s.scalarValue(.boolean, second.ref, depth + 1);
+        if (s.early_returns.items.len != pending) return error.UnsupportedBody;
+        const rhs = [3]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width), other };
+        const words = try s.mergeWords(split, yes, try s.endArm(rhs[0]), 3, lhs, rhs);
+        try s.resumeGuardedReturn(words[0], words[1]);
+        return .{ .boolean = words[2] };
+    }
     if (guarded and second.ref == .null_value and first == .integer and first.integer == .value)
         first = try s.nullPeer(first);
     if (guarded and second.ref == .null_value and first == .enum_value)

@@ -779,7 +779,6 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     var n_cases: usize = 0;
     var used: usize = 0;
     var under: ?Arm = null;
-    var outside_set: ?[]const u8 = null;
     var ordinal: usize = 0;
     var it = block.iterateCases();
     while (it.next()) |c| {
@@ -792,28 +791,12 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         const raw = reader.take(info.body_len);
         var items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         var has_under = false;
-        // itemNode counts omitted catch labels too, but never `_`.
         defer ordinal += c.item_infos.len - @intFromBool(has_under);
-        var omitted: usize = 0;
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
             errdefer coverage.unresolved = .{ .item = used + n - @intFromBool(has_under) };
             const value = if (named) switch (item.unwrap()) {
-                .error_value => |name| blk: {
-                    const key = zir.nullTerminatedString(name);
-                    // A catch switch may mention errors outside its operand's
-                    // closed set. Never demand an impossible prong's body.
-                    if (recovery and labels.count() != null) {
-                        for (labels.errorNames()) |member| {
-                            if (std.mem.eql(u8, member, key)) break;
-                        } else {
-                            if (outside_set == null) outside_set = key;
-                            omitted += 1;
-                            continue;
-                        }
-                    }
-                    break :blk try labels.errorValue(key);
-                },
+                .error_value => |name| try labels.errorValue(zir.nullTerminatedString(name)),
                 .enum_literal => |name| try labels.member(zir.nullTerminatedString(name), ordinal + n - @intFromBool(has_under)),
                 .body_len => |len| blk: {
                     const body = reader.take(len);
@@ -836,10 +819,8 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
                     else => try labels.qualified(ref),
                 };
             } else try reader.integer(item, labels);
-            items[n - @intFromBool(has_under) - omitted] = .{ .first = value, .last = value };
+            items[n - @intFromBool(has_under)] = .{ .first = value, .last = value };
         }
-        items.len -= omitted;
-        if (omitted != 0 and items.len == 0) continue;
         const arm = try reader.pendingArm(raw, c.index, capture);
         if (has_under) under = arm;
         const singles = items.len - c.range_infos.len;
@@ -867,7 +848,6 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     const bits = if (scalar) try labels.validate(ranges[0..used]) else null;
     const covered = checkCoverage(ranges[0..used], bits, coverage) catch |err| {
         if (!named and !scalar) return error.UnsupportedExpression;
-        if (outside_set != null) coverage.duplicate = null;
         return err;
     };
     // Without `_`, an open enum uses the ordinary fallback for unnamed tags.
@@ -937,8 +917,6 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
             // Zig permits a simple noreturn else on an exhausted error set.
             if (other != null and !(catching and block.else_case.?.is_simple_noreturn)) return error.UnreachableElse;
         } else if (other == null) {
-            // For an incomplete switch, diagnose a misspelled member first.
-            if (outside_set) |name| _ = try labels.errorValue(name);
             coverage.missing_default = labels.count() == null;
             return error.MissingSwitchCase;
         } else if (residual) {

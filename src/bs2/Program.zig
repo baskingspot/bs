@@ -12650,6 +12650,7 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
         alignment = try pointer.byteAlignment(try p.integer(aligned.alignment));
         break :blk aligned.passing();
     } else (try pointer.decode(&p.zir, ref)).?.passing;
+    if (alignment == null and ty.size == .one and (try p.arrayType(child)).elem_type.toIndex() == null) return null;
     var array = try generic.fixedArray(p.zir, steps, child, &.{}) orelse return null;
     if (ty.size == .one) array.mode = if (ty.flags.is_mutable) .writable else .read_only;
     if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
@@ -12899,9 +12900,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         const optional_array = p.tag(last) == .optional_type and result_ref == last.toRef() and body.len >= 3 and
             p.data(last).un_node.operand == body[body.len - 3].toRef() and p.tag(body[body.len - 3]) == .array_type;
         const array_end = body.len - 1 - @as(usize, @intFromBool(optional_array));
-        if (try generic.fixedArray(p.zir, body[0..array_end], if (optional_array) p.data(last).un_node.operand else result_ref, &.{})) |array| {
+        if (try generic.signatureArray(p.zir, body[0..array_end], if (optional_array) p.data(last).un_node.operand else result_ref)) |array| {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             const len = len: {
+                if (array.computed) |root| {
+                    if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                    break :len try resolver.resultDimension(decl, root, &.{});
+                }
                 if (@TypeOf(resolver) != @TypeOf(null) and array.named_len) break :len try resolver.namedDimension(array.len);
                 if (@TypeOf(resolver) != @TypeOf(null) and context != null) if (array.len.toIndex()) |root| {
                     if (generic.captureSlot(p.zir, root) != null) break :len try resolver.resultDimension(decl, root, &.{});
@@ -14002,9 +14007,14 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             _ = try sig.place(&layout, index);
             continue;
         }
-        if (try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 1], ref, &.{})) |array| {
+        if (try generic.signatureArray(p.zir, param_body[0 .. param_body.len - 1], ref)) |array| {
             if (decl.linkage != .normal and array.mode == .value) return error.UnsupportedSignature;
-            try sig.fixedArrayParameter(index, p, array, resolver);
+            if (array.computed) |root| {
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                const len = try resolver.resultDimension(decl, root, &.{});
+                const fixed = try Signature.fixedArrayLen(&.{}, p, array, len, resolver);
+                try sig.arrayPointerParameter(index, p, fixed, array.mode, array.sentinel);
+            } else try sig.fixedArrayParameter(index, p, array, resolver);
             _ = try sig.place(&layout, index);
             continue;
         }

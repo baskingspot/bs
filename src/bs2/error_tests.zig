@@ -89,6 +89,32 @@ test "a fallible slice callback keeps the imported element identity" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "returning a noreturn call from a switch exits an error void function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn fail() noreturn { unreachable; }
+        \\fn work(n: u8) !void {
+        \\    const name = switch (n) { 1 => "native", 2 => "other!", else => return fail() };
+        \\    if (name[0] != 'n') return error.Other;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { work(1) catch return 0; work(2) catch return 42; return 1; }", "start", 42);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { work(3) catch return 0; return 1; }", "start", error.ReachedUnreachable);
+}
+
+test "a catch fallback does not hide a misspelled error label" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn get(n: u8) error{A,B}!u8 { if (n == 1) return error.A; if (n == 2) return error.B; return n; }
+        \\export fn start() u8 {
+        \\    return get(1) catch |e| switch (e) { error.Nope => 1, else => 2 };
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("'error.Nope' not a member of destination error set", s.diagnostic.?.reason.lowering);
+}
+
 test "captured error breaks through two loops without returning from the function" {
     var s = Session.init(gpa);
     defer s.deinit();

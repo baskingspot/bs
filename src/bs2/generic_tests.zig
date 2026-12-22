@@ -21342,6 +21342,99 @@ test "function arguments specialize by declaration and forward through inline ca
     try testing.expectEqual(4, s.committed.?.reused);
 }
 
+test "an inline early return bypasses a boolean peer join" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn work(a: bool, b: bool) !bool {
+        \\    const yes = if (a) blk: {
+        \\        if (b) return error.Early;
+        \\        break :blk true;
+        \\    } else false;
+        \\    return !yes;
+        \\}
+        \\fn read(a: bool, b: bool) u8 {
+        \\    const x = work(a, b) catch return 9;
+        \\    return if (x) 11 else 4;
+        \\}
+        \\export fn start() u8 { return read(false, true) + read(true, false) * 2 + read(true, true) * 3; }
+    , "start", 46);
+}
+
+test "a union payload follows an imported integer factory alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("items.zig").Item;
+        \\const Wrapper = struct { field: union(enum) { item: Item, empty: void } };
+        \\fn make() !Wrapper { return .{ .field = .empty }; }
+        \\export fn start() u8 {
+        \\    const w = make() catch unreachable;
+        \\    return if (w.field == .empty) 18 else 0;
+        \\}
+        },
+        .{ .path = "items.zig", .bytes =
+        \\fn Buffer(comptime n: usize) type { return struct { data: [n]u8 }; }
+        \\pub const Item = Buffer(17);
+        },
+    }, "start", 18);
+}
+
+test "a callback table specializes the result type and its methods" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(x: u8) u8 { return x + 3; }
+        \\fn sub(x: u8) u8 { return x - 1; }
+        \\fn Result(comptime ops: anytype) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        fn read(self: @This()) u8 { return ops.second(self.n); }
+        \\    };
+        \\}
+        \\fn parse(comptime ops: anytype, n: u8) Result(ops) { return .{ .n = ops.first(n) }; }
+        \\export fn start() u8 {
+        \\    const a = parse(.{ .first = add, .second = sub }, 10);
+        \\    const b = parse(.{ .first = sub, .second = sub }, 20);
+        \\    return a.read() + b.read();
+        \\}
+    , "start", 30);
+}
+
+test "non-generic signatures compute array lengths in the declaring container" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct {
+        \\    fn size() usize { return 7; }
+        \\    fn make(n: u8) [size()]u8 { return @splat(n); }
+        \\    fn put(buf: *[size()]u8) void { buf[6] = 29; }
+        \\};
+        \\export fn start() u8 {
+        \\    var b = Box.make(12);
+        \\    Box.put(&b);
+        \\    return b[0] + b[6];
+        \\}
+    , "start", 41);
+}
+
+test "record slices peer with pointers to arrays in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u32 };
+        \\fn read(rows: []Row) ![]Row { return rows; }
+        \\fn run(a: bool) !u8 {
+        \\    var storage = [_]Row{ .{ .n = 8 }, .{ .n = 11 } };
+        \\    const x = if (a) storage[0..1] else try read(&storage);
+        \\    const y = if (a) try read(&storage) else storage[0..1];
+        \\    return @intCast(x.len * 10 + y.len + x[0].n);
+        \\}
+        \\export fn start() u8 { return (run(true) catch unreachable) + (run(false) catch unreachable); }
+    , "start", 49);
+}
+
 test "comptime anytype forwards declarations and replays the selected callback" {
     const body =
         \\fn add(x: u8) u8 { return x + 3; }
