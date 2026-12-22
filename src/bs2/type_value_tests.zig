@@ -302,6 +302,173 @@ test "a factory layout loop reads a sibling type info payload per specialization
     , "start", 42);
 }
 
+test "reflection resolves a qualified union payload in its declaring namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct { pub const Nested = struct { pub const Item = struct { x: u8 }; }; };
+        \\const Row = union(enum) { x: Scope.Nested.Item, none };
+        \\fn inspect(comptime T: type) u8 {
+        \\    inline for (@typeInfo(T).@"union".field_types) |F| {
+        \\        return if (F == Scope.Nested.Item) 42 else 2;
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return inspect(Row); }
+    , "start", 42);
+}
+
+test "a reflected slice of a sibling union keeps its byte view layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = struct {
+        \\    values: []const Format,
+        \\    const Format = union(enum) { relative, unknown_value: []const u8 };
+        \\};
+        \\fn make(comptime T: type) error{Bad}!T { return &.{}; }
+        \\fn read(comptime T: type) !u8 {
+        \\    var v: T = undefined;
+        \\    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, F| {
+        \\        @field(v, name) = try make(F);
+        \\    }
+        \\    return if (v.values.len == 0) 42 else 1;
+        \\}
+        \\export fn start() u8 { return read(Data) catch 2; }
+    , "start", 42);
+}
+
+test "a sibling byte slice selects a union field per specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = union(enum) { off, custom: []const u8 };
+        \\const B = union(enum) { off, unknown: []const u8 };
+        \\fn Impl(comptime T: type) type { return struct {
+        \\    const name: []const u8 = if (@hasField(T, "custom")) "custom" else "unknown";
+        \\    fn make(a: []const u8) T { return @unionInit(T, name, a); }
+        \\}; }
+        \\export fn start() u8 { return Impl(A).make("a").custom[0] - Impl(B).make("7").unknown[0]; }
+    , "start", 42);
+}
+
+test "an inferred union value stores through a slice element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { off, on, unknown: []const u8 };
+        \\fn set(a: []U, value: anytype) void { a[1] = value; }
+        \\export fn start() u8 {
+        \\    return comptime blk: {
+        \\        const V = U;
+        \\        const KV = struct { []const u8, V };
+        \\        var rows: [1]KV = undefined;
+        \\        rows[0] = .{ "on", .on };
+        \\        var a: [2]U = undefined;
+        \\        set(&a, rows[0][1]);
+        \\        break :blk if (a[1] == .on) 42 else 1;
+        \\    };
+        \\}
+    , "start", 42);
+}
+
+test "a nested comptime call captures immutable tuple rows with union tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct {
+        \\    val: u8,
+        \\    fn read(rows: anytype) u8 { return if (rows[0][1] == .on and rows[1][1] == .off) 42 else 1; }
+        \\    inline fn init(comptime rows: anytype) @This() {
+        \\        comptime { return .{ .val = read(rows) }; }
+        \\    }
+        \\    fn get(self: @This()) u8 { _ = T; return self.val; }
+        \\}; }
+        \\fn Impl(comptime T: type) type { return struct {
+        \\    const rows = blk: {
+        \\        const KV = struct { []const u8, T };
+        \\        var a: [2]KV = undefined;
+        \\        a[0] = .{ "on", .on }; a[1] = .{ "off", .off };
+        \\        break :blk a;
+        \\    };
+        \\    const box: Box(T) = .init(rows);
+        \\    fn get() u8 { return box.get(); }
+        \\}; }
+        \\const U = union(enum) { off, on, unknown: []const u8 };
+        \\export fn start() u8 { return Impl(U).get(); }
+    , "start", 42);
+}
+
+test "comptime tuple array entries keep distinct union snapshots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { off, on, unknown: []const u8 };
+        \\export fn start() u8 {
+        \\    return comptime blk: {
+        \\        const V = U;
+        \\        const KV = struct { []const u8, V };
+        \\        var rows: [2]KV = undefined;
+        \\        rows[0] = .{ "off", .off };
+        \\        rows[1] = .{ "on", .on };
+        \\        break :blk if (rows[1][1] == .on and rows[0][1] == .off) 42 else 1;
+        \\    };
+        \\}
+    , "start", 42);
+}
+
+test "field on a captured union type returns its tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { off, on, unknown: []const u8 };
+        \\fn Impl(comptime T: type) type { return struct {
+        \\    fn get() u8 {
+        \\        const names = @typeInfo(T).@"union".field_names;
+        \\        inline for (names) |name| {
+        \\            if (@field(T, name) == .on) return 42;
+        \\        }
+        \\        return 2;
+        \\    }
+        \\}; }
+        \\export fn start() u8 { return Impl(U).get(); }
+    , "start", 42);
+}
+
+test "tuple literals coerce tags to the captured union field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { off, on, unknown: []const u8 };
+        \\fn Impl(comptime T: type) type { return struct {
+        \\    fn get() u8 {
+        \\        const KV = struct { []const u8, T };
+        \\        const kv: KV = .{ "on", .on };
+        \\        return if (kv[1] == .on) 42 else 2;
+        \\    }
+        \\}; }
+        \\export fn start() u8 { return Impl(U).get(); }
+    , "start", 42);
+}
+
+test "a sibling block builds an array argument in the captured specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct {
+        \\    val: T,
+        \\    fn init(comptime a: anytype) @This() { return .{ .val = a[0] + a[1] }; }
+        \\    fn get(self: @This()) T { return self.val; }
+        \\}; }
+        \\fn Impl(comptime T: type) type { return struct {
+        \\    const values = blk: { var a: [2]T = undefined; a[0] = 12; a[1] = 30; break :blk a; };
+        \\    const box: Box(T) = .init(values);
+        \\    fn get() T { return box.get(); }
+        \\}; }
+        \\export fn start() u8 { return Impl(u8).get(); }
+    , "start", 42);
+}
+
 test "nested field access uses the active record in a mutable factory union" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -9603,6 +9770,27 @@ test "optional type arguments retain their type and spelling through an anytype 
         \\}
         \\fn check(comptime T: type) u8 { return use(.{ ?T, ?[]const T }); }
         \\export fn start() u8 { return check(H); }
+    , "start", 42);
+}
+
+test "a sibling receiver resolves its annotation in the enclosing specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        val: T,
+        \\        fn init(n: T) @This() { return .{ .val = n }; }
+        \\        fn get(self: @This()) T { return self.val; }
+        \\    };
+        \\}
+        \\fn Impl(comptime T: type) type {
+        \\    return struct {
+        \\        const box: Box(T) = .init(21);
+        \\        fn get() T { return box.get(); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return @intCast(Impl(u8).get() + Impl(u16).get()); }
     , "start", 42);
 }
 
