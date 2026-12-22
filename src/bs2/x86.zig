@@ -175,20 +175,10 @@ const ByteLoop = struct {
         // Both addresses must be invariant base + index * 1.
         var bases: [2]ir.Ref = undefined;
         for (&bases, [_]u32{ 0, 3 }) |*base, i| {
-            const mul = ops[i + 1].kind;
-            if (mul != .binary or mul.binary.lhs != index or mul.binary.rhs != guard.end + i or
-                mul.binary.pointer_check != .none or !unitStride(input.values, guard.end + i + 1)) return null;
-            const add = ops[i + 2].kind;
-            if (add != .binary or add.binary.op != .add or add.binary.bits != 0 or add.binary.pointer_check != .offset or
-                add.binary.lhs >= index or add.binary.rhs != guard.end + i + 1) return null;
-            base.* = add.binary.lhs;
+            base.* = byteBase(input.values, guard.end + i, index) orelse return null;
+            if (base.* >= index) return null;
         }
-        const last = body.end - 1;
-        const inc = input.values[last].kind;
-        const one = input.values[last - 1].kind;
-        if (input.arguments[body.exit.repeat.start] != last or one != .constant or one.constant != 1 or
-            inc != .binary or inc.binary.op != .add or inc.binary.bits != 0 or inc.binary.pointer_check != .none or
-            inc.binary.lhs != index or inc.binary.rhs != last - 1) return null;
+        if (!increments(input, body, index)) return null;
 
         const swap = ops.len == 12;
         const src = guard.end + 2;
@@ -196,6 +186,24 @@ const ByteLoop = struct {
         if (!reads(ops[6], src) or !writes(ops[ops.len - 3], dst, guard.end + 6)) return null;
         if (swap and (!reads(ops[7], dst) or !writes(ops[8], src, guard.end + 7))) return null;
         return .{ .src = bases[0], .dst = bases[1], .bytes = @intCast(stop.constant), .swap = swap };
+    }
+
+    fn increments(input: ir.Function, back: ir.Block, index: ir.Ref) bool {
+        const last = back.end - 1;
+        const inc = input.values[last].kind;
+        const one = input.values[last - 1].kind;
+        return input.arguments[back.exit.repeat.start] == last and one == .constant and one.constant == 1 and
+            inc == .binary and inc.binary.op == .add and inc.binary.bits == 0 and inc.binary.pointer_check == .none and
+            inc.binary.lhs == index and inc.binary.rhs == last - 1;
+    }
+
+    fn byteBase(values: []const ir.Value, first: ir.Ref, i: ir.Ref) ?ir.Ref {
+        const mul = values[first + 1].kind;
+        const add = values[first + 2].kind;
+        if (mul != .binary or mul.binary.lhs != i or mul.binary.rhs != first or mul.binary.pointer_check != .none or
+            !unitStride(values, first + 1) or add != .binary or add.binary.op != .add or add.binary.bits != 0 or
+            add.binary.pointer_check != .offset or add.binary.rhs != first + 1) return null;
+        return add.binary.lhs;
     }
 
     fn reads(v: ir.Value, ptr: ir.Ref) bool {
@@ -208,6 +216,63 @@ const ByteLoop = struct {
         if (v.width != .byte or v.kind != .store) return false;
         const s = v.kind.store;
         return !s.is_volatile and s.offset == 0 and s.ptr == ptr and s.value == value;
+    }
+};
+
+// Skip equal bytes before entering a checked comparison loop. The two
+// unequal arms remain ordinary code: they can return, break or do work.
+const Prefix = struct {
+    lhs: ir.Ref,
+    len: ir.Ref,
+    rhs: ir.Ref,
+    limit: ir.Ref,
+    indirect: bool,
+
+    fn match(input: ir.Function, entry: ir.Block, frame: *const Frame) ?Prefix {
+        if (entry.exit != .enter or entry.exit.enter.len != 1) return null;
+        const header = entry.exit.enter.target;
+        const guard = input.blocks[header];
+        const i = entry.end;
+        const zero = input.values[input.arguments[entry.exit.enter.start]].kind;
+        if (zero != .constant or zero.constant != 0 or guard.end != i + 1 or guard.exit != .branch) return null;
+        const b = guard.exit.branch;
+        if (b.signed or b.op != .lt or b.lhs != i or b.rhs >= i or b.yes != header + 1) return null;
+        const body = input.blocks[b.yes];
+        const first = guard.end;
+        if (body.exit != .branch or (body.end != first + 9 and body.end != first + 11)) return null;
+        const cmp = body.exit.branch;
+        if (cmp.lhs != first + 3 or cmp.rhs != body.end - 1) return null;
+        for ([_]ir.Ref{ cmp.lhs, cmp.rhs }) |ref| if (!ByteLoop.reads(input.values[ref], ref - 1)) return null;
+        const lhs = ByteLoop.byteBase(input.values, first, i) orelse return null;
+        const rhs = ByteLoop.byteBase(input.values, body.end - 4, i) orelse return null;
+        const check = input.values[body.end - 5].kind;
+        if (lhs >= i or check != .bounds or check.bounds.inclusive or check.bounds.index != i) return null;
+        const limit = check.bounds.len;
+        // The second slice is either loop-invariant SSA or reloaded from
+        // a struct. The equal path cannot write the struct or call out.
+        const indirect = body.end == first + 11;
+        if (indirect) {
+            if (rhs != first + 4 or limit != first + 5) return null;
+            for (input.values[rhs .. limit + 1]) |v| {
+                if (v.kind != .load or v.kind.load.is_volatile or v.kind.load.ptr >= i) return null;
+            }
+        } else if (rhs >= i or limit >= i) return null;
+
+        // Follow the equality path through either one test or two ordered
+        // tests of the same bytes. No intervening effects may be skipped.
+        var next = equalArm(cmp);
+        if (input.blocks[next].exit == .branch) {
+            if (!repeatsComparison(input, next, input.blocks[next - 1].end, cmp, frame)) return null;
+            next = equalArm(input.blocks[next].exit.branch);
+        }
+        const back = input.blocks[next];
+        if (back.exit != .repeat or back.exit.repeat.target != header or back.exit.repeat.exits or
+            back.end != input.blocks[next - 1].end + 2 or !ByteLoop.increments(input, back, i)) return null;
+        return .{ .lhs = lhs, .len = b.rhs, .rhs = rhs, .limit = limit, .indirect = indirect };
+    }
+
+    fn equalArm(b: ir.Branch) ir.Ref {
+        return if (std.math.compare(0, b.op, 0)) b.yes else b.no;
     }
 };
 
@@ -1003,6 +1068,14 @@ const Emitter = struct {
         try e.put(.{ .jnz_rel8 = -@as(i8, @intCast(e.bytes.items.len + 2 - retry)) });
     }
 
+    fn loadAt(e: *Emitter, width: ir.Width, ptr: ir.Ref, offset: i32) !void {
+        const address = e.frame.address(ptr, offset) orelse blk: {
+            try e.load(ptr);
+            break :blk x86.memory.Address{ .base = 0, .displacement = offset };
+        };
+        try e.loadScalar(width, address);
+    }
+
     fn loadScalar(e: *Emitter, width: ir.Width, address: x86.memory.Address) !void {
         try e.memory(switch (width) {
             .byte => .{ .movzx_eax_byte = address },
@@ -1242,6 +1315,83 @@ const Emitter = struct {
         if (width == .byte or width == .word) {
             if (signed) try e.signExtend(width) else try e.widen(width);
         }
+    }
+
+    fn prefixOperand(e: *Emitter, ref: ir.Ref, indirect: bool) !void {
+        if (!indirect) return e.load(ref);
+        const l = e.frame.values[ref].kind.load;
+        try e.loadAt(.qword, l.ptr, @intCast(l.offset));
+    }
+
+    fn prefix(e: *Emitter, loop: Prefix) !void {
+        // Do not touch the other slice descriptor on a zero-trip loop.
+        try e.load(loop.len);
+        try e.put(.{ .cmp_rax = 16 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+        const short = e.bytes.items.len;
+        try e.move(loop.len, 0, 2);
+        try e.prefixOperand(loop.limit, loop.indirect);
+        try e.put(.cmp_rax_rdx);
+        try e.put(.cmovb_rdx_rax);
+
+        // Cap the common length in RDX at both page ends. This proves
+        // address additions fit and never faults on a page past a mismatch.
+        for ([_]ir.Ref{ loop.lhs, loop.rhs }, 0..) |ref, side| {
+            try e.prefixOperand(ref, side == 1 and loop.indirect);
+            // The bounds check reserves R10 even in register-only frames.
+            if (side == 1) try e.put(.mov_r10_rax);
+            try e.put(.{ .xor_eax = 4095 });
+            try e.put(.{ .and_eax = 4095 });
+            try e.put(.inc_rax);
+            try e.put(.cmp_rax_rdx);
+            try e.put(.cmovb_rdx_rax);
+        }
+        try e.put(.mov_rax_rdx);
+        try e.put(.xor_edx_edx);
+        try e.put(.{ .cmp_rax = 16 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+        const tail = e.bytes.items.len;
+        try e.put(.{ .add_rax_imm8 = -16 });
+        try e.put(.mov_rcx_rax);
+
+        // RDX is the cursor, RCX the last legal vector start. A mismatch
+        // returns to the original loop at its first unequal byte.
+        const top = e.bytes.items.len;
+        try e.load(loop.lhs);
+        try e.put(.movups_xmm0_rax_rdx);
+        try e.put(.movups_xmm1_r10_rdx);
+        try e.put(.pcmpeqb_xmm0_xmm1);
+        try e.put(.pmovmskb_eax_xmm0);
+        try e.put(.{ .xor_eax = 0xffff });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .ne, .displacement = 0 } });
+        const mismatch = e.bytes.items.len;
+        // Overlap the last vector with bytes already known equal.
+        try e.put(.mov_rax_rdx);
+        try e.put(.cmp_rax_rcx);
+        try e.put(.{ .jcc_rel32 = .{ .condition = .eq, .displacement = 0 } });
+        const last = e.bytes.items.len;
+        try e.put(.{ .add_rax_imm8 = 16 });
+        try e.move(loop.len, 0, 2);
+        try e.put(.mov_rax_rcx);
+        try e.put(.cmp_rax_rdx);
+        try e.put(.cmovb_rdx_rax);
+        try e.put(.{ .jmp_rel32 = 0 });
+        try e.bind(e.bytes.items.len, top);
+        try e.bind(last, e.bytes.items.len);
+        try e.put(.{ .add_rax_imm8 = 16 });
+        try e.put(.{ .jmp_rel32 = 0 });
+        const done = e.bytes.items.len;
+        try e.bind(mismatch, done);
+        try e.put(.bsf_rcx_rax);
+        try e.put(.mov_rax_rdx);
+        try e.put(.add_rax_rcx);
+        try e.put(.{ .jmp_rel32 = 0 });
+        const found = e.bytes.items.len;
+        try e.bind(short, found);
+        try e.bind(tail, found);
+        try e.put(.{ .mov_eax = 0 });
+        try e.bind(done, e.bytes.items.len);
+        try e.bind(found, e.bytes.items.len);
     }
 
     fn byteLoop(e: *Emitter, loop: ByteLoop) !void {
@@ -2204,11 +2354,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     } else {
                         const ptr = if (tag == .load) l.ptr else l;
                         const offset: i32 = if (tag == .load) @intCast(l.offset) else 0;
-                        const address = e.frame.address(ptr, offset) orelse blk: {
-                            try e.load(ptr);
-                            break :blk x86.memory.Address{ .base = 0, .displacement = offset };
-                        };
-                        try e.loadScalar(v.width, address);
+                        try e.loadAt(v.width, ptr, offset);
                     }
                 },
                 .poison => |r| if (poisonWidth(input.values[r.bytes])) |width| {
@@ -2879,6 +3025,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             .enter, .repeat => |t| {
                 if (ByteLoop.match(input, block)) |loop| {
                     try e.byteLoop(loop);
+                } else if (Prefix.match(input, block, &e.frame)) |loop| {
+                    try e.prefix(loop);
                 } else try e.loopTransfer(input.blocks[t.target - 1].end, input.arguments[t.start..][0..t.len]);
                 if (block.exit == .enter) if (loopLimit(input, t.target)) |len| {
                     // A single loop parameter travels in RAX.
@@ -4391,6 +4539,84 @@ test "small poison stores touch exactly the requested bytes and return the origi
         try testing.expect(run(dst[1..].ptr) == dst[1..].ptr);
         try testing.expectEqualSlices(u8, &expected, &dst);
     }
+}
+
+test "byte comparisons skip only the equal prefix and resume checked indexing" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const one: ir.Value = .{ .width = .qword, .kind = .{ .constant = 1 } };
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .parameter = 2 } },
+        .{ .width = .qword, .kind = .{ .copy = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 4 } } },
+        one,
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .mul, .lhs = 5, .rhs = 6 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 7, .pointer_check = .offset } } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 8, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 8 } } },
+        .{ .width = .qword, .line = 2, .kind = .{ .bounds = .{ .index = 5, .len = 11 } } },
+        one,
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .mul, .lhs = 5, .rhs = 13 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 10, .rhs = 14, .pointer_check = .offset } } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 15, .offset = 0 } } },
+        one,
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 5, .rhs = 17 } } },
+    };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{ 4, 18 },
+        .blocks = &.{
+            .{ .end = 5, .exit = .{ .enter = .carry(1, 0, 1) } },
+            .{ .end = 6, .exit = .{ .branch = .{ .lhs = 5, .rhs = 3, .op = .lt, .signed = false, .yes = 2, .no = 5 } } },
+            .{ .end = 17, .exit = .{ .branch = .{ .lhs = 9, .rhs = 16, .op = .neq, .signed = false, .yes = 3, .no = 4 } } },
+            .{ .end = 17, .exit = .{ .ret = 5 } },
+            .{ .end = 19, .exit = .{ .repeat = .carry(1, 1, 1) } },
+            .{ .end = 19, .exit = .{ .ret = 5 } },
+        },
+        .result = .qword,
+    };
+    try input.validate();
+    const code = try emit(arena.allocator(), input);
+    const compare = "\x66\x0f\x74\xc1";
+    try testing.expect(std.mem.find(u8, code.bytes, compare) != null);
+    const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(page);
+    @memcpy(page, code.bytes);
+    // Return the failing index instead of trapping on the short right slice.
+    const bounds = std.mem.find(u8, code.bytes, "\x0f\x0b").? + 2;
+    try testing.expectEqualSlices(u8, "\x0f\x0b", page[bounds..][0..2]);
+    @memcpy(page[bounds..][0..2], "\xc9\xc3");
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    const run: *const fn ([*]const u8, usize, *const []const u8) callconv(.c) usize = @ptrCast(page.ptr);
+    const a: [66]u8 align(128) = @splat(0x80);
+    var b: [66]u8 align(128) = a;
+    for (0..65) |len| {
+        const rhs = b[2..][0..len];
+        try testing.expectEqual(len, run(a[1..].ptr, len, &rhs));
+        try testing.expectEqual(len, run(a[1..].ptr, len + 1, &rhs));
+        for (rhs, 0..) |*byte, i| {
+            byte.* = 0;
+            try testing.expectEqual(i, run(a[1..].ptr, len + 1, &rhs));
+            byte.* = 0x80;
+        }
+    }
+    // A mismatch just before a guard page must stop both reads there.
+    const size = std.heap.pageSize();
+    const pages = try std.posix.mmap(null, 2 * size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(pages);
+    try std.process.protectMemory(@alignCast(pages[size..]), .{});
+    const edge = pages[size - 19 ..][0..64];
+    @memset(edge[0..18], 0x80);
+    try testing.expectEqual(18, run(edge, 64, &@as([]const u8, &a)));
+    try testing.expectEqual(18, run(&a, 64, &@as([]const u8, edge)));
+    values[16].kind.load.is_volatile = true;
+    try testing.expect(std.mem.find(u8, (try emit(arena.allocator(), input)).bytes, compare) == null);
 }
 
 test "fixed byte loops stream overlaps in order and stop exactly at a guard page" {
