@@ -65005,11 +65005,14 @@ const PointerLayout = struct {
 
     fn sliceAlias(ptr: pointer.Type, field: ?*Field, optional: bool) !Layout {
         // A named element needs no scalar representation to lay out the descriptor.
+        const layout = (try LayoutQuery.pointerShape(true, false)).layout;
         if (field) |f| if (ptr.elem.toIndex() == null) {
             const elem = try Program.Scalar.fromElementRef(ptr.elem);
             f.value = .{ .slice = .{ .elem = .{ .scalar = elem }, .writable = ptr.passing.isMutableSlice(), .optional = optional } };
+        } else if (optional) {
+            f.value = .{ .optional_storage = .{ .layout = layout, .presence = null, .has_slice = true } };
         };
-        return (try LayoutQuery.pointerShape(true, false)).layout;
+        return layout;
     }
 
     fn optionalPointer(ptr: pointer.Type, field: ?*Field) ?Layout {
@@ -104912,6 +104915,11 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             // Testing presence needs neither a payload copy nor a second
             // specialization of the enclosing record's other fields.
             if (f.ty.optional_storage.factory_call != null) break :blk .{ .optional_presence = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset + f.ty.optional_storage.presence.? } } }) };
+            if (f.ty.optional_storage.presence == null and f.ty.optional_storage.has_slice) {
+                const address = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
+                const present = try s.compare(.neq, address, try s.coerce(.{ .literal = 0 }, usize_type), usize_type);
+                break :blk .{ .optional_presence = try s.edgeValue(present) };
+            }
             const info = try PointerLayout.recordMember(s, record.ty, try record.ty.fieldIndex(f.name));
             const p = &s.files.by_path.get(record.ty.file).?.program;
             if (!info.underaligned) if (info.raw.ty.toIndex()) |i| if (p.tag(i) == .optional_type) {

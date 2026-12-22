@@ -9,6 +9,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional slice alias of tagged unions defaults to null in a returned record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { x: u8, y: bool };
+        \\const Items = []const Item;
+        \\const R = struct { n: u8, items: ?Items = null };
+        \\fn make(x: u8) R { return .{ .n = x }; }
+        \\export fn start() u8 {
+        \\    const r = make(42);
+        \\    if (r.items != null) return 1;
+        \\    return r.n;
+        \\}
+    , "start", 42);
+}
+
 test "optional union initialization preserves a boolean payload" {
     var s = Session.init(gpa);
     defer s.deinit();
