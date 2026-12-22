@@ -12,6 +12,7 @@ const IntegerFacts = @import("integer_facts");
 const ir = @import("ir");
 const reduction = @import("reduction");
 const Session = @import("session");
+const sysv = @import("sysv_amd64");
 
 const atomics = @import("atomics.zig");
 const floats = @import("floats.zig");
@@ -1071,32 +1072,49 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                 .call => |c| {
                     // No emitted function returns a second word in RDX.
                     if (c.variadic or c.abi.extended_result != null or c.abi.high_result != null or !std.meta.eql(c.abi.floats, ir.FloatAbi.empty)) return error.UnsupportedCallAbi;
-                    var slots: [2 * ir.max_arguments]struct { width: ir.Width, ref: ?ir.Ref } = undefined;
-                    var count: usize = 0;
+                    // Once all six registers are taken, LLVM gives each further
+                    // integer the next stack slot. Listing register words before
+                    // stack words then needs no byval record.
+                    const Slot = struct { width: ir.Width, id: usize, loaded: bool };
+                    var words: [ir.max_arguments]Slot = undefined;
+                    const registers = words[0..sysv.gp_count];
+                    const stack = words[sysv.gp_count..];
+                    var cursor: sysv.Arguments = .empty;
+                    var loads: usize = 0;
                     for (f.arguments[c.start..][0..c.len], 0..) |ref, j| {
                         const bytes = if (c.abi.memory.len == 0) 0 else c.abi.memory[j];
+                        const loc = if (bytes == 0) cursor.next(false) else cursor.record(bytes);
+                        if (cursor.stack > stack.len) return error.UnsupportedCallAbi;
+                        const slots = switch (loc) {
+                            .gp => |first| registers[first..cursor.gp],
+                            .stack => |first| stack[first..cursor.stack],
+                            .xmm => unreachable,
+                        };
                         if (bytes == 0) {
-                            slots[count] = .{ .width = f.values[ref].width, .ref = ref };
-                            count += 1;
+                            slots[0] = .{ .width = f.values[ref].width, .id = ref, .loaded = false };
                             continue;
                         }
-                        // The operand is the record's address. Pass its two words,
-                        // except when only R9 is free: SysV then puts the whole record
-                        // on the stack, but LLVM would split them.
-                        const high = ir.recordHigh(bytes) orelse return error.UnsupportedCallAbi;
-                        if (count == 5) return error.UnsupportedCallAbi;
-                        for ([_]ir.Width{ .qword, high }, 0..) |width, k| {
+                        // The operand is the record's address. Never read past its end.
+                        for (slots, 0..) |*slot, k| {
+                            slot.* = .{ .id = loads, .loaded = true, .width = switch (bytes - 8 * k) {
+                                1 => .byte,
+                                2 => .word,
+                                4 => .dword,
+                                3, 5, 6, 7 => return error.UnsupportedCallAbi,
+                                else => .qword,
+                            } };
                             try w.print(
                                 \\  %record{0d}_{1d} = inttoptr i64 %v{2d} to ptr
                                 \\  %at{0d}_{1d} = getelementptr i8, ptr %record{0d}_{1d}, i64 {3d}
                                 \\  %word{0d}_{1d} = load i{4d}, ptr %at{0d}_{1d}, align 1
                                 \\
-                            , .{ i, count, ref, 8 * k, @backingInt(width) });
-                            slots[count] = .{ .width = width, .ref = null };
-                            count += 1;
+                            , .{ i, loads, ref, 8 * k, @backingInt(slot.width) });
+                            loads += 1;
                         }
                     }
-                    const args = slots[0..count];
+                    // A free register would swallow a stack word.
+                    if (cursor.stack != 0 and cursor.gp != registers.len) return error.UnsupportedCallAbi;
+                    const args = words[0 .. cursor.gp + cursor.stack];
                     if (c.target) |ref| {
                         try w.print("  %fn{0d} = inttoptr i64 %v{1d} to ptr\n  %v{0d} = call i{2d} %fn{0d}(", .{ i, ref, bits });
                     } else {
@@ -1111,8 +1129,8 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                     }
                     for (args, 0..) |arg, j| {
                         if (j != 0) try w.writeAll(", ");
-                        const bits_in = @backingInt(arg.width);
-                        if (arg.ref) |ref| try w.print("i{d} %v{d}", .{ bits_in, ref }) else try w.print("i{d} %word{d}_{d}", .{ bits_in, i, j });
+                        try w.print("i{d} ", .{@backingInt(arg.width)});
+                        if (arg.loaded) try w.print("%word{d}_{d}", .{ i, arg.id }) else try w.print("%v{d}", .{arg.id});
                     }
                     try w.writeAll(")\n");
                 },
@@ -1231,7 +1249,7 @@ test "each loop phi includes entry, continue and fallthrough" {
     try std.testing.expectEqual(2, count);
 }
 
-test "pass small extern records as two words but reject other record transfers" {
+test "pass extern records as register and stack words but reject free registers" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const a = storage.allocator();
@@ -1244,6 +1262,10 @@ test "pass small extern records as two words but reject other record transfers" 
         .{ triple, "R", "r.*", "x: u64, y: u32", "i32" },
         .{ pair, "u64, u64, u64, u64, R", "1, 2, 3, 4, r.*", "_: u64, _: u64, _: u64, _: u64, x: u64, y: u64", "i64" },
         .{ pair, "u64, u64, u64, u64, u64, u64, R", "1, 2, 3, 4, 5, 6, r.*", "_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, x: u64, y: u64", "i64" },
+        // A trailing scalar takes R9 when a pair does not fit. Its width
+        // differs, so a callee in source order would not match.
+        .{ triple, "u64, u64, u64, u64, u64, R, u8", "1, 2, 3, 4, 5, r.*, 6", "_: u64, _: u64, _: u64, _: u64, _: u64, _: u8, x: u64, y: u32", "i32" },
+        .{ big, "R, u8, u64, u64, u64, u64, u64", "r.*, 1, 2, 3, 4, 5, 6", "_: u8, _: u64, _: u64, _: u64, _: u64, _: u64, x: u64, y: u64, _: u64", "i64" },
     }) |case| {
         var out = Writer.Allocating.init(a);
         try compile(a, case[0] ++ "extern fn probe(" ++ case[1] ++ ") u64; export fn wrap(r: *const R) u64 { return probe(" ++ case[2] ++ "); }" ++
@@ -1252,9 +1274,11 @@ test "pass small extern records as two words but reject other record transfers" 
         try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, " = load " ++ case[4] ++ ", ptr %at"));
     }
     inline for (.{
-        // One free register, MEMORY, and a callee expecting the address.
+        // Words on the stack must not move into free registers, a three-byte
+        // tail has no integer slot, and the callee must not expect the address.
         .{ pair, "u64, u64, u64, u64, u64, R", "1, 2, 3, 4, 5, r.*", "_: u64, _: u64, _: u64, _: u64, _: u64, x: u64, _: u64", error.UnsupportedCallAbi },
-        .{ big, "R", "r.*", "x: u64", error.UnsupportedCallAbi },
+        .{ big, "R", "r.*", "x: u64, _: u64, _: u64", error.UnsupportedCallAbi },
+        .{ "const R = extern struct { a: [19]u8 };", "u64, u64, u64, u64, u64, u64, R", "1, 2, 3, 4, 5, 6, r.*", "_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, x: u64, _: u64, _: u32", error.UnsupportedCallAbi },
         .{ pair, "R", "r.*", "x: u64", error.CallSignatureMismatch },
     }) |case| {
         var out = Writer.Allocating.init(a);

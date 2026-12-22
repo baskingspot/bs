@@ -682,18 +682,21 @@ def verify(opt, llc, globlin, livia, tail, stock):
         build_debug("batches.zig", "batches", "proved")
         observe("proved", b"", status, b"")
 
-    # Records of 9 to 16 bytes travel in two registers, or on the stack once
-    # all six are taken. Each export spells out the layout of its extern.
+    # Records of 9 to 16 bytes travel in two registers, or on the stack when
+    # two are not free. The tail then still takes R9. Each export spells out
+    # the layout of its extern.
     for elem, count, high in (("u8", 9, "u8"), ("u16", 5, "u16"), ("u32", 3, "u32"), ("u64", 2, "u64")):
         size = int(elem[1:]) // 8
         data = bytes(range(129, 129 + size * count))
         words = [int.from_bytes(data[i : i + size], "little") for i in range(0, len(data), size)]
-        for before in (0, 4, 6):
+        for before in (0, 4, 5, 6):
+            words_in, tail_in = f"lo: u64, hi: {high}", "tail: u64"
+            slots = f"{tail_in}, {words_in}" if before == 5 else f"{words_in}, {tail_in}"
             Path("records.zig").write_text(
                 f"const R = extern struct {{ a: [{count}]{elem} }};\n"
                 f"extern fn probe({'u64, ' * before}R, u64) u64;\n"
                 f"const callee = struct {{ export fn probe({''.join(f'p{i}: u64, ' for i in range(before))}"
-                f"lo: u64, hi: {high}, tail: u64) u64 {{\n"
+                f"{slots}) u64 {{\n"
                 + "".join(f"if (p{i} != {i + 40}) return 1;\n" for i in range(before))
                 + f"if (lo != {int.from_bytes(data[:8], 'little')} or tail != 99) return 2;\n"
                 "return @as(u8, @truncate(hi)); } };\ncomptime { _ = callee; }\n"
@@ -703,6 +706,21 @@ def verify(opt, llc, globlin, livia, tail, stock):
             for mode in ("debug", "checked", "proved"):
                 build_debug("records.zig", "records", mode)
                 observe(mode, b"", data[8], b"")
+
+    # The hidden result takes RDI and MEMORY words follow all six registers.
+    # The result overwrites its own argument, which was copied before the call.
+    Path("hidden.zig").write_text(
+        "const R = extern struct { a: u64, b: u64, c: u64 };\n"
+        "extern fn probe(u64, R, u64, u64, u64, u64, u8) R;\n"
+        "const callee = struct { export fn probe(out: *R, p: u64, q: u64, r: u64, s: u64, t: u64, a: u64, b: u64, c: u64, u: u8) *R {\n"
+        "out.* = .{ .a = p + 2 * q + 3 * r, .b = 4 * s + 5 * t, .c = 6 * a + 7 * b + 8 * c + u };\nreturn out; } };\n"
+        "comptime { _ = callee; }\n"
+        "fn mix(n: u64) u64 { var x = R{ .a = n, .b = 2, .c = 3 }; x = probe(1, x, 2, 3, 4, 5, 9); return x.a + x.b + x.c; }\n"
+        "export fn hidden() usize { return mix(4); }\n"
+    )
+    for mode in ("debug", "checked", "proved"):
+        build_debug("hidden.zig", "hidden", mode)
+        observe(mode, b"", (1 + 4 + 9) + (16 + 25) + (24 + 14 + 24 + 9), b"")
 
     # Signed division must trap before LLVM sees either invalid operand pair.
     for divisor, status in ((0, -signal.SIGILL), (-1, -signal.SIGILL), (3, 214)):

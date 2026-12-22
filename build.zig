@@ -1079,6 +1079,7 @@ pub fn build(b: *std.Build) void {
     llvm_program.addImport("byte_loop", bs2.import_table.get("byte_loop").?);
     llvm_program.addImport("cursor_window", bs2.import_table.get("cursor_window").?);
     llvm_program.addImport("integer_facts", integer_facts);
+    llvm_program.addImport("sysv_amd64", bs2.import_table.get("sysv_amd64").?);
     llvm_program.addImport("import_path", import_path);
     llvm_program.addImport("cli", cli);
     llvm_program.addAnonymousImport("reduction", .{
