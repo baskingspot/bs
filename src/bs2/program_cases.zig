@@ -21,6 +21,9 @@ const Family = enum {
     recovery,
     pop,
     bucket,
+    cleanup,
+    saved,
+    reflected,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -30,6 +33,9 @@ const Family = enum {
             .recovery => Recovery,
             .pop => Pop,
             .bucket => Bucket,
+            .cleanup => Cleanup,
+            .saved => Saved,
+            .reflected => Reflected,
         };
     }
 };
@@ -275,6 +281,111 @@ const Bucket = packed struct(u7) {
         files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
         files[1] = .{ .path = "memory.zig", .bytes = try def.toOwnedSliceSentinel(0) };
         return .{ .files = files, .expected = 42 };
+    }
+};
+
+// zx unwinds several scopes while setting up a child process. Record the
+// cleanup order as digits, with distinct traces for each way out of the loop.
+const Cleanup = packed struct(u4) {
+    inner: bool,
+    loop: bool,
+    outer: bool,
+    braced: bool,
+
+    fn render(r: Cleanup, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(
+            \\fn step(mode: u8) error{Stop}!u32 {
+            \\    if (mode == 1) return error.Stop;
+            \\    return 4;
+            \\}
+            \\fn run(mode: u8, out: *u32) !void {
+            \\    var n: u32 = 0;
+            \\    defer out.* = n;
+            \\
+        );
+        if (r.outer) try w.writeAll("    errdefer n = n * 10 + 9;\n");
+        try w.writeAll("    outer: while (true) {\n        defer n = n * 10 + 6;\n");
+        if (r.loop) try w.writeAll("        errdefer n = n * 10 + 5;\n");
+        try w.writeAll("        const x = blk: {\n            defer n = n * 10 + 3;\n");
+        if (r.inner) try w.writeAll("            errdefer n = n * 10 + 2;\n");
+        try w.writeAll(if (r.braced) "            defer { n = n * 10 + 1; }\n" else "            defer n = n * 10 + 1;\n");
+        try w.writeAll(
+            \\            if (mode == 2) break :outer;
+            \\            break :blk try step(mode);
+            \\        };
+            \\        n = n * 10 + x;
+            \\        break;
+            \\    }
+            \\    n = n * 10 + 7;
+            \\}
+            \\pub fn main() u8 {
+            \\    var n: u32 = 0;
+            \\    run(0, &n) catch return 1;
+            \\    if (n != 13467) return 2;
+            \\    if (run(1, &n)) |_| return 3 else |_| {}
+            \\
+        );
+        try w.print("    if (n != 1{s}3{s}6{s}) return 4;\n", .{ if (r.inner) "2" else "", if (r.loop) "5" else "", if (r.outer) "9" else "" });
+        try w.writeAll("    run(2, &n) catch return 5;\n    return if (n == 1367) 42 else 6;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// The first transfer must snapshot the payload before clearing the source.
+// Transferring an empty source again must clear the destination as well.
+const Saved = packed struct(u4) {
+    global: bool,
+    nested: bool,
+    wide: bool,
+    clear: bool,
+
+    fn render(r: Saved, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const File = struct {{ n: {s} }};\n", .{if (r.wide) "u32" else "u8"});
+        try w.writeAll("const Child = struct { input: ?File };\n");
+        if (r.nested) try w.writeAll("const State = struct {\n");
+        const saved = "    var saved: ?File = null;\n";
+        if (r.global) try w.writeAll(saved);
+        try w.writeAll("fn run() u8 {\n");
+        if (!r.global) try w.writeAll(saved);
+        try w.writeAll(
+            \\    var child = Child{ .input = .{ .n = 42 } };
+            \\    saved = child.input;
+            \\    child.input = null;
+            \\    if (child.input != null) return 1;
+            \\    const result = saved.?.n;
+            \\
+        );
+        if (r.clear) try w.writeAll("    saved = child.input;\n    if (saved != null) return 2;\n");
+        try w.writeAll("    return @intCast(result);\n}\n");
+        if (r.nested) try w.writeAll("};\n");
+        try w.print("pub fn main() u8 {{ return {s}run(); }}\n", .{if (r.nested) "State." else ""});
+        return single(a, &source, 42);
+    }
+};
+
+// The two switches number prongs independently. A grouped inner prong
+// must still refer to its own source even if the outer order changes.
+const Reflected = packed struct(u4) {
+    many: bool,
+    group: bool,
+    extra: bool,
+    guard: bool,
+
+    fn render(r: Reflected, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("fn name(comptime T: type) [:0]const u8 {\n    return switch (@typeInfo(T)) {\n");
+        if (r.extra) try w.writeAll("        .int => \"number\",\n");
+        try w.writeAll("        .pointer => |p| switch (p.size) {\n");
+        const label = if (r.group) ".slice, .many" else if (r.many) ".many" else ".slice";
+        try w.print("            {s} => {s},\n", .{ label, if (r.guard) "if (p.child == u8) \"string\" else comptime unreachable" else "\"string\"" });
+        try w.writeAll("            else => \"single\",\n        },\n        else => \"value\",\n    };\n}\n");
+        try w.print("pub fn main() u8 {{ return if (name([{s}]const u8)[1] == 't') 42 else 1; }}\n", .{if (r.many) "*" else ""});
+        return single(a, &source, 42);
     }
 };
 

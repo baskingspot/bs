@@ -4459,10 +4459,20 @@ test "scoped defer handles a failing call before the next cleanup" {
     , "start", 39);
 }
 
-test "unsupported scopes cannot bypass cleanup" {
+test "an error leaving an if runs its errdefer before the caller catches it" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; fn fail() !u8 { if (n == 0) { errdefer n += 1; return error.Inner; } return error.Bad; } export fn start() u8 { return fail() catch n; }", "start"));
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\fn fail() !u8 {
+        \\    if (n == 0) {
+        \\        errdefer n += 1;
+        \\        return error.Inner;
+        \\    }
+        \\    return error.Bad;
+        \\}
+        \\export fn start() u8 { return fail() catch n; }
+    , "start", 1);
 }
 
 test "comptime returns the selected global address across edits" {

@@ -73887,9 +73887,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         }
         if (ty == .union_storage) return s.assignUnion(try s.staticUnionSlot(ty, ptr), store.rhs);
         if (ty == .vector) return s.assignVector(try s.vectorSlots(ptr, ty.vector), store.rhs, 0);
-        const optional = g.storage == .optional_record;
-        if (optional and store.rhs == .null_value) return s.storePresence(ptr, ty.record.layout, .{ .known = false });
-        if (!optional) if (store.rhs.toIndex()) |i| if (p.tag(i) == .struct_init_empty_result) {
+        if (g.storage == .optional_record) return s.assignOptionalLocal(.global(g, ptr), store.rhs, null);
+        if (store.rhs.toIndex()) |i| if (p.tag(i) == .struct_init_empty_result) {
             _ = try s.initRecord(ptr, 0, ty.record, &.{}, null, 0);
             return;
         };
@@ -73898,7 +73897,6 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             // The value and global views need not expose the same fields.
             try s.snapshotStorage(ptr, src.ptr, ty.record.layout);
         } else try s.copyRecordFields(ptr, src);
-        if (optional) try s.storePresence(ptr, ty.record.layout, .{ .known = true });
         return;
     }
     if (try s.assignIndirect(store)) return;
@@ -80874,14 +80872,14 @@ fn scopedEffect(tree: Ast, action: Ast.Node.Index, scope: enum { restricted, cle
         return true;
     }
     if (tree.fullVarDecl(action)) |decl| return scope != .restricted or tree.tokenTag(decl.ast.mut_token) == .keyword_const;
-    // LoopWrites follows local assignments in defer bodies. Stores through
-    // an alias still require a separate frame check.
+    // LoopWrites follows defer stores. Error exits run on a fork of the
+    // variables, so older cleanups see the write but the next arm does not.
+    if (iteration.assignment(tree, action) and tree.nodeTag(tree.nodeData(action).node_and_node[0]) == .identifier) return true;
     if (scope != .restricted) {
         if (scope == .loop_body and tree.nodeTag(action) == .@"break") {
             const label, const value = tree.nodeData(action).opt_token_and_opt_node;
             return label == .none and value == .none;
         }
-        if (iteration.assignment(tree, action) and tree.nodeTag(tree.nodeData(action).node_and_node[0]) == .identifier) return true;
         if (tree.fullWhile(action)) |loop| {
             if (loop.ast.cont_expr.unwrap()) |step| if (!scopedEffect(tree, step, .cleanup)) return false;
             return loop.ast.else_expr == .none and scopedEffect(tree, loop.ast.then_expr, .loop_body);
@@ -84777,8 +84775,10 @@ fn returnVoidBlock(s: *Sema, block: Inst.Index, index: ?frontend.Zir.UnwrappedSw
     return true;
 }
 
-fn returnSelection(s: *Sema, i: Inst.Index, sel: switch_cases.Selection, result: Program.Result, node: Ast.Node.Index, depth: u32) anyerror!void {
+fn returnSelection(s: *Sema, i: Inst.Index, sel: switch_cases.Selection, result: Program.Result, outer: Ast.Node.Index, depth: u32) anyerror!void {
     const p = &s.file.program;
+    // A nested switch numbers its prongs independently of the outer return.
+    const node = if (p.tag(i) == .switch_block) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else outer;
     // AstGen can append a synthetic void break after a final if. As for
     // explicit exits, lower the statements and require no fallthrough.
     const terminal = switch (p.tag(sel.body[sel.body.len - 1])) {
