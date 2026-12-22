@@ -1984,6 +1984,23 @@ test "inline for joins runtime slice breaks with null on exhaustion" {
     }
 }
 
+test "inline for keeps array literal names known beside runtime inputs" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8, pub const longer = 3; };
+        \\fn run(a: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    inline for ([_][]const u8{ "x", "longer", "no" }, [_]u8{ a, 2, 9 }) |name, b| {
+        \\        if (@TypeOf(name) != []const u8) return 1;
+        \\        if (@hasDecl(R, name) or @hasField(R, name)) n += b;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(40); }
+    , "start", 42);
+}
+
 test "inline for preserves field names in a constant slice of strings" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -9249,6 +9249,33 @@ test "file block projections freeze arrays again after a layout edit" {
     try tests.checkSource(&s, "const Elem = struct { a: u32, b: u16 align(16) };\n" ++ body, "start", 58);
 }
 
+test "a tuple argument preserves a forwarded comptime record type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const H = struct {};
+        \\fn use(args: anytype) u8 { return if (args[0] == H) 42 else 1; }
+        \\fn check(comptime T: type) u8 { return use(.{T}); }
+        \\export fn start() u8 { return check(H); }
+    , "start", 42);
+}
+
+test "reflected optional slice follows the field's element view alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const R = struct { uri: ?Uri = null };
+        \\export fn start() u8 {
+        \\    inline for (@typeInfo(R).@"struct".field_types) |F| {
+        \\        if (@typeInfo(F).optional.child == []const u8) return 42;
+        \\    }
+        \\    return 1;
+        \\}
+    ;
+    try tests.checkSource(&s, "const Uri = []const u8;\n" ++ body, "start", 42);
+    try tests.checkSource(&s, "const Uri = []u8;\n" ++ body, "start", 1);
+}
+
 test "reflected optional slice keeps its anonymous record child" {
     var s = Session.init(gpa);
     defer s.deinit();

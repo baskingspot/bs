@@ -2975,6 +2975,22 @@ test "orelse in a union initializer preserves record pointer identity and constn
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const Other" ++ tail, "answer"));
 }
 
+test "whole optional record stores preserve nested slices beside optional scalars" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Client = struct { names: []const []const u8, live: ?bool = null };
+        \\const R = struct { client: ?Client = null };
+        \\export fn start() u8 {
+        \\    var r: R = .{};
+        \\    r.client = Client{ .names = &.{"*"}, .live = false };
+        \\    const c = r.client orelse return 1;
+        \\    if (c.live orelse true) return 2;
+        \\    return c.names[0][0];
+        \\}
+    , "start", 42);
+}
+
 test "optional record field stores a caught payload or a view of local bytes" {
     var s = Session.init(gpa);
     defer s.deinit();

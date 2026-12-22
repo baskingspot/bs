@@ -11838,6 +11838,71 @@ test "a switch initializer can return an error before the value join" {
     , "start", 42);
 }
 
+test "a conditional destructure forwards both destinations through a captured switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Status = enum { on, off };
+        \\const U = union(enum) { flag: bool, opt: struct { x: ?bool = null } };
+        \\fn run(u: ?U) u8 {
+        \\    const a: Status, const b: Status = if (u) |v| switch (v) {
+        \\        .flag => |f| if (f) .{ .on, .off } else .{ .off, .off },
+        \\        .opt => |o| .{ .on, if (o.x orelse false) .on else .off },
+        \\    } else .{ .off, .off };
+        \\    return if (a == .off) 1 else if (b == .on) 39 else 2;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(.{ .flag = false }) != 1 or run(.{ .opt = .{} }) != 2) return 3;
+        \\    return run(null) + run(.{ .flag = true }) + run(.{ .opt = .{ .x = true } });
+        \\}
+    , "start", 42);
+}
+
+test "inline switch copies a record containing an anonymous union slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { items: []const union(enum) { n: u8, b: bool }, save: ?bool = null };
+        \\const B = struct { n: u32 = 7, save: ?bool = null };
+        \\const U = union(enum) { a: A, b: B };
+        \\const Status = enum { off, on };
+        \\const C = struct { x: ?U = null };
+        \\fn check(c: C) u8 {
+        \\    var state: Status = .off;
+        \\    if (c.x) |u| switch (u) {
+        \\        inline .a, .b => |options| {
+        \\            state = if (options.save orelse false) .on else .off;
+        \\        },
+        \\    };
+        \\    return if (state == .on) 40 else 2;
+        \\}
+        \\export fn start() u8 { return check(.{}) + check(.{ .x = .{ .b = .{ .save = true } } }); }
+    , "start", 42);
+}
+
+test "a guarded switch infers a void tag from a fallible union peer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { empty, value: u8 };
+        \\const Tag = enum { a, b, c };
+        \\fn get(x: u8) error{Bad}!U {
+        \\    if (x == 0) return error.Bad;
+        \\    return .{ .value = x };
+        \\}
+        \\fn pick(t: Tag, x: u8) error{Bad}!u8 {
+        \\    const v = switch (t) { .a => .empty, .b => try get(x), else => return error.Bad };
+        \\    return switch (v) { .empty => 20, .value => |n| n };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pick(.a, 0) catch return 1;
+        \\    const b = pick(.b, 22) catch return 2;
+        \\    _ = pick(.b, 0) catch return a + b;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "a recursive method propagates errors across a by-value union call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
