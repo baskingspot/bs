@@ -353,16 +353,7 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
     const operand = global.operand.toIndex();
     const tag = if (operand) |i| p.tag(i) else null;
     if (record.factory != null and global.initializer == null and (tag == .call or tag == .field_call)) {
-        const i = operand.?;
-        const call = try names.setCall(&p.zir, i);
-        const name = call.field orelse blk: {
-            const callee = call.callee.toIndex() orelse return error.UnsupportedDeclaration;
-            if (p.tag(callee) != .decl_literal_no_coerce) return error.UnsupportedDeclaration;
-            const literal = p.zir.extraData(Inst.Field, p.data(callee).pl_node.payload_index).data;
-            break :blk p.zir.nullTerminatedString(literal.field_name_start);
-        };
-        const method = try writer.member(defaults, record, name);
-        try writer.construct(scratch, bytes, record, defaults, method, try argumentValue(p, i, call.argument));
+        try writer.factoryInit(scratch, bytes, record, defaults, operand.?);
     } else if (tag == .field_call) {
         const i = operand.?;
         const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
@@ -452,6 +443,7 @@ pub fn needsWriter(array: Program.Array) bool {
     if (array.storage != .operands) return false;
     if (array.elem == .named_address) return true;
     if (array.elem != .record) return false;
+    if (array.elem.record.factory != null) return true;
     for (array.elem.record.fields) |field| {
         if (field.ty == .record_pointer or field.ty == .tag or field.ty == .scalar) return true;
     }
@@ -540,9 +532,14 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
             .scalar => |ty| try write(p, row, ty, operand),
             .union_storage => |u| try writeTagged(p, row, u.tagged orelse return error.UnsupportedSignature, operand, null),
             .record => |record| {
-                const init = try p.recordFields(elem, operand, fields, array.owner);
                 var context = writer;
                 if (context) |*w| w.offset = @intCast(i * stride.size);
+                if (record.factory != null) if (operand.toIndex()) |call| if (p.tag(call) == .call) {
+                    const w = context orelse return error.UnsupportedSignature;
+                    try w.factoryInit(scratch, row, record, w.files.by_path.get(record.file).?, call);
+                    continue;
+                };
+                const init = try p.recordFields(elem, operand, fields, array.owner);
                 const start = strings.items.len;
                 try writeRecordRow(scratch, p, p, row, record, init, context, if (kind == .rodata) &strings else null);
                 for (strings.items[start..]) |*str| str.offset += @intCast(i * stride.size);
@@ -651,14 +648,20 @@ fn writeElements(p: *const Program, dest: ?[]u8, child: Program.Element, operand
 
 // A runtime field initializer may use the same constant constructor as a global.
 // Only return one scalar: no relocations or padding belong in the store.
-pub fn factoryWord(s: *Sema, child: *const Program.Record, name: []const u8, call: Inst.Index, argument: []const Inst.Index) !u64 {
+pub fn factoryWord(s: *Sema, scope: ?*const Program.Record, child: *const Program.Record, name: []const u8, call: Inst.Index, argument: []const Inst.Index) !u64 {
     const owner = s.files.by_path.get(child.file).?;
     var addresses: std.ArrayList(Address) = .empty;
     var tables: std.ArrayList(GlobalTable) = .empty;
-    const writer: GlobalWriter = .{ .files = s.files, .decl = s.caller, .sema = s, .addresses = &addresses, .tables = &tables, .tags = .{ .nested = null } };
+    var writer: GlobalWriter = .{ .files = s.files, .decl = s.caller, .sema = s, .addresses = &addresses, .tables = &tables, .tags = .{ .nested = null } };
+    if (scope) |record| {
+        writer.decl.file = s.files.by_path.get(record.file).?;
+        writer.decl.decl.src_node = record.baseline;
+        writer.source = .nested_literal;
+        writer.scope = record;
+    }
     const decl = try writer.member(owner, child, name);
     var bytes: [8]u8 = @splat(0);
-    try writer.construct(s.arena, bytes[0..child.layout.size], child, owner, decl, try argumentValue(&s.file.program, call, argument));
+    try writer.construct(s.arena, bytes[0..child.layout.size], child, owner, decl, try argumentValue(&writer.decl.file.program, call, argument));
     if (writer.addresses.items.len != 0 or writer.tables.items.len != 0) return error.UnsupportedExpression;
     return std.mem.readInt(u64, &bytes, .little);
 }
@@ -916,6 +919,19 @@ const GlobalWriter = struct {
             item.operand = try sema.globalDefaultOperand(next.decl.file, scope, item.operand);
         };
         try writeRecord(scratch, p, defaults, bytes, child, items, next);
+    }
+
+    fn factoryInit(w: GlobalWriter, scratch: Allocator, bytes: []u8, record: *const Program.Record, defaults: *const Files.File, i: Inst.Index) !void {
+        const p = &w.decl.file.program;
+        const call = try names.setCall(&p.zir, i);
+        const name = call.field orelse blk: {
+            const callee = call.callee.toIndex() orelse return error.UnsupportedDeclaration;
+            if (p.tag(callee) != .decl_literal_no_coerce) return error.UnsupportedDeclaration;
+            const literal = p.zir.extraData(Inst.Field, p.data(callee).pl_node.payload_index).data;
+            break :blk p.zir.nullTerminatedString(literal.field_name_start);
+        };
+        const method = try w.member(defaults, record, name);
+        try w.construct(scratch, bytes, record, defaults, method, try argumentValue(p, i, call.argument));
     }
 
     fn member(w: GlobalWriter, owner: *const Files.File, child: *const Program.Record, name: []const u8) !Program.Decl {
@@ -1426,7 +1442,13 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
         if (field.ty == .array) {
             const a = field.ty.array;
             if (a.sentinel != null or a.len == 0) return error.UnsupportedSignature;
-            const operand = defaults.literalSplat(body, try defaults.result(body)) orelse return error.UnsupportedSignature;
+            const value = try defaults.result(body);
+            if (value == .undef and body.len == 1) {
+                const layout = try a.elem.layout().array(a.len);
+                @memset(row[field.offset..][0..layout.size], 0xaa);
+                continue;
+            }
+            const operand = defaults.literalSplat(body, value) orelse return error.UnsupportedSignature;
             if (a.elem == .optional_record_address and operand == .null_value) continue;
             if (a.elem != .scalar) return error.UnsupportedSignature;
             const stride = a.elem.layout().size;

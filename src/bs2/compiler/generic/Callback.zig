@@ -162,7 +162,11 @@ pub fn factoryPointer(zir: *const Zir, body: []const Inst.Index, ref: Inst.Ref) 
     const elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
     const child = elem.toIndex() orelse return false;
     if (tags[@backingInt(child)] != .call and tags[@backingInt(child)] != .field_call) return false;
-    const tail = try names.setPrefix(zir, body, elem);
+    const tail = names.setPrefix(zir, body, elem) catch |err| {
+        if (tags[@backingInt(child)] != .field_call or body.len < 2 or body[body.len - 1] != i) return err;
+        _ = try generic.factoryCall(zir.*, body[0 .. body.len - 1], elem);
+        return true;
+    };
     if (tail.len != 1 or tail[0] != i) return error.UnsupportedSignature;
     return true;
 }

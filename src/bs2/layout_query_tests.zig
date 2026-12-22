@@ -2216,6 +2216,13 @@ test "extern pointer offsets follow qualified lengths and enum backing types" {
     try tests.checkFiles(&s, &files, "start", 8);
     files[1].bytes = "const Kind = enum(u3) { a, _ }; pub const Header = extern struct { kind: Kind, tail: u32 };";
     try testing.expectError(error.UnsupportedUnionType, s.beginFiles(&files, "start"));
+    try tests.checkSource(&s,
+        \\const Message = struct {
+        \\    const Header = extern struct { tag: Tag, bytes: u32 };
+        \\    const Tag = enum(u32) { a, b };
+        \\};
+        \\export fn start() usize { return @sizeOf(Message.Header); }
+    , "start", 8);
 }
 
 test "explicit callback casts in extern initializers preserve addresses and alignment" {
@@ -5082,8 +5089,13 @@ test "a factory field default calls an inferred constructor with a scalar argume
     try tests.checkFiles(&s, &.{
         .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");
-        \\const State = struct { counter: lib.Cell(i32) = .init(42) };
-        \\export fn start() i32 { const state: State = .{}; return state.counter.raw; }
+        \\const State = struct { a: lib.Cell(bool), b: lib.Cell(bool), counter: lib.Cell(i32) = .init(42) };
+        \\fn make() State { return .{ .a = .init(false), .b = .init(true) }; }
+        \\export fn start() i32 {
+        \\    const state = make();
+        \\    if (state.a.raw or !state.b.raw) return 1;
+        \\    return state.counter.raw;
+        \\}
         },
         .{ .path = "lib.zig", .bytes =
         \\pub fn Cell(comptime T: type) type {
@@ -5452,6 +5464,51 @@ test "a nested factory alias sizes optional record elements across a fallible re
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = head ++ " c, d," ++ tail;
     try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a forwarding field factory can reorder a captured optional record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Key = struct { n: u32 };
+        \\const Item = struct { value: u64 };
+        \\const Pool = struct { items: lib.Outer(Key, ?Item), n: u8 };
+        \\noinline fn init(n: u8) Pool { return .{ .items = undefined, .n = n }; }
+        \\export fn start() u8 { const x = init(42); return x.n; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\fn Inner(comptime V: type, comptime K: type) type {
+        \\    return struct { entries: [2]V, pub const KeyType = K; };
+        \\}
+        \\pub fn Outer(comptime K: type, comptime V: type) type { return Inner(V, K); }
+        },
+    }, "start", 42);
+}
+
+test "a field factory accepts optional record types alongside comptime values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Key = struct { n: u32 };
+        \\const Item = struct { value: u64 };
+        \\const Pool = struct { items: lib.Box(Key, ?Item, 8), n: u8 };
+        \\noinline fn init(n: u8) Pool { return .{ .items = undefined, .n = n }; }
+        \\export fn start() u8 { const x = init(42); return x.n; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Box(comptime K: type, comptime V: type, comptime count: u8) type {
+        \\    return struct {
+        \\        bytes: [count]u8,
+        \\        pub const KeyType = K;
+        \\        pub const Value = V;
+        \\    };
+        \\}
+        },
+    }, "start", 42);
 }
 
 test "a typed local uses the nested factory alias for its initializer and methods" {

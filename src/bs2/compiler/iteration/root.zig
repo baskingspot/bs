@@ -672,8 +672,13 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 continue;
             },
             .block, .switch_block, .switch_block_err_union => {
-                if (scope == .step or (tag != .block and scope == .inline_body)) continue;
+                if (scope == .step) continue;
                 const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
+                if (assignedSwitch(tree, zir, baseline, body[pos..], statements[n..])) {
+                    n += 1;
+                    continue;
+                }
+                if (tag != .block and scope == .inline_body) continue;
                 const node = z.data(inst).pl_node.src_node.toAbsolute(baseline);
                 if (tag == .block and scopeStatement(tree, node, statements[n..])) {
                     n += 1;
@@ -685,10 +690,6 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                     continue;
                 }
                 if (scope == .inline_body) continue;
-                if (assignedSwitch(tree, zir, baseline, body[pos..], statements[n..])) {
-                    n += 1;
-                    continue;
-                }
                 if (tag != .switch_block_err_union and destructureBlock(tree, node, statements[n..])) {
                     // Each exit stores directly to the destinations. Sema
                     // checks those stores against the bindings below.

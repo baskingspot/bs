@@ -598,7 +598,7 @@ const Frame = struct {
                             if (copyDestination(f.values, i, block.end)) continue;
                         } else try f.reserve(@intCast(i));
                     },
-                    .pause, .breakpoint, .thread_pointer, .xcr0 => {},
+                    .pause, .breakpoint, .frame_address, .thread_pointer, .xcr0 => {},
                     .data, .tls_address => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
                     .atomic_load => |ptr| try f.use(ptr, false),
@@ -2399,6 +2399,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(if (v.kind == .pause) .pause else .int3);
                     continue;
                 },
+                .frame_address => try e.memory(.{ .lea_rax_rbp = 0 }),
                 .thread_pointer => try e.memory(.load_rax_fs_zero),
                 .data, .tls_address => {
                     if (v.kind == .tls_address) {

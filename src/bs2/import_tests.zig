@@ -9,6 +9,44 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "a returned switch arm calls an imported function through try" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Tag = enum { a, b };
+        \\fn read(comptime method: []const u8, x: u8) error{Bad}!u8 {
+        \\    return switch (@field(Tag, method)) {
+        \\        .a => try @import("lib.zig").value(x),
+        \\        .b => 7,
+        \\    };
+        \\}
+        \\export fn start() u8 { return read("a", 42) catch 1; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn value(x: u8) error{Bad}!u8 { if (x == 0) return error.Bad; return x; }
+        },
+    }, "start", 42);
+}
+
+test "a re-exported opaque namespace exposes its constructor and methods" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 { const p = api.Cursor.create(); return p.value(); }
+        },
+        .{ .path = "api.zig", .bytes = "pub const Cursor = @import(\"cursor.zig\").Cursor;" },
+        .{ .path = "cursor.zig", .bytes =
+        \\pub const Cursor = opaque {
+        \\    pub fn create() *Cursor { return @ptrFromInt(8); }
+        \\    pub fn value(self: *Cursor) u8 { return @intCast(@intFromPtr(self) + 34); }
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "a type switch recognizes reflected factory enum fields and aliases" {
     var s = Session.init(gpa);
     defer s.deinit();

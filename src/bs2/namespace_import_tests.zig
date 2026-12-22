@@ -94,6 +94,26 @@ test "a factory method parameter follows a sibling alias of a file namespace mem
     }, "start", 42);
 }
 
+test "a file record forwards a method to another file and tracks its visibility" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Counter = @import("Counter.zig");
+        \\export fn start() u8 { var c = Counter{ .n = 41 }; return c.add(2); }
+        },
+        .{ .path = "Counter.zig", .bytes =
+        \\n: u8,
+        \\const impl = @import("impl.zig");
+        \\pub const add = impl.add;
+        },
+        .{ .path = "impl.zig", .bytes = "pub fn add(c: *@import(\"Counter.zig\"), n: u8) u8 { return c.n + n; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 43);
+    files[2].bytes = files[2].bytes[4..];
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "a file record exposes a private method through a public alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2767,6 +2787,25 @@ test "taking the address of a function alias resolves the target across edits" {
     inline for (.{ "second;", "first;" }, .{ 55, 39 }) |name, expected| {
         try tests.checkFiles(&s, &.{ caller, .{ .path = "api.zig", .bytes = api ++ name } }, "start", expected);
     }
+}
+
+test "sibling calls follow the selected nested namespace across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Outer = struct {
+        \\    const Impl = if (enabled) struct {
+        \\        fn get() u8 { return 42; }
+        \\    } else struct {
+        \\        fn get() u8 { return 3; }
+        \\    };
+        \\    fn run() u8 { return Impl.get(); }
+        \\};
+        \\export fn start() u8 { return Outer.run(); }
+        \\const enabled =
+    ;
+    try tests.checkSource(&s, source ++ "true;", "start", 42);
+    try tests.checkSource(&s, source ++ "false;", "start", 3);
 }
 
 test "conditional function aliases reach only the selected anonymous namespace" {

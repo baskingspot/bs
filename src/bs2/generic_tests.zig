@@ -25,6 +25,26 @@ test "a slice callback's closed error set follows edits to the inferred body" {
     try tests.checkSource(&s, head ++ "Bad" ++ tail, "start", 3);
 }
 
+test "a tuple passed to a generic allocator retains pointer identity across imports" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "num.zig", .bytes = "pub const N = u8;" },
+        .{ .path = "root.zig", .bytes =
+        \\const S = struct { n: @import("num.zig").N };
+        \\fn alloc(comptime T: type) error{Fail}!*T { return error.Fail; }
+        \\fn wrap(args: anytype) u8 {
+        \\    const A = @TypeOf(args);
+        \\    const p = alloc(A) catch return args[0].n;
+        \\    p.* = args;
+        \\    return 1;
+        \\}
+        \\fn send(s: *S) u8 { return wrap(.{s}); }
+        \\export fn start() u8 { var s = S{ .n = 42 }; return send(&s); }
+        },
+    }, "start", 42);
+}
+
 test "factory method reads a scalar call initializer using the captured type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -272,6 +292,96 @@ test "a generic factory method receives its captured union by value" {
         \\    return v.read(@as(u8, 2));
         \\}
     , "start", 42);
+}
+
+test "a generic function returns a fallible optional slice of imported records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const types = @import("types.zig");
+        \\fn pick(n: anytype, rows: []const types.Loc) error{Bad}!?[]const types.Loc {
+        \\    if (n == 0) return null;
+        \\    if (n > rows.len) return error.Bad;
+        \\    return rows[0..n];
+        \\}
+        \\export fn start() u32 {
+        \\    const rows = [_]types.Loc{.{ .start = 41, .end = 42 }};
+        \\    if ((pick(@as(u32, 0), &rows) catch return 1) != null) return 2;
+        \\    const a = (pick(@as(u32, 1), &rows) catch return 3).?;
+        \\    return a[0].end;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "types.zig", .bytes = "pub const Loc = struct { start: u32, end: u32 };" },
+    }, "start", 42);
+}
+
+test "pointer parameters specialize a nested wrapper with fixed type and integer arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Loc = struct { v: u32 };
+        \\fn read(p: *lib.List(lib.Map(Loc))) usize { return p.items.len; }
+        \\export fn start() usize {
+        \\    var list: lib.List(lib.Map(Loc)) = .{ .items = &.{} };
+        \\    return read(&list);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn List(comptime T: type) type { return struct { items: []T }; }
+        \\const Context = struct {};
+        \\pub fn Map(comptime V: type) type { return Custom([]const u8, V, Context, 80); }
+        \\fn Custom(comptime K: type, comptime V: type, comptime C: type, comptime n: u64) type {
+        \\    return struct { pub const Key = K; pub const Value = V; pub const Ctx = C; pub const size = n; count: u32 };
+        \\}
+        },
+    }, "start", 0);
+}
+
+test "a file block builds a factory receiver by assigning its rows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        values: [2]T,
+        \\        pub fn get(self: @This(), i: usize) T { return self.values[i]; }
+        \\    };
+        \\}
+        \\const Item = struct { n: u32 };
+        \\const all = blk: {
+        \\    var ac: Table(Item) = undefined;
+        \\    ac.values[0] = .{ .n = 13 };
+        \\    ac.values[1] = .{ .n = 42 };
+        \\    break :blk ac;
+        \\};
+        \\export fn start() u32 { return all.get(1).n; }
+    , "start", 42);
+}
+
+test "a factory accepts a null comptime default through its file record alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig");
+        \\fn Table(comptime V: type) type {
+        \\    return struct {
+        \\        const Value = V;
+        \\        pub fn read(comptime default: ?Value, v: Value) u32 {
+        \\            if (default) |d| return d.n;
+        \\            return v.n;
+        \\        }
+        \\    };
+        \\}
+        \\const T = Table(Item);
+        \\export fn start() u32 { return T.read(null, .{ .n = 42 }); }
+        },
+        .{ .path = "item.zig", .bytes = "n: u32," },
+    }, "start", 42);
 }
 
 test "a comptime call can inspect a file type without materializing its fields" {
@@ -4556,6 +4666,30 @@ test "@FieldType consumes a sentinel name returned by a comptime search" {
     , "start", 42);
 }
 
+test "qualified type calls select a record parameter and a fallible scalar or void result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ns = struct {
+        \\    const Rec = struct { n: u8 };
+        \\    fn Input(comptime key: []const u8) type { return if (key.len == 1) Rec else void; }
+        \\    fn Result(comptime key: []const u8) type { return if (key.len == 1) void else u16; }
+        \\};
+        \\fn value(comptime key: []const u8, r: Ns.Input(key), tail: u8) u8 {
+        \\    return if (key.len == 1) r.n else tail;
+        \\}
+        \\fn read(comptime key: []const u8) error{Bad}!Ns.Result(key) {
+        \\    if (key.len == 1) return;
+        \\    return 40;
+        \\}
+        \\export fn start() u8 {
+        \\    read("a") catch return 1;
+        \\    const n = value("a", Ns.Rec{ .n = 2 }, 99);
+        \\    return n + value("bb", {}, @intCast(read("bb") catch return 2));
+        \\}
+    , "start", 42);
+}
+
 test "computed result forwards a comptime byte slice to a type function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -6606,6 +6740,48 @@ test "computed array result rebuilds fixed tuple fields in the dimension graph" 
         \\inline fn build(args: anytype) [length(args)]u8 { return @splat(3); }
         \\export fn start() usize { return build(.{-1.25}).len * 10 + build(.{1.25}).len; }
     , "start", 45);
+}
+
+test "a tuple-dependent dimension snapshots the record's string table only at comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const R = struct { data: []const []const u8 };
+        \\fn wrap(rows: []const []const u8) R { return .{ .data = rows }; }
+        \\fn length(args: anytype) usize { return args[0].data[1].len; }
+        \\inline fn build(args: anytype) [length(args)]u8 { return @splat(3); }
+    ;
+    try tests.checkSource(&s, body ++
+        \\
+        \\export fn start() usize {
+        \\    return comptime build(.{wrap(&.{"abc", "****"})}).len * 10 + build(.{wrap(&.{"", "ab"})}).len;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.compile(body ++
+        \\
+        \\export fn start() usize { return build(.{wrap(&.{"abc", "****"})}).len; }
+    , "start"));
+}
+
+test "a comptime array copies bytes from a tuple's named and literal string rows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const name = "x*";
+        \\const R = struct { data: []const []const u8 };
+        \\fn wrap(rows: []const []const u8) R { return .{ .data = rows }; }
+        \\fn length(args: anytype) usize { return args[0].data[1].len; }
+        \\inline fn build(args: anytype) *const [length(args):0]u8 {
+        \\    comptime {
+        \\        var buf: [length(args):0]u8 = undefined;
+        \\        @memcpy(&buf, args[0].data[1]);
+        \\        const final = buf;
+        \\        return &final;
+        \\    }
+        \\}
+        \\fn read(p: []const u8) u8 { return p[1]; }
+        \\export fn start() u8 { return read(comptime build(.{wrap(&.{"abc", name})})); }
+    , "start", 42);
 }
 
 test "factory switch exposes the selected struct schema to a generic call" {
@@ -19462,7 +19638,8 @@ test "nested aliases preserve the error set and slice payload" {
         \\}
     ;
     try tests.checkSource(&s, caller ++ "\nfn Identity(comptime T: type) type { return T; }", "start", 521);
-    try testing.expectError(error.UnsupportedSignature, s.begin(caller ++ "\nfn Identity(comptime _: type) type { return u32; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(caller ++ "\nfn Identity(comptime _: type) type { return u32; }", "start"));
+    try testing.expectEqualStrings("type 'u32' does not support indexing", s.diagnostic.?.reason.lowering);
 }
 
 test "a forwarded null coerces to its optional slice peer" {
@@ -20245,13 +20422,19 @@ test "noinline error comparisons use the specialization's exits across calls and
         try tests.checkSource(&s, calls ++ name ++ "; }", "start", expected);
         try testing.expectEqual(3, s.committed.?.units.count());
     }
-    try testing.expectError(error.UnsupportedSignature, s.begin(
+    try tests.checkSource(&s,
         \\noinline fn check(x: u8) !void {
         \\    if (x == 0) return error.First;
         \\    return error.Second;
         \\}
-        \\export fn start() u8 { return @intFromBool(check(0) == error.First); }
-    , "start"));
+        \\export fn start() u8 {
+        \\    if (check(0) != error.First) return 1;
+        \\    if (check(1) == error.First) return 2;
+        \\    const saved = check(1);
+        \\    saved catch |err| return switch (err) { error.First => 3, error.Second => 42 };
+        \\    return 4;
+        \\}
+    , "start", 42);
 }
 
 test "noinline preserves noalias checks and runtime arguments" {
@@ -28342,6 +28525,27 @@ test "generic aligned slices keep enum row stride and tag identity" {
         \\export fn start() u8 {
         \\    var bytes: [24]u8 align(4) = undefined;
         \\    return check(&bytes);
+        \\}
+    , "start", 42);
+}
+
+test "generic aligned slices retain writable slices of enum values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { a, b, _ };
+        \\inline fn rows(comptime T: type, bytes: [*]align(8) u8, n: usize) error{Empty}![]align(@alignOf(T)) T {
+        \\    if (n == 0) return error.Empty;
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return ptr[0..n];
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [32]u8 align(8) = undefined;
+        \\    const r = rows([]E, &data, 2) catch return 2;
+        \\    var items: [2]E = .{ .a, .a };
+        \\    r[1] = &items;
+        \\    r[1][0] = .b;
+        \\    return if (items[0] == .b) 42 else 4;
         \\}
     , "start", 42);
 }

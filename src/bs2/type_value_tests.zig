@@ -1476,13 +1476,35 @@ test "a pointer parameter resolves a block-reified struct in its declaring file"
     , "start", 42);
 }
 
+test "a generic type argument resolves an imported reified block in its declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn read(comptime T: type, n: u8) u8 {
+        \\    return n + @as(u8, @intCast(@typeInfo(T).@"struct".field_names.len));
+        \\}
+        \\export fn start() u8 { return read(lib.Config, 40); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Config = blk: {
+        \\    const info = @typeInfo(struct { a: u8, b: bool }).@"struct";
+        \\    var types = info.field_types[0..].*;
+        \\    for (&types) |*T| T.* = ?T.*;
+        \\    break :blk @Struct(.auto, null, info.field_names, &types, &@splat(.{}));
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "optionalizing reflected enum and slice fields preserves tags and null defaults" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkFiles(&s, &.{
         .{ .path = "root.zig", .bytes =
         \\const std = @import("std");
-        \\const Row = struct { choice: enum { one, two }, label: []const u8 };
+        \\const Row = struct { choice: enum { one, two }, label: []const u8, enabled: bool };
         \\const Partial = blk: {
         \\    const info = @typeInfo(Row).@"struct";
         \\    var types = info.field_types[0..].*;
@@ -1497,6 +1519,12 @@ test "optionalizing reflected enum and slice fields preserves tags and null defa
         \\    const empty: Partial = .{};
         \\    const row: Partial = .{ .choice = .two };
         \\    if (empty.choice != null or row.label != null) return 1;
+        \\    const info = @typeInfo(Partial).@"struct";
+        \\    inline for (info.field_types, info.field_attrs) |T, attr| {
+        \\        if (attr.defaultValue(T)) |value| {
+        \\            if (value != null) return 3;
+        \\        } else return 4;
+        \\    }
         \\    return if (row.choice.? == .two) 42 else 2;
         \\}
         },
@@ -2174,6 +2202,24 @@ test "typeOf a generic record result parameter is type" {
         \\    }
         \\}
         \\export fn start() u32 { return check(Row, .{ .id = 42 }).id; }
+    , "start", 42);
+}
+
+test "nested slices retain record identity through direct and generic row types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { value: []const u8 };
+        \\const Other = struct { value: []const u8 };
+        \\fn Rows(comptime R: type) type { return []R; }
+        \\fn inspect(comptime T: type) u8 {
+        \\    const row = @typeInfo(T).pointer.child;
+        \\    return if (@typeInfo(row).pointer.child == Entry) 21 else 1;
+        \\}
+        \\export fn start() u8 {
+        \\    if (inspect([]const []const Other) != 1) return 2;
+        \\    return inspect([]const []const Entry) + inspect(Rows([]const Entry));
+        \\}
     , "start", 42);
 }
 
@@ -3387,6 +3433,31 @@ test "a captured type supplies the tag name for a union field" {
         \\}
         \\export fn start() u8 { return Reader(P).get(.{ .a = .{ .x = 42 } }); }
     , "start", 42);
+}
+
+test "a generic record argument retains an imported union's tuple payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\fn read(comptime T: type, n: u32) u8 {
+        \\    const v: T = .{ .label = .{ .pair = .{ n, 25 } } };
+        \\    return @intCast(v.label.pair[0] + v.label.pair[1]);
+        \\}
+        \\export fn start() u8 { return read(types.Help.Sig.Param, 17); }
+        },
+        .{ .path = "types.zig", .bytes =
+        \\pub const Help = struct {
+        \\    pub const Sig = struct {
+        \\        pub const Param = struct {
+        \\            label: Label,
+        \\            pub const Label = union(enum) { string: []const u8, pair: struct { u32, u32 } };
+        \\        };
+        \\    };
+        \\};
+        },
+    }, "start", 42);
 }
 
 test "imported tagged union resolves a nested enum payload in its own file" {
@@ -4647,6 +4718,21 @@ test "a slice field defaults to a namespace's anonymous string table" {
         \\}
         \\export fn start() u8 { return check(.{}); }
     , "start", 42);
+    const prefix =
+        \\pub const Options = struct { keys: []const []const u8 };
+        \\pub noinline fn check(o: Options) u8 { return o.keys[1][0]; }
+        \\pub const Config = union(enum) { pub const keys = &.{ "abc",
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 { return api.check(.{ .keys = api.Config.keys }); }
+        },
+        .{ .path = "api.zig", .bytes = prefix ++ "\"*\" }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = prefix ++ "\"!\" }; };";
+    try tests.checkFiles(&s, &files, "start", 33);
 }
 
 test "method parameter alias resolves a nested record outside the method namespace" {
@@ -5837,6 +5923,58 @@ test "reflected dispatch breaks past a braced exhaustion return" {
         \\    return @intCast(@tagName(v).len);
         \\}
         \\export fn start() u8 { return size(.a) + size(.long) + size(@fromBackingInt(37)); }
+    , "start", 42);
+}
+
+test "bit casts into packed factory fields use the full carrier and field offset" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Bits(comptime n: u16) type {
+        \\    return packed struct(Mask) { const Mask = @Int(.unsigned, n); mask: Mask };
+        \\}
+        \\const Row = struct { a: Bits(32), b: Bits(128), c: u32 };
+        \\fn read(x: u128, y: u32) u8 {
+        \\    var r: Row = undefined;
+        \\    r.c = 2;
+        \\    r.a = @bitCast(y);
+        \\    r.b = @bitCast(x);
+        \\    if (r.b.mask != 0x12345678abcdef000000000000000027) return 4;
+        \\    return @intCast(r.a.mask + r.c + @as(u8, @truncate(r.b.mask)));
+        \\}
+        \\export fn start() u8 { return read(0x12345678abcdef000000000000000027, 1); }
+    , "start", 42);
+}
+
+test "an inline type switch assigns a reflected field through a labeled break" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Span = struct { start: u32, len: u32 };
+        \\const Row = struct { a: u32, b: Span, c: u32 };
+        \\fn decode(comptime T: type, items: []const u32) T {
+        \\    var result: T = undefined;
+        \\    var i: u32 = 0;
+        \\    const info = @typeInfo(T).@"struct";
+        \\    inline for (info.field_names, info.field_types) |name, Field| {
+        \\        const item = items[i];
+        \\        i += 1;
+        \\        @field(result, name) = switch (Field) {
+        \\            u32, i32 => @bitCast(item),
+        \\            Span => blk: {
+        \\                defer i += 1;
+        \\                break :blk .{ .start = item, .len = items[i] };
+        \\            },
+        \\            else => @compileError("unexpected"),
+        \\        };
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const p = decode(Row, &.{ 17, 4, 10, 42 });
+        \\    if (p.a != 17 or p.b.start != 4 or p.b.len != 10) return 1;
+        \\    return @intCast(p.c);
+        \\}
     , "start", 42);
 }
 
@@ -13358,6 +13496,61 @@ test "qualified extern union literals follow imported member edits" {
     try tests.checkFiles(&session, &files, "start", 0x5678);
 }
 
+test "a call initializes an imported pointer beside a record slice in a union payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("target.zig");
+        \\const api = @import("table.zig");
+        \\fn run(a: []const api.Instr) u8 {
+        \\    return lib.read(.{ .body = .{ .table = api.table(), .values = a } });
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [1]api.Instr = undefined;
+        \\    return run(&a);
+        \\}
+        },
+        .{ .path = "table.zig", .bytes =
+        \\pub const Instr = struct { n: u32 };
+        \\pub const Table = struct { n: u8 };
+        \\var data: Table = undefined;
+        \\pub fn table() *const Table { data.n = 42; return &data; }
+        },
+        .{ .path = "target.zig", .bytes =
+        \\const api = @import("table.zig");
+        \\pub const Target = union(enum) { body: struct { table: *const api.Table, values: []const api.Instr }, skip };
+        \\pub inline fn read(t: Target) u8 { return switch (t) { .body => |b| b.table.n, .skip => 0 }; }
+        },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+}
+
+test "typed extern union constants follow imported initializer edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const prefix = "pub const Raw = extern union { bits: u128, word: u64, pub const initial: Raw = .{ .bits = ";
+    const suffix = " }; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Raw = @import("raw.zig").Raw;
+        \\fn fill(items: []Raw) void {
+        \\    items[0] = Raw.initial;
+        \\}
+        \\export fn start() u8 {
+        \\    var items: [1]Raw = undefined;
+        \\    fill(&items);
+        \\    if (items[0].bits >> 64 != 1) return 2;
+        \\    return @truncate(items[0].word);
+        \\}
+        },
+        .{ .path = "raw.zig", .bytes = prefix ++ "0x1000000000000002a" ++ suffix },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[1].bytes = prefix ++ "0" ++ suffix;
+    try tests.checkFiles(&session, &files, "start", 2);
+}
+
 test "extern union integer bits expose nullable record addresses at comptime" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -18059,6 +18252,24 @@ test "ordinary union arguments carry extended floats at runtime" {
     , "start", 42);
 }
 
+test "switch captures both words of extended floats in union storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = union(enum) { small: u8, big: f80, bigger: f128 };
+        \\fn read(k: *const Key) u8 {
+        \\    switch (k.*) {
+        \\        .small => |x| return x,
+        \\        .big => |x| return if (@as(u80, @bitCast(x)) == 0x3fff8000000000000001) 17 else 1,
+        \\        .bigger => |x| return if (@as(u128, @bitCast(x)) == 0x40000000000000000000000000000003) 25 else 2,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    return read(&.{ .big = 0x1.0000000000000002p0 }) + read(&.{ .bigger = 0x1.0000000000000000000000000003p1 });
+        \\}
+    , "start", 42);
+}
+
 test "imported union literals carry extended floats through mutable storage" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -19079,6 +19290,58 @@ test "reflected slice defaults distinguish a null optional from an empty record 
     , "start", 42);
 }
 
+test "switch arms mix constructor calls and literals in an extern union result slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = union(enum) { n: u32, bits: u128 };
+        \\const Output = extern union {
+        \\    n: u32, bits: u128,
+        \\    fn from(n: u32) Output { return .{ .n = n + 1 }; }
+        \\};
+        \\fn convert(v: Input) Output {
+        \\    return switch (v) {
+        \\        .n => |n| Output.from(n),
+        \\        .bits => |bits| .{ .bits = bits },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [2]Input = undefined;
+        \\    data[0] = .{ .n = 30 };
+        \\    data[1] = .{ .bits = 11 };
+        \\    return @intCast(convert(data[0]).n + convert(data[1]).n);
+        \\}
+    , "start", 42);
+}
+
+test "indexed writes through a receiver use the imported extern union array stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\const Stack = struct {
+        \\    data: [4]Item,
+        \\    len: u32,
+        \\    fn push(self: *Stack, v: Item) error{Full}!void {
+        \\        if (self.len == 4) return error.Full;
+        \\        self.data[self.len] = v;
+        \\        self.len += 1;
+        \\    }
+        \\    fn last(self: *const Stack) Item { return self.data[self.len - 1]; }
+        \\};
+        \\export fn start() u8 {
+        \\    var stack: Stack = undefined;
+        \\    stack.len = 1;
+        \\    stack.push(.{ .n = 42 }) catch return 1;
+        \\    if (stack.data[1].n != 42) return 2;
+        \\    return @intCast(stack.last().n);
+        \\}
+        },
+        .{ .path = "item.zig", .bytes = "pub const Item = extern union { n: u32, bits: u128 };" },
+    }, "start", 42);
+}
+
 test "a comptime inline loop guard evaluates calls with reflected field names" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -19799,6 +20062,62 @@ test "an imported union slice parameter accepts an explicit integer payload widt
     try tests.checkFiles(&s, &.{ root, item }, "start", 42);
 }
 
+test "a return switch initializes imported wide and optional union payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const item: Session.Source = .{ .path = "item.zig", .bytes =
+        \\pub const Item = union(enum) { bits: u128, other: ?u64 };
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\const Tag = union(enum) { wide, small };
+        \\fn make(t: Tag, n: u64) Item {
+        \\    return switch (t) {
+        \\        .wide => .{ .bits = (@as(u128, n) << 64) | 3 },
+        \\        .small => .{ .other = if (n == 0) null else n },
+        \\    };
+        \\}
+        \\fn fill(tags: []const Tag, out: []Item) void {
+        \\    for (tags, 0..) |t, i| out[i] = make(t, i * 10);
+        \\}
+        \\export fn start() u8 {
+        \\    var tags: [3]Tag = undefined;
+        \\    tags[0] = .small;
+        \\    tags[1] = .wide;
+        \\    tags[2] = .small;
+        \\    var out: [3]Item = undefined;
+        \\    fill(&tags, &out);
+        \\    if (out[0].other != null or out[1].bits != 0xa0000000000000003) return 1;
+        \\    return @intCast(out[2].other.? + 22);
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}
+
+test "a return switch writes a tagged union or null to the same result location" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = union(enum) { number, skip, ref: u32 };
+        \\const Value = union(enum) { num: u32, other: u64 };
+        \\fn make(k: Kind, bits: u64) ?Value {
+        \\    return switch (k) {
+        \\        .number => .{ .num = @truncate(bits) },
+        \\        .skip => null,
+        \\        .ref => null,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [2]Kind = undefined;
+        \\    data[0] = .number;
+        \\    data[1] = .skip;
+        \\    if (make(data[1], 8) != null) return 1;
+        \\    const value = make(data[0], 42) orelse return 2;
+        \\    return @intCast(value.num);
+        \\}
+    , "start", 42);
+}
+
 test "generic slice stride includes an optional recursive union pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -19839,6 +20158,51 @@ test "generic slice results retain imported extern union storage" {
     try tests.checkFiles(&s, &.{ root, item }, "start", 42);
 }
 
+test "an imported extern union array mixes a literal and a returned value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const raw: Session.Source = .{ .path = "raw.zig", .bytes =
+        \\pub const Raw = extern union { wide: u128, n: u64 };
+        \\pub fn make(n: u64) Raw { return .{ .n = n }; }
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("raw.zig");
+        \\fn read(s: []const lib.Raw) u8 { return @intCast(s[1].n + s[0].n); }
+        \\fn wrap(n: u64, len: usize) u8 {
+        \\    const values = [_]lib.Raw{ .{ .n = 8 }, lib.make(n) };
+        \\    return read(values[0..len]);
+        \\}
+        \\export fn start() u8 { return wrap(34, 2); }
+    };
+    try tests.checkFiles(&s, &.{ root, raw }, "start", 42);
+}
+
+test "fallible slice reads return imported extern unions without a discriminant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const raw: Session.Source = .{ .path = "raw.zig", .bytes =
+        \\pub const Value = extern union { wide: u128, bits64: u64, bytes: [16]u8 };
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Raw = @import("raw.zig").Value;
+        \\fn take(s: []const Raw, i: *usize) error{Past}!Raw {
+        \\    if (i.* >= s.len) return error.Past;
+        \\    const v = s[i.*];
+        \\    i.* += 1;
+        \\    return v;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [1]Raw = undefined;
+        \\    a[0] = .{ .bits64 = 35 };
+        \\    var i: usize = 0;
+        \\    const v = take(&a, &i) catch return 1;
+        \\    _ = take(&a, &i) catch return @intCast(v.bits64 + 7);
+        \\    return 2;
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, raw }, "start", 42);
+}
+
 test "factory pointers and inferred slices retain extern union elements" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -19870,6 +20234,34 @@ test "factory pointers and inferred slices retain extern union elements" {
         \\}
     };
     try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}
+
+test "extern union early returns join literals, calls and forwarded values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const raw: Session.Source = .{ .path = "raw.zig", .bytes =
+        \\pub const Raw = extern union {
+        \\    wide: u128, n: u64,
+        \\    pub fn make(n: u64) Raw { return .{ .n = n }; }
+        \\};
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Raw = @import("raw.zig").Raw;
+        \\const Kind = enum { a, b, c };
+        \\fn pick(v: Raw, from: Kind, to: Kind) Raw {
+        \\    if (from == to) return v;
+        \\    return switch (to) { .a => Raw{ .n = 5 }, .b => v, .c => Raw.make(3) };
+        \\}
+        \\fn run(a: []const Raw, from: Kind, to: Kind) u8 {
+        \\    return @intCast(pick(a[0], from, to).n);
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [1]Raw = undefined;
+        \\    a[0] = .{ .n = 17 };
+        \\    return run(&a, .a, .a) + run(&a, .b, .a) + run(&a, .a, .b) + run(&a, .a, .c);
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, raw }, "start", 42);
 }
 
 test "an imported extern union returns through constructors and switch arms" {

@@ -733,6 +733,7 @@ pub const Value = struct {
         pause,
         breakpoint,
         return_address,
+        frame_address,
         /// Read the current thread's self pointer without a TLS symbol relocation.
         thread_pointer,
         /// Address of a mutable va_list after this many named arguments.
@@ -1234,13 +1235,7 @@ pub const Function = struct {
             const predecessor = try f.parent(arm);
             const start_skip = predecessor + 1;
             switch (f.blocks[predecessor].exit) {
-                .jump => {
-                    // The live arm may contain merges and early returns.
-                    // Walk it back to the branch that owns the skipped else.
-                    if (depth == skipped.len or start_skip >= arm) return error.InvalidRef;
-                    skipped[depth] = @intCast(start_skip);
-                    depth += 1;
-                },
+                .jump => if (start_skip >= arm) return error.InvalidRef,
                 .branch => |guard| {
                     if (guard.yes != start_skip) return error.InvalidRef;
                     if (guard.yes == arm) {
@@ -1253,24 +1248,35 @@ pub const Function = struct {
                 },
                 else => return error.InvalidRef,
             }
-            // The skipped arm must terminate. Its forward edges stay inside
-            // the region, but an inline return can repeat an enclosing loop.
-            for (f.blocks[start_skip..arm]) |block| switch (block.exit) {
-                .trap, .ret => {},
-                // An inner loop (e.g. a copy before break) must fit entirely
-                // inside this arm. Its guard is checked like any other branch.
-                .enter => |e| {
-                    if (e.target >= arm or f.values[f.start(e.target)].kind.loop_param.back >= arm) return error.InvalidRef;
-                },
-                .repeat => |back| {
-                    const loop = f.values[f.start(back.target)].kind.loop_param;
-                    if (loop.entry >= start_skip and loop.back < arm) continue;
-                    // A failed try can leave the current loop before the join.
-                    if (loop.guard >= first or loop.back < last) return error.InvalidRef;
-                },
-                .branch => |b| if (b.yes >= arm or b.no >= arm) return error.InvalidRef,
-                .jump => |j| if (j.target >= arm) return error.InvalidRef,
-            };
+            // One break can skip several nested else arms. Each starts
+            // beyond the reach of all forward edges in the previous arm.
+            const base = depth;
+            var reach = predecessor;
+            for (f.blocks[start_skip..arm], start_skip..) |block, index| {
+                if (index > reach and f.blocks[predecessor].exit == .jump) {
+                    if (depth == skipped.len) return error.InvalidRef;
+                    skipped[depth] = @intCast(index);
+                    depth += 1;
+                }
+                switch (block.exit) {
+                    .trap, .ret => {},
+                    .enter => |e| {
+                        if (e.target >= arm) return error.InvalidRef;
+                        reach = @max(reach, f.values[f.start(e.target)].kind.loop_param.back);
+                    },
+                    .repeat => |back| {
+                        const loop = f.values[f.start(back.target)].kind.loop_param;
+                        if (loop.entry >= start_skip and loop.back < arm) continue;
+                        // A failed try can leave the current loop before the join.
+                        if (loop.guard >= first or loop.back < last) return error.InvalidRef;
+                    },
+                    .branch => |b| reach = @max(reach, b.yes, b.no),
+                    .jump => |j| reach = @max(reach, j.target),
+                }
+                if (reach >= arm) return error.InvalidRef;
+            }
+            // The backward walk encounters the innermost guard first.
+            std.mem.reverse(Ref, skipped[base..depth]);
             arm = predecessor;
         }
         if (arm != first or depth != 0) return error.InvalidRef;
@@ -1343,7 +1349,7 @@ pub const Function = struct {
                 },
                 .pause, .breakpoint => if (v.width != .byte) return error.WidthMismatch,
                 .xcr0 => if (v.width != .dword) return error.WidthMismatch,
-                .data, .tls_address, .return_address, .thread_pointer => if (v.width != .qword) return error.WidthMismatch,
+                .data, .tls_address, .return_address, .frame_address, .thread_pointer => if (v.width != .qword) return error.WidthMismatch,
                 .va_start => |prefix| {
                     if (index != 0 or prefix != parameters or floats.snapshots().count() != 0) return error.InvalidRef;
                     for (f.values[parameters..i]) |prior| if (prior.kind != .constant) return error.InvalidRef;
@@ -1933,7 +1939,7 @@ pub const Function = struct {
                     .merge, .loop_param => incoming[i - f.start(index)],
                     .pause => 0,
                     .breakpoint => return error.UnsupportedExecution,
-                    .syscall, .client_request, .cpuid, .xcr0, .register_stores, .return_address, .thread_pointer, .va_start, .va_copy, .va_arg, .va_arg_float => return error.UnsupportedExecution,
+                    .syscall, .client_request, .cpuid, .xcr0, .register_stores, .return_address, .frame_address, .thread_pointer, .va_start, .va_copy, .va_arg, .va_arg_float => return error.UnsupportedExecution,
                     .comptime_branch => |nested| blk: {
                         if (budget.branches) |counter| {
                             if (nested >= counter.left) return error.BranchQuotaExceeded;
@@ -3789,6 +3795,22 @@ test "nested sole jumps must match their own terminating else arms" {
     try testing.expectError(error.InvalidRef, f.validatePath(1, 6));
     blocks[1].exit.branch.no = 5;
     try testing.expectError(error.InvalidRef, f.validatePath(0, 6));
+}
+
+test "one sole jump can skip two terminating else arms" {
+    var blocks = [_]Block{
+        branches(1, 0, .eq, 0, 1, 4),
+        branches(1, 0, .eq, 0, 2, 3),
+        .{ .end = 1, .exit = .{ .jump = .{ .target = 5, .value = 0, .len = 0 } } },
+        returns(1, 0),
+        returns(1, 0),
+        returns(1, 0),
+    };
+    const f: Function = .{ .values = &.{.{ .width = .byte, .kind = .{ .constant = 0 } }}, .arguments = &.{}, .blocks = &blocks, .result = .byte };
+    try f.validatePath(0, 5);
+    try testing.expectError(error.InvalidRef, f.validatePath(1, 5));
+    blocks[0].exit.branch.no = 3;
+    try testing.expectError(error.InvalidRef, f.validatePath(0, 5));
 }
 
 test "nested merges carry only the chosen value and skip calls and traps" {

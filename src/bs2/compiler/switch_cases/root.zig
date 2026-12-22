@@ -279,12 +279,18 @@ pub const Selection = struct {
     }
 
     pub fn valueArm(sel: Selection, zir: Zir, target: Inst.Index, loop: ?Loop, mode: Mode) !Arm {
-        // A direct break or continue contributes no peer. Keep the transfer
-        // so Sema can branch before reading any other variant's payload.
-        if (loop) |targets| if (directExit(zir, sel.body, .@"break")) |exit| {
-            const br = zir.instructions.items(.data)[@backingInt(exit)].@"break";
-            if (targets.accepts(zir.extraData(Inst.Break, br.payload_index).data.block_inst, br.operand))
-                return .init(sel.body, exit.toRef(), sel.index);
+        // Loop transfers contribute no peer. Lower any preceding statements
+        // on the selected edge before transferring control.
+        if (loop) |targets| if (sel.body.len != 0) {
+            const exit = sel.body[sel.body.len - 1];
+            if (zir.instructions.items(.tag)[@backingInt(exit)] == .@"break") {
+                const br = zir.instructions.items(.data)[@backingInt(exit)].@"break";
+                if (targets.accepts(zir.extraData(Inst.Break, br.payload_index).data.block_inst, br.operand)) {
+                    var arm: Arm = .init(sel.body, exit.toRef(), sel.index);
+                    arm.terminal_statements = directExit(zir, sel.body, .@"break") == null;
+                    return arm;
+                }
+            }
         };
         const reader: Reader = .{ .zir = zir, .target = target, .offset = 0, .mode = mode };
         return reader.arm(sel.body, sel.index, false);
@@ -1332,6 +1338,7 @@ const Reader = struct {
                     ref = user.toRef();
                 },
                 .array_type,
+                .coerce_ptr_elem_ty,
                 .error_union_type,
                 .cmp_eq,
                 .cmp_neq,
@@ -1470,7 +1477,7 @@ const Reader = struct {
                 for (nested) |child| {
                     const tag = r.zir.instructions.items(.tag)[@backingInt(child)];
                     const terminal = value == .void_value and tag == .switch_block;
-                    if (tag == .store_node or tag == .dbg_var_val or tag == .@"try" or tag == .ensure_result_used or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
+                    if (tag == .store_node or tag == .dbg_var_val or tag == .dbg_var_ptr or tag == .@"try" or tag == .ensure_result_used or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
                 }
             }
             // A discarded call still runs before the break on this edge.
@@ -1478,8 +1485,10 @@ const Reader = struct {
             body = nested;
         }
         if (!forwarding) if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
-        if (r.mode == .expression or r.mode == .inferred) {
-            if (directExit(r.zir, body, .ret_node) orelse directExit(r.zir, body, .ret_err_value)) |ret| {
+        if ((r.mode == .expression or r.mode == .inferred) and body.len != 0) {
+            const ret = body[body.len - 1];
+            const tag = r.zir.instructions.items(.tag)[@backingInt(ret)];
+            if (tag == .ret_node or tag == .ret_load or tag == .ret_err_value) {
                 var arm_value: Arm = .init(body, ret.toRef(), index);
                 arm_value.terminal_statements = true;
                 return arm_value;
@@ -1669,7 +1678,7 @@ const Reader = struct {
                 }
                 if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression;
             },
-            .dbg_stmt, .str, .array_cat, .int, .int_big, .float, .float128, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .float_cast, .float_from_int, .truncate, .bitcast, .error_set_decl, .error_value => {},
+            .dbg_stmt, .str, .array_cat, .int, .int_big, .float, .float128, .int_type, .decl_val, .decl_ref, .import, .load, .as_node, .as_shift_operand, .int_cast, .float_cast, .float_from_int, .truncate, .bitcast, .error_set_decl, .error_value => {},
             .typeof_log2_int_type, .field_ptr, .field_ptr_load, .field_ptr_named_load, .ref, .int_from_bool, .int_from_ptr, .enum_literal, .decl_literal, .decl_literal_no_coerce, .backing_int, .int_from_enum => {},
             .from_backing_int_arg_ty, .from_backing_int => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_node, .elem_ptr_load => {},
@@ -1744,6 +1753,9 @@ const Reader = struct {
                         },
                         .as_node => {
                             if (r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data.operand == ref) ref = user.toRef();
+                        },
+                        .union_init => {
+                            if (r.zir.extraData(Inst.UnionInit, inst.data.pl_node.payload_index).data.init == ref) ref = user.toRef();
                         },
                         .struct_init => {
                             const init = r.zir.extraData(Inst.StructInit, inst.data.pl_node.payload_index);
@@ -1915,12 +1927,12 @@ const Reader = struct {
                 .closure_get => if (kind != .enumeration or inst.toRef() != ref) return error.UnsupportedExpression,
                 else => return error.UnsupportedExpression,
             },
-            .block => if (kind != .integer or inst.toRef() != ref) return error.UnsupportedExpression,
+            .block, .optional_payload_safe => if (kind != .integer or inst.toRef() != ref) return error.UnsupportedExpression,
             .call, .field_call => {
                 if (inst.toRef() == ref) continue;
-                // A computed namespace such as std.meta.Tag(U).member. The
-                // field lookup must consume the call, including its arguments.
+                // The unwrap or field lookup must consume the call and its arguments.
                 const load = r.zir.instructions.get(@backingInt(ref.toIndex() orelse return error.UnsupportedExpression));
+                if (load.tag == .optional_payload_safe and load.data.un_node.operand == inst.toRef()) continue;
                 if (load.tag != .field_ptr_load) return error.UnsupportedExpression;
                 const lhs = r.zir.extraData(Inst.Field, load.data.pl_node.payload_index).data.lhs;
                 const addr = r.zir.instructions.get(@backingInt(lhs.toIndex() orelse return error.UnsupportedExpression));
@@ -2532,7 +2544,23 @@ test "a call before a labeled break stays inside the selected expression" {
     try testing.expectEqual(2, (try f.expectOp(value, .int)).int);
 }
 
-test "reject captures, inline, computed labels, missing else and work before an explicit return" {
+test "a terminal expression arm retains calls before either kind of return" {
+    inline for (.{ "error.Bad", "2" }, .{ Inst.Tag.ret_err_value, Inst.Tag.ret_node }) |value, tag| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const f = try Fixture.init(arena.allocator(), "fn sink() void {} fn select(x: u8) error{Bad}!u8 { return switch (x) { 0 => x, else => { sink(); return " ++ value ++ "; } }; }");
+        const sw = try decode(arena.allocator(), f.zir, f.index, 63);
+        const arm = sw.fallback;
+        try testing.expect(arm.terminal_statements);
+        try testing.expectEqual(arm.result, arm.body[arm.body.len - 1].toRef());
+        _ = try f.expectOp(arm.result, tag);
+        for (arm.body[0 .. arm.body.len - 1]) |step| {
+            if (f.zir.instructions.items(.tag)[@backingInt(step)] == .call) break;
+        } else return error.MissingCall;
+    }
+}
+
+test "reject captures, inline, computed labels and missing else" {
     inline for (.{
         "0 => |n| n, else => x",
         "0 => x, else => |n| n",
@@ -2540,12 +2568,10 @@ test "reject captures, inline, computed labels, missing else and work before an 
         "0 => x, inline else => 2",
         "1 + 2 => x, else => 2",
         "0 => x",
-        "0 => x, else => { sink(); return error.Bad; }",
-        "0 => x, else => { sink(); return 2; }",
     }) |prongs| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        const f = try Fixture.init(arena.allocator(), "fn sink() void {} fn select(x: u8) u8 { return switch (x) { " ++ prongs ++ " }; }");
+        const f = try Fixture.init(arena.allocator(), "fn select(x: u8) u8 { return switch (x) { " ++ prongs ++ " }; }");
         try testing.expectError(error.UnsupportedExpression, decode(arena.allocator(), f.zir, f.index, 63));
     }
 }

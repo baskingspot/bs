@@ -9,6 +9,96 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional fallible slices select the matching status and descriptor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Short};
+        \\fn take(a: []const u8, n: usize) E![]const u8 {
+        \\    if (a.len < n) return error.Short;
+        \\    return a[0..n];
+        \\}
+        \\fn choose(a: []const u8, flag: bool) []const u8 {
+        \\    return (if (flag) take(a, 2) else take(a, 3)) catch "!";
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose("abc", true).len != 2 or choose("abc", false).len != 3) return 1;
+        \\    if (choose("ab", false)[0] != '!') return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a dynamic error identity survives the join of conditional scalar calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fail(x: u8) anyerror!void { if (x == 0) return error.Left; }
+        \\inline fn left(cb: *const fn (u8) anyerror!void, x: u8) anyerror!u8 {
+        \\    try cb(x);
+        \\    return x;
+        \\}
+        \\inline fn right(x: u8) anyerror!u8 {
+        \\    if (x == 0) return error.Right;
+        \\    return x + 1;
+        \\}
+        \\fn check(flag: bool, x: u8) u8 {
+        \\    const code = (if (flag) left(fail, x) else right(x)) catch |err| return if (err == error.Left) 3 else 4;
+        \\    return code;
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(true, 0) != 3 or check(false, 0) != 4) return 1;
+        \\    return check(true, 19) + check(false, 22);
+        \\}
+    , "start", 42);
+}
+
+test "catch after conditional scalar calls keeps both error identities and payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn left(x: u8) !u8 {
+        \\    if (x == 0) return error.Left;
+        \\    return x;
+        \\}
+        \\fn right(x: u8) !u8 {
+        \\    if (x == 0) return error.Right;
+        \\    return x + 1;
+        \\}
+        \\fn check(flag: bool, x: u8) u8 {
+        \\    const code = (if (flag) left(x) else right(x)) catch |err| return if (err == error.Left) 3 else 4;
+        \\    return code;
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(true, 0) != 3 or check(false, 0) != 4) return 1;
+        \\    return check(true, 19) + check(false, 22);
+        \\}
+    , "start", 42);
+}
+
+test "a saved open void result can rethrow after a side effect" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(fail: bool) anyerror!void {
+        \\    if (fail) return error.Bad;
+        \\}
+        \\inline fn enter(fail: bool, out: *u8) anyerror!void {
+        \\    const result = run(fail);
+        \\    result catch |err| {
+        \\        out.* += 40;
+        \\        return err;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 2;
+        \\    enter(false, &n) catch return 1;
+        \\    enter(true, &n) catch return n;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
 test "a typed catch recovery keeps the result record's nominal identity" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -944,6 +1034,41 @@ test "direct and widened callback entries share local static storage" {
         \\    return apply(read, 10) + apply(read, 0);
         \\}
     , "start", 42);
+}
+
+test "saved void failures retain identity across direct and indirect frames and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const calls =
+        \\const Callback = *const fn (u8) anyerror!void;
+        \\inline fn enter(cb: Callback, n: u8) anyerror!void {
+        \\    const result = cb(n);
+        \\    result catch |err| return err;
+        \\}
+        \\fn invoke(cb: Callback, n: u8) u8 {
+        \\    enter(cb, n) catch |err| {
+        \\        if (err == error.Alpha) return 3;
+        \\        if (err == error.Zebra) return 1;
+        \\        return 0;
+        \\    };
+        \\    return 2;
+        \\}
+        \\fn direct(n: u8) u8 {
+        \\    const saved = run(n);
+        \\    saved catch |err| return if (err == error.Zebra) 10 else 30;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    run(0) catch return 99;
+        \\    return direct(1) + invoke(run, 2) + invoke(relay, 1) + invoke(run, 0);
+        \\}
+    ;
+    inline for (.{ "anyerror", "" }) |set| {
+        const head = "noinline fn relay(n: u8) " ++ set ++ "!void { try run(n); }\n" ++
+            "noinline fn run(n: u8) " ++ set ++ "!void { ";
+        try tests.checkSource(&s, head ++ "if (n == 1) return error.Zebra; if (n == 2) return error.Alpha; }\n" ++ calls, "start", 16);
+        try tests.checkSource(&s, head ++ "if (n == 1) return error.Alpha; if (n == 2) return error.Zebra; }\n" ++ calls, "start", 36);
+    }
 }
 
 test "one address serves several callback error sets alongside the direct call" {
@@ -3177,6 +3302,47 @@ test "generic fallible comptime numbers preserve the payload and error" {
         \\    return 0;
         \\}
     , "start", 0);
+}
+
+test "nested cleanups publish local writes in exit order on success, error and labeled break" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn step(mode: u8) error{Stop}!u8 {
+        \\    if (mode == 1) return error.Stop;
+        \\    return 4;
+        \\}
+        \\fn run(mode: u8, out: *u32) !void {
+        \\    var n: u32 = 0;
+        \\    defer out.* = n;
+        \\    errdefer n = n * 10 + 9;
+        \\    outer: while (true) {
+        \\        defer n = n * 10 + 6;
+        \\        errdefer n = n * 10 + 5;
+        \\        const x = blk: {
+        \\            defer n = n * 10 + 3;
+        \\            errdefer { n = n * 10 + 2; }
+        \\            defer n = n * 10 + 1;
+        \\            if (mode == 2) break :outer;
+        \\            const v = try step(mode);
+        \\            break :blk v;
+        \\        };
+        \\        n = n * 10 + x;
+        \\        break;
+        \\    }
+        \\    n = n * 10 + 7;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 0;
+        \\    run(0, &n) catch return 1;
+        \\    if (n != 13467) return 2;
+        \\    if (run(1, &n)) |_| return 3 else |_| {}
+        \\    if (n != 123569) return 4;
+        \\    run(2, &n) catch return 5;
+        \\    if (n != 1367) return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
 }
 
 test "loop return runs errdefer only on the failing iteration" {
@@ -7103,6 +7269,23 @@ test "discarded nested catch only runs the next call on failure" {
     , "start", 123);
 }
 
+test "bare and implicit returns put present void inside a successful error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn get(n: u8) error{Bad}!?void {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return null;
+        \\    if (n == 2) return;
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const value = get(n) catch return 2;
+        \\    return if (value == null) 4 else 18;
+        \\}
+        \\export fn start() u8 { return read(0) + read(1) + read(2) + read(3); }
+    , "start", 42);
+}
+
 test "optional void error union field distinguishes absence, success and failure" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -7837,6 +8020,29 @@ test "a recursive pointer catch can translate one error and rethrow another" {
         \\    return read(&p, 6) + read(&p, 7) + 10 * read(&p, 8);
         \\}
     , "start", 43);
+}
+
+test "recursive anyerror record frames carry the payload or the error identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: usize };
+        \\fn walk(n: u8) anyerror!R {
+        \\    if (n == 0) return .{ .x = 40 };
+        \\    if (n == 1) return error.Bad;
+        \\    if (n == 3) return error.Worse;
+        \\    const r = try walk(n - 2);
+        \\    return .{ .x = r.x + 1 };
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    const r = walk(n) catch |e| return if (e == error.Bad) 2 else if (e == error.Worse) 3 else 10;
+        \\    return @intCast(r.x);
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(1) != 2 or run(7) != 3) return 1;
+        \\    return run(4);
+        \\}
+    , "start", 42);
 }
 
 test "mutually recursive anyerror pointer frames keep both failures distinct" {
@@ -17805,4 +18011,160 @@ test "noinline fallible calls pass tagged unions alongside scalar and pointer ar
         \\    return 2;
         \\}
     , "start", 42);
+}
+
+test "a qualified error set parameter accepts a catch from an imported merge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn code(err: lib.Error) u8 {
+        \\    return switch (err) { error.A => 0, error.B => 42, else => 1 };
+        \\}
+        \\export fn start() u8 {
+        \\    lib.fail() catch |err| return code(err);
+        \\    return 0;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const more = @import("more.zig");
+        \\pub const Error = error{A} || more.Error;
+        \\pub fn fail() Error!void { return error.B; }
+        },
+        .{ .path = "more.zig", .bytes = "pub const Error = error{B,C};" },
+    }, "start", 42);
+}
+
+test "a returned switch maps bare errors into the destination set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn map(err: error{A,B,C}) error{A,D} {
+        \\    return switch (err) {
+        \\        error.A => error.A,
+        \\        error.B => error.D,
+        \\        else => @panic("unexpected"),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (map(error.A) != error.A) return 1;
+        \\    return if (map(error.B) == error.D) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
+test "pointer captures of fallible calls borrow distinct results and evaluate once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\noinline fn get(n: u8, count: *u8) error{Bad,Other}!Item {
+        \\    count.* += 1;
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return error.Other;
+        \\    return .{ .n = n };
+        \\}
+        \\noinline fn read(it: *const Item) u8 { return it.n; }
+        \\fn run(n: u8, count: *u8) u8 {
+        \\    if (get(n, count)) |*ptr| {
+        \\        if (get(13, count)) |*second| return read(ptr) + read(second) else |_| return 0;
+        \\    } else |err| return if (err == error.Bad) 2 else 3;
+        \\}
+        \\export fn start() u8 {
+        \\    var count: u8 = 0;
+        \\    const result = run(20, &count) + run(0, &count) + run(1, &count);
+        \\    return result + count;
+        \\}
+    , "start", 42);
+}
+
+test "runtime switch arms join optional records after propagating errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = enum { bad, found, missing, other };
+        \\const Row = struct { n: u8, name: []const u8 };
+        \\const E = error{Bad};
+        \\noinline fn get(n: u8) E!?Row {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return null;
+        \\    return .{ .n = n, .name = "ok" };
+        \\}
+        \\noinline fn choose(key: Key) E!?Row {
+        \\    const response = switch (key) {
+        \\        .bad => try get(0),
+        \\        .found => try get(37),
+        \\        .missing => try get(1),
+        \\        else => null,
+        \\    };
+        \\    return response;
+        \\}
+        \\fn run(key: Key) u8 {
+        \\    const row = (choose(key) catch return 1) orelse return 2;
+        \\    return row.n;
+        \\}
+        \\export fn start() u8 { return run(.bad) + run(.missing) + run(.other) + run(.found); }
+    , "start", 42);
+}
+
+test "a fallible optional tuple distinguishes a missing record field from a missing tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Ty = struct { x: u64 };
+        \\const E = error{Bad};
+        \\fn get(n: u8) E!?struct { Item, ?Ty } {
+        \\    if (n == 1) return null;
+        \\    return try inner(n);
+        \\}
+        \\fn inner(n: u8) E!?struct { Item, ?Ty } {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 2) return .{ .{ .n = n }, null };
+        \\    return .{ .{ .n = n }, .{ .x = 3 } };
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const pair = (get(n) catch return 1) orelse return 2;
+        \\    const ty = pair[1] orelse return pair[0].n;
+        \\    return @intCast(pair[0].n + ty.x);
+        \\}
+        \\fn sum(n: u8) E!u8 {
+        \\    var i: u8 = 1;
+        \\    var total: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        const item, const opt = try get(i) orelse continue;
+        \\        total += item.n;
+        \\        const ty = opt orelse continue;
+        \\        total += @intCast(ty.x);
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((sum(4) catch return 1) != 8) return 2;
+        \\    return read(0) + read(1) + read(2) + read(34);
+        \\}
+    , "start", 42);
+}
+
+test "a fallible union result resolves an imported integer alias as its payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\const Context = union(enum) { keyword: types.Index, other };
+        \\fn get(n: u32) error{Bad}!Context {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return .other;
+        \\    return .{ .keyword = n };
+        \\}
+        \\fn run(n: u32) u8 {
+        \\    const x = get(n) catch return 1;
+        \\    return switch (x) { .keyword => |v| @intCast(v >> 16), .other => 2 };
+        \\}
+        \\export fn start() u8 { return run(0) + run(1) + run(39 << 16); }
+        },
+        .{ .path = "types.zig", .bytes = "pub const Index = u32;" },
+    }, "start", 42);
 }

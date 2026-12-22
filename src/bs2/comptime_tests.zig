@@ -11,6 +11,201 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime optional record lookup reads a frozen constructor table" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u32 };
+        \\const Table = struct {
+        \\    rows: []const Row,
+        \\    fn init(rows: []const Row) Table { return .{ .rows = rows }; }
+        \\    fn get(t: Table, i: usize) ?Row {
+        \\        if (i >= t.rows.len) return null;
+        \\        return t.rows[i];
+        \\    }
+        \\    fn number(t: Table, i: usize) ?usize {
+        \\        if (i >= t.rows.len) return null;
+        \\        return t.rows[i].n;
+        \\    }
+        \\};
+        \\const a: Table = .init(&.{ .{ .n = 21 }, .{ .n = 42 } });
+        \\fn select(i: usize) u32 {
+        \\    switch (i) { a.number(1).? => return 42, else => return 0 }
+        \\}
+        \\export fn start() u32 {
+        \\    const row = comptime a.get(1).?;
+        \\    if ((comptime a.number(0).?) != 21) return 1;
+        \\    return select(row.n);
+        \\}
+    , "start", 42);
+}
+
+test "a switch label expands an inline lookup on a frozen value receiver" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { label: []const u8 };
+        \\const Item = struct {
+        \\    rows: []const Row,
+        \\    inline fn index(self: Item, name: []const u8) usize {
+        \\        inline for (self.rows, 0..) |row, i| {
+        \\            if (row.label.ptr == name.ptr) return i;
+        \\        }
+        \\        @compileError("missing");
+        \\    }
+        \\    fn init(rows: []const Row) Item { return .{ .rows = rows }; }
+        \\};
+        \\const item: Item = .init(&.{ .{ .label = "a" }, .{ .label = "b" } });
+        \\fn read(i: usize) u8 {
+        \\    switch (i) { item.index("b") => return 42, else => return 0 }
+        \\}
+        \\export fn start() u8 { return read(1); }
+    , "start", 42);
+}
+
+test "a frozen table skips undefined rows and preserves optional strings" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        rows: [3]T,
+        \\        pub fn get(self: @This(), i: usize) T { return self.rows[i]; }
+        \\    };
+        \\}
+        \\const Item = struct { name: ?[]const u8 };
+        \\const all = blk: {
+        \\    var table: Table(Item) = undefined;
+        \\    table.rows[1] = .{ .name = null };
+        \\    table.rows[2] = .{ .name = "xy" };
+        \\    break :blk table;
+        \\};
+        \\export fn start() u8 {
+        \\    if (all.get(1).name != null) return 1;
+        \\    return all.get(2).name.?[1];
+        \\}
+    , "start", 121);
+}
+
+test "a fallible slice return owns a literal record with optional text" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { label: []const u8, desc: []const u8, value: ?[]const u8 = null, kind: enum { a, b } = .a };
+        \\fn get(empty: bool) error{NoSpace}![]const Item {
+        \\    return if (empty) &.{} else &.{.{ .label = "a", .desc = "bc", .value = "xyz", .kind = .a }};
+        \\}
+        \\export fn start() u8 {
+        \\    const items = get(false) catch unreachable;
+        \\    return items[0].value.?[1];
+        \\}
+    , "start", 121);
+}
+
+test "a frozen receiver keeps enum slices from imported rows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig");
+        \\const Table = struct {
+        \\    rows: [2]Item,
+        \\    pub fn init() Table { return .{ .rows = .{ .{ .desc = "ab", .content = .other }, @import("val.zig").val } }; }
+        \\    pub fn get(self: Table) Item { return self.rows[1]; }
+        \\};
+        \\const all: Table = .init();
+        \\export fn start() u8 { return @intFromEnum(all.get().content.simple.items[0]); }
+        },
+        .{ .path = "item.zig", .bytes =
+        \\content: union(enum) { simple: Simple, other },
+        \\desc: []const u8,
+        \\const K = enum { a, b };
+        \\const Simple = struct { items: []const K = &.{} };
+        },
+        .{ .path = "val.zig", .bytes =
+        \\const Item = @import("item.zig");
+        \\pub const val: Item = .{ .desc = "ok", .content = .{ .simple = .{ .items = &.{ .b, .a } } } };
+        },
+    }, "start", 1);
+}
+
+test "a frozen receiver keeps strings in its array of records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { desc: []const u8 };
+        \\const Table = struct {
+        \\    rows: [2]Item,
+        \\    pub fn init() Table { return .{ .rows = .{ .{ .desc = "ab" }, .{ .desc = "bz" } } }; }
+        \\    pub fn get(self: Table) Item { return self.rows[1]; }
+        \\};
+        \\const all: Table = .init();
+        \\export fn start() u8 { return all.get().desc[1]; }
+    , "start", 122);
+}
+
+test "a constant initializer copies record and union fields from a typed sibling" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Model = struct { n: u32, text: []const u8 };
+        \\const Content = union(enum) { simple: Model, other };
+        \\const Element = struct { model: Model, content: Content, desc: []const u8 };
+        \\const del: Element = .{ .model = .{ .n = 42, .text = "abc" }, .content = .other, .desc = "delete" };
+        \\const ins: Element = .{ .model = del.model, .content = del.content, .desc = "insert" };
+        \\export fn start() u32 {
+        \\    const e = ins;
+        \\    if (e.content != .other) return 1;
+        \\    if (e.model.text[1] != 'b') return 2;
+        \\    return e.model.n;
+        \\}
+    , "start", 42);
+}
+
+test "a constant union payload owns an anonymous enum slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b, c };
+        \\const Simple = struct { extra: []const Tag = &.{} };
+        \\const Content = union(enum) { simple: Simple, other };
+        \\const Element = struct { content: Content };
+        \\const canvas: Element = .{ .content = .{ .simple = .{ .extra = &.{ .a, .c, .b } } } };
+        \\export fn start() u8 {
+        \\    const e = canvas;
+        \\    if (e.content.simple.extra[1] != .c) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "comptime projects a tagged field from an unwrapped method result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    text: []const u8,
+        \\    inline fn count(self: *const Item) usize { return comptime self.text.len; }
+        \\};
+        \\const Rule = union(enum) { list: Item, other: void };
+        \\const Attr = struct { rule: Rule };
+        \\const Table = struct {
+        \\    len: u32,
+        \\    fn get(t: Table, name: []const u8) ?Attr {
+        \\        if (name.len != t.len) return null;
+        \\        return .{.rule=.{.list=.{.text="a*z"}}};
+        \\    }
+        \\};
+        \\const attrs = Table{.len=4};
+        \\export fn start() u8 {
+        \\    const rule = comptime attrs.get("kind").?.rule;
+        \\    if (rule.list.count() != 3) return 1;
+        \\    const model = comptime attrs.get("kind").?;
+        \\    return model.rule.list.text[1];
+        \\}
+    , "start", 42);
+}
+
 test "a block supplies a slice-bearing union payload in a constructor argument" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -57,16 +252,21 @@ test "a factory array relocates named records from reified pointer fields" {
         \\    _ = default;
         \\    return @Struct(.auto, null, @typeInfo(K).@"enum".field_names, &@splat(V), &@splat(.{}));
         \\}
-        \\const Row = struct { cb: *const fn(u8) u8 };
+        \\const Row = struct { label: []const u8, cb: *const fn(u8) u8 };
         \\fn plus(n: u8) u8 { return n + 1; }
         \\fn twice(n: u8) u8 { return n * 2; }
         \\const Item = struct {
         \\    rows: []const Row,
-        \\    fn count(self: Item) usize { return self.rows.len; }
+        \\    inline fn index(self: Item, name: []const u8) usize {
+        \\        inline for (self.rows, 0..) |row, i| {
+        \\            if (row.label.ptr == name.ptr) return i;
+        \\        }
+        \\        @compileError("missing");
+        \\    }
         \\    fn init(rows: []const Row) Item { return .{ .rows = rows }; }
         \\};
-        \\const a: Item = .init(&.{.{ .cb = plus }});
-        \\const b: *const Item = &.{ .rows = &.{.{ .cb = twice }} };
+        \\const a: Item = .init(&.{ .{ .label = "a", .cb = twice }, .{ .label = "b", .cb = plus } });
+        \\const b: *const Item = &.{ .rows = &.{.{ .label = "b", .cb = twice }} };
         \\fn Table(comptime K: type, comptime T: type) type {
         \\    return struct {
         \\        const Self = @This();
@@ -85,10 +285,139 @@ test "a factory array relocates named records from reified pointer fields" {
         \\const all: Table(Kind, *const Item) = .init(.{ .x = &a, .y = b });
         \\export fn start() u8 {
         \\    const item = comptime all.get(0);
-        \\    const n = comptime item.count();
-        \\    return item.rows[0].cb(@intCast(n + 38)) + all.get(1).rows[0].cb(1);
+        \\    const n = comptime item.index("b");
+        \\    return item.rows[n].cb(39) + all.get(1).rows[0].cb(1);
         \\}
     , "start", 42);
+}
+
+test "a factory's nested many pointer and empty array share a callback element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        entries: *const Entries = &empty,
+        \\        const Entries = struct { values: [*]const T, len: u32 };
+        \\        const values = [0]T{};
+        \\        const empty = Entries{ .values = &values, .len = 0 };
+        \\    };
+        \\}
+        \\fn F(comptime T: type) type { return *const fn(u8) error{Bad}!T; }
+        \\inline fn fill(comptime T: type) Table(F(T)) { comptime { return Table(F(T)){}; } }
+        \\export fn start() u8 { const m = fill(u8); return if (m.entries.len == 0) 42 else 1; }
+    , "start", 42);
+}
+
+test "nested comptime tuple captures rebind each callback to the inner graph" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { v: u8, w: u8 };
+        \\fn F(comptime T: type) type { return *const fn(u8) error{Bad}!T; }
+        \\inline fn check(comptime rows: anytype) u8 {
+        \\    comptime { return (rows[1][1](42) catch unreachable).w; }
+        \\}
+        \\inline fn fill(comptime T: type) u8 {
+        \\    comptime {
+        \\        const fields = @typeInfo(T).@"union".field_names;
+        \\        var rows: [2]struct { []const u8, F(T) } = undefined;
+        \\        for (fields, 0..) |name, i| {
+        \\            const f = struct { fn parse(x: u8) !T { return @unionInit(T, name, x); } }.parse;
+        \\            rows[i] = .{ name, f };
+        \\        }
+        \\        return check(rows);
+        \\    }
+        \\}
+        \\export fn start() u8 { return fill(U); }
+    , "start", 42);
+}
+
+test "a swapped callback array escapes comptime with function relocations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn swap(comptime T: type, a: *T, b: *T) void {
+        \\    const tmp = a.*;
+        \\    a.* = b.*;
+        \\    b.* = tmp;
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        entries: [*]const T,
+        \\        const Self = @This();
+        \\        inline fn make() Self {
+        \\            comptime {
+        \\                var items: [2]T = undefined;
+        \\                items[0] = other;
+        \\                items[1] = read;
+        \\                swap(T, &items[0], &items[1]);
+        \\                const copy = items;
+        \\                return .{ .entries = &copy };
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\fn F(comptime T: type) type { return *const fn(u8) error{Bad}!T; }
+        \\fn read(x: u8) error{Bad}!u8 { return x; }
+        \\fn other(_: u8) error{Bad}!u8 { return error.Bad; }
+        \\inline fn fill(comptime T: type) Table(F(T)) { comptime { return .make(); } }
+        \\export fn start() u8 { const m = fill(u8); const f = m.entries[0]; return f(42) catch 1; }
+    , "start", 42);
+}
+
+test "a returned callback table retains its union capture across evaluations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { value: u8 };
+        \\fn F(comptime T: type) type { return *const fn(u8) error{Bad}!T; }
+        \\fn Table(comptime V: type) type {
+        \\    return struct {
+        \\        entries: [*]const V,
+        \\        const Self = @This();
+        \\        inline fn make(comptime T: type) Self {
+        \\            comptime {
+        \\                var items: [1]V = undefined;
+        \\                items[0] = struct { fn read(x: u8) !T { return .{ .value = x }; } }.read;
+        \\                const copy = items;
+        \\                return .{ .entries = &copy };
+        \\            }
+        \\        }
+        \\        fn get(self: Self, i: usize) ?V { if (i != 0) return null; return self.entries[i]; }
+        \\    };
+        \\}
+        \\inline fn fill(comptime T: type) Table(F(T)) { comptime { return .make(T); } }
+        \\export fn start() u8 {
+        \\    const m = fill(U);
+        \\    if (m.get(1) != null) return 3;
+        \\    const f = fill(U).get(0) orelse return 2;
+        \\    return (f(42) catch return 1).value;
+        \\}
+    , "start", 42);
+}
+
+test "a comptime result type query does not charge the caller's runtime prefix" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn build(comptime Sig: type) struct { n: u8 } {
+        \\    var n: u8 = 0;
+        \\    inline for (@typeInfo(Sig).@"fn".param_types) |_| n += 1;
+        \\    return .{ .n = n };
+        \\}
+        \\fn check(x: u8) u8 {
+        \\    @setEvalBranchQuota(100000);
+        \\    var y = x;
+        \\    inline for (0..900) |_| {
+        \\        inline for (0..45) |_| y +%= 1;
+        \\    }
+        \\    const s = comptime build(fn (u8, u8) void);
+        \\    if (s.n != 2) @compileError("wrong parameter count");
+        \\    return y +% s.n;
+        \\}
+        \\export fn start() u8 { return check(244); }
+    , "start");
 }
 
 test "an inline receiver finds a pooled literal in frozen rows" {
@@ -216,6 +545,53 @@ test "a named union arm keeps both its rows and a nested constructor's sealed ar
         \\fn pick(v: Item) u32 { return v.rule.list.map.vals[1] + v.rule.list.rows[0].n; }
         \\export fn start() u32 { return pick(box.items[0]) + box.items[0].rule.list.callback(); }
     , "start", 45);
+}
+
+test "a nested comptime block captures a pointer to a typed tuple array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn read(comptime rows: anytype) u32 {
+        \\    comptime {
+        \\        if (rows.len != 2) return 0;
+        \\        return rows[0][0][1] + rows[1][1];
+        \\    }
+        \\}
+        \\const result: u32 = read(&[_]struct { []const u8, u32 }{ .{ "a!", 1 }, .{ "bar", 9 } });
+        \\export fn start() u32 { return result; }
+    , "start", 42);
+}
+
+test "sealed values retain nested rows and both optional string states" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Arg = struct { name: []const u8, doc: ?[]const u8 };
+        \\const Info = struct { args: []const Arg };
+        \\fn Table(comptime V: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        values: [*]const V,
+        \\        inline fn make(comptime rows: anytype) Self {
+        \\            comptime {
+        \\                var vals: [rows.len]V = undefined;
+        \\                for (rows, 0..) |row, i| vals[i] = row.@"1";
+        \\                const final = vals;
+        \\                return .{ .values = &final };
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\const table: Table(Info) = .make(&[_]struct { []const u8, Info }{
+        \\    .{ "a", .{ .args = &.{} } },
+        \\    .{ "long", .{ .args = &.{ .{ .name = "abc", .doc = null }, .{ .name = "def", .doc = "*" } } } },
+        \\});
+        \\export fn start() u8 {
+        \\    const args = table.values[1].args;
+        \\    if (args[0].doc != null) return 1;
+        \\    return (args[1].doc orelse return 2)[0];
+        \\}
+    , "start", 42);
 }
 
 test "a nested comptime block captures the appended tuple rows" {
@@ -9659,4 +10035,109 @@ test "comptime imports retain discovery order across a failed transitive edit" {
         for (names, selected) |name, actual| try testing.expectEqualStrings(name, actual.name);
         try testing.expectEqual(@as(usize, if (i == 0) 0 else 4), s.committed.?.reused);
     }
+}
+
+test "runtime return projects a nested literal from a typed file constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Model = struct { x: u8, y: u8 };
+        \\const Entry = struct { model: Model, name: []const u8 };
+        \\const entry: Entry = .{ .model = .{ .x = 29, .y = 13 }, .name = "hi" };
+        \\fn read() error{Bad}!Model { return entry.model; }
+        \\export fn start() u8 {
+        \\    const m = read() catch unreachable;
+        \\    return m.x - m.y;
+        \\}
+    , "start", 16);
+}
+
+test "a by-value table owns its array but borrows the incoming row strings" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { name: []const u8 };
+        \\const Table = struct {
+        \\    values: [2]Row,
+        \\    fn get(t: Table, i: usize) Row { return t.values[i]; }
+        \\};
+        \\const table: Table = .{ .values = .{ .{ .name = "ab" }, .{ .name = "bz" } } };
+        \\export fn start() u8 {
+        \\    const m = comptime table.get(1);
+        \\    return m.name[1];
+        \\}
+    , "start", 'z');
+}
+
+test "an explicit comptime call returns present and null string fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { name: ?[]const u8 };
+        \\fn get(i: usize) Row { return .{ .name = if (i == 0) null else "bz" }; }
+        \\export fn start() u8 {
+        \\    const m = comptime get(1);
+        \\    const a = comptime get(0);
+        \\    if (a.name != null) return 0;
+        \\    return m.name.?[1];
+        \\}
+    , "start", 'z');
+}
+
+test "a nested file constant projects packed fields and their defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct { a: bool = false, b: bool = false };
+        \\const Entry = struct { meta: struct { flags: Flags, other: Flags = .{} }, desc: []const u8 };
+        \\const entry: Entry = .{ .meta = .{ .flags = .{ .b = true } }, .desc = "hi" };
+        \\fn read(f: Flags) u8 { return if (f.b and !f.a) 42 else 0; }
+        \\export fn start() u8 {
+        \\    if (read(entry.meta.other) != 0) return 1;
+        \\    return read(entry.meta.flags);
+        \\}
+    , "start", 42);
+}
+
+test "an immutable record array accepts explicit comptime calls as elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { v: u8 };
+        \\fn get(i: u8) Row { return .{ .v = i }; }
+        \\fn list() []const Row { return &.{ comptime get(17), comptime get(42) }; }
+        \\fn other() []const Row {
+        \\    const all: [2]Row = .{ comptime get(1), comptime get(2) };
+        \\    return all[1..];
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = list();
+        \\    const tail = other();
+        \\    if (list()[0].v != 17 or tail.len != 1 or tail[0].v != 2) return 0;
+        \\    if (rows.len != 2 or rows[0].v != 17) return 0;
+        \\    return rows[1].v;
+        \\}
+    , "start", 42);
+}
+
+test "a returned array of named method results keeps its strings across calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { v: u8, name: []const u8 };
+        \\const Table = struct {
+        \\    rows: [2]Row,
+        \\    fn get(t: Table, i: usize) Row { return t.rows[i]; }
+        \\};
+        \\const table: Table = .{ .rows = .{ .{ .v = 17, .name = "ab" }, .{ .v = 42, .name = "xy" } } };
+        \\const x: Row = table.get(0);
+        \\const y: Row = table.get(1);
+        \\fn list() []const Row { return &.{ x, y }; }
+        \\fn other() []const Row { return &.{ y, x }; }
+        \\export fn start() u8 {
+        \\    const r = list();
+        \\    if (other()[1].v != 17 or r[0].name[1] != 'b' or r[1].name[1] != 'y') return 0;
+        \\    return r[1].v;
+        \\}
+    , "start", 42);
 }

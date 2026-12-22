@@ -10,6 +10,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested optional enum writes preserve adjacent fields and clear presence" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { _ };
+        \\const Cycle = struct { tag: u32 = 9, step: ?Index = null };
+        \\const State = struct { id: u64 = 7, cycle: Cycle };
+        \\fn set(p: *State, i: Index) void { p.cycle.step = i; }
+        \\fn clear(p: *State) void { p.cycle.step = null; }
+        \\export fn start() u8 {
+        \\    var state: State = .{ .cycle = .{} };
+        \\    set(&state, @fromBackingInt(42));
+        \\    const value = state.cycle.step orelse return 1;
+        \\    clear(&state);
+        \\    if (state.cycle.step != null or state.id != 7 or state.cycle.tag != 9) return 2;
+        \\    return @intCast(@backingInt(value));
+        \\}
+    , "start", 42);
+}
+
 test "unwrapping a const parent permits writes through its mutable child only" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -27,6 +47,71 @@ test "unwrapping a const parent permits writes through its mutable child only" {
     try tests.checkSource(&s, head ++ "*Child" ++ body ++ "p.child.x = 42;" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const Child" ++ body ++ "p.child.x = 42;" ++ tail, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "*Child" ++ body ++ "p.child = undefined;" ++ tail, "start"));
+}
+
+test "a method error set stays open when a callback supplies the failure" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = union(enum) { n: u8, done };
+        \\const V = struct {
+        \\    next: *const fn (u8) anyerror!?E,
+        \\    fn forward(v: V, n: u8) !?E { return v.next(n); }
+        \\    fn read(v: V, n: u8, out: *u8) !void {
+        \\        const e = (try v.forward(n)) orelse return;
+        \\        out.* = e.n;
+        \\    }
+        \\};
+        \\fn next(n: u8) anyerror!?E {
+        \\    if (n == 0) return error.End;
+        \\    return .{ .n = n };
+        \\}
+        \\fn run(v: V, out: *u8) !void {
+        \\    try v.read(42, out);
+        \\    try v.read(0, out);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    run(.{ .next = next }, &n) catch |err| {
+        \\        if (err == error.End) return n;
+        \\        return 1;
+        \\    };
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "a callback distinguishes error, null and tagged payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Event = union(enum) { count: u8, done };
+        \\const V = struct { next: *const fn (u8) anyerror!?Event };
+        \\fn next(n: u8) anyerror!?Event {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.End;
+        \\    if (n == 2) return error.Other;
+        \\    return .{ .count = n };
+        \\}
+        \\fn forward(v: *const V, n: u8) !?Event { return v.next(n); }
+        \\fn read(v: *const V, n: u8) !u8 {
+        \\    const event = (try forward(v, n)) orelse return 1;
+        \\    return event.count;
+        \\}
+        \\fn call(v: *const V, n: u8) u8 {
+        \\    return read(v, n) catch |err| {
+        \\        if (err == error.End) return 2;
+        \\        if (err == error.Other) return 3;
+        \\        return 0;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const v = V{ .next = next };
+        \\    if (call(&v, 0) != 1 or call(&v, 1) != 2) return 0;
+        \\    if (call(&v, 2) != 3) return 0;
+        \\    return call(&v, 42);
+        \\}
+    , "start", 42);
 }
 
 test "a pointer type argument needs no layout for its captured pointee" {
@@ -550,6 +635,34 @@ test "a conditional pointer field writes through to the selected local" {
         \\}
         \\export fn start() u8 { return run(false, 40); }
     , "start", 42);
+}
+
+test "a factory checks a captured union pointer cast against its natural alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = union(enum) { x: u32, y };
+        \\fn Pool(comptime T: type) type { return struct {
+        \\    const Ptr = *T;
+        \\    pub fn from(_: *@This(), p: *
+    ;
+    const body = "anyopaque) u8 { const out: Ptr = @ptrCast(";
+    const tail =
+        \\);
+        \\        out.* = undefined;
+        \\        return if (@intFromPtr(out) == @intFromPtr(p)) 43 else 1;
+        \\    }
+        \\}; }
+        \\export fn start() u8 {
+        \\    var item: Item align(8) = .{ .x = 43 };
+        \\    const P = Pool(Item);
+        \\    var pool: P = .{};
+        \\    return pool.from(&item);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ body ++ "@alignCast(p)" ++ tail, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ body ++ "p" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ body ++ "@alignCast(p)" ++ tail, "start"));
 }
 
 test "a pointer capture over record pointers checks the replacement pointee" {
@@ -3353,6 +3466,15 @@ test "a many pointer defaults to a sibling array view" {
         \\};
         \\export fn start() u16 { const b = Buffer{}; return b.items[0]; }
     , "start", 41);
+    inline for (.{ "@constCast(data[1..2]);", "@constCast(data[0..2]);" }, .{ 42, 13 }) |view, expected| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes =
+            \\const Buffer = @import("lib.zig").Buffer;
+            \\export fn start() usize { const b = Buffer{}; return b.items[0]; }
+            },
+            .{ .path = "lib.zig", .bytes = "pub " ++ prefix ++ view ++ "};" },
+        }, "start", expected);
+    }
 }
 
 test "a value receiver copies a many pointer independently of its default" {
@@ -12985,6 +13107,47 @@ test "extern output slots preserve imported opaque pointer aliases" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "an extern pointer parameter keeps the opaque declaration's identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Handle = opaque {};
+        \\const Other = opaque {};
+        \\extern fn inspect(p: *const Handle) u8;
+        \\export fn start() u8 { const ptr: *
+    ;
+    const tail = " = @ptrFromInt(42); return inspect(ptr); }";
+    try s.begin(source ++ "Handle" ++ tail, "start");
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "Other" ++ tail, "start"));
+}
+
+test "a callback table returns a writable pointer to the imported record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const api = @import("api.zig");
+        \\const VTable = struct { get: *const fn (?*anyopaque) *api.Item };
+        \\const Box = struct { ptr: ?*anyopaque, vtable: *const VTable };
+        \\const State = struct { item: api.Item };
+        \\fn get(ctx: ?*anyopaque) *api.Item {
+        \\    const s: *State = @ptrCast(@alignCast(ctx));
+        \\    return &s.item;
+        \\}
+        \\fn box(s: *State) Box { return .{ .ptr = s, .vtable = &.{ .get = &get } }; }
+        \\export fn start() u8 {
+        \\    var s = State{ .item = .{ .n = 41 } };
+        \\    const b = box(&s);
+        \\    b.vtable.get(b.ptr).n += 1;
+        \\    return s.item.n;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = body },
+        .{ .path = "api.zig", .bytes = "pub const Item = struct { n: u8 };" },
+    }, "start", 42);
+}
+
 test "qualified opaque callback results retain identity after a failed edit" {
     const source =
         \\const Api = @import("api.zig");
@@ -18289,6 +18452,28 @@ test "a fallible record call can select either input after edits" {
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "a slice of optional imported union pointers preserves null and empty inputs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api: Session.Source = .{ .path = "api.zig", .bytes = "pub const T = union(enum) { n: u8, empty };" };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn read(items: []const ?*const api.T) u8 {
+        \\    if (items.len == 0) return 2;
+        \\    const p = items[0] orelse return 5;
+        \\    return p.*.n;
+        \\}
+        \\const S = struct { locals: []const ?*const api.T };
+        \\fn forward(s: S) u8 { return read(s.locals); }
+        \\export fn start() u8 {
+        \\    const value = api.T{ .n = 35 };
+        \\    const a = [_]?*const api.T{ &value, null };
+        \\    return forward(.{ .locals = &a }) + forward(.{ .locals = a[1..] }) + read(&.{});
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, api }, "start", 42);
+}
+
 test "a slice capture lends the original union field to an optional pointer result" {
     const head =
         \\const Value = union(enum) { num: u64, small: u32 };
@@ -22617,6 +22802,7 @@ test "a many byte pointer recovers records with nested inline union state" {
         \\}
     ;
     try tests.checkSource(&s, head ++ "[3]u8" ++ body, "start", 42);
+    try tests.checkSource(&s, head ++ "struct { value: *const Style }, name: []const u8" ++ body, "start", 42);
     try testing.expectError(error.TypeMismatch, s.compile(head ++ "*u8" ++ body, "start"));
 }
 
@@ -25678,6 +25864,31 @@ test "switch arms take their union tag from the destination slice element" {
     , "start", 42);
 }
 
+test "a pointer field resolves a qualified factory alias in its declaring container" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn Box(comptime T: type, comptime Context: type) type {
+        \\    return struct { pub const Key = T; pub const C = Context; n: u8 };
+        \\}
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Key = struct {
+        \\    index: u32,
+        \\    pub const Set = lib.Box(Key, Context);
+        \\    const Context = struct {};
+        \\};
+        \\const Options = struct { set: ?*Key.Set = null };
+        \\export fn start() u8 {
+        \\    var set: Key.Set = .{ .n = 42 };
+        \\    const o: Options = .{ .set = &set };
+        \\    return if (o.set) |v| v.n else 1;
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 42);
+}
+
 test "an imported callback table can default an optional function pointer to null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -25782,6 +25993,24 @@ test "a cast into a record pointer field checks the child alignment" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "s.table.?" ++ tail, "start"));
 }
 
+test "explicit cast to an optional opaque field preserves the pointed-to address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Context = struct { ptr: ?*anyopaque = null };
+        \\const Source = struct { ptr: *u32 };
+        \\fn read(src: *Source) u8 {
+        \\    const c = Context{ .ptr = @ptrCast(src.ptr) };
+        \\    return if (@intFromPtr(c.ptr.?) == @intFromPtr(src.ptr)) 42 else 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 0;
+        \\    var src = Source{ .ptr = &n };
+        \\    return read(&src);
+        \\}
+    , "start", 42);
+}
+
 test "optional slices keep their declaration through reflected field addresses" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -25819,5 +26048,16 @@ test "an expanded generic reads and updates the caller's union slice" {
         \\    const result = get(&items);
         \\    return if (items.len == 0) result else 1;
         \\}
+    , "start", 42);
+}
+
+test "an empty slice table default resolves its nested enum in the field's namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Step = struct { pub const Index = enum(u32) { a, b, _ }; };
+        \\const State = struct { rows: []const []const Step.Index = &.{} };
+        \\fn init() State { return .{}; }
+        \\export fn start() u8 { const s = init(); return if (s.rows.len == 0) 42 else 1; }
     , "start", 42);
 }

@@ -4203,6 +4203,27 @@ test "early literal break takes its width from the trailing labeled block value"
     , "start", 42);
 }
 
+test "a nested for can yield a pointer to an enclosing value label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const R = struct { x: u8 };
+        \\fn scan(names: []const u8, groups: []const []const R) u8 {
+        \\    for (names) |name| {
+        \\        const v = find: {
+        \\            for (groups) |g| for (g) |*s| {
+        \\                if (s.x == name) break :find s;
+        \\            };
+        \\            break :find null;
+        \\        } orelse continue;
+        \\        return v.x;
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return scan("a+", &.{ &.{.{ .x = 2 }}, &.{.{ .x = 43 }} }); }
+    , "start", 43);
+}
+
 test "terminal break supplies a labeled block value after a loop retry" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

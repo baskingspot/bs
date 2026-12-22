@@ -61,6 +61,60 @@ test "an outer break skips tuple publication after a guarded destructure" {
     , "start", 42);
 }
 
+test "a conditional record literal uses the enclosing call's parameter type" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\fn get(r: Row) u8 { return r.n; }
+        \\fn read(b: bool, r: Row) u8 { return get(if (b) r else .{ .n = 12 }); }
+        \\export fn start() u8 {
+        \\    const r: Row = .{ .n = 30 };
+        \\    return read(true, r) + read(false, r);
+        \\}
+    , "start", 42);
+}
+
+test "orelse breaks to a boolean label before the remaining statements" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b };
+        \\fn get(i: u8) ?Kind { return if (i == 0) null else .a; }
+        \\fn check(i: u8) bool {
+        \\    const ok = blk: {
+        \\        const k = get(i) orelse break :blk false;
+        \\        if (k == .b) unreachable;
+        \\        break :blk k == .a and i == 1;
+        \\    };
+        \\    return ok;
+        \\}
+        \\export fn start() u8 { return if (check(0) or !check(1) or check(2)) 1 else 42; }
+    , "start", 42);
+}
+
+test "undefined peers with the record payload of try" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Model = struct { a: u32, b: u32 };
+        \\fn make(n: u32) error{Bad}!Model {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ .a = n, .b = n + 2 };
+        \\}
+        \\fn read(skip: bool, n: u32) error{Bad}!u32 {
+        \\    const m = if (skip) undefined else try make(n);
+        \\    if (skip) return 9;
+        \\    return m.b;
+        \\}
+        \\export fn start() u32 {
+        \\    if ((read(true, 0) catch unreachable) != 9) return 1;
+        \\    if (read(false, 0)) |_| return 2 else |_| {}
+        \\    return read(false, 40) catch unreachable;
+        \\}
+    , "start", 42);
+}
+
 test "a tuple break from a while snapshots the record before the loop step" {
     var s: Session = .init(testing.allocator);
     defer s.deinit();
@@ -227,6 +281,17 @@ test "a switch initializes the union field of a conditional record" {
         \\export fn start() u8 {
         \\    return read(false, .{ .u = .{ .n = 40 }, .b = 0 }) + read(false, .{ .u = .none, .b = 3 });
         \\}
+    , "start", 42);
+}
+
+test "conditional record arguments use the parameter type in both arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\noinline fn read(r: R) u8 { return r.n; }
+        \\noinline fn pick(flag: bool) u8 { return read(if (flag) .{ .n = 13 } else .{ .n = 29 }); }
+        \\export fn start() u8 { return pick(true) + pick(false); }
     , "start", 42);
 }
 
@@ -4666,4 +4731,152 @@ test "nested switches infer enum literals from either side of the join" {
         \\    return pick(2, .item);
         \\}
     , "start", 29);
+}
+
+test "a reassigned pointer stores a whole record field at the selected element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { start: u32, end: u32 };
+        \\const Node = struct { n: u32, close: Loc };
+        \\fn put(nodes: []Node, i: usize, loc: Loc) void {
+        \\    var current: *Node = &nodes[0];
+        \\    if (i != 0) current = &nodes[i];
+        \\    current.close = loc;
+        \\}
+        \\export fn start() u32 {
+        \\    var nodes = [_]Node{ .{ .n = 5, .close = .{ .start = 1, .end = 2 } }, .{ .n = 5, .close = .{ .start = 1, .end = 2 } } };
+        \\    put(&nodes, 1, .{ .start = 42, .end = 17 });
+        \\    if (nodes[1].close.end != 17 or nodes[0].close.start != 1 or nodes[1].n != 5) return 0;
+        \\    return nodes[1].close.start;
+        \\}
+    , "start", 42);
+}
+
+test "a catch in a loop can skip the enclosing label tail independently of a local break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(i: u8) error{Bad}!u8 { if (i == 2) return error.Bad; return i; }
+        \\fn read(n: u8) u8 {
+        \\    var x: u8 = 0;
+        \\    blk: {
+        \\        var i: u8 = 0;
+        \\        while (i < n) : (i += 1) {
+        \\            if (i == 1 and n == 4) break;
+        \\            const a = get(i) catch { x += 10; break :blk; };
+        \\            x += a;
+        \\        }
+        \\        x += 20;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(4) != 20 or read(2) != 21) return 0;
+        \\    return read(3);
+        \\}
+    , "start", 11);
+}
+
+test "an inferred pointer variable follows indexed record links" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { parent: usize, n: u32 };
+        \\fn get(nodes: []Node, i: usize) u32 {
+        \\    var current: *Node = &nodes[0];
+        \\    if (i != 0) current = &nodes[i];
+        \\    const original = current;
+        \\    var cur = original;
+        \\    while (cur.parent != 0) cur = &nodes[cur.parent];
+        \\    return cur.n;
+        \\}
+        \\export fn start() u32 {
+        \\    var nodes = [_]Node{ .{ .parent = 0, .n = 17 }, .{ .parent = 0, .n = 42 }, .{ .parent = 1, .n = 5 } };
+        \\    if (get(&nodes, 0) != 17) return 0;
+        \\    return get(&nodes, 2);
+        \\}
+    , "start", 42);
+}
+
+test "guarded string breaks keep a trailing unreachable on the unmatched edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Row = struct { msg: []const u8 };
+        \\fn read(i: u8) u8 {
+        \\    const r: Row = .{ .msg = blk: {
+        \\        if (i == 1) break :blk "A";
+        \\        if (i == 2) break :blk "xyz";
+        \\        unreachable;
+        \\    } };
+        \\    return r.msg[0];
+        \\}
+        \\export fn start() u8 { if (read(1) != 'A') return 0; return read(
+    ;
+    try tests.checkSource(&s, source ++ "2); }", "start", 'x');
+    try tests.checkSource(&s, source ++ "3); }", "start", error.ReachedUnreachable);
+}
+
+test "a loop can replace a nested field of its own inferred record copy" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct { a: bool = false, b: bool = false };
+        \\const Entry = struct { meta: struct { flags: Flags } };
+        \\const entry: Entry = .{ .meta = .{ .flags = .{ .a = true } } };
+        \\fn read(n: u8) u8 {
+        \\    var i: u8 = 0;
+        \\    var count: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        var e = entry;
+        \\        if (!e.meta.flags.a) return 0;
+        \\        e.meta.flags = .{ .b = true };
+        \\        if (e.meta.flags.b) count += 1;
+        \\    }
+        \\    return count;
+        \\}
+        \\export fn start() u8 { return read(3); }
+    , "start", 3);
+}
+
+test "a state flag guards an integer written on an earlier while iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn read(n: u32) u32 {
+        \\    var i = n;
+        \\    var seen = false;
+        \\    var last: u32 = undefined;
+        \\    while (i != 0) : (i -= 1) {
+        \\        if (i > 1) {
+        \\            seen = true;
+        \\            last = i;
+        \\        }
+        \\    }
+        \\    return if (seen) last else 7;
+        \\}
+        \\export fn start() u32 { return read(0) + read(1) + read(4); }
+    ;
+    try tests.checkSource(&s, source, "start", 16);
+}
+
+test "a nested while assigns its break value to the outer loop cursor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn walk(nodes: []const u8) u8 {
+        \\    var i: u8 = 0;
+        \\    while (i < nodes.len) {
+        \\        var next = nodes[i];
+        \\        i = while (true) {
+        \\            if (next > i) break next;
+        \\            if (next == 0) return i;
+        \\            next = nodes[next];
+        \\        };
+        \\    }
+        \\    return 99;
+        \\}
+        \\export fn start() u8 { return walk(&.{ 2, 4, 1, 0, 0 }); }
+    , "start", 4);
 }

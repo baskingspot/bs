@@ -265,6 +265,7 @@ fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { array, str
         .typeof, .elem_type, .elem_ptr_node, .elem_ptr_load, .int_from_ptr, .ptr_from_int, .ptr_type, .optional_type => {},
         .validate_struct_init_ty, .struct_init_empty, .struct_init_field_type, .struct_init => {},
         .optional_payload_safe => if (kind != .structure) return error.UnsupportedBody,
+        .optional_payload_safe_ptr => if (kind != .scalar) return error.UnsupportedBody,
         .validate_struct_init_result_ty, .validate_array_init_ty, .array_init_elem_type, .array_init => if (kind == .scalar) return error.UnsupportedBody,
         .vector_type, .splat_op_result_ty, .splat, .int_cast, .load, .block => if (kind == .builtin_call) return error.UnsupportedBody,
         .array_type, .array_cat => if (kind != .array) return error.UnsupportedBody,

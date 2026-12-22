@@ -777,7 +777,7 @@ pub const Decl = struct {
             .const_slice_table => |child| switch (child) {
                 .nested => |int| try writer.print("SS{d};", .{@backingInt(int)}),
                 .packed_record => |r| try writer.print("SP{d}:{s}:{d};", .{ r.decl.file.path.len, r.decl.file.path, @backingInt(r.decl.inst) }),
-                .incomplete => return error.UnsupportedSignature,
+                .incomplete, .enumeration => return error.UnsupportedSignature,
                 .record => |r| {
                     if (r.factory != null) return error.UnsupportedSignature;
                     try writer.print("SR{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });
@@ -1846,9 +1846,11 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                     try owner.checkDecl(found);
                     return .{ .file = parent.file, .decl = found, .index = null, .owner = container };
                 }
+                const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
+                const ref = try p.result(body);
                 // Inside Outer, Inner.f and Outer.Inner.f must reach the same
                 // namespaces and use the same method symbol on replay.
-                if (kind == .call and ns.scope == .file and rest < fields.len and namespace.container(&p.zir, decl) != null) {
+                if (kind == .call and ns.scope == .file and rest < fields.len and body.len == 2 and ref == body[0].toRef() and namespace.containerIndex(&p.zir, ref) != null) {
                     const outer = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), ns.owner) orelse return error.ExpectedNamespace;
                     if (rest == 0) return error.NameTooDeep;
                     rest -= 1;
@@ -1858,8 +1860,6 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                     scope = null;
                     continue;
                 }
-                const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
-                const ref = try p.result(body);
                 if (kind == .projection and rest < fields.len and try p.isThisBody(body)) {
                     start = .{ .decl = fields[rest] };
                     origin.* = origins[rest];

@@ -18,6 +18,7 @@ const LoopWrites = @This();
 scalars: Keys,
 discarded: Keys = .{},
 scratch: Keys,
+nested_scratch: Keys = .{},
 cursors: Keys,
 locals: usize,
 has_return: bool,
@@ -34,6 +35,13 @@ const Keys = struct {
     pub fn slice(keys: *const Keys) []const Inst.Ref {
         return keys.refs[0..keys.len];
     }
+
+    fn add(keys: *Keys, ref: Inst.Ref) !void {
+        if (std.mem.findScalar(Inst.Ref, keys.slice(), ref) != null) return;
+        if (keys.len == max) return error.TooManyLoopValues;
+        keys.refs[keys.len] = ref;
+        keys.len += 1;
+    }
 };
 
 pub const Target = enum { scalar, discarded, scratch, cursor, input, ignore };
@@ -49,15 +57,9 @@ fn record(w: *LoopWrites, ref: Inst.Ref, target: Target) !void {
         .scratch => &w.scratch,
         .cursor => &w.cursors,
     };
-    if (target == .discarded and std.mem.findScalar(Inst.Ref, w.discarded.slice(), ref) == null) {
-        if (w.discarded.len == max) return error.TooManyLoopValues;
-        w.discarded.refs[w.discarded.len] = ref;
-        w.discarded.len += 1;
-    }
-    if (std.mem.findScalar(Inst.Ref, keys.slice(), ref) != null) return;
-    if (keys.len == max or (target != .scratch and w.scalars.len + w.cursors.len == max)) return error.TooManyLoopValues;
-    keys.refs[keys.len] = ref;
-    keys.len += 1;
+    if (target == .discarded) try w.discarded.add(ref);
+    try keys.add(ref);
+    if (w.scalars.len + w.cursors.len > max) return error.TooManyLoopValues;
 }
 
 pub fn forUpdates(block: Inst.Index, each: iteration.Loop) Program.LoopUpdates {
@@ -80,6 +82,7 @@ pub const Input = struct {
     baseline: Ast.Node.Index,
     snapshot: Inst.Ref,
     outer_block: ?Inst.Index,
+    value_label: bool = false,
 };
 
 pub fn analyze(input: Input, updates: Program.LoopUpdates, bindings: anytype) !LoopWrites {
@@ -184,7 +187,9 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 try w.record(root, .scalar);
                 continue;
             }
-            try w.record(store.lhs, try bindings.loopStore(input.snapshot, store));
+            const target = try bindings.loopStore(input.snapshot, store);
+            try w.record(store.lhs, target);
+            if (depth != 0 and target == .scratch) try w.nested_scratch.add(store.lhs);
         },
         .@"defer" => {
             // A scoped assignment can be the only write to a loop input.
@@ -241,14 +246,17 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             const loop = if (p.tree.fullFor(stmt)) |syntax| nested: {
                 const each = try iteration.decode(p.tree, p.zir, syntax, input.baseline, inst, &buf, null);
                 break :nested forUpdates(inst, each);
-            } else if (p.tree.fullWhile(stmt) != null)
-                try p.loopUpdates(inst, stmt, input.baseline, false)
-            else
-                continue;
+            } else if (p.tree.fullWhile(stmt) != null) nested: {
+                const assigned = pos + 1 < part.len and p.tag(part[pos + 1]) == .store_node and
+                    p.storeOperands(part[pos + 1]).rhs == inst.toRef();
+                break :nested try p.loopUpdates(inst, stmt, input.baseline, assigned);
+            } else continue;
             if (loop.outer_target == updates.block) has_break = true;
             if (loop.outer_target == updates.continue_block) w.has_continue = true;
             var nested = input.*;
-            nested.outer_block = null;
+            // The enclosing value loop owns a labeled result even when a
+            // nested loop supplies the payload through a guarded break.
+            if (!input.value_label) nested.outer_block = null;
             var child = Body.loop(loop);
             child.root = updates.root orelse updates.block;
             // Only a continue to the loop being summarized prevents
@@ -336,7 +344,6 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 const target = try p.breakTarget(action);
                 // A guarded break can yield a local initializer without exiting the loop.
                 if (target == updates.enclosing_block) continue;
-                // Branches retain the label. Nested loops clear outer_block.
                 if (target == input.outer_block) {
                     w.outer_break = true;
                     continue;

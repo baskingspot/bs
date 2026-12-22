@@ -42,6 +42,117 @@ test "a global record slice aliases its named backing array across edits" {
     try tests.checkSource(&s, source ++ "\nvar backing: [8]u8 = undefined;", "start", 47);
 }
 
+test "an imported integer splat shares mutable storage with its defining file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]u8{ 3, 0 }) |initial| {
+        const table = try testing.allocator.printSentinel(
+            \\const size: usize = 8;
+            \\pub var counts: [size]u64 = @splat({d});
+            \\pub fn bump() void {{ counts[7] +%= 36; }}
+        , .{initial}, 0);
+        defer testing.allocator.free(table);
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes =
+            \\const m = @import("table.zig");
+            \\export fn start() u8 { m.bump(); return @intCast(m.counts[7] + m.counts[0]); }
+            },
+            .{ .path = "table.zig", .bytes = table },
+        }, "start", 36 + 2 * initial);
+    }
+}
+
+test "a labeled loop search runs block defers on both match and exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\fn add(x: u8) void { n += x; }
+        \\fn pick(flag: bool, xs: []const u8) !u8 {
+        \\    const x: u8 = if (flag) blk: {
+        \\        defer add(2);
+        \\        break :blk xs[0];
+        \\    } else blk: {
+        \\        defer add(3);
+        \\        for (xs) |v| { if (v == 17) break :blk v; }
+        \\        return error.Bad;
+        \\    };
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pick(true, "\x11") catch return 1;
+        \\    const b = pick(false, "\x11") catch return 2;
+        \\    if (n != 5) return 3;
+        \\    _ = pick(false, "") catch 0;
+        \\    return a + b + n;
+        \\}
+    , "start", 42);
+}
+
+test "sibling array elements use the imported factory constructor and independent storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "api.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        pub fn init(v: T) @This() { return .{ .value = v }; }
+        \\    };
+        \\}
+        },
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Rows = struct {
+        \\    var cells: [2]api.Cell(i32) = .{ .init(12), .init(17) };
+        \\    fn sum() i32 {
+        \\        cells[1].value += 1;
+        \\        var n: i32 = 0;
+        \\        for (&cells) |*g| n = 2 * n + g.value;
+        \\        return n;
+        \\    }
+        \\};
+        \\export fn start() u8 { return @intCast(Rows.sum()); }
+        },
+    }, "start", 42);
+}
+
+test "a mutable global uses the integer type exported by another file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "api.zig", .bytes = "pub const Handle = i32;" },
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\var fd: api.Handle = -1;
+        \\fn pair() error{Bad}![2]api.Handle { return .{ 12, 42 }; }
+        \\fn run() !void {
+        \\    if (fd != -1) return error.Bad;
+        \\    const fds = try pair();
+        \\    fd = fds[1];
+        \\}
+        \\export fn start() u8 { run() catch return 1; return @intCast(fd); }
+        },
+    }, "start", 42);
+    try tests.checkFiles(&s, &.{
+        .{ .path = "api.zig", .bytes = "pub const Handle = i32;" },
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const win = @import("builtin").os.tag == .windows;
+        \\const Outer = struct {
+        \\    const Id = if (win) u8 else api.Handle;
+        \\    var current: Id = -1;
+        \\    fn run() u8 {
+        \\        if (current != -1) return 1;
+        \\        current = 42;
+        \\        return @intCast(current);
+        \\    }
+        \\};
+        \\export fn start() u8 { return Outer.run(); }
+        },
+    }, "start", 42);
+}
+
 test "a global record slice selects an empty array or a concatenation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -333,6 +444,19 @@ test "a record field default calls a constructor in a nested namespace" {
         \\    return @intCast(f.result.bits);
         \\}
     , "start", 43);
+}
+
+test "a threadlocal record defaults its array to undefined" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Buffer = struct { len: u32 = 2, data: [4]u32 = undefined };
+        \\threadlocal var buf: Buffer = .{};
+        \\export fn start() u8 {
+        \\    buf.data[1] = 40;
+        \\    return @intCast(buf.data[1] + buf.len);
+        \\}
+    , "start", 42);
 }
 
 test "a global field default copies a qualified record constant" {

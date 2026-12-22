@@ -8,12 +8,61 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "global factory constructor preserves the enum tag for atomic loads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Cell(T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(v: T) Self { return .{ .raw = v }; }
+        \\        pub inline fn load(self: *const Self) T { return @atomicLoad(T, &self.raw, .acquire); }
+        \\    };
+        \\}
+        \\const State = enum(u8) { idle, ready = 42 };
+        \\var state = Cell(State).init(.ready);
+        \\export fn start() u8 { return @intFromEnum(state.load()); }
+    , "start", 42);
+}
+
 test "volatile pause emits the x86 spin hint" {
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile("export fn start() u8 { asm volatile (\"pause\"); return 42; }", "start");
     defer gpa.free(image);
     try testing.expectEqual(1, std.mem.count(u8, image, "\xf3\x90"));
+}
+
+test "an imported factory array splats a constructor in the field's namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Slots = @import("slots.zig");
+        \\const State = struct { s: Slots };
+        \\fn init() State { return .{ .s = .{} }; }
+        \\export fn start() u8 {
+        \\    var state = init();
+        \\    state.s.slots[1].raw = 28;
+        \\    return @intCast(state.s.slots[1].raw + state.s.slots[0].raw);
+        \\}
+        },
+        .{ .path = "slots.zig", .bytes =
+        \\const lib = @import("cell.zig");
+        \\const initial = 14;
+        \\slots: [3]lib.Cell(usize) = @splat(.init(initial)),
+        },
+        .{ .path = "cell.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(v: T) Self { return .{ .raw = v }; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
 }
 
 test "local counter passes itself to its final callback" {

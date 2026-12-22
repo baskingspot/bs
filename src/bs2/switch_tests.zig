@@ -8,6 +8,108 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a switch expression runs calls only on the selected returning edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn tick(p: *u8, n: u8) void { p.* += n; }
+        \\fn pick(p: *u8, n: u8) error{Bad}!u8 {
+        \\    return switch (n) {
+        \\        0 => n,
+        \\        1 => { tick(p, 3); return 9; },
+        \\        else => { tick(p, 11); return error.Bad; },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var count: u8 = 0;
+        \\    if ((pick(&count, 0) catch 1) != 0 or count != 0) return 1;
+        \\    if ((pick(&count, 1) catch 1) != 9 or count != 3) return 2;
+        \\    return pick(&count, 2) catch count;
+        \\}
+    , "start", 14);
+}
+
+test "switch redispatch preserves the presence byte of an optional union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(b: bool, idx: u32) u32 {
+        \\    var state: union(enum) { button, rest: ?u32 } = if (b) .button else .{ .rest = null };
+        \\    if (idx != 0) state = .{ .rest = idx };
+        \\    return sw: switch (state) {
+        \\        .button => continue :sw .{ .rest = 1 },
+        \\        .rest => |opt| opt orelse 2,
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    if (check(true, 0) != 1 or check(false, 0) != 2) return 0;
+        \\    return check(true, 42);
+        \\}
+    , "start", 42);
+}
+
+test "terminal switches join only breaks that reach the guarded value block" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { some: i16, none };
+        \\fn parse(n: u8) Value { if (n == 0) return .none; return .{ .some = -@as(i16, n) }; }
+        \\const Big = union(enum) { some: i64, none };
+        \\fn parseBig(n: u8) Big { if (n == 0) return .none; return .{ .some = n }; }
+        \\inline fn pick(a: bool, n: u8) ?u8 {
+        \\    const v = blk: {
+        \\        if (a) {
+        \\            switch (parse(n)) { .some => |x| break :blk x, else => return null }
+        \\        }
+        \\        switch (parseBig(n)) { .some => |x| break :blk x + 10, else => return null }
+        \\    };
+        \\    return @intCast(@abs(v) + 1);
+        \\}
+        \\noinline fn run(a: bool, n: u8) u8 { return pick(a, n) orelse 1; }
+        \\export fn start() u8 { return run(true, 8) + run(false, 20) + run(true, 0) + run(false, 0); }
+    , "start", 42);
+}
+
+test "a slice field switch returns null before the join and runs cleanup once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { value: []const u8 };
+        \\fn tick(n: *u8) void { n.* += 1; }
+        \\noinline fn join(n: u8) error{Bad}![]const u8 {
+        \\    if (n == 2) return error.Bad;
+        \\    return "hello";
+        \\}
+        \\noinline fn choose(n: u8, count: *u8) error{Bad}!?Row {
+        \\    defer tick(count);
+        \\    return .{ .value = switch (n) { 0 => return null, 1 => "hi", else => try join(n) } };
+        \\}
+        \\fn run(n: u8, count: *u8) u8 {
+        \\    const row = (choose(n, count) catch return 3) orelse return 4;
+        \\    return @intCast(row.value.len);
+        \\}
+        \\export fn start() u8 {
+        \\    var count: u8 = 0;
+        \\    const sum = run(0, &count) + run(1, &count) + run(2, &count) + run(3, &count);
+        \\    return sum + count * 7;
+        \\}
+    , "start", 42);
+}
+
+test "indexed union assignment supplies the type of both conditional tags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a, b, n: u32 };
+        \\fn code(flag: bool, i: usize) u8 {
+        \\    var a: [2]U = undefined;
+        \\    a[i] = if (flag) .a else .b;
+        \\    return switch (a[i]) { .a => 17, .b => 25, .n => 0 };
+        \\}
+        \\export fn start() u8 { return code(true, 1) + code(false, 0); }
+    , "start", 42);
+}
+
 test "an imported anonymous union payload calls its own file's default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -28,6 +130,23 @@ test "an imported anonymous union payload calls its own file's default" {
         \\pub const Item = struct { rule: Rule };
         },
     }, "start", 42);
+}
+
+test "a nested reflected switch resolves its grouped prong in the inner switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn name(comptime T: type) [:0]const u8 {
+        \\    return switch (@typeInfo(T)) {
+        \\        .pointer => |p| switch (p.size) {
+        \\            .slice, .many => if (p.child == u8) "string" else comptime unreachable,
+        \\            else => "single",
+        \\        },
+        \\        else => "value",
+        \\    };
+        \\}
+        \\export fn start() u8 { return if (name([]const u8)[1] == 't') 42 else 1; }
+    , "start", 42);
 }
 
 test "a nested union copies a dereferenced record payload" {
@@ -400,6 +519,52 @@ test "returning a void union switch runs captured effects and propagates errors"
         \\    return 3;
         \\}
     , "start", 42);
+}
+
+test "a returned tagged switch runs a prong defer before the shared defer only on its own edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\const R = struct { x: u8 };
+        \\fn carry(u: U) !U { return u; }
+        \\fn get(u: U, p: *u8) !R {
+        \\    errdefer p.* = 0;
+        \\    defer p.* = p.* * 10 + 2;
+        \\    return switch (try carry(u)) {
+        \\        .a => |x| blk: { defer p.* = p.* * 10 + 1; break :blk .{ .x = x }; },
+        \\        .b => |x| .{ .x = x },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    const x = get(.{ .a = 20 }, &n) catch return 1;
+        \\    var m: u8 = 0;
+        \\    const y = get(.{ .b = 9 }, &m) catch return 2;
+        \\    return x.x + n + y.x + m;
+        \\}
+    , "start", 43);
+}
+
+test "an inline tagged switch joins a failed try inside its own prong" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\fn check(n: u8) !u8 { if (n == 4) return error.Bad; return n; }
+        \\fn carry(u: U) !U { return u; }
+        \\inline fn get(u: U) !U {
+        \\    return switch (try carry(u)) {
+        \\        .a => |x| blk: { break :blk .{ .a = try check(x) }; },
+        \\        .b => |x| .{ .b = x },
+        \\    };
+        \\}
+        \\fn run(u: U) u8 {
+        \\    const v = get(u) catch return 11;
+        \\    return switch (v) { .a => |x| x, .b => |x| x };
+        \\}
+        \\export fn start() u8 { return run(.{ .a = 4 }) + run(.{ .b = 20 }) + run(.{ .a = 12 }); }
+    , "start", 43);
 }
 
 test "a union switch can break to the returned block and run its defer" {
@@ -12513,6 +12678,89 @@ test "a switch loop try prong propagates failure and finishes on success" {
         \\    var m: u8 = 0;
         \\    f(1, &m) catch return n;
         \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "inline tagged field switch joins loop errors inside their prong" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { v: u8 };
+        \\const E = error{Bad};
+        \\const U = union(enum) { manual, loop: u8, other };
+        \\const Box = struct { kind: U };
+        \\fn check(n: u8) E!void { if (n == 3) return error.Bad; }
+        \\inline fn read(box: *const Box) E!R {
+        \\    return switch (box.kind) {
+        \\        .manual => return .{ .v = 5 },
+        \\        .loop => |n| blk: {
+        \\            var i: u8 = 0;
+        \\            while (i < n) : (i += 1) try check(n);
+        \\            break :blk .{ .v = 7 };
+        \\        },
+        \\        .other => .{ .v = 11 },
+        \\    };
+        \\}
+        \\fn run(u: U) E!u8 {
+        \\    const box: Box = .{ .kind = u };
+        \\    const r = try read(&box);
+        \\    return r.v;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((run(.manual) catch 0) != 5 or (run(.other) catch 0) != 11) return 1;
+        \\    if ((run(.{ .loop = 1 }) catch 0) != 7) return 2;
+        \\    return run(.{ .loop = 3 }) catch 13;
+        \\}
+    , "start", 13);
+}
+
+test "unbraced if prong can break the switch from an error capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn parse(i: u8) error{Bad}!u8 {
+        \\    if (i == 3) return error.Bad;
+        \\    return i;
+        \\}
+        \\fn read(tag: u8, i: u8) u8 {
+        \\    done: switch (tag) {
+        \\        0 => if (i != 0) {
+        \\            if (parse(i)) |n| {
+        \\                if (n > 1) break :done;
+        \\            } else |_| {}
+        \\            return 1;
+        \\        } else return 2,
+        \\        else => return 3,
+        \\    }
+        \\    return 35;
+        \\}
+        \\export fn start() u8 { return read(0, 0) + read(0, 1) + read(0, 2) + read(0, 3) + read(1, 2); }
+    , "start", 42);
+}
+
+test "an inline switch prong distinguishes return, labeled break and fallthrough" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn parse(x: u8) error{Bad}!u8 { if (x == 0) return error.Bad; return x; }
+        \\inline fn check(x: u8) u8 {
+        \\    success: switch (x) {
+        \\        9 => return 2,
+        \\        else => if (x < 8) {
+        \\            if (parse(x)) |n| {
+        \\                if (n == 1) return 11;
+        \\                if (n == 2) break :success;
+        \\            } else |_| {}
+        \\            return 7;
+        \\        } else return 3,
+        \\    }
+        \\    return 42;
+        \\}
+        \\fn read(n: u8) u8 { return check(n); }
+        \\export fn start() u8 {
+        \\    if (read(0) != 7 or read(1) != 11 or read(3) != 7 or read(8) != 3 or read(9) != 2) return 1;
+        \\    return read(2);
         \\}
     , "start", 42);
 }

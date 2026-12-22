@@ -730,6 +730,22 @@ fn checkAlias(image: []const u8) !void {
     try testing.expectEqual(found[0].?.size, found[1].?.size);
 }
 
+test "@frameAddress shares an inline frame and changes across a noinline call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\inline fn frame() usize { return @frameAddress(); }
+        \\noinline fn below(parent: usize) bool { return @frameAddress() < parent; }
+        \\export fn start() u8 {
+        \\    const here = @frameAddress();
+        \\    if (frame() != here or here == 0) return 1;
+        \\    return if (below(here)) 42 else 2;
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "@returnAddress in an inline function sees the enclosing caller's next instruction" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

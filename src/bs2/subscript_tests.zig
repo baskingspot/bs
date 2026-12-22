@@ -8083,6 +8083,18 @@ test "orelse destructures an optional tuple only on the live edge" {
         \\}
         \\export fn start() u8 { return read(31) + read(0) + calls; }
     , "start", 42);
+    try tests.checkSource(&s, pair ++
+        \\fn sum(n: u8) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        const a, const b = pair(i) orelse continue;
+        \\        total += a + b;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(3) + calls; }
+    , "start", 12);
     try testing.expectError(error.TypeMismatch, s.compile(pair ++
         \\export fn start() u8 { const a, _, _ = pair(1) orelse return 0; return a; }
     , "start"));

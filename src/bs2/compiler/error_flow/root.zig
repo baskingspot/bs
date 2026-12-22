@@ -218,7 +218,7 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
         .extended => switch (ty.data.extended.opcode) {
             .this, .union_decl, .struct_decl, .closure_get => if (body.len != 1) return error.UnsupportedSignature,
             .tuple_decl => for (body[0 .. body.len - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
-                .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .ptr_type => {},
+                .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .ptr_type, .optional_type => {},
                 else => return error.UnsupportedSignature,
             },
             else => return error.UnsupportedSignature,
@@ -606,6 +606,7 @@ pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: In
     while (tree.nodeTag(lhs) == .grouped_expression) lhs = tree.nodeData(lhs).node_and_token[0];
     const stored = switch (tree.nodeTag(lhs)) {
         .identifier => true,
+        .@"if" => tag == .block and !by_ref,
         .field_access => tag == .field_ptr or tag == .field_ptr_load,
         .unwrap_optional => tag == .optional_payload_safe or (by_ref and tag == .optional_payload_safe_ptr),
         .deref => tag == .deref,

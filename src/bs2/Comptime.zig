@@ -345,7 +345,7 @@ const FrozenStorage = struct {
                 }
                 if (a.elem == .type_value or a.elem == .comptime_record) {
                     f.contains_types = true;
-                } else if (a.elem != .scalar and a.elem != .enumeration and a.elem != .union_storage and a.elem != .prototype and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
+                } else if (a.elem != .scalar and a.elem != .enumeration and a.elem != .union_storage and a.elem != .prototype and a.elem != .callback and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
                 break :blk try a.elem.layout().array(a.len);
             },
             .record => |r| blk: {
@@ -364,7 +364,7 @@ const FrozenStorage = struct {
         switch (obj) {
             .integer => unreachable,
             .array => |a| {
-                if (a.elem == .prototype) {
+                if (a.elem == .prototype or a.elem == .callback) {
                     const ctx = parent.evaluation;
                     var snapshot = Sema.init(parent.arena, ctx.symbols, parent.files, parent.caller, ctx);
                     for (0..a.len) |i| {
@@ -460,6 +460,7 @@ pub const RecordOutput = struct {
         bytes: ?[]const u8,
         global: ?*const Sema.Binding = null,
         interior: ?u32 = null,
+        string_descriptor: bool = false,
         poison: bool,
         borrowed_bytes: bool = false,
 
@@ -549,6 +550,20 @@ pub const RecordOutput = struct {
 
     fn readFields(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *Graph, address: u64, record: *const Program.Record, start: u32, storage: *FrozenStorage, remaining: *usize, rows_base: ?u32) !void {
         const mem = &graph.mem;
+        // An undefined subobject, including an unused array row, has no
+        // active union arm or valid pointers. Preserve its poison intact.
+        const extent = record.layout.size;
+        if (record != out.ty and extent != 0 and rows_base == null and try mem.allUndefined(address + start, extent)) {
+            var offset: u32 = 0;
+            for ([_]ir.Width{ .qword, .dword, .word, .byte }) |width| {
+                const bytes = @backingInt(width) / 8;
+                while (extent - offset >= bytes) : (offset += bytes) {
+                    if (out.words.items.len >= max_values / 2) return error.NoSpaceLeft;
+                    try out.words.append(arena, .{ .offset = start + offset, .width = width, .bits = 0, .bytes = null, .poison = true });
+                }
+            }
+            return;
+        }
         for (record.fields, 0..) |field, field_index| {
             if (field.fixed or field.ty == .void_value) continue;
             var ty = field.ty;
@@ -556,7 +571,8 @@ pub const RecordOutput = struct {
             if (ty == .layout_only) ty = try parent.comptimeFactoryField(record, field_index);
             if (ty == .array_storage) ty = .{ .array = try parent.recordArrayField(record, field_index) };
             const views = ty == .array and ty.array.elem.same(Sema.string_element);
-            const nested = record != out.ty and ty == .slice and !ty.slice.optional and !ty.slice.writable and ty.slice.elem.same(.byte) and ty.slice.alignment == null;
+            const nested = record != out.ty and ty == .slice and !ty.slice.writable and ty.slice.elem.same(.byte) and ty.slice.alignment == null and
+                (!ty.slice.optional or (graph.outputs.static_slices and try mem.load(address + base, 8) != 0));
             if (graph.file_initializer != null and rows_base == null and (views or nested)) {
                 const count = if (views) ty.array.count() else 1;
                 if (count > remaining.*) return error.NoSpaceLeft;
@@ -570,7 +586,13 @@ pub const RecordOutput = struct {
                     if (borrowed == null) {
                         if (len == 0 and ptr == Sema.zeroSizeAddress(1)) {
                             word.bits = ptr;
-                        } else word.interior = try storage.sealedBytes(graph, parent, ptr, len, remaining) orelse (try storage.stringTarget(graph, ptr, len, false))[0];
+                        } else if (try storage.sealedBytes(graph, parent, ptr, len, remaining)) |target| {
+                            word.interior = target;
+                        } else {
+                            const target, const complete = try storage.stringTarget(graph, ptr, len, false);
+                            word.interior = target;
+                            word.string_descriptor = complete;
+                        }
                     }
                     try out.words.append(arena, word);
                     try out.words.append(arena, .scalar(offset + 8, .qword, len));
@@ -626,20 +648,6 @@ pub const RecordOutput = struct {
                 continue;
             }
             if (ty == .record) {
-                // An undefined subobject has no active union arm or valid pointers.
-                // Preserve the poison without interpreting any of its fields.
-                const size = ty.record.layout.size;
-                if (size != 0 and rows_base == null and try mem.allUndefined(address + base, size)) {
-                    var offset: u32 = 0;
-                    for ([_]ir.Width{ .qword, .dword, .word, .byte }) |width| {
-                        const bytes = @backingInt(width) / 8;
-                        while (size - offset >= bytes) : (offset += bytes) {
-                            if (out.words.items.len >= max_values / 2) return error.NoSpaceLeft;
-                            try out.words.append(arena, .{ .offset = base + offset, .width = width, .bits = 0, .bytes = null, .poison = true });
-                        }
-                    }
-                    continue;
-                }
                 try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining, rows_base);
                 continue;
             }
@@ -650,22 +658,30 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .scalar(base + pos, tagged.tag_width, bits));
                     break :blk tagged.tagIndex(bits) orelse return error.OutOfRange;
                 } else 0;
-                ty = if (graph.file_initializer != null and tagged.variants[tag].layout_only != null)
-                    try parent.variantType(tagged, tag)
-                else
-                    try tagged.payload(tag);
-                if (graph.file_initializer != null and tagged.has_slice and
-                    (ty == .slice or ty == .record_slice or ty == .sentinel_slice)) return error.UnsupportedBody;
+                ty = try parent.comptimeVariantType(tagged, tag);
+                if (rows_base == null and graph.file_initializer != null and tagged.has_slice and
+                    (ty == .record_slice or ty == .sentinel_slice or (ty == .slice and (!ty.slice.elem.same(.byte) or ty.slice.writable)))) return error.UnsupportedBody;
                 base += tagged.payloadOffset();
             }
             if (ty == .void_value) continue;
             if (ty == .record) {
-                if (ty.record.hasBorrow(.slice) and (graph.file_initializer == null or ty.record.hasBorrow(.writable))) return error.UnsupportedBody;
+                const active_payload = field.ty == .tagged and (graph.outputs.result == .record or rows_base != null);
+                if (ty.record.hasBorrow(.slice) and ((!active_payload and graph.file_initializer == null) or ty.record.hasBorrow(.writable))) return error.UnsupportedBody;
                 try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining, rows_base);
                 continue;
             }
             if (ty == .record_slice) ty = try parent.fieldValueType(record, ty, .access);
-            if (rows_base != null and graph.file_initializer != null and
+            if (rows_base) |offset| if (ty == .record_pointer and !ty.record_pointer.writable and ty.record_pointer.array_len == null) {
+                const ptr = try mem.load(address + base, 8);
+                if (ptr == 0 and ty.record_pointer.optional) continue;
+                if (graph.named_records.get(ptr)) |binding| {
+                    const child = try Graph.freezeNamedRecord(parent, binding);
+                    try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .named = child } });
+                    continue;
+                }
+            };
+            const nested_result = rows_base == null and graph.file_initializer == null and graph.outputs.result == .record and record != out.ty;
+            if (((rows_base != null and graph.file_initializer != null) or nested_result) and
                 ((ty == .many and ty.many.passing == .many) or (ty == .record_pointer and !ty.record_pointer.writable) or
                     (ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem == .record)))
             forward: {
@@ -691,10 +707,16 @@ pub const RecordOutput = struct {
                         if (offset < table.bytes.len) break :blk try storage.forward(graph, origin, table) + @as(u32, @intCast(offset));
                     }
                     // Inline child rows have no backing table. Copy them below.
-                    if (ty == .slice) break :forward;
+                    if (ty == .slice or rows_base == null) break :forward;
                     return error.UnsupportedBody;
                 };
-                try storage.slots.append(graph.arena, .{ .offset = rows_base.? + base, .target = .{ .interior = target } });
+                if (rows_base) |offset| {
+                    try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .interior = target } });
+                } else {
+                    var word = Word.scalar(base, .qword, 0);
+                    word.interior = target;
+                    try out.words.append(arena, word);
+                }
                 if (ty == .slice) try out.words.append(arena, .scalar(base + 8, .qword, try mem.load(address + base + 8, 8)));
                 continue;
             }
@@ -797,9 +819,9 @@ pub const RecordOutput = struct {
                 continue;
             }
             const sentinel = ty == .sentinel_slice and ty.sentinel_slice.end == .zero_byte;
-            // Mutable receiver snapshots only support whole byte strings,
-            // not relocated optional payloads across successive calls.
-            if (ty == .slice and ty.slice.optional and !graph.record_argument and graph.file_initializer == null and graph.outputs.result != .records) return error.UnsupportedBody;
+            // Mutable receiver snapshots cannot relocate optional payloads
+            // across successive calls. A returned record freezes its own strings.
+            if (ty == .slice and ty.slice.optional and graph.outputs.receiver != null) return error.UnsupportedBody;
             const nullable_slice = if (sentinel) ty.sentinel_slice.optional else ty == .slice and ty.slice.optional;
             if (nullable_slice and try mem.load(address + base, 8) == 0) {
                 // A null slice has no initialized length. Materialize a complete
@@ -821,12 +843,16 @@ pub const RecordOutput = struct {
                 }
                 // Child rows start past the outer table's reserved bytes.
                 // Only the outer table may add another level of rows.
-                const outer = if (rows_base) |offset| (graph.outputs.result == .records or graph.file_initializer != null) and offset == 0 else graph.file_initializer != null;
+                const outer = if (rows_base) |offset| (graph.outputs.result == .records or graph.file_initializer != null or graph.record_argument) and offset == 0 else graph.file_initializer != null;
                 const elem = ty.slice.elem;
                 const table = elem == .slice and !elem.slice.optional and !elem.slice.writable and elem.slice.child == .record;
-                if (outer and !ty.slice.writable and !ty.slice.optional and (elem == .record or table)) {
+                // A sealed array may follow other allocations in this result.
+                // Its nested rows must still point into immutable input data.
+                const sealed = rows_base != null and graph.seals.types.contains(address) and elem == .record;
+                if ((outer or sealed) and !ty.slice.writable and !ty.slice.optional and (elem == .record or table)) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
+                    if (!outer and len != 0 and !mem.immutableBacking(ptr)) return error.RuntimeArgument;
                     var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(elem.layout().alignment) else 0);
                     if (len != 0) {
                         const target = if (!table) try readRows(storage, parent, graph, ptr, elem.record, len, remaining) else blk: {
@@ -855,7 +881,7 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .scalar(base + 8, .qword, len));
                     continue;
                 }
-                if (graph.outputs.result == .record and rows_base == null and field.ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem.same(Sema.string_element)) {
+                if ((graph.outputs.result == .record or graph.record_argument) and rows_base == null and field.ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem.same(Sema.string_element)) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
                     var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(8) else 0);
@@ -874,6 +900,17 @@ pub const RecordOutput = struct {
                 if (graph.outputs.result == .record and rows_base == null and !ty.slice.writable and !ty.slice.optional and !ty.slice.elem.same(.byte)) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
+                    // A frozen file record stores anonymous enum arrays after its fields.
+                    if (ty.slice.elem == .enumeration) if (graph.interiors.get(ptr)) |bytes| {
+                        const layout = ty.slice.elem.layout();
+                        const size = try std.math.mul(u64, len, layout.size);
+                        if (size > bytes.len) return error.OutOfBounds;
+                        var word = Word.scalar(base, .qword, 0);
+                        word.interior = try storage.forward(graph, ptr, .{ .bytes = bytes[0..size], .alignment = layout.alignment, .slots = &.{} });
+                        try out.words.append(arena, word);
+                        try out.words.append(arena, .scalar(base + 8, .qword, len));
+                        continue;
+                    };
                     if (ty.slice.elem == .union_storage and (graph.seals.types.contains(ptr) or (len == 0 and ptr == Sema.zeroSizeAddress(ty.slice.elem.layout().alignment)))) {
                         var word = Word.scalar(base, .qword, 0);
                         if (graph.seals.types.get(ptr)) |index| {
@@ -952,7 +989,7 @@ pub const RecordOutput = struct {
                 remaining.* -= len;
                 const ptr = try mem.load(address + base, 8);
                 var word = Word.scalar(base, .qword, 0);
-                if (ty.slice.optional) {
+                if (ty.slice.optional or (field.ty == .tagged and graph.file_initializer != null)) {
                     const str: Program.Argument.String = if (graph.record_argument)
                         .whole(try readBytes(arena, mem, ptr, len))
                     else
@@ -1028,6 +1065,7 @@ fn readInto(mem: *const memory.Memory, ptr: u64, bytes: []u8) !void {
 
 pub const Outputs = struct {
     returned: bool,
+    unwrap_record: bool = false,
     payload_enum: ?*const Enum = null,
     static_slices: bool = false,
     result: union(enum) {
@@ -1080,6 +1118,7 @@ pub const Initializer = struct {
 };
 pub const Expression = struct {
     node: Node,
+    unwrap: bool = false,
     field_baseline: ?Node = null,
     dimensions: ?*const Sema.NamedParams = null,
     reify_element: ?Program.Element = null,
@@ -1170,6 +1209,12 @@ pub fn prefixRows(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref, ty: *const
     return out;
 }
 
+pub fn prefixTable(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: u32, ty: *const Program.Record) anyerror!constant_data.Table {
+    var out: constant_data.Table = undefined;
+    _ = try ctx.runPrefix(s, s, ptr, .{ .table = .{ .len = len, .ty = ty, .out = &out } });
+    return out;
+}
+
 pub fn prefixSlice(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref) anyerror![]const u8 {
     var bytes: []const u8 = undefined;
     _ = try ctx.runPrefix(s, s, ptr, .{ .slice = .{ .len = len, .bytes = &bytes } });
@@ -1233,6 +1278,7 @@ const Prefix = union(enum) {
     string: struct { len: ir.Ref, out: *Program.Argument.String },
     record: *RecordOutput,
     rows: struct { len: ir.Ref, ty: *const Program.Record, out: *[]const RecordOutput, by_value: bool },
+    table: struct { len: u32, ty: *const Program.Record, out: *constant_data.Table },
     finish_type,
 };
 
@@ -1265,6 +1311,7 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     // Only execution storage is temporary. The full run owns the visits,
     // queued queries and branch charges; both runs spend lowering fuel.
     var graph: Graph = .{ .arena = s.arena, .mem = .initArena(a), .seals = .init(a), .file_initializer = null };
+    graph.record_argument = mode == .record;
     graph.mem.seals = &graph.seals;
     // A folded constructor has no later runtime execution. Commit its
     // dependencies and quota once, including work after the last probe.
@@ -1316,9 +1363,10 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
         if (len != 0 and !graph.mem.immutableBacking(run.bits)) return error.RuntimeArgument;
         mode.slice.bytes.* = try readBytes(s.symbols, &graph.mem, run.bits, len);
     }
-    if (mode == .record) {
+    if (mode == .record) try mode.record.read(s.arena, parent, &graph, run.bits);
+    if (mode == .table) {
         graph.record_argument = true;
-        try mode.record.read(s.arena, parent, &graph, run.bits);
+        mode.table.out.* = try graph.freezeRows(parent, run.bits, mode.table.ty, mode.table.len);
     }
     if (mode == .rows) {
         const rows = mode.rows;
@@ -1850,6 +1898,8 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             break :blk .{ .aggregate = shape };
         },
         .record => |ty| blk: {
+            // Optional record calls return a null address for an absent payload.
+            if (graph.outputs.unwrap_record and bits == 0) break :blk .null_value;
             const out = try parent.arena.create(RecordOutput);
             out.* = .{ .ty = ty, .words = .empty };
             if (graph.memo_words) |words| try out.words.appendSlice(parent.arena, words) else try out.read(parent.arena, parent, graph, bits);
@@ -2099,6 +2149,21 @@ const Graph = struct {
         };
     }
 
+    fn freezeNamedRecord(parent: *Sema, binding: *const Sema.Binding) !*const constant_data.Table {
+        const source = binding.dependency.kind.literal_aggregate;
+        if (!source.selfContained()) return error.UnsupportedBody;
+        // A forwarded row outlives the nested evaluator's symbol arena.
+        const a = parent.evaluation.symbols;
+        const child = try a.create(constant_data.Table);
+        child.* = .{
+            .symbol = try a.dupe(u8, source.symbol.?),
+            .alignment = source.alignment,
+            .bytes = try a.dupe(u8, source.bytes),
+            .slots = try a.dupe(constant_data.Table.Slot, source.slots),
+        };
+        return child;
+    }
+
     // Only complete immutable records with a stable symbol can escape.
     // Both the slots and the records' interior string pointers relocate.
     fn freezeNamedSlice(g: *const Graph, parent: *Sema, ptr: u64, len: usize, elem: Program.Element) !constant_data.Table {
@@ -2109,15 +2174,7 @@ const Graph = struct {
             const address = try g.mem.load(try std.math.add(u64, ptr, i * 8), 8);
             const binding = g.named_records.get(address) orelse return error.UnsupportedBody;
             if (binding.named_record != elem.named_address.identity) return error.TypeMismatch;
-            const source = binding.dependency.kind.literal_aggregate;
-            const child = try parent.symbols.create(constant_data.Table);
-            child.* = .{
-                .symbol = try parent.symbols.dupe(u8, source.symbol.?),
-                .alignment = source.alignment,
-                .bytes = try parent.symbols.dupe(u8, source.bytes),
-                .slots = try parent.symbols.dupe(constant_data.Table.Slot, source.slots),
-            };
-            slot.* = .{ .offset = @intCast(i * 8), .target = .{ .named = child } };
+            slot.* = .{ .offset = @intCast(i * 8), .target = .{ .named = try freezeNamedRecord(parent, binding) } };
         }
         return .{ .bytes = bytes, .alignment = 8, .slots = slots };
     }
@@ -2562,10 +2619,12 @@ const Graph = struct {
                         if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];
                         break :blk global_base + (@as(u64, slot.index) << 32);
                     },
+                    // Scalars and plain arrays can read a borrowed table
+                    // without forwarding its interior pointers into a record.
                     .literal_aggregate => |literal| if ((binding.frozen_record == null or g.outputs.result == .table_slice or
-                        (!binding.returned_storage and (g.outputs.result == .direct or
+                        (!binding.returned_storage and (g.outputs.result == .direct or g.outputs.result == .wide or g.outputs.result == .array or
                             (!alias and binding.frozen_record.?.contains_types) or
-                            (!alias and g.file_initializer != null and literal.capturable())))) and
+                            (!alias and (g.file_initializer != null or g.outputs.unwrap_record) and literal.capturable())))) and
                         (literal.slots.len == 0 or literal.slots[0].target == .interior or binding.named_record != null or
                             (binding.frozen_record != null and literal.slots[0].target == .evaluated)))
                     blk: {
@@ -2580,7 +2639,7 @@ const Graph = struct {
                             };
                         }
                         const ptr = try g.mem.input(literal.bytes, literal.alignment);
-                        if (binding.frozen_record != null and !binding.frozen_record.?.contains_types and g.file_initializer != null and !alias and !binding.returned_storage) {
+                        if (binding.frozen_record != null and !binding.frozen_record.?.contains_types and (g.file_initializer != null or g.outputs.unwrap_record) and !alias and !binding.returned_storage) {
                             const token = table_base + (@as(u64, g.tables.items.len) << 32);
                             try g.tables.append(a, .{ .binding = &sema.bindings.items[cursor], .queries = sema.queries.items });
                             try g.table_inputs.put(a, ptr >> 32, .{ .base = ptr, .token = token });
@@ -2594,8 +2653,9 @@ const Graph = struct {
                         // Besides named inputs, keep the backing slot for &.{} coerced
                         // to a null-terminated pointer slice. It has no named owner.
                         const null_slot = g.outputs.static_slices and literal.bytes.len == 8 and literal.alignment >= 8 and std.mem.allEqual(u8, literal.bytes, 0);
+                        // File records can also own anonymous constant arrays, such as enum tags.
                         // Relocations and sealed snapshots have their own owners.
-                        if ((literal.symbol != null or null_slot) and literal.slots.len == 0 and binding.dependency.target == null and binding.sealed_array == null)
+                        if ((literal.symbol != null or null_slot or g.file_initializer != null) and literal.slots.len == 0 and binding.dependency.target == null and binding.sealed_array == null)
                             try g.constants.put(a, ptr, &sema.bindings.items[cursor]);
                         if (binding.sealed_array) |index| try g.seals.types.put(a, ptr, index);
                         for (literal.slots) |slot| {
@@ -2621,7 +2681,9 @@ const Graph = struct {
                                 address = entry.value_ptr.*;
                             }
                             g.relocate(literal.bytes.len, slot.offset, address);
-                            if (g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice) {
+                            if ((g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice) or
+                                (g.outputs.result == .record and !slot.string_descriptor))
+                            {
                                 try g.interiors.put(a, address, literal.bytes[slot.target.interior..]);
                             }
                             if ((slot.string_descriptor or binding.string_descriptors) and (g.outputs.result == .records or g.outputs.result == .record)) {
@@ -2729,10 +2791,10 @@ const Graph = struct {
                         const bytes = terminated[0 .. terminated.len + 1];
                         const ptr = try g.mem.input(bytes, 1);
                         if (slot) |entry| entry.value_ptr.* = ptr;
-                        // A named pointer or slice into a literal still borrows the
-                        // literal. An array declaration owns a distinct allocation.
+                        // Arguments can snapshot named strings. Published rows
+                        // may borrow literals, but named arrays own their storage.
                         const row = g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice;
-                        if (slot == null or (row and str == .literal and binding.dependency.sequence_form != .array))
+                        if (slot == null or g.record_argument or (row and str == .literal and binding.dependency.sequence_form != .array))
                             try g.putString(ptr, bytes);
                         break :blk ptr;
                     },

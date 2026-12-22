@@ -6,6 +6,52 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an optional integer alias preserves present zero and null in a selected initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const opt = @import("group.zig");
+        \\fn read(n: ?i32) u8 { return if (n) |x| @intCast(x + 4) else 2; }
+        \\export fn start() u8 { return read(opt.group) * 10 + read(opt.absent); }
+        },
+        .{ .path = "group.zig", .bytes =
+        \\const ids = @import("ids.zig");
+        \\const win = @import("builtin").os.tag == .windows;
+        \\pub const group: ?ids.Id = if (win) null else 0;
+        \\pub const absent: ?ids.Id = if (win) 1 else null;
+        },
+        .{ .path = "ids.zig", .bytes = "pub const Id = i32;" },
+    }, "start", 42);
+}
+
+test "an imported tagged union member freezes its record constructor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Value = @import("types.zig").Value;
+        \\fn read(v: Value) u8 {
+        \\    return switch (v) { .none => 0, .item => |p| if (p.tag.kind == .last) 42 else 1 };
+        \\}
+        \\export fn start() u8 { return read(Value.selected); }
+        },
+        .{ .path = "types.zig", .bytes =
+        \\const Kind = enum { first, last };
+        \\const Tag = union(enum) { kind: Kind, none };
+        \\const Payload = struct {
+        \\    tag: Tag,
+        \\    ok: bool,
+        \\    fn make(k: Kind) Payload { return .{ .ok = true, .tag = .{ .kind = k } }; }
+        \\};
+        \\pub const Value = union(enum) {
+        \\    none, item: Payload,
+        \\    pub const selected: Value = .{ .item = Payload.make(.last) };
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "captured import projects an enum from an inline struct type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -990,6 +1036,19 @@ test "inline iteration projects default and overridden slices of comptime record
     try tests.checkFiles(&s, &files, "start", 21);
     files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &[_]lib.Entry{ .{ .key = .blue, .level = .high } } };";
     try tests.checkFiles(&s, &files, "start", 14);
+    files[0].bytes = root ++
+        \\const config = @import("config.zig");
+        \\pub const custom: lib.Settings = .{ .levels = &[_]lib.Entry{
+        \\    .{ .key = .red, .level = @fromBackingInt(@intCast(config.level)) },
+        \\    .{ .key = .blue, .level = .low },
+        \\} };
+    ;
+    var configured = files ++ [_]Session.Source{.{ .path = "config.zig", .bytes = "pub const level: u16 = 4;" }};
+    try tests.checkFiles(&s, &configured, "start", 42);
+    configured[2].bytes = "pub const level: u16 = 2;";
+    try tests.checkFiles(&s, &configured, "start", 22);
+    configured[2].bytes = "pub const level: u16 = 3;";
+    try testing.expectError(error.InvalidEnumTag, s.compileFiles(&configured, "start"));
     files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &[1]lib.Settings{ .{ .key = .blue, .level = .high } } };";
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
     files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &[2]lib.Entry{ .{ .key = .blue, .level = .high } } };";

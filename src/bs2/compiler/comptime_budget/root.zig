@@ -46,6 +46,8 @@ pub const Graph = struct {
     wrappers: usize = 0,
     initializer: bool = false,
     outer_array: bool = false,
+    signature: bool = false,
+    file_dependency: bool = false,
 };
 
 pub const Budget = struct {
@@ -95,17 +97,25 @@ pub const Budget = struct {
 
     /// A top-level aggregate or a named record freezes its storage and releases
     /// its graph. A comptime call can request many such records. Charge each
-    /// once. Direct array dependencies of a top-level array also freeze
-    /// independently. Deeper initializers must share that dependency's pool.
-    pub fn beginInitializer(b: *Budget, kind: enum { array, anonymous_block, named_record }, depth: usize) !Initializer {
-        const own_graph = if (b.graph.initializer)
-            b.graph.outer_array and depth == 1 and kind == .array
+    /// once. Direct dependencies of a file table, outer array or isolated
+    /// signature may freeze independently. Deeper initializers share the pool.
+    pub fn beginInitializer(b: *Budget, kind: enum { array, anonymous_block, named_record, file_dependency }, depth: usize) !Initializer {
+        // Projecting a row through another named table adds a receiver,
+        // not another dependency pool. Only the first dependency owns one.
+        const own_graph = if (kind == .file_dependency)
+            !b.graph.file_dependency and depth != 0
+        else if (b.graph.initializer)
+            depth == 1 and ((b.graph.outer_array and kind == .array) or (b.graph.signature and kind == .named_record))
         else
             depth == 0 or kind == .named_record;
         if (own_graph) try b.chargeLowering();
         const branches = b.beginDeclaration(default_quota);
         const saved: Initializer = .{ .branches = branches, .graph = if (own_graph) b.graph else null };
-        if (own_graph) b.graph = .{ .initializer = true, .outer_array = depth == 0 and kind == .array };
+        if (own_graph) b.graph = .{
+            .initializer = true,
+            .outer_array = depth == 0 and kind == .array,
+            .file_dependency = kind == .file_dependency,
+        };
         return saved;
     }
 
@@ -131,7 +141,7 @@ pub const Budget = struct {
         if (b.graph.remaining == 0) b.extendLowering();
         if (b.graph.remaining == 0) return null;
         const saved = b.graph;
-        b.graph = .{ .initializer = true };
+        b.graph = .{ .initializer = true, .signature = true };
         return saved;
     }
 
@@ -319,6 +329,38 @@ test "only signatures that lower expressions consume a slot" {
     b.endSignature(outer);
     try std.testing.expect(b.beginSignature() == null);
     try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+}
+
+test "an isolated signature can freeze a named receiver without renewing its nested budget" {
+    var b: Budget = .{};
+    const outer = b.beginSignature();
+    const receiver = try b.beginInitializer(.named_record, 1);
+    try std.testing.expect(receiver.graph != null);
+    const nested = try b.beginInitializer(.named_record, 2);
+    try std.testing.expect(nested.graph == null);
+    try b.chargeLowering();
+    b.endInitializer(nested, .success);
+    try std.testing.expectEqual(initial_limit - 1, b.graph.remaining);
+    b.endInitializer(receiver, .success);
+    try std.testing.expectEqual(initial_limit - 1, b.graph.remaining);
+    b.endSignature(outer);
+    try std.testing.expectEqual(initial_limit - 1, b.graph.remaining);
+}
+
+test "file dependencies charge the table once and cannot replenish their own graph" {
+    var b: Budget = .{};
+    const table = try b.beginInitializer(.named_record, 0);
+    defer b.endInitializer(table, .success);
+    b.graph.remaining = 3;
+    for (1..4) |depth| {
+        const dep = try b.beginInitializer(.file_dependency, depth);
+        for (0..initial_limit) |_| try b.chargeLowering();
+        const inner = try b.beginInitializer(.file_dependency, depth + 1);
+        try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+        b.endInitializer(inner, .failure);
+        b.endInitializer(dep, .success);
+    }
+    try std.testing.expectError(error.BudgetExceeded, b.beginInitializer(.file_dependency, 1));
 }
 
 test "temporary graphs charge the parent and cannot replenish nested work" {
