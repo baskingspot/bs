@@ -138,7 +138,14 @@ pub const Vector = union(enum) {
         }
     }
 };
-pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding, returned: bool, payload_enum: ?*const Enum = null };
+pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding, returned: bool, payload_enum: ?*const Enum = null, source: ?Source = null };
+
+/// The storage a slice result points into, when the evaluation did not
+/// create that storage itself.
+pub const Source = struct {
+    base: union(enum) { frame: struct { sema: *const Sema, ref: ir.Ref }, named: *const Sema.Binding },
+    offset: u32,
+};
 
 // Borrowed only while lowering the suspended machine's callee. A parameter
 // can name an immutable string without making its virtual address a constant.
@@ -522,6 +529,8 @@ pub const RecordOutput = struct {
         string_descriptor: bool = false,
         poison: bool,
         borrowed_bytes: bool = false,
+        // Where bytes came from, if the evaluation did not create them.
+        source: ?Source = null,
 
         pub fn scalar(offset: u32, width: ir.Width, bits: u64) Word {
             return .{ .offset = offset, .width = width, .bits = bits, .bytes = null, .poison = false };
@@ -1121,6 +1130,7 @@ pub const RecordOutput = struct {
                         out.contains_loans = true;
                     }
                     word.bytes = try readBytes(arena, mem, ptr, len);
+                    if (!graph.record_argument) word.source = try graph.sliceSource(parent, ptr, len == 0);
                 }
                 try out.words.append(arena, word);
                 try out.words.append(arena, .scalar(base + 8, .qword, len));
@@ -1671,7 +1681,7 @@ const Memo = struct {
         if (result == .record) {
             const out = result.record;
             if (out.storage != null or out.contains_loans) return;
-            for (out.words.items) |w| if (w.global != null or w.interior != null) return;
+            for (out.words.items) |w| if (w.global != null or w.interior != null or w.source != null) return;
             words = try copyWords(ctx.scratch, out.words.items);
         }
         // At the final quota every raise in the call is a no-op. Reuse only
@@ -1941,7 +1951,13 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
     try parent.visit(reached);
     // Freeze the wrapper's result before committing any scalar writes.
     var global: ?*const Sema.Binding = null;
-    const result: Result = switch (graph.outputs.result) {
+    var source: ?Source = null;
+    switch (graph.outputs.result) {
+        inline .table_slice, .enum_slice => |slice| source = try graph.sliceSource(parent, bits, try graph.mem.load(slots[slice.len], 8) == 0),
+        .string => |slot| source = try graph.sliceSource(parent, bits, try graph.mem.load(slots[slot], 8) == 0),
+        else => {},
+    }
+    const result: Result = result: switch (graph.outputs.result) {
         .integer_literal => |ty| .{ .literal = .{ .small = Sema.decode(ty, bits) } },
         .direct => |ty| blk: {
             if (ty == .word) switch (ty.word) {
@@ -1971,7 +1987,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             if (len > max_values / @max(1, stride)) return error.NoSpaceLeft;
             break :blk .{ .enum_slice = .{ .ty = slice.ty, .len = len, .bytes = try readBytes(parent.symbols, &graph.mem, bits, len * stride) } };
         },
-        .string => |slot| .{ .string = try graph.freezeString(parent.arena, bits, try graph.mem.load(slots[slot], 8)) },
+        .string => |slot| if (source == null) .{ .string = try graph.freezeString(parent.arena, bits, try graph.mem.load(slots[slot], 8)) } else continue :result .{ .byte_copy = slot },
         .byte_copy => |slot| blk: {
             const len = try graph.mem.load(slots[slot], 8);
             if (len > max_values) return error.NoSpaceLeft;
@@ -2096,6 +2112,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         .global = global,
         .returned = graph.outputs.returned,
         .payload_enum = graph.outputs.payload_enum,
+        .source = source,
     };
 }
 
@@ -2272,6 +2289,7 @@ const Graph = struct {
     static_bytes: std.ArrayList(struct { base: u64, symbol: []const u8, bytes: []const u8, alignment: u32 }) = .empty,
     named_records: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
     callbacks: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    sources: std.AutoHashMapUnmanaged(u64, struct { base: u64, origin: ?*const Sema.Origin, named: ?*const Sema.Binding }) = .empty,
     interiors: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     strings: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     borrowed_strings: bool = false,
@@ -2431,6 +2449,65 @@ const Graph = struct {
         return null;
     }
 
+    fn addSource(g: *Graph, binding: *const Sema.Binding, base: u64) !void {
+        const kind = binding.dependency.kind;
+        if (kind != .data and kind != .literal_aggregate and kind != .string) return;
+        const named = constantName(binding) != null;
+        if ((binding.origin == null and !named) or base <= std.math.maxInt(u32) or base >= global_base) return;
+        const entry = try g.sources.getOrPut(g.arena, base >> 32);
+        if (!entry.found_existing) entry.value_ptr.* = .{ .base = base, .origin = null, .named = null };
+        const source = entry.value_ptr;
+        if (source.origin == null) source.origin = binding.origin;
+        if (source.named == null and named) source.named = binding;
+    }
+
+    fn constantName(binding: *const Sema.Binding) ?[]const u8 {
+        if (binding.dependency.target != null) return if (binding.decl.decl.kind == .@"const") binding.decl.symbol else null;
+        return if (binding.dependency.kind == .literal_aggregate) binding.dependency.kind.literal_aggregate.symbol else null;
+    }
+
+    /// Find the constant this address points into. The high half of an
+    /// address names its allocation, even one past the last element.
+    fn sliceSource(g: *const Graph, parent: *Sema, ptr: u64, empty: bool) !?Source {
+        const input = g.sources.get(ptr >> 32) orelse return null;
+        const offset = std.math.cast(u32, ptr -% input.base) orelse return null;
+        if (input.origin) |origin| if (origin.within(parent)) |local| if (local.address(offset, empty)) |found| {
+            const ref, const start = found;
+            return .{ .base = .{ .frame = .{ .sema = parent, .ref = ref } }, .offset = start };
+        };
+        // A named constant is linked by its symbol, whoever reads it. Without
+        // either owner, a copy would silently have a different address.
+        const source = input.named orelse return error.UnsupportedBody;
+        const a = parent.symbols;
+        var table: constant_data.Table = switch (source.dependency.kind) {
+            .literal_aggregate => |table| if (table.capturable()) table else return error.UnsupportedBody,
+            .string => |str| string: {
+                const bytes = try str.terminated(a);
+                break :string .{ .bytes = bytes[0 .. bytes.len + 1], .alignment = 1, .slots = &.{} };
+            },
+            .data => |array| data: {
+                const image = try constant_data.encode(a, g.arena, &source.decl.file.program, source.decl.symbol, .rodata, array);
+                const slots = try a.alloc(constant_data.Table.Slot, image.pointers.len);
+                for (image.pointers, slots) |entry, *slot| slot.* = .{
+                    .offset = @intCast(entry.offset),
+                    .target = if (entry.encoding == .callback64) .{ .evaluated = entry.target } else .{ .interior = @intCast(entry.target_offset) },
+                };
+                break :data .{ .bytes = image.bytes, .alignment = @intCast(image.alignment), .slots = slots };
+            },
+            else => unreachable,
+        };
+        const slots = try a.dupe(constant_data.Table.Slot, table.slots);
+        for (slots) |*slot| if (slot.target == .evaluated) {
+            slot.target.evaluated = try a.dupe(u8, slot.target.evaluated);
+        };
+        table.slots = slots;
+        table.bytes = try a.dupe(u8, table.bytes);
+        table.symbol = try a.dupe(u8, constantName(source).?);
+        const binding = try a.create(Sema.Binding);
+        binding.* = parent.inlineData(.{ .literal_aggregate = table });
+        return .{ .base = .{ .named = binding }, .offset = offset };
+    }
+
     fn freezeTable(g: *const Graph, parent: *Sema, ptr: u64) !*const Sema.Binding {
         const index = (ptr - table_base) >> 32;
         if (@as(u32, @truncate(ptr)) != 0 or index >= g.tables.items.len) return error.UnsupportedBody;
@@ -2455,7 +2532,7 @@ const Graph = struct {
         for (slots) |*slot| switch (slot.target) {
             .callback => |i| slot.target = .{ .evaluated = entry.queries[i].decl.symbol },
             .evaluated => {},
-            .interior, .named, .data => return error.UnsupportedBody,
+            .interior, .named, .data, .sibling => return error.UnsupportedBody,
         };
         table.slots = slots;
         return binding;
@@ -2837,7 +2914,13 @@ const Graph = struct {
                                 if (!entry.found_existing) entry.value_ptr.* = try g.mem.input(child.bytes, child.alignment);
                             };
                         }
-                        const ptr = try g.mem.input(literal.bytes, literal.alignment);
+                        // A slice of a named constant and the constant itself share one input.
+                        const shared = if (literal.symbol != null and literal.slots.len == 0 and binding.dependency.target == null and binding.named_record == null and binding.frozen_record == null)
+                            try g.inputs.getOrPut(a, literal.symbol.?)
+                        else
+                            null;
+                        const ptr = if (shared != null and shared.?.found_existing) shared.?.value_ptr.* else try g.mem.input(literal.bytes, literal.alignment);
+                        if (shared) |entry| entry.value_ptr.* = ptr;
                         if (binding.frozen_record != null and !binding.frozen_record.?.contains_types and read_tables and !binding.returned_storage) {
                             const token = table_base + (@as(u64, g.tables.items.len) << 32);
                             try g.tables.append(a, .{ .binding = &sema.bindings.items[cursor], .queries = sema.queries.items });
@@ -3004,6 +3087,7 @@ const Graph = struct {
                         break :blk ptr;
                     },
                 };
+                try g.addSource(&sema.bindings.items[cursor], data[cursor]);
             }
             cursor += 1;
         }

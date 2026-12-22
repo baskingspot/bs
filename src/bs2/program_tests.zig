@@ -946,6 +946,18 @@ test "generated loop tests keep the writes of an if arm or a catch" {
     try regression(.tested, 29);
 }
 
+test "generated conditions return from the right operand of and and or" {
+    // One mask per place, each with another result type.
+    try regression(.operand, 0);
+    try regression(.operand, 75);
+    try regression(.operand, 150);
+    try regression(.operand, 223);
+    try regression(.operand, 290);
+    try regression(.operand, 367);
+    try regression(.operand, 435);
+    try regression(.operand, 510);
+}
+
 test "generated conditions carry writes through a prong that leaves the loop" {
     try regression(.leaving, 4);
     try regression(.leaving, 8);
@@ -1363,6 +1375,326 @@ test "nested value switches carry the writes from every level" {
     }}, 49);
 }
 
+test "generated constant arrays outlive the frame that returns a slice" {
+    inline for (0..9) |option| try regression(.static_array, 1 << option);
+    try regression(.static_array, 0);
+    // Joined file constants, typed copies and aligned linked rows.
+    try regression(.static_array, 259);
+    try regression(.static_array, 261);
+    try regression(.static_array, 201);
+}
+
+test "generated literals that contain a constant array outlive the frame" {
+    // Records and unions, each with short lists and long splats.
+    inline for (.{ 0, 1, 3, 12, 13, 15, 28, 44, 45 }) |mask| try regression(.static_field, mask);
+}
+
+test "generated slices from comptime calls point into their source constant" {
+    inline for (.{ 0, 21, 42, 63, 69, 85, 101, 121 }) |mask| try regression(.comptime_view, mask);
+}
+
+test "a comptime slice keeps its source address, alone, in a record and after an edit" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\const Named = struct { n: u32, s: []const u8 };
+        \\fn tail(v: []const u8) []const u8 { return v[1..]; }
+        \\fn name(v: []const u8) Named { return .{ .n = 2, .s = v[1..] }; }
+        \\fn rest(v: Named) []const u8 { return tail(v.s); }
+        \\fn known(comptime v: []const u8) usize { return v.len; }
+        \\export fn start() u8 {
+        \\    const a: [4]u8 = .{ 7, 8, 9, 10 };
+        \\    const b: [4]u8 = .{ 7, 8, 9, 10 };
+        \\    const p = comptime tail(&a);
+        \\    const q = comptime tail(&b);
+        \\    if (p.ptr != a[1..].ptr or q.ptr != b[1..].ptr) return 1;
+        \\    const f = comptime tail(&file);
+        \\    if (f.ptr != file[1..].ptr) return 2;
+        \\    const r = comptime name(&b);
+        \\    if (r.s.ptr != q.ptr or known(r.s) != 3) return 3;
+        \\    const t = comptime rest(r);
+        \\    if (t.ptr != b[2..].ptr or t.len != 2) return 4;
+        \\    const g = comptime name(&file);
+        \\    if (g.s.ptr != f.ptr) return 5;
+        \\    return f[0] + g.s[1];
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, body ++ "const file: [4]u8 = .{ 7, 8, 9, 10 };", "start", 17);
+    try tests.checkSource(&s, body ++ "const file: [4]u8 = .{ 7, 20, 22, 10 };", "start", 42);
+    try tests.checkSource(&s, body ++ "const file: [3]u8 = .{ 7, 30, 3 };", "start", 33);
+}
+
+test "generated runtime arrays and mutable copies keep private storage" {
+    inline for (0..16) |mask| try regression(.private, mask);
+}
+
+test "a constant record, union, float or bool outlives the frame that returns its address" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const P = struct { x: u32, y: u8 = 1, xs: [2]u32 = .{ 5, 6 } };
+        \\const U = union(enum) { n: u32, s: []const u8 };
+        \\fn clobber(n: u32) u32 { var a: [64]u32 = @splat(n); a[n] += 1; return a[n]; }
+        \\fn record(n: u32) ?*const P { if (n == 0) return null; const p: P = .{ .x = 9 }; return &p; }
+        \\fn field(n: u32) []const u32 { const p = P{ .x = 9 }; return p.xs[n..]; }
+        \\fn tagged() *const U { const u: U = .{ .n = 11 }; return &u; }
+        \\fn many(n: u32) []const U { const r = [_]U{ .{ .s = "ab" }, .{ .n = 16 } }; return r[n..]; }
+        \\fn float() *const f64 { const f: f64 = 1.5; return &f; }
+        \\fn flag() *const bool { const b = true; return &b; }
+        \\pub fn main() u8 {
+        \\    const e = float();
+        \\    const f = flag();
+        \\    const a = record(1).?;
+        \\    const b = field(1);
+        \\    const c = tagged();
+        \\    const d = many(1);
+        \\    if (clobber(3) != 4 or e.* != 1.5 or !f.*) return 1;
+        \\    return @intCast(a.x + b[0] + c.n + d[0].n);
+        \\}
+    }}, 42);
+}
+
+test "constants that point to other constants keep one address" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const S = struct { p: *const u32, q: []const u32 };
+        \\const N = struct { r: *const S, t: []const u32 };
+        \\const Pair = struct { a: []const u32, b: []const u32 };
+        \\fn clobber(n: u32) u32 { var a: [64]u32 = @splat(n); a[n] += 1; return a[n]; }
+        \\fn chain(n: u32) ?*const N {
+        \\    const a = [_]u32{ 7, 20, 2 };
+        \\    const s = S{ .p = &a[1], .q = a[1..] };
+        \\    const v: N = .{ .r = &s, .t = &a };
+        \\    if (v.r != &s or v.r.p != &a[1] or &v.t[n] != s.p or s.q.ptr != a[1..].ptr) return null;
+        \\    return &v;
+        \\}
+        \\fn pairs(n: u32) []const Pair {
+        \\    const r = [_]Pair{blk: {
+        \\        const m = [_]u32{ 1, 20 };
+        \\        break :blk .{ .a = &m, .b = m[1..] };
+        \\    }};
+        \\    return r[n..];
+        \\}
+        \\pub fn main() u8 {
+        \\    const v = chain(1) orelse return 1;
+        \\    const w = pairs(0)[0];
+        \\    if (clobber(3) != 4 or v.r.p != &v.t[1] or w.b.ptr != w.a.ptr + 1) return 2;
+        \\    return @intCast(v.r.p.* + v.r.q[1] + w.b[0]);
+        \\}
+    }}, 42);
+}
+
+test "a constant copied from strings and union arrays outlives the frame" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const name = "defg";
+        \\const S = struct { a: [3]u8, b: [4]u8 };
+        \\const U = union(enum) { a: [9]u8, s: []const u8 };
+        \\fn clobber(n: u32) u32 { var a: [64]u32 = @splat(n); a[n] += 1; return a[n]; }
+        \\fn text() *const S { return &.{ .a = "abc".*, .b = name.* }; }
+        \\fn many(n: usize) []const U {
+        \\    const r = [_]U{ .{ .a = @splat(5) }, .{ .s = "xyz" }, .{ .a = "123456789".* } };
+        \\    return r[n..];
+        \\}
+        \\pub fn main() u8 {
+        \\    const p = text();
+        \\    const q = many(0);
+        \\    if (clobber(3) != 4 or p.a[2] != 'c' or p.b[3] != 'g') return 1;
+        \\    if (q[0].a[8] != 5 or q[1].s[2] != 'z' or q[2].a[8] != '9') return 2;
+        \\    return 42;
+        \\}
+    }}, 42);
+}
+
+test "a joined splat is static for a constant and private for a variable" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const S = struct { a: [12]u8 };
+        \\fn clobber(n: u32) u32 { var a: [64]u32 = @splat(n); a[n] += 1; return a[n]; }
+        \\fn bytes() []const u8 { return &(@as([11]u8, @splat(7)) ++ [1]u8{8}); }
+        \\fn field() *const S { return &.{ .a = @as([11]u8, @splat(7)) ++ [1]u8{9} }; }
+        \\fn count(n: u8) u32 {
+        \\    var x = @as([12]u8, @splat(1));
+        \\    var y: S = .{ .a = @as([11]u8, @splat(1)) ++ [1]u8{2} };
+        \\    x[n] += 1;
+        \\    y.a[n] += 1;
+        \\    const inner = if (n == 0) 0 else count(n - 1);
+        \\    return inner + x[0] + x[1] + y.a[0] + y.a[1];
+        \\}
+        \\pub fn main() u8 {
+        \\    const p = bytes();
+        \\    const q = field();
+        \\    if (clobber(3) != 4 or p[0] != 7 or p[11] != 8) return 1;
+        \\    if (q.a[0] != 7 or q.a[11] != 9) return 2;
+        \\    return @intCast(count(1) + 30);
+        \\}
+    }}, 42);
+}
+
+test "equal union literals share an address and different ones do not" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const U = union(enum) { a: [256]u8, s: []const u8, b: u32 };
+        \\fn full() *const U { return &.{ .a = @splat(7) }; }
+        \\fn same() *const U { return &.{ .a = @splat(7) }; }
+        \\fn last() *const U { return &.{ .a = @as([255]u8, @splat(7)) ++ [1]u8{8} }; }
+        \\fn text() *const U { return &.{ .s = "abc" }; }
+        \\fn copy() *const U { return &.{ .s = "abc" }; }
+        \\fn other() *const U { return &.{ .s = "abd" }; }
+        \\pub fn main() u8 {
+        \\    if (full() != same() or full() == last()) return 1;
+        \\    if (full().a[255] != 7 or last().a[255] != 8) return 2;
+        \\    if (text() != copy() or text() == other()) return 3;
+        \\    return if (other().s[2] == 'd') 42 else 4;
+        \\}
+    }}, 42);
+}
+
+test "a comptime table keeps the address of the constant it points to" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const S = struct { q: []const u32 };
+        \\pub fn main() u8 {
+        \\    const k = [_]u32{ 1, 42 };
+        \\    const v = [_]S{ .{ .q = &k }, .{ .q = k[1..] } };
+        \\    var i: usize = 0;
+        \\    _ = &i;
+        \\    inline for (v, 0..) |x, n| if (x.q[i..].ptr != k[n..].ptr) return 1;
+        \\    return @intCast(v[i + 1].q[0]);
+        \\}
+    }}, 42);
+}
+
+test "a joined file constant follows edits without rebuilding other functions" {
+    var s = Session.init(std.testing.allocator);
+    defer s.deinit();
+    const code =
+        \\fn clobber(n: u32) u32 { var a: [4]u32 = @splat(n); a[n] += 1; return a[n]; }
+        \\fn make(n: u32) []const u32 { const r = [_]u32{1} ++ tail; return r[n..]; }
+        \\export fn start() u32 { const s = make(2); return clobber(3) * s[0]; }
+        \\const tail = [_]u32{ 7,
+    ;
+    try tests.checkSource(&s, code ++ " 10 };", "start", 40);
+    try tests.checkSource(&s, code ++ " 11 };", "start", 44);
+    // Only make copied the bytes.
+    try std.testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, code ++ " 11 }; const extra = 2;", "start", 44);
+}
+
+test "generated loops stop themselves or leave the block around them" {
+    try regression(.escaping, 4);
+    try regression(.escaping, 9);
+    try regression(.escaping, 14);
+    try regression(.escaping, 33);
+    try regression(.escaping, 63);
+    try regression(.escaping, 127);
+}
+
+test "a block's defer keeps its write after a loop leaves the block" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn run(n: u32) u32 {
+        \\    var hits: u32 = 0;
+        \\    var sum: u32 = 0;
+        \\    const got: u32 = out: {
+        \\        defer hits += 1;
+        \\        for (0..3) |i| {
+        \\            if (i == n) break :out 7;
+        \\            sum += 1;
+        \\        }
+        \\        break :out 4;
+        \\    };
+        \\    return got * 10 + hits + sum;
+        \\}
+        \\pub fn main() u8 {
+        \\    return @truncate(run(1) + run(5));
+        \\}
+    }}, 116);
+}
+
+test "a record leaves its block from two loops deep" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const Pair = struct { a: u32, b: u32 };
+        \\fn run(n: u32) u32 {
+        \\    var sum: u32 = 0;
+        \\    const got: Pair = out: {
+        \\        for (0..2) |_| {
+        \\            for (0..3) |i| {
+        \\                if (i == n) break :out .{ .a = sum, .b = 1 };
+        \\                sum += 4;
+        \\            }
+        \\        }
+        \\        break :out .{ .a = 3, .b = sum };
+        \\    };
+        \\    return got.a * 10 + got.b;
+        \\}
+        \\pub fn main() u8 {
+        \\    return @truncate(run(1) * 3 + run(5));
+        \\}
+    }}, 177);
+}
+
+test "a void block ends from two loops deep" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn run(limit: usize) u32 {
+        \\    var sum: u32 = 0;
+        \\    out: {
+        \\        for (0..3) |i| {
+        \\            for (0..3) |j| {
+        \\                if (i * 3 + j == limit) break :out;
+        \\                sum += 2;
+        \\            }
+        \\            sum += 1;
+        \\        }
+        \\        sum += 50;
+        \\    }
+        \\    return sum;
+        \\}
+        \\pub fn main() u8 {
+        \\    return @truncate(run(4) * 3 + run(20));
+        \\}
+    }}, 98);
+}
+
+test "a loop can stop itself or leave its value block" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn run(start: u32, limit: u32) u32 {
+        \\    var n = start;
+        \\    var steps: u32 = 0;
+        \\    const got: u32 = out: {
+        \\        while (true) : (steps += 1) {
+        \\            if (n == 0) break;
+        \\            if (n > limit) break :out n + steps;
+        \\            n = if (n % 2 == 1) n * 3 + 1 else n - 2;
+        \\        }
+        \\        n += 5;
+        \\        break :out n * 2;
+        \\    };
+        \\    return got + n * 3 + steps;
+        \\}
+        \\pub fn main() u8 {
+        \\    return @truncate(run(3, 20) * 3 + run(2, 20) + run(7, 11));
+        \\}
+    }}, 209);
+}
+
+test "a loop's else can leave the block around it" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn run(items: []const u32) u32 {
+        \\    var sum: u32 = 0;
+        \\    const got: u32 = out: {
+        \\        for (items) |n| {
+        \\            if (n == 9) break;
+        \\            sum += n;
+        \\        } else {
+        \\            sum += 20;
+        \\            break :out sum;
+        \\        }
+        \\        break :out 3;
+        \\    };
+        \\    return got * 2 + sum;
+        \\}
+        \\pub fn main() u8 {
+        \\    return @truncate(run(&.{ 1, 2 }) * 3 + run(&.{ 4, 9, 1 }));
+        \\}
+    }}, 217);
+}
+
 test "a pointer to an explicit union literal keeps its nominal type" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const A = union(enum) { x: u8, y: u8 };
@@ -1706,6 +2038,25 @@ test "an optional pointer to a local record can be written through a generic res
     try regression(.zon_pointer, 1);
     try regression(.zon_pointer, 3);
     try regression(.zon_pointer, 30);
+}
+
+test "an entry returned by a generic map points at its enum key" {
+    try regression(.enum_address, 3);
+    try regression(.enum_address, 31);
+}
+
+test "an enum pointer field still checks its declaration and mutability" {
+    const prefix =
+        \\const E = enum(u32) { empty, full };
+        \\const Other = enum(u32) { empty, full };
+        \\fn Entry(K: type) type { return struct { p: *K }; }
+        \\pub fn main() u8 {
+        \\
+    ;
+    inline for (.{ "var key: Other = .empty;", "const key: E = .empty;" }) |decl| {
+        const program: []const File = &.{.{ .path = "root.zig", .bytes = prefix ++ decl ++ " const entry: Entry(E) = .{ .p = &key }; return @intCast(@intFromEnum(entry.p.*)); }" }};
+        try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 0 }, .propagate));
+    }
 }
 
 test "a fallback break in a loop fills the record before running defers" {

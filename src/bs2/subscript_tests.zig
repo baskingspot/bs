@@ -9985,8 +9985,8 @@ test "returned slices keep the selected offset and length across nested calls" {
     const values = [_]u16{ 270, 500, 901 };
     const endpoints = [_]u64{ 0, 1, 2, 3, 4, 5, 1 << 32, std.math.maxInt(u64) };
     for (endpoints) |n| for (endpoints) |i| {
-        mem.reset();
-        const result = graph.execute(&.{ n, i }, &frames, &scratch, .{ .blocks = 32 }, &mem);
+        var invocation = mem;
+        const result = graph.execute(&.{ n, i }, &frames, &scratch, .{ .blocks = 32 }, &invocation);
         if (n < 2) {
             try testing.expectEqual(0, try result);
         } else if (n > 4 or i >= n - 1) {

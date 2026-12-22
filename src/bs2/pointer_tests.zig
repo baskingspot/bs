@@ -14507,7 +14507,12 @@ test "named constant tables keep one symbol and rebind slots across failed edits
         if (tests.native) try tests.execute(image, .{ .exited = edit[1] });
         const snapshot = s.committed.?;
         try testing.expectEqual(edit[2], snapshot.reused);
-        try testing.expectEqual(1, snapshot.data.count());
+        try testing.expectEqual(2, snapshot.data.count());
+        for (snapshot.data.keys(), snapshot.data.values()) |key, data| {
+            if (std.mem.eql(u8, key, "root.zig:ops")) continue;
+            try testing.expectEqual(1, data.pointers.len);
+            try testing.expectEqualStrings("root.zig:ops", data.pointers[0].target);
+        }
         const slots = snapshot.data.get("root.zig:ops").?.pointers;
         try testing.expectEqual(2, slots.len);
         try testing.expectEqualStrings(edit[3], slots[0].target);
@@ -25096,9 +25101,11 @@ test "translated record edits rebind defaults, layout and pointer access" {
         if (job) |work| {
             var cells: [@sizeOf(T)]memory.Cell = undefined;
             var mem = memory.Memory.init(&cells);
+            const row = s.state.building.data.values()[0];
+            const address = try mem.input(row.bytes, row.alignment);
             const scratch = try arena.allocator().alloc(u64, work.input.values.len);
             const calls = [_]ir.Call{.{ .arguments = &.{@alignOf(T)}, .result = 0 }};
-            try testing.expectEqual(count, try work.input.executeMemory(&.{}, &calls, scratch, 1, &mem, &.{}));
+            try testing.expectEqual(count, try work.input.executeMemory(&.{}, &calls, scratch, 1, &mem, &.{address}));
             try testing.expectEqual(@sizeOf(T), mem.used);
             try testing.expectEqual(171, try mem.load(mem.base + @offsetOf(T, "tag"), 1));
             try testing.expectEqual(@as(u32, @bitCast(@as(i32, -123456))), try mem.load(mem.base + @offsetOf(T, "delta"), 4));

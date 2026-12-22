@@ -122,21 +122,29 @@ pub const Family = enum {
     fallback,
     carried,
     tested,
+    operand,
     leaving,
     splat,
     wrapped_instance,
     zon_pointer,
+    enum_address,
     direct_instance,
     handler,
     named_error,
     union_pointer,
     namespace_call,
+    returned_union,
     shaped,
     yielding,
+    escaping,
     anchored,
     chosen,
     nullable,
     address,
+    static_array,
+    static_field,
+    comptime_view,
+    private,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -243,21 +251,29 @@ pub const Family = enum {
             .fallback => Fallback,
             .carried => Carried,
             .tested => Tested,
+            .operand => Operand,
             .leaving => Leaving,
             .splat => Splat,
             .wrapped_instance => WrappedInstance,
             .zon_pointer => ZonPointer,
+            .enum_address => EnumAddress,
             .direct_instance => DirectInstance,
             .handler => Handler,
             .named_error => NamedError,
             .union_pointer => UnionPointer,
             .namespace_call => NamespaceCall,
+            .returned_union => ReturnedUnion,
             .shaped => Shaped,
             .yielding => Yielding,
+            .escaping => Escaping,
             .anchored => Anchored,
             .chosen => Chosen,
             .nullable => Nullable,
             .address => Address,
+            .static_array => StaticArray,
+            .static_field => StaticField,
+            .comptime_view => ComptimeView,
+            .private => Private,
         };
     }
 
@@ -4119,6 +4135,165 @@ const Tested = packed struct(u5) {
     }
 };
 
+// The right operand of `and` or `or` can be the return itself, so only the
+// edge that skips it has a value. A successful return must still leave the
+// function, run its cleanups and keep the writes made before it.
+const Operand = packed struct(u9) {
+    either: bool,
+    expanded: bool,
+    cleanup: bool,
+    result: enum(u3) { plain, wide, optional, nothing, explicit, inferred, explicit_void, inferred_void },
+    place: enum(u3) { discarded, condition, negated, nested, argument, prong, body, loop },
+
+    fn render(r: Operand, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty = switch (r.result) {
+            .plain => "u32",
+            .wide => "u64",
+            .optional => "?u32",
+            .nothing => "void",
+            .explicit => "error{ Low, High }!u32",
+            .inferred => "!u32",
+            .explicit_void => "error{ Low, High }!void",
+            .inferred_void => "!void",
+        };
+        const value = switch (r.result) {
+            .nothing, .explicit_void, .inferred_void => "",
+            .wide => " @as(u64, k) << 32",
+            else => " k",
+        };
+        const failure = switch (r.result) {
+            .plain, .wide => " 9",
+            .optional => " null",
+            .nothing => "",
+            else => " error.High",
+        };
+        try w.writeAll("var log: u32 = 0;\n");
+        if (r.place == .argument) try w.writeAll("fn pick(x: bool) u32 { return if (x) 5 else 7; }\n");
+        try w.print("{s}fn run(n: u32) {s} {{\n    var k: u32 = n + 1;\n    defer log += k;\n", .{ if (r.expanded) "inline " else "", ty });
+        if (r.cleanup) try w.writeAll(if (r.fallible()) "    errdefer log += 3;\n" else "    defer log *= 2;\n");
+        if (r.fallible()) try w.writeAll("    if (n == 4) return error.Low;\n");
+        const op = if (r.either) "or" else "and";
+        const test_op = if (r.either) "!=" else "==";
+        const looped = r.place == .body or r.place == .loop;
+        const first = try a.print("{s} {s} 2 {s} return{s}", .{ if (looped) "n * i" else "n", test_op, op, value });
+        const second = try a.print("{s} {s} {s} {s} return{s}", .{ if (looped) "n * i" else "n", test_op, if (looped) "6" else "3", op, failure });
+        const other = if (r.either) "and" else "or";
+        switch (r.place) {
+            .discarded => try w.print("    _ = {s};\n    k += 5;\n    _ = {s};\n", .{ first, second }),
+            .condition => try w.print("    if ({s}) k += 5 else k += 7;\n    if ({s}) k += 1;\n", .{ first, second }),
+            .negated => try w.print("    if (!({s})) k += 5;\n    const t = !({s});\n    if (t) k += 1;\n", .{ first, second }),
+            .nested => try w.print("    const t = n {s} 1 {s} (({s}) {s} ({s}));\n    if (t) k += 5 else k += 7;\n", .{ if (r.either) "<=" else ">", op, first, other, second }),
+            .argument => try w.print("    k += pick({s});\n    k += pick({s});\n", .{ first, second }),
+            .prong => try w.print("    switch (n) {{\n        0 => k += 5,\n        2 => if ({s}) {{ k += 1; }},\n        else => {{ k += 2; _ = {s}; }},\n    }}\n", .{ first, second }),
+            .body => try w.print("    var i: u32 = 0;\n    while (i < 3) : (i += 1) {{\n        if ({s}) k += 2;\n        _ = {s};\n        k += 1;\n    }}\n", .{ first, second }),
+            .loop => try w.print("    var i: u32 = 0;\n    while (i < 3 and {s}(({s}) {s} ({s}))) : (i += 1) k += 2;\n", .{ if (r.either) "" else "!", first, other, second }),
+        }
+        const call = switch (r.result) {
+            .plain => "run(n)",
+            .wide => "@intCast(run(n) >> 32)",
+            .optional => "run(n) orelse 2",
+            .nothing => "{ run(n); return 1; }",
+            .explicit, .inferred => "if (run(n)) |v| v else |e| if (e == error.Low) 3 else 4",
+            .explicit_void, .inferred_void => "if (run(n)) |_| 1 else |e| if (e == error.Low) 3 else 4",
+        };
+        try w.print("    k += 1;\n    return{s};\n}}\nfn one(n: u32) u32 {s}\n", .{ value, if (r.result == .nothing) call else try a.print("{{ return {s}; }}", .{call}) });
+        try w.writeAll("pub fn main() u8 {\n    var sum: u32 = 0;\n    var n: u32 = 0;\n    while (n < 5) : (n += 1) sum = sum * 3 + one(n);\n    return @intCast((sum + log) % 251);\n}\n");
+        return single(a, &source, r.model());
+    }
+
+    fn fallible(r: Operand) bool {
+        return switch (r.result) {
+            .explicit, .inferred, .explicit_void, .inferred_void => true,
+            else => false,
+        };
+    }
+
+    const Exit = enum { value, failure, low };
+
+    fn model(r: Operand) u8 {
+        var sum: u32 = 0;
+        var log: u32 = 0;
+        for (0..5) |n| {
+            var k: u32 = @intCast(n + 1);
+            const exit: Exit = if (r.fallible() and n == 4) .low else r.walk(@intCast(n), &k);
+            if (r.cleanup) {
+                if (!r.fallible()) log *= 2 else if (exit != .value) log += 3;
+            }
+            log += k;
+            sum = sum * 3 + switch (r.result) {
+                .nothing => 1,
+                .plain => if (exit == .failure) 9 else k,
+                .wide => if (exit == .failure) 0 else k,
+                .optional => if (exit == .failure) 2 else k,
+                .explicit, .inferred => switch (exit) {
+                    .value => k,
+                    .low => 3,
+                    .failure => @as(u32, 4),
+                },
+                .explicit_void, .inferred_void => switch (exit) {
+                    .value => 1,
+                    .low => 3,
+                    .failure => @as(u32, 4),
+                },
+            };
+        }
+        return @intCast((sum + log) % 251);
+    }
+
+    fn walk(r: Operand, n: u32, k: *u32) Exit {
+        const skipped: u32 = if (r.either) 1 else 0;
+        switch (r.place) {
+            .discarded => {
+                if (n == 2) return .value;
+                k.* += 5;
+            },
+            .condition => {
+                if (n == 2) return .value;
+                k.* += 7 - 2 * skipped;
+                if (n == 3) return .failure;
+                k.* += skipped;
+            },
+            .negated => {
+                if (n == 2) return .value;
+                k.* += 5 - 5 * skipped;
+                if (n == 3) return .failure;
+                k.* += 1 - skipped;
+            },
+            .nested => {
+                if (n == 2) return .value;
+                if (n == 3) return .failure;
+                k.* += 7 - 2 * skipped;
+            },
+            .argument => {
+                if (n == 2) return .value;
+                k.* += 7 - 2 * skipped;
+                if (n == 3) return .failure;
+                k.* += 7 - 2 * skipped;
+            },
+            .prong => {
+                if (n == 2) return .value;
+                k.* += if (n == 0) 5 else 2;
+            },
+            .body, .loop => for (0..3) |i| {
+                if (n * i == 2) return .value;
+                if (r.place == .loop) {
+                    if (n * i == 6) return .failure;
+                    k.* += 2;
+                    continue;
+                }
+                k.* += 2 * skipped;
+                if (n * i == 6) return .failure;
+                k.* += 1;
+            },
+        }
+        if (n == 3 and r.place != .body and r.place != .loop) return .failure;
+        k.* += 1;
+        return .value;
+    }
+};
+
 // A switch in a condition can leave the loop around it, while its other
 // prongs write variables that the rest of that loop reads. Running the same
 // source at comptime must not change which writes each exit carries.
@@ -4227,6 +4402,45 @@ const Splat = packed struct(u6) {
         try w.writeAll(if (r.payload) "    if (ops[0] != .char or ops[0].char != 17 or ops[4] != .char or ops[4].char != 17) return 2;\n" else "    if (ops[0] != .unused or ops[4] != .unused) return 2;\n");
         try w.writeAll("    if (ops[1] != .left or ops[3] != .right) return 3;\n    if (ops[2] != .char or ops[2].char != 9) return 4;\n    return 43;\n}\n");
         return single(a, &source, 43);
+    }
+};
+
+// Like a hash map entry: the container and a method's result resolve K in
+// different scopes. Its address must still name the original field.
+const EnumAddress = packed struct(u5) {
+    wide: bool,
+    open: bool,
+    read_only: bool,
+    compare: bool,
+    imported: bool,
+
+    fn render(r: EnumAddress, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const decl = try a.printSentinel("pub const E = enum({s}) {{ empty = 0, full = 42{s} }};\n", .{ if (r.wide) "u32" else "u8", if (r.open) ", _" else "" }, 0);
+        try w.writeAll(if (r.imported) "const E = @import(\"types.zig\").E;\n" else decl);
+        const qualifier = if (r.read_only) "const " else "";
+        try w.print(
+            \\fn Map(K: type) type {{
+            \\    return struct {{
+            \\        k: K,
+            \\        const Entry = struct {{ p: *{0s}K }};
+            \\        fn get(self: *{0s}@This()) Entry {{ return .{{ .p = &self.k }}; }}
+            \\    }};
+            \\}}
+            \\pub fn main() u8 {{
+            \\    {1s} m: Map(E) = .{{ .k = .empty }};
+            \\    const entry = m.get();
+            \\
+        , .{ qualifier, if (r.read_only) "const" else "var" });
+        if (r.compare) try w.writeAll("    if (entry.p != &m.k) return 1;\n");
+        try w.writeAll("    if (entry.p.* != .empty) return 2;\n");
+        if (r.read_only) try w.writeAll("    return 42;\n}\n") else try w.writeAll("    entry.p.* = .full;\n    return if (m.k == .full) 42 else 3;\n}\n");
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "types.zig", .bytes = decl };
+        return .{ .files = files, .expected = 42 };
     }
 };
 
@@ -4882,6 +5096,363 @@ const Address = packed struct(u6) {
         const passes: u8 = if (r.place != .loop) 6 else if (r.call_first and !r.null_last) 12 else 10;
         try w.print("    if (gate != {d}) return 5;\n", .{if (r.stores) passes else 0});
         try w.print("    return if (rows[0].y + rows[1].y + rows[2].y + rows[3].y == {d}) 42 else 6;\n}}\n", .{@as(u8, 26) + if (!r.writable) 0 else if (r.call_first and !r.null_last) @as(u8, 3) else 2});
+        return single(a, &source, 42);
+    }
+};
+
+// ZLS returns slices of comptime-known local arrays. Zig gives such a
+// const static storage, so its elements must survive the frame. A runtime
+// element or initializer would leave the slice dangling, so none appears.
+const StaticArray = packed struct(u9) {
+    record: bool,
+    typed: bool,
+    joined: bool,
+    copied: bool,
+    guarded: bool,
+    view: bool,
+    linked: bool,
+    aligned: bool,
+    global: bool,
+
+    fn render(r: StaticArray, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        // Elements that point to another local constant must share its address.
+        // bs2 cannot yet join bare slices or encode slices of a file constant.
+        const record = r.record or r.linked;
+        const global = r.global and !r.linked;
+        const scalar = if (r.linked) "[]const u32" else "u32";
+        if (record) try w.print("const R = struct {{ x: {s}, name: []const u8 }};\n", .{scalar});
+        const elem = if (record) "R" else scalar;
+        const values: [2][]const u8 = if (r.linked) .{ "&k", "k[1..]" } else if (record) .{ "7", "40" } else .{ "7", "42" };
+        const first = if (record) try a.print(".{{ .x = {s}, .name = \"q\" }}", .{values[0]}) else values[0];
+        const last = if (record) try a.print(".{{ .x = {s}, .name = \"ab\" }}", .{values[1]}) else values[1];
+        const k = try a.print("const k = [_]u32{{ 7, {s} }};\n", .{if (record) "40" else "42"});
+        const pad = if (r.guarded) "        " else "    ";
+        if (global)
+            try w.print("const tail = [_]{s}{{ {s}, {s} }};\n", .{ elem, first, last });
+        // The callee's frame covers the storage a dangling slice would name.
+        try w.print("fn clobber(n: u32) u32 {{ var a: [64]u32 = @splat(n); a[n] += 1; return a[n]; }}\nconst View = struct {{ s: []const {s} }};\nfn make(n: u32) View {{\n", .{elem});
+        if (r.guarded) try w.writeAll("    if (n == 1) {\n");
+        if (r.linked) try w.print("{s}{s}", .{ pad, k });
+        const len: usize = if (r.joined and global) 3 else 2;
+        try w.print("{s}const r{s}{s} = ", .{ pad, if (r.typed) try a.print(": [{d}]{s}", .{ len, elem }) else "", if (r.aligned) " align(64)" else "" });
+        if (r.joined) try w.print("[_]{s}{{{s}}} ++ ", .{ elem, first });
+        if (global)
+            try w.writeAll("tail;\n")
+        else if (r.joined)
+            try w.print("[_]{s}{{{s}}};\n", .{ elem, last })
+        else
+            try w.print("{s}{{ {s}, {s} }};\n", .{ if (r.typed) "." else try a.print("[_]{s}", .{elem}), first, last });
+        if (r.copied) try w.print("{s}const q = r;\n", .{pad});
+        const name = if (r.copied) "q" else "r";
+        const bad = "return .{ .s = &.{} };\n";
+        const x = if (record) ".x" else "";
+        if (r.aligned) try w.print("{s}if (@intFromPtr(&r) % 64 != 0) {s}", .{ pad, bad });
+        if (r.linked) try w.print("{s}if ({s}[n + {d}]{s}.ptr != k[1..].ptr) {s}", .{ pad, name, len - 2, x, bad });
+        if (r.view) try w.print("{s}const p = &{s};\n", .{ pad, name });
+        try w.print("{s}return .{{ .s = {s}[n + {d} ..] }};\n", .{ pad, if (r.view) "p" else name, len - 2 });
+        if (r.guarded) try w.print("    }}\n    {s}", .{bad});
+        try w.writeAll("}\npub fn main() u8 {\n    const s = make(1).s;\n    if (clobber(3) != 4 or s.len != 1) return 1;\n    const v = s[0];\n");
+        try w.print("    return @intCast(v{s}{s}{s});\n}}\n", .{ x, if (r.linked) "[0]" else "", if (record) " + v.name.len" else "" });
+        return single(a, &source, 42);
+    }
+};
+
+// A record or union literal that contains a constant array is static too,
+// whether the array is spelled out or repeats one element.
+const StaticField = packed struct(u6) {
+    tagged: bool,
+    nested: bool,
+    splat: bool,
+    long: bool,
+    record: bool,
+    named: bool,
+
+    fn render(r: StaticField, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const len: usize = if (r.long) 20 else 4;
+        // bs2 cannot yet put an array of records in a union, or list records
+        // or a union's elements in the initializer of a typed constant.
+        const record = r.record and !r.tagged;
+        const named = r.named and (r.splat or !(record or (r.tagged and !r.nested)));
+        const elem = if (record) "E" else "u16";
+        const item = if (record) ".{ .x = 21 }" else "21";
+        const x = if (record) ".x" else "";
+        try w.writeAll("const E = struct { x: u32 };\n");
+        if (r.tagged)
+            try w.print("const T = union(enum) {{ a: [{d}]{s}, b: u8 }};\n", .{ len, elem })
+        else
+            try w.print("const T = struct {{ a: [{d}]{s}, b: u8 = 1 }};\n", .{ len, elem });
+        if (r.nested) try w.writeAll("const V = struct { t: T, n: u8 };\n");
+        const ty = if (r.nested) "V" else "T";
+        try w.writeAll("fn clobber(n: u32) u32 { var a: [64]u32 = @splat(n); a[n] += 1; return a[n]; }\n");
+        try w.print("fn make() *const {s} {{ {s}", .{ ty, if (named) try a.print("const v: {s} = .", .{ty}) else "return &." });
+        if (r.nested) try w.writeAll("{ .n = 1, .t = .");
+        try w.writeAll("{ .a = ");
+        if (r.splat) try w.print("@splat({s})", .{item}) else {
+            try w.writeAll(".{");
+            for (0..len) |i| try w.print("{s}{s}", .{ if (i == 0) " " else ", ", item });
+            try w.writeAll(" }");
+        }
+        try w.print(" }}{s};{s} }}\n", .{ if (r.nested) " }" else "", if (named) " return &v;" else "" });
+        try w.print("pub fn main() u8 {{\n    const p = make();\n    if (clobber(3) != 4) return 1;\n    return @intCast(p{0s}.a[0]{1s} + p{0s}.a[{2d}]{1s});\n}}\n", .{ if (r.nested) ".t" else "", x, len - 1 });
+        return single(a, &source, 42);
+    }
+};
+
+// A slice returned from a comptime call points into the constant it was
+// taken from. Equal bytes elsewhere are not enough, so compare addresses.
+const ComptimeView = packed struct(u7) {
+    elem: enum(u2) { byte, word, record, tag },
+    view: enum(u2) { all, tail, middle, end },
+    source: enum(u3) { local, file, member, chained, table, slice, loop, nested },
+
+    fn render(r: ComptimeView, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const items = switch (r.elem) {
+            .byte, .word => "{ 7, 8, 9, 10 }",
+            .record => "{ .{ .x = 7 }, .{ .x = 8 }, .{ .x = 9 }, .{ .x = 10 } }",
+            .tag => "{ .a, .b, .c, .d }",
+        };
+        const range = switch (r.view) {
+            .all => "",
+            .tail => "[1..]",
+            .middle => "[1..3]",
+            .end => "[4..]",
+        };
+        const offset: usize = switch (r.view) {
+            .all => 0,
+            .tail, .middle => 1,
+            .end => 4,
+        };
+        const len: usize = switch (r.view) {
+            .all => 4,
+            .tail => 3,
+            .middle => 2,
+            .end => 0,
+        };
+        const elem = switch (r.elem) {
+            .byte => "u8",
+            .word => "u32",
+            .record => "struct { x: u32 }",
+            .tag => "enum { a, b, c, d }",
+        };
+        try w.print("const T = {s};\n", .{elem});
+        // bs2 cannot yet pass a file array of an aliased integer to a comptime call.
+        const child = if (r.elem == .byte or r.elem == .word) elem else "T";
+        try w.print("fn view(s: []const T) []const T {{ return s{s}; }}\n", .{range});
+        const array = try a.print("const k: [4]{s} = .{s};\n", .{ child, items });
+        if (r.source == .file) try w.writeAll(array);
+        if (r.source == .member) try w.print("const S = struct {{ {s} }};\nfn get() []const T {{ return view(&S.k); }}\n", .{array});
+        if (r.source == .table) try w.writeAll("const Row = struct { s: []const T };\nfn last(rows: []const Row) []const T { return view(rows[1].s); }\n");
+        if (r.source == .nested) try w.writeAll("fn outer(s: []const T) []const T { const t = s[0..]; return view(t); }\n");
+        try w.writeAll("pub fn main() u8 {\n");
+        switch (r.source) {
+            .file, .member => {},
+            .slice => try w.print("const k: []const T = &[_]T{s};\n", .{items}),
+            .table => try w.print("const rows: [2]Row = .{{ .{{ .s = &[_]T{0s} }}, .{{ .s = &[_]T{0s} }} }};\nconst k = rows[1].s;\n", .{items}),
+            .local => try w.print("const j: [4]T = .{s};\n{s}", .{ items, array }),
+            else => try w.writeAll(array),
+        }
+        if (r.source == .local) try w.print("const q = comptime view(&j);\nif (q.ptr != j[{d}..].ptr) return 3;\n", .{offset});
+        if (r.source == .chained) try w.writeAll("const first = comptime same(&k);\n");
+        const loop = r.source == .loop;
+        if (loop) try w.writeAll("var n: u8 = 0;\nwhile (n < 2) : (n += 1) {\n");
+        try w.print("const r = comptime {s};\n", .{switch (r.source) {
+            .slice => "view(k)",
+            .table => "last(&rows)",
+            .chained => "view(first)",
+            .member => "get()",
+            .nested => "outer(&k)",
+            else => "view(&k)",
+        }});
+        try w.print("if (r.len != {d}) return 1;\nif (r.ptr != {s}k[{d}..].ptr) return 2;\n", .{ len, if (r.source == .member) "S." else "", offset });
+        if (len != 0) try w.print("if (r[{d}]{s} != {s}) return 4;\n", .{
+            len - 1,
+            if (r.elem == .record) ".x" else "",
+            if (r.elem == .tag) ([_][]const u8{ ".a", ".b", ".c", ".d" })[offset + len - 1] else ([_][]const u8{ "7", "8", "9", "10" })[offset + len - 1],
+        });
+        if (loop) try w.writeAll("}\n");
+        try w.writeAll("return 42;\n}\n");
+        if (r.source == .chained) try w.writeAll("fn same(s: []const T) []const T { return s; }\n");
+        return single(a, &source, 42);
+    }
+};
+
+// Each call owns an array with a runtime element, and each variable owns its
+// copy of a constant. Neither may share the constant's static storage.
+const Private = packed struct(u4) {
+    record: bool,
+    runtime: bool,
+    copied: bool,
+    typed: bool,
+
+    fn render(r: Private, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const T = {s};\n", .{if (r.record) "struct { x: u32 }" else "u32"});
+        const x = if (r.record) ".x" else "";
+        try w.print("fn sum(s: []const T) u32 {{ return s[0]{0s} + s[1]{0s}; }}\n", .{x});
+        try w.writeAll("fn run(n: u32) u32 {\n");
+        const head = if (r.runtime) "n + 1" else "3";
+        const items = if (r.record) try a.print(".{{ .x = {s} }}, .{{ .x = 5 }}", .{head}) else try a.print("{s}, 5", .{head});
+        try w.print("    const r{s} = {s}{{ {s} }};\n", .{ if (r.typed) ": [2]T" else "", if (r.typed) "." else "[_]T", items });
+        if (r.copied) try w.print("    var m = r;\n    m[1]{s} += n;\n", .{x});
+        // The inner calls build and change their own arrays before this read.
+        try w.writeAll("    const inner = if (n == 0) 0 else run(n - 1);\n");
+        try w.print("    return inner + sum(&r){s};\n}}\npub fn main() u8 {{ return @intCast(run(2)); }}\n", .{if (r.copied) " + sum(&m)" else ""});
+        var expected: u8 = 0;
+        for (0..3) |n| {
+            const total: u8 = @intCast(if (r.runtime) n + 6 else 8);
+            expected += total;
+            if (r.copied) expected += total + @as(u8, @intCast(n));
+        }
+        return single(a, &source, expected);
+    }
+};
+
+// One loop can both stop on its own and leave the block around it. Only a stop
+// or exhaustion reaches the rest of the block, and only exhaustion runs an
+// else. The exit can cross an enclosing loop, and every edge runs the block's
+// cleanup once.
+const Escaping = packed struct(u7) {
+    result: enum(u2) { none, scalar, record, absent },
+    nested: bool,
+    stops: bool,
+    otherwise: bool,
+    cleanup: bool,
+    evaluated: bool,
+
+    // 9 stops the loop and 5 leaves the block.
+    const inputs = [_][]const u8{ &.{ 1, 5, 9 }, &.{ 2, 9, 5 }, &.{1} };
+    const rounds = 2;
+
+    fn render(r: Escaping, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (r.result == .record) try w.writeAll("const Pair = struct { a: u32, b: u32 };\n");
+        try w.writeAll("fn run(items: []const u8) u32 {\n    var sum: u32 = 0;\n    var hits: u32 = 0;\n    hits += 1;\n    ");
+        try w.writeAll(switch (r.result) {
+            .none => "out: {\n",
+            .scalar => "const got: u32 = out: {\n",
+            .record => "const got: Pair = out: {\n",
+            .absent => "const got: ?u32 = out: {\n",
+        });
+        // The enclosing cleanup must see the writes of whichever exit ran. A
+        // record's exits do not support one yet, so the caller's scope has it.
+        const inside = r.cleanup and r.result != .record;
+        if (inside) try w.writeAll("        defer hits += 3;\n");
+        if (r.nested) try w.print("        for (0..{d}) |round| {{\n", .{rounds});
+        try w.writeAll("        for (items) |item| {\n");
+        if (r.stops) try w.writeAll("            if (item == 9) break;\n");
+        try w.print("            if (item == 5) break :out{s};\n            sum += item;\n        }}", .{switch (r.result) {
+            .none => "",
+            .scalar => " sum + 40",
+            .record => " .{ .a = sum, .b = 30 }",
+            .absent => " sum",
+        }});
+        try w.writeAll(if (r.otherwise) " else {\n            hits += 5;\n        }\n" else "\n");
+        if (r.nested) try w.writeAll("        sum += @intCast(round + 1);\n        }\n");
+        try w.writeAll(switch (r.result) {
+            .none => "    }\n",
+            .scalar => "        break :out sum * 2;\n    };\n",
+            .record => "        break :out .{ .a = 7, .b = sum };\n    };\n",
+            .absent => "        break :out null;\n    };\n",
+        });
+        if (r.cleanup and !inside) try w.writeAll("    hits += 3;\n");
+        try w.print("    return sum + hits * 2{s};\n}}\npub fn main() u8 {{\n    var total: u32 = 0;\n", .{switch (r.result) {
+            .none => "",
+            .scalar => " + got",
+            .record => " + got.a * 2 + got.b",
+            .absent => " + (got orelse 50)",
+        }});
+        for (inputs) |items| {
+            try w.print("    total = total * 3 + {s}run(&.{{ ", .{if (r.evaluated) "comptime " else ""});
+            for (items) |item| try w.print("{d}, ", .{item});
+            try w.writeAll("});\n");
+        }
+        try w.writeAll("    return @truncate(total);\n}\n");
+        var total: u32 = 0;
+        for (inputs) |items| total = total * 3 + r.model(items);
+        return single(a, &source, @truncate(total));
+    }
+
+    fn model(r: Escaping, items: []const u8) u32 {
+        var sum: u32 = 0;
+        var hits: u32 = 1;
+        const left = out: {
+            for (0..if (r.nested) rounds else 1) |round| {
+                const stopped = for (items) |item| {
+                    if (r.stops and item == 9) break true;
+                    if (item == 5) break :out true;
+                    sum += item;
+                } else false;
+                if (r.otherwise and !stopped) hits += 5;
+                if (r.nested) sum += @intCast(round + 1);
+            }
+            break :out false;
+        };
+        if (r.cleanup) hits += 3;
+        return sum + hits * 2 + switch (r.result) {
+            .none => 0,
+            .scalar => if (left) sum + 40 else sum * 2,
+            .record => if (left) sum * 2 + 30 else 14 + sum,
+            .absent => if (left) sum else 50,
+        };
+    }
+};
+
+// Values and pointers of a tagged union that a type function returns. Two
+// instances share one declaration, so their payloads must not mix.
+const ReturnedUnion = packed struct(u6) {
+    payload: bool,
+    path: enum(u2) { call, constant, namespace, named },
+    use: enum(u3) { local, pointer, literal, value_parameter, pointer_parameter, literal_parameter, result, method },
+
+    fn render(r: ReturnedUnion, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const open, const close = if (r.path == .named) .{ "const U = ", "    return U;\n" } else .{ "return ", "" };
+        if (r.path == .namespace) try w.writeAll("const N = struct {\n");
+        try w.print("pub fn G(comptime T: type) type {{\n    {s}union(enum) {{\n        a: T,\n        b,\n", .{open});
+        try w.writeAll("        pub fn get(u: @This()) T {\n            return switch (u) { .a => |n| n, .b => 1 };\n        }\n");
+        try w.print("        pub fn set(u: *@This(), n: T) void {{\n            u.* = .{{ .a = n }};\n        }}\n    }};\n{s}}}\n", .{close});
+        if (r.path == .namespace) try w.writeAll("};\n");
+        const instances = [_]struct { []const u8, u16 }{ .{ "u8", 40 }, .{ "u16", 400 } };
+        for (instances) |instance| {
+            const int, const number = instance;
+            const call = try a.print("{s}G({s})", .{ if (r.path == .namespace) "N." else "", int });
+            const ty = if (r.path == .constant) try a.print("A_{s}", .{int}) else call;
+            if (r.path == .constant) try w.print("const {s} = {s};\n", .{ ty, call });
+            const value = if (r.payload) try a.print(".{{ .a = {d} }}", .{number}) else ".b";
+            const other = if (r.payload) ".b" else ".{ .a = 9 }";
+            const arms = "{ .a => |n| n, .b => 1 }";
+            switch (r.use) {
+                .value_parameter => try w.print("fn view_{s}(u: {s}) {0s} {{\n    return switch (u) {s};\n}}\n", .{ int, ty, arms }),
+                .literal_parameter => try w.print("fn view_{s}(p: *const {s}) {0s} {{\n    return switch (p.*) {s};\n}}\n", .{ int, ty, arms }),
+                .pointer_parameter => try w.print("fn put_{s}(p: *{s}) void {{\n    p.* = {s};\n}}\n", .{ int, ty, value }),
+                .result => try w.print("fn make_{s}() {s} {{\n    return {s};\n}}\n", .{ int, ty, value }),
+                else => {},
+            }
+            try w.print("fn read_{s}() {0s} {{\n", .{int});
+            switch (r.use) {
+                .local => try w.print("    var x: {s} = {s};\n    x = {s};\n    const y = x;\n    x = {1s};\n    return switch (y) {s};\n", .{ ty, other, value, arms }),
+                .pointer => try w.print("    var x: {s} = {s};\n    const p: *{0s} = &x;\n    x = {s};\n    return switch (p.*) {s};\n", .{ ty, other, value, arms }),
+                .literal => try w.print("    const p: *const {s} = &{s};\n    return switch (p.*) {s};\n", .{ ty, value, arms }),
+                .value_parameter => try w.print("    return view_{s}({s});\n", .{ int, value }),
+                .literal_parameter => try w.print("    return view_{s}(&{s});\n", .{ int, value }),
+                .pointer_parameter => try w.print("    var x: {s} = {s};\n    put_{s}(&x);\n    return switch (x) {s};\n", .{ ty, other, int, arms }),
+                .result => try w.print("    const x: {s} = make_{s}();\n    return switch (x) {s};\n", .{ ty, int, arms }),
+                .method => try w.print("    var x: {s} = .b;\n{s}    return x.get();\n", .{ ty, if (r.payload) try a.print("    x.set({d});\n", .{number}) else "    _ = &x;\n" }),
+            }
+            try w.writeAll("}\n");
+        }
+        try w.writeAll("pub fn main() u8 {\n");
+        for (instances, 1..) |instance, n| try w.print("    if (read_{s}() != {d}) return {d};\n", .{ instance[0], if (r.payload) instance[1] else 1, n });
+        try w.writeAll("    return 42;\n}\n");
         return single(a, &source, 42);
     }
 };

@@ -372,6 +372,7 @@ const Writer = struct {
                     try w.put(named.symbol orelse return error.UnsupportedTable);
                     try w.table(named, true);
                 },
+                .sibling => return error.UnsupportedTable,
             }
         }
     }

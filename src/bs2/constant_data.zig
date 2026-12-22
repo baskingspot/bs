@@ -23,7 +23,15 @@ const Sema = @import("Sema.zig");
 pub const Table = struct {
     pub const Slot = struct {
         offset: u32,
-        target: union(enum) { callback: usize, evaluated: []const u8, interior: u32, named: *const Table, data: struct { symbol: []const u8, offset: u32 } },
+        target: union(enum) {
+            callback: usize,
+            evaluated: []const u8,
+            interior: u32,
+            named: *const Table,
+            data: struct { symbol: []const u8, offset: u32 },
+            // A function's other constant, rebound by dependency order on replay.
+            sibling: struct { order: u32, offset: u32, named: bool },
+        },
         string_descriptor: bool = false,
     };
 
@@ -90,7 +98,7 @@ pub const Table = struct {
                 .data => |data| .{ .offset = entry.offset, .target = data.symbol, .target_offset = data.offset, .encoding = .abs64 },
                 .interior => |offset| .{ .offset = entry.offset, .target = target, .target_offset = offset, .encoding = .abs64 },
                 .named => |child| .{ .offset = entry.offset, .target = child.symbol.?, .target_offset = 0, .encoding = .abs64 },
-                .callback => return error.UnsupportedSignature,
+                .callback, .sibling => return error.UnsupportedSignature,
             };
             slot.value_ptr.* = try table.encodeTable(arena, target, callbacks);
         }

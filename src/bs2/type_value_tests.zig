@@ -21462,6 +21462,168 @@ test "equality rejects a captured union it cannot tell from another instance" {
     , "start"));
 }
 
+test "a pointer to a literal of a returned union reads the call's payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn G(comptime T: type) type { return union(enum) { a: T, b }; }
+        \\export fn start() u8 {
+        \\    const p: *const G(u8) = &.{ .a = 4 };
+        \\    const q: *const G(u16) = &.{ .a = 700 };
+        \\    const r: *const G(u8) = &.b;
+        \\    const x = switch (p.*) { .a => |n| n, .b => 1 };
+        \\    const y: u8 = switch (q.*) { .a => |n| @intCast(n / 100), .b => 1 };
+        \\    return x * 25 + y * 5 + switch (r.*) { .a => |n| n, .b => 1 };
+        \\}
+    , "start", 136);
+}
+
+test "a pointer to a literal takes a plain union's type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const F = union(enum) { a: u8, b };
+        \\export fn start() u8 {
+        \\    const U = union(enum) { a: u8, b };
+        \\    const p: *const U = &.{ .a = 4 };
+        \\    const q: *const F = &.b;
+        \\    return switch (p.*) { .a => |n| n * 10, .b => 1 } + switch (q.*) { .a => |n| n, .b => 2 };
+        \\}
+    , "start", 42);
+}
+
+test "a returned union crosses calls by value, by pointer and as a literal" {
+    inline for (.{ "G(u8)", "A", "N.G(u8)" }) |ty| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s, "fn G(comptime T: type) type { return union(enum) { a: T, b }; }\n" ++
+            "const N = struct { fn G(comptime T: type) type { return union(enum) { a: T, b }; } };\nconst A = G(u8);\n" ++
+            "fn value(x: " ++ ty ++ ") u8 { return switch (x) { .a => |n| n, .b => 1 }; }\n" ++
+            "fn view(p: *const " ++ ty ++ ") u8 { return switch (p.*) { .a => |n| n, .b => 1 }; }\n" ++
+            "fn put(p: *" ++ ty ++ ", n: u8) void { p.* = .{ .a = n }; }\n" ++
+            "export fn start() u8 {\n    var x: " ++ ty ++ " = .b;\n    const p = &x;\n    const before = view(p);\n    put(p, 3);\n" ++
+            "    p.a += 1;\n    return before * 100 + value(x) * 10 + view(&x) + value(.b) + view(&.{ .a = 6 }) + view(&.b);\n}\n", "start", 152);
+    }
+}
+
+test "a generic function takes the union its type argument selects" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn G(comptime T: type) type { return union(enum) { a: T, b }; }
+        \\fn value(comptime T: type, x: G(T)) T { return switch (x) { .a => |n| n, .b => 1 }; }
+        \\fn view(comptime T: type, p: *const G(T)) T { return switch (p.*) { .a => |n| n, .b => 1 }; }
+        \\export fn start() u8 {
+        \\    const n = value(u16, .{ .a = 300 }) + view(u16, &.{ .a = 400 });
+        \\    return @as(u8, @intCast(n / 100)) * 10 + value(u8, .{ .a = 4 }) + view(u8, &.b);
+        \\}
+    , "start", 75);
+}
+
+test "methods of a returned union keep the call's captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn G(comptime T: type) type {
+        \\    return union(enum) {
+        \\        a: T,
+        \\        b,
+        \\        const Self = @This();
+        \\        fn init(n: T) Self { return .{ .a = n }; }
+        \\        fn get(u: Self) T { return switch (u) { .a => |n| n, .b => 1 }; }
+        \\        fn peek(u: *const Self) T { return switch (u.*) { .a => |n| n, .b => 1 }; }
+        \\        fn set(u: *Self, n: T) void { u.* = .{ .a = n }; }
+        \\        fn next(u: Self) Self { return .{ .a = u.get() + 1 }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var x: G(u8) = .init(2);
+        \\    const first = x.peek();
+        \\    x.set(3);
+        \\    var y = G(u16).init(400);
+        \\    y.a += 100;
+        \\    return first * 100 + x.next().get() * 10 + @as(u8, @intCast(y.peek() / 100)) + @sizeOf(G(u16));
+        \\}
+    , "start", 249);
+}
+
+test "a function returns a union that a type function made" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn G(comptime T: type) type { return union(enum) { a: T, b }; }
+        \\fn plain(n: u16) G(u16) { return .{ .a = n }; }
+        \\fn optional(n: u8) ?G(u8) { return if (n == 0) null else .{ .a = n }; }
+        \\fn fallible(n: u8) error{Zero}!G(u8) { return if (n == 0) error.Zero else .{ .a = n }; }
+        \\export fn start() u8 {
+        \\    var x = plain(500);
+        \\    const p: *G(u16) = &x;
+        \\    p.a += 100;
+        \\    const y: G(u8) = optional(4) orelse .b;
+        \\    const z: G(u8) = fallible(3) catch .b;
+        \\    const none: u8 = if (optional(0) == null) 1 else 0;
+        \\    const tag = G(u8).b;
+        \\    const failed: u8 = if (fallible(0)) |_| 0 else |_| 1;
+        \\    return @as(u8, @intCast(x.a / 100)) * 20 + y.a * 10 + z.a + none + failed + @intFromBool(tag == .b);
+        \\}
+    , "start", 166);
+}
+
+test "a union from another call or function never stands in" {
+    // The unused capture leaves equal storage behind distinct types.
+    const prelude =
+        \\fn G(comptime T: type) type { return union(enum) { a: u8, b, const t = T; }; }
+        \\fn H(comptime T: type) type { return union(enum) { a: u8, b, const t = T; }; }
+        \\const A = G(u8);
+        \\var n: u8 = 1;
+        \\fn value(x: G(u8)) u8 { return x.a; }
+        \\fn view(p: *const G(u8)) u8 { return p.a; }
+        \\fn alias(p: *const A) u8 { return p.a; }
+        \\fn generic(comptime T: type, p: *const G(T)) u8 { return p.a; }
+        \\
+    ;
+    inline for (.{ "G(u16)", "H(u8)" }) |other| inline for (.{
+        "const p: *G(u8) = &y; return p.a;",
+        "const p: *const G(u8) = &y; return p.a;",
+        "const p: ?*const G(u8) = &y; return p.?.a;",
+        "const x: G(u8) = y; return x.a;",
+        "var x: G(u8) = .b; x = y; return x.a;",
+        "return value(y);",
+        "return view(&y);",
+        "return alias(&y);",
+        "return generic(u8, &y);",
+        "const x: G(u8) = make(); return x.a;",
+        "return value(make());",
+        "return wrong().a;",
+    }) |body| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        if (s.compile(prelude ++ "fn make() " ++ other ++ " { return .{ .a = n }; }\nfn wrong() G(u8) { var y: " ++ other ++ " = .{ .a = n }; _ = &y; return y; }\n" ++
+            "export fn start() u8 { var y: " ++ other ++ " = .{ .a = n }; _ = &y; " ++ body ++ " }", "start")) |_|
+        {
+            std.debug.print("accepted {s}: {s}\n", .{ other, body });
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.TypeMismatch, err);
+    };
+}
+
+test "a pointer to a union literal checks the literal and its constness" {
+    inline for (.{ "G(u8)", "U" }) |ty| inline for (.{
+        .{ "const p: *T = &.{ .a = 4 };", error.TypeMismatch },
+        .{ "const x: T = .b; const p: *T = &x;", error.TypeMismatch },
+        .{ "const p: *const T = &.{ .z = 4 };", error.MissingMember },
+        .{ "const p: *const T = &.{ .a = 4, .b = {} };", error.TypeMismatch },
+        .{ "const p: *const T = &.{ .a = 400 };", error.OutOfRange },
+        .{ "const p: *const T = &.a;", error.TypeMismatch },
+        .{ "const p: *const T = &.z;", error.MissingMember },
+    }) |case| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try testing.expectError(case[1], s.compile("fn G(comptime V: type) type { return union(enum) { a: V, b }; }\nconst U = union(enum) { a: u8, b };\n" ++
+            "export fn start() u8 { const T = " ++ ty ++ "; " ++ case[0] ++ " return switch (p.*) { .a => |n| n, .b => 1 }; }", "start"));
+    };
+}
+
 test "a reflected struct field points optionally at its own type" {
     var s = Session.init(gpa);
     defer s.deinit();

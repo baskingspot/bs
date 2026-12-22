@@ -4623,11 +4623,13 @@ test "reductions check each unaligned range before evaluating the next operand" 
         for (starts) |a| for (starts) |b| {
             var cells: [96]memory.Cell = undefined;
             var mem = memory.Memory.init(&cells);
+            const data = s.state.building.data.values()[0];
+            const address = try mem.input(data.bytes, data.alignment);
             const calls = [_]ir.Call{
                 .{ .arguments = &.{1}, .result = a },
                 .{ .arguments = &.{2}, .result = b },
             };
-            const result = f.executeMemory(&.{}, if (a > 2) calls[0..1] else &calls, scratch, 16, &mem, &.{});
+            const result = f.executeMemory(&.{}, if (a > 2) calls[0..1] else &calls, scratch, 16, &mem, &.{address});
             if (a > 2 or b > 2) {
                 const bad = if (a > 2) a else b;
                 try testing.expectError(if (bad == std.math.maxInt(u64)) error.Overflow else error.OutOfBounds, result);

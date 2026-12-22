@@ -1370,10 +1370,12 @@ test "byte array bit casts snapshot the bytes in target order and evaluate initi
     const scratch = try arena.allocator().alloc(u64, f.values.len);
     var cells: [6]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
+    const bytes = s.state.building.data.values()[0];
+    const address = try mem.input(bytes.bytes, bytes.alignment);
     try testing.expectEqual(0x92345678, try f.executeMemory(&.{}, &.{
         .{ .arguments = &.{1}, .result = 0x78 },
         .{ .arguments = &.{2}, .result = 0x92 },
-    }, scratch, 8, &mem, &.{}));
+    }, scratch, 8, &mem, &.{address}));
 }
 
 test "nested array bit casts concatenate logical bits in row order" {

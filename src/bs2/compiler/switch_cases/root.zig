@@ -737,7 +737,8 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
 pub const Loop = struct {
     exit: ?Inst.Index,
     step: Inst.Index,
-    /// The enclosing void label, when the loop leaves both itself and it.
+    /// The second place a loop can leave to: the enclosing void label or, when
+    /// `exit` is an enclosing value block, the loop's own break.
     label: ?Inst.Index = null,
     parent: ?*const Loop = null,
 

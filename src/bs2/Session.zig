@@ -724,7 +724,7 @@ const Snapshot = struct {
                         },
                         .aggregate => {
                             // Callback demands already ran in transcript order.
-                            try q.table(s, r.value, r.table.?.*, &.{});
+                            try q.table(s, r.value, r.table.?.*, &.{}, null);
                             rel.* = .data(r.value, r.offset, 0, 0);
                         },
                         .literal => {
@@ -792,7 +792,7 @@ const Snapshot = struct {
                     },
                     .literal_aggregate => |literal| blk: {
                         const name = if (binding.dependency.target != null) binding.decl.symbol else literal.symbol orelse return error.UnsupportedSignature;
-                        try q.table(s, name, literal, writer.queries.items);
+                        try q.table(s, name, literal, writer.queries.items, null);
                         break :blk name;
                     },
                     else => return error.UnsupportedSignature,
@@ -805,14 +805,30 @@ const Snapshot = struct {
             try s.data.put(a, writer.caller.symbol, data);
         }
 
+        // The constants of the function that owns a table.
+        const Siblings = struct {
+            key: []const u8,
+            bindings: []const Sema.Binding,
+
+            fn symbol(siblings: Siblings, q: *const Queue, arena: Allocator, order: u32) ![]const u8 {
+                for (siblings.bindings, 0..) |binding, i| {
+                    const dep = &binding.dependency;
+                    if (dep.order != order) continue;
+                    if (dep.target != null or dep.kind != .literal_aggregate) return binding.decl.symbol;
+                    return dep.kind.literal_aggregate.symbol orelse q.literalName(arena, siblings.key, i);
+                }
+                return error.UnsupportedSignature;
+            }
+        };
+
         // Like an array binding, replay reuses the caller's displacement
         // but materializes this revision's bytes and targets exactly once.
-        fn table(q: *Queue, s: *Snapshot, symbol: []const u8, init_data: constant_data.Table, queries: []const Sema.Binding) anyerror!void {
+        fn table(q: *Queue, s: *Snapshot, symbol: []const u8, init_data: constant_data.Table, queries: []const Sema.Binding, siblings: ?Siblings) anyerror!void {
             const a = s.arena.allocator();
             // Insert children before taking a slot that growth could invalidate.
             for (init_data.slots) |field| if (field.target == .named) {
                 const child = field.target.named;
-                try q.table(s, child.symbol.?, child.*, &.{});
+                try q.table(s, child.symbol.?, child.*, &.{}, null);
             };
             const slot = try s.data.getOrPut(a, symbol);
             if (slot.found_existing) {
@@ -834,6 +850,7 @@ const Snapshot = struct {
                     .evaluated => |target| .{ .offset = field.offset, .target = target, .target_offset = 0, .encoding = .callback64 },
                     .data => |target| .{ .offset = field.offset, .target = target.symbol, .target_offset = target.offset, .encoding = .abs64 },
                     .named => |child| .{ .offset = field.offset, .target = child.symbol.?, .target_offset = 0, .encoding = .abs64 },
+                    .sibling => |other| .{ .offset = field.offset, .target = try (siblings orelse return error.UnsupportedSignature).symbol(q, a, other.order), .target_offset = other.offset, .encoding = .abs64 },
                     .interior => |offset| blk: {
                         if (field.string_descriptor) {
                             const len = std.mem.readInt(u64, init_data.bytes[field.offset + 8 ..][0..8], .little);
@@ -1480,7 +1497,7 @@ const Snapshot = struct {
                 };
                 _ = queue.tables.pop();
                 try queue.follow(s, &sema, &targets);
-                if (table.symbol) |symbol| try queue.table(s, symbol, literal, sema.queries.items);
+                if (table.symbol) |symbol| try queue.table(s, symbol, literal, sema.queries.items, null);
                 continue;
             }
             const retry = queue.retry != null;
@@ -1807,7 +1824,7 @@ const Snapshot = struct {
                         relocations[index].target_offset = try (try s.files.relocationCodes(a)).encode(name);
                     },
                     .literal_aggregate => |literal| {
-                        try queue.table(s, symbol, literal, sema.queries.items);
+                        try queue.table(s, symbol, literal, sema.queries.items, .{ .key = key, .bindings = sema.bindings.items });
                         const cell = s.data.getPtr(symbol).?;
                         if (literal.public) |def| {
                             s.data_exports = true;

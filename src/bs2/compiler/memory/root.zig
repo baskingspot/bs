@@ -159,6 +159,12 @@ pub const Memory = struct {
         return dst;
     }
 
+    /// End an allocation's lifetime. Its addresses fail from here on, and
+    /// no later allocation reuses them.
+    pub fn expire(m: *Memory, address: u64, len: usize) !void {
+        @memset(try m.range(address, len), .{ .value = null, .end = 0, .read_only = false });
+    }
+
     /// Copy storage without interpreting undefined bytes as reads.
     pub fn snapshot(m: *const Memory, address: u64, bytes: []?u8) !void {
         for (try m.range(address, bytes.len), bytes) |cell, *byte| byte.* = cell.value;

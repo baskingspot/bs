@@ -830,12 +830,14 @@ test "many destination evaluates both ranges once and uses the source count with
     for ([_]u16{ 0x1234, 0x1201, 0x0201, 0x1234 }, 0..) |expected, n| {
         var cells: [8]memory.Cell = undefined;
         var mem = memory.Memory.init(&cells);
+        const src = s.state.building.data.values()[0];
+        const address = try mem.input(src.bytes, src.alignment);
         const result = f.executeMemory(&.{}, &.{
             .{ .arguments = &.{1}, .result = 1 },
             .{ .arguments = &.{2}, .result = n },
-        }, scratch, 32, &mem, &.{});
+        }, scratch, 32, &mem, &.{address});
         if (n > 2) try testing.expectError(error.OutOfBounds, result) else try testing.expectEqual(expected, try result);
-        try testing.expectEqual(expected, try mem.load(mem.base + 2, 2));
+        try testing.expectEqual(expected, try mem.load(mem.base + mem.used - 2, 2));
     }
 }
 

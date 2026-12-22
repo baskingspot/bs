@@ -172,7 +172,9 @@ fn walkCondition(w: *LoopWrites, input: *const Input, updates: Body, body: []con
     for (body) |inst| switch (p.tag(inst)) {
         .bool_br_and, .bool_br_or => {
             const rhs = p.zir.extraData(Inst.BoolBr, p.data(inst).pl_node.payload_index);
-            const nested = try w.walkCondition(input, updates, p.zir.bodySlice(rhs.end, rhs.data.body_len), bindings, depth + 1);
+            const operand = p.zir.bodySlice(rhs.end, rhs.data.body_len);
+            if (returnsFromArm(p, operand)) w.has_return = true;
+            const nested = try w.walkCondition(input, updates, operand, bindings, depth + 1);
             stores = stores or nested.stores;
             breaks = breaks or nested.breaks;
         },

@@ -2573,16 +2573,7 @@ pub const Record = struct {
             if (t.reified) |schema| return std.mem.eql(u8, schema.symbol, (other.reified orelse return false).symbol);
             if (other.reified != null) return false;
             if (t.bare != other.bare or t.inst != other.inst or !std.mem.eql(u8, t.file, other.file)) return false;
-            var left = t.factory;
-            var right = other.factory;
-            while (left != right) {
-                const x = left orelse return false;
-                const y = right orelse return false;
-                if (x.owner != y.owner or !x.sameNominal(y) or x.args.len != y.args.len) return false;
-                for (x.args, y.args) |a, b| if (!a.sameCapture(b)) return false;
-                left = x.parent;
-                right = y.parent;
-            }
+            if (!Factory.sameArguments(t.factory, other.factory)) return false;
             // The inline union captures exactly its payload type.
             return t.tag_offset != null or t.variants[0].ty == other.variants[0].ty;
         }
@@ -8409,6 +8400,20 @@ pub const Factory = struct {
         return f.resolveLayout(arena, p, null);
     }
 
+    pub fn sameArguments(a: ?*const Factory, b: ?*const Factory) bool {
+        var left = a;
+        var right = b;
+        while (left != right) {
+            const x = left orelse return false;
+            const y = right orelse return false;
+            if (x.owner != y.owner or !x.sameNominal(y) or x.args.len != y.args.len) return false;
+            for (x.args, y.args) |l, r| if (!l.sameCapture(r)) return false;
+            left = x.parent;
+            right = y.parent;
+        }
+        return true;
+    }
+
     pub fn resolveLayout(f: *Factory, arena: Allocator, p: *const Program, resolver: anytype) !*const Record {
         if (p.data(f.owner).extended.opcode == .opaque_decl) return error.TypeMismatch;
         if (p.data(f.owner).extended.opcode == .union_decl) return error.UnsupportedSignature;
@@ -9673,7 +9678,7 @@ pub const Signature = struct {
             if (actual.void_params.isSet(i)) continue;
             if (actual.callbacks.isSet(i)) return error.TypeMismatch;
             // A union and a usize share a carrier, not a source type.
-            if (try resolver.checkCallbackUnion(sig, ty, resolved.unions[i], actual.passing[i])) continue;
+            if (try resolver.checkCallbackUnion(sig, ty, resolved.unions[i], actual.parameter(i))) continue;
             if (ty == .parameter and sig.instance[ty.parameter] == .factory_type) {
                 const scope = sig.instance[ty.parameter].factory_type;
                 const got = actual.parameter(i);
@@ -10806,6 +10811,7 @@ pub const Signature = struct {
             if (ptr.child == .computed) {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 if (param.optional) sig.optional_pointers.set(index);
+                if (!param.optional and !ptr.many) return sig.setElement(index, try resolver.computedPointee(index, decl, ptr.child.computed, sig.instance[0..index]));
                 const ty = try resolver.computedResult(decl, ptr.child.computed, sig.instance[0..index]);
                 if (ty != .record) return error.UnsupportedSignature;
                 return sig.setElement(index, .{ .record = ty.record });
@@ -13556,8 +13562,11 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             }
             if (@TypeOf(resolver) != @TypeOf(null) and !c_abi) {
                 const child = p.data(last).un_node.operand;
-                if (!info.inferred_error_set) if (try p.factoryRecordExpr(decl, body[0 .. body.len - 2], child, resolver)) |record|
-                    return .{ .optional_record = record };
+                if (!info.inferred_error_set) if (try p.factoryResultExpr(decl, body[0 .. body.len - 2], child, resolver)) |payload| return switch (payload) {
+                    .record => |record| .{ .optional_record = record },
+                    .tagged => |tagged| .{ .optional_tagged = tagged },
+                    else => error.UnsupportedSignature,
+                };
                 if (body.len == 3 and child == body[0].toRef()) {
                     const scope: ?names.Container = if (context) |ctx| .{ .owner = ctx.factory.owner, .scope = ctx.factory.scope } else null;
                     if (try p.scopedCallbackAlias(child, scope, resolver)) |cb| return .{ .optional_callback = cb };
@@ -13764,6 +13773,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 return resolver.enumResult(ty.union_type.tag orelse return error.UnsupportedUnionTag, false);
             };
             if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and body.len == 2) if (resolver.enclosing) |scope| {
+                if (try resolver.unionSelfResult(last.toRef())) |ty| return ty;
                 if (try p.selfUnionResult(scope.owner, last.toRef())) |ty| return ty;
                 if (try resolver.localTaggedResult(last.toRef())) |tagged| return .{ .tagged = tagged };
             };
@@ -13808,6 +13818,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                         .record => |r| .{ .error_record = .{ .payload = r, .errors = errors } },
                         .optional_record => |r| .{ .error_record = .{ .payload = r, .errors = errors, .wrapper = .optional } },
                         .slice, .optional_slice => |slice| .{ .error_slice = .{ .payload = slice, .errors = errors, .optional = payload == .optional_slice } },
+                        .tagged => |u| .{ .error_tagged = .{ .payload = u, .errors = errors } },
                         .optional_tagged => |u| .{ .error_tagged = .{ .payload = u, .errors = errors, .optional = true } },
                         else => error.UnsupportedSignature,
                     };
@@ -15004,6 +15015,12 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                     break :blk null;
                 }
             }
+            if (@TypeOf(resolver) != @TypeOf(null) and p.data(c.factory.owner).extended.opcode == .union_decl and
+                (passing == .value or passing == .read_only or passing == .writable) and try c.factory.isSelf(p, ref))
+            {
+                nested = try resolver.unionSelfParameter(index);
+                break :blk null;
+            }
             break :blk try c.factory.selfType(c.arena, p, ref, resolver);
         } else if (@TypeOf(resolver) != @TypeOf(null))
             try resolver.selfType(ref, index == 0)
@@ -15108,13 +15125,16 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (p.callBodies(i)) |call| {
                 // Unary factories can defer layout for recursive pointees. Other
                 // arities need the full call evaluated in the declaration's scope.
+                const target = param_body[0..param_body.len -| 2];
                 if (call.count != 1) {
-                    if (c_abi or param_body.len < 2 or param_body[param_body.len - 2].toRef() != try p.result(param_body)) return error.UnsupportedSignature;
-                    const record = try p.factoryRecordExpr(decl, param_body[0 .. param_body.len - 2], ref, resolver) orelse return error.UnsupportedSignature;
-                    break :blk .{ .record = record };
+                    if (c_abi or target.len == 0 or param_body[target.len].toRef() != try p.result(param_body)) return error.UnsupportedSignature;
+                    break :blk try resolver.computedPointee(index, decl, try generic.factoryCall(p.zir, target, ref), &.{});
                 }
                 if (!try generic.Callback.factoryPointer(&p.zir, param_body[0 .. param_body.len - 1], try p.result(param_body))) return error.UnsupportedSignature;
-                break :blk try resolver.factoryPointee(i);
+                break :blk resolver.factoryPointee(i) catch |err| {
+                    if ((err != error.UnsupportedSignature and err != error.ExpectedNamespace) or c_abi) return err;
+                    break :blk try resolver.computedPointee(index, decl, try generic.factoryCall(p.zir, target, ref), &.{});
+                };
             }
             if (try resolver.enumPointer(index, if (generic.captureSlot(p.zir, i)) |slot| .{ .capture = slot } else .{ .named = i })) |elem| break :blk elem;
             if (generic.captureSlot(p.zir, i)) |slot| if (try resolver.capturedRecord(slot)) |r| break :blk .{ .record = r };
@@ -15130,6 +15150,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 .vector => |v| break :blk try sig.vectorPointee(index, v),
                 else => {},
             };
+            if (!c_abi and p.tag(i) == .decl_val) if (try resolver.unionAliasPointee(index, ref)) |elem| break :blk elem;
             if (try resolver.packedPointee(ref, index == 0 and passing == .writable))
                 break :blk try resolver.resolve(&sig, index, ref, &passing);
             if (!c_abi) if (resolver.enclosing) |scope| {

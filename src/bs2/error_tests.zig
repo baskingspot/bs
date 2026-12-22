@@ -2254,6 +2254,38 @@ test "returns inside a test are still checked" {
     }
 }
 
+test "a return as the right operand is still checked" {
+    const prefix =
+        \\const E = error{ Mid, Low };
+        \\fn number(n: u32) E!u32 {
+        \\    return if (n == 5) error.Mid else n;
+        \\}
+        \\export fn start() u32 {
+        \\    return run(4) catch 42;
+        \\}
+        \\fn run(n: u32)
+    ;
+    var valid = Session.init(gpa);
+    defer valid.deinit();
+    try tests.checkSource(&valid, prefix ++ " error{Mid}!u32 { _ = n < 1 or return error.Mid; return n; }", "start", 42);
+    for ([_]struct { []const u8, anyerror }{
+        .{ "E!u32 { _ = n > 1 and return true;", error.UnsupportedExpression },
+        .{ "E!u32 { _ = n < 1 or return;", error.TypeMismatch },
+        .{ "E!u32 { const w: u64 = n; _ = n > 1 and return w;", error.NarrowingReturn },
+        .{ "E!u32 { _ = n < 9 or return error.Other;", error.TypeMismatch },
+        .{ "error{Mid}!u32 { _ = n > 1 and return number(n);", error.TypeMismatch },
+        .{ "error{Mid}!u32 { _ = n < 1 or return try number(n);", error.TypeMismatch },
+        .{ "E!u32 { _ = n and return n;", error.UnsupportedCondition },
+        .{ "E!u32 { const t: u32 = n > 1 and return n; _ = t;", error.UnsupportedExpression },
+    }) |case| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        const source = try std.mem.concatWithSentinel(gpa, u8, &.{ prefix, " ", case[0], " return n; }" }, 0);
+        defer gpa.free(source);
+        try testing.expectError(case[1], s.begin(source, "start"));
+    }
+}
+
 test "a union compares its dynamic error with a named one" {
     var s = Session.init(gpa);
     defer s.deinit();

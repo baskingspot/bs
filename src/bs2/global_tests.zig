@@ -7244,9 +7244,10 @@ test "a comptime constructor preserves callback table targets across edits" {
     ;
     const suffix = " } }; }";
     try tests.checkSource(&s, prefix ++ "add" ++ suffix, "start", 27);
-    const table = s.committed.?.data.values()[0];
+    const table = for (s.committed.?.data.values()) |d| {
+        if (d.pointers.len == 2) break d;
+    } else return error.MissingTable;
     try testing.expectEqual(.rodata, table.kind);
-    try testing.expectEqual(2, table.pointers.len);
     for (table.pointers, [_][]const u8{ "root.zig:add", "root.zig:triple" }, 0..) |ptr, target, i| {
         try testing.expectEqual(i * 8, ptr.offset);
         try testing.expectEqual(.callback64, ptr.encoding);

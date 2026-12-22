@@ -536,7 +536,7 @@ pub const Decl = struct {
                 for (r.table.slots) |slot| switch (slot.target) {
                     .interior => |offset| try name.writer.print("{d}:{d}:{d};", .{ slot.offset, offset, @intFromBool(slot.string_descriptor) }),
                     .evaluated => |symbol| try name.writer.print("{d}:F{d}:{s};", .{ slot.offset, symbol.len, symbol }),
-                    .callback, .named, .data => unreachable,
+                    .callback, .named, .data, .sibling => unreachable,
                 };
                 try name.writer.writeByte(']');
             },

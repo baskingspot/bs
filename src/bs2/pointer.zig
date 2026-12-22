@@ -359,7 +359,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 break :blk &.{ bin.lhs, bin.rhs };
             },
             .dbg_var_val => &.{data[i].str_op.operand},
-            .ref_deref, .deref, .int_from_ptr, .optional_payload_safe_ptr, .optional_payload_unsafe_ptr, .err_union_payload_unsafe_ptr => &.{data[i].un_node.operand},
+            .ret_node, .ref_deref, .deref, .int_from_ptr, .optional_payload_safe_ptr, .optional_payload_unsafe_ptr, .err_union_payload_unsafe_ptr => &.{data[i].un_node.operand},
             .as_node => &.{zir.extraData(Inst.As, data[i].pl_node.payload_index).data.operand},
             .ptr_cast, .store_node, .store_to_inferred_ptr => &.{zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data.rhs},
             else => continue,

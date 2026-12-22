@@ -2352,6 +2352,11 @@ pub const Machine = struct {
             };
             if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m.fold, trace, pending, m.frames[0 .. m.depth - 1])) |result| {
                 if (m.depth == 1) return .{ .done = result };
+                // A replay stands for machine code, where the caller's next
+                // call reuses this frame. Comptime results may still name it.
+                if (!m.mem.tagged) for (f.values, slots) |v, address| {
+                    if (v.kind == .alloc and address != 0) try m.mem.expire(address, v.kind.alloc.size);
+                };
                 m.depth -= 1;
                 m.used -= slots.len;
                 const caller = &m.frames[m.depth - 1];
@@ -2427,7 +2432,8 @@ pub const Program = struct {
     /// Borrow immutable inputs and disjoint workspaces. Each active invocation
     /// including entry needs one frame and one scratch word per definition.
     /// Charge each block entry once across all calls. Validate before effects;
-    /// thereafter stores and allocations survive return or failure until reset.
+    /// thereafter stores survive return or failure until reset. A callee's
+    /// allocations expire when it returns.
     pub fn execute(p: Program, entry: Ref, parameters: []const u64, frames: []Frame, scratch: []u64, limit: Budget, mem: *memory.Memory) !u64 {
         return (try p.prepareReplay(entry)).execute(parameters, frames, scratch, limit, mem);
     }
@@ -3083,11 +3089,22 @@ test "direct calls share effects and allocate fresh objects on frame reuse" {
     defs[1].body = write;
     try testing.expectEqual('x', try p.execute(0, &.{}, &stack, &words, .{ .blocks = 3 }, &mem));
     try testing.expectEqualSlices(u64, &.{ 2, 3, 4 }, words[0..3]);
+    try testing.expectEqual('x', try mem.load(words[0], 1));
+    for (words[1..3]) |address| try testing.expectError(error.OutOfBounds, mem.store(address, 1, 7));
     mem.reset();
     defs[1].data = &.{try mem.input("y", 1)};
     try testing.expectError(error.BudgetExceeded, p.execute(0, &.{}, &stack, &words, .{ .blocks = 2 }, &mem));
     try testing.expectEqual('y', try mem.load(6, 1));
     try testing.expectError(error.OutOfBounds, mem.load(2, 1));
+
+    // Comptime can still freeze the objects returned by either invocation.
+    mem = memory.Memory.initComptime(&cells);
+    defs[1].data = &.{try mem.input("z", 1)};
+    try testing.expectEqual('z', try p.execute(0, &.{}, &stack, &words, .{ .blocks = 3 }, &mem));
+    try mem.store(words[1], 1, 17);
+    try mem.store(words[2], 1, 91);
+    try testing.expectEqual(17, try mem.load(words[1], 1));
+    try testing.expectEqual(91, try mem.load(words[2], 1));
 }
 
 test "memory operands require dominating definitions, exact widths and encodable displacements" {
