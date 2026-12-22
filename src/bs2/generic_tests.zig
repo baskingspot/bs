@@ -261,6 +261,48 @@ test "a nested factory record holds a mutable slice of imported member records" 
     }, "start", 42);
 }
 
+test "reflection sees a callback returned by a generic function as a function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = union(enum) { a, b };
+        \\const Args = struct {
+        \\    pub fn Opt(comptime tag: Tag) type { return struct { pub const kind = tag; value: u8 }; }
+        \\};
+        \\const Impl = struct { pub const apply = make(u8); pub const number = 1; };
+        \\fn make(comptime T: type) fn (T, Args.Opt(.a)) u8 {
+        \\    return struct { fn f(x: T, opt: Args.Opt(.a)) u8 { return x + opt.value; } }.f;
+        \\}
+        \\fn count(comptime T: type) comptime_int {
+        \\    comptime {
+        \\        var n: usize = 0;
+        \\        for (@typeInfo(T).@"struct".decl_names) |name| {
+        \\            if (@typeInfo(@TypeOf(@field(T, name))) == .@"fn") n += 1;
+        \\        }
+        \\        return n;
+        \\    }
+        \\}
+        \\export fn start() u8 { return count(Impl) + 42; }
+    , "start", 43);
+}
+
+test "a nested factory captures an unnamed enum default through comptime anytype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Args = struct {
+        \\    pub const E = enum(u32) { _ };
+        \\    pub const sentinel = Opt(@as(Args.E, @fromBackingInt(@intCast(43))));
+        \\    pub fn Opt(comptime d: anytype) type {
+        \\        const VT = if (@TypeOf(d) == Args.E) Args.E else bool;
+        \\        return extern struct { pub const val: Args.E = d; value: VT };
+        \\    }
+        \\};
+        \\fn get(comptime T: type) u8 { return @intCast(@intFromEnum(T.val)); }
+        \\export fn start() u8 { return get(Args.sentinel); }
+    , "start", 43);
+}
+
 test "an imported factory exposes a captured union tag through a member alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -21,6 +21,18 @@ test "a global record slice aliases its named backing array across edits" {
     try tests.checkSource(&s, source ++ "\nvar backing: [8]u8 = undefined;", "start", 47);
 }
 
+test "a global record slice selects an empty array or a concatenation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Item = struct { n: u8 };
+        \\const items: []const Item = if (empty) &[_]Item{} else &[_]Item{.{ .n = 40 }} ++ &[_]Item{.{ .n = 3 }};
+        \\export fn start() u8 { var sum: u8 = 0; for (items) |item| sum += item.n; return sum; }
+    ;
+    try tests.checkSource(&s, "const empty = false;" ++ body, "start", 43);
+    try tests.checkSource(&s, "const empty = true;" ++ body, "start", 0);
+}
+
 test "a global constructor uses an imported projection of a factory array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

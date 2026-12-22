@@ -472,6 +472,9 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
     // minimum alignment. This affects placement, not the array type.
     if (kind == .data and layout.size >= 16) layout.alignment = @max(16, layout.alignment);
     if (array.alignment) |a| layout.alignment = @intCast(@max(layout.alignment, a.toByteUnits()));
+    // An empty computed slice still needs an addressable backing symbol.
+    if (kind == .rodata and layout.size == 0 and array.len() == 0)
+        return .initialized(symbol, kind, "\x00", layout.alignment, &.{});
     const operands = switch (array.storage) {
         .operands => |items| items,
         .evaluated => |bytes| return .initialized(symbol, kind, bytes, layout.alignment, &.{}),

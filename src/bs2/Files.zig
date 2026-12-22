@@ -484,7 +484,10 @@ pub const Decl = struct {
             .inline_tuple, .inline_local, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .unnamed_enum => |n| try name.writer.print("e#{d};", .{n}),
-            .captured_enum => |t| try name.writer.print("E{d}:{s}{d}:{s}", .{ t.owner.len, t.owner, t.member.len, t.member }),
+            .captured_enum => |t| if (t.unnamed) |n|
+                try name.writer.print("E{d}:{s}#{d};", .{ t.owner.len, t.owner, n })
+            else
+                try name.writer.print("E{d}:{s}{d}:{s}", .{ t.owner.len, t.owner, t.member.len, t.member }),
             .frozen_records => |r| {
                 try name.writer.print("Q{d}:{s}{d}:{x}:", .{ r.ty.symbol.len, r.ty.symbol, r.len, r.table.bytes });
                 for (r.table.slots) |slot| switch (slot.target) {

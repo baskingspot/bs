@@ -3079,7 +3079,7 @@ pub const Record = struct {
                 var captured = false;
                 for (x.args) |arg| switch (arg) {
                     .fixed => {},
-                    .record_type, .type_arg, .inline_enum, .factory_type, .value_arg, .enum_arg => captured = true,
+                    .record_type, .type_arg, .inline_enum, .factory_type, .value_arg, .enum_arg, .union_arg => captured = true,
                     else => return false,
                 };
                 if (!captured) return false;
@@ -4581,9 +4581,20 @@ pub fn arrayBlock(p: *const Program, decl: Decl, scope: ?names.Container) ?Inst.
     const init_body = decl.value_body orelse return null;
     if (decl.type_body != null and decl.align_body == null) slice: {
         const root = (p.result(init_body) catch return null).toIndex() orelse return null;
-        if (p.tag(root) != .array_init_ref and p.tag(root) != .array_cat) break :slice;
-        const ptr = (pointer.decode(&p.zir, p.result(decl.type_body.?) catch return null) catch return null) orelse return null;
-        if (ptr.passing != .slice) return null;
+        if (p.tag(root) != .array_init_ref and p.tag(root) != .array_cat and p.tag(root) != .block) break :slice;
+        const ptr = (pointer.decode(&p.zir, p.result(decl.type_body.?) catch return null) catch break :slice) orelse break :slice;
+        if (ptr.passing != .slice) break :slice;
+        if (p.tag(root) == .block) {
+            if (ptr.elem.toIndex() == null) return null;
+            const cond = p.conditional(root) catch return null;
+            for ([_][]const Inst.Index{ cond.yes, cond.no }) |arm| {
+                const cast = (p.result(arm) catch continue).toIndex() orelse continue;
+                if (p.tag(cast) != .as_node) continue;
+                const value = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data.operand.toIndex() orelse continue;
+                if (p.tag(value) == .array_cat) return root;
+            }
+            return null;
+        }
         if (p.tag(root) == .array_cat) return if (ptr.elem.toIndex() != null) root else null;
         const refs = (aggregate.referenceOperands(&p.zir, root) catch return null) orelse return null;
         for (refs) |ref| if (ref.toIndex()) |i| {
@@ -6443,7 +6454,7 @@ pub const Argument = union(enum) {
     array_arg: struct { ty: FixedArray, bytes: []const u8 },
     vector_array_arg: struct { ty: TypeValue.VectorArray, bytes: []const u8 },
     enum_table: struct { param: usize, len: usize, bytes: []const u8 },
-    captured_enum: struct { owner: []const u8, member: []const u8 },
+    captured_enum: struct { owner: []const u8, member: []const u8, unnamed: ?Int.Literal = null },
     tuple_layout: struct { layout: Layout, record: ?*const Record = null },
     options: struct { schema: []const u8, fields: []const Option, borrowed: bool = false },
     // Expanded tuple arguments borrow the caller's fields. A reference
@@ -6676,7 +6687,7 @@ pub const Argument = union(enum) {
             .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
             .enum_table => |x| b == .enum_table and x.param == b.enum_table.param and x.len == b.enum_table.len and std.mem.eql(u8, x.bytes, b.enum_table.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
-            .captured_enum => |t| b == .captured_enum and std.mem.eql(u8, t.owner, b.captured_enum.owner) and std.mem.eql(u8, t.member, b.captured_enum.member),
+            .captured_enum => |t| b == .captured_enum and t.unnamed == b.captured_enum.unnamed and std.mem.eql(u8, t.owner, b.captured_enum.owner) and std.mem.eql(u8, t.member, b.captured_enum.member),
             .inline_enum => |e| b == .inline_enum and e.sameType(b.inline_enum),
             .frozen_union => |u| b == .frozen_union and std.mem.eql(u8, u.symbol, b.frozen_union.symbol),
             .frozen_prototype => |f| b == .frozen_prototype and std.mem.eql(u8, f.symbol, b.frozen_prototype.symbol),
@@ -6951,6 +6962,18 @@ fn findComptimeField(p: *const Program, owner: Inst.Index, path: ?*FieldPath, de
         if (len != 0) return len;
     }
     return 0;
+}
+
+pub fn callbackInitializer(p: *const Program, decl: Decl) !bool {
+    if (decl.kind != .@"const" or decl.type_body != null) return false;
+    const body = decl.value_body orelse return false;
+    const ref = try p.result(body);
+    if (p.tag(ref.toIndex() orelse return false) != .call) return false;
+    const call = generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{}) catch return false;
+    const target = p.decls.get(call.name) orelse return false;
+    if (!p.isFunctionDecl(target)) return false;
+    const info = p.zir.getFnInfo((try p.result(target.value_body.?)).toIndex().?);
+    return info.ret_ty_body.len != 0 and p.isPrototype(try p.result(info.ret_ty_body));
 }
 
 fn isPrototype(p: *const Program, ref: Inst.Ref) bool {
@@ -9210,7 +9233,7 @@ pub const Signature = struct {
         };
     }
 
-    pub fn checkCallbackParams(sig: *const Signature, p: *const Program, proto: generic.Prototype, resolved: anytype, resolver: anytype) !void {
+    pub fn checkCallbackParams(sig: *const Signature, p: *const Program, decl: Decl, proto: generic.Prototype, resolved: anytype, resolver: anytype) !void {
         const actual = &resolved.signature;
         const zir = p.zir;
         const info = zir.getFnInfo(proto.func);
@@ -9253,6 +9276,11 @@ pub const Signature = struct {
                 continue;
             }
             const record: ?*const Record = switch (ty) {
+                .type_call => |call| blk: {
+                    const computed = try resolver.computedResult(decl, call, sig.instance[0..proto.outer.len]);
+                    if (computed != .record) return error.UnsupportedSignature;
+                    break :blk computed.record;
+                },
                 .ref => |ref| try p.resultRecord(ref, resolver, null),
                 .parameter => |n| if (sig.instance[n] == .record_type) sig.instance[n].record_type.record else null,
                 .type_of => |n| if (sig.instance[n] == .inferred_record and sig.instance[n].inferred_record.passing == .value) sig.instance[n].inferred_record.ty.record else null,
@@ -9324,8 +9352,8 @@ pub const Signature = struct {
         }
     }
 
-    pub fn checkCallback(sig: *const Signature, p: *const Program, proto: generic.Prototype, resolved: anytype, resolver: anytype, source: ?Files.Decl) !void {
-        try sig.checkCallbackParams(p, proto, resolved, resolver);
+    pub fn checkCallback(sig: *const Signature, p: *const Program, decl: Decl, proto: generic.Prototype, resolved: anytype, resolver: anytype, source: ?Files.Decl) !void {
+        try sig.checkCallbackParams(p, decl, proto, resolved, resolver);
         const actual = &resolved.signature;
         const zir = p.zir;
         const info = zir.getFnInfo(proto.func);

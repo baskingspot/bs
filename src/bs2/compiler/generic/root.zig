@@ -116,7 +116,10 @@ pub const Prototype = struct {
         const inst = zir.instructions.get(@backingInt(param));
         if (inst.tag != .param) return error.UnsupportedSignature;
         const p = zir.extraData(Inst.Param, inst.data.pl_tok.payload_index);
-        return typeBody(zir, param, zir.bodySlice(p.end, p.data.type.body_len), proto.outer);
+        const body = zir.bodySlice(p.end, p.data.type.body_len);
+        if (body.len >= 4 and zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .field_call)
+            return .{ .type_call = try qualifiedCall(zir, body[0 .. body.len - 1], try operand(zir, param, body[body.len - 1]), proto.outer) };
+        return typeBody(zir, param, body, proto.outer);
     }
 
     pub fn result(proto: Prototype, zir: Zir) Error!Type {
