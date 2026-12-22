@@ -10960,3 +10960,29 @@ test "const slices of optional tagged unions preserve presence and payload strid
         \\}
     , "start", 42);
 }
+
+test "fallible mutable optional union returns distinguish null, error and payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, empty };
+        \\fn get(n: u8) error{Bad}!U {
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .n = n };
+        \\}
+        \\fn read(n: u8) error{Bad}!?U {
+        \\    var out: ?U = null;
+        \\    if (n != 0) out = try get(n);
+        \\    return out;
+        \\}
+        \\fn value(n: u8) u8 {
+        \\    const v = read(n) catch return 2;
+        \\    const u = v orelse return 5;
+        \\    return u.n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (value(0) != 5 or value(1) != 2) return 1;
+        \\    return value(42);
+        \\}
+    , "start", 42);
+}

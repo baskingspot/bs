@@ -85598,6 +85598,21 @@ fn returnConverted(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.No
     }
     if (result == .const_record_ptr) return s.endReturn(try s.staticRecordAddress(result.const_record_ptr, false, ref, depth));
     if (result.taggedPayload()) |tagged| {
+        if (result == .error_tagged and result.error_tagged.optional) {
+            if (!s.locals.contains(ref)) if (ref.toIndex()) |i| if (p.tag(i) == .load) {
+                if (s.locals.get(s.recordSource(ref))) |slot| if (slot == .optional_tagged_slot)
+                    try s.bindConst(ref, try slot.optional_tagged_slot.load(s));
+            };
+            if (s.locals.get(ref)) |local| if (local == .optional_tagged) {
+                const value = local.optional_tagged;
+                if (!tagged.sameType(value.ty.optional_tagged)) return error.TypeMismatch;
+                if (value.borrows_local and tagged.has_slice and s.interpretedReturn()) return error.UnsupportedBody;
+                const absent = try s.optionalCompare(.eq, local);
+                const status = try s.packPayload(try s.edgeValue(absent));
+                try s.copyPresentPayload(s.return_ptr.?, .{ .value = status, .ty = result, .result_ptr = value.value }, .owned);
+                return s.endReturn(status);
+            };
+        }
         if (result == .optional_tagged and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
         if (result == .optional_tagged and !s.locals.contains(ref)) if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i))) {
             const context: CallContext = .{
