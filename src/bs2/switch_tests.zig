@@ -205,6 +205,33 @@ test "runtime membership predicates expand across label edits but respect noinli
     }
 }
 
+test "unary bit transforms follow nested predicate edits and respect noinline" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "12...15", "14...16", "14...16" }, .{ "", "", "noinline " }, .{ 4, 3, 3 }) |range, modifier, expected| {
+        const source = "fn flag(x: u8) bool { return switch (x) { " ++ range ++ " => true, else => false }; }\n" ++ modifier ++
+            \\fn toggle(x: u8) u8 {
+            \\    const mask = @as(u8, @intFromBool(flag(x))) << 7;
+            \\    return x ^ mask;
+            \\}
+            \\export fn start() u8 {
+            \\    var changed: u8 = 0;
+            \\    for (11..18) |i| {
+            \\        const x: u8 = @intCast(i);
+            \\        const y = toggle(x);
+            \\        if (y != x) {
+            \\            if (y != i + 128) return 255;
+            \\            changed += 1;
+            \\        }
+            \\    }
+            \\    return changed;
+            \\}
+        ;
+        try tests.checkSource(&s, source, "start", expected);
+        try testing.expectEqual(modifier.len != 0, s.committed.?.units.contains("root.zig:toggle"));
+    }
+}
+
 test "anonymous union results select payloads in the declaring method's scope" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

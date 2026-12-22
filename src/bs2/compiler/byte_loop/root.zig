@@ -2,6 +2,7 @@
 //! non-wrapping ranges. Prefix scans require page-bounded reads.
 
 const std = @import("std");
+
 const ir = @import("ir");
 
 pub const Loop = struct {

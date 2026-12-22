@@ -574,7 +574,7 @@ const Frame = struct {
                                 break;
                             }
                         };
-                        if (v.width == .qword and f.local_only and counter == null) counter = i;
+                        if (v.width == .qword and counter == null) counter = i;
                         if (input.blocks[loop.entry].exit.enter.len > 1) {
                             try f.reserve(@intCast(i));
                             continue;
@@ -795,9 +795,10 @@ const Frame = struct {
             }
             start = block.end;
         }
-        // Preserve R12 in the parameter's old slot. A backedge result may
-        // already write directly to that slot, so move its home too.
-        if (counter) |ref| if (!observes_registers and f.slots[ref] != 0) {
+        // Even a leaf can exhaust its registers before reaching the loop.
+        // Preserve R12 in the spilled parameter's slot. A backedge result
+        // may already write directly to that slot, so move its home too.
+        if (counter) |ref| if (!observes_registers and f.slots[ref] != 0 and register(f.slots[ref]) == null) {
             f.saved_r12 = f.slots[ref];
             const loop = f.values[ref].kind.loop_param;
             for (f.slots[ref..input.blocks[loop.back].end]) |*slot| {
@@ -4057,6 +4058,31 @@ test "loop updates reuse dead parameter slots but preserve later reads and paral
         try testing.expectEqual(later == 3, slots[2] == slots[4]);
         try testing.expectEqual(0, frame.size);
     }
+}
+
+test "a scalar leaf keeps the loop counter in a register after exhausting argument registers" {
+    const testing = std.testing;
+    var values: [9]ir.Value = undefined;
+    for (values[0..6], 0..) |*v, i| v.* = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
+    values[6] = .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } };
+    values[7] = .{ .width = .qword, .kind = .{ .bounds = .{ .index = 6, .len = 5 } } };
+    values[8] = .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 7, .rhs = 4 } } };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{ 0, 8 },
+        .blocks = &.{
+            .{ .end = 6, .exit = .{ .enter = .carry(1, 0, 1) } },
+            .{ .end = 7, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 6, .rhs = 1, .yes = 2, .no = 3 } } },
+            .{ .end = 9, .exit = .{ .repeat = .carry(1, 1, 1) } },
+            .{ .end = 9, .exit = .{ .ret = 6 } },
+        },
+        .result = .qword,
+    };
+    try input.validate();
+    var slots: [values.len]i32 = undefined;
+    var frame: Frame = .{ .values = &values, .slots = &slots };
+    try frame.plan(input);
+    try testing.expect(Frame.register(slots[6]) != null);
 }
 
 test "a loop carrying two values merges either step directly into its register counter" {

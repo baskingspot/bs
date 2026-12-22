@@ -95722,12 +95722,35 @@ fn comparisonBody(decl: Files.Decl, sig: *const Program.Signature) ?frontend.Zir
     return if (comparison) info else null;
 }
 
-// A small integer membership test can cost less than the call itself.
-fn predicateBody(p: *const Program, decl: Program.Decl) ?frontend.Zir.FnInfo {
+// A small integer membership test or bit transform can cost less than the call itself.
+fn unaryBody(p: *const Program, decl: Program.Decl, result: Program.Scalar) ?frontend.Zir.FnInfo {
+    if (result != .boolean and result != .integer) return null;
     const func = (p.result(decl.value_body orelse return null) catch return null).toIndex() orelse return null;
     if (Program.generic.isNoInline(p.zir, func)) return null;
     const info = p.zir.getFnInfo(func);
     const body = info.body;
+    if (result == .integer) {
+        if (body.len > 20) return null;
+        var ops: usize = 0;
+        var target: ?Inst.Ref = null;
+        for (body) |inst| switch (p.tag(inst)) {
+            .dbg_stmt, .dbg_var_val, .validate_const, .restore_err_ret_index_unconditional, .ret_node, .int, .int_from_bool, .as_node, .typeof_log2_int_type, .as_shift_operand => {},
+            .shl, .shr, .bit_and, .bit_or, .xor, .bit_not => ops += 1,
+            // Allow one helper on the same input, without hiding more work in its argument.
+            .decl_val => {
+                if (target != null) return null;
+                target = inst.toRef();
+            },
+            .call => {
+                const call = p.zir.extraData(Inst.Call, p.data(inst).pl_node.payload_index);
+                if (call.data.callee != target or call.data.flags.args_len != 1) return null;
+                const arg = p.argumentBody(call.end, 1, 0);
+                if (arg.len != 1 or (p.result(arg) catch return null) != info.param_body[0].toRef()) return null;
+            },
+            else => return null,
+        };
+        return if (ops > 0 and ops <= 3) info else null;
+    }
     if (body.len != 5 or p.tag(body[0]) != .dbg_stmt or p.tag(body[1]) != .switch_block or
         p.tag(body[2]) != .dbg_stmt or p.tag(body[3]) != .restore_err_ret_index_fn_entry or
         p.tag(body[4]) != .ret_node or p.data(body[4]).un_node.operand != body[1].toRef()) return null;
@@ -100278,10 +100301,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         break;
     };
     if (can_expand and ordinary and expansion == null and spec == null and slots == 1 and s.inline_depth < 4 and
-        sig.count == 1 and sig.result == .scalar and sig.result.scalar == .boolean and sig.passing[0] == .value and
+        sig.count == 1 and sig.result == .scalar and sig.passing[0] == .value and
         sig.scalars[0] == .integer and sig.vector_lens[0] == 0 and s.values.items[frame.inputs[0]].kind != .constant)
     {
-        expansion = predicateBody(callee, decl.decl);
+        expansion = unaryBody(callee, decl.decl, sig.result.scalar);
     }
     if (can_expand and ordinary and expansion == null and s.inline_depth < 16 and slots == 0 and
         instance.len == 1 and instance[0] == .enum_arg and sig.result == .slice)
