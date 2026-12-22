@@ -465,8 +465,18 @@ fn compareImmediate(v: ir.Value) ?x86.Instruction {
     };
 }
 
-// Adjacent scalar loads leave their bits in RAX. Save the first in its
-// final XMM register before the second load, which uses only GP registers.
+// Except for signed zero, each non-NaN float has a unique bit pattern.
+// Shifting out the sign tests both zeros without accepting any other value.
+fn floatImmediate(v: ir.Value, op: std.math.CompareOperator) ?x86.Instruction {
+    if (v.kind != .constant or (op != .eq and op != .neq)) return null;
+    const bits = v.kind.constant & (v.width.mask() >> 1);
+    const inf: u64 = if (v.width == .dword) 0x7f800000 else 0x7ff0000000000000;
+    if (bits > inf) return null;
+    if (bits == 0) return if (v.width == .dword) .{ .shl_eax = 1 } else .{ .shl_rax = 1 };
+    return compareImmediate(v);
+}
+
+// Adjacent scalar loads can go straight to their final XMM registers.
 fn floatPair(values: []const ir.Value, start: usize, i: usize) ?x86.Xmm {
     if (i < start + 2 or values[i - 2].kind != .load or values[i - 1].kind != .load) return null;
     switch (values[i].kind) {
@@ -1171,12 +1181,14 @@ const Emitter = struct {
         try e.put(.{ .jnz_rel8 = -@as(i8, @intCast(e.bytes.items.len + 2 - retry)) });
     }
 
+    fn loadAddress(e: *Emitter, ptr: ir.Ref, offset: i32) !x86.memory.Address {
+        if (e.frame.address(ptr, offset)) |address| return address;
+        try e.load(ptr);
+        return .{ .base = 0, .displacement = offset };
+    }
+
     fn loadAt(e: *Emitter, width: ir.Width, ptr: ir.Ref, offset: i32) !void {
-        const address = e.frame.address(ptr, offset) orelse blk: {
-            try e.load(ptr);
-            break :blk x86.memory.Address{ .base = 0, .displacement = offset };
-        };
-        try e.loadScalar(width, address);
+        try e.loadScalar(width, try e.loadAddress(ptr, offset));
     }
 
     fn loadScalar(e: *Emitter, width: ir.Width, address: x86.memory.Address) !void {
@@ -1997,7 +2009,21 @@ const Emitter = struct {
         try e.bind(skip, e.bytes.items.len);
     }
 
-    fn floatOperands(e: *Emitter, lhs: ir.Ref, rhs: ir.Ref, swap: bool, paired: bool) !x86.Scalar {
+    fn loadFloat(e: *Emitter, width: ir.Width, reg: x86.Xmm, src: x86.memory.Address) !void {
+        try e.memory(.{ .load_scalar_xmm = .{ .src = src, .reg = @intCast(@backingInt(reg)), .wide = width == .qword } });
+    }
+
+    fn floatOperand(e: *Emitter, ref: ir.Ref, reg: x86.Xmm) !void {
+        const slot = e.frame.slots[ref];
+        const width = e.frame.values[ref].width;
+        if (slot != 0 and Frame.register(slot) == null and e.frame.object(ref) == null) {
+            return e.loadFloat(width, reg, .{ .base = 5, .displacement = slot });
+        }
+        try e.load(ref);
+        try e.toXmm(width, reg);
+    }
+
+    fn floatOperands(e: *Emitter, lhs: ir.Ref, rhs: ir.Ref, swap: bool, paired: bool, extrema: bool) !x86.Scalar {
         if (e.frame.values[lhs].width == .word) {
             // Only extrema reach here for halves. Widening uses both XMMs,
             // so save lhs until rhs is ready and leave rhs in RAX as well.
@@ -2017,11 +2043,12 @@ const Emitter = struct {
         const first: x86.Xmm = if (swap) .xmm1 else .xmm0;
         const second: x86.Xmm = if (swap) .xmm0 else .xmm1;
         if (!paired) {
-            try e.load(lhs);
-            try e.toXmm(e.frame.values[lhs].width, first);
-            try e.load(rhs);
+            try e.floatOperand(lhs, first);
+            if (extrema) {
+                try e.load(rhs); // NaN restoration needs rhs in RAX.
+                try e.toXmm(e.frame.values[rhs].width, second);
+            } else try e.floatOperand(rhs, second);
         }
-        try e.toXmm(e.frame.values[rhs].width, second);
         return if (wide) .double else .single;
     }
 
@@ -2503,10 +2530,20 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     relocation += 1;
                 },
                 inline .load, .atomic_load => |l, tag| {
-                    if (tag == .load and i + 1 < block.end) {
-                        if (floatPair(input.values, start, i + 1)) |first| try e.toXmm(v.width, first);
-                    }
-                    if (tag == .load and loadedInRax(input.values[start..block.end], i - start)) {
+                    const first = if (tag == .load and i + 2 < block.end) floatPair(input.values, start, i + 2) else null;
+                    const prev = if (tag == .load and i + 1 < block.end) floatPair(input.values, start, i + 1) else null;
+                    const dest: ?x86.Xmm = if (prev) |reg| (if (reg == .xmm0) .xmm1 else .xmm0) else first;
+                    if (tag == .load and dest != null) {
+                        const next = input.values[i + 1].kind;
+                        const restore = next == .float_binary and (next.float_binary.op == .min or next.float_binary.op == .max);
+                        const address = try e.loadAddress(l.ptr, @intCast(l.offset));
+                        if (slot == 0 and !restore) {
+                            try e.loadFloat(v.width, dest.?, address);
+                        } else {
+                            try e.loadScalar(v.width, address);
+                            try e.toXmm(v.width, dest.?);
+                        }
+                    } else if (tag == .load and loadedInRax(input.values[start..block.end], i - start)) {
                         // A store, unlike a load, can leave dirty upper bits.
                         if (v.width != .qword and input.values[i - 1].kind == .store) try e.widen(v.width);
                         if (slot == 0 and offset_before == e.bytes.items.len) {
@@ -2961,7 +2998,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     // MIN/MAX choose their source on ties and unordered pairs.
                     // Put lhs there, restoring rhs from RAX only if lhs is NaN.
                     const extrema = b.op == .min or b.op == .max;
-                    const size = try e.floatOperands(b.lhs, b.rhs, extrema, floatPair(input.values, start, i) != null);
+                    const size = try e.floatOperands(b.lhs, b.rhs, extrema, floatPair(input.values, start, i) != null, extrema);
                     const restore = extrema and switch (input.values[b.lhs].kind) {
                         .constant => |bits| std.math.isNan(ir.floatValue(v.width, bits)),
                         else => true,
@@ -2983,9 +3020,13 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     if (restore) try e.put(.cmovp_rax_rcx);
                     if (v.width == .word) try e.narrowHalf(.dword);
                 },
-                .float_compare => |b| {
+                .float_compare => |b| if (floatImmediate(input.values[b.rhs], b.op)) |inst| {
+                    try e.load(b.lhs);
+                    try e.put(inst);
+                    try e.put(.{ .setcc_al = if (b.op == .eq) .eq else .ne });
+                } else {
                     // Swap rather than negate: unordered operands satisfy neither < nor >=.
-                    const size = try e.floatOperands(b.lhs, b.rhs, b.op == .gt or b.op == .gte, floatPair(input.values, start, i) != null);
+                    const size = try e.floatOperands(b.lhs, b.rhs, b.op == .gt or b.op == .gte, floatPair(input.values, start, i) != null, false);
                     switch (b.op) {
                         .eq, .neq => {
                             try e.put(.{ .cmp_scalar_xmm0_xmm1 = .{ .size = size, .predicate = if (b.op == .eq) .eq else .neq } });
@@ -4312,6 +4353,8 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                 };
                 try loads.validate();
                 const body = try emit(arena.allocator(), loads);
+                const mov = if (F == f32) "\xf3\x0f\x10" else "\xf2\x0f\x10";
+                try testing.expectEqual(@as(usize, if (op == .min or op == .max) 1 else 2), std.mem.count(u8, body.bytes, mov));
                 try testing.expect(!std.mem.startsWith(u8, body.bytes[4..], "\x48\x83\xec"));
                 // Returning the predicate through either identity diamond
                 // must emit exactly the direct return exercised below.
@@ -4341,6 +4384,26 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                 break :blk mem;
             } else null;
             defer if (pair) |mem| std.posix.munmap(mem);
+            if (op == .eq or op == .neq) for (edges) |rhs| {
+                var fixed = values;
+                fixed[2].kind = .{ .constant = @as(U, @bitCast(rhs)) };
+                var constant = f;
+                constant.values = &fixed;
+                try constant.validate();
+                const body = try emit(arena.allocator(), constant);
+                if (rhs == 0 or (F == f32 and !std.math.isNan(rhs))) {
+                    try testing.expect(std.mem.find(u8, body.bytes, "\x0f\xc2") == null);
+                }
+                const mem = try std.posix.mmap(null, body.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+                defer std.posix.munmap(mem);
+                @memcpy(mem, body.bytes);
+                try std.process.protectMemory(mem, .{ .read = true, .execute = true });
+                const check: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(mem.ptr);
+                for (edges) |lhs| {
+                    const expected = if (op == .eq) lhs == rhs else lhs != rhs;
+                    try testing.expectEqual(@as(u64, @intFromBool(expected)), check(@as(U, @bitCast(lhs)), 0));
+                }
+            };
             var scratch: [5]u64 = undefined;
             const unary = result.kind == .float_unary;
             const below: F = @bitCast(@as(U, @bitCast(@as(F, 0.5))) - 1);

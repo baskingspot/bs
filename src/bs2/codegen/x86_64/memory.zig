@@ -21,6 +21,7 @@ pub const Instruction = union(enum) {
     movzx_eax_word: Address,
     load_eax: Address,
     load_rax: Address,
+    load_scalar_xmm: struct { src: Address, reg: u3, wide: bool },
     load_xmm0_rcx: Chunk,
     load_xmm1_rax: Chunk,
     store_rax_xmm0: Chunk,
@@ -68,6 +69,12 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
         .movzx_eax_word => |a| based(out, "\x0f\xb7", a.base, a.displacement),
         .load_eax => |a| based(out, "\x8b", a.base, a.displacement),
         .load_rax => |a| based(out, "\x48\x8b", a.base, a.displacement),
+        .load_scalar_xmm => |a| {
+            const n = try based(out, "\xf3\x0f\x10", a.src.base, a.src.displacement);
+            if (a.wide) out[0] = 0xf2;
+            out[3 + @as(usize, @intFromBool(a.src.base >= 8))] |= @as(u8, a.reg) << 3;
+            return n;
+        },
         inline .load_xmm0_rcx, .load_xmm1_rax, .store_rax_xmm0, .store_rcx_xmm1 => |c, tag| {
             // MOVSS, MOVSD and MOVUPS share the opcode and differ by prefix.
             const op = if (tag == .load_xmm0_rcx or tag == .load_xmm1_rax) "\x0f\x10" else "\x0f\x11";
@@ -105,7 +112,7 @@ fn frame(out: []u8, comptime opcode: []const u8, reg: u4, d: i32, wide: bool) !u
 fn based(out: []u8, comptime opcode: []const u8, reg: u4, d: i32) !usize {
     // REX.B follows the operand-size prefix and shares REX.W for qwords.
     const op = if (reg < 8) opcode else switch (opcode[0]) {
-        0x66 => "\x66\x41" ++ opcode[1..],
+        0x66, 0xf3 => opcode[0..1] ++ "\x41" ++ opcode[1..],
         0x48 => "\x49" ++ opcode[1..],
         else => "\x41" ++ opcode,
     };
@@ -131,6 +138,8 @@ fn put(out: []u8, bytes: []const u8) !usize {
 
 test "GNU as --64 memory encodings and exact buffer bounds" {
     const cases = [_]struct { Instruction, []const u8 }{
+        .{ .{ .load_scalar_xmm = .{ .src = .{ .base = 5, .displacement = -4 }, .reg = 1, .wide = false } }, "\xf3\x0f\x10\x4d\xfc" },
+        .{ .{ .load_scalar_xmm = .{ .src = .{ .base = 12, .displacement = 128 }, .reg = 2, .wide = true } }, "\xf2\x41\x0f\x10\x94\x24\x80\x00\x00\x00" },
         .{ .{ .lea_rax_rbp = 0 }, "\x48\x8d\x45\x00" },
         .{ .{ .lea_rax_rbp = -128 }, "\x48\x8d\x45\x80" },
         .{ .{ .lea_rax_rbp = -129 }, "\x48\x8d\x85\x7f\xff\xff\xff" },
@@ -174,7 +183,7 @@ test "GNU as --64 memory encodings and exact buffer bounds" {
     };
     for (cases) |case| {
         const inst, const expected = case;
-        var buf: [9]u8 = @splat(0xcc);
+        var buf: [15]u8 = @splat(0xcc);
         const before = buf;
         for (0..expected.len) |size| {
             try testing.expectError(error.NoSpace, encode(buf[0..size], inst));
