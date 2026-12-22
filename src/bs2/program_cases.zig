@@ -36,6 +36,12 @@ pub const Family = enum {
     widen,
     specialize,
     cursor,
+    descend,
+    defaults,
+    levels,
+    descriptors,
+    paths,
+    buffer,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -60,6 +66,12 @@ pub const Family = enum {
             .widen => Widen,
             .specialize => Specialize,
             .cursor => Cursor,
+            .descend => Descend,
+            .defaults => Defaults,
+            .levels => Levels,
+            .descriptors => Descriptors,
+            .paths => Paths,
+            .buffer => Buffer,
         };
     }
 
@@ -802,6 +814,193 @@ const Cursor = packed struct(u4) {
         , .{ if (r.opaque_type) "opaque" else "struct", if (r.read_only) "const " else "" }, 0) };
         if (r.reexport) files[2] = .{ .path = "api.zig", .bytes = "pub const Cursor = @import(\"cursor.zig\").Cursor;\n" };
         return .{ .files = files, .expected = 42 };
+    }
+};
+
+// A recursive decoder must share a runtime specialization even when its
+// result names the slice element through another file.
+const Descend = packed struct(u4) {
+    generic: bool,
+    recursive: bool,
+    imported: bool,
+    padded: bool,
+
+    fn render(r: Descend, a: Allocator, _: Family) !Program {
+        const rows = try a.printSentinel(
+            \\pub const Row = struct {{ {s}n: u8 }};
+            \\pub const rows = [_]Row{{ .{{ .n = 39 }}, .{{ .n = 11 }} }};
+            \\
+        , .{if (r.padded) "pad: u64 = 7, " else ""}, 0);
+        const data = if (r.imported) "data." else "";
+        const slice = try a.print("[]const {s}Row", .{data});
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.imported) "const data = @import(\"rows.zig\");\n" else rows);
+        try w.print("fn descend({s}{s}n: u8) error{{Missing,Empty}}!{s} {{\n", .{ if (r.generic) "comptime T: type, " else "", if (r.recursive) "depth: u8, " else "", if (r.generic) "T" else slice });
+        if (r.recursive) try w.print("    if (depth != 0) return descend({s}depth - 1, n);\n", .{if (r.generic) "T, " else ""});
+        try w.print(
+            \\    if (n == 1) return error.Missing;
+            \\    if (n == 2) return error.Empty;
+            \\    return &{s}rows;
+            \\}}
+            \\fn read(n: u8) u8 {{
+            \\    const value = descend({s}{s}n) catch |err| return if (err == error.Empty) 2 else 1;
+            \\    if (value.len != 2 or value[1].n != 11) return 4;
+            \\    return value[0].n;
+            \\}}
+            \\pub fn main() u8 {{
+            \\    if (read(1) != 1 or read(2) != 2) return 7;
+            \\    return read(0) + 3;
+            \\}}
+            \\
+        , .{ data, if (r.generic) try a.print("{s}, ", .{slice}) else "", if (r.recursive) "2, " else "" });
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "rows.zig", .bytes = rows };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// zx puts computed paths in a different file from the options that use them.
+const Defaults = packed struct(u4) {
+    concat: bool,
+    call: bool,
+    padded: bool,
+    bind: bool,
+
+    fn render(r: Defaults, a: Allocator, _: Family) !Program {
+        const files = try a.alloc(File, 3);
+        files[0] = .{ .path = "root.zig", .bytes = try a.printSentinel(
+            \\const api = @import("api.zig");
+            \\pub fn main() u8 {{ {s}return api.read({s}); }}
+            \\
+        , .{ if (r.bind) "const opts: api.Options = .{}; " else "", if (r.bind) "opts" else ".{}" }, 0) };
+        files[1] = .{ .path = "api.zig", .bytes = try a.printSentinel(
+            \\const paths = @import("paths.zig");
+            \\pub const Options = struct {{ {s}dir: []const u8 = paths.path }};
+            \\pub fn read(opts: Options) u8 {{
+            \\    if (opts.dir.len != 5 or opts.dir[2] != 'c') return 1;
+            \\    return opts.dir[4];
+            \\}}
+            \\
+        , .{if (r.padded) "enabled: bool = true, " else ""}, 0) };
+        const expr = if (r.concat) "\"ab\" ++ \"c/*\"" else "\"abc/*\"";
+        files[2] = .{ .path = "paths.zig", .bytes = if (r.call)
+            try a.printSentinel("pub const path = make();\nfn make() *const [5]u8 {{ return {s}; }}\n", .{expr}, 0)
+        else
+            try a.printSentinel("pub const path = {s};\n", .{expr}, 0) };
+        return .{ .files = files, .expected = '*' };
+    }
+};
+
+// The ZON decoder visits a nested slice and its row in the same call tree.
+// The two instantiations return the same ABI pair but take different paths.
+const Levels = packed struct(u4) {
+    nested: bool,
+    recursive: bool,
+    both: bool,
+    imported: bool,
+
+    fn render(r: Levels, a: Allocator, _: Family) !Program {
+        const files = try a.alloc(File, if (r.imported) 2 else 1);
+        const row = "pub const Row = struct { n: u8 };\n";
+        if (r.imported) files[1] = .{ .path = "data.zig", .bytes = row };
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.imported) "const Row = @import(\"data.zig\").Row;\n" else row);
+        try w.print("fn descend(comptime T: type{s}) error{{Missing}}!T {{\n", .{if (r.recursive) ", depth: u8" else ""});
+        if (r.recursive) try w.writeAll("    if (depth != 0) return descend(T, depth - 1);\n");
+        try w.writeAll(
+            \\    if (@typeInfo(@typeInfo(T).pointer.child) == .@"struct") return error.Missing;
+            \\    return &.{};
+            \\}
+            \\pub fn main() u8 {
+            \\
+        );
+        const depth = if (r.recursive) ", 2" else "";
+        const outer = try a.print("    const rows = descend([]const []const Row{s}) catch return 1;\n    if (rows.len != 0) return 2;\n", .{depth});
+        const inner = try a.print("    if (descend([]const Row{s})) |_| return 3 else |_| {{}}\n", .{depth});
+        try w.writeAll(if (r.nested) outer else inner);
+        if (r.both) try w.writeAll(if (r.nested) inner else outer);
+        try w.writeAll("    return 42;\n}\n");
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// zx fills an argv buffer through a pointer to an array of slices. Read the
+// untouched row too: copying the array or using the wrong stride changes it.
+const Descriptors = packed struct(u4) {
+    write_call: bool,
+    read_call: bool,
+    loop: bool,
+    reverse: bool,
+
+    fn render(r: Descriptors, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (r.read_call) try w.writeAll("fn read(rows: *const [3][]const u8, i: usize) u8 { return rows[i][rows[i].len - 1]; }\n");
+        if (r.write_call) try w.writeAll("fn copy(dst: *[3][]const u8, src: []const []const u8) void {\n") else try w.writeAll("pub fn main() u8 {\n    var dst: [3][]const u8 = undefined;\n    dst[2] = \"!\";\n");
+        const rows = if (r.reverse) "&.{ \"abc*\", \"x\" }" else "&.{ \"x\", \"abc*\" }";
+        if (!r.write_call) try w.print("    const src: []const []const u8 = {s};\n", .{rows});
+        try w.writeAll(if (r.loop) "    for (src, 0..) |row, i| dst[i] = row;\n" else "    dst[0] = src[0];\n    dst[1] = src[1];\n");
+        if (r.write_call) try w.print("}}\npub fn main() u8 {{\n    var dst: [3][]const u8 = undefined;\n    dst[2] = \"!\";\n    copy(&dst, {s});\n", .{rows});
+        const ix: u8 = @intFromBool(!r.reverse);
+        if (r.read_call) {
+            try w.print("    if (read(&dst, 2) != '!' or read(&dst, {d}) != 'x') return 1;\n    return read(&dst, {d});\n", .{ 1 - ix, ix });
+        } else try w.print("    if (dst[2][0] != '!' or dst[{d}][0] != 'x') return 1;\n    return dst[{d}][3];\n", .{ 1 - ix, ix });
+        try w.writeAll("}\n");
+        return single(a, &source, '*');
+    }
+};
+
+// File-level ignore lists include computed paths in either row. Keep the
+// backing bytes visible, not just the lengths in the frozen descriptors.
+const Paths = packed struct(u4) {
+    concat: bool,
+    imported: bool,
+    reverse: bool,
+    iterate: bool,
+
+    fn render(r: Paths, a: Allocator, _: Family) !Program {
+        const sep = if (r.imported) "@import(\"sep.zig\").sep" else "\"/\"";
+        const path = if (r.concat) try a.print("\"a\" ++ {s} ++ \"*\"", .{sep}) else if (r.imported) "@import(\"sep.zig\").path" else "\"a/*\"";
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const rows = [_][]const u8{{ {s}, {s} }};\npub fn main() u8 {{\n", .{ if (r.reverse) "\"x\"" else path, if (r.reverse) path else "\"x\"" });
+        if (r.iterate) {
+            try w.writeAll("    for (rows) |row| if (row.len == 3 and row[1] == '/') return row[2];\n    return 1;\n");
+        } else try w.print("    const row = rows[{d}];\n    if (row.len != 3 or row[1] != '/') return 2;\n    return row[2];\n", .{@intFromBool(r.reverse)});
+        try w.writeAll("}\n");
+        if (!r.imported) return single(a, &source, '*');
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "sep.zig", .bytes = "pub const sep = \"/\";\npub const path = \"a/*\";\n" };
+        return .{ .files = files, .expected = '*' };
+    }
+};
+
+// std.Progress defaults to a shared buffer. Mutate after constructing the
+// options so an accidental snapshot can never agree with an actual borrow.
+const Buffer = packed struct(u4) {
+    default: bool,
+    read_only: bool,
+    padded: bool,
+    bind: bool,
+
+    fn render(r: Buffer, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("var buffer: [3]u8 = undefined;\nconst Options = struct {{ {s}buf: []{s}u8{s} }};\n", .{ if (r.padded) "flag: u32 = 123, " else "", if (r.read_only) "const " else "", if (r.default) " = &buffer" else "" });
+        try w.writeAll("fn use(opts: Options) u8 {\n    buffer[2] = 40;\n    if (opts.buf.len != 3 or opts.buf[2] != 40) return 1;\n");
+        if (r.padded) try w.writeAll("    if (opts.flag != 123) return 2;\n");
+        try w.writeAll(if (r.read_only) "    buffer[2] += 2;\n    return opts.buf[2];\n" else "    opts.buf[2] += 2;\n    return buffer[2];\n");
+        try w.writeAll("}\npub fn main() u8 {\n    buffer[2] = 7;\n");
+        const opts = if (r.default) ".{}" else ".{ .buf = &buffer }";
+        if (r.bind) try w.print("    const o: Options = {s};\n    return use(o);\n", .{opts}) else try w.print("    return use({s});\n", .{opts});
+        try w.writeAll("}\n");
+        return single(a, &source, 42);
     }
 };
 

@@ -7,6 +7,44 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an array of string slices relocates computed rows after an imported edit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const paths = @import("paths.zig");
+        \\const rows = [_][]const u8{ "x", "a" ++ paths.sep ++ "*" };
+        \\export fn start() u8 {
+        \\    for (rows) |row| if (row.len == 3) return row[1];
+        \\    return 1;
+        \\}
+    };
+    inline for (.{ "/", ":" }, .{ '/', ':' }) |sep, expected| {
+        const data: Session.Source = .{ .path = "paths.zig", .bytes = "pub const sep = \"" ++ sep ++ "\";" };
+        try tests.checkFiles(&s, &.{ root, data }, "start", expected);
+    }
+}
+
+test "a slice default follows edits to a computed constant in another file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 { return @import("api.zig").read(.{}); }
+    };
+    const api: Session.Source = .{ .path = "api.zig", .bytes =
+        \\const paths = @import("paths.zig");
+        \\const Options = struct { dir: []const u8 = paths.path };
+        \\pub fn read(opts: Options) u8 { return opts.dir[opts.dir.len - 1]; }
+    };
+    const joined: Session.Source = .{ .path = "paths.zig", .bytes =
+        \\pub const path = "ab" ++ "c/*";
+    };
+    try tests.checkFiles(&s, &.{ root, api, joined }, "start", '*');
+    inline for (.{ "a!", "b?" }, .{ '!', '?' }) |text, expected| {
+        const paths_source: Session.Source = .{ .path = "paths.zig", .bytes = "pub const path = make(); fn make() *const [2]u8 { return \"" ++ text ++ "\"; }" };
+        try tests.checkFiles(&s, &.{ root, api, paths_source }, "start", expected);
+    }
+}
+
 test "re-exported typed string slices retain their data and length" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

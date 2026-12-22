@@ -166,6 +166,34 @@ test "erasing a tuple address stores the specialized record field" {
     , "start", 42);
 }
 
+test "a recursive fallible record slice specialization reuses its runtime frame" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const data = @import("rows.zig");
+        \\fn descend(comptime T: type, depth: u8, n: u8) error{Missing,Empty}!T {
+        \\    if (depth != 0) return descend(T, depth - 1, n);
+        \\    if (n == 1) return error.Missing;
+        \\    if (n == 2) return error.Empty;
+        \\    return &data.rows;
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const value = descend([]const data.Row, 2, n) catch |err| return if (err == error.Empty) 2 else 1;
+        \\    return value[0].n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(1) != 1 or read(2) != 2) return 7;
+        \\    return read(0) + 3;
+        \\}
+        },
+        .{ .path = "rows.zig", .bytes = "pub const Row = struct { n: u8 }; pub const rows = [_]Row{.{ .n = 39 }};" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Row = struct { pad: u64, n: u8 }; pub const rows = [_]Row{.{ .pad = 7, .n = 24 }};";
+    try tests.checkFiles(&s, &files, "start", 27);
+}
+
 test "a fallible slice can use a computed record element" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

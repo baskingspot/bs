@@ -262,8 +262,8 @@ const FrozenStorage = struct {
     }
 
     fn stringTarget(f: *FrozenStorage, g: *const Graph, ptr: u64, len: u64, sentinel: bool) !struct { u32, bool } {
-        // A const view can refer to mutable storage. Only anonymous string
-        // inputs belong to this result, never stack slots or named globals.
+        // A const view can refer to mutable storage. Only immutable string
+        // inputs belong to this result, never stack slots or array globals.
         const input, const start = try g.stringInput(ptr);
         const view = input[start..];
         if (len > view.len or (sentinel and (len == view.len or view[len] != 0))) return error.OutOfBounds;
@@ -2625,7 +2625,12 @@ const Graph = struct {
                         const terminated = try str.terminated(a);
                         const bytes = terminated[0 .. terminated.len + 1];
                         const ptr = try g.mem.input(bytes, 1);
-                        if (slot) |entry| entry.value_ptr.* = ptr else try g.strings.put(a, ptr, bytes);
+                        if (slot) |entry| entry.value_ptr.* = ptr;
+                        // A named pointer or slice into a literal still borrows the
+                        // literal. An array declaration owns a distinct allocation.
+                        const row = g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice;
+                        if (slot == null or (row and str == .literal and binding.dependency.sequence_form != .array))
+                            try g.strings.put(a, ptr, bytes);
                         break :blk ptr;
                     },
                 };

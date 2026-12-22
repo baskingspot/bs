@@ -4096,6 +4096,13 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                 return s.finish(.qword);
             }
             if (!seq.array) return error.UnsupportedExpression;
+            if (in_value and p.tag(root) == .array_init and seq.elem.same(string_element) and seq.sentinel == null) {
+                // Snapshot each descriptor and its backing, never interpreter addresses.
+                const slot = try s.stackScalar(.{ .integer = usize_type }, seq.len, 8);
+                result.* = .{ .table_slice = .{ .elem = string_element, .len = slot } };
+                try s.endReturn(seq.ptr);
+                return s.finish(.qword);
+            }
             try parent.arrayOutput(outputs, seq.elem, try seq.fixedLen(s), seq.sentinel);
             try s.endReturn(seq.ptr);
             return s.finish(.qword);
@@ -8638,6 +8645,16 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
         break :blk switch (result.result) {
             .array => |a| .{ .elem = a.elem, .storage = .{ .snapshot = a.bytes }, .sentinel = null },
             .records => |a| a,
+            .table_slice => |a| table: {
+                if (bound.file.program.tag(root) != .array_init or !a.elem.same(string_element)) return error.TypeMismatch;
+                const frozen = try s.symbols.create(constant_data.Table);
+                frozen.* = .{
+                    .alignment = a.table.alignment,
+                    .bytes = try s.symbols.dupe(u8, a.table.bytes),
+                    .slots = try s.symbols.dupe(constant_data.Table.Slot, a.table.slots),
+                };
+                break :table .{ .elem = a.elem, .storage = .{ .frozen = .{ .table = frozen, .count = @intCast(a.len) } }, .sentinel = null };
+            },
             else => return error.TypeMismatch,
         };
     };
@@ -9038,6 +9055,12 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
             table.* = try constant_data.Table.strings(s.symbols, p, array) orelse return error.UnsupportedExpression;
             array.storage = .{ .frozen = .{ .table = table, .count = @intCast(array.len()) } };
             break :blk array;
+        }
+        if (array.elem.same(string_element) and decl.kind == .@"const" and !literal.pointer and array.sentinel == null) {
+            for (array.storage.operands) |operand| {
+                if (p.tag(operand.toIndex() orelse return error.UnsupportedSignature) != .str)
+                    break :blk try s.blockArray(bound, (try p.result(decl.value_body.?)).toIndex().?, query);
+            }
         }
         if (array.len() == 0 or !needsEvaluation(p, array)) break :blk array;
         // A literal edited into a call needs fresh analysis in source order.
@@ -10324,7 +10347,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .enum_arg, .unnamed_enum, .null_enum => try s.parameterEnum(params[index], arg),
             .many_payload => |ptr| try s.manyPayload(params[index], ptr),
             .singleton => |kind| singletonValue(kind),
-            .record_pointer_type => |ptr| .{ .indirect_type = .{ .elem = .{ .record = ptr.ty.record }, .layer = if (ptr.optional) .optional else .payload } },
+            .record_pointer_type => |ptr| if (ptr.passing.isSlice()) try RecordAttributes.captureValue(s, arg) else .{ .indirect_type = .{ .elem = .{ .record = ptr.ty.record }, .layer = if (ptr.optional) .optional else .payload } },
             .type_address => |ty| .{ .type_address = ty },
             .literal => |n| .{ .integer = .{ .literal = n } },
             .float_literal => |bits| .{ .float_literal = @bitCast(bits) },
@@ -27698,7 +27721,7 @@ pub const NamedParams = struct {
             }
             if (arg == .record_pointer_type and arg.record_pointer_type.passing == .slice) {
                 const ptr = arg.record_pointer_type;
-                return variant.resolve(arena, .{ .slice = .{ .elem = .{ .record = ptr.ty.record }, .optional = ptr.optional, .writable = false, .alignment = ptr.alignment } });
+                return variant.resolve(arena, .{ .slice = .{ .elem = ptr.element(), .optional = ptr.optional, .writable = false, .alignment = ptr.alignment } });
             }
             if (arg == .type_arg and arg.type_arg == .optional) return variant.resolve(arena, .{ .optional = arg.type_arg.optional });
             if (arg == .type_arg and arg.type_arg == .optional_schema) {
@@ -27899,6 +27922,10 @@ pub const NamedParams = struct {
     }
 
     pub fn sliceArgument(params: *NamedParams, index: usize, arg: Program.Argument) !?Program.Result.Slice {
+        if (arg == .record_pointer_type and arg.record_pointer_type.passing.isSlice()) {
+            const ptr = arg.record_pointer_type;
+            return .{ .elem = ptr.element(), .passing = ptr.passing, .alignment = ptr.alignment };
+        }
         if (arg != .inline_local) return null;
         const local = params.inline_locals[index];
         if (local.* != .reflected_pointer or local.reflected_pointer.size != .slice) return null;
@@ -57822,9 +57849,26 @@ fn stringDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []c
         const path = try names.read(&p.zir, ref.toRef(), null, &fields);
         var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
         const bound = try s.bindConstant(file, path, &walk, null);
-        const str = try bound.file.program.constantString(bound.decl) orelse return error.UnsupportedBody;
-        if (str != .literal) return error.UnsupportedBody;
-        break :blk str.literal;
+        if (try bound.file.program.constantString(bound.decl)) |str| {
+            if (str != .literal) return error.UnsupportedBody;
+            break :blk str.literal;
+        }
+        if (bound.decl.kind != .@"const" or bound.field != null or bound.receiver != null) return error.UnsupportedBody;
+        const decl = try s.dataDecl(bound);
+        const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = bound.decl.src_node, .owner = &decl } };
+        if (try s.computedString(query, bound.owner)) |str| {
+            if (str != .literal) return error.UnsupportedBody;
+            try s.visit(walk.reached.items);
+            break :blk str.literal;
+        }
+        // A call can return a frozen array pointer. Preserve its backing when
+        // forming the slice, rather than copying bytes from the evaluator.
+        const value = try s.bindingProjection(bound, &walk, 0, false);
+        if (value != .pointer) return error.TypeMismatch;
+        const ptr = value.pointer;
+        if (ptr.ty.array_len == null or !ptr.ty.child.same(.byte) or ptr.ty.is_volatile or ptr.ty.allow_zero) return error.TypeMismatch;
+        try s.visit(walk.reached.items);
+        return (try s.singleResult(.none, .{ .ty = .{ .single = ptr.ty }, .value = try s.materializeGlobal(ptr.global) })).sequence;
     };
     return (try s.inlineString(.{ .literal = bytes })).sequence;
 }
@@ -57864,11 +57908,14 @@ fn namedArrayDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: 
     const target = if (path.fields.len == 0) path else try path.clone(s.arena);
     var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
     const bound = try s.bindConstant(file, target, &walk, null);
-    if (bound.decl.kind != .@"const" or bound.decl.linkage != .normal) return error.UnsupportedBody;
+    // The address of static mutable storage is constant, its contents are not.
+    const address = file.program.tag(ref.toIndex().?) == .decl_ref;
+    if (bound.decl.linkage != .normal or (bound.decl.kind != .@"const" and !(address and bound.decl.kind == .@"var"))) return error.UnsupportedBody;
     try s.visit(&.{});
     const binding = try s.dataBinding(target, .lexical, s.next_order, try s.dataDecl(bound), walk.reached, bound.owner) orelse return error.UnsupportedBody;
-    const value = try s.dataLocal(binding);
+    var value = try s.dataLocal(binding);
     if (value != .sequence or !value.sequence.array) return error.TypeMismatch;
+    if (binding.dependency.sequence_form == .mutable_array) value.sequence.writer = ref;
     return value.sequence;
 }
 
@@ -58618,8 +58665,8 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                     const body = field.default_body orelse return error.UnsupportedBody;
                     if (field.ty == .slice) {
                         const slice = field.ty.slice;
-                        if (slice.elem == .slice and !slice.writable) {
-                            const seq = try s.arraySliceDefault(file, record.inst, body, .{ .elem = slice.elem, .passing = .slice });
+                        if ((slice.elem == .slice and !slice.writable) or file.program.directAddressBody(body, try file.program.result(body))) {
+                            const seq = try s.arraySliceDefault(file, record.inst, body, .{ .elem = slice.elem, .passing = .forSlice(!slice.writable, false), .alignment = slice.alignment });
                             try s.writeSliceField(ptr, offset + field.offset, seq);
                             initialized += 1;
                             continue;
@@ -67902,7 +67949,7 @@ const PointerLayout = struct {
         if (arg == .inline_enum) return enumStorage(s, arg.inline_enum, arg.inline_enum.name, field);
         if (arg == .record_pointer_type and arg.record_pointer_type.passing == .slice) {
             const ptr = arg.record_pointer_type;
-            if (field) |f| f.value = .{ .slice = .{ .elem = .{ .record = ptr.ty.record }, .optional = ptr.optional, .writable = false, .alignment = ptr.alignment } };
+            if (field) |f| f.value = .{ .slice = .{ .elem = ptr.element(), .optional = ptr.optional, .writable = false, .alignment = ptr.alignment } };
             return .{ .size = 16, .alignment = 8 };
         }
         if (arg == .type_arg) {
@@ -100292,6 +100339,19 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 }
             }
             if (ordinary and g.wrapper == .fallible and g.result == .parameter and g.result.parameter == index and instance[index] == .inline_local) {
+                // A file-owned element gives a slice specialization a stable
+                // identity. It need not borrow the caller's reflected type.
+                if (stable_codes and !inline_only and expansion == null) if (try named.sliceArgument(index, instance[index])) |slice| {
+                    const rows = slice.elem == .slice and !slice.elem.slice.optional and !slice.elem.slice.writable and
+                        slice.elem.slice.alignment == null and slice.elem.slice.sentinel == null;
+                    const elem = if (rows) slice.elem.slice.element() else slice.elem;
+                    if (slice.passing == .slice and elem == .record and elem.record.fileOwned()) {
+                        if (try s.recordTypeArgument(elem.record)) |ty| {
+                            instance[index] = .{ .record_pointer_type = .{ .ty = ty, .passing = .slice, .optional = false, .alignment = slice.alignment, .slice_rows = rows } };
+                            continue;
+                        }
+                    }
+                };
                 if (s.nominalIdentity(named.inline_locals[index].*)) |t| if (t.isTaggedUnion()) {
                     instance[index] = .{ .inline_union = .{ .file = t.file, .index = t.index } };
                     continue;
@@ -107292,7 +107352,7 @@ const RecordAttributes = struct {
         return switch (arg) {
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
-            .record_pointer_type => |ptr| if (ptr.passing.isSlice() and !ptr.optional) try aggregatePointerType(.{ .record = ptr.ty.record }, .slice, null, .{
+            .record_pointer_type => |ptr| if (ptr.passing.isSlice() and !ptr.optional) try aggregatePointerType(ptr.element(), .slice, null, .{
                 .is_const = !ptr.passing.isMutableSlice(),
                 .is_volatile = false,
                 .allow_zero = ptr.passing.allowZero(),

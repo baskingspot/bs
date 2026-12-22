@@ -6555,7 +6555,18 @@ pub const Argument = union(enum) {
     // Only expanded calls need the wide payload. Keep it out of the
     // instance array retained for every specialized runtime function.
     pub const InlineOptional = struct { child: TypeValue, value: ?union(enum) { integer: wide_literal.Number, float: ExtendedFloat } };
-    pub const InferredRecord = struct { ty: RecordType, passing: pointer.Passing, optional: bool, alignment: ?std.mem.Alignment = null };
+    pub const InferredRecord = struct {
+        ty: RecordType,
+        passing: pointer.Passing,
+        optional: bool,
+        alignment: ?std.mem.Alignment = null,
+        slice_rows: bool = false,
+
+        pub fn element(r: InferredRecord) Element {
+            if (r.slice_rows) return .{ .slice = .{ .child = .{ .record = r.ty.record }, .writable = false, .optional = false } };
+            return .{ .record = r.ty.record };
+        }
+    };
     pub const Singleton = enum { null, undefined };
     pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16, in_host: bool, alignment: ?std.mem.Alignment };
     pub const RecordType = struct { record: *const Record, symbol: []const u8 };
@@ -7496,7 +7507,7 @@ pub const Factory = struct {
         return switch (arg) {
             .inline_enum => |e| .{ .enumeration = e },
             .record_type => |r| .{ .record = r.record },
-            .record_pointer_type => |ptr| if (ptr.passing == .slice) .{ .slice = .{
+            .record_pointer_type => |ptr| if (ptr.passing == .slice and !ptr.slice_rows) .{ .slice = .{
                 .child = .{ .record = ptr.ty.record },
                 .writable = false,
                 .optional = ptr.optional,
@@ -9771,16 +9782,17 @@ pub const Signature = struct {
             try arrayDimension(sig.instance, p, array, resolver);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
-        if (array.mode == .value) if (try pointer.decode(&p.zir, array.elem)) |ptr| {
+        if (try pointer.decode(&p.zir, array.elem)) |ptr| {
             if (ptr.passing.isSlice()) {
                 const shape: NestedArray = .{ .len = len, .elem = try Element.sliceElement(p, ptr) };
-                sig.passing[index] = arrayPassing(.value);
+                sig.passing[index] = arrayPassing(array.mode);
                 sig.nested_arrays.set(index);
                 sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
                 return;
             }
+            if (array.mode != .value) return error.UnsupportedSignature;
             return sig.addressArrayParameter(index, p, .{ .len = len, .elem = try .decode(ptr) }, .value);
-        };
+        }
         if (array.mode == .value) if (array.elem.toIndex()) |i| if (p.tag(i) == .optional_type) {
             const elem = try p.optionalElement(array.elem) orelse return error.UnsupportedSignature;
             if (elem != .wide_optional) return error.UnsupportedSignature;
@@ -10638,7 +10650,7 @@ pub const Signature = struct {
                     if (ptr.optional) sig.optional_pointers.set(index);
                     sig.passing[index] = ptr.passing;
                     sig.alignments[index] = ptr.alignment;
-                    return sig.setElement(index, .{ .record = ptr.ty.record });
+                    return sig.setElement(index, ptr.element());
                 }
                 if (ty == .type_arg and ty.type_arg == .vector) {
                     break :blk try sig.vectorParameter(index, param.ty.parameter, ty.type_arg.vector);

@@ -37,6 +37,26 @@ test "borrowing through a table of many pointers resolves the captured record st
     , "start", 42);
 }
 
+test "array pointers borrow slice descriptors for indexed reads and writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn copy(dst: *[3][]const u8, src: []const []const u8) void {
+        \\    for (src, 0..) |arg, index| dst[index] = arg;
+        \\}
+        \\fn read(rows: *const [3][]const u8, i: usize) u8 {
+        \\    return rows[i][rows[i].len - 1];
+        \\}
+        \\export fn start() u8 {
+        \\    var dst: [3][]const u8 = undefined;
+        \\    dst[2] = "!";
+        \\    copy(&dst, &.{ "x", "a*" });
+        \\    if (read(&dst, 0) != 'x' or read(&dst, 2) != '!') return 1;
+        \\    return read(&dst, 1);
+        \\}
+    , "start", 42);
+}
+
 test "a fallible array of slices passes by value" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4283,6 +4303,17 @@ test "copy a nested record with a typed empty slice default" {
     ;
     try tests.checkSource(&s, head ++ "Item" ++ tail, "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
+test "a writable slice default borrows the global array rather than its current contents" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var buffer: [3]u8 = undefined;
+        \\const Options = struct { buf: []u8 = &buffer };
+        \\fn write(opts: Options) void { opts.buf[opts.buf.len - 1] = 42; }
+        \\export fn start() u8 { write(.{}); return buffer[2]; }
+    , "start", 42);
 }
 
 test "borrowed slice projections read the live descriptor even with a default" {

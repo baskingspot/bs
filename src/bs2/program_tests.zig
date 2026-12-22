@@ -118,3 +118,38 @@ test "generated generic callback specializes its fallible result at the call" {
 test "generated opaque cursor exposes its declaring namespace" {
     try regression(.cursor, 1);
 }
+
+test "generated recursive decoder shares a runtime specialization" {
+    try regression(.descend, 3);
+}
+
+test "generated imported defaults resolve calls and concatenations in both result locations" {
+    try regression(.defaults, 1);
+    try regression(.defaults, 2);
+    try regression(.defaults, 9);
+    try regression(.defaults, 10);
+}
+
+test "generated recursive decoders distinguish rows from elements in either order" {
+    try regression(.levels, 3);
+    try regression(.levels, 6);
+    try regression(.levels, 7);
+}
+
+test "generated array pointer accesses preserve adjacent string descriptors" {
+    try regression(.descriptors, 1);
+    try regression(.descriptors, 2);
+}
+
+test "generated string rows retain computed and imported literal bytes" {
+    try regression(.paths, 1);
+    try regression(.paths, 2);
+    try regression(.paths, 10);
+}
+
+test "generated slice defaults borrow the original mutable global buffer" {
+    try regression(.buffer, 1);
+    try regression(.buffer, 3);
+    try regression(.buffer, 9);
+    try regression(.buffer, 11);
+}
