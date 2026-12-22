@@ -11612,6 +11612,17 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     count += 1;
                     continue;
                 }
+                // Comptime blocks omit dbg_var_ptr. The outer validation or
+                // store immediately before make_ptr_const finishes the local.
+                if (s.evaluation.depth != 0 and p.tag(inst) != .store_to_inferred_ptr and p.tree.nodeTag(stmt) == .simple_var_decl and
+                    p.tree.tokenTag(p.tree.simpleVarDecl(stmt).ast.mut_token) == .keyword_const and
+                    index + 1 < body.len and p.tag(body[index + 1]) == .make_ptr_const and
+                    (index + 2 == body.len or p.tag(body[index + 2]) != .dbg_var_ptr))
+                {
+                    try s.bindConstAggregate(inst, body[index + 1 ..], &components);
+                    count += 1;
+                    continue;
+                }
                 if (p.tag(inst) != .store_to_inferred_ptr and try components.collect(s.arena, &p.zir, inst)) {
                     if (p.tree.nodeTag(stmt) != .simple_var_decl and p.tree.nodeTag(stmt) != .local_var_decl and p.tree.nodeTag(stmt) != .assign) return unsupported;
                     continue;
@@ -11631,13 +11642,6 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         };
                     };
                     if (s.assignStatement(stmt, operands, result, depth) catch |err| return s.assignmentFailure(stmt, operands.lhs, err)) return true;
-                    count += 1;
-                } else if (s.evaluation.depth != 0 and p.tag(inst) == .store_node and p.tree.nodeTag(stmt) == .simple_var_decl and
-                    p.tree.tokenTag(p.tree.simpleVarDecl(stmt).ast.mut_token) == .keyword_const and
-                    index + 1 < body.len and p.tag(body[index + 1]) == .make_ptr_const and
-                    (index + 2 == body.len or p.tag(body[index + 2]) != .dbg_var_ptr))
-                {
-                    try s.bindConstAggregate(inst, body[index + 1 ..], &components);
                     count += 1;
                 } else store = p.storeOperands(inst);
                 continue;
@@ -14197,10 +14201,8 @@ const LayoutQuery = struct {
             return elem;
         }
         if (!taggedUnionDecl(&def.file.program, owner)) return null;
-        var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null, .call = &reached };
-        const tagged = try params.taggedStorage(def.file, owner, def.union_name.?, &reached);
-        const elem = try params.taggedElement(tagged);
-        return elem;
+        try q.sema.visit(reached.items);
+        return try q.sema.reflectedUnionElement(.{ .file = def.file, .index = owner });
     }
 
     fn sentinel(q: LayoutQuery, ty: Inst.ArrayTypeSentinel, depth: u32) !?u64 {
@@ -22971,6 +22973,8 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
             if (result.toIndex()) |root| if (p.tag(root) == .field_call and (p.scalarBody(body) catch .none) == result) {
                 if (try s.platformCondition(root)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
             };
+            if (s.evaluation.depth != 0 and body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .block)
+                return s.infer(result, 0, null);
             if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .tag_name) {
                 const name = try s.tagName(body[0], 0);
                 _ = try s.knownBytes(name.sequence);
@@ -47948,7 +47952,8 @@ pub fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Recor
             if (member.file.program.data(owner).extended.opcode == .union_decl) {
                 if (use != .init) return .layout_only;
                 try s.visit(reached.items);
-                break :blk try s.unionSliceElement(try s.namedUnion(member.file, owner));
+                var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = &reached };
+                break :blk try params.capturedUnionSlice(member.file, owner);
             }
         }
         break :blk try s.recordSliceElement(member, &reached);
@@ -54657,15 +54662,20 @@ fn storeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Record.FieldT
         try s.optionalSliceValue(slice, operand, depth + 1)
     else
         try s.sequenceAs(operand, slice, depth + 1);
-    // The call returns an array by value. Seal its bytes before the
-    // constructor returns, without promoting a slice of a local variable.
+    // Seal an immutable array value before the constructor returns. A
+    // read-only view alone does not prove its backing array is immutable.
     if (s.evaluation.depth != 0 and ptr == s.return_ptr and seq.local_storage and
-        !ty.slice.writable and !ty.slice.optional and slice.elem.same(.byte))
+        !ty.slice.writable and !ty.slice.optional)
     seal: {
         const p = &s.file.program;
-        if (p.tag(operand.toIndex() orelse break :seal) != .ref) break :seal;
-        const call = referenceBase(p, operand).toIndex() orelse break :seal;
-        if (!error_flow.isCall(p.tag(call))) break :seal;
+        const tag = p.tag(operand.toIndex() orelse break :seal);
+        if (slice.elem == .union_storage and slice.elem.union_storage.tagged != null) {
+            if (tag != .ref and tag != .make_ptr_const) break :seal;
+        } else {
+            if (!slice.elem.same(.byte) or tag != .ref) break :seal;
+            const call = referenceBase(p, operand).toIndex() orelse break :seal;
+            if (!error_flow.isCall(p.tag(call))) break :seal;
+        }
         const len = try seq.fixedLen(s);
         const layout = try seq.elem.layout().array(len);
         seq.ptr = if (len == 0) try s.stackSpace(layout) else try s.sealSnapshot(seq.ptr, layout, .{ .array = .{ .elem = seq.elem, .len = len } });

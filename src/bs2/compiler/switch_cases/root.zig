@@ -2485,7 +2485,26 @@ test "a direct return terminates an expression prong" {
     _ = try f.expectOp(sw.fallback.result, .ret_node);
 }
 
-test "reject captures, inline, computed labels, missing else and work outside the result" {
+test "a call before a labeled break stays inside the selected expression" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = try Fixture.init(arena.allocator(),
+        \\fn sink() void {}
+        \\fn select(x: u8) u8 { return switch (x) { 0 => blk: { sink(); break :blk x; }, else => 2 }; }
+    );
+    const sw = try decode(arena.allocator(), f.zir, f.index, 63);
+    const block = try f.expectOp(sw.select(0).?.result, .block);
+    const inner = f.zir.extraData(Inst.Block, block.pl_node.payload_index);
+    const body = f.zir.bodySlice(inner.end, inner.data.body_len);
+    for (body) |step| {
+        if (f.zir.instructions.items(.tag)[@backingInt(step)] == .call) break;
+    } else return error.MissingCall;
+    const other = try f.expectOp(sw.select(1).?.result, .as_node);
+    const value = f.zir.extraData(Inst.As, other.pl_node.payload_index).data.operand;
+    try testing.expectEqual(2, (try f.expectOp(value, .int)).int);
+}
+
+test "reject captures, inline, computed labels, missing else and work before an explicit return" {
     inline for (.{
         "0 => |n| n, else => x",
         "0 => x, else => |n| n",
@@ -2493,7 +2512,6 @@ test "reject captures, inline, computed labels, missing else and work outside th
         "0 => x, inline else => 2",
         "1 + 2 => x, else => 2",
         "0 => x",
-        "0 => blk: { sink(); break :blk x; }, else => 2",
         "0 => x, else => { sink(); return error.Bad; }",
         "0 => x, else => { sink(); return 2; }",
     }) |prongs| {

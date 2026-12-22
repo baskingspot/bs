@@ -356,7 +356,7 @@ const FrozenStorage = struct {
                 }
                 if (a.elem == .union_storage) {
                     const tagged = a.elem.union_storage.tagged orelse return error.UnsupportedBody;
-                    if (!tagged.read_only_bytes or tagged.mayBorrowPointer()) return error.UnsupportedBody;
+                    if (tagged.mayBorrowPointer()) return error.UnsupportedBody;
                     const tag = tagged.tag_offset orelse return error.UnsupportedBody;
                     const width = @backingInt(tagged.tag_width) / 8;
                     // Padding and inactive payloads can be undefined. Relocate
@@ -369,7 +369,7 @@ const FrozenStorage = struct {
                         const payload = pos + tagged.payloadOffset();
                         switch (tagged.variants[active].ty) {
                             .void_type => {},
-                            .slice_const_u8_type => try f.string(g, ptr + payload, base + payload, false),
+                            .slice_const_u8_type => if (tagged.read_only_bytes) try f.string(g, ptr + payload, base + payload, false) else return error.UnsupportedBody,
                             else => return error.UnsupportedBody,
                         }
                     }
@@ -799,6 +799,17 @@ pub const RecordOutput = struct {
                 if (graph.outputs.result == .record and rows_base == null and !ty.slice.writable and !ty.slice.optional and !ty.slice.elem.same(.byte)) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
+                    if (ty.slice.elem == .union_storage and (graph.seals.types.contains(ptr) or (len == 0 and ptr == Sema.zeroSizeAddress(ty.slice.elem.layout().alignment)))) {
+                        var word = Word.scalar(base, .qword, 0);
+                        if (graph.seals.types.get(ptr)) |index| {
+                            const obj = parent.evaluation.snapshots.items[index];
+                            if (obj != .array or len > obj.array.len) return error.UnsupportedBody;
+                            word.interior = try storage.add(graph, parent, ptr, .{ .many = .{ .elem = ty.slice.elem, .passing = .many } }, remaining);
+                        } else word = .scalar(base, .qword, ptr);
+                        try out.words.append(arena, word);
+                        try out.words.append(arena, .scalar(base + 8, .qword, len));
+                        continue;
+                    }
                     const input = graph.constants.get(ptr) orelse return error.UnsupportedBody;
                     if (input.dependency.kind != .literal_aggregate) return error.UnsupportedBody;
                     const bytes = input.dependency.kind.literal_aggregate.bytes;

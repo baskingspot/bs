@@ -11,6 +11,56 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested comptime branches bind constant arrays in the selected block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Val = union(enum) { n, other: u32 };
+        \\fn count(comptime T: type) usize {
+        \\    const results = comptime if (T == void) blk: {
+        \\        const empty: [0]Val = .{};
+        \\        break :blk empty;
+        \\    } else switch (@typeInfo(T)) {
+        \\        else => blk: {
+        \\            const r: [1]Val = .{.n};
+        \\            break :blk r;
+        \\        },
+        \\    };
+        \\    return results.len;
+        \\}
+        \\export fn start() u8 { return @intCast(40 + comptime count(u32) * 2 + count(void)); }
+    , "start", 42);
+}
+
+test "comptime record results preserve distinct union slices and empty arrays" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn pair(comptime Sig: type) struct { left: []const api.Val, right: []const api.Val } {
+        \\    const info = @typeInfo(Sig).@"fn";
+        \\    const a: [1]api.Val = .{.b};
+        \\    const b = comptime if (info.return_type.? == void) blk: {
+        \\        const empty: [0]api.Val = .{};
+        \\        break :blk empty;
+        \\    } else blk: {
+        \\        const one: [1]api.Val = .{.a};
+        \\        break :blk one;
+        \\    };
+        \\    return .{ .left = &a, .right = &b };
+        \\}
+        \\export fn start() u8 {
+        \\    const x = comptime pair(fn () u32);
+        \\    const y = comptime pair(fn () void);
+        \\    if (x.left[0] != .b or x.right[0] != .a) return 1;
+        \\    return @intCast(41 + y.left.len + y.right.len);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Val = union(enum) { a, b, other: u32 };" },
+    }, "start", 42);
+}
+
 test "a comptime array of imported tagged unions stores payloads and bare tags" {
     var s = Session.init(gpa);
     defer s.deinit();
