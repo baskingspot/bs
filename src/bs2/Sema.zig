@@ -27975,7 +27975,7 @@ pub const NamedParams = struct {
     }
 
     pub fn computedResult(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) anyerror!Program.Result {
-        const result = try params.computedType(decl, call, instance);
+        const result = try params.computedReturnType(decl, call, instance);
         return params.typeCallResult(decl, call, result);
     }
 
@@ -27984,6 +27984,14 @@ pub const NamedParams = struct {
             const eu = result.error_union_type;
             if (eu.set != .explicit) return error.UnsupportedSignature;
             const errors = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature;
+            if (eu.payload.* == .optional_tagged_type) {
+                const u = eu.payload.optional_tagged_type;
+                return .{ .error_tagged = .{
+                    .payload = try params.declaredTagged(u.file, try unionStorageName(u), u.owner),
+                    .errors = errors,
+                    .optional = true,
+                } };
+            }
             const record = switch (eu.payload.*) {
                 .struct_type => |fields| try params.runtimeStruct(fields),
                 .record_type => |ty| ty.record,
@@ -28152,6 +28160,10 @@ pub const NamedParams = struct {
     fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result == .struct_type) return .{ .record = try params.runtimeStruct(result.struct_type) };
+        if (result == .optional_tagged_type) {
+            const u = result.optional_tagged_type;
+            return .{ .optional_tagged = try params.declaredTagged(u.file, try unionStorageName(u), u.owner) };
+        }
         if (result == .optional_pointer_type) {
             const ptr = result.optional_pointer_type;
             if (ptr.child == .tuple_record or ptr.child == .pointer)
@@ -87375,6 +87387,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .inline_array_type) return .{ .inline_array_type = .{ .elem = result.inline_array_type.elem, .len = result.inline_array_type.len } };
     if (result == .reflected_pointer) return .{ .reflected_pointer = result.reflected_pointer };
     if (result == .optional_pointer_type) return .{ .optional_pointer_type = result.optional_pointer_type };
+    if (result == .optional_tagged_type) return .{ .optional_tagged_type = result.optional_tagged_type };
     if (result == .function_pointer_type) return .{ .function_pointer_type = result.function_pointer_type };
     if (result == .enum_type) return .{ .enum_type = result.enum_type };
     if (result == .union_type) return .{ .union_type = result.union_type };
@@ -89089,6 +89102,7 @@ const CallResult = union(enum) {
     packed_value: @FieldType(Local, "packed_value"),
     union_value: UnionValue,
     union_type: *const UnionType,
+    optional_tagged_type: *const UnionType,
     enum_type: *const Enum,
     aggregate: Comptime.Aggregate,
     field_names: Program.StructFields,
@@ -89260,6 +89274,16 @@ fn declaredPrototype(s: *Sema, decl: Files.Decl, proto: Program.generic.Prototyp
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
     if (decl.file.program.tree.nodeTag(decl.decl.src_node) == .fn_decl) child.beginFunction();
     child.inline_depth = s.inline_depth + 1;
+    // A standalone prototype has no runtime inputs. Its type constructors
+    // must not replay the caller's unfinished graph during reflection.
+    if (args.len == 0 and decl.enclosing == null and s.values.items.len != 0) {
+        child.resumeAnalysis(s);
+        defer s.resumeAnalysis(&child);
+        errdefer s.childFailure(&child);
+        const result = try child.prototype(proto.func);
+        try child.queries.appendSlice(s.arena, child.bindings.items);
+        return result;
+    }
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
     errdefer if (child.diagnostic) |d| {
@@ -98583,6 +98607,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         if (local == .error_union_type) break :blk .{ .error_union_type = local.error_union_type };
         if (local == .reflected_pointer) break :blk .{ .reflected_pointer = local.reflected_pointer };
         if (local == .optional_pointer_type) break :blk .{ .optional_pointer_type = local.optional_pointer_type };
+        if (local == .optional_tagged_type) break :blk .{ .optional_tagged_type = local.optional_tagged_type };
         if (local == .function_pointer_type) break :blk .{ .function_pointer_type = local.function_pointer_type };
         if (local == .inline_array_type) {
             const a = local.inline_array_type;
@@ -100301,11 +100326,17 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
         break :blk try s.reflectionBinding(ref);
     };
     // A reflected result can travel to a factory in another file. Bind a
-    // named payload while its ZIR reference still belongs to this prototype.
+    // payload while its ZIR reference still belongs to this prototype.
     if (slot.* == .error_union_type) {
         const payload = slot.error_union_type.payload.*;
         if (payload == .type_value and payload.type_value == .ref) {
-            if (try s.nominalLocal(payload.type_value.ref)) |ty| if (ty.nominal_type.structDeclaration() != null) {
+            const target = payload.type_value.ref;
+            if (target.toIndex()) |idx| if (error_flow.isCall(p.tag(idx))) {
+                const bound = try s.arena.create(Local);
+                bound.* = try s.reflectionBinding(target);
+                slot.error_union_type.payload = bound;
+            };
+            if (try s.nominalLocal(target)) |ty| if (ty.nominal_type.structDeclaration() != null) {
                 const bound = try s.arena.create(Local);
                 bound.* = ty;
                 slot.error_union_type.payload = bound;

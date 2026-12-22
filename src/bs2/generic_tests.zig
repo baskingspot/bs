@@ -13206,6 +13206,48 @@ test "a nested tagged union captures a factory record argument" {
     , "start", 42);
 }
 
+test "a computed fallible optional union distinguishes failure, null and payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { number: u8, other };
+        \\fn Result(comptime T: type) type { return error{Bad}!?T; }
+        \\fn get(comptime T: type, n: u8) Result(T) {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .number = n };
+        \\}
+        \\export fn start() u8 {
+        \\    if ((get(U, 0) catch return 1) != null) return 2;
+        \\    if (get(U, 1)) |_| return 3 else |err| if (err != error.Bad) return 4;
+        \\    const item = get(U, 42) catch return 5;
+        \\    return item.?.number;
+        \\}
+    , "start", 42);
+}
+
+test "a reflected fallible result binds a qualified payload call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { number: u8, other };
+        \\const Api = struct { pub fn Payload(comptime T: type) type {
+        \\    const names = [_][]const u8{ "alpha", "beta" };
+        \\    if (names.len == 2) return ?T;
+        \\    unreachable;
+        \\} };
+        \\fn get(n: u8) error{Bad}!Api.Payload(U) { return .{ .number = n }; }
+        \\fn Result(comptime f: anytype) type { return @typeInfo(@TypeOf(f)).@"fn".return_type.?; }
+        \\fn invoke(comptime f: anytype, n: u8) Result(f) { return f(n); }
+        \\export fn start() u8 {
+        \\    var n: u8 = 40;
+        \\    n += 2;
+        \\    const item = invoke(get, n) catch return 5;
+        \\    return item.?.number;
+        \\}
+    , "start", 42);
+}
+
 test "a stored tuple parameter concatenates into call arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

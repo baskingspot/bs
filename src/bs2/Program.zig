@@ -12676,8 +12676,16 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             const bin = p.zir.extraData(Inst.Bin, p.data(last).pl_node.payload_index).data;
             if (bin.rhs.toIndex()) |i| if (p.tag(i) == .call or p.tag(i) == .field_call) {
                 const expr = try names.setPrefix(&p.zir, body[0 .. body.len - 2], bin.lhs);
-                if (try p.factoryRecordExpr(decl, expr, bin.rhs, resolver)) |record|
-                    return .{ .error_record = .{ .payload = record, .errors = try p.errorSet(bin.lhs, resolver) } };
+                if (expr.len >= 3 and expr[expr.len - 1] == i) {
+                    const call = try generic.factoryCall(p.zir, expr, bin.rhs);
+                    const payload = try resolver.computedResult(decl, call, &.{});
+                    const errors = try p.errorSet(bin.lhs, resolver);
+                    return switch (payload) {
+                        .record => |r| .{ .error_record = .{ .payload = r, .errors = errors } },
+                        .optional_tagged => |u| .{ .error_tagged = .{ .payload = u, .errors = errors, .optional = true } },
+                        else => error.UnsupportedSignature,
+                    };
+                }
             };
         }
     }
