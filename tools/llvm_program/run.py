@@ -459,6 +459,38 @@ def verify(opt, llc, globlin, livia, tail, stock):
                     expected_bytes[a + i] = old
             observe("proved", data, 54, expected_bytes)
 
+    # The first mismatch decides both order and position. A shorter right
+    # slice traps only if the comparison actually reaches its end.
+    prefix = (
+        lines.read_text().split("fn count(")[0] + "const View=struct{bytes:[]const u8};\n"
+        "fn compare(a:[]const u8,b:View) usize {for(a,0..) |x,i| {"
+        "if(x<b.bytes[i])return LESS; if(x>b.bytes[i])return GREATER;}return 0;}\n"
+        "export fn probe() usize {var buf:[68]u8=undefined;"
+        "if(transfer(0,@intFromPtr(&buf),68)!=68)return 255;"
+        "return compare(buf[2..35][0..buf[0]],.{.bytes=buf[35..][0..buf[1]]});}\n"
+    )
+    for indexed in (True, False):
+        less, greater = ("i+1", "i+100") if indexed else ("7", "2")
+        Path("prefix.zig").write_text(prefix.replace("LESS", less).replace("GREATER", greater))
+        build_debug("prefix.zig", "probe", "proved")
+        for n, m in [(k, k) for k in range(10)] + [
+            (4, 0),
+            (8, 6),
+            (15, 16),
+            (16, 16),
+            (17, 17),
+            (33, 17),
+            (33, 32),
+            (33, 33),
+        ]:
+            left = bytes([128]) * 33
+            header = bytes([n, m])
+            observe("proved", header + left + left, 0 if n <= m else -signal.SIGILL, b"")
+            for i in range(min(n, m)):
+                right = left[:i] + bytes([255]) + bytes(32 - i)
+                observe("proved", header + left + right, i + 1 if indexed else 7, b"")
+                observe("proved", header + right + left, i + 100 if indexed else 2, b"")
+
     # The same index after a scan can be in range or at the end. Even
     # on exhaustion the write must happen before the second access traps.
     Path("scan.zig").write_text(

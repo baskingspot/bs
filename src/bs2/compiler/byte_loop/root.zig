@@ -1,6 +1,7 @@
-//! A fixed-size streaming copy or swap in validated IR. Widening requires
-//! disjoint, non-wrapping byte ranges. Otherwise run the original loop.
+//! Byte loops in validated IR. Copies and swaps require disjoint,
+//! non-wrapping ranges. Prefix scans require page-bounded reads.
 
+const std = @import("std");
 const ir = @import("ir");
 
 pub const Loop = struct {
@@ -84,4 +85,135 @@ fn writes(v: ir.Value, ptr: ir.Ref, value: ir.Ref) bool {
     if (v.width != .byte or v.kind != .store) return false;
     const s = v.kind.store;
     return !s.is_volatile and s.offset == 0 and s.ptr == ptr and s.value == value;
+}
+
+// Skip equal bytes before entering a checked comparison loop. The two
+// unequal arms remain ordinary code: they can return, break or do work.
+pub const Prefix = struct {
+    lhs: ir.Ref,
+    len: ir.Ref,
+    rhs: ir.Ref,
+    limit: ir.Ref,
+    indirect: bool,
+    repeated: ?ir.Ref,
+
+    pub fn match(input: ir.Function, entry: ir.Block) ?Prefix {
+        if (entry.exit != .enter or entry.exit.enter.len != 1) return null;
+        const header = entry.exit.enter.target;
+        const guard = input.blocks[header];
+        const i = entry.end;
+        const zero = input.values[input.arguments[entry.exit.enter.start]].kind;
+        if (zero != .constant or zero.constant != 0 or guard.end != i + 1 or guard.exit != .branch) return null;
+        const b = guard.exit.branch;
+        if (b.signed or b.op != .lt or b.lhs != i or b.rhs >= i or b.yes != header + 1) return null;
+        const body = input.blocks[b.yes];
+        const first = guard.end;
+        if (body.exit != .branch or (body.end != first + 9 and body.end != first + 11)) return null;
+        const cmp = body.exit.branch;
+        if (cmp.lhs != first + 3 or cmp.rhs != body.end - 1) return null;
+        for ([_]ir.Ref{ cmp.lhs, cmp.rhs }) |ref| if (!reads(input.values[ref], ref - 1)) return null;
+        const lhs = byteBase(input.values, first, i) orelse return null;
+        const rhs = byteBase(input.values, body.end - 4, i) orelse return null;
+        const check = input.values[body.end - 5].kind;
+        if (lhs >= i or check != .bounds or check.bounds.inclusive or check.bounds.index != i) return null;
+        const limit = check.bounds.len;
+        // The second slice is either loop-invariant SSA or reloaded from
+        // a struct. The equal path cannot write the struct or call out.
+        const indirect = body.end == first + 11;
+        if (indirect) {
+            if (rhs != first + 4 or limit != first + 5) return null;
+            for (input.values[rhs .. limit + 1]) |v| {
+                if (v.kind != .load or v.kind.load.is_volatile or v.kind.load.ptr >= i) return null;
+            }
+        } else if (rhs >= i or limit >= i) return null;
+
+        // Follow the equality path through either one test or two ordered
+        // tests of the same bytes. No intervening effects may be skipped.
+        var next = equalArm(cmp);
+        var repeated: ?ir.Ref = null;
+        if (input.blocks[next].exit == .branch) {
+            if (!repeatsComparison(input, next, input.blocks[next - 1].end, cmp)) return null;
+            repeated = next;
+            next = equalArm(input.blocks[next].exit.branch);
+        }
+        const back = input.blocks[next];
+        if (back.exit != .repeat or back.exit.repeat.target != header or back.exit.repeat.exits or
+            back.end != input.blocks[next - 1].end + 2 or !increments(input, back, i)) return null;
+        return .{ .lhs = lhs, .len = b.rhs, .rhs = rhs, .limit = limit, .indirect = indirect, .repeated = repeated };
+    }
+
+    pub const Order = struct { less: ir.Ref, greater: ir.Ref, equal: ir.Ref };
+
+    // A complete unsigned ordering can dispatch straight to its exits if
+    // none needs the loop index, either byte, or any other loop definition.
+    pub fn order(p: Prefix, input: ir.Function, header: ir.Ref) ?Order {
+        const guard = input.blocks[header].exit.branch;
+        const a = input.blocks[guard.yes].exit.branch;
+        const b = input.blocks[p.repeated orelse return null].exit.branch;
+        if (a.signed or b.signed) return null;
+        const result: Order = if (a.op == .lt and b.op == .gt)
+            .{ .less = a.yes, .greater = b.yes, .equal = guard.no }
+        else if (a.op == .gt and b.op == .lt)
+            .{ .less = b.yes, .greater = a.yes, .equal = guard.no }
+        else
+            return null;
+        for ([_]ir.Ref{ result.less, result.greater, result.equal }) |target| {
+            const arm = input.blocks[target];
+            const first = input.blocks[target - 1].end;
+            if (arm.exit != .ret or arm.end != first + 1 or arm.exit.ret != first or input.values[first].kind != .constant) return null;
+        }
+        return result;
+    }
+
+    fn equalArm(b: ir.Branch) ir.Ref {
+        return if (std.math.compare(0, b.op, 0)) b.yes else b.no;
+    }
+};
+
+// A direct arm may repeat the tail of its parent's comparison with a
+// different predicate. Match only reads and pure operations: each
+// repeated check already passed on this path.
+pub fn repeatsComparison(input: ir.Function, index: usize, start: usize, guard: ir.Branch) bool {
+    const block = input.blocks[index];
+    if (block.exit != .branch or block.end == start) return false;
+    const b = block.exit.branch;
+    const count = block.end - start;
+    const parent = input.parent(index) catch unreachable;
+    // loopLimit can compare against a different stop on the taken edge.
+    if (parent != 0 and input.blocks[parent - 1].exit == .enter) return false;
+    const end = input.blocks[parent].end;
+    if (count > end - (if (parent == 0) 0 else input.blocks[parent - 1].end)) return false;
+    const Match = struct {
+        first: usize,
+        distance: ir.Ref,
+
+        const Self = @This();
+
+        fn original(m: Self, ref: ir.Ref) ir.Ref {
+            return if (ref < m.first) ref else ref - m.distance;
+        }
+    };
+    const m: Match = .{ .first = start, .distance = block.end - end };
+    if (guard.lhs != m.original(b.lhs) or guard.rhs != m.original(b.rhs)) return false;
+    for (input.values[end - count .. end], input.values[start..block.end]) |prev, v| {
+        if (prev.width != v.width or std.meta.activeTag(prev.kind) != std.meta.activeTag(v.kind)) return false;
+        switch (v.kind) {
+            .constant => |n| if (prev.kind.constant != n) return false,
+            .load => |l| {
+                const p = prev.kind.load;
+                if (l.is_volatile or p.is_volatile or p.offset != l.offset or p.ptr != m.original(l.ptr)) return false;
+            },
+            .bounds => |c| {
+                const p = prev.kind.bounds;
+                if (p.inclusive != c.inclusive or p.index != m.original(c.index) or p.len != m.original(c.len)) return false;
+            },
+            .binary => |a| {
+                const p = prev.kind.binary;
+                if ((a.op != .add and a.op != .mul) or p.op != a.op or p.bits != a.bits or p.pointer_check != a.pointer_check or
+                    p.lhs != m.original(a.lhs) or p.rhs != m.original(a.rhs)) return false;
+            },
+            else => return false,
+        }
+    }
+    return true;
 }

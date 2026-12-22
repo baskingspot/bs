@@ -3,6 +3,7 @@ const std = @import("std");
 const Session = @import("session");
 const ir = @import("ir");
 const byte_loop = @import("byte_loop");
+const Prefix = @import("Prefix.zig");
 const cursor_window = @import("cursor_window");
 const paths = @import("import_path");
 const cli = @import("cli");
@@ -289,10 +290,13 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
         }
         try w.writeAll("}\n");
     }
+    var prefixes: Prefix = .{};
     for (functions) |func| {
         errdefer if (!@import("builtin").is_test) std.debug.print("function {s}: ", .{func.name});
-        try emitFunction(arena, func, functions, mode, w);
+        try emitFunction(arena, func, functions, mode, &prefixes, w);
     }
+    if ((prefixes.scan and symbols.contains("bs2:prefix")) or (prefixes.order and symbols.contains("bs2:order"))) return error.UnsupportedSymbolName;
+    try prefixes.emit(w);
 }
 
 // Every original block has a stable exit label, even when a checked
@@ -619,10 +623,10 @@ fn byteLoop(w: *Writer, loop: byte_loop.Loop, header: usize) !void {
         \\  store <{1d} x i8> %right{0d}, ptr %swap_a{0d}, align 1
         \\
     , .{ header, n });
-    try w.print("  store <{1d} x i8> %left{0d}, ptr %swap_b{0d}, align 1\n  br label %b{0d}\n", .{ header, n });
+    try w.print("  store <{1d} x i8> %left{0d}, ptr %swap_b{0d}, align 1\n  %skip{0d} = add i64 0, {1d}\n  br label %b{0d}\n", .{ header, n });
 }
 
-fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Function, mode: reduction.Mode, w: *Writer) !void {
+fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Function, mode: reduction.Mode, prefixes: *Prefix, w: *Writer) !void {
     const f = func.body;
     if (f.naked) |ops| {
         if (func.bindings.len != 0) return error.UnusedBinding;
@@ -678,7 +682,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
     var site: usize = 0;
     var guarded_address: ?usize = null;
     var scan: ?struct { header: usize, base: ir.Ref } = null;
-    var fast_count: ?u8 = null;
+    var fast_edge = false;
     for (f.blocks, 0..) |block, b| {
         const window = if (mode == .proved) cursor_window.body(f, b) else null;
         var checked_until: usize = 0;
@@ -691,9 +695,9 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                 .constant => |n| try w.print("  %v{d} = add i{d} 0, {d}\n", .{ i, bits, n }),
                 .merge, .loop_param => {
                     try w.print("  %v{d} = phi i{d} ", .{ i, bits });
-                    if (fast_count) |n| {
-                        try w.print("[ {d}, %fast{d} ], ", .{ n, b });
-                        fast_count = null;
+                    if (fast_edge) {
+                        try w.print("[ %skip{0d}, %fast{0d} ], ", .{b});
+                        fast_edge = false;
                     }
                     try phi(f, w, b, i - start, v.kind == .loop_param);
                 },
@@ -968,12 +972,16 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                 try w.print("  br label %b{d}\n", .{edge.target});
             },
             .enter, .repeat => |edge| {
-                if (mode == .proved) if (byte_loop.match(f, block)) |loop| {
-                    try byteLoop(w, loop, edge.target);
-                    fast_count = loop.bytes;
-                    continue;
-                };
-                try w.print("  br label %b{d}\n", .{edge.target});
+                if (mode == .proved and block.exit == .enter) {
+                    if (byte_loop.match(f, block)) |loop| {
+                        try byteLoop(w, loop, edge.target);
+                        fast_edge = true;
+                    } else if (byte_loop.Prefix.match(f, block)) |loop| {
+                        fast_edge = try prefixes.call(w, f, loop, edge.target);
+                        continue;
+                    }
+                }
+                if (!fast_edge) try w.print("  br label %b{d}\n", .{edge.target});
             },
         }
     }
@@ -1042,6 +1050,41 @@ test "only widen complete streaming byte copies and exchanges in proved mode" {
         try compile(a, "export fn stream(a: *[24]u8, b: *[24]u8) void {for (a,b) |*x,*y| {" ++ case[1] ++ "}}", case[0], &out.writer);
         try std.testing.expectEqual(case[2], std.mem.count(u8, out.written(), "load <24 x i8>"));
         try std.testing.expectEqual(case[2], std.mem.count(u8, out.written(), "store <24 x i8>"));
+    }
+}
+
+test "skip only effect-free equal prefixes with matching comparisons" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    inline for (.{
+        .{ "if(x != b[i])return i;", 1 },
+        .{ "if(x < b[i])return i; if(x > b[i])return i+1;", 1 },
+        .{ "if(x < b[i])return i; if(x > b[0])return i+1;", 0 },
+        .{ "if(x != b[i])return i; b[i]=0;", 0 },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, "export fn probe(p:[*]u8,q:[*]u8,n:usize,m:usize) usize {const b=q[0..m];" ++
+            "for(p[0..n],0..) |x,i| {" ++ case[0] ++ "} return n;}", .proved, &out.writer);
+        try std.testing.expectEqual(case[1], std.mem.count(u8, out.written(), "icmp ne <16 x i8>"));
+    }
+}
+
+test "outline only complete unsigned byte orders with independent constant returns" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    inline for (.{
+        .{ "if(x < b[i])return 7; if(x > b[i])return 2;", 1 },
+        .{ "if(x > b[i])return 7; if(x < b[i])return 2;", 1 },
+        .{ "if(x > b[i])return i; if(x < b[i])return 2;", 0 },
+        .{ "if(x > b[i])return 7; if(x < b[i]){b[i]=0;return 2;}", 0 },
+        .{ "if(x > b[i])return 7; if(x > b[i])return 2;", 0 },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, "export fn probe(p:[*]u8,q:[*]u8,n:usize,m:usize) usize {const b=q[0..m];" ++
+            "for(p[0..n],0..) |x,i| {" ++ case[0] ++ "} return 3;}", .proved, &out.writer);
+        try std.testing.expectEqual(case[1], std.mem.count(u8, out.written(), "call i32 @\"bs2:order\""));
     }
 }
 
