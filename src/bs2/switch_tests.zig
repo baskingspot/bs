@@ -173,6 +173,50 @@ test "optional enum fallback breaks with a literal or returns from the function"
     , "start", 42);
 }
 
+test "a statement switch in an if prong can redispatch the enclosing switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = enum { enter, done };
+        \\const Token = enum { field, stop };
+        \\fn run(initial: State, t: Token, empty: bool) u8 {
+        \\    var n: u8 = 0;
+        \\    parse: switch (initial) {
+        \\        .enter => if (empty) switch (t) {
+        \\            .field => { n += 9; continue :parse .done; },
+        \\            .stop => return 12,
+        \\        } else return 21,
+        \\        .done => return n,
+        \\    }
+        \\}
+        \\export fn start() u8 { return run(.enter, .field, true) + run(.enter, .stop, true) + run(.enter, .field, false); }
+    , "start", 42);
+}
+
+test "an inferred switch prong redispatches the outer switch instead of producing a value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = enum { enter, done };
+        \\const Token = enum { eof, eod, field, other };
+        \\fn run(t: Token, initial: State) u8 {
+        \\    var n: u8 = 0;
+        \\    parse: switch (initial) {
+        \\        .enter => {
+        \\            const field = switch (t) {
+        \\                .eof, .eod => { n += 9; continue :parse .done; },
+        \\                .field => true,
+        \\                else => false,
+        \\            };
+        \\            return if (field) 12 else 21;
+        \\        },
+        \\        .done => return n,
+        \\    }
+        \\}
+        \\export fn start() u8 { return run(.eof, .enter) + run(.field, .enter) + run(.other, .enter); }
+    , "start", 42);
+}
+
 test "a guarded return in a redispatching switch exits the surrounding loop" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

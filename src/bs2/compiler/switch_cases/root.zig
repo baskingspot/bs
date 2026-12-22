@@ -1365,16 +1365,16 @@ const Reader = struct {
         if (r.mode == .inferred) {
             const exit = raw[raw.len - 1];
             const end = r.zir.instructions.get(@backingInt(exit));
+            // A loop transfer has no peer value. Sema checks the target
+            // and executes the entire prong, including preceding stores.
+            if (end.tag == .switch_continue or (end.tag == .@"break" and !r.breaksToTarget(raw))) {
+                if (end.tag == .@"break" and end.data.@"break".operand != .void_value) return error.UnsupportedExpression;
+                var terminal: Arm = .init(body, exit.toRef(), index);
+                terminal.terminal_statements = true;
+                return terminal;
+            }
             if (end.tag == .@"break") {
                 const ref = end.data.@"break".operand;
-                // A loop transfer has no peer value. Sema checks the target
-                // and executes the entire prong, including preceding stores.
-                if (!r.breaksToTarget(raw)) {
-                    if (ref != .void_value) return error.UnsupportedExpression;
-                    var terminal: Arm = .init(body, exit.toRef(), index);
-                    terminal.terminal_statements = true;
-                    return terminal;
-                }
                 if (ref == .void_value) return .init(raw[skip..], ref, index);
                 // A break to the switch label has no enclosing block instruction.
                 // Sema must execute the entire prong before reading its value.

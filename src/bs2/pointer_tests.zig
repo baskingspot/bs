@@ -411,20 +411,28 @@ test "constCast of a borrowed record field preserves its address" {
 test "a nested field store calls the pointer producer once and updates its pointee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const head =
         \\const Loc = struct { end: u32 };
         \\const Node = struct { loc: Loc };
         \\const Parser = struct {
         \\    n: Node,
         \\    calls: u8 = 0,
-        \\    fn node(p: *Parser) *Node { p.calls += 1; return &p.n; }
+        \\    fn node(p: *Parser)
+    ;
+    const body =
+        \\ { p.calls += 1; return &p.n; }
         \\};
         \\export fn start() u8 {
         \\    var p: Parser = .{ .n = .{ .loc = .{ .end = 0 } } };
-        \\    p.node().loc.end = 41;
+    ;
+    const tail =
         \\    return @as(u8, @intCast(p.n.loc.end)) + p.calls;
         \\}
-    , "start", 42);
+    ;
+    try tests.checkSource(&s, head ++ "*Node" ++ body ++ "p.node().loc.end = 41;" ++ tail, "start", 42);
+    const aggregate = body ++ "p.node().loc = .{ .end = 41 };" ++ tail;
+    try tests.checkSource(&s, head ++ "*Node" ++ aggregate, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const Node" ++ aggregate, "start"));
 }
 
 test "a field write through an inferred pointer variable updates the pointee" {

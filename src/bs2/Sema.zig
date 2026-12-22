@@ -63798,6 +63798,10 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
             if (referenceBase(p, field.lhs).toIndex()) |parent| if (error_flow.isCall(p.tag(parent))) {
                 const target = try s.localAt(dest, 0) orelse return error.UnsupportedBody;
+                if (target == .record) {
+                    if (target.record.borrow != .writable) return error.TypeMismatch;
+                    return s.initRecordAt(target.record, inst, stores);
+                }
                 if (target != .packed_ptr) return error.UnsupportedBody;
                 return target.packed_ptr.initFields(s, inst, stores);
             };
@@ -80288,7 +80292,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
                 const key, const sw = try s.decodeSwitch(expr, depth + 1, .known_statement);
                 return s.dispatchStatements(expr, .{ .node = target, .key = key, .cases = sw, .label = loop }, ty, depth + 1);
             };
-            return s.runtimeStatementSwitch(expr, target, ty, depth + 1, if (s.loop_continue != null) .loop_statement else .returns, null);
+            return s.runtimeStatementSwitch(expr, target, ty, depth + 1, if (s.loop_continue != null or s.switch_loop != null) .loop_statement else .returns, null);
         }
         if (is_loop) {
             if (p.tag(expr) != .loop and p.tag(expr) != .block_inline) return error.UnsupportedBody;
