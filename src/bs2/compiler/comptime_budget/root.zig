@@ -9,20 +9,34 @@ const initial_limit = 1024;
 pub const Branches = struct {
     quota: u32,
     left: u32,
+    // A caller comparing quotas above the graph ceiling needs to know if
+    // execution depended on the excess. This evidence survives restores.
+    exact: ?*bool = null,
 
     pub fn init(quota: u32) Branches {
         return .{ .quota = quota, .left = quota };
     }
 
     pub fn raise(b: *Branches, requested: u32) void {
+        // Even a no-op raise may change a nested fold with a smaller grant.
+        if (requested > Budget.max_lowerings) if (b.exact) |exact| {
+            exact.* = true;
+        };
         if (requested <= b.quota) return;
         b.left += requested - b.quota;
         b.quota = requested;
     }
 
+    pub fn spend(b: *Branches, count: u32) void {
+        b.left -= count;
+        if (b.exact) |exact| if (b.quota - b.left > Budget.max_lowerings) {
+            exact.* = true;
+        };
+    }
+
     pub fn charge(b: *Branches) !void {
         if (b.left == 0) return error.BranchQuotaExceeded;
-        b.left -= 1;
+        b.spend(1);
     }
 };
 
@@ -42,6 +56,7 @@ pub const Budget = struct {
         // A nested declaration resets branch charges, not the graph's allowance.
         b.extendLowering();
         b.branches = .init(quota);
+        b.branches.exact = saved.exact;
         return saved;
     }
 
@@ -112,6 +127,22 @@ pub const Budget = struct {
         b.graph.wrappers += 1;
     }
 };
+
+test "quota evidence survives restores and includes batched charges and no-op raises" {
+    var exact = false;
+    var b: Budget = .{ .branches = .init(9000) };
+    b.branches.exact = &exact;
+    const outer = b.beginDeclaration(9000);
+    b.branches.spend(8192);
+    try std.testing.expect(!exact);
+    try b.branches.charge();
+    b.restorePrefix(outer);
+    try std.testing.expect(exact);
+    try std.testing.expectEqual(9000, b.branches.left);
+    exact = false;
+    b.branches.raise(8500);
+    try std.testing.expect(exact);
+}
 
 // Count work done, not fuel left. A grant lasts until the graph dies, but
 // wrappers always use the current declaration's ceiling.

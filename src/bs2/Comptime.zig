@@ -1374,7 +1374,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                     // The machine has already charged the call. Run normally
                     // near exhaustion to diagnose the exact failing branch.
                     if ((hit.words != null) != record or hit.branches > ctx.budget.branches.left) break :memo;
-                    ctx.budget.branches.left -= hit.branches;
+                    ctx.budget.branches.spend(hit.branches);
                     if (!record) {
                         try machine.returnWord(hit.bits);
                         continue;
@@ -1639,7 +1639,7 @@ pub const PrefixLeaf = struct {
         var it = leaf.observed.iterator(.{});
         for (leaf.words) |word| if (args.words[it.next().?] != word) return false;
         args.observed.* = leaf.observed;
-        ctx.budget.branches.left -= leaf.branches;
+        ctx.budget.branches.spend(leaf.branches);
         return true;
     }
 

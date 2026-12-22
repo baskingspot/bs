@@ -1200,6 +1200,76 @@ test "library closure reuses the tail after a coerced callback edit" {
     }
 }
 
+test "library closure reuses pending generics with spare inherited quota in either direction" {
+    const lib =
+        \\pub fn format(comptime label: []const u8) u8 {
+        \\    @setEvalBranchQuota(label.len * 4000);
+        \\    return other() + convert(u8, label.len);
+        \\}
+        \\fn other() u8 { return @import("leaf.zig").n; }
+        \\fn convert(comptime T: type, n: T) T { return n + 1; }
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    inline for (.{ "four", "longer", "xyz", "ab" }, 0..) |label, i| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"std\").format(\"" ++ label ++ "\"); }" },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 10;" },
+        }, 11 + label.len);
+        try testing.expectEqual(i == 1 or i == 2, s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure rejects insufficient pending quota even through another generic" {
+    const head = "export fn start() u8 { return @import(\"std\").format(";
+    const loop = "inline for (0..8193) |_| {} return n;";
+    inline for (.{ loop, "return inner(T, n);" }) |body| {
+        const lib =
+            \\pub fn format(comptime label: []const u8) u8 {
+            \\    @setEvalBranchQuota(8191 + label.len);
+            \\    return other() + convert(u8, label.len);
+            \\}
+            \\fn other() u8 { return @import("leaf.zig").n; }
+            \\fn convert(comptime T: type, n: T) T {
+        ++ body ++ " } fn inner(comptime T: type, n: T) T { " ++ loop ++ " }";
+        var seed = Session.init(testing.allocator);
+        defer seed.deinit();
+        const leaf = "pub const n: u8 = 10;";
+        try checkDiskImage(&seed, &.{}, &.{
+            .{ .path = "root.zig", .bytes = head ++ "\"abc\"); }" },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = leaf },
+        }, 13);
+        var pool = std.heap.ArenaAllocator.init(testing.allocator);
+        defer pool.deinit();
+        const saved = try seed.saveDeclarations(pool.allocator(), 4096);
+        // The exact grant still admits a new specialization with the same length.
+        var same = Session.init(testing.allocator);
+        defer same.deinit();
+        try checkDiskImage(&same, saved, &.{
+            .{ .path = "root.zig", .bytes = head ++ "\"xyz\"); }" },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = leaf },
+        }, 13);
+        try testing.expect(same.committed.?.cached != null);
+        for ([_][]const u8{ &.{}, saved }) |previous| {
+            var s = Session.init(testing.allocator);
+            defer s.deinit();
+            _ = try s.request("root.zig", "start");
+            s.restoreDeclarations(previous);
+            _ = try s.supplyAndGenerate(head ++ "\"a\"); }");
+            try testing.expectEqualStrings("std:leaf.zig", (try s.supplyAndGenerate(lib)).?);
+            try testing.expectError(error.BranchQuotaExceeded, s.supplyAndGenerate(leaf));
+            try testing.expectEqual(8192, s.diagnostic.?.reason.branch_quota);
+        }
+    }
+}
+
 test "library closure validates a shared specialization separately from an edited one" {
     const lib =
         \\pub const Kind = enum { x, y, z };

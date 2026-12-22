@@ -197,7 +197,9 @@ Grow frames and scratch at suspension rather than reserving the maximum on every
 
 Runtime signature checks cannot validate a folded result after an imported helper's body changes. Reanalyze the unit containing the evaluation on edits and retain unrelated units. Removing this check incorrectly reused both functions in a three-file edit instead of just the runtime helper. An identical executable request still takes the relink path.
 
-Each declaration starts with Zig's quota of 1,000 backward branches. Charge a reached comptime or inline call and each loop repeat, including `continue`, but never a synthetic edge implementing `break`. A reached `@setEvalBranchQuota` can raise the shared limit without restoring work already spent. A separately analyzed runtime generic starts a fresh count at the largest limit requested by its callers before analysis. Replay preserves the limit at each call site and rechecks the specialization when its incoming limit changes.
+Each declaration starts with Zig's quota of 1,000 backward branches. Charge a reached comptime or inline call and each loop repeat, including `continue`, but never a synthetic edge implementing `break`. A reached `@setEvalBranchQuota` can raise the shared limit without restoring work already spent. A separately analyzed runtime generic starts a fresh count at the largest limit requested by its callers before analysis. Declaration replay preserves the limit at each call site.
+
+The library tail can share pending quotas of 8,192 or more, where the lowering graph already has its maximum allowance. Analyze those bodies in demand order with their real quotas. Keep an exact tail key if any spends more than 8,192 branches, requests a higher limit or forwards the allowance to another generic. Nested and speculative charges count even when their frame restores the caller's budget. Only a fresh analysis can establish this bound.
 
 Independent resource limits are eight nested explicit evaluations, 1,024 definitions per unit, 1,024 interpreter frames, 65,536 scratch words and as many virtual bytes, and 32,768 blocks per execution.
 

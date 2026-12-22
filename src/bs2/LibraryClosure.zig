@@ -92,6 +92,10 @@ pub const Seed = struct {
 
     pub const header_size = 20 + @sizeOf(Cache.BinDigest);
 
+    pub fn hasTail(seed: Seed, id: Cache.BinDigest) bool {
+        return seed.record.len >= 2 * id.len and std.mem.startsWith(u8, seed.record[id.len..], &id);
+    }
+
     pub fn targetKey(files: *const Files) Cache.BinDigest {
         var h: Cache.HashHelper = .{};
         h.addBytes(files.cpu.model.name);

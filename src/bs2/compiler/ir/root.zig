@@ -1926,7 +1926,7 @@ pub const Function = struct {
                     .comptime_branch => |nested| blk: {
                         if (budget.branches) |counter| {
                             if (nested >= counter.left) return error.BranchQuotaExceeded;
-                            counter.left -= nested + 1;
+                            counter.spend(nested + 1);
                         }
                         break :blk 0;
                     },

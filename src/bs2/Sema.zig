@@ -27726,7 +27726,7 @@ pub const NamedParams = struct {
             if (instance.len != hit.args.len) break :match;
             for (instance, hit.args) |arg, prior| if (!arg.sameCapture(prior)) break :match;
             if (before.left >= hit.branches) {
-                ctx.budget.branches.left -= hit.branches;
+                ctx.budget.branches.spend(hit.branches);
                 return hit.value;
             }
         };
@@ -29364,7 +29364,7 @@ fn enumBody(s: *Sema, key: Enum.Key, enum_name: ?[]const u8, body: []const Inst.
             return s.evaluate(owner, root, decl.src_node);
         s.files.mergeObservations(hit.observations);
         try ctx.budget.chargeLowering();
-        ctx.budget.branches.left -= hit.branches;
+        ctx.budget.branches.spend(hit.branches);
         try s.visit(hit.reached);
         return .{ .bits = 0, .global = null, .returned = false, .result = switch (hit.value) {
             .backing => |int| .{ .type_value = .{ .layout_int = int } },
@@ -87583,7 +87583,7 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (s.closed_calls.get(key)) |hit| {
         // Let ordinary evaluation diagnose the exact branch that runs out.
         if (before < hit.branches) return s.contextualCall(i, depth, .{});
-        ctx.budget.branches.left -= hit.branches;
+        ctx.budget.branches.spend(hit.branches);
         return switch (hit.value) {
             .word => |v| .{ .float = try s.add(.{ .width = v.width, .kind = .{ .constant = v.bits } }) },
             .extended => |v| .{ .extended_float = v },
@@ -97229,6 +97229,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     sig.discarded = frame.placeholders;
     if (spec != null) {
+        // The callee will spend its own copy of this quota after this
+        // evaluation ends. Its charges cannot certify the caller's bound.
+        if (s.evaluation.budget.branches.exact) |exact| exact.* = true;
         sig = try sig.mutableCopy(s.symbols);
         sig.instance = try Program.Argument.forCall(s.symbols, instance);
         decl.instance = sig.instance;
@@ -97404,7 +97407,10 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
     defer s.files.mergeObservations(outer);
     const scratch = s.evaluation.scratch;
     var evaluation = Comptime.init(s.evaluation.gpa, scratch, s.symbols);
-    if (decl.instance.len != 0) evaluation.budget.branches.raise(s.evaluation.budget.branches.quota);
+    if (decl.instance.len != 0) {
+        evaluation.budget.branches.raise(s.evaluation.budget.branches.quota);
+        evaluation.budget.branches.exact = s.evaluation.budget.branches.exact;
+    }
     evaluation.frame_parent = s.evaluation;
     var child = init(scratch, s.symbols, s.files, decl, &evaluation);
     var inferred: ErrorNames = .empty;

@@ -14,6 +14,7 @@ const TextReloc = @import("atom").TextReloc;
 const atom_cache = @import("atom_cache");
 const backend = @import("backend");
 const compile_log = @import("compile_log");
+const quota_floor: u32 = @import("comptime_budget").Budget.max_lowerings;
 const declaration_cache = @import("declaration_cache");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const NamespaceErrors = @import("diagnostic").NamespaceErrors;
@@ -296,6 +297,8 @@ const Snapshot = struct {
         specializing: bool = false,
         specialization: usize = 0,
         split: usize = 0,
+        exact_tail: ?std.Build.Cache.BinDigest = null,
+        needs_exact_quota: bool = false,
         reverse: ?std.AutoHashMapUnmanaged(usize, u32) = .empty,
         probe: ?LibraryClosure.Probe = null,
         buffered: Files.Inputs = .empty,
@@ -954,6 +957,8 @@ const Snapshot = struct {
             h.addBytes("");
             h.add(q.work.count() - s.units.count());
             var keyed = true;
+            var quotas: std.Build.Cache.HashHelper = .{};
+            var relaxed = false;
             for (q.work.values()) |*work| {
                 const f = &work.function;
                 if (import_path.stdRelative(f.decl.file.path) == null) continue;
@@ -983,7 +988,14 @@ const Snapshot = struct {
                         break;
                     }
                 };
-                h.add(f.quota);
+                // At the graph ceiling, more quota can only affect branch
+                // evaluation. Keep an exact key until the pending bodies
+                // prove they neither need nor pass on that extra allowance.
+                if (tail and !q.guarded_root and f.quota >= quota_floor) {
+                    h.add(quota_floor);
+                    quotas.add(f.quota);
+                    relaxed = true;
+                } else h.add(f.quota);
             }
             // A full hit can still execute an application callback. Keep its
             // complete namespace context until we have checked that body.
@@ -1046,7 +1058,14 @@ const Snapshot = struct {
             var data: Io.Writer.Allocating = .init(scratch);
             atom_cache.encode(&data.writer, .{ .atoms = &.{}, .data = cells.items }) catch return null;
             h.addBytes(data.written());
-            return .{ .id = if (keyed) h.peekBin() else LibraryClosure.Boundary.unavailable, .units = s.units.count(), .files = s.files.observed, .data = s.data.count() };
+            if (relaxed) {
+                h.addBytes("quota floor");
+                quotas.addBytes(&h.peekBin());
+                q.exact_tail = quotas.peekBin();
+                q.needs_exact_quota = s.seed.hasTail(q.exact_tail.?);
+            }
+            const id = if (q.needs_exact_quota) q.exact_tail.? else h.peekBin();
+            return .{ .id = if (keyed) id else LibraryClosure.Boundary.unavailable, .units = s.units.count(), .files = s.files.observed, .data = s.data.count() };
         }
 
         const SymbolOrder = struct {
@@ -1516,6 +1535,9 @@ const Snapshot = struct {
             const key = queue.work.keys()[i];
             const work = queue.work.values()[i];
             const quota = if (work == .function) work.function.quota else 0;
+            // A replayed body has no record of speculative or nested charges.
+            // Check the few pending instances in place, in normal demand order.
+            const watch = queue.exact_tail != null and !queue.needs_exact_quota and i < queue.split and quota >= quota_floor;
             const caller: Files.Decl = switch (work) {
                 inline else => |item| item.decl,
             };
@@ -1528,7 +1550,7 @@ const Snapshot = struct {
                 (s.entry == null or !std.mem.eql(u8, key, s.entry.?));
             var library_id = if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
             const app_id = if (queue.graph != null and quota == 0 and (plain or s.output == .explicit)) queue.graph.?.key(caller) else null;
-            if (s.restored.count() != 0) {
+            if (!watch and s.restored.count() != 0) {
                 if (plain and try queue.restore(s, scratch, caller, quota, declaration_cache.key(file.path, key, source), false)) continue;
                 if (library_id) |id| if (try queue.restore(s, scratch, caller, quota, id, true)) continue;
                 if (app_id) |id| if (queue.graph.?.prior.reusable(id) and try queue.restore(s, scratch, caller, quota, id, true)) {
@@ -1547,7 +1569,7 @@ const Snapshot = struct {
                 if (index < prev.units.count() and std.mem.eql(u8, prev.units.keys()[index], key)) break :blk &prev.units.values()[index];
                 break :blk prev.units.getPtr(key);
             } else null;
-            const valid = old != null and old.?.instance_quota == quota and session.committed.?.files.sameTarget(&s.files) and
+            const valid = !watch and old != null and old.?.instance_quota == quota and session.committed.?.files.sameTarget(&s.files) and
                 (!old.?.reads_output_mode or session.committed.?.files.output_mode == s.files.output_mode) and
                 (old.?.observed_column == null or std.mem.eql(u8, session.committed.?.files.root_module, s.files.root_module)) and
                 std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source, decl) and
@@ -1571,6 +1593,7 @@ const Snapshot = struct {
             var evaluation = queue.startEvaluation(scratch, a);
             evaluation.spares = &queue.graphs;
             evaluation.budget.branches.raise(quota);
+            if (watch) evaluation.budget.branches.exact = &queue.needs_exact_quota;
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
             const reuse = valid and try sema.replay(old.?.bindings(), old.?.queries(), old.?.scalars, old.?.imports, old.?.reads);
             var lowered: ir.Function = undefined;
@@ -1866,6 +1889,7 @@ const Snapshot = struct {
         if (s.files.observations.sibling or (!queue.guarded_root and s.files.observations.root) or !queue.closed(s)) s.boundary = null;
         if (queue.guarded_root and queue.reverse == null) s.boundary = null;
         if (s.tail) |*cut| {
+            if (queue.needs_exact_quota) cut.id = queue.exact_tail.?;
             if (queue.reverseDemands(s, a, scratch)) |reverse| cut.reverse = reverse else s.tail = null;
         }
         if (s.tail) |*cut| cut.record(a, &queue.literals, &s.data, false) catch {
