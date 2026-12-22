@@ -105,13 +105,25 @@ pub const Memory = struct {
     }
 
     pub fn immutableCopy(m: *Memory, src: u64, len: usize, alignment: usize) !u64 {
+        return m.immutableConcat(.{ src, 0 }, .{ len, 0 }, alignment);
+    }
+
+    pub fn immutableConcat(m: *Memory, src: [2]u64, lengths: [2]usize, alignment: usize) !u64 {
+        const len = try std.math.add(usize, lengths[0], lengths[1]);
         if (len == 0) return m.input(&[_]?u8{null}, alignment);
         // Validate before allocating, but don't retain a slice across growth.
-        _ = try m.range(src, len);
+        for (src, lengths) |ptr, n| if (n != 0) {
+            _ = try m.range(ptr, n);
+        };
         const dst = try m.alloc(len, alignment);
-        for (m.cells[m.used - len .. m.used], try m.range(src, len)) |*cell, source| {
-            cell.value = source.value;
-            cell.read_only = true;
+        var pos = m.used - len;
+        for (src, lengths) |ptr, n| {
+            if (n == 0) continue;
+            for (m.cells[pos..][0..n], try m.range(ptr, n)) |*cell, source| {
+                cell.value = source.value;
+                cell.read_only = true;
+            }
+            pos += n;
         }
         return dst;
     }

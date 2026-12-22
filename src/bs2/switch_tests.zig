@@ -86,6 +86,22 @@ test "inline prongs capture the declared tag of a stored optional union payload"
     , "start", 42);
 }
 
+test "switch in a condition can break the loop before its tail" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn score(input: []const u8) u8 {
+        \\    var n: u8 = 0;
+        \\    for (input) |c| {
+        \\        if (switch (c) { 0 => break, '!' => true, else => false }) n += 40;
+        \\        n += 1;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return score("a!\x00!"); }
+    , "start", 42);
+}
+
 test "switch breaks to an inferred slice label or returns an error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -11931,6 +11947,25 @@ test "a switch initializer can return an error before the value join" {
         \\    _ = pick(.c) catch return a + b;
         \\    return 3;
         \\}
+    , "start", 42);
+}
+
+test "a terminating final prong preserves the last live prong's inline return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b, c };
+        \\inline fn change(x: E, early: bool, comptime fail: bool) u8 {
+        \\    var n: u8 = 1;
+        \\    switch (x) {
+        \\        .a => n += 19,
+        \\        .b => { if (early) return 10; n += 11; },
+        \\        .c => { if (fail) @panic("unexpected"); },
+        \\    }
+        \\    return n;
+        \\}
+        \\fn run(x: E, early: bool) u8 { return change(x, early, true); }
+        \\export fn start() u8 { return run(.a, false) + run(.b, false) + run(.b, true); }
     , "start", 42);
 }
 

@@ -792,6 +792,13 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     };
     const anonymous = prefix.len == 0 and container != .main_struct_inst and p.zir.getStructDecl(container).name_strategy == .anon;
     if (f.default_body == null and !f.fixed) if (try p.optionalCallbackBody(f.type_body)) |ptr| return .{ .callback = .{ .optional = ptr } };
+    if (!f.fixed and f.type_body.len == 3) if (try p.optionalName(f.ty)) |child| {
+        if (child == f.type_body[0].toRef() and try p.scopedCallbackAlias(child, .{ .owner = container, .scope = .file }, resolver) != null) {
+            if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
+            const decl = p.decls.get(try p.declName(child)).?;
+            return .{ .callback = .{ .optional = (try p.result(decl.value_body.?)).toIndex().? } };
+        }
+    };
     if (try p.optionalRecordPointer(arena, f, container, resolver)) |ty| return ty;
     // *const ?*const T stores the address of an optional slot. Check the
     // whole type body, including the capture supplying a local record.
@@ -5960,6 +5967,7 @@ pub const TupleField = struct {
         if (field.fixed != null or field.ty.is(.void_type) or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
         if (field.ty.extendedFloat()) return Record.wide_layout;
         if (field.ty == .tuple_enum) return (Scalar{ .integer = field.ty.tuple_enum.tag }).layout();
+        if (field.ty == .tuple_error_set) return ErrorSet.layout;
         if (field.ty.nestedTuple()) |record| return record.layout;
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout orelse error.EmptyUnion;
         if (field.ty == .tuple_optional_record) return field.ty.tuple_optional_record.layout.withPresence(true);
@@ -11433,7 +11441,7 @@ pub const Signature = struct {
     }
 
     pub fn sliceElement(sig: *Signature, index: usize, p: *const Program, elem: Element) !void {
-        if (elem != .row and elem != .enum_row and elem != .record_row and elem != .packed_record and elem != .vector and elem != .named_address) return sig.setElement(index, elem);
+        if (elem != .row and elem != .enum_row and elem != .record_row and elem != .packed_record and elem != .vector and elem != .named_address and elem != .optional_tagged) return sig.setElement(index, elem);
         const shape: NestedArray = .{ .len = 0, .elem = elem };
         sig.nested_arrays.set(index);
         sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
@@ -11861,6 +11869,7 @@ fn namedTableElement(p: *const Program, body: []const Inst.Index, ptr: pointer.T
 fn tableElement(p: *const Program, ptr: pointer.Type) !?Element {
     if (!ptr.passing.isSlice() or ptr.passing.allowZero()) return null;
     if (ptr.elem.toIndex()) |i| if (p.tag(i) == .optional_type) {
+        if (try p.optionalName(ptr.elem) != null) return null;
         const elem = try p.optionalElement(ptr.elem) orelse return null;
         return if (elem == .address) elem else null;
     };

@@ -87,6 +87,18 @@ test "catch on a bare error call runs the call and handler once" {
     , "start", 42);
 }
 
+test "a captured error occupies its two-byte slot in an erased tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fail(x: u8) error{Bad,Other}!void { if (x == 0) return error.Bad; return error.Other; }
+        \\fn consume(p: *const anyopaque) u8 { return @as([*]const u8, @ptrCast(p))[2]; }
+        \\fn log(args: anytype) u8 { return consume(&args); }
+        \\fn run(x: u8) u8 { fail(3) catch |err| return log(.{ err, x }); return 2; }
+        \\export fn start() u8 { return run(42); }
+    , "start", 42);
+}
+
 test "conditional calls join inferred and open void errors before catch" {
     var s = Session.init(gpa);
     defer s.deinit();

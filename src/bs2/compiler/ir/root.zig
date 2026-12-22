@@ -813,6 +813,7 @@ pub const Value = struct {
         copy_bytes: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Fresh byte array on each execution, owned by this evaluation.
         comptime_snapshot: struct { src: Ref, len: Ref, seal: ?struct { ty: u32, alignment: u32 } = null },
+        comptime_concat: struct { prefix: Ref, bytes: Ref, suffix: Ref, size: u32, alignment: u32 },
         /// A projection and its inverse share a declaration identity, even at offset zero.
         comptime_field: struct { ptr: Ref, identity: *const anyopaque, recover: bool },
         /// Copy one unaligned vector into a private allocation and return its address.
@@ -1381,6 +1382,10 @@ pub const Function = struct {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.src) != .qword or
                         try f.widthOf(chain, index, i, r.len) != .qword) return error.WidthMismatch;
                 },
+                .comptime_concat => |r| {
+                    if (v.width != .qword) return error.WidthMismatch;
+                    for ([_]Ref{ r.prefix, r.bytes, r.suffix }) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
+                },
                 .comptime_field => |r| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.ptr) != .qword) return error.WidthMismatch;
                 },
@@ -1844,6 +1849,7 @@ pub const Function = struct {
                         if (r.seal) |s| break :blk try mem.seal(scratch[r.src], len, s.alignment, s.ty);
                         break :blk try mem.immutableCopy(scratch[r.src], len, 1);
                     },
+                    .comptime_concat => |r| try mem.immutableConcat(.{ scratch[r.prefix], scratch[r.suffix] }, .{ scratch[r.bytes], r.size }, r.alignment),
                     .comptime_field => |r| blk: {
                         if (r.recover and f.projectedField(callers, r.ptr) != r.identity) return error.TypeMismatch;
                         break :blk scratch[r.ptr];

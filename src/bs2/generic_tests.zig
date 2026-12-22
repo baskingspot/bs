@@ -28,6 +28,18 @@ test "anytype receives a union slice returned by a generic list" {
     , "start", 1);
 }
 
+test "erasing a tuple address stores the specialized record field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { data: T }; }
+        \\fn consume(p: *const anyopaque) u8 { return @as(*const u8, @ptrCast(p)).*; }
+        \\fn log(args: anytype) u8 { return consume(&args); }
+        \\fn testBox(x: u8) u8 { return log(.{Box(u8){ .data = x }}); }
+        \\export fn start() u8 { return testBox(42); }
+    , "start", 42);
+}
+
 test "a comptime call can inspect a file type without materializing its fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

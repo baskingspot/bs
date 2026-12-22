@@ -107,6 +107,27 @@ test "a comptime array of imported tagged unions stores payloads and bare tags" 
     }, "start", 42);
 }
 
+test "a const slice parameter preserves imported union record payloads when forwarded" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Box = struct { a: []const api.Val };
+        \\fn use(b: Box) u8 { return @intCast(41 + b.a.len); }
+        \\fn forward(a: []const api.Val) u8 { return use(.{ .a = a }); }
+        \\export fn start() u8 {
+        \\    const a: [1]api.Val = .{.n};
+        \\    return forward(&a);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Val = union(enum) { n, other: Payload };
+        \\const Payload = struct { x: u32 };
+        },
+    }, "start", 42);
+}
+
 test "a generic result record contains a const slice of an imported union" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -9382,6 +9403,26 @@ test "a tuple argument preserves a forwarded comptime record type" {
         \\const H = struct {};
         \\fn use(args: anytype) u8 { return if (args[0] == H) 42 else 1; }
         \\fn check(comptime T: type) u8 { return use(.{T}); }
+        \\export fn start() u8 { return check(H); }
+    , "start", 42);
+}
+
+test "optional type arguments retain their type and spelling through an anytype tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const H = struct { n: u8 };
+        \\fn probe(a: anytype, comptime expected: type) bool {
+        \\    if (@TypeOf(a) != type or a != expected) return false;
+        \\    const name = @typeName(a);
+        \\    return name[0] == '?' and name[name.len - 1] == 'H';
+        \\}
+        \\fn use(args: anytype) u8 {
+        \\    if (!probe(args[0], ?H)) return 1;
+        \\    if (!probe(args[1], ?[]const H)) return 2;
+        \\    return 42;
+        \\}
+        \\fn check(comptime T: type) u8 { return use(.{ ?T, ?[]const T }); }
         \\export fn start() u8 { return check(H); }
     , "start", 42);
 }

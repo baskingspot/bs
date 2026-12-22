@@ -5,6 +5,22 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "extern defaults copy a nested named array including its sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Header = extern struct {
+        \\    mode: [2:9]u8 = defaults.file,
+        \\    tail: u8 = 3,
+        \\    const defaults = struct { const file = [_:9]u8{ 10, 20 }; };
+        \\};
+        \\export fn start() u8 {
+        \\    const h: Header = .{};
+        \\    return h.mode[0] + h.mode[1] + h.mode[2] + h.tail;
+        \\}
+    , "start", 42);
+}
+
 test "extern records align long double after an integer with and without explicit alignment" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

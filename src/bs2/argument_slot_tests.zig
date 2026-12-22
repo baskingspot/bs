@@ -51,6 +51,55 @@ test "a captured function signature exposes a slice of parameter types" {
     , "start", 43);
 }
 
+test "a reflected callback parameter retains enum identity across evaluations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Args = struct { pub const E = enum(u32) { _ }; pub const F = enum(u32) { _ }; };
+        \\const A = struct { pub const f = make(Args.E); };
+        \\fn make(comptime T: type) fn(u8, T) u8 {
+        \\    return struct { fn inner(x: u8, _: T) u8 { return x; } }.inner;
+        \\}
+        \\const m = @import("row.zig");
+        \\const Kind = m.Kind;
+        \\fn classify(comptime P: type) Kind {
+        \\    if (P == Args.F) return .bad;
+        \\    if (P == Args.E) return .good;
+        \\    return .other;
+        \\}
+        \\fn table(comptime impl: anytype) m.Entry {
+        \\    const info = @typeInfo(@TypeOf(impl)).@"fn";
+        \\    const Storage = struct {
+        \\        const data: [1]Kind = blk: {
+        \\            var r: [1]Kind = undefined;
+        \\            for (info.param_types[1..], 0..) |param, i| r[i] = classify(param.?);
+        \\            break :blk r;
+        \\        };
+        \\    };
+        \\    const Wrapper = struct {
+        \\        fn run(x: u8) u8 { return impl(x, @fromBackingInt(0)); }
+        \\    };
+        \\    return .{ .data = &Storage.data, .call = Wrapper.run };
+        \\}
+        \\fn row(comptime T: type) m.Row {
+        \\    const f = @field(T, "f");
+        \\    return .{ .name = "f", .item = table(f) };
+        \\}
+        \\const all: []const m.Row = &.{row(A)};
+        \\export fn start() u8 {
+        \\    for (all) |r| { if (r.item.data[0] == .good) return r.item.call(43); }
+        \\    return 17;
+        \\}
+        },
+        .{ .path = "row.zig", .bytes =
+        \\pub const Kind = union(enum) { good, bad, other };
+        \\pub const Entry = struct { data: []const Kind, call: *const fn(u8) u8 };
+        \\pub const Row = struct { name: []const u8, item: Entry };
+        },
+    }, "start", 43);
+}
+
 test "a constructor takes a slice table of named records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

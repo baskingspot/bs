@@ -531,6 +531,14 @@ test "bitCast returns integer array lanes in little endian order" {
     ;
     try tests.checkSource(&s, head ++ " u64" ++ tail, "start", 42);
     try testing.expectError(error.InvalidBitCast, s.begin(head ++ " u65" ++ tail, "start"));
+    const split =
+        \\fn split(x: i64) u8 {
+        \\    const pair: [2]u32 = @bitCast(x);
+        \\    return @intCast(pair[0] + (pair[1] >> 28));
+        \\}
+        \\export fn start() u8 { return split(-0x2000000000000000 + 28); }
+    ;
+    try tests.checkSource(&s, split, "start", 42);
 }
 
 test "bitCast packs array fields across words and preserves a partial top word" {

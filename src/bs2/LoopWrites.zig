@@ -301,17 +301,18 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         .block => {
             if (bindings.returnGuard(inst.toRef()) != null) w.has_return = true;
             const node = p.data(inst).pl_node.src_node.toAbsolute(input.baseline);
-            // A try in the condition exits before either arm, even when
-            // the only action in the taken arm is a continue or break.
-            if (!w.has_return and p.tree.fullIf(node) != null) for (p.blockBody(inst)) |step| {
-                if (p.tag(step) == .@"try" or p.tag(step) == .try_ptr) {
-                    w.has_return = true;
-                    break;
-                }
-            };
             var buf: [2]Ast.Node.Index = undefined;
             var arms = updates;
             arms.ends_break = false;
+            // A condition can leave the loop before either arm runs.
+            if (p.tree.fullIf(node) != null) for (p.blockBody(inst), 0..) |step, i| switch (p.tag(step)) {
+                .@"try", .try_ptr => w.has_return = true,
+                .switch_block => {
+                    arms.parts = .{ p.blockBody(inst)[i..][0..1], &.{} };
+                    if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
+                },
+                else => {},
+            };
             if (p.tree.blockStatements(&buf, node) != null) {
                 arms.enclosing_block = inst;
                 arms.parts = .{ p.blockBody(inst), &.{} };

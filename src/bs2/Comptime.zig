@@ -1100,6 +1100,12 @@ pub fn prefixRecord(ctx: *Comptime, s: *Sema, ptr: ir.Ref, ty: *const Program.Re
     return out;
 }
 
+pub fn prefixRows(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref, ty: *const Program.Record) anyerror![]const RecordOutput {
+    var out: []const RecordOutput = undefined;
+    _ = try ctx.runPrefix(s, s, ptr, .{ .rows = .{ .len = len, .ty = ty, .out = &out } });
+    return out;
+}
+
 pub fn prefixSlice(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref) anyerror![]const u8 {
     var bytes: []const u8 = undefined;
     _ = try ctx.runPrefix(s, s, ptr, .{ .slice = .{ .len = len, .bytes = &bytes } });
@@ -1162,6 +1168,7 @@ const Prefix = union(enum) {
     slice: struct { len: ir.Ref, bytes: *[]const u8 },
     string: struct { len: ir.Ref, out: *Program.Argument.String },
     record: *RecordOutput,
+    rows: struct { len: ir.Ref, ty: *const Program.Record, out: *[]const RecordOutput },
     finish_type,
 };
 
@@ -1248,6 +1255,19 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     if (mode == .record) {
         graph.record_argument = true;
         try mode.record.read(s.arena, parent, &graph, run.bits);
+    }
+    if (mode == .rows) {
+        const rows = mode.rows;
+        const len = run.slots[rows.len];
+        if (len > max_values / @max(1, rows.ty.fields.len)) return error.NoSpaceLeft;
+        if (len != 0 and !graph.mem.immutableBacking(run.bits)) return error.RuntimeArgument;
+        graph.record_argument = true;
+        const outputs = try s.arena.alloc(RecordOutput, len);
+        for (outputs, 0..) |*out, i| {
+            out.* = .{ .ty = rows.ty, .words = .empty };
+            try out.read(s.arena, parent, &graph, run.bits + i * rows.ty.layout.size);
+        }
+        rows.out.* = outputs;
     }
     const bits = if (mode == .slice_len) try graph.mem.load(run.bits + 8, 8) else run.bits;
     // Keep the active quota on failure for the diagnostic.

@@ -34,6 +34,60 @@ test "a type switch recognizes reflected factory enum fields and aliases" {
     }, "start", 42);
 }
 
+test "nested extern field resolves an enum in its enclosing namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkSource(&s,
+        \\const Message = struct {
+        \\    const Header = extern struct { tag: Tag, len: u32 };
+        \\    const Tag = enum(u32) { exit, update };
+        \\};
+        \\fn read(h: Message.Header) u8 { return @intCast(@backingInt(h.tag) + h.len); }
+        \\export fn start() u8 { return read(.{ .tag = .update, .len = 41 }); }
+    , "start", 42);
+}
+
+test "embedding builtin reads generated source before any import" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const src = @embedFile("builtin");
+        \\export fn start() u8 { return if (src.len > 0 and src[src.len] == 0) 42 else 0; }
+        },
+        .{ .path = "builtin", .bytes = "" },
+    }, "start", 42);
+}
+
+test "embedded builtin follows output and module changes with unchanged source" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var modules: paths.Modules = .empty;
+    try modules.put(a, "app", .{ .root = "root.zig", .deps = .empty });
+    try modules.put(a, "lib", .{ .root = "mod:lib:lib.zig", .deps = .empty, .single_threaded = true });
+    try modules.getPtr("app").?.deps.put(a, "lib", "lib");
+    for ([_]bool{ false, true, false }) |library| {
+        _ = if (library) try s.requestLibrary("root.zig") else try s.request("root.zig", null);
+        s.setModules(modules);
+        try testing.expectEqualStrings("mod:lib:lib.zig", (try s.supply(
+            \\export fn read(i: usize) u8 { return @embedFile("builtin")[i] ^ @import("lib").read(i); }
+        )).?);
+        try testing.expectEqual(null, try s.supply(
+            \\pub fn read(i: usize) u8 { return @embedFile("builtin")[i]; }
+        ));
+        try s.generate();
+        const image = try s.finish();
+        defer gpa.free(image);
+        try testing.expect(std.mem.find(u8, image, if (library) "std.lang.OutputMode = .Lib;" else "std.lang.OutputMode = .Obj;") != null);
+        try testing.expect(std.mem.find(u8, image, "pub const single_threaded = true;") != null);
+        try testing.expect(std.mem.find(u8, image, "pub const single_threaded = false;") != null);
+        try testing.expect(std.mem.find(u8, image, "pub var test_functions:") == null);
+    }
+}
+
 test "a slice result names an enum through an imported factory alias" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -772,7 +772,7 @@ const Frame = struct {
                         }
                         f.args_intact = false; // REP MOVSB advances both RDI and RSI.
                     },
-                    .comptime_branch, .comptime_quota, .comptime_move, .comptime_snapshot, .comptime_field => return error.UnsupportedExecution,
+                    .comptime_branch, .comptime_quota, .comptime_move, .comptime_snapshot, .comptime_concat, .comptime_field => return error.UnsupportedExecution,
                     .abs_vector => |r| try f.use(r.ptr, false),
                     inline .binary_dwords, .cast_vector, .float_chunk => |r, tag| {
                         // XMM2 through XMM4 can hold incoming arguments.
@@ -2619,7 +2619,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         },
                     }
                 },
-                .comptime_branch, .comptime_quota, .comptime_move, .comptime_snapshot, .comptime_field => unreachable, // Rejected by Frame.plan.
+                .comptime_branch, .comptime_quota, .comptime_move, .comptime_snapshot, .comptime_concat, .comptime_field => unreachable, // Rejected by Frame.plan.
                 .store_widened_bytes => |r| {
                     try e.load(r.src);
                     try e.loadVector(.byte, .xmm0);

@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 
 const atom_cache = @import("atom_cache");
 const backend = @import("backend");
+const builtin_source = @import("builtin_source");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const error_flow = @import("error_flow");
 const Ast = @import("frontend").Ast;
@@ -43,6 +44,8 @@ link_libc: bool = false,
 pie: bool = false,
 /// Snapshot-owned names of modules whose mode differs from the root's.
 thread_overrides: std.array_hash_map.String(void) = .empty,
+/// Snapshot-owned source, indexed by the importing module's single_threaded flag.
+builtin_text: [2]?[:0]const u8 = @splat(null),
 output_mode: std.lang.OutputMode,
 reads_output_mode: bool = false,
 observations: Observations = .{},
@@ -924,7 +927,16 @@ pub fn platform(files: *Files) backend.Platform {
     return .{ .abi = files.abi, .is_test = files.is_test, .single_threaded = files.single_threaded, .link_libc = files.link_libc, .pie = files.pie, .output_mode = files.output_mode, .reads_output_mode = &files.reads_output_mode };
 }
 
+fn modulePlatform(files: *Files, importer: []const u8) backend.Platform {
+    var target = files.platform();
+    if (import_path.named(importer)) |n| {
+        if (files.thread_overrides.contains(n.module)) target.single_threaded = !target.single_threaded;
+    }
+    return target;
+}
+
 pub fn platformComparison(files: *Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {
+    const target = files.modulePlatform(p.file_path);
     var query = backend.query(&p.zir, i) orelse {
         if (p.tag(i) != .cmp_eq and p.tag(i) != .cmp_neq) return null;
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
@@ -935,7 +947,7 @@ pub fn platformComparison(files: *Files, p: *const Program, i: Inst.Index, alias
             if (!std.mem.eql(u8, fields[0], "lang") and !std.mem.eql(u8, fields[0], "builtin")) continue;
             if (!std.mem.eql(u8, fields[1], "Optimize") and !std.mem.eql(u8, fields[1], "OptimizeMode")) continue;
             const mode = std.lang.Optimize.fromString(fields[2]) orelse return null;
-            const operand = (p.platformOperand(files.platform(), subject, aliases) catch return null) orelse return null;
+            const operand = (p.platformOperand(target, subject, aliases) catch return null) orelse return null;
             if (operand.field != .optimize) return null;
             if (aliases) |list| if (path.start == .decl) list.appendBounded(p.decls.getIndex(path.start.decl).?) catch return null;
             return .{ .namespace = operand.namespace, .kind = .{ .boolean = (operand.field.optimize == mode) != (p.tag(i) == .cmp_neq) } };
@@ -943,10 +955,6 @@ pub fn platformComparison(files: *Files, p: *const Program, i: Inst.Index, alias
         return null;
     };
     query.subject = p.unalias(query.subject, aliases) catch return null;
-    var target = files.platform();
-    if (import_path.named(p.file_path)) |n| {
-        if (files.thread_overrides.contains(n.module)) target.single_threaded = !target.single_threaded;
-    }
     const comparison = query.bind(&p.zir, target) orelse return null;
     if (!p.builtinNamespace(comparison.namespace)) return null;
     return comparison;
@@ -2103,6 +2111,33 @@ pub fn zonInput(files: *Files, file: *const File, literal: []const u8) !struct {
 
 pub fn embed(files: *Files, arena: Allocator, importer: []const u8, literal: []const u8) ![:0]const u8 {
     // A module name denotes its root file, never a same-named sibling.
+    if (std.mem.eql(u8, literal, "builtin")) {
+        files.reads_output_mode = true;
+        const request = files.modulePlatform(importer);
+        const cached = &files.builtin_text[@intFromBool(request.single_threaded)];
+        if (cached.*) |bytes| return bytes;
+        var target = backend.target(request.abi, files.cpu);
+        target.os.version_range.linux.range = files.linux_range;
+        target.os.version_range.linux.glibc = files.glibc;
+        target.dynamic_linker = target.standardDynamicLinkerPath();
+        const text = try builtin_source.generateNewest(arena, .{
+            .output_mode = switch (request.output_mode) {
+                inline else => |mode| @field(builtin_source.OutputMode, @tagName(mode)),
+            },
+            .is_test = request.is_test,
+            .single_threaded = request.single_threaded,
+            .cpu = target.cpu,
+            .linux = target,
+            .glibc = if (request.link_libc and request.abi == .gnu) files.glibc else null,
+            .musl = request.link_libc and request.abi == .musl,
+            .start_code = false,
+            .pie = request.pie,
+            .pic = request.pie,
+        }, request.is_test);
+        defer arena.free(text);
+        cached.* = try arena.dupeSentinel(u8, text, 0);
+        return cached.*.?;
+    }
     if (specialModule(literal)) return error.UnsupportedImport;
     const named = import_path.lookup(&files.modules, importer, literal);
     const path = named orelse try import_path.embed(arena, importer, literal);

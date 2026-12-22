@@ -135,6 +135,28 @@ test "an optional field copies the nested slice in a successful try result" {
     , "start", 42);
 }
 
+test "an imported union result initializes an optional payload field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("rpc.zig");
+        \\fn pick(id: lib.ID) lib.ID { return id; }
+        \\fn send(id: lib.ID) u8 {
+        \\    const r: lib.Rpc = .{ .response = .{ .id = pick(id), .n = 3 } };
+        \\    if (r.response.id) |v| return @intCast(v.int);
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return send(.{ .int = 42 }); }
+        },
+        .{ .path = "rpc.zig", .bytes =
+        \\pub const ID = @import("id.zig").ID;
+        \\pub const Rpc = union(enum) { response: Response, none, pub const Response = struct { id: ?ID, n: u8 }; };
+        },
+        .{ .path = "id.zig", .bytes = "pub const ID = union(enum) { int: i64, string: []const u8 };" },
+    }, "start", 42);
+}
+
 test "a fallible optional slice retains a nonzero sentinel" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -10627,6 +10649,25 @@ test "typeOf preserves the record child of an optional slice success capture" {
         \\        if (@TypeOf(result) == ?[]Row) return 4;
         \\        return result.?[0].number;
         \\    } else |_| return 3;
+        \\}
+    , "start", 42);
+}
+
+test "const slices of optional tagged unions preserve presence and payload stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { n: u32, other: u64 };
+        \\fn read(items: []const ?Item) u8 {
+        \\    if (items[0] != null) return 2;
+        \\    const v = items[1] orelse return 1;
+        \\    return @intCast(v.n);
+        \\}
+        \\export fn start() u8 {
+        \\    var items: [2]?Item = undefined;
+        \\    items[0] = null;
+        \\    items[1] = .{ .n = 42 };
+        \\    return read(&items);
         \\}
     , "start", 42);
 }

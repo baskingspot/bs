@@ -9,6 +9,41 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional enum field unwrap as a method receiver" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) {
+        \\    a, b,
+        \\    fn number(k: Kind) u8 { return 41 + @backingInt(k); }
+        \\};
+        \\const Info = struct { kind: ?Kind = null };
+        \\export fn start() u8 {
+        \\    var info: Info = .{};
+        \\    info.kind = .b;
+        \\    return info.kind.?.number();
+        \\}
+    , "start", 42);
+}
+
+test "a union payload factory accepts an enum with an inferred tag width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Kind = enum { a, b, c, d, e, f, g, h, i, j };
+        \\const Err = @import("diag.zig").Diagnostic(Kind);
+        \\const Result = union(enum) { ok: u8, err: Err };
+        \\fn get(x: u8) !Result { return .{ .ok = x }; }
+        \\export fn start() u8 {
+        \\    const r = get(43) catch return 1;
+        \\    return switch (r) { .ok => |v| v, .err => 2 };
+        \\}
+        },
+        .{ .path = "diag.zig", .bytes = "pub fn Diagnostic(comptime K: type) type { return struct { kind: K, n: u64 }; }" },
+    }, "start", 43);
+}
+
 test "enum reflection recognizes a method projected from a factory" {
     var s = Session.init(gpa);
     defer s.deinit();

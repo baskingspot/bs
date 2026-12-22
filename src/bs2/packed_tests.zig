@@ -32,6 +32,22 @@ test "an imported packed field default follows edits to its private member" {
     }
 }
 
+test "a generic packed result returns both words across a call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\noinline fn build(comptime T: type, x: u32) T {
+        \\    return .{ .a = 5, .b = 9, .c = x };
+        \\}
+        \\export fn start() u8 {
+        \\    const w = build(Wide, 37);
+        \\    return @intCast(w.a + w.c);
+        \\}
+    ;
+    try tests.checkSource(&s, "const Wide = packed struct { a: u32, b: u32, c: u32 };" ++ body, "start", 42);
+    try tests.checkSource(&s, "const Wide = packed struct { a: u32, b: u64, c: u32 };" ++ body, "start", 42);
+}
+
 test "a packed field uses the explicit width of an imported reflected union tag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -242,6 +242,31 @@ test "factory records capture a function prototype and default nullable pointers
     , "start", 42);
 }
 
+test "a named optional callback field accepts a null default and an explicit pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn inc(n: u8) u8 { return n + 1; }
+        \\fn map(e: anyerror) anyerror { return e; }
+        \\fn run(cb: api.Fn, m: ?api.Map) u8 {
+        \\    const empty: api.Box = .{ .cb = cb };
+        \\    if (empty.m != null) return 1;
+        \\    const full: api.Box = .{ .cb = cb, .m = m };
+        \\    if (full.m == null) return 2;
+        \\    return full.cb(41);
+        \\}
+        \\export fn start() u8 { return run(inc, map); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Map = *const fn (anyerror) anyerror;
+        \\pub const Fn = *const fn (u8) u8;
+        \\pub const Box = struct { cb: Fn, m: ?Map = null };
+        },
+    }, "start", 42);
+}
+
 test "an imported callback alias maps anyerror through a generic call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -58,8 +58,8 @@ pub const Source = Files.Source;
 pub const library = import_path.library;
 pub const linkMode = backend.linkMode;
 
-// Bind the pinned release through the program's std so its type and
-// methods have the same identity as in an ordinary imported declaration.
+// Semantic bindings only: preserve the program's std.SemanticVersion identity
+// without evaluating parse. Files.embed renders the observable module text.
 const builtin_source = blk: {
     const v = builtin.zig_version;
     break :blk std.fmt.comptimePrint(

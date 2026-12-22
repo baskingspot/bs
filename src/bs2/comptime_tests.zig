@@ -11,6 +11,44 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested comptime block captures the appended tuple rows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { label: []const u8 };
+        \\inline fn read(comptime rows: anytype) u32 {
+        \\    comptime {
+        \\        if (rows.len == 0) return 0;
+        \\        return rows[0][0][2] + rows[1][1];
+        \\    }
+        \\}
+        \\fn make() u32 {
+        \\    const items: []const Item = &.{ .{ .label = "abc" }, .{ .label = "ab" } };
+        \\    var rows: []const struct { []const u8, u32 } = &.{};
+        \\    for (items, 0..) |item, i| rows = rows ++ .{.{ item.label, @as(u32, @intCast(i)) }};
+        \\    return read(rows);
+        \\}
+        \\const result: u32 = make();
+        \\export fn start() u32 { return result; }
+    , "start", 100);
+}
+
+test "comptime tuple concatenation retains the first slice and the last index" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Result = struct { n: u32 };
+        \\const Item = struct { label: []const u8 };
+        \\inline fn make(items: []const Item) Result {
+        \\    var rows: []const struct { []const u8, u32 } = &.{};
+        \\    for (items, 0..) |item, i| rows = rows ++ .{.{ item.label, @as(u32, @intCast(i)) }};
+        \\    return .{ .n = rows[0][0][2] + rows[1][1] };
+        \\}
+        \\const result: Result = make(&.{ .{ .label = "abc" }, .{ .label = "ab" } });
+        \\export fn start() u32 { return result.n; }
+    , "start", 100);
+}
+
 test "an imported receiver keeps the rows passed to its constructor" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -94,9 +132,15 @@ test "chained comptime methods snapshot the receiver and argument returned by ca
         \\    fn cat(comptime a: Text, comptime b: Text) Text { return .{ .s = a.s ++ b.s }; }
         \\};
         \\fn raw(comptime s: []const u8) Text { return .{ .s = s }; }
-        \\fn message() Text { return raw("a").cat(raw("b")).cat(raw("c")); }
+        \\fn message(comptime T: type) Text {
+        \\    const result: Text = switch (@typeInfo(T)) {
+        \\        .bool => raw("z"),
+        \\        else => raw("a").cat(raw("b")).cat(raw("c")),
+        \\    };
+        \\    return result;
+        \\}
         \\export fn start() u8 {
-        \\    const t = comptime message();
+        \\    const t = comptime message(u8);
         \\    return if (t.s.len == 3 and t.s[1] == 'b' and t.s[2] == 'c') 42 else 0;
         \\}
     , "start", 42);
@@ -122,8 +166,9 @@ test "concatenated comptime rows relocate nested and sibling strings" {
         \\    return n;
         \\}
         \\export fn start() u8 {
-        \\    const a = comptime rows();
-        \\    if (a.len != 3 or a[2].label.s[0] != 'x' or a[2].help[1] != 'v') return 1;
+        \\    const a = comptime rows() ++ [_]Row{.{ .help = "last" }};
+        \\    if (a.len != 4 or a[3].help[1] != 'a') return 2;
+        \\    if (a[2].label.s[0] != 'x' or a[2].help[1] != 'v') return 1;
         \\    if (a[0].label.s[1] != 'i' or a[0].help[2] != 'z') return 0;
         \\    return count(a);
         \\}
@@ -6798,6 +6843,56 @@ test "comptime slices snapshot concatenated bytes across resets and same-length 
     ;
     try tests.checkSource(&s, "const fmt: []const u8 = \"x\\x03\\x00\\x07\\x0b\";" ++ body, "main", 52);
     try tests.checkSource(&s, "const fmt: []const u8 = \"x\\x07\\x00\\x03\\x0b\";" ++ body, "main", 40);
+}
+
+test "a comptime string argument can refer to a helper's returned const array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Text = struct { s: []const u8 };
+        \\fn raw(comptime s: []const u8) Text { return .{ .s = s }; }
+        \\fn fill(comptime n: usize) []const u8 {
+        \\    const a: [n]u8 = @splat('a');
+        \\    return &a;
+        \\}
+        \\fn pad(comptime n: usize) Text {
+        \\    const v = if (n == 0) "" else fill(n);
+        \\    return raw(v);
+        \\}
+        \\export fn start() u8 {
+        \\    const t = comptime pad(4);
+        \\    return if (t.s.len == 4 and t.s[3] == 'a') 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "a comptime concatenation sizes a helper call from a captured string" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fill(comptime n: usize) []const u8 { const a: [n]u8 = @splat(' '); return &a; }
+        \\fn check(comptime label: []const u8) u8 {
+        \\    const text = comptime label ++ fill(6 - label.len);
+        \\    return if (text.len == 6 and text[2] == 'c' and text[3] == ' ') 42 else 1;
+        \\}
+        \\export fn start() u8 { return check("abc"); }
+    , "start", 42);
+}
+
+test "a comptime scalar argument observes stores from earlier iterations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime n: usize) usize { return n; }
+        \\fn sum(comptime names: []const []const u8) usize {
+        \\    var width: usize = 0;
+        \\    inline for (names) |name| width = @max(width, name.len);
+        \\    var n: usize = 0;
+        \\    inline for (names) |name| n += pick(width - name.len + 2);
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return comptime sum(&.{ "abcd", "ab" }) + 36; }
+    , "start", 42);
 }
 
 test "a comptime join selects a separator from the accumulated slice length" {

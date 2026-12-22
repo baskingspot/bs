@@ -237,7 +237,7 @@ pub fn writeCMain(gpa: Allocator, io: Io, cache_dir: []const u8, no_panic: bool)
 }
 
 pub fn generate(gpa: Allocator, opts: Options) Allocator.Error![]u8 {
-    const text = try generateNewest(gpa, opts);
+    const text = try generateNewest(gpa, opts, true);
     return switch (opts.language) {
         .zig_0_16 => zig016(gpa, text),
         .zig_0_17 => text,
@@ -311,7 +311,9 @@ fn appendReplacing(gpa: Allocator, out: *std.ArrayList(u8), line: []const u8, fr
     try out.appendSlice(gpa, rest);
 }
 
-fn generateNewest(gpa: Allocator, opts: Options) Allocator.Error![]u8 {
+/// bs uses the test table even outside tests. Zig 0.17.1 emits it only
+/// for test compilations in the source observable through @embedFile.
+pub fn generateNewest(gpa: Allocator, opts: Options, test_functions: bool) Allocator.Error![]u8 {
     // As upstream: every enabled feature, in the feature list's order.
     var features: std.ArrayList(u8) = .empty;
     defer features.deinit(gpa);
@@ -520,8 +522,7 @@ fn generateNewest(gpa: Allocator, opts: Options) Allocator.Error![]u8 {
         \\pub const strip_debug_info = {s};
         \\pub const code_model: std.lang.CodeModel = .default;
         \\pub const omit_frame_pointer = false;
-        \\pub var test_functions: []const std.lang.TestFn = &.{{}}; // overwritten later
-        \\{s}
+        \\{s}{s}
     , .{
         dynamic_linker,
         @tagName(opts.optimize),
@@ -533,6 +534,7 @@ fn generateNewest(gpa: Allocator, opts: Options) Allocator.Error![]u8 {
         if (opts.pic or opts.glibc != null) "true" else "false",
         if (opts.pie) "true" else "false",
         if (opts.strip) "true" else "false",
+        if (test_functions) "pub var test_functions: []const std.lang.TestFn = &.{}; // overwritten later\n" else "",
         if (exe_libc and opts.start_code) "comptime {\n    _ = @import(\"glibc_start.zig\");\n}\n" else "",
     });
     return out.toOwnedSlice(gpa);
