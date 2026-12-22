@@ -635,6 +635,17 @@ fn byteLoop(w: *Writer, loop: byte_loop.Loop, header: usize) !void {
     try w.print("  store <{1d} x i8> %left{0d}, ptr %swap_b{0d}, align 1\n  %skip{0d} = add i64 0, {1d}\n  br label %b{0d}\n", .{ header, n });
 }
 
+// Inline a tiny guard before LLVM grows it by inlining the slow path.
+// The caller can then take the constant return without spilling across a call.
+fn guardedCall(f: ir.Function) bool {
+    if (f.floats != null or f.blocks.len != 3 or f.values.len > 8) return false;
+    const entry, const fast, const slow = f.blocks[0..3].*;
+    if (entry.exit != .branch or fast.exit != .ret or slow.exit != .ret) return false;
+    if (f.values[fast.exit.ret].kind != .constant or f.values[slow.exit.ret].kind != .call) return false;
+    for (f.values[0..fast.end]) |v| if (v.kind == .call) return false;
+    return true;
+}
+
 fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Function, mode: reduction.Mode, prefixes: *Prefix, w: *Writer) !void {
     const f = func.body;
     if (f.naked) |ops| {
@@ -648,10 +659,17 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
         try w.print("i{d} %v{d}", .{ @backingInt(v.width), i });
     }
     try w.writeByte(')');
-    for (f.values) |v| if (v.kind == .return_address) {
-        try w.writeAll(" noinline");
-        break;
-    };
+    for (f.values) |v| {
+        if (v.kind == .return_address) {
+            try w.writeAll(" noinline");
+            break;
+        }
+    } else if (guardedCall(f)) {
+        // Don't force expansion through chains of guards or recursion.
+        for (func.bindings) |binding| {
+            if (binding == .call and guardedCall(functions[binding.call].body)) break;
+        } else try w.writeAll(" alwaysinline");
+    }
     try w.writeAll(" {\n");
     if (mode != .checked and func.bindings.len == 0) {
         const loop = reduction.recognize(f) catch |err| switch (err) {
@@ -1008,6 +1026,21 @@ test "additional exports must all lower, even when uncalled" {
     try compile(a, one ++ "export fn flip(n:u64) u64 {return @bitReverse(n);}", .proved, &out.writer);
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "call i64 @llvm.bitreverse.i64"));
     try std.testing.expectError(error.UnresolvedCall, compile(a, "extern fn missing(n:usize) usize; export fn f(n:usize) usize {return missing(n);}", .proved, &out.writer));
+}
+
+test "only the innermost small guard forces early inlining" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var out = Writer.Allocating.init(a);
+    try compile(a,
+        \\fn slow(x: usize) usize { return x + 7; }
+        \\fn guarded(x: usize) usize { if (x < 4) return 0; return slow(x); }
+        \\fn outer(x: usize) usize { if (x == 10) return 1; return guarded(x); }
+        \\export fn evaluate(x: usize) usize { return outer(x); }
+    , .checked, &out.writer);
+    try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, ":guarded\"(i64 %v0) alwaysinline"));
+    try std.testing.expectEqual(1, std.mem.count(u8, out.written(), " alwaysinline"));
 }
 
 test "scalar math consumes only its own runtime calls and preserves float widths" {
