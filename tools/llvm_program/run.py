@@ -500,6 +500,18 @@ def verify(opt, llc, globlin, livia, tail, stock):
     build_debug("overflow.zig", "lines", "proved")
     observe("proved", b"\n", -signal.SIGILL, b"")
 
+    # The continue edge proves i+1 but feeds a new, unbounded counter to
+    # the header. The counter must trap on the next increment, not before.
+    for n, status in ((3, 255), (4, -signal.SIGILL)):
+        Path("counter.zig").write_text(
+            "fn tally(n:u32) u32 {var i:u32=0;var hits:u32=0;while(i<n):(i+=1){"
+            "if(i==2){hits=0xffffffff;continue;}if(i>0)hits+=1;}return hits;}\n"
+            f"export fn probe() usize {{return tally({n});}}\n"
+        )
+        for mode in ("checked", "proved"):
+            build_debug("counter.zig", "probe", mode)
+            observe(mode, b"", status, b"")
+
     # Form addresses without dereferencing them. The last byte fits, the
     # next wraps, and a failed guard must not check an unused address.
     for index, status in ((1, 255), (2, -signal.SIGILL), (3, 19)):

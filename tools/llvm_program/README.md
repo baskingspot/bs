@@ -339,6 +339,14 @@ constant Debug fill starting at a stack slot, `proved` also exposes the
 exact byte range with `llvm.memset.inline` if it fits the slot and is at
 most 512 bytes. Larger or unknown fills keep `rep stosb` to bound code size.
 
+The native backend and `proved` query the same `integer_facts` module on
+validated IR. It borrows the function for one block at a time. Both backends
+can omit checks for guarded indices, repeated bounds checks, and arithmetic
+that fits the logical Zig type. LLVM gets `nuw` or `nsw` only for the matching
+unsigned or signed operation. An unchecked input, wrapping operation or
+observable overflow bit still has its original semantics. `checked` keeps
+the checks as an independent comparison.
+
 In ordinary IR, `flags` and `proved` also recognize counters that start at
 zero and advance at most once per iteration of an unsigned `i < n` loop.
 Since the counter never exceeds `i`, adding one cannot overflow. LLVM can

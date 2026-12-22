@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const Row = @import("atom").Atom.Row;
 const byte_loop = @import("byte_loop");
 const cursor_window = @import("cursor_window");
+const IntegerFacts = @import("integer_facts");
 const ir = @import("ir");
 const copies = @import("parallel_copies");
 const sysv = @import("sysv_amd64");
@@ -44,114 +45,6 @@ fn poisonWidth(count: ir.Value) ?ir.Width {
         8 => .qword,
         else => null,
     };
-}
-
-fn inverse(op: std.math.CompareOperator) std.math.CompareOperator {
-    return switch (op) {
-        .eq => .neq,
-        .neq => .eq,
-        .gt => .lte,
-        .gte => .lt,
-        .lt => .gte,
-        .lte => .gt,
-    };
-}
-
-// Validated branch arms have a single predecessor. A merge's parent is
-// the split, but neither edge targets the merge itself.
-fn incomingBranch(f: ir.Function, block: usize) ?ir.Branch {
-    if (block == 0) return null;
-    const exit = f.blocks[f.parent(block) catch unreachable].exit;
-    if (exit != .branch) return null;
-    var b = exit.branch;
-    if (b.no == block) b.op = inverse(b.op) else if (b.yes != block) return null;
-    return b;
-}
-
-fn stepGuard(f: ir.Function, block: usize, index: usize, guard: ?ir.Branch) ?ir.Branch {
-    const direct = guard orelse return null;
-    const b = f.values[index].kind.binary;
-    if ((b.op != .add and b.op != .sub) or f.values[b.rhs].kind != .constant) return direct;
-    const inner = arithmeticGuard(f, direct, b.lhs);
-    if (inner.lhs == b.lhs or inner.rhs == b.lhs) return inner;
-    // A break or early return can separate the step from its guard.
-    const outer = incomingBranch(f, f.parent(block) catch unreachable) orelse return direct;
-    return arithmeticGuard(f, outer, b.lhs);
-}
-
-// In `a and b`, the false arm supplies zero. A nonzero result proves
-// that the split took its true arm. Follow at most two scalar merges:
-// the short circuit and the comparison materialized as a boolean.
-fn arithmeticGuard(f: ir.Function, guard: ir.Branch, ref: ir.Ref) ir.Branch {
-    if (guard.op != .neq or f.values[guard.rhs].kind != .constant or f.values[guard.rhs].kind.constant != 0) return guard;
-    var result = guard.lhs;
-    for (0..2) |_| {
-        const value = f.values[result].kind;
-        if (value != .merge) break;
-        const m = value.merge;
-        const no = f.blocks[m.no].exit.jump;
-        if (no.len != 1) break;
-        const fallback = f.values[no.value].kind;
-        if (fallback != .constant or fallback.constant != 0) break;
-        const split = f.blocks[m.branch].exit.branch;
-        if (split.lhs == ref or split.rhs == ref) return split;
-        result = f.blocks[m.yes].exit.jump.value;
-    }
-    return guard;
-}
-
-// Endpoints in operand bit representation, ordered by the operation's
-// signedness. Strict comparisons can cross zero (-1 to 0 or vice versa).
-fn endpoints(values: []const ir.Value, ref: ir.Ref, signed: bool, guard: ?ir.Branch) [2]u64 {
-    const v = values[ref];
-    const mask = v.width.mask();
-    const full: [2]u64 = if (signed) .{ (mask >> 1) + 1, mask >> 1 } else .{ 0, mask };
-    switch (v.kind) {
-        .constant => |n| return .{ n, n },
-        .widen => |src| return .{ 0, values[src].width.mask() },
-        .widen_signed => |src| if (signed) {
-            const max = values[src].width.mask() >> 1;
-            return .{ mask ^ max, max };
-        },
-        .binary => |b| if (b.op == .bit_and and values[b.rhs].kind == .constant) {
-            const max = values[b.rhs].kind.constant;
-            if (max <= full[1]) return .{ 0, max };
-        },
-        else => {},
-    }
-    const b = guard orelse return full;
-    if (b.signed != signed or (ref != b.lhs and ref != b.rhs)) return full;
-    const other = values[if (ref == b.lhs) b.rhs else b.lhs].kind;
-    const op = if (ref == b.lhs) b.op else b.op.reverse();
-    // Even against a runtime limit, a strict inequality excludes one extreme.
-    const lo = if (other == .constant) other.constant else full[0];
-    const hi = if (other == .constant) other.constant else full[1];
-    return switch (op) {
-        .lt => .{ full[0], (hi -% 1) & mask },
-        .lte => .{ full[0], hi },
-        .gt => .{ (lo +% 1) & mask, full[1] },
-        .gte => .{ lo, full[1] },
-        .eq => .{ lo, hi },
-        .neq => full,
-    };
-}
-
-fn arithmeticFits(values: []const ir.Value, index: usize, guard: ?ir.Branch) bool {
-    const v = values[index];
-    const b = v.kind.binary;
-    const signed = switch (b.op) {
-        .add, .sub, .mul => false,
-        .add_signed, .sub_signed, .mul_signed => true,
-        else => return false,
-    };
-    const left = endpoints(values, b.lhs, signed, guard);
-    const right = endpoints(values, b.rhs, signed, guard);
-    // Each operation is linear in either input with the other fixed.
-    // Include opposite signs and check the logical bit width.
-    for (left) |x| for (right) |y| {
-        _ = b.op.evalBits(v.width, b.bits, x, y) catch return false;
-    };
-    return true;
 }
 
 fn argument(cursor: *sysv.Arguments, abi: *const ir.FloatAbi, index: usize) sysv.Location {
@@ -233,39 +126,6 @@ fn loopLimit(input: ir.Function, header: usize) ?ir.Ref {
     const entry = input.blocks[header - 1].end;
     if (check.inclusive or check.index != b.lhs or check.len == b.rhs or check.len >= entry or b.rhs >= entry) return null;
     return check.len;
-}
-
-// A widened byte or a masked cursor can cover a whole fixed table.
-fn fitsTable(values: []const ir.Value, i: usize) bool {
-    const check = values[i].kind.bounds;
-    const len = values[check.len].kind;
-    if (len != .constant) return false;
-    const max = endpoints(values, check.index, false, null)[1];
-    return max < len.constant or (check.inclusive and max == len.constant);
-}
-
-fn proven(input: ir.Function, block: usize, start: usize, i: usize) bool {
-    if (fitsTable(input.values, i)) return true;
-    const check = input.values[i].kind.bounds;
-    // A direct branch arm has one predecessor in validated IR. Never
-    // infer a fact from the preceding arm of a join or a loop backedge.
-    if (block != 0 and input.blocks[block - 1].exit == .branch) {
-        const b = input.blocks[block - 1].exit.branch;
-        if (!b.signed and b.yes == block and b.lhs == check.index and b.rhs == check.len and
-            (b.op == .lt or (check.inclusive and b.op == .lte))) return true;
-    }
-    // Nearby accesses often repeat the same SSA index, or a smaller
-    // constant. Cap the search even for very large straight-line blocks.
-    for (input.values[@max(start, i -| 24)..i]) |v| {
-        if (v.kind != .bounds) continue;
-        const prev = v.kind.bounds;
-        if (prev.len != check.len or (prev.inclusive and !check.inclusive)) continue;
-        if (prev.index == check.index) return true;
-        const a = input.values[prev.index].kind;
-        const b = input.values[check.index].kind;
-        if (a == .constant and b == .constant and a.constant >= b.constant) return true;
-    }
-    return false;
 }
 
 // Local registers never survive a block boundary. A later use forces a
@@ -509,13 +369,13 @@ const Frame = struct {
         var observes_registers = false;
         var start: usize = 0;
         for (input.blocks, 0..) |block, block_index| {
-            const window = cursor_window.body(input, block_index);
+            const facts = IntegerFacts.forBlock(&input, block_index);
             // A direct arm has only one predecessor. CMP leaves a tested
             // call result in RAX on both edges, including the error path.
             // An existing R10/R11 home still needs its cross-block spill:
             // loads prefer that home, and recording the PC clobbers R10.
             f.rax = null;
-            if (incomingBranch(input, block_index)) |b| {
+            if (facts.guard) |b| {
                 if (f.slots[b.lhs] == 0 and f.values[b.lhs].kind == .call) f.rax = b.lhs;
             }
             f.temps = @splat(.{ .until = start });
@@ -655,13 +515,12 @@ const Frame = struct {
                     },
                     .bounds => |b| {
                         try f.use(b.index, false);
-                        if (cursor_window.contains(window, f.values, i) or fitsTable(f.values, i)) {
+                        if (facts.bounds(i)) {
                             // Either emit nothing or reload the same index for a used result.
                             if (f.rax != b.index) f.rax = null;
                             continue;
                         }
                         try f.reserve(b.len);
-                        // A proven check emits nothing unless its result is used.
                         f.rax = null;
                         continue;
                     },
@@ -906,7 +765,7 @@ const Emitter = struct {
     }
 
     fn branchCondition(b: ir.Branch, invert: bool) x86.Condition {
-        const op = if (invert) inverse(b.op) else b.op;
+        const op = if (invert) IntegerFacts.inverse(b.op) else b.op;
         return switch (op) {
             .eq => .eq,
             .neq => .ne,
@@ -2023,7 +1882,7 @@ const Emitter = struct {
         } else try e.put(if (signed and width == .dword) .cvttsd2si_eax_xmm0 else .cvttsd2si_rax_xmm0);
     }
 
-    fn binary(e: *Emitter, index: usize, guard: ?ir.Branch, window: ?cursor_window.Window) !void {
+    fn binary(e: *Emitter, index: usize, fits: bool) !void {
         const value = e.frame.values[index];
         const width = value.width;
         const b = value.kind.binary;
@@ -2034,7 +1893,6 @@ const Emitter = struct {
         const wide = width == .qword;
         const add = isAdd(op);
         const operand = e.frame.values[rhs].kind;
-        const fits = cursor_window.fits(window, e.frame.values, index) or arithmeticFits(e.frame.values, index, guard);
         if (op.unsignedDivision()) {
             try e.load(lhs);
             try e.loadRcx(rhs);
@@ -2333,8 +2191,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         } else if (start < block.end and input.values[start].kind == .loop_param) {
             patches[index] = here;
         } else if (index != 0) try e.bind(patches[index], here);
-        const guard = incomingBranch(input, index);
-        const window = cursor_window.body(input, index);
+        const facts = IntegerFacts.forBlock(&input, index);
+        const guard = facts.guard;
         const flags = guard != null and localComparison(input, index, &e.frame) and byte_loop.repeatsComparison(input, index, start, guard.?);
         if (flags) {
             for (input.values[start..block.end]) |v| if (v.line) |line| try e.rowAt(here, line);
@@ -2710,7 +2568,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     }
                 },
                 .bounds => |b| {
-                    const safe = guarded == i or cursor_window.contains(window, input.values, i) or proven(input, index, start, i);
+                    const safe = guarded == i or facts.bounds(i);
                     if (safe and slot == 0) {
                         if (v.line) |line| try e.rowAt(offset_before, line);
                         continue;
@@ -3046,7 +2904,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         const low = prev.kind.binary;
                         break :blk low.op == .mul_wrap and low.bits == 0 and low.lhs == b.lhs and low.rhs == b.rhs;
                     };
-                    if (reuse) try e.put(.mov_rax_rdx) else try e.binary(i, stepGuard(input, index, i, guard), window);
+                    if (reuse) try e.put(.mov_rax_rdx) else try e.binary(i, facts.arithmetic(i));
                 },
                 // Spilling the low result uses MOV, which preserves OF and CF.
                 .overflow => |sign| try e.put(.{ .setcc_al = if (sign == .signed) .overflow else .below }),
@@ -3665,6 +3523,45 @@ test "arithmetic guards match exhaustive byte replay on either branch edge" {
     }
 }
 
+test "a checked suffix length protects only addition to the same start" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .parameter = 2 } },
+        .{ .width = .qword, .kind = .{ .parameter = 3 } },
+        .{ .width = .qword, .line = 3, .kind = .{ .binary = .{ .op = .sub, .lhs = 0, .rhs = 1 } } },
+        .{ .width = .qword, .line = 5, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 2 } } },
+    };
+    const f: ir.Function = .{
+        .values = &values,
+        .arguments = &.{},
+        .blocks = &.{
+            .{ .end = 5, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 2, .rhs = 4, .yes = 1, .no = 2 } } },
+            .{ .end = 6, .exit = .{ .ret = 5 } },
+            .{ .end = 6, .exit = .{ .ret = 0 } },
+        },
+        .result = .qword,
+    };
+    var scratch: [6]u64 = undefined;
+    const max = std.math.maxInt(u64);
+    for ([_]ir.Op{ .sub, .sub_wrap }) |op| for ([_]ir.Ref{ 1, 3 }) |base| {
+        values[4].kind.binary.op = op;
+        values[4].kind.binary.rhs = base;
+        const code = try emit(arena.allocator(), f);
+        const safe = op == .sub and base == 1;
+        // Only the checked, matching case traps at the subtraction alone.
+        const traps = @as(usize, @intFromBool(op == .sub)) + @intFromBool(!safe);
+        try testing.expectEqual(traps, std.mem.count(u8, code.bytes, "\x0f\x0b"));
+        try testing.expectEqual(max - 1, try f.execute(&.{ max, max - 2, 1, 0 }, &.{}, &scratch, 2));
+        // With wrapping subtraction (3 -% max) == 4. The guarded sum
+        // overflows on this input unless the subtraction traps first.
+        try testing.expectError(error.Overflow, f.execute(&.{ 3, max, 1, 0 }, &.{}, &scratch, 2));
+    };
+}
+
 test "arithmetic guards require both short-circuit fallbacks to exclude underflow" {
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     const testing = std.testing;
@@ -3792,29 +3689,6 @@ test "constant factors and divisors need no home through the unsigned ECX limit"
                 try testing.expectEqual(0, run(std.math.maxInt(u64)));
             } else try testing.expectEqual(7, run(7 * n + 1));
         }
-    }
-}
-
-test "arithmetic guards respect extension, sign and logical product width" {
-    const testing = std.testing;
-    // -128 * 256 fits i16, but -128 * -256 does not. A masked or
-    // zero-extended byte times 128 fits u15, while 129 is too large.
-    for ([_]i16{ 256, -256, 128, 129 }) |factor| {
-        const values = [_]ir.Value{
-            .{ .width = .byte, .kind = .{ .parameter = 0 } },
-            .{ .width = .word, .kind = .{ .parameter = 1 } },
-            .{ .width = .word, .kind = .{ .constant = 255 } },
-            .{ .width = .word, .kind = .{ .constant = @as(u16, @bitCast(factor)) } },
-            .{ .width = .word, .kind = .{ .widen_signed = 0 } },
-            .{ .width = .word, .kind = .{ .widen = 0 } },
-            .{ .width = .word, .kind = .{ .binary = .{ .op = .bit_and, .lhs = 1, .rhs = 2 } } },
-            .{ .width = .word, .kind = .{ .binary = .{ .op = .mul_signed, .lhs = 4, .rhs = 3 } } },
-            .{ .width = .word, .kind = .{ .binary = .{ .op = .mul, .lhs = 5, .rhs = 3, .bits = 15 } } },
-            .{ .width = .word, .kind = .{ .binary = .{ .op = .mul, .lhs = 3, .rhs = 6, .bits = 15 } } },
-        };
-        try testing.expectEqual(factor != -256, arithmeticFits(&values, 7, null));
-        try testing.expectEqual(factor == 128, arithmeticFits(&values, 8, null));
-        try testing.expectEqual(factor == 128, arithmeticFits(&values, 9, null));
     }
 }
 
@@ -4026,16 +3900,16 @@ test "index guards require the right edge, signedness and strictness" {
     const b = &blocks[0].exit.branch;
     b.signed = true;
     try testing.expectError(error.OutOfBounds, input.execute(&.{ std.math.maxInt(u64), 2 }, &.{}, &scratch, 8));
-    try testing.expect(!proven(input, 1, 2, 2));
+    try testing.expect(!IntegerFacts.forBlock(&input, 1).bounds(2));
     b.signed = false;
     b.op = .lte;
     values[2].kind.bounds.inclusive = true;
     try testing.expectError(error.OutOfBounds, input.execute(&.{ 2, 2 }, &.{}, &scratch, 8));
-    try testing.expect(proven(input, 1, 2, 2));
-    try testing.expect(!proven(input, 1, 2, 3));
+    try testing.expect(IntegerFacts.forBlock(&input, 1).bounds(2));
+    try testing.expect(!IntegerFacts.forBlock(&input, 1).bounds(3));
     std.mem.swap(ir.Ref, &b.yes, &b.no);
     try testing.expectError(error.OutOfBounds, input.execute(&.{ 3, 2 }, &.{}, &scratch, 8));
-    try testing.expect(!proven(input, 1, 2, 2));
+    try testing.expect(!IntegerFacts.forBlock(&input, 1).bounds(2));
 }
 
 test "a forwarded load preserves the line of a synthetic bounds trap" {

@@ -8,6 +8,7 @@ const byte_loop = @import("byte_loop");
 const cli = @import("cli");
 const cursor_window = @import("cursor_window");
 const paths = @import("import_path");
+const IntegerFacts = @import("integer_facts");
 const ir = @import("ir");
 const reduction = @import("reduction");
 const Session = @import("session");
@@ -455,135 +456,15 @@ fn trapIf(w: *Writer, i: usize) !void {
     try w.print("  br i1 %bad{0d}, label %trap, label %ok{0d}\nok{0d}:\n", .{i});
 }
 
-fn increment(f: ir.Function, ref: ir.Ref, base: ir.Ref) bool {
-    const kind = f.values[ref].kind;
-    if (kind != .binary) return false;
-    const op = kind.binary;
-    const step = f.values[op.rhs].kind;
-    return op.op == .add and op.lhs == base and op.bits == 0 and op.pointer_check == .none and step == .constant and step.constant == 1;
-}
-
-fn zero(f: ir.Function, ref: ir.Ref) bool {
-    const k = f.values[ref].kind;
-    return k == .constant and k.constant == 0;
-}
-
-// A zero-based prefix has length end - 0.
-fn prefixEnd(f: ir.Function, len: ir.Ref) ir.Ref {
-    const k = f.values[len].kind;
-    if (k == .binary and k.binary.op == .sub and k.binary.bits == 0 and zero(f, k.binary.rhs)) return k.binary.lhs;
-    return len;
-}
-
-// In the first block of a for body, i < n. A preheader bounds check
-// proves n <= capacity, so even the last element starts inside the slot.
-fn stackElement(f: ir.Function, b: usize, op: anytype) bool {
-    if (b < 2 or op.op != .add or op.pointer_check != .offset or op.bits != 0) return false;
-    const base = f.values[op.lhs].kind;
-    if (base != .binary or base.binary.op != .add or !zero(f, base.binary.rhs)) return false;
-    const slot = f.values[base.binary.lhs].kind;
-    const offset = f.values[op.rhs].kind;
-    if (slot != .alloc or offset != .binary or offset.binary.op != .mul) return false;
-    const stride = f.values[offset.binary.rhs].kind;
-    if (stride != .constant or stride.constant == 0) return false;
-    const header = f.blocks[b - 1];
-    if (header.exit != .branch or f.blocks[b - 2].exit != .enter) return false;
-    const br = header.exit.branch;
-    if (br.signed or br.op != .lt or br.yes != b or br.lhs != offset.binary.lhs) return false;
-    const end = prefixEnd(f, br.rhs);
-    const start = if (b == 2) 0 else f.blocks[b - 3].end;
-    for (f.values[start..f.blocks[b - 2].end]) |v| {
-        if (v.kind != .bounds or v.kind.bounds.index != end) continue;
-        const cap = f.values[v.kind.bounds.len].kind;
-        if (cap == .constant and cap.constant <= slot.alloc.size / stride.constant) return true;
-    }
-    return false;
-}
-
-// An outer loop carries count <= total. The inner preheader has already
-// checked total + n, so seed + index + 1 fits whenever index < n. The
-// inner exit restores the invariant; every other outer edge must preserve it.
-fn batchBound(f: ir.Function, count: ir.Ref, seed: ir.Ref, limit: ir.Ref) bool {
-    if (f.values[seed].kind != .loop_param) return false;
-    const outer = f.values[seed].kind.loop_param;
-    const inner = f.values[count].kind.loop_param;
-    if (outer.guard >= inner.entry or outer.back != inner.back + 1) return false;
-    const entry = f.blocks[outer.entry];
-    const enter = entry.exit.enter;
-    const slot = seed - entry.end;
-    if (!zero(f, f.arguments[enter.start + slot])) return false;
-    const back = f.blocks[outer.back].exit.repeat;
-    if (back.target != enter.target or f.arguments[back.start + slot] != count) return false;
-    const end = f.blocks[inner.entry].end;
-    if (limit >= end) return false;
-    for (f.arguments[back.start..][0..back.len], 0..) |sum, i| {
-        if (sum < f.blocks[inner.entry - 1].end or sum >= end) continue;
-        const v = f.values[sum];
-        if (v.width != f.values[count].width or v.kind != .binary) continue;
-        const op = v.kind.binary;
-        const total = entry.end + @as(ir.Ref, @intCast(i));
-        if (op.op != .add or op.bits != 0 or op.pointer_check != .none or op.lhs != total) continue;
-        if (limit != op.rhs and prefixEnd(f, limit) != op.rhs) continue;
-        for (f.blocks[outer.guard + 1 .. outer.back]) |block| {
-            if (block.exit != .repeat or block.exit.repeat.target != enter.target) continue;
-            const start = block.exit.repeat.start;
-            if (f.arguments[start + slot] != seed or f.arguments[start + i] != total) return false;
-        }
-        return true;
-    }
-    return false;
-}
-
-// At the header 0 <= count <= seed + index. The sole back edge advances index
-// once and selects either count or count+1. Inside the unsigned index < n
-// arm even the larger choice fits. The predicate need not be a byte test.
-fn boundedIncrement(f: ir.Function, site: usize, count: ir.Ref, mode: reduction.Mode) bool {
-    const value = f.values[count];
-    if (value.kind != .loop_param or !increment(f, @intCast(site), count)) return false;
-    const loop = value.kind.loop_param;
-    const entry = f.blocks[loop.entry];
-    const header = f.blocks[loop.guard];
-    const latch = f.blocks[loop.back];
-    if (loop.guard != loop.entry + 1 or site < header.end or site >= latch.end) return false;
-    const guard = header.exit.branch;
-    const index = guard.lhs;
-    const enter = entry.exit.enter;
-    if (guard.signed or guard.op != .lt or guard.yes != loop.guard + 1 or index < entry.end or index - entry.end >= enter.len) return false;
-    if (f.values[index].width != value.width) return false;
-    const seed = f.arguments[enter.start + (count - entry.end)];
-    if (!zero(f, seed) and !(mode == .proved and batchBound(f, count, seed, guard.rhs))) return false;
-    const back = latch.exit.repeat;
-    if (back.target != loop.guard or back.exits) return false;
-    for (f.blocks[loop.guard + 1 .. loop.back]) |block| {
-        if (block.exit == .repeat and block.exit.repeat.target == loop.guard) return false;
-    }
-    const args = f.arguments[back.start..][0..back.len];
-    if (!increment(f, args[index - entry.end], index)) return false;
-    const next = args[count - entry.end];
-    if (next == site) return true;
-    if (f.values[next].kind != .merge) return false;
-    const m = f.values[next].kind.merge;
-    const yes = f.blocks[m.yes].exit.jump;
-    const no = f.blocks[m.no].exit.jump;
-    if (yes.len != 1 or no.len != 1) return false;
-    return (yes.value == count and no.value == site) or (no.value == count and yes.value == site);
-}
-
-fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: reduction.Mode) !void {
-    if (op.bits != 0 or op.pointer_check == .distance) return integers.emit(f, i, w);
-    if (op.pointer_check == .offset and (bits != 64 or (op.op != .add and op.op != .sub))) return error.UnsupportedPointerArithmetic;
-    if (mode == .proved and op.op == .mul) {
+fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: reduction.Mode, fits: bool) !void {
+    if (op.pointer_check == .distance) return integers.emit(f, i, w);
+    if (op.pointer_check == .offset and (bits != 64 or op.bits != 0 or (op.op != .add and op.op != .sub))) return error.UnsupportedPointerArithmetic;
+    if (mode == .proved and op.op == .mul and op.bits == 0) {
         const stride = f.values[op.rhs].kind;
         if (stride == .constant and stride.constant == 1)
             return w.print("  %v{d} = add i{d} %v{d}, 0\n", .{ i, bits, op.lhs });
     }
-    // Expose the comparison and the non-wrapping induction step separately.
-    if (mode == .proved and op.op == .sub and bits == 64) {
-        try w.print("  %bad{d} = icmp ult i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
-        try trapIf(w, i);
-        return w.print("  %v{d} = sub nuw i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
-    }
-    if (mode == .proved and op.op == .add and bits == 64) {
+    if (mode == .proved and op.op == .add and bits == 64 and op.bits == 0) {
         const base = f.values[op.lhs].kind;
         const offset = f.values[op.rhs].kind;
         // A byte strictly inside a live stack slot cannot wrap its address.
@@ -592,6 +473,25 @@ fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: red
             try w.print("  %field{0d} = getelementptr inbounds i8, ptr %p{1d}, i64 %v{2d}\n  %v{0d} = ptrtoint ptr %field{0d} to i64\n", .{ i, op.lhs, op.rhs });
             return;
         }
+    }
+    if (fits) {
+        const instruction: []const u8 = switch (op.op) {
+            .add => "add nuw",
+            .sub => "sub nuw",
+            .mul => "mul nuw",
+            .add_signed => "add nsw",
+            .sub_signed => "sub nsw",
+            .mul_signed => "mul nsw",
+            else => unreachable,
+        };
+        return w.print("  %v{d} = {s} i{d} %v{d}, %v{d}\n", .{ i, instruction, bits, op.lhs, op.rhs });
+    }
+    if (op.bits != 0) return integers.emit(f, i, w);
+    // Expose the comparison and the non-wrapping induction step separately.
+    if (mode == .proved and op.op == .sub and bits == 64) {
+        try w.print("  %bad{d} = icmp ult i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
+        try trapIf(w, i);
+        return w.print("  %v{d} = sub nuw i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
     }
     const instruction: []const u8 = switch (op.op) {
         .add_wrap => "add",
@@ -753,18 +653,6 @@ fn indexBase(f: ir.Function, start: usize, end: usize, index: ir.Ref, len: ir.Re
     return add.lhs;
 }
 
-// On the true edge of i < end - start, checked subtraction guarantees
-// start + i < end, including when end is the largest usize.
-fn suffixIndex(f: ir.Function, b: usize, op: anytype) bool {
-    if (b == 0 or op.op != .add or op.bits != 0 or op.pointer_check != .none) return false;
-    const exit = f.blocks[b - 1].exit;
-    if (exit != .branch) return false;
-    const br = exit.branch;
-    if (br.signed or br.op != .lt or br.yes != b or br.lhs != op.rhs) return false;
-    const len = f.values[br.rhs].kind;
-    return len == .binary and len.binary.op == .sub and len.binary.bits == 0 and len.binary.pointer_check == .none and len.binary.rhs == op.lhs;
-}
-
 // As in x86.byteLoop, both last bytes must fit, and shifting the modular
 // difference by n-1 maps every overlap to [0, 2n-2]. Otherwise retain the
 // original loop, including any stores before an address overflow.
@@ -813,7 +701,7 @@ fn copyLoop(f: ir.Function, b: usize, incoming: []const u8) ?struct { src: ir.Re
     const i = entry.end;
     const start = f.blocks[b].end;
     const br = f.blocks[b].exit.branch;
-    if (start != i + 1 or br.lhs != i or br.rhs >= i or !zero(f, f.arguments[entry.exit.enter.start])) return null;
+    if (start != i + 1 or br.lhs != i or br.rhs >= i or !IntegerFacts.zero(f, f.arguments[entry.exit.enter.start])) return null;
     const pair = guardedByte(f, b) orelse return null;
     const second = pair.second orelse return null;
     if (pair.base >= i or second >= i or incoming[br.yes] != 1) return null;
@@ -945,7 +833,8 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
             start = f.blocks[br.yes].end;
             continue;
         };
-        const window = if (mode == .proved) cursor_window.body(f, b) else null;
+        const facts = if (mode == .proved) IntegerFacts.forBlock(&f, b) else null;
+        const window = if (facts) |proof| proof.window else null;
         var checked_until: usize = 0;
         var scaled_product: ?usize = null;
         // Block zero has no predecessors. Keep it with the prologue so
@@ -1098,11 +987,11 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         try w.print("  %v{0d} = extractvalue {{i{1d}, i1}} %pair{0d}, 0\n", .{ i, bits });
                         continue;
                     }
-                    if (guarded_address == i or paired_address == i or cursor_window.fits(window, f.values, i) or (mode == .proved and bits == 64 and incoming[b] == 1 and (stackElement(f, b, op) or suffixIndex(f, b, op)))) {
-                        try w.print("  %v{d} = add nuw i64 %v{d}, %v{d}\n", .{ i, op.lhs, op.rhs });
-                    } else if ((mode == .flags or mode == .proved) and boundedIncrement(f, i, op.lhs, mode)) {
-                        try w.print("  %v{d} = add nuw i{d} %v{d}, 1\n", .{ i, bits, op.lhs });
-                    } else try binary(w, i, bits, op, f, mode);
+                    const fits = if (facts) |proof|
+                        guarded_address == i or paired_address == i or proof.arithmetic(i)
+                    else
+                        mode == .flags and IntegerFacts.boundedIncrement(f, i, .zero_only);
+                    try binary(w, i, bits, op, f, mode, fits);
                 },
                 .widen, .widen_signed => |ref| try w.print("  %v{d} = {s} i{d} %v{d} to i{d}\n", .{ i, if (v.kind == .widen) "zext" else "sext", @backingInt(f.values[ref].width), ref, bits }),
                 .narrow => |n| {
@@ -1140,7 +1029,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                             guarded_address = i + 3;
                         }
                     }
-                    if (guarded_address != i + 3 and !cursor_window.contains(window, f.values, i)) {
+                    if (guarded_address != i + 3 and !(facts != null and facts.?.bounds(i))) {
                         try w.print("  %bad{d} = icmp {s} i{d} %v{d}, %v{d}\n", .{ i, if (check.inclusive) "ugt" else "uge", bits, check.index, check.len });
                         try trapIf(w, i);
                     }
@@ -1466,15 +1355,16 @@ test "share a checked byte offset only for adjacent unit-stride addresses" {
     defer storage.deinit();
     const a = storage.allocator();
     inline for (.{
-        .{ .proved, "u8", 1, 2 },
+        .{ .proved, "u8", 1, 0 },
         .{ .checked, "u8", 0, 5 },
-        .{ .proved, "u16", 0, 4 },
+        .{ .proved, "u16", 0, 2 },
     }) |case| {
         var out = Writer.Allocating.init(a);
         try compile(a, "export fn transfer(p:[*]" ++ case[1] ++ ",q:[*]" ++ case[1] ++ ",n:usize) void {" ++
             "for(p[0..n],q[0..n]) |*x,*y| {y.* = x.*;}}", case[0], &out.writer);
         try std.testing.expectEqual(case[2], std.mem.count(u8, out.written(), "call i64 @llvm.umax.i64"));
-        // Both slice starts still need their own checks outside the loop.
+        // Adding zero to either base always fits. Non-unit strides still
+        // require independent checks for both dynamic addresses.
         try std.testing.expectEqual(case[3], std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
     }
 }
@@ -1566,7 +1456,8 @@ test "only checked suffix lengths bound the matching parallel index" {
         \\}
     , .proved, &out.writer);
     try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "br i1 %address_fits"));
-    try std.testing.expectEqual(2, std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
+    // Only p + start can overflow. Neither p + 0 nor start + i can.
+    try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
 }
 
 test "reuse a scan guard only for the same slice and cursor" {
@@ -1744,10 +1635,34 @@ test "prove conditional increments independent of the predicate but check every 
         .{ prefix ++ loop ++ tail, 2 },
         .{ prefix ++ "u8 {var i:u32=0;var hits:u8=0;while(i<n):(i+=1){" ++ tail, 1 },
         .{ prefix ++ loop ++ "if(i>threshold) hits+=1 else hits+=2;}return hits;}", 1 },
-        .{ prefix ++ loop ++ "if(i==2){hits=0xffffffff;continue;}" ++ tail, 0 },
+        // The edge with i == 2 proves i+1. It also invalidates the bound on hits.
+        .{ prefix ++ loop ++ "if(i==2){hits=0xffffffff;continue;}" ++ tail, 1 },
     }) |case| {
         var out = Writer.Allocating.init(a);
         try compile(a, case[0], .proved, &out.writer);
         try std.testing.expectEqual(case[1], std.mem.count(u8, out.written(), "add nuw i"));
+    }
+}
+
+test "shared range facts annotate fitting operations and preserve observable overflow" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const source =
+        \\export fn product(x:i8,y:i8) i16 {return @as(i16,x)*y;}
+        \\export fn narrow(x:i8,y:i8) i8 {return x*y;}
+        \\export fn guarded(x:u32,y:u32) u32 {if(x<y)return x+1;return y;}
+        \\export fn maybe(x:u32,y:u32) u32 {if(x<=y)return x+1;return y;}
+        \\export fn wrapped(x:u32) u32 {return x+%1;}
+        \\export fn flag(x:u32) u8 {return @addWithOverflow(x,1)[1];}
+    ;
+    inline for (.{ .checked, .proved }) |mode| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, source, mode, &out.writer);
+        const proofs: usize = @intFromBool(mode == .proved);
+        try std.testing.expectEqual(proofs, std.mem.count(u8, out.written(), "mul nsw i16"));
+        try std.testing.expectEqual(proofs, std.mem.count(u8, out.written(), "add nuw i32"));
+        try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "call {i8, i1} @llvm.smul.with.overflow.i8"));
+        try std.testing.expectEqual(3 - proofs, std.mem.count(u8, out.written(), "call {i32, i1} @llvm.uadd.with.overflow.i32"));
     }
 }

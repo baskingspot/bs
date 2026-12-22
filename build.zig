@@ -243,6 +243,10 @@ pub fn build(b: *std.Build) void {
         module.addImport("ir", ir);
         bs2.addImport(name, module);
     }
+    const integer_facts = domains.add("compiler/integer_facts");
+    integer_facts.addImport("ir", ir);
+    integer_facts.addImport("cursor_window", bs2.import_table.get("cursor_window").?);
+    bs2.addImport("integer_facts", integer_facts);
     const call_layout = domains.add("compiler/call_layout");
     call_layout.addImport("ir", ir);
     call_layout.addImport("pointer_type", bs2.import_table.get("pointer_type").?);
@@ -289,6 +293,7 @@ pub fn build(b: *std.Build) void {
     syntax.addImport("names", names);
     syntax.addImport("iteration", bs2.import_table.get("iteration").?);
     syntax.addImport("ir", ir);
+    syntax.addImport("cursor_window", bs2.import_table.get("cursor_window").?);
     unit_step.dependOn(bs2_step);
     const coverage = domains.add("tooling/coverage");
     coverage.addImport("session", bs2);
@@ -1073,6 +1078,7 @@ pub fn build(b: *std.Build) void {
     });
     llvm_program.addImport("byte_loop", bs2.import_table.get("byte_loop").?);
     llvm_program.addImport("cursor_window", bs2.import_table.get("cursor_window").?);
+    llvm_program.addImport("integer_facts", integer_facts);
     llvm_program.addImport("import_path", import_path);
     llvm_program.addImport("cli", cli);
     llvm_program.addAnonymousImport("reduction", .{
