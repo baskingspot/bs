@@ -303,6 +303,7 @@ const Snapshot = struct {
         guarded_root: bool = false,
         guarded_callback: ?*const Program.Argument.Callback = null,
         literals: LibraryClosure.Literals = .empty,
+        root_strings: std.ArrayList(usize) = .empty,
         borrowed_literals: usize = 0,
         roots: std.ArrayList(usize) = .empty,
         ready_root: ?usize = null,
@@ -1031,9 +1032,14 @@ const Snapshot = struct {
             }
             var cells: std.ArrayList(Data) = .empty;
             cells.ensureTotalCapacity(scratch, s.data.count()) catch return null;
-            for (s.data.values()) |cell| {
-                // The prefix supplies its own unnamed arrays and strings on
-                // both paths. Keep named storage and descriptor tables exact.
+            // Named root strings have their own addresses, outside the literal
+            // pool. The application relinks them; a root read guards the suffix.
+            var strings = q.root_strings.items;
+            for (s.data.values(), 0..) |cell, i| {
+                if (strings.len != 0 and strings[0] == i) {
+                    strings = strings[1..];
+                    if (!q.guarded_root) continue;
+                }
                 if (cell.public == null and cell.pointers.len == 0 and LibraryClosure.privateLiteral(cell.name)) continue;
                 cells.appendAssumeCapacity(cell);
             }
@@ -1768,8 +1774,13 @@ const Snapshot = struct {
                             slot.value_ptr.* = .rodata(symbol, storage[0 .. storage.len + 1], 1);
                             // Equal literals share an address. Index only snapshot-owned
                             // bytes, never the previous revision's replay input.
-                            if (str == .literal and binding.dependency.target == null)
+                            if (str == .literal and binding.dependency.target == null) {
                                 try queue.literals.put(queue.scratch, storage, .{ .symbol = symbol });
+                            } else if (s.prefix != null and queue.applications_first and str == .literal and
+                                binding.decl.file == s.files.by_path.values()[0] and binding.decl.enclosing == null and !binding.decl.decl.is_pub)
+                            {
+                                try queue.root_strings.append(queue.scratch, slot.index);
+                            }
                         }
                         if (str == .literal) bindings[index].kind.string.literal = slot.value_ptr.bytes[literal_offset..][0..str.literal.len];
                     },

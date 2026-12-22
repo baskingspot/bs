@@ -551,6 +551,40 @@ test "library closure leaves private array storage to the current caller" {
     }
 }
 
+test "library closure leaves named string storage to the current caller" {
+    const lib =
+        \\pub fn read(a: []const u8, b: []const u8, comptime c: []const u8) u8 {
+        \\    return a[1] + @as(u8, @intFromBool(a.ptr == b.ptr)) + (c[1] - 'a') + leaf();
+        \\}
+        \\fn leaf() u8 { return @import("leaf.zig").n; }
+    ;
+    const start = "export fn start() u8 { return @import(\"std\").read(";
+    const zon = "const extra = \".zon\"; " ++ start;
+    const txt = "const extra = \".txt\"; " ++ start;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8 }{
+        .{ start ++ "\".zig\", \".zig\", \".a\"); }", 'z' + 8 },
+        .{ zon ++ "extra, extra, \".a\"); }", 'z' + 8 },
+        .{ txt ++ "extra, extra, \".a\"); }", 't' + 8 },
+        .{ txt ++ "extra, \".txt\", \".a\"); }", 't' + 7 },
+        .{ zon ++ "extra, extra, extra); }", 'z' + 8 + 25 },
+        .{ txt ++ "extra, extra, extra); }", 't' + 8 + 19 },
+        .{ start ++ "\".zig\", \".zig\", \".a\"); }", 'z' + 8 },
+    }, 0..) |step, i| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 7;" },
+        }, step[1]);
+        try testing.expectEqual(i != 0, s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
 test "library closure distinguishes equal length array pointers passed as comptime slices" {
     const first = "const a: *const [64]u8 = &@splat(";
     const second = "); const b: *const [64]u8 = &@splat(";
