@@ -3124,7 +3124,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 e.keepRax(@intCast(i));
             }
             if (v.line) |line| {
-                if (offset_before == e.bytes.items.len and v.kind == .binary and byte_loop.unitStride(input.values, i))
+                // A cast or shift of the value already in RAX can emit nothing.
+                if (offset_before == e.bytes.items.len and v.kind != .merge and v.kind != .loop_param)
                     try e.rowAt(offset_before, line)
                 else
                     try e.record(offset_before, line);
@@ -3427,6 +3428,39 @@ test "an index stays in RAX after its bounds check but not after another write" 
         const guarded = code.bytes[0 .. std.mem.find(u8, code.bytes, "\xc3").? + 1];
         // mov %rdi,%rax runs once for both comparisons and the product.
         try testing.expectEqual(@as(usize, if (clobber) 2 else 1), std.mem.count(u8, guarded, "\x48\x89\xf8"));
+    }
+}
+
+test "a cast that emits nothing after a bounds check still gives the next trap its line" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // The index is still in RAX, so neither the truncation nor the shift by
+    // zero needs an instruction. The increment has no line of its own.
+    for ([_]ir.Value{
+        .{ .width = .dword, .line = 3, .kind = .{ .narrow = .{ .operand = 0, .bits = 32, .checked = false } } },
+        .{ .width = .qword, .line = 3, .kind = .{ .shift = .{ .op = .left, .operand = 0, .count = 2 } } },
+    }) |cast| {
+        const input: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .byte, .kind = .{ .constant = 0 } },
+                .{ .width = cast.width, .kind = .{ .constant = 1 } },
+                .{ .width = .qword, .line = 2, .kind = .{ .bounds = .{ .index = 0, .len = 1 } } },
+                cast,
+                .{ .width = cast.width, .kind = .{ .binary = .{ .op = .add, .lhs = 5, .rhs = 3 } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{.{ .end = 7, .exit = .{ .ret = 6 } }},
+            .result = cast.width,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        // The increment's trap is the last cold UD2.
+        const last = code.rows[code.rows.len - 1];
+        try testing.expectEqual(3, last.line_delta);
+        try testing.expectEqual(code.bytes.len - 2, last.offset);
     }
 }
 
