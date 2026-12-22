@@ -17096,6 +17096,18 @@ fn factoryProjectionBase(p: *const Program, field: Inst.Field, selectors: [][]co
     return .{ lhs, first };
 }
 
+fn siblingAlias(p: *const Program, outer: *const Program.Factory, name: []const u8, field: []const u8) !?Program.Argument {
+    const owner = try outer.memberStruct(p, name) orelse return null;
+    const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), field) orelse return null;
+    const initializer = try Program.Factory.memberInitializer(p, member) orelse return null;
+    const slot = Program.generic.captureSlot(p.zir, initializer) orelse return null;
+    if (namespace.captures(&p.zir, owner)[slot].unwrap() != .nested) return null;
+    var child: Program.Factory = .init(outer.origin, owner, &.{}, &.{});
+    child.parent = outer;
+    const captured = try child.capture(p, slot);
+    return captured;
+}
+
 fn capturedSibling(p: *const Program, factory: *const Program.Factory, ref: Inst.Ref) !?struct { *const Program.Factory, []const u8 } {
     var slot = Program.generic.captureSlot(p.zir, ref.toIndex() orelse return null) orelse return null;
     var current = factory;
@@ -20041,6 +20053,12 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         }
         const binding = if (last == 0) try s.caller.lookup(target.start.decl) else null;
         if (binding != null and binding.? == .sibling) if (walk.factory(s.file)) |outer| {
+            if (try siblingAlias(p, outer, target.start.decl, target.fields[last])) |arg| {
+                if (arg == .frozen_union) {
+                    try s.visit(walk.reached.items);
+                    return s.thawUnion(arg.frozen_union);
+                }
+            }
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
             if (try params.projectedSignature(outer, p.zir.getDeclaration(binding.?.sibling))) |ty| {
                 if (ty == .record and ty.record.factory != null) {
@@ -26789,13 +26807,7 @@ pub const NamedParams = struct {
                 const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
                 if (try capturedSibling(p, fac, field.lhs)) |sibling| {
                     const outer, const name = sibling;
-                    const owner_inst = try outer.memberStruct(p, name) orelse return error.UnsupportedSignature;
-                    const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner_inst), p.zir.nullTerminatedString(field.field_name_start)) orelse return error.MissingMember;
-                    const initializer = try Program.Factory.memberInitializer(p, member) orelse return error.UnsupportedSignature;
-                    const slot = Program.generic.captureSlot(p.zir, initializer) orelse return error.UnsupportedSignature;
-                    var child: Program.Factory = .init(outer.origin, owner_inst, &.{}, &.{});
-                    child.parent = outer;
-                    const arg = try child.capture(p, slot);
+                    const arg = try siblingAlias(p, outer, name, p.zir.nullTerminatedString(field.field_name_start)) orelse return error.UnsupportedSignature;
                     if (arg != .frozen_union) return error.UnsupportedSignature;
                     var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = null };
                     return params.reifiedUnionField(arg.frozen_union);

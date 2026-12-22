@@ -510,6 +510,25 @@ test "a mutable factory union forwards a reified record containing a byte view" 
     , "start", 42);
 }
 
+test "a sibling alias passes its captured union to a generic function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request, none,
+        \\        pub const Request = struct { n: Params, pub const Params = T; };
+        \\        fn helper(comptime U: type) u8 { return if (@hasField(U, "num")) 42 else 1; }
+        \\        pub fn get() u8 { return helper(Request.Params); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const U = @Union(.auto, enum(u8) { num = 9, other = 2 }, &.{"num", "other"}, &.{u32, void}, &@splat(.{}));
+        \\    return Message(U).get();
+        \\}
+    , "start", 42);
+}
+
 test "a switch forwards a reified sibling payload from a factory union" {
     var s = Session.init(gpa);
     defer s.deinit();
