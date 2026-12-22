@@ -26532,12 +26532,17 @@ pub const NamedParams = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const order = s.next_order;
         const def = s.typeDefinition(params.file, path, &reached) catch |err| {
-            if (err != error.UnsupportedSignature) return err;
+            if (err != error.UnsupportedSignature and err != error.ExpectedNamespace) return err;
             const index = p.decls.getIndex(try p.declName(i.toRef())) orelse return err;
             const decl = p.decls.values()[index];
             if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return err;
             const body = decl.value_body orelse return err;
             const call = (try p.result(body)).toIndex() orelse return err;
+            if (err == error.ExpectedNamespace) {
+                const member = try SetWalk.path(p, body[0 .. body.len - 1], call.toRef(), &fields);
+                const ty = try s.fileNamedEnum(params.file, member, false) orelse return err;
+                return .{ .enum_type = ty };
+            }
             if (p.tag(call) != .call and p.tag(call) != .field_call) return err;
             if (try params.factoryResult(i.toRef())) |record| return .{ .record = record };
             try p.checkDecl(decl);
@@ -79276,8 +79281,15 @@ const SwitchDestination = struct {
         var payload = body[0 .. body.len - 1];
         if (p.tag(d.target) == .switch_block_err_union) payload = initializerPayload(p, payload, d.dest);
         if (p.data(body[body.len - 1]).@"break".operand != .void_value) {
-            if (payload.len != 1 or p.tag(payload[0]) != .block or try p.result(body) != payload[0].toRef()) return error.UnsupportedBody;
-            const label = payload[0];
+            const label = payload[payload.len - 1];
+            if (try p.result(body) != label.toRef()) return error.UnsupportedBody;
+            if (p.tag(label) == .switch_block) {
+                var nested = d;
+                nested.target = label;
+                if (try nested.dispatch(s, label, result, depth + 1)) return error.UnsupportedBody;
+                return;
+            }
+            if (payload.len != 1 or p.tag(label) != .block) return error.UnsupportedBody;
             const node = p.data(label).pl_node.src_node.toAbsolute(s.baseline);
             if (d.slot == .record) if (d.slot.record.local_borrow) |borrow| {
                 if (RecordFieldInit.read(p, label, node, d.dest)) |conditional| {

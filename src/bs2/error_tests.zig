@@ -17010,3 +17010,24 @@ test "a computed return type forwards inferred void errors and success" {
         \\}
     , "start", 42);
 }
+
+test "a fallible optional qualified union preserves null, error and payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Api = struct { const Result = union(enum) { count: u8, none }; };
+        \\fn read(n: u8) error{Bad}!?Api.Result {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .count = n };
+        \\}
+        \\export fn start() u8 {
+        \\    const empty = read(0) catch return 1;
+        \\    if (empty != null) return 2;
+        \\    if (read(1)) |_| return 3 else |_| {}
+        \\    const value = read(42) catch return 4;
+        \\    if (value) |v| return switch (v) { .count => |n| n, .none => 6 };
+        \\    return 5;
+        \\}
+    , "start", 42);
+}

@@ -2127,6 +2127,28 @@ test "typed union switch joins a record literal, capture and call" {
     , "start", 42);
 }
 
+test "a nested switch prong initializes the outer record destination" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8, y: u8 };
+        \\fn f(k: u8, v: bool) u8 {
+        \\    const r: R = switch (k) {
+        \\        9 => .{ .x = k, .y = 2 },
+        \\        else => switch (v) {
+        \\            true => .{ .x = 11, .y = 3 },
+        \\            false => .{ .x = 13, .y = 4 },
+        \\        },
+        \\    };
+        \\    return r.x + r.y;
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(1, true) != 14 or f(2, false) != 17) return 1;
+        \\    return f(9, false) + 31;
+        \\}
+    , "start", 42);
+}
+
 test "record switch initializer joins live arms and returns from terminal arms" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

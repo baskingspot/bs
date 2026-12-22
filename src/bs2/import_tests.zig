@@ -9,6 +9,28 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "a slice result names an enum through an imported factory alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Pool = @import("lib.zig").Make(.{});
+        \\const Id = Pool.Id;
+        \\fn ids(words: []const u32) []const Id { return @ptrCast(words); }
+        \\export fn start() u8 {
+        \\    const words = [_]u32{ 5, 42 };
+        \\    return @intCast(@backingInt(ids(&words)[1]));
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const Config = struct { wide: bool = true };
+        \\pub fn Make(comptime config: Config) type {
+        \\    return struct { pub const Id = enum(u32) { _ }; wide: bool = config.wide, };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "factory column reflects a captured record slice as its element type" {
     var s = Session.init(gpa);
     defer s.deinit();
