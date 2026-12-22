@@ -261,7 +261,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
 fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { array, structure, builtin_call, scalar }) error{UnsupportedBody}!void {
     const tags = zir.instructions.items(.tag);
     for (operands) |i| switch (tags[@backingInt(i)]) {
-        .typeof_builtin, .type_info, .has_field, .has_decl, .str => if (kind != .scalar) return error.UnsupportedBody,
+        .typeof_builtin, .type_info, .has_field, .has_decl, .str, .tag_name => if (kind != .scalar) return error.UnsupportedBody,
         .typeof, .elem_type, .elem_ptr_node, .elem_ptr_load, .int_from_ptr, .ptr_from_int, .ptr_type, .optional_type => {},
         .validate_struct_init_ty, .struct_init_empty, .struct_init_field_type, .struct_init => {},
         .optional_payload_safe => if (kind != .structure) return error.UnsupportedBody,

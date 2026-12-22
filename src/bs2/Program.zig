@@ -6497,7 +6497,7 @@ pub const Argument = union(enum) {
     explicit_error_void: ErrorSet,
     explicit_error_integer: struct { payload: Int, errors: ErrorSet },
     explicit_error_record: struct { symbol: []const u8, elem: *const Element.ErrorRecord },
-    inline_callback_type: *const Signature,
+    inline_callback_type: struct { sig: *const Signature, symbol: ?[]const u8 = null },
     function_proto: Prototype,
     inline_error: struct { status: ir.Ref, names: *error_flow.Capture },
     inline_mask: ir.Ref,
@@ -6698,6 +6698,7 @@ pub const Argument = union(enum) {
                 break :blk std.meta.eql(ty.single_pointer, ptr);
             },
             .factory_type => |e| b == .factory_type and std.mem.eql(u8, e.prefix, b.factory_type.prefix),
+            .inline_callback_type => |cb| b == .inline_callback_type and std.mem.eql(u8, cb.symbol orelse return false, b.inline_callback_type.symbol orelse return false),
             .inferred_error_void => |u| b == .inferred_error_void and u.file == b.inferred_error_void.file and u.func == b.inferred_error_void.func,
             .explicit_error_void => |set| b == .explicit_error_void and set.explicit().eql(b.explicit_error_void.explicit()),
             .explicit_error_integer => |i| b == .explicit_error_integer and i.payload == b.explicit_error_integer.payload and i.errors.explicit().eql(b.explicit_error_integer.errors.explicit()),
@@ -6823,6 +6824,7 @@ pub const Argument = union(enum) {
     pub fn cloneArgs(arena: Allocator, args: []const Argument, owner: ?*const Program, snapshot_factory: bool) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
+            if (arg.* == .inline_callback_type) return error.UnsupportedSignature;
             if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .frozen_union or arg.* == .frozen_prototype or arg.* == .union_slice_type or arg.* == .factory_type or arg.* == .explicit_error_record or arg.* == .inferred_union) return error.UnsupportedSignature;
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) {
                 const r = arg.record_type.record;
@@ -13443,22 +13445,17 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     if (try p.optionalPayload(ref)) |payload| return .{ .scalar = .{ .optional = payload } };
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         var bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-        const payload = generic.Callback.Binding.substitute(outer, bin.rhs);
+        const payload = generic.Callback.Binding.substitute(outer, try p.typeOperand(bin.rhs));
         if (p.comptimeBody(bin.lhs)) |body| if (body.len == 2) {
             bin.lhs = try p.result(body);
         };
         if (@TypeOf(resolver) == @TypeOf(null)) if (bin.lhs.toIndex()) |set| {
             if (p.tag(set) == .field_ptr_load) return error.IncompleteResult;
         };
-        if (p.comptimeBody(bin.rhs) != null) {
+        if (p.comptimeBody(bin.lhs) != null or p.comptimeBody(bin.rhs) != null) {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
             const set = if (p.comptimeBody(bin.lhs) != null) try resolver.localCallbackSet(try p.typeOperand(bin.lhs)) else try p.errorSet(bin.lhs, resolver);
-            return Result.errorScalar(try resolver.localCallbackScalar(try p.typeOperand(bin.rhs)), set);
-        }
-        if (p.comptimeBody(bin.lhs) != null) {
-            if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
-            if (payload != .void_type) return error.UnsupportedSignature;
-            return .{ .error_void = try resolver.localCallbackSet(try p.typeOperand(bin.lhs)) };
+            return resolver.localCallbackResult(payload, set);
         }
         if (payload.toIndex()) |opt| if (p.tag(opt) == .optional_type) {
             const child = generic.Callback.Binding.substitute(outer, p.data(opt).un_node.operand);
@@ -13580,7 +13577,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
         if (ref.toIndex()) |idx| if (p.tag(idx) == .param_comptime) {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
             sig.passing[i] = .value;
-            sig.setElement(i, .{ .scalar = try resolver.localCallbackScalar(ref) });
+            sig.setElement(i, try resolver.localCallbackParameter(ref, &sig.passing[i]));
             _ = try sig.place(&layout, i);
             continue;
         };

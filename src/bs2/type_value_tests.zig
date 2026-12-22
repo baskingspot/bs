@@ -9574,6 +9574,25 @@ test "optional type arguments retain their type and spelling through an anytype 
     , "start", 42);
 }
 
+test "reflected optional enum defaults distinguish absent, null and tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u32) { a = 1, b = 40, _, pub const count = 2; };
+        \\const Obj = struct { missing: ?Kind, empty: ?Kind = null, set: ?Kind = .b };
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(Obj).@"struct";
+        \\    var n: u8 = 0;
+        \\    inline for (info.field_types, info.field_attrs) |T, attrs| {
+        \\        if (attrs.defaultValue(T)) |v| {
+        \\            if (v) |tag| n += @intCast(@intFromEnum(tag)) else n += 2;
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
 test "reflected optional fields look up siblings in the enclosing namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

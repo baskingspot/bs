@@ -6,6 +6,26 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "captured import projects an enum from an inline struct type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const a = @import("a.zig");
+        \\const modules = .{a};
+        \\export fn start() u8 {
+        \\    inline for (modules) |m| {
+        \\        if (comptime @tagName(m.meta.name)[0] == 'h') return 42;
+        \\    }
+        \\    return 0;
+        \\}
+        },
+        .{ .path = "a.zig", .bytes =
+        \\pub const meta = struct { name: enum { other, hello } }{ .name = .hello };
+        },
+    }, "start", 42);
+}
+
 test "inline for retains imports in a target-selected tuple across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

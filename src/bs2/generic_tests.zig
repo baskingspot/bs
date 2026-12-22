@@ -29627,6 +29627,31 @@ test "an inline continue skips both the slice store and the remaining statements
     , "start", 42);
 }
 
+test "factories preserve computed callback prototypes and their type identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { x: u8 };
+        \\const U = union(enum) { v: u8, none };
+        \\fn Func(comptime T: type, comptime S: type) type {
+        \\    const E = error{Bad};
+        \\    return *const fn (v: S, a: A) E!T;
+        \\}
+        \\fn Box(comptime T: type) type {
+        \\    return struct { pub const Value = T; n: u32 };
+        \\}
+        \\export fn start() u8 {
+        \\    const F = Func(U, *A);
+        \\    const G = Func(u8, u16);
+        \\    const B = Box(F);
+        \\    const C = Box(G);
+        \\    if (B == C) return 1;
+        \\    if (B != Box(Func(U, *A))) return 2;
+        \\    return @sizeOf(B.Value) + @sizeOf(C.Value) + 26;
+        \\}
+    , "start", 42);
+}
+
 test "a reflected scalar default crosses a runtime pointer parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

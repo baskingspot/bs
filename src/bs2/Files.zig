@@ -485,7 +485,11 @@ pub const Decl = struct {
                 }
             },
             .inline_enum => |e| try name.writer.print("E{d}:{s}:{d};", .{ e.key.file.path.len, e.key.file.path, @backingInt(e.key.index) }),
-            .inline_tuple, .inline_local, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector => unreachable,
+            .inline_callback_type => |cb| {
+                const symbol = cb.symbol orelse return error.UnsupportedSignature;
+                try name.writer.print("Cb{d}:{s}", .{ symbol.len, symbol });
+            },
+            .inline_tuple, .inline_local, .inline_error, .inline_mask, .inline_optional, .inline_vector => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .unnamed_enum => |n| try name.writer.print("e#{d};", .{n}),
             .captured_enum => |t| if (t.unnamed) |n|
@@ -792,7 +796,7 @@ pub const Decl = struct {
         for (set.members) |member| try writer.print("{d}:{s}", .{ member.len, member });
     }
 
-    fn writeScalar(writer: *Io.Writer, ty: Program.Scalar) !void {
+    pub fn writeScalar(writer: *Io.Writer, ty: Program.Scalar) !void {
         if (ty == .optional and ty.optional == .zero_enum) return error.UnsupportedSignature;
         if (ty == .optional and ty.optional == .never) return writer.writeAll("On");
         if (ty == .optional and ty.optional == .void_value) return writer.writeAll("Ov");

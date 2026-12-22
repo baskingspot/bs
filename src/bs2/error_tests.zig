@@ -792,6 +792,26 @@ test "a callback type factory specializes its error set per call" {
     , "start", 42);
 }
 
+test "local callback prototypes resolve the source and fallible payload per specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = struct { n: u8 };
+        \\const Output = union(enum) { x: u8, y };
+        \\fn Handler(comptime T: type, comptime S: type) type {
+        \\    const E = error{Bad};
+        \\    return *const fn (S) E!T;
+        \\}
+        \\fn read(x: u16) error{Bad}!u8 { return @intCast(x); }
+        \\export fn start() u8 {
+        \\    const A = Handler(Output, *Input);
+        \\    const B = Handler(u8, u16);
+        \\    const f: B = read;
+        \\    return f(34 + @sizeOf(A)) catch 1;
+        \\}
+    , "start", 42);
+}
+
 test "try in the final break of a comptime value block" {
     var s = Session.init(gpa);
     defer s.deinit();

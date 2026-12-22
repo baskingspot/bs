@@ -1828,6 +1828,57 @@ test "a returned union copies a projected record borrowing the caller's slice" {
     , "start", 42);
 }
 
+test "an imported union payload stores the current value of a mutable pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Item = @import("tree.zig").Item;
+        \\const Kind = @import("tree.zig").Kind;
+        \\fn read(k: Kind) u8 { return k.link.object.n; }
+        \\fn make(a: *Item, b: *Item) u8 {
+        \\    var left = a;
+        \\    left = b;
+        \\    return read(.{ .link = .{ .object = left, .token = .{ .text = "ok" } } });
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Item = .{ .n = 1 };
+        \\    var b: Item = .{ .n = 43 };
+        \\    return make(&a, &b);
+        \\}
+    ;
+    const tree =
+        \\const Token = @import("token.zig").Token;
+        \\pub const Item = struct { n: u8, kind: Kind = .other };
+        \\pub const Kind = union(enum) { link: struct { object: *Item, token: Token }, other };
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "tree.zig", .bytes = tree },
+        .{ .path = "token.zig", .bytes = "pub const Token = struct { text: []const u8 };" },
+    }, "start", 43);
+}
+
+test "an imported enum factory alias keeps its layout across fallible return and union capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Kind = enum { a, b, c };
+        \\const Err = @import("lib.zig").Diagnostic(Kind);
+        \\const Result = union(enum) { ok: u8, err: Err };
+        \\fn failure() anyerror!Err { return .{ .kind = .b, .report = .{ .message = "abc" } }; }
+        \\fn get() !Result { return .{ .err = try failure() }; }
+        \\export fn start() u8 {
+        \\    const r = get() catch return 1;
+        \\    return switch (r) { .ok => |v| v, .err => |e| @as(u8, @intCast(e.report.message.len)) + 40 };
+        \\}
+    ;
+    const lib =
+        \\const Report = struct { message: []const u8, id: ?u32 = null };
+        \\pub fn Diagnostic(comptime K: type) type { return struct { kind: K, report: Report }; }
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", 43);
+}
+
 test "a union payload factory and its qualified constructor share record type arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

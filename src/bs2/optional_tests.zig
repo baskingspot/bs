@@ -419,6 +419,22 @@ test "an optional output pointer can fill an optional imported record" {
     }, "start", 43);
 }
 
+test "runtime optional record selection joins a labeled break and null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\noinline fn run(v: ?u8) u8 {
+        \\    const item: ?Item = if (v) |n| blk: {
+        \\        if (n == 0) break :blk null;
+        \\        break :blk .{ .n = n };
+        \\    } else null;
+        \\    return if (item) |i| i.n else 1;
+        \\}
+        \\export fn start() u8 { return run(40) + run(0) + run(null); }
+    , "start", 42);
+}
+
 test "optional slice alias of tagged unions defaults to null in a returned record" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -3517,6 +3517,24 @@ test "loop destructures join optional fallback and guarded break but not a retur
     , "start", 47);
 }
 
+test "a loop joins a slice break with a string literal on exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Part = union(enum) { warn: []const u8, other };
+        \\fn get(parts: []const Part) usize {
+        \\    const msg = for (parts) |part| {
+        \\        if (part == .warn) break part.warn;
+        \\    } else "";
+        \\    return msg.len;
+        \\}
+        \\export fn start() u8 {
+        \\    const parts = [_]Part{ .other, .{ .warn = "abc" } };
+        \\    return @intCast(40 + get(&parts) + 10 * get(parts[0..1]));
+        \\}
+    , "start", 43);
+}
+
 test "a loop initializer breaks with a slice from a fresh mutable iterator" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

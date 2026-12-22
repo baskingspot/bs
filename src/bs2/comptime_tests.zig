@@ -202,6 +202,26 @@ test "a named union snapshots the active callback record without reading inactiv
     try tests.checkSource(&s, root ++ "const item: Item = .{ .content = .{ .custom = .{ .f = other } } };", "start", 7);
 }
 
+test "comptime loop continue and a local method's parameter stay in the wrapper" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        var n: u8 = 0;
+        \\        for (0..4) |i| {
+        \\            if (i == 2) continue;
+        \\            const F = struct { fn inc(x: u8) u8 { return x + 14; } };
+        \\            _ = F;
+        \\            n += 14;
+        \\        }
+        \\        if (n != 42) @compileError("wrong iteration count");
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a named comptime record preserves enum literal fields and imported defaults" {
     var s = Session.init(gpa);
     defer s.deinit();
