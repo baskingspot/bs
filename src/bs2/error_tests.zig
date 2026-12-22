@@ -23056,3 +23056,26 @@ test "a generated struct defaults an optional record slice to null" {
         },
     }, "start", 42);
 }
+
+test "nested call arguments compile on an ordinary 8 MiB stack" {
+    // One source nesting level lowers through many Sema functions. A frame that
+    // holds the temporaries of cases it does not run multiplies by the nesting.
+    const Compile = struct {
+        fn run(result: *anyerror!void) void {
+            result.* = check();
+        }
+
+        fn check() !void {
+            var s = Session.init(gpa);
+            defer s.deinit();
+            comptime var nested: []const u8 = "x";
+            inline for (0..9) |_| nested = "(fall(" ++ nested ++ ") catch 5)";
+            try tests.checkSource(&s, "fn fall(a: u8) error{Bad}!u8 { if (a == 77) return error.Bad; return a; }" ++
+                "fn run(x: u8) u8 { return " ++ nested ++ "; } export fn start() u8 { return run(42) + run(77) - 5; }", "start", 42);
+        }
+    };
+    var result: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{ .stack_size = 8 << 20 }, Compile.run, .{&result});
+    thread.join();
+    try result;
+}
