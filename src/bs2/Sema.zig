@@ -538,7 +538,6 @@ const ScalarPointer = struct {
     }
 
     fn coerce(value: Local, dest: Program.Result.Single) !ScalarPointer {
-        if ((value == .optional_slot) != dest.optional_slot) return error.TypeMismatch;
         var addr = switch (value) {
             .scalar_ptr => value.scalar_ptr,
             .optional_slot => |v| ScalarPointer{ .ptr = v.ptr, .ty = .{ .optional = v.ty }, .writable = v.writable, .alignment = v.alignment, .local_storage = v.local_storage },
@@ -741,7 +740,7 @@ const Variable = struct {
     fn syncReturnStorage(v: Variable, s: *Sema) !void {
         const slot = v.return_storage orelse return;
         const value = v.ref orelse return s.poisonElement(slot, .{ .scalar = v.ty });
-        _ = try s.add(.{ .width = v.ty.storage(), .kind = .{ .store = .{ .ptr = slot, .offset = 0, .value = value } } });
+        try s.storeScalarRef(slot, 0, v.ty, value);
     }
 
     fn assignment(v: Variable, start: ir.Ref) assignment_join.State {
@@ -1853,7 +1852,7 @@ const TupleStorage = struct {
                 return error.TypeMismatch,
             else => try s.localWord(value),
         };
-        _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = t.ptr, .offset = offset, .value = ref } } });
+        try s.storeScalarRef(t.ptr, offset, scalar, ref);
     }
 
     fn read(t: TupleStorage, s: *Sema, index: usize) !Local {
@@ -1937,8 +1936,7 @@ const TupleStorage = struct {
             if (!seq.array_ptr) seq.len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] + 8 } } });
             return .{ .sequence = seq };
         }
-        const scalar = try field.ty.scalar();
-        return .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } }));
+        return s.loadScalarAt(t.ptr, t.offsets[index], try field.ty.scalar(), false);
     }
 
     fn snapshot(t: TupleStorage, s: *Sema) !Local {
@@ -23513,9 +23511,8 @@ fn frozenArrayAddress(s: *Sema, elem: Program.Element, bytes: []const u8) !ir.Re
 fn materializeWord(s: *Sema, value: Comptime.Value) !Emitted {
     const ty = value.result.word;
     if (ty == .error_scalar and ty.indirectLayout() != null) {
-        const payload = ty.error_scalar.payload;
         const word = try s.add(.{ .width = .qword, .kind = .{ .constant = value.bits } });
-        return .{ .ty = ty, .payload_enum = value.payload_enum, .value = try s.coerce(.{ .literal = 0 }, byte), .result_ptr = try s.stackScalar(payload, word, payload.layout().alignment) };
+        return .{ .ty = ty, .payload_enum = value.payload_enum, .value = try s.coerce(.{ .literal = 0 }, byte), .result_ptr = try s.stackScalar(.{ .integer = usize_type }, word, 8) };
     }
     return .{ .ty = ty, .payload_enum = value.payload_enum, .value = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = value.bits } }) };
 }
@@ -29884,7 +29881,7 @@ pub const NamedParams = struct {
             if (try p.optionalSingle()) |ty| return .{ .optional_single = ty };
             if (!p.optional and p.child == .address) return .{ .single = .init((try p.address()).pointee(), .forSingle(p.writable, false)) };
             if (p.optional or p.child != .scalar) return error.UnsupportedSignature;
-            var ptr = Program.Result.Single.slot(.{ .scalar = p.child.scalar }, .forSingle(p.writable, p.is_volatile));
+            var ptr = Program.Result.Single.scalar(p.child.scalar, .forSingle(p.writable, p.is_volatile));
             ptr.alignment = p.alignment;
             ptr.allow_zero = p.allow_zero;
             return .{ .single = ptr };
@@ -38127,13 +38124,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                                 if (child == .type_value) if (child.type_value.wordPair()) |int| break :aggregate_elem .{ .scalar = .{ .integer = int } };
                                 if (child == .type_value and child.type_value == .ref) if (Program.floatWidth(child.type_value.ref)) |width|
                                     break :aggregate_elem .{ .scalar = .{ .float = width } };
-                                if (child == .type_value and child.type_value == .optional) {
-                                    const payload = child.type_value.optional;
-                                    const element = try Program.optionalScalarElement(payload);
-                                    // A byte allocation only reserves @sizeOf(T) per element.
-                                    if ((try payload.optionalLayout()).size != element.layout().size) return error.UnsupportedSignature;
-                                    break :aggregate_elem element;
-                                }
+                                if (child == .type_value and child.type_value == .optional)
+                                    break :aggregate_elem try Program.optionalScalarElement(child.type_value.optional);
                                 if (child == .type_value and child.type_value == .single_pointer)
                                     break :aggregate_elem .{ .address = try child.type_value.single_pointer.addressElement() };
                                 if (child == .type_value and child.type_value == .pointer and child.type_value.pointer.size == .slice)
@@ -44920,6 +44912,11 @@ const OptionalSlot = struct {
         return s.optionalPresent(slot.ptr, slot.ty.scalar().layout().size);
     }
 
+    fn store(slot: OptionalSlot, s: *Sema, rhs: Inst.Ref) !void {
+        if (!slot.writable) return error.TypeMismatch;
+        try s.storeOptional(slot.ptr, 0, try s.optionalValue(slot.ty, rhs, 0));
+    }
+
     fn checkedPayload(slot: OptionalSlot, s: *Sema) !Local {
         try s.checkOptionalPayload(slot.ptr, slot.ty.scalar().layout().size);
         return slot.address();
@@ -45296,7 +45293,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             try s.locals.put(s.arena, store.lhs, .{ .optional_union_storage = .{ .ty = u, .storage = storage, .ptr = ptr, .writable = true } });
             return null;
         }
-        if (local == .union_type and local.union_type.kind == .tagged) {
+        if (local == .union_type and (local.union_type.kind == .tagged or (local.union_type.kind == .@"extern" and store.rhs == .undef))) {
             const u = local.union_type;
             if (store.rhs == .undef) {
                 try s.bindMutableAggregate(store.lhs, .{ .union_slot = try s.unionSlot(u, null) });
@@ -45550,7 +45547,7 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
         return s.storeCursorAddress(cursor, desc.ptr, desc.local_storage);
     }
     if (cursor.elem == .scalar and cursor.elem.scalar == .optional and value == .optional_slot) {
-        const addr = try ScalarPointer.coerce(value, .slot(cursor.elem, cursor.passing));
+        const addr = try ScalarPointer.coerce(value, .init(cursor.elem, cursor.passing));
         return s.storeCursorAddress(cursor, addr.ptr, addr.local_storage);
     }
     if (cursor.elem == .address and value == .address_slot) {
@@ -46181,9 +46178,9 @@ fn stackInteger(s: *Sema, value: Typed, writable: bool) !Pointer {
 fn stackScalar(s: *Sema, scalar: Program.Scalar, initial: ?ir.Ref, alignment: u32) !ir.Ref {
     const ptr = try s.stackSpace(.{ .size = scalar.layout().size, .alignment = alignment });
     if (scalar.zeroBit()) return ptr;
-    s.values.items[ptr].kind.alloc.scalar = true;
+    s.values.items[ptr].kind.alloc.scalar = scalar != .optional;
     if (initial) |value| {
-        _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value } } });
+        try s.storeScalarRef(ptr, 0, scalar, value);
     } else try s.poisonElement(ptr, .{ .scalar = scalar });
     return ptr;
 }
@@ -46489,7 +46486,12 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         .slice_ptr => |ptr| blk: {
             switch (ptr.elem) {
                 .address, .row, .record, .optional_record, .packed_record, .slice, .enumeration => {},
-                .scalar => |ty| if (ty != .integer and (ty != .void_value or ptr.allow_zero)) return error.TypeMismatch,
+                .scalar => |ty| switch (ty) {
+                    .integer => {},
+                    .void_value => if (ptr.allow_zero) return error.TypeMismatch,
+                    .optional => if (ptr.allow_zero or ty.wideOptional()) return error.TypeMismatch,
+                    else => return error.TypeMismatch,
+                },
                 .union_storage => |u| if (use != .borrow or u.tagged == null) return error.TypeMismatch,
                 .incomplete => |id| if (use != .borrow or id == null or ptr.allow_zero) return error.TypeMismatch,
                 else => return error.TypeMismatch,
@@ -46728,7 +46730,11 @@ fn coerceSingle(s: *Sema, ref: Inst.Ref, depth: u32, dest: Program.Result.Single
     if (PointerCast.read(&s.file.program, ref)) |cast|
         return cast.single(s, ref, try cast.operand(s, depth), dest.typeValue());
     if (dest.child.scalar == .integer) return .{ .pointer = try s.singleArgument(ref, depth, dest) };
-    if (dest.child.scalar != .float and dest.child.scalar != .boolean and dest.child.scalar != .void_value) return error.UnsupportedSignature;
+    switch (dest.child.scalar) {
+        .boolean, .float, .void_value => {},
+        .optional => if (dest.child.scalar.wideOptional()) return error.UnsupportedSignature,
+        else => return error.UnsupportedSignature,
+    }
     return .{ .scalar_ptr = try ScalarPointer.coerce(try s.infer(ref, depth + 1, null), dest) };
 }
 
@@ -50162,7 +50168,7 @@ fn storeSplat(s: *Sema, seq: Sequence, fill: ir.Ref) !void {
         if (seq.elem != .scalar)
             try s.comptimeMove(seq.ptr, fill, size)
         else
-            _ = try s.add(.{ .width = seq.elem.scalar.storage(), .kind = .{ .store = .{ .ptr = seq.ptr, .offset = 0, .value = fill } } });
+            try s.storeScalarRef(seq.ptr, 0, seq.elem.scalar, fill);
         var written = size;
         while (written < bytes) {
             const chunk = @min(written, bytes - written);
@@ -55146,7 +55152,7 @@ fn storeScalarBits(s: *Sema, ptr: ir.Ref, offset: u32, elem: Program.Scalar, bit
     if (elem.zeroBit()) return;
     const width = elem.storage();
     const value = try s.add(.{ .width = width, .kind = .{ .constant = bits } });
-    _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
+    try s.storeScalarRef(ptr, offset, elem, value);
 }
 
 fn staticInteger(s: *const Sema, operand: Inst.Ref) ?Literal {
@@ -59572,7 +59578,12 @@ fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: 
         return s.comptimeMove(try s.fieldPtr(ptr, offset), try s.fieldPtr(src.record.ptr, src.field.offset), ty.layout().size);
     }
     const value = try s.aggregateScalar(ty, operand, depth);
+    try s.storeScalarRef(ptr, offset, ty, value);
+}
+
+fn storeScalarRef(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, value: ir.Ref) !void {
     if (ty.zeroBit()) return;
+    if (ty == .optional) return s.storeOptional(ptr, offset, .{ .ty = ty.optional, .ref = value });
     _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
 }
 
@@ -59802,6 +59813,10 @@ fn loadScalarAt(s: *Sema, ptr: ir.Ref, offset: u32, scalar: Program.Scalar, is_v
 }
 
 fn readScalar(s: *Sema, scalar: Program.Scalar, access: ir.Load) !Local {
+    if (scalar == .optional) {
+        if (access.is_volatile) return error.UnsupportedBody;
+        return s.loadOptional(access.ptr, access.offset, scalar.optional);
+    }
     if (scalar == .integer and scalar.integer.isWordPair()) {
         if (access.is_volatile) return error.UnsupportedBody;
         return s.loadWide(try s.fieldPtr(access.ptr, access.offset), scalar.integer);
@@ -65149,11 +65164,14 @@ fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerr
         const src = if (input == .fill) input.fill else try s.elementPtr(input.copy, at);
         if (temp) |tmp| try s.copyToFreshArray(tmp, src, layout.size);
         try s.copyToFreshArray(ptr, temp orelse src, layout.size);
+    } else if (input == .fill) {
+        try s.storeScalarRef(ptr, 0, seq.elem.scalar, input.fill);
     } else {
-        const width = seq.elem.scalar.storage();
+        // A copy moves the storage, including padding, without unpacking it.
+        const width = ir.Width.forBits(@intCast(layout.size * 8)) orelse return error.UnsupportedBody;
         const value = switch (input) {
-            .clear_presence => unreachable,
-            .fill, .volatile_fill => |fill| fill,
+            .clear_presence, .fill => unreachable,
+            .volatile_fill => |fill| fill,
             .copy => |src| try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = try s.elementPtr(src, at), .offset = 0 } } }),
         };
         _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value, .is_volatile = input == .volatile_fill } } });
@@ -66780,7 +66798,7 @@ fn initArrayScalar(s: *Sema, ptr: ir.Ref, offset: u32, elem: Program.Scalar, val
         return;
     }
     const ref = if (elem == .optional) try s.optionalOperand(elem.optional, value) else try s.payloadBits(try .fromScalar(elem), value);
-    if (!elem.zeroBit()) _ = try s.add(.{ .width = elem.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = ref } } });
+    try s.storeScalarRef(ptr, offset, elem, ref);
 }
 
 fn concatOperand(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
@@ -67476,6 +67494,7 @@ fn comptimeMove(s: *Sema, dst: ir.Ref, src: ir.Ref, bytes: u32) !void {
 
 fn snapshotArray(s: *Sema, dst: ir.Ref, src: ir.Ref, elem: Program.Scalar, len: usize) !void {
     if (elem.zeroBit()) return;
+    if (elem == .optional) return s.snapshotStorage(dst, src, try elem.layout().array(len));
     if (s.evaluation.depth != 0) return s.comptimeMove(dst, src, (try elem.layout().array(len)).size);
     // Snapshot all loads before emitting stores, since the ranges can overlap.
     // Bound this expansion, not the unrelated runtime IR preceding it.
@@ -73840,7 +73859,7 @@ const CapturedRecord = struct {
                 },
                 else => try s.localWord(value),
             };
-            if (!scalar.zeroBit()) _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = ref } } });
+            try s.storeScalarRef(ptr, offset, scalar, ref);
         }
     }
 
@@ -74446,10 +74465,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (!slot.writable) return error.TypeMismatch;
             return s.storeField(slot.ptr, 0, slot.record, .{ .optional_tag = slot.tag }, store.rhs, 0);
         },
-        .optional_slot => |slot| {
-            if (!slot.writable) return error.TypeMismatch;
-            return s.storeOptional(slot.ptr, 0, try s.optionalValue(slot.ty, store.rhs, 0));
-        },
+        .optional_slot => |slot| return slot.store(s, store.rhs),
         .single_payload => |slot| {
             var cursor: Cursor = .{ .slot = slot.ptr, .elem = slot.ty.child, .passing = slot.ty.passing, .field_alignment = slot.ty.alignment, .optional = false };
             try s.storePointer(&cursor, store.rhs, 0);
@@ -75126,6 +75142,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         } else if (proj.obj == .incomplete_pointer) try s.fieldLocal(base.toIndex().?, 0) else return error.UnsupportedBody;
         if (dest == .address_slot) return s.storeAddressElement(dest.address_slot, store.rhs);
         if (dest == .enum_slot) return dest.enum_slot.store(s, store.rhs);
+        if (dest == .optional_slot) return dest.optional_slot.store(s, store.rhs);
         if (dest != .scalar_ptr) return error.UnsupportedBody;
         if (!dest.scalar_ptr.writable) return error.TypeMismatch;
         return s.storeElement(store, dest);
@@ -76144,7 +76161,7 @@ fn startScratch(s: *Sema, v: *Variable) !void {
 }
 
 fn writeScratch(s: *Sema, ptr: ir.Ref, ty: Program.Scalar, value: ?ir.Ref) !void {
-    if (value) |ref| _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = ref } } });
+    if (value) |ref| try s.storeScalarRef(ptr, 0, ty, ref);
     const missing = try s.coerce(.{ .literal = @intFromBool(value == null) }, byte);
     _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = ptr, .offset = ty.layout().size, .value = missing } } });
 }
@@ -76519,7 +76536,12 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
 
 fn scalarPayload(s: *Sema, call: Emitted) !Local {
     const ty = call.ty.error_scalar.payload;
-    if (call.result_ptr) |ptr| return s.loadScalar(ptr, ty);
+    if (call.result_ptr) |ptr| {
+        // successWord spills the already packed optional in one private word.
+        if (ty == .optional and !ty.wideOptional())
+            return .typed(ty, try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }));
+        return s.loadScalar(ptr, ty);
+    }
     return .typed(ty, try s.unpackPayload(call.value, ty.storage()));
 }
 
@@ -86391,7 +86413,6 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     } else if (result == .error_single) {
                         const src = call.ty.error_single.payload;
                         const dest = result.error_single.payload;
-                        if (src.optional_slot != dest.optional_slot) return error.TypeMismatch;
                         if (src.inner_const != dest.inner_const) return error.TypeMismatch;
                         if (!src.child.same(dest.child) or src.array_len != dest.array_len or (dest.writable and !src.writable)) return error.TypeMismatch;
                         if (src.allow_zero and !dest.allow_zero) return error.TypeMismatch;
@@ -92454,7 +92475,7 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
     if (ty.child == .incomplete or ty.child == .record) return recordPointer(ty, ptr, call.borrows_local);
     if (ty.child == .vector or ty.child == .wide_integer) return .{ .field_address = .{ .elem = ty.child, .ptr = ptr, .alignment = ty.alignment, .writable = ty.writable, .local = call.borrows_local } };
     if (ty.child == .enumeration) return .{ .enum_slot = .{ .ty = ty.child.enumeration, .ptr = ptr, .writable = ty.writable, .alignment = ty.alignment, .local_storage = call.borrows_local } };
-    if (ty.optional_slot) return .{ .optional_slot = .{
+    if (ty.child.scalar == .optional) return .{ .optional_slot = .{
         .ty = ty.child.scalar.optional,
         .ptr = ptr,
         .writable = ty.writable,
@@ -100381,7 +100402,9 @@ const ArgumentBinding = struct {
         }
         if (value == .slice_ptr) {
             const elem = value.slice_ptr.elem;
-            if (!param.is_comptime and (elem == .address or elem == .slice or elem == .record or elem == .packed_record or (elem == .scalar and elem.scalar == .optional_context))) {
+            if (!param.is_comptime and (elem == .address or elem == .slice or elem == .record or elem == .packed_record or
+                (elem == .scalar and (elem.scalar == .optional_context or elem.scalar == .optional))))
+            {
                 return named.inlineLocal(index, value);
             }
             op.inferred = .{ .many = value.slice_ptr };
@@ -115001,13 +115024,14 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
     };
 }
 
-fn switchPointee(s: *Sema, block: Inst.Index) !?UnionSlot {
+fn switchPointee(s: *Sema, block: Inst.Index) anyerror!?UnionSlot {
     const p = &s.file.program;
     const idx = p.zir.getSwitchBlock(block).main_operand.toIndex() orelse return null;
     if (p.tag(idx) != (if (p.tag(block) == .switch_block_ref) Inst.Tag.ref_deref else Inst.Tag.deref)) return null;
     const source = p.data(idx).un_node.operand;
     const ptr = s.locals.get(source) orelse blk: {
         const load = source.toIndex() orelse return null;
+        if (p.tag(load) == .@"try" or p.tag(load) == .try_ptr) break :blk try s.nestedTry(load, 0);
         if (p.tag(load) == .optional_payload_unsafe_ptr) break :blk try s.inferPayload(load, 0);
         if (p.tag(load) != .load) return null;
         const cursor = s.cursorAt(p.data(load).un_node.operand) orelse return null;

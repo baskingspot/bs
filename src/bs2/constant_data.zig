@@ -1655,7 +1655,7 @@ fn writeOptional(p: *const Program, dest: []u8, payload: Program.Payload, ref: R
     @memset(bytes, if (ref == .undef) 0xaa else 0);
     if (ref == .null_value or ref == .undef) return;
     if (payload == .integer and (ref == .bool_true or ref == .bool_false)) return error.TypeMismatch;
-    try write(p, bytes, payload.scalar(), ref);
+    try writePayload(p, bytes, payload.scalar(), ref);
     bytes[payload.scalar().layout().size] = 1;
 }
 
@@ -1672,6 +1672,11 @@ pub fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !v
         @memset(dest[0..ty.layout().size], 0xaa);
         return;
     }
+    if (ty == .optional) return writeOptional(p, dest, ty.optional, operand);
+    try writePayload(p, dest, ty, operand);
+}
+
+fn writePayload(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !void {
     if (ty == .void_value) return if (operand == .void_value) {} else error.TypeMismatch;
     if (ty == .boolean) {
         dest[0] = switch (operand) {

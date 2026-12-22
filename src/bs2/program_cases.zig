@@ -43,13 +43,17 @@ pub const Family = enum {
     paths,
     buffer,
     duration,
+    fatal,
     state,
     counter,
     parents,
     fill,
     variant,
     recover,
-    fatal,
+    many,
+    lane,
+    cell,
+    fetched,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -77,6 +81,7 @@ pub const Family = enum {
             .descend => Descend,
             .defaults => Defaults,
             .levels => Levels,
+            .fatal => Fatal,
             .descriptors => Descriptors,
             .paths => Paths,
             .buffer => Buffer,
@@ -87,7 +92,10 @@ pub const Family = enum {
             .fill => Fill,
             .variant => Variant,
             .recover => Recover,
-            .fatal => Fatal,
+            .many => Many,
+            .lane => Lane,
+            .cell => Cell,
+            .fetched => Fetched,
         };
     }
 
@@ -1217,6 +1225,117 @@ const Recover = packed struct(u4) {
             \\
         );
         return single(a, &source, 42);
+    }
+};
+
+// A hash table both indexes its values and hands out pointers to them. The
+// optional tag is part of the element, not a second independent allocation.
+const Many = packed struct(u4) {
+    wide: bool,
+    borrow: bool,
+    generic: bool,
+    reverse: bool,
+
+    fn render(r: Many, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty = if (r.wide) "?u32" else "?u8";
+        try w.print("fn put(p: {s}, i: usize, v: {s}) void {{\n", .{ if (r.generic) "anytype" else try a.print("[*]{s}", .{ty}), ty });
+        try w.writeAll(if (r.borrow) "    const q = &p[i];\n    q.* = v;\n" else "    p[i] = v;\n");
+        try w.print("}}\npub fn main() u8 {{\n    var slots = [_]{s}{{ 17, null, 99 }};\n    const p = slots[0..].ptr;\n", .{ty});
+        const set = "    put(p, 1, 25);\n";
+        const clear = "    put(p, 2, null);\n";
+        try w.writeAll(if (r.reverse) clear ++ set else set ++ clear);
+        try w.writeAll("    if (slots[2] != null) return 1;\n    return @intCast(slots[0].? + slots[1].?);\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+const Lane = packed struct(u4) {
+    array: bool,
+    generic: bool,
+    wide: bool,
+    clear: bool,
+
+    fn render(r: Lane, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("fn Entry(comptime T: type) type { return struct { p: *T }; }\n");
+        if (r.generic) try w.writeAll("fn put(comptime T: type, e: Entry(T), v: T) void { e.p.* = v; }\n");
+        const ty = if (r.wide) "?u32" else "?u8";
+        try w.writeAll("pub fn main() u8 {\n");
+        if (r.array) {
+            try w.print("    var slots = [_]{s}{{ 17, null, 99 }};\n", .{ty});
+        } else try w.print("    var slot: {s} = null;\n", .{ty});
+        const target = if (r.array) "slots[1]" else "slot";
+        try w.print("    const e = Entry({s}){{ .p = &{s} }};\n", .{ ty, target });
+        const store = if (r.generic) try a.print("put({s}, e, ", .{ty}) else "e.p.* = ";
+        const end = if (r.generic) ");\n" else ";\n";
+        if (r.clear) try w.print("    {0s}7{1s}    {0s}null{1s}    if ({2s} != null) return 1;\n", .{ store, end, target });
+        try w.print("    {s}42{s}", .{ store, end });
+        if (r.array) try w.writeAll("    if (slots[0].? != 17 or slots[2].? != 99) return 2;\n");
+        try w.print("    return @intCast({s} orelse return 3);\n}}\n", .{target});
+        return single(a, &source, 42);
+    }
+};
+
+// zwasm reaches a qualified extern union through std.Io.Threaded.PosixAddress.
+// Never read an uninitialized lane, even in the smallest case.
+const Cell = packed struct(u4) {
+    imported: bool,
+    alias: bool,
+    whole: bool,
+    wide: bool,
+
+    fn render(r: Cell, a: Allocator, _: Family) !Program {
+        const decl = "pub const Cell = extern union { small: u8, word: u32 };\n";
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.imported) "const lib = @import(\"types.zig\");\n" else "const lib = struct { " ++ decl ++ "};\n");
+        if (r.alias) try w.writeAll("const T = lib.Cell;\n");
+        try w.print("pub fn main() u8 {{\n    var v: {s} = undefined;\n", .{if (r.alias) "T" else "lib.Cell"});
+        const assignment = if (r.wide) ".word = 298" else ".small = 42";
+        try w.print("    v{s}{s}{s};\n", .{ if (r.whole) " = .{ " else "", assignment, if (r.whole) " }" else "" });
+        try w.writeAll(if (r.wide) "    return @intCast(v.word - 256);\n}\n" else "    return v.small;\n}\n");
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "types.zig", .bytes = decl };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// The switch must fetch the original union exactly once per call, and the
+// pointer capture must keep referring to its payload after error propagation.
+const Fetched = packed struct(u4) {
+    in_place: bool,
+    nested: bool,
+    fail: bool,
+    empty: bool,
+
+    fn render(r: Fetched, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(
+            \\const Item = struct { n: u8 };
+            \\const U = union(enum) { item: Item, empty };
+            \\var calls: u8 = 0;
+            \\fn fetch(p: *U, fail: bool) error{Bad}!*U {
+            \\    calls += 1;
+            \\    if (fail) return error.Bad;
+            \\    return p;
+            \\}
+            \\fn update(p: *U, fail: bool) error{Bad}!void {
+            \\
+        );
+        const operand = if (r.nested) "try fetch(try fetch(p, fail), false)" else "try fetch(p, fail)";
+        if (!r.in_place) try w.print("    const q = {s};\n", .{operand});
+        try w.print("    switch (({s}).*) {{\n        .item => |*it| it.n = 42,\n        else => {{}},\n    }}\n}}\n", .{if (r.in_place) operand else "q"});
+        try w.print("pub fn main() u8 {{\n    var u: U = {s};\n    update(&u, {}) catch {{\n        if (calls != 1) return 3;\n", .{ if (r.empty) ".empty" else ".{ .item = .{ .n = 1 } }", r.fail });
+        try w.writeAll(if (r.empty) "        if (u != .empty) return 4;\n" else "        if (u.item.n != 1) return 4;\n");
+        try w.print("        return 7;\n    }};\n    if (calls != {d}) return 5;\n", .{if (r.nested) @as(u8, 2) else 1});
+        try w.writeAll(if (r.empty) "    return if (u == .empty) 13 else 6;\n}\n" else "    return u.item.n;\n}\n");
+        return single(a, &source, if (r.fail) 7 else if (r.empty) 13 else 42);
     }
 };
 

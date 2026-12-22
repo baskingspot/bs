@@ -210,3 +210,27 @@ test "generated catch excludes noreturn calls but keeps record-returning methods
     try regression(.fatal, 7);
     try regression(.fatal, 15);
 }
+
+test "generated many pointers write the selected optional lane and its tag" {
+    try regression(.many, 0);
+    try regression(.many, 15);
+}
+
+test "generated optional field pointers address a local or an array element" {
+    try regression(.lane, 0);
+    try regression(.lane, 11);
+    try regression(.lane, 14);
+    try regression(.lane, 15);
+}
+
+test "generated qualified extern unions allow the first field store" {
+    try regression(.cell, 0);
+    try regression(.cell, 15);
+}
+
+test "generated pointer captures evaluate fallible switch subjects once" {
+    try regression(.fetched, 1);
+    try regression(.fetched, 3);
+    try regression(.fetched, 7);
+    try regression(.fetched, 11);
+}

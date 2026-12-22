@@ -799,14 +799,26 @@ pub const RecordOutput = struct {
                 try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .global = global, .poison = false });
                 continue;
             }
-            if (ty.scalarOptional()) |optional| {
+            const maybe_optional = if (ty == .array and (ty.array.elem == .scalar or ty.array.elem == .row)) blk: {
+                const leaf = try ty.array.scalar();
+                break :blk if (leaf == .optional) leaf.optional else null;
+            } else ty.scalarOptional();
+            if (maybe_optional) |optional| {
                 if (optional == .never) continue;
                 const payload = optional.scalar();
                 const size = payload.layout().size;
-                const present = try mem.load(address + base + size, 1);
-                try out.words.append(arena, .scalar(base + size, .byte, present));
-                if (present == 0 or size == 0) continue;
-                ty = .{ .scalar = payload };
+                const stride = (try optional.optionalLayout()).size;
+                const count = if (ty == .array) ty.array.count() else 1;
+                if (count > (max_values / 2 -| out.words.items.len) / 2) return error.NoSpaceLeft;
+                for (0..count) |j| {
+                    const pos = base + @as(u32, @intCast(j)) * stride;
+                    const present = try mem.load(address + pos + size, 1);
+                    try out.words.append(arena, .scalar(pos + size, .byte, present));
+                    // Neither padding nor an absent payload needs to be initialized.
+                    if (present == 0 or size == 0) continue;
+                    try out.words.append(arena, .scalar(pos, payload.storage(), try mem.load(address + pos, @intCast(size))));
+                }
+                continue;
             }
             if (graph.outputs.static_slices and ty == .sentinel_slice and ty.sentinel_slice.end == .null_pointer and !ty.sentinel_slice.optional) {
                 const ptr = try mem.load(address + base, 8);

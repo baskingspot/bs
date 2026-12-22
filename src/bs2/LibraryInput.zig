@@ -266,7 +266,6 @@ fn arguments(h: *Cache.HashHelper, files: *const Files, args: []const Program.Ar
             h.addOptional(p.alignment);
             h.addOptional(p.array_len);
             h.addOptional(p.array_sentinel);
-            h.add(p.optional_slot);
             continue;
         }
         if (arg == .type_arg and arg.type_arg == .pointer) {

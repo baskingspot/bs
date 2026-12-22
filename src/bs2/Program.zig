@@ -2363,6 +2363,9 @@ pub const Scalar = union(enum) {
 
     pub fn layout(ty: Scalar) Layout {
         if (ty.zeroBit()) return .{ .size = 0, .alignment = 1 };
+        // The packed SSA word is private. Pointers, fields and array lanes
+        // all address the payload followed by Zig's presence byte.
+        if (ty == .optional) return ty.optional.optionalLayout() catch unreachable;
         if (ty == .integer and ty.integer.isWordPair()) return Record.wide_layout;
         const bytes = @divExact(@backingInt(ty.storage()), 8);
         return .{ .size = bytes, .alignment = bytes };
@@ -3539,12 +3542,6 @@ pub const Element = union(enum) {
             return .{ .size = payload.size + payload.alignment, .alignment = payload.alignment };
         }
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
-        // The packed carrier includes a presence byte. Its word alignment
-        // is not a requirement on the address of an optional element.
-        if (e == .scalar and e.scalar == .optional) return .{
-            .size = e.scalar.layout().size,
-            .alignment = e.scalar.optional.scalar().layout().alignment,
-        };
         if (e == .type_value or e == .comptime_record or e == .callback or e == .prototype or e == .address or e == .record_address or e == .named_address or e == .optional_record_address or e == .const_indirect or e == .optional_address) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
@@ -5232,14 +5229,6 @@ pub const Result = union(enum) {
         alignment: ?std.mem.Alignment,
         array_len: ?u32,
         array_sentinel: ?u64 = null,
-        // Address-taken optionals store a separate tag. Array lanes pack it.
-        optional_slot: bool = false,
-
-        pub fn slot(child: Element, passing: pointer.Passing) Single {
-            var ptr = init(child, passing);
-            ptr.optional_slot = child == .scalar and child.scalar == .optional;
-            return ptr;
-        }
 
         pub fn scalar(child: Scalar, passing: pointer.Passing) Single {
             return init(.{ .scalar = child }, passing);
@@ -5586,7 +5575,8 @@ pub const Result = union(enum) {
                 .size = @max(8, ty.payload.layout.size),
                 .alignment = @max(8, ty.payload.layout.alignment),
             },
-            .error_scalar => |ty| if (ty.payload.wideOptional()) .{ .size = 16, .alignment = 8 } else if (ty.payload.storage() == .qword) ty.payload.layout() else null,
+            // The private error return passes the SSA carrier, not a Zig object.
+            .error_scalar => |ty| if (ty.payload.wideOptional()) .{ .size = 16, .alignment = 8 } else if (ty.payload.storage() == .qword) .{ .size = 8, .alignment = 8 } else null,
             else => null,
         };
     }
@@ -11223,7 +11213,7 @@ pub const Signature = struct {
                     _ = try ty.vector.storageLane();
                     break :blk Result.Single.init(.{ .vector = ty.vector }, passing);
                 } else if (ty == .optional)
-                    Result.Single.slot(try optionalScalarElement(ty.optional), passing)
+                    Result.Single.init(try optionalScalarElement(ty.optional), passing)
                 else
                     Result.Single.scalar(try ty.scalar(), passing),
                 else => return error.UnsupportedSignature,
@@ -14685,6 +14675,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (decl.linkage != .normal or passing != .value) return error.UnsupportedSignature;
             break :blk .{ .scalar = sig.indirectInteger(index, int) };
         } else if (try p.parameterScalar(ref)) |scalar| blk: {
+            if (!c_abi and scalar == .optional and (passing == .many or passing == .mutable_many))
+                break :blk try optionalScalarElement(scalar.optional);
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
         } else p.element(ref) catch |err| blk: {
