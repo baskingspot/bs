@@ -41,6 +41,11 @@ bs2-focus +filters:
     #!/usr/bin/env bash
     exec zig build test-bs2-session "${@/#/-Dfilter=}" --webui=127.0.0.1:0 -fincremental --seed=0xb52 --summary all
 
+[doc("Keep the Debug program checker live. Click Rebuild after edits. Pass a case name to replay just that program")]
+[group("test")]
+bs2-programs case="":
+    zig build test-bs2-programs {{ if case == "" { "" } else { quote("-Dcase=" + case) } }} --webui=127.0.0.1:0 -fincremental --seed=0xb52 --summary all
+
 [doc("Unit tests, run tests, and the end-to-end checks in build.zig")]
 [group("test")]
 test *ARGS:

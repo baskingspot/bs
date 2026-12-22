@@ -1030,17 +1030,23 @@ pub fn build(b: *std.Build) void {
         listen.stdio = .zig_test;
         bs2_step.dependOn(&listen.step);
     }
-    const programs = b.addRunArtifact(b.addExecutable(.{ .name = "program-cases", .root_module = b.createModule(.{
+    const generator = b.addExecutable(.{ .name = "program-cases", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bs2/program_cases.zig"),
         .target = b.graph.host,
         .optimize = .debug,
-    }) }));
+    }) });
+    // Cache the generated suite between Sema edits. A live oracle would
+    // keep reading the previous output directory after a generator edit.
+    generator.incremental = false;
+    const programs = b.addRunArtifact(generator);
     const sources = programs.addOutputDirectoryArg2("programs", .{});
-    const oracle = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+    const oracle_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = sources.path(b, "oracle.zig"),
         .target = b.graph.host,
         .optimize = .debug,
-    }) }));
+    }) });
+    oracle_tests.incremental = false;
+    const oracle = b.addRunArtifact(oracle_tests);
     const replay = b.createModule(.{
         .root_source_file = b.path("src/bs2/program_check.zig"),
         .target = target,
