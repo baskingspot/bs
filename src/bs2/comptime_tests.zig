@@ -2897,6 +2897,32 @@ test "a file constant rebinds its factory receiver after comptime initialization
     , "start", 42);
 }
 
+test "a frozen union arm retains its default empty enum slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b };
+        \\const Simple = struct { extra: []const Kind = &.{} };
+        \\const Box = struct { content: union(enum) { simple: Simple, none }, desc: []const u8 };
+        \\const a: Box = .{ .content = .{ .simple = .{} }, .desc = "*" };
+        \\fn read(b: Box) u8 { return if (b.content.simple.extra.len == 0) b.desc[0] else 0; }
+        \\export fn start() u8 { return read(a); }
+    , "start", 42);
+}
+
+test "file records freeze only present optional children" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u32 };
+        \\const Box = struct { row: ?Row = null };
+        \\const one: Box = .{ .row = .{ .n = 41 } };
+        \\const two: Box = .{};
+        \\fn read(b: Box) u32 { if (b.row) |r| return r.n; return 1; }
+        \\export fn start() u32 { return read(one) + read(two); }
+    , "start", 42);
+}
+
 test "a typed file receiver preserves enum and record factory arguments" {
     var s = Session.init(gpa);
     defer s.deinit();

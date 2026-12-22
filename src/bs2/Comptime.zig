@@ -604,9 +604,10 @@ pub const RecordOutput = struct {
                     continue;
                 }
             };
-            if (graph.outputs.result == .records and ty == .optional_storage)
+            const freeze_record = graph.outputs.result == .records or graph.file_initializer != null;
+            if (freeze_record and ty == .optional_storage)
                 ty = .{ .optional_record = try parent.comptimeOptionalRecord(record, field_index) };
-            if ((ty == .optional_records and !ty.optional_records.wrapped) or (graph.outputs.result == .records and ty == .optional_record)) {
+            if ((ty == .optional_records and !ty.optional_records.wrapped) or (freeze_record and ty == .optional_record)) {
                 const payload = if (ty == .optional_record) ty.optional_record else ty.optional_records.payload;
                 const stride = (try payload.layout.withPresence(true)).size;
                 const count = if (ty == .optional_record) 1 else blk: {

@@ -61,6 +61,29 @@ test "an outer break skips tuple publication after a guarded destructure" {
     , "start", 42);
 }
 
+test "a tuple break from a while snapshots the record before the loop step" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { n: u8 };
+        \\const It = struct { loc: Loc };
+        \\fn get(x: u8) u8 {
+        \\    const loc, const found = blk: {
+        \\        var it = It{ .loc = .{ .n = 19 } };
+        \\        while (it.loc.n < 22) : (it.loc.n += 1) {
+        \\            if (x != 0) {
+        \\                if (it.loc.n == x) { break :blk .{ it.loc, true }; }
+        \\            }
+        \\        }
+        \\        break :blk .{ it.loc, false };
+        \\    };
+        \\    if (found) return loc.n;
+        \\    return loc.n - 1;
+        \\}
+        \\export fn start() u8 { return get(20) + get(0) + 1; }
+    , "start", 42);
+}
+
 test "a single tuple exit mixes an inferred slice with a typed integer" {
     var s: Session = .init(testing.allocator);
     defer s.deinit();

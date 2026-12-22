@@ -17918,9 +17918,16 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
     // its body once in this lowering, retaining its ordered dependencies.
     if (arg == .inline_enum) {
         const key = .{ target.file, target.index, arg.inline_enum };
-        if (s.enum_factories.get(key)) |factory| return .{ .file = target.file, .factory = factory };
-        const factory = try PointerLayout.typeFactory(s, target.file, target.index, &.{arg});
-        try s.enum_factories.put(s.arena, key, factory);
+        // Each explicit comptime expression in an inline loop has a fresh
+        // graph. A captured enum belongs to the surrounding specialization,
+        // so build its factory there, never in a temporary wrapper arena.
+        const owner = if (s.outer) |parent| blk: {
+            const scope = parent.caller.enclosing orelse break :blk s;
+            break :blk if (scope.factory == outer) parent else s;
+        } else s;
+        if (owner.enum_factories.get(key)) |factory| return .{ .file = target.file, .factory = factory };
+        const factory = try PointerLayout.typeFactory(owner, target.file, target.index, &.{arg});
+        try owner.enum_factories.put(owner.arena, key, factory);
         return .{ .file = target.file, .factory = factory };
     }
     return .{ .file = target.file, .factory = try PointerLayout.typeFactory(s, target.file, target.index, &.{arg}) };
@@ -55750,7 +55757,15 @@ pub fn comptimeFactoryField(s: *Sema, record: *const Program.Record, index: usiz
             return .{ .callback = .{ .known = .{ .signature = cb.signature, .default_name = "" } } };
         };
     }
-    const child = field.factory orelse return error.UnsupportedBody;
+    const child = field.factory orelse {
+        const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
+        const file = s.files.by_path.values()[ns.file];
+        const ptr = try pointer.decode(&file.program.zir, field.raw.ty) orelse return error.UnsupportedBody;
+        if (field.underaligned or ptr.passing != .slice) return error.UnsupportedBody;
+        const elem = try PointerLayout.Field.namedElement(s, ns, ptr.elem, .slice) orelse return error.UnsupportedBody;
+        if (elem != .enumeration) return error.UnsupportedBody;
+        return .{ .slice = .{ .elem = elem, .writable = false } };
+    };
     const factory = child.factory orelse return error.UnsupportedBody;
     if (factory.nominal == null) return .{ .record = child };
     // A captured type keeps its nominal identity in the factory. Only the
@@ -59629,6 +59644,40 @@ fn destructureGuard(s: *Sema, sw: Inst.Index, key: Operand, cases: *switch_cases
     return null;
 }
 
+// A loop can break with a tuple before the types of its inferred bindings
+// are known. Reserve the addresses before the loop and size them at the
+// first live break. Only exhaustion evaluates the final tuple.
+const LoopTupleSlot = struct {
+    ptr: ir.Ref,
+    ty: ?union(enum) { record: *const Program.Record, scalar: Program.Scalar } = null,
+
+    fn save(slot: *LoopTupleSlot, s: *Sema, rhs: Inst.Ref, depth: u32) !void {
+        const value = try s.infer(rhs, depth + 1, null);
+        const word = if (value == .record) null else try s.localWord(value);
+        if (slot.ty == null) {
+            slot.ty = if (word) |w| .{ .scalar = w[0] } else .{ .record = value.record.ty };
+            const layout = switch (slot.ty.?) {
+                .record => |r| r.layout,
+                .scalar => |ty| ty.layout(),
+            };
+            if (layout.size == 0) return error.UnsupportedBody;
+            s.values.items[slot.ptr].kind = .{ .alloc = .{ .size = layout.size, .alignment = layout.alignment } };
+        }
+        switch (slot.ty.?) {
+            .record => |r| {
+                if (value != .record or !r.sameType(value.record.ty)) return error.TypeMismatch;
+                if (r.publishesBorrow()) return error.UnsupportedBody;
+                try s.copyRecordFields(slot.ptr, value.record);
+            },
+            .scalar => |ty| {
+                const actual, const ref = word orelse return error.TypeMismatch;
+                if (!std.meta.eql(ty, actual)) return error.TypeMismatch;
+                _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = slot.ptr, .offset = 0, .value = ref } } });
+            },
+        }
+    }
+};
+
 const TupleDestinations = struct {
     nodes: []const Ast.Node.Index,
     fields: []Destructure.FieldStore,
@@ -59637,6 +59686,7 @@ const TupleDestinations = struct {
     has_prefix: bool = false,
     peers: ?[]?Program.Scalar = null,
     target: ?Inst.Index = null,
+    loop_slots: ?[]LoopTupleSlot = null,
     nested_exit: ?struct { flag: Inst.Ref, zero: ir.Ref } = null,
 
     // Only paths that haven't supplied the tuple execute the inner label's tail.
@@ -60256,7 +60306,27 @@ fn emitTuple(s: *Sema, stores: TupleStores, nodes: []const Ast.Node.Index, resul
         s.catch_label = &label;
         break;
     };
-    if (stores.inferred) {
+    if (stores.inferred and prefix.len != 0 and p.tree.fullWhile(prefix[prefix.len - 1]) != null and
+        stores.inferredConstants(p) and hasEarlierBreak(p, block, p.blockBody(block)))
+    {
+        if (stores.validation != null or stores.actions.len != 0) return error.UnsupportedBody;
+        const slots = try s.arena.alloc(LoopTupleSlot, stores.fields.len);
+        for (slots) |*slot| slot.* = .{ .ptr = try s.stackSpace(.{ .size = 1, .alignment = 1 }) };
+        const previous = s.tuple_label;
+        defer s.tuple_label = previous;
+        s.tuple_label = .{ .owner = block, .target = block, .fields = stores.fields, .nodes = nodes, .loop_slots = slots };
+        label.loop = s.loop_continue;
+        s.catch_label = &label;
+        if (try s.statementsBeforeReturn(prefix, stores.prefix, result, depth + 1, null)) return error.UnsupportedBody;
+        if (label.pending.items.len != 1) return error.UnsupportedBody;
+        for (slots, stores.fields) |*slot, field| try slot.save(s, field.rhs, depth);
+        s.runtime_depth -= 1;
+        try label.joinLast(s);
+        for (slots, stores.fields) |slot, field| try s.bindConst(field.binding, switch (slot.ty.?) {
+            .record => |r| .{ .record = .{ .ptr = slot.ptr, .ty = r } },
+            .scalar => |ty| try s.loadScalar(slot.ptr, ty),
+        });
+    } else if (stores.inferred) {
         // Only a single exit needs no peer type. Snapshot each operand
         // before cleanup, just as for a direct tuple literal.
         if (try s.statementsBeforeReturn(prefix, stores.prefix, result, depth + 1, null)) return error.UnsupportedBody;
@@ -67896,9 +67966,12 @@ const PointerLayout = struct {
                                 error.OutOfMemory, error.MissingFile => return err,
                                 else => break :descriptor,
                             };
-                            // A file alias can re-export a record from another file.
-                            // Retain the lexical path just as for a direct record.
-                            if (namespace.structIndex(&member.file.program.zir, member.ref) != null) break :nominal;
+                            // An alias can re-export an ordinary record. Packed
+                            // elements need their backing integer at the use site.
+                            if (namespace.structIndex(&member.file.program.zir, member.ref)) |index| {
+                                if (member.file.program.zir.getStructDecl(index).layout == .@"packed") break :descriptor;
+                                break :nominal;
+                            }
                             const int = Program.intType(member.ref) catch break :descriptor;
                             field.?.value = .{ .slice = .{ .elem = .{ .scalar = .{ .integer = int } }, .writable = ptr.passing == .mutable_slice } };
                             break :descriptor;
@@ -82388,6 +82461,14 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         }
         const stores = try s.tupleArmStores(label.target.?, label.nodes, body, false);
         for (stores.fields, label.fields) |field, dest| if (field.lhs != dest.lhs) return error.UnsupportedBody;
+        if (label.loop_slots) |slots| {
+            const loop = s.loop_continue orelse return error.UnsupportedBody;
+            if (loop.targets.exit != label.owner or arm.len != 1 or stores.validation != null or stores.actions.len != 0) return error.UnsupportedBody;
+            for (slots, stores.fields) |*slot, field| try slot.save(s, field.rhs, depth);
+            try s.leaveScope(loop.base);
+            try s.repeatFromArm(loop, .exit, result orelse return error.UnsupportedBody);
+            return true;
+        }
         const base = s.deferred.items.len;
         defer s.deferred.shrinkRetainingCapacity(base);
         if (try s.statementsBeforeReturn(arm[0 .. arm.len - 1], stores.prefix, result orelse return error.UnsupportedBody, depth + 1, null)) return true;
