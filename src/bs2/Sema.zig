@@ -24556,6 +24556,13 @@ pub const NamedParams = struct {
         } else if (!got.elem.same(expected)) return error.TypeMismatch;
     }
 
+    pub fn localCallbackScalar(params: *NamedParams, ref: Inst.Ref) !Program.Scalar {
+        if (params.file != params.sema.file) return error.UnsupportedSignature;
+        const value = params.sema.locals.get(ref) orelse return error.UnsupportedSignature;
+        if (value != .type_value) return error.UnsupportedSignature;
+        return value.type_value.valueScalar();
+    }
+
     pub fn localCallbackSet(params: *NamedParams, ref: Inst.Ref) !?Program.ErrorSet {
         if (params.file != params.sema.file) return error.UnsupportedSignature;
         const value = params.sema.locals.get(ref) orelse return error.UnsupportedSignature;
@@ -34432,8 +34439,21 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
     const types: LayoutQuery = .{ .sema = s, .file = s.file };
     if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) {
         try s.checkPointerChild(s.file, s.baseline, i);
-        if (try s.localCallbackType(i, .none)) |sig| return .{ .function_pointer_type = .{ .callback = sig } };
         const ptr = p.data(i).ptr_type;
+        const callback_sig = s.localCallbackType(i, .none) catch |err| {
+            if (err != error.UnsupportedSignature or ptr.size != .one or @as(u8, @bitCast(ptr.flags)) != 0) return err;
+            const func = try functionPrototype(p, try pointer.plainChild(&p.zir, ptr)) orelse return err;
+            // A type argument can retain the source prototype even when its
+            // result has no callback ABI yet. Check the entire type body first.
+            var params: [Program.max_parameters]Program.generic.Callback.Parameter = undefined;
+            const proto = (Program.generic.Callback.decodePointer(p, i, &params, &.{}) catch return err) orelse return err;
+            const result = proto.result.toIndex() orelse return err;
+            if (p.tag(result) != .error_union_type) return err;
+            const bin = p.zir.extraData(Inst.Bin, p.data(result).pl_node.payload_index).data;
+            if (p.comptimeBody(bin.rhs) == null) return err;
+            return .{ .function_pointer_type = .{ .external = .{ .ty = try s.prototype(func), .alignment = null } } };
+        };
+        if (callback_sig) |sig| return .{ .function_pointer_type = .{ .callback = sig } };
         if (ptr.flags.has_sentinel) {
             const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index).data;
             if (p.tree.fullPtrType(extra.src_node.toAbsolute(s.baseline))) |ty|
@@ -69630,7 +69650,7 @@ const PointerField = struct {
             .{ .scalar = try .fromElementRef(ty.elem) }
         else
             try query.globalPointee(ty.elem, f.owner.container);
-        if (elem != .incomplete and elem != .scalar) return error.UnsupportedSignature;
+        if (elem != .incomplete and elem != .scalar and elem != .record) return error.UnsupportedSignature;
         const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
         return recordBorrow(elem, addr, ty.passing == .writable, ptr.local);
     }
@@ -77683,6 +77703,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (s.trace_targets.on_transfer) |saved| try s.restoreTrace(saved, null);
         break :repeat try current_loop.repeat(s, current_loop.carried, tail, result);
     };
+    // A closed body already unwound each arm. Its registrations do not
+    // belong to the exhaustion edge, which never entered the iteration.
+    if (closed != null) s.deferred.shrinkRetainingCapacity(base);
     // A copy early in the body can read a local view stored later on the
     // previous iteration. Include that back edge before any cursor escapes.
     for (writes.cursors.slice()) |key| {
@@ -87730,7 +87753,7 @@ fn boundTypeArgument(s: *Sema, ty: Local, use: TypeUse, saved: **const Local) !P
         }
     }
     return switch (ty) {
-        .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
+        .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else s.inlineTypeArgument(ty, saved),
         // Keep reflected types and types borrowing the caller's arena inline.
         .type_value => |value| if (value == .optional_schema) s.inlineTypeArgument(ty, saved) else .{ .type_arg = value },
         .function_type, .nominal_type, .reflected_pointer, .optional_pointer_type, .record_pointer_type, .indirect_type, .union_type, .optional_tagged_type, .optional_enum_type, .optional_record_type, .error_union_type, .error_set, .inline_array_type, .enum_array_type => s.inlineTypeArgument(ty, saved),
@@ -92471,6 +92494,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
             if (r.borrow != .immutable_data and s.values.items[r.ptr].kind != .constant) {
                 // A stored pointer can outlive its holder, unlike an embedded field.
                 const projection = s.localProjection(arg) orelse return .{ .ptr = r.ptr, .base = r.writer, .local = r.local_projection or r.borrows_local };
+                if (projection.obj == .incomplete_pointer) return s.borrowedAddress(obj, elem, writable, alignment);
                 if (projection.obj != .record) return error.TypeMismatch;
                 const owner = projection.obj.record;
                 const index = try owner.ty.fieldIndex(projection.name);

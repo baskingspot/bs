@@ -24464,6 +24464,28 @@ test "slice assignment through loop capture resolves an aliased record element" 
     , "start", 42);
 }
 
+test "a nested holder forwards a pointer to a specialized record without dropping const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Cell(comptime T: type) type { return struct { n: T }; }
+        \\const Box = Cell(u8);
+        \\const Outer = struct {
+        \\    const Holder = struct {
+        \\        box: *const Box,
+        \\        fn forward(h: *Holder) u8 { return read(h.box); }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const box = Box{ .n = 42 };
+        \\    var holder = Outer.Holder{ .box = &box };
+        \\    return holder.forward();
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn read(b: *const Box) u8 { return b.n; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn read(b: *Box) u8 { return b.n; }", "start"));
+}
+
 test "a captured optional bool pointer field writes through to its caller" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

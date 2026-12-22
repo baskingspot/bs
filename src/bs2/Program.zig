@@ -13183,6 +13183,11 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
         if (@TypeOf(resolver) == @TypeOf(null)) if (bin.lhs.toIndex()) |set| {
             if (p.tag(set) == .field_ptr_load) return error.IncompleteResult;
         };
+        if (p.comptimeBody(bin.rhs) != null) {
+            if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
+            const set = if (p.comptimeBody(bin.lhs) != null) try resolver.localCallbackSet(try p.typeOperand(bin.lhs)) else try p.errorSet(bin.lhs, resolver);
+            return Result.errorScalar(try resolver.localCallbackScalar(try p.typeOperand(bin.rhs)), set);
+        }
         if (p.comptimeBody(bin.lhs) != null) {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
             if (payload != .void_type) return error.UnsupportedSignature;
@@ -13295,6 +13300,13 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             continue;
         }
         const ref = param.ref;
+        if (ref.toIndex()) |idx| if (p.tag(idx) == .param_comptime) {
+            if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
+            sig.passing[i] = .value;
+            sig.setElement(i, .{ .scalar = try resolver.localCallbackScalar(ref) });
+            _ = try sig.place(&layout, i);
+            continue;
+        };
         const optional = if (ref.toIndex()) |idx| p.tag(idx) == .optional_type else false;
         const base = if (optional) try p.typeOperand(p.data(ref.toIndex().?).un_node.operand) else ref;
         const ptr = try pointer.decode(&p.zir, ref);

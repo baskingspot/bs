@@ -4557,6 +4557,27 @@ test "terminal break supplies the value and only exhaustion returns from the fun
     }
 }
 
+test "loop exhaustion after a terminal switch keeps only the enclosing defer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn find(n: u8, count: *u8) u8 {
+        \\    defer count.* += 10;
+        \\    var i = n;
+        \\    while (i != 0) {
+        \\        defer i -= 1;
+        \\        switch (i) { else => continue, 2 => return 7 }
+        \\    } else return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var count: u8 = 0;
+        \\    const a = find(1, &count);
+        \\    const b = find(3, &count);
+        \\    return a + b + count;
+        \\}
+    , "start", 27);
+}
+
 test "while and for statements run else only on exhaustion and clean each scope once" {
     inline for (.{ false, true }) |each| try checkExhaustion(each);
 }

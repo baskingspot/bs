@@ -28832,6 +28832,50 @@ test "field attribute literals retain erased defaults across comptime calls" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "a callback type argument preserves a reified error payload for reflection" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn payload(comptime F: type) type {
+        \\    const R = @typeInfo(@typeInfo(F).pointer.child).@"fn".return_type.?;
+        \\    return @typeInfo(R).error_union.payload;
+        \\}
+        \\fn Func(comptime T: type, comptime S: type) type {
+        \\    const E = if (S == u8) error{Bad} else error{Other};
+        \\    return *const fn (S) E!T;
+        \\}
+        \\fn Payload() type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = void;
+        \\    types[1] = u8;
+        \\    return @Union(.auto, enum { none, x }, &.{"none", "x"}, &types, &@splat(.{}));
+        \\}
+        \\export fn start() u8 {
+        \\    const U = Payload();
+        \\    return if (payload(Func(U, u8)) == U) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "a callback factory binds the argument and fallible payload per instantiation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Func(comptime T: type, comptime S: type) type {
+        \\    const E = if (S == u8) error{Bad} else error{Other};
+        \\    return *const fn (S) E!T;
+        \\}
+        \\fn parse(x: u8) error{Bad}!u16 { return x; }
+        \\fn narrow(x: u16) error{Other}!u8 { return @intCast(x); }
+        \\export fn start() u8 {
+        \\    const f: Func(u16, u8) = parse;
+        \\    const g: Func(u8, u16) = narrow;
+        \\    const n = f(42) catch return 1;
+        \\    return g(n) catch return 2;
+        \\}
+    , "start", 42);
+}
+
 test "a reflected scalar default crosses a runtime pointer parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
