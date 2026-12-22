@@ -15758,6 +15758,7 @@ const LayoutQuery = struct {
             return .{ .layout = layout, .bits = @as(u64, layout.size) * 8 };
         }
         if (ty == .optional_many) return pointerShape(false, true);
+        if (ty == .optional_slice) return pointerShape(true, true);
         if (ty == .const_slice_table) return pointerShape(true, false);
         if (ty == .pointer or ty == .single_pointer or ty == .array_pointer) {
             const nullable = (ty == .pointer and ty.pointer.attrs.allow_zero) or (ty == .single_pointer and (ty.single_pointer.optional or ty.single_pointer.allow_zero)) or (ty == .array_pointer and ty.array_pointer.allow_zero);
@@ -28562,7 +28563,7 @@ pub const NamedParams = struct {
                 }
                 if (ptr.child == .tuple_record) return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             }
-            if ((ptr.child == .pointer or ptr.child == .const_slice_table) and ptr.sentinel == null)
+            if ((ptr.child == .pointer or ptr.child == .optional_slice or ptr.child == .const_slice_table) and ptr.sentinel == null)
                 return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             if (ptr.child != .optional_many) return error.UnsupportedSignature;
             var slice = try Program.Result.Slice.optionalMany(ptr.child.optional_many, ptr.attrs.is_const, ptr.sentinel);
@@ -36626,8 +36627,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                                     break :aggregate_elem .{ .address = try child.type_value.single_pointer.addressElement() };
                                 if (child == .type_value and child.type_value == .pointer and child.type_value.pointer.size == .slice)
                                     break :aggregate_elem .{ .slice = try .fromInfo(child.type_value.pointer) };
-                                if (child == .type_value and child.type_value == .const_slice_table)
-                                    break :aggregate_elem .{ .slice = .{ .child = child.type_value.const_slice_table, .writable = false, .optional = false } };
+                                if (child == .type_value and (child.type_value == .const_slice_table or child.type_value == .optional_slice))
+                                    break :aggregate_elem try Program.Factory.capturedElement(.{ .type_arg = child.type_value });
                                 const record = if (child == .namespace_ref) try s.tryImportRecord(child.namespace_ref) else recordIdentity(child);
                                 break :aggregate_elem if (record) |r| .{ .record = r } else null;
                             };
@@ -45059,8 +45060,12 @@ fn aggregateChild(elem: Program.Element) !Program.TypeValue {
     if (elem == .row) return .{ .array = .{ .ty = elem.row.leaf, .sentinel = elem.row.sentinel } };
     if (elem == .address) return Program.Result.Single.init(elem.address.pointee(), elem.address.passing).typeValue();
     if (elem == .slice) {
-        const slice = elem.slice;
-        if (slice.child != .integer and !slice.writable and !slice.optional and slice.alignment == null and slice.sentinel == null)
+        var slice = elem.slice;
+        if (slice.optional) {
+            slice.optional = false;
+            return .{ .optional_slice = try slice.info() };
+        }
+        if (slice.child != .integer and !slice.writable and slice.alignment == null and slice.sentinel == null)
             return .{ .const_slice_table = slice.child };
         return .{ .pointer = try slice.info() };
     }
@@ -45136,8 +45141,8 @@ fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
         if (ty.isTaggedUnion()) break :blk try s.reflectedUnionElement(ty);
         if (ptr.child.tuple_record.factory) |factory| break :blk .{ .record = factory.record orelse return error.UnsupportedSignature };
         break :blk .{ .record = try s.resolveValueRecord(.init(s.files.by_path.getIndex(ty.file.path).?, ty.index, null)) };
-    } else if (ptr.child == .const_slice_table)
-        .{ .slice = .{ .child = ptr.child.const_slice_table, .writable = false, .optional = false } }
+    } else if (ptr.child == .const_slice_table or ptr.child == .optional_slice)
+        try Program.Factory.capturedElement(.{ .type_arg = ptr.child })
     else if (ptr.child.extendedFloat())
         .{ .extended = ptr.child.ref }
     else if (ptr.child == .pointer)
@@ -55555,7 +55560,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             .record_slice => return error.UnsupportedBody,
             .sentinel_slice => {
                 const seq = if (optionalSentinelBytes(field.ty))
-                    try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, init_field.operand, depth + 1)
+                    try s.optionalSliceValue(.{ .elem = .byte, .passing = field.ty.sentinel_slice.passing }, init_field.operand, depth + 1)
                 else if (integerSentinelSlice(field.ty)) |slice|
                     try s.sequenceAs(init_field.operand, slice, depth + 1)
                 else if (nullableStrings(field.ty))
@@ -56561,9 +56566,23 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 continue;
             }
             const info = try PointerLayout.recordMember(s, record, index);
-            const child = info.element_view orelse return error.UnsupportedBody;
             const rhs = (try owner.result(body)).toIndex() orelse return error.UnsupportedBody;
             if (info.underaligned or owner.tag(rhs) != .splat) return error.UnsupportedBody;
+            if (owner.splatOperand(owner.storeOperands(rhs).rhs) == .null_value) {
+                const array = try owner.arrayType(info.raw.ty);
+                const elem = array.elem_type.toIndex() orelse return error.TypeMismatch;
+                if (owner.tag(elem) != .optional_type) return error.TypeMismatch;
+                for (body) |step| switch (owner.tag(step)) {
+                    .splat_op_result_ty, .as_node, .splat, .break_inline => {},
+                    else => return error.UnsupportedBody,
+                };
+                if (owner != &s.file.program) try s.visit(&.{});
+                if (overridden) continue;
+                try s.clearOptionalRecords(try s.fieldPtr(ptr, offset + field.offset), field.ty.array_storage.layout);
+                initialized += 1;
+                continue;
+            }
+            const child = info.element_view orelse return error.UnsupportedBody;
             const operand = owner.splatOperand(owner.storeOperands(rhs).rhs).toIndex() orelse return error.UnsupportedBody;
             if (owner.tag(operand) != .struct_init_empty_result) return error.UnsupportedBody;
             for (body) |step| switch (owner.tag(step)) {
@@ -64832,8 +64851,11 @@ const PointerLayout = struct {
             const tag = owner.program.tag(ref.toIndex().?);
             if (tag == .ptr_type) if (try pointer.decode(&owner.program.zir, ref)) |ptr| {
                 if (ptr.passing.isSlice()) {
-                    const slice = try Program.Element.sliceElement(&owner.program, ptr);
-                    return slice;
+                    if (ptr.passing == .slice and ptr.elem.toIndex() != null and try pointer.decode(&owner.program.zir, ptr.elem) == null) {
+                        const child = try namedElement(s, ns, ptr.elem, .slice) orelse return error.UnsupportedSignature;
+                        if (child == .record) return .{ .slice = .{ .child = .{ .record = child.record }, .writable = false, .optional = false } };
+                    }
+                    return try Program.Element.sliceElement(&owner.program, ptr);
                 }
             };
             if (tag != .array_type and tag != .array_type_sentinel) return null;
@@ -64857,6 +64879,17 @@ const PointerLayout = struct {
             const elem: Program.Element = if (try sequencePointer(&file.program, array.elem_type)) |ptr| blk: {
                 if (ptr.passing != .slice and ptr.passing != .mutable_slice) return null;
                 break :blk try Program.Element.sliceType(ptr);
+            } else if (array.elem_type.toIndex() != null and file.program.tag(array.elem_type.toIndex().?) == .optional_type) blk: {
+                const child = file.program.data(array.elem_type.toIndex().?).un_node.operand;
+                const scalar = if (child.toIndex() == null) try Program.Scalar.fromElementRef(child) else scalar: {
+                    const item = try namedElement(s, ns, child, use) orelse return null;
+                    if (item != .scalar) return null;
+                    break :scalar item.scalar;
+                };
+                // A packed scalar optional does not use the field's presence byte.
+                const item = try Program.optionalStorageElement(try Program.Payload.fromScalar(scalar));
+                if (item != .wide_optional) return null;
+                break :blk item;
             } else try namedElement(s, ns, array.elem_type, use) orelse return null;
             if (!std.meta.eql(try elem.layout().array(f.array_len), f.value.array_storage.layout)) return error.TypeMismatch;
             return elem;
@@ -65138,8 +65171,9 @@ const PointerLayout = struct {
             .ptr_type, .optional_type, .as_node, .break_inline => {},
             else => return .layout_only,
         };
+        if ((ptr.passing == .slice_z or ptr.passing == .mutable_slice_z) and ptr.elem == .u8_type)
+            return .{ .sentinel_slice = .{ .optional = optional, .end = .zero_byte, .passing = ptr.passing } };
         if (ptr.passing == .slice_z) {
-            if (ptr.elem == .u8_type) return .{ .sentinel_slice = .{ .optional = optional, .end = .zero_byte } };
             const el = ptr.elem.toIndex() orelse return .layout_only;
             if (p.tag(el) != .optional_type) return .layout_only;
             const entry = try pointer.decode(&p.zir, p.data(el).un_node.operand) orelse return .layout_only;
@@ -65244,7 +65278,7 @@ const PointerLayout = struct {
                         const tagged = u.tagged.?;
                         ty.array_storage.copy = if (tagged.read_only_bytes) .byte_views else if (!tagged.has_slice) .plain else .unsupported;
                     },
-                    .enumeration, .packed_record => ty.array_storage.copy = .plain,
+                    .enumeration, .packed_record, .wide_optional => ty.array_storage.copy = .plain,
                     else => unreachable,
                 };
             }
@@ -71464,7 +71498,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return s.poison(dst, try s.coerce(.{ .literal = if (field.pointer_only) 8 else 16 }, usize_type));
         }
         if (optionalSentinelBytes(field.ty)) {
-            const seq = try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, store.rhs, 0);
+            const seq = try s.optionalSliceValue(.{ .elem = .byte, .passing = field.ty.sentinel_slice.passing }, store.rhs, 0);
             return s.storePair(field.ptr, field.offset, seq.ptr, seq.len);
         }
         if (integerSentinelSlice(field.ty)) |target| {
@@ -99798,6 +99832,8 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                         .sequence => |seq| try child.factoryRecords(seq, null),
                         .optional_pointer_type, .reflected_pointer => |ptr| slice_arg: {
                             const slice = try child.reflectedSliceType(ptr);
+                            if (local == .optional_pointer_type and slice.elem == .scalar and !ptr.attrs.allow_zero)
+                                break :slice_arg .{ .type_arg = .{ .optional_slice = try NamedParams.sliceInfo(ptr) } };
                             if (slice.passing != .slice) return error.UnsupportedSignature;
                             if (slice.elem == .union_storage) {
                                 const u = slice.elem.union_storage.tagged orelse return error.UnsupportedSignature;
@@ -105182,7 +105218,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             return s.loadOptionalUnion(try s.fieldPtr(ptr.ptr, f.offset), u, false);
         };
         if (f.value == .layout_only or f.value == .record_slice) if (try f.loadRecordPointer(s, ptr, i.toRef())) |child| return child;
-        if (optionalSentinelBytes(f.value)) return s.loadOptionalSlice(ptr.ptr, f.offset, ptr.local, .byte, 0);
+        if (optionalSentinelBytes(f.value)) return s.loadOptionalSlice(ptr.ptr, f.offset, ptr.local, .byte, 0, if (f.value.sentinel_slice.passing.isMutableSlice()) i.toRef() else .none);
         if (f.value == .error_union) return s.loadErrorRecord(f.owner, f.field, ptr.ptr, f.offset, ptr.local);
         if (f.field.optional_errors != null or (f.value == .optional_storage and f.value.optional_storage.factory_call != null)) {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
@@ -105833,7 +105869,7 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
     if (payload == .slice and payload.slice.writable and (field.frozen != null or writer == .none)) return error.UnsupportedUnionType;
     if (payload == .slice and payload.slice.optional and field.frozen == null) {
         if (payload.slice.writable or payload.slice.alignment != null) return error.UnsupportedUnionType;
-        return s.loadOptionalSlice(field.ptr, pos, field.borrows_local, payload.slice.elem, null);
+        return s.loadOptionalSlice(field.ptr, pos, field.borrows_local, payload.slice.elem, null, .none);
     }
     if (payload == .sentinel_slice and (field.frozen != null or payload.sentinel_slice.optional or payload.sentinel_slice.end != .zero_byte)) return error.UnsupportedUnionType;
     if (field.frozen) |output| if (payload != .void_value) {
@@ -105858,7 +105894,7 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
     };
 }
 
-fn loadOptionalSlice(s: *Sema, ptr: ir.Ref, offset: u32, local: bool, elem: Program.Element, sentinel: ?u64) !Local {
+fn loadOptionalSlice(s: *Sema, ptr: ir.Ref, offset: u32, local: bool, elem: Program.Element, sentinel: ?u64, writer: Inst.Ref) !Local {
     // Null slices have no initialized length word.
     const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } });
     const zero = try s.coerce(.{ .literal = 0 }, usize_type);
@@ -105872,6 +105908,7 @@ fn loadOptionalSlice(s: *Sema, ptr: ir.Ref, offset: u32, local: bool, elem: Prog
         .ptr = addr,
         .len = try s.merge(split, yes, no, .qword),
         .sentinel = sentinel,
+        .writer = writer,
         .local_storage = local,
     } };
 }
@@ -106160,7 +106197,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.ty.file).?, record.ty.inst, record.ty.name);
                 return s.loadErrorRecord(ns, &member, record.ptr, f.offset, record.borrows_local);
             }
-            if (optionalSentinelBytes(member.value) and !member.underaligned) return s.loadOptionalSlice(record.ptr, f.offset, record.borrows_local, .byte, 0);
+            if (optionalSentinelBytes(member.value) and !member.underaligned) return s.loadOptionalSlice(record.ptr, f.offset, record.borrows_local, .byte, 0, if (member.value.sentinel_slice.passing.isMutableSlice()) owner else .none);
             // A later argument can mutate the field before the callee runs.
             if (try s.recordUnionSlot(record, f, member, base)) |slot| break :blk try s.unionCopy(slot);
             const file = s.files.by_path.getIndex(record.ty.file).?;
@@ -106440,7 +106477,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             break :blk s.loadScalarAt(record.ptr, f.offset, ty, false);
         },
         .slice_string, .slice, .sentinel_slice => blk: {
-            if (optionalSentinelBytes(f.ty)) return s.loadOptionalSlice(record.ptr, f.offset, record.borrows_local, .byte, 0);
+            if (optionalSentinelBytes(f.ty)) return s.loadOptionalSlice(record.ptr, f.offset, record.borrows_local, .byte, 0, if (f.ty.sentinel_slice.passing.isMutableSlice()) owner else .none);
             if (f.ty == .slice) if (s.literalSlice(record, f)) |seq| return .{ .sequence = seq };
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
             const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset + 8 } } });

@@ -4609,6 +4609,70 @@ test "a list field forwards optional byte slices" {
     , "start", 43);
 }
 
+test "a list method receives an optional mutable slice by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn put(self: *@This(), item: T) void { self.items[0] = item; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var slots: [1]?[]u8 = .{null};
+        \\    var list: List(?[]u8) = .{ .items = &slots };
+        \\    var bytes = [_]u8{43};
+        \\    list.put(&bytes);
+        \\    return list.items[0].?[0];
+        \\}
+    , "start", 43);
+}
+
+test "an optional mutable sentinel field defaults to null and retains write access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const VM = struct { last: ?[:0]u8 = null, tag: u8 };
+        \\export fn start() u8 {
+        \\    const empty: VM = .{ .tag = 0 };
+        \\    if (empty.last != null) return 1;
+        \\    var bytes: [1:0]u8 = .{42};
+        \\    const vm: VM = .{ .tag = 1, .last = &bytes };
+        \\    if (vm.last) |buf| buf[0] += vm.tag;
+        \\    return bytes[0];
+        \\}
+    , "start", 43);
+}
+
+test "a null splat clears every presence byte of a word optional array field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const mem = struct { pub const TableID = usize; };
+        \\const VM = struct { tables: [3]?mem.TableID = @splat(null), tag: u8 };
+        \\export fn start() u8 {
+        \\    const vm: VM = .{ .tag = 43 };
+        \\    if (vm.tables[0] != null or vm.tables[1] != null or vm.tables[2] != null) return 1;
+        \\    return vm.tag;
+        \\}
+    , "start", 43);
+}
+
+test "a slice of slices of qualified records accepts an empty field default and override" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const api = struct { pub const Spec = struct { value: u32 }; };
+        \\const VM = struct { specs: []const []const api.Spec = &.{}, tag: u8 };
+        \\export fn start() u8 {
+        \\    const a: VM = .{ .tag = 23 };
+        \\    const b: VM = .{ .specs = &.{}, .tag = 20 };
+        \\    return a.tag + b.tag + @as(u8, @intCast(a.specs.len + b.specs.len));
+        \\}
+    , "start", 43);
+}
+
 test "a list field forwards slices of imported packed records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

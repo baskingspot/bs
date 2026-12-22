@@ -7309,7 +7309,7 @@ pub const Factory = struct {
         return arg.type_arg.array.asRow();
     }
 
-    fn capturedElement(arg: Argument) !Element {
+    pub fn capturedElement(arg: Argument) !Element {
         return switch (arg) {
             .inline_enum => |e| .{ .enumeration = e },
             .record_type => |r| .{ .record = r.record },
@@ -12557,7 +12557,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (decl.linkage == .normal and !info.ret_ty_is_generic) if (try p.arrayPointerSignature(body[0 .. body.len - 1], try p.result(body), resolver, context)) |ptr| {
             return .{ .single = try ptr.single() };
         };
-        if (try generic.fixedArray(p.zir, body[0 .. body.len - 1], try p.result(body), &.{})) |array| {
+        const last = body[body.len - 2];
+        const result_ref = try p.result(body);
+        const optional_array = p.tag(last) == .optional_type and result_ref == last.toRef() and body.len >= 3 and
+            p.data(last).un_node.operand == body[body.len - 3].toRef() and p.tag(body[body.len - 3]) == .array_type;
+        const array_end = body.len - 1 - @as(usize, @intFromBool(optional_array));
+        if (try generic.fixedArray(p.zir, body[0..array_end], if (optional_array) p.data(last).un_node.operand else result_ref, &.{})) |array| {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             const len = len: {
                 if (@TypeOf(resolver) != @TypeOf(null) and array.named_len) break :len try resolver.namedDimension(array.len);
@@ -12566,11 +12571,14 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 };
                 break :len try Signature.dimension(&.{}, p, array.params, array.len, 0);
             };
-            if (array.mode == .value) return .{ .array = try Signature.arrayResult(&.{}, p, array, len, resolver, decl) };
+            if (array.mode == .value) {
+                var payload = try Signature.arrayResult(&.{}, p, array, len, resolver, decl);
+                payload.optional = optional_array;
+                return .{ .array = payload };
+            }
             const ty = try Signature.fixedArrayLen(&.{}, p, array, len, null);
             return .{ .single = Result.arrayPointer(ty, array.mode) };
         }
-        const last = body[body.len - 2];
         if (@TypeOf(resolver) != @TypeOf(null) and context != null and !c_abi and !info.ret_ty_is_generic and
             body.len >= 5 and p.tag(last) == .ptr_type and p.data(last).ptr_type.flags.has_align and
             p.tag(body[body.len - 3]) == .field_call and try p.result(body) == last.toRef())
@@ -13552,6 +13560,9 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             } else if (arg == .type_arg and arg.type_arg == .const_slice_table) {
                 sig.passing[index] = .slice;
                 try sig.sliceElement(index, p, (try Factory.capturedElement(arg)).slice.element());
+            } else if (arg == .type_arg and arg.type_arg == .optional_slice) {
+                sig.optional_pointers.set(index);
+                sig.pointerParameter(index, arg.type_arg.optional_slice);
             } else if (arg == .inferred_pointer or (arg == .type_arg and arg.type_arg == .pointer)) {
                 const ptr = if (arg == .inferred_pointer) arg.inferred_pointer else arg.type_arg.pointer;
                 sig.pointerParameter(index, ptr);

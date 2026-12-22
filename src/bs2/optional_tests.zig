@@ -691,6 +691,23 @@ test "a slice cast in a conditional block takes an optional result type" {
     , "start", 42);
 }
 
+test "a direct optional array result distinguishes null from a returned pair" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(yes: bool) ?[2]c_int {
+        \\    const fds: [2]c_int = .{ 10, 33 };
+        \\    if (!yes) return null;
+        \\    return fds;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pair(false) != null) return 1;
+        \\    if (pair(true)) |fds| return @intCast(fds[1] - fds[0]);
+        \\    return 2;
+        \\}
+    , "start", 23);
+}
+
 test "forward a captured optional array result through a factory method" {
     var s = Session.init(gpa);
     defer s.deinit();
