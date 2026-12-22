@@ -983,7 +983,7 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
         // an operand of the length rather than its final instruction.
         if (i.toRef() == bin.lhs) in_length = true;
         switch (zir.instructions.items(.tag)[@backingInt(i)]) {
-            .optional_type => if (mode != .value or i.toRef() != bin.rhs) return error.UnsupportedSignature,
+            .optional_type => if (i.toRef() != bin.rhs) return error.UnsupportedSignature,
             .ptr_type => {
                 const ptr = zir.instructions.items(.data)[@backingInt(i)].ptr_type;
                 if (i.toRef() != bin.rhs) return error.UnsupportedSignature;

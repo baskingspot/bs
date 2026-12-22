@@ -234,3 +234,21 @@ test "generated pointer captures evaluate fallible switch subjects once" {
     try regression(.fetched, 7);
     try regression(.fetched, 11);
 }
+
+test "generated optional fills respect slice and array pointer boundaries" {
+    try regression(.bulk, 0);
+    try regression(.bulk, 10);
+    try regression(.bulk, 16);
+    try regression(.bulk, 24);
+}
+
+test "generated optional copies preserve undefined padding and null tags" {
+    try regression(.bulk, 5);
+    try regression(.bulk, 31);
+}
+
+test "generated frozen arrays distinguish present zero from null in record fields" {
+    try regression(.frozen, 0);
+    try regression(.frozen, 14);
+    try regression(.frozen, 15);
+}

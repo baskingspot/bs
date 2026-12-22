@@ -29894,7 +29894,11 @@ pub const NamedParams = struct {
     fn scalarSliceElement(ty: NamedType) ?Program.Element {
         return switch (ty) {
             .integer => |int| if (int.bits() <= 64) .{ .scalar = .{ .integer = int } } else null,
-            .parameter_scalar => |scalar| if (scalar == .float or scalar == .boolean) .{ .scalar = scalar } else null,
+            .parameter_scalar => |scalar| switch (scalar) {
+                .float, .boolean => .{ .scalar = scalar },
+                .optional => |payload| Program.optionalStorageElement(payload) catch null,
+                else => null,
+            },
             else => null,
         };
     }
@@ -30757,6 +30761,7 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
                 .array => |a| .{ .array = .{ .ty = a, .sentinel = null } },
                 .slice => |info| .{ .pointer = info },
                 .integer => |int| (try integerTypeValue(int)).type_value,
+                .parameter_scalar => |scalar| try scalarTypeValue(scalar),
                 else => .{ .ref = def.ref },
             } } },
             .reached = reached.items,
@@ -30901,7 +30906,7 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
             if (sequence) return .{ .file = file, .ref = try file.program.scalarBody(body), .baseline = decl.src_node };
         }
         if (try file.program.opaquePointerBody(body, ref)) return .{ .file = file, .ref = ref };
-        if (body.len == 2 and body[0].toRef() == ref and (file.program.tag(body[0]) == .extended or file.program.tag(body[0]) == .ptr_type or file.program.tag(body[0]) == .int_type)) {
+        if (body.len == 2 and body[0].toRef() == ref and (file.program.tag(body[0]) == .extended or file.program.tag(body[0]) == .ptr_type or file.program.tag(body[0]) == .int_type or file.program.tag(body[0]) == .optional_type)) {
             var def: TypeDefinition = .{ .file = file, .ref = ref };
             if (def.extended()) |i| switch (file.program.data(i).extended.opcode) {
                 .struct_decl, .enum_decl, .union_decl => |op| {
@@ -65140,8 +65145,11 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
 fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerror!void {
     const layout = seq.elem.layout();
     if (layout.size == 0) return;
+    // An optional's payload and tail padding can be undefined. Transfer its
+    // storage without interpreting all those bytes as one initialized integer.
+    const copy_storage = seq.elem != .scalar or (input == .copy and seq.elem.scalar == .optional);
     // A backward move can overlap within an element if its stride exceeds alignment.
-    const temp = if (reverse and s.evaluation.depth == 0 and seq.elem != .scalar and seq.elem != .slice and
+    const temp = if (reverse and s.evaluation.depth == 0 and copy_storage and seq.elem != .slice and
         layout.size > alignmentBytes(seq.elem, seq.alignment)) try s.stackSpace(layout) else null;
     const zero = try s.coerce(.{ .literal = 0 }, usize_type);
     const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
@@ -65160,7 +65168,7 @@ fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerr
         try s.snapshotArray(ptr, try s.elementPtr(input.copy, at), .{ .integer = usize_type }, 2);
     } else if (seq.elem == .record and input == .volatile_fill) {
         try s.volatileRecord(seq.elem.record, ptr, input.volatile_fill, .write);
-    } else if (seq.elem != .scalar) {
+    } else if (copy_storage) {
         const src = if (input == .fill) input.fill else try s.elementPtr(input.copy, at);
         if (temp) |tmp| try s.copyToFreshArray(tmp, src, layout.size);
         try s.copyToFreshArray(ptr, temp orelse src, layout.size);
@@ -67722,10 +67730,7 @@ const PointerLayout = struct {
                     if (item != .scalar) return null;
                     break :scalar item.scalar;
                 };
-                // A packed scalar optional does not use the field's presence byte.
-                const item = try Program.optionalStorageElement(try Program.Payload.fromScalar(scalar));
-                if (item != .wide_optional) return null;
-                break :blk item;
+                break :blk try Program.optionalStorageElement(try Program.Payload.fromScalar(scalar));
             } else try namedElement(s, ns, array.elem_type, use) orelse return null;
             if (!std.meta.eql(try elem.layout().array(f.array_len), f.value.array_storage.layout)) return error.TypeMismatch;
             return elem;

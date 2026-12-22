@@ -54,6 +54,8 @@ pub const Family = enum {
     lane,
     cell,
     fetched,
+    bulk,
+    frozen,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -96,6 +98,8 @@ pub const Family = enum {
             .lane => Lane,
             .cell => Cell,
             .fetched => Fetched,
+            .bulk => Bulk,
+            .frozen => Frozen,
         };
     }
 
@@ -1275,6 +1279,56 @@ const Lane = packed struct(u4) {
         try w.print("    {s}42{s}", .{ store, end });
         if (r.array) try w.writeAll("    if (slots[0].? != 17 or slots[2].? != 99) return 2;\n");
         try w.print("    return @intCast({s} orelse return 3);\n}}\n", .{target});
+        return single(a, &source, 42);
+    }
+};
+
+// A hash table can fill a run of empty slots or copy several at once.
+// Check both sides of the run so using the payload width as stride is visible.
+const Bulk = packed struct(u5) {
+    copy: bool,
+    clear: bool,
+    wide: bool,
+    slice: bool,
+    direct: bool,
+
+    fn render(r: Bulk, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const optional = if (r.wide) "?u32" else "?u8";
+        const ty = if (r.direct) optional else "T";
+        if (!r.direct) try w.print("const T = {s};\n", .{optional});
+        try w.print("fn fill(out: {s}{s}, n: {s}) void {{\n", .{ if (r.slice) "[]" else "*[2]", ty, ty });
+        if (r.copy) {
+            try w.print("    const src = [2]{s}{{ n, 17 }};\n    @memcpy(out, &src);\n", .{ty});
+        } else try w.writeAll("    @memset(out, n);\n");
+        const value = if (r.clear) "null" else if (r.wide) "65578" else "42";
+        try w.print("}}\npub fn main() u8 {{\n    var a = [_]{s}{{ 13, 31, 32, 81 }};\n    fill(a[1..3], {s});\n", .{ ty, value });
+        try w.writeAll("    if (a[0].? != 13 or a[3].? != 81) return 1;\n");
+        try w.print("    if (a[1] != {s} or a[2] != {s}) return 2;\n    return 42;\n}}\n", .{ value, if (r.copy) "17" else value });
+        return single(a, &source, 42);
+    }
+};
+
+// A comptime row is copied to runtime memory. Present zero must stay
+// distinct from null, including in the second row of a nested array.
+const Frozen = packed struct(u4) {
+    nested: bool,
+    wide: bool,
+    reversed: bool,
+    named: bool,
+
+    fn render(r: Frozen, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const R = struct {{ slots: {s}[3]?{s}, tail: u8 }};\n", .{ if (r.nested) "[2]" else "", if (r.wide) "u32" else "u8" });
+        const row = if (r.reversed) ".{ null, 0, 25 }" else ".{ 0, null, 25 }";
+        try w.print("fn make() R {{ return .{{ .slots = {s}, .tail = 17 }}; }}\n", .{if (r.nested) try a.print(".{{ .{{ 5, 7, null }}, {s} }}", .{row}) else row});
+        if (r.named) try w.writeAll("const table = make();\n");
+        try w.print("fn read(r: R) u8 {{\n    const slots = r.slots{s};\n", .{if (r.nested) "[1]" else ""});
+        if (r.nested) try w.writeAll("    if (r.slots[0][1].? != 7) return 1;\n");
+        try w.print("    if (slots[{d}] != 0 or slots[{d}] != null) return 2;\n", .{ @intFromBool(r.reversed), @intFromBool(!r.reversed) });
+        try w.print("    return @as(u8, @intCast(slots[2].?)) + r.tail;\n}}\npub fn main() u8 {{ return read({s}); }}\n", .{if (r.named) "table" else "comptime make()"});
         return single(a, &source, 42);
     }
 };

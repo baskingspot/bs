@@ -9874,9 +9874,11 @@ pub const Signature = struct {
             if (array.mode != .value) return error.UnsupportedSignature;
             return sig.addressArrayParameter(index, p, .{ .len = len, .elem = try .decode(ptr) }, .value);
         }
-        if (array.mode == .value) if (array.elem.toIndex()) |i| if (p.tag(i) == .optional_type) {
+        if (array.elem.toIndex()) |i| if (p.tag(i) == .optional_type) {
             const elem = try p.optionalElement(array.elem) orelse return error.UnsupportedSignature;
-            if (elem != .wide_optional) return error.UnsupportedSignature;
+            _ = try elem.layout().array(len);
+            if (elem == .scalar and elem.scalar == .optional) return sig.arrayParameter(index, .{ .len = len, .elem = elem.scalar }, array.mode);
+            if (elem != .wide_optional or array.mode != .value) return error.UnsupportedSignature;
             const shape: NestedArray = .{ .len = len, .elem = elem };
             sig.arrayParameter(index, .{ .len = len, .elem = elem.wide_optional.scalar() }, .value);
             sig.nested_arrays.set(index);
@@ -9894,6 +9896,11 @@ pub const Signature = struct {
                 return sig.aggregateArrayParameter(index, elem, len, array.mode, resolver);
             }
             if (ty == .integer) return sig.arrayParameter(index, try .initMode(ty.integer, len, array.mode), array.mode);
+            if (ty == .parameter_scalar and ty.parameter_scalar == .optional) {
+                const elem = try optionalScalarElement(ty.parameter_scalar.optional);
+                _ = try elem.layout().array(len);
+                return sig.arrayParameter(index, .{ .len = len, .elem = elem.scalar }, array.mode);
+            }
             if (ty == .array) {
                 const shape: NestedArray = .{ .len = len, .elem = .{ .row = .{ .leaf = ty.array, .rows = null } } };
                 sig.arrayParameter(index, .{ .elem = ty.array.elem, .len = len }, array.mode);
@@ -12084,7 +12091,7 @@ fn tableElement(p: *const Program, ptr: pointer.Type) !?Element {
     if (ptr.elem.toIndex()) |i| if (p.tag(i) == .optional_type) {
         if (try p.optionalName(ptr.elem) != null) return null;
         const elem = try p.optionalElement(ptr.elem) orelse return null;
-        return if (elem == .address) elem else null;
+        return if (elem == .address or (elem == .scalar and elem.scalar == .optional)) elem else null;
     };
     if (ptr.passing.terminated()) return null;
     const child = try pointer.decode(&p.zir, ptr.elem) orelse return null;
