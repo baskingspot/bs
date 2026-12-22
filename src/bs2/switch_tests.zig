@@ -55,6 +55,21 @@ test "a guarded return in a redispatching switch exits the surrounding loop" {
     , "start", 42);
 }
 
+test "switch on a comptime enum literal selects a grouped label or else" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime key: @EnumLiteral(), x: u8) u8 {
+        \\    if (@import("builtin").mode == .debug) switch (key) {
+        \\        .first, .@"two/three" => {},
+        \\        else => return 1,
+        \\    } else return 0;
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return pick(.@"two/three", 41) + pick(.other, 4); }
+    , "start", 42);
+}
+
 test "nested switch prongs infer a destructured record and two flags" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

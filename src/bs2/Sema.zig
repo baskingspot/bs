@@ -107657,6 +107657,20 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         }
         break :blk try s.findLocal(source);
     };
+    if (subject) |local| if (!by_ref and local == .enum_literal) {
+        try s.switchTarget(i, .enum_literal, "@EnumLiteral()");
+        if (switch_cases.hasCapture(block)) return error.UnsupportedCapture;
+        // Enum literals have an open domain. Index just the subject and labels.
+        var fields: switch_cases.UnionFields = .empty;
+        try fields.put(s.arena, local.enum_literal, .void_type);
+        var it = block.iterateCases();
+        while (it.next()) |case| for (case.item_infos) |item| {
+            if (item.kind != .enum_literal) return error.UnsupportedExpression;
+            try fields.put(s.arena, p.zir.nullTerminatedString(item.unwrap().enum_literal), .void_type);
+        };
+        const selected = try switch_cases.selectOpenEnumTag(s.arena, p.zir, block, &fields, 0);
+        return selected;
+    };
     if (subject) |local| if (local == .union_value or local == .tagged_field or local == .union_slot) {
         if (block.has_under) try s.invalidSwitchUnderscore(p.data(i).pl_node.src_node.toAbsolute(s.baseline));
         // An allocation without the load is a pointer, not its contents.
