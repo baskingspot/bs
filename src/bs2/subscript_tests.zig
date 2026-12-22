@@ -2164,6 +2164,23 @@ test "undefined sentinel slice fields require a descriptor before use" {
     ++ tail ++ "export fn start() u8 { return read(9); }", "start"));
 }
 
+test "a mutable sentinel byte slice stays writable through a by-value record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Doc = struct { src: [:0]u8 };
+        \\fn edit(doc: Doc) u8 {
+        \\    doc.src[0] += 2;
+        \\    return doc.src[doc.src.len];
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_:0]u8{40, 3};
+        \\    const end = edit(.{.src=&buf});
+        \\    return buf[0] + end;
+        \\}
+    , "start", 42);
+}
+
 test "a sentinel slice through a record pointer includes the endpoint" {
     var s = Session.init(gpa);
     defer s.deinit();

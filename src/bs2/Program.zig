@@ -395,7 +395,8 @@ pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
     if (body.len == 3 and p.tag(body[0]) == .decl_val and p.tag(body[1]) == .ptr_type and p.data(body[1]).ptr_type.flags.has_align) return null;
     const view = try pointer.decode(&p.zir, ref) orelse return null;
     if (body.len == 3 and view.elem != body[0].toRef()) return null;
-    if (view.passing == .slice_z and view.elem == .u8_type) return .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte } };
+    if ((view.passing == .slice_z or view.passing == .mutable_slice_z) and view.elem == .u8_type)
+        return .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte, .passing = view.passing } };
     if (!view.passing.isMany() and view.passing != .slice and view.passing != .mutable_slice) return null;
     const elem: Element = if (try pointer.decode(&p.zir, view.elem)) |child| blk: {
         if (view.passing.isC()) return null;
