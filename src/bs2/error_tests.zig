@@ -30,6 +30,30 @@ test "a type switch builds an error union return type" {
     , "start", 42);
 }
 
+test "a mutable optional tagged result initializes a returned record field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const ID = union(enum) { number: i64, text: []const u8 };
+        \\const Response = struct { id: ?ID };
+        \\fn get(n: u8) error{Bad}!?ID {
+        \\    if (n == 0) return null;
+        \\    return .{ .number = n };
+        \\}
+        \\fn message(n: u8) error{Bad}!Response {
+        \\    var id: ?ID = null;
+        \\    id = try get(n);
+        \\    return .{ .id = id };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = message(0) catch return 1;
+        \\    if (a.id != null) return 2;
+        \\    const b = message(42) catch return 3;
+        \\    return @intCast(b.id.?.number);
+        \\}
+    , "start", 42);
+}
+
 test "zipped error array captures compare by name across distinct sets" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -54706,8 +54706,9 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
     switch (ty) {
         .reified_union => |u| {
             const slot: UnionSlot = .{ .ty = (try s.thawUnion(u.schema)).union_type, .storage = u.storage, .ptr = try s.fieldPtr(ptr, base) };
-            try s.initUnionFieldSlot(slot, .plain, item, stores, depth);
-            return false;
+            var local = false;
+            try s.initUnionFieldSlot(slot, .plain, item, stores, depth, &local);
+            return local;
         },
         .optional_storage => |opt| {
             const inner = opt.tagged orelse return error.UnsupportedUnionType;
@@ -54716,6 +54717,19 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
             if (value == .null_value) {
                 try s.storePresence(dst, inner.layout, .{ .known = false });
                 return false;
+            }
+            if (value == .tagged_field) {
+                const src = value.tagged_field;
+                if (!inner.sameType(src.ty)) return error.TypeMismatch;
+                try s.copyVariant(dst, try s.fieldPtr(src.ptr, src.offset), inner.layout);
+                try s.storePresence(dst, inner.layout, .{ .known = true });
+                return src.borrows_local;
+            }
+            if (value == .union_value) {
+                const u = value.union_value;
+                try s.storeUnion(try u.destination(s, inner, dst), value);
+                try s.storePresence(dst, inner.layout, .{ .known = true });
+                return u.localSlice() or (u.payload.* == .record and u.payload.record.borrows_local);
             }
             if (value != .optional_union_slot) return error.TypeMismatch;
             const slot = value.optional_union_slot;
@@ -55148,7 +55162,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 const dest = try s.fieldPtr(ptr, offset + field.offset);
                 const ty = (try s.thawUnion(u.schema)).union_type;
                 const slot: UnionSlot = .{ .ty = ty, .storage = u.storage, .ptr = dest };
-                try s.initUnionFieldSlot(slot, .plain, init_field, stores, depth);
+                try s.initUnionFieldSlot(slot, .plain, init_field, stores, depth, &borrows_local);
             },
             inline .record, .tagged => |child, kind| {
                 const p = &s.file.program;
@@ -66238,11 +66252,15 @@ const PointerLayout = struct {
                     const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
                     const inst = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
                     if (member.file.program.data(inst).extended.opcode == .union_decl) {
-                        // Reserve the presence byte without claiming a codec for
-                        // the optional arm or losing the nested union's loans.
-                        const nested = try taggedStorage(s, member.file, inst, "", null, depth + 1, reached);
+                        var inner: Program.Record.FieldType = .layout_only;
+                        const nested = try taggedStorage(s, member.file, inst, "", if (variants != null) &inner else null, depth + 1, reached);
                         const storage_layout = try nested.shape.layout.withPresence(true);
-                        if (variants) |items| items[seen.count() - 1].layout_only = storage_layout;
+                        if (variants) |items| try items[seen.count() - 1].resolve(arena, .{ .optional_storage = .{
+                            .layout = storage_layout,
+                            .presence = nested.shape.layout.size,
+                            .tagged = inner.tagged,
+                            .has_slice = inner.tagged.has_slice,
+                        } });
                         borrowed_record = true;
                         record_pointer = true;
                         only_byte_views = false;
@@ -69973,10 +69991,10 @@ const UnionFieldKind = enum { plain, underaligned, optional };
 
 fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, kind: UnionFieldKind, field: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!void {
     const slot: UnionSlot = .{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = ptr };
-    return s.initUnionFieldSlot(slot, kind, field, stores, depth);
+    return s.initUnionFieldSlot(slot, kind, field, stores, depth, null);
 }
 
-fn initUnionFieldSlot(s: *Sema, slot: UnionSlot, kind: UnionFieldKind, field: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!void {
+fn initUnionFieldSlot(s: *Sema, slot: UnionSlot, kind: UnionFieldKind, field: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32, borrows_local: ?*bool) anyerror!void {
     const operand = field.operand;
     const ptr = slot.ptr;
     if (operand == .undef) return s.poison(ptr, try s.coerce(.{ .literal = slot.storage.layout.size }, usize_type));
@@ -70004,17 +70022,21 @@ fn initUnionFieldSlot(s: *Sema, slot: UnionSlot, kind: UnionFieldKind, field: ag
         };
         break :blk try s.infer(operand, depth + 1, null);
     };
-    if (slot.ty.reified()) switch (value) {
-        .union_slot => |src| if (src.borrows_local) return error.UnsupportedUnionType,
-        .union_value => |v| if (v.payload.* == .record and v.payload.record.borrows_local) return error.UnsupportedUnionType,
-        else => {},
-    };
+    if (slot.ty.reified()) {
+        // Copying a union snapshots descriptors, not the storage they name.
+        const local = switch (value) {
+            .union_slot => |src| src.borrows_local,
+            .union_value => |v| v.payload.* == .record and v.payload.record.borrows_local,
+            else => false,
+        };
+        if (local) (borrows_local orelse return error.UnsupportedUnionType).* = true;
+    }
     if (kind == .optional) {
         if (value == .null_value) return s.storePresence(ptr, slot.storage.layout, .{ .known = false });
         // An optional snapshot uses a null pointer for absence. Only the
         // present arm can copy its payload into the inline field.
-        if (value == .optional_union_slot) {
-            const src = value.optional_union_slot;
+        if (value == .optional_union_slot or value == .optional_tagged) {
+            const src = if (value == .optional_tagged) (try s.optionalUnionArgument(value.optional_tagged)).optional_union_slot else value.optional_union_slot;
             const present = try s.runtimeCompare(.neq, src.ptr, try s.coerce(.{ .literal = 0 }, usize_type), usize_type);
             try s.initUnionSlot(slot, .{ .union_slot = src });
             return s.storePresence(ptr, slot.storage.layout, present);

@@ -244,6 +244,23 @@ test "a mutable optional resolves a qualified union alias before its first assig
     , "start", 42);
 }
 
+test "a record variant wraps an existing tagged value in an optional" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = union(enum) { number: u64, text: []const u8 };
+        \\const Response = struct { result: union(enum) { yes: ?Data, no: u8 }, id: u16 };
+        \\fn get(x: u8) error{Bad}!Response {
+        \\    const data: Data = .{ .number = x };
+        \\    return .{ .result = .{ .yes = data }, .id = 9 };
+        \\}
+        \\export fn start() u8 {
+        \\    const r = get(42) catch return 1;
+        \\    return @intCast(r.result.yes.?.number);
+        \\}
+    , "start", 42);
+}
+
 test "a factory return reserves the optional union in an inactive qualified variant" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -424,6 +441,38 @@ test "a reified factory field reads its payload from the declaring file" {
         },
         .{ .path = "row.zig", .bytes = "pub const Row = struct { value: u8 };" },
     }, "start", 42);
+}
+
+test "a mutable factory union forwards a reified record containing a byte view" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { text: []const u8 };
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request, none,
+        \\        pub const Request = struct { n: Params, pub const Params = T; };
+        \\        const State = union(enum) { request: Request.Params, unknown };
+        \\        pub fn get() error{Bad}!@This() {
+        \\            var state: State = .unknown;
+        \\            state = .{ .request = .{ .num = .{ .text = "*" } } };
+        \\            switch (state) {
+        \\                .request => |params| return .{ .request = .{ .n = params } },
+        \\                .unknown => return error.Bad,
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\fn schema() type {
+        \\    var fields: [2]type = undefined; fields[0] = Row; fields[1] = void;
+        \\    return @Union(.auto, enum(u8) { num = 9, other = 2 }, &.{"num", "other"}, &fields, &@splat(.{}));
+        \\}
+        \\export fn start() u8 {
+        \\    const msg = Message(schema()).get() catch return 1;
+        \\    if (msg.request.n != .num) return 2;
+        \\    return msg.request.n.num.text[0];
+        \\}
+    , "start", 42);
 }
 
 test "a switch forwards a reified sibling payload from a factory union" {
