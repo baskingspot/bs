@@ -54381,7 +54381,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
             if (input == .tagged_field) {
                 _ = try s.taggedExpression(i, input, depth, .{ .variant = &dest });
             } else {
-                const key, const sw = try s.typedSwitch(i, depth, .initializer, input);
+                const key, const sw = try s.typedSwitch(i, depth, .inferred, input);
                 _ = try s.switchValue(key, sw, depth, .{ .variant = &dest });
             }
             return dest.borrows_local;
@@ -110019,7 +110019,7 @@ fn switchValue(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, cont
         try s.bindSwitchCapture(key, sw, selected);
         defer s.endSwitchCapture(sw);
         if (context == .scalar and context.scalar == null) if (try s.selectedImport(selected.result)) |value| return value;
-        return context.value(s, selected.result, depth + 1);
+        return context.value(s, context.armRef(selected), depth + 1);
     }
     return s.switchArms(key, sw, depth, context, null);
 }
@@ -110229,7 +110229,25 @@ const VariantSwitch = struct {
     borrows_local: bool = false,
 
     fn write(dest: *VariantSwitch, s: *Sema, ref: Inst.Ref, depth: u32) anyerror!void {
-        if (try s.initVariant(dest.ptr, dest.offset, dest.tagged, s.armOperand(ref), dest.stores, depth, dest.owner)) dest.borrows_local = true;
+        if (depth >= 64) return error.ExpressionTooDeep;
+        const p = &s.file.program;
+        const operand = s.armOperand(ref);
+        if (operand.toIndex()) |i| if (p.tag(i) == .block) {
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            var buf: [2]Ast.Node.Index = undefined;
+            if (p.tree.blockStatements(&buf, node)) |stmts| {
+                const body = p.blockBody(i);
+                if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break" or try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedBody;
+                // The switch joins the field, not assignments to outer SSA variables.
+                const prefix = stmts[0 .. stmts.len - 1];
+                for (prefix) |stmt| if (p.tree.fullVarDecl(stmt) == null) return error.UnsupportedBody;
+                const outer = s.variables.count();
+                defer s.variables.shrinkRetainingCapacity(outer);
+                if (try s.statementsBeforeReturn(prefix, body, s.body_result orelse return error.UnsupportedBody, depth + 1, null)) return error.UnsupportedBody;
+                return dest.write(s, try p.result(body), depth + 1);
+            }
+        };
+        if (try s.initVariant(dest.ptr, dest.offset, dest.tagged, operand, dest.stores, depth, dest.owner)) dest.borrows_local = true;
     }
 };
 
@@ -110245,6 +110263,11 @@ const ArmContext = union(enum) {
     capture: struct { call: *const Emitted, block: Inst.Ref, success: Inst.Ref },
     enum_type: *const Enum,
     array: struct { lhs: Inst.Ref, ty: Int },
+
+    fn armRef(ctx: ArmContext, arm: switch_cases.Arm) Inst.Ref {
+        if (ctx == .variant) if (arm.value_block) |block| return block.toRef();
+        return arm.result;
+    }
 
     fn value(ctx: ArmContext, s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
         if (ctx == .variant) {
@@ -110822,7 +110845,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             continue;
         }
         if (context == .variant) {
-            try context.variant.write(s, case.arm.result, depth + 1);
+            try context.variant.write(s, context.armRef(case.arm), depth + 1);
             if (guarded and s.early_returns.items.len > pending) {
                 exits = true;
                 const status = try s.joinReturnArms(pending, 2, .{ taken, undefined }, .{ active, empty }, s.variables);
@@ -111037,7 +111060,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     if (enumeration != null and (word != null or plain_enum != null)) return error.TypeMismatch;
     if (plain_enum != null and word != null) return error.TypeMismatch;
     if (captured) |u| try u.bind(s, sw, sw.fallback) else try s.bindSwitchCapture(key, sw, sw.fallback);
-    if (arms.len == 0) return context.value(s, sw.fallback.result, depth + 1);
+    if (arms.len == 0) return context.value(s, context.armRef(sw.fallback), depth + 1);
     if (context == .propagate) {
         var tail = (try context.value(s, sw.fallback.result, depth + 1)).fallible;
         var it = std.mem.reverseIterator(arms);
@@ -111055,7 +111078,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         return .{ .fallible = tail };
     }
     if (context == .variant) {
-        try context.variant.write(s, sw.fallback.result, depth + 1);
+        try context.variant.write(s, context.armRef(sw.fallback), depth + 1);
         var it = std.mem.reverseIterator(arms);
         if (guarded and (exits or s.early_returns.items.len > pending)) {
             // Every arm writes the same destination. Only the early return

@@ -8,6 +8,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a union field switch runs local bindings before a nested switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { none, count: u8 };
+        \\const Options = struct { choice: Choice };
+        \\const Reader = struct {
+        \\    pos: u8,
+        \\    fn next(r: *Reader) u8 { r.pos += 1; return r.pos; }
+        \\};
+        \\fn value(o: Options) u8 { return switch (o.choice) { .none => 2, .count => |n| n }; }
+        \\fn run(m: u8, n: u8) u8 {
+        \\    return value(.{ .choice = switch (m) {
+        \\        0 => .none,
+        \\        else => blk: {
+        \\            var r: Reader = .{ .pos = n };
+        \\            const v = r.next();
+        \\            break :blk switch (v) {
+        \\                1 => .{ .count = 3 },
+        \\                else => .{ .count = v },
+        \\            };
+        \\        },
+        \\    } });
+        \\}
+        \\export fn start() u8 { return run(0, 255) + run(1, 0) + run(2, 36); }
+    , "start", 42);
+}
+
 test "a trapping case contributes no value to a union field switch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
