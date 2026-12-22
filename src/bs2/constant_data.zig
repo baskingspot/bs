@@ -80,13 +80,17 @@ pub const Table = struct {
     }
 
     fn emitEvaluated(table: Table, arena: Allocator, atoms: *std.array_hash_map.String(Data), target: []const u8) !void {
+        // Insert children before taking a slot that growth could invalidate.
+        for (table.slots) |entry| if (entry.target == .named) try entry.target.named.emitEvaluated(arena, atoms, entry.target.named.symbol.?);
         const slot = try atoms.getOrPut(arena, target);
         if (!slot.found_existing) {
             const callbacks = try arena.alloc(Pointer, table.slots.len);
-            for (callbacks, table.slots) |*ptr, entry| {
-                if (entry.target != .evaluated) return error.UnsupportedSignature;
-                ptr.* = .{ .offset = entry.offset, .target = entry.target.evaluated, .target_offset = 0, .encoding = .callback64 };
-            }
+            for (callbacks, table.slots) |*ptr, entry| ptr.* = switch (entry.target) {
+                .evaluated => |symbol| .{ .offset = entry.offset, .target = symbol, .target_offset = 0, .encoding = .callback64 },
+                .interior => |offset| .{ .offset = entry.offset, .target = target, .target_offset = offset, .encoding = .abs64 },
+                .named => |child| .{ .offset = entry.offset, .target = child.symbol.?, .target_offset = 0, .encoding = .abs64 },
+                .callback => return error.UnsupportedSignature,
+            };
             slot.value_ptr.* = try table.encodeTable(arena, target, callbacks);
         }
     }
@@ -106,7 +110,9 @@ pub const GlobalTable = struct {
 
 pub const Address = union(enum) {
     named: NamedAddress,
-    evaluated: struct { offset: u32, binding: *const Sema.Binding, target_offset: u32 = 0 },
+    evaluated: Evaluated,
+
+    pub const Evaluated = struct { offset: u32, binding: *const Sema.Binding, target_offset: u32 = 0 };
 };
 
 const NamedAddress = struct {
@@ -318,7 +324,7 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
         pointers[0] = .{ .offset = 0, .target = try writer.globalCallback(global), .target_offset = 0, .encoding = .callback64 };
         return .initialized(symbol, kind, &@as([8]u8, @splat(0)), 8, pointers);
     }
-    if (global.storage == .pointer and global.storage.pointer.optional) return .bss(symbol, layout.size, layout.alignment);
+    if (global.storage == .pointer and global.operand == .null_value) return .bss(symbol, layout.size, layout.alignment);
     if (kind == .data and global.operand == .zero and global.ty == .scalar and cell.decl.decl.linksection_body == null) return .bss(symbol, layout.size, layout.alignment);
     if (global.operand == .undef) {
         const bytes = try arena.alloc(u8, layout.size);
@@ -335,6 +341,18 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
         const ty: Program.Record.FieldType = .{ .slice = .{ .elem = global.ty, .writable = global.storage.pointer.passing == .mutable_slice } };
         try addresses.append(scratch, .{ .named = .{ .field = .{ .name = "", .ty = ty, .offset = 0, .default_body = null, .fixed = false, .empty_slice_default = false }, .name = "", .string = string } });
         return .initialized(symbol, kind, bytes, layout.alignment, &.{});
+    }
+    if (global.storage == .pointer) {
+        const writer = cell.sema orelse return error.UnsupportedSignature;
+        const ptr = global.storage.pointer;
+        try addresses.append(scratch, .{ .evaluated = try writer.globalTarget(cell.decl, global.ty, .{
+            .writable = ptr.passing.writableSingle(),
+            .optional = ptr.optional,
+            .alignment = ptr.alignment,
+            .operand = global.operand,
+            .offset = 0,
+        }) });
+        return .initialized(symbol, kind, try arena.dupe(u8, &@as([8]u8, @splat(0))), 8, &.{});
     }
     if (global.ty == .scalar or global.ty == .union_storage) return encode(arena, scratch, p, symbol, kind, .literal(global.ty, &.{global.operand}, null));
     const bytes = try arena.alloc(u8, layout.size);
@@ -1533,6 +1551,18 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
             repeatFirst(bytes, stride, a.len);
             continue;
         }
+        if (field.ty == .record_pointer) {
+            const writer = global orelse return error.UnsupportedSignature;
+            const sema = writer.sema orelse return error.UnsupportedSignature;
+            var decl = writer.decl;
+            decl.file = writer.files.by_path.get(record.file).?;
+            decl.enclosing = if (record.inst == .main_struct_inst) null else .{ .source = null, .prefix = record.name, .owner = record.inst, .factory = record.factory };
+            const target = try sema.globalUnionField(decl, record, field, try defaults.result(body), writer.offset) orelse return error.UnsupportedSignature;
+            for (init) |item| {
+                if (std.mem.eql(u8, item.name, field.name)) break;
+            } else try writer.addresses.append(scratch, .{ .evaluated = target });
+            continue;
+        }
         if (field.ty != .scalar) return error.UnsupportedSignature;
         try writeField(global, defaults, row[field.offset..], field, try defaults.scalarBody(body), record);
     }
@@ -1684,6 +1714,12 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
         } else {
             const writer = global orelse return error.UnsupportedSignature;
             const addresses = writer.addresses;
+            if (field.ty == .record_pointer) if (writer.sema) |sema| {
+                if (try sema.globalUnionField(writer.decl, record, field, item.operand, writer.offset)) |target| {
+                    try addresses.append(scratch, .{ .evaluated = target });
+                    continue;
+                }
+            };
             if (writer.source == .array) {
                 const binding = try writer.sema.?.arrayRecordPointer(record, field, item.operand);
                 try addresses.append(scratch, .{ .evaluated = .{ .offset = writer.offset + field.offset, .binding = binding } });

@@ -4964,6 +4964,34 @@ test "a skipped store in a value block joins the variable with the label's value
     , "start", 42);
 }
 
+test "a fallback break initializes the record its label returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { a: u32, b: u32 };
+        \\fn find(n: u32) ?u32 {
+        \\    return if (n == 1) null else n;
+        \\}
+        \\fn check(n: u32) error{Bad}!u32 {
+        \\    return if (n == 2) error.Bad else n;
+        \\}
+        \\fn f(n: u32) u32 {
+        \\    const v: P = o: {
+        \\        const x = find(n) orelse break :o .{ .a = 7, .b = n + 4 };
+        \\        const y = check(x) catch break :o .{ .a = 8, .b = x };
+        \\        break :o .{ .a = y, .b = 6 };
+        \\    };
+        \\    return v.a * 10 + v.b;
+        \\}
+        \\export fn start() u8 {
+        \\    if (f(1) != 75) return 1;
+        \\    if (f(2) != 82) return 2;
+        \\    if (f(3) != 36) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a final break's operand leaves through its own fallback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

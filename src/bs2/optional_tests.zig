@@ -2118,6 +2118,82 @@ test "a literal union address follows edits to its tag order and constant" {
     try tests.checkSource(&s, "const Kind = union(enum) { c, num: u32,\n" ++ change, "start", 43);
 }
 
+test "stored union pointers follow edits to their initializers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Kind = union(enum) { num: u32, c };
+        \\fn read(k: *const Kind) u8 { return switch (k.*) { .num => |n| @intCast(n), .c => 30 }; }
+        \\
+    ;
+    const tail =
+        \\const Holder = struct { k: *const Kind };
+        \\var holder: Holder = .{ .k = &named };
+        \\fn set() void { global = constant; }
+        \\export fn start() u8 {
+        \\    const before = read(global);
+        \\    set();
+        \\    if (global != constant) return 1;
+        \\    return before + read(global) + read(holder.k);
+        \\}
+    ;
+    const steps = [_]struct { [:0]const u8, u8 }{
+        .{ "const named: Kind = .{ .num = 5 };\nvar global: *const Kind = &.{ .num = 4 };\nconst constant: *const Kind = &.{ .num = 6 };\n", 15 },
+        // Change each initializer alone, then point it at other storage.
+        .{ "const named: Kind = .{ .num = 5 };\nvar global: *const Kind = &.{ .num = 7 };\nconst constant: *const Kind = &.{ .num = 6 };\n", 18 },
+        .{ "const named: Kind = .{ .num = 5 };\nvar global: *const Kind = &.{ .num = 7 };\nconst constant: *const Kind = &.c;\n", 42 },
+        .{ "const named: Kind = .{ .num = 9 };\nvar global: *const Kind = &.{ .num = 7 };\nconst constant: *const Kind = &.c;\n", 46 },
+        .{ "const named: Kind = .{ .num = 9 };\nvar global: *const Kind = &named;\nconst constant: *const Kind = &.c;\n", 48 },
+        .{ "const named: Kind = .{ .num = 9 };\nvar global: *const Kind = &named;\nconst constant: *const Kind = &named;\n", 27 },
+        .{ "var named: Kind = .{ .num = 8 };\nvar global: *const Kind = &named;\nconst constant: *const Kind = &named;\n", 24 },
+    };
+    inline for (steps) |step| try tests.checkSource(&s, head ++ step[0] ++ tail, "start", step[1]);
+}
+
+test "an edit to an overridden union pointer default is checked again" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\var h: lib.Holder = .{ .k = &.{ .num = 9 } };
+        \\export fn start() u8 { return h.k.num; }
+    ;
+    const head = "pub const Kind = union(enum) { num: u8, c };\npub const Holder = struct { k: *const Kind = ";
+    const valid = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = head ++ "&.{ .num = 4 } };" } };
+    const invalid = [_]Session.Source{ valid[0], .{ .path = "lib.zig", .bytes = head ++ "&.{ .other = 4 } };" } };
+    try tests.checkFiles(&s, &valid, "start", 9);
+    try testing.expectError(error.MissingMember, s.beginFiles(&invalid, "start"));
+    try tests.checkFiles(&s, &valid, "start", 9);
+}
+
+test "a stored union pointer resolves its literal in the declaring namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Kind = enum { other };
+        \\fn read(k: *const lib.Kind) u8 { return switch (k.*) { .num => |n| n, .c => 30 }; }
+        \\export fn start() u8 {
+        \\    const local: *const lib.Kind = &.eight;
+        \\    const h: lib.Holder = .{};
+        \\    lib.Table.current = local;
+        \\    if (lib.Table.first != lib.Table.first) return 1;
+        \\    return read(lib.Table.first) + read(h.k) + read(lib.Table.current);
+        \\}
+    ;
+    const lib =
+        \\pub const Kind = union(enum) { num: u8, c, pub const eight: Kind = .{ .num = 8 }; };
+        \\const base: Kind = .{ .num = 3 };
+        \\pub const Holder = struct { k: *const Kind = &.c };
+        \\pub const Table = struct {
+        \\    const own: Kind = .{ .num = 1 };
+        \\    pub const first: *const Kind = &own;
+        \\    pub var current: *const Kind = &base;
+        \\};
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", 39);
+}
+
 test "a declaration literal argument names a union constant" {
     var s = Session.init(gpa);
     defer s.deinit();

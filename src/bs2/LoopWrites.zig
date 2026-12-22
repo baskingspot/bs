@@ -30,6 +30,19 @@ copy_input: bool,
 /// A block in the loop's own condition stores to a live binding.
 condition: bool = false,
 
+const empty: LoopWrites = .{
+    .scalars = .{},
+    .scratch = .{},
+    .cursors = .{},
+    .locals = 0,
+    .has_return = false,
+    .arm_return = false,
+    .has_continue = false,
+    .local_break = false,
+    .outer_break = false,
+    .copy_input = false,
+};
+
 const Keys = struct {
     refs: [max]Inst.Ref = undefined,
     len: u8 = 0,
@@ -91,7 +104,9 @@ pub fn analyze(input: Input, updates: Program.LoopUpdates, bindings: anytype) !L
     var writes = try summarize(input, .loop(updates), bindings, 0);
     if (updates.condition_ref != .none and input.program.tag(updates.block) == .loop) {
         const test_block = input.program.blockBody(updates.block)[0];
-        writes.condition = try writes.walkCondition(&input, input.program.blockBody(test_block), bindings, 0);
+        const cond = try writes.walkCondition(&input, .loop(updates), input.program.blockBody(test_block), bindings, 0);
+        writes.condition = cond.stores;
+        writes.local_break = writes.local_break or cond.breaks;
     }
     // A later write in either arm can invalidate an earlier scalar store.
     // Keep these bindings out of the header's unconditional SSA copies.
@@ -121,18 +136,7 @@ const Body = struct {
 };
 
 fn summarize(input: Input, updates: Body, bindings: anytype, depth: u32) !LoopWrites {
-    var writes: LoopWrites = .{
-        .scalars = .{},
-        .scratch = .{},
-        .cursors = .{},
-        .locals = 0,
-        .has_return = false,
-        .arm_return = false,
-        .has_continue = false,
-        .local_break = false,
-        .outer_break = false,
-        .copy_input = false,
-    };
+    var writes: LoopWrites = .empty;
     const local = try writes.walk(&input, updates, bindings, depth);
     writes.local_break = local or writes.local_break;
     return writes;
@@ -156,25 +160,33 @@ fn memorySlot(input: *const Input, dest: Inst.Ref, bindings: anytype) !bool {
     return false;
 }
 
-// Only a braced block can store from a condition. Its breaks supply the
-// condition's value, so none of them reach the loop being summarized.
-fn walkCondition(w: *LoopWrites, input: *const Input, body: []const Inst.Index, bindings: anytype, depth: u32) anyerror!bool {
+// Only a braced block, alone or in a switch prong, can store from a
+// condition. A prong can also return, or leave or continue the loop being
+// summarized. Other breaks supply the condition's value.
+fn walkCondition(w: *LoopWrites, input: *const Input, updates: Body, body: []const Inst.Index, bindings: anytype, depth: u32) anyerror!struct { stores: bool, breaks: bool } {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = input.program;
     var stores = false;
+    var breaks = false;
     for (body) |inst| switch (p.tag(inst)) {
         .bool_br_and, .bool_br_or => {
             const rhs = p.zir.extraData(Inst.BoolBr, p.data(inst).pl_node.payload_index);
-            if (try w.walkCondition(input, p.zir.bodySlice(rhs.end, rhs.data.body_len), bindings, depth + 1)) stores = true;
+            const nested = try w.walkCondition(input, updates, p.zir.bodySlice(rhs.end, rhs.data.body_len), bindings, depth + 1);
+            stores = stores or nested.stores;
+            breaks = breaks or nested.breaks;
         },
-        .block => {
+        .block, .switch_block, .switch_block_ref, .switch_block_err_union => |tag| {
             var buf: [2]Ast.Node.Index = undefined;
-            if (p.tree.blockStatements(&buf, p.data(inst).pl_node.src_node.toAbsolute(input.baseline)) == null) continue;
-            var inner = input.*;
-            inner.outer_block = null;
-            const writes = try summarize(inner, .{ .block = inst, .continue_block = inst, .parts = .{ &.{inst}, &.{} }, .ends_break = false }, bindings, depth + 1);
+            if (tag == .block and p.tree.blockStatements(&buf, p.data(inst).pl_node.src_node.toAbsolute(input.baseline)) == null) continue;
+            var inner = updates;
+            inner.ends_break = false;
+            inner.parts = .{ &.{inst}, &.{} };
+            var writes: LoopWrites = .empty;
+            if (try writes.walk(input, inner, bindings, depth + 1)) breaks = true;
+            inline for (.{ "has_return", "arm_return", "has_continue", "local_break", "outer_break", "copy_input" }) |flag| {
+                if (@field(writes, flag)) @field(w, flag) = true;
+            }
             w.locals += writes.locals;
-            w.copy_input = w.copy_input or writes.copy_input;
             for (writes.scalars.slice()) |key| {
                 const discarded = std.mem.findScalar(Inst.Ref, writes.discarded.slice(), key) != null;
                 try w.record(key, if (discarded) .discarded else .scalar);
@@ -185,7 +197,7 @@ fn walkCondition(w: *LoopWrites, input: *const Input, body: []const Inst.Index, 
         },
         else => {},
     };
-    return stores;
+    return .{ .stores = stores, .breaks = breaks };
 }
 
 // A nested loop contributes writes and returns, but consumes its own breaks.
@@ -229,7 +241,10 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             try w.record(store.lhs, target);
             if (depth != 0 and target == .scratch) try w.nested_scratch.add(store.lhs);
         },
-        .bool_br_and, .bool_br_or => _ = try w.walkCondition(input, &.{inst}, bindings, depth + 1),
+        .bool_br_and, .bool_br_or => {
+            const cond = try w.walkCondition(input, updates, &.{inst}, bindings, depth + 1);
+            if (cond.breaks) has_break = true;
+        },
         .@"defer" => {
             // A scoped assignment can be the only write to a loop input.
             const action = p.data(inst).@"defer";
@@ -303,7 +318,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             child.continue_block = updates.continue_block;
             _ = try w.walk(&nested, child, bindings, depth + 1);
             if (loop.condition_ref != .none and p.tag(inst) == .loop)
-                _ = try w.walkCondition(&nested, p.blockBody(p.blockBody(inst)[0]), bindings, depth + 1);
+                _ = try w.walkCondition(&nested, child, p.blockBody(p.blockBody(inst)[0]), bindings, depth + 1);
             if (loop.exhaustion.len != 0) {
                 var handler = child;
                 handler.parts = .{ loop.exhaustion, &.{} };
@@ -314,7 +329,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             if (p.tag(inst) == .switch_block_err_union) w.has_return = true;
             // switchBlocks joins up to two words (slice pointer and length)
             // in the variable table that owns the loop's carried references.
-            if (p.tag(inst) == .switch_block) w.locals += 2;
+            w.locals += 2;
             var arms = updates;
             arms.ends_break = false;
             const sw = p.zir.getSwitchBlock(inst);
@@ -362,7 +377,10 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 },
                 else => {},
             };
-            if (p.tree.fullIf(node) != null) _ = try w.walkCondition(input, p.blockBody(inst), bindings, depth + 1);
+            if (p.tree.fullIf(node) != null) {
+                const cond = try w.walkCondition(input, updates, p.blockBody(inst), bindings, depth + 1);
+                if (cond.breaks) has_break = true;
+            }
             if (p.tree.blockStatements(&buf, node) != null) {
                 arms.enclosing_block = inst;
                 arms.parts = .{ p.blockBody(inst), &.{} };

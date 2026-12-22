@@ -4014,7 +4014,9 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
         .str, .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value, .elem_type, .struct_init_ref, .struct_init_empty_ref_result => {},
         .decl_ref, .validate_ref_ty, .decl_val, .int, .int_big, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_const, .save_err_ret_index => if (block == null) return error.UnsupportedExpression,
+        .coerce_ptr_elem_ty => {},
         .ref => {
+            if (try p.globalInitField(record, value, i.toRef())) |field| if (field.ty == .record_pointer) continue;
             // AstGen takes a const's address at its binding, before the
             // method call. It is not a relocatable global address.
             if (block == null or p.tag(init[n + 1]) != .validate_const or p.data(init[n + 1]).un_node.operand != p.data(i).un_tok.operand) return error.UnsupportedExpression;
@@ -4394,6 +4396,21 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             };
             if (payload == .record and payload.record.layout.size == 0) return error.UnsupportedSignature;
             return .{ .ty = payload, .storage = if (payload == .record) .optional_record else .optional_integer, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+        }
+        if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var" and declared == last.toRef()) pointee: {
+            const optional = p.tag(last) == .optional_type;
+            const child = if (optional) p.data(last).un_node.operand else declared;
+            const ptr = try pointer.decode(&p.zir, child) orelse break :pointee;
+            if (!ptr.passing.isSingle() or ptr.elem.toIndex() == null or p.countType(ptr.elem) != null) break :pointee;
+            switch (p.tag(ptr.elem.toIndex().?)) {
+                .decl_val, .field_ptr_load, .extended => {},
+                else => break :pointee,
+            }
+            if (!optional and operand == .null_value) return error.TypeMismatch;
+            const elem = try resolver.globalPointee(ptr.elem, owner);
+            if (elem != .incomplete or elem.incomplete == null) break :pointee;
+            // The data writer resolves the initializer's address.
+            return .{ .ty = elem, .storage = .{ .pointer = .{ .passing = ptr.passing, .optional = optional } }, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
         }
         if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var" and declared == last.toRef() and
             (p.tag(last) == .field_ptr_load or p.tag(last) == .call or p.tag(last) == .field_call))

@@ -6540,6 +6540,58 @@ test "comptime stores in known switch arms retain the enclosing runtime conditio
     try testing.expectEqual(9, d.notes[0].location.column);
 }
 
+test "an error switch forbids comptime stores to variables outside the reached arm" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\fn read(n: u32) !u32 { return if (n == 2) error.Bad else n; }
+        \\fn run(n: u32) u32 {
+        \\    var sum: u32 = 1;
+        \\    var row: [2]u32 = .{ 0, 5 }; row[0] = 1;
+        \\
+    ;
+    const tail =
+        \\
+        \\    sum += v;
+        \\    return sum + row[1];
+        \\}
+        \\export fn answer() u32 { return
+    ;
+    const Case = struct { body: []const u8, arg: []const u8, column: u32, note: u32 };
+    const rejected = [_]Case{
+        .{ .body = "const v = read(n) catch |err| switch (err) { error.Bad => arm: { sum += 3; break :arm 8; } };", .arg = "2", .column = 70, .note = 19 },
+        .{ .body = "const v = read(n) catch |err| switch (err) { error.Bad => arm: { row[1] = 3; break :arm 8; } };", .arg = "2", .column = 73, .note = 19 },
+        .{ .body = "const v = if (read(n)) |x| arm: { sum += x; break :arm x; } else |err| switch (err) { error.Bad => 8 };", .arg = "1", .column = 39, .note = 19 },
+        .{ .body = "var v: u32 = 0; if (read(n)) |x| { v = x; } else |err| switch (err) { error.Bad => { v = 8; } }", .arg = "2", .column = 88, .note = 25 },
+    };
+    inline for (rejected) |case| {
+        try testing.expectError(error.ComptimeStore, s.begin(head ++ case.body ++ tail ++ " comptime run(" ++ case.arg ++ "); }", "answer"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("store to comptime variable depends on runtime condition", d.reason.lowering);
+        try testing.expectEqual(5, d.location.line);
+        try testing.expectEqual(case.column, d.location.column);
+        try testing.expectEqual(2, d.notes.len);
+        try testing.expectEqualStrings("runtime condition here", d.notes[0].message);
+        try testing.expectEqual(5, d.notes[0].location.line);
+        try testing.expectEqual(case.note, d.notes[0].location.column);
+        try testing.expectEqualStrings("called at comptime here", d.notes[1].message);
+    }
+    const store = rejected[0].body;
+    // The same source is legal at runtime, and at comptime until the arm runs.
+    try checkSource(&s, head ++ store ++ tail ++ " run(2); }", "answer", 17);
+    try checkSource(&s, head ++ store ++ tail ++ " comptime run(1); }", "answer", 7);
+    try checkSource(&s, head ++
+        \\const v = read(n) catch |err| switch (err) { error.Bad => arm: {
+        \\    var x: u32 = 3;
+        \\    if (n == 7) sum += 9;
+        \\    x += n;
+        \\    break :arm x;
+        \\} };
+    ++ tail ++ " comptime run(2); }", "answer", 11);
+}
+
 test "comptime stores through calls inherit runtime conditions only for outer cells" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

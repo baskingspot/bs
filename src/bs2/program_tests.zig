@@ -752,6 +752,89 @@ test "fallible lookups check pointer qualifiers and the error set at each arm" {
     }
 }
 
+test "a generated union pointer survives in a local or field after its setter returns" {
+    try regression(.stored, 0);
+    try regression(.stored, 20);
+    try regression(.stored, 112);
+    try regression(.stored, 1);
+    try regression(.stored, 25);
+    try regression(.stored, 101);
+}
+
+test "a generated union pointer global follows its initializer and later stores" {
+    try regression(.stored, 2);
+    try regression(.stored, 22);
+    try regression(.stored, 58);
+    try regression(.stored, 94);
+}
+
+test "a generated union pointer constant keeps one address" {
+    try regression(.stored, 3);
+    try regression(.stored, 31);
+    try regression(.stored, 35);
+    try regression(.stored, 71);
+    try regression(.stored, 127);
+}
+
+test "stored union pointers reject a union with the same members" {
+    const unions = "const A = union(enum) { c, x: u8 };\nconst B = union(enum) { c, x: u8 };\nconst a: A = .c;\nfn read(b: *const B) u8 { return if (b.* == .c) 42 else 1; }\n";
+    const storage = [_][2][]const u8{
+        .{ "pub fn main() u8 { const p: *const B = ", "; return read(p); }" },
+        .{ "pub fn main() u8 { var p: *const B = &.c; p = ", "; return read(p); }" },
+        .{ "const H = struct { p: *const B };\npub fn main() u8 { const h: H = .{ .p = ", " }; return read(h.p); }" },
+        .{ "const H = struct { p: *const B = ", " };\npub fn main() u8 { const h: H = .{}; return read(h.p); }" },
+        .{ "var p: *const B = ", ";\npub fn main() u8 { return read(p); }" },
+        .{ "const p: *const B = ", ";\npub fn main() u8 { return read(p); }" },
+    };
+    inline for (storage) |s| inline for (.{ "&a", "&A{ .x = 1 }", "&@as(A, .c)" }) |value| {
+        const program: []const File = &.{.{ .path = "root.zig", .bytes = unions ++ s[0] ++ value ++ s[1] }};
+        errdefer print("{s}\n", .{program[0].bytes});
+        try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 42 }, .propagate));
+    };
+}
+
+test "only optional union pointer globals can start null" {
+    const head = "const T = union(enum) { a, b: u32 };\nvar p: ";
+    try written(&.{.{ .path = "root.zig", .bytes = head ++ "?*const T = null;\npub fn main() u8 { return if (p == null) 42 else 1; }" }}, 42);
+    inline for (.{ "*const T = null;", "*T = &.a;" }) |bad| {
+        const program: []const File = &.{.{ .path = "root.zig", .bytes = head ++ bad ++ "\npub fn main() u8 { return if (p.* == .a) 42 else 1; }" }};
+        try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 42 }, .propagate));
+    }
+}
+
+test "an overridden union pointer default is still checked" {
+    const head =
+        \\const Kind = union(enum) { num: u8, c, const eight: @This() = .{ .num = 8 }; };
+        \\const Twin = union(enum) { num: u8, c };
+        \\const twin: Twin = .c;
+        \\fn read(k: *const Kind) u8 { return if (k.* == .num) k.num else 1; }
+        \\const Holder = struct { k: *const Kind =
+        \\
+    ;
+    const storage = [_][]const u8{
+        "pub fn main() u8 { const h: Holder = .{ .k = &.{ .num = 42 } }; return read(h.k); }",
+        "const h: Holder = .{ .k = &.{ .num = 42 } };\npub fn main() u8 { return read(h.k); }",
+        "var h: Holder = .{ .k = &.{ .num = 42 } };\npub fn main() u8 { return read(h.k); }",
+        "const Outer = struct { h: Holder };\nvar o: Outer = .{ .h = .{ .k = &.{ .num = 42 } } };\npub fn main() u8 { return read(o.h.k); }",
+    };
+    const defaults = [_]struct { []const u8, ?anyerror }{
+        // The same program compiles when the unused default is valid.
+        .{ "&.{ .num = 4 }", null },
+        .{ "&.eight", null },
+        .{ "&.{ .other = 4 }", error.MissingMember },
+        .{ "&.other", error.MissingMember },
+        .{ "&.{ .num = 300 }", error.OutOfRange },
+        .{ "&Twin{ .num = 4 }", error.TypeMismatch },
+        .{ "&twin", error.TypeMismatch },
+    };
+    inline for (storage) |use| inline for (defaults) |default| {
+        const program: []const File = &.{.{ .path = "root.zig", .bytes = head ++ default[0] ++ " };\n" ++ use }};
+        errdefer print("{s}\n", .{program[0].bytes});
+        const result = check.run(std.testing.allocator, .{ .files = program, .expected = 42 }, .propagate);
+        if (default[1]) |err| try std.testing.expectError(err, result) else try std.testing.expectEqual(null, try result);
+    };
+}
+
 test "a pointer to a coerced tag literal keeps its nominal type" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const A = union(enum) { c, x: u8 };
@@ -760,6 +843,289 @@ test "a pointer to a coerced tag literal keeps its nominal type" {
         \\pub fn main() u8 { return read(&@as(A, .c)); }
     }};
     try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 42 }, .propagate));
+}
+
+test "generated switch values carry outer writes to the rest of the loop" {
+    try regression(.carried, 1);
+    try regression(.carried, 2);
+    try regression(.carried, 69);
+    try regression(.carried, 127);
+}
+
+test "generated conditions carry writes through a prong that leaves the loop" {
+    try regression(.leaving, 4);
+    try regression(.leaving, 8);
+    try regression(.leaving, 21);
+    try regression(.leaving, 22);
+    try regression(.leaving, 33);
+    try regression(.leaving, 34);
+    try regression(.leaving, 127);
+}
+
+test "an error recovery in a condition can leave an outer loop after a write" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn even(n: usize) error{ Odd, Last }!bool {
+        \\    if (n == 1) return error.Odd;
+        \\    if (n == 4) return error.Last;
+        \\    return n % 2 == 0;
+        \\}
+        \\pub fn main() u8 {
+        \\    var sum: u8 = 0;
+        \\    var hits: u8 = 0;
+        \\    rounds: for (0..3) |round| {
+        \\        for (round..6) |i| {
+        \\            if (even(i) catch |err| switch (err) {
+        \\                error.Odd => arm: {
+        \\                    sum += 7;
+        \\                    break :arm round == 1;
+        \\                },
+        \\                error.Last => {
+        \\                    sum += 20;
+        \\                    if (round == 0) continue :rounds;
+        \\                    break :rounds;
+        \\                },
+        \\            }) hits += 1;
+        \\        }
+        \\    }
+        \\    return sum * 3 + hits;
+        \\}
+    }}, 166);
+}
+
+test "a recovery is the only write to a variable that its loop carries" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn read(n: usize) error{ Low, High }!u32 {
+        \\    return if (n == 1) error.Low else if (n == 4) error.High else 1;
+        \\}
+        \\pub fn main() u8 {
+        \\    var low: u32 = 0;
+        \\    var sum: u32 = 0;
+        \\    for (0..6) |i| {
+        \\        const n: u32 = read(i) catch |err| switch (err) {
+        \\            error.Low => arm: {
+        \\                low += 6;
+        \\                break :arm 3;
+        \\            },
+        \\            error.High => 1,
+        \\        };
+        \\        sum += n;
+        \\    }
+        \\    return @intCast(low * 10 + sum);
+        \\}
+    }}, 68);
+}
+
+test "a guard inside a condition's prong transfers past the innermost loop" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const Op = union(enum) { skip, add: u32, stop };
+        \\fn run(ops: []const Op, last: u32) u32 {
+        \\    var sum: u32 = 0;
+        \\    var hits: u32 = 0;
+        \\    rounds: for (0..3) |round| {
+        \\        for (ops, 0..) |op, i| {
+        \\            if (i != 1 and switch (op) {
+        \\                .skip => false,
+        \\                .add => |n| arm: {
+        \\                    sum += n;
+        \\                    if (n == last) continue :rounds;
+        \\                    break :arm sum % 2 == 0;
+        \\                },
+        \\                .stop => break :rounds,
+        \\            }) hits += 1;
+        \\            sum += 1;
+        \\        }
+        \\        sum += @intCast(round);
+        \\    }
+        \\    return sum * 2 + hits;
+        \\}
+        \\pub fn main() u8 {
+        \\    const ops: []const Op = &.{ .{ .add = 2 }, .stop, .{ .add = 3 }, .{ .add = 4 }, .stop };
+        \\    return @intCast(run(ops, 4) + run(ops, 9));
+        \\}
+    }}, 103);
+}
+
+test "an error recovery joins its writes with the success payload" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn read(n: usize) error{ Low, High }!u32 {
+        \\    if (n == 1) return error.Low;
+        \\    if (n == 3) return error.High;
+        \\    return 4;
+        \\}
+        \\pub fn main() u8 {
+        \\    var low: u32 = 0;
+        \\    var high: u32 = 0;
+        \\    var sum: u32 = 0;
+        \\    for (0..5) |i| {
+        \\        const n: u32 = read(i) catch |err| switch (err) {
+        \\            error.Low => arm: {
+        \\                low += 7;
+        \\                break :arm 1;
+        \\            },
+        \\            error.High => arm: {
+        \\                high += low + 3;
+        \\                break :arm 2;
+        \\            },
+        \\        };
+        \\        sum += n;
+        \\    }
+        \\    return @intCast(sum * 10 + low + high);
+        \\}
+    }}, 167);
+}
+
+test "a switch in a condition carries its writes into the next iteration" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const Op = union(enum) { skip, add: u32 };
+        \\fn run(ops: []const Op) u32 {
+        \\    var sum: u32 = 0;
+        \\    var hits: u32 = 0;
+        \\    for (ops, 0..) |op, i| {
+        \\        if (i != 1 and switch (op) {
+        \\            .skip => false,
+        \\            .add => |n| arm: {
+        \\                sum += n;
+        \\                break :arm sum > 5;
+        \\            },
+        \\        }) hits += 1;
+        \\        while (switch (op) {
+        \\            .skip => false,
+        \\            .add => |n| arm: {
+        \\                sum += 1;
+        \\                break :arm sum < n * 3;
+        \\            },
+        \\        }) hits += 10;
+        \\    }
+        \\    return sum * 3 + hits;
+        \\}
+        \\pub fn main() u8 {
+        \\    return @intCast(run(&.{ .{ .add = 3 }, .{ .add = 4 }, .skip, .{ .add = 5 } }));
+        \\}
+    }}, 125);
+}
+
+test "a value switch joins its writes beside a bare continue or break" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const Op = union(enum) { skip, add: u32, stop };
+        \\fn run(ops: []const Op, last: bool) u32 {
+        \\    var sum: u32 = 0;
+        \\    var count: u32 = 0;
+        \\    for (ops) |op| {
+        \\        const n: u32 = switch (op) {
+        \\            .skip => continue,
+        \\            .add => |n| arm: {
+        \\                sum += n;
+        \\                break :arm n + 1;
+        \\            },
+        \\            .stop => if (last) break else 9,
+        \\        };
+        \\        count += n;
+        \\    }
+        \\    return sum * 10 + count;
+        \\}
+        \\pub fn main() u8 {
+        \\    const ops = [_]Op{ .{ .add = 2 }, .skip, .stop, .{ .add = 4 } };
+        \\    return @intCast(run(&ops, false) + run(&ops, true));
+        \\}
+    }}, 100);
+}
+
+test "a value prong writes packed fields and nested scopes before widening its result" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const Bits = packed struct(u16) { low: u8 = 0, high: u8 = 0 };
+        \\const Op = union(enum) { skip, add: u32, pair: u8 };
+        \\fn run(ops: []const Op) u32 {
+        \\    var bits: Bits = .{};
+        \\    var sum: u32 = 0;
+        \\    for (ops) |op| {
+        \\        const n = switch (op) {
+        \\            .skip => @as(u8, 1),
+        \\            .add => |n| arm: {
+        \\                {
+        \\                    bits.high += 2;
+        \\                    sum += n;
+        \\                }
+        \\                break :arm n;
+        \\            },
+        \\            .pair => |n| arm: {
+        \\                bits.low += n;
+        \\                break :arm n;
+        \\            },
+        \\        };
+        \\        sum += n;
+        \\    }
+        \\    return sum + bits.low + @as(u32, bits.high) * 16;
+        \\}
+        \\pub fn main() u8 {
+        \\    return @intCast(run(&.{ .skip, .{ .add = 11 }, .{ .pair = 6 }, .{ .add = 3 } }));
+        \\}
+    }}, 105);
+}
+
+test "an early break passes over a later write in a typed argument" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const Op = enum { skip, add };
+        \\fn half(n: u32) u32 {
+        \\    return n / 2;
+        \\}
+        \\fn run(ops: []const Op) u32 {
+        \\    var sum: u32 = 0;
+        \\    var total: u32 = 0;
+        \\    for (ops, 0..) |op, i| {
+        \\        total += half(switch (op) {
+        \\            .skip => 6,
+        \\            .add => arm: {
+        \\                const n: u32 = @intCast(i);
+        \\                if (n == 1) break :arm n + 20;
+        \\                sum += n;
+        \\                break :arm n * 4;
+        \\            },
+        \\        });
+        \\    }
+        \\    return total * 5 + sum;
+        \\}
+        \\pub fn main() u8 {
+        \\    return @intCast(run(&.{ .skip, .add, .add, .add }));
+        \\}
+    }}, 120);
+}
+
+test "nested value switches carry the writes from every level" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const Op = union(enum) { skip, add: u32, stop: u32 };
+        \\fn run(ops: []const Op, kinds: [4]u32) u32 {
+        \\    var outer: u32 = 0;
+        \\    var inner: u32 = 0;
+        \\    for (ops, 0..) |op, i| {
+        \\        const n: u32 = switch (op) {
+        \\            .skip => 1,
+        \\            .add => |n| arm: {
+        \\                outer += n;
+        \\                const m: u32 = switch (kinds[i]) {
+        \\                    0 => 2,
+        \\                    else => |k| arm2: {
+        \\                        inner += outer;
+        \\                        break :arm2 k;
+        \\                    },
+        \\                };
+        \\                break :arm m + inner;
+        \\            },
+        \\            .stop => |n| switch (kinds[i]) {
+        \\                0 => n,
+        \\                else => arm: {
+        \\                    inner += 3;
+        \\                    break :arm outer;
+        \\                },
+        \\            },
+        \\        };
+        \\        outer += n;
+        \\    }
+        \\    return outer + inner * 2;
+        \\}
+        \\pub fn main() u8 {
+        \\    return @intCast(run(&.{ .{ .add = 3 }, .{ .add = 2 }, .{ .stop = 9 }, .{ .stop = 1 } }, .{ 5, 0, 1, 0 }));
+        \\}
+    }}, 49);
 }
 
 test "a pointer to an explicit union literal keeps its nominal type" {
@@ -982,6 +1348,94 @@ test "edits to a forwarded constant or function pointer reach the reflected call
     try tests.checkSource(&s, head ++ "once" ++ middle ++ " 7)}); }", "start", 7);
 }
 
+test "generated noinline anyerror results name their error" {
+    // Every payload directly, then two saved results through another body.
+    inline for (.{ 0, 1, 2, 3 }) |mask| try regression(.opened, mask);
+    inline for (.{ 16, 17, 18, 19 }) |mask| try regression(.opened, mask + 32);
+}
+
+test "saved open results separate errors from success" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn Result(comptime T: type) type { return anyerror!T; }
+        \\noinline fn get(comptime T: type, k: u32) Result(T) {
+        \\    if (k == 0) return error.Big;
+        \\    if (k == 1) return error.Mid;
+        \\    return @intCast(k);
+        \\}
+        \\noinline fn text(comptime T: type, k: u32) Result(T) {
+        \\    if (k == 0) return error.Big;
+        \\    return "abc";
+        \\}
+        \\pub fn main() u8 {
+        \\    var sum: u32 = 0;
+        \\    var i: u32 = 0;
+        \\    while (i < 4) : (i += 1) {
+        \\        const saved = get(u8, i);
+        \\        sum += if (saved) |x| x else |e| if (e == error.Big) 10 else 20;
+        \\    }
+        \\    if (sum != 35) return 1;
+        \\    const bad = text([]const u8, 0);
+        \\    const good = text([]const u8, 1);
+        \\    if (good) |xs| if (xs.len != 3) return 2 else {} else |_| return 3;
+        \\    if (bad) |_| return 4 else |e| if (e != error.Big) return 5;
+        \\    const name = @errorName(if (get(u8, 1)) |_| return 6 else |e| e);
+        \\    return if (name[0] == 'M') 42 else 7;
+        \\}
+    }}, 42);
+}
+
+test "edits to a noinline open result reach its saved error" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const tail =
+        \\(comptime T: type, k: u32) Result(T) {
+        \\    if (k > 9) return error.Big;
+        \\    return 7;
+        \\}
+        \\export fn start() u8 {
+        \\    const saved = get(u8, 10);
+        \\    return if (saved) |x| x else |e| if (e == error.Big) 42 else 3;
+        \\}
+    ;
+    const open = "fn Result(comptime T: type) type { return anyerror!T; }\n";
+    const closed = "fn Result(comptime T: type) type { return error{ Mid, Big }!T; }\n";
+    const renamed = comptime blk: {
+        const at = std.mem.find(u8, tail, "error.Big").?;
+        break :blk tail[0..at] ++ "error.Mid" ++ tail[at + "error.Big".len ..];
+    };
+    try tests.checkSource(&s, open ++ "noinline fn get" ++ tail, "start", 42);
+    try tests.checkSource(&s, open ++ "noinline fn get" ++ renamed, "start", 3);
+    try tests.checkSource(&s, open ++ "fn get" ++ tail, "start", 42);
+    try tests.checkSource(&s, closed ++ "noinline fn get" ++ tail, "start", 42);
+    try tests.checkSource(&s, open ++ "noinline fn get" ++ tail, "start", 42);
+}
+
+test "a tuple's runtime values share one specialization" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\noinline fn target(x: u32, y: u32) u32 { return x * 10 + y; }
+        \\fn call(args: anytype) u32 { return @call(.auto, target, args); }
+        \\fn run(n: u32) u32 { return
+    ;
+    const tail = "; }\nexport fn start() u32 { return run(1); }";
+    // start, run and target, then one unit per distinct tuple type.
+    for ([_]struct { [:0]const u8, u64, usize, usize }{
+        .{ head ++ " call(.{ n + 1, n }) + call(.{ n + 2, n + 5 })" ++ tail, 57, 4, 0 },
+        .{ head ++ " call(.{ n + 3, n }) + call(.{ n + 2, n + 5 })" ++ tail, 77, 4, 3 },
+        .{ head ++ " call(.{ n + 1, @as(u32, 1) }) + call(.{ n + 2, @as(u32, 1) })" ++ tail, 52, 4, 2 },
+        .{ head ++ " call(.{ n + 1, @as(u32, 1) }) + call(.{ n + 2, @as(u32, 6) })" ++ tail, 57, 5, 3 },
+    }) |case| {
+        try tests.checkSource(&s, case[0], "start", case[1]);
+        try std.testing.expectEqual(case[2], s.committed.?.units.count());
+        try std.testing.expectEqual(case[3], s.committed.?.reused);
+    }
+}
+
 test "generated enum tag aliases agree in signatures, conversions and type comparisons" {
     try regression(.backing, 0);
     try regression(.backing, 9);
@@ -1011,6 +1465,39 @@ test "generated optional record defaults preserve updates and reset through a po
     try regression(.accumulator, 8);
     try regression(.accumulator, 10);
     try regression(.accumulator, 63);
+}
+
+test "a fallback break in a loop fills the record before running defers" {
+    try regression(.fallback, 32);
+    try regression(.fallback, 33);
+    try regression(.fallback, 63);
+}
+
+test "generated union splats copy the active tag and evaluate a payload producer once" {
+    try regression(.splat, 0);
+    try regression(.splat, 2);
+    try regression(.splat, 4);
+    try regression(.splat, 57);
+    try regression(.splat, 63);
+}
+
+test "an empty union splat still checks and evaluates its operand" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\const Item = union(enum) { skip, n: u32 };
+        \\const Other = union(enum) { skip, n: u32 };
+        \\var count: u8 = 0;
+        \\fn seed() Item { count += 1; return .skip; }
+        \\export fn start() u8 {
+        \\    const items: [0]Item = @splat(
+    ;
+    const tail = "); _ = &items; return count; }";
+    try tests.checkSource(&s, head ++ "seed()" ++ tail, "start", 1);
+    try std.testing.expectError(error.TypeMismatch, s.begin(head ++ "Other{ .n = 1 }" ++ tail, "start"));
+    try std.testing.expectError(error.TypeMismatch, s.begin(head ++ ".n" ++ tail, "start"));
 }
 
 test "optional record defaults check fields even when overridden and follow edits" {

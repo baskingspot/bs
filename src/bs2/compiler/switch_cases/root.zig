@@ -1605,7 +1605,9 @@ const Reader = struct {
                 for (nested) |child| {
                     const tag = r.zir.instructions.items(.tag)[@backingInt(child)];
                     const terminal = value == .void_value and tag == .switch_block;
-                    if (tag == .store_node or tag == .dbg_var_val or tag == .dbg_var_ptr or tag == .@"try" or tag == .ensure_result_used or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
+                    // Only a block statement discards its own result.
+                    const scope = tag == .block and child.toRef() != value and r.statementBlock(child);
+                    if (scope or tag == .store_node or tag == .dbg_var_val or tag == .dbg_var_ptr or tag == .@"try" or tag == .ensure_result_used or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
                 }
             }
             // A discarded call still runs before the break on this edge.
@@ -1613,7 +1615,7 @@ const Reader = struct {
             body = nested;
         }
         if (!forwarding) if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
-        if ((r.mode == .expression or r.mode == .inferred or r.mode == .break_operand) and body.len != 0) {
+        if ((r.mode == .expression or r.mode == .inferred or r.mode == .initializer or r.mode == .break_operand) and body.len != 0) {
             const ret = body[body.len - 1];
             const tag = r.zir.instructions.items(.tag)[@backingInt(ret)];
             if (tag == .ret_node or tag == .ret_load or tag == .ret_err_value) {
@@ -1621,12 +1623,13 @@ const Reader = struct {
                 arm_value.terminal_statements = true;
                 return arm_value;
             }
-            // Statements can precede a transfer to an enclosing loop.
-            if (tag == .@"break" and body.len > 1 and !reader.breaksToTarget(body) and !r.breaksToTarget(body)) {
+            // Statements can precede a transfer to an enclosing loop. A bare
+            // transfer has none to lower.
+            if (tag == .@"break" and !reader.breaksToTarget(body) and !r.breaksToTarget(body)) {
                 const br = r.zir.instructions.items(.data)[@backingInt(ret)].@"break";
                 if (br.operand == .void_value) {
                     var exit: Arm = .init(body, ret.toRef(), index);
-                    exit.terminal_statements = true;
+                    exit.terminal_statements = directExit(r.zir, body, .@"break") == null;
                     return exit;
                 }
             }
@@ -2079,6 +2082,15 @@ const Reader = struct {
             else => return error.UnsupportedExpression,
         };
         return ref;
+    }
+
+    // An empty block is a void field and has no statements to run.
+    fn statementBlock(r: Reader, i: Inst.Index) bool {
+        const block = r.zir.extraData(Inst.Block, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
+        const body = r.zir.bodySlice(block.end, block.data.body_len);
+        if (body.len < 2) return false;
+        const last = r.zir.instructions.get(@backingInt(body[body.len - 1]));
+        return last.tag == .@"break" and last.data.@"break".operand == .void_value;
     }
 
     // A void field can be spelled `{}`. Never skip statements or a nonlocal break.

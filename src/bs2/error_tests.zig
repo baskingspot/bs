@@ -5879,6 +5879,21 @@ test "subset diagnostics keep declaration order and distinguish anyerror from in
     try tests.checkSource(&s, "fn get() " ++ body, "start", 42);
 }
 
+test "a specialized anyerror result checks its destination before its body" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    var items: []u16 = undefined;
+        \\    items = make(u16);
+        \\    return 0;
+        \\}
+        \\fn make(comptime T: type) anyerror!T { unreachable; }
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+    try testing.expectEqualStrings("expected type '[]u16', found 'anyerror!u16'", s.diagnostic.?.reason.lowering);
+}
+
 test "optional error union widening preserves null, error rank and payload" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -14951,7 +14966,7 @@ test "captured errors distinguish propagated names across edits" {
     try testing.expectEqualStrings("'error.Overflow' not a member of destination error set", s.diagnostic.?.reason.lowering);
     files[1].bytes = prefix ++ "InvalidCharacter; return x; }\n" ++ alias;
     try tests.checkFiles(&s, &files, "main", 227);
-    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqual(2, s.committed.?.reused);
 }
 
 test "captured error aliases compare by name even through anyerror" {
@@ -22015,6 +22030,265 @@ test "captures of inferred sets keep exact names through edits and grow with the
             size.* = image.len;
         }
         try testing.expect(sizes[2] - sizes[1] < 3 * (sizes[1] - sizes[0]));
+    }
+}
+
+// The same fan with a payload: each function adds the results of the three
+// before it, one through a catch, one through a try and one inspected.
+fn payloadFan(result: []const u8, shape: enum { file, method, generic }, count: usize, tail: []const u8) ![:0]u8 {
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    const w = &text.writer;
+    const params, const prefix = switch (shape) {
+        .file => .{ "x: u32", "" },
+        .method => .{ "f: *Fan, x: u32", "f." },
+        .generic => .{ "x: anytype", "" },
+    };
+    if (shape == .method) try w.writeAll("const Fan = struct {\n    steps: u32 = 0,\n");
+    const step = if (shape == .method) "    f.steps += 1;\n" else "";
+    try w.print("fn g0({s}) {s} {{\n{s}    return leaf(x);\n}}\n", .{ params, result, step });
+    for (1..count) |i| {
+        try w.print("fn g{d}({s}) {s} {{\n{s}", .{ i, params, result, step });
+        try w.print("    const a = {s}g{d}(x) catch |err| return err;\n", .{ prefix, i - 1 });
+        try w.print("    const b = try {s}g{d}(x);\n", .{ prefix, i -| 2 });
+        if (shape == .generic) {
+            try w.print("    if (g{d}(x)) |c| return take(a) + take(b) + take(c) else |err| return err;\n}}\n", .{i -| 3});
+        } else {
+            try w.print("    const saved = {s}g{d}(x);\n    const c = saved catch |err| return err;\n", .{ prefix, i -| 3 });
+            try w.writeAll("    return take(a) + take(b) + take(c);\n}\n");
+        }
+    }
+    if (shape == .method) try w.writeAll("};\nvar fan: Fan = .{};\n");
+    try w.print("fn top(x: u32) {s} {{ return {s}g{d}(x); }}\n{s}", .{ result, if (shape == .method) "fan." else "", count - 1, tail });
+    return text.toOwnedSliceSentinel(0);
+}
+
+// Runs probe on 0, 1, ... within limits that suit a deep call graph, and
+// returns the clean image. The caller owns it.
+fn checkProbe(source: [:0]const u8, expected: []const u32) ![]u8 {
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    try fresh.beginFiles(&traceFiles(source), "start");
+    var frames: [32]ir.Frame = undefined;
+    var scratch: [4096]u64 = undefined;
+    var cells: [8192]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&fresh, "probe", &mem);
+    for (expected, 0..) |want, x|
+        try testing.expectEqual(want, try graph.execute(&.{x}, &frames, &scratch, .{ .blocks = 1 << 14 }, &mem));
+    try fresh.generate();
+    const image = try fresh.finish();
+    errdefer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = @intCast(expected[1]) });
+    return image;
+}
+
+test "captures of fallible payloads keep names and values through edits and grow with the source" {
+    const before = "if (x == 1) return error.A; if (x == 2) return error.SkipZigTest; if (x == 3) return error.B;";
+    const after = "if (x == 1) return error.B; if (x == 2) return error.Late;";
+    inline for (.{
+        .{ "!u32", .file, "u32", "v", "7", 7 },
+        // The payload needs the bits a 32-bit word would lose.
+        .{ "!u64", .method, "u64", "v", "3 << 33", 3 },
+        .{ "anyerror!u32", .generic, "u32", "v", "7", 7 },
+        .{ "anyerror!?u32", .file, "u32", "v orelse 5", "if (x == 0) null else 7", 5 },
+    }) |case| {
+        const result, const shape, const Sum, const value, const success, const unit = case;
+        const payload = comptime result[std.mem.findScalar(u8, result, '!').? + 1 ..];
+        const open = result[0] != '!';
+        const common = "fn take(v: " ++ payload ++ ") " ++ Sum ++ " { return " ++ value ++ "; }\n" ++
+            "inline fn index() u32 { return @intCast(@errorReturnTrace().?.index); }\n" ++
+            "fn code(x: u32) u32 {\n    const v = top(x) catch |err| return @as(u32, switch (err) { ";
+        const rest = (if (open) ", else => 9" else "") ++ " }) + 10 * index();\n    return 1000 + @as(u32, @truncate(take(v)" ++
+            (if (comptime std.mem.eql(u8, Sum, "u64")) " >> 33" else "") ++ "));\n}\n" ++
+            "export fn probe(x: u32) u32 { return code(x); }\nexport fn start() u8 { return @intCast(code(1)); }";
+        const leaf = "fn leaf(x: u32) " ++ result ++ " { ";
+        const three = leaf ++ before ++ " return " ++ success ++ "; }\n";
+        const two = leaf ++ after ++ " return " ++ success ++ "; }\n";
+        // Without an else, a missing or stale name cannot compile.
+        const names = common ++ "error.A => 1, error.B => 2, error.SkipZigTest => 3" ++ rest;
+        const renamed = common ++ "error.Late => 4, error.B => 2" ++ rest;
+
+        var sums: [9]u32 = undefined;
+        for (&sums, 0..) |*sum, i| sum.* = if (i == 0) unit else sums[i - 1] + sums[i -| 2] + sums[i -| 3];
+        const total = 1000 + sums[8];
+
+        var s = Session.init(gpa);
+        defer s.deinit();
+        // The leaf, 9 functions and top each add a return address.
+        const revisions = [_]struct { []const u8, ?[]const u32 }{
+            .{ three ++ names, &.{ total, 111, 113, 112 } },
+            .{ two ++ names, null },
+            .{ two ++ renamed, &.{ total, 112, 114 } },
+            .{ three ++ renamed, null },
+            .{ three ++ names, &.{ total, 111, 113, 112 } },
+        };
+        for (revisions) |revision| {
+            const tail, const expected = revision;
+            if (open and expected == null) continue;
+            const source = try payloadFan(result, shape, 9, tail);
+            defer gpa.free(source);
+            const values = expected orelse {
+                try testing.expectError(error.TypeMismatch, s.compileFiles(&traceFiles(source), "start"));
+                continue;
+            };
+            const clean = try checkProbe(source, values);
+            defer gpa.free(clean);
+            const image = try s.compileFiles(&traceFiles(source), "start");
+            defer gpa.free(image);
+            try testing.expectEqualSlices(u8, clean, image);
+        }
+        var sizes: [3]usize = undefined;
+        for (&sizes, [_]usize{ 12, 24, 48 }) |*size, count| {
+            const source = try payloadFan(result, shape, count, three ++ names);
+            defer gpa.free(source);
+            const image = try s.compileFiles(&traceFiles(source), "start");
+            defer gpa.free(image);
+            size.* = image.len;
+        }
+        try testing.expect(sizes[2] - sizes[1] < 3 * (sizes[1] - sizes[0]));
+    }
+}
+
+test "a caller with an exact error set shares a fallible callee and keeps its names" {
+    // A caller with its own set must not copy the call graph either.
+    const leaf = "fn leaf(x: u32) !u32 { if (x == 1) return error.A; if (x == 2) return error.B; if (x == 3) return error.SkipZigTest; return 7; }\n";
+    inline for (.{ .file, .method, .generic }) |shape| {
+        inline for (.{ "error{ B, SkipZigTest, C, A }!u32", "!?u32" }) |result| {
+            const tail = leaf ++ "fn take(v: u32) u32 { return v; }\n" ++
+                "fn exact(x: u32) " ++ result ++ " { if (x == 4) return error.C; const v = try top(x); return v; }\n" ++
+                \\export fn probe(x: u32) u32 {
+                \\    _ = exact(x) catch |err| return switch (err) { error.A => 1, error.B => 2, error.SkipZigTest => 3, error.C => 4 };
+                \\    return 9;
+                \\}
+                \\export fn start() u8 { return @intCast(probe(1)); }
+            ;
+            var s = Session.init(gpa);
+            defer s.deinit();
+            const small = try payloadFan("!u32", shape, 6, tail);
+            defer gpa.free(small);
+            gpa.free(try checkProbe(small, &.{ 9, 1, 2, 3, 4 }));
+            var sizes: [3]usize = undefined;
+            for (&sizes, [_]usize{ 12, 24, 48 }) |*size, count| {
+                const source = try payloadFan("!u32", shape, count, tail);
+                defer gpa.free(source);
+                const image = try s.compile(source, "start");
+                defer gpa.free(image);
+                size.* = image.len;
+            }
+            try testing.expect(sizes[2] - sizes[1] < 3 * (sizes[1] - sizes[0]));
+        }
+    }
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // Sharing must not hide a name the caller's set lacks.
+    const missing =
+        \\fn deep(x: u32) !u32 { if (x == 1) return error.A; if (x == 2) return error.B; return x; }
+        \\fn middle(x: u32) !u32 { const v = try deep(x); return v + 1; }
+        \\fn exact(x: u32) error{A}!u32 { return middle(x); }
+        \\export fn start() u32 { return exact(1) catch 5; }
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(missing, "start"));
+}
+
+test "the only error of a forwarded call keeps its name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "void", "u32" }) |payload| {
+        const value = comptime if (std.mem.eql(u8, payload, "u32")) "return x;" else "";
+        const discard = comptime if (value.len != 0) "_ = " else "";
+        inline for (.{ "x: u32", "x: anytype" }) |param| {
+            const source = "fn leaf(" ++ param ++ ") !" ++ payload ++ " { if (x == 2) return error.Only; " ++ value ++ " }\n" ++
+                "fn middle(" ++ param ++ ") !" ++ payload ++ " { " ++ discard ++ "try leaf(x); " ++ value ++ " }\n" ++
+                "fn top(" ++ param ++ ") !" ++ payload ++ " { return try middle(x); }\n" ++
+                "fn direct(x: u32) u32 { " ++ discard ++ "top(x) catch |err| return if (err == error.Only) 7 else 8; return 1; }\n";
+            try tests.checkSource(&s, source ++ "export fn start() u32 { return direct(2) * 10 + direct(1); }", "start", 71);
+            // A pointer type can declare the one error too.
+            if (comptime std.mem.eql(u8, param, "x: u32")) try tests.checkSource(&s, source ++
+                "export fn start() u32 {\n    var f: *const fn (u32) error{Only}!" ++ payload ++ " = &top;\n    _ = &f;\n    " ++
+                discard ++ "f(2) catch |err| return if (err == error.Only) 7 else 8;\n    return 1;\n}", "start", 7);
+        }
+    }
+}
+
+test "a saved noinline scalar keeps the callee's inferred error order" {
+    const image = try checkProbe(
+        \\noinline fn read(n: u32) !u32 {
+        \\    if (n < 3) return error.B;
+        \\    if (n == 5) return error.A;
+        \\    return n;
+        \\}
+        \\export fn probe(n: u32) u32 {
+        \\    const saved = read(n);
+        \\    if (saved) |v| return v else |e| return if (e == error.A) 11 else 22;
+        \\}
+        \\export fn start() u8 { return @intCast(probe(1)); }
+    , &.{ 22, 22, 22, 3, 4, 11 });
+    defer gpa.free(image);
+}
+
+test "a saved optional payload keeps each error name, null and value through edits" {
+    const Edit = struct { []const u8, []const u8, []const u8, []const u32 };
+    // The edits swap two names, whose ranks follow, then replace one.
+    const edits = [_]Edit{
+        .{ "error.B", "error.A", "error.A => 1, error.B => 2, error.SkipZigTest => 3, error.Z => 4", &.{ 10, 22, 21, 23, 11, 24 } },
+        .{ "error.A", "error.B", "error.A => 1, error.B => 2, error.SkipZigTest => 3, error.Z => 4", &.{ 10, 21, 22, 23, 11, 24 } },
+        .{ "error.A", "error.Late", "error.A => 1, error.Late => 5, error.SkipZigTest => 3, error.Z => 4", &.{ 10, 21, 25, 23, 11, 24 } },
+        .{ "error.B", "error.A", "error.A => 1, error.B => 2, error.SkipZigTest => 3, error.Z => 4", &.{ 10, 22, 21, 23, 11, 24 } },
+    };
+    inline for (.{
+        .{ "", "u32", "7" },
+        .{ "", "K", ".two" },
+        .{ "anyerror", "u32", "7" },
+        .{ "error{{ Z, SkipZigTest, Late, B, A }}", "u32", "7" },
+    }) |case| {
+        // Format text, so its braces are doubled.
+        const set, const payload, const success = case;
+        const other = comptime if (set.len == 0) "" else ", else => 9";
+        inline for (.{
+            "const v = saved catch |err| return err;",
+            "const v = try saved;",
+            "if (x < 90) return saved;\n    const v = null;",
+        }) |observe| {
+            var s = Session.init(gpa);
+            defer s.deinit();
+            for (edits) |edit| {
+                const first, const second, const prongs, const expected = edit;
+                const source = try gpa.printSentinel("const K = enum {{ one, two }};\n" ++
+                    "fn deep(x: u32) " ++ set ++ "!?" ++ payload ++ " {{\n    if (x == 1) return {s};\n    if (x == 2) return {s};\n" ++
+                    "    if (x == 3) return error.SkipZigTest;\n    if (x == 4) return null;\n    return " ++ success ++ ";\n}}\n" ++
+                    "fn use(x: u32) " ++ set ++ "!?" ++ payload ++ " {{\n    if (x == 5) return error.Z;\n    const saved = deep(x);\n    " ++ observe ++ "\n    return v;\n}}\n" ++
+                    "export fn probe(x: u32) u32 {{\n    const last = use(x);\n    const v = last catch |err| return 20 + @as(u32, switch (err) {{ {s}" ++ other ++ " }});\n" ++
+                    "    if (v) |value| return if (value == " ++ success ++ ") 10 else 12;\n    return 11;\n}}\n" ++
+                    "export fn start() u8 {{ return @intCast(probe(1)); }}\n", .{ first, second, prongs }, 0);
+                defer gpa.free(source);
+                const clean = try checkProbe(source, expected);
+                defer gpa.free(clean);
+                const image = try s.compileFiles(&traceFiles(source), "start");
+                defer gpa.free(image);
+                try testing.expectEqualSlices(u8, clean, image);
+            }
+        }
+    }
+}
+
+test "a self-recursive payload function keeps an exact set" {
+    inline for (.{ "x: u32", "x: anytype" }) |param| {
+        inline for (.{ "return try top(x - 3);", "return top(x - 3);", "return top(x - 3) catch |err| { if (err == error.B) return error.C; return err; };" }, .{ 2, 2, 3 }) |again, second| {
+            const source = "fn top(" ++ param ++ ") !u64 { if (x == 1) return error.A; if (x == 2) return error.B; if (x == 90) return error.C; if (x > 3) " ++ again ++ " return x; }\n" ++
+                \\fn exact(x: u32) error{ A, B, C }!u64 { return top(x); }
+                \\export fn probe(x: u32) u32 {
+                \\    const v = top(x) catch |err| return @as(u32, switch (err) { error.A => 1, error.B => 2, error.C => 3 }) + 10 * other(x);
+                \\    return @intCast(v);
+                \\}
+                \\fn other(x: u32) u32 {
+                \\    _ = exact(x) catch |err| return switch (err) { error.A => 1, error.B => 2, error.C => 3 };
+                \\    return 0;
+                \\}
+                \\export fn start() u8 { return @intCast(probe(1)); }
+            ;
+            gpa.free(try checkProbe(source, &.{ 0, 11, 22, 3, 11, second * 11, 3, 11 }));
+        }
     }
 }
 

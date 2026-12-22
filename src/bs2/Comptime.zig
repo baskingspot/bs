@@ -1786,6 +1786,11 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                         try access.report(parent, &diagnostic, slots[access.tag]);
                         break :blk null;
                     },
+                    .store => {
+                        parent.diagnostic = diagnostic;
+                        try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], null);
+                        return error.ComptimeStore;
+                    },
                     .literal => diagnostic.reason.lowering,
                     .invalid_type => return error.TypeMismatch,
                     .computed => "reached @compileError (computed message unsupported)",
