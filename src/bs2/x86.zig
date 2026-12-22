@@ -407,7 +407,7 @@ fn proven(input: ir.Function, block: usize, start: usize, i: usize) bool {
 // and pure operations: each repeated check already passed on this path.
 fn repeatsComparison(input: ir.Function, index: usize, start: usize, guard: ir.Branch, frame: *const Frame) bool {
     const block = input.blocks[index];
-    if (block.exit != .branch or block.end == start or !frame.local) return false;
+    if (block.exit != .branch or block.end == start or !frame.local_only) return false;
     const b = block.exit.branch;
     const count = block.end - start;
     const parent = input.parent(index) catch unreachable;
@@ -507,7 +507,8 @@ const Frame = struct {
     variadic: ?sysv.Arguments = null,
     rax: ?ir.Ref = null,
     free: u16 = 0,
-    local: bool = false,
+    local_only: bool = false,
+    first_temp: u4 = 10,
     position: usize = 0,
     temps: [2]Temp = @splat(.{}),
 
@@ -519,14 +520,15 @@ const Frame = struct {
         until: usize = 0,
     };
 
-    // Scalar leaf instructions use RAX, RCX and RDX as scratch.
-    // Give each home a distinct caller-save register for the whole function.
+    // Scalar leaves can keep whole-function homes in unused argument
+    // registers and in R10 unless a shift or loop helper needs it.
+    // R11 always remains available for block-local intervals.
     // Any unknown clobber or operation needing an addressable slot opts out.
     fn available(input: ir.Function) u16 {
         if (input.floats) |abi| if (abi.snapshots().count() != 0) return 0;
-        var regs: u16 = (1 << 11) | (1 << 10) | (1 << 9) | (1 << 8) | (1 << 7) | (1 << 6);
+        var regs: u16 = (1 << 10) | (1 << 9) | (1 << 8) | (1 << 7) | (1 << 6);
         for (input.values) |v| switch (v.kind) {
-            .shift, .bounds => regs &= ~@as(u16, 1 << 10), // Exact shifts and loopLimit save RAX in R10.
+            .shift, .bounds => regs &= ~@as(u16, 1 << 10),
             .parameter, .constant, .loop_param, .merge, .binary, .unary, .bit_count, .overflow, .copy, .widen, .widen_signed, .nonnegative, .check_overflow, .check_exact, .narrow, .narrow_signed, .load, .store, .data => {},
             else => return 0,
         };
@@ -568,20 +570,20 @@ const Frame = struct {
 
     fn reserve(f: *Frame, ref: ir.Ref) !void {
         if (f.slots[ref] != 0) {
-            if (!f.local) return;
             const reg = register(f.slots[ref]) orelse return;
+            if (reg < f.first_temp) return;
             const temp = &f.temps[reg - 10];
             if (temp.owner == ref) {
                 temp.until = f.position;
                 return;
             }
-            // A later use crossed a clobber or another definition. We
-            // haven't emitted anything yet, so spill the whole interval.
-        } else if (f.local) {
+            // A later use crossed a clobber or another definition. Move
+            // the whole interval to a permanent register or stack slot.
+        } else {
             switch (f.values[ref].kind) {
                 .binary, .unary, .load, .widen, .widen_signed, .copy, .call, .narrow, .narrow_signed, .data => {
                     for (&f.temps, 10..) |*temp, reg| {
-                        if (ref < temp.until) continue;
+                        if (reg < f.first_temp or ref < temp.until) continue;
                         temp.* = .{ .owner = ref, .until = f.position };
                         f.slots[ref] = std.math.minInt(i32) + @as(i32, @intCast(reg));
                         return;
@@ -635,7 +637,8 @@ const Frame = struct {
     fn plan(f: *Frame, input: ir.Function) !void {
         @memset(f.slots, 0);
         f.free = available(input);
-        f.local = f.free == 0;
+        f.local_only = f.free == 0;
+        if (f.free & (1 << 10) != 0) f.first_temp = 11;
         var outgoing: u32 = 0;
         var incoming: sysv.Arguments = .empty;
         const floats_in = input.floats orelse ir.FloatAbi.empty;
@@ -655,10 +658,10 @@ const Frame = struct {
             f.temps = @splat(.{ .until = start });
             for (f.values[start..block.end], start..) |v, i| {
                 f.position = i;
-                if (f.local) switch (v.kind) {
+                switch (v.kind) {
                     .parameter, .constant, .alloc, .binary, .unary, .bit_count, .overflow, .copy, .widen, .widen_signed, .nonnegative, .check_overflow, .check_exact, .narrow, .narrow_signed, .load, .store, .data, .bounds, .call => {},
                     else => f.temps = @splat(.{ .until = i }),
-                };
+                }
                 switch (v.kind) {
                     .constant => continue,
                     .va_start, .va_copy => {
@@ -718,7 +721,7 @@ const Frame = struct {
                                 break;
                             }
                         };
-                        if (v.width == .qword and f.local and counter == null) counter = i;
+                        if (v.width == .qword and f.local_only and counter == null) counter = i;
                         if (input.blocks[loop.entry].exit.enter.len > 1) {
                             try f.reserve(@intCast(i));
                             continue;
@@ -1486,7 +1489,7 @@ const Emitter = struct {
         // address additions fit and never faults on a page past a mismatch.
         for ([_]ir.Ref{ loop.lhs, loop.rhs }, 0..) |ref, side| {
             try e.prefixOperand(ref, side == 1 and loop.indirect);
-            // The bounds check reserves R10 even in register-only frames.
+            // The bounds check excludes R10 from whole-function homes.
             if (side == 1) try e.put(.mov_r10_rax);
             try e.put(.{ .xor_eax = 4095 });
             try e.put(.{ .and_eax = 4095 });
@@ -2980,27 +2983,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     if (restore) try e.put(.cmovp_rax_rcx);
                     if (v.width == .word) try e.narrowHalf(.dword);
                 },
-                .float_compare => |b| compare: {
-                    // A non-NaN constant has a unique encoding except for
-                    // zero. Shift away the sign for either zero. No NaN on
-                    // the left can match in either case.
-                    const rhs = input.values[b.rhs];
-                    if ((b.op == .eq or b.op == .neq) and rhs.kind == .constant) {
-                        const value = ir.floatValue(rhs.width, rhs.kind.constant);
-                        if (!std.math.isNan(value)) {
-                            try e.load(b.lhs);
-                            if (value == 0) {
-                                try e.put(if (rhs.width == .dword) .{ .shl_eax = 1 } else .{ .shl_rax = 1 });
-                            } else if (compareImmediate(rhs)) |inst| {
-                                try e.put(inst);
-                            } else {
-                                try e.put(.{ .mov_rdx = rhs.kind.constant });
-                                try e.put(.cmp_rax_rdx);
-                            }
-                            try e.put(.{ .setcc_al = if (b.op == .eq) .eq else .ne });
-                            break :compare;
-                        }
-                    }
+                .float_compare => |b| {
                     // Swap rather than negate: unordered operands satisfy neither < nor >=.
                     const size = try e.floatOperands(b.lhs, b.rhs, b.op == .gt or b.op == .gte, floatPair(input.values, start, i) != null);
                     switch (b.op) {
@@ -4083,6 +4066,47 @@ test "index guards for smaller constants preserve the next synthetic trap's line
     try testing.expectEqual(Row{ .offset = first + 2, .line_delta = 4 }, code.rows[3]);
 }
 
+test "scalar leaves reuse short intervals but preserve a late read and checked lines" {
+    const testing = std.testing;
+    var values: [11]ir.Value = undefined;
+    values[0] = .{ .width = .dword, .kind = .{ .parameter = 0 } };
+    values[1] = .{ .width = .dword, .kind = .{ .parameter = 1 } };
+    // Eight additions of y to x, then add the first partial sum again.
+    for (values[2..], 2..) |*v, i| v.* = .{
+        .width = .dword,
+        .line = @intCast(i),
+        .kind = .{ .binary = .{ .op = .add, .lhs = if (i == 2) 0 else @intCast(i - 1), .rhs = if (i == 10) 2 else 1 } },
+    };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{},
+        .blocks = &.{.{ .end = values.len, .exit = .{ .ret = 10 } }},
+        .result = .dword,
+    };
+    try input.validate();
+    var slots: [values.len]i32 = undefined;
+    var frame: Frame = .{ .values = &values, .slots = &slots };
+    try frame.plan(input);
+    try testing.expectEqual(0, frame.size);
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const code = try emit(arena.allocator(), input);
+    const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(page);
+    @memcpy(page, code.bytes);
+    // Return the wrapped sum from each trap instead of terminating the test.
+    for (code.rows[code.rows.len - 9 ..], 2..) |row, line| {
+        try testing.expectEqual(line, row.line_delta);
+        try testing.expectEqualSlices(u8, "\x0f\x0b", page[row.offset..][0..2]);
+        @memcpy(page[row.offset..][0..2], "\xc9\xc3");
+    }
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    const run: *const fn (u32, u32) callconv(.c) u32 = @ptrCast(page.ptr);
+    try testing.expectEqual(2 * 17 + 9 * 5, run(17, 5));
+    for (0..8) |i| try testing.expectEqual(2, run(std.math.maxInt(u32) - @as(u32, @intCast(i)) * 3, 3));
+}
+
 test "loop updates reuse dead parameter slots but preserve later reads and parallel copies" {
     const testing = std.testing;
     const param: ir.Value = .{ .width = .dword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } };
@@ -4220,38 +4244,6 @@ test "native unaligned byte equality reduces every lane mask across a call" {
             const expected = if (op == .And) equal == 16 else equal != 0;
             try testing.expectEqual(@as(u32, @intFromBool(expected)), run(lhs, rhs));
         }
-    }
-}
-
-test "float equality against constants handles both zeros and unordered operands" {
-    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
-    inline for (.{ f32, f64 }, .{ ir.Width.dword, ir.Width.qword }) |F, width| {
-        const U = if (F == f32) u32 else u64;
-        const edges = [_]F{ 0, -0.0, 1, -0.5, std.math.floatTrueMin(F), std.math.inf(F), -std.math.inf(F), std.math.nan(F), std.math.snan(F) };
-        for (edges) |rhs| for ([_]std.math.CompareOperator{ .eq, .neq }) |op| {
-            const f: ir.Function = .{
-                .values = &.{
-                    .{ .width = width, .kind = .{ .parameter = 0 } },
-                    .{ .width = width, .kind = .{ .constant = @as(U, @bitCast(rhs)) } },
-                    .{ .width = .byte, .kind = .{ .float_compare = .{ .op = op, .lhs = 0, .rhs = 1 } } },
-                },
-                .arguments = &.{},
-                .blocks = &.{.{ .end = 3, .exit = .{ .ret = 2 } }},
-                .result = .byte,
-                .result_extension = .unsigned,
-            };
-            try f.validate();
-            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer arena.deinit();
-            const code = try emit(arena.allocator(), f);
-            if (!std.math.isNan(rhs)) try std.testing.expect(std.mem.find(u8, code.bytes, "\x0f\xc2") == null);
-            const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-            defer std.posix.munmap(page);
-            @memcpy(page, code.bytes);
-            try std.process.protectMemory(page, .{ .read = true, .execute = true });
-            const run: *const fn (u64) callconv(.c) u64 = @ptrCast(page.ptr);
-            for (edges) |lhs| try std.testing.expectEqual(@as(u64, @intFromBool(if (op == .eq) lhs == rhs else lhs != rhs)), run(@as(U, @bitCast(lhs))));
-        };
     }
 }
 
