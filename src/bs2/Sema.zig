@@ -44722,6 +44722,9 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
         return .{ .vector = try s.vectorSlots(try s.elementPtr(seq, index), seq.elem.vector) };
     }
+    if (purpose == .field_store and seq.elem == .named_address) {
+        return .{ .field = try FieldAddress.fromLocal(try s.elementValue(seq, index, access)) };
+    }
     if (use == .borrow and seq.elem == .named_address) seq.elem = addressShape(seq.elem);
     if (seq.elem == .address) {
         if (use != .store and (use != .borrow or underaligned(seq.elem, seq.alignment))) return error.TypeMismatch;
@@ -64842,7 +64845,7 @@ const PointerLayout = struct {
             if (view.elem.toIndex() == null) return null;
             const row = if (use == .slice) try arraySliceElement(s, ns, view.elem) else null;
             const elem = row orelse try namedElement(s, ns, view.elem, use) orelse return null;
-            if (elem != .scalar and elem != .row and elem != .slice and elem != .record and elem != .enumeration and elem != .union_storage) return null;
+            if (elem != .scalar and elem != .row and elem != .slice and elem != .record and elem != .packed_record and elem != .enumeration and elem != .union_storage) return null;
             return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
         }
 
@@ -66667,7 +66670,9 @@ const PointerLayout = struct {
                     if (namespace.containerIndex(&def.file.program.zir, def.ref)) |inst| {
                         record = def.container(s.files, inst);
                     } else {
-                        if (def.file != file or (def.ref != .noreturn_type and try pointer.decode(&p.zir, def.ref) == null)) return error.UnsupportedSignature;
+                        // Builtin refs are shared across files. Instruction refs
+                        // must still be decoded in the file that owns the union.
+                        if (def.ref.toIndex() != null and (def.file != file or try pointer.decode(&p.zir, def.ref) == null)) return error.UnsupportedSignature;
                         ref = def.ref;
                     }
                 }
@@ -69479,6 +69484,11 @@ const PointerField = struct {
         }
         if (f.value != .layout_only or f.aligned_bytes != null) return f.value;
         const i = f.ty.toIndex() orelse return f.value;
+        if (f.file.program.tag(i) == .ptr_type) {
+            const ptr = try pointer.decode(&f.file.program.zir, f.ty) orelse return f.value;
+            if (ptr.passing.isSlice() and try pointer.decode(&f.file.program.zir, ptr.elem) != null)
+                return try f.field.declaredSlice(s, f.owner, .slice) orelse f.value;
+        }
         if (f.file.program.tag(i) != .optional_type) return f.value;
         return PointerLayout.globalSlice(q, owner, f.field.raw.*);
     }
@@ -100939,8 +100949,8 @@ fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writab
     if ((src == .union_storage or src == .packed_record or src == .error_record or src == .record_row) and (!writable or mutable) and src.same(elem)) return;
     // Only a read-only outer view can weaken child alignment, add const or drop a sentinel:
     // a store through a writable view must preserve the original slot type.
-    if (!writable and src == .slice and elem == .slice and (!elem.slice.writable or src.slice.writable) and
-        std.meta.eql(src.slice.child, elem.slice.child) and
+    if (!writable and src == .slice and elem == .slice and src.slice.optional == elem.slice.optional and (!elem.slice.writable or src.slice.writable) and
+        (std.meta.eql(src.slice.child, elem.slice.child) or (src.slice.child == .record and elem.slice.child == .record and src.slice.child.record.sameType(elem.slice.child.record))) and
         (elem.slice.sentinel == null or src.slice.sentinel == elem.slice.sentinel))
         return checkAlignment(elem.slice.element(), src.slice.alignment, elem.slice.alignment);
     if (!writable and src == .address and elem == .address and src.address.optional == elem.address.optional and src.address.pointee().same(elem.address.pointee())) {

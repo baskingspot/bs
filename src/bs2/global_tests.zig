@@ -6,6 +6,22 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a global optional record slice table distinguishes an empty view from null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Spec = struct { value: u32 };
+        \\var all: []const []const Spec = &.{};
+        \\var cache: ?[]const []const Spec = null;
+        \\export fn start() u8 {
+        \\    if (cache != null) return 1;
+        \\    cache = all;
+        \\    if (cache) |table| { all = table; return @intCast(43 + all.len); }
+        \\    return 2;
+        \\}
+    , "start", 43);
+}
+
 test "a qualified file record resolves its singleton in the defining file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -23,6 +39,22 @@ test "a qualified file record resolves its singleton in the defining file" {
     try tests.checkFiles(&s, &files, "start", 14);
     files[2].bytes = "n: u8, const initial: @This() = .{ .n = 9 };";
     try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
+test "a record field default calls a constructor in a nested namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = extern struct {
+        \\    bits: u64,
+        \\    pub const new = struct { pub inline fn nil() Value { return .{ .bits = 43 }; } };
+        \\};
+        \\const Fiber = struct { result: Value = Value.new.nil(), tag: u8 };
+        \\export fn start() u8 {
+        \\    const f: Fiber = .{ .tag = 1 };
+        \\    return @intCast(f.result.bits);
+        \\}
+    , "start", 43);
 }
 
 test "a global field default copies a qualified record constant" {

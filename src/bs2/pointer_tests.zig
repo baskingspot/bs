@@ -4629,6 +4629,33 @@ test "a list method receives an optional mutable slice by value" {
     , "start", 43);
 }
 
+test "a packed record slice field accepts an empty literal through an alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const api = struct { pub const Instruction = packed struct { op: u8, arg: u24 }; };
+        \\const Instruction = api.Instruction;
+        \\const Fiber = struct { program: []const Instruction, tag: u8 };
+        \\fn read(f: Fiber) u8 { return f.tag + @as(u8, @intCast(f.program.len)); }
+        \\export fn start() u8 { return read(.{ .program = &.{}, .tag = 43 }); }
+    , "start", 43);
+}
+
+test "a nested tagged union resolves file aliases for integer arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const FiberID = u32;
+        \\const Fiber = struct {
+        \\    const Key = struct { id: u64 };
+        \\    const Wait = union(enum) { none, join: FiberID, io: Key };
+        \\    wait: Wait,
+        \\};
+        \\fn read(f: Fiber) u8 { return @intCast(f.wait.join); }
+        \\export fn start() u8 { return read(.{ .wait = .{ .join = 43 } }); }
+    , "start", 43);
+}
+
 test "an optional mutable sentinel field defaults to null and retains write access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -4655,6 +4682,23 @@ test "a null splat clears every presence byte of a word optional array field" {
         \\    const vm: VM = .{ .tag = 43 };
         \\    if (vm.tables[0] != null or vm.tables[1] != null or vm.tables[2] != null) return 1;
         \\    return vm.tag;
+        \\}
+    , "start", 43);
+}
+
+test "a fallible record slice table result can replace a field through a pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Spec = struct { value: u32 };
+        \\const VM = struct { specs: []const []const Spec, tag: u8 };
+        \\fn get() ![]const []const Spec { return &.{}; }
+        \\fn set(vm: *VM) !void { vm.specs = try get(); }
+        \\export fn start() u8 {
+        \\    var vm: VM = undefined;
+        \\    vm.tag = 43;
+        \\    set(&vm) catch return 1;
+        \\    return vm.tag + @as(u8, @intCast(vm.specs.len));
         \\}
     , "start", 43);
 }

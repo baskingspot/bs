@@ -4120,6 +4120,27 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         const declared = try p.result(annotation);
         const string = body.len == 2 and operand == body[0].toRef() and p.tag(body[0]) == .str;
         const empty = try p.emptyReference(body);
+        if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var" and (empty or operand == .null_value)) table: {
+            const last = declared.toIndex() orelse break :table;
+            const optional = p.tag(last) == .optional_type;
+            if (optional != (operand == .null_value)) break :table;
+            const outer = (pointer.decode(&p.zir, if (optional) p.data(last).un_node.operand else declared) catch break :table) orelse break :table;
+            if (outer.passing != .slice) break :table;
+            const inner = try pointer.decode(&p.zir, outer.elem) orelse break :table;
+            if (inner.passing != .slice or inner.elem.toIndex() == null) break :table;
+            _ = try p.scalarBody(annotation);
+            const elem = try resolver.globalMany(inner.elem, owner);
+            if (elem != .record) return error.UnsupportedSignature;
+            return .{
+                .ty = .{ .slice = .{ .child = .{ .record = elem.record }, .writable = false, .optional = false } },
+                .storage = .{ .pointer = .{ .passing = outer.passing, .optional = optional } },
+                .operand = operand,
+                .owner = owner,
+                .alignment = try p.declAlignment(decl),
+                .read_only = false,
+                .tags = &.{},
+            };
+        }
         if (decl.kind == .@"var" and (string or empty) and (annotation.len == 1 or (annotation.len == 2 and annotation[0].toRef() == declared))) {
             if (try pointer.decode(&p.zir, declared)) |ptr| if (ptr.passing.isSlice()) {
                 if (string and (ptr.elem != .u8_type or (ptr.passing != .slice and ptr.passing != .slice_z))) return error.TypeMismatch;
@@ -10495,11 +10516,7 @@ pub const Signature = struct {
         if (inner.passing != .slice and inner.passing != .mutable_slice) return error.UnsupportedSignature;
         const func = (try p.result(decl.value_body.?)).toIndex().?;
         const params = p.zir.getFnInfo(func).param_body[0..count];
-        const slot = std.mem.findScalar(Inst.Index, params, child) orelse return .{ .slice = .{
-            .child = .{ .record = try p.resultRecord(inner.elem, resolver, null) orelse return error.UnsupportedSignature },
-            .writable = inner.passing.isMutableSlice(),
-            .optional = false,
-        } };
+        const slot = std.mem.findScalar(Inst.Index, params, child) orelse return p.recordSliceElement(inner, resolver, null);
         const arg = sig.instance[slot];
         if (arg != .type_arg) return error.UnsupportedSignature;
         return .{ .slice = .{
@@ -12418,6 +12435,15 @@ fn volatileSlice(p: *const Program, i: Inst.Index) !?Result.Slice {
     return slice;
 }
 
+fn recordSliceElement(p: *const Program, inner: pointer.Type, resolver: anytype, context: ?Context) !Element {
+    if (inner.passing != .slice and inner.passing != .mutable_slice) return error.UnsupportedSignature;
+    return .{ .slice = .{
+        .child = .{ .record = try p.resultRecord(inner.elem, resolver, context) orelse return error.UnsupportedSignature },
+        .writable = inner.passing.isMutableSlice(),
+        .optional = false,
+    } };
+}
+
 fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver: anytype, context: ?Context, c_abi: bool) !Result {
     var info = original;
     if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic and info.ret_ty_body.len == 2 and
@@ -12981,7 +13007,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (try p.tableElement(ptr)) |elem|
                 break :blk .{ .error_slice = .{ .payload = .{ .elem = elem, .passing = ptr.passing }, .errors = set } };
             if (ptr.passing.isSlice()) if (try pointer.decode(&p.zir, ptr.elem)) |child| {
-                const elem = try Element.sliceType(child);
+                const elem = if (child.elem.toIndex() != null) try p.recordSliceElement(child, resolver, context) else try Element.sliceType(child);
                 break :blk .{ .error_slice = .{ .payload = .{ .elem = elem, .passing = ptr.passing }, .errors = set } };
             };
             const slice: Result.Slice = if (ptr.elem.toIndex()) |elem| slice: {
