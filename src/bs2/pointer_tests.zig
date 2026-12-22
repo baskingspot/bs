@@ -533,6 +533,48 @@ test "a conditional pointer field writes through to the selected local" {
     , "start", 42);
 }
 
+test "a pointer capture over record pointers checks the replacement pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Node = struct { x: u8 }; fn fill(nodes: []*Node, n: ";
+    const body =
+        \\) u8 {
+        \\    for (nodes) |*dst| dst.* = n;
+        \\    return 43;
+        \\}
+        \\export fn start() u8 {
+        \\    var n = Node{ .x = 1 };
+        \\    return fill(&.{}, &n);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "*Node" ++ body, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const Node" ++ body, "start"));
+}
+
+test "a copied union payload lends a pointer field to a call and a local record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Node = struct { kind: union(enum) { decl: struct { inner: ";
+    const body =
+        \\ }, num: u8 } };
+        \\fn unwrap(node: *const Node) ?*const Node { return node; }
+        \\fn read(node: *const Node) u8 {
+        \\    const n = unwrap(node) orelse return 1;
+        \\    const d = n.kind.decl;
+        \\    const child = unwrap(d.inner) orelse return 2;
+        \\    const alias = struct { inner: *Node }{ .inner = d.inner };
+        \\    return child.kind.num + alias.inner.kind.num;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: Node = .{ .kind = .{ .num = 21 } };
+        \\    const d: Node = .{ .kind = .{ .decl = .{ .inner = &n } } };
+        \\    return read(&d);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "*Node" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const Node" ++ body, "start"));
+}
+
 test "try resolves a constructor through a qualified pointer destination" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

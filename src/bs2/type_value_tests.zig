@@ -1793,6 +1793,21 @@ test "a projected union sizes a qualified factory and checks its forwarded membe
     }, "start", 42);
 }
 
+test "a factory method accepts a captured slice of records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { x: u8 };
+        \\fn Wrap(comptime T: type) type {
+        \\    return struct { fn get(n: T) u8 { return n[0].x; } };
+        \\}
+        \\export fn start() u8 {
+        \\    const n = Node{ .x = 43 };
+        \\    return Wrap([]const Node).get(&.{n});
+        \\}
+    , "start", 43);
+}
+
 test "a file-level tagged union method recurses with a by-value receiver" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1805,7 +1820,13 @@ test "a file-level tagged union method recurses with a by-value receiver" {
         \\        self.add(out, count - 1);
         \\    }
         \\};
-        \\export fn start() u8 { const u = U{ .n = 7 }; var out: u8 = 0; u.add(&out, 6); return out; }
+        \\export fn start() u8 {
+        \\    const u = U{ .n = 7 };
+        \\    var out: u8 = 0;
+        \\    u.add(&out, 6);
+        \\    (@as(U, .empty)).add(&out, 1);
+        \\    return out;
+        \\}
     , "start", 42);
     try tests.checkSource(&s,
         \\fn Pair(comptime T: type) type { return struct { a: T, b: T }; }
@@ -8285,6 +8306,18 @@ test "a typed namespace function alias checks the imported result across edits" 
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[1].bytes = "pub const Mode = enum(u8) { on = 12 }; pub fn read() Mode { return .on; }";
     try tests.checkFiles(&s, &files, "start", 12);
+}
+
+test "a bare function type alias makes its parameter implicitly comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const F = fn (u8) anyerror!u8;
+        \\fn apply(f: F, n: u8) !u8 { return try f(n); }
+        \\export fn start() u8 { return apply(add, 42) catch 1; }
+    ;
+    try tests.checkSource(&s, "fn add(n: u8) anyerror!u8 { return n + 1; }\n" ++ body, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin("fn add(n: u16) anyerror!u8 { return @intCast(n + 1); }\n" ++ body, "start"));
 }
 
 test "a typed function alias checks the prototype and calls the original declaration" {

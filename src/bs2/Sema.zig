@@ -42484,6 +42484,7 @@ fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
         const ty = try s.typeQuery(i, .{});
         return ty;
     };
+    if (referenceBase(p, ref).toIndex()) |i| if (p.tag(i) == .decl_literal) return try s.infer(i.toRef(), depth + 1, null);
     if (try s.typeQueryMember(ref)) |member| return member;
     if (try s.packedConstantReceiver(ref)) |member| return member;
     const i = ref.toIndex() orelse return null;
@@ -44024,6 +44025,7 @@ fn coerceOptionalPointer(s: *Sema, ty: Program.Result.OptionalSingle, value: Loc
 
 fn loadIndirectField(s: *Sema, ptr: ir.Ref, offset: u32, elem: Program.Element, local: bool) !Local {
     const slot = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } });
+    if (elem == .named_address) return recordBorrow(.{ .incomplete = elem.named_address.identity }, slot, elem.named_address.writable, local);
     return .{ .borrowed_single_slot = .{
         .slot = .{ .ty = .{ .child = elem, .passing = .read_only, .nested = false }, .ptr = slot, .local_storage = local },
         .writable = false,
@@ -55544,7 +55546,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
                 const addr = if (captured != null and captured.?.union_slot != null)
                     try (try s.pointedUnion(captured.?)).?.argument(elem, field.writable, field.alignment)
                 else
-                    try s.recordAddress(operand, elem, field.writable, field.optional, field.alignment, depth);
+                    try s.recordAddressFor(operand, elem, field.writable, field.optional, field.alignment, depth, .field);
                 local = projected or addr.local;
                 break :blk addr.ptr;
             }
@@ -65585,6 +65587,11 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     if (target == .indirect_field) {
         const dest = target.indirect_field;
         if (!dest.writable) return error.TypeMismatch;
+        if (dest.elem == .named_address) {
+            if (s.evaluation.depth != 0) return error.UnsupportedBody;
+            try s.storeNamedAddress(dest.ptr, 0, dest.elem, store.rhs, 0);
+            return true;
+        }
         const slot = try indirectFieldSlot(try s.infer(store.rhs, 0, null), dest.elem);
         try s.storeAddress(dest.ptr, 0, slot.ptr);
         return true;
@@ -78539,6 +78546,12 @@ const ForInputs = struct {
                             break :blk .{ .descriptor = try s.descriptorElement(seq, item.borrow, index) };
                         }
                         if (seq.elem == .address) break :blk .{ .address_slot = try s.addressElement(seq, item.borrow, index) };
+                        if (seq.elem == .named_address) break :blk .{ .indirect_field = .{
+                            .ptr = try s.elementPtr(seq, index),
+                            .elem = seq.elem,
+                            .writable = writableElement(seq, item.borrow),
+                            .local = seq.local_storage,
+                        } };
                         if (seq.elem == .extended) break :blk .{ .extended_slot = .{
                             .ptr = try s.elementPtr(seq, index),
                             .ty = seq.elem.extended,
@@ -94673,6 +94686,10 @@ fn singletonAddress(s: *Sema, elem: Program.Element, name: []const u8, writable:
 }
 
 fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool, optional: bool, alignment: ?std.mem.Alignment, depth: u32) !RecordAddress {
+    return s.recordAddressFor(arg, elem, writable, optional, alignment, depth, .value);
+}
+
+fn recordAddressFor(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool, optional: bool, alignment: ?std.mem.Alignment, depth: u32, use: enum { value, argument, field }) !RecordAddress {
     if (optional and arg == .null_value) return .{ .ptr = try s.coerce(.{ .literal = 0 }, usize_type) };
     const p = &s.file.program;
     const address = arg.toIndex() orelse return error.TypeMismatch;
@@ -94954,9 +94971,9 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
                     if (link.passing != .writable and link.passing != .read_only) return error.TypeMismatch;
                 }
                 if (r.local_projection or r.borrows_local) {
-                    // A loaded pointer is a snapshot, not a borrow of the
-                    // parent's storage. Only a checked call may consume it.
-                    if (owner.recovered_input != owner.ptr) return error.TypeMismatch;
+                    // Field stores carry the local borrow to their destination.
+                    // Read-only calls check whether the pointer can escape.
+                    if (owner.recovered_input != owner.ptr and (use == .value or (use == .argument and writable))) return error.TypeMismatch;
                     return .{ .ptr = r.ptr, .local = true, .recovered_field = true };
                 }
             }
@@ -95186,7 +95203,7 @@ const CallOperand = struct {
                 return .{ .ptr = addr.ptr, .base = addr.writer, .local = addr.local or addr.borrows_local };
             }
         };
-        return s.recordAddress(op.ref, ty.elem, writable, false, ty.alignment, depth);
+        return s.recordAddressFor(op.ref, ty.elem, writable, false, ty.alignment, depth, .argument);
     }
 
     fn recordFailure(op: *const CallOperand, s: *Sema, param: Program.Parameter, err: anyerror) anyerror {

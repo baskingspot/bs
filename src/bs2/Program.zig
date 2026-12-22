@@ -7043,6 +7043,13 @@ pub fn signatureMember(p: *const Program, scope: names.Container, ref: Inst.Ref)
 
 pub const PrototypeForm = enum { bare, optional };
 
+fn parameterPrototype(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) !?generic.Prototype {
+    if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+    if (enclosing) |scope| if (try p.signatureMember(scope.container(), ref)) |index|
+        return p.prototypeDecl(p.zir.getDeclaration(index), .bare);
+    return p.prototypeDecl(p.decls.get(try p.declName(ref)) orelse return null, .bare);
+}
+
 pub fn prototypeAlias(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing, comptime form: PrototypeForm) !?generic.Prototype {
     const scope = (enclosing orelse return null).container();
     if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
@@ -7108,7 +7115,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
                     const arg = try c.factory.capture(p, slot);
                     if (arg == .type_arg and arg.type_arg == .ref) ref = arg.type_arg.ref;
                 };
-                if (!generic.comptimeOnly(p.zir, ref) and !p.cpuType(ref) and !p.isPrototype(ref) and p.comptimeRecordOwner(ref, enclosing) == null) {
+                if (!generic.comptimeOnly(p.zir, ref) and !p.cpuType(ref) and !p.isPrototype(ref) and p.comptimeRecordOwner(ref, enclosing) == null and try p.parameterPrototype(ref, enclosing) == null) {
                     const i = ref.toIndex() orelse continue;
                     if (p.tag(i) != .ptr_type) continue;
                     const ptr = p.data(i).ptr_type;
@@ -7120,6 +7127,9 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
         }
         const buf = try scratch.alloc(generic.Parameter, info.total_params_len);
         var signature = try generic.decodeAt(p.zir, func, buf, site, captures);
+        for (buf) |*arg| if (arg.ty == .ref and !arg.optional) {
+            if (try p.parameterPrototype(arg.ty.ref, enclosing)) |proto| arg.ty = .{ .prototype = proto };
+        };
         // Keep nominal captures for the named resolver. Their integer carrier
         // alone cannot distinguish enums with the same backing type.
         if (context) |c| if (c.factory.nominal == null) {
@@ -13886,9 +13896,10 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                     .inline_struct => |t| if (arg.packedDeclaration()) try resolver.capturedPackedParameter(index, t.declared) else try resolver.capturedStruct(t.declared.file, t.declared.inst),
                     else => unreachable,
                 });
-            } else if (arg == .inferred_record) {
+            } else if (arg == .inferred_record or arg == .record_pointer_type) {
                 if (decl.linkage != .normal or c_abi) return error.UnsupportedSignature;
-                const slice = arg.inferred_record;
+                const slice = if (arg == .inferred_record) arg.inferred_record else arg.record_pointer_type;
+                if (slice.optional) sig.optional_pointers.set(index);
                 sig.passing[index] = slice.passing;
                 sig.alignments[index] = slice.alignment;
                 try sig.sliceElement(index, p, .{ .record = slice.ty.record });
