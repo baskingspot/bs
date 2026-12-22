@@ -89,6 +89,22 @@ test "a fallible slice callback keeps the imported element identity" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "discarded loop unwrap runs the fallible call and propagates failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(n: *u8) !?u8 { n.* += 1; if (n.* == 2) return error.Stop; return 1; }
+        \\fn run(n: *u8) !void {
+        \\    for (0..3) |_| { _ = (try next(n)).?; }
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    run(&n) catch return n + 40;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
 test "catch on a bare error call runs the call and handler once" {
     var s = Session.init(gpa);
     defer s.deinit();

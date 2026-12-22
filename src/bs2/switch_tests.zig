@@ -98,6 +98,22 @@ test "inline prongs capture the declared tag of a stored optional union payload"
     , "start", 42);
 }
 
+test "returned switch borrows an array in a record's union field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { data: []const u8, b: [2]u8 };
+        \\const R = struct { u: U };
+        \\fn bytes(r: *const R) []const u8 {
+        \\    return switch (r.u) { .data => |d| d, .b => |*p| p };
+        \\}
+        \\export fn start() u8 {
+        \\    const r = R{ .u = .{ .b = .{ 9, 42 } } };
+        \\    return bytes(&r)[1];
+        \\}
+    , "start", 42);
+}
+
 test "switch in a condition can break the loop before its tail" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

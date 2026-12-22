@@ -9,6 +9,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional enum fallback keeps the label across else if arms" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Format = enum(u8) { a = 1, b = 2, c = 4, d = 8 };
+        \\fn pick(opt: ?Format, n: u8) u8 {
+        \\    const fallback = .d;
+        \\    const f: Format = opt orelse blk: {
+        \\        if (n == 0) { break :blk .a; } else if (n == 1) { break :blk .b; }
+        \\        else if (n == 2) { break :blk .c; } else { break :blk fallback; }
+        \\    };
+        \\    return @backingInt(f);
+        \\}
+        \\export fn start() u8 { return pick(null,0) + pick(null,1)*2 + pick(null,2)*3 + pick(null,3)*4 + pick(.b,0); }
+    , "start", 51);
+}
+
 test "optional enum field unwrap as a method receiver" {
     var s = Session.init(gpa);
     defer s.deinit();

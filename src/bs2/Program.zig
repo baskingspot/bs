@@ -9568,6 +9568,7 @@ pub const Signature = struct {
     fn arrayElement(instance: []const Argument, p: *const Program, params: []const Inst.Index, child: Inst.Ref, resolver: anytype) !Element {
         if (child.toIndex()) |i| if (std.mem.findScalar(Inst.Index, params, i)) |index| {
             if (instance[index] == .record_type) return .{ .record = instance[index].record_type.record };
+            if (instance[index] == .inline_local and @TypeOf(resolver) != @TypeOf(null)) return resolver.inlineSliceElement(index);
         };
         var elem = try arrayTypeValue(instance, p, params, child);
         if (@TypeOf(resolver) != @TypeOf(null) and elem == .ref) if (resolver.enclosing) |scope| if (scope.factory) |f| {

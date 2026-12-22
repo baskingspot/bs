@@ -9,6 +9,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "guarded breaks assign null or a fallible slice to an optional field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { bytes: ?[]const u8 };
+        \\fn get(n: u8) ![]const u8 { if (n == 2) return error.Bad; return "!x"; }
+        \\fn pick(n: u8) !u8 {
+        \\    var r: R = .{ .bytes = null };
+        \\    r.bytes = blk: {
+        \\        if (n == 0) break :blk null;
+        \\        const x = n;
+        \\        break :blk try get(x);
+        \\    };
+        \\    const b = r.bytes orelse return 3;
+        \\    return b[0] + @as(u8, @intCast(b.len));
+        \\}
+        \\export fn start() u8 { return (pick(0) catch 0) + (pick(1) catch 0) + (pick(2) catch 4); }
+    , "start", 42);
+}
+
 test "optional many-pointer casts preserve null and alias opaque storage" {
     var s = Session.init(gpa);
     defer s.deinit();

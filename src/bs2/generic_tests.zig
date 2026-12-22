@@ -8,6 +8,62 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline switch resumes live prongs after a terminal call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fail() noreturn { @panic("invalid"); }
+        \\inline fn choose(x: u8) u8 {
+        \\    var n: u8 = 2;
+        \\    switch (x) {
+        \\        3 => { if (x == 3) fail(); fail(); },
+        \\        2 => { if (n == x) return 36; n += 1; },
+        \\        1 => { n += 3; },
+        \\        else => fail(),
+        \\    }
+        \\    return n + 1;
+        \\}
+        \\export fn run(x: u8) u8 { return choose(x); }
+        \\export fn start() u8 { return run(1) + run(2); }
+    , "start", 42);
+}
+
+test "generic pointer parameter borrows the slot of a record pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn replace(comptime T: type, a: *T, b: *T) void { a.* = b.*; }
+        \\fn copy(comptime T: type, a: *Item, b: *Item) u8 {
+        \\    var cache: [2]T = undefined;
+        \\    cache[0] = a;
+        \\    cache[1] = b;
+        \\    replace(T, &cache[0], &cache[1]);
+        \\    return cache[0].n;
+        \\}
+        \\export fn start() u8 { var a = Item{ .n = 3 }; var b = Item{ .n = 42 }; return copy(*Item, &a, &b); }
+    , "start", 42);
+}
+
+test "generic scratch array retains a pointer element's record identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\inline fn copy(comptime T: type, item: T) [2]T {
+        \\    var cache: [2]T = undefined;
+        \\    cache[1] = item;
+        \\    @memcpy(cache[0..1], cache[1..2]);
+        \\    return cache;
+        \\}
+        \\export fn start() u8 {
+        \\    var item = Item{ .n = 42 };
+        \\    const cache = copy(*Item, &item);
+        \\    return cache[0].n;
+        \\}
+    , "start", 42);
+}
+
 test "anytype receives a union slice returned by a generic list" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
