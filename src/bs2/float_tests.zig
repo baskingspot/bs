@@ -11,6 +11,23 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a float break after a failed inline try keeps its peer width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn check(n: u8) anyerror!void { if (n == 33) return error.Bad; }
+        \\inline fn compute(x: u8) anyerror!u8 {
+        \\    const v: f64 = blk: {
+        \\        if (x > 30) { try check(x); break :blk @as(f64, 40); }
+        \\        break :blk @floatFromInt(x);
+        \\    };
+        \\    return @intFromFloat(v);
+        \\}
+        \\noinline fn run(x: u8) u8 { return compute(x) catch 12; }
+        \\export fn start() u8 { return run(38) + run(33) + run(25); }
+    , "start", 77);
+}
+
 test "optional float from a switch of bit casts" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

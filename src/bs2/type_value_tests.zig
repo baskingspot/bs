@@ -225,6 +225,24 @@ test "loop assignment carries a nested union field and preserves the zero-trip t
     , "start", 42);
 }
 
+test "a sibling alias forwards a captured union to another generic" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = union(enum) { a: u8, b };
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        const Request = struct { params: Params, const Params = T; };
+        \\        fn size() u8 { return count(Request.Params); }
+        \\    };
+        \\}
+        \\fn count(comptime U: type) u8 { return @typeInfo(U).@"union".field_names.len + 40; }
+        \\const M = Message(Data);
+        \\export fn start() u8 { return M.size(); }
+    , "start", 42);
+}
+
 test "a conditional comptime record default reads omitted boolean fields" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -19095,6 +19113,26 @@ test "a successful fallible optional tagged capture retains its nominal type" {
         \\        if (@TypeOf(item) != ?U or @TypeOf(item) == ?V) @compileError("wrong payload");
         \\        return item.?.number;
         \\    } else |_| return 5;
+        \\}
+    , "start", 42);
+}
+
+test "a generic union slice preserves a nonstandard integer payload width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { n: u8, char: u21 };
+        \\fn view(comptime T: type, bytes: [*]align(8) u8) error{Failed}![]T {
+        \\    const p: [*]T = @ptrCast(bytes);
+        \\    return p[0..2];
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [32]u8 align(8) = undefined;
+        \\    const items = view(Item, &data) catch return 1;
+        \\    items[0] = .{ .char = 0x10001 };
+        \\    items[1] = .{ .n = 42 };
+        \\    if (items[0].char != 0x10001) return 2;
+        \\    return items[1].n;
         \\}
     , "start", 42);
 }

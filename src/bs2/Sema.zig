@@ -10256,10 +10256,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .tuple, .inline_local => continue,
             .inline_callback_type => |sig_type| .{ .function_pointer_type = .{ .callback = sig_type } },
             .inline_error => |arg_error| .{ .captured_error = .{ .names = arg_error.names, .ref = arg_error.status } },
-            .inline_struct => |fields| .{ .struct_type = fields },
-            .inline_enum => |ty| .{ .enum_type = ty },
-            .factory_type => |e| .{ .factory = e },
-            .inline_union => |u| if (u.storage) |storage| .{ .tagged_type = storage } else .{ .nominal_type = .{ .file = u.file, .index = u.index } },
+            .inline_struct, .inline_enum, .factory_type, .inline_union, .type_arg, .record_type => argumentTypeLocal(arg).?,
             .array_arg => |a| try s.frozenArray(.{ .scalar = a.ty.elem }, a.ty.len, a.bytes),
             .frozen_records, .function_table, .frozen_union, .frozen_prototype, .union_slice_type, .function_proto => unreachable,
             .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record => unreachable, // Only factory captures.
@@ -10272,8 +10269,6 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .enum_arg, .unnamed_enum, .null_enum => try s.parameterEnum(params[index], arg),
             .many_payload => |ptr| try s.manyPayload(params[index], ptr),
             .singleton => |kind| singletonValue(kind),
-            .type_arg => |ty| .{ .type_value = ty },
-            .record_type => |ty| .{ .record_type = ty },
             .record_pointer_type => |ptr| .{ .indirect_type = .{ .elem = .{ .record = ptr.ty.record }, .layer = if (ptr.optional) .optional else .payload } },
             .type_address => |ty| .{ .type_address = ty },
             .literal => |n| .{ .integer = .{ .literal = n } },
@@ -10714,8 +10709,8 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         const address = pointer_value or peers.slice != null or peers.aggregate != null;
         const left_returns = pending != s.early_returns.items.len;
         const supplied: [3]ir.Ref = if (left_returns and !address) words: {
-            if (left != .integer or left.integer != .value) return error.UnsupportedBody;
-            s.values.items[left_exit.?.unused].width = Program.storageWidth(left.integer.value.ty);
+            const scalar = peers.ty orelse return error.UnsupportedBody;
+            s.values.items[left_exit.?.unused].width = scalar.storage();
             break :words try AddressArmExit.words(s, 1, .{a}, left_exit);
         } else if (left_returns)
             try s.pointerReturns(left_exit.?, incoming, a, result)
@@ -13072,6 +13067,18 @@ fn opaqueType(s: *Sema, i: Inst.Index) ?Local {
     };
     const ty: NominalType = .{ .file = s.file, .index = owner };
     return if (ty.isOpaque()) .{ .nominal_type = ty } else null;
+}
+
+fn nominalPointee(s: *Sema, child: Inst.Index) !?NominalType {
+    // Forming a pointer needs the captured declaration, not its field layout.
+    const p = &s.file.program;
+    if (Program.generic.captureSlot(p.zir, child)) |slot| if (s.caller.enclosing) |scope| {
+        if (scope.factory_parent == null) if (scope.factory) |factory| {
+            const arg = try factory.capture(p, slot);
+            if (arg == .inline_struct) return s.nominalIdentity(.{ .struct_type = arg.inline_struct });
+        };
+    };
+    return s.nominalIdentity(try s.typeBinding(child.toRef()));
 }
 
 fn nominalIdentity(s: *const Sema, local: Local) ?NominalType {
@@ -16063,6 +16070,7 @@ const LayoutQuery = struct {
             return .{ .layout = layout, .bits = @as(u64, layout.size) * 8 };
         }
         if (ty == .optional_many) return pointerShape(false, true);
+        if (ty == .many_address) return pointerShape(false, false);
         if (ty == .optional_slice) return pointerShape(true, true);
         if (ty == .const_slice_table) return pointerShape(true, false);
         if (ty == .pointer or ty == .single_pointer or ty == .array_pointer) {
@@ -17531,6 +17539,18 @@ fn factoryProjectionBase(p: *const Program, field: Inst.Field, selectors: [][]co
         lhs = step.lhs;
     }
     return .{ lhs, first };
+}
+
+fn argumentTypeLocal(arg: Program.Argument) ?Local {
+    return switch (arg) {
+        .inline_struct => |fields| .{ .struct_type = fields },
+        .inline_enum => |ty| .{ .enum_type = ty },
+        .factory_type => |e| .{ .factory = e },
+        .inline_union => |u| if (u.storage) |storage| .{ .tagged_type = storage } else .{ .nominal_type = .{ .file = u.file, .index = u.index } },
+        .type_arg => |ty| .{ .type_value = ty },
+        .record_type => |ty| .{ .record_type = ty },
+        else => null,
+    };
 }
 
 fn siblingAlias(p: *const Program, outer: *const Program.Factory, name: []const u8, field: []const u8) !?Program.Argument {
@@ -20572,9 +20592,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         const binding = if (last == 0) try s.caller.lookup(target.start.decl) else null;
         if (binding != null and binding.? == .sibling) if (walk.factory(s.file)) |outer| {
             if (try siblingAlias(p, outer, target.start.decl, target.fields[last])) |arg| {
-                if (arg == .frozen_union) {
+                const value = if (arg == .frozen_union) try s.thawUnion(arg.frozen_union) else argumentTypeLocal(arg);
+                if (value) |local| {
                     try s.visit(walk.reached.items);
-                    return s.thawUnion(arg.frozen_union);
+                    return local;
                 }
             }
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
@@ -26995,7 +27016,7 @@ pub const NamedParams = struct {
         return ty.wordPair() orelse try ty.integer();
     }
 
-    pub fn memberSignatureType(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref, comptime role: enum { integer, parameter, result, array }) anyerror!?Program.TypeValue {
+    pub fn memberSignatureType(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref, comptime role: enum { integer, parameter, result, field, array }) anyerror!?Program.TypeValue {
         const p = &params.file.program;
         const member = try f.signatureMember(p, ref) orelse return null;
         const decl = p.zir.getDeclaration(member);
@@ -27012,7 +27033,17 @@ pub const NamedParams = struct {
             .reify_int => if (role == .array) return null,
             // Calls in a selected arm need its captures, including reified
             // union types. Leave those aliases to armAlias.
-            .call, .field_call => if (role != .parameter or f.selected) return null,
+            .call, .field_call => {
+                if (f.selected) return null;
+                if (role == .result) {
+                    const scope = params.enclosing orelse return null;
+                    const value = try params.sema.memberTypeCall(params.file, scope, decl) orelse return null;
+                    if (value != .type_value) return null;
+                    _ = value.type_value.integer() catch return null;
+                    return value.type_value;
+                }
+                if (role != .parameter) return null;
+            },
             .array_type => if (role == .integer) return null,
             .field_ptr_load => {
                 if (role == .array) return null;
@@ -27480,9 +27511,9 @@ pub const NamedParams = struct {
         pub fn variantType(v: Variants, arena: Allocator, owner: Inst.Index, variant: *Program.Record.Tagged.Variant) anyerror!Program.Record.FieldType {
             const ref = variant.ty;
             const p = &v.file.program;
-            // Array bounds and wide integers need the storage resolver, not
+            // Array bounds and explicit integer widths need the storage resolver, not
             // a lookup of the payload as a declaration name.
-            if (v.slice_element and (p.tag(ref.toIndex().?) == .array_type or p.typeValue(ref) == .layout_int)) return error.UnsupportedSignature;
+            if (v.slice_element and (p.tag(ref.toIndex().?) == .array_type or p.tag(ref.toIndex().?) == .int_type)) return error.UnsupportedSignature;
             if (v.slice_element and v.file == v.sema.file) {
                 if (p.tag(ref.toIndex().?) == .vector_type) {
                     const vector = try p.literalVector(ref.toIndex().?);
@@ -29171,7 +29202,7 @@ pub const NamedParams = struct {
                 }
                 if (ptr.child == .tuple_record) return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             }
-            if ((ptr.child == .pointer or ptr.child == .optional_slice or ptr.child == .const_slice_table or ptr.child == .optional_schema) and ptr.sentinel == null)
+            if ((ptr.child == .pointer or ptr.child == .many_address or ptr.child == .optional_slice or ptr.child == .const_slice_table or ptr.child == .optional_schema) and ptr.sentinel == null)
                 return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             if (ptr.child != .optional_many) return error.UnsupportedSignature;
             var slice = try Program.Result.Slice.optionalMany(ptr.child.optional_many, ptr.attrs.is_const, ptr.sentinel);
@@ -35097,7 +35128,7 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
                 return .{ .type_value = .{ .ref = ref } };
             if (!one.is_volatile) if ((try p.typeOperand(one.child)).toIndex()) |child| {
                 if (Program.generic.captureSlot(p.zir, child) != null or Program.generic.typeInfoMember(p.zir, child, "pointer", "child") != null) {
-                    if (s.nominalIdentity(try s.typeBinding(child.toRef()))) |ty| if (ty.pointer_mutable == null) {
+                    if (try s.nominalPointee(child)) |ty| if (ty.pointer_mutable == null) {
                         var result = ty;
                         result.pointer_mutable = one.writable;
                         result.alignment = one.alignment;
@@ -46138,7 +46169,13 @@ fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
         try Program.Factory.capturedElement(.{ .type_arg = ptr.child })
     else if (ptr.child.extendedFloat())
         .{ .extended = ptr.child.ref }
-    else if (ptr.child == .pointer)
+    else if (ptr.child == .many_address)
+        .{ .address = ptr.child.many_address }
+    else if (ptr.child == .pointer and ptr.child.pointer.size == .many) blk: {
+        const info = ptr.child.pointer;
+        if (info.attrs.alignment != null or (info.sentinel orelse 0) != 0) return error.UnsupportedSignature;
+        break :blk .{ .address = .{ .child = .{ .integer = info.child }, .passing = info.passing(), .optional = false } };
+    } else if (ptr.child == .pointer)
         .{ .slice = try .fromInfo(ptr.child.pointer) }
     else
         .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.valueScalar() };
@@ -83614,8 +83651,13 @@ fn terminalStatements(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: [
         s.exit_defers = outer;
         s.error_defers = errors;
     }
-    s.exit_defers = &.{};
-    s.error_defers = null;
+    // A break to a returned block inherits the enclosing return's defers.
+    const p = &s.file.program;
+    const last = body[body.len - 1];
+    if (s.return_label == null or p.tag(last) != .@"break" or try p.breakTarget(last) != s.return_label) {
+        s.exit_defers = &.{};
+        s.error_defers = null;
+    }
     if (try s.statementArm(block, node, body, result, depth, null) != null) return error.UnsupportedBody;
 }
 
@@ -83737,6 +83779,7 @@ fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Progra
                 return;
             }
             if (p.tag(nested) != .block) return error.UnsupportedBody;
+            if (p.tree.fullIf(expr) != null) return s.returnExpr(value, result, expr, depth + 1);
             const stmts = p.tree.blockStatements(&buf, expr) orelse return error.UnsupportedBody;
             if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return error.UnsupportedBody;
             statements = stmts[0 .. stmts.len - 1];
@@ -87627,10 +87670,12 @@ const PointerPeer = struct {
             } } };
         const child: Program.TypeValue = if (peer.elem == .extended and peer.facts.len == null) .{ .ref = peer.elem.extended } else if (peer.elem == .address) blk: {
             const addr = peer.elem.address;
-            if (peer.facts.len != null or !addr.optional or !addr.passing.isMany() or addr.passing.acceptsZero()) return error.UnsupportedSignature;
+            if (peer.facts.len != null or !addr.passing.isMany() or addr.passing.acceptsZero()) return error.UnsupportedSignature;
+            if (!addr.optional and addr.identity != null and !addr.passing.terminated()) break :blk .{ .many_address = addr };
             const leaf = addr.child orelse return error.UnsupportedSignature;
             if (leaf != .integer) return error.UnsupportedSignature;
-            break :blk .{ .optional_many = try .fromPassing(leaf.integer, addr.passing, null) };
+            const info = try pointer.Info.fromPassing(leaf.integer, addr.passing, null);
+            break :blk if (addr.optional) .{ .optional_many = info } else .{ .pointer = info };
         } else if (peer.elem == .slice or ((peer.elem == .record or peer.elem == .union_storage) and peer.facts.size() == .slice)) blk: {
             if (peer.facts.len != null) return error.UnsupportedSignature;
             break :blk try aggregateChild(peer.elem);
@@ -98114,12 +98159,11 @@ const ArgumentBinding = struct {
                 op.inferred = .{ .sequence = seq };
                 return .fixed;
             }
-            const optional_many = seq.elem == .address and seq.elem.address.optional and seq.elem.address.passing.isMany();
             const inline_scalar = seq.elem == .scalar and switch (seq.elem.scalar) {
                 .integer => |int| int.isWordPair(),
                 else => true,
             };
-            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or seq.elem == .extended or seq.elem == .optional_record or seq.elem == .optional_tagged or optional_many or inline_scalar)) {
+            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or seq.elem == .extended or seq.elem == .optional_record or seq.elem == .optional_tagged or seq.elem == .address or inline_scalar)) {
                 return named.inlineLocal(index, value);
             }
             op.inferred = .{ .sequence = seq };
@@ -105561,6 +105605,11 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
                 .attrs = .{ .is_const = !ptr.writable, .is_volatile = ptr.is_volatile, .allow_zero = ptr.allow_zero, .alignment = ptr.alignment },
             } };
         },
+        .many_address => |addr| blk: {
+            const owner = s.instructionOwner(addr.identity.?) orelse return error.UnsupportedSignature;
+            const child: Program.TypeValue = .{ .tuple_record = .{ .file = owner.file.path, .inst = owner.index, .layout = null } };
+            break :blk .{ .pointer_info = try .init(child, .many, .{ .is_const = !addr.passing.isMutableMany(), .is_volatile = false, .allow_zero = false, .alignment = null }, null) };
+        },
         .pointer => |ptr| .{ .pointer_info = .{ .child = (try integerTypeValue(ptr.child)).type_value, .size = ptr.size, .attrs = ptr.attrs, .sentinel = ptr.sentinel } },
         .array_pointer => |a| .{ .pointer_info = .{
             .child = .{ .array = .{ .ty = a.ty, .sentinel = a.sentinel } },
@@ -110873,6 +110922,12 @@ fn capturePeer(s: *Sema, owner: *const Program, fields: *const switch_cases.Unio
     for (sel.capture_fields[1..]) |index| {
         const field = fields.values()[index];
         if (field == initial) continue;
+        if (initial.toIndex()) |i| if (owner.tag(i) == .array_type) {
+            const a = try owner.arrayType(initial);
+            const b = owner.arrayType(field) catch return error.TypeMismatch;
+            if (b.sentinel != .none or a.elem_type != b.elem_type or try owner.integer(a.len) != try owner.integer(b.len)) return error.TypeMismatch;
+            continue;
+        };
         // Each spelling of a pointer can have its own ptr_type and decl_val
         // instructions. Both payloads resolve names in the same union.
         if (try pointer.decode(&owner.zir, initial)) |ptr| {
@@ -111614,7 +111669,7 @@ fn typeId(local: Local) !std.lang.TypeId {
     if (ty == .array or ty == .address_array or ty == .record_array) return .array;
     if (ty == .optional_comptime_int or ty == .optional_schema or ty == .optional or ty == .optional_wide or ty == .optional_many) return .optional;
     if (ty == .single_pointer) return if (ty.single_pointer.optional) .optional else .pointer;
-    if (ty == .pointer or ty == .array_pointer) return .pointer;
+    if (ty == .pointer or ty == .array_pointer or ty == .many_address) return .pointer;
     if (ty.is(.type_type)) return .type;
     if (ty.is(.void_type)) return .void;
     if (ty.is(.null_type)) return .null;
@@ -113671,12 +113726,7 @@ fn switchReturns(s: *Sema, i: Inst.Index, key: Operand, sw: *switch_cases.Switch
         defer s.runtime_depth -= 1;
         if (captured) |u| try u.bind(s, sw.*, arm) else try s.bindSwitchCapture(key, sw.*, arm);
         const before = s.early_returns.items.len;
-        // A labeled break inherits the return's defers, unlike an explicit
-        // return whose ZIR already includes its cleanup instructions.
-        const last = arm.body[arm.body.len - 1];
-        const p = &s.file.program;
-        const tail = if (p.tag(last) == .@"break" and try p.breakTarget(last) == s.return_label) s.return_label else null;
-        try s.switchExit(i, arm, result, node, depth, tail);
+        try s.switchExit(i, arm, result, node, depth, null);
         try s.joinReturns(before);
         try s.afterGuard(split);
         if (fallback) {

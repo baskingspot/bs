@@ -185,6 +185,26 @@ test "catch inside orelse records the error only on failure" {
     , "start", 170);
 }
 
+test "a while loop ending in an error literal only unwinds on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\fn parse(k: u8) anyerror!u8 {
+        \\    errdefer n += 1;
+        \\    while (true) {
+        \\        if (k == 0) break;
+        \\        return error.Bad;
+        \\    }
+        \\    return 39;
+        \\}
+        \\export fn start() u8 {
+        \\    const v = parse(2) catch 3;
+        \\    return (parse(0) catch return 1) + v + n;
+        \\}
+    , "start", 43);
+}
+
 test "a type switch builds an error union return type" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -17263,6 +17283,28 @@ test "mutually recursive fallible calls snapshot union arguments alongside point
         \\    var s = State{ .count = 0 };
         \\    even(&s, .{ .n = 6 }) catch return 1;
         \\    return s.count;
+        \\}
+    , "start", 42);
+}
+
+test "a returned switch arm can select between union initializers and an error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { n: u8, other: u64 };
+        \\const Kind = enum { a, b };
+        \\fn parse(k: Kind, n: u8) error{Bad}!Value {
+        \\    return switch (k) {
+        \\        .a => if (n == 1) .{ .n = 42 } else if (n == 2) .{ .n = 41 } else error.Bad,
+        \\        .b => .{ .other = n },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (parse(.a, 0)) |_| return 3 else |_| {}
+        \\    const y = parse(.a, 2) catch return 4;
+        \\    if (y.n != 41) return 5;
+        \\    const x = parse(.a, 1) catch return 1;
+        \\    return x.n;
         \\}
     , "start", 42);
 }

@@ -5691,6 +5691,7 @@ pub const TypeValue = union(enum) {
     const_slice_table: @FieldType(Element.Slice, "child"),
     optional_slice: pointer.Info,
     optional_many: pointer.Info,
+    many_address: Element.Address,
     single_pointer: SinglePointer,
     array: ArrayType,
     address_array: AddressArray,
@@ -5790,7 +5791,7 @@ pub const TypeValue = union(enum) {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .const_slice_table, .optional_slice => return error.UnsupportedSignature,
+            .const_slice_table, .optional_slice, .many_address => return error.UnsupportedSignature,
             .nested_struct, .tuple_enum, .tuple_error_set, .tuple_prototype, .tuple_record, .tuple_optional_record, .tuple_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
@@ -5849,7 +5850,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| Scalar.fromElementRef(ref),
             .small => |int| .{ .integer = int },
             .optional => |payload| .{ .optional = payload },
-            .const_slice_table, .optional_slice => error.UnsupportedSignature,
+            .const_slice_table, .optional_slice, .many_address => error.UnsupportedSignature,
             .single_pointer => |ptr| if (ptr.optional and ptr.child == .incomplete and ptr.child.incomplete == null and !ptr.is_volatile and !ptr.allow_zero and ptr.alignment == null)
                 .{ .optional_context = ptr.writable }
             else
@@ -6676,6 +6677,17 @@ pub const Argument = union(enum) {
 
     pub fn sameCapture(a: Argument, b: Argument) bool {
         return switch (a) {
+            .type_arg => |ty| blk: {
+                if (b != .type_arg) return false;
+                if (ty != .single_pointer or ty.single_pointer.child != .factory) return std.meta.eql(ty, b.type_arg);
+                if (b.type_arg != .single_pointer or b.type_arg.single_pointer.child != .factory) return false;
+                // Separate evaluations allocate fresh scopes for the same specialization.
+                var ptr = b.type_arg.single_pointer;
+                const scope = ty.single_pointer.child.factory.scope;
+                if (!std.mem.eql(u8, scope.prefix, ptr.child.factory.scope.prefix)) return false;
+                ptr.child.factory.scope = scope;
+                break :blk std.meta.eql(ty.single_pointer, ptr);
+            },
             .factory_type => |e| b == .factory_type and std.mem.eql(u8, e.prefix, b.factory_type.prefix),
             .inferred_error_void => |u| b == .inferred_error_void and u.file == b.inferred_error_void.file and u.func == b.inferred_error_void.func,
             .explicit_error_void => |set| b == .explicit_error_void and set.explicit().eql(b.explicit_error_void.explicit()),
@@ -7767,7 +7779,7 @@ pub const Factory = struct {
                     direct.ty = expr[0].toRef();
                     return f.fieldType(p, arena, direct, resolver);
                 }
-                if (try resolver.memberSignatureType(f, field.ty, .result)) |ty| {
+                if (try resolver.memberSignatureType(f, field.ty, .field)) |ty| {
                     if (ty == .array) return ty.array.asField();
                     if (ty.wordPair()) |int| return .{ .wide = int };
                     return .{ .scalar = .{ .integer = try ty.integer() } };
@@ -15698,12 +15710,17 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     // Match the shared return site but leave the split intact for Sema.
     const terminal = if (p.tag(last) == .condbr) (try cleanups.conditionalReturn(p.zir, last)).inst else last;
     const return_start: ?usize = switch (p.tag(terminal)) {
-        .ret_node, .@"unreachable" => parts[0].len - 1,
+        .ret_node, .ret_err_value, .@"unreachable" => parts[0].len - 1,
         .ret_load => std.mem.findScalar(Inst.Index, parts[0], p.data(last).un_node.operand.toIndex() orelse return error.UnsupportedBody) orelse return error.UnsupportedBody,
         else => null,
     };
     const terminates = return_start != null or p.tag(last) == .compile_error;
-    if (terminates) {
+    if (p.tag(terminal) == .ret_err_value) {
+        if (stmts.len == 0) return error.UnsupportedBody;
+        const ret = iteration.ungroup(p.tree, stmts[stmts.len - 1]);
+        const tok = p.data(terminal).str_tok.src_tok.toAbsolute(p.tree.firstToken(baseline));
+        if (p.tree.nodeTag(ret) != .@"return" or tok != p.tree.lastToken(ret)) return error.UnsupportedBody;
+    } else if (terminates) {
         const src = if (p.tag(terminal) == .@"unreachable") p.data(terminal).@"unreachable".src_node else p.data(terminal).un_node.src_node;
         if (stmts.len == 0 or src.toAbsolute(baseline) != iteration.ungroup(p.tree, stmts[stmts.len - 1])) return error.UnsupportedBody;
     } else if (tail.statements.len == stmts.len) {

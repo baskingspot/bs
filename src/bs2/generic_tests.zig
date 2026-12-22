@@ -84,6 +84,44 @@ test "anytype receives a union slice returned by a generic list" {
     , "start", 1);
 }
 
+test "anytype reflects a slice of many pointers without resolving the pointed-to layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        rows: [][*]T,
+        \\        fn read(self: *@This()) u8 { return count(self.rows); }
+        \\    };
+        \\}
+        \\fn count(rows: anytype) u8 {
+        \\    const Child = @typeInfo(@TypeOf(rows)).pointer.child;
+        \\    if (@typeInfo(Child).pointer.size != .many) return 3;
+        \\    if (@typeInfo(Child).pointer.attrs.@"const") return 5;
+        \\    return @sizeOf(Child) + 34;
+        \\}
+        \\export fn start() u8 { var l: List(Item) = .{ .rows = &.{} }; return l.read(); }
+    , "start", 42);
+}
+
+test "a factory method returns an integer alias computed from its capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Bits(comptime T: type) type { return if (T == usize) u6 else u5; }
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        const Index = Bits(T);
+        \\        fn index(n: usize) Index { return @intCast(n); }
+        \\        fn read(self: @This()) u8 { return index(self.n); }
+        \\    };
+        \\}
+        \\export fn start() u8 { const v: List(usize) = .{ .n = 42 }; return v.read(); }
+    , "start", 42);
+}
+
 test "erasing a tuple address stores the specialized record field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

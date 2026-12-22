@@ -1521,16 +1521,16 @@ const Reader = struct {
         // destination coercion. Neither may hide an unrelated initializer.
         var source = value;
         var destination: Inst.Ref = .none;
-        if (source.toIndex()) |i| {
+        // An explicit @as can sit inside the implicit return coercion.
+        while (source.toIndex()) |i| {
             const inst = r.zir.instructions.get(@backingInt(i));
-            if (inst.tag == .as_node) {
-                const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
-                source = cast.operand;
-                if (source.toIndex()) |operand| switch (r.zir.instructions.items(.tag)[@backingInt(operand)]) {
-                    .field_ptr, .alloc_mut => destination = cast.dest_type,
-                    else => {},
-                };
-            }
+            if (inst.tag != .as_node) break;
+            const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
+            source = cast.operand;
+            if (source.toIndex()) |operand| switch (r.zir.instructions.items(.tag)[@backingInt(operand)]) {
+                .field_ptr, .alloc_mut => destination = cast.dest_type,
+                else => {},
+            };
         }
         // Sema lowers the statements preceding the return coercion, including
         // effects which are not dependencies of the implicit void operand.

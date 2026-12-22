@@ -10,6 +10,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a pointer type argument needs no layout for its captured pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = struct { x: @FieldType(@This(), "y"), y: u8 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        fn width(comptime P: type) u8 { return @sizeOf(P); }
+        \\        fn read() u8 { return width(*T) + 34; }
+        \\    };
+        \\}
+        \\const L = List(Data);
+        \\export fn start() u8 { return L.read(); }
+    , "start", 42);
+}
+
 test "a sibling factory accepts a pointer to a captured record type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -60,7 +76,11 @@ test "a generated iterator stores and dereferences a pointer to specialized Self
         \\        fn BaseIterator(comptime P: type, comptime E: type) type {
         \\            return struct { list: P, index: u8, const Elem = E; };
         \\        }
-        \\        pub fn iterator(self: *Self) Iterator { return .{ .list = self, .index = 38 }; }
+        \\        pub fn iterator(self: *Self) Iterator {
+        \\            var it = Iterator{ .list = self, .index = undefined };
+        \\            it.index = 38;
+        \\            return it;
+        \\        }
         \\    };
         \\}
         },

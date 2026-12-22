@@ -102,13 +102,15 @@ test "returned switch borrows an array in a record's union field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\const U = union(enum) { data: []const u8, b: [2]u8 };
+        \\const U = union(enum) { empty: void, data: []const u8, a: [2]u8, b: [2]u8 };
         \\const R = struct { u: U };
         \\fn bytes(r: *const R) []const u8 {
-        \\    return switch (r.u) { .data => |d| d, .b => |*p| p };
+        \\    return switch (r.u) { .empty => @as([]const u8, &.{}), .data => |d| d, .a, .b => |*p| p };
         \\}
         \\export fn start() u8 {
         \\    const r = R{ .u = .{ .b = .{ 9, 42 } } };
+        \\    const empty = R{ .u = .empty };
+        \\    if (bytes(&empty).len != 0) return 1;
         \\    return bytes(&r)[1];
         \\}
     , "start", 42);
@@ -355,9 +357,10 @@ test "a union switch can break to the returned block and run its defer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\const U = union(enum) { a: u8, b, c };
+        \\const U = union(enum) { a: u8, b, c, d: u8 };
         \\var n: u8 = 0;
-        \\noinline fn get() U { return .b; }
+        \\noinline fn get() U { return .{ .d = 38 }; }
+        \\noinline fn check(x: u8) anyerror!u8 { if (x > 30) return error.Bad; return x; }
         \\fn f(k: bool) u8 {
         \\    defer n += 1;
         \\    return switch (k) {
@@ -369,6 +372,7 @@ test "a union switch can break to the returned block and run its defer" {
         \\                },
         \\                .b => { break :blk 43; },
         \\                .c => { break :blk 31; },
+        \\                .d => |x| check(x) catch { n += 2; break :blk 37; },
         \\            };
         \\            break :blk v + 2;
         \\        },
@@ -376,7 +380,7 @@ test "a union switch can break to the returned block and run its defer" {
         \\    };
         \\}
         \\export fn start() u8 { const x = f(true); return x + n; }
-    , "start", 44);
+    , "start", 40);
 }
 
 test "a returned switch forwards fallible record pointers and errors" {
