@@ -1010,6 +1010,13 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             const set = try p.errorSet(child.toRef(), resolver) orelse return error.UnsupportedSignature;
             return .{ .optional_error = try set.fieldCodes(arena) };
         }
+        if (@TypeOf(resolver) != @TypeOf(null) and p == &resolver.file.program and steps.len > 2 and p.tag(child) == .ptr_type) {
+            if (try pointer.decode(&p.zir, child.toRef())) |ptr| if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
+                if ((try names.setPrefix(&p.zir, steps, ptr.elem)).len != 2) return error.UnsupportedSignature;
+                if (try resolver.taggedResult(ptr.elem)) |tagged|
+                    return .{ .slice = .{ .elem = try resolver.taggedElement(tagged), .writable = ptr.passing.isMutableSlice(), .optional = true } };
+            };
+        }
         if (steps.len != 2) return error.UnsupportedSignature;
         if (p.countType(child.toRef())) |int| return .{ .optional = .{ .integer = int } };
         if (f.default_body == null or (f.default_body.?.len == 1 and try p.result(f.default_body.?) == .null_value)) if (try pointer.decode(&p.zir, child.toRef())) |ptr| {

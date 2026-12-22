@@ -1699,7 +1699,7 @@ const Reader = struct {
                 const cast = r.zir.extraData(Inst.As, ptr.data.pl_node.payload_index).data;
                 if ((if (tag == .ptr_type) cast.dest_type else cast.operand) != i.toRef()) return error.UnsupportedExpression;
             },
-            .block, .@"try", .deref, .optional_payload_safe => |tag| {
+            .block, .@"try", .deref, .optional_payload_safe, .int_from_float => |tag| {
                 // A trapping or effectful instruction must be on the result walk. Otherwise
                 // lowering the result alone could silently skip an effect.
                 if (tag == .deref or tag == .optional_payload_safe) {
@@ -1769,7 +1769,7 @@ const Reader = struct {
                                 cursor = field.end;
                             }
                         },
-                        .float_from_int, .bitcast, .int_cast, .from_backing_int => {
+                        .float_from_int, .int_from_float, .bitcast, .int_cast, .from_backing_int => {
                             if (r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data.rhs == ref) ref = user.toRef();
                         },
                         .add, .sub, .mul, .div, .addwrap, .subwrap, .mulwrap => {

@@ -56,6 +56,11 @@ pub const Family = enum {
     fetched,
     bulk,
     frozen,
+    region,
+    view,
+    converted,
+    peer,
+    amount,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -100,6 +105,11 @@ pub const Family = enum {
             .fetched => Fetched,
             .bulk => Bulk,
             .frozen => Frozen,
+            .region => Region,
+            .view => View,
+            .converted => Converted,
+            .peer => Peer,
+            .amount => Amount,
         };
     }
 
@@ -1329,6 +1339,175 @@ const Frozen = packed struct(u4) {
         if (r.nested) try w.writeAll("    if (r.slots[0][1].? != 7) return 1;\n");
         try w.print("    if (slots[{d}] != 0 or slots[{d}] != null) return 2;\n", .{ @intFromBool(r.reversed), @intFromBool(!r.reversed) });
         try w.print("    return @as(u8, @intCast(slots[2].?)) + r.tail;\n}}\npub fn main() u8 {{ return read({s}); }}\n", .{if (r.named) "table" else "comptime make()"});
+        return single(a, &source, 42);
+    }
+};
+
+// zwasm's memory region stores an aligned many pointer. The alignment
+// describes the backing bytes, not the pointer field or the enclosing type.
+const Region = packed struct(u4) {
+    named: bool,
+    imported: bool,
+    writable: bool,
+    wide: bool,
+
+    fn render(r: Region, a: Allocator, _: Family) !Program {
+        const elem = if (r.wide) "u16" else "u8";
+        const decl = try a.printSentinel("{s}pub const Region = struct {{ base: [*]align({s}) {s}{s}, len: usize }};\n", .{
+            if (r.named) "const alignment = 16;\n" else "", if (r.named) "alignment" else "16", if (r.writable) "" else "const ", elem,
+        }, 0);
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.imported) "const Region = @import(\"api.zig\").Region;\n" else decl);
+        try w.writeAll("fn read(p: *const Region) u8 {\n");
+        if (r.writable) try w.writeAll("    p.base[p.len - 1] += 1;\n");
+        try w.print("    return @intCast(p.base[p.len - 1]{s});\n}}\n", .{if (r.wide) " - 256" else ""});
+        try w.print("pub fn main() u8 {{\n    var data: [2]{s} align(16) = .{{ 11, {d} }};\n", .{ elem, @as(u16, if (r.wide) 298 else 42) - @intFromBool(r.writable) });
+        try w.writeAll("    const p = Region{ .base = &data, .len = data.len };\n    if (@alignOf(Region) != @alignOf(usize)) return 1;\n    return read(&p);\n}\n");
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "api.zig", .bytes = decl };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// A local view may hold a null slice, a present empty slice or a run of
+// tagged items. All three take different paths without reading a payload.
+const View = packed struct(u4) {
+    imported: bool,
+    local: bool,
+    receiver: bool,
+    capture: bool,
+
+    fn render(r: View, a: Allocator, _: Family) !Program {
+        const item = "pub const Item = union(enum) { n: u8, other: void };\n";
+        const ty = if (r.imported) "api.Item" else "Item";
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(if (r.imported) "const api = @import(\"api.zig\");\n" else item);
+        const header = try a.print("fn run(items: []const {s}, present: bool) u8 {{\n", .{ty});
+        if (r.local) try w.writeAll(header);
+        try w.print("const View = struct {{\n    slice: ?[]const {s},\n    fn read(s: {s}@This()) u8 {{\n", .{ ty, if (r.receiver) "*const " else "" });
+        try w.writeAll(if (r.capture) "        if (s.slice) |v| return @intCast(v.len);\n        return 40;\n" else "        const v = s.slice orelse return 40;\n        return @intCast(v.len);\n");
+        try w.writeAll("    }\n};\n");
+        if (!r.local) try w.writeAll(header);
+        try w.writeAll(
+            \\    const v = View{ .slice = if (present) items else null };
+            \\    return v.read();
+            \\}
+            \\pub fn main() u8 {
+            \\    if (run(&.{.other}, false) != 40 or run(&.{}, true) != 0) return 1;
+            \\    return 40 + run(&.{ .other, .other }, true);
+            \\}
+            \\
+        );
+        if (!r.imported) return single(a, &source, 42);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "api.zig", .bytes = item };
+        return .{ .files = files, .expected = 42 };
+    }
+};
+
+// zwasm populates an optional tagged field with a fallible conversion.
+// Observe all three exits: payload, null and conversion failure.
+const Converted = packed struct(u4) {
+    slot: bool,
+    sibling: bool,
+    caught: bool,
+    wide: bool,
+
+    fn render(r: Converted, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const U = union(enum) {{ n: {s}, other: void }};\n", .{if (r.wide) "u32" else "u8"});
+        try w.print("const Row = struct {{ {s}payload: ?U }};\n", .{if (r.sibling) "name: []const u8, " else ""});
+        try w.writeAll(
+            \\fn convert(n: u8) error{Bad}!U {
+            \\    if (n == 0) return error.Bad;
+            \\    return .{ .n = n };
+            \\}
+            \\fn run(c: ?u8) error{Bad}!u8 {
+            \\
+        );
+        try w.writeAll(if (r.slot) "    var row: Row = undefined;\n    const p = &row;\n    p.* = .{ " else "    const row = Row{ ");
+        if (r.sibling) try w.writeAll(".name = \"ab\", ");
+        try w.writeAll(".payload = if (c) |n| ");
+        try w.writeAll(if (r.caught) "convert(n) catch return 1" else "try convert(n)");
+        try w.writeAll(" else null };\n");
+        if (r.sibling) try w.writeAll("    if (row.name.len != 2) return 8;\n");
+        try w.writeAll(
+            \\    const value = row.payload orelse return 2;
+            \\    return @intCast(value.n);
+            \\}
+            \\pub fn main() u8 {
+            \\    if ((run(null) catch 0) != 2) return 3;
+            \\
+        );
+        try w.print("    if ((run(0) catch 7) != {d}) return 4;\n", .{@as(u8, if (r.caught) 1 else 7)});
+        try w.writeAll("    return run(42) catch 5;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// revo's nested conditionals leave a null peer opposite a scalar.
+// The other paths return before the join, including in the inner branch.
+const Peer = packed struct(u4) {
+    wide: bool,
+    explicit: bool,
+    inverted: bool,
+    capture: bool,
+
+    fn render(r: Peer, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty = if (r.wide) "usize" else "u8";
+        try w.print("fn pick(a: ?{0s}, b: ?{0s}) u8 {{\n    const m", .{ty});
+        if (r.explicit) try w.print(": ?{s}", .{ty});
+        try w.writeAll(" = if (a) |x|\n        ");
+        try w.writeAll(if (r.inverted) "if (x != 0) return 3 else null" else "if (x == 0) null else return 3");
+        try w.writeAll("\n    else if (b) |y| y else return 5;\n");
+        try w.writeAll(if (r.capture) "    if (m) |v| return @intCast(v);\n    return 4;\n" else "    return @intCast(m orelse 4);\n");
+        try w.writeAll(
+            \\}
+            \\pub fn main() u8 {
+            \\    if (pick(0, 99) != 4 or pick(1, 8) != 3 or pick(null, null) != 5) return 1;
+            \\    return pick(null, 42);
+            \\}
+            \\
+        );
+        return single(a, &source, 42);
+    }
+};
+
+const Amount = packed struct(u4) {
+    wide: bool,
+    method: bool,
+    optional: bool,
+    signed: bool,
+
+    fn render(r: Amount, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const float = if (r.wide) "f64" else "f32";
+        const int = if (r.signed) "i32" else "usize";
+        const ty = try a.print("{s}{s}", .{ if (r.optional) "?" else "", float });
+        try w.print("const Data = struct {{ x: {s}, ", .{if (r.method) float else ty});
+        if (r.method) try w.print("fn num(d: Data) {s} {{ return d.x; }}", .{ty});
+        try w.writeAll(" };\nconst U = union(enum) { ok: Data, failed };\n");
+        try w.print("fn read(u: U) {0s} {{\n    const v = switch (u) {{\n        .ok => |d| @as({0s}, @intFromFloat(d.{1s}{2s})),\n", .{ int, if (r.method) "num()" else "x", if (r.optional) ".?" else "" });
+        try w.writeAll(
+            \\        else => return 7,
+            \\    };
+            \\    return v;
+            \\}
+            \\pub fn main() u8 {
+            \\    if (read(.failed) != 7) return 1;
+            \\    return @intCast(read(.{ .ok = .{ .x = 42.75 } }));
+            \\}
+            \\
+        );
         return single(a, &source, 42);
     }
 };

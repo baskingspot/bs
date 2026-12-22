@@ -15766,6 +15766,15 @@ const LayoutQuery = struct {
                 layouts[field.idx] = layout;
                 continue;
             };
+            // Resolve alignment in the declaring scope even for a layout-only
+            // query. It qualifies the pointee, not the stored address.
+            if ((try p.result(field.type_body)).toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.flags.has_align) {
+                const scope: names.Container = .{ .owner = inst, .scope = .local };
+                var reached: std.ArrayList(Files.Namespace) = .empty;
+                layouts[field.idx] = try PointerLayout.storage(q.sema, q.file, scope, try p.scalarBody(field.type_body), null, depth + 1, &reached);
+                try q.sema.visit(reached.items);
+                continue;
+            };
             if (parent == null and decl.captures.len != 0 and field.type_body.len == 2 and p.tag(field.type_body[0]) == .decl_val) {
                 const ref = try p.scalarBody(field.type_body);
                 const scope: names.Container = .{ .owner = inst, .scope = .local };
@@ -69028,6 +69037,11 @@ const PointerLayout = struct {
                     }
                     break :blk ptr.passing();
                 }
+                if (ptr.size == .many and child == ref) {
+                    const elem = try Program.Scalar.fromElementRef(ptr.child);
+                    if (field) |f| f.value = .{ .many = .{ .elem = .{ .scalar = elem }, .passing = ptr.passing(), .alignment = alignment } };
+                    break :blk ptr.passing();
+                }
                 if (ptr.size != .slice) return error.UnsupportedSignature;
                 if (field != null and child == ref and ptr.child == .u8_type) {
                     field.?.aligned_bytes = .{ .alignment = alignment, .passing = ptr.passing() };
@@ -73331,7 +73345,7 @@ fn writableAggregate(s: *Sema, ref: Inst.Ref, use: ElementUse) !?Local {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) == .ref_deref) {
-        const value = try s.derefBase(i, 0) orelse return null;
+        var value = try s.derefBase(i, 0) orelse return null;
         if (use == .init_record and value == .incomplete_pointer) {
             if (try s.pointedUnion(value.incomplete_pointer)) |slot| return .{ .union_slot = slot };
         }
@@ -73343,6 +73357,7 @@ fn writableAggregate(s: *Sema, ref: Inst.Ref, use: ElementUse) !?Local {
             return .{ .record = view.borrow() };
         }
         if (value != .record) return null;
+        value.record.resolveAddress(p.data(i).un_node.operand);
         if (value.record.borrow != .writable) return error.TypeMismatch;
         return value;
     }
@@ -119680,6 +119695,23 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
     var buf: [2]Ast.Node.Index = undefined;
     var arm_value = peer_value;
     const else_ref = if ((peer_value == .record or peer_value == .incomplete_pointer) and s.armOperand(second.ref) == .null_value) Inst.Ref.null_value else second.ref;
+    // A nested branch can return on every path except a null result. By
+    // the time we learn that, reversing the outer branch is no longer safe.
+    if (arm_value == .null_value and first_exit == null and second.incoming == null) {
+        const absent = try s.coerce(.{ .literal = 1 }, byte);
+        const empty = try s.coerce(.{ .literal = 0 }, usize_type);
+        const packed_null = try s.coerce(.{ .literal = 1 }, usize_type);
+        const yes = try s.endArm(packed_null);
+        const pending = s.early_returns.items.len;
+        try second.beginElse(s, split);
+        const peer = try s.nullPeer(try s.conditionalOperand(else_ref, depth + 1, arg_type, slice));
+        if (peer != .optional or s.early_returns.items.len != pending) return error.UnsupportedExpression;
+        const b = peer.optional;
+        const no = try s.endArm(b.ref);
+        if (b.status == null) return .{ .optional = .{ .ty = b.ty, .ref = try s.merge(split, yes, no, .qword) } };
+        const words = try s.mergePair(split, yes, no, .{ empty, absent }, .{ b.ref, b.status.? });
+        return .{ .optional = .{ .ty = b.ty, .ref = words[0], .status = words[1] } };
+    }
     // A borrowed record peers with null as an address. The record value
     // join below would snapshot the pointee and lose its identity.
     if (else_ref == .null_value and (arm_value == .incomplete_pointer or (arm_value == .record and arm_value.record.borrow != .none))) {

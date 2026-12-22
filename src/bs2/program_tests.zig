@@ -252,3 +252,30 @@ test "generated frozen arrays distinguish present zero from null in record field
     try regression(.frozen, 14);
     try regression(.frozen, 15);
 }
+
+test "generated region alignment belongs to the pointee, not its field" {
+    try regression(.region, 0);
+    try regression(.region, 13);
+    try regression(.region, 15);
+}
+
+test "generated local views distinguish absent and empty slices of unions" {
+    try regression(.view, 2);
+    try regression(.view, 15);
+}
+
+test "generated local row pointers accept fallible union field initialization" {
+    try regression(.converted, 1);
+    try regression(.converted, 15);
+}
+
+test "generated nested conditionals peer null exits with narrow and wide scalars" {
+    try regression(.peer, 0);
+    try regression(.peer, 13);
+}
+
+test "generated switch arms preserve integer conversions of captured floats" {
+    try regression(.amount, 0);
+    try regression(.amount, 7);
+    try regression(.amount, 15);
+}

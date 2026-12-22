@@ -10,6 +10,39 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a many pointer field cannot raise its backing array's alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Region = struct { base: [*]align(16) const u8 };
+        \\export fn start() u8 {
+        \\    var data: [2]u8 align(
+    ;
+    const tail =
+        \\) = .{ 1, 42 };
+        \\    const r = Region{ .base = &data };
+        \\    return r.base[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "32" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "8" ++ tail, "start"));
+}
+
+test "a local record address only permits whole-record writes to a variable" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Row = struct { n: u8 }; export fn start() u8 { ";
+    const tail =
+        \\ row = Row{ .n = 5 };
+        \\    const p = &row;
+        \\    p.* = .{ .n = 42 };
+        \\    return row.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "var" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
+}
+
 test "nested optional enum writes preserve adjacent fields and clear presence" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
