@@ -6,6 +6,34 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a global record slice retains a local constant tagged union array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Param = union(enum) { a, b };
+        \\const Row = struct { params: []const Param };
+        \\fn make(comptime n: usize) Row {
+        \\    const Storage = struct {
+        \\        const specs: [n]Param = blk: {
+        \\            var result: [n]Param = undefined;
+        \\            result[0] = .a;
+        \\            result[1] = .b;
+        \\            break :blk result;
+        \\        };
+        \\    };
+        \\    return .{ .params = &Storage.specs };
+        \\}
+        \\const all: []const Row = &.{make(2)};
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    for (all) |row| {
+        \\        for (row.params) |param| sum += switch (param) { .a => @as(u8, 40), .b => @as(u8, 3) };
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 43);
+}
+
 test "factory array aliases keep distinct callbacks through concatenation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -14,13 +42,18 @@ test "factory array aliases keep distinct callbacks through concatenation" {
         \\const A = struct { pub fn foo() u8 { return 40; } };
         \\const B = struct { pub fn foo() u8 { return 11; } };
         \\fn entries(comptime T: type) type {
+        \\    const names = @typeInfo(T).@"struct".decl_names;
+        \\    const count = names.len;
         \\    return struct {
-        \\        const list: [1]Item = blk: {
-        \\            var result: [1]Item = undefined;
-        \\            result[0] = .{ .name = "foo", .f = T.foo };
+        \\        const list: [count]Item = blk: {
+        \\            var result: [count]Item = undefined;
+        \\            for (names, 0..) |name, i| {
+        \\                const f = @field(T, name);
+        \\                result[i] = .{ .name = name, .f = f };
+        \\            }
         \\            break :blk result;
         \\        };
-        \\        pub const val: *const [1]Item = &list;
+        \\        pub const val: *const [count]Item = &list;
         \\    };
         \\}
         \\const items: []const Item = entries(A).val ++ entries(B).val;

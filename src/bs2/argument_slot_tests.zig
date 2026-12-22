@@ -6,6 +6,28 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const repeat = tests.repeat;
 
+test "a captured function signature exposes a slice of parameter types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn target(_: u8, _: u8, _: u16) void {}
+        \\fn count(comptime impl: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(impl)).@"fn";
+        \\    const Storage = struct {
+        \\        const n: usize = blk: {
+        \\            var i: usize = 0;
+        \\            for (info.param_types[1..]) |param| {
+        \\                if (param.? == u8) i += 1;
+        \\            }
+        \\            break :blk i;
+        \\        };
+        \\    };
+        \\    return @intCast(42 + Storage.n);
+        \\}
+        \\export fn start() u8 { return count(target); }
+    , "start", 43);
+}
+
 test "a constructor takes a slice table of named records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

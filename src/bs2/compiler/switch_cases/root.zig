@@ -1269,6 +1269,10 @@ const Reader = struct {
                 .bool_br_and, .bool_br_or => if (r.zir.extraData(Inst.BoolBr, inst.data.pl_node.payload_index).data.lhs == ref) {
                     ref = user.toRef();
                 },
+                .has_decl, .has_field => {
+                    const bin = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
+                    if (bin.lhs == ref or bin.rhs == ref) ref = user.toRef();
+                },
                 .extended => if (inst.data.extended.opcode == .select) {
                     const select = r.zir.extraData(Inst.Select, inst.data.extended.operand).data;
                     if (select.elem_type == ref or select.a == ref or select.b == ref or select.pred == ref) ref = user.toRef();
@@ -1852,6 +1856,7 @@ const Reader = struct {
                     else => return error.UnsupportedExpression,
                 }
             },
+            .has_decl, .has_field => if (!r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
             .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bool_not => {},
             .negate, .negate_wrap, .bit_not, .bit_and, .bit_or, .xor, .shl, .shr => {},
             .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .min, .max => {},

@@ -796,6 +796,30 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .scalar(base + 8, .qword, len));
                     continue;
                 }
+                if (rows_base) |offset| if (!ty.slice.writable and elem == .union_storage) {
+                    const tagged = elem.union_storage.tagged orelse return error.UnsupportedBody;
+                    if (tagged.has_slice or tagged.mayBorrowPointer()) return error.UnsupportedBody;
+                    const ptr = try mem.load(address + base, 8);
+                    const len = try mem.load(address + base + 8, 8);
+                    const input = graph.constants.get(ptr) orelse return error.UnsupportedBody;
+                    const kind = input.dependency.kind;
+                    if (kind != .data or kind.data.storage != .snapshot or !kind.data.elem.same(elem)) return error.UnsupportedBody;
+                    if (len > kind.data.len()) return error.OutOfBounds;
+                    const entry = try storage.offsets.getOrPut(graph.arena, ptr);
+                    if (!entry.found_existing) {
+                        const alignment = elem.layout().alignment;
+                        const target = std.mem.alignForward(u32, @intCast(storage.bytes.items.len), alignment);
+                        const bytes = kind.data.storage.snapshot;
+                        if (bytes.len > max_values -| target) return error.NoSpaceLeft;
+                        storage.alignment = @max(storage.alignment, alignment);
+                        try storage.bytes.appendNTimes(graph.arena, 0, target - storage.bytes.items.len);
+                        for (bytes) |byte| try storage.bytes.append(graph.arena, byte orelse 0xaa);
+                        entry.value_ptr.* = target;
+                    }
+                    try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .interior = entry.value_ptr.* } });
+                    try out.words.append(arena, .scalar(base + 8, .qword, len));
+                    continue;
+                };
                 if (ty.slice.writable or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
                 if (rows_base) |offset| {
                     const ptr = try mem.load(address + base, 8);
@@ -2339,6 +2363,8 @@ const Graph = struct {
                         if (slot.found_existing) break :blk slot.value_ptr.*;
                         if (array.storage == .snapshot) {
                             slot.value_ptr.* = try g.mem.input(array.storage.snapshot, array.elem.layout().alignment);
+                            if (array.elem == .union_storage and decl.decl.kind == .@"const")
+                                try g.constants.put(a, slot.value_ptr.*, &sema.bindings.items[cursor]);
                             break :blk slot.value_ptr.*;
                         }
                         const input = if (binding.dependency.target != null and constant_data.needsWriter(array)) init: {

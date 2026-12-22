@@ -39,6 +39,27 @@ test "returning a void union switch runs captured effects and propagates errors"
     , "start", 42);
 }
 
+test "a type info switch only checks declarations on containers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime P: type) bool {
+        \\    return switch (@typeInfo(P)) {
+        \\        .@"struct", .@"enum", .@"union", .@"opaque" => @hasDecl(P, "inner_spec"),
+        \\        else => false,
+        \\    };
+        \\}
+        \\const Some = struct { pub const inner_spec = true; };
+        \\const None = struct {};
+        \\export fn start() u8 {
+        \\    if (!check(Some)) return 1;
+        \\    if (check(None)) return 2;
+        \\    if (check(u8)) return 3;
+        \\    return 43;
+        \\}
+    , "start", 43);
+}
+
 test "a switch joins a record slice and a local written on one edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -5140,12 +5140,13 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                 // Rebuild a projected or switched @typeInfo(T) payload without
                 // retaining the enclosing call's reflection payload.
                 var name: ?[]const u8 = null;
+                const decl_names = Program.generic.typeInfoMember(p.zir, binding.param, "struct", "decl_names");
                 const target = switch (p.tag(binding.param)) {
                     .import => break :blk try s.nominalLocal(binding.param.toRef()) orelse error.UnsupportedCapture,
                     .field_ptr_load => field: {
                         const field = p.zir.extraData(Inst.Field, p.data(binding.param).pl_node.payload_index).data;
                         name = p.zir.nullTerminatedString(field.field_name_start);
-                        break :field Program.generic.typeInfoOperand(p.zir, field);
+                        break :field decl_names orelse Program.generic.typeInfoOperand(p.zir, field);
                     },
                     .switch_block => sw: {
                         const source = p.zir.getSwitchBlock(binding.param).main_operand.toIndex() orelse return error.UnsupportedCapture;
@@ -5156,6 +5157,12 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                 };
                 if (target) |operand| {
                     const param = (try Program.generic.castTarget(p.zir, operand)).toIndex() orelse return error.UnsupportedCapture;
+                    if (p.tag(param) == .typeof_builtin and name != null and std.mem.eql(u8, name.?, "fn")) {
+                        const source = (try p.scalarBody(p.blockBody(param))).toIndex() orelse return error.UnsupportedCapture;
+                        const index = std.mem.findScalar(Inst.Index, f.params, source) orelse return error.UnsupportedCapture;
+                        if (f.args[index] != .function) return error.UnsupportedCapture;
+                        return .{ .function_info = try s.functionType(.{ .returned = f.args[index].function }) };
+                    }
                     const index = std.mem.findScalar(Inst.Index, f.params, param) orelse return error.UnsupportedCapture;
                     const ty: Local = switch (f.args[index]) {
                         .inline_enum => |e| .{ .enum_type = e },
@@ -5164,6 +5171,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                         .type_arg => |t| .{ .type_value = t },
                         else => return error.UnsupportedCapture,
                     };
+                    if (decl_names != null) return s.structInfoList((try s.checkedInfoPayload(ty, "struct")).struct_info, "decl_names");
                     break :blk if (name) |tag| try s.checkedInfoPayload(ty, tag) else try s.infoPayload(ty);
                 }
                 // Reconstruct an imported constant in the method's IR. The
@@ -8071,6 +8079,24 @@ fn capturedStatic(s: *Sema, field: Inst.Field) !?Binding {
     return s.dataBinding(.decl(name), .{ .factory = scope }, s.next_order, bound, .empty, scope.owner);
 }
 
+fn memberArrayAddress(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl: Program.Decl, root: Inst.Index, expected: ?Inst.Ref) !Local {
+    const name = file.program.zir.nullTerminatedString(decl.name);
+    var bound = Files.Decl.init(file, decl, try scope.memberSymbol(s.symbols, name));
+    bound.enclosing = scope;
+    var walk: ScalarWalk = .{};
+    const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
+    const array = try s.blockArray(bound, root, query);
+    if (expected) |ref| {
+        const spec = try query.arraySpec(ref);
+        if (array.len() != spec.len or !array.elem.same(spec.elem) or array.sentinel != spec.sentinel) return error.TypeMismatch;
+    }
+    try s.visit(walk.reached.items);
+    var binding = s.inlineData(.{ .data = array });
+    binding.decl = bound;
+    binding.dependency.sequence_form = .pointer;
+    return s.dataLocal(binding);
+}
+
 fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     const p = &s.file.program;
     if (try s.blockField(i, field)) |value| return value;
@@ -8151,6 +8177,10 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
             const ref = try p.result(decl.type_body.?);
             const name = p.zir.nullTerminatedString(decl.name);
             if (try s.localFunctionTuple(ordinal, ref, decl)) |value| return value;
+            if (ref.toIndex()) |idx| if (p.tag(idx) == .array_type) {
+                if (p.arrayBlock(decl, .{ .owner = owner, .scope = .checked })) |root|
+                    return try s.memberArrayAddress(s.file, try s.localScope(ordinal), decl, root, null);
+            };
             if (ref.toIndex()) |idx| if (p.tag(idx) == .array_type and try p.result(decl.value_body.?) == .undef) {
                 const array = try p.arrayType(ref);
                 if (array.elem_type.toIndex()) |elem| if (p.tag(elem) == .decl_val) {
@@ -60539,6 +60569,12 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         dims[0] = .{ .len = values.len, .stride = 1 };
         return .{ .literal_view = .{ .values = values, .dims = dims, .pointer = true } };
     }
+    if (base == .function_params and (op == .slice_start or op == .slice_end or op == .slice_length)) {
+        var view = base.function_params;
+        const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, view.params.len);
+        view.params = view.params[start..end];
+        return .{ .function_params = view };
+    }
     if (base == .tuple_fields and (op == .slice_start or op == .slice_end or op == .slice_length)) {
         var view = base.tuple_fields;
         const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, view.fields.len);
@@ -105430,18 +105466,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
                 const target = owner.zir.getDeclaration(sibling);
                 const root = owner.arrayBlock(target, scope.container()) orelse break :alias;
                 try owner.checkDecl(target);
-                var bound = Files.Decl.init(file, target, try s.symbols.print("{s}:{s}", .{ scope.prefix, source }));
-                bound.enclosing = scope;
-                var walk: ScalarWalk = .specialization(file, f);
-                const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = target.src_node, .owner = &bound } };
-                const array = try s.blockArray(bound, root, query);
-                const spec = try query.arraySpec(ptr.elem);
-                if (array.len() != spec.len or !array.elem.same(spec.elem) or array.sentinel != spec.sentinel) return error.TypeMismatch;
-                try s.visit(walk.reached.items);
-                var binding = s.inlineData(.{ .data = array });
-                binding.decl = bound;
-                binding.dependency.sequence_form = .pointer;
-                return s.dataLocal(binding);
+                return s.memberArrayAddress(file, scope, target, root, ptr.elem);
             },
             .struct_init_anon => return s.anonymousMember(.{ .file = file, .decl = decl, .index = null, .owner = f.owner, .factory = f }, init_inst),
             .struct_init, .struct_init_empty, .struct_init_empty_result => return s.factoryLiteral(&s.file.program, scope, name, 0),
