@@ -245,7 +245,12 @@ def verify_spans(build_debug):
     # The last two also overlap the second destination at 2048.
     ranges = ((64, 64), (64, 65), (65, 64), (64, 80), (80, 64), (64, 1024), (64, 2040), (2050, 64))
     for d, s in ranges:
-        for kind, lengths in ((0, (0, 1, 16, 17, 300)), (1, (0, 1, 16, 17, 300)), (2, (256,))):
+        for kind, lengths in (
+            (0, (0, 1, 16, 17, 300)),
+            (1, (0, 1, 16, 17, 300)),
+            (2, (256,)),
+            (3, (0, 1, 16, 17, 300)),
+        ):
             for n in lengths:
                 # The last fitting offset, near the end and near each guard.
                 for fits in sorted(
@@ -261,7 +266,18 @@ def verify_spans(build_debug):
         data = bytearray(struct.pack("<5H", d, s, fits, n, kind) + fill[10:])
         after = bytearray(data)
         status = 0
-        for i in range(n):
+        for i in range(n if kind == 3 else 0):
+            # Pairs of bytes. Only an odd second byte needs the address.
+            previous = (n if i == 0 else i) - 1
+            after[d + 2 * i] = (after[s + 2 * i] + after[s + 2 * previous + 1]) % 256
+            if after[s + 2 * i + 1] % 2 == 0:
+                continue
+            address = 2**64 - 1 - fits + 2 * i
+            if address >= 2**64:
+                status = -signal.SIGILL
+                break
+            after[d + 2 * i + 1] = address % 256
+        for i in range(n if kind != 3 else 0):
             if s + i >= len(after):
                 status = -signal.SIGBUS
                 break

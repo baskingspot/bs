@@ -619,6 +619,22 @@ fn addressGuard(w: *Writer, guard: bounded_sums.Guard, entry: usize) !void {
     try w.print("  %far{0d} = or i1 %any{0d}_{1d}, 0\n", .{ entry, count });
 }
 
+// Any base below 2^63 and any length below 2^32 pass, so this rejects no
+// pointer a Linux process can own.
+fn loopGuard(w: *Writer, guard: IntegerFacts.LoopGuard, entry: usize) !void {
+    try w.print("  %any{0d}_0 = lshr i64 %v{1d}, 32\n", .{ entry, guard.len });
+    var count: usize = 0;
+    for (guard.bases) |slot| {
+        try w.print(
+            \\  %high{0d}_{1d} = lshr i64 %v{3d}, 63
+            \\  %any{0d}_{2d} = or i64 %any{0d}_{1d}, %high{0d}_{1d}
+            \\
+        , .{ entry, count, count + 1, slot orelse break });
+        count += 1;
+    }
+    try w.print("  %far{0d} = icmp ne i64 %any{0d}_{1d}, 0\n", .{ entry, count });
+}
+
 const ByteGuard = struct { base: ir.Ref, second: ?ir.Ref = null };
 
 // For stride > 1 the exclusive address limit fits even at base zero.
@@ -814,6 +830,8 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
     var fast_edge = false;
     var copied_body: ?usize = null;
     var sums: ?bounded_sums.Loop = null;
+    var indexed_loop: ?IntegerFacts.LoopGuard = null;
+    var guarded_entry: usize = 0;
     for (f.blocks, 0..) |block, b| {
         if (copied_body == b) continue;
         // Leave swaps and constant lengths to the guarded loop below.
@@ -988,16 +1006,16 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         guarded_address == i or paired_address == i or proof.arithmetic(i)
                     else
                         mode == .flags and IntegerFacts.boundedIncrement(f, i, .zero_only);
-                    if (!fits and bounded_sums.guarded(sums, i)) {
+                    if (!fits and (bounded_sums.guarded(sums, i) or indexed_loop != null and indexed_loop.?.covers(i))) {
                         // The guard is the same on every trip, so LLVM can split the
                         // loop on it. This check still decides if the guard fails.
                         try w.print(
-                            \\  %pair{0d} = call {{i64, i1}} @llvm.uadd.with.overflow.i64(i64 %v{1d}, i64 %v{2d})
+                            \\  %pair{0d} = call {{i64, i1}} @llvm.u{4s}.with.overflow.i64(i64 %v{1d}, i64 %v{2d})
                             \\  %v{0d} = extractvalue {{i64, i1}} %pair{0d}, 0
                             \\  %wraps{0d} = extractvalue {{i64, i1}} %pair{0d}, 1
                             \\  %bad{0d} = and i1 %far{3d}, %wraps{0d}
                             \\
-                        , .{ i, op.lhs, op.rhs, b - 2 });
+                        , .{ i, op.lhs, op.rhs, guarded_entry, @tagName(op.op) });
                         try trapIf(w, i);
                         continue;
                     }
@@ -1026,7 +1044,8 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                     try w.print("  %v{d} = add i{d} 0, %v{d}\n", .{ i, bits, ref });
                 },
                 .bounds => |check| {
-                    if (mode == .proved and bits == 64 and try scaledIndex(f, i, block.end, w)) {
+                    const guarded = indexed_loop != null and indexed_loop.?.covers(i + 2);
+                    if (mode == .proved and bits == 64 and !guarded and try scaledIndex(f, i, block.end, w)) {
                         scaled_product = i + 2;
                         guarded_address = i + 3;
                     }
@@ -1215,7 +1234,17 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                 }
                 if (block.exit == .enter and (mode == .flags or mode == .proved)) {
                     sums = if (mode == .proved and !fast_edge) bounded_sums.guardedBody(f, b + 2) else bounded_sums.body(f, b + 2);
-                    if (sums) |loop| if (loop.guard.checks != 0) try addressGuard(w, loop.guard, b);
+                    guarded_entry = b;
+                    indexed_loop = null;
+                    if (sums != null and sums.?.guard.checks != 0) {
+                        try addressGuard(w, sums.?.guard, b);
+                    } else if (mode == .proved and !fast_edge) if (IntegerFacts.loopGuard(&f, b)) |guard| {
+                        // A single byte access already fuses with the header.
+                        if (guardedByte(f, edge.target) == null) {
+                            indexed_loop = guard;
+                            try loopGuard(w, guard, b);
+                        }
+                    };
                 }
                 if (!fast_edge) try w.print("  br label %b{d}\n", .{edge.target});
             },
@@ -1615,6 +1644,45 @@ test "one guard before a loop decides its address checks without moving them" {
     var out = Writer.Allocating.init(a);
     try compile(a, "export fn f(a:*[16]u8,b:*[16]u8) void {for(a,b)|*x,*y| y.*=x.*;}", .proved, &out.writer);
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "%apart") and !std.mem.containsAtLeast(u8, out.written(), 1, "%far"));
+}
+
+test "one test before a loop decides its scaled addresses only if no other check is left" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const head =
+        \\const P=extern struct{x:u16,y:u16};
+        \\export fn f(p:[*]const P,q:[*]const P,n:usize,k:u8) u32 {
+        \\if(n==0 or p==q)return k; const t=p[0..n]; var s:u32=0; var j=n-1;
+        \\for(t,0..)|c,i|{const prev=t[j]; j=i;
+    ;
+    const wide = "const r:[*]const [{s}]u8=@ptrCast(q); if(r[i][0]>k)s^=c.x^prev.x;";
+    inline for (.{
+        // Source, bases and the multiplies and adds they decide.
+        .{ "if(c.x>prev.x)s^=c.y;", 1, 4 },
+        .{ "if(c.x>prev.x)break;s^=c.y;", 1, 4 },
+        .{ "if(c.x>q[i].x)s^=prev.y;", 2, 6 },
+        // A field at a known offset inside an element is one more addition.
+        .{ "const r:[*]const [2]u8=@ptrCast(q); if(c.x>r[i][1])s^=prev.y;", 2, 7 },
+        .{ std.fmt.comptimePrint(wide, .{"1<<30"}), 2, 6 },
+        .{ std.fmt.comptimePrint(wide, .{"(1<<30)+1"}), 0, 0 },
+        .{ "s^=c.y^prev.y;", 1, 4 },
+        // An unproved bound, sum, call or inner loop keeps the trips in order.
+        .{ "if(c.x>t[k].x)s^=prev.y;", 0, 0 },
+        .{ "if(c.x>prev.x)s+=c.y;", 0, 0 },
+        .{ "if(c.x>prev.x)s^=f(p,q,k,k);", 0, 0 },
+        .{ "if(c.x>prev.x){for(0..k)|x|s^=@truncate(x);}", 0, 0 },
+    }) |case| {
+        const source = head ++ case[0] ++ "} return s;}";
+        for ([_]reduction.Mode{ .checked, .flags, .proved }) |mode| {
+            errdefer std.debug.print("{t}: {s}\n", .{ mode, source });
+            var out = Writer.Allocating.init(a);
+            try compile(a, source, mode, &out.writer);
+            const on = mode == .proved;
+            try std.testing.expectEqual(if (on) @as(usize, case[1]) else 0, std.mem.count(u8, out.written(), ", 63\n"));
+            try std.testing.expectEqual(if (on) @as(usize, case[2]) else 0, std.mem.count(u8, out.written(), ", %wraps"));
+        }
+    }
 }
 
 test "proved exposes only dynamically indexed stack bases and bounded poison ranges" {

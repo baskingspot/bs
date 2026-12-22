@@ -68,6 +68,7 @@ pub const Block = struct {
         const input = facts.function.*;
         if (cursor_window.contains(facts.window, input.values, i) or fitsTable(input.values, i)) return true;
         const check = input.values[i].kind.bounds;
+        if (below(input, facts.block, check.index, check.len)) return true;
         if (facts.guard) |b| {
             const op = if (check.index == b.lhs) b.op else b.op.reverse();
             const same = (b.lhs == check.index and b.rhs == check.len) or (b.rhs == check.index and b.lhs == check.len);
@@ -320,6 +321,205 @@ fn suffixIndex(f: ir.Function, b: usize, op: anytype) bool {
     if (br.signed or br.op != .lt or br.yes != b or br.lhs != op.rhs) return false;
     const len = f.values[br.rhs].kind;
     return len == .binary and len.binary.op == .sub and len.binary.bits == 0 and len.binary.pointer_check == .none and len.binary.rhs == op.lhs;
+}
+
+/// A loop whose guard is an unsigned index < len, with len from before it.
+/// Validation puts every repeat behind the guard's true edge, so each block
+/// after the guard up to the last repeat has passed it on the same trip.
+const Indexed = struct {
+    entry: usize,
+    guard: usize,
+    back: usize,
+    index: ir.Ref,
+    len: ir.Ref,
+};
+
+fn indexed(f: ir.Function, param: ir.Ref) ?Indexed {
+    const loop = f.values[param].kind.loop_param;
+    const b = f.blocks[loop.guard].exit.branch;
+    if (b.signed or b.op != .lt or b.yes != loop.guard + 1 or b.rhs >= f.blocks[loop.entry].end) return null;
+    return .{ .entry = loop.entry, .guard = loop.guard, .back = loop.back, .index = b.lhs, .len = b.rhs };
+}
+
+// The guarded index itself, or a parameter that every repeat sets to it.
+// The first trip needs its own proof: a trip has len > index >= 0, so a zero
+// seed is below len. A checked len - n is too, unless n is zero.
+fn below(f: ir.Function, block: usize, ref: ir.Ref, len: ir.Ref) bool {
+    if (f.values[ref].kind != .loop_param) return false;
+    const loop = indexed(f, ref) orelse return false;
+    const end = prefixEnd(f, len);
+    if (prefixEnd(f, loop.len) != end or block <= loop.guard or block > loop.back) return false;
+    if (ref == loop.index) return true;
+    const entry = f.blocks[loop.entry];
+    const slot = ref - entry.end;
+    const seed = f.arguments[entry.exit.enter.start + slot];
+    if (!zero(f, seed)) {
+        if (f.values[seed].kind != .binary) return false;
+        const op = f.values[seed].kind.binary;
+        if (op.op != .sub or prefixEnd(f, op.lhs) != end or op.bits != 0 or op.pointer_check != .none) return false;
+        if (f.values[op.rhs].kind != .constant or zero(f, op.rhs)) return false;
+    }
+    for (f.blocks[loop.guard + 1 .. loop.back + 1]) |b| {
+        if (b.exit != .repeat or b.exit.repeat.target != entry.exit.enter.target) continue;
+        if (f.arguments[b.exit.repeat.start + slot] != loop.index) return false;
+    }
+    return true;
+}
+
+/// One test before a loop that decides all checks left in its body. If len is
+/// below 2^32 and each base below 2^63, base + index * stride stays below
+/// 2^63 + 2^62, which leaves room for any fields the body adds to it.
+/// Otherwise every address still needs its own checks, in their own place.
+pub const LoopGuard = struct {
+    pub const max_bases = 4;
+    const max_stride = 1 << 30;
+
+    first: ir.Ref,
+    len: ir.Ref,
+    bases: [max_bases]?ir.Ref = @splat(null),
+    /// Bit i: the multiply or add at first + i.
+    checks: u128 = 0,
+
+    pub fn covers(g: LoopGuard, i: usize) bool {
+        return i >= g.first and i - g.first < @bitSizeOf(u128) and g.checks >> @intCast(i - g.first) & 1 != 0;
+    }
+
+    fn cover(g: *LoopGuard, f: ir.Function, block: usize, i: usize) bool {
+        const op = f.values[i].kind.binary;
+        if (f.values[i].width != .qword or op.bits != 0) return false;
+        if (op.op == .mul and op.pointer_check == .none) {
+            const stride = f.values[op.rhs].kind;
+            if (stride != .constant or stride.constant > max_stride) return false;
+            const index = f.values[op.lhs].kind;
+            if (!below(f, block, if (index == .bounds) index.bounds.index else op.lhs, g.len)) return false;
+        } else if (op.op == .add and op.pointer_check == .offset) {
+            const offset = f.values[op.rhs].kind;
+            const small = switch (offset) {
+                .constant => |n| n <= max_stride,
+                .binary => |product| product.op == .mul and g.covers(op.rhs),
+                else => false,
+            };
+            if (!small) return false;
+            // Only one product, but each value can add one more field.
+            if (op.lhs >= g.first) {
+                if (offset != .constant or !g.covers(op.lhs)) return false;
+            } else for (&g.bases) |*slot| {
+                if (slot.* == null) slot.* = op.lhs;
+                if (slot.* == op.lhs) break;
+            } else return false;
+        } else return false;
+        g.checks |= @as(u128, 1) << @intCast(i - g.first);
+        return true;
+    }
+};
+
+/// A guard for the loop entered from this block, however its body branches.
+/// Null unless it removes the last check: a remaining trap, call or volatile
+/// access would keep the trips in order and leave a second copy to pay for.
+pub fn loopGuard(f: *const ir.Function, entry: usize) ?LoopGuard {
+    const loop = indexed(f.*, f.blocks[entry].end) orelse return null;
+    if (loop.guard != entry + 1 or f.values[loop.len].width != .qword) return null;
+    var start = f.blocks[entry].end;
+    if (f.blocks[loop.back].end - start > @bitSizeOf(u128)) return null;
+    var g: LoopGuard = .{ .first = start, .len = loop.len };
+    for (f.blocks[loop.guard .. loop.back + 1], loop.guard..) |block, b| {
+        if (block.exit == .enter or block.exit == .trap) return null;
+        const facts = forBlock(f, b);
+        for (f.values[start..block.end], start..) |v, i| switch (v.kind) {
+            .constant, .copy, .widen, .widen_signed, .merge, .loop_param, .alloc, .copy_bytes => {},
+            .float_binary, .float_compare, .float_cast, .float_from_int => {},
+            .narrow => |n| if (n.checked) return null,
+            inline .load, .store => |access| if (access.is_volatile) return null,
+            .bounds => if (!facts.bounds(i)) return null,
+            .binary => |op| switch (op.op) {
+                .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => if (op.pointer_check != .none) return null,
+                else => if (!g.cover(f.*, b, i) and !facts.arithmetic(i)) return null,
+            },
+            else => return null,
+        };
+        start = block.end;
+    }
+    return if (g.bases[0] == null) null else g;
+}
+
+test "a constant field offset cannot give an address guard a narrow length" {
+    // There need not be an indexed load to establish the loop's counter width.
+    for ([_]ir.Width{ .byte, .word, .dword, .qword }) |width| {
+        const values = [_]ir.Value{
+            .{ .width = width, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = width, .kind = .{ .constant = 0 } },
+            .{ .width = width, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+            .{ .width = .qword, .kind = .{ .constant = 4 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 4, .pointer_check = .offset } } },
+            .{ .width = width, .kind = .{ .constant = 1 } },
+            .{ .width = width, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 3, .rhs = 6 } } },
+        };
+        const blocks = [_]ir.Block{
+            .{ .end = 3, .exit = .{ .enter = .carry(1, 0, 1) } },
+            .{ .end = 4, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 3, .rhs = 0, .yes = 2, .no = 3 } } },
+            .{ .end = 8, .exit = .{ .repeat = .carry(1, 1, 1) } },
+            .{ .end = 8, .exit = .{ .ret = 1 } },
+        };
+        const f: ir.Function = .{ .values = &values, .blocks = &blocks, .arguments = &.{ 2, 7 }, .result = .qword };
+        try f.validate();
+        try testing.expectEqual(width == .qword, loopGuard(&f, 0) != null);
+    }
+}
+
+test "an index from the previous trip is in bounds only if the seed and every repeat are" {
+    const param: @FieldType(ir.Value, "kind") = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 4 } };
+    const add: @FieldType(ir.Value, "kind") = .{ .binary = .{ .op = .add, .lhs = 5, .rhs = 8 } };
+    // Parameters len and other, a constant, zero and the seed. Then the index
+    // i, a second index j, and one check in the body and one after the loop.
+    var values: [11]ir.Value = undefined;
+    for (&values, [_]@FieldType(ir.Value, "kind"){
+        .{ .parameter = 0 }, .{ .parameter = 1 }, .{ .constant = 0 }, .{ .constant = 0 }, undefined, param, param, undefined, .{ .constant = 1 }, add, undefined,
+    }) |*v, kind| v.* = .{ .width = .qword, .kind = kind };
+    // Either repeat can run on any trip, depending on other.
+    const blocks = [_]ir.Block{
+        .{ .end = 5, .exit = .{ .enter = .carry(1, 0, 2) } },
+        .{ .end = 7, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 5, .rhs = 0, .yes = 2, .no = 5 } } },
+        .{ .end = 10, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 5, .rhs = 1, .yes = 3, .no = 4 } } },
+        .{ .end = 10, .exit = .{ .repeat = .carry(1, 2, 2) } },
+        .{ .end = 10, .exit = .{ .repeat = .carry(1, 4, 2) } },
+        .{ .end = 11, .exit = .{ .ret = 10 } },
+    };
+    var arguments = [_]ir.Ref{ 3, 4, 9, undefined, 9, undefined };
+    const f: ir.Function = .{ .values = &values, .arguments = &arguments, .blocks = &blocks, .result = .qword };
+    const harmless: ir.Value = .{ .width = .qword, .kind = .{ .bounds = .{ .index = 3, .len = 0, .inclusive = true } } };
+    var proved: usize = 0;
+    for ([_]bool{ false, true }) |constant| for ([_]u64{ 0, 1, 255 }) |n| {
+        values[2].kind.constant = n;
+        values[4].kind = if (constant) .{ .constant = n } else .{ .binary = .{ .op = .sub, .lhs = 0, .rhs = 2 } };
+        // i, j, i + 1 and zero.
+        for ([_]ir.Ref{ 5, 6, 9, 3 }) |first| for ([_]ir.Ref{ 5, 6, 9, 3 }) |second| {
+            arguments[3] = first;
+            arguments[5] = second;
+            for ([_]ir.Ref{ 0, 1 }) |len| for ([_]usize{ 7, 10 }) |site| {
+                values[7] = harmless;
+                values[10] = harmless;
+                values[site].kind = .{ .bounds = .{ .index = 6, .len = len } };
+                try f.validate();
+                var fails = false;
+                for ([_]u64{ 0, 1, 2, 5, 256 }) |a| for ([_]u64{ 0, 1, 3, 5, 6 }) |b| {
+                    var scratch: [values.len]u64 = undefined;
+                    if (f.execute(&.{ a, b }, &.{}, &scratch, 10_000)) |_| {} else |err| switch (err) {
+                        // The seed traps before the loop.
+                        error.Overflow => {},
+                        error.OutOfBounds => fails = true,
+                        else => return err,
+                    }
+                };
+                const safe = forBlock(&f, if (site == 7) 2 else 5).bounds(site);
+                try testing.expect(!(safe and fails));
+                const expected = site == 7 and len == 0 and first == 5 and second == 5 and constant == (n == 0);
+                try testing.expectEqual(expected, safe);
+                proved += @intFromBool(safe);
+            };
+        };
+    };
+    try testing.expectEqual(3, proved);
 }
 
 test "arithmetic guards respect extension, sign and logical product width" {

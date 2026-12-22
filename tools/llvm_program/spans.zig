@@ -34,6 +34,18 @@ fn fixed(d: [*]u8, s: [*]const u8, far: [*]const u8, e: [*]u8) void {
     }
 }
 
+// Pairs, with a branch and the previous index. The odd trips need an address.
+fn branchy(d: [*][2]u8, s: [*]const [2]u8, far: [*]const [2]u8, n: usize) void {
+    if (n == 0) return;
+    const pairs = s[0..n];
+    var previous = n - 1;
+    for (pairs, 0..) |*x, i| {
+        d[i][0] = x[0] +% pairs[previous][1];
+        previous = i;
+        if (x[1] & 1 != 0) d[i][1] = @truncate(@intFromPtr(&far[i]));
+    }
+}
+
 export fn spans() usize {
     const file: [*]u8 = @ptrFromInt(map());
     const head: [*]align(1) const u16 = @ptrCast(file);
@@ -44,7 +56,8 @@ export fn spans() usize {
     switch (head[4]) {
         0 => before(d, s, far, head[3]),
         1 => after(d, s, far, e, head[3]),
-        else => fixed(d, s, far, e),
+        2 => fixed(d, s, far, e),
+        else => branchy(@ptrCast(d), @ptrCast(s), @ptrCast(far), head[3]),
     }
     return 0;
 }
