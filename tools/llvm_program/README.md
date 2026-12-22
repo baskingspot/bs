@@ -261,8 +261,18 @@ and overlap checks: two unsigned saturating subtractions give the absolute
 distance between addresses. The emitter also supports disjoint fixed copies,
 partial Debug fills, 8/16-byte snapshots, byte equality, mask reductions
 and scans, byte-vector AND, packed dword arithmetic, exact shifts and
-saturating left shifts. Scalar f32 and f64 arithmetic, comparisons and
-integer conversions use integer carriers. The emitter rejects unresolved
+saturating left shifts. Scalar f32 and f64 arithmetic, comparisons, casts,
+`@trunc`, `@sqrt`, `@sin`, `@exp` and `@log` use integer carriers. For the
+last three, LLVM can emit calls to the math runtime. To supply Zig 0.17.1's
+Debug compiler-rt, replace the assembly and link steps above with:
+
+```sh
+zig build-obj -Odebug -target x86_64-linux -mcpu=x86_64_v2 -fcompiler-rt tools/llvm_program/strings.s -femit-bin=runtime.o
+as tools/llvm_program/{main,memset}.s -o start.o
+ld.lld-23 --eh-frame-hdr -static start.o hello.o runtime.o "$(gcc -print-libgcc-file-name)" -o app
+```
+
+The emitter rejects unresolved
 strong calls, variadic calls, floating-point register ABIs and other
 unimplemented IR before writing the output file.
 Limits: 4096 files of up to 16 MiB each, 64 KiB per stack slot or fixed

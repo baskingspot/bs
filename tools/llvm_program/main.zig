@@ -8,6 +8,7 @@ const cli = @import("cli");
 const reduction = @import("reduction");
 const trace = @import("trace.zig");
 const vectors = @import("vectors.zig");
+const floats = @import("floats.zig");
 const integers = @import("integers.zig");
 const Writer = std.Io.Writer;
 
@@ -92,6 +93,7 @@ const Binding = union(enum) {
     call: usize,
     code: usize,
     divmod,
+    math: []const u8,
     weak: i64,
     data: struct { index: usize, offset: u32, tls: bool },
 };
@@ -161,6 +163,8 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
                         target.* = if (r.kind == .call) .{ .call = id } else .{ .code = id };
                     } else if (r.kind == .call and std.mem.eql(u8, r.target, "__udivmodti4")) {
                         target.* = .divmod;
+                    } else if (r.kind == .call and floats.isLibcall(r.target)) {
+                        target.* = .{ .math = r.target };
                     } else return error.UnresolvedCall;
                 },
                 .data, .tpoff32 => {
@@ -181,6 +185,7 @@ fn emit(s: *Session, arena: std.mem.Allocator, mode: reduction.Mode, w: *Writer)
     try w.writeAll("declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64 immarg, i1 immarg)\n");
     try trace.declarations(w, s.state.building.entry != null);
     try vectors.declarations(w);
+    try floats.declarations(w);
     try integers.declarations(w);
     if (mode == .proved) {
         try w.writeAll("declare void @llvm.assume(i1)\n");
@@ -692,7 +697,14 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                     , .{ i, c.src, c.dst, @backingInt(c.mask_width) });
                 },
                 .binary_dwords, .register_stores, .eq_bytes, .and_bytes, .reduce_mask, .scan_mask => try vectors.emit(f, i, w),
-                .float_binary, .float_compare, .float_from_int, .int_from_float => try @import("floats.zig").emit(f, i, w),
+                .float_unary => |u| {
+                    if (u.op.libcall(v.width)) |name| {
+                        if (site >= func.bindings.len or func.bindings[site] != .math or !std.mem.eql(u8, func.bindings[site].math, name)) return error.MissingBinding;
+                        site += 1;
+                    }
+                    try floats.emit(f, i, w);
+                },
+                .float_cast, .float_binary, .float_compare, .float_from_int, .int_from_float => try floats.emit(f, i, w),
                 .atomic_load, .atomic_store, .atomic_rmw, .cmpxchg => try @import("atomics.zig").emit(f, i, w),
                 .copy_bytes => |c| {
                     if (c.bytes > 65536) return error.CopyTooLarge;
@@ -938,6 +950,26 @@ test "additional exports must all lower, even when uncalled" {
     try compile(a, one ++ "export fn flip(n:u64) u64 {return @bitReverse(n);}", .proved, &out.writer);
     try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "call i64 @llvm.bitreverse.i64"));
     try std.testing.expectError(error.UnresolvedCall, compile(a, "extern fn missing(n:usize) usize; export fn f(n:usize) usize {return missing(n);}", .proved, &out.writer));
+}
+
+test "scalar math consumes only its own runtime calls and preserves float widths" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var out = Writer.Allocating.init(a);
+    try compile(a,
+        \\export fn evaluate(bits: u32) u32 {
+        \\    const x: f32 = @bitCast(bits);
+        \\    const sine: f32 = @sin(x);
+        \\    const y: f64 = sine;
+        \\    const z: f32 = @floatCast(@trunc(@sqrt(@exp(@log(y)))));
+        \\    return @bitCast(z);
+        \\}
+    , .checked, &out.writer);
+    for ([_][]const u8{ "call float @llvm.sin.f32", "fpext float", "call double @llvm.log.f64", "call double @llvm.exp.f64", "call double @llvm.sqrt.f64", "call double @llvm.trunc.f64", "fptrunc double" }) |instruction| {
+        try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, instruction));
+    }
+    try std.testing.expectError(error.MissingBinding, compile(a, "extern fn sinf(x:u32) u32; export fn f(x:u32) u32 {return sinf(x);}", .checked, &out.writer));
 }
 
 test "private bytes retain escapes and the sentinel, mutable state has writable storage" {

@@ -3,6 +3,22 @@ const std = @import("std");
 const ir = @import("ir");
 const Writer = std.Io.Writer;
 
+const unary = [_]ir.FloatUnary{ .sin, .exp, .log, .sqrt, .trunc };
+const widths = [_]ir.Width{ .dword, .qword };
+
+pub fn isLibcall(name: []const u8) bool {
+    for (unary) |op| for (widths) |width| {
+        if (std.mem.eql(u8, name, op.libcall(width) orelse continue)) return true;
+    };
+    return false;
+}
+
+pub fn declarations(w: *Writer) !void {
+    for (unary) |op| for (widths) |width| {
+        try w.print("declare {0s} @llvm.{1s}.f{2d}({0s})\n", .{ try scalar(width), @tagName(op), @backingInt(width) });
+    };
+}
+
 fn scalar(width: ir.Width) ![]const u8 {
     return switch (width) {
         .dword => "float",
@@ -15,6 +31,25 @@ pub fn emit(f: ir.Function, i: usize, w: *Writer) !void {
     const v = f.values[i];
     const bits = @backingInt(v.width);
     switch (v.kind) {
+        .float_unary => |u| {
+            if (std.mem.findScalar(ir.FloatUnary, &unary, u.op) == null) return error.UnsupportedFloatOperation;
+            const ty = try scalar(v.width);
+            try w.print(
+                \\  %arg{0d} = bitcast i{1d} %v{2d} to {3s}
+                \\  %fp{0d} = call {3s} @llvm.{4s}.f{1d}({3s} %arg{0d})
+                \\  %v{0d} = bitcast {3s} %fp{0d} to i{1d}
+                \\
+            , .{ i, bits, u.operand, ty, @tagName(u.op) });
+        },
+        .float_cast => |ref| {
+            const from = f.values[ref].width;
+            try w.print(
+                \\  %arg{0d} = bitcast i{1d} %v{2d} to {3s}
+                \\  %fp{0d} = {4s} {3s} %arg{0d} to {5s}
+                \\  %v{0d} = bitcast {5s} %fp{0d} to i{6d}
+                \\
+            , .{ i, @backingInt(from), ref, try scalar(from), if (from == .dword) "fpext" else "fptrunc", try scalar(v.width), bits });
+        },
         inline .float_binary, .float_compare => |b, tag| {
             const width = f.values[b.lhs].width;
             const ty = try scalar(width);
