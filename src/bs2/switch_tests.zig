@@ -13971,19 +13971,60 @@ test "type switch matches a union pointer by its pointee and constness" {
     , "start", 223);
 }
 
-test "type switch rejects a pointer to a captured union" {
-    // Zig returns 2. The pointer keeps only the declaration, so a key would
-    // silently select else.
+test "type switch takes a call as its operand" {
+    inline for (.{ "return struct { a: T }", "return union(enum) { a: T }", "const U = struct { a: T }; return U" }) |body| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try tests.checkSource(&s, "fn Make(comptime T: type) type { " ++ body ++ "; }\nfn Other(comptime T: type) type { " ++ body ++ "; }\n" ++
+            \\fn pick(comptime T: type) u8 { return switch (Make(T)) { Other(u8) => 3, Make(u16) => 2, Make(u8) => 1, else => 4 }; }
+            \\export fn start() u8 {
+            \\    const x: u8 = switch (Make(u8)) { Other(u8) => 3, Make(u16) => 2, Make(u8) => 1, else => 4 };
+            \\    return x * 125 + pick(u8) * 25 + pick(u16) * 5 + pick(i8);
+            \\}
+        , "start", 164);
+    }
+}
+
+test "type switch calls a type function through a namespace" {
+    inline for (.{ "struct { a: T }", "union(enum) { a: T }" }) |body| inline for (.{ "N", "O.M", "A" }) |path| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const members = "struct {\n    pub fn Make(comptime T: type) type { return " ++ body ++ "; }\n    pub fn Other(comptime T: type) type { return " ++ body ++ "; }\n}";
+        const labels = "{ " ++ path ++ ".Other(u8) => 3, " ++ path ++ ".Make(u16) => 2, " ++ path ++ ".Make(u8) => 1, else => 4 }";
+        try tests.checkSource(&s, "const N = " ++ members ++ ";\nconst O = struct { const M = " ++ members ++ "; };\nconst A = O.M;\n" ++
+            "fn pick(comptime T: type) u8 { return switch (" ++ path ++ ".Make(T)) " ++ labels ++ "; }\n" ++
+            "export fn start() u8 {\n    const x: u8 = switch (" ++ path ++ ".Make(u8)) " ++ labels ++ ";\n    return x * 125 + pick(u8) * 25 + pick(u16) * 5 + pick(i8);\n}\n", "start", 164);
+    };
+}
+
+test "switch on a runtime call evaluates the call once" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedExpression, s.compile(
-        \\fn read(comptime T: type) u8 {
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\fn next() u8 { n += 1; return n; }
+        \\const N = struct { fn more() u8 { n += 1; return n; } };
+        \\export fn start() u8 {
+        \\    n = 0;
+        \\    const x: u8 = switch (next()) { 1 => 5, else => 6 };
+        \\    const y: u8 = switch (N.more()) { 2 => 3, else => 4 };
+        \\    return x * 20 + y * 10 + n;
+        \\}
+    , "start", 132);
+}
+
+test "type switch matches a pointer to a captured union by its captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime Outer: type, comptime T: type) u8 {
         \\    const U = union(enum) { a: T, b: bool };
         \\    var u: U = .{ .a = 1 };
-        \\    return switch (@TypeOf(&u)) { *U => 2, else => 3 };
+        \\    if (Outer == void) return read(@TypeOf(&u), T) * 10 + read(@TypeOf(&u), u16);
+        \\    return switch (Outer) { *const U => 1, *U => 2, else => 3 };
         \\}
-        \\export fn start() u8 { return read(u8); }
-    , "start"));
+        \\export fn start() u8 { return read(void, u8); }
+    , "start", 23);
 }
 
 test "uncaptured prongs share one body after the fallible prongs" {

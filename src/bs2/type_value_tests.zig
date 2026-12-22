@@ -21227,6 +21227,201 @@ test "a type switch selects a captured local struct by its captures" {
     , "start", 128);
 }
 
+test "a wrapped local type keeps its captures in equality and a type switch" {
+    // One switch holds every wrapper of U and of its lookalike V, so losing
+    // the wrapper, the captures or the declaration picks another prong.
+    inline for (.{ "struct", "union(enum)" }) |kind| inline for (.{ "U", "?U", "*U", "*const U", "?*U", "?*const U" }, 1..) |wrapped, prong| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s, "fn read(comptime Outer: type, comptime T: type, comptime Next: type) u8 {\n" ++
+            "    const U = " ++ kind ++ " { a: T, b: bool };\n    const V = " ++ kind ++ " { a: T, b: bool };\n" ++
+            "    if (Outer == void) return read(" ++ wrapped ++ ", Next, Next);\n    const equal = Outer == " ++ wrapped ++ ";\n" ++
+            \\    const prong = switch (Outer) {
+            \\        V, ?V, *V, *const V, ?*V, ?*const V => 9,
+            \\        U => 1, ?U => 2, *U => 3, *const U => 4, ?*U => 5, ?*const U => 6,
+            \\        else => 7,
+            \\    };
+            \\    return prong + if (equal) 10 else 0;
+            \\}
+            \\export fn start() u8 { return read(void, u8, u8) * 10 + read(void, u8, u16); }
+        , "start", 10 * (10 + prong) + 7);
+    };
+}
+
+test "a function that declares neither type compares wrapped captured types" {
+    // Make and Other have the same shape. `whole` wraps inside the factory.
+    inline for (.{ "struct", "union(enum)" }) |kind| inline for (.{ "?", "*", "*const ", "?*", "?*const " }) |wrapper| inline for (.{ false, true }) |whole| {
+        const decl = "(comptime T: type) type { const U = " ++ kind ++ " { a: T, b: bool }; return " ++ (if (whole) wrapper else "") ++ "U; }\n";
+        const outer = if (whole) "" else wrapper;
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s, "fn Make" ++ decl ++ "fn Other" ++ decl ++
+            "fn same(comptime A: type, comptime B: type) u8 {\n    const equal = " ++ outer ++ "A == " ++ outer ++ "B;\n" ++
+            "    return switch (" ++ outer ++ "A) { " ++ outer ++ "B => if (equal) 1 else 8, else => if (equal) 9 else 2 };\n}\n" ++
+            "export fn start() u8 { return same(Make(u8), Make(u8)) * 100 + same(Make(u8), Make(u16)) * 10 + same(Make(u8), Other(u8)); }", "start", 122);
+    };
+}
+
+const pointer_value_fields = [_][:0]const u8{ "a: T, b: bool", "a: u8, b: bool, const tag = T;" };
+
+fn checkPointerValues(comptime fields: []const u8, comptime wrapper: []const u8, comptime init: []const u8, comptime second: []const u8, expected: u8) !void {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const decl = "(comptime T: type) type { const U = struct { " ++ fields ++ " }; return U; }\n";
+    try tests.checkSource(&s, "fn Make" ++ decl ++ "fn Other" ++ decl ++
+        \\fn same(x: anytype, y: anytype) u8 {
+        \\    const equal = @TypeOf(x) == @TypeOf(y);
+        \\    return switch (@TypeOf(x)) { @TypeOf(y) => if (equal) 1 else 8, else => if (equal) 9 else 2 };
+        \\}
+        \\
+    ++ "export fn start() u8 {\n    var a: Make(u8) = undefined;\n    var b: " ++ second ++ " = undefined;\n" ++
+        "    var p: " ++ wrapper ++ "Make(u8) = " ++ (if (init.len == 0) "&a" else init) ++ ";\n    var q: " ++ wrapper ++ second ++ " = " ++ (if (init.len == 0) "&b" else init) ++ ";\n" ++
+        \\    _ = .{ &a, &b, &p, &q };
+        \\    return same(p, q);
+        \\}
+    , "start", expected);
+}
+
+test "optional pointers to two instances of one shape have different types" {
+    // i8 and u8 give U one layout, and with `tag` even the same fields.
+    inline for (pointer_value_fields) |fields| inline for (.{ "?*", "?*const " }) |wrapper| inline for (.{ "null", "" }) |init| {
+        try checkPointerValues(fields, wrapper, init, "Make(i8)", 2);
+        try checkPointerValues(fields, wrapper, init, "Other(u8)", 2);
+    };
+}
+
+test "optional pointers to one instance have the same type" {
+    inline for (pointer_value_fields) |fields| inline for (.{ "?*", "?*const " }) |wrapper| inline for (.{ "null", "" }) |init|
+        try checkPointerValues(fields, wrapper, init, "Make(u8)", 1);
+}
+
+test "an optional pointer value has the type its frame names" {
+    inline for (.{ "?*", "?*const " }) |wrapper| inline for (.{ "null", "&x" }) |init| inline for (.{ "var", "const" }) |storage| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s,
+            \\fn read(comptime Outer: type, comptime T: type, comptime Next: type) u8 {
+            \\    const U = struct { a: T, b: bool };
+            \\    const V = struct { a: T, b: bool };
+            \\    var x: U = .{ .a = 7, .b = true };
+            \\
+        ++ "    " ++ storage ++ " p: " ++ wrapper ++ "U = " ++ init ++ ";\n    _ = .{ &x, &p };\n" ++
+            "    if (@TypeOf(p) != " ++ wrapper ++ "U or @TypeOf(p) == " ++ wrapper ++ "V) return 100;\n    if (p) |q| if (q.a != 7) return 101;\n" ++
+            \\    if (Outer == void) return read(@TypeOf(p), Next, Next);
+            \\    return switch (Outer) { *U, ?*V => 3, @TypeOf(p) => 1, else => 2 };
+            \\}
+            \\export fn start() u8 { return read(void, u8, u8) * 10 + read(void, u8, u16); }
+        , "start", 12);
+    };
+}
+
+test "optional pointers to two union instances of one shape have different types" {
+    inline for (pointer_value_fields) |fields| inline for (.{ "?*", "?*const " }) |wrapper| inline for (.{ .{ "Make(u8)", 1 }, .{ "Make(i8)", 2 }, .{ "Other(u8)", 2 } }) |second| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        const decl = "(comptime T: type) type { const U = union(enum) { " ++ fields ++ " }; return U; }\n";
+        try tests.checkSource(&s, "fn Make" ++ decl ++ "fn Other" ++ decl ++
+            \\fn same(x: anytype, y: anytype) u8 {
+            \\    const equal = @TypeOf(x) == @TypeOf(y);
+            \\    return switch (@TypeOf(x)) { @TypeOf(y) => if (equal) 1 else 8, else => if (equal) 9 else 2 };
+            \\}
+            \\
+        ++ "export fn start() u8 {\n    var p: " ++ wrapper ++ "Make(u8) = null;\n    var q: " ++ wrapper ++ second[0] ++ " = null;\n" ++
+            \\    _ = .{ &p, &q };
+            \\    return same(p, q);
+            \\}
+        , "start", second[1]);
+    };
+}
+
+test "an optional pointer to a captured union keeps its type and address" {
+    inline for (.{ "?*", "?*const " }) |wrapper| inline for (.{ "var", "const" }) |storage| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s,
+            \\fn read(outer: anytype, comptime Next: type, comptime T: type) u8 {
+            \\    const U = union(enum) { a: T, b: bool };
+            \\    const V = union(enum) { a: T, b: bool };
+            \\    var x: U = .{ .a = 7 };
+            \\
+        ++ "    " ++ storage ++ " p: " ++ wrapper ++ "U = &x;\n    _ = .{ &x, &p };\n    x = .{ .a = 9 };\n" ++
+            "    if (@TypeOf(p) != " ++ wrapper ++ "U or @TypeOf(p) == " ++ wrapper ++ "V or @TypeOf(p.?) != " ++ wrapper[1..] ++ "U) return 100;\n    if (p.?.a != 9) return 101;\n" ++
+            \\    if (@TypeOf(outer) == void) return read(p, Next, Next);
+            \\    if (outer.?.a != 9) return 102;
+            \\    return switch (@TypeOf(outer)) { *U, ?*V => 3, @TypeOf(p) => 1, else => 2 };
+            \\}
+            \\export fn start() u8 { return read({}, u8, u8) * 10 + read({}, i8, u8); }
+        , "start", 12);
+    };
+}
+
+test "an optional union pointer takes no address from another instance" {
+    // The second frame's U has the same declaration and layout.
+    inline for (.{ .{ "u8", true }, .{ "i8", false } }) |inner| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        const result = tests.checkSource(&s, "fn read(outer: anytype, comptime T: type) u8 {\n" ++
+            \\    const U = union(enum) { a: u8, b: bool, const tag = T; };
+            \\    var x: U = .{ .a = 7 };
+            \\    var p: ?*U = &x;
+            \\    _ = .{ &x, &p };
+            \\
+        ++ "    if (@TypeOf(outer) == void) return read(p, " ++ inner[0] ++ ");\n" ++
+            \\    const q: ?*U = outer;
+            \\    return q.?.a;
+            \\}
+            \\export fn start() u8 { return read({}, u8); }
+        , "start", 7);
+        if (inner[1]) try result else try testing.expectError(error.TypeMismatch, result);
+    }
+}
+
+test "a pointer to a factory's own specialization matches from inside and outside" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn is(comptime O: type) u8 { return switch (O) { *Make(u8) => 1, *Make(u16) => 2, *const Make(u8) => 3, else => 4 }; }
+        \\fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        a: T,
+        \\        const Self = @This();
+        \\        fn inside(comptime O: type) u8 { return switch (O) { *Self => 1, ?*Self => 2, else => 3 }; }
+        \\        fn outside() u8 { return is(*Self) * 10 + is(*const Self); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = Make(u8);
+        \\    if (A.outside() != 13 or Make(u16).outside() != 24) return 0;
+        \\    return A.inside(*A) * 100 + A.inside(?*A) * 10 + A.inside(*Make(u16));
+        \\}
+    , "start", 123);
+}
+
+test "the child of a reflected pointer keeps its captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime Outer: type, comptime T: type, comptime Next: type) u8 {
+        \\    const U = struct { a: T, b: bool };
+        \\    if (Outer == void) return read(*U, Next, Next);
+        \\    return if (@typeInfo(Outer).pointer.child == U) 1 else 2;
+        \\}
+        \\export fn start() u8 { return read(void, u8, u8) * 10 + read(void, u8, u16); }
+    , "start", 12);
+}
+
+test "equality rejects a wrapped type whose captures it lost" {
+    // Zig returns 2 for each. The pointer to an enum or opaque type carries
+    // the declaration alone, which would silently compare equal.
+    inline for (.{ "enum(T) { x, y }", "opaque { const k = T; }" }) |decl| inline for (.{ "*U", "?*U" }) |wrapped| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try std.testing.expectError(error.UnsupportedExpression, s.compile("fn read(comptime Outer: type, comptime T: type, comptime Next: type) u8 {\n    const U = " ++ decl ++ ";\n" ++
+            "    if (Outer == void) return read(" ++ wrapped ++ ", Next, Next);\n    return if (Outer == " ++ wrapped ++ ") 1 else 2;\n}\n" ++
+            "export fn start() u8 { return read(void, u8, u16); }", "start"));
+    };
+}
+
 test "equality rejects a captured struct it cannot tell from another instance" {
     // Zig returns 1 for each. The caller froze no value for the string or
     // the slice's child, so a guess would silently pick a branch.

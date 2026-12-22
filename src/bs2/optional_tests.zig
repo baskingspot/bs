@@ -2166,6 +2166,30 @@ test "an edit to an overridden union pointer default is checked again" {
     try tests.checkFiles(&s, &valid, "start", 9);
 }
 
+test "a union pointer follows edits through an alias, a default and an aggregate payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const h: lib.Holder = .{ .n = 2 };
+        \\const alias = lib.base;
+        \\var saved: *const lib.Kind = h.k;
+        \\fn read(k: *const lib.Kind) u8 { return switch (k.*) { .num => |n| n, .pair => |p| p.a + p.b }; }
+        \\export fn start() u8 { return read(saved) + read(h.k) + read(alias) + alias.pair.b; }
+    ;
+    const head = "pub const Pair = struct { a: u8, b: u8 };\npub const Kind = union(enum) { num: u8, pair: Pair };\n";
+    const steps = [_]struct { [:0]const u8, [:0]const u8, u8 }{
+        .{ "&.{ .num = 4 }", "&.{ .pair = .{ .a = 1, .b = 2 } }", 13 },
+        .{ "&.{ .num = 5 }", "&.{ .pair = .{ .a = 1, .b = 2 } }", 15 },
+        .{ "&.{ .num = 5 }", "&.{ .pair = .{ .a = 1, .b = 7 } }", 25 },
+        .{ "&.{ .pair = .{ .a = 6, .b = 4 } }", "&.{ .pair = .{ .a = 1, .b = 7 } }", 35 },
+    };
+    inline for (steps) |step| {
+        const lib = head ++ "pub const Holder = struct { k: *const Kind = " ++ step[0] ++ ", n: u8 = 1 };\npub const base: *const Kind = " ++ step[1] ++ ";\n";
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", step[2]);
+    }
+}
+
 test "a stored union pointer resolves its literal in the declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

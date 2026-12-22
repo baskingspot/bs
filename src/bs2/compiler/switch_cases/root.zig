@@ -1279,6 +1279,20 @@ const Reader = struct {
         return .init(body, .void_value, index);
     }
 
+    // The type of a nested literal comes from the outer literal's field or element.
+    fn withinType(r: Reader, initial: Inst.Ref, outer: Inst.Ref) bool {
+        var ty = initial;
+        while (ty != outer) {
+            const inst = r.zir.instructions.get(@backingInt(ty.toIndexAllowNone() orelse return false));
+            ty = switch (inst.tag) {
+                .struct_init_field_type => r.zir.extraData(Inst.FieldType, inst.data.pl_node.payload_index).data.container_type,
+                .array_init_elem_type => inst.data.bin.lhs,
+                else => return false,
+            };
+        }
+        return true;
+    }
+
     fn arrayResult(r: Reader, initial: Inst.Ref, users: []const Inst.Index, array: Inst.Ref) bool {
         var ref = initial;
         for (users) |user| {
@@ -1396,7 +1410,7 @@ const Reader = struct {
                     const slice = r.zir.extraData(Inst.SliceStart, inst.data.pl_node.payload_index).data;
                     if (slice.lhs == ref or slice.start == ref) ref = user.toRef();
                 },
-                .struct_init => {
+                .struct_init, .struct_init_ref => {
                     const init = r.zir.extraData(Inst.StructInit, inst.data.pl_node.payload_index);
                     var pos = init.end;
                     for (0..init.data.fields_len) |_| {
@@ -1691,7 +1705,7 @@ const Reader = struct {
             const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
             source = cast.operand;
             if (source.toIndex()) |operand| switch (r.zir.instructions.items(.tag)[@backingInt(operand)]) {
-                .field_ptr, .alloc_mut => destination = cast.dest_type,
+                .field_ptr, .alloc_mut, .decl_ref => destination = cast.dest_type,
                 else => {},
             };
         }
@@ -1775,6 +1789,11 @@ const Reader = struct {
                     destination = bin.lhs;
                     array = bin.rhs;
                 }
+                // `&.name` takes the literal's type from the pointer's child.
+                if (array.toIndex()) |name| if (r.zir.instructions.items(.tag)[@backingInt(name)] == .decl_literal) {
+                    const data = r.zir.instructions.items(.data)[@backingInt(name)].pl_node;
+                    record_type = r.zir.extraData(Inst.Field, data.payload_index).data.lhs;
+                };
             };
         }
         var result_arm: Arm = .init(body, value, index);
@@ -1936,7 +1955,17 @@ const Reader = struct {
                 }
                 if (ptr != source) return error.UnsupportedExpression;
             },
-            .array_type, .array_type_sentinel, .validate_array_init_ty, .array_init_elem_type => {
+            .array_type, .array_type_sentinel, .validate_array_init_ty, .validate_array_init_result_ty, .array_init_elem_type => |tag_name| {
+                if (record_type != .none) {
+                    const data = r.zir.instructions.items(.data)[@backingInt(i)];
+                    const ty = switch (tag_name) {
+                        .validate_array_init_ty, .validate_array_init_result_ty => r.zir.extraData(Inst.ArrayInit, data.pl_node.payload_index).data.ty,
+                        .array_init_elem_type => data.bin.lhs,
+                        else => .none,
+                    };
+                    if (r.withinType(ty, record_type)) continue;
+                }
+                if (tag_name == .validate_array_init_result_ty) return error.UnsupportedExpression;
                 const result_inst = array.toIndex() orelse return error.UnsupportedExpression;
                 const tag = r.zir.instructions.items(.tag)[@backingInt(result_inst)];
                 if (tag == .struct_init_empty and r.zir.instructions.items(.data)[@backingInt(result_inst)].un_node.operand == i.toRef()) continue;
@@ -1949,7 +1978,8 @@ const Reader = struct {
             .struct_init_ref, .struct_init_empty_ref_result => if (source != i.toRef()) return error.UnsupportedExpression,
             .field_ptr_named => if (!r.projectionResult(i.toRef(), body[next..], source)) return error.UnsupportedExpression,
             .coerce_ptr_elem_ty => if (coercion != i.toRef()) return error.UnsupportedExpression,
-            .array_init, .array_init_ref, .array_init_anon => if (!r.arrayResult(i.toRef(), body[next..], array)) return error.UnsupportedExpression,
+            .array_init, .array_init_ref, .array_init_anon => if (!r.arrayResult(i.toRef(), body[next..], array) and
+                !(record_type != .none and r.feedsResult(i.toRef(), body[next..], value))) return error.UnsupportedExpression,
             .slice_start, .slice_end, .slice_length => if (!r.arrayResult(i.toRef(), body[next..], source)) return error.UnsupportedExpression,
             .splat_op_result_ty => {},
             .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init_field_type => if (record_type != .none) {
@@ -1958,7 +1988,7 @@ const Reader = struct {
                     r.zir.extraData(Inst.FieldType, inst.data.pl_node.payload_index).data.container_type
                 else
                     inst.data.un_node.operand;
-                if (ty != record_type) return error.UnsupportedExpression;
+                if (!r.withinType(ty, record_type)) return error.UnsupportedExpression;
             } else if (r.mode != .return_expression) {
                 const init = array.toIndex() orelse return error.UnsupportedExpression;
                 switch (r.zir.instructions.items(.tag)[@backingInt(init)]) {

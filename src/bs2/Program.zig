@@ -5362,6 +5362,11 @@ pub const Result = union(enum) {
         alignment: ?std.mem.Alignment = null,
         sentinel_bits: u64 = 0,
         nested: bool,
+        // The union a pointee with captures specializes. Its declaration in
+        // `child` fits every instance. Only Sema reads this.
+        instance: ?*const Instance = null,
+
+        pub const Instance = opaque {};
 
         pub fn sentinel(ty: OptionalSingle) ?u64 {
             return if (ty.passing.terminated()) ty.sentinel_bits else null;

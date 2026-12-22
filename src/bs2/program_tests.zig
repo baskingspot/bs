@@ -835,6 +835,88 @@ test "an overridden union pointer default is still checked" {
     };
 }
 
+test "a union pointer constant read from a defaulted record keeps its target" {
+    try regression(.shaped, 0);
+    try regression(.shaped, 48);
+    try regression(.shaped, 88);
+}
+
+test "each branch arm supplies a union pointer literal" {
+    try regression(.shaped, 33);
+    try regression(.shaped, 105);
+    try regression(.shaped, 50);
+    try regression(.shaped, 98);
+}
+
+test "a union pointer literal holds a record, array or union payload" {
+    try regression(.shaped, 35);
+    try regression(.shaped, 91);
+    try regression(.shaped, 52);
+    try regression(.shaped, 108);
+    try regression(.shaped, 37);
+    try regression(.shaped, 125);
+}
+
+test "an untagged union pointer takes a literal" {
+    try regression(.shaped, 38);
+    try regression(.shaped, 110);
+    try regression(.shaped, 22);
+    try regression(.shaped, 30);
+}
+
+test "an untyped alias of a union pointer constant keeps its type" {
+    try regression(.shaped, 39);
+    try regression(.shaped, 119);
+    try regression(.shaped, 31);
+}
+
+test "each accepted union pointer shape checks its type and payload" {
+    const head =
+        \\const Pair = struct { a: u8, b: u8 };
+        \\const Kind = union(enum) { num: u8, c, pair: Pair };
+        \\const Twin = union(enum) { num: u8, c, pair: Pair };
+        \\const Bare = union { num: u8, pair: Pair };
+        \\const Other = union { num: u8, pair: Pair };
+        \\const twin: Twin = .{ .num = 42 };
+        \\const kind: Kind = .{ .num = 42 };
+        \\const bare: Bare = .{ .num = 42 };
+        \\const other: Other = .{ .num = 42 };
+        \\const kinds: *const Kind = &kind;
+        \\const twins: *const Twin = &twin;
+        \\const kind_alias = kinds;
+        \\const twin_alias = twins;
+        \\var n: u8 = 1;
+        \\fn read(k: *const Kind) u8 { return if (k.* == .pair) k.pair.a + k.pair.b else k.num; }
+        \\
+    ;
+    const cases = [_][2][]const u8{
+        .{ "var p: *const Kind = &.c;\npub fn main() u8 { p = if (n == 1) ", " else &.c; return read(p); }" },
+        .{ "pub fn main() u8 { var p: *const Kind = &.c; p = switch (n) { 0 => &.c, else => ", " }; return read(p); }" },
+        .{ "var p: *const Kind = ", ";\npub fn main() u8 { return read(p); }" },
+        .{ "const H = struct { k: *const Kind = ", ", n: u8 = 1 };\nconst h: H = .{ .n = 2 };\npub fn main() u8 { return read(h.k); }" },
+    };
+    const values = [_]struct { []const u8, ?anyerror }{
+        .{ "&.{ .pair = .{ .a = 40, .b = 2 } }", null },
+        .{ "&kind", null },
+        .{ "&twin", error.TypeMismatch },
+        .{ "&Twin{ .num = 42 }", error.TypeMismatch },
+        .{ "&.{ .pair = .{ .a = 40 } }", error.MissingMember },
+        .{ "&.{ .pair = .{ .a = 40, .b = 300 } }", error.OutOfRange },
+        .{ "&.{ .nope = 1 }", error.MissingMember },
+    };
+    inline for (cases) |c| inline for (values) |value| try expectRun(head ++ c[0] ++ value[0] ++ c[1], value[1]);
+    try expectRun(head ++ "pub fn main() u8 { return read(kind_alias); }", null);
+    try expectRun(head ++ "pub fn main() u8 { return read(twin_alias); }", error.TypeMismatch);
+    try expectRun(head ++ "pub fn main() u8 { const p: *const Bare = &bare; return p.num; }", null);
+    try expectRun(head ++ "pub fn main() u8 { const p: *const Bare = &other; return p.num; }", error.TypeMismatch);
+}
+
+fn expectRun(comptime source: [:0]const u8, expected: ?anyerror) !void {
+    errdefer std.debug.print("{s}\n", .{source});
+    const result = check.run(std.testing.allocator, .{ .files = &.{.{ .path = "root.zig", .bytes = source }}, .expected = 42 }, .propagate);
+    if (expected) |err| try std.testing.expectError(err, result) else try std.testing.expectEqual(null, try result);
+}
+
 test "a pointer to a coerced tag literal keeps its nominal type" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const A = union(enum) { c, x: u8 };
@@ -1526,4 +1608,29 @@ test "optional record defaults check fields even when overridden and follow edit
     try std.testing.expectError(error.ArrayLengthMismatch, s.begin(head ++ ".{ .a = .{ 5 } }" ++ override, "start"));
     try std.testing.expectError(error.MissingMember, s.begin(head ++ ".{ .n = 7 }" ++ override, "start"));
     try tests.checkSource(&s, head ++ ".{ .a = .{ 5, 16 } }" ++ body, "start", 19);
+}
+
+test "generated named errors retain their identity across returns and comparisons" {
+    inline for (.{ 0, 2, 16, 23, 43, 62 }) |mask| try regression(.named_error, mask);
+}
+
+test "named error edits invalidate the alias reader and enforce its declared set" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\const Short = Long;
+        \\fn read(n: u8) error{Bad,End}!u8 { if (n == 0) return Short; return n; }
+        \\noinline fn other() u8 { return 9; }
+        \\export fn start() u8 {
+        \\    const n = read(0) catch |e| return if (e == error.Bad) other() else 23;
+        \\    return n;
+        \\}
+    ;
+    try tests.checkSource(&s, "const Long = error.Bad;\n" ++ body, "start", 9);
+    try tests.checkSource(&s, "const Long = error.End;\n" ++ body, "start", 23);
+    try std.testing.expect(s.committed.?.reused != 0);
+    try std.testing.expectError(error.TypeMismatch, s.begin("const Long = error.Other;\n" ++ body, "start"));
+    try tests.checkSource(&s, "const Long = error.Bad;\n" ++ body, "start", 9);
 }
