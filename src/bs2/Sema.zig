@@ -64006,6 +64006,11 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
                 }
                 const member = try PointerLayout.recordMember(s, record.ty, index);
                 if (member.empty_packed != null) continue;
+                if (member.value == .optional_context and !member.underaligned) {
+                    const word = (Program.Scalar{ .optional_context = member.value.optional_context }).layout();
+                    try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), word);
+                    continue;
+                }
                 const slot = try s.recordUnionSlot(record, field, member, .none) orelse return error.UnsupportedSignature;
                 if (slot.ty.kind != .ordinary) return error.UnsupportedSignature;
                 // A later copy may follow a write. Check every arm
@@ -68238,12 +68243,16 @@ const PointerLayout = struct {
                 break :blk arg.type_arg;
             } else null;
             const float = if (captured != null and captured.? == .ref) Program.floatWidth(captured.?.ref) else null;
-            const integer = if (captured != null and float == null) blk: {
+            const context = if (captured != null and captured.? == .single_pointer) try captured.?.scalar() else null;
+            const integer = if (captured != null and float == null and context == null) blk: {
                 const int = try captured.?.integer();
                 try checkExternInt(int);
                 break :blk int;
             } else if (factory != null and order == .auto and (tag == .decl_val or tag == .field_ptr_load)) try factoryInteger(q, f.ty, depth) else null;
-            if (float) |width| {
+            if (context) |scalar| {
+                field.value = .{ .optional_context = scalar.optional_context };
+                layout.* = scalar.layout();
+            } else if (float) |width| {
                 field.value = .{ .scalar = .{ .float = width } };
                 layout.* = field.value.scalar.layout();
             } else if (integer) |int| {

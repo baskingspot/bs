@@ -187,6 +187,29 @@ test "a frozen empty pointer slice retains its readable null sentinel" {
     , "start", 42);
 }
 
+test "resetting an extern wrapper initializes an optional opaque context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Group = struct {
+        \\    token: lib.Value(?*anyopaque),
+        \\    state: usize,
+        \\    pub const init: Group = .{ .token = .init(null), .state = 42 };
+        \\};
+        \\const Server = struct { group: Group };
+        \\fn reset(s: *Server) void { s.group = .init; }
+        \\export fn start() usize { var s: Server = undefined; reset(&s); return s.group.state; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Value(comptime T: type) type {
+        \\    return extern struct { raw: T, pub fn init(n: T) @This() { return .{ .raw = n }; } };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a frozen extern wrapper can hold an absent captured pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
