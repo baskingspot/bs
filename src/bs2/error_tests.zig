@@ -33,6 +33,46 @@ test "a reflected function prototype discovers the last imported error set in a 
     }, "start", 42);
 }
 
+test "a record callback checks inferred exits again after a body edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Model = struct { n: u8 };
+        \\const Item = struct { custom: *const fn (u8) error{Bad}!Model };
+        \\fn pick(i: Item, n: u8) u8 {
+        \\    const x = i.custom(n) catch return 2;
+        \\    return x.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const i: Item = .{ .custom = get };
+        \\    return pick(i, 39) + pick(i, 0);
+        \\}
+        \\fn get(n: u8) !Model { if (n == 0) return error.
+    ;
+    const tail = "; return .{ .n = n + 1 }; }";
+    try tests.checkSource(&s, head ++ "Bad" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
+test "a fallible slice callback keeps the imported element identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("rows.zig");
+        \\const S = struct { read: *const fn () error{Bad}![]const api.Row };
+        \\fn run(s: S) u8 {
+        \\    const rows = s.read() catch return 0;
+        \\    return if (rows.len == 0) 42 else 0;
+        \\}
+        \\export fn start() u8 { return run(.{ .read = read }); }
+    ;
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "fn read() error{Bad}![]const api.Row { return &.{}; }" },
+        .{ .path = "rows.zig", .bytes = "pub const Row = struct { n: u8 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "conditional calls join inferred and open void errors before catch" {
     var s = Session.init(gpa);
     defer s.deinit();

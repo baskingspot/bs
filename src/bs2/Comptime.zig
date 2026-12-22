@@ -628,10 +628,20 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .scalar(base + pos, tagged.tag_width, bits));
                     break :blk tagged.tagIndex(bits) orelse return error.OutOfRange;
                 } else 0;
-                ty = try tagged.payload(tag);
+                ty = if (graph.file_initializer != null and tagged.variants[tag].layout_only != null)
+                    try parent.variantType(tagged, tag)
+                else
+                    try tagged.payload(tag);
+                if (graph.file_initializer != null and tagged.has_slice and
+                    (ty == .slice or ty == .record_slice or ty == .sentinel_slice)) return error.UnsupportedBody;
                 base += tagged.payloadOffset();
             }
             if (ty == .void_value) continue;
+            if (ty == .record) {
+                if (ty.record.hasBorrow(.slice)) return error.UnsupportedBody;
+                try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining, rows_base);
+                continue;
+            }
             if (ty == .record_slice) ty = try parent.fieldValueType(record, ty, .access);
             if (rows_base != null) switch (ty) {
                 .scalar => if (ty.scalar == .optional_context) return error.UnsupportedBody,

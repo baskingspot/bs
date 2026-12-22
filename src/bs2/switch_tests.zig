@@ -8,6 +8,43 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "union callback resolves an outer optional record through an inline constructor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Rule = union(enum) {
+        \\    none,
+        \\    pub const Reject = struct { n: u8 };
+        \\    pub const List = struct {
+        \\        extra: Extra,
+        \\        inline fn init(extra: Extra) @This() { return .{ .extra = extra }; }
+        \\        pub const Extra = union(enum) { none, custom: *const fn ([]const u8) ?Reject };
+        \\    };
+        \\};
+        \\fn check(v: []const u8) ?Rule.Reject { return if (v.len == 0) null else .{ .n = 42 }; }
+        \\fn pick(list: Rule.List) u8 {
+        \\    switch (list.extra) {
+        \\        .none => return 0,
+        \\        .custom => |f| { const r = f("a") orelse return 0; return r.n; },
+        \\    }
+        \\}
+        \\export fn start() u8 { return pick(.init(.{ .custom = check })); }
+    , "start", 42);
+}
+
+test "a tagged field captures its function pointer with the declared signature" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { content: union(enum) { simple, custom: *const fn (u8) u8 } };
+        \\fn get(n: u8) u8 { return n + 1; }
+        \\fn pick(i: Item) u8 {
+        \\    return switch (i.content) { .simple => 0, .custom => |f| f(41) };
+        \\}
+        \\export fn start() u8 { return pick(.{ .content = .{ .custom = get } }); }
+    , "start", 42);
+}
+
 test "a mutable record receives the selected labeled switch break" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -13356,6 +13356,10 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
         return .fromSlice(try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null));
     }
     if (try p.decodeOptionalPointer(ref, resolver, null, outer)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
+    if (ref.toIndex()) |opt| if (p.tag(opt) == .optional_type) {
+        const child = generic.Callback.Binding.substitute(outer, p.data(opt).un_node.operand);
+        if (try p.callbackRecord(child, resolver, owner)) |record| return .{ .optional_record = record };
+    };
     if (try p.optionalPayload(ref)) |payload| return .{ .scalar = .{ .optional = payload } };
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         var bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
@@ -13399,7 +13403,14 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
         if (payload == .void_type) return .{ .error_void = set };
         if (try pointer.decode(&p.zir, payload)) |ptr| {
             if (ptr.passing.isSingle()) return p.errorSingle(ptr, set, resolver, owner);
-            if (ptr.passing.isSlice()) return .{ .error_slice = .{ .payload = .{ .elem = try p.element(ptr.elem), .passing = ptr.passing }, .errors = set } };
+            if (ptr.passing.isSlice()) {
+                const elem = if (ptr.elem.toIndex()) |idx| blk: {
+                    if (!p.namedSignatureType(idx)) break :blk try p.element(ptr.elem);
+                    if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
+                    break :blk try resolver.pointerIdentity(ptr.elem);
+                } else try p.element(ptr.elem);
+                return .{ .error_slice = .{ .payload = .{ .elem = elem, .passing = ptr.passing }, .errors = set } };
+            }
         }
         if (record) |r| return .{ .error_record = .{ .payload = r, .errors = set } };
         return Result.errorScalar(try p.callbackScalar(payload, .result), set);

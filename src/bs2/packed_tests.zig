@@ -16,18 +16,19 @@ test "an imported packed field default follows edits to its private member" {
             .{ .path = "root.zig", .bytes =
             \\const Item = @import("flags.zig").Item;
             \\fn read(i: Item) u8 { return if (i.flags.on) 42 else 0; }
-            \\export fn start() u8 { return read(.{}); }
+            \\export fn start() u8 { return read(.{}) + read(.{ .flags = .active }); }
             },
             .{ .path = "flags.zig", .bytes =
             \\pub const Flags = packed struct {
             \\    on: bool = false,
+            \\    pub const active: Flags = .preset;
             \\    const preset: Flags = .{ .on =
             ++ on ++
                 \\    };
                 \\};
                 \\pub const Item = struct { flags: Flags = .preset };
             },
-        }, "start", expected);
+        }, "start", 2 * expected);
     }
 }
 

@@ -11,6 +11,48 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an imported receiver keeps the rows passed to its constructor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Table = @import("table.zig").Table;
+        \\const a: Table = .init(&.{ .{ .n = 2 }, .{ .n = 42 } });
+        \\export fn start() u8 { return a.get(); }
+    ;
+    const table =
+        \\const Row = struct { n: u8 };
+        \\pub const Table = struct {
+        \\    list: []const Row,
+        \\    pub fn init(list: []const Row) Table { return .{ .list = list }; }
+        \\    pub fn get(a: Table) u8 { return a.list[
+    ;
+    inline for (.{ "1", "0" }, .{ 42, 2 }) |index, expected| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "table.zig", .bytes = table ++ index ++ "].n; } };" },
+        }, "start", expected);
+    }
+}
+
+test "a named union snapshots the active callback record without reading inactive slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Item = struct {
+        \\    content: union(enum) {
+        \\        simple: struct { bytes: []const u8 },
+        \\        custom: struct { f: *const fn () u8 },
+        \\    },
+        \\};
+        \\fn get() u8 { return 42; }
+        \\fn other() u8 { return 7; }
+        \\fn pick(i: Item) u8 { return i.content.custom.f(); }
+        \\export fn start() u8 { return pick(item); }
+    ;
+    try tests.checkSource(&s, root ++ "const item: Item = .{ .content = .{ .custom = .{ .f = get } } };", "start", 42);
+    try tests.checkSource(&s, root ++ "const item: Item = .{ .content = .{ .custom = .{ .f = other } } };", "start", 7);
+}
+
 test "a named comptime record preserves enum literal fields and imported defaults" {
     var s = Session.init(gpa);
     defer s.deinit();
