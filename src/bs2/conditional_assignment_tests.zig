@@ -2904,6 +2904,31 @@ test "a loop initializes nested fields directly in a qualified union payload" {
     , "start", 18);
 }
 
+test "destructuring chained optional captures joins a sentinel slice and enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { single, double };
+        \\const Item = struct { data: [:0]u8, kind: Kind };
+        \\fn read(a: ?*Item, b: ?*Item) u8 {
+        \\    const bytes: [:0]u8, const kind = if (a) |first| .{
+        \\        first.data, first.kind,
+        \\    } else if (b) |second| .{
+        \\        second.data, .double,
+        \\    } else return 3;
+        \\    bytes[0] += 1;
+        \\    return if (kind == .single) bytes[0] else bytes[0] * 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var x = [_:0]u8{8};
+        \\    var y = [_:0]u8{14};
+        \\    var a: Item = .{ .data = &x, .kind = .single };
+        \\    var b: Item = .{ .data = &y, .kind = .single };
+        \\    return read(&a, &b) + read(null, &b) + read(null, null);
+        \\}
+    , "start", 42);
+}
+
 test "destructuring an error union if joins the payload expression and fallback flag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

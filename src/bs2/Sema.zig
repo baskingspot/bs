@@ -57757,6 +57757,11 @@ fn tupleStores(s: *Sema, sw: Inst.Index, body: []const Inst.Index, nodes: []cons
     const p = &s.file.program;
     if (try p.breakTarget(body[body.len - 1]) != sw) return error.UnsupportedBody;
     if (body.len == 2 and p.tag(body[0]) == .block and try p.result(body) == body[0].toRef()) return s.blockStores(body[0], nodes);
+    return s.directTupleStores(sw, body, nodes);
+}
+
+fn directTupleStores(s: *Sema, sw: Inst.Index, body: []const Inst.Index, nodes: []const Ast.Node.Index) !TupleStores {
+    const p = &s.file.program;
     if (try p.result(body) != .void_value) return error.UnsupportedBody;
     if (body.len >= 2 and p.tag(body[body.len - 2]) == .extended)
         return .{ .fields = try s.tupleBreak(sw, nodes, body) };
@@ -57810,7 +57815,6 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
     const ds = p.tree.assignDestructure(stmt).ast;
     const rhs_node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
     if (p.tree.fullIf(rhs_node)) |selection| {
-        if (selection.payload_token != null and selection.error_token == null) return error.UnsupportedBody;
         var cond = try p.conditional(block);
         const outer_trace = s.trace_targets;
         defer s.trace_targets = outer_trace;
@@ -58188,6 +58192,13 @@ fn joinInferredTuple(s: *Sema, split: ir.Ref, first: []const Destructure.FieldSt
 fn emitTuple(s: *Sema, stores: TupleStores, nodes: []const Ast.Node.Index, result: Program.Result, depth: u32) anyerror!void {
     const block = stores.block orelse return s.storeDestructureArm(stores.fields, stores.peers);
     const p = &s.file.program;
+    const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+    if (stores.prong == null and p.tree.fullIf(node) != null) {
+        const cond = try p.conditional(block);
+        const edge = try s.conditionBranch(block, cond.condition, depth + 1);
+        if (edge == .runtime) try s.valueExit(block, node, edge, cond.no, false, depth + 1) else if (!edge.known) return error.UnsupportedBody;
+        return s.storeDestructureArm(stores.fields, stores.peers);
+    }
     var buf: [2]Ast.Node.Index = undefined;
     const stmts = p.tree.blockStatements(&buf, stores.prong orelse p.data(block).pl_node.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedBody;
     const tail: usize = if (stores.fallback) |fallback| blk: {
@@ -58251,6 +58262,16 @@ fn tupleBreak(s: *Sema, block: Inst.Index, nodes: []const Ast.Node.Index, body: 
 
 fn blockStores(s: *Sema, block: Inst.Index, nodes: []const Ast.Node.Index) !TupleStores {
     const p = &s.file.program;
+    // The final else-if may exit instead of writing the result pointers.
+    // Defer its condition and capture until the enclosing else edge runs.
+    if (p.tree.fullIf(p.data(block).pl_node.src_node.toAbsolute(s.baseline))) |selection| {
+        const cond = try p.conditional(block);
+        if (selection.error_token != null or valueTarget(p, cond.no) != null) return error.UnsupportedBody;
+        if (try p.breakTarget(cond.yes[cond.yes.len - 1]) != block) return error.UnsupportedBody;
+        var stores = try s.directTupleStores(block, cond.yes, nodes);
+        stores.block = block;
+        return stores;
+    }
     const inner = p.blockBody(block);
     if (inner.len != 0 and p.tag(inner[inner.len - 1]) == .ret_node) {
         // With a trailing return, the final guarded break supplies the
@@ -58495,7 +58516,7 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             }
         };
         if (p.tag(alloc) == .alloc) if (try pointer.decode(&p.zir, operand)) |ptr| {
-            if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
+            if (ptr.passing.isSlice()) {
                 const query: LayoutQuery = .{ .sema = s, .file = s.file };
                 try s.locals.put(s.arena, field.lhs, .{ .cursor = try s.newCursor(try query.viewElement(ptr), ptr.passing, false) });
                 continue;
@@ -58543,6 +58564,10 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
         if (operand == .none) if (field.rhs.toIndex()) |rhs| {
             if (p.tag(rhs) == .field_ptr_load) {
                 const shape = try s.typeQuery(rhs, .{});
+                if (shape == .enum_type) {
+                    try s.variables.put(s.arena, field.lhs, try .fromEnum(shape.enum_type, null, false));
+                    continue;
+                }
                 if (shape != .type_value) return error.UnsupportedBody;
                 try s.variables.put(s.arena, field.lhs, .{ .ty = try s.localScalar(shape.type_value), .ref = null });
                 continue;
