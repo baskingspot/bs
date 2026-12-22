@@ -1660,9 +1660,7 @@ const UnionSlot = struct {
         }
         if (try slot.ty.valueEnum(s, ty)) |e| return s.loadTag(slot.ptr, slot.storage.payload_offset, e);
         if (ty == .anyerror_type) return s.loadAnyerror(slot.ptr, slot.storage.payload_offset, false);
-        const value_type = slot.ty.file.program.typeValue(ty);
-        if (value_type == .layout_int and value_type.layout_int.bits() > 64)
-            return s.loadWide(try s.fieldPtr(slot.ptr, slot.storage.payload_offset), value_type.layout_int);
+        if (try s.loadUnionPrimitive(&slot.ty.file.program, ty, slot.ptr, slot.storage.payload_offset)) |value| return value;
         if (ty.toIndex()) |i| {
             const p = &slot.ty.file.program;
             const nested = if (slot.ty.file == s.file)
@@ -32337,6 +32335,9 @@ fn unionArgumentValue(s: *Sema, operand: Local, fields: *const UnionType, ordina
             leaf.field_address.ptr = try s.add(.{ .width = .qword, .kind = .{ .copy = leaf.field_address.ptr } });
         } else if (leaf.* == .optional_single) {
             leaf.optional_single.ptr = try s.runtimeValue(leaf.optional_single.ptr);
+        } else if (leaf.* == .optional) {
+            leaf.optional.ref = try s.runtimeValue(leaf.optional.ref);
+            if (leaf.optional.status) |status| leaf.optional.status = try s.runtimeValue(status);
         } else if (leaf.* == .function_pointer) {
             leaf.function_pointer.ptr = try s.runtimeValue(leaf.function_pointer.ptr);
         } else if (leaf.* == .sequence) {
@@ -32633,9 +32634,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         if (record.publishesBorrow()) return error.UnsupportedUnionType;
         payload.* = .{ .optional_record = try s.optionalRecordValue(record, operand, stores) };
     } else if (try owner.file.program.optionalPayload(ty)) |child| {
-        const scalar: Program.Scalar = .{ .optional = child };
-        if (scalar.wideOptional()) return error.UnsupportedUnionType;
-        payload.* = .typed(scalar, try s.scalarValue(scalar, operand, depth + 1));
+        payload.* = .{ .optional = try s.optionalValue(child, operand, depth + 1) };
     } else if (try owner.slicePayload(s, ty)) |slice| {
         payload.* = if (operand == .undef)
             .{ .undef = value_type }
@@ -37346,7 +37345,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             };
             if (PointerCast.combined(p, cast.operand)) |ptr| {
                 if (ptr.dest != cast.dest_type) return error.UnsupportedExpression;
-                const source = try ptr.unwrapContext(s, try ptr.operand(s, depth));
+                const source = try ptr.unwrapContext(s, try ptr.operand(s, depth), false);
                 if (ptr.flags.addrspace_cast and source != .optional_single) return error.UnsupportedExpression;
                 if (source == .comptime_default_payload or source == .aggregate_default_payload) {
                     const dest = try types.singlePointer(ptr.dest, depth) orelse return error.TypeMismatch;
@@ -43677,6 +43676,10 @@ fn pointerElement(elem: Program.Element) bool {
 }
 
 fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth: u32) anyerror!Local {
+    return s.opaquePointerValue(ty, ref, depth, false);
+}
+
+fn opaquePointerValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth: u32, optional: bool) anyerror!Local {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.TypeMismatch;
     if (ty.child.incomplete == null) switch (p.tag(i)) {
@@ -43708,7 +43711,8 @@ fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth
         const addr = try s.recordAddress(ref, ty.child, ty.writable(), false, null, depth);
         return .{ .incomplete_pointer = .{ .ptr = addr.ptr, .identity = null, .writable = ty.writable(), .local = addr.local, .base = addr.base } };
     }
-    const value = if (cast) |c| try c.operand(s, depth) else try s.infer(ref, depth + 1, null);
+    var value = if (cast) |c| try c.operand(s, depth) else try s.infer(ref, depth + 1, null);
+    if (flags.ptr_cast and !optional) value = try cast.?.unwrapContext(s, value, true);
     if (ty.child.incomplete == null and (value == .slice_ptr or (value == .sequence and value.sequence.array_ptr))) {
         const ptr = if (value == .sequence) value.sequence.many(s) else value.slice_ptr;
         const kind: pointer_type.Peers.Kind = if (value == .sequence) .array else .many;
@@ -43754,17 +43758,22 @@ fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth
         const descriptors = try s.stringDescriptors(&.{try s.knownBytes(seq)});
         return .{ .incomplete_pointer = .{ .ptr = descriptors.sequence.ptr, .identity = null, .writable = false, .local = false } };
     }
+    const addr = try s.castFieldAddress(value, ty, flags);
+    return addr.value();
+}
+
+fn castFieldAddress(s: *Sema, value: Local, ty: Program.Result.OptionalSingle, flags: Inst.FullPtrCastFlags) !FieldAddress {
     var addr = try FieldAddress.fromLocal(value);
     if (pointerElement(addr.elem) and !flags.ptr_cast) return error.TypeMismatch;
     if (addr.is_volatile or (ty.writable() and !addr.writable and !flags.const_cast)) return error.TypeMismatch;
-    if (!flags.ptr_cast and ty.child.incomplete != null and !addr.matches(ty.child)) return error.TypeMismatch;
+    if (!flags.ptr_cast and (ty.child != .incomplete or ty.child.incomplete != null) and !addr.matches(ty.child)) return error.TypeMismatch;
     if (addr.allow_zero and s.query_depth == 0) try s.rejectAddress(.eq, addr.ptr);
     try s.checkParentAlignment(addr.ptr, alignmentBytes(addr.elem, addr.alignment), alignmentBytes(ty.child, ty.alignment), flags.align_cast);
     addr.local = addr.local or addr.borrows_local;
     addr.elem = ty.child;
     addr.writable = ty.writable();
     addr.alignment = ty.alignment;
-    return addr.value();
+    return addr;
 }
 
 fn checkOptionalPointer(src: Program.Result.OptionalSingle, dest: Program.Result.OptionalSingle) !void {
@@ -43876,7 +43885,7 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
         if (PointerCast.read(p, ref)) |cast| {
             if (cast.dest.toIndex()) |dest| switch (p.tag(dest)) {
                 .ret_type, .optional_type, .call, .field_call => {
-                    const value = (try s.opaqueValue(ty, ref, depth)).incomplete_pointer;
+                    const value = (try s.opaquePointerValue(ty, ref, depth, true)).incomplete_pointer;
                     return .{ .ty = ty, .ptr = value.ptr, .local_storage = value.local };
                 },
                 else => {},
@@ -47418,7 +47427,7 @@ const PointerCast = struct {
 
     // Parameters and record fields use different representations of ?*anyopaque.
     // A cast to a non-null pointer checks the address even if it is never read.
-    fn unwrapContext(cast: PointerCast, s: *Sema, source: Local) !Local {
+    fn unwrapContext(cast: PointerCast, s: *Sema, source: Local, non_null_dest: bool) !Local {
         var ctx = switch (source) {
             .optional_single => |v| blk: {
                 if (v.ty.child != .incomplete or v.ty.child.incomplete != null or v.ty.nested) return source;
@@ -47428,8 +47437,10 @@ const PointerCast = struct {
             .incomplete_pointer => |v| if (v.optional and v.identity == null) v else return source,
             else => return source,
         };
-        const dest = try pointer.decode(&s.file.program.zir, cast.dest) orelse return source;
-        if (dest.passing != .read_only and dest.passing != .writable) return source;
+        if (!non_null_dest) {
+            const dest = try pointer.decode(&s.file.program.zir, cast.dest) orelse return source;
+            if (dest.passing != .read_only and dest.passing != .writable) return source;
+        }
         try s.rejectAddress(.eq, ctx.ptr);
         ctx.optional = false;
         return .{ .incomplete_pointer = ctx };
@@ -55553,6 +55564,13 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             }
         }
         const child = (try s.pointee(record, field, .value)).record;
+        if (!field.optional) if (PointerCast.read(p, operand)) |cast| {
+            if (!cast.flags.ptr_cast) return error.TypeMismatch;
+            const source = try cast.unwrapContext(s, try cast.operand(s, depth), true);
+            const address = try s.castFieldAddress(source, .{ .child = .{ .record = child }, .passing = .forSingle(field.writable, false), .alignment = field.alignment, .nested = false }, cast.flags);
+            local = address.local;
+            break :blk address.ptr;
+        };
         if (!field.writable and tag == .ref) {
             const ref = LiteralTree.pointee(p, operand) catch .none;
             if (ref.toIndexAllowNone()) |index| if (p.tag(index) == .decl_literal) {
@@ -70995,6 +71013,11 @@ const PointerLayout = struct {
                 };
             } else if (order == .@"extern" and (tag == .decl_val or tag == .field_ptr_load)) {
                 layout.* = try externNamed(q, try p.scalarBody(f.type_body), &walk, field, depth);
+            } else if (if (order == .@"extern") try p.optionalName(f.ty) else null) |child| {
+                layout.* = try externNamed(q, child, &walk, field, depth);
+                const alias = field.callback_alias orelse return error.UnsupportedDeclaration;
+                if (alias.optional) return error.UnsupportedDeclaration;
+                field.callback_alias.?.optional = true;
             } else if (order == .@"extern" and p.tag(first) != .block_inline and (tag == .ptr_type or tag == .optional_type)) {
                 const child = if (tag == .optional_type) p.data(f.ty.toIndex().?).un_node.operand else f.ty;
                 const ptr = try pointer.decode(&p.zir, child) orelse return error.UnsupportedDeclaration;
@@ -109165,6 +109188,16 @@ fn variantAddress(s: *Sema, obj: Local, index: usize) !Local {
     }).value();
 }
 
+fn loadUnionPrimitive(s: *Sema, p: *const Program, ty: Inst.Ref, ptr: ir.Ref, offset: u32) !?Local {
+    const value_type = p.typeValue(ty);
+    if (value_type == .layout_int and value_type.layout_int.bits() > 64)
+        return try s.loadWide(try s.fieldPtr(ptr, offset), value_type.layout_int);
+    if (ty.toIndex()) |i| if (p.tag(i) == .optional_type and p.data(i).un_node.operand.toIndex() == null) {
+        if (try p.optionalPayload(ty)) |child| return try s.loadOptional(ptr, offset, child);
+    };
+    return null;
+}
+
 fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
     const field = obj.tagged_field;
     const tagged = field.ty;
@@ -109195,6 +109228,10 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
     if (target.extendedFloat()) {
         if (field.frozen != null) return error.UnsupportedBody;
         return s.loadExtended(try s.fieldPtr(field.ptr, pos), target.ref);
+    }
+    if (tagged.variants[index].layout_only != null and field.frozen == null) {
+        const file = s.files.by_path.get(tagged.file).?;
+        if (try s.loadUnionPrimitive(&file.program, target.ref, field.ptr, pos)) |value| return value;
     }
     const payload = try s.variantType(tagged, index);
     if (payload == .callback) {

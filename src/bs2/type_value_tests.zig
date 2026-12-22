@@ -19804,3 +19804,33 @@ test "nested factory records capture an opaque pointer field during comptime che
     };
     try tests.checkFiles(&s, &.{ root, helper }, "start", 42);
 }
+
+test "union arguments and captures preserve the presence byte of optional words" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const item: Session.Source = .{ .path = "item.zig", .bytes =
+        \\pub const Item = union(enum) { n: u8, bits: u128, other: ?u64 };
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\fn bits(v: Item) u64 {
+        \\    return switch (v) {
+        \\        .n => |n| n,
+        \\        .bits => |b| @truncate(b),
+        \\        .other => |r| r orelse 12,
+        \\    };
+        \\}
+        \\fn sum(items: []const Item) u64 {
+        \\    var total: u64 = 0;
+        \\    for (items) |item| total += bits(item);
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [2]Item = undefined;
+        \\    data[0] = .{ .other = 7 };
+        \\    data[1] = .{ .bits = 6 };
+        \\    return @intCast(sum(&data) + bits(data[0]) + bits(.{ .other = 10 }) + bits(.{ .other = null }));
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}

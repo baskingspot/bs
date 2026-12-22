@@ -25643,3 +25643,75 @@ test "an imported callback table can default an optional function pointer to nul
     };
     try tests.checkFiles(&s, &.{ root, api }, "start", 42);
 }
+
+test "nested extern records resolve nullable callback aliases" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api: Session.Source = .{ .path = "api.zig", .bytes =
+        \\const Callback = *const fn (?*anyopaque, usize, bool) callconv(.c) void;
+        \\pub const Hooks = extern struct { cb: ?Callback = null };
+        \\pub const Engine = extern struct { hooks: Hooks = .{}, n: u8 };
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Engine = @import("api.zig").Engine;
+        \\fn read(e: *const Engine) u8 {
+        \\    if (e.hooks.cb != null) return 1;
+        \\    return e.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const e = Engine{ .n = 42 };
+        \\    return read(&e);
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, api }, "start", 42);
+}
+
+test "a non-null opaque field checks a cast from a nullable context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Source = extern struct { ptr: ?*anyopaque };
+        \\const Target = struct { ptr: *anyopaque };
+        \\noinline fn unwrap(s: *const Source) Target {
+        \\    return .{ .ptr = @ptrCast(s.ptr) };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 42;
+        \\    const src = Source{ .ptr = &n };
+        \\    const t = unwrap(&src);
+        \\    const p: *u8 = @ptrCast(t.ptr);
+        \\    return p.*;
+        \\}
+        \\export fn bad() u8 {
+        \\    const src = Source{ .ptr = null };
+        \\    _ = unwrap(&src);
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
+}
+
+test "a cast into a record pointer field checks the child alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Table = struct { n: u64 };
+        \\const Target = struct { table: *const Table };
+        \\const Source = extern struct { table: ?*const anyopaque };
+        \\inline fn unwrap(s: *const Source) Target {
+        \\    return .{ .table = @ptrCast(
+    ;
+    const tail =
+        \\) };
+        \\}
+        \\export fn start() u8 {
+        \\    const table = Table{ .n = 42 };
+        \\    const src = Source{ .table = &table };
+        \\    const t = unwrap(&src);
+        \\    return @intCast(t.table.n);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "@alignCast(s.table.?)" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "s.table.?" ++ tail, "start"));
+}
