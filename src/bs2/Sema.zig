@@ -69359,8 +69359,8 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             if (!intermediate) if (try CallbackSlot.signature(s, tagged, index)) |sig| {
                 return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + tagged.payloadOffset(), .record = target.record, .ty = .layout_only, .optional_callback = sig };
             };
-            const payload = if (intermediate) try s.variantType(tagged, index) else try tagged.payload(index);
-            if (payload != .scalar and payload != .optional_single and payload != .slice and !(intermediate and payload == .record)) return error.UnsupportedUnionType;
+            const payload = try s.variantType(tagged, index);
+            if (payload != .scalar and payload != .optional_single and payload != .slice and payload != .record) return error.UnsupportedUnionType;
             if (tagged.tag_offset) |pos| _ = try s.checkTag(target.ptr, target.offset + pos, tagged.tagValue(index), tagged.tag_width.integer());
             target.offset += tagged.payloadOffset();
             target.ty = payload;

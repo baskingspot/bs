@@ -6065,6 +6065,24 @@ test "a pointer initializes a record payload in an inline union field" {
     try testing.expectEqual(29, try mem.load(ptr, 8));
 }
 
+test "assignment replaces the active inline record payload of a tagged union field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Iter = struct {
+        \\    state: union(enum) { enter: struct { from: u32, next: u32 }, done: u32 },
+        \\    fn advance(it: *Iter) void {
+        \\        it.state.enter = .{ .from = it.state.enter.next, .next = 29 };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var it: Iter = .{ .state = .{ .enter = .{ .from = 7, .next = 13 } } };
+        \\    it.advance();
+        \\    return @intCast(it.state.enter.from + it.state.enter.next);
+        \\}
+    , "start", 42);
+}
+
 test "an incomplete pointer stores a selected tagged union field" {
     const source =
         \\const Mode = union(enum) { off, on, unavailable: noreturn };
