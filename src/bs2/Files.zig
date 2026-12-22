@@ -495,6 +495,7 @@ pub const Decl = struct {
                 try name.writer.writeByte(']');
             },
             .function => |key| try writeCallback(&name.writer, key),
+            .function_proto => |proto| try name.writer.print("Fp{d}:{s}:{d};", .{ proto.file.path.len, proto.file.path, @backingInt(proto.block) }),
             .function_table => |fields| {
                 try name.writer.print("K{d}:", .{fields.len});
                 for (fields) |field| {

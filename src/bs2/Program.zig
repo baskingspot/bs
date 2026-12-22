@@ -997,7 +997,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         }
         if (steps.len != 2) return error.UnsupportedSignature;
         if (p.countType(child.toRef())) |int| return .{ .optional = .{ .integer = int } };
-        if (f.default_body == null) if (try pointer.decode(&p.zir, child.toRef())) |ptr| {
+        if (f.default_body == null or (f.default_body.?.len == 1 and try p.result(f.default_body.?) == .null_value)) if (try pointer.decode(&p.zir, child.toRef())) |ptr| {
             if (ptr.elem == .anyopaque_type and (ptr.passing == .read_only or ptr.passing == .writable))
                 return .{ .optional_context = ptr.passing == .writable };
         };
@@ -2065,6 +2065,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         var empty_slice_default = false;
         if (context != null and f.default_body != null and ((ty == .record_pointer and ty.record_pointer.optional) or
             (ty == .slice and ty.slice.optional) or (ty == .sentinel_slice and ty.sentinel_slice.optional) or
+            ty == .optional_context or (ty == .callback and ty.callback == .optional) or
             ty == .optional or ty == .optional_tag or ty == .optional_record or ty == .optional_storage or ty == .optional_anyerror))
         {
             const body = f.default_body.?;
@@ -6463,6 +6464,7 @@ pub const Argument = union(enum) {
     explicit_error_integer: struct { payload: Int, errors: ErrorSet },
     explicit_error_record: struct { symbol: []const u8, elem: *const Element.ErrorRecord },
     inline_callback_type: *const Signature,
+    function_proto: Prototype,
     inline_error: struct { status: ir.Ref, names: *error_flow.Capture },
     inline_mask: ir.Ref,
     inline_optional: *const InlineOptional,
@@ -6645,6 +6647,8 @@ pub const Argument = union(enum) {
             .record = if (is_int) null else arg.explicit_error_record.elem.payload,
         };
     }
+
+    pub const Prototype = struct { file: *const Files.File, block: Inst.Index };
 
     pub fn sameCapture(a: Argument, b: Argument) bool {
         return switch (a) {
@@ -7524,13 +7528,16 @@ pub const Factory = struct {
         const body = field.type_body;
         if (@TypeOf(resolver) != @TypeOf(null) and field.ty.toIndex() != null and p.tag(field.ty.toIndex().?) == .reify_int)
             return .{ .scalar = try resolver.factoryScalar(f, try p.scalarBody(body)) };
+        if (@TypeOf(resolver) != @TypeOf(null) and body.len >= 4 and field.ty == body[body.len - 2].toRef() and p.tag(body[body.len - 2]) == .ptr_type and p.tag(body[body.len - 3]) == .field_ptr_load) {
+            const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
+            if ((ptr.passing == .slice or ptr.passing == .mutable_slice) and ptr.elem == body[body.len - 3].toRef()) {
+                try Files.checkAlias(p, body[0 .. body.len - 2], ptr.elem);
+                return .{ .slice = .{ .elem = try resolver.mutableSliceElement(ptr.elem), .writable = ptr.passing == .mutable_slice } };
+            }
+        }
         const optional_ptr = body.len == 6 and p.tag(body[4]) == .optional_type and field.ty == body[4].toRef() and p.data(body[4]).un_node.operand == body[3].toRef();
         if (optional_ptr or (body.len == 5 and field.ty == body[3].toRef() and p.tag(body[3]) == .ptr_type)) {
             const ptr = try pointer.decode(&p.zir, body[3].toRef()) orelse return error.UnsupportedSignature;
-            if (@TypeOf(resolver) != @TypeOf(null) and !optional_ptr and ptr.passing == .mutable_slice and ptr.elem == body[2].toRef() and p.tag(body[2]) == .field_ptr_load) {
-                try Files.checkAlias(p, body[0..3], ptr.elem);
-                return .{ .slice = .{ .elem = try resolver.mutableSliceElement(ptr.elem), .writable = true } };
-            }
             if (ptr.passing == .read_only or ptr.passing == .writable) {
                 if (!optional_ptr and ptr.elem == body[2].toRef() and p.tag(body[2]) == .field_ptr_load) {
                     try Files.checkAlias(p, body[0..3], ptr.elem);
@@ -7776,6 +7783,17 @@ pub const Factory = struct {
         }
         if ((body.len == 3 or body.len == 4) and p.tag(body[body.len - 2]) == .ptr_type) {
             const ty = p.data(body[body.len - 2]).ptr_type;
+            if (@TypeOf(resolver) != @TypeOf(null) and body.len == 3 and ty.size == .one and field.default_body == null) {
+                if (generic.captureSlot(p.zir, body[0])) |slot| probe: {
+                    const binding = f.captureBinding(p, slot) catch break :probe;
+                    if (binding.arg == .function_proto) {
+                        const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
+                        if (ptr.passing != .read_only or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+                        const sig = try resolver.capturedPrototype(binding.arg.function_proto);
+                        return .{ .callback = .{ .known = .{ .signature = sig, .default_name = "" } } };
+                    }
+                }
+            }
             if (ty.size == .slice and ty.flags.has_align) {
                 const ptr = try pointer.aligned(&p.zir, ty);
                 if (ptr.allow_zero or field.default_body != null) return error.UnsupportedSignature;
@@ -7795,7 +7813,14 @@ pub const Factory = struct {
                 const child = if (try f.signatureMember(p, body[0].toRef())) |member| blk: {
                     const arg = try resolver.projectedArgument(f, p.zir.getDeclaration(member)) orelse return error.UnsupportedSignature;
                     break :blk try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature;
-                } else try resolver.fileRecord(body[0].toRef(), .value) orelse return error.UnsupportedSignature;
+                } else blk: {
+                    if (try p.callbackAlias(body[0].toRef()) != null) {
+                        const alias = p.decls.get(try p.declName(body[0].toRef())).?;
+                        const ptr = (try p.result(alias.value_body.?)).toIndex().?;
+                        return .{ .callback = .{ .optional = ptr } };
+                    }
+                    break :blk try resolver.fileRecord(body[0].toRef(), .value) orelse return error.UnsupportedSignature;
+                };
                 if (child.hasBorrow(.any)) return error.UnsupportedSignature;
                 return .{ .optional_record = child };
             }
@@ -8779,7 +8804,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
         .type_of => |i| switch (args[i]) {
             .record_pointer_type, .inferred_union, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record, .factory_type, .partial_vector => error.UnsupportedSignature,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
-            .many_payload => error.UnsupportedSignature,
+            .many_payload, .function_proto => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -10497,6 +10522,18 @@ pub const Signature = struct {
                 break :blk try sig.vectorLane(index, v);
             };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
+            if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref and !sig.c_abi) {
+                const child = try p.optionalName(param.ty.ref) orelse param.ty.ref;
+                if (child.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+                    if (try resolver.namedCallback(&.{}, child)) |cb| {
+                        if (param.optional or child != param.ty.ref) sig.optional_pointers.set(index);
+                        sig.callbacks.set(index);
+                        sig.aggregate_info[index] = .{ .callback = cb };
+                        sig.passing[index] = .value;
+                        return;
+                    }
+                };
+            }
             if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .error_set_decl or p.tag(i) == .optional_type) {
                 if (p.tag(i) == .optional_type) if (p.data(i).un_node.operand.toIndex()) |child| if (p.tag(child) == .ptr_type) {
                     if (p.data(child).ptr_type.size == .one) {
@@ -11309,7 +11346,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .frozen_records, .function_table, .frozen_union, .frozen_prototype, .union_slice_type => false,
+            .frozen_records, .function_table, .frozen_union, .frozen_prototype, .union_slice_type, .function_proto => false,
             .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record, .factory_type => false,
             .fixed, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
@@ -13287,8 +13324,11 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     if (try p.decodeOptionalPointer(ref, resolver, null, outer)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
     if (try p.optionalPayload(ref)) |payload| return .{ .scalar = .{ .optional = payload } };
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
-        const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+        var bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const payload = generic.Callback.Binding.substitute(outer, bin.rhs);
+        if (p.comptimeBody(bin.lhs)) |body| if (body.len == 2) {
+            bin.lhs = try p.result(body);
+        };
         if (@TypeOf(resolver) == @TypeOf(null)) if (bin.lhs.toIndex()) |set| {
             if (p.tag(set) == .field_ptr_load) return error.IncompleteResult;
         };
@@ -13469,6 +13509,11 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             continue;
         }
         sig.passing[i] = if (ptr) |ty| ty.passing else .value;
+        if (!proto.c_convention and ref == .anyerror_type) {
+            sig.scalars[i] = sig.errorParameter(i);
+            _ = try sig.place(&layout, i);
+            continue;
+        }
         if (!proto.c_convention and sig.passing[i] == .writable) if (try p.optionalErrorPointer(operand, resolver)) |saved| {
             sig.scalars[i] = sig.errorParameter(i);
             sig.aggregate_info[i] = .{ .error_type = saved };

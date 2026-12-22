@@ -104,6 +104,78 @@ test "scalar pointer fields store through the pointee with named and @This recei
     }
 }
 
+test "a nullable opaque pointer argument initializes an optional context field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Holder = struct { data: ?*anyopaque = null };
+        \\fn has(comptime T: type, p: ?*anyopaque) T {
+        \\    const h: Holder = .{ .data = p };
+        \\    return if (h.data != null) 40 else 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    return has(u8, &n) + has(u8, null);
+        \\}
+    , "start", 42);
+}
+
+test "factory records capture a function prototype and default nullable pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Map = *const fn (anyerror) anyerror;
+        \\fn Box(comptime Sig: type) type {
+        \\    return struct { cb: *const Sig, data: ?*anyopaque = null, map: ?Map = null };
+        \\}
+        \\const Caller = struct { n: u32 };
+        \\const Fault = error{Bad};
+        \\fn incr(c: *Caller) Fault!u32 { return c.n + 1; }
+        \\fn apply(comptime Sig: type, cb: *const Sig) u8 {
+        \\    const b: Box(Sig) = .{ .cb = cb };
+        \\    if (b.map != null or b.data != null) return 1;
+        \\    var c: Caller = .{ .n = 41 };
+        \\    return @intCast(b.cb(&c) catch return 3);
+        \\}
+        \\export fn start() u8 { return apply(fn (*Caller) Fault!u32, incr); }
+    , "start", 42);
+}
+
+test "an imported callback alias maps anyerror through a generic call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn map(e: anyerror) anyerror { return if (e == error.Bad) error.Good else e; }
+        \\fn apply(comptime T: type, cb: api.Map, x: T) T {
+        \\    return if (cb(error.Bad) == error.Good) x else 1;
+        \\}
+        \\fn maybe(comptime T: type, cb: ?api.Map, x: T) T {
+        \\    return apply(T, cb orelse return 2, x);
+        \\}
+        \\export fn start() u8 { return maybe(u8, map, 40) + maybe(u8, null, 99); }
+        },
+        .{ .path = "api.zig", .bytes = "pub const Map = *const fn (anyerror) anyerror;" },
+    }, "start", 42);
+}
+
+test "forward a runtime callback through a pointer to a comptime function type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Caller = struct { n: u32 };
+        \\const Fault = error{Bad};
+        \\fn host(c: *Caller) Fault!u32 { return c.n; }
+        \\fn apply(c: *Caller, comptime Sig: type, cb: *const Sig) !u32 { return cb(c); }
+        \\fn pass(c: *Caller, comptime Sig: type, cb: *const Sig) !u32 { return apply(c, Sig, cb); }
+        \\export fn start() u8 {
+        \\    var c: Caller = .{ .n = 42 };
+        \\    return @intCast(pass(&c, fn (*Caller) Fault!u32, host) catch return 1);
+        \\}
+    , "start", 42);
+}
+
 test "a slice field keeps its named union pointer element through an optional owner" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

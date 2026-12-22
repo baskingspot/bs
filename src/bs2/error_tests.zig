@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a reflected function prototype discovers the last imported error set in a merge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 { return @import("std").run(); }
+        },
+        .{ .path = "std:std.zig", .bytes =
+        \\const ctx = @import("ctx.zig");
+        \\const Errors = ctx.Errors;
+        \\fn inspect(comptime T: type) u8 {
+        \\    const Result = @typeInfo(T).@"fn".return_type.?;
+        \\    return if (@typeInfo(Result).error_union.payload == u8) 42 else 1;
+        \\}
+        \\pub fn run() u8 { return inspect(fn (u32) Errors!u8); }
+        },
+        .{ .path = "std:ctx.zig", .bytes =
+        \\const more = @import("more.zig");
+        \\pub const Errors = error{A} || more.Errors;
+        },
+        .{ .path = "std:more.zig", .bytes = "pub const Errors = error{B};" },
+    }, "start", 42);
+}
+
 test "conditional calls join inferred and open void errors before catch" {
     var s = Session.init(gpa);
     defer s.deinit();

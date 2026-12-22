@@ -11,6 +11,43 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime array of imported tagged unions stores payloads and bare tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn count(comptime Sig: type) usize {
+        \\    const info = @typeInfo(Sig).@"fn";
+        \\    comptime var params: [info.param_types.len]api.Val = undefined;
+        \\    params[0] = .{ .other = 2 };
+        \\    params[1] = .n;
+        \\    return if (params[1] == .n) params[0].other else 1;
+        \\}
+        \\export fn start() u8 { return @intCast(40 + comptime count(fn (u32, u32) void)); }
+        },
+        .{ .path = "api.zig", .bytes = "pub const Val = union(enum) { n, other: u32 };" },
+    }, "start", 42);
+}
+
+test "a generic result record contains a const slice of an imported union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn pair(comptime T: type, a: []const api.Val) struct { params: []const api.Val, count: T } {
+        \\    return .{ .params = a, .count = 42 };
+        \\}
+        \\export fn start() u8 {
+        \\    const v = pair(u8, &.{});
+        \\    return v.count + @as(u8, @intCast(v.params.len));
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Val = union(enum) { n, other: u32 };" },
+    }, "start", 42);
+}
+
 test "copy a record containing an extern union slice out of a slice" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -201,8 +201,9 @@ pub fn checkType(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, outer: []con
             if (bin.lhs != i.toRef() and bin.rhs != i.toRef()) return error.UnsupportedSignature;
             const b = zir.extraData(Inst.BlockComptime, zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
             const inner = zir.bodySlice(b.end, b.data.body_len);
-            if (inner.len != 1) return error.UnsupportedSignature;
-            _ = try generic.operand(zir, i, inner[0]);
+            if (inner.len != 1 and (inner.len != 2 or bin.lhs != i.toRef() or zir.instructions.items(.tag)[@backingInt(inner[0])] != .decl_val)) return error.UnsupportedSignature;
+            const operand = try generic.operand(zir, i, inner[inner.len - 1]);
+            if (inner.len == 2 and operand != inner[0].toRef()) return error.UnsupportedSignature;
         },
         else => return error.UnsupportedSignature,
     };
