@@ -89,6 +89,65 @@ test "a fallible slice callback keeps the imported element identity" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "captured error breaks through two loops without returning from the function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(n: u8) error{Stop,Fail}!u8 { if (n == 1) return error.Stop; if (n == 2) return error.Fail; return n; }
+        \\fn run(n: u8, p: *u8) !void {
+        \\    const status = outer: {
+        \\        while (true) {
+        \\            while (true) {
+        \\                const a = get(n) catch |err| switch (err) {
+        \\                    error.Stop => |e| return e,
+        \\                    else => |e| { p.* += 2; break :outer e; },
+        \\                };
+        \\                p.* += a;
+        \\                break;
+        \\            }
+        \\            p.* += 1;
+        \\            break;
+        \\        }
+        \\    };
+        \\    p.* += 3;
+        \\    try status;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    run(1, &n) catch |e| { if (e != error.Stop) return 0; };
+        \\    run(2, &n) catch |e| { if (e != error.Fail) return 0; };
+        \\    run(33, &n) catch return 0;
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
+test "a return between two error breaks skips the label continuation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(n: u8) error{Stop,Fail}!u8 { if (n == 1) return error.Stop; if (n == 2) return error.Fail; return n; }
+        \\fn run(n: u8, p: *u8) !void {
+        \\    const status = outer: {
+        \\        p.* += get(n) catch |err| switch (err) { error.Stop => |e| return e, else => |e| { break :outer e; }, };
+        \\        if (n == 3) return error.Stop;
+        \\        p.* += get(n - 2) catch |err| switch (err) { error.Stop => |e| return e, else => |e| { break :outer e; }, };
+        \\        p.* += n;
+        \\    };
+        \\    p.* += 2;
+        \\    try status;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    run(2, &n) catch |e| { if (e != error.Fail) return 0; };
+        \\    run(3, &n) catch |e| { if (e != error.Stop) return 0; };
+        \\    run(4, &n) catch |e| { if (e != error.Fail) return 0; };
+        \\    run(10, &n) catch return 0;
+        \\    return n;
+        \\}
+    , "start", 41);
+}
+
 test "a captured noreturn call leaves the successful record as the break value" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -150,7 +209,7 @@ test "record catch switch joins the retry result and runs its defer only on fail
         \\fn run(xs: []const u8) !u8 {
         \\    var sum: u8 = 0;
         \\    for (xs) |x| {
-        \\        const r = get(x) catch |err| switch (err) {
+        \\        const r: R = get(x) catch |err| switch (err) {
         \\            error.Skip => continue,
         \\            error.Retry => retry: {
         \\                const y = x + 3;

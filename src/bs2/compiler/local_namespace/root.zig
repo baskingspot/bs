@@ -252,16 +252,35 @@ pub fn ancestry(zir: *const Zir, parent: Inst.Index, owner: Inst.Index, stack: [
             var fields = if (op == .struct_decl) zir.getStructDecl(parent).iterateFields() else zir.getUnionDecl(parent).iterateFields();
             while (fields.next()) |field| {
                 const body = if (op == .struct_decl) field.type_body else field.type_body orelse continue;
-                for (body) |inst| {
-                    const child = containerIndex(zir, inst.toRef()) orelse continue;
-                    stack[0] = child;
-                    if (child == owner) return stack[0..1];
-                    if (ancestry(zir, child, owner, stack[1..], kind)) |rest| return stack[0 .. rest.len + 1];
-                }
+                if (fieldAncestry(zir, body, owner, stack)) |chain| return chain;
             }
         },
         else => {},
     };
+    return null;
+}
+
+// A type literal passed to a field's factory belongs to the surrounding
+// declaration. AstGen stores call arguments outside the field body.
+fn fieldAncestry(zir: *const Zir, body: []const Inst.Index, owner: Inst.Index, stack: []Inst.Index) ?[]const Inst.Index {
+    for (body) |inst| {
+        const op = zir.instructions.get(@backingInt(inst));
+        switch (op.tag) {
+            inline .call, .field_call => |tag| {
+                const call = zir.extraData(if (tag == .call) Inst.Call else Inst.FieldCall, op.data.pl_node.payload_index);
+                const n = call.data.flags.args_len;
+                if (n == 0) continue;
+                const args = zir.bodySlice(call.end + n, zir.extra[call.end + n - 1] - n);
+                if (fieldAncestry(zir, args, owner, stack)) |chain| return chain;
+            },
+            else => {
+                const child = containerIndex(zir, inst.toRef()) orelse continue;
+                stack[0] = child;
+                if (child == owner) return stack[0..1];
+                if (ancestry(zir, child, owner, stack[1..], .lexical)) |rest| return stack[0 .. rest.len + 1];
+            },
+        }
+    }
     return null;
 }
 

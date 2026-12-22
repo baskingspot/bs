@@ -5,6 +5,26 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous union in a field factory argument sees sibling payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Storage = struct {
+        \\    fn Word(comptime T: type, comptime U: type) type {
+        \\        return enum(u32) { _, fn a() T { unreachable; } fn b() U { unreachable; } };
+        \\    }
+        \\};
+        \\const Step = extern struct {
+        \\    word: Storage.Word(u32, union(Tag) { a: A, b: B }),
+        \\    const Tag = enum { a, b };
+        \\    const A = struct { x: u32 };
+        \\    const B = struct { y: u32 };
+        \\};
+        \\fn read(s: *const Step) u32 { return @backingInt(s.word); }
+        \\export fn start() u32 { const s = Step{ .word = @fromBackingInt(42) }; return read(&s); }
+    , "start", 42);
+}
+
 test "extern defaults copy a nested named array including its sentinel" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

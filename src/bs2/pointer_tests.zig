@@ -105,6 +105,34 @@ test "an outer pointer stores an optional record link in a nested field" {
     , "start", 42);
 }
 
+test "slice array elements provide the destination of a pointer cast" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(words: []u32) usize {
+        \\    var vecs = [_][]u8{ @ptrCast(words), @ptrCast(words[1..]) };
+        \\    vecs[1][0] = 30;
+        \\    return vecs[0].len + vecs[1].len + words[1];
+        \\}
+        \\export fn start() usize { var a = [_]u32{0, 0}; return read(&a); }
+    , "start", 42);
+}
+
+test "a byte-aligned slice can name a qualified extern element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const M = struct { const R = extern struct { a: u32, b: u32 }; };
+        \\fn read(bytes: []u8) u32 {
+        \\    const items: []align(1) M.R = @ptrCast(bytes);
+        \\    var sum: u32 = 0;
+        \\    for (items) |item| sum += item.b;
+        \\    return sum;
+        \\}
+        \\export fn start() u32 { var b = [_]u8{0, 0,0,0,0, 42,0,0,0}; return read(b[1..]); }
+    , "start", 42);
+}
+
 test "external many pointer strides over nested records and mutable pointers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

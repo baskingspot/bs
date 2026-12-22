@@ -2892,7 +2892,7 @@ inline_type_record: ?*const Comptime.RecordOutput = null,
 inline_undefined: ?ir.Ref = null,
 inline_borrows_local: bool,
 freezing_return: bool = false,
-loop_return: ?struct { header: ir.Ref, carried: []const *ir.Ref, limit: ?ir.Ref, slot: u8 } = null,
+loop_return: ?struct { header: ir.Ref, carried: []const *ir.Ref, limit: ?ir.Ref, slot: u8, error_break: ?*bool = null } = null,
 switch_loop: ?*SwitchLoop = null,
 loop_continue: ?*const LoopHeader = null,
 error_names: ?*ErrorNames = null,
@@ -37447,8 +37447,9 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     const ty = p.data(index).ptr_type;
                     if ((ty.size == .many or ty.size == .slice) and ty.flags.has_align) {
                         const aligned = try pointer.aligned(&p.zir, ty);
-                        if (s.locals.get(try p.typeOperand(aligned.child))) |child| {
-                            const elem: ?Program.Element = if (child == .tagged_type) .{ .union_storage = child.tagged_type } else aggregate_elem: {
+                        const child_ref = try p.typeOperand(aligned.child);
+                        const elem: ?Program.Element = if (s.locals.get(child_ref)) |child| local: {
+                            break :local if (child == .tagged_type) .{ .union_storage = child.tagged_type } else aggregate_elem: {
                                 if (child == .optional_tagged_type) break :aggregate_elem try s.optionalTaggedElement(child.optional_tagged_type);
                                 if (child == .optional_record_type) break :aggregate_elem .{ .optional_record = child.optional_record_type };
                                 if (child == .enum_type) break :aggregate_elem .{ .enumeration = child.enum_type };
@@ -37485,12 +37486,15 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                                 const record = if (child == .namespace_ref) try s.tryImportRecord(child.namespace_ref) else recordIdentity(child);
                                 break :aggregate_elem if (record) |r| .{ .record = r } else null;
                             };
-                            if (elem) |e| return s.pointerCast(ref, .{
-                                .elem = e,
-                                .passing = aligned.passing(),
-                                .alignment = try s.explicitAlignment(aligned.alignment),
-                            }, source, ptr.flags);
-                        }
+                        } else if (child_ref.toIndex()) |child| switch (p.tag(child)) {
+                            .field_ptr_load, .decl_val => try types.element(child_ref),
+                            else => null,
+                        } else null;
+                        if (elem) |e| return s.pointerCast(ref, .{
+                            .elem = e,
+                            .passing = aligned.passing(),
+                            .alignment = try s.explicitAlignment(aligned.alignment),
+                        }, source, ptr.flags);
                     }
                 };
                 const dest = try s.typeBinding(ptr.dest);
@@ -47398,6 +47402,16 @@ const PointerCast = struct {
                     .struct_init_field_ptr => if (!target.passing.isSlice() and !target.passing.isMany()) return error.UnsupportedExpression,
                     else => return error.UnsupportedExpression,
                 }
+            },
+            .ptr_type => {
+                // An array literal can give the cast its explicit element type.
+                // Apply that cast before coercing to the receiving slice.
+                const types: LayoutQuery = .{ .sema = s, .file = s.file };
+                const ty = try pointer.decode(&s.file.program.zir, cast.dest) orelse return error.UnsupportedExpression;
+                if (!ty.passing.isSlice()) return error.UnsupportedExpression;
+                const value = try s.pointerCast(arg, .{ .elem = try types.element(ty.elem), .passing = ty.passing }, try cast.operand(s, depth), cast.flags);
+                if (value != .sequence) return error.TypeMismatch;
+                return .{ .sequence = try s.coerceSequence(arg, value.sequence, target) };
             },
             else => return error.UnsupportedExpression,
         }
@@ -70700,6 +70714,15 @@ const PointerLayout = struct {
                         const mark = s.values.items.len;
                         defer s.rewindValues(mark);
                         const value = try s.initializerTypeCall(root, f.ty.toIndex().?, depth) orelse return err;
+                        if (value == .enum_type) {
+                            const e = value.enum_type;
+                            if (!e.hasDeclarationIdentity() or e.key.file.program.data(e.key.index).extended.opcode != .enum_decl or
+                                e.key.file.program.zir.getEnumDecl(e.key.index).tag_type_body == null) return error.UnsupportedSignature;
+                            try checkExternInt(e.tag);
+                            const enum_layout = try enumStorage(s, e, "", field);
+                            if (field.value == .tag) field.value.tag.captured = e;
+                            break :blk enum_layout;
+                        }
                         if (value != .type_value) return err;
                         const int = try value.type_value.integer();
                         try checkExternInt(int);
@@ -75206,7 +75229,11 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
     const success = p.zir.getSwitchBlock(block).non_err_case.?;
     const ref = block.toRef();
     const key: Operand = .typed(byte, status);
-    const payload = try p.result(success.body);
+    var payload = try p.result(success.body);
+    // capturedArms has checked the record annotation against the payload.
+    if (call.ty == .error_record) if (breakCast(p, payload)) |cast| {
+        if (cast.operand == ref) payload = ref;
+    };
     const context: ArmContext = .{ .capture = .{ .call = call, .block = ref, .success = payload } };
 
     // Status zero contributes the success payload as a peer, even when
@@ -75709,7 +75736,15 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         // A known success never enters the handler, even to resolve case labels.
         const known_success = codes.count() == 0 or s.knownInt(.typed(byte, status)) == 0;
         if (discard and known_success) return false;
-        const record_arg = call.ty == .error_record and body.len == 1 and payload == ref and s.recordCatchOperand(try p.result(success.body)) == ref;
+        const record_arg = call.ty == .error_record and body.len == 1 and payload == ref and record: {
+            const success_ref = try p.result(success.body);
+            if (s.recordCatchOperand(success_ref) == ref) break :record true;
+            if (!binds) break :record false;
+            const cast = breakCast(p, success_ref) orelse break :record false;
+            const elem = try s.recordElement(cast.dest_type);
+            if (elem != .record or !elem.record.sameType(call.ty.error_record.payload)) return error.TypeMismatch;
+            break :record true;
+        };
         const record_value = record_arg and call.ty.error_record.wrapper == .plain and !success.operand_is_ref;
         const wide = call.ty == .error_wide and call.ty.error_wide.payload.child().wordPair() != null;
         const pointer_exit = (call.ty == .error_single or (call.ty == .error_slice and call.ty.error_slice.optional)) and
@@ -78888,7 +78923,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     }
     // Only the body may return through this loop's back edge. A failed
     // poll exits before the guard and still belongs to the enclosing scope.
-    if (returns) s.loop_return = .{ .header = header, .carried = carried[0..len], .limit = limit, .slot = slot };
+    var error_break = false;
+    if (returns) s.loop_return = .{ .header = header, .carried = carried[0..len], .limit = limit, .slot = slot, .error_break = &error_break };
     if (each != null) try captures.bind(s, .typed(usize_type, index));
     const outer_snapshot = s.snapshot_loop;
     if (outer_snapshot == null and captures.snapshot != .none) s.snapshot_loop = s.inline_depth;
@@ -79442,6 +79478,22 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     if (pending != s.early_returns.items.len) return error.UnsupportedBody;
     s.loop_return = outer_return;
     if (poll_failure) |exit| try s.resumeGuardedReturn(exit[0], exit[1]);
+    // The return flag also carries a labeled error break (2). Forward it
+    // through enclosing loops until the label can join the status byte.
+    if (error_break) {
+        const label = s.catch_label orelse return error.UnsupportedBody;
+        const taken = try s.runtimeCompare(.eq, returned, try s.coerce(.{ .literal = 2 }, byte), byte);
+        if (label.loop == enclosing) {
+            const status = &s.variables.getPtr(label.target.toRef()).?.ref;
+            const saved = status.*;
+            status.* = saved_result;
+            try label.exit(s, taken.runtime, null, label.trace);
+            status.* = saved;
+        } else {
+            try s.finishLoopExit(saved_result, true);
+            try s.afterGuard(taken.runtime);
+        }
+    }
     if ((always or infinite) and !breaks) {
         // Only an expanded return can clear the flag in an infinite loop.
         if (returns) {
@@ -80551,16 +80603,22 @@ fn endExit(s: *Sema, result: ir.Ref, failure: ?[]const Inst.Index, status: ?ir.R
     if (failure != null and s.loop_return == null and s.inline_depth == 0) s.blocks.items[s.blocks.items.len - 1].returns_error = true;
 }
 
-fn finishExit(s: *Sema, result: ir.Ref) anyerror!void {
-    if (s.loop_return) |loop| {
-        var saved: [ir.max_loop_values]ir.Ref = undefined;
-        for (loop.carried, 0..) |current, j| saved[j] = current.*;
-        loop.carried[loop.slot].* = try s.coerce(.{ .literal = 1 }, byte);
-        loop.carried[loop.slot + 1].* = result;
-        _ = try s.repeatLoop(loop.header, loop.carried, &.{}, loop.limit, if (loop.limit == null) .clear else .stop, .plain_void);
-        for (loop.carried, 0..) |current, j| current.* = saved[j];
-        return;
+fn finishLoopExit(s: *Sema, result: ir.Ref, error_break: bool) !void {
+    const loop = s.loop_return orelse return error.UnsupportedBody;
+    if (error_break) {
+        if (s.values.items[loop.carried[loop.slot + 1].*].width != .byte) return error.UnsupportedBody;
+        (loop.error_break orelse return error.UnsupportedBody).* = true;
     }
+    var saved: [ir.max_loop_values]ir.Ref = undefined;
+    for (loop.carried, 0..) |current, j| saved[j] = current.*;
+    loop.carried[loop.slot].* = try s.coerce(.{ .literal = if (error_break) 2 else 1 }, byte);
+    loop.carried[loop.slot + 1].* = result;
+    _ = try s.repeatLoop(loop.header, loop.carried, &.{}, loop.limit, if (loop.limit == null) .clear else .stop, .plain_void);
+    for (loop.carried, 0..) |current, j| current.* = saved[j];
+}
+
+fn finishExit(s: *Sema, result: ir.Ref) anyerror!void {
+    if (s.loop_return != null) return s.finishLoopExit(result, false);
     if (s.inline_depth != 0) {
         s.inline_result = result;
         return;
@@ -82538,10 +82596,11 @@ fn labeledBody(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, 
         if (label.has_returns or inner < s.early_returns.items.len or (terminated and s.inline_result != null)) {
             const failure = caught orelse return error.UnsupportedBody;
             const last_break = label.pending.getLast();
-            if (inner < s.early_returns.items.len and s.early_returns.items[inner].split < last_break.split) return error.UnsupportedBody;
+            var tail = inner;
+            while (tail < s.early_returns.items.len and s.early_returns.items[tail].split < last_break.split) tail += 1;
             var returned = if (terminated) blk: {
-                if (inner < s.early_returns.items.len) {
-                    try s.joinReturns(inner);
+                if (tail < s.early_returns.items.len) {
+                    try s.joinReturns(tail);
                     // Only breaks reach the continuation. Definitions made after
                     // an early return need not dominate the joined return edge.
                     for (s.variables.keys(), s.variables.values()) |key, *v| {
@@ -82554,10 +82613,21 @@ fn labeledBody(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, 
                 const live = s.variables;
                 s.variables = incoming orelse return error.UnsupportedBody;
                 defer s.variables = live;
-                break :blk try s.armReturns(inner, taken.?, result.storage(), live);
+                break :blk try s.armReturns(tail, taken.?, result.storage(), live);
             };
             s.inline_result = null;
-            while (label.pending.items.len != 0) returned = try label.joinReturning(s, failure, returned);
+            while (label.pending.items.len != 0) {
+                returned = try label.joinReturning(s, failure, returned);
+                // A return between breaks guards only the later breaks.
+                // Close it before crossing the next enclosing split.
+                const next = label.pending.getLastOrNull() orelse break;
+                while (tail > inner and s.early_returns.items[tail - 1].split > next.split) tail -= 1;
+                if (tail == s.early_returns.items.len) continue;
+                const live = s.variables;
+                s.variables = incoming orelse return error.UnsupportedBody;
+                defer s.variables = live;
+                returned = try s.joinReturnArms(tail, 2, .{ taken.?, undefined }, returned, live);
+            }
             try s.resumeGuardedReturn(returned[0], returned[1]);
             return false;
         }
@@ -83938,6 +84008,24 @@ fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Progra
     };
     if (arm.terminal_statements) {
         const target = try switch_cases.statement(arm.index, p.tree, node);
+        if (s.catch_label) |label| if (label.error_peers) |codes| {
+            if (label.loop != s.loop_continue and valueTarget(p, arm.body) == @backingInt(label.target)) {
+                const incoming = s.variables;
+                s.variables = try incoming.clone(s.arena);
+                defer s.variables = incoming;
+                const locals = s.locals;
+                s.locals = try locals.clone(s.arena);
+                defer s.restoreLocals(locals);
+                const base = s.deferred.items.len;
+                defer s.deferred.shrinkRetainingCapacity(base);
+                var buf: [2]Ast.Node.Index = undefined;
+                const stmts = p.tree.blockStatements(&buf, target) orelse &.{target};
+                if (try s.statementsBeforeReturn(stmts[0 .. stmts.len - 1], arm.body, result, depth + 1, null)) return error.UnsupportedBody;
+                const status = try s.errorPeerCode(try s.infer(try p.result(arm.body), depth + 1, null), codes);
+                try s.leaveScope(label.base);
+                return s.finishLoopExit(status, true);
+            }
+        };
         return s.terminalStatements(block, target, arm.body, result, depth);
     }
     const ret = tail orelse {
@@ -102331,6 +102419,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         break :blk .{ .vector = .{ .words = .{ .lane = lane, .values = values } } };
     } else if (kind == .type_value) blk: {
         if (operand.toIndex()) |inst| if (p.tag(inst) == .extended and (p.data(inst).extended.opcode == .struct_decl or p.data(inst).extended.opcode == .opaque_decl or
+            (p.data(inst).extended.opcode == .enum_decl and p.zir.getEnumDecl(inst).captures.len > 1) or
             (p.data(inst).extended.opcode == .union_decl and child.capturesType(inst))))
         {
             if (input_count != 0) return error.UnsupportedSignature;
@@ -102444,6 +102533,10 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
             }
             // Namespace checks append dependencies to the active expansion's output.
             e.* = try child.factoryScope(decl.file, factory);
+            if (p.data(inst).extended.opcode == .enum_decl) {
+                const enumeration = try child.declaredEnum(.{ .file = decl.file, .index = inst, .capture = .{ .scope = e } }, null);
+                break :blk .{ .enum_type = enumeration };
+            }
             break :blk .{ .factory = e };
         };
         // Resolve the pointee while the callee's type parameters are bound.
