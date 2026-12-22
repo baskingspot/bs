@@ -3573,6 +3573,28 @@ test "type-producing calls lend comptime integer slices to expanded helpers" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "items: []const comptime_int" ++ body ++ end, "start"));
 }
 
+test "a call guarded continue skips the rest of both unrolled loops" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn same(a: []const u8, b: []const u8) bool { return a.len == b.len; }
+        \\const Row = struct { a: u8, bb: u8 };
+        \\comptime {
+        \\    const names = @typeInfo(Row).@"struct".field_names;
+        \\    var hits: usize = 0;
+        \\    outer: for (names) |a| {
+        \\        for (names) |b| {
+        \\            hits += 1;
+        \\            if (same(a, b)) continue :outer;
+        \\        }
+        \\        hits += 100;
+        \\    }
+        \\    if (hits != 3) @compileError("wrong target");
+        \\}
+        \\export fn start() u8 { return 42; }
+    , "start", 42);
+}
+
 test "a regular unrolled loop can continue the outer reflected loop" {
     var s = Session.init(gpa);
     defer s.deinit();

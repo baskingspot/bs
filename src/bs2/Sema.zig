@@ -74041,7 +74041,16 @@ fn lowerIf(s: *Sema, inst: Inst.Index, cond: Program.IfStatement, result: Progra
 fn afterGuard(s: *Sema, split: ir.Ref) !void {
     if (s.inline_transfer) |exit| {
         if (exit.step) {
-            if (exit.loop != s.inline_loop or exit.loop.value != null or s.inline_result != null) return error.UnsupportedCondition;
+            if (exit.loop.value != null or s.inline_result != null) return error.UnsupportedCondition;
+            // Leave the skipped expansions on the false edge until the
+            // target iteration joins its continues. Intervening joins must
+            // not close a split that surrounds this transfer.
+            var inner = s.inline_loop;
+            while (inner != exit.loop) {
+                const loop = inner orelse return error.UnsupportedCondition;
+                if (loop.value != null or loop.pending.items.len != 0 or loop.continues.items.len != 0) return error.UnsupportedCondition;
+                inner = loop.parent;
+            }
             const skip = try s.coerce(.{ .literal = 0 }, byte);
             try exit.loop.continues.append(s.arena, .{ .split = split, .yes = try s.endArm(skip), .vars = exit.vars, .taken = skip });
             s.inline_transfer = null;
