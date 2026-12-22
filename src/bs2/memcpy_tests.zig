@@ -543,10 +543,10 @@ test "external relocation preserves nested record slices and tagged payloads" {
         \\const Counts = Table(usize);
         \\const Entry = struct { text: []u8, table: Counts, a: usize, b: usize };
     , "start", 28);
-    try testing.expectError(error.TypeMismatch, s.begin(source ++
+    try tests.checkSource(&s, source ++
         \\const Mutable = union(enum) { n: usize, bytes: []const u8, data: *u8 };
         \\const Entry = struct { item: Item, value: Mutable };
-    , "start"));
+    , "start", 28);
 }
 
 test "many destinations move whole overlapping rows, padded records and vectors" {

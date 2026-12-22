@@ -1050,6 +1050,35 @@ pub fn capturedExit(tree: Ast, zir: Zir, baseline: Node, label: Inst.Index, stat
     return false;
 }
 
+/// Whether a block ends in an `if` chain where every arm leaves the block and
+/// some arm can return before its final break.
+pub fn exitChain(tree: Ast, statements: []const Node) bool {
+    if (statements.len == 0) return false;
+    var node = statements[statements.len - 1];
+    var guarded = false;
+    while (tree.nodeTag(node) == .@"if") {
+        const branch = tree.ifFull(node);
+        if (branch.error_token != null) return false;
+        guarded = (exitArm(tree, branch.ast.then_expr) orelse return false) or guarded;
+        node = branch.ast.else_expr.unwrap() orelse return false;
+    }
+    return node != statements[statements.len - 1] and ((exitArm(tree, node) orelse return false) or guarded);
+}
+
+fn exitArm(tree: Ast, arm: Node) ?bool {
+    var buf: [2]Node = undefined;
+    const statements = tree.blockStatements(&buf, arm) orelse return null;
+    if (statements.len == 0) return null;
+    const last = tree.nodeTag(statements[statements.len - 1]);
+    if (last != .@"break" and last != .@"return") return null;
+    for (statements[0 .. statements.len - 1]) |stmt| {
+        if (tree.nodeTag(stmt) != .if_simple) continue;
+        const action = singleAction(tree, tree.ifSimple(stmt).ast.then_expr) orelse continue;
+        if (tree.nodeTag(action) == .@"return" and last == .@"break") return true;
+    }
+    return false;
+}
+
 pub fn guardedComptimeBreak(tree: Ast, node: Node) ?Node {
     if (tree.nodeTag(node) != .if_simple) return null;
     const branch = tree.ifSimple(node);

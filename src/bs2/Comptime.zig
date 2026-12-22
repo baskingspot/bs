@@ -395,7 +395,11 @@ const FrozenStorage = struct {
                         switch (tagged.variants[active].ty) {
                             .void_type => {},
                             .slice_const_u8_type => if (tagged.read_only_bytes) try f.string(g, ptr + payload, base + payload, false) else return error.UnsupportedBody,
-                            else => return error.UnsupportedBody,
+                            else => {
+                                const member = try tagged.payload(active);
+                                if (member != .scalar or member.scalar == .optional_context) return error.UnsupportedBody;
+                                for (0..member.scalar.layout().size) |n| f.bytes.items[base + payload + n] = @intCast(try g.mem.load(ptr + @as(u32, @intCast(payload + n)), 1));
+                            },
                         }
                     }
                     return base;

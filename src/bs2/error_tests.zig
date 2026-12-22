@@ -9,6 +9,37 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returning a cast to anyerror keeps a caught error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Err = error{ Full, Empty };
+        \\fn push(n: u8) anyerror!void { if (n > 3) return error.Full; if (n == 0) return error.Empty; }
+        \\fn run(n: u8) anyerror!void {
+        \\    push(n) catch |e| { return @as(anyerror!void, e); };
+        \\}
+        \\fn run2(n: u8) Err!void {
+        \\    push(n) catch |e| { return @as(Err!void, @errorCast(e)); };
+        \\}
+        \\export fn start() u8 {
+        \\    run(2) catch return 1;
+        \\    run(0) catch |e| { if (e != error.Empty) return 2; };
+        \\    run2(9) catch |e| { if (e != error.Full) return 5; };
+        \\    run(9) catch |e| { if (e == error.Full) return 42; return 3; };
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
+test "returning a cast to anyerror accepts literals and success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(n: u8) anyerror!void { if (n == 0) return @as(anyerror!void, error.Bad); return @as(anyerror!void, {}); }
+        \\export fn start() u8 { run(1) catch return 1; run(0) catch |e| if (e == error.Bad) return 42; return 2; }
+    , "start", 42);
+}
+
 test "a catch captures the error of a labeled block's fallible result" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -18387,6 +18418,353 @@ test "a conditional root constant selects an imported record alias" {
         \\pub const preferred: Alloc = if (flag) .{ .ptr = &cell, .table = &minus } else .{ .ptr = &cell, .table = &plus };
         },
     }, "start", 42);
+}
+
+test "a record stores nested arrays of slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = struct { state: enum { unused, ready }, n: u8 };
+        \\const Buffer = struct {
+        \\    n: u8,
+        \\    bufs: [3][8]u8,
+        \\    vecs: [3][1][]u8,
+        \\    data: [3]Data,
+        \\};
+        \\fn run(b: *Buffer) u8 {
+        \\    for (&b.vecs, &b.bufs, 0..) |*vec, *buf, i| {
+        \\        vec.* = .{buf[i..]};
+        \\        buf[i] = @intCast(i + 5);
+        \\    }
+        \\    b.vecs[1][0][1] = 9;
+        \\    return b.bufs[1][2] + b.vecs[2][0][0] + @as(u8, @intCast(b.vecs[1][0].len + b.vecs[2][0].len));
+        \\}
+        \\export fn start() u8 {
+        \\    var b: Buffer = undefined;
+        \\    b.bufs[1][2] = 13;
+        \\    b.n = 0;
+        \\    b.vecs[0][0] = &.{};
+        \\    return run(&b) + 13;
+        \\}
+    , "start", 42);
+}
+
+test "an untagged union array field forwards as a slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { prev: u32, next: u32 };
+        \\const Storage = union {
+        \\    unused: Node,
+        \\    done: struct { node: u32, result: [3]u64 },
+        \\};
+        \\const Batch = struct {
+        \\    storage: []Storage,
+        \\    head: u32,
+        \\    fn init(storage: []Storage) Batch {
+        \\        for (storage, 0..) |*op, i| op.* = .{ .unused = .{ .prev = @intCast(i), .next = @intCast(i + 1) } };
+        \\        storage[storage.len - 1].unused.next = 40;
+        \\        return .{ .storage = storage, .head = 0 };
+        \\    }
+        \\};
+        \\const Buffer = struct { n: u8, items: [3]Storage, batch: Batch };
+        \\export fn start() u8 {
+        \\    var b: Buffer = undefined;
+        \\    b.batch = .init(&b.items);
+        \\    return @intCast(b.batch.storage[2].unused.next + b.batch.storage[2].unused.prev);
+        \\}
+    , "start", 42);
+}
+
+test "an aligned array pointer parameter takes a computed alignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct {
+        \\    const max_name_len = 16;
+        \\    name: [max_name_len]u8 align(@alignOf(usize)),
+        \\};
+        \\fn copy(dest: *align(@alignOf(usize)) [Node.max_name_len]u8, src: *align(@alignOf(usize)) const [Node.max_name_len]u8) void {
+        \\    const chunked_len = @divExact(dest.len, @sizeOf(usize));
+        \\    const d: *[chunked_len]usize = @ptrCast(dest);
+        \\    const s: *const [chunked_len]usize = @ptrCast(src);
+        \\    for (d, s) |*x, *y| x.* = @atomicLoad(usize, y, .monotonic);
+        \\}
+        \\export fn start() u8 {
+        \\    var from: Node = .{ .name = @splat(21) };
+        \\    from.name[1] += 0;
+        \\    var to: Node = .{ .name = @splat(1) };
+        \\    copy(&to.name, &from.name);
+        \\    return to.name[0] + to.name[15];
+        \\}
+    , "start", 42);
+}
+
+test "a union payload error catches with continue and return arms" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = struct { n: u16, state: enum { unused, ready } };
+        \\const Res = union(enum) { nop, read: error{ End, Busy, Gone }!usize };
+        \\const Op = struct { index: u8, result: Res };
+        \\var cell: u32 = 9;
+        \\fn next(i: u8) ?Op {
+        \\    if (i == 0) return .{ .index = 0, .result = .{ .read = 7 } };
+        \\    if (i == 1) return .{ .index = 1, .result = .{ .read = error.Busy } };
+        \\    if (i == 2) return .{ .index = 2, .result = .{ .read = error.End } };
+        \\    if (i == 3) return .{ .index = 3, .result = .{ .read = 4 } };
+        \\    return null;
+        \\}
+        \\fn take(out: *Data) error{Gone}!u8 {
+        \\    var seen: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (next(i)) |op| {
+        \\        i += 1;
+        \\        switch (op.index) {
+        \\            0...3 => {
+        \\                out.n += @intCast(op.result.read catch |err| switch (err) {
+        \\                    error.End => {
+        \\                        const old = @atomicRmw(u32, &cell, .Xchg, 3, .monotonic);
+        \\                        seen += @intCast(old);
+        \\                        out.state = .unused;
+        \\                        continue;
+        \\                    },
+        \\                    error.Busy => continue,
+        \\                    else => |e| return e,
+        \\                });
+        \\                seen += 1;
+        \\                out.state = .ready;
+        \\            },
+        \\            else => unreachable,
+        \\        }
+        \\    }
+        \\    return seen;
+        \\}
+        \\export fn start() u8 {
+        \\    var d: Data = .{ .n = 20, .state = .unused };
+        \\    const seen = take(&d) catch return 1;
+        \\    return @intCast(d.n + seen + @as(u8, if (d.state == .ready) 0 else 100));
+        \\}
+    , "start", 42);
+}
+
+test "a row pointer indexes nested slice storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Buffer = struct { n: u8, bufs: [3][8]u8, vecs: [3][1][]u8 };
+        \\fn fill(b: *Buffer, i: u2) u8 {
+        \\    const vec = &b.vecs[i];
+        \\    vec.* = .{&b.bufs[i]};
+        \\    vec[0][2] = 30;
+        \\    return total(vec);
+        \\}
+        \\fn total(vecs: []const []u8) u8 {
+        \\    var n: u8 = 0;
+        \\    for (vecs) |v| n += v[2] + @as(u8, @intCast(v.len));
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var b: Buffer = undefined;
+        \\    b.n = 4;
+        \\    return fill(&b, 1) + b.n;
+        \\}
+    , "start", 42);
+}
+
+test "a declaration literal assigns through a qualified record type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ipc = packed struct(u32) {
+        \\    locked: bool,
+        \\    rest: u31,
+        \\    const Data = struct {
+        \\        state: State,
+        \\        n: u16,
+        \\        const State = enum { unused, ready };
+        \\        const unused: Data = .{ .state = .unused, .n = 42 };
+        \\    };
+        \\};
+        \\const Serialized = struct {
+        \\    n: u8,
+        \\    const Buffer = struct { items: [3]Ipc.Data };
+        \\};
+        \\fn clear(o: *Serialized.Buffer, i: usize) void {
+        \\    const d = &o.items[i];
+        \\    d.* = .unused;
+        \\}
+        \\export fn start() u8 {
+        \\    var o: Serialized.Buffer = undefined;
+        \\    o.items[1] = .{ .state = .ready, .n = 1 };
+        \\    clear(&o, 1);
+        \\    return if (o.items[1].state == .unused) @intCast(o.items[1].n) else 1;
+        \\}
+    , "start", 42);
+}
+
+test "underaligned rows copy through memcpy" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = extern struct { a: u32, b: u32, name: [8]u8 align(8) };
+        \\fn root(dest: *Row, src: *align(1) const Row) void {
+        \\    dest.* = .{ .a = src.a, .b = src.b, .name = src.name };
+        \\}
+        \\fn unpack(bytes: []const u8, out: *[3]Row) u32 {
+        \\    var i: usize = 1;
+        \\    const body = bytes[i..][0 .. 3 * @sizeOf(Row)];
+        \\    i += body.len;
+        \\    const rows: []align(1) const Row = @ptrCast(body);
+        \\    root(&out[0], &rows[0]);
+        \\    const rest = out[1..][0..2];
+        \\    @memcpy(rest, rows[1..][0..2]);
+        \\    return @intCast(i);
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [49]u8 = undefined;
+        \\    for (&bytes, 0..) |*b, i| b.* = @intCast(i);
+        \\    var out: [3]Row = undefined;
+        \\    if (unpack(&bytes, &out) != 49) return 1;
+        \\    if (out[1].a != 0x14131211 or out[0].b != 0x08070605) return 2;
+        \\    return out[2].name[1] + out[0].name[7] - out[1].name[0] + 9;
+        \\}
+    , "start", 42);
+}
+
+test "an error union branch discards its payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ Timeout, Canceled };
+        \\fn sleep(k: u8) E!void {
+        \\    if (k == 1) return error.Timeout;
+        \\    if (k == 2) return error.Canceled;
+        \\}
+        \\fn wait(k: u8) error{Canceled}!bool {
+        \\    const flag = if (sleep(k)) |_| true else |err| switch (err) {
+        \\        error.Timeout => false,
+        \\        error.Canceled => |e| return e,
+        \\    };
+        \\    return flag or k == 9;
+        \\}
+        \\fn count(k: u8) E!u8 { if (k == 1) return error.Timeout; return k; }
+        \\fn pick(k: u8) u8 {
+        \\    const n: u8 = if (count(k)) |_| 5 else |err| switch (err) {
+        \\        error.Timeout => 7,
+        \\        error.Canceled => return 100,
+        \\    };
+        \\    return n;
+        \\}
+        \\fn score(k: u8) u8 {
+        \\    return if (wait(k) catch return 20) 9 else 1;
+        \\}
+        \\export fn start() u8 {
+        \\    return score(0) + score(1) + score(2) + pick(1) + pick(3);
+        \\}
+    , "start", 42);
+}
+
+test "an underaligned record pointer indexes its array field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const max = 8;
+        \\const Row = extern struct { a: u32, b: u32, name: [max]u8 align(8) };
+        \\fn root(dest: *Row, src: *align(1) const Row) void {
+        \\    dest.* = .{
+        \\        .a = src.a,
+        \\        .b = src.b,
+        \\        .name = if (src.name[0] == 0) dest.name else src.name,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [17]u8 = undefined;
+        \\    for (&bytes, 0..) |*b, i| b.* = @intCast(i);
+        \\    var out: Row = .{ .a = 0, .b = 0, .name = @splat(20) };
+        \\    bytes[9] = 0;
+        \\    root(&out, @ptrCast(bytes[1..]));
+        \\    const kept = out.name[2];
+        \\    bytes[9] = 1;
+        \\    root(&out, @ptrCast(bytes[1..]));
+        \\    return kept + out.name[2] + out.name[0] + @as(u8, @truncate(out.a)) + 9;
+        \\}
+    , "start", 42);
+}
+
+test "a computed optional enum result compares with null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Parent = enum(u8) { unused = 255, none = 254, _ };
+        \\fn Elem(comptime T: type) type {
+        \\    return @typeInfo(T).pointer.child;
+        \\}
+        \\inline fn sentinel(comptime T: type) ?Elem(T) {
+        \\    switch (@typeInfo(T)) {
+        \\        .pointer => |info| switch (info.size) {
+        \\            .many, .slice => return if (info.size == .many) @fromBackingInt(1) else null,
+        \\            else => {},
+        \\        },
+        \\        else => {},
+        \\    }
+        \\    @compileError("no sentinel");
+        \\}
+        \\fn count(slice: anytype) usize {
+        \\    if (slice.len == 0 and sentinel(@TypeOf(slice)) == null) return 7;
+        \\    return slice.len;
+        \\}
+        \\export fn start() u8 {
+        \\    var parents: [3]Parent = .{ .unused, .none, @fromBackingInt(3) };
+        \\    parents[0] = .none;
+        \\    var n: usize = 0;
+        \\    const p: []const Parent = parents[n..];
+        \\    n = 3;
+        \\    return @intCast(count(p) + count(parents[n..]) + 32);
+        \\}
+    , "start", 42);
+}
+
+test "a function returns a pointer to a sentinel array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Symbol = enum {
+        \\    tee,
+        \\    line,
+        \\    fn seq(s: Symbol) *const [3:0]u8 {
+        \\        return switch (s) {
+        \\            .tee => "ab ",
+        \\            .line => "\x1bc ",
+        \\        };
+        \\    }
+        \\    fn bytes(s: Symbol, raw: bool) []const u8 {
+        \\        return switch (raw) {
+        \\            true => seq(s),
+        \\            false => switch (s) {
+        \\                .tee => "|-",
+        \\                .line => "|",
+        \\            },
+        \\        };
+        \\    }
+        \\};
+        \\fn append(s: Symbol, buf: []u8, at: usize) usize {
+        \\    const b = s.seq();
+        \\    buf[at..][0..b.len].* = b.*;
+        \\    return at + b.len;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [8]u8 = @splat(1);
+        \\    var s: Symbol = .tee;
+        \\    var n = append(s, &buf, 1);
+        \\    s = .line;
+        \\    n = append(s, &buf, n);
+        \\    if (buf[1] != 'a' or buf[4] != 0x1b or buf[7] != 1) return 1;
+        \\    if (s.seq()[3] != 0) return 2;
+        \\    if (s.bytes(true).len != 3 or s.bytes(false).len != 1) return 3;
+        \\    return @intCast(n + 35);
+        \\}
+    , "start", 42);
 }
 
 test "a deferred pointer switch evaluates a field receiver once per cleanup" {

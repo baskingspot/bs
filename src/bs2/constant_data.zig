@@ -861,10 +861,18 @@ const GlobalWriter = struct {
             }
             const c = try names.setCall(&source.zir, i);
             const arg = c.argument;
-            if (arg.len != 3 or source.tag(arg[0]) != .validate_ref_ty or source.tag(arg[1]) != .struct_init_empty_ref_result or
-                try Program.generic.operand(source.zir, i, arg[2]) != arg[1].toRef()) return error.UnsupportedExpression;
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try names.read(&source.zir, c.callee, c.field, &fields);
+            // std.mem.zeroes(T) clears every byte of an extern struct, null pointers included.
+            if (child.kind == .@"extern" and child.factory == null and source.stdNamespace(path.start) and path.fields.len == 2 and
+                std.mem.eql(u8, path.fields[0], "mem") and std.mem.eql(u8, path.fields[1], "zeroes"))
+            {
+                try w.checkType(scratch, file, null, try source.scalarBody(arg), child);
+                @memset(bytes, 0);
+                return;
+            }
+            if (arg.len != 3 or source.tag(arg[0]) != .validate_ref_ty or source.tag(arg[1]) != .struct_init_empty_ref_result or
+                try Program.generic.operand(source.zir, i, arg[2]) != arg[1].toRef()) return error.UnsupportedExpression;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             var origin: Files.Origin = .empty;
             const fn_ref = try w.files.bind(.call, scratch, file, path, &reached, &origin);

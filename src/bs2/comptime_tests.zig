@@ -29,6 +29,106 @@ test "a comptime return wrapper can continue its own loop" {
     , "start", 42);
 }
 
+test "a loop local method captures each iteration's name, type and union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = union(enum) { inc: u8, dec: u8 };
+        \\const Q = union(enum) { dec: u8, inc: u8 };
+        \\inline fn table(comptime T: type) usize { comptime {
+        \\    const info = @typeInfo(T).@"union";
+        \\    var n: usize = 0;
+        \\    for (info.field_names, info.field_types, 0..) |name, F, i| {
+        \\        const f = struct { fn parse(x: u8) T { return @unionInit(T, name, @as(F, x) + 1); } }.parse;
+        \\        const v = f(10);
+        \\        n = n * 2 + @as(usize, if (v == .inc) 5 else 7) + i;
+        \\    }
+        \\    return n;
+        \\} }
+        \\export fn start() usize { return table(P) * 100 + table(Q); }
+    , "start", 1820);
+}
+
+test "a callback table checks an inferred error set against its declared set" {
+    const head =
+        \\const P = union(enum) { inc: u8, other };
+        \\fn op(comptime T: type) type {
+        \\    const Error = error{Bad};
+        \\    return *const fn (u8) Error!T;
+        \\}
+        \\fn get(comptime T: type) u8 {
+        \\    const r: struct { u8, op(T) } = .{ 1, parse };
+        \\    return (r[1](41) catch return 0).inc + r[0];
+        \\}
+        \\export fn start() u8 { return get(P); }
+        \\
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "fn parse(x: u8) !P { if (x == 0) return error.Bad; return .{ .inc = x }; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn parse(x: u8) !P { if (x == 0) return error.Worse; return .{ .inc = x }; }", "start"));
+}
+
+test "an inferred error set returns the codes of its function pointer type" {
+    // Beta and Zed both fail with status 1 in the bare functions.
+    const head =
+        \\const E = error{ Alpha, Beta, Zed };
+        \\const P = union(enum) { a: u8, b: u32 };
+        \\const R = struct { v: u32, w: u64 = 1 };
+        \\fn tagged(x: u8) !P { if (x == 1) return error.Zed; if (x == 2) return error.Beta; return .{ .b = x }; }
+        \\fn record(x: u8) !R { if (x == 1) return error.Zed; if (x == 2) return error.Beta; return .{ .v = x }; }
+        \\fn empty(x: u8) !void { if (x == 1) return error.Zed; if (x == 2) return error.Beta; }
+        \\fn one(x: u8) !void { if (x == 1) return error.Zed; }
+        \\fn code(e: E) u8 { return switch (e) { error.Alpha => 1, error.Beta => 2, error.Zed => 3 }; }
+        \\fn go(x: u8, p: *const fn (u8) E!P, r: *const fn (u8) E!R, v: *const fn (u8) E!void, o: *const fn (u8) E!void) u8 {
+        \\    const a = if (p(x)) |ok| ok.b * 10 else |e| code(e);
+        \\    const b = if (r(x)) |ok| ok.v * 10 else |e| code(e);
+        \\    const c = if (v(x)) |_| 4 else |e| code(e);
+        \\    const d = if (o(x)) |_| 5 else |e| code(e);
+        \\    return @intCast(a + b + c * 3 + d);
+        \\}
+        \\export fn start() u8 { return go(X, tagged, record, empty, one); }
+        \\
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "const X = 1;", "start", 18);
+    try tests.checkSource(&s, head ++ "const X = 2;", "start", 15);
+    try tests.checkSource(&s, head ++ "const X = 3;", "start", 77);
+}
+
+test "loop methods return the captured computed union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = @Union(.auto, enum(u8) { inc, dec }, &.{ "inc", "dec" }, &.{ u8, u16 }, &@splat(.{}));
+        \\const Q = @Union(.auto, enum(u8) { inc, dec }, &.{ "inc", "dec" }, &.{ u8, u32 }, &@splat(.{}));
+        \\inline fn table(comptime T: type) usize { comptime {
+        \\    const info = @typeInfo(T).@"union";
+        \\    var n: usize = 0;
+        \\    for (info.field_names, info.field_types) |name, F| {
+        \\        const f = struct { fn parse(x: u8) T { return @unionInit(T, name, @as(F, x) + 1); } }.parse;
+        \\        const v = f(20);
+        \\        n += if (v == .inc) v.inc else v.dec;
+        \\    }
+        \\    return n;
+        \\} }
+        \\inline fn sum(comptime T: type, x: u8) !u32 {
+        \\    var out: u32 = 0;
+        \\    const info = @typeInfo(T).@"union";
+        \\    inline for (info.field_names, info.field_types) |name, F| {
+        \\        const f = struct { fn parse(v: u8) !T { if (v == 9) return error.Nine; return @unionInit(T, name, @as(F, v) + 1); } }.parse;
+        \\        switch (try f(x)) { .inc => |n| out += n, .dec => |n| out += n * 2 }
+        \\    }
+        \\    return out;
+        \\}
+        \\export fn start() u32 {
+        \\    if (sum(P, 9)) |_| return 0 else |e| if (e != error.Nine) return 1;
+        \\    return @intCast(table(P) * 1000 + (sum(P, 20) catch return 2) + (sum(Q, 30) catch return 3));
+        \\}
+    , "start", 42156);
+}
+
 test "a comptime table pairs names with factory selected callbacks" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -10481,6 +10581,121 @@ test "a returned array of named method results keeps its strings across calls" {
         \\    const r = list();
         \\    if (other()[1].v != 17 or r[0].name[1] != 'b' or r[1].name[1] != 'y') return 0;
         \\    return r[1].v;
+        \\}
+    , "start", 42);
+}
+
+test "a factory constant builds a map from a table of tagged unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn eql(a: []const u8, b: []const u8) bool {
+        \\    return a.len == b.len and (a.len == 0 or a[0] == b[0]);
+        \\}
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        keys: [*]const []const u8,
+        \\        values: [*]const V,
+        \\        len: usize,
+        \\        inline fn init(comptime rows: anytype) Self {
+        \\            comptime {
+        \\                var keys: [rows.len][]const u8 = undefined;
+        \\                var vals: [rows.len]V = undefined;
+        \\                for (rows, 0..) |row, i| {
+        \\                    keys[i] = row.@"0";
+        \\                    vals[i] = row.@"1";
+        \\                }
+        \\                const final_keys = keys;
+        \\                const final_vals = vals;
+        \\                return .{ .keys = &final_keys, .values = &final_vals, .len = rows.len };
+        \\            }
+        \\        }
+        \\        fn get(m: Self, key: []const u8) ?V {
+        \\            for (m.keys[0..m.len], 0..) |k, i| if (eql(k, key)) return m.values[i];
+        \\            return null;
+        \\        }
+        \\    };
+        \\}
+        \\fn Strings(comptime T: type, comptime ce: bool) type {
+        \\    return struct {
+        \\        const special: @typeInfo(T).@"union".tag_type.? = if (@hasField(T, "custom")) T.custom else T.unknown;
+        \\        const special_name: []const u8 = if (@hasField(T, "custom")) "custom" else "unknown";
+        \\        const kvs = build: {
+        \\            const KV = struct { []const u8, T };
+        \\            const names = @typeInfo(T).@"union".field_names;
+        \\            var a: [names.len - 1]KV = undefined;
+        \\            for (names[0 .. names.len - 1], &a) |n, *kv| {
+        \\                if (ce and eql(n, "empty")) { kv.* = .{ "", T.empty }; } else { kv.* = .{ n, @field(T, n) }; }
+        \\            }
+        \\            break :build a;
+        \\        };
+        \\        const map: Map(T) = .init(kvs);
+        \\        pub fn parse(s: []const u8) T {
+        \\            return map.get(s) orelse return @unionInit(T, special_name, s);
+        \\        }
+        \\        pub fn str(a: T) []const u8 {
+        \\            return switch (a) { inline else => |v, t| if (@TypeOf(v) == void) @tagName(t) else v };
+        \\        }
+        \\    };
+        \\}
+        \\const U = union(enum) { foo, bar, custom: []const u8, pub const parse = Strings(@This(), false).parse; pub const str = Strings(@This(), false).str; };
+        \\const W = union(enum) { empty, bar, unknown: []const u8, pub const parse = Strings(@This(), true).parse; };
+        \\fn gen(comptime T: type, s: []const u8) T { return T.parse(s); }
+        \\noinline fn go(s: []const u8) U { return gen(U, s); }
+        \\export fn start() u8 {
+        \\    if (go("bar") != .bar or !eql(go("zz").custom, "zz")) return 1;
+        \\    return if (gen(W, "") == .empty and eql(go("foo").str(), "foo")) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
+test "a computed table keeps union payloads and their strings" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn eql(a: []const u8, b: []const u8) bool {
+        \\    return a.len == b.len and (a.len == 0 or a[0] == b[0]);
+        \\}
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        keys: [*]const []const u8,
+        \\        values: [*]const V,
+        \\        len: usize,
+        \\        inline fn init(comptime rows: anytype) Self {
+        \\            comptime {
+        \\                var keys: [rows.len][]const u8 = undefined;
+        \\                var vals: [rows.len]V = undefined;
+        \\                for (rows, 0..) |row, i| {
+        \\                    keys[i] = row.@"0";
+        \\                    vals[i] = row.@"1";
+        \\                }
+        \\                const final_keys = keys;
+        \\                const final_vals = vals;
+        \\                return .{ .keys = &final_keys, .values = &final_vals, .len = rows.len };
+        \\            }
+        \\        }
+        \\        fn get(m: Self, key: []const u8) ?V {
+        \\            for (m.keys[0..m.len], 0..) |k, i| if (eql(k, key)) return m.values[i];
+        \\            return null;
+        \\        }
+        \\    };
+        \\}
+        \\const T = union(enum) { foo: u32, bar, custom: []const u8 };
+        \\const kvs = build: {
+        \\    const KV = struct { []const u8, T };
+        \\    var a: [3]KV = undefined;
+        \\    a[0] = .{ "foo", .{ .foo = 7 } };
+        \\    a[1] = .{ "ba", .bar };
+        \\    a[2] = .{ "c", .{ .custom = "hello" } };
+        \\    break :build a;
+        \\};
+        \\const map: Map(T) = .init(kvs);
+        \\noinline fn go(s: []const u8) T { return map.get(s) orelse return .{ .custom = s }; }
+        \\export fn start() u8 {
+        \\    if (go("foo").foo != 7 or go("ba") != .bar) return 1;
+        \\    return if (go("c").custom[1] == 'e' and kvs[2][1].custom.len == 5) 42 else 2;
         \\}
     , "start", 42);
 }

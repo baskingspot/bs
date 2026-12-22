@@ -285,6 +285,10 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         // Most fieldless declarations are namespaces. Wait for a type use.
         if (zir.getStructDecl(container).field_names.len != 0) try structures.append(arena, i);
     }
+    // An annotation of `type` adds nothing to a call that returns a type.
+    for (p.decls.values()) |*decl| if (decl.kind == .@"const" and try p.annotatedTypeCall(decl.*)) {
+        decl.type_body = null;
+    };
     // A field can name an enum declared later in the file.
     for (structures.items) |i| {
         const decl = zir.getDeclaration(i);
@@ -299,6 +303,18 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
     }
     p.checks = checks.items;
     return p;
+}
+
+/// `const T: type = f(...)`, where this file declares f with a `type` result.
+fn annotatedTypeCall(p: *const Program, decl: Decl) !bool {
+    const annotation = decl.type_body orelse return false;
+    const body = decl.value_body orelse return false;
+    if (decl.linkage != .normal or annotation.len != 1 or try p.result(annotation) != .type_type) return false;
+    const call = generic.directCall(p.zir, body[0 .. body.len - 1], try p.result(body), &.{}) catch return false;
+    const callee = p.decls.get(call.name) orelse return false;
+    if (!p.isFunctionDecl(callee)) return false;
+    const func = (try p.result(callee.value_body orelse return false)).toIndex() orelse return false;
+    return p.tag(func) == .func and p.zir.getFnInfo(func).ret_ty_ref == .type_type;
 }
 
 pub fn exportedData(p: *const Program, decl: Decl) bool {
@@ -2914,128 +2930,63 @@ pub const Record = struct {
         return r.byteView(.read_only);
     }
 
-    // Moving whole records between external buffers copies descriptors and
-    // opaque payloads without certifying their borrows as read-only bytes.
-    pub fn byteView(r: *const Record, view: enum { read_only, cast, relocate, many, external_slice, external_many }) bool {
-        const use = if (view == .external_slice or view == .external_many) .relocate else view;
-        const moving = use == .relocate or use == .cast;
+    // Moving a whole record copies its descriptors and opaque payloads
+    // without certifying their borrows as read-only bytes.
+    pub fn byteView(r: *const Record, use: enum { read_only, relocate }) bool {
+        const moving = use == .relocate;
         var found = false;
         for (r.fields) |field| switch (field.ty) {
             .scalar => {},
-            .reified_union => |u| if (use != .read_only or u.borrows) return false,
-            .anyerror_value => if (use != .relocate) return false,
-            .void_value => if (use != .many) return false,
+            .reified_union => |u| if (moving or u.borrows) return false,
             // An optional scalar moves with the record and carries no loan.
-            .optional, .optional_tag => if (use != .many and use != .relocate) return false,
-            .context => {
-                // Reinterpreting external storage leaves the pointee in place.
-                if (view != .external_slice and view != .external_many) return false;
-                found = true;
-            },
-            .array => |a| switch (view) {
-                .read_only => return false,
-                .external_slice, .external_many => if (a.elem != .scalar) return false,
-                .relocate, .cast => if (!a.elem.same(.byte)) return false,
-                .many => if (a.elem != .scalar and a.elem != .row) return false,
-            },
-            .tag => if (use == .read_only) return false,
-            .packed_record => if (use == .read_only) return false,
+            .anyerror_value, .optional, .optional_tag, .tag, .packed_record => if (!moving) return false,
+            .array => |a| if (!moving or !a.elem.same(.byte)) return false,
             .optional_record => |child| if (!moving or !child.scalarFields()) return false,
-            .optional_single => |ptr| {
-                if ((use != .many and view != .external_many) or ptr.nested or ptr.child != .scalar or ptr.passing.isVolatile()) return false;
-                found = true;
+            .record_pointer => |ptr| {
+                if (!moving or ptr.writable) return false;
+                if (!ptr.optional and (ptr.is_volatile or ptr.array_len != null or ptr.optional_child != null)) return false;
             },
-            .optional_many => {
-                if (use != .relocate) return false;
-                found = true;
-            },
-            .many => |ptr| {
-                if (view != .external_many or !ptr.elem.same(.byte) or ptr.passing.isVolatile()) return false;
-                found = true;
-            },
-            .record_pointer => |ptr| switch (view) {
-                .read_only => return false,
-                .cast => if (!ptr.optional or ptr.writable) return false,
-                .relocate, .external_slice, .external_many => {
-                    if (view == .external_many and !ptr.is_volatile and ptr.optional_child == null and ptr.array_len == null) {
-                        found = true;
-                        continue;
-                    }
-                    // External allocations move a nullable handle with the
-                    // descriptor. Its pointee does not move with it.
-                    if (ptr.writable and (view == .relocate or !ptr.optional)) return false;
-                    if ((!ptr.optional or ptr.writable) and (ptr.is_volatile or ptr.array_len != null or ptr.optional_child != null)) return false;
-                },
-                .many => {
-                    if (ptr.is_volatile or ptr.optional or ptr.optional_child != null or ptr.array_len != null) return false;
-                    found = true;
-                },
-            },
-            .array_storage => |a| {
-                if (use != .many or a.copy != .byte_views) return false;
-                found = true;
-            },
-            .record_slice => {
+            // The sentinel lives in the backing allocation, outside the
+            // two words that move with the record.
+            .optional_many, .record_slice, .sentinel_slice => {
                 if (!moving) return false;
                 found = true;
             },
-            .layout_only => {
-                // A stride over external storage needs no element resolution.
-                if (view != .external_many) return false;
-                found = found or field.deferred_slice;
-            },
             .record => |child| {
                 // A nested value without borrows only contributes to the stride.
-                if (child.scalarFields() or ((view == .external_many or view == .external_slice) and !child.hasBorrow(.any))) continue;
-                if (use == .relocate) {
-                    // Inline state moves with the record without publishing a descriptor.
-                    for (child.fields) |f| switch (f.ty) {
-                        .scalar, .tag => {},
-                        .tagged => |t| if (t.has_slice or t.mayBorrowPointer()) break,
-                        else => break,
-                    } else continue;
-                    // Move an erased handle together with its immutable dispatch table.
-                    if (child.fields.len == 2 and child.fields[0].ty == .context and child.fields[1].ty == .record_pointer) {
-                        const table = child.fields[1].ty.record_pointer;
-                        if (table.writable or table.optional or table.is_volatile or table.array_len != null or table.optional_child != null) return false;
-                        found = true;
-                        continue;
-                    }
-                }
-                // Nested fields share the containing record's backing storage.
-                if (!moving or !child.byteView(view)) return false;
+                if (child.scalarFields()) continue;
+                if (!moving) return false;
+                // Inline state moves with the record without publishing a descriptor.
+                for (child.fields) |f| switch (f.ty) {
+                    .scalar, .tag => {},
+                    .tagged => |t| if (t.has_slice or t.mayBorrowPointer()) break,
+                    else => break,
+                } else continue;
+                // Move an erased handle together with its immutable dispatch table.
+                if (child.fields.len == 2 and child.fields[0].ty == .context and child.fields[1].ty == .record_pointer) {
+                    const table = child.fields[1].ty.record_pointer;
+                    if (table.writable or table.optional or table.is_volatile or table.array_len != null or table.optional_child != null) return false;
+                } else if (!child.byteView(.relocate)) return false;
                 found = true;
             },
             .tagged => |tagged| {
                 // Scalar alternatives neither supply a byte view nor invalidate a sibling's.
-                if (use == .read_only and !tagged.has_slice and !tagged.mayBorrowPointer()) {
+                if (!moving and !tagged.has_slice and !tagged.mayBorrowPointer()) {
                     for (tagged.variants) |variant| {
                         if (variant.layout_only != null or variant.resolved != null) break;
                         if (variant.ty != .void_type and variant.ty != .noreturn_type) _ = Scalar.fromElementRef(variant.ty) catch break;
                     } else continue;
                 }
-                // A many pointer into external storage needs the union's
-                // stride. It neither reads nor relocates an active payload.
-                const opaque_record = view == .external_many and tagged.has_record_pointer;
-                const external = (view == .external_slice or opaque_record) and !tagged.bare and !tagged.captured;
-                if (use != .many and !external and !tagged.read_only_bytes and (!moving or !tagged.relocatable)) return false;
+                if (!tagged.read_only_bytes and (!moving or !tagged.relocatable)) return false;
                 found = true;
             },
             .slice => |slice| {
-                // External many pointers and whole-record relocations stride
-                // over the descriptor, independent of its element layout.
-                if (use != .many and use != .relocate and (slice.writable or !slice.elem.same(.byte))) return false;
-                found = true;
-            },
-            .sentinel_slice => {
-                // The sentinel lives in the backing allocation, outside the
-                // two words that move with the record.
-                if (use != .relocate) return false;
+                // Relocation strides over the descriptor, independent of its element layout.
+                if (!moving and (slice.writable or !slice.elem.same(.byte))) return false;
                 found = true;
             },
             .optional_storage => |opt| {
-                if (use == .read_only and opt.view != .read_only_bytes) return false;
-                if (use == .many and opt.view == .none) return false;
+                if (!moving and opt.view != .read_only_bytes) return false;
                 found = found or opt.has_slice or opt.view != .none;
             },
             else => return false,
@@ -3241,6 +3192,14 @@ pub const Element = union(enum) {
         // nominal checks and for resolving payloads in the callee.
         ordinary_file: ?[]const u8 = null,
         bare: bool = false,
+
+        fn sameOrdinary(named: *const UnionStorage, described: *const UnionStorage) bool {
+            const file = named.ordinary_file orelse return false;
+            const t = described.tagged orelse return false;
+            return described.ordinary_file == null and t.safety_only and t.factory == null and t.reified == null and
+                named.bare == t.bare and named.inst == t.inst and std.mem.eql(u8, file, t.file) and
+                std.meta.eql(named.storage, described.storage);
+        }
     };
 
     scalar: Scalar,
@@ -3418,7 +3377,7 @@ pub const Element = union(enum) {
     };
 
     pub const Slice = struct {
-        child: union(enum) { integer: Int, nested: Int, record: *const Record, packed_record: *const PackedElement, incomplete: *const Inst.Data, enumeration: *const Enum },
+        child: union(enum) { integer: Int, nested: Int, record: *const Record, packed_record: *const PackedElement, incomplete: *const Inst.Data, enumeration: *const Enum, union_storage: *const UnionStorage },
         writable: bool,
         alignment: ?std.mem.Alignment = null,
         sentinel: ?u64 = null,
@@ -3432,6 +3391,7 @@ pub const Element = union(enum) {
                 .packed_record => |r| .{ .packed_record = r.* },
                 .incomplete => |id| .{ .incomplete = id },
                 .enumeration => |e| .{ .enumeration = e },
+                .union_storage => |u| .{ .union_storage = u },
             };
         }
 
@@ -3529,6 +3489,8 @@ pub const Element = union(enum) {
         }
         if (a == .record_row and b == .record_row) return a.record_row.len == b.record_row.len and a.record_row.record.sameType(b.record_row.record);
         if (a == .union_storage and b == .union_storage) {
+            // A record field describes the safety tag. A slice names only the declaration.
+            if (a.union_storage.sameOrdinary(b.union_storage) or b.union_storage.sameOrdinary(a.union_storage)) return true;
             if (a.union_storage.ordinary_file) |file| {
                 const other = b.union_storage.ordinary_file orelse return false;
                 return a.union_storage.bare == b.union_storage.bare and a.union_storage.inst == b.union_storage.inst and std.mem.eql(u8, file, other) and std.meta.eql(a.union_storage.storage, b.union_storage.storage);
@@ -3538,6 +3500,12 @@ pub const Element = union(enum) {
             // A captured element can have a qualified name in the slice and
             // a short name in the pointee. The declaration identifies both.
             return x.sameType(y) and x.sameStorage(y);
+        }
+        // Each parameter list can intern its own copy of a slice's payload type.
+        if (a == .slice and b == .slice and std.meta.activeTag(a.slice.child) == std.meta.activeTag(b.slice.child)) {
+            var x = a.slice;
+            x.child = b.slice.child;
+            return std.meta.eql(x, b.slice) and a.slice.element().same(b.slice.element());
         }
         return std.meta.eql(a, b);
     }
@@ -4211,6 +4179,30 @@ pub fn optionalCallbackAlias(p: *const Program, ref: Inst.Ref) !?struct { index:
     return .{ .index = index, .signature = sig };
 }
 
+/// `var x = T.method(args)`, or the same with a factory call for T.
+fn constructedGlobal(p: *const Program, decl: Decl, i: Inst.Index, owner: ?Inst.Index, resolver: anytype) !Global {
+    const body = decl.value_body.?;
+    const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
+    const addr = call.obj_ptr.toIndex() orelse return error.UnsupportedDeclaration;
+    if (body.len < 4 or body[body.len - 4] != addr or p.tag(body[body.len - 3]) != .dbg_stmt or body[body.len - 2] != i) return error.UnsupportedDeclaration;
+    const record = if (p.tag(addr) == .ref) factory: {
+        // Factory(T).method(value): AstGen takes the address of the factory result.
+        if (call.flags.args_len != 1) return error.UnsupportedSignature;
+        const factory_call = p.data(addr).un_tok.operand.toIndex() orelse return error.UnsupportedDeclaration;
+        if ((try names.setPrefix(&p.zir, body, factory_call.toRef())).len != 4) return error.UnsupportedDeclaration;
+        break :factory try resolver.globalFactory(factory_call, owner, i.toRef());
+    } else named: {
+        // T.method(args): the writer checks the result against T.
+        if (owner != null or call.flags.packed_modifier != 0) return error.UnsupportedDeclaration;
+        for (body[0 .. body.len - 3]) |step| switch (p.tag(step)) {
+            .decl_ref, .field_ptr => {},
+            else => return error.UnsupportedDeclaration,
+        };
+        break :named try resolver.globalConstructor(call.obj_ptr);
+    };
+    return .{ .ty = .{ .record = record }, .storage = .direct, .operand = i.toRef(), .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+}
+
 pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anytype) !Global {
     try p.checkDecl(decl);
     const exported = owner == null and p.exportedData(decl);
@@ -4369,6 +4361,11 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         {
             if ((try names.setPrefix(&p.zir, annotation, declared)).len != 1) return error.UnsupportedDeclaration;
             if (p.tag(last) == .field_ptr_load) break :blk declared;
+            if (operand.toIndex()) |i| if (p.tag(i) == .field_call) {
+                const cell = try p.constructedGlobal(decl, i, owner, resolver);
+                if (!cell.ty.record.sameType(try resolver.globalFactory(last, owner, operand))) return error.TypeMismatch;
+                return cell;
+            };
             const singleton = body.len == 2 and operand == body[0].toRef() and p.tag(body[0]) == .decl_literal;
             if (!singleton and operand != .undef) switch (p.tag(operand.toIndex() orelse return error.UnsupportedDeclaration)) {
                 .call, .struct_init, .struct_init_empty_result => {},
@@ -4394,27 +4391,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         };
         if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var") {
             if (operand.toIndex()) |i| if (owner == null and p.tag(i) == .field_ptr_load) break :blk .none;
-            if (operand.toIndex()) |i| if (p.tag(i) == .field_call) {
-                const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
-                const addr = call.obj_ptr.toIndex() orelse return error.UnsupportedDeclaration;
-                if (body.len < 4 or body[body.len - 4] != addr or p.tag(body[body.len - 3]) != .dbg_stmt or body[body.len - 2] != i) return error.UnsupportedDeclaration;
-                const record = if (p.tag(addr) == .ref) factory: {
-                    // Factory(T).method(value): AstGen takes the address of the factory result.
-                    if (call.flags.args_len != 1) return error.UnsupportedSignature;
-                    const factory_call = p.data(addr).un_tok.operand.toIndex() orelse return error.UnsupportedDeclaration;
-                    if ((try names.setPrefix(&p.zir, body, factory_call.toRef())).len != 4) return error.UnsupportedDeclaration;
-                    break :factory try resolver.globalFactory(factory_call, owner, operand);
-                } else named: {
-                    // T.method(args): the writer checks the result against T.
-                    if (owner != null or call.flags.packed_modifier != 0) return error.UnsupportedDeclaration;
-                    for (body[0 .. body.len - 3]) |step| switch (p.tag(step)) {
-                        .decl_ref, .field_ptr => {},
-                        else => return error.UnsupportedDeclaration,
-                    };
-                    break :named try resolver.globalConstructor(call.obj_ptr);
-                };
-                return .{ .ty = .{ .record = record }, .storage = .direct, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
-            };
+            if (operand.toIndex()) |i| if (p.tag(i) == .field_call) return p.constructedGlobal(decl, i, owner, resolver);
         }
         // T{ ... } starts with the type name. recordFields checks the
         // initializer's actual container against this type when encoding.
@@ -6056,6 +6033,7 @@ pub const TupleField = struct {
         if (a.ty == .tuple_callback) return b.ty == .tuple_callback and a.ty.tuple_callback.sig.eql(b.ty.tuple_callback.sig);
         if (a.ty == .tuple_prototype) return b.ty == .tuple_prototype and std.mem.eql(u8, a.ty.tuple_prototype.symbol, b.ty.tuple_prototype.symbol);
         if (a.ty == .tuple_optional_record) return b.ty == .tuple_optional_record and a.ty.tuple_optional_record.sameType(b.ty.tuple_optional_record);
+        if (a.ty == .tuple_error_set) return b.ty == .tuple_error_set and a.ty.tuple_error_set.sameNames(b.ty.tuple_error_set);
         if (a.ty.nestedTuple()) |record| return record.sameType(b.ty.nestedTuple() orelse return false);
         return std.meta.eql(a.ty, b.ty);
     }
@@ -7551,6 +7529,16 @@ pub const Factory = struct {
         return p.selectCapturedEnum(arena, block, p, (try p.enumDecl(ref)).inst, binding.arg.enum_arg);
     }
 
+    // A factory can receive ?T as a declaration or as an already resolved record.
+    fn optionalRecordArgument(arg: Argument, resolver: anytype) !?*const Record {
+        if (arg != .type_arg) return null;
+        return switch (arg.type_arg) {
+            .tuple_optional_record => |record| record,
+            .optional_schema => |schema| if (@TypeOf(resolver) == @TypeOf(null)) error.UnsupportedSignature else try optionalPayloadRecord(schema, resolver),
+            else => null,
+        };
+    }
+
     fn optionalDeclaration(schema: @FieldType(TypeValue, "optional_schema")) !StructFields.Declaration {
         if (schema.owner != null) return error.UnsupportedSignature;
         const child = namespace.structIndex(&schema.file.program.zir, schema.child) orelse return error.UnsupportedSignature;
@@ -7615,6 +7603,7 @@ pub const Factory = struct {
                 .const_slice_table => |child| .{ .slice = .{ .child = child, .writable = false, .optional = false } },
                 .record_array => |a| .{ .record_row = .{ .record = a.record orelse return error.UnsupportedSignature, .len = a.len } },
                 .array => |array| array.asRow(),
+                .tuple_optional_record => |record| .{ .optional_record = record },
                 else => if (ty.is(.type_type)) .type_value else .{ .scalar = if (ty.is(.void_type)) .void_value else try ty.scalar() },
             },
             else => error.UnsupportedSignature,
@@ -7646,13 +7635,8 @@ pub const Factory = struct {
             const child: Element = if (try Factory.resultRecord(arg, resolver)) |record| .{ .record = record } else try capturedElement(arg);
             return .{ .slice = .{ .elem = child, .passing = ptr.passing } };
         }
-        if (arg == .type_arg and (arg.type_arg == .optional_schema or arg.type_arg == .tuple_optional_record)) {
-            const child: Element = .{ .optional_record = if (arg.type_arg == .tuple_optional_record)
-                arg.type_arg.tuple_optional_record
-            else if (@TypeOf(resolver) != @TypeOf(null))
-                try optionalPayloadRecord(arg.type_arg.optional_schema, resolver)
-            else
-                return error.UnsupportedSignature };
+        if (try optionalRecordArgument(arg, resolver)) |record| {
+            const child: Element = .{ .optional_record = record };
             return switch (ptr.passing) {
                 .writable, .read_only => .{ .single = .init(child, ptr.passing) },
                 .slice, .mutable_slice => .{ .slice = .{ .elem = child, .passing = ptr.passing } },
@@ -9281,6 +9265,7 @@ pub const Signature = struct {
     optional_descriptors: std.bit_set.Static(max_parameters),
     slice_tables: std.bit_set.Static(max_parameters),
     packed_tables: std.bit_set.Static(max_parameters),
+    union_tables: std.bit_set.Static(max_parameters),
     writable_children: std.bit_set.Static(max_parameters),
     floats: ir.FloatAbi,
     // Two integer slots carry the bits, never an integer source type.
@@ -9441,6 +9426,7 @@ pub const Signature = struct {
             .optional_descriptors = .empty,
             .slice_tables = .empty,
             .packed_tables = .empty,
+            .union_tables = .empty,
             .writable_children = .empty,
             .floats = .empty,
             .extended = try arena.alloc(Inst.Ref, count),
@@ -10520,6 +10506,11 @@ pub const Signature = struct {
                 sig.type_slices.set(index);
                 return;
             }
+            if (param.optional) {
+                const ty = sig.instance[param.ty.slice.parameter orelse return error.UnsupportedSignature];
+                if (param.ty.slice.sentinel != null or (boundRecord(ty) == null and (ty != .type_arg or (ty.type_arg != .ref and ty.type_arg != .small)))) return error.UnsupportedSignature;
+                sig.optional_pointers.set(index);
+            }
             if (param.ty.slice.parameter) |i| {
                 const ty = sig.instance[i];
                 if (@TypeOf(resolver) != @TypeOf(null) and param.ty.slice.sentinel == null) {
@@ -11062,7 +11053,7 @@ pub const Signature = struct {
             .elem = elem.type_arg.array.asRow(),
             .passing = .forSlice(!slice.writable, false),
         };
-        if (slice.sentinel == null and elem == .type_arg and (elem.type_arg == .pointer or elem.type_arg == .optional_slice or elem.type_arg == .const_slice_table or elem.type_arg == .record_array)) return .{
+        if (slice.sentinel == null and elem == .type_arg and (elem.type_arg == .pointer or elem.type_arg == .optional_slice or elem.type_arg == .const_slice_table or elem.type_arg == .record_array or elem.type_arg == .tuple_optional_record)) return .{
             .elem = try Factory.capturedElement(elem),
             .passing = .forSlice(!slice.writable, false),
         };
@@ -11217,6 +11208,11 @@ pub const Signature = struct {
         if (spec.wrapper != .fallible and spec.result == .callback) {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
             const callback = try sig.specializeCallback(p, spec.result, resolver);
+            sig.result = if (spec.wrapper == .optional) .{ .optional_callback = callback } else .{ .callback = callback };
+            return;
+        }
+        if (spec.wrapper != .fallible and spec.result == .parameter and sig.instance[spec.result.parameter] == .inline_callback_type) {
+            const callback = sig.instance[spec.result.parameter].inline_callback_type.sig;
             sig.result = if (spec.wrapper == .optional) .{ .optional_callback = callback } else .{ .callback = callback };
             return;
         }
@@ -11471,9 +11467,18 @@ pub const Signature = struct {
                     else => return error.UnsupportedSignature,
                 },
                 .optional => switch (payload) {
-                    .slice => .{ .optional_slice = payload.slice },
+                    .slice => |slice| if (slice.passing.isMany())
+                        .{ .optional_single = .{ .child = slice.elem, .passing = slice.passing, .alignment = slice.alignment, .nested = false } }
+                    else
+                        .{ .optional_slice = slice },
                     .record => .{ .optional_record = payload.record },
                     .scalar => try Result.optionalScalar(payload.scalar),
+                    .single => |one| if (one.allow_zero or one.is_volatile or one.array_len != null) return error.UnsupportedSignature else .{ .optional_single = .{
+                        .child = one.child,
+                        .passing = .forSingle(one.writable, false),
+                        .alignment = one.alignment,
+                        .nested = false,
+                    } },
                     else => return error.UnsupportedSignature,
                 },
             };
@@ -11758,6 +11763,10 @@ pub const Signature = struct {
                 sig.incomplete.set(index);
                 sig.aggregate_info[index] = .{ .incomplete = id };
             },
+            .union_storage => |u| {
+                sig.union_tables.set(index);
+                sig.aggregate_info[index] = .{ .union_storage = u };
+            },
         }
         if (child.sentinel) |bits| {
             assert(child.child == .integer);
@@ -11907,6 +11916,8 @@ pub const Signature = struct {
                     .{ .incomplete = sig.aggregate_info[index].incomplete.? }
                 else if (sig.enum_slices.isSet(index))
                     .{ .enumeration = sig.aggregate_info[index].enumeration }
+                else if (sig.union_tables.isSet(index))
+                    .{ .union_storage = sig.aggregate_info[index].union_storage }
                 else if (!sig.sentinel_slices.isSet(index) and sig.aggregate_info[index].record != null)
                     .{ .record = sig.aggregate_info[index].record.? }
                 else
@@ -12510,6 +12521,18 @@ fn sliceParameterRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, con
     return p.resultRecord(ref, resolver, context);
 }
 
+// The slice behind *[]T or *?[]T when T is a record or a union.
+fn sliceDescriptor(p: *const Program, ptr: pointer.Type, resolver: anytype, context: ?Context) !?Element.Slice {
+    if (ptr.passing != .slice and ptr.passing != .mutable_slice) return null;
+    const child: @FieldType(Element.Slice, "child") = if (try p.resultRecord(ptr.elem, resolver, context)) |record|
+        .{ .record = record }
+    else if (@TypeOf(resolver) != @TypeOf(null) and context == null) blk: {
+        const elem = try resolver.descriptorUnion(ptr.elem) orelse return null;
+        break :blk .{ .union_storage = elem.union_storage };
+    } else return null;
+    return .{ .child = child, .writable = ptr.passing == .mutable_slice, .optional = false };
+}
+
 fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?*const Record {
     const i = ref.toIndex() orelse return null;
     switch (p.tag(i)) {
@@ -12694,6 +12717,9 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
             return .{ .scalar = .{ .optional = try Payload.fromScalar(try arg.type_arg.scalar()) } };
         if (arg == .type_arg and arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice)
             return .{ .optional_slice = Result.fromSlice(arg.type_arg.pointer).slice };
+    };
+    if (wrapper == .plain) if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
+        if (try Factory.optionalRecordArgument(try c.factory.capture(p, slot), resolver)) |record| return .{ .optional_record = record };
     };
     if (@TypeOf(resolver) != @TypeOf(null) and generic.captureSlot(p.zir, i) != null) {
         const captured = try resolver.resolveResult(ref, wrapper);
@@ -12973,7 +12999,7 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
         const aligned = try pointer.aligned(&p.zir, ty);
         // AstGen emits a non-builtin alignment literal after the array type.
         if (steps[steps.len - 1].toRef() == aligned.alignment) steps = steps[0 .. steps.len - 1];
-        alignment = try pointer.byteAlignment(try p.integer(aligned.alignment));
+        alignment = try p.signatureAlignment(aligned.alignment, resolver);
         break :blk aligned.passing();
     } else (try pointer.decode(&p.zir, ref)).?.passing;
     if (alignment == null and ty.size == .one and (try p.arrayType(child)).elem_type.toIndex() == null) return null;
@@ -12995,6 +13021,27 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
     if (record == null and alignment == null and ty.size == .one) return null;
     if (record) |r| if (r.hasBorrow(.any) and (position != .parameter or !r.readOnlyBytes())) return error.UnsupportedSignature;
     return .{ .payload = try p.arrayPayload(array, record, resolver), .passing = passing, .alignment = alignment };
+}
+
+// *[N:s]T, whose sentinel is part of the pointee's type.
+fn terminatedArray(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, resolver: anytype) !?struct { pointer.Passing, Signature.NestedArray } {
+    if (body.len < 2 or ref != body[body.len - 1].toRef() or p.tag(body[body.len - 2]) != .array_type_sentinel) return null;
+    const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
+    if ((ptr.passing != .read_only and ptr.passing != .writable) or ptr.elem != body[body.len - 2].toRef()) return error.UnsupportedSignature;
+    const a = try p.arrayType(ptr.elem);
+    var prefix = body[0 .. body.len - 2];
+    const len = len: {
+        if (@TypeOf(resolver) != @TypeOf(null) and prefix.len != 0 and prefix[0].toRef() == a.len and p.tag(prefix[0]) == .decl_val) {
+            prefix = prefix[1..];
+            break :len try resolver.namedDimension(a.len);
+        }
+        break :len try p.integer(a.len);
+    };
+    return .{ ptr.passing, .{
+        .elem = .{ .scalar = .{ .integer = try intType(a.elem_type) } },
+        .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature,
+        .sentinel = try p.literalSentinel(prefix, a.elem_type, a.sentinel),
+    } };
 }
 
 // Signature literals may include AstGen's coercion to the element type.
@@ -13142,6 +13189,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic and body.len == 3 and p.tag(body[1]) == .ptr_type) {
         if (try p.resolveCallback(body[0], body, resolver, resolver.sema.symbols, null)) |callback| return .{ .callback = callback };
     }
+    if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
+        if (try p.optionalCallbackBody(body)) |ptr|
+            if (try p.resolveCallback(ptr, null, resolver, resolver.sema.symbols, null)) |callback| return .{ .optional_callback = callback };
+    }
     if (context) |c| if (!info.inferred_error_set) if (try c.factory.memberSlice(p, body, resolver)) |slice| {
         if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         return .{ .slice = slice };
@@ -13225,6 +13276,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (decl.linkage == .normal and !info.ret_ty_is_generic) if (try p.arrayPointerSignature(body[0 .. body.len - 1], try p.result(body), resolver, context, .result)) |ptr| {
             return .{ .single = try ptr.single() };
         };
+        if (decl.linkage == .normal and !info.ret_ty_is_generic) if (try p.terminatedArray(body[0 .. body.len - 1], try p.result(body), resolver)) |array| {
+            const passing, const shape = array;
+            var one = Result.Single.init(shape.elem, passing);
+            one.array_len = shape.len;
+            one.array_sentinel = shape.sentinel;
+            return .{ .single = one };
+        };
         const last = body[body.len - 2];
         const result_ref = try p.result(body);
         const optional_array = p.tag(last) == .optional_type and result_ref == last.toRef() and body.len >= 3 and
@@ -13282,8 +13340,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         {
             if (info.ret_ty_is_generic) return error.UnsupportedSignature;
             if (decl.linkage != .normal) {
-                const opt = try p.decodeOptionalPointer(last.toRef(), resolver, null, &.{}) orelse return error.UnsupportedSignature;
-                if (opt != .optional_single or !opt.optional_single.cResult()) return error.UnsupportedSignature;
+                if (info.inferred_error_set) return error.UnsupportedSignature;
+                const opt = try p.optionalCPointer(last.toRef(), resolver) orelse return error.UnsupportedSignature;
                 try error_flow.optionalChild(p.zir, body[0 .. body.len - 2], p.data(last).un_node.operand);
                 return opt;
             }
@@ -13329,10 +13387,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     if (decl.linkage != .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         const ref = if (body.len == 0) info.ret_ty_ref else try p.result(body);
         // Extern prototypes reference the optional directly, without a return body.
-        if (body.len == 0) if (try p.decodeOptionalPointer(ref, resolver, null, &.{})) |opt| {
-            if (opt != .optional_single or !opt.optional_single.cResult()) return error.UnsupportedSignature;
-            return opt;
-        };
+        if (body.len == 0) if (try p.optionalCPointer(ref, resolver)) |opt| return opt;
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             if (ptr.passing == .read_only or ptr.passing == .writable) {
                 if ((body.len == 0 or (body.len == 2 and ref == body[0].toRef())) and ptr.elem == .anyopaque_type)
@@ -13899,6 +13954,29 @@ pub fn callbackAlias(p: *const Program, ref: Inst.Ref) !?*const Signature {
     return p.scopedCallbackAlias(ref, null, null);
 }
 
+/// A nullable C pointer is one word, with zero for null.
+fn optionalCPointer(p: *const Program, ref: Inst.Ref, resolver: anytype) !?Result {
+    const ty = try p.decodeOptionalPointer(ref, resolver, null, &.{}) orelse return null;
+    if (ty != .optional_single or !ty.optional_single.cResult()) return error.UnsupportedSignature;
+    return ty;
+}
+
+/// translate-c names the function type itself, then points at the name.
+fn pointedCallback(p: *const Program, ref: Inst.Ref, resolver: anytype) !?struct { signature: *const Signature, optional: bool } {
+    if (@TypeOf(resolver) == @TypeOf(null)) return null;
+    const i = ref.toIndexAllowNone() orelse return null;
+    const optional = p.tag(i) == .optional_type;
+    const ptr = (pointer.decode(&p.zir, if (optional) p.data(i).un_node.operand else ref) catch null) orelse return null;
+    if (ptr.passing != .read_only or p.tag(ptr.elem.toIndex() orelse return null) != .decl_val) return null;
+    const decl = p.decls.get(try p.declName(ptr.elem)) orelse return null;
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 2 or p.tag(body[0]) != .block_inline or try p.result(body) != body[0].toRef()) return null;
+    const sig = try p.functionCallback(body[0], resolver, resolver.sema.symbols, null) orelse return null;
+    try p.checkDecl(decl);
+    return .{ .signature = sig, .optional = optional };
+}
+
 fn externOptionalCallback(p: *const Program, ref: Inst.Ref) !?*const Signature {
     if (p.tag(ref.toIndexAllowNone() orelse return null) != .decl_val) return null;
     const decl = p.decls.get(try p.declName(ref)) orelse return null;
@@ -14292,12 +14370,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                     const record = if (arg == .tuple_layout) arg.tuple_layout.record.? else try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature;
                     break :blk .{ .record = record };
                 });
-            } else if (arg == .type_arg and arg.type_arg == .optional_schema) {
-                if (@TypeOf(resolver) == @TypeOf(null) or decl.linkage != .normal or c_abi) return error.UnsupportedSignature;
-                const child = try Factory.optionalDeclaration(arg.type_arg.optional_schema);
+            } else if (try Factory.optionalRecordArgument(arg, resolver)) |record| {
+                if (decl.linkage != .normal or c_abi) return error.UnsupportedSignature;
                 sig.passing[index] = .value;
                 sig.optional_records.set(index);
-                sig.setElement(index, .{ .record = try resolver.declaredRecord(child) });
+                sig.setElement(index, .{ .record = record });
             } else if (arg == .type_arg and arg.type_arg == .record_array) {
                 if (@TypeOf(resolver) == @TypeOf(null) or c_abi) return error.UnsupportedSignature;
                 const row = (try Factory.capturedElement(arg)).record_row;
@@ -14375,29 +14452,14 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 continue;
             }
         };
-        if (param_body.len >= 3 and ref == param_body[param_body.len - 2].toRef() and p.tag(param_body[param_body.len - 3]) == .array_type_sentinel) {
-            const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
-            if ((ptr.passing != .read_only and ptr.passing != .writable) or ptr.elem != param_body[param_body.len - 3].toRef()) return error.UnsupportedSignature;
-            const a = try p.arrayType(ptr.elem);
-            var prefix = param_body[0 .. param_body.len - 3];
-            const len = len: {
-                if (@TypeOf(resolver) != @TypeOf(null) and prefix.len != 0 and prefix[0].toRef() == a.len and p.tag(prefix[0]) == .decl_val) {
-                    prefix = prefix[1..];
-                    break :len try resolver.namedDimension(a.len);
-                }
-                break :len try p.integer(a.len);
-            };
-            const shape: Signature.NestedArray = .{
-                .elem = .{ .scalar = .{ .integer = try intType(a.elem_type) } },
-                .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature,
-                .sentinel = try p.literalSentinel(prefix, a.elem_type, a.sentinel),
-            };
-            sig.passing[index] = if (ptr.passing == .writable) .mutable_array else .const_array;
+        if (param_body.len >= 3) if (try p.terminatedArray(param_body[0 .. param_body.len - 1], ref, resolver)) |array| {
+            const passing, const shape = array;
+            sig.passing[index] = if (passing == .writable) .mutable_array else .const_array;
             sig.nested_arrays.set(index);
             sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
             _ = try sig.place(&layout, index);
             continue;
-        }
+        };
         if (try generic.signatureArray(p.zir, param_body[0 .. param_body.len - 1], ref)) |array| {
             if (decl.linkage != .normal and array.mode == .value) return error.UnsupportedSignature;
             if (array.computed) |root| {
@@ -14436,6 +14498,10 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (external) if (try p.externOptionalCallback(ref)) |callback| {
                 sig.optional_pointers.set(index);
                 break :blk callback;
+            };
+            if (external) if (try p.pointedCallback(ref, resolver)) |found| {
+                sig.optional_pointers.setValue(index, found.optional);
+                break :blk found.signature;
             };
             if (external or param_body.len == 2) {
                 const scope: ?names.Container = if (context) |ctx| .{ .owner = ctx.factory.owner, .scope = ctx.factory.scope } else null;
@@ -14626,11 +14692,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if ((passing == .read_only or passing == .writable or passing == .slice or passing == .mutable_slice) and decl.linkage == .normal) if (try pointer.decode(&p.zir, ref)) |inner| {
                 if (passing == .read_only and (inner.passing == .read_only or inner.passing == .writable)) nested = .{ .address = try .decode(inner) };
                 if (!c_abi and (inner.passing == .slice or inner.passing == .mutable_slice)) {
-                    if (try p.resultRecord(inner.elem, resolver, context)) |record| nested = .{ .slice = .{
-                        .child = .{ .record = record },
-                        .writable = inner.passing.isMutableSlice(),
-                        .optional = false,
-                    } };
+                    if (try p.sliceDescriptor(inner, resolver, context)) |slice| nested = .{ .slice = slice };
                 }
                 if (!passing.isSlice() and inner.passing.isSlice() and nested == null) nested = try Element.sliceType(inner);
             };
@@ -14784,9 +14846,9 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             };
             if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
                 if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
-                    var elem = try Element.sliceType(ptr);
-                    elem.slice.optional = true;
-                    break :blk elem;
+                    var slice = (if (c_abi) null else try p.sliceDescriptor(ptr, resolver, context)) orelse (try Element.sliceType(ptr)).slice;
+                    slice.optional = true;
+                    break :blk .{ .slice = slice };
                 }
                 if (!c_abi) if (try p.resultRecord(try p.typeOperand(p.data(i).un_node.operand), resolver, context)) |record| {
                     sig.optional_records.set(index);
@@ -15183,6 +15245,13 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             .struct_decl => if (p.zir.getStructDecl(i).decls.len != 0) return error.UnsupportedExpression,
             .enum_decl => if (p.zir.getEnumDecl(i).decls.len != 0) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
+        },
+        // The prototype in [N]*const fn (...) R has no effect of its own.
+        .block_inline => {
+            const array = result_ref.toIndex() orelse return error.UnsupportedExpression;
+            const ptr = body[next];
+            if (p.tag(array) != .array_type or (try p.arrayType(result_ref)).elem_type != ptr.toRef() or p.tag(ptr) != .ptr_type or
+                p.zir.extraData(Inst.PtrType, p.data(ptr).ptr_type.payload_index).data.elem_type != i.toRef()) return error.UnsupportedExpression;
         },
         .reify_int, .type_info => {},
         .from_backing_int_arg_ty, .from_backing_int, .backing_int => {},
@@ -16118,6 +16187,16 @@ pub const LoopUpdates = struct {
     poll: ?iteration.ErrorLoop,
 };
 
+/// Index of the result slot in a loop body ending in a return through it.
+pub fn resultReturn(p: *const Program, body: []const Inst.Index) !?usize {
+    if (body.len == 0) return null;
+    const last = body[body.len - 1];
+    const terminal = if (p.tag(last) == .condbr) (cleanups.conditionalReturn(p.zir, last) catch return null).inst else last;
+    if (p.tag(terminal) != .ret_load) return null;
+    const slot = p.data(terminal).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+    return std.mem.findScalar(Inst.Index, body, slot) orelse error.UnsupportedBody;
+}
+
 pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, baseline: Ast.Node.Index, produces_value: bool) !LoopUpdates {
     const loop = p.tree.fullWhile(stmt) orelse return error.UnsupportedBody;
     if (loop.inline_token != null and (loop.payload_token != null or loop.error_token != null)) return error.UnsupportedBody;
@@ -16163,8 +16242,7 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const terminal = if (p.tag(last) == .condbr) (try cleanups.conditionalReturn(p.zir, last)).inst else last;
     const return_start: ?usize = switch (p.tag(terminal)) {
         .ret_node, .ret_err_value, .@"unreachable" => parts[0].len - 1,
-        .ret_load => std.mem.findScalar(Inst.Index, parts[0], p.data(last).un_node.operand.toIndex() orelse return error.UnsupportedBody) orelse return error.UnsupportedBody,
-        else => null,
+        else => try p.resultReturn(parts[0]),
     };
     const terminates = return_start != null or p.tag(last) == .compile_error;
     if (p.tag(terminal) == .ret_err_value) {

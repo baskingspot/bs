@@ -158,6 +158,36 @@ test "a slice field switch returns null before the join and runs cleanup once" {
     , "start", 42);
 }
 
+test "switch joins optional union fields without reading a null payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn read(row: api.Row) u8 {
+        \\    const payload: ?api.Value = switch (row.kind) {
+        \\        .a => |a| a.payload,
+        \\        .b => |b| b.payload,
+        \\        else => return 1,
+        \\    };
+        \\    const p = payload orelse return 2;
+        \\    return p.n;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .kind = .{ .a = .{ .payload = .{ .n = 39 } } } }) +
+        \\        read(.{ .kind = .{ .b = .{ .payload = null } } }) + read(.{ .kind = .other });
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Value = union(enum) { n: u8, other: void };
+        \\const A = struct { payload: ?Value };
+        \\const B = struct { payload: ?Value };
+        \\pub const Kind = union(enum) { a: A, b: B, other: void };
+        \\pub const Row = struct { kind: Kind };
+        },
+    }, "start", 42);
+}
+
 test "a dereferenced union switch joins fallible pointer captures and excludes a trap" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -12677,6 +12707,27 @@ test "redispatch checks whether a bool was initialized on the selected path" {
     try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
 }
 
+test "a union switch can break its enclosing value label without a capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = union(enum) { none, int: u8, arr: []const V };
+        \\fn pick(a: []const V) u8 {
+        \\    const r: V = blk: {
+        \\        break :blk switch (a[0]) {
+        \\            .int => a[0],
+        \\            else => break :blk .none,
+        \\        };
+        \\    };
+        \\    return switch (r) { .int => |n| n, else => 9 };
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(&.{.none}) != 9) return 1;
+        \\    return pick(&.{.{ .int = 42 }});
+        \\}
+    , "start", 42);
+}
+
 test "a conditional label break in a union switch skips only the matching tail" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -13258,6 +13309,81 @@ test "an inline switch prong distinguishes return, labeled break and fallthrough
         \\export fn start() u8 {
         \\    if (read(0) != 7 or read(1) != 11 or read(3) != 7 or read(8) != 3 or read(9) != 2) return 1;
         \\    return read(2);
+        \\}
+    , "start", 42);
+}
+
+test "guarded breaks in a switch prong leave the final return to the other path" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var g: u32 = 0;
+        \\const C = struct { main: u32, en: ?u32, n: u32 };
+        \\noinline fn full(k: u32) ?C { return if (k < 10) .{ .main = k, .en = if (k == 2) 7 else null, .n = k } else null; }
+        \\noinline fn sig(k: u32) error{O}!u32 {
+        \\    const end = switch (k) {
+        \\        0, 1, 2, 3 => end_token: {
+        \\            const c = full(k).?;
+        \\            var token = c.main;
+        \\            var offset: u32 = 0;
+        \\            if (c.en) |e| { token = e; offset += 1; }
+        \\            if (c.n == 0) break :end_token token + offset;
+        \\            if (c.n == 1) { break :end_token 50; }
+        \\            return 60;
+        \\        },
+        \\        else => k + 1,
+        \\    };
+        \\    return end;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((sig(0) catch 0) != 0) return 1;
+        \\    if ((sig(1) catch 0) != 50) return 2;
+        \\    if ((sig(2) catch 0) != 60) return 3;
+        \\    if ((sig(7) catch 0) != 8) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "guarded integer and slice breaks precede a final return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn g(k: u32) u32 { return k * 2; }
+        \\var c: u32 = 0;
+        \\noinline fn f(k: u32) u32 { const e = blk: { if (g(k) == 2) break :blk 50; if (k == 2) { break :blk g(k) + 7; } if (k == 4) break :blk k; c += 1; return 60; }; return e + 1; }
+        \\noinline fn h(k: u32, s: []const u8) usize { const e = blk: { if (k == 1) break :blk s[1..]; if (k == 2) break :blk s; return 60; }; return e.len; }
+        \\export fn start() u8 { return if (f(1) == 51 and f(2) == 12 and f(3) == 60 and f(4) == 5 and c == 1 and h(1, "abc") == 2 and h(2, "abc") == 3 and h(3, "abc") == 60) 42 else 1; }
+    , "start", 42);
+}
+
+test "an inline switch converts between tagged and untagged unions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u32, y: u8 };
+        \\const T = union(Tag) { point: Point, tok: u32, none };
+        \\const Tag = enum { point, tok, none };
+        \\const Bare = union { point: Point, tok: u32, none: void };
+        \\const Row = struct { tag: Tag, data: Bare };
+        \\fn split(v: T) Row {
+        \\    const tag: Tag = v;
+        \\    return .{ .tag = tag, .data = switch (tag) {
+        \\        inline else => |t| @unionInit(Bare, @tagName(t), @field(v, @tagName(t))),
+        \\    } };
+        \\}
+        \\fn join(row: Row) T {
+        \\    return switch (row.tag) {
+        \\        inline else => |t| @unionInit(T, @tagName(t), @field(row.data, @tagName(t))),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = split(.{ .point = .{ .x = 20, .y = 7 } });
+        \\    const b = split(.{ .tok = 15 });
+        \\    const c = split(.none);
+        \\    if (join(c) != .none) return 1;
+        \\    const p = join(a);
+        \\    return @intCast(p.point.x + p.point.y + join(b).tok);
         \\}
     , "start", 42);
 }

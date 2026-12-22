@@ -2808,6 +2808,22 @@ test "sibling calls follow the selected nested namespace across edits" {
     try tests.checkSource(&s, source ++ "false;", "start", 3);
 }
 
+test "a file alias calls a private function of an anonymous struct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller: Session.Source = .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"api.zig\").step(20); }" };
+    const api =
+        \\const base = 20;
+        \\pub const step = struct {
+        \\    const extra = 2;
+        \\    fn add(x: u8) u8 { return x + extra; }
+        \\    fn f(x: u8) u8 { return add(x) + base; }
+        \\}.f;
+    ;
+    try tests.checkFiles(&s, &.{ caller, .{ .path = "api.zig", .bytes = api } }, "start", 42);
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&.{ caller, .{ .path = "api.zig", .bytes = api[0..17] ++ api[21..] } }, "start"));
+}
+
 test "conditional function aliases reach only the selected anonymous namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

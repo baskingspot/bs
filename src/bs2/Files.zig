@@ -712,6 +712,11 @@ pub const Decl = struct {
         switch (ty) {
             .tuple_record => |r| try writer.print("R{d}:{s}:{d}", .{ r.file.len, r.file, @backingInt(r.inst) }),
             .tuple_enum => |e| try writer.print("E{d}:{s}:{d}", .{ e.key.file.path.len, e.key.file.path, @backingInt(e.key.index) }),
+            .tuple_error_set => |set| {
+                const members = set.members orelse return error.UnsupportedSignature;
+                try writer.print("Err{d}:", .{members.len});
+                for (members) |member| try writer.print("{d}:{s}", .{ member.len, member });
+            },
             .tuple_callback => |cb| {
                 const symbol = cb.symbol orelse return error.UnsupportedSignature;
                 try writer.print("Fn{d}:{s}", .{ symbol.len, symbol });
@@ -790,6 +795,7 @@ pub const Decl = struct {
                     if (r.factory != null) return error.UnsupportedSignature;
                     try writer.print("SR{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });
                 },
+                .union_storage => return error.UnsupportedSignature,
                 .integer => unreachable,
             },
             .array => |a| try writeArray(writer, .{ .ty = a.ty, .mode = .value, .sentinel = a.sentinel, .alignment = null, .allow_zero = false }),
@@ -1922,7 +1928,7 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
             const ref = selected.ref;
             // A selected `struct { ... }.f` has no file-level name to follow.
             // The alias initializer can see private members in its own file.
-            if (kind == .call and rest == fields.len and body.ptr != decl.value_body.?.ptr) {
+            if (kind == .call and rest == fields.len) {
                 if (namespace.projection(&p.zir, ref)) |field| {
                     if (body.len != 4 or body[0] != field.owner or body[1].toRef() != field.ptr or body[2].toRef() != ref) return error.UnsupportedExpression;
                     const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(field.owner), field.name) orelse return error.UnknownFunction;

@@ -23145,7 +23145,7 @@ test "a many byte pointer recovers records with nested inline union state" {
     ;
     try tests.checkSource(&s, head ++ "[3]u8" ++ body, "start", 42);
     try tests.checkSource(&s, head ++ "struct { value: *const Style }, name: []const u8" ++ body, "start", 42);
-    try testing.expectError(error.TypeMismatch, s.compile(head ++ "*u8" ++ body, "start"));
+    try tests.checkSource(&s, head ++ "*u8" ++ body, "start", 42);
 }
 
 test "external byte ranges recover slice records with nested scalar coordinates" {

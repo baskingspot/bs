@@ -30469,3 +30469,99 @@ test "a separate helper calls methods on locals whose fields capture a parameter
         \\}
     , "start", 42);
 }
+
+test "an optional slice parameter uses an earlier type argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { a: u32, b: u32 };
+        \\fn eql(comptime T: type, a: []const T, b: []const T) bool {
+        \\    return a.len == b.len and a[0] == b[0] and a[1] == b[1];
+        \\}
+        \\noinline fn same(comptime T: type, a: ?[]const T, b: ?[]const T) bool {
+        \\    return (a == null and b == null) or (a != null and b != null and eql(T, a.?, b.?));
+        \\}
+        \\noinline fn len(comptime T: type, n: u8, a: ?[]const T, m: u8) usize {
+        \\    return if (a) |s| s.len + n else 40 - m;
+        \\}
+        \\noinline fn set(comptime T: type, a: ?[]T, v: T) void {
+        \\    if (a) |s| s[s.len - 1] = v;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [2]u8{ 'a', 'b' };
+        \\    const x: ?[]const u8 = &buf;
+        \\    var y: ?[]const u8 = "ab";
+        \\    if (!same(u8, x, y)) return 1;
+        \\    y = null;
+        \\    if (same(u8, x, y) or !same(u8, null, y)) return 2;
+        \\    set(u8, &buf, 'c');
+        \\    set(u8, null, 'd');
+        \\    if (buf[1] != 'c') return 3;
+        \\    const ps = [_]P{ .{ .a = 1, .b = 2 }, .{ .a = 3, .b = 4 } };
+        \\    if (len(P, 1, &ps, 9) != 3 or len(P, 1, null, 9) != 31) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a generic predicate reads a method that a factory gives a union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn hasFn(comptime T: type, comptime name: []const u8) bool {
+        \\    if (!@hasDecl(T, name)) return false;
+        \\    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+        \\}
+        \\fn Methods(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn show(a: T) u8 {
+        \\            return switch (a) {
+        \\                .foo => 40,
+        \\                .text => |s| @intCast(s.len),
+        \\            };
+        \\        }
+        \\    };
+        \\}
+        \\const U = union(enum) {
+        \\    foo,
+        \\    text: []const u8,
+        \\    pub const show = Methods(@This()).show;
+        \\    pub const limit: u8 = 4;
+        \\};
+        \\fn write(value: anytype) u8 {
+        \\    const T = @TypeOf(value);
+        \\    if (hasFn(T, "limit") or hasFn(T, "nope")) return 1;
+        \\    return if (hasFn(T, "show")) value.show() else 2;
+        \\}
+        \\export fn start() u8 {
+        \\    return write(U{ .foo = {} }) + write(U{ .text = "ab" });
+        \\}
+    , "start", 42);
+}
+
+test "an erased tuple keeps string literals and error values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ First, Second };
+        \\noinline fn fail(k: u8) E {
+        \\    return if (k == 1) error.First else error.Second;
+        \\}
+        \\noinline fn erased(f: *const fn (*const anyopaque) u8, p: *const anyopaque) u8 {
+        \\    return f(p);
+        \\}
+        \\fn log(args: anytype) u8 {
+        \\    return erased(struct {
+        \\        fn format(p: *const anyopaque) u8 {
+        \\            const a = @as(*const @TypeOf(args), @ptrCast(@alignCast(p))).*;
+        \\            return @as(u8, @intCast(a[0].len)) + a[0][1] + a[1] + (if (a[2] == error.Second) @as(u8, 10) else 3);
+        \\        }
+        \\    }.format, &args);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 7;
+        \\    _ = &n;
+        \\    return log(.{ "a\x02", n, fail(1) }) + log(.{ "a\x08c", n, fail(2) });
+        \\}
+    , "start", 42);
+}

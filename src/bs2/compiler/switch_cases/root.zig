@@ -1452,7 +1452,12 @@ const Reader = struct {
             if (inst.tag != .block or try reader.result(body, .@"break") != i.toRef()) break;
             const block = r.zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
             const nested = r.zir.bodySlice(block.end, block.data.body_len);
-            if (nested.len == 0 or r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .@"break") break;
+            if (nested.len == 0) break;
+            const nested_end = r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])];
+            // Every value leaves this scope through an earlier labeled break.
+            if ((r.mode == .expression or r.mode == .inferred) and (nested_end == .ret_node or nested_end == .ret_load))
+                return .init(body, i.toRef(), index);
+            if (nested_end != .@"break") break;
             for (body[0 .. body.len - 2]) |prefix| if (r.zir.instructions.items(.tag)[@backingInt(prefix)] != .dbg_stmt) return error.UnsupportedExpression;
             const outer = reader.target == r.target;
             reader.target = i;

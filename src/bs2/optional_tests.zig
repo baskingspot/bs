@@ -322,6 +322,420 @@ test "an optional tuple result resolves a qualified index and a named record" {
     , "start", 42);
 }
 
+test "a slice field stores optional records through its owner" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Task = struct { cb: u32, set: u32 = 0, result: ?u32 = null };
+        \\const Holder = struct { items: []?Task };
+        \\const Outer = struct {
+        \\    slots: Holder,
+        \\    fn put(self: *Outer, i: usize, t: Task) void { self.slots.items[i] = t; }
+        \\    fn clear(self: *Outer, i: usize) void { self.slots.items[i] = null; }
+        \\    fn copy(self: *Outer, a: usize, b: usize) void { self.slots.items[a] = self.slots.items[b]; }
+        \\};
+        \\export fn start() u8 {
+        \\    var mem: [3]?Task = .{ null, null, null };
+        \\    var o: Outer = .{ .slots = .{ .items = &mem } };
+        \\    o.put(1, .{ .cb = 20, .result = 5 });
+        \\    o.put(2, .{ .cb = 9 });
+        \\    o.copy(0, 1);
+        \\    o.clear(1);
+        \\    o.slots.items[2] = .{ .cb = 8, .set = 9 };
+        \\    if (mem[1] != null) return 1;
+        \\    const a = mem[0] orelse return 2;
+        \\    const b = mem[2] orelse return 3;
+        \\    if (b.result != null) return 4;
+        \\    return @intCast(a.cb + (a.result orelse 0) + b.cb + b.set);
+        \\}
+    , "start", 42);
+}
+
+test "slice parameters store optional records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Task = struct { cb: u32, set: u32 = 0, result: ?u32 = null };
+        \\fn put(s: []?Task, i: usize, t: Task) void { s[i] = t; }
+        \\fn clear(s: []?Task, i: usize) void { s[i] = null; }
+        \\fn sum(s: []const ?Task) u32 { var n: u32 = 0; for (s) |t| { if (t) |x| n += x.cb + x.set + (x.result orelse 0) else n += 1; } return n; }
+        \\export fn start() u8 {
+        \\    var a: [3]?Task = .{ null, null, null };
+        \\    if (sum(&a) != 3) return 1;
+        \\    put(&a, 1, .{ .cb = 20, .result = 5 });
+        \\    put(&a, 2, .{ .cb = 9, .set = 7 });
+        \\    if (sum(&a) != 42) return 2;
+        \\    clear(&a, 2);
+        \\    if (sum(&a) != 27) return 3;
+        \\    put(&a, 0, .{ .cb = 16 });
+        \\    return @intCast(sum(&a));
+        \\}
+    , "start", 42);
+}
+
+test "a list of optional records returns element addresses" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Task = struct { cb: u32, set: u32 = 0, result: ?u32 = null };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        const Self = @This();
+        \\        fn one(self: *Self) *T { self.items.len += 1; return &self.items[self.items.len - 1]; }
+        \\        fn append(self: *Self, item: T) void { const p = self.one(); p.* = item; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var mem: [3]?Task = .{ null, null, null };
+        \\    const m: []?Task = &mem;
+        \\    var l: List(?Task) = .{ .items = m[0..0] };
+        \\    l.append(null);
+        \\    l.append(.{ .cb = 20, .result = 5 });
+        \\    const t: Task = .{ .cb = 17 };
+        \\    l.append(t);
+        \\    if (l.items.len != 3 or l.items[0] != null) return 1;
+        \\    return @intCast(l.items[1].?.cb + l.items[1].?.result.? + l.items[2].?.cb);
+        \\}
+    , "start", 42);
+}
+
+test "a store through an unwrapped pointer evaluates it once, first" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Store = struct { gen: u64, n: u8 };
+        \\const H = struct { store: ?*Store };
+        \\var count: u8 = 0;
+        \\var picks: u8 = 0;
+        \\fn next() u8 { count += 1; return 30 + count; }
+        \\fn pick(h: *H) ?*Store { picks += 1; return h.store; }
+        \\fn set(h: *H) void { (h.store orelse return).n = next(); }
+        \\fn set2(h: *H) void { (pick(h) orelse return).n += next(); }
+        \\export fn start() u8 {
+        \\    var h: H = .{ .store = null };
+        \\    set(&h);
+        \\    if (count != 0) return 1;
+        \\    var a: Store = .{ .gen = 1, .n = 0 };
+        \\    h.store = &a;
+        \\    set(&h);
+        \\    if (a.n != 31 or count != 1) return 2;
+        \\    a.n = 8;
+        \\    set2(&h);
+        \\    if (picks != 1 or count != 2) return 3;
+        \\    return a.n + 2;
+        \\}
+    , "start", 42);
+}
+
+test "a member of an unwrapped pointer field follows the pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { gen: u64, n: u8, fn read(s: *const S) u8 { return s.n; } };
+        \\const H = struct { s: ?*S, list: ?[]u8 };
+        \\fn read(h: *H) u8 { return (h.s orelse return 1).read(); }
+        \\fn at(h: *H) *u8 { return &(h.s orelse unreachable).n; }
+        \\fn item(h: *H) u8 { return (h.list orelse return 3)[1]; }
+        \\export fn start() u8 {
+        \\    var l: [2]u8 = .{ 1, 2 };
+        \\    var a: S = .{ .gen = 1, .n = 5 };
+        \\    var h: H = .{ .s = null, .list = null };
+        \\    if (read(&h) != 1 or item(&h) != 3) return 9;
+        \\    h = .{ .s = &a, .list = &l };
+        \\    at(&h).* += 35;
+        \\    return read(&h) + item(&h);
+        \\}
+    , "start", 42);
+}
+
+test "nested member access unwraps each pointer once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Store = struct { gen: u64, next: ?*Store, n: u8 };
+        \\const Handle = struct { store: ?*Store };
+        \\fn get(h: *Handle) u8 { return (h.store orelse return 1).n; }
+        \\fn deep(h: *Handle) ?u8 { return ((h.store orelse return null).next orelse return 9).n; }
+        \\fn set(h: *Handle, v: u8) void { (h.store orelse return).n += v - 5; }
+        \\export fn start() u8 {
+        \\    var h: Handle = .{ .store = null };
+        \\    if (get(&h) != 1 or deep(&h) != null) return 2;
+        \\    var b: Store = .{ .gen = 1, .next = null, .n = 20 };
+        \\    var a: Store = .{ .gen = 1, .next = &b, .n = 5 };
+        \\    h.store = &a;
+        \\    set(&h, 22);
+        \\    return get(&h) + (deep(&h) orelse 0);
+        \\}
+    , "start", 42);
+}
+
+test "the address of an unwrapped pointer is not the pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedCondition, s.beginFiles(&.{.{ .path = "root.zig", .bytes =
+        \\const Store = struct { gen: u64, n: u8 };
+        \\fn get(s: ?*Store) u8 { const q: *Store = &(s orelse return 1); return q.n; }
+        \\export fn start() u8 { var a: Store = .{ .gen = 1, .n = 42 }; return get(&a); }
+    }}, "start"));
+}
+
+test "a callee replaces an optional slice of records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u32, m: u64 };
+        \\fn set(p: *?[]R, v: []R) void { p.* = v; }
+        \\export fn start() u8 { var a: [2]R = .{ .{ .n = 20, .m = 1 }, .{ .n = 22, .m = 2 } }; var o: ?[]R = null; set(&o, &a); const s = o orelse return 1; return @intCast(s[0].n + s[1].n); }
+    , "start", 42);
+}
+
+test "a callee replaces an optional slice of extern unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = extern union { n: u32, m: u64 };
+        \\fn set(p: *?[]Value, v: []Value) void { p.* = v; }
+        \\fn sum(p: *const ?[]Value) u32 { var t: u32 = 0; if (p.*) |s| for (s) |v| { t += v.n; }; return t; }
+        \\export fn start() u8 {
+        \\    var a: [2]Value = .{ .{ .n = 20 }, .{ .n = 22 } };
+        \\    var o: ?[]Value = null;
+        \\    if (sum(&o) != 0) return 1;
+        \\    set(&o, &a);
+        \\    return @intCast(sum(&o));
+        \\}
+    , "start", 42);
+}
+
+test "a callee replaces an optional slice of tagged unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { n: u32, m: u64 };
+        \\fn set(p: *?[]Value, v: []Value) void { p.* = v; }
+        \\export fn start() u8 {
+        \\    var a: [2]Value = .{ .{ .n = 20 }, .{ .m = 22 } };
+        \\    var o: ?[]Value = null;
+        \\    set(&o, &a);
+        \\    const s = o orelse return 1;
+        \\    return @intCast(s[0].n + s[1].m);
+        \\}
+    , "start", 42);
+}
+
+test "an extern struct lays out an array of function pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = extern struct {
+        \\    n: u32,
+        \\    fns: [2]*const fn (r: *R, x: u64) callconv(.c) u64,
+        \\    tail: u32,
+        \\};
+        \\const O = struct { r: R, count: u32, name: []const u8 };
+        \\fn get(p: *anyopaque) ?*O { return @ptrCast(@alignCast(p)); }
+        \\export fn start() u8 {
+        \\    if (@offsetOf(R, "tail") != 24 or @sizeOf(R) != 32) return 2;
+        \\    var o: O = undefined;
+        \\    o.count = 40;
+        \\    o.r.tail = 2;
+        \\    const p = get(&o) orelse return 1;
+        \\    return @intCast(p.count + p.r.tail);
+        \\}
+    , "start", 42);
+}
+
+test "an extern struct lays out pointers to generic types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(T: type) type { return extern struct { v: T }; }
+        \\const R = extern struct { n: u32, one: *const Box(u32), two: ?*Box(u8) = null, tail: u32 };
+        \\const O = struct { r: R, count: u32, name: []const u8 };
+        \\fn get(p: *anyopaque) ?*O { return @ptrCast(@alignCast(p)); }
+        \\export fn start() u8 {
+        \\    if (@offsetOf(R, "tail") != 24 or @sizeOf(R) != 32) return 3;
+        \\    var o: O = undefined;
+        \\    o.count = 42;
+        \\    return @intCast(get(&o).?.count);
+        \\}
+    , "start", 42);
+}
+
+test "a file constant takes an offset past a function pointer array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = extern struct { a: u64, fns: [2]*const fn (r: *R, x: u64) callconv(.c) u64, n: u32 };
+        \\const n_off: u12 = @offsetOf(R, "n");
+        \\export fn start() u8 { return n_off + 18; }
+    , "start", 42);
+}
+
+test "an aligned opaque pointer returns as an optional record pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const J = struct { x: u32, next: ?*J, list: []const u8 };
+        \\const H = struct { jit: ?*anyopaque };
+        \\const S = struct { handle: *H,
+        \\    fn get(self: *S) ?*J { const jp = self.handle.jit orelse return null; return @ptrCast(@alignCast(jp)); }
+        \\};
+        \\export fn start() u8 {
+        \\    var j: J = .{ .x = 42, .next = null, .list = "" };
+        \\    var h: H = .{ .jit = null };
+        \\    var s: S = .{ .handle = &h };
+        \\    if (s.get() != null) return 1;
+        \\    h.jit = &j;
+        \\    const p = s.get() orelse return 2;
+        \\    if (p != &j) return 3;
+        \\    return @intCast(p.x);
+        \\}
+    , "start", 42);
+}
+
+test "opaque pointers cast to optional pointers of both qualifiers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const J = struct { x: u32, next: ?*J, list: []const u8 };
+        \\fn get(p: *anyopaque) ?*J { return @ptrCast(@alignCast(p)); }
+        \\fn getc(p: *const anyopaque) ?*const J { return @ptrCast(@alignCast(p)); }
+        \\export fn start() u8 {
+        \\    var j: J = .{ .x = 20, .next = null, .list = "ab" };
+        \\    const p = get(&j) orelse return 1;
+        \\    p.x += 20;
+        \\    const q = getc(&j) orelse return 2;
+        \\    return @intCast(q.x + q.list.len);
+        \\}
+    , "start", 42);
+}
+
+test "a capturing switch initializes a record holding a pointer to its union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = union(enum) { n: u8, variant: Variant, option: ?*const V, result: Res, other: void,
+        \\    const Variant = struct { case: u32, payload: ?*const V };
+        \\    const Res = struct { is_ok: bool, payload: ?*const V };
+        \\};
+        \\fn get(v: V) error{Bad}!u32 {
+        \\    const cv: V.Variant = switch (v) {
+        \\        .variant => |vv| vv,
+        \\        .option => |opt| .{ .case = if (opt == null) 0 else 1, .payload = opt },
+        \\        .result => |r| .{ .case = if (r.is_ok) 0 else 1, .payload = r.payload },
+        \\        else => return error.Bad,
+        \\    };
+        \\    const p = cv.payload orelse return cv.case;
+        \\    return cv.case * 10 + p.n;
+        \\}
+        \\fn check(v: V, want: u32) bool { return (get(v) catch 99) == want; }
+        \\export fn start() u8 {
+        \\    var n: V = .{ .n = 12 };
+        \\    if (!check(n, 99)) return 4;
+        \\    var v: V = .{ .option = &n };
+        \\    _ = &v;
+        \\    _ = &n;
+        \\    if (!check(v, 22)) return 1;
+        \\    v = .{ .option = null };
+        \\    if (!check(v, 0)) return 2;
+        \\    v = .{ .result = .{ .is_ok = false, .payload = null } };
+        \\    if (!check(v, 1)) return 3;
+        \\    v = .{ .variant = .{ .case = 3, .payload = &n } };
+        \\    return @intCast(get(v) catch 5);
+        \\}
+    , "start", 42);
+}
+
+test "a known switch into a record returns from its else prong" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = union(enum) { n: u8, variant: Variant, option: ?*const V, result: Res, other: void,
+        \\    const Variant = struct { case: u32, payload: ?*const V };
+        \\    const Res = struct { is_ok: bool, payload: ?*const V };
+        \\};
+        \\fn get(v: V) error{Bad}!u32 {
+        \\    const cv: V.Variant = switch (v) {
+        \\        .variant => |vv| vv,
+        \\        .option => |opt| .{ .case = if (opt == null) 0 else 1, .payload = opt },
+        \\        .result => |r| .{ .case = if (r.is_ok) 0 else 1, .payload = r.payload },
+        \\        else => return error.Bad,
+        \\    };
+        \\    const p = cv.payload orelse return cv.case;
+        \\    return cv.case * 10 + p.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const n: V = .{ .n = 12 };
+        \\    if ((get(.{ .option = null }) catch 99) != 0) return 1;
+        \\    if ((get(.{ .option = &n }) catch 99) != 22) return 2;
+        \\    if ((get(.{ .result = .{ .is_ok = true, .payload = &n } }) catch 99) != 12) return 3;
+        \\    if ((get(.{ .result = .{ .is_ok = false, .payload = null } }) catch 99) != 1) return 4;
+        \\    if (get(.other)) |_| return 5 else |_| {}
+        \\    return @intCast(get(.{ .variant = .{ .case = 3, .payload = &n } }) catch 6);
+        \\}
+    , "start", 42);
+}
+
+test "a captured optional pointer loads the enclosing union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = union(enum) { n: u8, option: ?*V, other: void };
+        \\fn conv(v: V) u32 {
+        \\    return switch (v) { .n => |n| n, .other => 3, .option => |opt| if (opt) |p| 10 + conv(p.*) else 1 };
+        \\}
+        \\export fn start() u8 { var n: V = .{ .n = 32 }; if (conv(.{ .option = null }) != 1) return 1; return @intCast(conv(.{ .option = &n })); }
+    , "start", 42);
+}
+
+test "a fallible union conversion joins null in an optional field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { a: u32, b: u32 };
+        \\const U = union(enum) { n: u8, pair: P, other: void };
+        \\const Row = struct { a: u8, payload: ?U, z: u8 };
+        \\fn convert(n: u8) error{Bad}!U { if (n == 0) return error.Bad; if (n == 1) return .{ .pair = .{ .a = 3, .b = 4 } }; return .{ .n = n }; }
+        \\inline fn build(c: ?u8) error{Bad}!Row { return .{ .a = 1, .payload = if (c) |p| try convert(p) else null, .z = 9 }; }
+        \\fn check(c: ?u8) u8 {
+        \\    const row = build(c) catch return 100;
+        \\    if (row.a != 1 or row.z != 9) return 200;
+        \\    const u = row.payload orelse return 50;
+        \\    return switch (u) { .n => |v| v, .pair => |p| @intCast(p.a + p.b), .other => 0 };
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(null) != 50) return 1;
+        \\    if (check(0) != 100) return 2;
+        \\    if (check(1) != 7) return 3;
+        \\    return check(42);
+        \\}
+    , "start", 42);
+}
+
+test "slice elements store an optional union borrowing caller memory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = union(enum) { n: u8, variant: []const Case, other: void };
+        \\const Case = struct { name: []const u8, payload: ?T };
+        \\fn conv(n: u8) error{Bad}!T { if (n == 0) return error.Bad; return .{ .n = n }; }
+        \\fn build(cases: []Case, n: u8) error{Bad}!T {
+        \\    cases[0] = .{ .name = "none", .payload = null };
+        \\    cases[1] = .{ .name = "some", .payload = try conv(n) };
+        \\    return .{ .variant = cases };
+        \\}
+        \\export fn start() u8 {
+        \\    var cases: [2]Case = undefined;
+        \\    const t = build(&cases, 34) catch return 1;
+        \\    if (cases[0].payload != null) return 3;
+        \\    const got = cases[1].payload orelse return 4;
+        \\    if (build(&cases, 0)) |_| return 2 else |_| {}
+        \\    return switch (t) { .variant => |v| got.n + @as(u8, @intCast(v[0].name.len + v[1].name.len)), else => 5 };
+        \\}
+    , "start", 42);
+}
+
 test "store an unwrapped record with a caller-owned slice through a pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

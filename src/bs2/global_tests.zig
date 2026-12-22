@@ -2440,7 +2440,7 @@ test "a typed local static resolves its inferred constructor on the factory resu
     files[0].bytes = head ++ ".make(256)" ++ tail;
     try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
     files[0].bytes = head ++ "lib.Cell(u16).make(1)" ++ tail;
-    try testing.expectError(error.UnsupportedDeclaration, s.compileFiles(&files, "start"));
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
     files[0].bytes = head ++ ".make(0)" ++ tail;
     try tests.checkFiles(&s, &files, "start", 2);
 }
