@@ -1490,7 +1490,7 @@ const Reader = struct {
             if (nested.len == 0) break;
             const nested_end = r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])];
             // Every value leaves this scope through an earlier labeled break.
-            if ((r.mode == .expression or r.mode == .inferred) and (nested_end == .ret_node or nested_end == .ret_load))
+            if ((r.mode == .expression or r.mode == .inferred or r.mode == .return_expression) and (nested_end == .ret_node or nested_end == .ret_load))
                 return .init(body, i.toRef(), index);
             if (nested_end != .@"break") break;
             for (body[0 .. body.len - 2]) |prefix| if (r.zir.instructions.items(.tag)[@backingInt(prefix)] != .dbg_stmt) return error.UnsupportedExpression;

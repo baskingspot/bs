@@ -520,6 +520,64 @@ test "generated labeled switch prongs retain writes and break values" {
     try regression(.prong, 31);
 }
 
+test "generated comptime config reads and addresses skip the parent's storage" {
+    try regression(.config, 0);
+    try regression(.config, 2);
+    try regression(.config, 32);
+    try regression(.config, 34);
+    try regression(.config, 63);
+}
+
+test "generated union selection returns only on the arm without a value" {
+    try regression(.selection, 3);
+    try regression(.selection, 16);
+    try regression(.selection, 31);
+}
+
+test "generated slice growth updates the descriptor beside a copied record array" {
+    try regression(.grow, 3);
+    try regression(.grow, 31);
+}
+
+test "a pointer to an explicit union literal keeps its nominal type" {
+    const program: []const File = &.{.{ .path = "root.zig", .bytes =
+        \\const A = union(enum) { x: u8, y: u8 };
+        \\const B = union(enum) { x: u8, y: u8 };
+        \\fn read(b: *const B) u8 { return b.x; }
+        \\pub fn main() u8 { return read(&A{ .x = 42 }); }
+    }};
+    try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 42 }, .propagate));
+}
+
+test "a comptime config pointer cannot become a runtime return value" {
+    const program: []const File = &.{.{ .path = "root.zig", .bytes =
+        \\const Options = struct { flag: bool, n: u32 = 311 };
+        \\const defaults = Options{ .flag = true };
+        \\const System = struct { comptime config: Options = defaults, code: u32 };
+        \\fn get(system: System) *const Options { return &system.config; }
+        \\pub fn main() u8 {
+        \\    const options = get(.{ .code = 44 });
+        \\    if (!options.flag or options.n != 311) return 1;
+        \\    return 42;
+        \\}
+    }};
+    try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 42 }, .propagate));
+}
+
+test "a comptime config default must name the declared record" {
+    const program: []const File = &.{.{ .path = "root.zig", .bytes =
+        \\const A = struct { n: u8 };
+        \\const B = struct { n: u8 };
+        \\const options = B{ .n = 8 };
+        \\const System = struct { comptime config: A = options, code: u8 };
+        \\pub fn main() u8 {
+        \\    const s = System{ .code = 2 };
+        \\    return s.config.n;
+        \\}
+    }};
+    try std.testing.expectError(error.TypeMismatch, check.run(std.testing.allocator, .{ .files = program, .expected = 8 }, .propagate));
+}
+
 test "generated union array writes still check the active field" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const Nodes = union(enum) { data: [3]u32, empty };

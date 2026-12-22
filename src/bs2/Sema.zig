@@ -17602,6 +17602,14 @@ fn selectScalarArm(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Scal
     return .{ .body = body, .operand = try p.scalarResult(body, ref) };
 }
 
+fn checkNamedRecord(s: *Sema, file: *const Files.File, walk: *ScalarWalk, ref: Inst.Ref, expected: *const Program.Record) !void {
+    var fields: [names.max_fields][]const u8 = undefined;
+    const ty = try names.read(&file.program.zir, ref, null, &fields);
+    var origin: Files.Origin = .empty;
+    const actual = try s.files.memberType(s.arena, file, walk.container, ty, &walk.reached, &origin);
+    if (actual.ref != expected.inst.toRef() or !std.mem.eql(u8, actual.file.path, expected.file)) return error.TypeMismatch;
+}
+
 // A constructor copies the argument's value. Keep the defining file for
 // its operands and check nominal annotations even on intermediate aliases.
 pub fn constructorRecord(s: *Sema, caller: Files.Decl, arg: Inst.Ref, expected: *const Program.Record) !struct { decl: Files.Decl, value: Inst.Ref } {
@@ -17617,12 +17625,7 @@ pub fn constructorRecord(s: *Sema, caller: Files.Decl, arg: Inst.Ref, expected: 
         file = bound.file;
         const p = &file.program;
         value = try s.selectedInitializer(bound, &walk, &depth);
-        if (bound.decl.type_body) |body| {
-            const ty = try names.read(&p.zir, try p.scalarBody(body), null, &fields);
-            var origin: Files.Origin = .empty;
-            const actual = try s.files.memberType(s.arena, file, walk.container, ty, &walk.reached, &origin);
-            if (actual.ref != expected.inst.toRef() or !std.mem.eql(u8, actual.file.path, expected.file)) return error.TypeMismatch;
-        }
+        if (bound.decl.type_body) |body| try s.checkNamedRecord(file, &walk, try p.scalarBody(body), expected);
         if (value.toIndex()) |i| switch (p.tag(i)) {
             .decl_val, .field_ptr_load => continue,
             else => {},
@@ -37615,6 +37618,10 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     if (ptr.captured) |c| return c.address(s, ptr, name);
                     if (try s.pointedUnion(ptr)) |slot| return slot.field(s, name, ref);
                     const f = try s.pointerField(ptr.identity, name);
+                    if (f.field.raw.fixed) {
+                        const ty = try PointerLayout.valueRecord(s, f.owner, null) orelse return error.UnsupportedBody;
+                        return s.fixedAddress(.{ .ty = ty, .ptr = ptr.ptr }, ty.fields[try ty.fieldIndex(name)], field.lhs, ref);
+                    }
                     if (try f.arrayAddress(s, ptr, ref)) |array| return arrayAddress(array.sequence);
                     if (f.value == .packed_record) return f.packedAddress(s, ptr);
                     if (f.enumeration) |e| {
@@ -37655,7 +37662,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 const ty = obj.record.ty;
                 const index = try ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start));
                 var member = ty.fields[index];
-                if (member.fixed) return error.UnsupportedBody;
+                if (member.fixed) return s.fixedAddress(obj.record, member, field.lhs, ref);
                 if (s.evaluation.depth != 0 and obj.record.opaqueView()) return .{ .symbolic_field = .{ .base = obj.record.ptr, .ty = ty, .index = index } };
                 if (member.ty == .tag) return s.memberAddress(obj.record, member, field.lhs);
                 if (try s.nominalCell(obj.record, member, field.lhs)) |cell| {
@@ -44565,6 +44572,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     return try slot.read(s, member, name);
                 }
                 const f = try s.pointerField(ptr.identity, name);
+                if (f.field.raw.fixed) return try s.loadLocalMember(inst, field.lhs, obj, name);
                 if (p.tag(inst) == .field_ptr and f.value == .optional_storage) if (f.field.optional_child) |child| {
                     if (ptr.optional or ptr.alignment != null or f.field.underaligned or f.field.raw.fixed) return error.TypeMismatch;
                     // Borrow the payload in place. Testing the trailing byte needs
@@ -45333,6 +45341,7 @@ fn localOptionalPointer(s: *Sema, ref: Inst.Ref) !?Program.Result {
 // AstGen also takes the payload address for field and element access.
 // Those projections consume the pointer stored there, not the slot itself.
 fn projectionBase(s: *Sema, ref: Inst.Ref, storage: Local) !Local {
+    if (storage == .constant_pointer and storage.constant_pointer.* == .record) return storage.constant_pointer.*;
     if (storage == .slice_address and s.file.program.tag(ref.toIndex().?) == .ref_deref)
         return storage.slice_address.load(s);
     if (storage == .address_slot and !storage.address_slot.cursor.optional and s.file.program.tag(ref.toIndex().?) == .ref_deref)
@@ -59892,7 +59901,9 @@ fn fixedComponents(s: *Sema, record: *const Program.Record, field: Program.Recor
             initializer = selected.value;
             const literal = try s.readStruct(&file.program, initializer.toIndex() orelse return error.TypeMismatch);
             owner = literal.ty.toIndex() orelse return error.TypeMismatch;
-            if (file.program.tag(owner) != .declaration or selected.decl.decl.type_body == null) return error.UnsupportedBody;
+            if (file.program.tag(owner) == .declaration) {
+                if (selected.decl.decl.type_body == null) return error.TypeMismatch;
+            } else try s.checkNamedRecord(file, &walk, literal.ty, field.ty.record);
         };
     }
     const refs = try s.fixedParts(&file.program, field.ty, initializer, owner, null);
@@ -59908,6 +59919,14 @@ fn fixedComponents(s: *Sema, record: *const Program.Record, field: Program.Recor
     }
     try s.visit(walk.reached.items);
     return values;
+}
+
+// The parent has no slot for a comptime field. Keep its pointer symbolic:
+// reads can use the default, but the pointer cannot escape to runtime.
+fn fixedAddress(s: *Sema, record: RecordValue, field: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Local {
+    const value = try s.arena.create(Local);
+    value.* = try s.recordField(record, field, base, owner);
+    return .{ .constant_pointer = value };
 }
 
 fn checkFixedWord(s: *Sema, ty: Program.Scalar, expected: u64, rhs: Inst.Ref, depth: u32) !void {
@@ -70279,7 +70298,7 @@ const PointerLayout = struct {
                     .sentinel_slice => if (!try p.undefinedDefault(body) and (!optionalSentinelBytes(ty) or !try nullDefault(p, f.raw.*, body))) {
                         ty = .layout_only;
                     },
-                    .record => if (!try p.undefinedDefault(body)) {
+                    .record => if (!f.raw.fixed and !try p.undefinedDefault(body)) {
                         const rhs = try p.result(body);
                         if (body.len < 2 or rhs != body[body.len - 2].toRef()) {
                             ty = .layout_only;
@@ -74148,8 +74167,13 @@ const PointerLayout = struct {
             f.ty = try fieldType(&q, f, depth);
             field.* = .{ .raw = f };
             if (f.fixed) {
-                if (order != .auto) return error.UnsupportedDeclaration;
-                field.value = try p.fixedByteView(f.*) orelse return error.UnsupportedDeclaration;
+                if (order != .auto or f.default_body == null or f.align_body != null) return error.UnsupportedDeclaration;
+                if (try p.fixedByteView(f.*)) |view| {
+                    field.value = view;
+                } else {
+                    _ = try fieldStorage(s, file, walk.container, factory, f.ty, field, depth, &reached);
+                    if (field.value != .record) return error.UnsupportedDeclaration;
+                }
                 layout.* = .{ .size = 0, .alignment = 1 };
                 continue;
             }
@@ -75868,7 +75892,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
         if (!intermediate and f.value == .error_union) {
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .error_payload = try PointerField.errorRecord(s, f.owner, f.field) };
         }
-        var value = if (intermediate) f.value else try f.sliceType(s);
+        var value = if (intermediate and f.value != .record_slice) f.value else try f.sliceType(s);
         if (value == .layout_only and f.aligned_bytes == null) value = try f.field.declaredSlice(s, f.owner, .slice) orelse value;
         if (value == .record or (!intermediate and value == .many) or (value == .slice and (!intermediate or !value.slice.optional))) {
             if (ptr.optional) return error.TypeMismatch;
@@ -99558,9 +99582,9 @@ fn recordAddressFor(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bo
             const owner = s.files.by_path.values()[ns.file];
             if (owner.program.data(ns.container).extended.opcode == .union_decl) {
                 const literal = try s.readStructOrRef(p, initializer);
-                if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
                 try s.visit(try s.arena.dupe(Files.Namespace, &.{ns}));
                 const ty = try s.namedUnion(owner, ns.container);
+                if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type and try s.initializerUnion(literal.ty) != ty) return error.TypeMismatch;
                 const value = try s.unionLiteral(initializer, ty, literal.fields, null, depth + 1);
                 const slot = try s.unionSlot(ty, null);
                 try s.storeUnion(slot, value);
@@ -113890,6 +113914,12 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             return s.typeDiagnostic(node, "type '*{s}{s}' does not support field access", .{ if (ptr.writable) "" else "const ", child }, &.{});
         }
         const f = try s.pointerField(ptr.identity, name);
+        if (f.field.raw.fixed) {
+            if (ptr.optional) return error.TypeMismatch;
+            // A comptime field has no storage at the pointer's byte offset.
+            const ty = try PointerLayout.valueRecord(s, f.owner, null) orelse return error.UnsupportedBody;
+            return s.recordMember(.{ .ty = ty, .ptr = ptr.ptr }, name, lhs, i.toRef());
+        }
         if (s.file.program.tag(i) == .field_ptr_named) {
             if (f.value == .packed_record) return f.packedAddress(s, ptr);
             if (try f.arrayAddress(s, ptr, i.toRef())) |array| return array;

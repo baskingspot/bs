@@ -82,6 +82,9 @@ pub const Family = enum {
     decode,
     host,
     prong,
+    config,
+    selection,
+    grow,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -152,6 +155,9 @@ pub const Family = enum {
             .decode => Decode,
             .host => Host,
             .prong => Prong,
+            .config => Config,
+            .selection => Selection,
+            .grow => Grow,
         };
     }
 
@@ -2287,6 +2293,113 @@ const Prong = packed struct(u5) {
         try w.writeAll("pub fn main() u8 {\n    if (pick(0, .left) != 29) return 1;\n    if (pick(0, .right) != 3) return 2;\n");
         try w.print("    if (pick(1, .left) != {d}) return 3;\n    if (pick(2, .left) != {d}) return 4;\n", .{ @as(u8, if (r.early) 2 else 29), @as(u8, if (r.outer) 23 else 29) });
         try w.writeAll("    return 42;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// SuperHTML's known-folders dependency omits a comptime record beside
+// a runtime pointer. Its default comes from the application's namespace.
+const Config = packed struct(u6) {
+    typed: bool,
+    imported: bool,
+    conditional: bool,
+    generic: bool,
+    override: bool,
+    address: bool,
+
+    fn render(r: Config, a: Allocator, _: Family) !Program {
+        const settings = try a.printSentinel(
+            \\pub const Options = struct {{ force: bool = false, n: u8 = 3 }};
+            \\pub const options{s} = {s}{{ .force = true{s} }};
+            \\
+        , .{ if (r.typed) ": Options" else "", if (r.typed) "." else "Options", if (r.override) ", .n = 9" else "" }, 0);
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (r.imported) {
+            try w.writeAll("const root = @import(\"settings.zig\");\nconst Options = root.Options;\n");
+        } else {
+            try w.writeAll(settings);
+            if (r.conditional) try w.writeAll("const root = @This();\n");
+        }
+        try w.writeAll("const System = struct {\n    comptime config: Options = ");
+        if (r.conditional) {
+            try w.writeAll("if (@hasDecl(root, \"options\")) root.options else .{}");
+        } else try w.writeAll(if (r.imported) "root.options" else "options");
+        try w.writeAll(",\n    env: *const u8,\n    fn get(s: *System) u8 { return s.env.*; }\n};\n");
+        try w.print("fn read({s}, take: bool) u8 {{\n", .{if (r.generic) "comptime S: type, s: *S" else "s: *System"});
+        if (r.address) try w.writeAll("    const config = &s.config;\n");
+        const access = if (r.address) "config" else "s.config";
+        try w.print("    if ({0s}.force and take) return s.get() + {0s}.n;\n    return {0s}.n;\n}}\npub fn main() u8 {{\n", .{access});
+        try w.writeAll("    const n: u8 = 30;\n    var s = System{ .env = &n };\n");
+        const args = if (r.generic) "System, &s" else "&s";
+        const expected: u8 = if (r.override) 9 else 3;
+        try w.print("    if (read({s}, false) != {d}) return 1;\n    return read({s}, true);\n}}\n", .{ args, expected, args });
+        if (!r.imported) return single(a, &source, 30 + expected);
+        const files = try a.alloc(File, 2);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        files[1] = .{ .path = "settings.zig", .bytes = settings };
+        return .{ .files = files, .expected = 30 + expected };
+    }
+};
+
+// ZLS selects a payload from a union field. One arm can either supply
+// the local value or leave the entire function without a result.
+const Selection = packed struct(u5) {
+    field: bool,
+    terminal_return: bool,
+    typed: bool,
+    grouped: bool,
+    indirect: bool,
+
+    fn render(r: Selection, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const V = union(enum) {{ a: u8, b: u8{s} }};\n", .{if (r.grouped) ", c: u8" else ""});
+        if (r.field) try w.writeAll("const D = struct { v: V };\n");
+        const ty = if (r.field) "D" else "V";
+        try w.print("fn pick(d: {s}{s}) ?u8 {{\n", .{ if (r.indirect) "*const " else "", ty });
+        try w.print("    const result{s} = switch ({s}) {{\n        .a => |x| x,\n", .{ if (r.typed) ": u8" else "", if (r.field) "d.v" else if (r.indirect) "d.*" else "d" });
+        try w.print("        .b{s} => |y| blk: {{\n", .{if (r.grouped) ", .c" else ""});
+        if (r.terminal_return) {
+            try w.writeAll("            if (y == 4) break :blk y;\n            return null;\n");
+        } else try w.writeAll("            if (y != 4) return null;\n            break :blk y;\n");
+        try w.writeAll("        },\n    };\n    return result + 1;\n}\npub fn main() u8 {\n");
+        const open = if (r.field) "{ .v = .{" else "{";
+        const close = if (r.field) "} }" else "}";
+        const prefix = if (r.indirect) "&" else "";
+        try w.print("    if (pick({s}{s}{s} .a = 3 {s}).? != 4) return 1;\n", .{ prefix, ty, open, close });
+        try w.print("    if (pick({s}{s}{s} .b = 4 {s}).? != 5) return 2;\n", .{ prefix, ty, open, close });
+        try w.print("    if (pick({s}{s}{s} .{s} = 8 {s}) != null) return 3;\n", .{ prefix, ty, open, if (r.grouped) "c" else "b", close });
+        try w.writeAll("    return 42;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
+// Revo grows a slice next to an inline array of the same element type.
+// The slice borrows its input while the sibling field owns a copy.
+const Grow = packed struct(u5) {
+    array: bool,
+    record: bool,
+    compound: bool,
+    reversed: bool,
+    readback: bool,
+
+    fn render(r: Grow, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const V = {s};\nconst S = struct {{\n", .{if (r.record) "struct { x: u8 }" else "u8"});
+        const items = "    items: []V,\n";
+        if (!r.reversed) try w.writeAll(items);
+        try w.print("    buf: {s}V,\n", .{if (r.array) "[1]" else ""});
+        if (r.reversed) try w.writeAll(items);
+        try w.print("    fn grow(s: *S) void {{ s.items.len {s} 1; }}\n}};\npub fn main() u8 {{\n", .{if (r.compound) "+=" else "="});
+        try w.print("    var b = [1]V{{{s}}};\n    var s: S = .{{ .items = b[0..0], .buf = {s} }};\n", .{ if (r.record) ".{ .x = 9 }" else "9", if (r.array) "b" else "b[0]" });
+        try w.writeAll("    s.grow();\n    if (s.items.len != 1) return 1;\n");
+        if (r.readback) {
+            const x = if (r.record) ".x" else "";
+            try w.print("    b[0]{0s} = 33;\n    return s.items[0]{0s} + s.buf{1s}{0s};\n", .{ x, if (r.array) "[0]" else "" });
+        } else try w.writeAll("    return 42;\n");
+        try w.writeAll("}\n");
         return single(a, &source, 42);
     }
 };
