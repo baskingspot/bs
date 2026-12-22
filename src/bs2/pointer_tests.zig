@@ -10,6 +10,63 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a sibling factory accepts a pointer to a captured record type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = struct { x: u16 };
+        \\const List = @import("inner.zig").List;
+        \\export fn start() u8 {
+        \\    var l: List(Item) = .{ .value = .{ .x = 4 } };
+        \\    return l.iterator().index;
+        \\}
+        },
+        .{ .path = "inner.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        const Iterator = BaseIterator(*T);
+        \\        fn BaseIterator(comptime E: type) type {
+        \\            return struct { index: u8, const Elem = E; };
+        \\        }
+        \\        pub fn iterator(self: *Self) Iterator { _ = self; return .{ .index = 42 }; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a generated iterator stores and dereferences a pointer to specialized Self" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = struct { x: u16 };
+        \\const List = @import("list.zig").List;
+        \\export fn start() u8 {
+        \\    var l: List(Item) = .{ .value = .{ .x = 4 } };
+        \\    const it = l.iterator();
+        \\    return it.index + @as(u8, @intCast(it.list.value.x));
+        \\}
+        },
+        .{ .path = "list.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        const Iterator = BaseIterator(*Self, *T);
+        \\        fn BaseIterator(comptime P: type, comptime E: type) type {
+        \\            return struct { list: P, index: u8, const Elem = E; };
+        \\        }
+        \\        pub fn iterator(self: *Self) Iterator { return .{ .list = self, .index = 38 }; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "an outer pointer stores an optional record link in a nested field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

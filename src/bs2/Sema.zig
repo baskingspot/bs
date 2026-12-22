@@ -34970,7 +34970,7 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
             if (!one.writable and !one.is_volatile and one.alignment == null and wrappedPointee(p, one.child))
                 return .{ .type_value = .{ .ref = ref } };
             if (!one.is_volatile) if ((try p.typeOperand(one.child)).toIndex()) |child| {
-                if (Program.generic.typeInfoMember(p.zir, child, "pointer", "child") != null) {
+                if (Program.generic.captureSlot(p.zir, child) != null or Program.generic.typeInfoMember(p.zir, child, "pointer", "child") != null) {
                     if (s.nominalIdentity(try s.typeBinding(child.toRef()))) |ty| if (ty.pointer_mutable == null) {
                         var result = ty;
                         result.pointer_mutable = one.writable;
@@ -45439,6 +45439,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
                 .address, .row, .record, .packed_record, .slice, .enumeration => {},
                 .scalar => |ty| if (ty != .integer and (ty != .void_value or ptr.allow_zero)) return error.TypeMismatch,
                 .union_storage => |u| if (use != .borrow or u.tagged == null) return error.TypeMismatch,
+                .incomplete => |id| if (use != .borrow or id == null or ptr.allow_zero) return error.TypeMismatch,
                 else => return error.TypeMismatch,
             }
             break :blk try ptr.indexed(s, target.lhs, index);
@@ -89038,6 +89039,31 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: 
         if (p.tag(i) == .extended and p.data(i).extended.opcode == .enum_decl) try s.bindLocal(ref);
         if (ref == arg and (p.tag(i) == .call or p.tag(i) == .field_call)) try s.bindLocal(ref);
         if (try optionalSchema(s.file, null, ref)) |schema| return s.inlineTypeArgument(.{ .type_value = schema }, saved);
+        if (p.tag(i) == .ptr_type) if (s.caller.enclosing) |scope| if (scope.factory) |factory| {
+            const ptr = p.data(i).ptr_type;
+            if (ptr.size == .one and !ptr.flags.is_volatile and !ptr.flags.is_allowzero and !ptr.flags.has_align and
+                factory.parent == null and try factory.isSelf(p, try pointer.plainChild(&p.zir, ptr)))
+            {
+                // The same Self declaration can have several specializations.
+                const saved_scope = try s.symbols.create(Program.Enclosing);
+                saved_scope.* = try s.factoryScope(s.file, factory.*);
+                const arena = s.evaluation.symbols;
+                const entry = try s.files.self_pointees.getOrPut(arena, saved_scope.prefix);
+                if (!entry.found_existing) {
+                    entry.key_ptr.* = try arena.dupe(u8, saved_scope.prefix);
+                    const id = try arena.create(Inst.Data);
+                    id.* = p.data(factory.owner);
+                    entry.value_ptr.* = id;
+                }
+                return .{ .type_arg = .{ .single_pointer = .{
+                    .child = .{ .factory = .{ .identity = entry.value_ptr.*, .scope = saved_scope } },
+                    .writable = ptr.flags.is_mutable,
+                    .optional = false,
+                    .is_volatile = false,
+                    .alignment = null,
+                } } };
+            }
+        };
         if (p.tag(i) == .ptr_type or p.tag(i) == .optional_type) try s.bindLocal(ref);
         if (p.tag(i) == .field_ptr_load or p.tag(i) == .decl_val) {
             if (p.tag(i) == .decl_val) if (try LayoutQuery.nestedSelf(s, ref)) |ns| {
@@ -105290,7 +105316,19 @@ fn unionFieldType(s: *Sema, src: Program.UnionInfo, index: usize) !Local {
         const child = try Program.intType(ptr.elem);
         return .{ .type_value = .{ .pointer = try pointer.Info.fromPassing(child, ptr.passing, null) } };
     }
-    return .{ .type_value = literalType(&src.file.program, ref) orelse return error.UnsupportedExpression };
+    if (literalType(&src.file.program, ref)) |ty| return .{ .type_value = ty };
+    if (ref.toIndex()) |i| switch (src.file.program.tag(i)) {
+        .decl_val, .field_ptr_load => {
+            const result: Local = if (try s.nominalType(src.file, ref, &walk)) |ty|
+                .{ .nominal_type = ty }
+            else
+                .{ .type_value = try query.resolveType(ref, 0) };
+            try s.visit(walk.reached.items);
+            return result;
+        },
+        else => {},
+    };
+    return error.UnsupportedExpression;
 }
 
 fn unionInfoField(s: *Sema, ty: Program.UnionInfo, name: []const u8) !Local {

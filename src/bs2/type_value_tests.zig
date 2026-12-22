@@ -954,6 +954,32 @@ test "two factory captures preserve a reified union and its tag identity" {
     , "start", 42);
 }
 
+test "declared union field iteration resolves imported and sibling types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Ast = @import("ast.zig");
+        \\const U = union(enum) {
+        \\    node: Ast.Node.Index,
+        \\    token: Ast.TokenIndex,
+        \\    param: Param,
+        \\    const Param = struct { index: u16, node: Ast.Node.Index };
+        \\    comptime {
+        \\        for (@typeInfo(U).@"union".field_types) |T| {
+        \\            if (@sizeOf(T) > 8) @compileError("bad size");
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u8 { return @sizeOf(U) + 30; }
+        },
+        .{ .path = "ast.zig", .bytes =
+        \\pub const Node = struct { pub const Index = enum(u32) { _ }; };
+        \\pub const TokenIndex = u32;
+        },
+    }, "start", 42);
+}
+
 test "reified union fields retain distinct records with the same file-local index" {
     var s = Session.init(gpa);
     defer s.deinit();

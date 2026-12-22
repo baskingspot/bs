@@ -10,6 +10,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "borrowing through a table of many pointers resolves the captured record stride" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { x: u32, y: u8 };
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        rows: [][*]T,
+        \\        fn get(self: *@This(), i: usize, j: usize) *T { return &self.rows[i][j]; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [_]Item{ .{ .x = 12, .y = 3 }, .{ .x = 4, .y = 42 } };
+        \\    var row: [*]Item = &items;
+        \\    var data = [2]usize{ @intFromPtr(&row), 1 };
+        \\    var table: Table(Item) = undefined;
+        \\    @memcpy(@as([*]u8, @ptrCast(&table))[0..16], @as([*]const u8, @ptrCast(&data))[0..16]);
+        \\    return table.get(0, 1).y;
+        \\}
+    , "start", 42);
+}
+
 test "external many pointer strides over nested values beside a slice" {
     var s: Session = .init(gpa);
     defer s.deinit();

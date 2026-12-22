@@ -7700,7 +7700,10 @@ pub const Factory = struct {
                 if (arg == .type_arg and arg.type_arg == .single_pointer and field.ty == body[0].toRef()) {
                     const ptr = arg.type_arg.single_pointer;
                     if (ptr.child == .incomplete and (ptr.optional or ptr.child.incomplete != null)) return .layout_only;
-                    if (ptr.child == .factory) return .layout_only;
+                    if (ptr.child == .factory) {
+                        const record = ptr.child.factory.scope.factory.?.record orelse return .layout_only;
+                        return .{ .record_pointer = .{ .target = null, .captured = record, .writable = ptr.writable, .optional = ptr.optional } };
+                    }
                     if (ptr.child == .scalar and field.default_body == null) {
                         if (try ptr.optionalSingle()) |ty| return .{ .optional_single = ty };
                         const addr = try ptr.address();

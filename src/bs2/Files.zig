@@ -65,6 +65,7 @@ candidates: ?struct { batch: *Candidates, gpa: Allocator, arena: Allocator } = n
 codes: error_flow.Codes,
 coded_files: usize,
 factory_pointees: std.AutoHashMapUnmanaged(FactoryKey, *const Inst.Data),
+self_pointees: std.StringHashMapUnmanaged(*const Inst.Data) = .empty,
 discovery: ?struct {
     arena: Allocator,
     type_calls: TypeCalls = .empty,
