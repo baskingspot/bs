@@ -732,6 +732,19 @@ const GlobalWriter = struct {
         if (operand.toIndex()) |i| if (source.tag(i) == .decl_val) {
             const scope: ?names.Container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file };
             const binding = try names.lookup(&source.zir, &source.decls, scope, try source.declName(operand));
+            if (binding == .sibling) {
+                const member_decl = source.zir.getDeclaration(binding.sibling);
+                try source.checkDecl(member_decl);
+                if (member_decl.kind != .@"const" or member_decl.linkage != .normal or member_decl.type_body != null) return error.UnsupportedExpression;
+                const sema = writer.sema orelse return error.UnsupportedExpression;
+                const initial = try source.scalarBody(member_decl.value_body orelse return error.UnsupportedExpression);
+                const selected = try sema.globalDefaultOperand(file, record, initial);
+                const expr = selected.toIndex() orelse return error.TypeMismatch;
+                if (source.tag(expr) != .field_ptr_load) return error.UnsupportedExpression;
+                writer.decl.decl.src_node = member_decl.src_node;
+                writer.offset += offset;
+                return writer.evaluateRecord(scratch, bytes, child, expr, null);
+            }
             if (binding != .file) return error.UnsupportedExpression;
             writer.decl = file.declaration(binding.file);
             const decl = writer.decl.decl;
@@ -776,6 +789,7 @@ const GlobalWriter = struct {
             return;
         }
         const i = value.toIndex() orelse return error.TypeMismatch;
+        if (source.tag(i) == .field_ptr_load) return next.evaluateRecord(scratch, bytes, child, i, null);
         if (source.tag(i) == .validate_ptr_struct_init) {
             const stores = w.stores orelse return error.UnsupportedExpression;
             const items = try stores.record(&source.zir, i, try scratch.alloc(aggregate.InitField, child.fields.len));
@@ -1299,7 +1313,12 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
         }
         if (field.ty.globalVariant()) {
             if (field.default_body) |body| {
-                try writeVariant(defaults, row, field, try fieldLiteral(defaults, record.inst, body), record.inst);
+                const value = try fieldLiteral(defaults, record.inst, body);
+                if (field.ty == .void_value and record.factory != null and value.toIndex() != null and defaults.tag(value.toIndex().?) == .decl_val) {
+                    const writer = global orelse return error.UnsupportedSignature;
+                    const sema = writer.sema orelse return error.UnsupportedSignature;
+                    try sema.checkFactoryVoidDefault(record, value);
+                } else try writeVariant(defaults, row, field, value, record.inst);
             } else missing += 1;
             continue;
         }
@@ -1330,11 +1349,11 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
                 const elem = ptr.array_scalar orelse return error.UnsupportedSignature;
                 if (strings == null or ptr.writable or ptr.optional or !std.meta.eql(elem, Program.Element.byte.scalar)) return error.UnsupportedSignature;
             },
-            .packed_record, .context, .optional_context, .optional_storage, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
+            .packed_record, .context, .optional_context, .optional_many, .optional_storage, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
         // A checked null default is already present in the zeroed row.
-        if (field.ty == .optional_storage or (field.ty == .record_pointer and field.ty.record_pointer.optional)) {
+        if (field.ty == .optional_storage or field.ty == .optional_many or (field.ty == .record_pointer and field.ty.record_pointer.optional)) {
             if (field.default_body == null) missing += 1;
             continue;
         }
@@ -1361,8 +1380,10 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
         if (optionalSlice(field.ty) and body.len == 1 and try defaults.result(body) == .null_value) continue;
         if (field.ty == .array) {
             const a = field.ty.array;
-            if (a.elem != .scalar or a.sentinel != null or a.len == 0) return error.UnsupportedSignature;
+            if (a.sentinel != null or a.len == 0) return error.UnsupportedSignature;
             const operand = defaults.literalSplat(body, try defaults.result(body)) orelse return error.UnsupportedSignature;
+            if (a.elem == .optional_record_address and operand == .null_value) continue;
+            if (a.elem != .scalar) return error.UnsupportedSignature;
             const stride = a.elem.layout().size;
             const bytes = row[field.offset..];
             try write(defaults, bytes, a.elem.scalar, operand);
@@ -1492,7 +1513,7 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
         } else if (item.operand == .undef) {
             @memset(row[field.offset..][0..8], 0xaa);
         } else if (item.operand == .null_value) {
-            if (field.ty != .optional_context and !(field.ty == .record_pointer and field.ty.record_pointer.optional)) return error.TypeMismatch;
+            if (field.ty != .optional_context and field.ty != .optional_many and !(field.ty == .record_pointer and field.ty.record_pointer.optional)) return error.TypeMismatch;
         } else if (field.ty == .record_pointer and global == null) {
             const i = item.operand.toIndex() orelse return error.TypeMismatch;
             if (p.tag(i) != .str) return error.UnsupportedExpression;

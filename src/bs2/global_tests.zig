@@ -6,6 +6,23 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a global field default copies a qualified record constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { n: u32 = 2, item: lib.Item = lib.initial };
+        \\var state: State = .{};
+        \\export fn start() u32 { return state.n + state.item.value; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Item = struct { value: u32 };
+        \\pub const initial: Item = .{ .value = 40 };
+        },
+    }, "start", 42);
+}
+
 test "a file-level string slice passes both descriptors to a runtime call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -45,6 +62,23 @@ test "a conditional threadlocal record evaluates only the selected constructor" 
         \\};
         \\threadlocal var r: R = if (true) .init(41) else @compileError("wrong arm");
         \\export fn start() u8 { r.n += 1; return r.n; }
+    , "start", 42);
+}
+
+test "a global factory singleton uses a queried void member default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Counter(comptime enabled: bool) type {
+        \\    return struct {
+        \\        const initial = if (enabled) @as(u32, 7) else {};
+        \\        count: @TypeOf(initial) = initial,
+        \\        marker: u8 = 42,
+        \\        pub const init: @This() = .{};
+        \\    };
+        \\}
+        \\var state: Counter(false) = .init;
+        \\export fn start() u8 { return state.marker; }
     , "start", 42);
 }
 
@@ -1547,6 +1581,25 @@ test "constant record constructors preserve inline float arrays" {
         \\const v = vec(2.0);
         \\export fn start() u8 { return @intFromBool(v.data[2] == 2.0); }
     , "start", 1);
+}
+
+test "global factory singletons encode implicit and explicit null many pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = struct { key: T };
+        \\        first: ?[*]Entry = null,
+        \\        second: ?[*]Entry = null,
+        \\        size: u32,
+        \\        pub const empty: @This() = .{ .second = null, .size = 42 };
+        \\    };
+        \\}
+        \\var table: Table(u8) = .empty;
+        \\export fn start() u32 { return table.size; }
+    , "start", 42);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), s.committed.?.data.get("root.zig:table").?.bytes[0..16]);
 }
 
 test "factory globals copy a named initializer into independent writable cells" {
@@ -5237,6 +5290,27 @@ test "an undefined nested record needs its extent but not a field encoder" {
     try testing.expectError(error.UnsupportedSignature, s.begin(head ++ " .{ .flags = 3, .mask = 1 }" ++ tail, "start"));
 }
 
+test "a global factory selects a qualified record member for a field default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    x: u32,
+        \\    pub const initial: Item = .{ .x = 40 };
+        \\};
+        \\fn State(comptime enabled: bool) type {
+        \\    return struct {
+        \\        const selected = if (enabled) Item.initial else {};
+        \\        value: @TypeOf(selected) = selected,
+        \\        n: u32 = 2,
+        \\        pub const init: @This() = .{};
+        \\    };
+        \\}
+        \\var state: State(true) = .init;
+        \\export fn start() u32 { return state.value.x + state.n; }
+    , "start", 42);
+}
+
 test "global record defaults call inferred constructors in their declaring file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -6707,6 +6781,24 @@ test "an imported pointer names its defining file's storage and retains its acce
         files[1].bytes = "var n: u16 = 5; pub const p: " ++ ty ++ " = &n;";
         try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
     }
+}
+
+test "a global factory record defaults its pointer array to null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pool(comptime n: usize) type {
+        \\    return struct {
+        \\        const Node = struct { value: u32 };
+        \\        slots: [n]?*Node = @splat(null),
+        \\        marker: u32 = 42,
+        \\        pub const init: @This() = .{};
+        \\    };
+        \\}
+        \\var pool: Pool(3) = .init;
+        \\export fn start() u32 { return pool.marker; }
+    , "start", 42);
+    try testing.expectEqualSlices(u8, &@as([24]u8, @splat(0)), s.committed.?.data.get("root.zig:pool").?.bytes[0..24]);
 }
 
 test "signed global stores in a loop and a callee share storage" {

@@ -13259,7 +13259,7 @@ const LayoutQuery = struct {
         // Undefined storage needs a layout but no field initializer encoding.
         if (operand == .undef) return record;
         for (record.fields) |field| switch (field.ty) {
-            .scalar, .slice, .record, .array, .void_value => {},
+            .scalar, .slice, .record, .array, .void_value, .optional_many => {},
             else => return error.UnsupportedSignature,
         };
         return record;
@@ -16124,6 +16124,13 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
 fn projectedFactoryScope(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Program.Enclosing {
     const container: names.Container = .{ .owner = bound.owner orelse return null, .scope = .file };
     return s.siblingFactoryScope(bound.file, container, walk.factory(bound.file), bound.decl, &walk.reached);
+}
+
+pub fn checkFactoryVoidDefault(s: *Sema, record: *const Program.Record, operand: Inst.Ref) !void {
+    const file = s.files.by_path.get(record.file).?;
+    var walk: ScalarWalk = .specialization(file, record.factory.?);
+    _ = try s.scalarInitializer(file, operand, .void_value, &walk, 0, record.baseline);
+    try s.visit(walk.reached.items);
 }
 
 pub fn globalDefaultOperand(s: *Sema, file: *const Files.File, record: *const Program.Record, operand: Inst.Ref) !Inst.Ref {
