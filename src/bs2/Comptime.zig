@@ -322,7 +322,7 @@ const FrozenStorage = struct {
             if (g.interiors.get(address)) |bytes| {
                 const size = try g.mem.load(src + 8, 8);
                 if (size > bytes.len) return error.OutOfBounds;
-                try g.strings.put(g.arena, address, bytes[0..size]);
+                try g.putString(address, bytes[0..size]);
             }
             try f.string(g, src, base + offset, false);
         }
@@ -1283,7 +1283,7 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     const sites = ctx.overflow_sites.items.len;
     const snapshots = ctx.snapshots.items.len;
     const memo = ctx.memo.count();
-    graph.prefix = s == parent;
+    if (s == parent) graph.prefix = s;
     const probing = ctx.probing;
     ctx.probing = true;
     defer {
@@ -1535,7 +1535,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
             return err;
         }
         if (err == error.RuntimeArgument) if (frame.failed_store) |store| {
-            if (graph.instruction_sites.get(&frame.body.values[store])) |site| {
+            if (graph.instructionSite(frame, store)) |site| {
                 try parent.runtimeStore(site);
                 try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], requirement);
             }
@@ -1614,7 +1614,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
             const target = if (call.target) |token| blk: {
                 const index: ir.Ref = @truncate(token);
                 if (token != ir.Program.functionToken(index) or index >= graph.decls.count()) {
-                    if (graph.instruction_sites.get(&caller.body.values[call.site])) |site| {
+                    if (graph.instructionSite(machine.frames[machine.depth - 1], call.site)) |site| {
                         const tree = &site.file.program.tree;
                         var buf: [1]Node = undefined;
                         var builtin_buf: [2]Node = undefined;
@@ -1628,7 +1628,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
             } else try caller.target(call.site);
             const bound = graph.decls.values()[target];
             if (bound == null or bound.?.decl.linkage == .@"extern") {
-                if (graph.instruction_sites.get(&caller.body.values[call.site])) |site| {
+                if (graph.instructionSite(machine.frames[machine.depth - 1], call.site)) |site| {
                     parent.diagnostic = Sema.sourceDiagnostic(site.file, site.file.program.tree.nodeToSpan(site.node), .{ .lowering = "comptime call of extern function" });
                     try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], requirement);
                 }
@@ -1671,7 +1671,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 // After the first mismatch lower a length-independent body.
                 var lengths: Inputs.Slots = .empty;
                 var scalars: Inputs.Slots = .empty;
-                if (graph.prefix) inputs.scalars = &scalars;
+                if (graph.prefix != null) inputs.scalars = &scalars;
                 if (shared == null) inputs.slice_lengths = &lengths;
                 if (shared) |entry| if (entry.probe) {
                     entry.probe = false;
@@ -1883,6 +1883,59 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
     };
 }
 
+// One literal run per wrapper. A rewind can replace bindings in place, so
+// match the ordered bytes, not the backing pointers or an instruction count.
+pub const PrefixStrings = struct {
+    image: memory.Memory.Inputs,
+    index: std.AutoHashMapUnmanaged(u64, []const u8),
+    addresses: []const u64,
+    strings: []const []const u8,
+
+    fn literal(b: *const Sema.Binding) ?[]const u8 {
+        if (b.dependency.target != null or b.dependency.kind != .string) return null;
+        const str = b.dependency.kind.string;
+        return if (str == .literal) str.literal else null;
+    }
+
+    fn bind(g: *Graph, s: *Sema, bindings: []const Sema.Binding, data: []u64) !usize {
+        if (s.prefix_strings) |saved| {
+            if (bindings.len < saved.strings.len) return 0;
+            for (saved.strings, bindings[0..saved.strings.len]) |bytes, *b| {
+                if (!std.mem.eql(u8, bytes, literal(b) orelse return 0)) return 0;
+            }
+            if (!try saved.image.restore(&g.mem)) return 0;
+            @memcpy(data[0..saved.addresses.len], saved.addresses);
+            g.strings = saved.index;
+        } else {
+            var count: usize = 0;
+            var remaining: usize = 65536;
+            for (bindings[0..@min(bindings.len, 4096)]) |*b| {
+                const bytes = literal(b) orelse break;
+                if (bytes.len >= remaining) break;
+                remaining -= bytes.len + 1;
+                count += 1;
+            }
+            if (count < 64) return 0;
+            const start = g.mem.used;
+            const a = s.arena;
+            const strings = try a.alloc([]const u8, count);
+            try g.strings.ensureTotalCapacity(a, @intCast(count));
+            for (bindings[0..count], strings, data[0..count]) |*b, *str, *ptr| {
+                const bytes = try b.dependency.kind.string.terminated(a);
+                str.* = bytes;
+                const input = bytes[0 .. bytes.len + 1];
+                ptr.* = try g.mem.input(input, 1);
+                g.strings.putAssumeCapacityNoClobber(ptr.*, input);
+            }
+            const saved = try a.create(PrefixStrings);
+            saved.* = .{ .image = try .save(&g.mem, a, start), .strings = strings, .addresses = try a.dupe(u64, data[0..count]), .index = g.strings };
+            s.prefix_strings = saved;
+        }
+        g.borrowed_strings = true;
+        return g.strings.count();
+    }
+};
+
 // Sibling prefix probes share the wrapper arena, never virtual memory.
 // Keep one leaf for the first call (length guards enabled) and one for
 // the general lowering after a mismatch. Never save a pointer argument.
@@ -1980,7 +2033,7 @@ const Graph = struct {
     };
 
     arena: Allocator,
-    prefix: bool = false,
+    prefix: ?*Sema = null,
     file_initializer: ?struct { path: []const u8, root: Inst.Index },
     record_argument: bool = false,
     outputs: Outputs = .{ .returned = false, .result = .{ .direct = .undefined_value } },
@@ -2005,6 +2058,7 @@ const Graph = struct {
     callbacks: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     interiors: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     strings: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    borrowed_strings: bool = false,
     literals: std.StringHashMapUnmanaged(u64) = .empty,
     tables: std.ArrayList(struct { binding: *const Sema.Binding, queries: []const Sema.Binding }) = .empty,
     table_inputs: std.AutoHashMapUnmanaged(u64, struct { base: u64, token: u64 }) = .empty,
@@ -2066,6 +2120,14 @@ const Graph = struct {
             slot.* = .{ .offset = @intCast(i * 8), .target = .{ .named = child } };
         }
         return .{ .bytes = bytes, .alignment = 8, .slots = slots };
+    }
+
+    fn putString(g: *Graph, ptr: u64, bytes: []const u8) !void {
+        if (g.borrowed_strings) {
+            g.strings = try g.strings.clone(g.seals.arena);
+            g.borrowed_strings = false;
+        }
+        try g.strings.put(g.seals.arena, ptr, bytes);
     }
 
     fn stringInput(g: *const Graph, ptr: u64) !struct { []const u8, usize } {
@@ -2245,8 +2307,8 @@ const Graph = struct {
         const message = if (requirement == null) "called at comptime here" else "called at comptime from here";
         var it = std.mem.reverseIterator(callers);
         while (it.next()) |frame| {
-            const site = g.instruction_sites.get(&frame.body.values[frame.next.? - 1]) orelse continue;
-            notes[count] = Sema.sourceNote(d, site.file, site.file.program.tree.nodeToSpan(site.node), message);
+            const location = g.instructionSite(frame, frame.next.? - 1) orelse continue;
+            notes[count] = Sema.sourceNote(d, location.file, location.file.program.tree.nodeToSpan(location.node), message);
             count += 1;
         }
         d.notes = notes[0..count];
@@ -2333,7 +2395,7 @@ const Graph = struct {
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
         const ctx = parent.evaluation;
-        const cache = if (g.prefix and request == .arguments) PrefixLeaf.entry(parent, owner, request.arguments) else null;
+        const cache = if (g.prefix != null and request == .arguments) PrefixLeaf.entry(parent, owner, request.arguments) else null;
         const prior = if (cache) |map| map.get(owner.symbol) else null;
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         if (prior) |leaf| if (leaf.matches(ctx, request.arguments)) {
@@ -2418,6 +2480,25 @@ const Graph = struct {
         for (cells[offset..][0..8], bytes) |*cell, byte| cell.value = byte;
     }
 
+    // The open wrapper already owns its diagnostic sites. Resolve them only
+    // on failure, while the lowering is suspended and the slices are live.
+    fn instructionSite(g: *const Graph, frame: ir.Frame, ref: ir.Ref) ?Sema.Failure {
+        if (g.prefix) |s| if (frame.function == 0) {
+            const kind = frame.body.values[ref].kind;
+            if (kind == .call and kind.call.target == null) {
+                var cursor: usize = 0;
+                for (frame.body.values[0..ref]) |*v| {
+                    cursor += @intFromBool(v.kind == .data or (v.kind == .call and v.kind.call.target == null));
+                }
+                if (s.bindings.items[cursor].comptime_site) |location| return location;
+            }
+            var it = std.mem.reverseIterator(s.instruction_sites.items);
+            while (it.next()) |entry| if (entry.ref == ref) return entry.location;
+            return null;
+        };
+        return g.instruction_sites.get(&frame.body.values[ref]);
+    }
+
     fn bind(g: *Graph, sema: *Sema, body: ir.Function) !ir.Program.Definition {
         const a = g.arena;
         const ctx = sema.evaluation;
@@ -2427,26 +2508,36 @@ const Graph = struct {
             .decl_val, .field_ptr_load => true,
             else => false,
         } else false;
+        const scratch = g.seals.arena;
         for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure);
-        for (sema.instruction_sites.items) |site| try g.instruction_sites.put(a, &body.values[site.ref], site.location);
+        if (g.prefix != sema) {
+            try g.instruction_sites.ensureUnusedCapacity(scratch, @intCast(sema.instruction_sites.items.len));
+            for (sema.instruction_sites.items) |entry| g.instruction_sites.putAssumeCapacity(&body.values[entry.ref], entry.location);
+        }
         for (sema.error_returns.items) |site| try g.error_returns.put(a, &body.values[site.ref], site.site);
         var calls: std.ArrayList(ir.Program.Target) = .empty;
         var data: []u64 = &.{};
         var cursor: usize = 0;
+        var bound: usize = 0;
         for (body.values, 0..) |v, i| {
             if (v.kind == .tls_address) return error.RuntimeArgument;
             if (v.kind != .data and v.kind != .call) continue;
             if (v.kind == .call and v.kind.call.target != null) continue;
+            if (cursor < bound) {
+                assert(v.kind.data == cursor);
+                cursor += 1;
+                continue;
+            }
             const binding = sema.bindings.items[cursor];
             const decl = binding.decl;
             const kind = binding.dependency.kind;
             if (v.kind == .call) {
                 assert(kind == .call);
-                if (binding.comptime_site) |site| try g.instruction_sites.put(a, &body.values[i], site);
-                try calls.append(a, .{ .site = @intCast(i), .function = try g.functionIndex(decl) });
+                if (g.prefix != sema) if (binding.comptime_site) |location| try g.instruction_sites.put(scratch, &body.values[i], location);
+                try calls.append(scratch, .{ .site = @intCast(i), .function = try g.functionIndex(decl) });
             } else {
                 assert(v.kind.data == cursor);
-                if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);
+                if (data.len == 0) data = try scratch.alloc(u64, sema.bindings.items.len);
                 data[cursor] = switch (kind) {
                     .call => ir.Program.functionToken(try g.functionIndex(decl)),
                     .extern_address => |symbol| blk: {
@@ -2535,7 +2626,7 @@ const Graph = struct {
                             }
                             if ((slot.string_descriptor or binding.string_descriptors) and (g.outputs.result == .records or g.outputs.result == .record)) {
                                 const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
-                                try g.strings.put(a, address, literal.bytes[slot.target.interior..][0 .. len + 1]);
+                                try g.putString(address, literal.bytes[slot.target.interior..][0 .. len + 1]);
                             }
                         }
                         break :blk ptr;
@@ -2619,12 +2710,19 @@ const Graph = struct {
                             }
                             const len = std.mem.readInt(u64, input.bytes[entry.offset + 8 ..][0..8], .little);
                             const start = entry.target.interior;
-                            try g.strings.put(a, base + start, input.bytes[start..][0 .. len + 1]);
+                            try g.putString(base + start, input.bytes[start..][0 .. len + 1]);
                         };
                         slot.value_ptr.* = base;
                         break :blk base;
                     },
                     .string => |str| blk: {
+                        if (g.prefix == sema and g.strings.count() == 0 and data.len - cursor >= 64) {
+                            const n = try PrefixStrings.bind(g, sema, sema.bindings.items[cursor..], data[cursor..]);
+                            if (n != 0) {
+                                bound = cursor + n;
+                                break :blk data[cursor];
+                            }
+                        }
                         const slot = if (binding.dependency.target != null) try g.inputs.getOrPut(a, decl.symbol) else null;
                         if (slot) |entry| if (entry.found_existing) break :blk entry.value_ptr.*;
                         const terminated = try str.terminated(a);
@@ -2635,7 +2733,7 @@ const Graph = struct {
                         // literal. An array declaration owns a distinct allocation.
                         const row = g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice;
                         if (slot == null or (row and str == .literal and binding.dependency.sequence_form != .array))
-                            try g.strings.put(a, ptr, bytes);
+                            try g.putString(ptr, bytes);
                         break :blk ptr;
                     },
                 };

@@ -60,6 +60,13 @@ pub const Memory = struct {
 
     /// Allocate uninitialized bytes. Only padding between objects costs cells.
     pub fn alloc(m: *Memory, size: usize, alignment: usize) !u64 {
+        const address = try m.reserve(size, alignment);
+        @memset(m.cells[m.used - size .. m.used], .{ .value = null, .end = @intCast(m.used), .read_only = false });
+        return address;
+    }
+
+    // Initialize padding here. The caller fills every cell of the object once.
+    fn reserve(m: *Memory, size: usize, alignment: usize) !u64 {
         if (size == 0) return error.InvalidSize;
         if (@popCount(alignment) != 1) return error.InvalidAlignment;
         const next = m.base + m.used;
@@ -79,19 +86,40 @@ pub const Memory = struct {
         if (m.used == 0) m.base = address;
         @memset(m.cells[m.used..start], .{ .value = null, .end = 0, .read_only = false });
         m.used = end;
-        @memset(m.cells[start..end], .{ .value = null, .end = end, .read_only = false });
         return if (m.tagged) (@as(u64, end) << 32) | address else address;
     }
 
     /// Copy immutable bytes (u8) or a snapshot with holes (?u8).
     pub fn input(m: *Memory, bytes: anytype, alignment: usize) !u64 {
-        const address = try m.alloc(bytes.len, alignment);
+        const address = try m.reserve(bytes.len, alignment);
         for (m.cells[m.used - bytes.len .. m.used], bytes) |*cell, byte| {
-            cell.value = byte;
-            cell.read_only = true;
+            cell.* = .{ .value = byte, .end = @intCast(m.used), .read_only = true };
         }
         return address;
     }
+
+    /// An immutable run of byte-aligned inputs. Tagged ends and addresses
+    /// are meaningful only at the same offset in a fresh execution.
+    pub const Inputs = struct {
+        base: u64,
+        start: usize,
+        cells: []const Cell,
+
+        pub fn save(m: *const Memory, a: Allocator, start: usize) !Inputs {
+            std.debug.assert(m.tagged);
+            std.debug.assert(start < m.used);
+            const cells = m.cells[start..m.used];
+            for (cells) |cell| std.debug.assert(cell.read_only);
+            return .{ .base = m.base, .start = start, .cells = try a.dupe(Cell, cells) };
+        }
+
+        pub fn restore(inputs: Inputs, m: *Memory) !bool {
+            if (!m.tagged or m.base != inputs.base or m.used != inputs.start) return false;
+            _ = try m.reserve(inputs.cells.len, 1);
+            @memcpy(m.cells[inputs.start..m.used], inputs.cells);
+            return true;
+        }
+    };
 
     /// Seal a fresh copy. The source and any pointers in its contents
     /// retain their original permissions.
@@ -217,6 +245,31 @@ pub const Memory = struct {
         for (cells, 0..) |*cell, i| cell.value = @truncate(value >> @intCast(i * 8));
     }
 };
+
+test "saved inputs require the same virtual placement and retain separate bounds" {
+    var cells: [16]Cell = undefined;
+    var m: Memory = .initComptime(&cells);
+    _ = try m.alloc(2, 4);
+    const first = try m.input("ab", 1);
+    const second = try m.input("xyz", 1);
+    const saved = try Memory.Inputs.save(&m, testing.allocator, 2);
+    defer testing.allocator.free(saved.cells);
+    m = .initComptime(&cells);
+    _ = try m.alloc(2, 1);
+    try testing.expect(!try saved.restore(&m));
+    try testing.expectEqual(2, m.used);
+    m = .initComptime(&cells);
+    const prefix = try m.alloc(1, 4);
+    try testing.expect(!try saved.restore(&m));
+    _ = try m.alloc(1, 1);
+    try m.store(prefix, 1, 42);
+    try testing.expect(try saved.restore(&m));
+    try testing.expectEqual(42, try m.load(prefix, 1));
+    try testing.expectEqual('b', try m.load(first + 1, 1));
+    try testing.expectError(error.OutOfBounds, m.load(first + 2, 1));
+    try testing.expectEqual('x', try m.load(second, 1));
+    try testing.expectError(error.ReadOnly, m.store(second, 1, 0));
+}
 
 test "arena growth preserves tagged addresses and sealed snapshots" {
     var m: Memory = .initArena(testing.allocator);

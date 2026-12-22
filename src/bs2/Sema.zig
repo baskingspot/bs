@@ -3005,6 +3005,7 @@ expansions: u32,
 closed_calls: std.AutoHashMapUnmanaged(ClosedCall, ClosedCall.Result),
 memo_scope: usize = 0,
 prefix_leaves: [2]std.StringHashMapUnmanaged(*const Comptime.PrefixLeaf) = @splat(.empty),
+prefix_strings: ?*const Comptime.PrefixStrings = null,
 outer: ?*Sema,
 comptime_outputs: ?*Comptime.Outputs = null,
 captured_literals: std.AutoHashMapUnmanaged(ir.Ref, ir.Ref),
@@ -101900,6 +101901,8 @@ fn resumeOutput(s: *Sema, from: *Sema) void {
     from.anonymous_blocks = .empty;
     s.prefix_leaves = from.prefix_leaves;
     from.prefix_leaves = @splat(.empty);
+    s.prefix_strings = from.prefix_strings;
+    from.prefix_strings = null;
     s.resumeAnalysis(from);
     s.values = from.values;
     // If an expansion is abandoned, its index must not outlive its IR.

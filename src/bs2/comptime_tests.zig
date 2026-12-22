@@ -8297,6 +8297,34 @@ test "namespace aggregate initializers have their own branch quota" {
     , "start", 1201);
 }
 
+test "prefix literal inputs survive growth but reject in-place changes and shortened runs" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try analysisRoot(&files, a, "export fn start() u8 { return 42; }");
+    var evaluation = Comptime.init(gpa, a, a);
+    var s = Sema.init(a, a, &files, file.declaration(file.program.decls.getIndex("start").?), &evaluation);
+    var last = "old".*;
+    for (0..64) |i| {
+        try s.bindings.append(a, s.inlineData(.{ .string = .{ .literal = if (i == 63) &last else "a" } }));
+        try s.values.append(a, .{ .width = .qword, .kind = .{ .data = @intCast(i) } });
+    }
+    try testing.expectEqualStrings("old\x00", try evaluation.prefixBytes(&s, 63, 4));
+    const image = s.prefix_strings.?;
+    try s.bindings.append(a, s.inlineData(.{ .string = .{ .literal = "extra" } }));
+    try s.values.append(a, .{ .width = .qword, .kind = .{ .data = 64 } });
+    try testing.expectEqualStrings("extra", try evaluation.prefixBytes(&s, 64, 5));
+    try testing.expectEqual(64, image.index.count());
+    last = "new".*;
+    try testing.expectEqualStrings("new", try evaluation.prefixBytes(&s, 63, 3));
+    s.bindings.shrinkRetainingCapacity(63);
+    s.values.shrinkRetainingCapacity(63);
+    try testing.expectEqualStrings("a\x00", try evaluation.prefixBytes(&s, 62, 2));
+    try testing.expectError(error.OutOfBounds, evaluation.prefixBytes(&s, 62, 3));
+}
+
 fn analysisRoot(files: *Files, a: std.mem.Allocator, source: [:0]const u8) !*const Files.File {
     try files.enqueue(a, Files.root);
     var diagnostic: ?Diagnostic = null;
