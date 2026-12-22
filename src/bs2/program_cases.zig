@@ -81,6 +81,7 @@ pub const Family = enum {
     delimiter,
     decode,
     host,
+    prong,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -150,6 +151,7 @@ pub const Family = enum {
             .delimiter => Delimiter,
             .decode => Decode,
             .host => Host,
+            .prong => Prong,
         };
     }
 
@@ -2255,6 +2257,36 @@ const Host = packed struct(u4) {
         try w.print("    if (table[{s}].call(0)) |_| return 1 else |err| if (err != error.Missing) return 2;\n", .{index});
         try w.print("    const result = table[{s}].call(42) catch return 3;\n    if (!result.ok) return 4;\n", .{index});
         try w.print("    return @intCast(result.value{s});\n}}\npub fn main() u8 {{ return run({s}); }}\n", .{ if (r.nested) ".bits" else "", if (r.dynamic) "1" else "" });
+        return single(a, &source, 42);
+    }
+};
+
+// Observe the write as well as the value of a switch arm. Either a block
+// around the switch or an arm inside it can choose the value at the join.
+const Prong = packed struct(u5) {
+    byte: bool,
+    tagged: bool,
+    assign: bool,
+    early: bool,
+    outer: bool,
+
+    fn render(r: Prong, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.print("const Key = {s} {{ left, right }};\n", .{if (r.tagged) "union(enum)" else "enum"});
+        try w.writeAll("const Mark = enum(u8) { none = 1, other = 3, chosen = 9 };\nfn pick(mode: u8, key: Key) u8 {\n    var seen: u8 = mode;\n");
+        const ty = if (r.byte) "u8" else "Mark";
+        if (r.assign) try w.print("    var out: {s} = undefined;\n    out = ", .{ty}) else try w.print("    const out: {s} = ", .{ty});
+        try w.writeAll("block: {\n");
+        if (r.early) try w.print("        if (mode == 1) break :block {s};\n", .{if (r.byte) "1" else ".none"});
+        try w.writeAll("        break :block switch (key) {\n            .left => arm: {\n                seen = 20;\n");
+        const other = if (r.byte) "3" else ".other";
+        if (r.outer) try w.print("                if (mode == 2) break :block {s};\n", .{other});
+        try w.print("                break :arm {s};\n            }},\n            .right => {s},\n        }};\n    }};\n", .{ if (r.byte) "9" else ".chosen", other });
+        try w.print("    return seen + {s};\n}}\n", .{if (r.byte) "out" else "@backingInt(out)"});
+        try w.writeAll("pub fn main() u8 {\n    if (pick(0, .left) != 29) return 1;\n    if (pick(0, .right) != 3) return 2;\n");
+        try w.print("    if (pick(1, .left) != {d}) return 3;\n    if (pick(2, .left) != {d}) return 4;\n", .{ @as(u8, if (r.early) 2 else 29), @as(u8, if (r.outer) 23 else 29) });
+        try w.writeAll("    return 42;\n}\n");
         return single(a, &source, 42);
     }
 };

@@ -12104,7 +12104,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon }))
                 {
                     const inner = p.blockBody(inst);
-                    if (store != null or discarded != 0 or inner.len == 0 or try p.voidTarget(inner[inner.len - 1]) != inst) return unsupported;
+                    if (store != null or discarded != 0 or inner.len == 0 or try p.breakTarget(inner[inner.len - 1]) != inst) return unsupported;
+                    // A value break leaves the store outside the block.
+                    if (p.data(inner[inner.len - 1]).@"break".operand != .void_value) {
+                        if (try s.valueBlock(inst, nested, result, depth) == null) return true;
+                        continue;
+                    }
                     var scope: BreakScope = .{ .target = inst, .assignment = true };
                     if (try s.scopedStatements(statements[count..][0..1], inner, result, depth + 1, &scope)) return true;
                     count += 1;
@@ -13010,10 +13015,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     singleBreak(p.tree, p.tree.ifSimple(stmt).ast.then_expr) and valueTarget(p, body) == @backingInt(target))
                 {
                     const guard = try p.ifBlock(block);
-                    if (try p.breakTarget(guard.action) == target) {
+                    const exit = try p.breakTarget(guard.action);
+                    if (exit == target or (count == statements.len and switch_cases.forwardsArm(p.zir, target, exit))) {
                         // A shared destination collects these arms until the last
                         // break. Only their conditions add expression depth.
-                        if (s.inline_loop) |loop| if (loop.target == target and loop.value != null) {
+                        if (s.inline_loop) |loop| if (exit == target and loop.target == target and loop.value != null) {
                             if (try s.statementIf(block, stmt, result, depth)) return true;
                             continue;
                         };
@@ -54420,6 +54426,11 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
             if (try label.splitSwitchExits(s, key, &sw, site, s.body_result orelse return error.UnsupportedBody, depth, .statement)) return error.UnsupportedBody;
         }
         try s.switchReturns(i, key, &sw, depth, null);
+        if (try s.switchBlocks(i, key, sw, depth, null)) |value| {
+            const local = try s.enumValue(i, ty, value);
+            if (local != .enum_value) return error.TypeMismatch;
+            return local.enum_value.ref;
+        }
         const value = try s.switchValue(key, sw, depth, .{ .enum_type = ty });
         return value.integer.value.ref;
     }

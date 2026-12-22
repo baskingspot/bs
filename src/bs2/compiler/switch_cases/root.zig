@@ -249,12 +249,31 @@ pub fn armEnd(zir: Zir, target: Inst.Index, body: []const Inst.Index) ArmEnd {
 
 /// Inspect exits before resolving the switch operand or its labels.
 pub fn exitArm(zir: Zir, block: Zir.UnwrappedSwitchBlock, target: Inst.Index) ?[]const Inst.Index {
+    return findExit(zir, block, target, null);
+}
+
+/// In `break :outer switch (...) { ... => arm: { ... } }`, a guarded
+/// break to outer can join the arm's result only if both breaks pass
+/// their operand on unchanged. Even an intervening cast may trap.
+pub fn forwardsArm(zir: Zir, arm: Inst.Index, outer: Inst.Index) bool {
+    const tags = zir.instructions.items(.tag);
+    if (tags[@backingInt(arm)] != .block or tags[@backingInt(outer)] != .block) return false;
+    const block = zir.extraData(Inst.Block, zir.instructions.items(.data)[@backingInt(outer)].pl_node.payload_index);
+    const body = zir.bodySlice(block.end, block.data.body_len);
+    const exit = armEnd(zir, outer, body);
+    if (exit != .live) return false;
+    const sw = exit.live.toIndex() orelse return false;
+    if (tags[@backingInt(sw)] != .switch_block) return false;
+    return findExit(zir, zir.getSwitchBlock(sw), sw, arm.toRef()) != null;
+}
+
+fn findExit(zir: Zir, block: Zir.UnwrappedSwitchBlock, target: Inst.Index, operand: ?Inst.Ref) ?[]const Inst.Index {
     var reader: Reader = .{ .zir = zir, .target = target, .offset = block.end };
-    if (block.else_case) |fallback| if (reader.breaksToTarget(fallback.body)) return fallback.body;
+    if (block.else_case) |fallback| if (reader.exitsWith(fallback.body, operand)) return fallback.body;
     var it = block.iterateCases();
     while (it.next()) |case| {
         const body = reader.take(case.prong_info.body_len);
-        if (reader.breaksToTarget(body)) return body;
+        if (reader.exitsWith(body, operand)) return body;
         for (case.item_infos) |item| reader.offset += item.bodyLen() orelse 0;
         for (case.range_infos) |range| {
             reader.offset += range[0].bodyLen() orelse 0;
@@ -1144,9 +1163,12 @@ const Reader = struct {
     }
 
     fn breaksToTarget(r: Reader, body: []const Inst.Index) bool {
-        const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
-        if (end.tag != .@"break" and end.tag != .break_inline) return false;
-        return r.zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst == r.target;
+        return r.exitsWith(body, null);
+    }
+
+    fn exitsWith(r: Reader, body: []const Inst.Index, operand: ?Inst.Ref) bool {
+        const exit = armEnd(r.zir, r.target, body);
+        return exit == .live and (operand == null or exit.live == operand.?);
     }
 
     fn result(r: Reader, body: []const Inst.Index, tag: Inst.Tag) !Inst.Ref {
@@ -2215,6 +2237,21 @@ test "a break operand joins only the switch and its immediate destination" {
     try testing.expectEqual(3, (try f.expectOp(sw.fallback.result, .int)).int);
     try testing.expectEqual(0, sw.postponed(f.zir, f.index).?);
     try testing.expectEqual(null, sw.postponed(f.zir, dest));
+}
+
+test "a prong forwards to the label only across two direct value breaks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    inline for (.{ "", "1 + " }) |after_switch| {
+        inline for (.{ "", "2 + " }) |after_arm| {
+            const f = try Fixture.init(arena.allocator(), "fn pick(n: u8) u8 { const x: u8 = out: { break :out " ++ after_switch ++
+                "switch (n) { 1 => 2, else => " ++ after_arm ++ "arm: { if (n == 0) break :out 3; break :arm 4; } }; }; return x; }");
+            const tags = f.zir.instructions.items(.tag);
+            const outer = std.mem.findScalar(Inst.Tag, tags, .block).?;
+            const arm = std.mem.findScalarPos(Inst.Tag, tags, outer + 1, .block).?;
+            try testing.expectEqual(after_switch.len == 0 and after_arm.len == 0, forwardsArm(f.zir, @fromBackingInt(@intCast(arm)), @fromBackingInt(@intCast(outer))));
+        }
+    }
 }
 
 test "only the inner continue closes the inner header ahead of an outer break" {

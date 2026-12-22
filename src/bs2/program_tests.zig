@@ -512,6 +512,14 @@ test "generated callback tables preserve the selected target and adapter capture
     try regression(.host, 15);
 }
 
+test "generated labeled switch prongs retain writes and break values" {
+    try regression(.prong, 4);
+    try regression(.prong, 8);
+    try regression(.prong, 16);
+    try regression(.prong, 28);
+    try regression(.prong, 31);
+}
+
 test "generated union array writes still check the active field" {
     const program: []const File = &.{.{ .path = "root.zig", .bytes =
         \\const Nodes = union(enum) { data: [3]u32, empty };
