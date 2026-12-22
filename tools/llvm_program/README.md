@@ -142,6 +142,15 @@ a branch. `proved` also expresses indexed memory addresses as `getelementptr`
 after the checked address calculation. This lets the vectorizer see the
 stride. Compare `checked`, `flags`, `proved-scalar` and `proved` on `lines`.
 
+`proved` also uses the true edge of a checked unsigned `i + span <= len`.
+In a block reached only by that edge, adding a constant through `span`
+cannot wrap. Indexing against the same length requires a strictly smaller
+offset. A single-block inner loop can use a window of `stride` elements
+when its cursor starts at `i`, its counter runs from zero to a constant
+trip count by ones, and `stride <= span / trips`. At iteration `k` the
+cursor is `i + k * stride`, so even the last window fits. Extra incoming
+edges invalidate this argument. The guard and pointer checks stay in place.
+
 Debug checks compare all applications with Zig Debug and independent Python
 oracles. They cover binary data, ties, boundary offsets, decimal transitions,
 I/O errors, an overflow trap, repeated same-signature calls, and a renamed

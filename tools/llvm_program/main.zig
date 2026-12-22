@@ -276,6 +276,65 @@ fn binary(w: *Writer, i: usize, bits: u8, op: anytype, f: ir.Function, mode: red
     try w.print("  %v{d} = {s} i{d} %v{d}, %v{d}\n", .{ i, instruction, bits, op.lhs, op.rhs });
 }
 
+const Window = struct {
+    cursor: ir.Ref,
+    len: ir.Ref,
+    span: u64,
+
+    fn contains(win: Window, f: ir.Function, index: ir.Ref) bool {
+        if (index == win.cursor) return win.span != 0;
+        const delta = offset(f, index, win.cursor) orelse return false;
+        return delta < win.span;
+    }
+
+    fn offset(f: ir.Function, ref: ir.Ref, cursor: ir.Ref) ?u64 {
+        const v = f.values[ref];
+        if (v.width != .qword or v.kind != .binary) return null;
+        const op = v.kind.binary;
+        if (op.op != .add or op.lhs != cursor or op.bits != 0 or op.pointer_check != .none) return null;
+        const rhs = f.values[op.rhs].kind;
+        return if (rhs == .constant) rhs.constant else null;
+    }
+
+    // The checked sum in the guard has already succeeded on this edge.
+    fn guarded(f: ir.Function, b: usize, incoming: []const u8) ?Window {
+        if (b == 0 or incoming[b] != 1 or f.blocks[b - 1].exit != .branch) return null;
+        const br = f.blocks[b - 1].exit.branch;
+        if (br.signed or br.yes != b or br.op != .lte or f.values[br.lhs].kind != .binary) return null;
+        const cursor = f.values[br.lhs].kind.binary.lhs;
+        return .{ .cursor = cursor, .len = br.rhs, .span = offset(f, br.lhs, cursor) orelse return null };
+    }
+
+    fn body(f: ir.Function, b: usize, incoming: []const u8) ?Window {
+        if (guarded(f, b, incoming)) |window| return window;
+        if (b < 3 or incoming[b] != 1 or incoming[b - 1] != 2) return null;
+        const entry = f.blocks[b - 2];
+        const header = f.blocks[b - 1];
+        const latch = f.blocks[b];
+        if (entry.exit != .enter or header.exit != .branch or latch.exit != .repeat) return null;
+        const enter = entry.exit.enter;
+        const back = latch.exit.repeat;
+        const br = header.exit.branch;
+        if (enter.target != b - 1 or back.target != b - 1 or back.exits or br.yes != b or br.signed or br.op != .lt) return null;
+        if (br.lhs < entry.end or br.lhs - entry.end >= enter.len) return null;
+        const slot = br.lhs - entry.end;
+        const seed = f.values[f.arguments[enter.start + slot]].kind;
+        const trips = f.values[br.rhs].kind;
+        if (seed != .constant or seed.constant != 0 or trips != .constant or trips.constant == 0) return null;
+        if (!increment(f, f.arguments[back.start + slot], br.lhs)) return null;
+        const outer = guarded(f, b - 2, incoming) orelse return null;
+        // At iteration k the cursor is outer.cursor + k * stride. Division
+        // proves the entire last window fits without overflowing the proof.
+        for (0..enter.len) |i| {
+            if (f.arguments[enter.start + i] != outer.cursor) continue;
+            const cursor = entry.end + @as(ir.Ref, @intCast(i));
+            const stride = offset(f, f.arguments[back.start + i], cursor) orelse continue;
+            if (stride <= outer.span / trips.constant) return .{ .cursor = cursor, .len = outer.len, .span = stride };
+        }
+        return null;
+    }
+};
+
 fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mode, w: *Writer) !void {
     const f = func.body;
     try w.writeAll(if (f.floats == null) "define internal " else "define ");
@@ -299,9 +358,20 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
         try w.print("  %p{d} = alloca i8, i64 {d}, align {d}\n", .{ i, a.size, a.alignment });
     };
     try w.writeAll("  br label %b0\n");
+    var incoming: [1024]u8 = @splat(0);
+    if (mode == .proved) for (f.blocks) |pred| switch (pred.exit) {
+        .branch => |br| {
+            incoming[br.yes] +|= 1;
+            incoming[br.no] +|= 1;
+        },
+        .enter, .repeat => |edge| incoming[edge.target] +|= 1,
+        .jump => |edge| incoming[edge.target] +|= 1,
+        else => {},
+    };
     var start: usize = 0;
     var site: usize = 0;
     for (f.blocks, 0..) |block, b| {
+        const window = if (mode == .proved) Window.body(f, b, &incoming) else null;
         // Error status already travels in the ordinary .ret operand.
         try w.print("b{d}:\n", .{b});
         for (f.values[start..block.end], start..) |v, i| {
@@ -385,6 +455,12 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     }
                 },
                 .binary => |op| {
+                    if (window) |win| if (Window.offset(f, @intCast(i), win.cursor)) |delta| {
+                        if (delta <= win.span) {
+                            try w.print("  %v{d} = add nuw i64 %v{d}, {d}\n", .{ i, win.cursor, delta });
+                            continue;
+                        }
+                    };
                     if ((mode == .flags or mode == .proved) and boundedIncrement(f, i, op.lhs)) {
                         try w.print("  %v{d} = add nuw i{d} %v{d}, 1\n", .{ i, bits, op.lhs });
                     } else try binary(w, i, bits, op, f, mode);
@@ -407,8 +483,11 @@ fn emitFunction(func: Function, functions: []const Function, mode: reduction.Mod
                     try w.print("  %v{d} = add i{d} 0, %v{d}\n", .{ i, bits, ref });
                 },
                 .bounds => |check| {
-                    try w.print("  %bad{d} = icmp {s} i{d} %v{d}, %v{d}\n", .{ i, if (check.inclusive) "ugt" else "uge", bits, check.index, check.len });
-                    try trapIf(w, i);
+                    const safe = if (window) |win| check.len == win.len and win.contains(f, check.index) else false;
+                    if (!safe) {
+                        try w.print("  %bad{d} = icmp {s} i{d} %v{d}, %v{d}\n", .{ i, if (check.inclusive) "ugt" else "uge", bits, check.index, check.len });
+                        try trapIf(w, i);
+                    }
                     try w.print("  %v{d} = add i{d} 0, %v{d}\n", .{ i, bits, check.index });
                 },
                 inline .store, .load => |mem, tag| {
@@ -540,6 +619,30 @@ test "only constant offsets inside the stack slot avoid checked addition" {
         var out = Writer.Allocating.init(a);
         try compile(a, prefix ++ offset ++ "+n;}", .proved, &out.writer);
         try std.testing.expectEqual(1 + i, std.mem.count(u8, out.written(), "call {i64, i1} @llvm.uadd.with.overflow.i64"));
+    }
+}
+
+test "cursor windows require the same length, a checked guard and a bounded recurrence" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const prefix = "export fn read(p:[*]const u8,n:usize,i:usize) u8 {const s=p[0..n];var x:u8=0;";
+    const inner = "var j=i;var k:usize=0;while(k<3):(k+=1){x^=s[j+3];";
+    const guard = "if(i+12<=s.len){";
+    const tail = "}}return x;}";
+    inline for (.{
+        .{ guard ++ inner ++ "j+=4;", 0 },
+        .{ guard ++ inner ++ "j+=5;", 1 },
+        .{ "if(i+11<=s.len){" ++ inner ++ "j+=4;", 1 },
+        .{ "if(i+%12<=s.len){" ++ inner ++ "j+=4;", 1 },
+        .{ guard ++ "var j=i;var k:usize=0;while(k<3):(k+=1){x^=s[j+4];j+=4;", 1 },
+        .{ guard ++ "var j=i;var k:usize=0;while(k<3):(k+=1){if(k==1){j+=8;continue;}x^=s[j+3];j+=4;", 1 },
+        .{ "if(i+12<=n+1){" ++ inner ++ "j+=4;", 1 },
+        .{ guard ++ "{x^=s[i];x^=s[i+11];x^=s[i+12];", 1 },
+    }) |case| {
+        var out = Writer.Allocating.init(a);
+        try compile(a, prefix ++ case[0] ++ tail, .proved, &out.writer);
+        try std.testing.expectEqual(case[1], std.mem.count(u8, out.written(), "icmp uge i64"));
     }
 }
 
