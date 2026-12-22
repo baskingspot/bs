@@ -814,6 +814,31 @@ test "main edits change startup without changing the status of other entries" {
     if (tests.native) try tests.execute(again, .{ .exited = 1 });
 }
 
+test "startup follows a re-exported main in its declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root = "const impl = @import(\"impl.zig\"); pub const main = impl.run;";
+    _ = try s.requestMain("root.zig");
+    try testing.expectEqualStrings("impl.zig", (try s.supply(root)).?);
+    try testing.expectEqual(null, try s.supply("pub fn run() u8 { return 13; }"));
+    try s.generate();
+    const plain = try s.finish();
+    defer gpa.free(plain);
+    if (tests.native) try tests.execute(plain, .{ .exited = 13 });
+
+    _ = try s.requestMain("root.zig");
+    try testing.expectEqualStrings("impl.zig", (try s.supply(root)).?);
+    try testing.expectEqualStrings("std:std.zig", (try s.supply(
+        \\const Context = @import("std").process.Init.Minimal;
+        \\pub fn run(ctx: Context) u8 { return if (ctx.args.vector.len == 0) 3 else 42; }
+    )).?);
+    try testing.expectEqual(null, try s.supply("pub const process = struct { pub const Init = struct { pub const Minimal = struct {}; }; };"));
+    try s.generate();
+    const minimal = try s.finish();
+    defer gpa.free(minimal);
+    if (tests.native) try tests.execute(minimal, .{ .exited = 42 });
+}
+
 test "only a public root main with a supported signature is an implicit Zig entry" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -771,6 +771,46 @@ test "reflected record address checks the selected initializer without a runtime
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "explicit comptime reads imported and local constants across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const options = @import("opts.zig");
+        \\const local = options.enabled;
+        \\export fn start() u8 {
+        \\    if (comptime options.enabled) return 42;
+        \\    if (comptime local) return 5;
+        \\    return 13;
+        \\}
+        },
+        .{ .path = "opts.zig", .bytes = "pub const enabled: bool = true;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const enabled: bool = false;";
+    try tests.checkFiles(&s, &files, "start", 13);
+}
+
+test "projected enum fields select target switch arms in the declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const cfg = @import("lib.zig").cfg;
+        \\export fn start() u8 { return if (cfg.a == .high and cfg.b == .low) 42 else 1; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const builtin = @import("builtin");
+        \\const Level = enum { low, high };
+        \\const Config = struct { a: Level, b: Level };
+        \\pub const cfg: Config = .{
+        \\    .a = switch (builtin.os.tag) { .linux => .high, else => @compileError("inactive") },
+        \\    .b = switch (builtin.os.tag) { .windows => .high, else => .low },
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "projected enum follows qualified mode default and root override" {
     const root =
         \\const lib = @import("lib.zig");

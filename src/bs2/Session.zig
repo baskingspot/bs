@@ -287,6 +287,7 @@ const Snapshot = struct {
         graphs: [2]std.heap.ArenaAllocator,
         failure: Program.Diagnostics,
         selection: ?TestSelection,
+        pending_main: ?Files.Decl = null,
         main: ?Program.Main = null,
         work: std.array_hash_map.String(Work) = .empty,
         applications_first: bool = false,
@@ -1279,8 +1280,22 @@ const Snapshot = struct {
         if (main.decl.linkage != .normal) return false;
         if (queue.work.contains("_start")) return error.DuplicateSymbol;
         try queue.checkDecl(root, main.decl);
-        queue.main = try root.program.mainParameter(main.decl);
-        const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
+        queue.pending_main = main;
+        return true;
+    }
+
+    // Like the parameter type, an entry alias can request another module.
+    fn prepareMain(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator, root_main: Files.Decl) !void {
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const main = if (root_main.file.program.isFunctionDecl(root_main.decl)) root_main else blk: {
+            var origin: Files.Origin = .empty;
+            const bound = try s.files.bind(.call, scratch, root_main.file, .decl("main"), &reached, &origin);
+            if (bound.member != null or bound.factory_method != null or bound.receiver != null) return error.UnsupportedEntry;
+            break :blk bound.file.declaration(bound.index);
+        };
+        const p = &main.file.program;
+        queue.main = try p.mainParameter(main.decl);
+        const result = if (queue.main) |m| m.result else (try p.function(main.decl, &.{})).signature.result;
         switch (result) {
             .wide, .extended, .optional_wide, .record, .tagged, .optional_tagged, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .callback, .optional_callback, .descriptor_ptr, .bare_error, .optional_error, .optional_union, .error_wide, .error_vector, .error_single, .error_optional_single, .error_slice, .error_record, .error_array, .error_tagged => return error.UnsupportedEntry,
             .error_comptime => return error.UnsupportedEntry,
@@ -1293,11 +1308,13 @@ const Snapshot = struct {
                 if (result == .error_scalar) s.startup.result = .error_status;
             },
         }
-        s.entry = main.symbol;
-        // A parameter can name either the stack ABI or a normal Zig record.
-        // Resolve aliases before scheduling the first function.
-        if (queue.main == null) try queue.demand(main, 0);
-        return true;
+        const parameter = if (queue.main) |m| try s.files.checkMainParameter(scratch, main.file, m.ty, &reached) else null;
+        for (reached.items) |ns| try queue.reach(s, ns.file, ns.container, ns.name);
+        const entry = if (parameter == .full) try s.processStart(session, queue, result) else main;
+        s.startup.args = parameter != null;
+        s.entry = entry.symbol;
+        try queue.demand(entry, 0);
+        queue.pending_main = null;
     }
 
     fn processStart(s: *Snapshot, session: *Session, queue: *Queue, result: Program.Result) !Files.Decl {
@@ -1307,7 +1324,7 @@ const Snapshot = struct {
             .scalar => source ++ "const fallible = false; const status = true;",
             .error_void, .error_never => source ++ "const fallible = true; const status = false;",
             .error_scalar => source ++ "const fallible = true; const status = true;",
-            else => unreachable, // checked by demandMain
+            else => unreachable, // checked by prepareMain
         };
         const path = import_path.process_start;
         if (!s.files.by_path.contains(path)) {
@@ -1358,23 +1375,12 @@ const Snapshot = struct {
         const a = s.arena.allocator();
         const scratch = temporary.allocator();
         const collect_errors = session.collect_object_errors and s.output == .object and queue.selection == null;
-        if (queue.main != null and !s.startup.args) {
+        if (queue.pending_main) |main| {
             defer _ = temporary.reset(.retain_capacity);
-            const m = queue.main.?;
-            var reached: std.ArrayList(Files.Namespace) = .empty;
-            const parameter = s.files.checkMainParameter(scratch, m.ty, &reached) catch |err| {
+            s.prepareMain(session, queue, scratch, main) catch |err| {
                 if (err == error.MissingFile) return s.files.missing.?;
                 return err;
             };
-            for (reached.items) |ns| try queue.reach(s, ns.file, ns.container, ns.name);
-            const root = s.files.by_path.values()[0];
-            const entry = switch (parameter) {
-                .minimal => root.declaration(root.program.decls.getIndex("main").?),
-                .full => try s.processStart(session, queue, m.result),
-            };
-            s.startup.args = true;
-            s.entry = entry.symbol;
-            try queue.demand(entry, 0);
         }
         while (true) {
             // The queue and copied IR live in pending. Reuse Sema's scratch

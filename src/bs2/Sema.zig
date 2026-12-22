@@ -50867,7 +50867,12 @@ fn tagInitializer(s: *Sema, start: *const Files.File, ty: *const Enum, initializ
     var ref = initializer;
     var scope: ?names.Container = if (owner != null and owner.? != .main_struct_inst) .{ .owner = owner.?, .scope = .file } else null;
     for (0..Program.alias_limit) |_| {
-        const tag = p.tag(ref.toIndex() orelse return error.TypeMismatch);
+        const inst = ref.toIndex() orelse return error.TypeMismatch;
+        const tag = p.tag(inst);
+        if (tag == .switch_block) {
+            ref = try p.scalarBody(try p.targetArm(s.files.platform(), inst));
+            continue;
+        }
         if (tag != .field_ptr_load and tag != .decl_val) break;
         const decl = if (tag == .field_ptr_load) qualified: {
             var fields: [names.max_fields][]const u8 = undefined;

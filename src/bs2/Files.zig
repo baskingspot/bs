@@ -1961,10 +1961,10 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
     return error.NameTooDeep;
 }
 
-pub fn checkMainParameter(files: *Files, scratch: Allocator, ref: Inst.Ref, reached: *std.ArrayList(Namespace)) !enum { minimal, full } {
+pub fn checkMainParameter(files: *Files, scratch: Allocator, owner: *const File, ref: Inst.Ref, reached: *std.ArrayList(Namespace)) !enum { minimal, full } {
     files.observations.root = true;
     const root_file = files.by_path.values()[0];
-    var file: *const File = root_file;
+    var file = owner;
     var fields: [names.max_fields][]const u8 = undefined;
     var path = names.read(&file.program.zir, ref, null, &fields) catch return error.UnsupportedEntry;
     var origin: Origin = .empty;
