@@ -303,6 +303,25 @@ u32 bound. `unchecked` keeps a wide sum without overflow checks,
 `flags` adds no-wrap flags, and `proved` also narrows to u32. In the matcher,
 65,535 squared differences of at most 65,025 each fit.
 
+Inside other functions, `flags` and `proved` mark additions and
+multiplications as no-wrap and drop sign checks where the same compiler
+module bounds a sum over a one-block loop. The native backend drops the
+same checks. A length without a small bound, such as a slice's `usize`,
+gives no such proof.
+
+In `proved` mode the module also bounds the offsets such a loop adds to
+each base defined before it. If the base plus its largest offset fits, no
+address in the loop wraps. LLVM checks that once per base, before the loop.
+The original check stays in place and traps only if the first check failed
+and the address wraps, so the order of traps and writes cannot change. Since
+the first check is loop-invariant, `opt -O3` splits the loop on it and can
+vectorize the half without checks. The module offers a guard only if it
+removes the last trap from the body, for at most four bases and offsets
+below half the address space. `usize` lengths, bounds checks and bodies with
+branches or calls keep their old code. The Debug driver runs `spans.zig`
+with and without the guard. It compares the file each loop leaves behind
+with a bytewise model for overlapping and wrapping ranges.
+
 For a byte slice indexed immediately on the true edge of `i < len`,
 `proved` compares `i` with `min(len, 2^64 - base)`. Saturating the second
 operand at `maxInt(usize)` leaves the minimum unchanged even at base zero.

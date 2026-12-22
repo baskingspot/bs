@@ -2,8 +2,7 @@
 
 Run from the repository root on x86-64-v2 Linux with Zig 0.17.1, Python 3.10+,
 `cc`, GNU binutils and LLVM 23 (`opt-23` and `llc-23`, or `opt` and `llc` on
-`PATH`). No downloads, LLVM libraries linked into bs2, or changes to native
-code generation. No default build or CI step runs the experiment.
+`PATH`). No downloads or LLVM libraries linked into bs2. No default build or CI step runs the experiment.
 
 ```sh
 # Only the Zig tests and emitter, without external LLVM tools:
@@ -39,6 +38,10 @@ be negative, so the cast to u64 can fail.
 | unchecked | plain i64, a control valid only on nonoverflowing inputs |
 | flags | i64 with proved unsigned no-wrap (`nuw`) |
 | proved | i32 with the same `nuw`, zero-extended on return |
+
+`src/bs2/compiler/reduction` recognizes the loop and proves its bounds
+before either emitter or the native x86 backend runs. `reduction.zig` here
+only checks the leaf ABI and expresses the proof as types and flags.
 
 The proof bounds every intermediate, even before multiplication by zero.
 For a `u16` length it checks that 65,535 terms fit in u32. A `usize` length

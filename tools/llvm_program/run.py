@@ -233,6 +233,64 @@ def verify_tail(module, build_debug):
     return suffix
 
 
+def verify_spans(build_debug):
+    """Compare the file a loop leaves behind with a bytewise model."""
+    shutil.copyfile(HERE / "spans.zig", "spans.zig")
+    modes = ("debug", "checked", "proved")
+    for mode in modes:
+        build_debug("spans.zig", "spans", mode)
+
+    cases = []
+    # Equal, adjacent, one vector apart and disjoint ranges in both orders.
+    # The last two also overlap the second destination at 2048.
+    ranges = ((64, 64), (64, 65), (65, 64), (64, 80), (80, 64), (64, 1024), (64, 2040), (2050, 64))
+    for d, s in ranges:
+        for kind, lengths in ((0, (0, 1, 16, 17, 300)), (1, (0, 1, 16, 17, 300)), (2, (256,))):
+            for n in lengths:
+                # The last fitting offset, near the end and near each guard.
+                for fits in sorted(
+                    {0, 1, 15, 16, 17, max(n - 2, 0), max(n - 1, 0), n, 254, 255, 256, 65533, 65534, 65535}
+                ):
+                    cases.append((d, s, fits, n, kind, modes))
+    # The byte after the file faults. Without optimization the load comes
+    # before a wrapping address of the same trip, but not of an earlier one.
+    cases.extend((64, 4080, fits, 300, kind, modes[1:3]) for fits in (14, 15, 16) for kind in (0, 1))
+    outcomes = {0: 0, -signal.SIGILL: 0, -signal.SIGBUS: 0}
+    fill = random.Random(SEED).randbytes(4096)
+    for d, s, fits, n, kind, names in cases:
+        data = bytearray(struct.pack("<5H", d, s, fits, n, kind) + fill[10:])
+        after = bytearray(data)
+        status = 0
+        for i in range(n):
+            if s + i >= len(after):
+                status = -signal.SIGBUS
+                break
+            byte = after[s + i]
+            address = 2**64 - 1 - fits + i
+            wraps = address >= 2**64
+            # Only the second loop writes before it forms the last address.
+            if kind == 1 or not wraps:
+                after[d + i] = (byte + (address if kind == 0 else 1)) % 256
+            if wraps:
+                status = -signal.SIGILL
+                break
+            if kind != 0:
+                after[2048 + i] = address % 256
+        outcomes[status] += 1
+        for name in names:
+            # Zig lets the address of an element wrap. bs2 traps.
+            if name == "debug" and status != 0:
+                continue
+            Path("input").write_bytes(data)
+            with open("input", "r+b") as stream:
+                result = subprocess.run([f"./{name}"], stdin=stream, capture_output=True, timeout=10, check=False)
+            if result.returncode != status or Path("input").read_bytes() != after:
+                raise SystemExit(f"{name}: spans {(d, s, fits, n, kind)}: expected {status}, got {result.returncode}")
+    if min(outcomes.values()) == 0:
+        raise SystemExit("spans: an outcome never occurred")
+    print(f"Debug: {len(cases)} loops with one wrapping range, statuses {list(outcomes.values())}", flush=True)
+
+
 def imports_for(source):
     std = ROOT / "upstream/lib/std"
     if source.stem in ("paths", "equal", "trace"):
@@ -721,6 +779,22 @@ def verify(opt, llc, globlin, livia, tail, stock):
     for mode in ("debug", "checked", "proved"):
         build_debug("hidden.zig", "hidden", mode)
         observe(mode, b"", (1 + 4 + 9) + (16 + 25) + (24 + 14 + 24 + 9), b"")
+
+    # 65535 squares of 255 end exactly at the largest u32, or one past it.
+    for seed, status in ((33553920, 0), (33553921, -signal.SIGILL)):
+        Path("squares.zig").write_text(
+            "fn row(a:[*]const u8,b:[*]const u8,n:u16) u32 "
+            f"{{var i:u16=0;var s:u32={seed};while(i<n):(i+=1){{"
+            "const d=@as(i32,a[i])-@as(i32,b[i]);s+=@intCast(d*d);}return s;}\n"
+            "export fn squares() usize {var a:[65535]u8=undefined;var b:[65535]u8=undefined;"
+            "for(&a,&b,0..)|*x,*y,i|{x.*=if(i%2==0)255 else 0;y.*=255-x.*;}"
+            "return @intFromBool(row(&a,&b,65535)!=0xffff_ffff);}\n"
+        )
+        for mode in ("checked", "flags", "proved"):
+            build_debug("squares.zig", "squares", mode)
+            observe(mode, b"", status, b"")
+
+    verify_spans(build_debug)
 
     # Signed division must trap before LLVM sees either invalid operand pair.
     for divisor, status in ((0, -signal.SIGILL), (-1, -signal.SIGILL), (3, 214)):

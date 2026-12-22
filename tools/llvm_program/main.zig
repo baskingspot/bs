@@ -10,7 +10,8 @@ const cursor_window = @import("cursor_window");
 const paths = @import("import_path");
 const IntegerFacts = @import("integer_facts");
 const ir = @import("ir");
-const reduction = @import("reduction");
+const bounded_sums = @import("reduction");
+const reduction = @import("reduction_emitter");
 const Session = @import("session");
 const sysv = @import("sysv_amd64");
 
@@ -598,6 +599,26 @@ fn address(w: *Writer, f: ir.Function, mode: reduction.Mode, i: usize, name: []c
     } else try w.print("  %{s}{d} = inttoptr i64 %v{d} to ptr\n", .{ name, i, ref });
 }
 
+// The proof bounds every offset, so only the bases remain to be compared.
+// Compare pointers: LLVM folds this for a stack slot, even one it finds only
+// after inlining. An integer comparison would keep that slot in memory.
+fn addressGuard(w: *Writer, guard: bounded_sums.Guard, entry: usize) !void {
+    try w.print("  %any{d}_0 = add i1 0, 0\n", .{entry});
+    var count: usize = 0;
+    for (guard.bases) |slot| {
+        const base = slot orelse break;
+        try w.print(
+            \\  %low{0d}_{1d} = inttoptr i64 %v{3d} to ptr
+            \\  %high{0d}_{1d} = getelementptr i8, ptr %low{0d}_{1d}, i64 {4d}
+            \\  %above{0d}_{1d} = icmp ult ptr %high{0d}_{1d}, %low{0d}_{1d}
+            \\  %any{0d}_{2d} = or i1 %any{0d}_{1d}, %above{0d}_{1d}
+            \\
+        , .{ entry, count, count + 1, base.ref, base.last });
+        count += 1;
+    }
+    try w.print("  %far{0d} = or i1 %any{0d}_{1d}, 0\n", .{ entry, count });
+}
+
 const ByteGuard = struct { base: ir.Ref, second: ?ir.Ref = null };
 
 // For stride > 1 the exclusive address limit fits even at base zero.
@@ -792,6 +813,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
     var scan: ?struct { header: usize, base: ir.Ref } = null;
     var fast_edge = false;
     var copied_body: ?usize = null;
+    var sums: ?bounded_sums.Loop = null;
     for (f.blocks, 0..) |block, b| {
         if (copied_body == b) continue;
         // Leave swaps and constant lengths to the guarded loop below.
@@ -962,10 +984,23 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         try w.print("  %v{0d} = extractvalue {{i{1d}, i1}} %pair{0d}, 0\n", .{ i, bits });
                         continue;
                     }
-                    const fits = if (facts) |proof|
+                    const fits = bounded_sums.fits(sums, i) or if (facts) |proof|
                         guarded_address == i or paired_address == i or proof.arithmetic(i)
                     else
                         mode == .flags and IntegerFacts.boundedIncrement(f, i, .zero_only);
+                    if (!fits and bounded_sums.guarded(sums, i)) {
+                        // The guard is the same on every trip, so LLVM can split the
+                        // loop on it. This check still decides if the guard fails.
+                        try w.print(
+                            \\  %pair{0d} = call {{i64, i1}} @llvm.uadd.with.overflow.i64(i64 %v{1d}, i64 %v{2d})
+                            \\  %v{0d} = extractvalue {{i64, i1}} %pair{0d}, 0
+                            \\  %wraps{0d} = extractvalue {{i64, i1}} %pair{0d}, 1
+                            \\  %bad{0d} = and i1 %far{3d}, %wraps{0d}
+                            \\
+                        , .{ i, op.lhs, op.rhs, b - 2 });
+                        try trapIf(w, i);
+                        continue;
+                    }
                     try binary(w, i, bits, op, f, mode, fits);
                 },
                 .widen, .widen_signed => |ref| try w.print("  %v{d} = {s} i{d} %v{d} to i{d}\n", .{ i, if (v.kind == .widen) "zext" else "sext", @backingInt(f.values[ref].width), ref, bits }),
@@ -984,7 +1019,7 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                     } else try w.print("  %v{d} = trunc i{d} %v{d} to i{d}\n", .{ i, from, n.operand, bits });
                 },
                 .copy, .nonnegative => |ref| {
-                    if (v.kind == .nonnegative) {
+                    if (v.kind == .nonnegative and !bounded_sums.fits(sums, i)) {
                         try w.print("  %bad{d} = icmp slt i{d} %v{d}, 0\n", .{ i, bits, ref });
                         try trapIf(w, i);
                     }
@@ -1124,7 +1159,8 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
             },
             .trap => try w.writeAll("  br label %trap\n"),
             .branch => |br| {
-                if (mode == .proved and incoming[br.yes] == 1) if (guardedByte(f, b)) |guard| {
+                const specialized = sums != null and sums.?.first == block.end and sums.?.guard.checks != 0;
+                if (mode == .proved and incoming[br.yes] == 1 and !specialized) if (guardedByte(f, b)) |guard| {
                     // min(n, 2^64 - base) fits even when base is zero. On
                     // failure distinguish normal termination from overflow.
                     guarded_address = if (f.values[start].kind == .bounds) start + 3 else start + 2;
@@ -1176,6 +1212,10 @@ fn emitFunction(arena: std.mem.Allocator, func: Function, functions: []const Fun
                         fast_edge = try helpers.prefixes.call(w, f, loop, edge.target);
                         continue;
                     }
+                }
+                if (block.exit == .enter and (mode == .flags or mode == .proved)) {
+                    sums = if (mode == .proved and !fast_edge) bounded_sums.guardedBody(f, b + 2) else bounded_sums.body(f, b + 2);
+                    if (sums) |loop| if (loop.guard.checks != 0) try addressGuard(w, loop.guard, b);
                 }
                 if (!fast_edge) try w.print("  br label %b{d}\n", .{edge.target});
             },
@@ -1510,6 +1550,71 @@ test "two renamed reductions in one module" {
     var out = Writer.Allocating.init(a);
     try compile(a, "export fn left" ++ leaf ++ "export fn right" ++ leaf, .proved, &out.writer);
     try std.testing.expectEqual(2, std.mem.count(u8, out.written(), "%sum = phi i32"));
+}
+
+test "a bounded sum inside a larger function keeps no overflow or sign check" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    // 65535 trips of at most 255 * 255 leave room for a seed of 33553920.
+    const rows = "fn row(a:[*]const u8,b:[*]const u8,n:LEN) u32 {var i:LEN=0;var s:u32=SEED;while(i<n):(i+=1){" ++
+        "const d=@as(i32,a[i])-@as(i32,b[i]);s+=@intCast(d*d);}return s;}\n" ++
+        "export fn best(a:[*]const u8,b:[*]const u8,n:LEN) u32 {return @min(row(a,b,n),row(b,a,n));}";
+    inline for (.{
+        .{ .checked, "u16", "0", false },
+        .{ .unchecked, "u16", "0", false },
+        .{ .flags, "u16", "0", true },
+        .{ .proved, "u16", "0", true },
+        .{ .proved, "u16", "33553920", true }, // 2^32 - 1 - 65535 * 65025
+        .{ .proved, "u16", "33553921", false },
+        .{ .proved, "usize", "0", false },
+    }) |case| {
+        const mode, const len, const seed, const proven = case;
+        const source = try std.mem.replaceOwned(u8, a, rows, "LEN", len);
+        var out = Writer.Allocating.init(a);
+        try compile(a, try a.dupeSentinel(u8, try std.mem.replaceOwned(u8, a, source, "SEED", seed), 0), mode, &out.writer);
+        const text = out.written();
+        try std.testing.expectEqual(@intFromBool(proven), std.mem.count(u8, text, "add nuw i32"));
+        try std.testing.expectEqual(@intFromBool(!proven), std.mem.count(u8, text, "call {i32, i1} @llvm.uadd.with.overflow.i32"));
+        // The square is bounded with or without the sum.
+        const signs = @intFromBool(mode == .checked or mode == .unchecked);
+        try std.testing.expectEqual(signs, std.mem.count(u8, text, "call {i32, i1} @llvm.smul.with.overflow.i32"));
+        try std.testing.expectEqual(signs, std.mem.count(u8, text, "icmp slt i32"));
+    }
+}
+
+test "one guard before a loop decides its address checks without moving them" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const head = "export fn f(a:[*]const u8,b:[*]u8,n:u16,m:usize) u32 {var s:u32=0; ";
+    const short = "var i:u16=0; while(i<n):(i+=1) ";
+    inline for (.{
+        .{ "for(a[0..300],b[0..300])|x,y| s+=@as(u32,x)*y;", 2, 2, ", i64 299\n" },
+        .{ short ++ "s+=a[i];", 1, 1, ", i64 65534\n" },
+        .{ short ++ "{b[i]=a[i];s+=1;}", 2, 2, ", i64 65534\n" },
+        // Any other trap or an early exit leaves nothing for LLVM to split.
+        .{ short ++ "s+=a[i]/a[n];", 0, 0, "" },
+        .{ short ++ "{if(a[i]==0)break;s+=1;}", 0, 0, "" },
+        .{ "var i:u16=0; while(i<n and a[i]!=0):(i+=1) s+=1;", 0, 0, "" },
+        .{ "for(a[0..m])|x| s+=x;", 0, 0, "" },
+    }) |case| {
+        const source = head ++ case[0] ++ "return s+a[0]+b[0]+n+@as(u32,@truncate(m));}";
+        for ([_]reduction.Mode{ .checked, .flags, .proved }) |mode| {
+            errdefer std.debug.print("{s}\n", .{source});
+            var out = Writer.Allocating.init(a);
+            try compile(a, source, mode, &out.writer);
+            const text = out.written();
+            const on = mode == .proved;
+            try std.testing.expectEqual(if (on) @as(usize, case[1]) else 0, std.mem.count(u8, text, " = icmp ult ptr %high"));
+            try std.testing.expectEqual(if (on) @as(usize, case[2]) else 0, std.mem.count(u8, text, ", %wraps"));
+            if (on and case[1] != 0) try std.testing.expectEqual(case[1], std.mem.count(u8, text, case[3]));
+        }
+    }
+    // Fixed copies keep their overlap check and its original fallback loop.
+    var out = Writer.Allocating.init(a);
+    try compile(a, "export fn f(a:*[16]u8,b:*[16]u8) void {for(a,b)|*x,*y| y.*=x.*;}", .proved, &out.writer);
+    try std.testing.expect(std.mem.containsAtLeast(u8, out.written(), 1, "%apart") and !std.mem.containsAtLeast(u8, out.written(), 1, "%far"));
 }
 
 test "proved exposes only dynamically indexed stack bases and bounded poison ranges" {

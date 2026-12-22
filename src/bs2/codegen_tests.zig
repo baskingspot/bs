@@ -12,6 +12,7 @@ pub const constant_joins = @import("compiler/constant_joins/root.zig");
 pub const cursor_window = @import("compiler/cursor_window/root.zig");
 pub const float_coercion = @import("compiler/float_coercion/root.zig");
 pub const integer_ir = @import("compiler/integer_ir/root.zig");
+pub const reduction = @import("compiler/reduction/root.zig");
 pub const scalar_peers = @import("compiler/scalar_peers/root.zig");
 pub const cc = @import("interop/cc/root.zig");
 pub const dwarf = @import("link/dwarf/root.zig");

@@ -10,7 +10,9 @@ const constant_joins = @import("constant_joins");
 const cursor_window = @import("cursor_window");
 const IntegerFacts = @import("integer_facts");
 const ir = @import("ir");
+const memory = @import("memory");
 const copies = @import("parallel_copies");
+const reduction = @import("reduction");
 const sysv = @import("sysv_amd64");
 const x86 = @import("x86_64");
 
@@ -2332,6 +2334,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         } else if (index != 0) try e.bindAll(patches[index], here);
         const facts = IntegerFacts.forBlock(&input, index);
         const guard = facts.guard;
+        const sums = reduction.body(input, index);
         const flags = guard != null and localComparison(input, index, &e.frame) and byte_loop.repeatsComparison(input, index, start, guard.?);
         if (flags) {
             for (input.values[start..block.end]) |v| if (v.line) |line| try e.rowAt(here, line);
@@ -3045,7 +3048,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         const low = prev.kind.binary;
                         break :blk low.op == .mul_wrap and low.bits == 0 and low.lhs == b.lhs and low.rhs == b.rhs;
                     };
-                    if (reuse) try e.put(.mov_rax_rdx) else try e.binary(i, facts.arithmetic(i));
+                    if (reuse) try e.put(.mov_rax_rdx) else try e.binary(i, facts.arithmetic(i) or reduction.fits(sums, i));
                 },
                 // Spilling the low result uses MOV, which preserves OF and CF.
                 .overflow => |sign| try e.put(.{ .setcc_al = if (sign == .signed) .overflow else .below }),
@@ -3071,11 +3074,15 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
                 .nonnegative => |ref| {
                     try e.load(ref);
-                    if (v.width != .qword) try e.signExtend(v.width);
-                    try e.put(.mov_rcx_rax);
-                    try e.put(.test_rcx_rcx);
-                    try e.put(.{ .jcc_rel32 = .{ .condition = .greater_equal, .displacement = 2 } });
-                    try e.put(.ud2);
+                    if (reduction.fits(sums, i)) {
+                        if (v.line) |line| try e.rowAt(offset_before, line);
+                    } else {
+                        if (v.width != .qword) try e.signExtend(v.width);
+                        try e.put(.mov_rcx_rax);
+                        try e.put(.test_rcx_rcx);
+                        try e.put(.{ .jcc_rel32 = .{ .condition = .greater_equal, .displacement = 2 } });
+                        try e.put(.ud2);
+                    }
                 },
                 .narrow_signed => |n| {
                     // The truncated result must sign-extend back to the source bits.
@@ -4133,6 +4140,90 @@ test "cursor windows include the last step but exclude the end index" {
     values[2].kind.constant = 12;
     values[3].kind.binary.op = .add_wrap;
     try testing.expect(cursor_window.body(input, 3) == null);
+}
+
+test "a bounded reduction drops its overflow and sign checks one seed below the first overflow" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const n = 300;
+    // var sum = seed; for (a[0..n], b[0..n]) |x, y| sum += @intCast((x - y) * (x - y));
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = n } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .dword, .kind = .{ .constant = undefined } },
+        .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+        .{ .width = .dword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+        .{ .width = .qword, .line = 1, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 5, .pointer_check = .offset } } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 7, .offset = 0 } } },
+        .{ .width = .dword, .kind = .{ .widen = 8 } },
+        .{ .width = .qword, .line = 2, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 5, .pointer_check = .offset } } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 10, .offset = 0 } } },
+        .{ .width = .dword, .kind = .{ .widen = 11 } },
+        .{ .width = .dword, .line = 3, .kind = .{ .binary = .{ .op = .sub_signed, .lhs = 9, .rhs = 12 } } },
+        .{ .width = .dword, .line = 4, .kind = .{ .binary = .{ .op = .mul_signed, .lhs = 13, .rhs = 13 } } },
+        .{ .width = .dword, .line = 5, .kind = .{ .nonnegative = 14 } },
+        .{ .width = .dword, .line = 6, .kind = .{ .binary = .{ .op = .add, .lhs = 6, .rhs = 15 } } },
+        .{ .width = .qword, .kind = .{ .constant = 1 } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 5, .rhs = 17 } } },
+    };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{ 3, 4, 18, 16 },
+        .blocks = &.{
+            .{ .end = 5, .exit = .{ .enter = .carry(1, 0, 2) } },
+            .{ .end = 7, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 5, .rhs = 2, .yes = 2, .no = 3 } } },
+            .{ .end = values.len, .exit = .{ .repeat = .carry(1, 2, 2) } },
+            .{ .end = values.len, .exit = .{ .ret = 6 } },
+        },
+        .result = .dword,
+    };
+    var a: [n]u8 = undefined;
+    var b: [n]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xb52);
+    const last = std.math.maxInt(u32) - n * 255 * 255;
+    for ([_]u32{ 0, last, last + 1 }) |seed| {
+        values[4].kind.constant = seed;
+        const replay = try input.prepareReplay();
+        const code = try emit(arena.allocator(), input);
+        // The addresses keep their checks. Only an unbounded sum keeps its own.
+        const checks: usize = if (seed > last) 3 else 2;
+        try testing.expectEqual(checks, std.mem.count(u8, code.bytes, "\x0f\x0b"));
+        const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page, code.bytes);
+        if (checks == 3) {
+            // LEAVE; RET exposes the wrapped sum in EAX.
+            const trap = code.rows[code.rows.len - 1];
+            try testing.expectEqual(6, trap.line_delta);
+            try testing.expectEqualSlices(u8, "\x0f\x0b", page[trap.offset..][0..2]);
+            @memcpy(page[trap.offset..][0..2], "\xc9\xc3");
+        }
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn ([*]const u8, [*]const u8) callconv(.c) u32 = @ptrCast(page.ptr);
+        for (0..8) |round| {
+            prng.random().bytes(&a);
+            prng.random().bytes(&b);
+            // The worst case in both directions, so differences change sign.
+            if (round < 2) for (&a, &b, 0..) |*x, *y, i| {
+                x.* = if (i % 2 == round) 255 else 0;
+                y.* = 255 - x.*;
+            };
+            var expected: u64 = seed;
+            for (a, b) |x, y| expected += std.math.pow(u64, @max(x, y) - @min(x, y), 2);
+            try testing.expectEqual(round < 2 and checks == 3, expected > std.math.maxInt(u32));
+            try testing.expectEqual(@as(u32, @truncate(expected)), run(&a, &b));
+            var cells: [2 * n]memory.Cell = undefined;
+            var mem = memory.Memory.init(&cells);
+            const ptrs = [_]u64{ try mem.input(a, 1), try mem.input(b, 1) };
+            var scratch: [values.len]u64 = undefined;
+            const replayed = replay.executeMemory(&ptrs, &.{}, &scratch, 2 * n + 4, &mem, &.{});
+            if (expected > std.math.maxInt(u32)) try testing.expectError(error.Overflow, replayed) else try testing.expectEqual(expected, try replayed);
+        }
+    }
 }
 
 test "index guards distinguish loop exit from the first out-of-bounds iteration" {

@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
         const shape = try reduction.recognize(extra.input);
         var text = std.Io.Writer.Allocating.init(init.arena.allocator());
         shape.emit(&text.writer, .proved) catch |err| switch (err) {
-            error.OutOfRange, error.Overflow => try shape.emit(&text.writer, .checked),
+            error.Unproven => try shape.emit(&text.writer, .checked),
             else => return err,
         };
         try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = example[0] ++ ".ll", .data = text.written() });
@@ -51,7 +51,7 @@ test "prove a signed byte difference squared for a runtime length" {
     defer arena.deinit();
     const job = try input(arena.allocator(), distance);
     const loop = try reduction.recognize(job.input);
-    try testing.expectError(error.Overflow, loop.maxSum());
+    try testing.expectEqual(null, loop.leaf.maxSum(.dword));
     var text = std.Io.Writer.Allocating.init(arena.allocator());
     try loop.emit(&text.writer, .proved);
     for ([_][]const u8{ "icmp ule i64 %n, 66051\n", "sub nsw i32", "mul nsw i32", "add nuw i32 %sum", "sext i32", "mul nsw i64", "@llvm.uadd.with.overflow.i64(i64 %sum" }) |part| {
@@ -74,7 +74,7 @@ test "dot maximum and emitted widths" {
     const loop = try reduction.recognize(job.input);
     var expected: u64 = 0;
     for (0..65535) |_| expected += 255 * 255;
-    try testing.expectEqual(expected, try loop.maxSum());
+    try testing.expectEqual(expected, loop.leaf.maxSum(.dword));
     var text = std.Io.Writer.Allocating.init(arena.allocator());
     try loop.emit(&text.writer, .proved);
     for ([_][]const u8{ "phi i32", "icmp ult i16 %i, %n", "ptr %a0, i64 %offset", "ptr %a1, i64 %offset", "mul nuw i32", "add nuw i32 %sum", "zext i32 %sum to i64" }) |part| {
@@ -105,19 +105,19 @@ test "do not lift narrow products or hide overflowing intermediates" {
         try testing.expectError(error.UnsupportedReduction, reduction.recognize(narrow.input));
     }
     const hidden = try input(a, head ++ "(@as(u64, a[i]) * 4294967295) * 0 + b[i]" ++ tail);
-    try testing.expectError(error.Overflow, (try reduction.recognize(hidden.input)).maxSum());
+    try testing.expectEqual(null, (try reduction.recognize(hidden.input)).leaf.maxSum(.dword));
 }
 
 test "largest term that fits, then one more" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const exact = try input(arena.allocator(), head ++ "@as(u64, a[i]) * b[i] + 512" ++ tail);
-    try testing.expectEqual(std.math.maxInt(u32), try (try reduction.recognize(exact.input)).maxSum());
+    try testing.expectEqual(std.math.maxInt(u32), (try reduction.recognize(exact.input)).leaf.maxSum(.dword));
     const wide = try input(arena.allocator(), head ++ "@as(u64, a[i]) * b[i] + 513" ++ tail);
     const loop = try reduction.recognize(wide.input);
     var out = std.Io.Writer.Allocating.init(arena.allocator());
-    try testing.expectError(error.Overflow, loop.emit(&out.writer, .flags));
-    try testing.expectError(error.Overflow, loop.emit(&out.writer, .proved));
+    try testing.expectError(error.Unproven, loop.emit(&out.writer, .flags));
+    try testing.expectError(error.Unproven, loop.emit(&out.writer, .proved));
     try testing.expectEqual(0, out.written().len);
     try loop.emit(&out.writer, .checked);
     try testing.expect(std.mem.indexOf(u8, out.written(), "@llvm.uadd.with.overflow.i64(i64 %sum") != null);

@@ -238,7 +238,7 @@ pub fn build(b: *std.Build) void {
     integer_ir.addImport("types", types);
     integer_ir.addImport("ir", ir);
     bs2.addImport("integer_ir", integer_ir);
-    inline for (.{ "assignment_join", "atomic_rules", "byte_loop", "call_outputs", "constant_joins", "cursor_window", "float_coercion" }) |name| {
+    inline for (.{ "assignment_join", "atomic_rules", "byte_loop", "call_outputs", "constant_joins", "cursor_window", "float_coercion", "reduction" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport("ir", ir);
         bs2.addImport(name, module);
@@ -1067,6 +1067,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
         .imports = &.{ .{ .name = "session", .module = bs2 }, .{ .name = "ir", .module = ir } },
     });
+    reduction_tool.addImport("reduction", bs2.import_table.get("reduction").?);
     const emit_reduction = b.addExecutable(.{ .name = "emit-reduction", .root_module = reduction_tool });
     const reductions = b.step("test-bs2-reduction", "Test and install the Debug reduction emitter without LLVM");
     reductions.dependOn(&b.addInstallArtifact(emit_reduction, .{}).step);
@@ -1083,9 +1084,10 @@ pub fn build(b: *std.Build) void {
     llvm_program.addImport("sysv_amd64", bs2.import_table.get("sysv_amd64").?);
     llvm_program.addImport("import_path", import_path);
     llvm_program.addImport("cli", cli);
-    llvm_program.addAnonymousImport("reduction", .{
+    llvm_program.addImport("reduction", bs2.import_table.get("reduction").?);
+    llvm_program.addAnonymousImport("reduction_emitter", .{
         .root_source_file = b.path("tools/llvm_reduction/reduction.zig"),
-        .imports = &.{.{ .name = "ir", .module = ir }},
+        .imports = &.{ .{ .name = "ir", .module = ir }, .{ .name = "reduction", .module = bs2.import_table.get("reduction").? } },
     });
     const llvm_program_step = b.step("test-bs2-llvm-program", "Test and install the Debug whole-program emitter without LLVM");
     llvm_program_step.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "emit-program", .root_module = llvm_program }), .{}).step);
