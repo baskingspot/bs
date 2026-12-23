@@ -14028,6 +14028,7 @@ fn mutStore(sema: *Sema, ptr: Index, val: Index) !bool {
     if (alloc.val == .none and alloc.mut == null) return false;
     // How many elements a store of a subarray writes, from the last step's.
     var range: ?u64 = null;
+    var stored = val;
     // Check the whole path before changing anything.
     {
         var ty = if (alloc.mut) |m| sema.mutType(m) else ip.typeOf(alloc.val);
@@ -14037,10 +14038,23 @@ fn mutStore(sema: *Sema, ptr: Index, val: Index) !bool {
                 .leaf_only => if (i + 1 != path.steps.len) return false,
                 .agg => {},
             }
-            ty = sema.elemTypeOf(ty, st.index);
+            ty = try sema.elemTypeOf(ty, st.index);
         }
         const last = path.steps[path.steps.len - 1];
-        if (last.is_elem and ip.typeOf(val) != ty) {
+        if (try sema.storedValue(val, ty)) |v| {
+            stored = v;
+        } else if (!last.is_elem or ip.keyTag(ip.typeOf(val)) != .array_type or ip.keyPayload(.array_type, ip.typeOf(val)).child != ty) {
+            // Through a cast pointer, the bytes of that one value.
+            if (!sema.fitsIn(ip.typeOf(val), ty)) return false;
+            var old = (try sema.mutLoadKey(ip.keyPayload(.ptr, ptr), ty)) orelse old: {
+                if (alloc.mut != null) return false;
+                var v = alloc.val;
+                for (path.steps) |st| v = try sema.elemValue(v, st.index);
+                break :old v;
+            };
+            old = (try sema.spliceValue(old, 0, val)) orelse return false;
+            stored = old;
+        } else {
             // A subarray (`arr[j..][0..k].* = v`), which the general
             // path stores by interning the whole array again: the same
             // elements, in place. Only through a view of the array
@@ -14069,7 +14083,13 @@ fn mutStore(sema: *Sema, ptr: Index, val: Index) !bool {
             // A field of an optional, error union, or slice: rebuild
             // that one small value.
             const v = try sema.mutIntern(node);
-            node.* = .{ .val = try sema.withElem(v, st.index, val) };
+            switch (ip.indexToKey(v)) {
+                // The payload's owner lost it, which the general path reports.
+                .opt => |o| if (o.val == .none) return false,
+                .error_union => |e| if (e.val == .err_name) return false,
+                else => {},
+            }
+            node.* = .{ .val = try sema.withElem(v, st.index, stored) };
             break;
         }
         if (node.* == .val) {
@@ -14090,7 +14110,7 @@ fn mutStore(sema: *Sema, ptr: Index, val: Index) !bool {
         node = &node.agg.elems[@intCast(st.index)];
         if (i + 1 == path.steps.len) {
             try sema.bcLogNode(path.id, node);
-            node.* = .{ .val = val };
+            node.* = .{ .val = stored };
         }
     }
     return true;
@@ -14098,7 +14118,7 @@ fn mutStore(sema: *Sema, ptr: Index, val: Index) !bool {
 
 /// The type of element or field `index` of a value of type `ty`, as
 /// `elemValue` steps.
-fn elemTypeOf(sema: *Sema, ty: Index, index: u64) Index {
+fn elemTypeOf(sema: *Sema, ty: Index, index: u64) !Index {
     const ip = sema.ip;
     return switch (ip.indexToKey(ty)) {
         .array_type => |a| if (index == a.len and a.sentinel != .none) a.child else a.child,
@@ -14108,6 +14128,8 @@ fn elemTypeOf(sema: *Sema, ty: Index, index: u64) Index {
         .opt_type => |c| c,
         .error_union_type => |e| e.payload_type,
         .union_type => ip.structInfo(ty).field_types[@intCast(index)],
+        // A slice's pointer and length.
+        .ptr_type => if (index == 0) try sema.elemValueType(ty) else .usize_type,
         else => .none,
     };
 }
@@ -14261,7 +14283,11 @@ fn comptimeLoadOrNull(sema: *Sema, block: *Block, src: Src, ptr: Index) CompileE
 /// path.
 fn comptimeLoadKey(sema: *Sema, block: *Block, src: Src, key: InternPool.Ptr, load_ty: Index, ptr: Index) CompileError!?Index {
     const ip = sema.ip;
-    const v = (try sema.comptimeLoadStructuralKey(block, src, key, load_ty, ptr)) orelse return null;
+    const v = switch (try sema.comptimeLoadStructural(block, src, key, load_ty)) {
+        .val => |v| v,
+        .runtime => return null,
+        .reinterpret => return if (ptr == .none) null else sema.reinterpretLoad(block, src, ptr),
+    };
     const v_ty = ip.typeOf(v);
     if (v_ty == load_ty or load_ty == .generic_poison_type or load_ty == .anyopaque_type) return v;
     // A function body keeps its own type where it coerced to another
@@ -14273,107 +14299,145 @@ fn comptimeLoadKey(sema: *Sema, block: *Block, src: Src, key: InternPool.Ptr, lo
         return result;
     }
     // The pointer views the memory as another type.
-    return sema.reinterpretLoadOrNull(block, src, ptr);
+    if (sema.fitsIn(load_ty, v_ty)) {
+        const result = try sema.readMem(block, src, v, 0, load_ty);
+        return result;
+    }
+    return if (ptr == .none) null else sema.reinterpretLoad(block, src, ptr);
 }
 
-/// `reinterpretLoad`, or null for a pointer not interned (`.none`).
-fn reinterpretLoadOrNull(sema: *Sema, block: *Block, src: Src, ptr: Index) CompileError!?Index {
-    if (ptr == .none) return null;
-    return sema.reinterpretLoad(block, src, ptr);
-}
+/// What `comptimeLoadStructural` found: the value, that the memory is only
+/// known at runtime, or that a step of the pointer views it as another type.
+const StructuralLoad = union(enum) {
+    val: Index,
+    runtime,
+    reinterpret,
 
-/// The value a comptime-known pointer addresses, found by following the
-/// pointer's steps through the values; its type may differ from the
-/// pointer's child type when the pointer was cast.
-fn comptimeLoadStructural(sema: *Sema, block: *Block, src: Src, ptr: Index) CompileError!?Index {
-    const ip = sema.ip;
-    const key = switch (ip.indexToKey(ptr)) {
-        .ptr => |k| k,
-        .undef => return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{}),
-        else => return null,
-    };
-    return sema.comptimeLoadStructuralKey(block, src, key, Type.ptrInfo(ip, key.ty).child, ptr);
-}
+    fn atOffset(loaded: ?Index) StructuralLoad {
+        return if (loaded) |v| .{ .val = v } else .reinterpret;
+    }
+};
 
-/// `comptimeLoadStructural` through pointer `key`, which loads a
-/// `load_ty`; `ptr` as for `comptimeLoadKey`.
-fn comptimeLoadStructuralKey(sema: *Sema, block: *Block, src: Src, key: InternPool.Ptr, load_ty: Index, ptr: Index) CompileError!?Index {
+/// The value comptime-known pointer `key` (not necessarily interned), which
+/// loads a `load_ty`, addresses, found by following the pointer's steps
+/// through the values; its type may differ from `load_ty` when the pointer
+/// was cast.
+fn comptimeLoadStructural(sema: *Sema, block: *Block, src: Src, key: InternPool.Ptr, load_ty: Index) CompileError!StructuralLoad {
     const ip = sema.ip;
     return switch (key.base) {
         .comptime_alloc => |id| blk: {
             const alloc = sema.comptime_allocs.getPtr(id) orelse
                 return sema.fail(block, src, "comptime variable is not accessible here", .{});
-            break :blk try sema.loadAtOffset(try sema.allocValue(alloc), key, load_ty);
+            break :blk .atOffset(try sema.loadAtOffset(try sema.allocValue(alloc), key, load_ty));
         },
         // An extern symbol's data is only known at run time.
-        .uav => |u| if (ip.keyTag(u.val) == .extern_var) null else try sema.loadAtOffset(u.val, key, load_ty),
+        .uav => |u| if (ip.keyTag(u.val) == .extern_var) .runtime else .atOffset(try sema.loadAtOffset(u.val, key, load_ty)),
         .nav => |n| blk: {
             try sema.ensureNavVal(block, src, n);
             const nav = ip.getNav(n);
-            if (!nav.is_const) break :blk null;
-            break :blk try sema.loadAtOffset(nav.val, key, load_ty);
+            if (!nav.is_const) break :blk .runtime;
+            break :blk .atOffset(try sema.loadAtOffset(nav.val, key, load_ty));
         },
-        .int => null,
+        .int => .runtime,
         .field => |f| blk: {
             const parent_ty = Type.ptrInfo(ip, ip.typeOf(f.base)).child;
-            // A payload pointer (`&opt.?`) whose optional or error union
-            // has since lost its payload, as upstream.
             switch (Type.class(ip, parent_ty)) {
-                .optional, .error_union => if (key.byte_offset == 0) if (try sema.comptimeLoadStructural(block, src, f.base)) |parent| if (!sema.isUndef(parent)) switch (ip.indexToKey(parent)) {
-                    .opt => |o| if (o.val == .none) return sema.fail(block, src, "attempt to use null value", .{}),
-                    .error_union => |e| switch (e.val) {
-                        .err_name => |name| return sema.fail(block, src, "attempt to unwrap error: {s}", .{ip.stringSlice(name)}),
-                        .payload => {},
-                    },
+                .optional, .error_union => if (key.byte_offset == 0) switch (try sema.comptimeLoadParent(block, src, f.base)) {
+                    .val => |parent| try sema.checkHasPayload(block, src, parent, 0),
                     else => {},
                 },
                 else => {},
             }
-            if (try sema.mutLoadKey(key, load_ty)) |v| break :blk v;
-            if (key.byte_offset != 0) return sema.reinterpretLoadOrNull(block, src, ptr);
-            const parent = (try sema.comptimeLoadStructural(block, src, f.base)) orelse break :blk null;
+            if (try sema.mutLoadKey(key, load_ty)) |v| break :blk .{ .val = v };
+            if (key.byte_offset != 0) break :blk .reinterpret;
+            const parent = switch (try sema.comptimeLoadParent(block, src, f.base)) {
+                .val => |v| v,
+                else => |r| break :blk r,
+            };
             if (ip.typeOf(parent) != parent_ty)
-                return sema.reinterpretLoadOrNull(block, src, ptr);
+                break :blk .reinterpret;
+            try sema.checkHasPayload(block, src, parent, f.index);
             // An extern union's inactive field reads its bytes.
             if (Type.class(ip, parent_ty) == .@"union" and ip.structInfo(parent_ty).layout == .@"extern" and ip.keyTag(parent) == .un and
                 ip.keyPayload(.un, parent).tag != try sema.unionFieldTagValue(parent_ty, @intCast(f.index)))
             {
                 const field_ty = ip.structInfo(parent_ty).field_types[f.index];
                 try sema.resolveLayout(block, src, field_ty);
-                break :blk try sema.readMem(block, src, parent, 0, field_ty);
+                break :blk .{ .val = try sema.readMem(block, src, parent, 0, field_ty) };
             }
-            break :blk try sema.fieldValue(parent, @intCast(f.index));
+            break :blk .{ .val = try sema.fieldValue(parent, @intCast(f.index)) };
         },
         .elem => |elem| blk: {
-            if (try sema.mutLoadKey(key, load_ty)) |v| break :blk v;
-            if (key.byte_offset != 0) return sema.reinterpretLoadOrNull(block, src, ptr);
+            if (try sema.mutLoadKey(key, load_ty)) |v| break :blk .{ .val = v };
+            if (key.byte_offset != 0) break :blk .reinterpret;
             const e = sema.underlyingElem(elem, load_ty);
-            const parent = (try sema.comptimeLoadStructural(block, src, e.base)) orelse break :blk null;
+            const parent = switch (try sema.comptimeLoadParent(block, src, e.base)) {
+                .val => |v| v,
+                else => |r| break :blk r,
+            };
             const parent_ty = Type.ptrInfo(ip, ip.typeOf(e.base)).child;
             if (ip.keyTag(parent_ty) == .vector_type) {
                 if (ip.typeOf(parent) != parent_ty or e.index >= ip.keyPayload(.vector_type, parent_ty).len)
-                    return sema.reinterpretLoadOrNull(block, src, ptr);
-                break :blk try sema.elemValue(parent, e.index);
+                    break :blk .reinterpret;
+                break :blk .{ .val = try sema.elemValue(parent, e.index) };
             }
-            if (ip.keyTag(parent_ty) != .array_type) break :blk null;
+            if (ip.keyTag(parent_ty) != .array_type) break :blk .reinterpret;
             if (ip.keyTag(ip.typeOf(parent)) != .array_type) {
                 // A single item viewed as a one-element array (`*T` to `*[1]T`).
-                if (e.index == 0 and ip.typeOf(parent) == ip.keyPayload(.array_type, parent_ty).child) break :blk parent;
-                return sema.reinterpretLoadOrNull(block, src, ptr);
+                if (e.index == 0 and ip.typeOf(parent) == ip.keyPayload(.array_type, parent_ty).child) break :blk .{ .val = parent };
+                break :blk .reinterpret;
             }
             if (ip.typeOf(parent) != parent_ty or e.index >= ip.keyPayload(.array_type, parent_ty).lenIncludingSentinel())
-                return sema.reinterpretLoadOrNull(block, src, ptr);
+                break :blk .reinterpret;
             const elem_ty = ip.keyPayload(.array_type, parent_ty).child;
             if (load_ty != elem_ty and ip.keyTag(load_ty) == .array_type and ip.keyPayload(.array_type, load_ty).child == elem_ty) {
                 // A subarray (from slicing with comptime-known bounds).
                 const a = ip.keyPayload(.array_type, load_ty);
                 if (e.index + a.len > ip.keyPayload(.array_type, parent_ty).lenIncludingSentinel())
-                    return sema.reinterpretLoadOrNull(block, src, ptr);
-                break :blk try sema.subArray(parent, e.index, load_ty);
+                    break :blk .reinterpret;
+                break :blk .{ .val = try sema.subArray(parent, e.index, load_ty) };
             }
-            break :blk try sema.elemValue(parent, e.index);
+            break :blk .{ .val = try sema.elemValue(parent, e.index) };
         },
     };
+}
+
+/// `comptimeLoadStructural` of what interned pointer `ptr`, the base of a
+/// step, points to.
+fn comptimeLoadParent(sema: *Sema, block: *Block, src: Src, ptr: Index) CompileError!StructuralLoad {
+    const ip = sema.ip;
+    return switch (ip.indexToKey(ptr)) {
+        .ptr => |k| sema.comptimeLoadStructural(block, src, k, Type.ptrInfo(ip, k.ty).child),
+        .undef => sema.fail(block, src, "use of undefined value here causes illegal behavior", .{}),
+        else => .runtime,
+    };
+}
+
+/// Whether the bytes of an `inner` lie within those of an `outer` at the
+/// same address, so that viewing one as the other needs no memory around it.
+fn fitsIn(sema: *Sema, inner: Index, outer: Index) bool {
+    const ip = sema.ip;
+    if (!sema.layoutResolved(inner) or !sema.layoutResolved(outer)) return false;
+    if (Type.isComptimeOnly(ip, inner) or Type.isComptimeOnly(ip, outer)) return false;
+    const size = Type.abiSize(ip, inner);
+    return size != 0 and size <= Type.abiSize(ip, outer);
+}
+
+/// Fails if optional, error union or union `val` no longer holds field
+/// `index` (the payload), to which a pointer (`&opt.?`) was made, as
+/// upstream.
+fn checkHasPayload(sema: *Sema, block: *Block, src: Src, val: Index, index: u64) CompileError!void {
+    const ip = sema.ip;
+    switch (ip.indexToKey(val)) {
+        .opt => |o| if (o.val == .none) return sema.fail(block, src, "attempt to use null value", .{}),
+        .error_union => |e| switch (e.val) {
+            .err_name => |name| return sema.fail(block, src, "attempt to unwrap error: {s}", .{ip.stringSlice(name)}),
+            .payload => {},
+        },
+        .un => |u| if (ip.structInfo(u.ty).layout == .auto and u.tag != try sema.unionFieldTagValue(u.ty, @intCast(index)))
+            return sema.fail(block, src, "access of inactive union field", .{}),
+        else => {},
+    }
 }
 
 /// Array value of type `load_ty` whose elements are array `val`'s from
@@ -14443,34 +14507,77 @@ fn loadAtOffset(sema: *Sema, val: Index, key: InternPool.Ptr, load_ty: Index) !?
         if (key.byte_offset % size != 0 or key.byte_offset / size > a.len) return null;
         break :blk try sema.elemValue(val, key.byte_offset / size);
     };
-    return if (retype) try sema.retypePtrValue(elem, load_ty) else elem;
+    return if (retype) try sema.retypeInMemory(elem, load_ty) else elem;
 }
 
 /// Value `val` as in-memory coercible type `ty` (see
 /// `childCoercibleInMemory`).
-fn retypeInMemory(sema: *Sema, val: Index, ty: Index) !Index {
+fn retypeInMemory(sema: *Sema, val: Index, ty: Index) Allocator.Error!Index {
     const ip = sema.ip;
     if (sema.isUndef(val)) return sema.undefValue(ty);
     if (Type.class(ip, ty) == .int) return sema.bigToValue(ty, (try sema.bigValue(val)).toConst());
-    switch (ip.keyTag(val)) {
-        .ptr, .slice, .opt => {},
-        else => return val,
-    }
-    // `*T` read as `?*T`.
-    if (Type.class(ip, ty) == .optional and Type.class(ip, ip.typeOf(val)) != .optional)
-        return sema.intern(.{ .opt = .{ .ty = ty, .val = try sema.retypePtrValue(val, Type.childType(ip, ty)) } });
-    return sema.retypePtrValue(val, ty);
+    if (ip.typeOf(val) == ty) return val;
+    return switch (ip.indexToKey(val)) {
+        .ptr, .slice, .opt => sema.retypePtrValue(val, ty),
+        .err => |e| sema.intern(.{ .err = .{ .ty = ty, .name = e.name } }),
+        .error_union => |e| sema.intern(.{ .error_union = .{ .ty = ty, .val = switch (e.val) {
+            .err_name => e.val,
+            .payload => |p| .{ .payload = try sema.retypeInMemory(p, ip.keyPayload(.error_union_type, ty).payload_type) },
+        } } }),
+        .aggregate => if (ip.keyTag(ty) != .array_type) val else blk: {
+            const a = ip.keyPayload(.array_type, ty);
+            const elems = try sema.arena.alloc(Index, @intCast(a.lenIncludingSentinel()));
+            for (elems, 0..) |*e, i| e.* = if (i == a.len) a.sentinel else try sema.retypeInMemory(try sema.elemValue(val, i), a.child);
+            break :blk sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = elems } } });
+        },
+        else => val,
+    };
 }
 
-/// Pointer or slice value `val` as in-memory coercible pointer type `ty`.
+/// Pointer, slice or optional value `val` as pointer, slice or optional
+/// type `ty` with the same representation at run time: a pointer-like
+/// optional is its pointer, and null is address zero.
 fn retypePtrValue(sema: *Sema, val: Index, ty: Index) !Index {
     const ip = sema.ip;
-    return switch (ip.indexToKey(val)) {
-        .slice => |sl| sema.intern(.{ .slice = .{ .ty = ty, .ptr = try sema.retypePtrValue(sl.ptr, try sema.elemValueType(ty)), .len = sl.len } }),
-        .ptr => |pk| sema.intern(.{ .ptr = .{ .ty = ty, .base = pk.base, .byte_offset = pk.byte_offset } }),
-        .opt => |o| sema.intern(.{ .opt = .{ .ty = ty, .val = if (o.val == .none) .none else try sema.retypePtrValue(o.val, Type.childType(ip, ty)) } }),
-        else => sema.undefValue(ty),
+    const dest_child: Index = if (ip.keyTag(ty) == .opt_type) Type.childType(ip, ty) else .none;
+    switch (ip.indexToKey(val)) {
+        .slice => |sl| if (dest_child == .none)
+            return sema.intern(.{ .slice = .{ .ty = ty, .ptr = try sema.retypePtrValue(sl.ptr, try sema.elemValueType(ty)), .len = sl.len } }),
+        .ptr => |pk| if (dest_child == .none)
+            return sema.intern(.{ .ptr = .{ .ty = ty, .base = pk.base, .byte_offset = pk.byte_offset } })
+        else if (pk.base == .int and pk.byte_offset == 0)
+            return sema.intern(.{ .opt = .{ .ty = ty, .val = .none } }),
+        .opt => |o| if (o.val == .none)
+            return sema.intern(if (dest_child == .none) .{ .ptr = .{ .ty = ty, .base = .int, .byte_offset = 0 } } else .{ .opt = .{ .ty = ty, .val = .none } })
+        else
+            return sema.retypePtrValue(o.val, ty),
+        else => return sema.undefValue(ty),
+    }
+    return sema.intern(.{ .opt = .{ .ty = ty, .val = try sema.retypePtrValue(val, dest_child) } });
+}
+
+/// Whether a `ty` is a single pointer at run time: a pointer other than a
+/// slice, or an optional one.
+fn isPtrAtRuntime(sema: *Sema, ty: Index) bool {
+    const ip = sema.ip;
+    return switch (ip.keyTag(ty)) {
+        .ptr_type => !Type.isSlice(ip, ty),
+        .opt_type => Type.optionalReprIsPtr(ip, Type.childType(ip, ty)),
+        else => false,
     };
+}
+
+/// What storing `val` leaves in memory of type `ty`: `val` as a `ty` if the
+/// types coerce in memory, or null for the store to reinterpret memory.
+fn storedValue(sema: *Sema, val: Index, ty: Index) !?Index {
+    const ip = sema.ip;
+    const val_ty = ip.typeOf(val);
+    if (val_ty == ty) return val;
+    // A function body keeps its own type, as in `comptimeLoadKey`.
+    if (Type.class(ip, ty) == .@"fn" and Type.class(ip, val_ty) == .@"fn") return val;
+    if (!sema.childCoercibleInMemory(val_ty, ty)) return null;
+    const stored = try sema.retypeInMemory(val, ty);
+    return stored;
 }
 
 fn comptimeLoad(sema: *Sema, block: *Block, src: Src, ptr: Index) CompileError!Index {
@@ -14494,9 +14601,8 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
             _ = try sema.allocValue(alloc);
             if (key.byte_offset == 0) {
                 // A store through a cast pointer writes the bytes it covers.
-                if (alloc.val != .none and !sema.childCoercibleInMemory(sema.ip.typeOf(val), sema.ip.typeOf(alloc.val)))
+                alloc.val = if (alloc.val == .none) val else (try sema.storedValue(val, sema.ip.typeOf(alloc.val))) orelse
                     return sema.reinterpretStore(block, src, ptr, val);
-                alloc.val = val;
                 alloc.mut = null;
             } else {
                 // An element addressed by offset (through a many-pointer).
@@ -14506,26 +14612,38 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
                 const a = ip.keyPayload(.array_type, arr_ty);
                 const size = Type.abiSize(ip, a.child);
                 if (size == 0 or key.byte_offset % size != 0) return sema.reinterpretStore(block, src, ptr, val);
-                if (key.byte_offset / size >= a.len or ip.typeOf(val) != a.child) return sema.reinterpretStore(block, src, ptr, val);
-                alloc.val = try sema.withElem(alloc.val, key.byte_offset / size, val);
+                if (key.byte_offset / size >= a.len) return sema.reinterpretStore(block, src, ptr, val);
+                const elem = (try sema.storedValue(val, a.child)) orelse return sema.reinterpretStore(block, src, ptr, val);
+                alloc.val = try sema.withElem(alloc.val, key.byte_offset / size, elem);
                 alloc.mut = null;
             }
         },
         .field => |f| {
             if (key.byte_offset != 0) return sema.reinterpretStore(block, src, ptr, val);
-            const parent = (try sema.comptimeLoadStructural(block, src, f.base)) orelse return sema.fail(block, src, "unable to evaluate comptime expression: memory is runtime-known", .{});
-            if (sema.ip.typeOf(parent) != Type.ptrInfo(sema.ip, sema.ip.typeOf(f.base)).child)
+            const parent = switch (try sema.comptimeLoadParent(block, src, f.base)) {
+                .val => |v| v,
+                .runtime => return sema.fail(block, src, "unable to evaluate comptime expression: memory is runtime-known", .{}),
+                .reinterpret => return sema.reinterpretStore(block, src, ptr, val),
+            };
+            const parent_ty = sema.ip.typeOf(parent);
+            if (parent_ty != Type.ptrInfo(sema.ip, sema.ip.typeOf(f.base)).child)
                 return sema.reinterpretStore(block, src, ptr, val);
-            try sema.comptimeStore(block, src, f.base, try sema.withElem(parent, f.index, val));
+            try sema.checkHasPayload(block, src, parent, f.index);
+            const elem = (try sema.storedValue(val, try sema.elemTypeOf(parent_ty, f.index))) orelse return sema.reinterpretStore(block, src, ptr, val);
+            try sema.comptimeStore(block, src, f.base, try sema.withElem(parent, f.index, elem));
         },
         .elem => |e| {
             if (key.byte_offset != 0) return sema.reinterpretStore(block, src, ptr, val);
-            const parent = (try sema.comptimeLoadStructural(block, src, e.base)) orelse return sema.fail(block, src, "unable to evaluate comptime expression: memory is runtime-known", .{});
+            const parent = switch (try sema.comptimeLoadParent(block, src, e.base)) {
+                .val => |v| v,
+                .runtime => return sema.fail(block, src, "unable to evaluate comptime expression: memory is runtime-known", .{}),
+                .reinterpret => return sema.reinterpretStore(block, src, ptr, val),
+            };
             const parent_ty = sema.ip.typeOf(parent);
             // The index counts the base pointer's elements: through a
             // cast (`*[4]u8` over a `[2]u16`) it is not an index into
             // the value, so the store writes the bytes it covers, as
-            // `comptimeLoadStructuralKey` reads them.
+            // `comptimeLoadStructural` reads them.
             const base_child = Type.ptrInfo(sema.ip, sema.ip.typeOf(e.base)).child;
             if (parent_ty != base_child) switch (sema.ip.keyTag(parent_ty)) {
                 .array_type, .vector_type => return sema.reinterpretStore(block, src, ptr, val),
@@ -14533,8 +14651,9 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
             };
             if (sema.ip.keyTag(parent_ty) == .vector_type) {
                 const v = sema.ip.keyPayload(.vector_type, parent_ty);
-                if (e.index >= v.len or sema.ip.typeOf(val) != v.child) return sema.reinterpretStore(block, src, ptr, val);
-                return sema.comptimeStore(block, src, e.base, try sema.withElem(parent, e.index, val));
+                if (e.index >= v.len) return sema.reinterpretStore(block, src, ptr, val);
+                const elem = (try sema.storedValue(val, v.child)) orelse return sema.reinterpretStore(block, src, ptr, val);
+                return sema.comptimeStore(block, src, e.base, try sema.withElem(parent, e.index, elem));
             }
             if (sema.ip.keyTag(parent_ty) != .array_type) {
                 // A single item viewed as a one-element array.
@@ -14552,8 +14671,9 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
                     return sema.comptimeStore(block, src, e.base, try sema.intern(.{ .aggregate = .{ .ty = parent_ty, .storage = .{ .elems = elems } } }));
                 }
             }
-            if (e.index >= a.lenIncludingSentinel() or val_ty != a.child) return sema.reinterpretStore(block, src, ptr, val);
-            try sema.comptimeStore(block, src, e.base, try sema.withElem(parent, e.index, val));
+            if (e.index >= a.lenIncludingSentinel()) return sema.reinterpretStore(block, src, ptr, val);
+            const elem = (try sema.storedValue(val, a.child)) orelse return sema.reinterpretStore(block, src, ptr, val);
+            try sema.comptimeStore(block, src, e.base, try sema.withElem(parent, e.index, elem));
         },
         else => return sema.fail(block, src, "unable to store to this memory at comptime", .{}),
     }
@@ -14570,10 +14690,12 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
 // pointers to memory elsewhere in the value, which have no bytes at
 // comptime, survive.
 
-/// The value at the root of pointer `ptr` (a comptime variable, an
-/// anonymous constant, or a declaration) and `ptr`'s byte offset in it, or
-/// null if a step of the pointer has no byte offset bs models.
-fn ptrMemRoot(sema: *Sema, ptr: Index) ?struct { base: InternPool.Ptr.BaseAddr, offset: u64 } {
+/// The value pointer `ptr` points into and `ptr`'s byte offset in it: a
+/// comptime variable, an anonymous constant, a declaration, or the
+/// innermost field or element without a byte offset in its parent (a
+/// payload, a field of a packed struct or a union not extern, a slice's
+/// pointer).
+fn ptrMemRoot(sema: *Sema, ptr: Index) struct { base: InternPool.Ptr.BaseAddr, offset: u64 } {
     const ip = sema.ip;
     var k = ip.keyPayload(.ptr, ptr);
     var offset: u64 = 0;
@@ -14583,22 +14705,24 @@ fn ptrMemRoot(sema: *Sema, ptr: Index) ?struct { base: InternPool.Ptr.BaseAddr, 
             .field => |f| {
                 const parent_ty = Type.ptrInfo(ip, ip.typeOf(f.base)).child;
                 switch (ip.keyTag(parent_ty)) {
-                    .struct_type => if (Type.isPacked(ip, parent_ty)) return null,
+                    .struct_type => if (Type.isPacked(ip, parent_ty)) break,
+                    .union_type => if (ip.structInfo(parent_ty).layout != .@"extern") break,
                     .tuple_type => {},
-                    else => return null,
+                    else => break,
                 }
                 offset +%= Type.fieldOffset(ip, parent_ty, @intCast(f.index));
                 k = ip.keyPayload(.ptr, f.base);
             },
             .elem => |e| {
                 const elem_ty = sema.memElemType(ip.typeOf(e.base));
-                if (Type.class(ip, Type.ptrInfo(ip, ip.typeOf(e.base)).child) == .vector and !sema.memWholeBytes(elem_ty)) return null;
+                if (Type.class(ip, Type.ptrInfo(ip, ip.typeOf(e.base)).child) == .vector and !sema.memWholeBytes(elem_ty)) break;
                 offset +%= e.index *% Type.abiSize(ip, elem_ty);
                 k = ip.keyPayload(.ptr, e.base);
             },
-            else => return .{ .base = k.base, .offset = offset },
+            else => break,
         }
     }
+    return .{ .base = k.base, .offset = offset };
 }
 
 /// The type of the elements an element pointer with base pointer type
@@ -14656,24 +14780,7 @@ fn reinterpretLoad(sema: *Sema, block: *Block, src: Src, ptr: Index) CompileErro
     const ty = Type.ptrInfo(sema.ip, sema.ip.typeOf(ptr)).child;
     const base = sema.arrayBase(ty);
     if (Type.isComptimeOnly(sema.ip, base.ty)) return sema.restructureLoad(block, src, ptr, ty);
-    const root = sema.ptrMemRoot(ptr) orelse {
-        // A step without a byte offset (a packed struct field): the parent
-        // reinterpreted as a whole, then the field.
-        const k = sema.ip.keyPayload(.ptr, ptr);
-        if (k.byte_offset == 0 and k.base == .field) {
-            const parent = (try sema.comptimeLoadOrNull(block, src, k.base.field.base)) orelse return null;
-            const v = try sema.fieldValue(parent, @intCast(k.base.field.index));
-            // The field viewed as a one-element array (`*T` to `*[1]T`).
-            if (sema.ip.keyTag(ty) == .array_type and sema.ip.keyPayload(.array_type, ty).len == 1 and
-                sema.ip.keyPayload(.array_type, ty).child == sema.ip.typeOf(v))
-            {
-                const value = try sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = &.{v} } } });
-                return value;
-            }
-            return v;
-        }
-        return sema.failUnsupported(block, src, "reinterpreting memory at comptime");
-    };
+    const root = sema.ptrMemRoot(ptr);
     const root_val = (try sema.memRootValue(block, src, root.base)) orelse return null;
     try sema.resolveLayout(block, src, ty);
     try sema.resolveLayout(block, src, sema.ip.typeOf(root_val));
@@ -14713,7 +14820,18 @@ fn memRootValue(sema: *Sema, block: *Block, src: Src, base: InternPool.Ptr.BaseA
             if (!nav.is_const) return null;
             break :blk nav.val;
         },
-        else => null,
+        // The parent is loaded as its pointer views it, so a parent of
+        // another type is reinterpreted in turn.
+        .field => |f| blk: {
+            const parent = (try sema.comptimeLoadOrNull(block, src, f.base)) orelse return null;
+            try sema.checkHasPayload(block, src, parent, f.index);
+            break :blk try sema.fieldValue(parent, @intCast(f.index));
+        },
+        .elem => |e| blk: {
+            const parent = (try sema.comptimeLoadOrNull(block, src, e.base)) orelse return null;
+            break :blk try sema.elemValue(parent, e.index);
+        },
+        .int => null,
     };
 }
 
@@ -14763,7 +14881,7 @@ fn restructureLoad(sema: *Sema, block: *Block, src: Src, ptr: Index, ty: Index) 
                 pos += e.index * sema.arrayBase(elem_ty).len;
                 k = ip.keyPayload(.ptr, e.base);
             },
-            .field, .int => return sema.failUnsupported(block, src, "reinterpreting memory at comptime"),
+            .int => return sema.failUnsupported(block, src, "reinterpreting memory at comptime"),
             else => break (try sema.memRootValue(block, src, k.base)) orelse return null,
         }
     };
@@ -14822,6 +14940,11 @@ fn readMem(sema: *Sema, block: *Block, src: Src, val: Index, offset: u64, ty: In
         if (offset >= co and offset + size <= co + cs and (cs != 0 or size == 0))
             return sema.readMem(block, src, try sema.elemValue(val, i), offset - co, ty);
     };
+    if (ip.keyTag(val) == .un and ip.structInfo(val_ty).layout == .@"extern") {
+        const active = ip.keyPayload(.un, val).val;
+        if (offset + size <= Type.abiSize(ip, ip.typeOf(active))) return sema.readMem(block, src, active, offset, ty);
+    }
+    if (offset == 0 and sema.isPtrAtRuntime(val_ty) and sema.isPtrAtRuntime(ty)) return sema.retypePtrValue(val, ty);
     // Reinterpreting bytes: both types must define theirs, as upstream.
     for ([_]Index{ ty, val_ty }) |t| if (!sema.wellDefinedLayout(t))
         return sema.fail(block, src, "comptime dereference requires '{f}' to have a well-defined layout", .{sema.fmtType(t)});
@@ -14830,7 +14953,13 @@ fn readMem(sema: *Sema, block: *Block, src: Src, val: Index, offset: u64, ty: In
     const undef = try sema.arena.alloc(bool, n);
     @memset(buf, 0);
     @memset(undef, true);
-    if (!try sema.writeMemBytes(val, buf, undef)) return sema.failUnsupported(block, src, "reinterpreting memory at comptime");
+    if (!try sema.writeMemBytes(val, buf, undef)) {
+        // A pointer to memory has no bytes, but may be read whole.
+        const count = sema.memChildCount(ty) orelse return sema.failUnsupported(block, src, "reinterpreting memory at comptime");
+        const elems = try sema.arena.alloc(Index, count);
+        for (elems, 0..) |*e, i| e.* = try sema.readMem(block, src, val, offset + sema.memChildOffset(ty, i), sema.memChildType(ty, i));
+        return sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = elems } } });
+    }
     const o: usize = @intCast(offset);
     return (try sema.readMemBytes(ty, buf[o..][0..@intCast(size)], undef[o..][0..@intCast(size)])) orelse
         sema.failUnsupported(block, src, "reinterpreting memory at comptime");
@@ -14838,29 +14967,59 @@ fn readMem(sema: *Sema, block: *Block, src: Src, val: Index, offset: u64, ty: In
 
 /// Stores `val` to the comptime variable memory `ptr` points into.
 fn reinterpretStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) CompileError!void {
-    const root = sema.ptrMemRoot(ptr) orelse return sema.failUnsupported(block, src, "reinterpreting memory at comptime");
-    if (root.base != .comptime_alloc) return sema.fail(block, src, "unable to store to this memory at comptime", .{});
-    const alloc = sema.comptime_allocs.getPtr(root.base.comptime_alloc) orelse
-        return sema.fail(block, src, "comptime variable is not accessible here", .{});
     const ip = sema.ip;
+    if (try sema.comptimePtrRoot(ptr) != .comptime_alloc) return sema.fail(block, src, "unable to store to this memory at comptime", .{});
+    const root = sema.ptrMemRoot(ptr);
+    const old = (try sema.memRootValue(block, src, root.base)).?;
     const val_ty = ip.typeOf(val);
-    const dest_ty = ip.typeOf(try sema.allocValue(alloc));
+    const dest_ty = ip.typeOf(old);
     try sema.resolveLayout(block, src, val_ty);
     try sema.resolveLayout(block, src, dest_ty);
     const size = Type.abiSize(ip, val_ty);
     if (size == 0) return; // No bytes to write.
     if (root.offset > Type.abiSize(ip, dest_ty) or size > Type.abiSize(ip, dest_ty) - root.offset)
         return sema.fail(block, src, "dereference of '{f}' exceeds bounds of containing decl of type '{f}'", .{ sema.fmtType(ip.typeOf(ptr)), sema.fmtType(dest_ty) });
+    const new = (try sema.spliceValue(old, root.offset, val)) orelse
+        return sema.failUnsupported(block, src, "reinterpreting memory at comptime");
+    switch (root.base) {
+        .comptime_alloc => |id| {
+            const alloc = sema.comptime_allocs.getPtr(id).?;
+            try sema.bcLogAlloc(id, alloc);
+            alloc.val = new;
+            alloc.mut = null;
+        },
+        inline .field, .elem => |step| try sema.comptimeStore(block, src, step.base, try sema.withElem(try sema.comptimeLoad(block, src, step.base), step.index, new)),
+        .uav, .nav, .int => unreachable,
+    }
+}
+
+/// `dest` with the memory from byte `offset` on replaced by that of `val`,
+/// or null if that takes the bytes of a value that has none at comptime.
+fn spliceValue(sema: *Sema, dest: Index, offset: u64, val: Index) CompileError!?Index {
+    const ip = sema.ip;
+    const dest_ty = ip.typeOf(dest);
+    const val_ty = ip.typeOf(val);
+    if (offset == 0) {
+        if (val_ty == dest_ty) return val;
+        if (sema.isPtrAtRuntime(val_ty) and sema.isPtrAtRuntime(dest_ty)) return @as(?Index, try sema.retypePtrValue(val, dest_ty));
+    }
+    const size = Type.abiSize(ip, val_ty);
     const buf = try sema.arena.alloc(u8, @intCast(size));
     const undef = try sema.arena.alloc(bool, @intCast(size));
     @memset(buf, 0);
     @memset(undef, true);
-    if (!try sema.writeMemBytes(val, buf, undef)) return sema.failUnsupported(block, src, "reinterpreting memory at comptime");
-    const new = (try sema.spliceMem(alloc.val, @intCast(root.offset), buf, undef)) orelse
-        return sema.failUnsupported(block, src, "reinterpreting memory at comptime");
-    try sema.bcLogAlloc(root.base.comptime_alloc, alloc);
-    alloc.val = new;
-    alloc.mut = null;
+    if (try sema.writeMemBytes(val, buf, undef)) return sema.spliceMem(dest, @intCast(offset), buf, undef);
+    // A pointer to memory has no bytes, but may be written whole.
+    if (sema.memChildCount(dest_ty)) |n| for (0..n) |i| {
+        const co = sema.memChildOffset(dest_ty, i);
+        if (offset < co or offset + size > co + Type.abiSize(ip, sema.memChildType(dest_ty, i))) continue;
+        const elem = (try sema.spliceValue(try sema.elemValue(dest, i), offset - co, val)) orelse return null;
+        return @as(?Index, try sema.withElem(dest, i, elem));
+    };
+    const n = sema.memChildCount(val_ty) orelse return null;
+    var result = dest;
+    for (0..n) |i| result = (try sema.spliceValue(result, offset + sema.memChildOffset(val_ty, i), try sema.elemValue(val, i))) orelse return null;
+    return result;
 }
 
 /// `val` with the bytes from `offset` (which may start before `val`)
@@ -15274,7 +15433,11 @@ fn unionFieldPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, i: u32, initial
         else => false,
     } else false;
     if (sema.resolveValue(ptr)) |pv| if (!runtime_var and try sema.comptimePtrRoot(pv) != .int) {
-        if (!initializing and info.layout == .auto) if (try sema.comptimeLoadOrNull(block, src, pv)) |uv| if (sema.isUndef(uv) and !block.is_typeof) {
+        if (info.layout == .auto) if (initializing) {
+            // Make the field active, which storing to it does not.
+            if (try sema.comptimePtrRoot(pv) == .comptime_alloc)
+                try sema.comptimeStore(block, src, pv, try sema.intern(.{ .un = .{ .ty = union_ty, .tag = try sema.unionFieldTagValue(union_ty, i), .val = try sema.undefValue(field_ty) } }));
+        } else if (try sema.comptimeLoadOrNull(block, src, pv)) |uv| if (sema.isUndef(uv) and !block.is_typeof) {
             return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
         } else if (ip.keyTag(uv) == .un) {
             const active = ip.keyPayload(.un, uv).tag;

@@ -5150,7 +5150,7 @@ value model:
   arithmetic, comparisons (with each other, `null`, and other pointers)
   work; loads ("unable to resolve comptime value"), stores and
   `@intFromPtr` at comptime are errors; `@export` of one is "export
-  target cannot be extern". `comptimeLoadStructuralKey` and
+  target cannot be extern". `comptimeLoadStructural` and
   `memRootValue` treat the base as run-time memory. `@extern` now
   checks its type as upstream does ("extern symbol cannot have type",
   for a type that is not extern-compatible or a non-const pointer to a

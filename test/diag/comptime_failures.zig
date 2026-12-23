@@ -63,6 +63,21 @@ comptime {
     _ = ptr ++ ptr;
 }
 
+// A pointer to a payload that its owner has since lost.
+comptime {
+    var u: union { a: u32, b: u8 } = .{ .a = 1 };
+    const p = &u.a;
+    u = .{ .b = 1 };
+    _ = p.*;
+}
+
+comptime {
+    var n: ?u32 = 1;
+    const p = &n.?;
+    n = null;
+    p.* = 3;
+}
+
 pub fn main() void {}
 
 // error
@@ -87,4 +102,8 @@ pub fn main() void {}
 //   | @panic("comptime panic message");
 // comptime_failures.zig:63:9: error[bad-type]: comptime dereference requires '[1]comptime_failures.B' to have a well-defined layout
 //   | _ = ptr ++ ptr;
-// 10 errors
+// comptime_failures.zig:71:10: error[inactive-field]: access of inactive union field
+//   | _ = p.*;
+// comptime_failures.zig:78:9: error[null-value]: attempt to use null value
+//   | p.* = 3;
+// 12 errors

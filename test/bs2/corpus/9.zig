@@ -5884,3 +5884,78 @@ pub const case_5681 = .{ struct {
         return a.y;
     }
 }.start, 42 };
+
+pub const case_5682 = .{
+    struct {
+        fn check(ok: bool) void {
+            if (!ok) unreachable;
+        }
+        pub fn start() u8 {
+            comptime {
+                // A view past the end is fine as long as nothing past it is used.
+                var words: [3]u32 = .{ 1, 2, 3 };
+                const halves: *[9]u16 = @as([*]u16, @ptrCast(&words))[1..10];
+                halves[1] = 0x1234;
+                halves[2] = 0xabcd;
+                check(words[1] == 0xabcd1234);
+                // A field keeps its type when stored to through a cast pointer.
+                var s: struct { a: u32, b: u8 } = .{ .a = 1, .b = 2 };
+                const signed: *i32 = @ptrCast(&s.a);
+                signed.* = -1;
+                check(s.a == 0xffffffff);
+                // Payloads, union fields and packed fields as other types.
+                var o: ?u32 = 5;
+                @as(*[4]u8, @ptrCast(&o.?))[1] = 1;
+                check(o.? == 0x105);
+                var e: anyerror!u32 = 5;
+                @as(*[4]u8, @ptrCast(&(e catch unreachable)))[1] = 1;
+                check((e catch 0) == 0x105);
+                var u: union(enum) { a: u32, b: u8 } = .{ .a = 5 };
+                @as(*[4]u8, @ptrCast(&u.a))[1] = 1;
+                check(u.a == 0x105);
+            }
+            return 42;
+        }
+    }.start,
+    42,
+};
+
+pub const case_5683 = .{
+    struct {
+        fn check(ok: bool) void {
+            if (!ok) unreachable;
+        }
+        pub fn start() u8 {
+            comptime {
+                // Pointers to memory have no bytes, but pointer types share them.
+                var x: u32 = 3;
+                var y: u32 = 4;
+                var p: *u32 = &x;
+                const view: *?*i32 = @ptrCast(&p);
+                check(view.*.?.* == 3);
+                view.* = @ptrCast(&y);
+                check(p == &y);
+                const Pair = extern struct { p: *u32, q: ?*u32 };
+                var ptrs = [2]*u32{ &x, &x };
+                const pair: *Pair = @ptrCast(&ptrs);
+                check(pair.*.q.? == &x);
+                pair.* = .{ .p = &x, .q = &y };
+                check(ptrs[0] == &x and ptrs[1] == &y);
+                var many: ?[*]const u8 = null;
+                const c: *[*c]const u8 = @ptrCast(&many);
+                check(c.* == null);
+                c.* = "xy";
+                check(many.?[1] == 'y');
+                // What a widening view loads has the type it is viewed as.
+                const Narrow = error{A};
+                const narrow: Narrow!u8 = 4;
+                const wide = @as(*const anyerror!u8, &narrow).*;
+                check(@TypeOf(wide) == anyerror!u8);
+                const opts = @as(*const [2]?*u32, @ptrCast(&ptrs)).*;
+                check(opts[1].? == &y);
+            }
+            return 42;
+        }
+    }.start,
+    42,
+};

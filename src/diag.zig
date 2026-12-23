@@ -2272,6 +2272,7 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "error union payload is ignored", .@"ignored-value" },
     .{ "value of type '{f}' ignored", .@"ignored-value" },
     .{ "access of inactive union field '{s}'", .@"inactive-field" },
+    .{ "access of inactive union field", .@"inactive-field" },
     .{ "access of union field '{s}' while field '{s}' is active", .@"inactive-field" },
     .{ "ambiguous coercion of division operands '{f}' and '{f}'; non-zero remainder '{f}'", .@"inexact-division" },
     .{ "exact division produced remainder", .@"inexact-division" },
