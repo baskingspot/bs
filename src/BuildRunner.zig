@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const cache = @import("cache.zig");
 const compilation = @import("compilation.zig");
 const diag = @import("diag.zig");
+const Front = @import("Front.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
 const options = @import("options.zig");
@@ -25,7 +26,7 @@ const toolchain = @import("toolchain.zig");
 
 pub const tool_mode = if (builtin.mode == .debug) "-ODebug" else "-OReleaseSafe";
 
-pub fn run(init: std.process.Init, args: []const []const u8) !void {
+pub fn run(init: std.process.Init, front: Front, args: []const []const u8) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     const env = init.environ_map;
@@ -58,10 +59,10 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     // with `--zig-lib=` or ZIG_LIB_DIR, may be a source tree under edit,
     // so it is always checked.
     const stamp_path = try Io.Dir.path.join(arena, &.{ runner_dir, "maker.stat" });
-    if (!(lib.trusted and toolUnchanged(io, runner_path, stamp_path))) {
+    if (!(lib.trusted and front.trust_lib and toolUnchanged(io, runner_path, stamp_path))) {
         const prog = std.Progress.start(io, .{ .root_name = "Compiling build runner" });
         defer prog.end();
-        try compileTool(init, runner_dir, &.{
+        try compileTool(init, front, runner_dir, &.{
             "bs",                 "build-exe",
             tool_mode,            try arena.print("-Mroot={s}/compiler/Maker.zig", .{zig_lib_dir}),
             "--name",             "maker",
@@ -225,14 +226,14 @@ fn noteCompiler(io: Io, local: []const u8, id: []const u8) void {
 /// translate-c) with `compile_args`, from `dir`, where its binary goes.
 /// `root_dir` is the root module's directory if not the root file's.
 /// `node` is the caller's: a process starts std.Progress once.
-pub fn compileTool(init: std.process.Init, dir: []const u8, compile_args: []const []const u8, node: std.Progress.Node, what: []const u8, root: []const u8, root_dir: ?[]const u8) !void {
+pub fn compileTool(init: std.process.Init, front: Front, dir: []const u8, compile_args: []const []const u8, node: std.Progress.Node, what: []const u8, root: []const u8, root_dir: ?[]const u8) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     const cwd = try std.process.currentPathAlloc(io, arena);
     // Compiled from its own directory, so that the compilation's key (which
     // includes the working directory) is the same for every project.
     try std.process.setCurrentPath(io, dir);
-    var opts = try options.parseOptions(arena, io, init.environ_map, .build_exe, compile_args[2..]);
+    var opts = try options.parseOptions(arena, io, init.environ_map, front.forTools(), .build_exe, compile_args[2..]);
     if (opts.link_error) |msg| diag.fatal("{s}", .{msg});
     opts.root_dir = root_dir;
     const job: compilation.Job = try .init(init, compile_args, opts);

@@ -7,7 +7,6 @@ const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-const builtin = @import("builtin");
 
 const Builtin = @import("Builtin.zig");
 const cache = @import("cache.zig");
@@ -22,9 +21,12 @@ const InternPool = @import("InternPool.zig");
 const Ir = @import("Ir.zig");
 const minimum_zig = @import("minimum_zig.zig");
 const options = @import("options.zig");
+const Release = @import("Release.zig");
 const Sema = @import("Sema.zig");
 const toolchain = @import("toolchain.zig");
+const Unproven = @import("Unproven.zig");
 const Zcu = @import("Zcu.zig");
+const Checks = @import("codegen/Checks.zig");
 const inline_ir = @import("codegen/inline.zig");
 const IrPrint = @import("Ir/print.zig");
 const Archive = @import("link/Archive.zig");
@@ -176,7 +178,10 @@ pub const Job = struct {
             .output_mode = switch (command) {
                 .build_obj, .test_obj => .Obj,
                 .build_lib => .Lib,
-                else => .Exe,
+                // Without a libc, std's code for an executable exports
+                // `__tls_get_addr`, which the objects this one is linked
+                // from may too. Upstream's runtimes are objects as well.
+                else => if (opts.c_root and !opts.link_libc) .Obj else .Exe,
             },
             .is_test = is_test,
             .single_threaded = opts.single_threaded,
@@ -197,6 +202,8 @@ pub const Job = struct {
             .link_libcpp = opts.link_libcpp,
             .cpu = opts.cpu,
             .target = opts.bs_target,
+            // The C runtime comes with the link (`compileRelease`).
+            .start_code = !opts.throughLlvm(),
         };
         const builtin_dir = try Builtin.writeToCache(arena, init_.io, try Io.Dir.path.join(arena, &.{ cache_dirs.global, "bs" }), builtin_opts);
         // A module whose `-O`, `-ferror-tracing` or `-fvalgrind` differs
@@ -269,7 +276,7 @@ pub const Job = struct {
         return .{
             .opts = job_opts,
             .zig_lib_dir = zig_lib_dir,
-            .trusted_lib = lib.trusted,
+            .trusted_lib = lib.trusted and opts.front.trust_lib,
             .cache_dirs = cache_dirs,
             .builtin_dir = builtin_dir,
             .fuzzer_builtin_dir = fuzzer_builtin_dir,
@@ -304,7 +311,7 @@ pub const Job = struct {
             .macos => !job.opts.command.isObj() and job.opts.command != .build_lib,
             else => false,
         };
-        return !job.opts.dump_ir and !job.opts.pic and !job.opts.c_only and os_ok and
+        return !job.opts.dump_ir and !job.opts.unproven and !job.opts.throughLlvm() and !job.opts.pic and !job.opts.c_only and os_ok and
             !std.mem.eql(u8, job.environ_map.get("BS_CACHE") orelse "", "off");
     }
 
@@ -373,7 +380,8 @@ pub const Job = struct {
 pub const Outcome = union(enum) {
     /// `cache_hit`: the inputs had not changed and the output was relinked
     /// from the cache. `at_alt`: the build wrote `alt_path`, not `out_path`.
-    ok: struct { cache_hit: bool, at_alt: bool = false },
+    /// `unproven`: with `--unproven`, the program's own checks.
+    ok: struct { cache_hit: bool, at_alt: bool = false, unproven: []const Unproven.Check = &.{} },
     errors: []const diag.Diagnostic,
     /// Reported on stderr already (a failed link).
     failed,
@@ -404,12 +412,12 @@ fn noteMinimum(arena: Allocator, io: Io, job: *const Job, diags: []const diag.Di
     return out;
 }
 
-fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, out_path: ?[]const u8, alt_path: ?[]const u8, prog: std.Progress.Node, inputs: ?*std.ArrayList(u8)) !Outcome {
+fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, out_path: ?[]const u8, alt_path: ?[]const u8, prog: std.Progress.Node, inputs: ?*std.ArrayList(u8)) anyerror!Outcome {
     // A build the cache cannot take (position-independent outputs, and
     // every aarch64-macos build) answers a build of the same compilation
     // that changed nothing from its inputs record, unless asked to check
     // itself (`BS_CACHE_VERIFY`), which takes a build.
-    var rec: ?InputsRecord = if (inc_opt == null and out_path != null and !job.cacheable() and !job.opts.c_only and !job.opts.dump_ir and
+    var rec: ?InputsRecord = if (inc_opt == null and out_path != null and !job.cacheable() and !job.opts.c_only and !job.opts.dump_ir and !job.opts.unproven and job.opts.emit_llvm_ir == null and
         !std.mem.eql(u8, job.environ_map.get("BS_CACHE") orelse "", "off")) InputsRecord.open(init.arena.allocator(), job) else null;
     defer if (rec) |*r| r.close(init.io);
     // ziglint's rules are compile errors in the files the project's lint
@@ -437,6 +445,7 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
         r.forget(init.io);
         try r.hashLinkInputs(init.arena.allocator(), init.io, job);
     }
+    if (job.opts.throughLlvm()) return compileRelease(init, job, if (rec) |*r| r else null, out_path, alt_path, prog, inputs);
     const n_inputs = if (inputs) |list| list.items.len else 0;
     // A lazy edit build whose changes the cache cannot record builds again
     // eagerly (`Incremental.finishLazy`).
@@ -505,6 +514,9 @@ const InputsRecord = struct {
     /// they are often other steps' outputs of moments ago, too new to
     /// hash once the build is done.
     link_hashes: ?[]const Frontend.Hash = null,
+
+    /// A file, and the hash of what the build read of it.
+    const Source = Release.Source;
 
     const file_name = "inputs";
     const magic = "bsinp2\n";
@@ -631,17 +643,24 @@ const InputsRecord = struct {
     /// the build read; the files the C sources read (`c_inputs`, separated
     /// by zero bytes); and the link inputs. Best effort.
     fn write(r: *const InputsRecord, arena: Allocator, io: Io, job: *const Job, fe: *const Frontend, zcu: *const Zcu, c_inputs: []const u8, out_path: []const u8) !void {
-        var buf: std.ArrayList(u8) = .empty;
-        try buf.appendSlice(arena, magic);
+        var sources: std.ArrayList(Source) = .empty;
         var path_buf: std.ArrayList(u8) = .empty;
         for (fe.files.items) |*f| {
             try Incremental.inputPath(arena, &path_buf, fe, f.module, f.sub_path);
-            if (!try r.add(arena, io, &buf, path_buf.items, f.content_hash, true)) return;
+            try sources.append(arena, .{ .path = try arena.dupe(u8, path_buf.items), .hash = f.content_hash });
         }
         for (zcu.embed_files.values()) |f| {
             try Incremental.inputPath(arena, &path_buf, fe, f.module, f.sub_path);
-            if (!try r.add(arena, io, &buf, path_buf.items, Frontend.hashSource(f.bytes), true)) return;
+            try sources.append(arena, .{ .path = try arena.dupe(u8, path_buf.items), .hash = Frontend.hashSource(f.bytes) });
         }
+        return r.writeSources(arena, io, job, sources.items, c_inputs, out_path);
+    }
+
+    /// `write` with the Zig sources and embedded files as `sources`.
+    fn writeSources(r: *const InputsRecord, arena: Allocator, io: Io, job: *const Job, sources: []const Source, c_inputs: []const u8, out_path: []const u8) !void {
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(arena, magic);
+        for (sources) |s| if (!try r.add(arena, io, &buf, s.path, s.hash, true)) return;
         // Files the build did not hash itself are hashed now, as upstream's
         // cache hashes a depfile's files after the compile.
         var it = std.mem.splitScalar(u8, c_inputs, 0);
@@ -738,6 +757,99 @@ fn compileCOnly(init: std.process.Init, job: *const Job, batch: ?*CSource.Batch,
         };
     };
     return .{ .ok = .{ .cache_hit = false, .at_alt = alt_path != null } };
+}
+
+/// A release mode through LLVM (`Release.zig`): the Zig code becomes an
+/// object, which is linked as an object of C's would be, by a second
+/// compilation that has no Zig code of its own.
+fn compileRelease(init: std.process.Init, job: *const Job, rec: ?*InputsRecord, out_path: ?[]const u8, alt_path: ?[]const u8, prog: std.Progress.Node, inputs: ?*std.ArrayList(u8)) anyerror!Outcome {
+    const arena = init.arena.allocator();
+    const opts = &job.opts;
+    const bin_path = alt_path orelse out_path;
+    const node = prog.start("Analyze and Generate Code", 0);
+    var frontend = try frontendOptions(arena, init.io, job, false);
+    // These come with the link.
+    frontend.c_runtimes = false;
+    frontend.ubsan_rt = false;
+    frontend.zigc = false;
+    const built = try Release.compile(init, job, frontend, bin_path != null);
+    node.end();
+    if (inputs) |list| for (built.sources) |s| try appendInput(arena, list, s.path);
+    if (built.errors.len != 0) return .{ .errors = built.errors };
+    const path = bin_path orelse return .{ .ok = .{ .cache_hit = false } };
+
+    const runtime: ?[]const u8 = if (!isProgram(opts)) null else switch (try Release.compilerRt(init, job)) {
+        .path => |p| p,
+        .errors => |e| return .{ .errors = e },
+    };
+    const link = try releaseLink(arena, opts, job.stem, built.object, runtime);
+    // The marker keeps the two compilations' keys, and so their locks, apart.
+    const args = try std.mem.concat(arena, []const u8, &.{ job.full_args[0 .. job.full_args.len - opts.run_args.len], &.{"--bs-link-release"} });
+    var c_inputs: std.ArrayList(u8) = .empty;
+    const link_job: Job = try .init(init, args, link);
+    const outcome = try compileJob(init, &link_job, null, path, null, prog, &c_inputs);
+    if (inputs) |list| if (c_inputs.items.len != 0) try appendInput(arena, list, c_inputs.items);
+    if (outcome != .ok) return outcome;
+    if (rec) |r| try r.writeSources(arena, init.io, job, built.sources, c_inputs.items, path);
+    return .{ .ok = .{ .cache_hit = false, .at_alt = alt_path != null } };
+}
+
+/// Whether the output is an executable or shared library, which links the
+/// runtime libraries that objects and static libraries leave to others.
+fn isProgram(opts: *const options.Options) bool {
+    return (!opts.command.isObj() and opts.command != .build_lib) or opts.dynamic;
+}
+
+/// The options that link `object`, the Zig code of a compilation with `opts`,
+/// as a compilation without Zig code of its own. `runtime`: compiler_rt's
+/// archive, for a program.
+fn releaseLink(arena: Allocator, opts: *const options.Options, stem: []const u8, object: []const u8, runtime: ?[]const u8) !options.Options {
+    var link = opts.*;
+    link.front = opts.front.forTools();
+    link.command = if (opts.command.isObj()) .build_obj else if (opts.command == .build_lib) .build_lib else .build_exe;
+    link.name = stem;
+    link.root_src_path = "";
+    link.root_deps = &.{};
+    link.modules = &.{};
+    link.run_args = &.{};
+    // The little Zig code left is bs's start code. C sources have their
+    // own mode.
+    link.optimize = .debug;
+    link.link_inputs = try std.mem.concat(arena, []const u8, &.{ &.{object}, opts.link_inputs, if (runtime) |*r| r[0..1] else &.{} });
+    link.c_root = isProgram(opts);
+    link.c_only = !link.c_root;
+    // ubsan_rt is Zig code, which comes with a root of bs's. Only C calls it.
+    link.sanitize_c_full = opts.sanitize_c_full and (opts.link_inputs.len != 0 or opts.c_sources.len != 0);
+    link.objects_only = link.c_root and !link.sanitize_c_full;
+    return link;
+}
+
+test "a release build links its object first and compiler_rt last, and only into programs" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base: options.Options = .{ .front = .bs2, .command = .build_exe, .root_src_path = "a.zig", .optimize = .fast, .link_inputs = &.{ "b.o", "c.a" }, .run_args = &.{"x"} };
+    for ([_]struct { options.Command, bool, []const []const u8 }{
+        .{ .build_exe, false, &.{ "zig.o", "b.o", "c.a", "rt.a" } },
+        .{ .@"test", false, &.{ "zig.o", "b.o", "c.a", "rt.a" } },
+        .{ .build_lib, true, &.{ "zig.o", "b.o", "c.a", "rt.a" } },
+        .{ .build_lib, false, &.{ "zig.o", "b.o", "c.a" } },
+        .{ .build_obj, false, &.{ "zig.o", "b.o", "c.a" } },
+        .{ .test_obj, false, &.{ "zig.o", "b.o", "c.a" } },
+    }) |case| {
+        var opts = base;
+        opts.command, opts.dynamic, const inputs = case;
+        const program = isProgram(&opts);
+        const link = try releaseLink(a, &opts, "a", "zig.o", if (program) "rt.a" else null);
+        try testing.expectEqualDeep(inputs, link.link_inputs);
+        try testing.expectEqual(program, link.c_root);
+        try testing.expectEqual(!program, link.c_only);
+        try testing.expect(!link.throughLlvm() and !link.command.isTest());
+        opts.sanitize_c_full = true;
+        try testing.expect((try releaseLink(a, &opts, "a", "zig.o", null)).sanitize_c_full);
+        opts.link_inputs = &.{};
+        try testing.expect(!(try releaseLink(a, &opts, "a", "zig.o", null)).sanitize_c_full);
+    }
 }
 
 fn readInput(init: std.process.Init, path: []const u8) ![]u8 {
@@ -870,6 +982,37 @@ fn startC(init: std.process.Init, job: *const Job) !*CSource.Batch {
     });
 }
 
+/// What the Frontend loads for `job`. `plain` is `plainC`'s answer.
+fn frontendOptions(arena: Allocator, io: Io, job: *const Job, plain: bool) !Frontend.Options {
+    const opts = &job.opts;
+    const is_test = opts.command.isTest();
+    const test_runner = opts.test_runner orelse try Io.Dir.path.join(arena, &.{ job.zig_lib_dir, "compiler", "test_runner.zig" });
+    return .{
+        .root_src_path = if (is_test) test_runner else if (opts.c_root) try Builtin.writeCMain(arena, io, try Io.Dir.path.join(arena, &.{ job.cache_dirs.global, "bs" }), plain) else opts.root_src_path,
+        .root_dir = opts.root_dir,
+        .builtin_dir = job.builtin_dir,
+        .main_src_path = if (is_test) opts.root_src_path else null,
+        .custom_test_runner = is_test and opts.test_runner != null,
+        .root_name = opts.root_name,
+        .root_deps = opts.root_deps,
+        .modules = opts.modules,
+        .fuzz = opts.root_fuzz,
+        .error_tracing = opts.error_tracing,
+        .optimize = opts.optimize,
+        .no_builtin = opts.no_builtin,
+        .fuzzer_builtin_dir = job.fuzzer_builtin_dir,
+        // Only executables link the C runtimes; a library's C objects
+        // reach them when an executable links the library, as upstream's.
+        // Plain C (`plainC`) against glibc or libSystem links neither, as
+        // upstream's, and calls the libc's `__stack_chk_fail`; glibc
+        // before 2.4 lacks it, and upstream's then comes from compiler_rt.
+        .c_runtimes = !opts.objects_only and ((!opts.command.isObj() and opts.command != .build_lib) or opts.dynamic) and (opts.link_inputs.len != 0 or opts.c_sources.len != 0 or opts.link_libcpp) and
+            !(plain and (opts.bs_target == .aarch64_macos or opts.glibc_version != null and opts.glibc_version.?.order(.{ .major = 2, .minor = 4, .patch = 0 }) != .lt)),
+        .ubsan_rt = opts.sanitize_c_full,
+        .zigc = linksMusl(opts),
+    };
+}
+
 fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, rec: ?*InputsRecord, out_path: ?[]const u8, alt_path: ?[]const u8, prog: std.Progress.Node, inputs: ?*std.ArrayList(u8), replay_mode_in: Incremental.ReplayMode, pins: *?*const Zcu.NamePins, own_mem: *?Emit.OwnMem, c_batch: ?*CSource.Batch, lint_cfg: ?*const LintConfig, lint_state: *LintState) !Outcome {
     var replay_mode = replay_mode_in;
     const arena = init.arena.allocator();
@@ -909,33 +1052,9 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     };
 
     const is_test = opts.command.isTest();
-    const test_runner = opts.test_runner orelse try Io.Dir.path.join(arena, &.{ job.zig_lib_dir, "compiler", "test_runner.zig" });
     const plain = try plainC(arena, &opts, c_batch);
     const fe_node = prog.start("Load Sources", 0);
-    var fe: Frontend = try .init(init.gpa, init.io, job.zig_lib_dir, .{
-        .root_src_path = if (is_test) test_runner else if (opts.c_root) try Builtin.writeCMain(arena, init.io, try Io.Dir.path.join(arena, &.{ job.cache_dirs.global, "bs" }), plain) else opts.root_src_path,
-        .root_dir = opts.root_dir,
-        .builtin_dir = job.builtin_dir,
-        .main_src_path = if (is_test) opts.root_src_path else null,
-        .custom_test_runner = is_test and opts.test_runner != null,
-        .root_name = opts.root_name,
-        .root_deps = opts.root_deps,
-        .modules = opts.modules,
-        .fuzz = opts.root_fuzz,
-        .error_tracing = opts.error_tracing,
-        .optimize = opts.optimize,
-        .no_builtin = opts.no_builtin,
-        .fuzzer_builtin_dir = job.fuzzer_builtin_dir,
-        // Only executables link the C runtimes; a library's C objects
-        // reach them when an executable links the library, as upstream's.
-        // Plain C (`plainC`) against glibc or libSystem links neither, as
-        // upstream's, and calls the libc's `__stack_chk_fail`; glibc
-        // before 2.4 lacks it, and upstream's then comes from compiler_rt.
-        .c_runtimes = !opts.objects_only and ((!opts.command.isObj() and opts.command != .build_lib) or opts.dynamic) and (opts.link_inputs.len != 0 or opts.c_sources.len != 0 or opts.link_libcpp) and
-            !(plain and (opts.bs_target == .aarch64_macos or opts.glibc_version != null and opts.glibc_version.?.order(.{ .major = 2, .minor = 4, .patch = 0 }) != .lt)),
-        .ubsan_rt = opts.sanitize_c_full,
-        .zigc = linksMusl(&opts),
-    });
+    var fe: Frontend = try .init(init.gpa, init.io, job.zig_lib_dir, try frontendOptions(arena, init.io, job, plain));
     defer fe.deinit();
     fe.lint = lint_cfg;
     try fe.enableCache(job.cache_dirs);
@@ -1045,6 +1164,9 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     emit.strip = opts.strip;
     emit.entry_name = opts.entry;
     emit.fuzz = opts.fuzz;
+    var checks: Checks = .{ .gpa = init.gpa, .io = init.io };
+    defer checks.deinit();
+    if (opts.unproven) emit.checks = &checks;
     emit.prove_on = proving(job.environ_map);
     emit.forward_on = forwarding(job.environ_map);
     // Executables and shared libraries link glibc: an object or a static
@@ -1277,7 +1399,11 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     stages.report();
     if (stages.on) emit.codegen_stats.report("bs: codegen");
     if (!linked) return if (emit.link_diagnostic) |d| .{ .errors = try dupeDiagnostics(arena, &.{d}) } else .failed;
-    return .{ .ok = .{ .cache_hit = false, .at_alt = alt_path != null } };
+    return .{ .ok = .{
+        .cache_hit = false,
+        .at_alt = alt_path != null,
+        .unproven = if (opts.unproven) try Unproven.own(arena, paths, &fe, &zcu, &checks) else &.{},
+    } };
 }
 
 /// Writes the docs directory (`-femit-docs`) at `path`; after a build that
@@ -1312,7 +1438,7 @@ pub fn outputName(arena: Allocator, command: options.Command, dynamic: bool, ver
 
 /// `diags` with their strings copied to `arena`: they point into the Zcu
 /// and the Frontend's sources, which `compile` frees before it returns.
-fn dupeDiagnostics(arena: Allocator, diags: []const diag.Diagnostic) ![]const diag.Diagnostic {
+pub fn dupeDiagnostics(arena: Allocator, diags: []const diag.Diagnostic) ![]const diag.Diagnostic {
     const S = struct {
         fn loc(a: Allocator, l: ?diag.Loc) !?diag.Loc {
             var c = l orelse return null;
@@ -1369,7 +1495,7 @@ fn findLintConfig(init: std.process.Init, job: *const Job) !union(enum) { none, 
     const arena = init.arena.allocator();
     const io = init.io;
     const opts = &job.opts;
-    if (opts.c_root or opts.c_only) return .none;
+    if (!opts.front.lint or opts.c_root or opts.c_only) return .none;
     const cwd = Io.Dir.cwd();
     const lib = cwd.realPathFileAlloc(io, job.zig_lib_dir, arena) catch try Io.Dir.path.resolveAlloc(arena, &.{job.zig_lib_dir});
     const global = cwd.realPathFileAlloc(io, job.cache_dirs.global, arena) catch try Io.Dir.path.resolveAlloc(arena, &.{job.cache_dirs.global});

@@ -76,60 +76,34 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run bs's Debug unit and integration tests");
     const unit_step = b.step("test-unit", "Run bs's unit tests");
     const bs2_step = b.step("test-bs2", "Check bs2 domains and compile edited programs");
-    const domains: Bs2Domains = .{ .b = b, .target = target, .suite = bs2_step };
-    const diagnostic = domains.add("common/diagnostic");
-    const import_path = domains.add("common/import_path");
-    const platform = domains.add("common/target");
-    const cli = domains.add("driver/cli");
-    cli.addImport("import_path", import_path);
-    const toolchain = domains.add("driver/toolchain");
-    const cc = domains.add("interop/cc");
-    cc.addImport("target", platform);
-    cli.addImport("cc", cc);
-    const depfile = domains.add("interop/depfile");
-    cli.addImport("translate_c", domains.add("interop/translate_c"));
-    const protocol = domains.add("build/protocol");
     unit_step.dependOn(bs2_step);
-    const c_sources = b.createModule(.{
-        .root_source_file = b.path("src/bs2/driver/main/c_sources.zig"),
-        .target = target,
-        .optimize = .debug,
-        .imports = &.{
-            .{ .name = "cc", .module = cc },
-            .{ .name = "depfile", .module = depfile },
-            .{ .name = "toolchain", .module = toolchain },
-        },
-    });
     const cc_step = b.step("test-bs2-cc", "Check bs2 C inputs with upstream zig cc");
-    cc_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = c_sources })).step);
-    // bs2's compiler is bs's own (src/Core.zig).
+    // bs2 is bs's own compiler and driver (src/Core.zig, src/cli.zig).
     const core = b.createModule(.{ .root_source_file = b.path("src/Core.zig"), .target = target, .optimize = optimize });
     core.addOptions("build_options", options);
+    core.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
+    core.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
     const session = b.createModule(.{ .root_source_file = b.path("src/bs2/Session.zig"), .target = target, .optimize = optimize, .imports = &.{
         .{ .name = "core", .module = core },
-        .{ .name = "diagnostic", .module = diagnostic },
-        .{ .name = "import_path", .module = import_path },
     } });
+    const session_options = b.addOptions();
+    session_options.addOption([]const u8, "zig_lib_dir", zig_lib_dir);
+    session.addOptions("test_options", session_options);
+    const session_tests = b.addRunArtifact(b.addTest(.{ .root_module = session }));
     const driver = b.createModule(.{
-        .root_source_file = b.path("src/bs2/driver/main/root.zig"),
+        .root_source_file = b.path("src/bs2/main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{
-            .{ .name = "session", .module = session },
-            .{ .name = "diagnostic", .module = diagnostic },
-            .{ .name = "target", .module = platform },
-            .{ .name = "cli", .module = cli },
-            .{ .name = "protocol", .module = protocol },
-            .{ .name = "c_sources", .module = c_sources },
-            .{ .name = "toolchain", .module = toolchain },
-        },
+        .imports = &.{.{ .name = "core", .module = core }},
     });
-    driver.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
     const driver_exe = b.addExecutable(.{ .name = "bs2", .root_module = driver });
+    driver_exe.stack_size = exe.stack_size;
     b.step("bs2", "Install the experimental Debug compiler").dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver }));
     b.step("test-bs2-driver", "Test bs2's driver and its cached rebuilds").dependOn(&driver_tests.step);
     bs2_step.dependOn(&driver_tests.step);
+    b.step("test-bs2-session", "Test compiling from memory").dependOn(&session_tests.step);
+    bs2_step.dependOn(&session_tests.step);
     // Thousands of small programs in one executable: one compile, one run.
     const corpus_step = b.step("test-bs2-corpus", "Compile test/bs2/corpus with bs2 and check every program's result");
     const corpus = b.addRunArtifact(driver_exe);
@@ -305,7 +279,7 @@ pub fn build(b: *std.Build) void {
         blocked.addArg("test");
         blocked.addFileArg(inputs.add("blocked.zig", "test { @import(\"dep.zig\").wide(1); }"));
         blocked.expectExitCode(1);
-        blocked.expectStdErrMatch("/blocked.zig:1:32: error: expected type '[2]u128', found 'comptime_int'\n");
+        blocked.expectStdErrMatch("/blocked.zig:1:32: error[type-mismatch]: expected type '[2]u128', found 'comptime_int'\n");
         bs2_step.dependOn(&blocked.step);
 
         const build_test = b.step("test-bs2-build", "Check Debug builds directly and through upstream Maker");
@@ -1024,25 +998,6 @@ pub fn build(b: *std.Build) void {
         }
     }
 }
-
-const Bs2Domains = struct {
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    suite: *std.Build.Step,
-
-    fn add(d: Bs2Domains, comptime path: []const u8) *std.Build.Module {
-        const name = comptime std.Io.Dir.path.basename(path);
-        const module = d.b.createModule(.{
-            .root_source_file = d.b.path("src/bs2/" ++ path ++ "/root.zig"),
-            .target = d.target,
-            .optimize = .debug,
-        });
-        const step = d.b.step("test-" ++ name, "Run bs2 " ++ name ++ " tests");
-        step.dependOn(&d.b.addRunArtifact(d.b.addTest(.{ .root_module = module })).step);
-        d.suite.dependOn(step);
-        return module;
-    }
-};
 
 /// Each `test/run/*.zig` program (other than the shared `rt.zig`) starts
 /// with `//!` header lines giving its expected behavior:

@@ -1,37 +1,48 @@
 # bs2
 
-`zig build bs2` installs `zig-out/bin/bs2`, bs's compiler behind bs2's own driver. It compiles with bs's Frontend, Zcu, Sema and Emit, so a language feature or bug belongs to both (owner, 2026-12-23). bs2 first had a `Sema`, an IR and a backend of its own. They were deleted when bs's proved to compile the real programs that they could not; the last commit with them is `7d1cf021`.
+`zig build bs2` installs `zig-out/bin/bs2`, the command that will replace `bs`. It is bs's compiler and driver with a few differences, so a language feature or bug belongs to both (owner, 2026-12-23). bs2 first had a `Sema`, an IR and a backend of its own. They were deleted when bs's proved to compile the real programs that they could not; the last commit with them is `7d1cf021`.
 
 | Part | Where | What it does |
 |---|---|---|
-| Core | `src/Core.zig` | Runs bs's compiler as a library, without lint or C import |
-| Session | `src/bs2/Session.zig` | One build at a time: runs the core, returns its image or diagnostics |
-| Driver | `src/bs2/driver` | Arguments, C sources, libc, archives, the compiler protocol |
-| Leaves | `src/bs2/common`, `interop`, `build` | Rules the driver needs that touch no file: import graphs, `zig cc` arguments, depfiles, protocol messages |
+| Driver | `src/cli.zig`, `options.zig`, `compilation.zig`, `protocol.zig`, `BuildRunner.zig` | bs's own: the command line, one compilation with its cache and link, the compiler protocol, `build` |
+| Front | `src/Front.zig` | What bs2 changes in that driver |
+| Release | `src/Release.zig`, `src/LlvmTools.zig`, `src/llvm_ir/` | The release modes on x86_64-linux, through LLVM's `opt` and `llc` |
+| Core and session | `src/Core.zig`, `src/bs2/Session.zig` | Compiling from memory: LLVM IR for `Release.zig`, and images for tests |
 
-## A cached build does its own I/O
+## One driver, four differences
 
-The session works in one of two ways. Without a cache it touches no disk: the compiler runs on a thread of its own with an `Io` whose file reads wait until the driver supplies the file, and `finish` returns the image. With a cache the compiler gets the real `Io` and reads the sources, bs's incremental cache (`src/Incremental.zig`) and the last output itself, because an edit build that waits for the driver on every stat is no longer fast. The driver always takes the second way unless `BS_CACHE=off` is set. `BS_CACHE_TIMING`, `BS_CACHE_CHECK` and `BS_CACHE_DONOR=off` work as in bs.
+bs2 has bs's options, linkers, C and C++ support and cache, so a project builds with `bs2 build` if it builds with `bs build`. It first had a small driver of its own, which knew 40 options, linked libc through `zig cc` and let upstream Zig compile the build runner. Six of 12 real projects failed on an option it did not know, and nothing in it was better than bs's part for the same job, so it was deleted.
 
-Executables and objects are linked straight to their destination. `run` and `test` keep theirs in `<cache>/o/<digest>/`. Under `--listen=-` a compilation has two such directories, and a build that changes the last output writes to the other, as `bs build`'s steps do, so that `zig build --watch` never sees a run step's program change under it. A program with `-lc` and the root of a static library are cached as objects. Zig's libc link runs only when the object, the other inputs or the target changed, and its output is stored under the hash of all of them. A `-fno-emit-bin` check is cached as an object that nobody links, because a check accepts undefined symbols. Every reply, also a failed one, lists the files the build and the last good build read.
+`Front.bs2` names what is left:
 
-A cached build trusts a file only if its inode, size and ctime are the recorded ones. Programs can set an mtime but not a ctime, so a file rewritten in place with its old size and mtime is still read again. std's files are checked like the project's: unlike `bs`, bs2 has no trusted lib directory, which costs an unchanged build about 1 ms. `bs2 build` runs Zig's own Maker, whose cache of `build.zig`'s configuration checks only the mtime, so there that one edit goes unnoticed, as with `zig build`.
+- **No lint.** A `lint` section in `.bs.zon` changes nothing (owner, 2026-12-23).
+- **std is checked for edits like the project.** bs trusts the default zig lib directory; bs2 stats its files, which costs `bs2 build` about 10 ms with nothing changed and 20 ms after an edit, and reports them to `--watch`.
+- **Release modes stay in bs2.** On x86_64-linux `-Ofast`, `-Osafe` and `-Osmall` go through bs's LLVM IR, never to upstream Zig. `-fllvm` asks for nothing by itself.
+- **Its name.**
 
-An executable is static and at a fixed address, also with `-fPIE`, as with bs. A root file that cannot be read ends the process.
+## Release modes
 
-## Zig does what is not bs2's
+`Release.compile` analyzes the whole program into LLVM IR on every build and keeps LLVM's object under the hash of that IR. A second compilation without Zig code then links the object as it would link one of C's: into a static or glibc or musl executable, a shared library, an archive, or an object. So whatever bs can link in Debug works in a release mode too. compiler_rt is compiled the same way in ReleaseFast, once per bs2 and target, and linked as an archive. An unchanged build is answered from the record of its inputs, as position-independent builds are.
 
-`build-exe` and `run` also accept C and freestanding C++ sources. Joined or separate `-I` and `-D` options apply in command-line order to every source in the batch. Maker's `-cflags … --` sets additional flags for subsequent files, applied after the shared options. The next group replaces those flags and `-cflags --` clears them. The driver selects Zig 0.17.1 via `BS_ZIG` or `PATH`, runs `zig cc` or `zig c++` in Debug and reads the objects and dependency files before removing the batch directory. `zig build test-bs2-cc` exercises the actual toolchain separately from the edit loop.
+The root module's mode decides. A Debug program with a release-mode dependency uses bs's backend, which gives each module its mode's safety. Other targets refuse the release modes.
 
-`bs2 translate-c api.h -I include -DNAME=leaf` uses that same Zig installation to translate a header to stdout. Zig builds its translator in Debug with `ZIG_DEBUG_CMD=1`. The command preserves the order of include paths and definitions and forwards diagnostics and exit status.
+`-femit-llvm-ir=<path>` writes the IR. `BS_LLVM` names a directory with `opt` and `llc` to use instead of the installed ones.
 
-`bs2 build` runs a Zig 0.17.1 build graph on x86_64 Linux. Zig builds Maker and its configurer in Debug, and Maker invokes bs2 for the project's Debug compile steps through `--listen=-`.
+## Unproven checks
+
+`--unproven` lists the safety checks in the program's own files that the compiler could not prove away (`src/Unproven.zig`). It needs a Debug build that generates code, and leaves the cache alone, because only functions a build generates are seen.
+
+## `bs2 build` needs an installed Zig for its files, not to compile
+
+bs2 compiles Zig's build runner (`Maker.zig`) and each project's `build.zig` itself, as `bs build` does. It still reads std and the runner's sources from an installed Zig 0.17.1's lib directory, and runs that Zig's Clang for C and C++.
+
+A `check` step (`-fno-emit-bin`) is kept in the cache as an object that nobody links, so it accepts undefined symbols, as upstream's does.
 
 ## Tests stay cheap
 
 The former core's tests were 300,000 lines, and moving them one by one would have brought back the slow suite that bs2 was started to escape (owner, 2026-12-23). The default suite must take at most 60 s once the compiler is built.
 
-`zig build test-bs2` (`just bs2-test`) is that suite. It holds the leaves' tests, the driver's cached rebuilds, a few command lines, and `test/bs2/corpus`: 5,679 small programs from the former core's tests, compiled as one executable that reports each wrong result by its case's name. To add a program, add a `case_N` to one of the corpus files. Do not add a compile per program: a Debug bs2 takes 4 s for an executable with std's panic handler, and under a millisecond for one more case.
+`zig build test-bs2` (`just bs2-test`) is that suite. It holds a test that compiles from memory, the driver's cached rebuilds, a few command lines, and `test/bs2/corpus`: 5,679 small programs from the former core's tests, compiled as one executable that reports each wrong result by its case's name. To add a program, add a `case_N` to one of the corpus files. Do not add a compile per program: a Debug bs2 takes 4 s for an executable with std's panic handler, and under a millisecond for one more case.
 
 These run on their own:
 
@@ -39,4 +50,4 @@ These run on their own:
 - `zig build test-bs2-cc` checks C and C++ inputs with the real toolchain.
 - `zig build test-bs2-build` checks a project through upstream's Maker.
 - `tools/conformance/bs2.py zig-out/bin/bs2` compares upstream's `test/behavior.zig`, or std's tests with `--std`, test by test.
-- `tools/conformance/bs2_errors.py` compares compile errors with upstream's.
+- `tools/conformance/run.py --bs zig-out/bin/bs2` runs bs's conformance measures with bs2, compile errors among them.

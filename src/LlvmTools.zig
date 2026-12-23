@@ -1,4 +1,4 @@
-//! Runs LLVM's tools for the release modes: `opt` optimizes the IR that
+//! Runs LLVM's tools for the release modes (`Release.zig`): `opt` optimizes the IR that
 //! src/llvm_ir/ writes, `llc` makes an object of it.
 
 const std = @import("std");
@@ -8,22 +8,22 @@ const Allocator = std.mem.Allocator;
 
 pub const version = "23.1.8";
 
-const Tools = @This();
+const LlvmTools = @This();
 
 /// The directory of `opt` and `llc`.
 dir: []const u8,
 
 /// `BS_LLVM` names a directory with the tools; otherwise they are where
 /// `.agents/setup` puts them.
-pub fn find(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, errors: *Io.Writer) !Tools {
+pub fn find(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, errors: *Io.Writer) !LlvmTools {
     const dir = environ.get("BS_LLVM") orelse try Dir.path.join(arena, &.{ environ.get("HOME") orelse "", ".cache/bs/llvm-" ++ version, "bin" });
     const opt = try Dir.path.join(arena, &.{ dir, "opt" });
     const run = std.process.run(arena, io, .{ .argv = &.{ opt, "--version" } }) catch |err| {
-        try errors.print("error: the release modes need LLVM " ++ version ++ "'s opt and llc: cannot run '{s}': {t}; run .agents/setup, or set BS_LLVM to their directory\n", .{ opt, err });
+        try errors.print("the release modes need LLVM " ++ version ++ "'s opt and llc: cannot run '{s}': {t}; run .agents/setup, or set BS_LLVM to their directory\n", .{ opt, err });
         return error.NoLlvm;
     };
     if (std.mem.find(u8, run.stdout, "LLVM version " ++ version ++ "\n") == null) {
-        try errors.print("error: the release modes need LLVM " ++ version ++ ", and '{s}' is another version\n", .{opt});
+        try errors.print("the release modes need LLVM " ++ version ++ ", and '{s}' is another version\n", .{opt});
         return error.NoLlvm;
     }
     return .{ .dir = dir };
@@ -34,11 +34,13 @@ pub const Options = struct {
     static: bool,
     /// A section per function, so that a link can drop some.
     sections: bool,
+    /// Prefer small code (ReleaseSmall).
+    small: bool,
 };
 
 /// Compiles `ir` to an object at `path`, unless an earlier call did, and
 /// returns its bytes. `path` must name the contents of `ir` and `options`.
-pub fn compile(tools: Tools, arena: Allocator, io: Io, ir: []const u8, path: []const u8, options: Options, errors: *Io.Writer) ![]const u8 {
+pub fn compile(tools: LlvmTools, arena: Allocator, io: Io, ir: []const u8, path: []const u8, options: Options, errors: *Io.Writer) ![]const u8 {
     const cwd = Dir.cwd();
     if (cwd.readFileAlloc(io, path, arena, .limited(1 << 30))) |bytes| return bytes else |_| {}
     try cwd.createDirPath(io, Dir.path.dirname(path).?);
@@ -49,7 +51,13 @@ pub fn compile(tools: Tools, arena: Allocator, io: Io, ir: []const u8, path: []c
     const object = try arena.print("{s}.{x}.o", .{ path, &nonce });
     try cwd.writeFile(io, .{ .sub_path = source, .data = ir });
     // Failed runs leave the IR, which the error names.
-    try tools.exec(arena, io, &.{ try Dir.path.join(arena, &.{ tools.dir, "opt" }), "-passes=default<O3>", source, "-o", optimized }, errors);
+    // As upstream's ReleaseSmall, whose functions all have these attributes.
+    const passes: []const []const u8 = if (options.small)
+        &.{ "-passes=forceattrs,default<O2>", "-force-attribute=optsize", "-force-attribute=minsize" }
+    else
+        &.{"-passes=default<O3>"};
+    const opt = try std.mem.concat(arena, []const u8, &.{ &.{try Dir.path.join(arena, &.{ tools.dir, "opt" })}, passes, &.{ source, "-o", optimized } });
+    try tools.exec(arena, io, opt, errors);
     defer cwd.deleteFile(io, optimized) catch {}; // ziglint-ignore: Z026 -- a leftover file in the cache is harmless
     try tools.exec(arena, io, &.{
         try Dir.path.join(arena, &.{ tools.dir, "llc" }),
@@ -66,9 +74,9 @@ pub fn compile(tools: Tools, arena: Allocator, io: Io, ir: []const u8, path: []c
     return cwd.readFileAlloc(io, path, arena, .limited(1 << 30));
 }
 
-fn exec(_: Tools, arena: Allocator, io: Io, argv: []const []const u8, errors: *Io.Writer) !void {
+fn exec(_: LlvmTools, arena: Allocator, io: Io, argv: []const []const u8, errors: *Io.Writer) !void {
     const result = try std.process.run(arena, io, .{ .argv = argv });
     if (result.term.success()) return;
-    try errors.print("error: LLVM rejected bs's IR, a bug in bs ({s}):\n{s}", .{ try std.mem.join(arena, " ", argv), result.stderr[0..@min(result.stderr.len, 4096)] });
+    try errors.print("LLVM rejected bs's IR, a bug in bs ({s}):\n{s}", .{ try std.mem.join(arena, " ", argv), result.stderr[0..@min(result.stderr.len, 4096)] });
     return error.LlvmFailed;
 }

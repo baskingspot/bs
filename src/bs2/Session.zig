@@ -1,9 +1,8 @@
-//! bs2's compiler: bs's own compiler (src/Core.zig), in one of two ways.
-//! Without a cache the session touches no disk: the compiler runs on its
-//! own thread with an `Io` whose file reads wait until the driver supplies
-//! the file, and the image stays in memory. With a cache the compiler reads
-//! the sources, the cache and the last output itself, because an edit build
-//! is fast only if it does not wait for anyone.
+//! Compiles a program from memory with bs's compiler (src/Core.zig), for
+//! tests. The session touches no disk: the compiler runs on its own thread
+//! with an `Io` whose file reads wait until the caller supplies the file,
+//! and the image stays in memory. `bs2`'s commands compile through
+//! `compilation.zig` instead, which has the cache.
 
 const std = @import("std");
 const Io = std.Io;
@@ -12,27 +11,12 @@ const File = Io.File;
 const Allocator = std.mem.Allocator;
 
 const core = @import("core");
-const Diagnostic = @import("diagnostic");
-const import_path = @import("import_path");
 
 pub const Session = @This();
 
-pub const Core = core;
-
-pub const LinkInput = struct {
-    name: []const u8,
-    bytes: []const u8,
-    /// An archive's position among the objects. Null: after all of them.
-    objects_before: ?usize = null,
-};
-
 gpa: Allocator,
-/// What the build is for, with its CPU. Everything that depends on the
-/// target derives from it: bs's own target (`Core.Target`), the `builtin`
-/// modules, the cache's key (`cacheTarget`).
+/// What the build is for, with its CPU.
 target: std.Target = undefined,
-/// `-fno-llvm`, which changes `builtin.zig_backend` on aarch64.
-no_llvm: bool = false,
 single_threaded: bool = false,
 link_libc: bool = false,
 /// With a mode other than Debug, `finish` returns LLVM IR, not an image.
@@ -41,20 +25,16 @@ optimize: std.lang.Optimize = .debug,
 strip: bool = false,
 /// What LLVM is told about the program.
 facts: core.llvm.Facts = .{},
-/// The program is compiler_rt itself (`lib/compiler_rt.zig`).
-compiler_rt: bool = false,
 run: ?*Run = null,
 /// The failed build's diagnostics, until the next `start` or `deinit`.
 arena: std.heap.ArenaAllocator,
-diagnostics: []const Diagnostic = &.{},
+diagnostics: []const core.diag.Diagnostic = &.{},
 /// The Zig sources and embedded files the build read, absolute or relative
 /// to the working directory, for the same time.
 inputs: std.array_hash_map.String(void) = .empty,
-/// The program's own checks, if the request asked, for the same time.
-checks: []const core.Check = &.{},
 
-/// Where the generated `builtin` modules are without a cache. Not a path
-/// the driver is asked for.
+/// Where the generated `builtin` module is. Not a path the caller is asked
+/// for.
 const builtin_dir = "/bs2-builtin/";
 /// Handles from here on are indexes into `Run.files`.
 const first_handle = 1 << 30;
@@ -70,16 +50,10 @@ pub const Request = struct {
     check: bool = false,
     entry: ?[]const u8 = null,
     tests: ?[]const []const u8 = null,
-    /// The first is the root module; empty for a lone file.
-    modules: import_path.Modules = .empty,
-    /// `modules`' root files.
-    module_roots: []const []const u8 = &.{},
-    objects: []const LinkInput = &.{},
-    archives: []const LinkInput = &.{},
-    /// `checks` after `finish`; no cache.
-    unproven: bool = false,
-    /// Null: a full build, whose image `finish` returns.
-    cache: ?core.Cache = null,
+    root_deps: []const []const u8 = &.{},
+    modules: []const core.Frontend.ModuleArg = &.{},
+    /// An executable's objects and archives, in link order.
+    inputs: []const core.Input = &.{},
 };
 
 pub fn init(gpa: Allocator) Session {
@@ -92,29 +66,15 @@ pub fn deinit(s: *Session) void {
     s.* = undefined;
 }
 
-pub fn linkMode(s: *const Session, output: std.lang.OutputMode) std.lang.LinkMode {
-    if (s.target.os.tag == .macos) return .dynamic;
-    return if (s.link_libc and s.target.abi == .gnu and output == .Exe) .dynamic else .static;
-}
-
 /// As upstream's defaults, which take LLVM for a release mode.
 fn backend(s: *const Session) std.lang.CompilerBackend {
     if (s.optimize != .debug) return .stage2_llvm;
-    return core.Target.of(&s.target).?.backend(s.no_llvm);
-}
-
-/// `Core.Cache.target`: no two targets, CPUs or backends share a cache entry.
-pub fn cacheTarget(s: *const Session, arena: Allocator) ![]const u8 {
-    var name: std.ArrayList(u8) = .empty;
-    try name.print(arena, "{s}@{s}", .{ core.Target.of(&s.target).?.name(), s.target.cpu.model.name });
-    for (s.target.cpu.features.ints) |word| try name.print(arena, ":{x}", .{word});
-    try name.print(arena, "={t}", .{s.backend()});
-    return name.items;
+    return core.Target.of(&s.target).?.backend(false);
 }
 
 /// Starts a build and returns the first file it needs, absolute or relative
 /// to the working directory as the request's paths are, or null once
-/// analysis succeeded. A cached build is complete by then. The request is
+/// analysis succeeded. The request is
 /// borrowed until `finish` or `cancel`.
 pub fn start(s: *Session, request: Request) !?[]const u8 {
     if (s.run != null) return error.Busy;
@@ -123,7 +83,6 @@ pub fn start(s: *Session, request: Request) !?[]const u8 {
     _ = s.arena.reset(.retain_capacity);
     s.diagnostics = &.{};
     s.inputs = .empty;
-    s.checks = &.{};
     const r = try s.gpa.create(Run);
     r.* = .{ .session = s, .request = request, .arena = .init(s.gpa), .threaded = undefined, .thread = undefined };
     r.threaded = .init(s.gpa, .{ .stack_size = stack_size });
@@ -173,9 +132,8 @@ fn next(s: *Session) !?[]const u8 {
 }
 
 /// Links the analyzed program in memory, or returns its LLVM IR in a
-/// release mode. The caller owns the bytes. Null
-/// if the build had a cache: its image is in the cache's `output`.
-pub fn finish(s: *Session) !?[]u8 {
+/// release mode. The caller owns the bytes.
+pub fn finish(s: *Session) ![]u8 {
     const r = s.run orelse return error.Idle;
     defer s.cancel();
     r.decide(.link);
@@ -184,14 +142,7 @@ pub fn finish(s: *Session) !?[]u8 {
     r.result = @as(?core.Result, null);
     return switch (result) {
         .image, .llvm_ir => |bytes| bytes,
-        .written => null,
     };
-}
-
-/// Whether the cached build that just succeeded found nothing changed.
-pub fn unchanged(s: *const Session) bool {
-    const result = (s.run.?.result catch return false) orelse return false;
-    return result == .written and result.written.unchanged;
 }
 
 pub fn cancel(s: *Session) void {
@@ -201,7 +152,6 @@ pub fn cancel(s: *Session) void {
     // `next` or `finish` already returned an error.
     if (r.result catch null) |result| switch (result) {
         .image, .llvm_ir => |bytes| s.gpa.free(bytes),
-        .written => {},
     };
     r.destroy();
     s.run = null;
@@ -249,20 +199,18 @@ const Run = struct {
             .Lib => .Lib,
         };
         const exe = output == .Exe;
-        const modules = r.request.modules;
-        const single_threaded = if (modules.count() != 0) modules.values()[0].single_threaded orelse s.single_threaded else s.single_threaded;
         const libc = exe and s.link_libc;
         const real = r.threaded.io();
         r.cwd = try std.process.currentPathAlloc(real, arena);
-        var dirs: [2][]const u8 = .{ builtin_dir ++ "multi", builtin_dir ++ "single" };
-        for (&dirs, [_]bool{ false, true }) |*dir, single| {
-            // Zig links the C runtime, so the start code comes from its crt1.
-            const builtin_options: core.Builtin.Options = .{
+        const release = s.optimize != .debug;
+        try r.files.put(arena, builtin_dir ++ "builtin.zig", .{
+            .ready = try core.Builtin.generate(arena, .{
                 .output_mode = output,
                 .is_test = is_test,
-                .single_threaded = single,
+                .single_threaded = s.single_threaded,
                 .glibc = if (s.link_libc and s.target.abi == .gnu) s.target.os.version_range.linux.glibc else null,
                 .musl = s.link_libc and s.target.abi == .musl,
+                // The C runtime comes with a later link.
                 .start_code = false,
                 .linux = if (s.target.os.tag == .linux) s.target else null,
                 .macos = if (s.target.os.tag == .macos) s.target.os.version_range.semver else core.Builtin.macos_default,
@@ -270,86 +218,48 @@ const Run = struct {
                 .target = core.Target.of(&s.target).?,
                 .optimize = s.optimize,
                 .zig_backend = s.backend(),
-                .error_tracing = s.optimize == .debug,
-                .valgrind = s.optimize == .debug,
+                .error_tracing = !release,
+                .valgrind = !release,
                 .strip = s.strip,
-            };
-            if (r.request.cache) |c| {
-                dir.* = try core.Builtin.writeToCache(arena, real, try Dir.path.join(arena, &.{ c.dirs.global, "bs" }), builtin_options);
-            } else {
-                try r.files.put(arena, try arena.print("{s}/builtin.zig", .{dir.*}), .{ .ready = try core.Builtin.generate(arena, builtin_options) });
-                r.asked += 1;
-            }
-        }
+            }),
+        });
+        r.asked += 1;
         const root = r.request.root;
-        const args = try arena.alloc(core.Frontend.ModuleArg, modules.count() -| 1);
-        const others = modules.count() - args.len;
-        for (args, modules.keys()[others..], modules.values()[others..], r.request.module_roots[others..]) |*arg, name, m, path| arg.* = .{
-            .name = name,
-            .path = path,
-            .deps = try depArgs(arena, m.deps),
-            .builtin_dir = if ((m.single_threaded orelse single_threaded) == single_threaded) null else dirs[@intFromBool(!single_threaded)],
-        };
-        const release = s.optimize != .debug;
-        const inputs = try arena.alloc(core.Input, if (exe and !libc and !r.request.check and !release) r.request.objects.len + r.request.archives.len else 0);
-        if (inputs.len != 0) {
-            var i: usize = 0;
-            var o: usize = 0;
-            for (r.request.archives) |a| {
-                while (o < (a.objects_before orelse r.request.objects.len)) : (o += 1) {
-                    inputs[i] = .{ .name = r.request.objects[o].name, .bytes = r.request.objects[o].bytes, .archive = false };
-                    i += 1;
-                }
-                inputs[i] = .{ .name = a.name, .bytes = a.bytes, .archive = true };
-                i += 1;
-            }
-            for (r.request.objects[o..]) |obj| {
-                inputs[i] = .{ .name = obj.name, .bytes = obj.bytes, .archive = false };
-                i += 1;
-            }
-        }
+        const inputs = if (exe and !libc and !r.request.check and !release) r.request.inputs else &.{};
         return .{
             .zig_lib_dir = r.request.zig_lib_dir,
             .frontend = .{
                 .root_src_path = if (is_test) try Dir.path.join(arena, &.{ r.request.zig_lib_dir, "compiler", "test_runner.zig" }) else root,
                 .main_src_path = if (is_test) root else null,
-                .builtin_dir = dirs[@intFromBool(single_threaded)],
-                .root_name = if (modules.count() != 0) modules.keys()[0] else "root",
-                .root_deps = if (modules.count() != 0) try depArgs(arena, modules.values()[0].deps) else &.{},
-                .modules = args,
+                .builtin_dir = std.mem.trimEnd(u8, builtin_dir, "/"),
+                .root_deps = r.request.root_deps,
+                .modules = r.request.modules,
                 .c_runtimes = inputs.len != 0,
                 .optimize = s.optimize,
                 .error_tracing = !release,
-                .no_builtin = s.compiler_rt,
             },
+            .zir_cache = null,
             .target = s.target,
             .backend = s.backend(),
             .output = output,
             .object = !exe or libc or r.request.check,
             .link_libc = libc,
-            .single_threaded = single_threaded,
+            .link_libcpp = false,
+            .single_threaded = s.single_threaded,
             .is_test = is_test,
             .test_filters = r.request.tests orelse &.{},
             .entry = r.request.entry,
             .inputs = inputs,
-            .unproven = r.request.unproven,
-            .cache = r.request.cache,
             .release = if (release) .{
                 .safe = s.optimize == .safe,
                 .facts = s.facts,
                 .comp_dir = r.cwd,
-                .no_builtin = s.compiler_rt,
+                .no_builtin = false,
                 .executable = exe and !libc,
-                .debug_info = !s.compiler_rt and !s.strip,
-                .unwind_tables = !s.compiler_rt,
+                .debug_info = !s.strip,
+                .unwind_tables = true,
             } else null,
         };
-    }
-
-    fn depArgs(arena: Allocator, deps: import_path.Deps) ![]const []const u8 {
-        const out = try arena.alloc([]const u8, deps.count());
-        for (out, deps.keys(), deps.values()) |*arg, name, module| arg.* = try arena.print("{s}={s}", .{ name, module });
-        return out;
     }
 
     // -- The compiler's thread --------------------------------------------
@@ -357,7 +267,7 @@ const Run = struct {
     fn main(r: *Run) void {
         var arena: std.heap.ArenaAllocator = .init(r.session.gpa);
         defer arena.deinit();
-        const result = core.compile(r.session.gpa, arena.allocator(), if (r.request.cache != null) r.threaded.io() else r.io(), &r.options, r);
+        const result = core.compile(r.session.gpa, arena.allocator(), r.io(), &r.options, r);
         const real = r.threaded.io();
         r.mutex.lockUncancelable(real);
         defer r.mutex.unlock(real);
@@ -378,54 +288,19 @@ const Run = struct {
     }
 
     /// Called by the compiler with each input, some more than once.
-    pub fn input(r: *Run, path: []const u8) !void {
+    pub fn input(r: *Run, path: []const u8, _: core.Frontend.Hash) !void {
         if (std.mem.startsWith(u8, path, builtin_dir)) return;
         const arena = r.session.arena.allocator();
         const entry = try r.session.inputs.getOrPut(arena, path);
         if (!entry.found_existing) entry.key_ptr.* = try arena.dupe(u8, path);
     }
 
-    /// Called by the compiler with the program's checks.
-    pub fn checked(r: *Run, checks: []const core.Check) !void {
-        const out = try r.session.arena.allocator().dupe(core.Check, checks);
-        for (out) |*c| c.path = try r.session.arena.allocator().dupe(u8, c.path);
-        r.session.checks = out;
-    }
-
     /// Called by the compiler with the errors of a failed build.
     pub fn failed(r: *Run, diags: []const core.diag.Diagnostic) !void {
-        const arena = r.session.arena.allocator();
-        const out = try arena.alloc(Diagnostic, diags.len);
-        for (out, diags) |*d, from| {
-            var notes: std.ArrayList(Diagnostic.Note) = .empty;
-            for (from.notes) |n| {
-                const loc = n.loc orelse from.loc orelse continue;
-                try notes.append(arena, .{
-                    .at = try r.site(arena, loc),
-                    .message = try arena.dupe(u8, n.msg),
-                });
-            }
-            d.* = .{
-                .at = if (from.loc) |loc| try r.site(arena, loc) else .{ .file = r.request.root },
-                .message = try arena.dupe(u8, from.msg),
-                .notes = notes.items,
-                .compile_log = if (from.log.len == 0) "" else try arena.print("{s}\n", .{try std.mem.join(arena, "\n", from.log)}),
-            };
-        }
-        r.session.diagnostics = out;
+        r.session.diagnostics = try core.compilation.dupeDiagnostics(r.session.arena.allocator(), diags);
     }
 
-    fn site(r: *const Run, arena: Allocator, loc: core.diag.Loc) !Diagnostic.Site {
-        return .{
-            // `diag.Paths` shows a file of the lib directory relative to it.
-            .file = if (!loc.in_lib or Dir.path.isAbsolute(loc.path)) try arena.dupe(u8, loc.path) else try Dir.path.join(arena, &.{ r.request.zig_lib_dir, loc.path }),
-            .line = loc.line,
-            .column = loc.col,
-            .span = .{ .start = loc.start, .main = loc.main, .end = loc.end },
-        };
-    }
-
-    // -- The driver's thread ------------------------------------------------
+    // -- The caller's thread ------------------------------------------------
 
     fn wait(r: *Run) Event {
         const real = r.threaded.io();
@@ -456,7 +331,7 @@ const Run = struct {
         r.changed.broadcast(real);
     }
 
-    // -- The compiler's Io, without a cache ------------------------------------
+    // -- The compiler's Io ----------------------------------------------------
 
     fn io(r: *Run) Io {
         const real = r.threaded.io();
@@ -555,3 +430,43 @@ const Run = struct {
         return at - begin;
     }
 };
+
+const testing = std.testing;
+
+/// Builds `files`, the first of which is the root, for the default target
+/// of x86_64-linux. Everything else comes from the zig lib directory.
+fn build(s: *Session, request: Request, files: []const [2][]const u8) ![]u8 {
+    var wanted = try s.start(request);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    while (wanted) |path| {
+        for (files) |file| {
+            if (!std.mem.eql(u8, path, file[0])) continue;
+            wanted = try s.supply(file[1]);
+            break;
+        } else wanted = if (Dir.cwd().readFileAlloc(testing.io, path, arena.allocator(), .unlimited)) |bytes| try s.supply(bytes) else |err| try s.fail(err);
+    }
+    return s.finish();
+}
+
+test "a program compiles from memory, and a file nobody supplies is an error at its import" {
+    var s: Session = .init(std.heap.smp_allocator);
+    defer s.deinit();
+    s.target = try std.zig.system.resolveTargetQuery(testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline });
+    const lib_dir = @import("test_options").zig_lib_dir;
+    const request: Request = .{ .zig_lib_dir = lib_dir, .root = "none/app.zig", .output = .Exe };
+    const root = "pub const panic = @import(\"std\").debug.no_panic; pub fn main() u8 { return @import(\"lib.zig\").f() + @embedFile(\"data\")[0]; }";
+    const image = try build(&s, request, &.{ .{ "none/app.zig", root }, .{ "none/lib.zig", "pub fn f() u8 { return 7; }" }, .{ "none/data", "A" } });
+    defer s.gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
+    var buf: [Dir.max_path_bytes]u8 = undefined;
+    var child = try std.process.spawn(testing.io, .{ .argv = &.{buf[0..try tmp.dir.realPathFile(testing.io, "app", &buf)]} });
+    try testing.expectEqual(7 + 'A', (try child.wait(testing.io)).exited);
+
+    try testing.expectError(error.AnalysisFailed, build(&s, request, &.{ .{ "none/app.zig", root }, .{ "none/lib.zig", "pub fn f() u8 { return 7; }" } }));
+    try testing.expectEqual(1, s.diagnostics.len);
+    try testing.expectEqualStrings("none/app.zig", s.diagnostics[0].loc.?.path);
+    try testing.expectEqualStrings("failed opening \"data\": FileNotFound", s.diagnostics[0].msg);
+}

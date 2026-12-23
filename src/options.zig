@@ -11,6 +11,7 @@ const Builtin = @import("Builtin.zig");
 const cpu_mod = @import("cpu.zig");
 const CSource = @import("CSource.zig");
 const diag = @import("diag.zig");
+const Front = @import("Front.zig");
 const Frontend = @import("Frontend.zig");
 const InternPool = @import("InternPool.zig");
 
@@ -37,6 +38,7 @@ pub const Command = enum {
 /// Options shared by the compile commands. Spelled like `zig build-exe`.
 // ast-grep-ignore: public-struct-field-default -- options bag: the CLI sets its knobs
 pub const Options = struct {
+    front: Front = .bs,
     command: Command,
     root_src_path: []const u8,
     /// The root module's directory if not `root_src_path`'s (only for
@@ -71,6 +73,12 @@ pub const Options = struct {
     test_no_exec: bool = false,
     /// `--error-format`: how compile errors print to stderr.
     error_format: diag.Format = .text,
+    /// `--unproven`: list the safety checks in the program's own files that
+    /// the compiler could not prove away (`Unproven.zig`).
+    unproven: bool = false,
+    /// `-femit-llvm-ir=<path>`: the text a release mode hands to LLVM
+    /// (`Release.zig`).
+    emit_llvm_ir: ?[]const u8 = null,
     /// Print the typed IR of every analyzed function to stdout
     /// (`--debug-dump-ir`, for bs's own tests and debugging).
     dump_ir: bool = false,
@@ -248,8 +256,16 @@ pub const Options = struct {
 
     /// `builtin.zig_backend` of a compilation bs compiles.
     pub fn zigBackend(opts: *const Options) std.lang.CompilerBackend {
-        if (opts.use_llvm == true) return .stage2_llvm;
+        if (opts.use_llvm == true or opts.throughLlvm()) return .stage2_llvm;
         return opts.bs_target.backend(opts.use_llvm == false);
+    }
+
+    /// Whether the Zig code goes through bs's own LLVM step (`Release.zig`):
+    /// the root module has a release mode. Other compilations use bs's
+    /// backends, which give each module its mode's safety. A program of C
+    /// only has none of its own code.
+    pub fn throughLlvm(opts: *const Options) bool {
+        return opts.front.llvm and opts.optimize != .debug and !opts.c_only and !opts.c_root;
     }
 
     /// Why upstream zig of the same release compiles this rather than bs,
@@ -260,6 +276,7 @@ pub const Options = struct {
     /// ReleaseSafe or ReleaseFast we should defer to zig"; bs cannot tell
     /// a build.zig's mode from `-Doptimize`'s, so every one).
     pub fn handOff(opts: *const Options) ?[]const u8 {
+        if (opts.front.llvm) return null;
         if (opts.use_llvm == true) return "-fllvm";
         // Only bs's x86_64-linux code has coverage points; upstream fuzzes
         // on aarch64 in Debug, with LLVM.
@@ -396,11 +413,11 @@ pub fn setUnsupported(opts: *Options, comptime fmt: []const u8, arena: Allocator
     if (opts.unsupported == null) opts.unsupported = arena.print(fmt, args) catch diag.fatal("out of memory", .{});
 }
 
-pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.Environ.Map, command: Command, args_in: []const []const u8) !Options {
+pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.Environ.Map, front: Front, command: Command, args_in: []const []const u8) !Options {
     var args = args_in;
     var root: ?[]const u8 = null;
     var positional_root = false;
-    var opts: Options = .{ .command = command, .root_src_path = undefined };
+    var opts: Options = .{ .front = front, .command = command, .root_src_path = undefined };
     var test_filters: std.ArrayList([]const u8) = .empty;
     var link_inputs: std.ArrayList([]const u8) = .empty;
     // `-l` names, resolved against `lib_dirs` once all arguments are read.
@@ -457,7 +474,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             i = std.math.maxInt(usize);
             continue;
         } else if (std.mem.eql(u8, arg, "--")) {
-            if (command != .run) diag.fatal("unexpected '--' outside of 'bs run'", .{});
+            if (command != .run) diag.fatal("unexpected '--' outside of '{s} run'", .{front.name});
             opts.run_args = args[i + 1 ..];
             break;
         } else if (std.mem.startsWith(u8, arg, "-femit-bin=")) {
@@ -622,6 +639,10 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             opts.error_format = std.meta.stringToEnum(diag.Format, v) orelse diag.fatal("invalid --error-format '{s}': expected 'text' or 'json'", .{v});
         } else if (std.mem.eql(u8, arg, "--bs-root-dir")) {
             opts.root_dir = nextArg(args, &i, arg);
+        } else if (std.mem.eql(u8, arg, "--unproven")) {
+            opts.unproven = true;
+        } else if (front.llvm and std.mem.startsWith(u8, arg, "-femit-llvm-ir=")) {
+            opts.emit_llvm_ir = arg["-femit-llvm-ir=".len..];
         } else if (std.mem.eql(u8, arg, "--debug-dump-ir")) {
             opts.dump_ir = true;
         } else if (std.mem.eql(u8, arg, "--stack")) {
@@ -965,6 +986,17 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     opts.fuzz = opts.root_fuzz or for (modules.items) |m| {
         if (m.fuzz.?) break true;
     } else false;
+    if (opts.throughLlvm()) {
+        if (opts.bs_target != .x86_64_linux)
+            setUnsupported(&opts, "{s} compiles for {s} only in Debug ('{s}'); its release modes are for x86_64-linux", arena, .{ front.name, opts.bs_target.name(), Options.releaseFlag(opts.optimize).? });
+        if (opts.fuzz)
+            setUnsupported(&opts, "{s} instruments only Debug code for fuzzing ('-ffuzz' with '{s}')", arena, .{ front.name, Options.releaseFlag(opts.optimize).? });
+        if (opts.unproven)
+            setUnsupported(&opts, "--unproven lists the checks of a Debug build ('{s}')", arena, .{Options.releaseFlag(opts.optimize).?});
+    } else if (opts.emit_llvm_ir != null)
+        setUnsupported(&opts, "'-femit-llvm-ir' needs a release mode: only those go through LLVM", arena, .{});
+    if (opts.unproven and (opts.listen or opts.emit_bin == .none))
+        setUnsupported(&opts, "--unproven needs a build that generates code, from the command line", arena, .{});
     // Only the x86_64 backend places coverage points, and only the ELF
     // linker bounds their sections: without this an aarch64 build had
     // none, and the fuzzer found no points (Linux) or did not load (a
@@ -1262,14 +1294,42 @@ test "release requests hand off to upstream even when only a dependency requests
     defer arena.deinit();
     const a = arena.allocator();
     const env: std.process.Environ.Map = .init(a);
-    const debug = try parseOptions(a, testing.io, &env, .build_exe, &.{"main.zig"});
+    const debug = try parseOptions(a, testing.io, &env, .bs, .build_exe, &.{"main.zig"});
     try testing.expectEqual(null, debug.handOff());
     for ([_][]const u8{ "-OReleaseSafe", "-OReleaseFast", "-OReleaseSmall" }) |flag| {
-        const root = try parseOptions(a, testing.io, &env, .build_exe, &.{ flag, "main.zig" });
+        const root = try parseOptions(a, testing.io, &env, .bs, .build_exe, &.{ flag, "main.zig" });
         try testing.expectEqualStrings(flag, root.handOff().?);
-        const dep = try parseOptions(a, testing.io, &env, .build_exe, &.{ "--dep", "dep", "-Mroot=main.zig", flag, "-Mdep=dep.zig" });
+        const dep = try parseOptions(a, testing.io, &env, .bs, .build_exe, &.{ "--dep", "dep", "-Mroot=main.zig", flag, "-Mdep=dep.zig" });
         try testing.expectEqual(.debug, dep.optimize);
         try testing.expectEqualStrings(flag, dep.handOff().?);
+    }
+}
+
+test "a front with LLVM hands nothing off, and its root module's mode decides what goes through LLVM" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    const Case = struct { args: []const []const u8, llvm: bool = false, backend: std.lang.CompilerBackend = .stage2_x86_64, refused: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .args = &.{"main.zig"} },
+        .{ .args = &.{ "-fllvm", "main.zig" }, .backend = .stage2_llvm },
+        .{ .args = &.{ "-OReleaseSmall", "main.zig" }, .llvm = true, .backend = .stage2_llvm },
+        .{ .args = &.{ "-fno-llvm", "-Osafe", "main.zig" }, .llvm = true, .backend = .stage2_llvm },
+        .{ .args = &.{ "--dep", "dep", "-Mroot=main.zig", "-Ofast", "-Mdep=dep.zig" } },
+        .{ .args = &.{ "--dep", "dep", "-Ofast", "-Mroot=main.zig", "-ODebug", "-Mdep=dep.zig" }, .llvm = true, .backend = .stage2_llvm },
+        // A program of C only has no Zig code to optimize.
+        .{ .args = &.{ "-Ofast", "-lc", "-target", "x86_64-linux-gnu", "main.c" } },
+        .{ .args = &.{ "-Ofast", "-target", "aarch64-linux", "main.zig" }, .llvm = true, .backend = .stage2_llvm, .refused = "bs2 compiles for aarch64-linux only in Debug ('-OReleaseFast'); its release modes are for x86_64-linux" },
+        .{ .args = &.{ "-Ofast", "-ffuzz", "main.zig" }, .llvm = true, .backend = .stage2_llvm, .refused = "bs2 instruments only Debug code for fuzzing ('-ffuzz' with '-OReleaseFast')" },
+        .{ .args = &.{ "-femit-llvm-ir=a.ll", "main.zig" }, .refused = "'-femit-llvm-ir' needs a release mode: only those go through LLVM" },
+        .{ .args = &.{ "--unproven", "-Osafe", "main.zig" }, .llvm = true, .backend = .stage2_llvm, .refused = "--unproven lists the checks of a Debug build ('-OReleaseSafe')" },
+    }) |case| {
+        const opts = try parseOptions(a, testing.io, &env, .bs2, .build_exe, case.args);
+        try testing.expectEqual(null, opts.handOff());
+        try testing.expectEqual(case.llvm, opts.throughLlvm());
+        try testing.expectEqual(case.backend, opts.zigBackend());
+        if (case.refused) |msg| try testing.expectEqualStrings(msg, opts.unsupported.?) else try testing.expectEqual(null, opts.unsupported);
     }
 }
 
