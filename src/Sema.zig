@@ -16116,22 +16116,21 @@ fn zirMemcpy(sema: *Sema, block: *Block, inst: Zir.Inst.Index, tag: Ir.Inst.Tag)
     try sema.resolveLayout(block, src, d.elem);
 
     var len = if (d.len != .none) d.len else s.len;
-    if (d.len != .none and s.len != .none) {
-        if (sema.resolveValue(d.len)) |dl| if (sema.resolveValue(s.len)) |sl| {
-            if (dl != sl) {
+    if (d.len != .none and s.len != .none) check: {
+        const src_len = sema.resolveValue(s.len);
+        if (sema.resolveValue(d.len)) |dl| {
+            if (src_len) |sl| {
+                if (dl == sl) break :check;
                 const err = sema.fail(block, src, "non-matching copy lengths", .{});
                 const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
                 try sema.zcu.addNote(sema.file, dest_src.span(tree), "length {f} here", .{sema.fmtValue(dl)});
                 try sema.zcu.addNote(sema.file, source_src.span(tree), "length {f} here", .{sema.fmtValue(sl)});
                 return err;
             }
-        };
-        if (sema.resolveValue(d.len) == null) {
-            if (sema.resolveValue(s.len) != null) len = s.len;
-            if (block.want_safety and !block.is_comptime) {
-                const ok = try sema.addBinOp(block, .cmp_eq, d.len, s.len);
-                try sema.addSafetyCheck(block, ok, .copy_len_mismatch, .none, .none);
-            }
+        } else if (src_len != null) len = s.len;
+        if (block.want_safety and !block.is_comptime) {
+            const ok = try sema.addBinOp(block, .cmp_eq, d.len, s.len);
+            try sema.addSafetyCheck(block, ok, .copy_len_mismatch, .none, .none);
         }
     }
     if (!Type.hasRuntimeBits(ip, d.elem) and !(try sema.isComptimeOnlyResolved(block, src, d.elem))) return .void_value;
