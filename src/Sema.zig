@@ -11475,16 +11475,20 @@ fn analyzePtrArithmetic(sema: *Sema, block: *Block, src: Src, is_add: bool, ptr:
     const n = try sema.coerce(block, .usize_type, uncasted_n, src);
     try sema.resolveLayout(block, src, p.child);
     const elem_size = Type.abiSize(ip, p.child);
+    if (sema.resolveValue(n)) |v| if (sema.isUndef(v)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
+    // An offset in elements of no size moves nothing.
+    if (elem_size == 0 and try sema.onePossibleValue(p.child) != null) return ptr;
     // An explicit alignment drops to what the offset keeps, as upstream.
     const ptr_ty = if (p.flags.alignment == 0) ptr_ty_in else ty: {
-        const offset: u64 = if (sema.resolveValue(n)) |nv| (if (sema.isUndef(nv)) elem_size else ip.intValue(u64, nv).? *% elem_size) else elem_size;
+        const offset: u64 = if (sema.resolveValue(n)) |nv| ip.intValue(u64, nv).? *% elem_size else elem_size;
         if (offset == 0) break :ty ptr_ty_in;
         var info = p;
         info.flags.alignment = @intCast(@min(p.flags.alignment, @as(u32, @ctz(offset)) + 1));
         break :ty try sema.ptrType(info);
     };
+    if (sema.isUndefRef(ptr)) return .fromInterned(try sema.undefValue(ptr_ty));
     if (sema.resolveValue(ptr)) |pv| if (sema.resolveValue(n)) |nv| {
-        if (ip.keyTag(pv) == .ptr and !sema.isUndef(nv)) {
+        if (ip.keyTag(pv) == .ptr) {
             const k = ip.keyPayload(.ptr, pv);
             const count = ip.intValue(u64, nv).?;
             const delta = count *% elem_size;

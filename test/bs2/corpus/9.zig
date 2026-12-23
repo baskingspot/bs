@@ -6080,3 +6080,21 @@ pub const case_5687 = .{
     }.start,
     42,
 };
+
+pub const case_5688 = .{ struct {
+    fn check(ok: bool) void {
+        if (!ok) unreachable;
+    }
+    pub fn start() u8 {
+        comptime {
+            var p: [*]u8 = undefined;
+            p += 1;
+            p -= 1;
+            var zeros = [2]u0{ 0, 0 };
+            var q: [*]u0 = &zeros;
+            q -= 1;
+            check(q[0] == 0);
+        }
+        return 42;
+    }
+}.start, 42 };
