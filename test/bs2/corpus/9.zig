@@ -6479,3 +6479,68 @@ pub const case_5705 = .{ struct {
         return run(&first, &x);
     }
 }.start, 42 };
+
+pub const case_5706 = .{ struct {
+    fn stop(_: u8) noreturn {
+        unreachable;
+    }
+    fn apply(comptime f: fn (u8) void) u8 {
+        return if (@TypeOf(f) == fn (u8) void) 1 else 0;
+    }
+    fn call(run: bool, comptime f: fn (u8) void) u8 {
+        if (run) f(1);
+        return 41;
+    }
+    pub fn start() u8 {
+        return apply(stop) + call(false, stop);
+    }
+}.start, 42 };
+
+pub const case_5707 = .{ struct {
+    const E = error{ A, Z };
+    fn takes(p: ?*const u8) error{Z}!?*const u8 {
+        return if (p == null) error.Z else p;
+    }
+    fn ies(x: u8) !u8 {
+        if (x == 0) return error.A;
+        return x;
+    }
+    fn wide(x: anyerror!u8) u8 {
+        return x catch |e| if (e == error.A) 3 else 4;
+    }
+    inline fn inl(p: *const u8) error{Z}!u8 {
+        return if (p.* != 0) p.* else error.Z;
+    }
+    const alias: fn (u8) E!u8 = ies;
+    const Table = struct { f: fn (*u8) E!?*const volatile u8, g: fn (u8) E!u8, h: fn (E!u8) u8 };
+    const table: Table = .{ .f = takes, .g = ies, .h = wide };
+    const many = [_]fn (u8) anyerror!u8{ ies, struct {
+        fn f(x: u8) error{}!u8 {
+            return x * 2;
+        }
+    }.f };
+    fn check(x: *u8) u8 {
+        const p = table.f(x) catch return 1;
+        if (@TypeOf(table.f(x)) != E!?*const volatile u8) return 2;
+        if (p.?.* != x.*) return 3;
+        if (table.g(0)) |_| return 4 else |e| if (e != error.A) return 5;
+        if (@TypeOf(table.g(0)) != E!u8) return 6;
+        if (table.h(error.A) != 3 or table.h(error.Z) != 4 or table.h(9) != 9) return 7;
+        const i: fn (*const u8) callconv(.@"inline") E!u8 = inl;
+        if ((i(x) catch return 8) != x.*) return 9;
+        const local: fn (u8) E!u8 = ies;
+        const ptr: *const fn (u8) E!u8 = &local;
+        if ((ptr(5) catch return 10) != 5) return 11;
+        if (ptr != @as(*const fn (u8) E!u8, &ies) or &alias != &ies) return 12;
+        if (comptime (table.g(6) catch 0) != 6) return 13;
+        if (comptime table.h(error.Z) != 4) return 14;
+        const m = many[1](10) catch return 15;
+        const r = @call(.never_inline, table.g, .{x.*}) catch return 16;
+        const q = @call(.always_inline, table.g, .{1}) catch return 17;
+        return m + r + q;
+    }
+    pub fn start() u8 {
+        var x: u8 = 21;
+        return check(&x);
+    }
+}.start, 42 };

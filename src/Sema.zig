@@ -7253,7 +7253,13 @@ fn navRef(sema: *Sema, block: *Block, src: Src, nav_index: InternPool.NavIndex) 
         if (Type.class(sema.ip, sema.ip.getNav(nav_index).ty) == .@"fn") try sema.ensureNavVal(block, src, nav_index);
     } else try sema.ensureNavVal(block, src, nav_index);
     const nav = sema.ip.getNav(nav_index);
-    if (nav.status == .resolved and sema.ip.keyTag(nav.val) == .func and sema.fnHasRuntimeBits(nav.ty)) try sema.queueFuncRef(src, nav.val);
+    if (nav.status == .resolved and sema.ip.keyTag(nav.val) == .func) {
+        // A constant that holds a coerced function names the declared one, of
+        // its own type, as upstream.
+        const declared = try sema.declaredFunc(block, src, nav.val);
+        if (declared != nav.val) return sema.navRef(block, src, sema.ip.keyPayload(.func, declared).owner_nav);
+        if (sema.fnHasRuntimeBits(nav.ty)) try sema.queueFuncRef(src, nav.val);
+    }
     // A referenced declaration is emitted with its type's layout (`var
     // global: @This()` inside the struct leaves it unresolved until now).
     // Declared even when the value, resolved already, resolved the layout:
@@ -13560,7 +13566,7 @@ fn analyzeRef(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileError!R
         // A reference to a function is a pointer to its declaration.
         if (sema.ip.keyTag(v) == .func) {
             const f = sema.ip.keyPayload(.func, v);
-            if (f.generic_owner == .none and sema.ip.getNav(f.owner_nav).val == v) return sema.navRef(block, src, f.owner_nav);
+            if (f.generic_owner == .none and sema.ip.getNav(f.owner_nav).val == try sema.declaredFunc(block, src, v)) return sema.navRef(block, src, f.owner_nav);
         }
         // Declares the layout dependency on every reference, cached or not.
         try sema.resolveLayoutIfIdle(block, src, ty);
@@ -14370,10 +14376,7 @@ fn retypeInMemory(sema: *Sema, val: Index, ty: Index) Allocator.Error!Index {
             .err_name => e.val,
             .payload => |p| .{ .payload = try sema.retypeInMemory(p, ip.keyPayload(.error_union_type, ty).payload_type) },
         } } }),
-        // A function keeps its own type, except that a generic one takes the
-        // parameter types its calls then coerce arguments to.
         .func => |k| {
-            if (!Type.fnIsGeneric(ip, ip.keyPayload(.func_type, ty))) return val;
             var f = k;
             f.ty = ty;
             return sema.intern(.{ .func = f });
@@ -21104,6 +21107,8 @@ fn analyzeCall(
     // declared function (a direct call) or not (an indirect call).
     const callee_ty = sema.typeOf(callee);
     var func: Index = .none;
+    // `func` before it coerced to another function type (`declaredFunc`).
+    var declared: Index = .none;
     // An extern function is called through a pointer loaded at runtime.
     var extern_func: Index = .none;
     const fn_ty_index: Index = switch (Type.class(ip, callee_ty)) {
@@ -21116,6 +21121,7 @@ fn analyzeCall(
             if (sema.isUndef(v)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
             if (ip.keyTag(v) != .func) return sema.fail(block, src, "type '{f}' not a function", .{sema.fmtType(callee_ty)});
             func = v;
+            declared = try sema.declaredFunc(block, src, v);
             break :blk callee_ty;
         },
         .pointer => blk: {
@@ -21178,7 +21184,7 @@ fn analyzeCall(
     // A generic, inline or comptime call reads the callee's parameter
     // types by its ZIR's parameters, which a function of the last build
     // may have fewer of than the new ZIR.
-    if (func != .none and ip.keyTag(func) == .func) try sema.refuseStaleFunc(block, src, func);
+    if (func != .none) try sema.refuseStaleFunc(block, src, if (declared != .none) declared else func);
     // Arguments are analyzed in the caller, with the call instruction
     // standing for the parameter type.
     const args = try sema.arena.alloc(Ref, total_args);
@@ -21274,6 +21280,14 @@ fn analyzeCall(
         }
     }
 
+    // A coerced function is called as the type it has, but it is the
+    // declared one that runs.
+    const coerced = declared != .none and declared != func;
+    if (coerced) {
+        func = declared;
+        for (args, ip.keyPayload(.func_type, ip.typeOf(func)).param_types) |*a, t| a.* = try sema.coerce(block, t, a.*, src);
+    }
+
     const ret_ty = fn_ty.return_type;
     // An inline call with a comptime-only return type still runs its body
     // at runtime, as upstream; its result must be comptime-known.
@@ -21324,7 +21338,8 @@ fn analyzeCall(
         // upstream.
         try sema.emitBackwardBranch(block, src);
         const n = sema.zcu.errors.items.len;
-        return .fromInterned(sema.callComptime(block, src, func, vals) catch |err| return sema.noteCallSite(block, src, n, err, .@"comptime"));
+        const result: Ref = .fromInterned(sema.callComptime(block, src, func, vals) catch |err| return sema.noteCallSite(block, src, n, err, .@"comptime"));
+        return if (coerced) sema.coerce(block, ret_ty, result, src) else result;
     }
 
     if (fn_ty.cc == .@"inline" or modifier == .always_inline) {
@@ -21342,10 +21357,11 @@ fn analyzeCall(
             }
         }
         const n = sema.zcu.errors.items.len;
-        return sema.inlineCall(block, src, func, args, first_arg != .none) catch |err| {
+        const result = sema.inlineCall(block, src, func, args, first_arg != .none) catch |err| {
             if (err == error.AnalysisFail) try sema.noteInlineArgOrigin(block, src, args, first_arg != .none, n);
             return sema.noteCallSite(block, src, n, err, .@"inline");
         };
+        return if (coerced) sema.coerce(block, ret_ty, result, src) else result;
     }
 
     if (sema.func_is_naked) return sema.failNakedCall(block, src, call_args_in);
@@ -21392,14 +21408,38 @@ fn analyzeCall(
             call_ret_ty = try sema.intern(.{ .error_union_type = .{ .error_set_type = ies, .payload_type = eu.payload_type } });
         }
     }
+    // A `noreturn` function called as another type, as upstream: the call
+    // has that type's result, so the code after it is analyzed.
+    if (coerced and call_ret_ty == .noreturn_type) {
+        try sema.resolveLayout(block, src, ret_ty);
+        call_ret_ty = ret_ty;
+    }
     if (modifier == .always_tail) try sema.bcRefuse();
     if (modifier == .always_tail and sema.zcu.backend != .stage2_llvm) return sema.failTailCall(block, src, call_ret_ty);
     if (callee_fn_ty.cc == .auto) sema.has_error_trace = true;
     const payload = try sema.addExtra(Ir.Call{ .ret_ty = call_ret_ty, .args_len = @intCast(call_args.len), .flags = .{ .never_inline = modifier == .never_inline, .always_tail = modifier == .always_tail } });
     try sema.ir_extra.appendSlice(sema.gpa, @ptrCast(call_args));
     const call = try sema.addInst(block, .{ .tag = .call, .data = .{ .pl_op = .{ .operand = .fromInterned(callee_func), .payload = payload } } });
-    if (modifier == .always_tail) return sema.tailRet(block, src, try sema.typeOfWithIes(.fromInterned(callee_func)), call);
-    return sema.endIfNoReturn(block, call);
+    if (modifier == .always_tail) return sema.tailRet(block, src, if (coerced) fn_ty_index else try sema.typeOfWithIes(.fromInterned(callee_func)), call);
+    const result = try sema.endIfNoReturn(block, call);
+    return if (coerced) sema.coerce(block, ret_ty, result, src) else result;
+}
+
+/// The declared function that function value `func` is, which has another
+/// type once coerced to one (`retypeInMemory`): what its calls run and
+/// `&` points to. A generic function stays the one of its type, whose
+/// parameter types its instances take.
+fn declaredFunc(sema: *Sema, block: *Block, src: Src, func: Index) CompileError!Index {
+    const ip = sema.ip;
+    const f = ip.keyPayload(.func, func);
+    if (f.generic_owner != .none or Type.fnIsGeneric(ip, ip.keyPayload(.func_type, f.ty))) return func;
+    const nav = ip.getNav(f.owner_nav);
+    if (nav.val == func) return func;
+    try sema.ensureNavVal(block, src, f.owner_nav);
+    const declared = ip.keyAs(.func, nav.val) orelse return func;
+    if (declared.zir_inst != f.zir_inst or
+        ip.keyPayload(.func_type, declared.ty).param_types.len != ip.keyPayload(.func_type, f.ty).param_types.len) return func;
+    return nav.val;
 }
 
 /// Ends the function with the result of the tail call `call` to a function
