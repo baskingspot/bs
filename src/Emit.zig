@@ -1815,7 +1815,11 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
         const imports = try emit.gpa.alloc(ElfObject.Import, emit.imports.count());
         defer emit.gpa.free(imports);
         for (imports, emit.imports.keys(), emit.imports.values()) |*imp, name, f| imp.* = .{ .key = importKey(name), .name = name, .weak = f.weak };
-        MachOObject.link(emit.gpa, io, dir, sub_path, emit.atoms.items, .{ .min_os = emit.macos_min, .values = emit.error_values.items, .exports = emit.exports.items, .imports = imports, .aliases = emit.aliases.items, .diag = &diag }) catch |err| {
+        const options: MachOObject.Options = .{ .min_os = emit.macos_min, .values = emit.error_values.items, .exports = emit.exports.items, .imports = imports, .aliases = emit.aliases.items, .diag = &diag };
+        const result: anyerror!void = if (emit.image) |image| memory: {
+            image.* = MachOObject.emit(emit.gpa, emit.atoms.items, options) catch |err| break :memory err;
+        } else MachOObject.link(emit.gpa, io, dir, sub_path, emit.atoms.items, options);
+        result catch |err| {
             try emit.linkFailed(err, diag);
             return false;
         };
@@ -1856,7 +1860,12 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
         if (emit.shared) for (emit.exports.items) |x| if (x.visibility != .hidden)
             try dylib_exports.append(emit.gpa, .{ .key = x.key, .name = x.name, .offset = x.offset, .weak = x.weak });
         const dylib: MachO.Dylib = .{ .install_name = emit.install_name orelse sub_path, .current_version = emit.dylib_version, .exports = dylib_exports.items };
-        MachO.link(emit.gpa, io, dir, sub_path, emit.atoms.items, .{ .entry = emit.entry orelse undefined, .dylib = if (emit.shared) &dylib else null, .libs = libs, .rpaths = rpaths.items, .imports = imports, .values = emit.error_values.items, .diag = &diag, .debug = if (emit.strip) &.{} else emit.debug.items, .comp_dir = cwd, .stack_size = emit.stack_size, .min_os = emit.macos_min, .sdk = emit.macos_sdk, .aliases = emit.aliases.items, .local_symbols = emit.input_symbols, .unwind = emit.input_unwind }) catch |err| {
+        const options: MachO.Options = .{ .entry = emit.entry orelse undefined, .dylib = if (emit.shared) &dylib else null, .libs = libs, .rpaths = rpaths.items, .imports = imports, .values = emit.error_values.items, .diag = &diag, .debug = if (emit.strip) &.{} else emit.debug.items, .comp_dir = cwd, .stack_size = emit.stack_size, .min_os = emit.macos_min, .sdk = emit.macos_sdk, .aliases = emit.aliases.items, .local_symbols = emit.input_symbols, .unwind = emit.input_unwind };
+        // An image in memory has no dSYM.
+        const result: anyerror!void = if (emit.image) |image| memory: {
+            image.* = MachO.emit(emit.gpa, io, emit.atoms.items, options) catch |err| break :memory err;
+        } else MachO.link(emit.gpa, io, dir, sub_path, emit.atoms.items, options);
+        result catch |err| {
             try emit.linkFailed(err, diag);
             return false;
         };
