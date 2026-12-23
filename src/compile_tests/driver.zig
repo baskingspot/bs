@@ -1,5 +1,5 @@
-//! Tests of the driver that `bs` and `bs2` share, as `bs2` runs it: what
-//! a build step that listens gets, targets, and `--unproven`.
+//! Tests of the driver: what a build step that listens gets, targets, and
+//! `--unproven`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -12,7 +12,7 @@ const stub = @import("stub_lib");
 const Project = @import("Project.zig");
 const with = Project.with;
 
-/// Answers updates of `bs2 <command> <args> --listen=-`.
+/// Answers updates of `bs <command> <args> --listen=-`.
 fn listen(p: *Project, command: core.options.Command, args: []const []const u8) !core.protocol.Listener {
     const start = try p.process();
     const line = try p.commandLine(command, "local", try std.mem.concat(p.arena, []const u8, &.{ args, &.{"--listen=-"} }));

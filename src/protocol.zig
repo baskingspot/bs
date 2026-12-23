@@ -1,5 +1,5 @@
 //! std's compiler protocol (`--listen=-`), which `zig build`'s compile
-//! steps speak, for `bs` and `bs2`.
+//! steps speak.
 
 const std = @import("std");
 const Io = std.Io;
@@ -208,7 +208,7 @@ pub const Listener = struct {
         return .{
             .outcome = outcome,
             .output = output,
-            .inputs = try prefixInputs(arena, io, inputs.items, .{ .zig_lib_dir = job.zig_lib_dir, .trusted_lib = job.trusted_lib, .cache_dirs = job.cache_dirs, .build_root = job.opts.build_root }),
+            .inputs = try prefixInputs(arena, io, inputs.items, .{ .zig_lib_dir = job.zig_lib_dir, .cache_dirs = job.cache_dirs, .build_root = job.opts.build_root }),
         };
     }
 };
@@ -253,14 +253,7 @@ fn serveErrors(server: *std.zig.Server, gpa: Allocator, diags: []const diag.Diag
 /// directory), as one prefix byte (`PathPrefix` + 1) and the sub path,
 /// separated by zero bytes; empty when there is nothing to report, which
 /// is then not sent (the runner cannot parse an empty list).
-///
-/// Files of a trusted zig lib directory (the default one, upstream zig
-/// 0.17.1's, which nobody edits; see `toolchain.LibDir`) are left out, about 700 of a
-/// configure script's 720: the runner would otherwise stat them for every
-/// configuration cache check, hash them all whenever its build script
-/// cannot be cached, and record each as a `--watch` input. With another
-/// lib directory (`--zig-lib-dir`, ZIG_LIB_DIR), every file is reported.
-pub fn prefixInputs(arena: Allocator, io: Io, inputs: []const u8, job: struct { zig_lib_dir: []const u8, trusted_lib: bool, cache_dirs: Frontend.CacheDirs, build_root: ?[]const u8 }) ![]const u8 {
+pub fn prefixInputs(arena: Allocator, io: Io, inputs: []const u8, job: struct { zig_lib_dir: []const u8, cache_dirs: Frontend.CacheDirs, build_root: ?[]const u8 }) ![]const u8 {
     if (inputs.len == 0) return "";
     const cwd = try std.process.currentPathAlloc(io, arena);
     const Prefix = std.zig.Server.Message.PathPrefix;
@@ -271,18 +264,13 @@ pub fn prefixInputs(arena: Allocator, io: Io, inputs: []const u8, job: struct { 
     try roots.append(arena, .{ .prefix = .global_cache, .path = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, job.cache_dirs.global }) });
     if (job.build_root) |br| try roots.append(arena, .{ .prefix = .build_root, .path = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, br }) });
     try roots.append(arena, .{ .prefix = .cwd, .path = cwd });
-    const trusted_lib = job.trusted_lib;
     var out: std.ArrayList(u8) = .empty;
     var it = std.mem.splitScalar(u8, inputs, 0);
     while (it.next()) |marked| {
         const raw = std.mem.cutPrefix(u8, marked, &.{ToolRecord.missing_mark}) orelse marked;
-        // Most inputs are the lib directory's, as the build read them:
-        // absolute already, so left out before resolving each.
-        if (trusted_lib and raw.len > roots.items[0].path.len and std.mem.startsWith(u8, raw, roots.items[0].path) and raw[roots.items[0].path.len] == '/') continue;
         const abs = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, raw });
         for (roots.items) |r| {
             if (abs.len > r.path.len and std.mem.startsWith(u8, abs, r.path) and abs[r.path.len] == '/') {
-                if (r.prefix == .zig_lib and trusted_lib) break;
                 if (out.items.len != 0) try out.append(arena, 0);
                 try out.append(arena, @backingInt(r.prefix) + 1);
                 try out.appendSlice(arena, abs[r.path.len + 1 ..]);
@@ -305,12 +293,9 @@ test prefixInputs {
     const lib = "/z/lib";
     const dirs: Frontend.CacheDirs = .{ .local = "/p/.zig-cache", .global = "/g" };
     const inputs = try std.mem.join(arena, "\x00", &.{ try Io.Dir.path.join(arena, &.{ lib, "std/std.zig" }), "/p/build.zig", "/g/p/dep/build.zig" });
-    // The default lib directory: its files are left out.
-    try testing.expectEqualStrings("\x05build.zig\x00\x04p/dep/build.zig", try prefixInputs(arena, io, inputs, .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
-    // Nothing else to report: nothing to send.
-    try testing.expectEqualStrings("", try prefixInputs(arena, io, inputs[0..std.mem.findScalar(u8, inputs, 0).?], .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
+    try testing.expectEqualStrings("\x02std/std.zig\x00\x05build.zig\x00\x04p/dep/build.zig", try prefixInputs(arena, io, inputs, .{ .zig_lib_dir = lib, .cache_dirs = dirs, .build_root = "/p" }));
+    // Nothing to report: nothing to send.
+    try testing.expectEqualStrings("", try prefixInputs(arena, io, "", .{ .zig_lib_dir = lib, .cache_dirs = dirs, .build_root = "/p" }));
     // A file that must not exist is watched like any other.
-    try testing.expectEqualStrings("\x05new.h", try prefixInputs(arena, io, &(.{ToolRecord.missing_mark} ++ "/p/new.h".*), .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
-    // Another lib directory: every file.
-    try testing.expectEqualStrings("\x02std/std.zig\x00\x05build.zig", try prefixInputs(arena, io, "/l/std/std.zig\x00/p/build.zig", .{ .zig_lib_dir = "/l", .trusted_lib = false, .cache_dirs = dirs, .build_root = "/p" }));
+    try testing.expectEqualStrings("\x05new.h", try prefixInputs(arena, io, &(.{ToolRecord.missing_mark} ++ "/p/new.h".*), .{ .zig_lib_dir = lib, .cache_dirs = dirs, .build_root = "/p" }));
 }

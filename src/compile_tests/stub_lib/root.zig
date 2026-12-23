@@ -1,5 +1,5 @@
 //! A zig lib directory in memory whose std is a few lines, for tests that
-//! compile small programs many times: the real std takes a Debug bs2 seconds.
+//! compile small programs many times: the real std takes a Debug bs seconds.
 
 pub const File = struct { path: []const u8, bytes: []const u8 };
 

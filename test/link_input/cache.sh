@@ -2,7 +2,7 @@
 # shellcheck disable=SC2086 # $args and $cmd are argument lists, split on purpose
 # shellcheck disable=SC2016 # $ in the sed and grep patterns is x86 assembly, not the shell's
 # `zig build test`: an executable with C sources, or with objects and libc,
-# through the cache (src/bs2/compile_tests/edits.zig has objects without
+# through the cache (src/compile_tests/edits.zig has objects without
 # libc). The objects are link-only inputs: each build, edited in a scratch
 # copy, must give the bytes of a build without the cache, and edit builds
 # check themselves against full builds (BS_CACHE_VERIFY, BS_CACHE_CHECK).

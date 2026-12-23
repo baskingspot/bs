@@ -1,7 +1,7 @@
 //! bs's compiler as a library. `compile` runs the Frontend and Sema with
 //! every file read through the caller's `Io`, and returns an image in memory
 //! or a release mode's LLVM IR, without lint, a cache or a libc: for
-//! `Release.zig`, and for programs compiled from memory (`bs2/Session.zig`).
+//! `Release.zig`, and for programs compiled from memory (`Session.zig`).
 //! What the commands do is in `cli.zig`.
 
 const std = @import("std");

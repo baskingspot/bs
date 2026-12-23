@@ -1,4 +1,4 @@
-# bs2: Design for Verification
+# bs: Design for Verification
 
 Maximize the production behavior we can verify independently, deterministically and cheaply while preserving production performance. **Prioritize correctness, simplicity, verifiability and performance, in that order.**
 
@@ -8,7 +8,7 @@ Maximize the production behavior we can verify independently, deterministically 
 - Use explicit state machines where history or ordering changes the answer. Use ordinary functions for transformations that depend only on their inputs.
 - Keep the compiler core sans-I/O. The driver owns files, clocks, processes and threads. The core takes observations and returns decisions. Use the same production code in simulations.
 - Name who owns each result, how long it lives, what invalidates it and what survives failure. Bound resource use and define what happens at exhaustion.
-- Introduce only the machinery the problem needs. The existing compiler is a reference, not a requirement to preserve its internal boundaries or cache formats.
+- Introduce only the machinery the problem needs. Internal boundaries and cache formats may change when a simpler design does the job.
 
 ## Verification
 
@@ -22,18 +22,14 @@ Maximize the production behavior we can verify independently, deterministically 
 - Make construction, execution, observation and reset cheap. Measure verification throughput separately from production compile speed and generated code speed. A cached test result measures none of these.
 - Compare alternatives on representative workloads. Preserve fidelity: exercise the same decisions, ownership rules and failure paths that ship.
 
-## First bs2 milestone
-
-Start with Zig 0.17.1 and static x86_64-linux Debug executables. Compile a small in-memory program, edit one declaration, then compare the incremental result with a clean build under different schedules and failures. Verify the executable on Linux.
-
-## Existing compiler and compatibility goals
+## Compatibility goals
 
 bs is an independent Zig compiler aimed at Go-class compile speed. It does
 not track upstream: it compiles one pinned Zig release, 0.17.1, with the
 std library shipped with it (owner, 2026-12-23; it compiled 0.16.0 too
 until then).
 
-### Existing compiler scope
+### Scope
 
 - Language version: Zig 0.17.1, complete: its syntax, ZIR, semantics, std,
   compile errors and build system, all through bs's own Sema, backends
@@ -44,25 +40,24 @@ until then).
   dynamically linked against libSystem, ad-hoc code signed), and
   `aarch64-linux` (static ELF, reusing the aarch64 backend and the ELF
   linker; started 2026-11-05).
-- bs is the Debug compiler (owner, 2026-11-14: "we should basically only
-  use bs when a debug build is used in zig"). It compiles Debug
-  compilations on every target, aarch64 included, where upstream's own
-  Debug uses LLVM: safety checks on, `builtin.mode == .debug`, and
-  always-on optimization sized to compile fast (SSA, register allocation, inlining
-  within a budget). Output stays debuggable: line tables, frame pointers,
-  inlined frames; a request to omit frame pointers (`-fomit-frame-pointer`)
-  is accepted and changes nothing. LLVM-class optimization
-  (auto-vectorization, scheduling, heavy loop work) stays upstream's job,
-  and bs hands it over itself: upstream zig of the same release compiles
-  any compilation in a release mode (ReleaseSafe, ReleaseFast or
-  ReleaseSmall, on any module, whether a build.zig hard-codes it or
-  `-Doptimize` sets it), any compilation with `-fllvm` (what
-  `.use_llvm = true` becomes) in any mode, and any with `-ffuzz` for a
-  target other than x86_64-linux, where bs places no coverage points.
-  This holds on every target, from the command line and from `bs build`
-  steps alike. bs says so: a `note: upstream zig compiles …` on the
-  command line, and one `note: upstream zig 0.17.1 compiled N steps: …`
-  after `bs build`. Explicit `@Vector` code is lowered to
+- bs compiles Debug itself on every target, aarch64 included, where
+  upstream's own Debug uses LLVM: safety checks on, `builtin.mode == .debug`,
+  and always-on optimization sized to compile fast (SSA, register allocation,
+  inlining within a budget). Output stays debuggable: line tables, frame
+  pointers, inlined frames; a request to omit frame pointers
+  (`-fomit-frame-pointer`) is accepted and changes nothing in Debug.
+- On x86_64-linux bs compiles ReleaseSafe, ReleaseFast and ReleaseSmall too,
+  through its own LLVM IR and the latest LLVM release (23.1.8), and gives
+  LLVM every fact it has (owner, 2026-12-23). `docs/slop/driver.md`
+  describes it.
+- Upstream zig of the same release compiles the rest: any Debug compilation
+  with `-fllvm` (what `.use_llvm = true` becomes; owner, 2026-11-14), a
+  release mode for another target, with an option bs has no code for, or on a
+  machine without LLVM 23.1.8, and
+  `-ffuzz` for a target other than x86_64-linux, where bs places no coverage
+  points. bs says so: a `note: upstream zig compiles …` on the command line,
+  and one `note: upstream zig 0.17.1 compiled N steps: …` after `bs build`.
+- Explicit `@Vector` code is lowered to
   SIMD registers (SSE/NEON), as upstream's Debug backend does, not
   scalarized. Cheap analyses that remove provably redundant work (bounds
   checks proven true, common subexpressions, invariant loads) are allowed
@@ -82,12 +77,8 @@ until then).
   `builtin.cpu` reports it, and inline assembly may use the SVE
   instructions bs's assembler encodes, while bs's own code stays NEON.
   The native host's CPU stays clamped (2026-11-14).
-- Release modes are upstream zig's (above): Ghostty's ReleaseFast tool
-  executables and libraries and fastmem's release fixtures go to zig. bs
-  still compiles two things in a release mode itself, with its one code
-  generation and the mode's `builtin.mode` and safety: its own build
-  runner (ReleaseSafe, compiled in-process), and any compilation when
-  `BS_FALLBACK=off` is set, which bs's tests use.
+- bs compiles its own build runner in ReleaseSafe with its own backend,
+  in-process, and so a release-mode module of a Debug program.
 - C interop is in scope: `-lc`, translate-c, and C and C++ source files.
   translate-c (upstream's Aro-based Zig program in `lib/compiler/translate-c`)
   is built by bs itself, so it needs no LLVM. C and C++ source files
@@ -97,9 +88,8 @@ until then).
   musl (`-target x86_64-linux-musl -lc`, libc built from the zig lib
   directory's sources through upstream Clang) follows when a target needs
   it.
-- Out of scope unless the user asks: other targets, release-mode code
-  generation and LLVM inside bs (both go to upstream zig), the C backend,
-  a C or C++ compiler inside bs.
+- Out of scope unless the user asks: other targets, the C backend, a C or
+  C++ compiler inside bs.
 - CLI: drop-in for `zig build-exe`, `zig build-obj`, `zig run`, `zig test`, and `zig build`
   (bs compiles and runs the build runner and serves its compile steps over the
   `--listen=-` compiler protocol). One command is bs's own:
@@ -112,6 +102,9 @@ until then).
   errors carry upstream's text, without the `[code]` prefix or bs's
   notes, so that build scripts matching upstream's errors
   (`expect_errors`) see the same text.
+- Lint is off for now (owner, 2026-12-23): only `zig build -Dlint` builds a
+  bs that enforces it. This is how it works when it is on, and it comes back
+  later.
 - bs may reject more than upstream in two ways. Extra compile errors that
   catch real mistakes are allowed. And when a project asks for it, bs
   enforces ziglint's rules as compile errors on the project's own files,
@@ -127,14 +120,13 @@ until then).
   Zig 0.17.1 accepts must still compile and mean the same, and its std
   and `test/behavior` must compile, since they are the conformance measure.
 
-### Existing compiler architecture
+### Architecture decisions
 
 - Frontend: std's tokenizer, Ast, Parse, AstGen and Zir (`std.zig`). Do
   not reimplement or vendor them.
 - Everything after ZIR is bs's own code: semantic analysis and comptime
-  (Sema), the typed IR, the backends, and the linkers. A compilation in a
-  release mode or with `-fllvm` is not bs's: upstream zig of the same
-  release compiles it (see Scope).
+  (Sema), the typed IR, the backends, and the linkers. LLVM's `opt` and
+  `llc` take over from the typed IR in the release modes (see Scope).
 - Speed comes from architecture, not micro-tuning:
   - a per-declaration cache persisted on disk across runs, keyed by ZIR
     content and dependencies;
@@ -174,10 +166,10 @@ until then).
 ## Development
 
 - bs is written in Zig 0.17.1. Build with `zig build`; test with `zig build test`.
-- A change to the existing compiler's Sema, frontend or caches runs the check chain and
+- A change to the compiler's Sema, frontend or caches runs the check chain and
   reports compile-time
   numbers.
-- `docs/slop/architecture.md` fixes the existing compiler's boundaries between stages (analysis units,
+- `docs/slop/architecture.md` fixes the compiler's boundaries between stages (analysis units,
   InternPool stable hashes, typed IR, Atoms, cache model). Follow it, and
   update it in the same change when a boundary moves.
 - Use `-Doptimize=fast` only for separate production benchmarks of bs, never for tests or verification throughput.

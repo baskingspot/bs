@@ -681,7 +681,7 @@ test "a program's own memcpy is called for a copy, and makes the compiler start 
     }.check);
 }
 
-// The other CPU bs2 compiles for, whose code uses SSSE3 and SSE4.
+// The other CPU bs compiles for, whose code uses SSSE3 and SSE4.
 test "a program for x86_64_v2" {
     try with(struct {
         fn check(p: *Project) !void {

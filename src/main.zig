@@ -14,7 +14,7 @@ pub const std_options: std.Options = .{
 };
 
 pub fn main(init: std.process.Init) !void {
-    return cli.run(init, .bs);
+    return cli.run(init);
 }
 
 test {

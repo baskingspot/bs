@@ -5505,7 +5505,7 @@ const StaticArray = packed struct(u9) {
         var source: Io.Writer.Allocating = .init(a);
         const w = &source.writer;
         // Elements that point to another local constant must share its address.
-        // bs2 cannot yet join bare slices or encode slices of a file constant.
+        // bs cannot yet join bare slices or encode slices of a file constant.
         const record = r.record or r.linked;
         const global = r.global and !r.linked;
         const scalar = if (r.linked) "[]const u32" else "u32";
@@ -5560,7 +5560,7 @@ const StaticField = packed struct(u6) {
         var source: Io.Writer.Allocating = .init(a);
         const w = &source.writer;
         const len: usize = if (r.long) 20 else 4;
-        // bs2 cannot yet put an array of records in a union, or list records
+        // bs cannot yet put an array of records in a union, or list records
         // or a union's elements in the initializer of a typed constant.
         const record = r.record and !r.tagged;
         const named = r.named and (r.splat or !(record or (r.tagged and !r.nested)));
@@ -5628,7 +5628,7 @@ const ComptimeView = packed struct(u7) {
             .tag => "enum { a, b, c, d }",
         };
         try w.print("const T = {s};\n", .{elem});
-        // bs2 cannot yet pass a file array of an aliased integer to a comptime call.
+        // bs cannot yet pass a file array of an aliased integer to a comptime call.
         const child = if (r.elem == .byte or r.elem == .word) elem else "T";
         try w.print("fn view(s: []const T) []const T {{ return s{s}; }}\n", .{range});
         const array = try a.print("const k: [4]{s} = .{s};\n", .{ child, items });
@@ -5685,7 +5685,7 @@ const ComptimeRows = packed struct(u7) {
             .record_rows => .{ "struct { x: u32 }", "{ .{ .x = 7 }, .{ .x = 8 }, .{ .x = 9 }, .{ .x = 10 } }", ".x != 10" },
             .tag_rows => .{ "enum { a, b, c, d }", "{ .a, .b, .c, .d }", " != .d" },
         };
-        // bs2 cannot yet pass a file array of an aliased integer to a comptime call.
+        // bs cannot yet pass a file array of an aliased integer to a comptime call.
         const child = if (elem[0] == 'u') elem else "T";
         const row, const open, const close, const path = switch (r.shape) {
             .bytes, .words => .{ try a.print("[]const {s}", .{child}), "", "", "" },
@@ -6159,7 +6159,7 @@ const InlineRows = packed struct(u7) {
             .nested => ".{ .a = v[0..2], .i = .{ .b = v[3..] } }",
         };
         const one, const two = switch (r.source) {
-            // bs2 cannot yet view unnamed bytes that are not a string as an optional.
+            // bs cannot yet view unnamed bytes that are not a string as an optional.
             .unnamed => if (r.shape == .optional) .{ "t", "u" } else .{ "&.{ 7, 8, 9, 10, 11 }", "&.{ 1, 2, 3, 4, 5 }" },
             .literal => .{ "\"ab=cd\"", "\"x=yzw\"" },
             .named => .{ "&k", "&j" },
@@ -7474,8 +7474,8 @@ const Overwrite = packed struct(u6) {
 };
 
 // The index of a family's program is the feature mask, so every subset has
-// an independently checked result. Upstream runs the same suite before bs2:
-// a generator error or wrong prediction must not get bs2 any blame.
+// an independently checked result. Upstream runs the same suite before bs:
+// a generator error or wrong prediction must not get bs any blame.
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);

@@ -1,4 +1,4 @@
-/* The object that src/bs2/compile_tests/edits.zig changes between builds:
+/* The object that src/compile_tests/edits.zig changes between builds:
  * CODE, MOVED and HELPER each make another version of it. */
 int c_pad = 1;
 #ifdef MOVED

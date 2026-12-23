@@ -1,4 +1,4 @@
-//! The commands of `bs` and `bs2`: reads the command line and runs what it
+//! The commands of `bs`: reads the command line and runs what it
 //! asks for.
 
 const std = @import("std");
@@ -15,9 +15,9 @@ const CSource = @import("CSource.zig");
 const diag = @import("diag.zig");
 const Doc = @import("Doc.zig");
 const zig_fmt = @import("fmt.zig");
-const Front = @import("Front.zig");
 const Frontend = @import("Frontend.zig");
 const Gpa = @import("Gpa.zig");
+const LlvmTools = @import("LlvmTools.zig");
 const options = @import("options.zig");
 const protocol = @import("protocol.zig");
 const toolchain = @import("toolchain.zig");
@@ -27,30 +27,30 @@ const Unproven = @import("Unproven.zig");
 /// Upstream's (src/main.zig).
 const thread_stack_size = 60 << 20;
 
-fn usage(comptime name: []const u8) []const u8 {
-    return "Usage: " ++ name ++ " [command] [options]\n\n" ++ name ++
-        \\ is a fast Debug-mode compiler for Zig 0.17.1. It needs upstream
-        \\zig 0.17.1 on PATH (or in BS_ZIG): it compiles that zig's std and
-        \\runs its `zig cc` for C. --zig-lib-dir or ZIG_LIB_DIR name another lib directory.
-        \\
-        \\Commands:
-        \\  build            Build project from build.zig
-        \\  build-exe        Create executable from source
-        \\  build-obj        Create object from source
-        \\  build-lib        Create static library from source
-        \\  run              Create executable and run immediately
-        \\  test             Perform unit testing
-        \\  translate-c      Convert C code to Zig code
-        \\  fmt              Reformat Zig source into canonical form
-        \\  ast-check        Look for simple compile errors in any set of files
-        \\  doc              Print the documentation of a declaration, such as std.ArrayList
-        \\  env              Print lib path, std path, cache directory, and version
-        \\  version          Print the Zig version it compiles
-        \\  --version        Print its own version
-        \\  help             Print this help and exit
-        \\
-    ;
-}
+const usage =
+    \\Usage: bs [command] [options]
+    \\
+    \\bs is a fast compiler for Zig 0.17.1. It needs upstream
+    \\zig 0.17.1 on PATH (or in BS_ZIG): it compiles that zig's std and
+    \\runs its `zig cc` for C. --zig-lib-dir or ZIG_LIB_DIR name another lib directory.
+    \\
+    \\Commands:
+    \\  build            Build project from build.zig
+    \\  build-exe        Create executable from source
+    \\  build-obj        Create object from source
+    \\  build-lib        Create static library from source
+    \\  run              Create executable and run immediately
+    \\  test             Perform unit testing
+    \\  translate-c      Convert C code to Zig code
+    \\  fmt              Reformat Zig source into canonical form
+    \\  ast-check        Look for simple compile errors in any set of files
+    \\  doc              Print the documentation of a declaration, such as std.ArrayList
+    \\  env              Print lib path, std path, cache directory, and version
+    \\  version          Print the Zig version it compiles
+    \\  --version        Print its own version
+    \\  help             Print this help and exit
+    \\
+;
 
 /// Commands of upstream's CLI that `zig build` runs and bs does not
 /// implement, so that they fail with a diagnostic, over the compiler
@@ -64,7 +64,7 @@ const unsupported_commands: std.StaticStringMap([]const u8) = .initComptime(.{
 /// bs execs upstream zig with the same arguments (`CSource.forward`).
 const forwarded_commands: std.StaticStringMap(void) = .initComptime(.{ .{"cc"}, .{"c++"}, .{"ar"}, .{"ranlib"} });
 
-pub fn run(init_std: std.process.Init, comptime front: Front) !void {
+pub fn run(init_std: std.process.Init) !void {
     var init = init_std;
     // Worker threads get upstream's stack size (its src/main.zig,
     // `thread_stack_size`), not std's 16 MiB default: AstGen and Sema
@@ -77,14 +77,14 @@ pub fn run(init_std: std.process.Init, comptime front: Front) !void {
     defer gpa.deinit();
     const arena = init.arena.allocator();
     const raw_args = try init.minimal.args.toSlice(arena);
-    if (raw_args.len < 2) fatalUsage(front);
+    if (raw_args.len < 2) fatalUsage();
     const cmd = raw_args[1];
     if (std.mem.eql(u8, cmd, "--version")) {
-        try Io.File.stdout().writeStreamingAll(init.io, front.name ++ " " ++ build_options.version ++ "\n");
+        try Io.File.stdout().writeStreamingAll(init.io, "bs " ++ build_options.version ++ "\n");
         return;
     }
-    if (std.mem.eql(u8, cmd, "build")) return BuildRunner.run(init, front, raw_args[2..]);
-    if (std.mem.eql(u8, cmd, "translate-c")) return TranslateC.run(init, front, raw_args[2..]);
+    if (std.mem.eql(u8, cmd, "build")) return BuildRunner.run(init, raw_args[2..]);
+    if (std.mem.eql(u8, cmd, "translate-c")) return TranslateC.run(init, raw_args[2..]);
     if (std.mem.eql(u8, cmd, "doc")) return Doc.run(init, raw_args[2..]);
     if (forwarded_commands.has(cmd)) return CSource.forward(arena, init.io, init.environ_map, raw_args[1..]);
     const args = raw_args;
@@ -110,7 +110,7 @@ pub fn run(init_std: std.process.Init, comptime front: Front) !void {
     } else if (std.mem.eql(u8, cmd, "env")) {
         return printEnv(init);
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
-        try Io.File.stdout().writeStreamingAll(init.io, comptime usage(front.name));
+        try Io.File.stdout().writeStreamingAll(init.io, usage);
         return;
     } else if (unsupported_commands.get(cmd)) |msg| {
         const listen = for (args[2..]) |a| {
@@ -122,10 +122,10 @@ pub fn run(init_std: std.process.Init, comptime front: Front) !void {
         std.process.exit(1);
     } else diag.fatal("unknown command: {s}", .{cmd});
 
-    const opts = try options.parseOptions(arena, init.io, init.environ_map, front, command, args[2..]);
+    const opts = try options.parseOptions(arena, init.io, init.environ_map, .modes, command, args[2..]);
     // Answer the build runner's request with the embedded web client.
     if (opts.listen and BuildWeb.matches(&opts)) return BuildWeb.serve(init, &opts);
-    if (opts.handOff()) |why| if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) try handToZig(init, args[1..], &opts, why);
+    if (opts.handOff(!opts.throughLlvm() or try LlvmTools.installed(arena, init.io, init.environ_map))) |why| if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) try handToZig(init, args[1..], &opts, why);
     if (opts.link_error) |msg| diag.fatal("{s}", .{msg});
     if (opts.listen) return protocol.serve(init, args, opts);
     if (opts.unsupported) |msg| {
@@ -187,7 +187,7 @@ fn printEnv(init: std.process.Init) !void {
     const cwd = try std.process.currentPathAlloc(io, arena);
     const dirs = Frontend.resolveCacheDirs(arena, io, env, .{ .local_is_global = true });
     // As `version`.
-    const lib_dir = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, (try toolchain.libDir(arena, io, env, dirs.global, null)).path });
+    const lib_dir = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, try toolchain.libDir(arena, io, env, dirs.global, null) });
     var buf: [4096]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &buf);
     var serializer: std.zon.Serializer = .{ .writer = &out.interface };
@@ -260,15 +260,14 @@ fn testBinPath(arena: Allocator, io: Io, cache_dir: []const u8, stem: []const u8
 }
 
 /// Runs upstream zig of the compilation's release in place of bs, for a
-/// compilation with `-fllvm` or a release mode (`Options.handOff`; `why`
-/// is that flag), with the same command line (`args`, the command first)
+/// compilation bs leaves to it (`Options.handOff`; `why` is the flag that
+/// asks for it), with the same command line (`args`, the command first)
 /// but bs's own flags (`--error-format`). Under
 /// `--listen=-` zig answers the build runner itself, and the step's name
 /// and `why` go to `BuildRunner.handoff_env`'s directory for `bs build` to
 /// report (a compiler's stderr would fail the step); on the command line
 /// a note on stderr says so. With `BS_FALLBACK=off` bs compiles it itself
-/// instead (its own code generation, with the mode's `builtin.mode` and
-/// safety), which bs's tests and measurements use.
+/// if it can, and says why if it cannot, which bs's tests use.
 fn handToZig(init: std.process.Init, args: []const []const u8, opts: *const options.Options, why: []const u8) !noreturn {
     const arena = init.arena.allocator();
     const io = init.io;
@@ -283,7 +282,7 @@ fn handToZig(init: std.process.Init, args: []const []const u8, opts: *const opti
             std.process.exit(1);
         }
     }.f;
-    const need = try arena.print("{s}, which bs hands to upstream zig {s} (BS_FALLBACK=off builds it with bs),", .{ why, toolchain.version });
+    const need = try arena.print("{s}, which bs hands to upstream zig {s},", .{ why, toolchain.version });
     const found = toolchain.findZig(arena, io, init.environ_map);
     const zig = found.found orelse
         try refuse(init, opts, try arena.print("{s} needs it in BS_ZIG, on PATH, or at {s}", .{ need, found.looked }));
@@ -312,7 +311,7 @@ fn handToZig(init: std.process.Init, args: []const []const u8, opts: *const opti
     diag.fatal("unable to run '{s}': {t}", .{ zig, err });
 }
 
-fn fatalUsage(comptime front: Front) noreturn {
-    print("{s}", .{usage(front.name)});
+fn fatalUsage() noreturn {
+    print("{s}", .{usage});
     std.process.exit(1);
 }

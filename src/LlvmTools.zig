@@ -14,12 +14,12 @@ const LlvmTools = @This();
 dir: []const u8,
 
 /// `BS_LLVM` names a directory with the tools; otherwise they are where
-/// `.agents/setup` puts them.
+/// `.agents/setup` puts them (`defaultDir`).
 pub fn find(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, errors: *Io.Writer) !LlvmTools {
-    const dir = environ.get("BS_LLVM") orelse try Dir.path.join(arena, &.{ environ.get("HOME") orelse "", ".cache/bs/llvm-" ++ version, "bin" });
+    const dir = environ.get("BS_LLVM") orelse try defaultDir(arena, environ);
     const opt = try Dir.path.join(arena, &.{ dir, "opt" });
     const run = std.process.run(arena, io, .{ .argv = &.{ opt, "--version" } }) catch |err| {
-        try errors.print("the release modes need LLVM " ++ version ++ "'s opt and llc: cannot run '{s}': {t}; run .agents/setup, or set BS_LLVM to their directory\n", .{ opt, err });
+        try errors.print("the release modes need LLVM " ++ version ++ "'s opt and llc: cannot run '{s}': {t}; set BS_LLVM to their directory\n", .{ opt, err });
         return error.NoLlvm;
     };
     if (std.mem.find(u8, run.stdout, "LLVM version " ++ version ++ "\n") == null) {
@@ -27,6 +27,18 @@ pub fn find(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, e
         return error.NoLlvm;
     }
     return .{ .dir = dir };
+}
+
+fn defaultDir(arena: Allocator, environ: *const std.process.Environ.Map) ![]const u8 {
+    return Dir.path.join(arena, &.{ environ.get("HOME") orelse "", ".cache/bs/llvm-" ++ version, "bin" });
+}
+
+/// Whether somebody installed the tools or says where they are. Without
+/// them upstream zig compiles the release modes.
+pub fn installed(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) !bool {
+    if (environ.get("BS_LLVM") != null) return true;
+    Dir.cwd().access(io, try Dir.path.join(arena, &.{ try defaultDir(arena, environ), "opt" }), .{}) catch return false;
+    return true;
 }
 
 pub const Options = struct {

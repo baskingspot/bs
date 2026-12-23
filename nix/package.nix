@@ -50,7 +50,7 @@ stdenvNoCC.mkDerivation {
       --prefix PATH : ${lib.makeBinPath [ zig ]}
   '';
   meta = {
-    description = "Fast Debug-mode compiler for Zig 0.17";
+    description = "Fast compiler for Zig 0.17";
     homepage = "https://baskingspot.dev";
     mainProgram = "bs";
   };

@@ -1,5 +1,5 @@
 //! Tests of the compiler (src/Core.zig) that compile whole programs in
-//! memory: no files, no child processes, and src/bs2/stub_lib in place of
+//! memory: no files, no child processes, and src/compile_tests/stub_lib in place of
 //! the real std.
 
 const std = @import("std");

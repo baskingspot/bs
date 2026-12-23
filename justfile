@@ -1,4 +1,4 @@
-# bs: fast Debug-mode compiler for Zig 0.17. `just --list` shows the recipes.
+# bs: fast compiler for Zig 0.17. `just --list` shows the recipes.
 # AGENTS.md holds the working conventions.
 
 # Zig builds Maker before build.zig can set the test optimization mode.
@@ -18,27 +18,27 @@ build *ARGS:
 release-build TARGET DIR:
     zig build install -Doptimize=fast -Dstrip -Dtarget={{ TARGET }} --prefix {{ DIR }}
 
-[doc("Debug edit loop: bs's unit tests and bs2's default suite")]
+[doc("Debug edit loop: unit tests and the default suite")]
 [group("test")]
 unit *ARGS:
     zig build test-unit --summary failures {{ ARGS }}
 
 # At its default limit Maker runs a step that is ready on the thread of the
 # step it waited for, whose other dependants then wait too.
-[doc("bs2's default suite: at most 60 s once the compiler is built")]
+[doc("The default suite: at most 60 s once the compiler is built")]
 [group("test")]
-bs2-test:
-    zig build test-bs2 -j{{ num_cpus() * 2 }} --summary failures
+fast:
+    zig build test-fast -j{{ num_cpus() * 2 }} --summary failures
 
-[doc("bs2's release modes, through LLVM: test/bs2/corpus and upstream's test/behavior in ReleaseSafe and ReleaseFast")]
+[doc("The release modes, through LLVM: test/programs/corpus and upstream's test/behavior and test/c_abi in ReleaseSafe and ReleaseFast")]
 [group("test")]
-bs2-release:
-    zig build test-bs2-release --summary failures
+release-modes:
+    zig build test-release --summary failures
 
-[doc("Check generated programs with upstream, then with bs2. Pass part of a case's name to run only those")]
+[doc("Check generated programs with upstream, then with bs. Pass part of a case's name to run only those")]
 [group("test")]
-bs2-programs case="":
-    zig build test-bs2-programs {{ if case == "" { "" } else { quote("-Dcase=" + case) } }} --summary failures
+generated case="":
+    zig build test-generated {{ if case == "" { "" } else { quote("-Dcase=" + case) } }} --summary failures
 
 [doc("Unit tests, run tests, and the end-to-end checks in build.zig")]
 [group("test")]
@@ -85,8 +85,8 @@ ziglint:
 lint-bs:
     #!/usr/bin/env bash
     set -euo pipefail
-    zig build
-    bs=$PWD/zig-out/bin/bs
+    zig build -Dlint --prefix .zig-cache/lint-bs
+    bs=$PWD/.zig-cache/lint-bs/bin/bs
     # bs and its build script.
     "$bs" build --prefix .zig-cache/lint-bs/out
     # Programs build.zig builds only to run them, and the tools' and
@@ -114,7 +114,7 @@ fmt:
 
 [doc("What CI blocks on: the tests, lint, ziglint, and conformance (behavior and std)")]
 [group("ci")]
-ci: test lint ziglint conformance (conformance "--std")
+ci: test (test-steps "test-build" "test-cc" "test-maker") release-modes lint ziglint conformance (conformance "--std")
 
 [doc("What the macOS CI job runs: every test step and both conformance measures, in one job")]
 [group("ci")]

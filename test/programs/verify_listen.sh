@@ -1,8 +1,8 @@
 #!/bin/sh
-# `zig build test-bs2-compile`: BS_CACHE_VERIFY=1 under `--listen=-`, as a
+# `zig build test-compile`: BS_CACHE_VERIFY=1 under `--listen=-`, as a
 # build step runs it. The verifying child must not read the build runner's
 # messages or write into the answers to them.
-#   $1 bs2  $2 scratch directory
+#   $1 bs  $2 scratch directory
 set -eu
 trap '' PIPE
 unset ZIG_LOCAL_CACHE_DIR ZIG_GLOBAL_CACHE_DIR BS_CACHE BS_CACHE_VERIFY BS_CACHE_CHECK
@@ -12,7 +12,7 @@ mkdir -p "$2"
 cd "$2"
 
 fail() {
-    echo "bs2 --listen verify check failed: $1" >&2
+    echo "bs --listen verify check failed: $1" >&2
     cat log >&2
     exit 1
 }

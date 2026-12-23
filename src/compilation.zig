@@ -1,8 +1,10 @@
 //! One compilation as its command line asks for it (`Job`), from the
-//! cache's answer to the linked output (`compile`). `bs` and `bs2` both
-//! compile through it.
+//! cache's answer to the linked output (`compile`).
 
 const std = @import("std");
+
+const build_options = @import("build_options");
+
 const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -139,8 +141,6 @@ fn inlining(env: *const std.process.Environ.Map) struct { budget: u32, safe: boo
 pub const Job = struct {
     opts: options.Options,
     zig_lib_dir: []const u8,
-    /// Whether `zig_lib_dir` is the default one (`toolchain.LibDir`).
-    trusted_lib: bool,
     cache_dirs: Frontend.CacheDirs,
     builtin_dir: []const u8,
     /// The fuzzer's `builtin` (`-ffuzz` on an executable), else null.
@@ -172,8 +172,7 @@ pub const Job = struct {
             .global = opts.global_cache_dir,
             .local_is_global = command == .run,
         });
-        const lib = try toolchain.libDir(arena, init_.io, init_.environ_map, cache_dirs.global, opts.zig_lib_dir);
-        const zig_lib_dir = lib.path;
+        const zig_lib_dir = try toolchain.libDir(arena, init_.io, init_.environ_map, cache_dirs.global, opts.zig_lib_dir);
         const is_test = command.isTest();
         const builtin_opts: Builtin.Options = .{
             .output_mode = switch (command) {
@@ -277,7 +276,6 @@ pub const Job = struct {
         return .{
             .opts = job_opts,
             .zig_lib_dir = zig_lib_dir,
-            .trusted_lib = lib.trusted and opts.front.trust_lib,
             .cache_dirs = cache_dirs,
             .builtin_dir = builtin_dir,
             .fuzzer_builtin_dir = fuzzer_builtin_dir,
@@ -325,7 +323,7 @@ pub const Job = struct {
         const tests_std = job.opts.command.isTest() and
             (Frontend.testsStd(job.gpa, job.zig_lib_dir, job.opts.root_src_path) catch diag.fatal("out of memory", .{}));
         // A cache that cannot be opened (a full disk, say) costs reuse, not the build.
-        var i = Incremental.open(job.gpa, job.io, job.cache_dirs, job.compile_args, job.zig_lib_dir, job.trusted_lib, job.opts.root_name, tests_std, job.cache_target, env.get("BS_CACHE_TIMING") != null) catch |err| {
+        var i = Incremental.open(job.gpa, job.io, job.cache_dirs, job.compile_args, job.zig_lib_dir, job.opts.root_name, tests_std, job.cache_target, env.get("BS_CACHE_TIMING") != null) catch |err| {
             std.log.warn("unable to use the cache: {t}", .{err});
             return null;
         };
@@ -819,7 +817,7 @@ fn isProgram(opts: *const options.Options) bool {
 /// archive, for a program.
 fn releaseLink(arena: Allocator, opts: *const options.Options, stem: []const u8, object: []const u8, runtime: ?[]const u8) !options.Options {
     var link = opts.*;
-    link.front = opts.front.forTools();
+    link.codegen = .own;
     link.command = if (opts.command.isObj()) .build_obj else if (opts.command == .build_lib) .build_lib else .build_exe;
     link.name = stem;
     link.root_src_path = "";
@@ -842,7 +840,7 @@ test "a release build links its object first and compiler_rt last, and only into
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const base: options.Options = .{ .front = .bs2, .command = .build_exe, .root_src_path = "a.zig", .optimize = .fast, .link_inputs = &.{ "b.o", "c.a" }, .run_args = &.{"x"} };
+    const base: options.Options = .{ .command = .build_exe, .root_src_path = "a.zig", .optimize = .fast, .link_inputs = &.{ "b.o", "c.a" }, .run_args = &.{"x"} };
     for ([_]struct { options.Command, bool, []const []const u8 }{
         .{ .build_exe, false, &.{ "zig.o", "b.o", "c.a", "rt.a" } },
         .{ .@"test", false, &.{ "zig.o", "b.o", "c.a", "rt.a" } },
@@ -1510,7 +1508,7 @@ fn findLintConfig(init: std.process.Init, job: *const Job) !union(enum) { none, 
     const arena = init.arena.allocator();
     const io = init.io;
     const opts = &job.opts;
-    if (!opts.front.lint or opts.c_root or opts.c_only) return .none;
+    if (!build_options.lint or opts.c_root or opts.c_only) return .none;
     const cwd = Io.Dir.cwd();
     const lib = cwd.realPathFileAlloc(io, job.zig_lib_dir, arena) catch try Io.Dir.path.resolveAlloc(arena, &.{job.zig_lib_dir});
     const global = cwd.realPathFileAlloc(io, job.cache_dirs.global, arena) catch try Io.Dir.path.resolveAlloc(arena, &.{job.cache_dirs.global});

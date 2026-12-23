@@ -1,5 +1,5 @@
 // C arguments that need more than 8-byte alignment or two registers, passed
-// both ways between C and c_args.zig. bs2's callers and callees could agree on
+// both ways between C and c_args.zig. bs's callers and callees could agree on
 // a wrong place, so one side of each call is Clang's.
 #include <stdarg.h>
 

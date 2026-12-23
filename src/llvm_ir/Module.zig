@@ -1,4 +1,4 @@
-//! LLVM IR text for one compilation, from bs's typed IR: what bs2's release
+//! LLVM IR text for one compilation, from bs's typed IR: what bs's release
 //! modes hand to LLVM's `opt` and `llc`. An `analyzeAll` sink, like Emit:
 //! each function's body is written as it is analyzed (`FuncGen`); `finish`
 //! writes the data, aliases and metadata the bodies refer to.

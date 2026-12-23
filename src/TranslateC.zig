@@ -27,7 +27,6 @@ const BuildRunner = @import("BuildRunner.zig");
 const cache = @import("cache.zig");
 const CSource = @import("CSource.zig");
 const diag = @import("diag.zig");
-const Front = @import("Front.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
@@ -37,7 +36,6 @@ const toolchain = @import("toolchain.zig");
 const ToolRecord = @import("ToolRecord.zig");
 
 const Request = struct {
-    front: Front,
     source: []const u8,
     target: InternPool.Target,
     link_libc: bool,
@@ -65,7 +63,7 @@ const Request = struct {
     /// (`CSource.libcIncludeDirs`), as upstream's.
     native_abi: bool = false,
     listen: bool,
-    zig_lib: toolchain.LibDir,
+    zig_lib: []const u8,
     cache_dirs: Frontend.CacheDirs,
     build_root: ?[]const u8,
     unsupported: ?[]const u8,
@@ -85,7 +83,7 @@ const ignored_flags_with_arg: std.StaticStringMap(void) = .initComptime(.{
     .{"--name"}, .{"--color"}, .{"--error-limit"}, .{"--debug-log"},
 });
 
-fn parse(init: std.process.Init, front: Front, args: []const []const u8) !Request {
+fn parse(init: std.process.Init, args: []const []const u8) !Request {
     const arena = init.arena.allocator();
     const io = init.io;
     var source: ?[]const u8 = null;
@@ -165,10 +163,8 @@ fn parse(init: std.process.Init, front: Front, args: []const []const u8) !Reques
     // `requiresLibC`, so its headers are always on the include path.
     if (opts.bs_target == .aarch64_macos) opts.link_libc = true;
     const cache_dirs = Frontend.resolveCacheDirs(arena, io, init.environ_map, .{ .local = opts.cache_dir, .global = opts.global_cache_dir });
-    var zig_lib = try toolchain.libDir(arena, io, init.environ_map, cache_dirs.global, opts.zig_lib_dir);
-    if (!front.trust_lib) zig_lib.trusted = false;
+    const zig_lib = try toolchain.libDir(arena, io, init.environ_map, cache_dirs.global, opts.zig_lib_dir);
     return .{
-        .front = front,
         .source = source orelse if (opts.unsupported != null) "" else diag.fatal("expected a C source file to translate", .{}),
         .target = opts.bs_target,
         .link_libc = opts.link_libc,
@@ -193,8 +189,8 @@ fn next(args: []const []const u8, i: *usize) []const u8 {
     return args[i.*];
 }
 
-pub fn run(init: std.process.Init, front: Front, args: []const []const u8) !void {
-    const req = try parse(init, front, args);
+pub fn run(init: std.process.Init, args: []const []const u8) !void {
+    const req = try parse(init, args);
     if (req.listen) return serve(init, &req);
     if (req.unsupported) |msg| diag.fatal("{s}", .{msg});
     const r = try translate(init, &req);
@@ -233,8 +229,7 @@ fn serve(init: std.process.Init, req: *const Request) !void {
         }
         const r = try translate(init, req);
         const prefixed = try protocol.prefixInputs(arena, io, r.inputs, .{
-            .zig_lib_dir = req.zig_lib.path,
-            .trusted_lib = req.zig_lib.trusted,
+            .zig_lib_dir = req.zig_lib,
             .cache_dirs = req.cache_dirs,
             .build_root = req.build_root,
         });
@@ -264,13 +259,11 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
     const cwd_path = try std.process.currentPathAlloc(io, arena);
     const cwd = Io.Dir.cwd();
     const start_ns = Io.Clock.real.now(io).toNanoseconds();
-    const lib = try Io.Dir.path.resolveAlloc(arena, &.{ cwd_path, req.zig_lib.path });
+    const lib = try Io.Dir.path.resolveAlloc(arena, &.{ cwd_path, req.zig_lib });
     const global = try Io.Dir.path.resolveAlloc(arena, &.{ cwd_path, req.cache_dirs.global });
     const local = req.cache_dirs.local;
 
-    // As the build runner, translate-c from the default lib directory is
-    // trusted not to change.
-    const exe, const exe_hash, const use = try ensureBinary(init, req.front, lib, global, req.zig_lib.trusted);
+    const exe, const exe_hash, const use = try ensureBinary(init, lib, global);
     defer if (use) |f| f.close(io);
 
     // Upstream's arguments, with the depfile and output paths left for
@@ -387,7 +380,7 @@ fn mcpuArg(arena: Allocator, target: *const std.Target) ![]const u8 {
 /// `translate-c.hash` while the binary stats as the stamp says. Also
 /// returns the directory's use (`cache.useTool`), held while the binary
 /// runs.
-fn ensureBinary(init: std.process.Init, front: Front, lib: []const u8, global: []const u8, trusted: bool) !struct { []const u8, cache.Hash, ?Io.File } {
+fn ensureBinary(init: std.process.Init, lib: []const u8, global: []const u8) !struct { []const u8, cache.Hash, ?Io.File } {
     const arena = init.arena.allocator();
     const io = init.io;
     const seed, _ = try Incremental.compilationKey(arena, io, &.{}, lib, "x86_64-linux");
@@ -399,7 +392,6 @@ fn ensureBinary(init: std.process.Init, front: Front, lib: []const u8, global: [
     try Io.Dir.cwd().createDirPath(io, dir);
     const use = cache.useTool(io, dir) catch null;
     errdefer if (use) |f| f.close(io);
-    if (trusted and BuildRunner.toolUnchanged(io, exe, stamp)) if (readHash(io, hash_path)) |h| return .{ exe, h, use };
     // Use the build runner's mode for both modules. `-O` applies to the
     // module that follows it.
     const compile_args: []const []const u8 = &.{
@@ -423,7 +415,7 @@ fn ensureBinary(init: std.process.Init, front: Front, lib: []const u8, global: [
     const root = try arena.print("{s}/compiler/translate-c/main.zig", .{lib});
     const prog = std.Progress.start(io, .{ .root_name = "Compiling translate-c (first time setup)" });
     defer prog.end();
-    try BuildRunner.compileTool(init, front, dir, compile_args, prog, "translate-c", root, try arena.print("{s}/compiler", .{lib}));
+    try BuildRunner.compileTool(init, dir, compile_args, prog, "translate-c", root, try arena.print("{s}/compiler", .{lib}));
     // The binary's contents, hashed again only when it changed.
     if (BuildRunner.toolUnchanged(io, exe, stamp)) if (readHash(io, hash_path)) |h| return .{ exe, h, use };
     const content = cache.hash(0, try Io.Dir.cwd().readFileAlloc(io, exe, arena, .unlimited));

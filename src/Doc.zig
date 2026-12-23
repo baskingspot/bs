@@ -136,7 +136,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const cwd = try std.process.currentPathAlloc(io, arena);
     const dirs = Frontend.resolveCacheDirs(arena, io, env, .{ .local_is_global = true });
     const global = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, dirs.global });
-    const lib = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, (try toolchain.libDir(arena, io, env, global, lib_flag)).path });
+    const lib = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, try toolchain.libDir(arena, io, env, global, lib_flag) });
 
     var d: Doc = .{ .arena = arena, .io = io, .files = .empty, .modules = .empty, .generated = .empty, .depth = 0 };
     try d.modules.put(arena, "std", try Io.Dir.path.join(arena, &.{ lib, "std", "std.zig" }));

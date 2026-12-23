@@ -1,7 +1,7 @@
 //! Compiles a program from memory with bs's compiler (src/Core.zig), for
 //! tests. The session touches no disk: the compiler runs on its own thread
 //! with an `Io` whose file reads wait until the caller supplies the file,
-//! and the image stays in memory. `bs2`'s commands compile through
+//! and the image stays in memory. `bs`'s commands compile through
 //! `compilation.zig` instead, which has the cache.
 
 const std = @import("std");
@@ -35,7 +35,7 @@ inputs: std.array_hash_map.String(void) = .empty,
 
 /// Where the generated `builtin` module is. Not a path the caller is asked
 /// for.
-const builtin_dir = "/bs2-builtin/";
+const builtin_dir = "/bs-builtin/";
 /// Handles from here on are indexes into `Run.files`.
 const first_handle = 1 << 30;
 /// As bs's own threads (src/main.zig).

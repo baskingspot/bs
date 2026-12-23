@@ -5,19 +5,9 @@
   </picture>
 </h1>
 
-## bs2: Design for Verification
+bs compiles Zig 0.17.1, with the std library that ships with it, for x86_64 and aarch64 Linux and Apple Silicon macOS. It takes the same commands and flags as `zig build-exe`, `zig build-obj`, `zig run`, `zig test`, and `zig build`, so a project's own `build.zig` builds with it unchanged. Debug builds keep safety checks, line tables and frame pointers. On x86_64 Linux, ReleaseSafe, ReleaseFast and ReleaseSmall go through bs's own LLVM step, which needs LLVM 23.1.8's `opt` and `llc`; without them, and on the other targets, bs hands a release build to upstream `zig` and says so.
 
-We're rebuilding bs so we can verify compiler decisions independently, deterministically and cheaply while preserving compilation speed. **Correctness, simplicity, verifiability and performance, in that order.**
-
-The compiler core makes decisions in memory. The driver handles I/O. Our first milestone is to compile a small Zig 0.17.1 program for x86_64 Linux, edit one declaration and check that incremental and clean builds agree, even when work finishes in a different order. See the [design principles](AGENTS.md#bs2-design-for-verification).
-
-## Existing compiler
-
-The instructions below describe the working compiler we use as a reference during the rewrite.
-
-bs compiles Zig 0.17.1, with the std library that ships with it, for x86_64 and aarch64 Linux and Apple Silicon macOS. It takes the same commands and flags as `zig build-exe`, `zig build-obj`, `zig run`, `zig test`, and `zig build`, so a project's own `build.zig` builds with it unchanged. Every build has debug semantics: safety checks stay on, and the output keeps line tables and frame pointers. For fast mode, use upstream `zig`.
-
-Its compile errors are written for coding agents: an exact location, the facts needed to fix the error, and the fix when bs knows it, in a form a program can parse. A project that asks for it, with a `lint` section in `.bs.zon`, also gets [ziglint](https://github.com/rockorager/ziglint)'s rules as compile errors in its own files.
+Its compile errors are written for coding agents: an exact location, the facts needed to fix the error, and the fix when bs knows it, in a form a program can parse.
 
 bs is incubating.
 
@@ -68,7 +58,9 @@ bs test lib.zig
 bs build            # in a project with a build.zig
 ```
 
-`bs help` lists every command. `bs --version` prints bs's own version; `bs version` prints the Zig version it compiles, as `zig version` does. A flag that upstream accepts and bs cannot honor yet, such as a release mode or the LLVM backend, fails with a message that says so.
+`bs help` lists every command. `bs --version` prints bs's own version; `bs version` prints the Zig version it compiles, as `zig version` does. A Debug build with `-fllvm` goes to upstream `zig`, as in a `build.zig` with `.use_llvm = true`. A flag that upstream accepts and bs cannot honor yet fails with a message that says so.
+
+`BS_LLVM` names the directory with LLVM 23.1.8's `opt` and `llc`. By default bs looks in `~/.cache/bs/llvm-23.1.8/bin`.
 
 ## Work on it
 

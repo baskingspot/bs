@@ -1,4 +1,4 @@
-//! A std for the programs of bs2's tests: `std.lang` is the real one, and
+//! A std for the programs of bs's tests: `std.lang` is the real one, and
 //! the start code and panic handlers are as small as they can be. The start
 //! code has std's call chain, so that errors keep their reference traces.
 const root = @import("root");

@@ -176,8 +176,8 @@ if "$bs" build >"$work/log" 2>&1; then fail "bs build succeeded with a broken bu
 expect "build.zig:$line:26: error: unused local constant"
 ;;
 fallback)
-# bs, not bs2: with fallback enabled, only the executable requests LLVM. The
-# Debug library stays with bs.
+# With fallback enabled, only the executable, which asks for LLVM, goes to
+# upstream zig. The Debug library stays with bs.
 BS_FALLBACK='' "$bs" build install run -Doptimize=debug >"$work/log" 2>&1 || fail "bs build handing -fllvm to zig"
 expect "hello 2"
 expect "compiled"

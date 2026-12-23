@@ -6,9 +6,9 @@ checks. A cached Zig test step runs no assertions. To time execution, take the
 test executable from `zig build test-unit --verbose` after an edit and run it
 directly with `--seed=1`.
 
-`test-unit` includes bs2's default suite, `zig build test-bs2`, which compiles
-`test/run`, `test/diag` and `test/bs2/corpus` in a few compilations.
-[bs2.md](bs2.md) says where a new test goes.
+`test-unit` includes bs's default suite, `zig build test-fast`, which compiles
+`test/run`, `test/diag` and `test/programs/corpus` in a few compilations.
+[driver.md](driver.md) says where a new test goes.
 
 ## Model decisions where the compiler makes them
 

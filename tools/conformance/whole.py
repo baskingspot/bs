@@ -1,14 +1,14 @@
-"""Gate bs2 execution against the live Zig 0.17.1 Linux Debug runner.
+"""Gate bs execution against the live Zig 0.17.1 Linux Debug runner.
 
-    zig build bs2
-    python3 tools/conformance/bs2.py zig-out/bin/bs2 > comparison.jsonl
-    python3 tools/conformance/bs2.py --std zig-out/bin/bs2 > std.jsonl
-    python3 tools/conformance/bs2.py -O ReleaseSafe zig-out/bin/bs2 > safe.jsonl
-    python3 tools/conformance/bs2.py --target aarch64-linux zig-out/bin/bs2 > aarch64.jsonl
+    zig build
+    python3 tools/conformance/whole.py zig-out/bin/bs > comparison.jsonl
+    python3 tools/conformance/whole.py --std zig-out/bin/bs > std.jsonl
+    python3 tools/conformance/whole.py -O ReleaseSafe zig-out/bin/bs > safe.jsonl
+    python3 tools/conformance/whole.py --target aarch64-linux zig-out/bin/bs > aarch64.jsonl
 
 aarch64-linux runs on an x86_64-linux host under qemu, as in run.py.
 
-bs2 compiles the same behavior.zig or std.zig once and runs its tests by
+bs compiles the same behavior.zig or std.zig once and runs its tests by
 protocol index. Compare by full name, never by discovery order. Any extra
 test fails the gate, even in a file Zig did not select.
 """
@@ -88,16 +88,16 @@ def inventory(tests, files, std):
     return result
 
 
-def run_bs2(args, files, test):
+def run_bs(args, files, test):
     with tempfile.TemporaryDirectory() as workdir:
         binary = Path(workdir).resolve() / "suite"
-        subprocess.run([args.bs2, *test, "--test-no-exec", f"-femit-bin={binary}"], check=True)
+        subprocess.run([args.bs, *test, "--test-no-exec", f"-femit-bin={binary}"], check=True)
         names, err = query_test_names(binary, args, workdir)
         if names is None:
-            raise ValueError(f"bs2 test metadata unavailable: {err}")
+            raise ValueError(f"bs test metadata unavailable: {err}")
         indices = {name: i for i, name in enumerate(names)}
         if len(indices) != len(names):
-            raise ValueError("duplicate bs2 test identity")
+            raise ValueError("duplicate bs test identity")
         tests = inventory(indices, files, args.std)
         results = {}
         status, log = run_server(binary, names, 0, set(), results, args, workdir)
@@ -132,7 +132,7 @@ def compare(expected, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("bs2", type=Path)
+    parser.add_argument("bs", type=Path)
     parser.add_argument("--std", action="store_true", help="compare std.zig instead of behavior.zig")
     parser.add_argument(
         "-O",
@@ -165,14 +165,14 @@ def main():
     if run.returncode:
         sys.exit(run.stderr)
     expected = inventory(runner(run.stderr), files, args.std)
-    rows = run_bs2(args, files, test)
+    rows = run_bs(args, files, test)
     counts = Counter()
     for row in compare(expected, rows):
         print(json.dumps(row, ensure_ascii=False))
         counts[row["status"]] += 1
     wanted = Counter(outcome for _, outcome in expected.values())
     print(f"Zig selected {len(expected)}: {wanted['pass']} pass, {wanted['skip']} skip", file=sys.stderr)
-    print("bs2: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())), file=sys.stderr)
+    print("bs: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())), file=sys.stderr)
     return int(bool(counts.keys() - {"pass", "skip"}))
 
 

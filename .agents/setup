@@ -74,7 +74,7 @@ if [ "$ZIG_HOST" = x86_64-linux ]; then
 fi
 ln -sfn "$cache/zig-$ZIG_VERSION-src" "$repo_root/upstream"
 
-# The LLVM tools that bs2's release modes run (src/llvm_ir/). The release
+# The LLVM tools that bs's release modes run (src/llvm_ir/). The release
 # tarball holds all of LLVM, so it is streamed: only the two tools reach
 # the disk, and they are kept only if the whole stream's sha256 matches.
 LLVM_VERSION=23.1.8

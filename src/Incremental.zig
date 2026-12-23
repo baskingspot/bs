@@ -87,10 +87,6 @@ build_start: Io.Timestamp,
 /// The last successful build's manifest, if any; for a first build, the
 /// donor's (`useDonor`).
 prev: ?Manifest = null,
-/// The compilation's zig lib directory, resolved as the inputs' paths are,
-/// if it is bs's own (`trustedLib`): the check for changed inputs does not
-/// stat its files.
-trusted_lib: ?[:0]const u8 = null,
 /// What a donor's compilation must share with this one besides inputs
 /// (`donorKey`).
 donor_key: Hash,
@@ -224,11 +220,10 @@ replay: ?*Replay = null,
 
 /// Opens and locks the directory of the compilation that `args` (the
 /// command line after `bs`) describes, run from the current directory.
-/// `zig_lib_dir` is the std that compilation uses, and `trusted_lib`
-/// whether it is the default one (`trustedLib`); `root_name` is
+/// `zig_lib_dir` is the std that compilation uses; `root_name` is
 /// `Frontend.Options.root_name`; `tests_std` is whether it tests the std
 /// module itself (`Frontend.testsStd`).
-pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []const u8, zig_lib_dir: []const u8, trusted_lib: bool, root_name: []const u8, tests_std: bool, target: []const u8, timing: bool) !Incremental {
+pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []const u8, zig_lib_dir: []const u8, root_name: []const u8, tests_std: bool, target: []const u8, timing: bool) !Incremental {
     const build_start = Io.Clock.real.now(io);
     const store_seed, const key = try compilationKey(gpa, io, args, zig_lib_dir, target);
 
@@ -256,7 +251,6 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .build_start = build_start,
         .timing = timing,
         .local_is_global = local_is_global,
-        .trusted_lib = try trustedLib(gpa, io, zig_lib_dir, trusted_lib),
         .max_bytes = cache.default_max_bytes,
         .own_mem = .{},
         .donors = true,
@@ -319,22 +313,6 @@ pub fn setOwnMem(inc: *Incremental, m: Emit.OwnMem) void {
     inc.donor_key = cache.hash(bits, std.mem.asBytes(&inc.base_donor_key));
 }
 
-/// `zig_lib_dir` resolved, if it is `trusted`: the default one
-/// (`toolchain.LibDir`), upstream zig 0.17.1's, which its users do not
-/// edit, so that a no-change build does not stat the hundreds of std and
-/// compiler_rt files it reads (the build runner's stamp trusts it the same
-/// way, BuildRunner.zig). Edit builds still notice a changed file there:
-/// the frontend hashes what it loads. Any other lib directory
-/// (`--zig-lib-dir`, ZIG_LIB_DIR) may be a source tree under edit and is
-/// checked in full.
-fn trustedLib(gpa: Allocator, io: Io, zig_lib_dir: []const u8, trusted: bool) !?[:0]const u8 {
-    if (!trusted) return null;
-    return Io.Dir.cwd().realPathFileAlloc(io, zig_lib_dir, gpa) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
-        else => return null,
-    };
-}
-
 /// The store seed (the compiler's identity and the target) and the key of
 /// the compilation that `args` describes from the current directory (see
 /// `open`).
@@ -383,7 +361,6 @@ pub fn close(inc: *Incremental) void {
     inc.maintainGlobal();
     if (inc.replay) |r| r.destroy();
     if (inc.prev) |*m| m.close(inc.gpa, inc.io);
-    if (inc.trusted_lib) |p| inc.gpa.free(p);
     inc.global.close(inc.io);
     inc.local.close(inc.io);
     inc.lock.close(inc.io);
@@ -434,7 +411,7 @@ pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u
     }
     var changed: std.ArrayList(u32) = .empty;
     defer changed.deinit(gpa);
-    try m.changedInputs(gpa, io, inc.trusted_lib, &changed);
+    try m.changedInputs(gpa, io, &changed);
     // Inputs whose stats changed but whose contents did not (touched,
     // checked out again, or too new to trust when recorded) get their new
     // stats in the manifest's log after the relink.
@@ -544,7 +521,7 @@ pub fn onlyLinkInputsMayChange(inc: *const Incremental) !bool {
     if (inc.donor != null or inc.verify == .full or m.output != inc.output or inc.output != .exe) return false;
     var changed: std.ArrayList(u32) = .empty;
     defer changed.deinit(inc.gpa);
-    try m.changedInputs(inc.gpa, inc.io, inc.trusted_lib, &changed);
+    try m.changedInputs(inc.gpa, inc.io, &changed);
     for (changed.items) |i| if (!inc.isLinkObject(m.inputKey(i)) and !try inc.sameContents(m, i)) return false;
     return true;
 }
@@ -585,7 +562,7 @@ fn sameContents(inc: *const Incremental, m: *const Manifest, i: u32) !bool {
 fn linkInputsChanged(inc: *const Incremental, m: *const Manifest) !bool {
     var changed: std.ArrayList(u32) = .empty;
     defer changed.deinit(inc.gpa);
-    try m.changedInputs(inc.gpa, inc.io, inc.trusted_lib, &changed);
+    try m.changedInputs(inc.gpa, inc.io, &changed);
     for (changed.items) |i| if (isLinkInput(m.inputKey(i)) and !try inc.sameContents(m, i)) return true;
     return false;
 }
@@ -5581,7 +5558,7 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
     {
         var changed: std.ArrayList(u32) = .empty;
         defer changed.deinit(gpa);
-        try m.changedInputs(gpa, inc.io, null, &changed);
+        try m.changedInputs(gpa, inc.io, &changed);
         // Only the inputs this build reads: the edit build may have left
         // one it no longer reads as it was (an `@embedFile` whose
         // reference went, then the file), which says nothing about

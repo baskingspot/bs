@@ -3,7 +3,7 @@
 # one it included, beside the source for a quoted include, or where
 # `__has_include` found none.
 set -eu
-bs2=$(realpath "$1")
+bs=$(realpath "$1")
 cd "$2"
 rm -rf ./*
 mkdir first second
@@ -23,7 +23,7 @@ echo '#define QUOTED 10' >second/quoted.h
 expect() {
     # The second translation comes from the cache.
     for _ in 1 2; do
-        "$bs2" translate-c -Ifirst -Isecond api.h --cache-dir cache >out.zig
+        "$bs" translate-c -Ifirst -Isecond api.h --cache-dir cache >out.zig
         grep -q "TOTAL: c_int = $1;" out.zig || {
             echo "expected TOTAL to be $1:" >&2
             grep TOTAL out.zig >&2

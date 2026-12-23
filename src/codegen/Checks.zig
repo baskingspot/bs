@@ -1,4 +1,4 @@
-//! `bs2 --unproven`: the safety checks each function keeps after
+//! `bs --unproven`: the safety checks each function keeps after
 //! `prove.run`, by where the source makes them. A check is counted at the
 //! function that contains it, so one in an inlined callee counts there,
 //! once per copy, as do a generic function's instances. Shared by the

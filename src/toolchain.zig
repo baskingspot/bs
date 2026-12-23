@@ -100,29 +100,15 @@ fn check(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, glob
     return .{ .lib_dir = parsed.lib_dir };
 }
 
-/// The zig lib directory a compilation uses, and whether it is trusted:
-/// the default one (`defaultLibDir`), which nobody edits, so that cached
-/// builds need not stat its files (`Incremental.trusted_lib`, the build
-/// runner's stamp, `protocol.prefixInputs`).
-pub const LibDir = struct { path: []const u8, trusted: bool };
-
-/// `override` (`--zig-lib-dir`, `--zig-lib=`), else ZIG_LIB_DIR, else the
-/// default. One given explicitly is trusted if it is the default too, as
-/// under `bs build`, which passes the default to every step. Exits with an
-/// error when the default is needed and there is none.
-pub fn libDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, override: ?[]const u8) !LibDir {
-    const explicit = override orelse environ.get("ZIG_LIB_DIR") orelse return switch (try defaultLibDir(arena, io, environ, global_cache)) {
-        .path => |p| .{ .path = p, .trusted = true },
+/// The zig lib directory a compilation uses: `override` (`--zig-lib-dir`,
+/// `--zig-lib=`), else ZIG_LIB_DIR, else the default. Exits with an error
+/// when the default is needed and there is none. Its files are checked for
+/// edits like the program's: people edit std too (owner, 2026-12-23).
+pub fn libDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, override: ?[]const u8) ![]const u8 {
+    return override orelse environ.get("ZIG_LIB_DIR") orelse switch (try defaultLibDir(arena, io, environ, global_cache)) {
+        .path => |p| p,
         .missing => |msg| diag.fatal("{s}", .{msg}),
     };
-    const default = switch (try defaultLibDir(arena, io, environ, global_cache)) {
-        .path => |p| p,
-        .missing => return .{ .path = explicit, .trusted = false },
-    };
-    const cwd = Io.Dir.cwd();
-    const a = cwd.realPathFileAlloc(io, explicit, arena) catch return .{ .path = explicit, .trusted = false };
-    const b = cwd.realPathFileAlloc(io, default, arena) catch return .{ .path = explicit, .trusted = false };
-    return .{ .path = explicit, .trusted = std.mem.eql(u8, a, b) };
 }
 
 /// The lib directory of upstream zig (`findZig`), else the one bs was

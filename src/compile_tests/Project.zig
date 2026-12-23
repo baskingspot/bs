@@ -1,5 +1,5 @@
-//! A temporary directory with a stub lib (src/bs2/stub_lib), whose programs
-//! bs2's driver builds in this process, through the cache, again and again.
+//! A temporary directory with a stub lib (src/compile_tests/stub_lib), whose programs
+//! bs's driver builds in this process, through the cache, again and again.
 //! Every build checks its dependencies (`BS_CACHE_CHECK`), and one that
 //! replayed the last is compared with a full build (`BS_CACHE_VERIFY`).
 
@@ -86,11 +86,11 @@ pub fn commandLine(p: *Project, command: core.options.Command, local: []const u8
         .@"test" => "test",
         else => unreachable,
     };
-    return std.mem.concat(p.arena, []const u8, &.{ &.{ "bs2", name, "--zig-lib-dir", try p.at("lib"), "--cache-dir", try p.at(local), "--global-cache-dir", try p.at("global") }, args });
+    return std.mem.concat(p.arena, []const u8, &.{ &.{ "bs", name, "--zig-lib-dir", try p.at("lib"), "--cache-dir", try p.at(local), "--global-cache-dir", try p.at("global") }, args });
 }
 
 pub fn parse(start: *const std.process.Init, command: core.options.Command, args: []const []const u8) !core.options.Options {
-    const opts = try core.options.parseOptions(start.arena.allocator(), start.io, start.environ_map, .bs2, command, args[2..]);
+    const opts = try core.options.parseOptions(start.arena.allocator(), start.io, start.environ_map, .modes, command, args[2..]);
     try testing.expectEqual(null, opts.unsupported);
     try testing.expectEqual(null, opts.link_error);
     return opts;

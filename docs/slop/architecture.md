@@ -135,7 +135,7 @@ Atoms ──Linker──▶ ELF / Mach-O, written once
   exist even if no import is analyzed: the frontend checks each
   (`Frontend.zon_imports`), and the cache records those Sema did not
   read as inputs with no nodes, keyed as embedded files, so that the
-  up-to-date check sees one deleted (src/bs2/compile_tests/edits.zig).
+  up-to-date check sees one deleted (src/compile_tests/edits.zig).
 
 ### Analysis units
 
@@ -2463,7 +2463,7 @@ build, the passes, and the debug info treat them as Sema's inline calls
   (std's handlers take theirs in registers), and the stubs stop growing
   near `epilogue`'s 16 bits. A stub of a call inlined from another module
   is in that module's compile unit, as all of the call's code is (see
-  "Debug info"), so its frame names that module. `zig build test-bs2-run`
+  "Debug info"), so its frame names that module. `zig build test-programs`
   checks the traces of `test/run/panic_inlined.zig`,
   `panic_module_inlined.zig`, `panic_module_nested.zig` and
   `panic_trace.zig` against their `//! frames:` headers, which a build
@@ -3075,7 +3075,7 @@ user branches are coverage points and are only learned from.
   values and the compares only it read are dropped, and `dbg_stmt`s go
   only with that code. sort −3.2% Ir; with the `not` rule in "Rewrite
   rules", −5.4%.
-- **What remains.** `bs2 build-exe --unproven` lists the checks left in
+- **What remains.** `bs build-exe --unproven` lists the checks left in
   the program's own files after the pass (`src/codegen/Checks.zig`), each
   where the source makes it, with how many of its inlined and generic
   copies keep it. It changes no code. The build uses no cache, since only
@@ -6101,14 +6101,9 @@ it and can flush every CPU's TLB.
   numbered symbols, entry, and error codes. Frontend, Sema, and CodeGen do not run. A
   conformance unit loading 562 files (std in test mode): 0.64–0.9 ms in
   bs (0.4–0.6 of it the stats), 2 ms wall, against 14–19 ms for a full build.
-  Inputs in the default lib directory (`Incremental.trusted_lib`: the
-  compilation's `zig_lib_dir` is upstream zig 0.17.1's, see "Finding the
-  zig lib directory at run time") are not statted: that is the trust the build
-  runner's stamp and `protocol.prefixInputs` place in it, and it saves a
-  cached compile step of libvaxis's example 700 of its 860 stats. Edit builds
-  still see a changed file there (Replay compares the frontend's content
-  hashes, and its check of unloaded inputs stats every one); any other
-  lib directory is checked in full.
+  Every input is statted, the zig lib directory's too, since 2026-12-23
+  (owner: people edit std). Skipping the default one saved a cached compile
+  step of libvaxis's example 700 of its 860 stats.
   The generated 24.5k-atom program below relinks in 5.2–7.6 ms (5.3 ms
   steady), against 7.4–9.5 (7.9 steady) when it decoded first.
   If the output still has the inode, size, and ctime the last link left
@@ -6782,7 +6777,7 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
   each old test's container (`Resolver.container`, `fileRootType`),
   whose scan queued the tests again: after an edit that stopped a file
   from being imported, that file's tests still ran
-  (src/bs2/compile_tests/edits.zig; fastmem 0.2.0's
+  (src/compile_tests/edits.zig; fastmem 0.2.0's
   `-Dx86-dispatch=false` tests after a default build).
 - Known limits: a unit is red, not loaded, if a result or dependency
   cannot be made (`BS_CACHE_CHECK` prints each one; none in hello or
@@ -6801,13 +6796,13 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
   byte for byte (so `base_line`s too). Not the output's bytes: a lazy
   build links in manifest order with its new nodes last. A difference
   fails the build. Under `--listen=-` (a build step) the child listens too,
-  on a pipe with one update of its own. `zig build test-bs2-compile` runs it on test/run's edits
+  on a pipe with one update of its own. `zig build test-compile` runs it on test/run's edits
   (`rebuild-without`, `rebuild-replace` headers: each edit is built
   forward and back, verified, then relinked), such as
   test/run/edit.zig (a body, a signature, a field type, a defaulted and a
   comptime-only field, a new declaration, an `@embedFile` of itself) and
   test/run/panic_inline.zig (an inlined callee moves), and on edits of
-  std and compiler_rt (src/bs2/compile_tests/edits.zig).
+  std and compiler_rt (src/compile_tests/edits.zig).
   `tools/conformance/run.py --edit-verify` does it for every behavior
   unit: after the unit's build it prepends a line to its file, adds a
   statement to its first test, and appends a declaration, builds,
@@ -6839,7 +6834,7 @@ records only what changed, and links from the manifest.
   it nothing would list the namespace, and an edit that only adds or
   removes a public declaration in an imported file left the node
   undecided with its old names (`BS_CACHE_VERIFY` on zls's Server.zig;
-  "edits of std" in src/bs2/compile_tests/edits.zig).
+  "edits of std" in src/compile_tests/edits.zig).
   A function an edit reached that turns out green decides its inferred
   error set and inline result as recorded (`Replay.commitLazy`): a
   non-empty set has a node whether or not a unit reads it, so the walk
@@ -6985,7 +6980,7 @@ records only what changed, and links from the manifest.
   (no `func_inline` edge, so not outdated), whose referrer now fails
   before referring to it. Until 2026-11-06 such a unit's errors were
   printed though a full build never analyzes it (the edit hunter, seeds
-  5201 and 5202 on the zig compiler; src/bs2/compile_tests/edits.zig).
+  5201 and 5202 on the zig compiler; src/compile_tests/edits.zig).
   The check costs a walk of the graph, and only failing lazy builds pay
   it. Such a unit's records can name a function as it was: a thread's
   entry point under the old `std.Thread.spawn` instance names the old
@@ -7122,7 +7117,7 @@ analyzing everything.
   and named the donor's module by its name. Its embedded files' input
   keys carry the same tag (`Incremental.embedKey`); without it, every
   edit build took them for a donor's, changed, and a donor of the same
-  program replayed eagerly (src/bs2/compile_tests/edits.zig). In an eager replay, a function's atom is loaded only if its debug
+  program replayed eagerly (src/compile_tests/edits.zig). In an eager replay, a function's atom is loaded only if its debug
   info names paths this build's would (`Replay.debug_paths`): source paths
   are as the compiler opened them, so with relative paths a worktree's
   functions load, and with absolute ones only std's do.
@@ -8257,9 +8252,9 @@ state. Built for step 1:
   diagnostic naming the option and the way out; and unknown, also
   `[unsupported]`. Response files (`@file`, which the runner writes for
   long command lines) are expanded where an option is expected.
-- **ReleaseSafe.** Since 2026-11-14 a compilation in a release mode goes
-  to upstream zig (**Hand-off to upstream zig**); what follows is how bs
-  compiles one itself, under `BS_FALLBACK=off` and for its own build
+- **ReleaseSafe.** A root module in a release mode goes through LLVM
+  (driver.md, "Release modes"). What follows is how bs's own backend
+  compiles a release-mode module of a Debug program, and bs's own build
   runner. `-O` (`-ODebug`, `-OReleaseSafe`, `-Osafe`, `-O safe`,
   ...), `-ferror-tracing` and `-fvalgrind` with their `-fno-` forms are
   per module, as upstream's: each `-M` takes those given since the last
@@ -8279,10 +8274,8 @@ state. Built for step 1:
   (`-O2`, `-D_FORTIFY_SOURCE=2`, `-Werror=date-time`, UBSan in trap mode;
   `CSource.Flags.optimize`), taken like the other C module options from
   the module or else the root module.
-- **ReleaseFast and ReleaseSmall** go to upstream zig like ReleaseSafe,
-  on the command line (where they were `[unsupported]`) and in `bs
-  build`'s steps (where bs compiled them; supermd builds its translate-c
-  tool ReleaseFast). Under `BS_FALLBACK=off` they compile with the same code generation, with
+- **ReleaseFast and ReleaseSmall** modules of a Debug program compile with
+  the same code generation, with
   `builtin.mode` `.fast` or `.small`, error tracing and Valgrind off, and
   no safety checks in the module's functions (`Frontend.Module.safety`;
   `@setRuntimeSafety(true)` still adds them) and no hidden safety tag in
@@ -8291,9 +8284,9 @@ state. Built for step 1:
   salts the store seed with `=nosafety`. Their C sources get `-DNDEBUG`,
   `-O2` or `-Os`, and no UBSan, as upstream's.
 - **Backend flags.** A compilation with `-fllvm` (what `.use_llvm =
-  true` in a `build.zig` becomes) or a release mode is compiled by
+  true` in a `build.zig` becomes) in Debug is compiled by
   upstream zig of the same release (**Hand-off to upstream zig** below);
-  every other compilation is bs's, with bs's backend and linker. Until 2026-11-14 bs accepted
+  other Debug compilations are bs's, with bs's backend and linker. Until 2026-11-14 bs accepted
   `-fllvm` without a word and compiled it itself (uucode's table
   generator, which libvaxis builds with `.use_llvm = true` in Debug, then
   compiled with bs; it now goes to zig). `builtin.zig_backend` names the
@@ -8395,21 +8388,13 @@ state. Built for step 1:
   built yet; nothing scans `o/`, which upstream's outputs share).
   bs also creates `<local cache>/tmp`, which upstream's compiler creates
   and the runner writes into.
-- **Inputs under the default lib directory are not reported.** Of the
-  `file_system_inputs`, files of the default lib directory (upstream zig
-  0.17.1's) are left out (`protocol.prefixInputs`); they are
-  about 700 of a configure script's 720 (std and std.Build). The runner
-  records the configure script's inputs in its configuration cache
-  manifest: it stats them on every build, and when the build script
-  cannot be cached (it runs a process, such as ziggy's `git describe` or
-  monstar's pkg-config) it hashes every one of them again on every build.
-  It also records each compile step's inputs for `--watch`. Nobody edits
-  the default lib directory, so the runner gains nothing from them: with
-  them, the runner's own time in a no-change `bs build` of ziggy was
-  58 ms, without them 8 ms (bench/README.md). This is the
-  trust the runner's stamp already places in that directory (an edit
-  there needs `--zig-lib`, ZIG_LIB_DIR, or a cleared cache to be seen);
-  with another lib directory, every input is reported, as upstream does.
+- **Every input is reported,** the zig lib directory's files too, so that
+  `--watch` sees an edit there, since 2026-12-23. They are about 700 of a
+  configure script's 720. The runner records the configure script's inputs in
+  its configuration cache manifest, and when the build script cannot be cached
+  (it runs a process, such as ziggy's `git describe`) it hashes each of them
+  on every build. Leaving out the default lib directory's took the runner's own
+  time in a no-change `bs build` of ziggy from 58 to 8 ms (bench/README.md).
 - **Errors over the protocol** travel as std's `ErrorBundle`, built by
   `diag.toBundle` from bs's diagnostic records, and the runner renders
   them in upstream's format, with upstream's text: a compile error has no
@@ -8485,11 +8470,6 @@ libc's and libc++'s sources) is found when it runs (`src/toolchain.zig`):
 - Otherwise bs exits with one error that says it needs upstream zig
   0.17.1, what it found (no zig, and where it looked; or the version of
   the one it found), and the fix.
-- The default lib directory is the trusted one (`toolchain.LibDir`):
-  `Incremental.trusted_lib`, the build runner's stamp, translate-c's
-  binary, and `protocol.prefixInputs` skip its files. A lib directory given
-  explicitly is trusted when it resolves to the default, as under
-  `bs build`, which passes the default to the runner and every step.
 
 Nothing else in a bs binary depends on where it was built: C and C++
 compiles find upstream zig as above, and the docs viewer and build web
@@ -9722,36 +9702,30 @@ and `zig build -Dtarget=aarch64-macos`.
 
 ## Hand-off to upstream zig
 
-Owner, 2026-11-14: "if something requires llvm bs should fallback to zig
-because there is little benefit", then "The rule is simple: any step with
--fllvm or use_llvm goes to zig", and later the same day, seeing that
-fastmem's failing x86_64 steps are fixtures whose build.zig hard-codes a
-release mode: "if we see a hardcoded ReleaseSafe or ReleaseFast we
-should defer to zig", then "yeah we should basically only use bs when a
-debug build is used in zig": bs is the Debug compiler. A `build-exe`, `build-obj`, `build-lib`, `test`,
-`test-obj` or `run` whose command line ends up with `-fllvm`
-(`Options.handOff`, after the last of `-fllvm` and `-fno-llvm`), or
-with a release mode (ReleaseSafe, ReleaseFast or ReleaseSmall) on its
-root module or any other `-M` module (a C-only module's is its C
-sources' `-O`), is compiled by upstream zig of the
-compilation's release
-(`toolchain.findZig`, version-checked by `CSource.checkZig`, as for C).
-`main.handToZig` execs zig with the same arguments minus bs's own
-(`--zig-version`, `--error-format`), so zig serves `--listen=-` itself
-and its cache entries sit beside bs's in the same directories. A
-compilation reaches bs with its mode resolved, so a mode the build.zig
-hard-codes and one `-Doptimize` asks for look the same, and both go;
-ReleaseSmall goes with the other two; the command line is treated as
-`bs build`'s steps are; and every target goes, aarch64 included, though
-bs's aarch64 backend passed fastmem's aarch64 release steps itself. Debug
-stays bs's on every target, aarch64 included, where upstream's Debug is
-LLVM's too. What bs compiles itself in ReleaseSafe without a
-command line stays bs's: the build runner (`BuildRunner.compileTool`).
-One Debug case goes too (owner, 2026-11-15): `-ffuzz` on any module
-for a target other than x86_64-linux, where bs places no coverage
-points and upstream fuzzes with LLVM; the note names it `(-ffuzz)`.
-Nothing else goes: a Debug compilation on any target, SVE CPUs
-included, stays bs's.
+`Options.handOff` decides, and upstream zig compiles two kinds of build:
+
+- **A Debug build with `-fllvm`,** which `.use_llvm = true` becomes, after
+  the last of `-fllvm` and `-fno-llvm`. Owner, 2026-11-14: "The rule is
+  simple: any step with -fllvm or use_llvm goes to zig". In a release mode
+  bs uses LLVM itself.
+- **What bs cannot build yet.** A release mode (of the root module) for a
+  target other than x86_64-linux, or with an option bs has no code for
+  there (`-fsanitize-thread`, link-time optimization, `-ffuzz`), and
+  `-ffuzz` in Debug for a target other than x86_64-linux, where bs places
+  no coverage points. Without LLVM's `opt` and `llc` (`LlvmTools`), every
+  release mode goes.
+
+From 2026-11-14 to 2026-12-23 every release mode went to upstream. Since
+then bs has its own LLVM step (driver.md, "Release modes"), and a
+release-mode dependency of a Debug program stays with bs's backend.
+
+`cli.handToZig` execs zig of the release (`toolchain.findZig`,
+version-checked by `CSource.checkZig`, as for C) with the same arguments
+minus bs's own (`--error-format`), so zig serves `--listen=-` itself and its
+cache entries sit beside bs's in the same directories. What bs compiles for
+itself never goes: the build runner and translate-c
+(`BuildRunner.compileTool`, `Options.Codegen.own`), which bs's backend
+compiles in ReleaseSafe.
 
 A user sees it: on the command line zig's compilation follows `note:
 upstream zig compiles '<name>' (-fllvm): <zig>` (or `(-OReleaseSafe)`
@@ -9765,12 +9739,10 @@ steps: a (-fllvm), b (-OReleaseFast), c (-OReleaseSafe)`. upstream's
 `zig build` writes nothing there, so a step that runs a nested build
 (fastmem's two-packages) shows the note as its stderr, which does not
 fail it. With
-`BS_FALLBACK=off` bs compiles the step itself, with its one code
-generation and the mode's meaning (below): bs's own tests set it on
-every step (build.zig's `spreadBsUsers`) but test/build's check of the
-hand-off, and it is how a release build's cost under bs is measured.
-No zig of the release is an `[unsupported]` error naming where bs
-looked and `BS_FALLBACK=off`. A `-l` or `-framework` that bs does not
+`BS_FALLBACK=off` bs compiles the step itself if it can, and otherwise
+fails and says why: bs's own tests set it on every step (build.zig's
+`spreadBsUsers`) but test/build's check of the hand-off.
+No zig of the release is an `[unsupported]` error naming where bs looked. A `-l` or `-framework` that bs does not
 find is reported after the decision (`Options.link_error`), so a
 handed-off step's libraries are zig's to find (Ghostty's ReleaseFast
 `macos` library names `-framework CoreFoundation` for an explicit
@@ -9782,12 +9754,10 @@ Why the line is `-fllvm` and not what a program does: programs branch on
 `builtin.zig_backend == .stage2_llvm` into code only LLVM compiles
 (fastmem v0.2.0's x86_64 kernels: `@call(.always_tail)`, YMM and ZMM asm
 operands, LLVM intrinsics as externs) and their tests compare LLVM's
-instructions, and `-fllvm` is how a build says it wants that. A release
-mode is how a build says it wants upstream's optimized code, which bs's
-fast backend does not try to match (Scope: LLVM-class optimization stays
-upstream's), and fastmem's x86_64 release fixtures need its LLVM paths.
+instructions, and `-fllvm` is how a Debug build says it wants that.
 
-Cost, measured 2026-11-14 (bs ReleaseFast, fresh project cache, a warm
+Cost, measured 2026-11-14, when release modes still went to upstream and
+`BS_FALLBACK=off` compiled them with bs's backend (bs ReleaseFast, fresh project cache, a warm
 global cache; "edit" appends a comment to the root file):
 
 - bench/runtime's fib, fmt, hash and sieve in ReleaseFast, each: handed
@@ -10557,9 +10527,9 @@ user modules (non-generic functions only) was proposed and not adopted.
 - **Corpus**: `test/diag/<case>.zig`, one mistake per file, with bs's
   exact stderr in a trailing comment block (`// error`, an optional
   `// args: --error-format=json`, then the expected lines; see
-  `addDiagTests` in build.zig). `zig build test-bs2-compile` compiles
+  `addDiagTests` in build.zig). `zig build test-compile` compiles
   them in memory, in one process, and compares the errors exactly.
-  `test-diag` runs `bs2 build-exe -fno-emit-bin <case>` for the few whose
+  `test-diag` runs `bs build-exe -fno-emit-bin <case>` for the few whose
   errors need the real std or that compile for aarch64. `zig build
   test-upstream` checks that upstream rejects every case too.
 - **Fixes round-trip**: applying every `exact` fix must give a program
