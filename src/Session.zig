@@ -274,6 +274,7 @@ const Run = struct {
                 .thread = true,
                 .prune = true,
                 .forward = true,
+                .in_result = true,
             } else null,
         };
     }

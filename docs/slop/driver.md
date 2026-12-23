@@ -27,13 +27,15 @@ The root module's mode decides. A Debug program with a release-mode dependency u
 
 Values up to a register's size are LLVM values, slices and other pairs are two of them, and the rest are memory. An aggregate is read where it is when nothing can write that memory before its last use, and a `const` local with one initializer is that value's memory. Otherwise it is copied when loaded.
 
+The value or local of a function's last `return` is built in the memory for the result, also inside an optional or error union. LLVM does that alone only for the result of another call. zwasm pops a 2.6 KB frame per call and drops it: in ReleaseSafe the two copies took 40% of `fib(30)`, and with one left LLVM inlines the function and drops that one too.
+
 LLVM also gets facts, each kind behind a field of `Facts` so that it can be measured and tested alone. The unproven ones stay out: `dereferenceable` on `*T`, `noundef`, enum ranges in ReleaseSafe, and `readonly` on every `*const T`. The arms Zig marks unlikely, errors among them, are unlikely here too. Without that LLVM left zwasm's interpreter calls in place, and `fib(30)` took 1.44 times as long as Zig's.
 
 In a labeled switch, `continue :label x` branches straight to its case. When two or more places continue with a value, each jumps through one shared table, as in upstream's code. Through one dispatch block instead, `ziggy fmt` executed 16% more instructions.
 
 ReleaseSafe also touches each page of a large frame, so that a stack overflow hits the guard page, and with libc checks for overrun buffers on return. `-f[no-]stack-check`, `-f[no-]stack-protector`, `-m[no-]red-zone` and `-f[no-]omit-frame-pointer` change that per module, with Zig's defaults (`Frontend.CodeFlags`). As in Zig, release modes have error return traces only with `-ferror-tracing`.
 
-`BS_LLVM_WITHOUT` names facts and steps to leave out (`all`, `merge`, `forward`, `prune`, `thread`, or a field of `Facts`).
+`BS_LLVM_WITHOUT` names facts and steps to leave out (`all`, `merge`, `forward`, `prune`, `thread`, `in_result`, or a field of `Facts`).
 
 ### What Zig's release modes have and these lack
 

@@ -72,6 +72,10 @@ unplaced: std.AutoHashMapUnmanaged(Inst.Index, u32),
 /// Loads, and parts of them, that are still the memory they read
 /// (`readInPlace`).
 in_place: std.AutoHashMapUnmanaged(Inst.Index, void),
+/// A local or value that a `ret` returns, and where it is in the memory for
+/// the result from the start.
+returned: ?Inst.Index,
+returned_at: []const u8,
 /// The basic block being written has ended: nothing runs until `start`.
 ended: bool,
 /// The labeled switches being lowered, by their loop.
@@ -142,6 +146,8 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
         .rest = &.{},
         .unplaced = .empty,
         .in_place = .empty,
+        .returned = null,
+        .returned_at = "",
         .ended = false,
         .dispatches = .empty,
         .stored = null,
@@ -152,6 +158,11 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
     try f.locate();
     var head: Writer.Allocating = .init(a);
     try f.signature(&head.writer, func, ty);
+    if (f.returned) |i| {
+        const child = if (ir.instructions.items(.tag)[@backingInt(i)] == .alloc) Type.ptrInfo(f.ip, ir.instructions.items(.data)[@backingInt(i)].ty).child else ir.typeOfIndex(i, f.ip);
+        const wrapped = Type.class(f.ip, f.return_type) == .error_union and f.ip.keyPayload(.error_union_type, f.return_type).payload_type == child;
+        f.returned_at = try f.offset(f.return_pointer, if (wrapped) Type.errorUnionLayout(f.ip, f.return_type).payload_offset else 0);
+    }
     try f.lowerBody(ir.mainBody());
     const out = &m.functions.writer;
     try out.print("{s} unnamed_addr #{d}{s}{s}{s}{s}{s} {{\nentry:\n{s}  br label %start{s}\nstart:\n", .{
@@ -271,6 +282,7 @@ fn get(f: *FuncGen, ref: Ref) Error!Value {
 
 /// Gives local `inst` memory of its own.
 fn place(f: *FuncGen, inst: Inst.Index) Error!void {
+    if (f.returned == inst) return f.set(inst, .{ .value = f.returned_at });
     const p = Type.ptrInfo(f.ip, f.ir.instructions.items(.data)[@backingInt(inst)].ty);
     try f.set(inst, .{ .value = try f.slot(if (Type.hasRuntimeBits(f.ip, p.child)) Type.abiSize(f.ip, p.child) else 0, f.m.pointeeAlign(p)) });
 }
@@ -338,6 +350,70 @@ fn countUses(f: *FuncGen) Error!void {
         // Undefined memory is not another value's.
         gop.value_ptr.* += if (data.bin_op.rhs.toInterned()) |v| if (f.ip.keyTag(v) == .undef) 2 else 1 else 1;
     }
+    if (f.m.options.in_result) f.findReturned();
+}
+
+/// Chooses what is in the memory for the result from the start: what the
+/// last `ret` of a local or value in memory returns. Another `ret` copies
+/// over it, and nothing reads it after that.
+fn findReturned(f: *FuncGen) void {
+    if (f.cc != .auto or f.m.repr(f.return_type) != .memory) return;
+    const Walk = struct {
+        const Self = @This();
+        f: *FuncGen,
+        pub fn visit(w: Self, ir: *const Ir, body: []const Inst.Index) void {
+            for (body, 0..) |i, at| {
+                if (!w.f.written.isSet(@backingInt(i))) continue;
+                if (ir.instructions.items(.tag)[@backingInt(i)] != .ret) {
+                    Ssa.forEachBody(ir, i, w);
+                } else if (ir.instructions.items(.data)[@backingInt(i)].un_op.toIndex()) |value| {
+                    w.f.returned = w.f.returnedBy(body[0..at], value) orelse w.f.returned;
+                }
+            }
+        }
+    };
+    Walk.visit(.{ .f = f }, f.ir, f.ir.mainBody());
+    // A local has its memory before its first store.
+    if (f.returned) |source| _ = f.const_stores.remove(source);
+}
+
+/// What a `ret` of `whole` after `before` returns: a local, or a value when
+/// the local may change between loading and returning it, since that takes a
+/// copy.
+fn returnedBy(f: *const FuncGen, before: []const Inst.Index, whole: Inst.Index) ?Inst.Index {
+    const tags = f.ir.instructions.items(.tag);
+    const datas = f.ir.instructions.items(.data);
+    const value = if (f.wrapsInMemory(whole)) datas[@backingInt(whole)].ty_op.operand.toIndex() orelse return null else whole;
+    switch (tags[@backingInt(value)]) {
+        .load => {},
+        .aggregate_init, .union_init, .call => return value,
+        else => return null,
+    }
+    const local = datas[@backingInt(value)].ty_op.operand.toIndex() orelse return value;
+    if (tags[@backingInt(local)] != .alloc or datas[@backingInt(local)].ty == .none) return value;
+    const p = Type.ptrInfo(f.ip, datas[@backingInt(local)].ty);
+    if (p.flags.is_volatile or p.child != datas[@backingInt(value)].ty_op.ty or f.m.pointeeAlign(p) > f.m.alignOf(p.child)) return value;
+    var it = std.mem.reverseIterator(before);
+    while (it.next()) |i| {
+        if (i == value) return local;
+        if (i != whole and tags[@backingInt(i)] != .dbg_stmt and f.written.isSet(@backingInt(i))) return value;
+    }
+    return value;
+}
+
+/// Memory for the value of `inst`.
+fn slotOf(f: *FuncGen, inst: Inst.Index, ty: Index) Error![]const u8 {
+    return if (f.returned == inst) f.returned_at else f.slotFor(ty);
+}
+
+/// Whether `inst` puts a value in memory into an optional or error union.
+fn wrapsInMemory(f: *const FuncGen, inst: Inst.Index) bool {
+    const data = f.ir.instructions.items(.data)[@backingInt(inst)];
+    return switch (f.ir.instructions.items(.tag)[@backingInt(inst)]) {
+        .wrap_optional => !Type.optionalReprIsPayload(f.ip, Type.childType(f.ip, data.ty_op.ty)) and f.m.repr(f.typeOf(data.ty_op.operand)) == .memory,
+        .wrap_errunion_payload => f.m.repr(f.typeOf(data.ty_op.operand)) == .memory,
+        else => false,
+    };
 }
 
 /// The side of a branch that always runs, when `prove` decided it.
@@ -938,8 +1014,7 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
         f.return_pointer = "%result";
         regs.general -= 1;
         try separate(w, &first);
-        // This function writes it and never reads it back.
-        try w.print("ptr dead_on_unwind noalias nonnull writeonly captures(none) sret([{d} x i8]) align {d} %result", .{ Type.abiSize(f.ip, ty.return_type), f.m.alignOf(ty.return_type) });
+        try w.print("ptr dead_on_unwind noalias nonnull{s} sret([{d} x i8]) align {d} %result", .{ if (f.m.options.facts.results) " writable" else "", Type.abiSize(f.ip, ty.return_type), f.m.alignOf(ty.return_type) });
     }
     const tags = f.ir.instructions.items(.tag);
     const datas = f.ir.instructions.items(.data);
@@ -1020,10 +1095,10 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
         try w.print("ptr {s}", .{f.trace});
     }
     if (res.in_memory) {
-        slot_ptr = try f.slotFor(ret_ty);
+        slot_ptr = try f.slotOf(inst, ret_ty);
         regs.general -= 1;
         try separate(w, &first);
-        try w.print("ptr dead_on_unwind noalias nonnull writeonly captures(none) sret([{d} x i8]) align {d} {s}", .{ Type.abiSize(ip, ret_ty), f.m.alignOf(ret_ty), slot_ptr });
+        try w.print("ptr dead_on_unwind noalias nonnull{s} sret([{d} x i8]) align {d} {s}", .{ if (f.m.options.facts.results) " writable" else "", Type.abiSize(ip, ret_ty), f.m.alignOf(ret_ty), slot_ptr });
     }
     for (f.ir.refSlice(x.end, x.data.args_len), 0..) |arg, i| {
         const arg_ty = f.typeOf(arg);
@@ -1191,6 +1266,15 @@ fn ret(f: *FuncGen, ref: Ref) Error!void {
     const ty = f.return_type;
     const how = f.m.repr(ty);
     if (how == .none or f.cc == .naked) return f.terminate("ret void", .{});
+    if (f.returned != null) if (ref.toIndex()) |i| if (f.wrapsInMemory(i) and
+        std.mem.eql(u8, try f.memory(f.ir.instructions.items(.data)[@backingInt(i)].ty_op.operand), f.returned_at))
+    {
+        // The payload is there already.
+        const is_optional = f.tagOf(ref) == .wrap_optional;
+        const at = if (is_optional) Type.optionalFlagOffset(f.ip, ty) else Type.errorUnionLayout(f.ip, ty).err_offset;
+        try f.put("store {s}, ptr {s}, align {d}", .{ if (is_optional) "i8 1" else "i16 0", try f.offset(f.return_pointer, at), if (is_optional) 1 else @min(2, f.m.alignOf(ty)) });
+        return f.terminate("ret void", .{});
+    };
     const v: Value = if (how == .memory) .{ .memory = try f.memory(ref) } else try f.get(ref);
     if (f.return_pointer.len != 0) {
         try f.store(ty, v, f.return_pointer, .{ .alignment = f.m.alignOf(ty) });
@@ -1591,6 +1675,10 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
             if (f.m.options.forward and f.m.repr(data.ty_op.ty) == .memory and !a.is_volatile and a.alignment >= f.m.alignOf(data.ty_op.ty) and
                 (f.immutable(data.ty_op.operand) or try f.readInPlace(inst)))
                 return f.set(inst, .{ .memory = try f.operand(data.ty_op.operand) });
+            if (f.returned == inst) {
+                try f.copy(f.returned_at, .{ .alignment = f.m.alignOf(data.ty_op.ty) }, try f.operand(data.ty_op.operand), a, Type.abiSize(ip, data.ty_op.ty));
+                return f.set(inst, .{ .memory = f.returned_at });
+            }
             try f.set(inst, try f.load(data.ty_op.ty, try f.operand(data.ty_op.operand), a));
         },
         .store => {
@@ -2072,7 +2160,7 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
             const from = f.typeOf(x.operand);
             if (f.m.repr(ty) == .none) return;
             if (Type.isPacked(ip, ty)) return f.bitcast(inst, x.operand, ty);
-            const s = try f.slotFor(ty);
+            const s = try f.slotOf(inst, ty);
             const layout = Type.unionLayout(ip, ty);
             if (layout.tag_size != 0) {
                 const tag_ty = ip.structInfo(ty).tag_type;
@@ -2450,7 +2538,7 @@ fn aggregate(f: *FuncGen, inst: Inst.Index, ty: Index, x: anytype) Error!void {
         }
         return f.set(inst, .{ .value = whole });
     }
-    const s = try f.slotFor(ty);
+    const s = try f.slotOf(inst, ty);
     const is_array = Type.class(ip, ty) == .array;
     const whole_align = f.m.alignOf(ty);
     for (elems, 0..) |e, i| {

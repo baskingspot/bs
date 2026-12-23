@@ -85,6 +85,9 @@ pub const Options = struct {
     prune: bool,
     /// `continue :label x` branches straight to its case.
     thread: bool,
+    /// A value or local that the function returns is in the memory for the result
+    /// from the start.
+    in_result: bool,
 };
 
 /// What a function's module says about its code.
@@ -127,8 +130,10 @@ pub const Facts = struct {
     hints: bool = true,
     /// Checks `codegen/prove.zig` proves are gone.
     proofs: bool = true,
+    /// The memory for a result is the callee's to write from the start.
+    results: bool = true,
 
-    pub const none: Facts = .{ .by_ref = false, .pointers = false, .no_alias = false, .lengths = false, .ranges = false, .no_wrap = false, .hints = false, .proofs = false };
+    pub const none: Facts = .{ .by_ref = false, .pointers = false, .no_alias = false, .lengths = false, .ranges = false, .no_wrap = false, .hints = false, .proofs = false, .results = false };
 };
 
 // ast-grep-ignore: public-struct-field-default -- record: strong and visible unless it says

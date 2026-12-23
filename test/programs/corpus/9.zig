@@ -6769,3 +6769,85 @@ pub const case_5725 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+pub const case_5726 = .{ struct {
+    const Big = struct { a: [40]u64, n: u64 };
+    var saved: *Big = undefined;
+    var stack: [2]Big = undefined;
+    fn bump() void {
+        saved.n += 1000;
+    }
+    // What runs after the `return` changes the local, not the result.
+    fn deferred(x: u64) Big {
+        var r: Big = .{ .a = @splat(x), .n = 1 };
+        saved = &r;
+        defer bump();
+        defer r.a[0] = 77;
+        r.n = 5;
+        return r;
+    }
+    fn either(x: u64) Big {
+        var r: Big = .{ .a = @splat(x), .n = 1 };
+        var q: Big = .{ .a = @splat(x + 1), .n = 2 };
+        r.n += 1;
+        q.n += 1;
+        return if (x == 3) q else r;
+    }
+    fn failing(x: u64) error{ Three, Four }!Big {
+        var r: Big = .{ .a = @splat(x), .n = 1 };
+        if (x == 3) return error.Three;
+        r.a[1] = 9;
+        if (x == 4) try four();
+        r.n += r.a[1];
+        return r;
+    }
+    fn four() error{Four}!void {
+        return error.Four;
+    }
+    fn maybe(x: u64) ?Big {
+        var r: Big = .{ .a = @splat(x), .n = 1 };
+        if (x == 3) return null;
+        r.a[1] = 9;
+        return r;
+    }
+    fn popped(at: usize) Big {
+        const b = stack[at];
+        stack[at].n = 0;
+        stack[at].a[3] = 0;
+        return b;
+    }
+    fn swapped(b: Big) Big {
+        var r = b;
+        r.a[0] = b.a[1];
+        r.a[1] = b.a[0];
+        return r;
+    }
+    fn searched(x: u64) Big {
+        var last: Big = .{ .a = @splat(0), .n = 0 };
+        for (0..9) |i| {
+            var r: Big = .{ .a = @splat(i), .n = last.n };
+            r.n += i;
+            if (i == x) return r;
+            last = r;
+        }
+        return last;
+    }
+    pub fn start() u8 {
+        var x: u64 = 7;
+        _ = &x;
+        const d = deferred(x);
+        if (d.n != 5 or d.a[0] != 7) return 1;
+        if (either(x).n != 2 or either(3).n != 3 or either(3).a[39] != 4) return 2;
+        if ((failing(x) catch return 3).n != 10) return 3;
+        if (failing(3)) |_| return 4 else |err| if (err != error.Three) return 4;
+        if (failing(4)) |_| return 5 else |err| if (err != error.Four) return 5;
+        if (maybe(3) != null or maybe(x).?.a[1] != 9 or maybe(x).?.a[2] != 7) return 6;
+        stack[1] = maybe(5).?;
+        stack[1] = popped(1);
+        if (stack[1].n != 1 or stack[1].a[3] != 5) return 7;
+        stack[1] = swapped(stack[1]);
+        if (stack[1].a[0] != 9 or stack[1].a[1] != 5) return 8;
+        if (searched(4).n != 10 or searched(4).a[1] != 4 or searched(20).n != 36) return 9;
+        return 42;
+    }
+}.start, 42 };
