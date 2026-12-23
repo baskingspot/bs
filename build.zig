@@ -115,7 +115,8 @@ pub fn build(b: *std.Build) void {
     run_corpus.addFileArg(corpus.addOutputFileArg2("corpus", .{ .prefix = "-femit-bin=" }));
     run_corpus.expectExitCode(0);
     corpus_step.dependOn(&run_corpus.step);
-    bs2_step.dependOn(corpus_step);
+    // Some of the programs are x86_64's alone.
+    if (target.result.cpu.arch == .x86_64) bs2_step.dependOn(corpus_step);
     // LLVM takes a minute per mode, so this is not in the default suite. What
     // LLVM is told must not change what a program does: the corpus also runs
     // without it.

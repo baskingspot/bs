@@ -125,7 +125,8 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
             const output = reply.output.?;
             if (last) |digest| try testing.expectEqual(step.hit, std.mem.eql(u8, &digest, &output.digest));
             last = output.digest;
-            if (!check) try testing.expectEqual(step.exit, try p.run(output.bin.?));
+            const runs = flags.len < 3 or @import("builtin").target.os.tag == .linux and @import("builtin").target.cpu.arch == .x86_64;
+            if (!check and runs) try testing.expectEqual(step.exit, try p.run(output.bin.?));
         }
     }
 }

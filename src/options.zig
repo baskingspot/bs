@@ -1355,7 +1355,9 @@ test "a front with LLVM hands nothing off, and its root module's mode decides wh
         .{ .args = &.{ "-femit-llvm-ir=a.ll", "main.zig" }, .refused = "'-femit-llvm-ir' needs a release mode: only those go through LLVM" },
         .{ .args = &.{ "--unproven", "-Osafe", "main.zig" }, .llvm = true, .backend = .stage2_llvm, .refused = "--unproven lists the checks of a Debug build ('-OReleaseSafe')" },
     }) |case| {
-        const opts = try parseOptions(a, testing.io, &env, .bs2, .build_exe, case.args);
+        // A case's own target comes later, and wins.
+        const args = try std.mem.concat(a, []const u8, &.{ &.{ "-target", "x86_64-linux" }, case.args });
+        const opts = try parseOptions(a, testing.io, &env, .bs2, .build_exe, args);
         try testing.expectEqual(null, opts.handOff());
         try testing.expectEqual(case.llvm, opts.throughLlvm());
         try testing.expectEqual(case.backend, opts.zigBackend());

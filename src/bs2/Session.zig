@@ -439,8 +439,7 @@ const Run = struct {
 
 const testing = std.testing;
 
-/// Builds `files`, the first of which is the root, for the default target
-/// of x86_64-linux. Everything else comes from the zig lib directory.
+/// Builds `files`, the first of which is the root. Everything else comes from the zig lib directory.
 fn build(s: *Session, request: Request, files: []const [2][]const u8) ![]u8 {
     var wanted = try s.start(request);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -458,7 +457,7 @@ fn build(s: *Session, request: Request, files: []const [2][]const u8) ![]u8 {
 test "a program compiles from memory, and a file nobody supplies is an error at its import" {
     var s: Session = .init(std.heap.smp_allocator);
     defer s.deinit();
-    s.target = try std.zig.system.resolveTargetQuery(testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline });
+    s.target = try std.zig.system.resolveTargetQuery(testing.io, .{ .cpu_model = .baseline });
     const lib_dir = @import("test_options").zig_lib_dir;
     const request: Request = .{ .zig_lib_dir = lib_dir, .root = "none/app.zig", .output = .Exe };
     const root = "pub const panic = @import(\"std\").debug.no_panic; pub fn main() u8 { return @import(\"lib.zig\").f() + @embedFile(\"data\")[0]; }";
