@@ -4,6 +4,9 @@
     python3 tools/conformance/bs2.py zig-out/bin/bs2 > comparison.jsonl
     python3 tools/conformance/bs2.py --std zig-out/bin/bs2 > std.jsonl
     python3 tools/conformance/bs2.py -O ReleaseSafe zig-out/bin/bs2 > safe.jsonl
+    python3 tools/conformance/bs2.py --target aarch64-linux zig-out/bin/bs2 > aarch64.jsonl
+
+aarch64-linux runs on an x86_64-linux host under qemu, as in run.py.
 
 bs2 compiles the same behavior.zig or std.zig once and runs its tests by
 protocol index. Compare by full name, never by discovery order. Any extra
@@ -12,6 +15,7 @@ test fails the gate, even in a file Zig did not select.
 
 import argparse
 import json
+import platform
 import re
 import subprocess
 import sys
@@ -19,6 +23,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+import run as conformance
 from run import query_test_names, run_server
 
 BEHAVIOR = Path("upstream/test/behavior.zig")
@@ -136,6 +141,7 @@ def main():
         choices=["Debug", "ReleaseSafe", "ReleaseFast"],
         help="the mode of both compilers",
     )
+    parser.add_argument("--target", default="x86_64-linux", choices=["x86_64-linux", "aarch64-linux"])
     parser.add_argument("--run-timeout", type=float, default=5, help="seconds per test")
     args = parser.parse_args()
     if subprocess.check_output(["zig", "version"], text=True).strip() != "0.17.1":
@@ -143,10 +149,19 @@ def main():
     root = STD if args.std else BEHAVIOR
     tree = root.parent if args.std else root.with_suffix("")
     files = {str(p.relative_to(tree)) for p in tree.rglob("*.zig")}
-    test = ["test", root, "-target", "x86_64-linux-musl", "-O", args.optimize]
+    test = ["test", root, "-target", f"{args.target}-musl", "-O", args.optimize]
     if args.std:
         test.extend(["--zig-lib-dir", tree.parent])
-    run = subprocess.run(["zig", *test], check=False, stderr=subprocess.PIPE, text=True)
+    command = []
+    config = conformance.TARGETS[args.target]
+    host = platform.system(), platform.machine()
+    if config["host"] != host:
+        emulator = conformance.emulator(config, host)
+        if emulator is None:
+            raise ValueError(f"this host cannot run {args.target}")
+        conformance.exec_prefix = emulator
+        command = [option for arg in emulator for option in ("--test-cmd", arg)] + ["--test-cmd-bin"]
+    run = subprocess.run(["zig", *test, *command], check=False, stderr=subprocess.PIPE, text=True)
     if run.returncode:
         sys.exit(run.stderr)
     expected = inventory(runner(run.stderr), files, args.std)
