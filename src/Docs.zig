@@ -17,13 +17,13 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const main = @import("main.zig");
+const options = @import("options.zig");
 
 const viewer = @embedFile("docs_wasm");
 
 /// Writes the docs of the compilation `opts` describes, whose root module
 /// is named `root_name`, into the directory `out_path`.
-pub fn emit(gpa: Allocator, io: Io, zig_lib_dir: []const u8, out_path: []const u8, root_name: []const u8, opts: *const main.Options) !void {
+pub fn emit(gpa: Allocator, io: Io, zig_lib_dir: []const u8, out_path: []const u8, root_name: []const u8, opts: *const options.Options) !void {
     var out_dir = try Io.Dir.cwd().createDirPathOpen(io, out_path, .{});
     defer out_dir.close(io);
     var lib_dir = try Io.Dir.cwd().openDir(io, zig_lib_dir, .{});

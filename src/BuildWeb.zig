@@ -12,13 +12,14 @@ const std = @import("std");
 const Io = std.Io;
 
 const cache = @import("cache.zig");
-const main = @import("main.zig");
+const options = @import("options.zig");
+const protocol = @import("protocol.zig");
 const toolchain = @import("toolchain.zig");
 
 const wasm = @embedFile("build_web_wasm");
 
 /// Whether `opts` is the runner's compile of its web client.
-pub fn matches(opts: *const main.Options) bool {
+pub fn matches(opts: *const options.Options) bool {
     const target = opts.target orelse return false;
     return opts.command == .build_exe and std.mem.eql(u8, target, "wasm32-freestanding") and
         std.mem.eql(u8, opts.name orelse "", "build-web") and std.mem.endsWith(u8, opts.root_src_path, "build-web/main.zig");
@@ -26,7 +27,7 @@ pub fn matches(opts: *const main.Options) bool {
 
 /// Answers each update by writing the embedded client where the runner
 /// looks for it.
-pub fn serve(init: std.process.Init, opts: *const main.Options) !void {
+pub fn serve(init: std.process.Init, opts: *const options.Options) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     var digest: [16]u8 = undefined;
@@ -39,7 +40,7 @@ pub fn serve(init: std.process.Init, opts: *const main.Options) !void {
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
     try server.serveStringMessage(.zig_version, toolchain.version);
-    while (try main.nextUpdate(&server)) {
+    while (try protocol.nextUpdate(&server)) {
         var d = try Io.Dir.cwd().createDirPathOpen(io, dir, .{});
         defer d.close(io);
         const hit = if (d.access(io, "build-web.wasm", .{})) |_| true else |_| false;

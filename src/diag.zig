@@ -2736,3 +2736,15 @@ test "every Sema, linker and backend error format has a code" {
     try testing.expectEqual(0, missing);
     try testing.expect(checked > 400);
 }
+
+pub fn printDiagnostics(io: Io, diags: []const Diagnostic, format: Format) !void {
+    var buf: [4096]u8 = undefined;
+    var w = Io.File.stderr().writerStreaming(io, &buf);
+    try render(&w.interface, diags, format);
+    try w.interface.flush();
+}
+
+pub fn fatal(comptime format: []const u8, args: anytype) noreturn {
+    print("error: " ++ format ++ "\n", args);
+    std.process.exit(1);
+}

@@ -160,12 +160,12 @@ objects_changed: bool,
 /// an error.
 link_shared: []const []const u8,
 /// Their DT_NEEDED names without a DT_SONAME (`Options.shared_names` in
-/// main.zig), which the absolute paths are not.
+/// options.zig), which the absolute paths are not.
 link_shared_names: []const []const u8,
-/// The parsed `link_shared`, if the build parsed them (main.zig does in
+/// The parsed `link_shared`, if the build parsed them (compilation.zig does in
 /// every build, for CodeGen's `exportTarget`).
 shared: ?[]const ElfShared = null,
-/// Such an executable's DT_RUNPATH (`Options.runpath` in main.zig), or
+/// Such an executable's DT_RUNPATH (`Options.runpath` in options.zig), or
 /// an aarch64-macos one's LC_RPATHs, separated by ':'.
 runpath: ?[]const u8 = null,
 /// An aarch64-macos build: a relink writes a Mach-O executable with
@@ -175,7 +175,7 @@ runpath: ?[]const u8 = null,
 /// `link_shared`, so a build after one changed replays eagerly.
 macos: ?struct { min: std.SemanticVersion, sdk: ?std.SemanticVersion } = null,
 /// The libraries an aarch64-macos executable links against, if the build
-/// parsed them (main.zig does in every build that compiles), else how to
+/// parsed them (compilation.zig does in every build that compiles), else how to
 /// parse them (`loadMachOLibs`).
 macho_libs: ?[]const MachODylib = null,
 macho_libs_loader: ?struct {
@@ -193,7 +193,7 @@ force_undefined: []const []const u8,
 entry_name: ?[]const u8 = null,
 /// An executable that may resolve libc's names before compiler_rt's
 /// (`Emit.libc_first`): C sources alone, with no object inputs, a
-/// superset of `main.plainC`'s. An aarch64-macos relink with objects
+/// superset of `compilation.plainC`'s. An aarch64-macos relink with objects
 /// leaves it to a build, as it would need libSystem's exports.
 libc_first: bool,
 /// Whether a build that does not relink renews the output's mtime, as a
@@ -203,10 +203,10 @@ renew_output: bool,
 /// by building again in full (`full`, the build's own environment then),
 /// which compares its nodes with the edit build's (`verifyNodes`).
 verify: enum { off, replay, full },
-/// The lint config is not the last successful build's (`main.LintState`):
+/// The lint config is not the last successful build's (`compilation.LintState`):
 /// the build must build, to report what the config now reports.
 lint_changed: bool,
-/// `main.LintState.sema_sig` of this build, if Sema checks lint rules in
+/// `compilation.LintState.sema_sig` of this build, if Sema checks lint rules in
 /// any file: a donor is usable only if recorded with the same, and a
 /// donor this build publishes is marked with it (`lint_sig_name`).
 lint_sig: ?[16]u8 = null,
@@ -367,7 +367,7 @@ pub fn outputDigest(key: Hash) [16]u8 {
 
 /// `outputDigest`, then the digest of the compilation's second output
 /// directory, which a `zig build --watch` session alternates with the
-/// first (`serve` in main.zig): both belong to the compilation.
+/// first (`serve` in protocol.zig): both belong to the compilation.
 pub fn outputDigests(key: Hash) [2][16]u8 {
     return .{ outputDigest(key), @bitCast(cache.hash(0x7a61702d6f7577, std.mem.asBytes(&key))) };
 }
@@ -866,7 +866,7 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
         .exe => Elf.linkInput(gpa, io, out_dir, sub_path, input, options),
         .obj => if (inc.link_objects.len == 0) ElfObject.linkInput(gpa, io, out_dir, sub_path, input, options, symbols) else obj: {
             // The Zig object merged with the object inputs and the C
-            // objects, as `main.writeMerged` merges them.
+            // objects, as `compilation.writeMerged` merges them.
             const obj = ElfObject.emitInput(gpa, io, input, options, symbols) catch |err| break :obj err;
             defer gpa.free(obj);
             const inputs = try arena.alloc(ElfMerge.Input, 1 + inc.link_objects.len);

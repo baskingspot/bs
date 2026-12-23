@@ -1020,7 +1020,7 @@ comptime arguments are run-time values in the lowered code (uucode's
   as Linux's do (since 2026-11-07): `Incremental.linkFrom` relinks them
   through the numbered Mach-O link (`linkMachO`), with each import bound
   to its library as `Emit.link` binds it (`Emit.bindMachOImports`,
-  over the libraries main.zig parses in every build, which are link-only
+  over the libraries compilation.zig parses in every build, which are link-only
   inputs, `link_shared`), the minimum macOS and the SDK version from the
   compilation's key (`--bs-macos-sdk` for a named target), and the
   rpaths, stack size and `-fstrip` from the command. A relink signs the
@@ -1934,7 +1934,7 @@ backend does, not scalarized. The split has three parts:
   comptime-known), the scalar operation is analyzed with its usual
   safety checks, and the results are reassembled with `aggregate_init`.
   So an answer may change only together with the backend. Sema asks
-  for `Zcu.cpu`, the compilation's CPU (`main.resolveCpu`). On aarch64 it answers by architecture alone,
+  for `Zcu.cpu`, the compilation's CPU (`options.resolveCpu`). On aarch64 it answers by architecture alone,
   since every ARMv8 core has NEON (f16 lanes, which need FEAT_FP16, are
   not lanes).
 - **The IR**: the existing element-wise tags (`add_wrap`, `sub_wrap`,
@@ -2280,7 +2280,7 @@ build, the passes, and the debug info treat them as Sema's inline calls
   on a panic stack keeps its own frame without synthetic frames. A
   function with `@trap` never inlines. `BS_INLINE=<budget>` sets the
   budget (`0` turns inlining off) and `BS_INLINE_SAFE=1` selects safe; a
-  non-default setting gets its own cache target (`main.cacheTarget`).
+  non-default setting gets its own cache target (`compilation.cacheTarget`).
 - **When.** On the Sema thread, as Sema hands a function to the sink
   (`Emit.functionOwned`), before CodeGen gets it: `inline.scan` finds the
   candidate sites and the size, and `Emit.inlineFate` decides each
@@ -4514,7 +4514,7 @@ alongside Zig's atoms. Shared libraries (`.so`) as inputs come last.
 Mach-O inputs get a design of their own later. The C thread's design
 ("C interop") produces the objects (upstream `zig cc` per C source) and
 owns `-lc`, the start file and abilists. This section is what the
-linkers do with the objects. Today main.zig rejects `.o`, `.a` and `.so`
+linkers do with the objects. Today options.zig rejects `.o`, `.a` and `.so`
 arguments as `[unsupported]`.
 
 **Where conversion happens.** A new `src/link/ElfInput.zig` reads an
@@ -4785,8 +4785,8 @@ thread's abilists imports. No bytes come from it.
   hidden becomes a name with its version (null for the base version, so
   the import is unversioned, as ld writes zlib's), type, size and value.
   `aliases` finds the objects at one address. The soname falls back to
-  the name main.zig gives (below). A linker script (`libc.so`-style text) is an error.
-  main.zig and `loadShared` map the library unpopulated, never read it
+  the name options.zig gives (below). A linker script (`libc.so`-style text) is an error.
+  compilation.zig and `loadShared` map the library unpopulated, never read it
   whole, so the parse faults in only the headers, `.dynsym`, `.dynstr`,
   the version sections and `.dynamic`: 4.4 MB of LLVM 15's 117 MB
   (2026-11-05; reading it whole cost 60–90 ms of a 0.3 s build).
@@ -4868,7 +4868,7 @@ thread's abilists imports. No bytes come from it.
   defines a name, not which. A relink, numbered or keyed with objects,
   maps and parses them again (`loadShared`, an mmap and a .dynsym walk)
   for the import versions, DT_NEEDED and copy sizes; a lazy edit build
-  uses main.zig's parse, which every build makes for CodeGen. A changed
+  uses compilation.zig's parse, which every build makes for CodeGen. A changed
   `.so` makes the edit build eager (`linkInputsChanged`), so Emit.finish
   binds the externs again; a loaded unit's import that the new library
   no longer defines is an error ("undefined symbol: X (no shared library
@@ -5797,7 +5797,7 @@ compilation (see "Integration" below).
                   which the cache does not take: the files the last successful
                   build read, its link inputs and output, with stats and content
                   hashes; a build that finds them unchanged compiles nothing
-                  (`InputsRecord`, main.zig), unless BS_CACHE_VERIFY asks for a build
+                  (`InputsRecord`, compilation.zig), unless BS_CACHE_VERIFY asks for a build
 ```
 
 - **Atom records** (`cache/atoms.zig`): 16-byte aligned, a 64-byte header,
@@ -5996,7 +5996,7 @@ it and can flush every CPU's TLB.
   Inputs in the default lib directory (`Incremental.trusted_lib`: the
   compilation's `zig_lib_dir` is upstream zig 0.17.1's, see "Finding the
   zig lib directory at run time") are not statted: that is the trust the build
-  runner's stamp and `main.prefixInputs` place in it, and it saves a
+  runner's stamp and `protocol.prefixInputs` place in it, and it saves a
   cached compile step of libvaxis's example 700 of its 860 stats. Edit builds
   still see a changed file there (Replay compares the frontend's content
   hashes, and its check of unloaded inputs stats every one); any other
@@ -6847,7 +6847,7 @@ records only what changed, and links from the manifest.
   new base.
 - *Falling back.* A build whose changes the log cannot express builds
   again in the same process as an eager edit build, with the log
-  untouched (`error.LazyFallback`, which `main.compile` catches, so that
+  untouched (`error.LazyFallback`, which `compilation.compile` catches, so that
   the `--listen=-` server falls back too):
   an `@export` that ran again, a function generated again that an
   `@export` left green names (`Emit.nameAtoms` would name its atom after
@@ -7640,7 +7640,7 @@ in, the measurements above say that almost never happens.
   nav values, interned items, memo entries and the units that read them
   stay. (Replay invalidates against the previous build's graph, in a new
   build.) So where a parallel build's outcome could depend on the
-  schedule, it reruns the whole compilation in process, as `main.compile`
+  schedule, it reruns the whole compilation in process, as `compilation.compile`
   already reruns `compileReplaying` on `LazyFallback`. There are two
   kinds:
   - *Serial reruns.* Any hit on the logical stack (above), or an
@@ -8136,7 +8136,7 @@ state. Built for step 1:
 - bs is a drop-in for `zig build-exe`, `build-obj`, `build-lib`, `run`,
   `test` and `build`, and for the two commands build steps and tools run
   on the compiler: `fmt` (`b.addFmt`; upstream's src/fmt.zig, copied) and
-  `env` (zls's tests read the lib directory from it). `main.parseOptions` sorts every option upstream accepts, and
+  `env` (zls's tests read the lib directory from it). `options.parseOptions` sorts every option upstream accepts, and
   every one upstream's build runner passes, into four classes:
   implemented (`-M`/`--dep`, `--name`, `-femit-bin`, `--cache-dir`,
   `-fsingle-threaded`, `-freference-trace`, `--listen=-`, ...); ignored,
@@ -8153,7 +8153,7 @@ state. Built for step 1:
   ...), `-ferror-tracing` and `-fvalgrind` with their `-fno-` forms are
   per module, as upstream's: each `-M` takes those given since the last
   one, a module without its own takes them from the module that first
-  depends on it (`main.inheritFlags`), and std, builtin and the test
+  depends on it (`options.inheritFlags`), and std, builtin and the test
   runner take the root module's. ReleaseSafe compiles with bs's one code
   generation, safety checks included; it changes what upstream's
   ReleaseSafe changes in meaning: `builtin.mode == .safe`, and error
@@ -8241,7 +8241,7 @@ state. Built for step 1:
   `bs build` writes its identity (the store seed) to `<local
   cache>/bs/compiler` unless the file holds it already, finding the
   local cache as `Maker.zig` does (ZIG_LOCAL_CACHE_DIR, `--cache-dir`,
-  else the build root's `.zig-cache`), and `main.serve` reports that file
+  else the build root's `.zig-cache`), and `protocol.serve` reports that file
   as an input of every compilation (`BuildRunner.compiler_file`). Another
   bs, at another path or copied over this one, changes the file, so the
   runner configures and compiles again; programs still see upstream's
@@ -8266,7 +8266,7 @@ state. Built for step 1:
   import name and its root module by step name. A module whose root the
   build generates (options, translate-c) is named in the error rather
   than made.
-- **The compiler protocol** (`main.serve`, std's `std.zig.Server`): bs
+- **The compiler protocol** (`protocol.serve`, std's `std.zig.Server`): bs
   sends `zig_version` and the step's `config` (static, no libc), then
   answers each `update` with `file_system_inputs` (every file the build
   read, as `PathPrefix` + sub path relative to the zig lib dir, local or
@@ -8286,7 +8286,7 @@ state. Built for step 1:
   and the runner writes into.
 - **Inputs under the default lib directory are not reported.** Of the
   `file_system_inputs`, files of the default lib directory (upstream zig
-  0.17.1's) are left out (`main.prefixInputs`); they are
+  0.17.1's) are left out (`protocol.prefixInputs`); they are
   about 700 of a configure script's 720 (std and std.Build). The runner
   records the configure script's inputs in its configuration cache
   manifest: it stats them on every build, and when the build script
@@ -8376,7 +8376,7 @@ libc's and libc++'s sources) is found when it runs (`src/toolchain.zig`):
   the one it found), and the fix.
 - The default lib directory is the trusted one (`toolchain.LibDir`):
   `Incremental.trusted_lib`, the build runner's stamp, translate-c's
-  binary, and `main.prefixInputs` skip its files. A lib directory given
+  binary, and `protocol.prefixInputs` skip its files. A lib directory given
   explicitly is trusted when it resolves to the default, as under
   `bs build`, which passes the default to the runner and every step.
 
@@ -8912,7 +8912,7 @@ libraries as inputs. To be agreed with that thread.
 
 ### Step 1 as built (2026-11-04)
 
-- **Options** (`main.parseOptions`): `-lc`, `-lm`, `-lpthread`, `-ldl`,
+- **Options** (`options.parseOptions`): `-lc`, `-lm`, `-lpthread`, `-ldl`,
   `-lrt`, `-lutil` and `-lresolv` (upstream's `isLibCLibName` for glibc)
   set `link_libc`; `-target x86_64-linux-gnu[.version]` names the glibc
   version (2.31 by default, as upstream), the native target detects the
@@ -8939,7 +8939,7 @@ libraries as inputs. To be agreed with that thread.
   `@typeInfo(builtin)` stays upstream's. The start file sits next to
   builtin.zig in its content-addressed directory, whose hash covers both.
   With or without `-lc`, a Linux target (x86_64 or aarch64) resolves as upstream's
-  (`main.checkTarget` calls `std.zig.system.resolveTargetQuery`), and
+  (`options.checkTarget` calls `std.zig.system.resolveTargetQuery`), and
   builtin states its ABI (the system's for the native target, musl for
   `x86_64-linux`, none for `x86_64-linux-none`), kernel and glibc
   versions and dynamic linker. A native OS's resolved values go into the
@@ -9030,7 +9030,7 @@ libraries as inputs. To be agreed with that thread.
   `-lc`; the generic CPU), whose output matches upstream's.
 - **Aro's arguments** are upstream's (`Compilation.translateC`, read from
   the argv upstream's zig passes its translate-c binary) for bs's
-  target: `-mcpu` is bs's CPU (`main.resolveCpu`: the clamped host CPU
+  target: `-mcpu` is bs's CPU (`options.resolveCpu`: the clamped host CPU
   for the native target, else the target's default, unless `-mcpu` says
   otherwise),
   so CPU feature macros are its; the triple is the native
@@ -9075,7 +9075,7 @@ libraries as inputs. To be agreed with that thread.
 
 ### Step 3, C sources, as built (2026-11-04)
 
-- **Options** (`main.parseOptions`), as upstream's: `-I`, `-isystem`,
+- **Options** (`options.parseOptions`), as upstream's: `-I`, `-isystem`,
   `-idirafter`, `-iwithsysroot`, `-iframework`, `-iframeworkwithsysroot`
   (also a `-F` for the link, as upstream's), `--embed-dir=` (each
   directory once per group and module, as `ClangSearchSanitizer`) and
@@ -9244,7 +9244,7 @@ libraries as inputs. To be agreed with that thread.
   caches like one. When no C source's object references a `__ubsan_*`
   handler (none has `-fsanitize-c=full`, or its code has nothing UBSan
   checks, such as calls to `sin` and `cos`) and there are no object
-  inputs, nothing reports through a panic handler (`main.plainC`: the
+  inputs, nothing reports through a panic handler (`compilation.plainC`: the
   build waits for the C objects, ELF or Mach-O, before analysis to read
   their undefined symbols, as upstream's archive of ubsan_rt is pulled
   only by a reference). On aarch64-macos such plain C roots neither
@@ -9266,7 +9266,7 @@ libraries as inputs. To be agreed with that thread.
   no networking, so std's I/O imports no socket functions (`accept4`,
   `getaddrinfo`, `sendmmsg`), and no segfault handler, which crt1.o
   does not install either.
-  Such plain C (`main.plainC`) against glibc also links the way
+  Such plain C (`compilation.plainC`) against glibc also links the way
   upstream's lld link does, where compiler_rt is an archive of one
   member after `-lc` and no ubsan_rt is linked: names glibc defines
   (`memset`, `memcpy`, `strlen`, libm's functions) are imported before
@@ -9705,7 +9705,7 @@ global cache; "edit" appends a comment to the root file):
   `...` maximum) over the 15.0–27.0 default, and a native build on a Mac
   resolves the host through `std.zig.system.resolveTargetQuery`, as
   upstream: the running system's version as both minimum and maximum
-  (`main.checkTarget`, `Options.macos_version`, part of the cache key).
+  (`options.checkTarget`, `Options.macos_version`, part of the cache key).
   The same versions reach builtin, LC_BUILD_VERSION's minos, C's
   `-mmacos-version-min` and translate-c's target (`CSource.macosTarget`).
   LC_BUILD_VERSION's sdk is the `SDKSettings.json` version of the SDK the
@@ -10547,7 +10547,7 @@ docs/slop/ziglint-in-bs.md. What is built:
   ZIR came from the cache reads them, or is parsed once to make them.
   Z024's findings are every line over 80 bytes; a limit below that makes
   the report step scan the source.
-- **The report step** (`LintConfig.report`, from `main.lintDiagnostics`
+- **The report step** (`LintConfig.report`, from `compilation.lintDiagnostics`
   after the frontend) drops the rules the config turns off and the lines
   within Z024's limit, and makes `diag.Diagnostic`s with code `style`
   (`deprecated` for Z011) and the rule ID in `Diagnostic.rule`:
@@ -10555,7 +10555,7 @@ docs/slop/ziglint-in-bs.md. What is built:
   `--listen=-`. They are reported after AstGen's errors and with Sema's,
   and fail the build as any error does: nothing is emitted or recorded.
 - **The cache.** The config is not part of the compilation key.
-  `<compilation dir>/lint` (`main.LintState`) holds, after a successful
+  `<compilation dir>/lint` (`compilation.LintState`) holds, after a successful
   build, a hash of the config's path, contents and the `.gitignore`s its
   paths read, then the lint
   keys of the files it covered, sorted; there is no file with lint off.
@@ -10587,7 +10587,7 @@ docs/slop/ziglint-in-bs.md. What is built:
   Sema keeps only its value), then, for a namespace call into std, each
   namespace on the receiver's path as written (`std.fs.path`, but not the
   same namespace as `std.Io.Dir.path`). A finding (`Zcu.LintFinding`)
-  does not fail its unit; after analysis, `main.semaLintDiagnostics`
+  does not fail its unit; after analysis, `compilation.semaLintDiagnostics`
   drops repeats (generic instances) and ignored lines and reports the
   rest with the syntax pass's, which fails the build. Doc comments are
   not in ZIR, so no source hash covers them: a covered unit records a
@@ -10595,7 +10595,7 @@ docs/slop/ziglint-in-bs.md. What is built:
   hash is the hash of its deprecation text (0 for none) and whose source
   is the declaration, so editing a doc comment re-checks exactly its
   callers. A green unit had no findings if the build that recorded it
-  checked the same files with the same rules: `main.LintState.sema_sig`
+  checked the same files with the same rules: `compilation.LintState.sema_sig`
   hashes the covered files' paths in their modules and the rules'
   version and which Sema rules the config reports, null when no file
   is covered or those rules are off (no unit can have a finding then). `<compilation dir>/lint` keeps the last

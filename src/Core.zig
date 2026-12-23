@@ -146,7 +146,7 @@ pub fn compile(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, h
     var pins: ?*const Zcu.NamePins = null;
     var own_mem: ?Emit.OwnMem = null;
     var mode: Incremental.ReplayMode = .lazy;
-    // As `main.compileJob`: a build learns what it needed to know before
+    // As `compilation.compileJob`: a build learns what it needed to know before
     // it began at most once per fact.
     while (true) return attempt(gpa, arena, io, opts, host, if (inc) |*i| i else null, mode, &pins, &own_mem) catch |err| {
         mode = mode.retry(err) orelse return err;

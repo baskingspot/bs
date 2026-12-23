@@ -109,7 +109,7 @@ obj: bool,
 /// Which of `memcpy`, `memmove` and `memset` the program defines in Zig
 /// (`ownMemDefined`): only those do `@memcpy`, `@memmove` and `@memset`
 /// call (`CodeGen.memCall`); the others stay inline. Fixed for the whole
-/// compilation, before analysis: `main.compileReplaying` predicts it
+/// compilation, before analysis: `compilation.compileReplaying` predicts it
 /// (`predictOwnMem`, or the last build's manifest), and builds again
 /// with the real set when analysis finds another.
 own_mem: OwnMem,
@@ -148,7 +148,7 @@ link_diagnostic: ?Diag.Diagnostic = null,
 stack_size: u64,
 /// aarch64-macos: the minimum macOS, LC_BUILD_VERSION's.
 macos_min: std.SemanticVersion,
-/// aarch64-macos: the SDK's version (`main.Options.macos_sdk`),
+/// aarch64-macos: the SDK's version (`options.Options.macos_sdk`),
 /// LC_BUILD_VERSION's.
 macos_sdk: ?std.SemanticVersion = null,
 /// `-fstrip`: link no debug info.
@@ -177,7 +177,7 @@ rdynamic: bool,
 /// archive members defining them load, as lld's and ld64's `-u`. On
 /// Mach-O one that nothing defines is an error, as upstream's.
 force_undefined: []const []const u8,
-/// Plain C against glibc or libSystem (`main.plainC`): names the libc
+/// Plain C against glibc or libSystem (`compilation.plainC`): names the libc
 /// defines resolve to it before compiler_rt, as upstream's compiler_rt
 /// archive after libc leaves them (`memset`, `memcpy`, libm's functions).
 libc_first: bool,
@@ -1689,7 +1689,7 @@ pub fn finish(emit: *Emit) !bool {
     }
     if (emit.failed) return false;
     // An entry point an object defines: C's `main` in an executable whose
-    // `main` is C's (`main.Options.c_root`), which dyld calls, or the
+    // `main` is C's (`options.Options.c_root`), which dyld calls, or the
     // `_start` of an object that `bs test-obj` built. At an alias when it
     // is inside its section's atom.
     const Def = struct { key: SymbolKey, offset: u64 };

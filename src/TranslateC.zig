@@ -26,10 +26,12 @@ const builtin = @import("builtin");
 const BuildRunner = @import("BuildRunner.zig");
 const cache = @import("cache.zig");
 const CSource = @import("CSource.zig");
+const diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
-const main = @import("main.zig");
+const options = @import("options.zig");
+const protocol = @import("protocol.zig");
 const toolchain = @import("toolchain.zig");
 const ToolRecord = @import("ToolRecord.zig");
 const Zcu = @import("Zcu.zig");
@@ -42,7 +44,7 @@ const Request = struct {
     /// system's without `-target`, as upstream's native target, with or
     /// without `-lc`; null for musl and none ABIs.
     glibc_version: ?std.SemanticVersion,
-    /// aarch64-macos: the macOS versions (`main.Options.macos_version`):
+    /// aarch64-macos: the macOS versions (`options.Options.macos_version`):
     /// the native system's without `-target`, as upstream's.
     macos_version: std.SemanticVersion.Range,
     /// A musl target (`x86_64-linux` is one), with or without `-lc`: the
@@ -88,7 +90,7 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
     var source: ?[]const u8 = null;
     var cc_args: std.ArrayList([]const u8) = .empty;
     var named_libs = false;
-    var opts: main.Options = .{ .command = .build_exe, .root_src_path = "" };
+    var opts: options.Options = .{ .command = .build_exe, .root_src_path = "" };
     var mcpu: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -96,7 +98,7 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
         if (std.mem.eql(u8, arg, "--listen=-")) {
             opts.listen = true;
         } else if (std.mem.eql(u8, arg, "-target")) {
-            opts.target = main.nativeTarget(next(args, &i));
+            opts.target = options.nativeTarget(next(args, &i));
         } else if (std.mem.eql(u8, arg, "-mcpu") or std.mem.startsWith(u8, arg, "-mcpu=")) {
             mcpu = if (arg.len > "-mcpu".len) arg["-mcpu=".len..] else next(args, &i);
         } else if (std.mem.eql(u8, arg, "--zig-lib-dir")) {
@@ -120,7 +122,7 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
             // glibc's libraries link libc; other libraries (the build
             // runner passes pkg-config's) add the native include
             // directories, as upstream's `want_native_include_dirs`.
-            if (main.isGlibcLib(arg[2..])) opts.link_libc = true else if (!main.isLibcppLib(arg[2..])) named_libs = true;
+            if (options.isGlibcLib(arg[2..])) opts.link_libc = true else if (!options.isLibcppLib(arg[2..])) named_libs = true;
         } else if (std.mem.startsWith(u8, arg, "-needed-l") or std.mem.startsWith(u8, arg, "-weak-l") or
             std.mem.startsWith(u8, arg, "-search_") or std.mem.eql(u8, arg, "-pthread"))
         {
@@ -138,16 +140,16 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
         } else if (ignored_flags_with_arg.has(arg)) {
             _ = next(args, &i);
         } else if (std.mem.startsWith(u8, arg, "-")) {
-            main.setUnsupported(&opts, "bs does not support the option '{s}' for translate-c", arena, .{arg});
+            options.setUnsupported(&opts, "bs does not support the option '{s}' for translate-c", arena, .{arg});
         } else if (source == null) {
             source = arg;
         } else {
-            main.fatal("unexpected extra parameter: {s}", .{arg});
+            diag.fatal("unexpected extra parameter: {s}", .{arg});
         }
     }
     const target = opts.target orelse "native";
     var native_includes: []const []const u8 = &.{};
-    main.checkTarget(&opts, arena, io, target);
+    options.checkTarget(&opts, arena, io, target);
     if (named_libs and opts.unsupported == null and std.mem.eql(u8, target, "native") and builtin.os.tag == .linux) {
         if (std.zig.system.resolveTargetQuery(io, .{})) |native| {
             if (std.zig.system.NativePaths.detect(arena, io, &native, init.environ_map)) |paths| {
@@ -155,15 +157,15 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
             } else |_| {}
         } else |_| {}
     }
-    if (opts.link_libc and opts.unsupported == null and opts.bs_target != .aarch64_macos) main.resolveGlibc(&opts, arena);
+    if (opts.link_libc and opts.unsupported == null and opts.bs_target != .aarch64_macos) options.resolveGlibc(&opts, arena);
     // The CPU of the code bs compiles the headers into.
-    main.resolveCpu(&opts, arena, io, mcpu);
+    options.resolveCpu(&opts, arena, io, mcpu);
     // Darwin always links libc (libSystem), as upstream's
     // `requiresLibC`, so its headers are always on the include path.
     if (opts.bs_target == .aarch64_macos) opts.link_libc = true;
     const cache_dirs = Frontend.resolveCacheDirs(arena, io, init.environ_map, .{ .local = opts.cache_dir, .global = opts.global_cache_dir });
     return .{
-        .source = source orelse if (opts.unsupported != null) "" else main.fatal("expected a C source file to translate", .{}),
+        .source = source orelse if (opts.unsupported != null) "" else diag.fatal("expected a C source file to translate", .{}),
         .target = opts.bs_target,
         .link_libc = opts.link_libc,
         .glibc_version = opts.glibc_version,
@@ -183,14 +185,14 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
 
 fn next(args: []const []const u8, i: *usize) []const u8 {
     i.* += 1;
-    if (i.* >= args.len) main.fatal("expected parameter after {s}", .{args[i.* - 1]});
+    if (i.* >= args.len) diag.fatal("expected parameter after {s}", .{args[i.* - 1]});
     return args[i.*];
 }
 
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const req = try parse(init, args);
     if (req.listen) return serve(init, &req);
-    if (req.unsupported) |msg| main.fatal("{s}", .{msg});
+    if (req.unsupported) |msg| diag.fatal("{s}", .{msg});
     const r = try translate(init, &req);
     const io = init.io;
     if (r.errors) |body| {
@@ -220,13 +222,13 @@ fn serve(init: std.process.Init, req: *const Request) !void {
         .link_libunwind = false,
         .pie = false,
     } });
-    while (try main.nextUpdate(&server)) {
+    while (try protocol.nextUpdate(&server)) {
         if (req.unsupported) |msg| {
-            try main.serveUnsupported(&server, init.gpa, msg);
+            try protocol.serveUnsupported(&server, init.gpa, msg);
             continue;
         }
         const r = try translate(init, req);
-        const prefixed = try main.prefixInputs(arena, io, r.inputs, .{
+        const prefixed = try protocol.prefixInputs(arena, io, r.inputs, .{
             .zig_lib_dir = req.zig_lib.path,
             .trusted_lib = req.zig_lib.trusted,
             .cache_dirs = req.cache_dirs,
@@ -338,16 +340,16 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
         .environ_map = init.environ_map,
         .stdout_limit = .unlimited,
         .stderr_limit = .unlimited,
-    }) catch |err| main.fatal("unable to run translate-c ({s}): {t}", .{ exe, err });
+    }) catch |err| diag.fatal("unable to run translate-c ({s}): {t}", .{ exe, err });
     if (res.stderr.len != 0) try Io.File.stderr().writeStreamingAll(io, res.stderr);
-    if (!res.term.success()) main.fatal("translate-c failed ({f}) translating '{s}'", .{ res.term, source });
+    if (!res.term.success()) diag.fatal("translate-c failed ({f}) translating '{s}'", .{ res.term, source });
     if (res.stdout.len != 0) {
         // `--zig-integration` reports Aro's errors as one ErrorBundle
         // message on stdout.
         var reader: Io.Reader = .fixed(res.stdout);
-        const hdr = reader.takeStruct(std.zig.Server.Message.Header, .little) catch main.fatal("translate-c wrote an unreadable message", .{});
-        const body = reader.take(hdr.bytes_len) catch main.fatal("translate-c wrote a truncated message", .{});
-        if (hdr.tag != .error_bundle) main.fatal("unexpected message from translate-c: {t}", .{hdr.tag});
+        const hdr = reader.takeStruct(std.zig.Server.Message.Header, .little) catch diag.fatal("translate-c wrote an unreadable message", .{});
+        const body = reader.take(hdr.bytes_len) catch diag.fatal("translate-c wrote a truncated message", .{});
+        if (hdr.tag != .error_bundle) diag.fatal("unexpected message from translate-c: {t}", .{hdr.tag});
         return .{ .digest = digest, .cache_hit = false, .out_path = out_path, .inputs = source, .errors = body };
     }
 
@@ -359,7 +361,7 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
         .source = source,
         .old_output = old_output,
         .start_ns = start_ns,
-    }) catch |err| main.fatal("unable to record the translation of '{s}': {t}", .{ source, err });
+    }) catch |err| diag.fatal("unable to record the translation of '{s}': {t}", .{ source, err });
     return .{ .digest = digest, .cache_hit = false, .out_path = out_path, .inputs = inputs };
 }
 

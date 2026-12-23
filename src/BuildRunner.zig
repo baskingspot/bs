@@ -2,7 +2,7 @@
 //! with bs and runs it, as upstream's `zig build` does, but
 //! with `--zig=<bs>`: the runner then compiles `build.zig` (with
 //! `lib/compiler/configurer.zig`) and every compile step by running bs
-//! with `--listen=-` (`main.serve`).
+//! with `--listen=-` (`protocol.serve`).
 //!
 //! Upstream compiles the runner once per global cache in ReleaseSafe with
 //! LLVM (75 s on the bench orb). Debug bs builds its tools in Debug;
@@ -16,9 +16,11 @@ const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
 const cache = @import("cache.zig");
+const compilation = @import("compilation.zig");
+const diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
-const main = @import("main.zig");
+const options = @import("options.zig");
 const toolchain = @import("toolchain.zig");
 
 pub const tool_mode = if (builtin.mode == .debug) "-ODebug" else "-OReleaseSafe";
@@ -93,16 +95,16 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     // steps that went to upstream zig after it (`reportHandoffs`).
     const handoffs = try startHandoffs(arena, io, env, global);
     var child = std.process.spawn(io, .{ .argv = argv.items, .environ_map = env }) catch |err|
-        main.fatal("failed to spawn build runner {s}: {t}", .{ runner_path, err });
-    const term = child.wait(io) catch |err| main.fatal("failed to wait build runner {s}: {t}", .{ runner_path, err });
+        diag.fatal("failed to spawn build runner {s}: {t}", .{ runner_path, err });
+    const term = child.wait(io) catch |err| diag.fatal("failed to wait build runner {s}: {t}", .{ runner_path, err });
     reportHandoffs(arena, io, handoffs);
     // As upstream's `zig build` reports its runner's end.
     const cmd = try std.mem.join(arena, " ", argv.items);
     switch (term) {
         .exited => |code| std.process.exit(code),
-        .signal => |sig| main.fatal("the following build command terminated with signal {t}:\n{s}", .{ sig, cmd }),
-        .stopped => |sig| main.fatal("the following build command stopped with signal {t}:\n{s}", .{ sig, cmd }),
-        .unknown => main.fatal("the following build command crashed:\n{s}", .{cmd}),
+        .signal => |sig| diag.fatal("the following build command terminated with signal {t}:\n{s}", .{ sig, cmd }),
+        .stopped => |sig| diag.fatal("the following build command stopped with signal {t}:\n{s}", .{ sig, cmd }),
+        .unknown => diag.fatal("the following build command crashed:\n{s}", .{cmd}),
     }
 }
 
@@ -147,7 +149,7 @@ pub fn reportHandoffs(arena: Allocator, io: Io, dir_path: []const u8) void {
 
 /// Under the project's local cache: the identity of the bs that last ran
 /// `bs build` there (the store seed `Incremental.compilationKey` derives
-/// from bs's executable), which `main.serve` reports as an input of every
+/// from bs's executable), which `protocol.serve` reports as an input of every
 /// compilation the runner asks for. The runner keys its configuration
 /// cache and its steps' manifests on `builtin.zig_version_string`, which
 /// is upstream's for every bs, and on their inputs: with this file among
@@ -230,20 +232,20 @@ pub fn compileTool(init: std.process.Init, dir: []const u8, compile_args: []cons
     // Compiled from its own directory, so that the compilation's key (which
     // includes the working directory) is the same for every project.
     try std.process.setCurrentPath(io, dir);
-    var opts = try main.parseOptions(arena, io, init.environ_map, .build_exe, compile_args[2..]);
-    if (opts.link_error) |msg| main.fatal("{s}", .{msg});
+    var opts = try options.parseOptions(arena, io, init.environ_map, .build_exe, compile_args[2..]);
+    if (opts.link_error) |msg| diag.fatal("{s}", .{msg});
     opts.root_dir = root_dir;
-    const job: main.Job = try .init(init, compile_args, opts);
+    const job: compilation.Job = try .init(init, compile_args, opts);
     {
         var inc = job.openCache(job.stem);
         defer if (inc) |*i| i.close();
-        switch (try main.compile(init, &job, if (inc) |*i| i else null, job.stem, null, node, null)) {
+        switch (try compilation.compile(init, &job, if (inc) |*i| i else null, job.stem, null, node, null)) {
             .ok => {},
             .errors => |diags| {
-                main.printDiagnostics(io, diags, .text) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
-                main.fatal("bs could not compile the {s} ({s})", .{ what, root });
+                diag.printDiagnostics(io, diags, .text) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
+                diag.fatal("bs could not compile the {s} ({s})", .{ what, root });
             },
-            .failed => main.fatal("bs could not link the {s} ({s})", .{ what, root }),
+            .failed => diag.fatal("bs could not link the {s} ({s})", .{ what, root }),
         }
     }
     try std.process.setCurrentPath(io, cwd);

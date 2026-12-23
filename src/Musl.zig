@@ -1,5 +1,5 @@
 //! musl's libc.a and crt1.o for bs's static `-lc` executables of a musl
-//! target (`main.Options.musl`), as upstream's `src/libs/musl.zig` builds
+//! target (`options.Options.musl`), as upstream's `src/libs/musl.zig` builds
 //! them from the zig lib directory's sources: which sources (an
 //! architecture's directory substitutes for the generic source of the
 //! same name) and musl's own C flags. CSource.zig compiles them with

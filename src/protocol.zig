@@ -1,0 +1,268 @@
+//! std's compiler protocol (`--listen=-`), which `zig build`'s compile
+//! steps speak, for `bs` and `bs2`.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const BuildRunner = @import("BuildRunner.zig");
+const compilation = @import("compilation.zig");
+const diag = @import("diag.zig");
+const Frontend = @import("Frontend.zig");
+const Incremental = @import("Incremental.zig");
+const options = @import("options.zig");
+const toolchain = @import("toolchain.zig");
+
+/// All four servers accept a sequence of updates terminated by exit or
+/// EOF. Consume the whole frame before handing control to the compiler.
+pub fn nextUpdate(server: *std.zig.Server) !bool {
+    const hdr = server.receiveMessage() catch |err| switch (err) {
+        error.EndOfStream => return false,
+        else => |e| return e,
+    };
+    switch (hdr.tag) {
+        .exit => return false,
+        .update => try server.in.discardAll(hdr.bytes_len),
+        else => diag.fatal("unrecognized message from client: 0x{x}", .{@backingInt(hdr.tag)}),
+    }
+    return true;
+}
+
+test "listen: only complete updates run, and exit leaves later frames unread" {
+    const update = "\x01\x00\x00\x00\x03\x00\x00\x00abc";
+    const exit = "\x00\x00\x00\x00\x00\x00\x00\x00";
+    const stream = update ++ update ++ exit ++ update;
+    for (0..stream.len + 1) |cut| {
+        var in: Io.Reader = .fixed(stream[0..cut]);
+        var out: Io.Writer = .fixed(&.{});
+        var server: std.zig.Server = .{ .in = &in, .out = &out };
+        const complete = @min(cut / update.len, 2);
+        for (0..complete) |_| try testing.expect(try nextUpdate(&server));
+        if (complete < 2 and cut % update.len >= 8) {
+            try testing.expectError(error.EndOfStream, nextUpdate(&server));
+        } else {
+            try testing.expect(!try nextUpdate(&server));
+            if (cut >= 2 * update.len + exit.len) try testing.expectEqual(2 * update.len + exit.len, in.seek);
+        }
+    }
+}
+
+/// Serves std's compiler protocol (std/zig/Server.zig) on stdin and stdout,
+/// as upstream's `--listen=-`: `zig build`'s compile steps send `update`
+/// and then `exit`. Each update builds into `<local cache>/o/<digest>/`
+/// and answers with the inputs it read, then either the errors or the
+/// digest; errors travel as an ErrorBundle (`diag.toBundle`).
+pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Options) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    var in_buf: [256]u8 = undefined;
+    var out_buf: [4096]u8 = undefined;
+    var in = Io.File.stdin().readerStreaming(io, &in_buf);
+    var out = Io.File.stdout().writerStreaming(io, &out_buf);
+    var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
+    // The release whose build runner asks: it fails the step on another.
+    try server.serveStringMessage(.zig_version, toolchain.version);
+    try server.serveConfig(.{ .flags = .{
+        .output_mode = switch (opts.command) {
+            .build_obj, .test_obj => .Obj,
+            .build_lib => .Lib,
+            else => .Exe,
+        },
+        .link_mode = if (opts.dynamic or (opts.link_libc and !opts.musl and !opts.command.isObj() and opts.command != .build_lib)) .dynamic else .static,
+        .link_libc = opts.link_libc,
+        .link_libcpp = opts.link_libcpp,
+        .link_libunwind = opts.link_libcpp and opts.bs_target != .aarch64_macos,
+        .pie = false,
+    } });
+
+    const job: ?compilation.Job = if (opts.unsupported == null) try .init(init, args, opts) else null;
+    // The output goes where the build runner looks for it:
+    // `<local cache>/o/<hex digest>/<binary name>`, in one of the
+    // compilation's two directories. `zig build --watch` watches the
+    // output that run steps execute, also while it builds: a build that
+    // wrote into that directory would look like a change once it is done,
+    // and run them again. So a build that cannot leave the last output as
+    // it is writes into the other directory, as upstream's outputs move to
+    // a new digest's directory when they change.
+    const Out = struct { digest: [16]u8, bin: ?[]const u8, docs: ?[]const u8 };
+    var outs: [2]Out = undefined;
+    if (job) |*j| {
+        _, const key = try Incremental.compilationKey(arena, io, j.compile_args, j.zig_lib_dir, j.cache_target);
+        const name = try compilation.outputName(arena, opts.command, opts.dynamic, opts.version, j.stem, opts.bs_target == .aarch64_macos);
+        // A step without a binary (`-fno-emit-bin`, such as a `check`
+        // step) still links one there when the cache can take the build:
+        // the cache answers a build whose inputs did not change only from
+        // a linked output, and the runner sends such steps an update on
+        // every build. The runner does not look at the binary.
+        const hidden = opts.emit_bin == .none and j.cacheable();
+        for (&outs, Incremental.outputDigests(key)) |*o, digest| {
+            const dir = try Io.Dir.path.join(arena, &.{ j.cache_dirs.local, "o", &std.fmt.bytesToHex(digest, .lower) });
+            o.* = .{
+                .digest = digest,
+                .bin = switch (opts.emit_bin) {
+                    .none => if (hidden) try Io.Dir.path.join(arena, &.{ dir, name }) else null,
+                    .path => |p| p,
+                    .default => try Io.Dir.path.join(arena, &.{ dir, name }),
+                },
+                .docs = switch (opts.emit_docs) {
+                    .none => null,
+                    .path => |p| p,
+                    .default => try arena.print("{s}/{s}-docs", .{ dir, j.stem }),
+                },
+            };
+        }
+        // Upstream's compiler creates the local cache's `tmp`, where the
+        // build runner then writes the configuration without creating it.
+        try Io.Dir.cwd().createDirPath(io, try Io.Dir.path.join(arena, &.{ j.cache_dirs.local, "tmp" }));
+    }
+    // Which bs `bs build` last ran with this local cache, an input of every
+    // compilation, so that the runner's caches tell bs binaries apart
+    // (`BuildRunner.compiler_file`).
+    const compiler_id: ?[]const u8 = if (job) |*j| id: {
+        const p = try Io.Dir.path.join(arena, &.{ j.cache_dirs.local, BuildRunner.compiler_file });
+        Io.Dir.cwd().access(io, p, .{}) catch break :id null;
+        break :id p;
+    } else null;
+    const root_node = std.Progress.start(io, .{});
+    defer root_node.end();
+
+    while (try nextUpdate(&server)) {
+        const j = if (job) |*j| j else {
+            try serveUnsupported(&server, init.gpa, opts.unsupported.?);
+            continue;
+        };
+        // The last output is the newer one: a build that leaves it
+        // as it is does not touch it.
+        var current: u1 = 0;
+        var alt_path: ?[]const u8 = null;
+        if (opts.emit_bin != .path) if (outs[0].bin) |a| {
+            const b = outs[1].bin.?;
+            const ta = if (Io.Dir.cwd().statFile(io, a, .{})) |st| st.mtime.toNanoseconds() else |_| null;
+            const tb = if (Io.Dir.cwd().statFile(io, b, .{})) |st| st.mtime.toNanoseconds() else |_| null;
+            if (tb != null and (ta == null or tb.? > ta.?)) current = 1;
+            if (ta != null or tb != null) alt_path = outs[1 - current].bin;
+            try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(outs[current].bin.?).?);
+            if (alt_path) |p| try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(p).?);
+        };
+        const out_path = outs[current].bin;
+        var inputs: std.ArrayList(u8) = .empty;
+        var inc = j.openCache(out_path);
+        defer if (inc) |*i| i.close();
+        const outcome = try compilation.compile(init, j, if (inc) |*i| i else null, out_path, alt_path, root_node, &inputs);
+        if (compiler_id) |p| try compilation.appendInput(arena, &inputs, p);
+        if (outcome == .ok and outcome.ok.at_alt) current = 1 - current;
+        const docs_path = outs[current].docs;
+        const prefixed = try prefixInputs(arena, io, inputs.items, .{ .zig_lib_dir = j.zig_lib_dir, .trusted_lib = j.trusted_lib, .cache_dirs = j.cache_dirs, .build_root = j.opts.build_root });
+        if (prefixed.len != 0) try server.serveStringMessage(.file_system_inputs, prefixed);
+        switch (outcome) {
+            .ok => |r| {
+                if (docs_path) |p| try compilation.emitDocs(init, j, p, r.cache_hit);
+                if (out_path != null or docs_path != null) try server.serveEmitDigest(&outs[current].digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
+                try server.serveErrorBundle(.error_bundle, .empty);
+            },
+            .errors => |diags| try serveErrors(&server, init.gpa, diags, opts.reference_trace),
+            .failed => try serveErrors(&server, init.gpa, &.{.{ .loc = null, .msg = "the link failed; its error is on bs's stderr" }}, null),
+        }
+    }
+    std.process.exit(0);
+}
+
+/// Answers every update with `diags`, for a command bs does not
+/// implement.
+pub fn serveFailure(init: std.process.Init, diags: []const diag.Diagnostic, output_mode: std.lang.OutputMode) !void {
+    const io = init.io;
+    var in_buf: [256]u8 = undefined;
+    var out_buf: [4096]u8 = undefined;
+    var in = Io.File.stdin().readerStreaming(io, &in_buf);
+    var out = Io.File.stdout().writerStreaming(io, &out_buf);
+    var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
+    try server.serveStringMessage(.zig_version, toolchain.version);
+    try server.serveConfig(.{ .flags = .{ .output_mode = output_mode, .link_mode = .static, .link_libc = false, .link_libcpp = false, .link_libunwind = false, .pie = false } });
+    while (try nextUpdate(&server)) try serveErrors(&server, init.gpa, diags, null);
+    std.process.exit(0);
+}
+
+pub fn serveUnsupported(server: *std.zig.Server, gpa: Allocator, msg: []const u8) !void {
+    try serveErrors(server, gpa, &.{.{ .code = .unsupported, .loc = null, .msg = msg }}, null);
+}
+
+fn serveErrors(server: *std.zig.Server, gpa: Allocator, diags: []const diag.Diagnostic, ref_limit: ?u32) !void {
+    var wip: std.zig.ErrorBundle.Wip = try .init(gpa);
+    defer wip.deinit();
+    try diag.toBundle(&wip, diags, ref_limit);
+    var log: std.ArrayList(u8) = .empty;
+    defer log.deinit(gpa);
+    for (diags) |d| for (d.log) |l| {
+        try log.appendSlice(gpa, l);
+        try log.append(gpa, '\n');
+    };
+    var bundle = try wip.toOwnedBundle(log.items);
+    defer bundle.deinit(gpa);
+    try server.serveErrorBundle(.error_bundle, bundle);
+}
+
+/// The `file_system_inputs` message body: each absolute path relative to
+/// the first of the build runner's cache prefixes that contains it (zig
+/// lib, local cache, global cache, build root; else the working
+/// directory), as one prefix byte (`PathPrefix` + 1) and the sub path,
+/// separated by zero bytes; empty when there is nothing to report, which
+/// is then not sent (the runner cannot parse an empty list).
+///
+/// Files of a trusted zig lib directory (the default one, upstream zig
+/// 0.17.1's, which nobody edits; see `toolchain.LibDir`) are left out, about 700 of a
+/// configure script's 720: the runner would otherwise stat them for every
+/// configuration cache check, hash them all whenever its build script
+/// cannot be cached, and record each as a `--watch` input. With another
+/// lib directory (`--zig-lib-dir`, ZIG_LIB_DIR), every file is reported.
+pub fn prefixInputs(arena: Allocator, io: Io, inputs: []const u8, job: struct { zig_lib_dir: []const u8, trusted_lib: bool, cache_dirs: Frontend.CacheDirs, build_root: ?[]const u8 }) ![]const u8 {
+    if (inputs.len == 0) return "";
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    const Prefix = std.zig.Server.Message.PathPrefix;
+    const Root = struct { prefix: Prefix, path: []const u8 };
+    var roots: std.ArrayList(Root) = .empty;
+    try roots.append(arena, .{ .prefix = .zig_lib, .path = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, job.zig_lib_dir }) });
+    try roots.append(arena, .{ .prefix = .local_cache, .path = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, job.cache_dirs.local }) });
+    try roots.append(arena, .{ .prefix = .global_cache, .path = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, job.cache_dirs.global }) });
+    if (job.build_root) |br| try roots.append(arena, .{ .prefix = .build_root, .path = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, br }) });
+    try roots.append(arena, .{ .prefix = .cwd, .path = cwd });
+    const trusted_lib = job.trusted_lib;
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, inputs, 0);
+    while (it.next()) |raw| {
+        // Most inputs are the lib directory's, as the build read them:
+        // absolute already, so left out before resolving each.
+        if (trusted_lib and raw.len > roots.items[0].path.len and std.mem.startsWith(u8, raw, roots.items[0].path) and raw[roots.items[0].path.len] == '/') continue;
+        const abs = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, raw });
+        for (roots.items) |r| {
+            if (abs.len > r.path.len and std.mem.startsWith(u8, abs, r.path) and abs[r.path.len] == '/') {
+                if (r.prefix == .zig_lib and trusted_lib) break;
+                if (out.items.len != 0) try out.append(arena, 0);
+                try out.append(arena, @backingInt(r.prefix) + 1);
+                try out.appendSlice(arena, abs[r.path.len + 1 ..]);
+                break;
+            }
+        } else {
+            if (out.items.len != 0) try out.append(arena, 0);
+            try out.append(arena, @backingInt(Prefix.cwd) + 1);
+            try out.appendSlice(arena, abs);
+        }
+    }
+    return out.items;
+}
+
+test prefixInputs {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const lib = "/z/lib";
+    const dirs: Frontend.CacheDirs = .{ .local = "/p/.zig-cache", .global = "/g" };
+    const inputs = try std.mem.join(arena, "\x00", &.{ try Io.Dir.path.join(arena, &.{ lib, "std/std.zig" }), "/p/build.zig", "/g/p/dep/build.zig" });
+    // The default lib directory: its files are left out.
+    try testing.expectEqualStrings("\x05build.zig\x00\x04p/dep/build.zig", try prefixInputs(arena, io, inputs, .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
+    // Nothing else to report: nothing to send.
+    try testing.expectEqualStrings("", try prefixInputs(arena, io, inputs[0..std.mem.findScalar(u8, inputs, 0).?], .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
+    // Another lib directory: every file.
+    try testing.expectEqualStrings("\x02std/std.zig\x00\x05build.zig", try prefixInputs(arena, io, "/l/std/std.zig\x00/p/build.zig", .{ .zig_lib_dir = "/l", .trusted_lib = false, .cache_dirs = dirs, .build_root = "/p" }));
+}

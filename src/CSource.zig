@@ -25,11 +25,10 @@ const cache = @import("cache.zig");
 const cpu_mod = @import("cpu.zig");
 const diag = @import("diag.zig");
 const Incremental = @import("Incremental.zig");
-const ar = @import("link/Archive.zig");
-const main = @import("main.zig");
 const Musl = @import("Musl.zig");
 const toolchain = @import("toolchain.zig");
 const ToolRecord = @import("ToolRecord.zig");
+const ar = @import("link/Archive.zig");
 
 const CSource = @This();
 
@@ -87,7 +86,7 @@ pub const Flags = struct {
     no_builtin: ?bool = null,
     pic: ?bool = null,
     stack_protector: ?bool = null,
-    /// The module's `-O` (`main.parseOptions` sets it): Debug or ReleaseSafe.
+    /// The module's `-O` (`options.parseOptions` sets it): Debug or ReleaseSafe.
     optimize: ?std.lang.Optimize = null,
 
     pub fn inherit(f: Flags, root: Flags) Flags {
@@ -164,7 +163,7 @@ pub const Options = struct {
     /// A musl target (`x86_64-linux` is one): the triple's ABI, and with
     /// `link_libc` musl's headers, no PIC and libc++'s musl configuration.
     musl: bool = false,
-    /// An executable linking musl (`main.Options.musl`): build (or find)
+    /// An executable linking musl (`options.Options.musl`): build (or find)
     /// musl's crt1.o and libc.a (Musl.zig) and link them, as upstream
     /// does, but crt1.o after the C objects (`objectPaths`) and libc.a
     /// after the other libraries.
@@ -187,7 +186,7 @@ pub const Options = struct {
     unwind_tables: std.lang.UnwindTables,
     /// `cc_argv` left after the last `-M`, before every module's own.
     global_cc_argv: []const []const u8,
-    /// `-isystem` directories after libc's (`main.Options.c_native_includes`).
+    /// `-isystem` directories after libc's (`options.Options.c_native_includes`).
     native_includes: []const []const u8 = &.{},
     /// The native ABI (no `-target`): libc's headers are the system's
     /// (`libcIncludeDirs`).
@@ -845,7 +844,7 @@ pub fn cTarget(io: Io, glibc_version: ?std.SemanticVersion, musl: bool, cpu: std
     return target;
 }
 
-/// aarch64-macos for the macOS `versions` (`main.Options.macos_version`),
+/// aarch64-macos for the macOS `versions` (`options.Options.macos_version`),
 /// with the target's default CPU (apple_m1); callers set the
 /// compilation's.
 pub fn macosTarget(io: Io, versions: std.SemanticVersion.Range) !std.Target {
@@ -1384,7 +1383,7 @@ pub fn libcIncludeDirs(arena: Allocator, io: Io, environ: *const std.process.Env
         };
     } else if (native_abi) if (nativeLibcIncludes(arena, io, environ, global_cache) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        else => main.fatal("failed to find libc installation: {t}", .{err}),
+        else => diag.fatal("failed to find libc installation: {t}", .{err}),
     }) |dirs| return .{ .includes = dirs };
     return .{ .includes = (try std.zig.LibCDirs.detectFromBuilding(arena, .{ .root_dir = .cwd(), .sub_path = lib }, target)).libc_include_dir_list };
 }
@@ -1585,11 +1584,11 @@ fn runCc(arena: Allocator, io: Io, argv: []const []const u8, env: *const std.pro
 /// (main.zig's `forwarded_commands`).
 pub fn forward(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8) !void {
     const zig = toolchain.findZig(arena, io, environ);
-    const path = zig.found orelse main.fatal("'{s}' runs upstream zig 0.17.1; bs looked for it in BS_ZIG, as 'zig' on PATH, and in {s}", .{ args[0], zig.looked });
-    if (try checkZig(arena, io, path, "compiling C sources")) |msg| main.fatal("{s}", .{msg});
+    const path = zig.found orelse diag.fatal("'{s}' runs upstream zig 0.17.1; bs looked for it in BS_ZIG, as 'zig' on PATH, and in {s}", .{ args[0], zig.looked });
+    if (try checkZig(arena, io, path, "compiling C sources")) |msg| diag.fatal("{s}", .{msg});
     const argv = try std.mem.concat(arena, []const u8, &.{ &.{path}, args });
     const err = std.process.replace(io, .{ .argv = argv });
-    main.fatal("unable to run '{s}': {t}", .{ path, err });
+    diag.fatal("unable to run '{s}': {t}", .{ path, err });
 }
 
 /// Null when `zig` is the upstream release bs needs, else why not,

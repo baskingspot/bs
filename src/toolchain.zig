@@ -12,7 +12,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const cache = @import("cache.zig");
-const main = @import("main.zig");
+const diag = @import("diag.zig");
 
 /// The Zig release whose language bs compiles and whose upstream zig it uses.
 pub const version = "0.17.1";
@@ -103,7 +103,7 @@ fn check(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, glob
 /// The zig lib directory a compilation uses, and whether it is trusted:
 /// the default one (`defaultLibDir`), which nobody edits, so that cached
 /// builds need not stat its files (`Incremental.trusted_lib`, the build
-/// runner's stamp, `main.prefixInputs`).
+/// runner's stamp, `protocol.prefixInputs`).
 pub const LibDir = struct { path: []const u8, trusted: bool };
 
 /// `override` (`--zig-lib-dir`, `--zig-lib=`), else ZIG_LIB_DIR, else the
@@ -113,7 +113,7 @@ pub const LibDir = struct { path: []const u8, trusted: bool };
 pub fn libDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, override: ?[]const u8) !LibDir {
     const explicit = override orelse environ.get("ZIG_LIB_DIR") orelse return switch (try defaultLibDir(arena, io, environ, global_cache)) {
         .path => |p| .{ .path = p, .trusted = true },
-        .missing => |msg| main.fatal("{s}", .{msg}),
+        .missing => |msg| diag.fatal("{s}", .{msg}),
     };
     const default = switch (try defaultLibDir(arena, io, environ, global_cache)) {
         .path => |p| p,

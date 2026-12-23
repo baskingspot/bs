@@ -35,10 +35,10 @@ pub const Options = struct {
     unwind_tables: std.lang.UnwindTables = .async,
     /// `-ffuzz`.
     fuzz: bool = false,
-    /// `-O`, `-ferror-tracing` and `-fvalgrind`, resolved (`main.Options`).
+    /// `-O`, `-ferror-tracing` and `-fvalgrind`, resolved (`options.Options`).
     optimize: std.lang.Optimize = .debug,
     /// `builtin.zig_backend`: the backend upstream would compile with
-    /// (`main.Options.llvmBackend`), though bs compiles with its own.
+    /// (`options.Options.llvmBackend`), though bs compiles with its own.
     zig_backend: std.lang.CompilerBackend = .stage2_x86_64,
     error_tracing: bool = true,
     valgrind: bool = true,
@@ -64,11 +64,11 @@ pub const Options = struct {
     /// module's does; the builtin of a module whose options differ (see
     /// `main`) does not, or the program would export `_start` twice.
     start_code: bool = true,
-    /// Linux: the target as upstream resolves it (`main.checkTarget`),
+    /// Linux: the target as upstream resolves it (`options.checkTarget`),
     /// whose ABI, kernel and glibc versions and dynamic linker builtin
     /// states; without one, x86_64-linux-none.
     linux: ?std.Target = null,
-    /// aarch64-macos: the macOS versions (`main.checkTarget`).
+    /// aarch64-macos: the macOS versions (`options.checkTarget`).
     macos: std.SemanticVersion.Range = macos_default,
     /// `-lc++`.
     link_libcpp: bool = false,

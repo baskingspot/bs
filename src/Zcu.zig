@@ -178,7 +178,7 @@ is_test: bool,
 /// upstream (std's start code sets up no thread pointer then).
 single_threaded: bool,
 /// `builtin.zig_backend`: the backend upstream would compile with
-/// (`main.Options.zigBackend`), whose rules Sema follows where upstream's
+/// (`options.Options.zigBackend`), whose rules Sema follows where upstream's
 /// backends differ (tail calls).
 backend: std.lang.CompilerBackend,
 /// `-mcpu`: the CPU code is generated for, whose features say which vector

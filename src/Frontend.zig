@@ -119,7 +119,7 @@ pub const Module = struct {
     builtin_mod: Index = .builtin,
     /// `-ffuzz`: CodeGen instruments the module's functions.
     fuzz: bool = false,
-    /// `-ferror-tracing` as resolved (`main.Options.error_tracing`): Sema
+    /// `-ferror-tracing` as resolved (`options.Options.error_tracing`): Sema
     /// saves, pushes and restores error return traces in the module's
     /// functions.
     error_tracing: bool = true,
@@ -159,7 +159,7 @@ pub const ModuleArg = struct {
     path: []const u8,
     /// `name` or `name=module`.
     deps: []const []const u8,
-    /// Its `-ffuzz` or `-fno-fuzz`, if any; after `main.parseOptions`, the
+    /// Its `-ffuzz` or `-fno-fuzz`, if any; after `options.parseOptions`, the
     /// flag it inherits otherwise.
     fuzz: ?bool = null,
     /// Its `-O`, `-ferror-tracing` and `-fvalgrind` (or their negations),
@@ -167,10 +167,10 @@ pub const ModuleArg = struct {
     optimize: ?std.lang.Optimize = null,
     error_tracing: ?bool = null,
     valgrind: ?bool = null,
-    /// Its `-fno-builtin` (or `-fbuiltin`); after `main.parseOptions`, the
+    /// Its `-fno-builtin` (or `-fbuiltin`); after `options.parseOptions`, the
     /// root module's otherwise.
     no_builtin: ?bool = null,
-    /// Its `-fsanitize-c` mode, if given (`main.Options.sanitize_c_full`).
+    /// Its `-fsanitize-c` mode, if given (`options.Options.sanitize_c_full`).
     sanitize_c: ?std.zig.SanitizeC = null,
     /// The directory of its own generated `builtin.zig`, when those
     /// differ from the root module's, as upstream gives each set of

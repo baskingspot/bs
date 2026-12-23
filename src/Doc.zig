@@ -24,8 +24,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
+const diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
-const main = @import("main.zig");
 const toolchain = @import("toolchain.zig");
 
 const Doc = @This();
@@ -121,11 +121,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             return;
         } else if (std.mem.eql(u8, arg, "--zig-lib-dir")) {
             i += 1;
-            lib_flag = if (i < args.len) args[i] else main.fatal("expected an argument after {s}", .{arg});
+            lib_flag = if (i < args.len) args[i] else diag.fatal("expected an argument after {s}", .{arg});
         } else if (std.mem.startsWith(u8, arg, "-")) {
-            main.fatal("unrecognized parameter: '{s}'", .{arg});
+            diag.fatal("unrecognized parameter: '{s}'", .{arg});
         } else if (symbol != null) {
-            main.fatal("expected one symbol, found '{s}' and '{s}'", .{ symbol.?, arg });
+            diag.fatal("expected one symbol, found '{s}' and '{s}'", .{ symbol.?, arg });
         } else symbol = arg;
     }
     const sym = symbol orelse {
@@ -197,11 +197,11 @@ fn isClose(a: []const u8, b: []const u8) bool {
     var row: [65]usize = undefined;
     for (0..b.len + 1) |j| row[j] = j;
     for (a, 1..) |ca, ii| {
-        var diag = row[0];
+        var last = row[0];
         row[0] = ii;
         for (b, 1..) |cb, j| {
-            const next = @min(@min(row[j], row[j - 1]) + 1, diag + @intFromBool(std.ascii.toLower(ca) != std.ascii.toLower(cb)));
-            diag = row[j];
+            const next = @min(@min(row[j], row[j - 1]) + 1, last + @intFromBool(std.ascii.toLower(ca) != std.ascii.toLower(cb)));
+            last = row[j];
             row[j] = next;
         }
     }
@@ -223,7 +223,7 @@ fn addBuildModules(d: *Doc, init: std.process.Init, cwd: []const u8) !void {
     const result = std.process.run(arena, io, .{
         .argv = &.{ self_exe, "build", "--print-configuration-path" },
         .environ_map = init.environ_map,
-    }) catch |err| main.fatal("failed to run bs build: {t}", .{err});
+    }) catch |err| diag.fatal("failed to run bs build: {t}", .{err});
     const ok = switch (result.term) {
         .exited => |code| code == 0,
         else => false,
