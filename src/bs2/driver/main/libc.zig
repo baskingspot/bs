@@ -26,10 +26,9 @@ pub const Inputs = struct {
         defer cwd.deleteTree(io, dir) catch |err| std.log.warn("cannot remove {s}: {t}", .{ dir, err });
         const output = try Dir.path.join(arena, &.{ dir, "app" });
         var argv: std.ArrayList([]const u8) = .empty;
-        const cpu = if (opts.cpu == &std.Target.x86.cpu.x86_64_v2) "x86_64_v2" else "baseline";
         try argv.appendSlice(arena, &.{
-            zig,       "build-exe", "-O",    "Debug", "-fno-llvm",   "-fno-lld", "-lc",
-            "-target", opts.target, "-mcpu", cpu,     "--cache-dir", dir,        try arena.print("-femit-bin={s}", .{output}),
+            zig,       "build-exe", "-O",    "Debug",                    "-fno-llvm",   "-fno-lld", "-lc",
+            "-target", opts.target, "-mcpu", opts.cpu orelse "baseline", "--cache-dir", dir,        try arena.print("-femit-bin={s}", .{output}),
         });
         if (opts.rdynamic) try argv.append(arena, "-rdynamic");
         if (opts.zig_lib_dir) |lib| try argv.appendSlice(arena, &.{ "--zig-lib-dir", try cwd.realPathFileAlloc(io, lib, arena) });

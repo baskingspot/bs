@@ -13,16 +13,21 @@ const Manifest = @import("cache.zig").Manifest;
 const Checks = @import("codegen/Checks.zig");
 const inline_ir = @import("codegen/inline.zig");
 pub const diag = @import("diag.zig");
+pub const cpu = @import("cpu.zig");
 const Emit = @import("Emit.zig");
 pub const Frontend = @import("Frontend.zig");
 pub const Gpa = @import("Gpa.zig");
 pub const Incremental = @import("Incremental.zig");
+const InternPool = @import("InternPool.zig");
 const ElfInput = @import("link/ElfInput.zig");
+const MachOInput = @import("link/MachOInput.zig");
 pub const llvm = @import("llvm_ir/Module.zig");
 pub const llvm_link = @import("llvm_ir/link.zig");
 const Sema = @import("Sema.zig");
 pub const toolchain = @import("toolchain.zig");
 const Zcu = @import("Zcu.zig");
+
+pub const Target = InternPool.Target;
 
 /// With a cache, `name` is the file's absolute path, which a relink reads.
 pub const Input = struct { name: []const u8, bytes: []const u8, archive: bool };
@@ -31,7 +36,10 @@ pub const Input = struct { name: []const u8, bytes: []const u8, archive: bool };
 pub const Options = struct {
     zig_lib_dir: []const u8,
     frontend: Frontend.Options,
-    cpu: std.Target.Cpu,
+    /// One of `Target.of`, with its CPU.
+    target: std.Target,
+    /// `builtin.zig_backend`.
+    backend: std.lang.CompilerBackend,
     output: Builtin.OutputMode,
     /// The image is an object, also for an executable: `inputs` and
     /// undefined symbols are for a later link, or for none.
@@ -51,7 +59,7 @@ pub const Options = struct {
     cache: ?Cache,
     /// The result is LLVM IR (`src/llvm_ir/`), not an image; `inputs`, `entry`
     /// and `cache` are for the link, which is another call
-    /// (`llvm_link.link`).
+    /// (`llvm_link.link`). x86_64-linux only.
     release: ?llvm.Options,
 };
 
@@ -122,7 +130,7 @@ pub const Result = union(enum) {
     written: struct { unchanged: bool },
 };
 
-/// Compiles for x86_64-linux. The host gets a failed build's
+/// Compiles for `Options.target`. The host gets a failed build's
 /// diagnostics (`failed`), which live in `arena`, any build's inputs
 /// (`input`), some more than once, before an image in memory is linked the
 /// say in whether to (`analyzed`), and then the checks (`checked`, if
@@ -148,6 +156,8 @@ pub fn compile(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, h
 }
 
 fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host: anytype, inc_opt: ?*Incremental, mode: Incremental.ReplayMode, pins: *?*const Zcu.NamePins, own_mem: *?Emit.OwnMem) !?Result {
+    const target = Target.of(&opts.target) orelse return error.UnsupportedTarget;
+    if (opts.release != null and target != .x86_64_linux) return error.UnsupportedTarget;
     const cwd = Io.Dir.cwd();
     if (inc_opt) |i| if (try i.relinkIfUnchanged(cwd, opts.cache.?.output, true)) {
         try recordedInputs(&i.prev.?, host);
@@ -172,14 +182,15 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
 
     var zcu: Zcu = try .init(gpa, io, &fe);
     defer zcu.deinit();
-    zcu.ip.target = .x86_64_linux;
+    zcu.ip.target = target;
     zcu.ip.llvm = opts.release != null;
     zcu.is_test = opts.is_test;
     zcu.name_pins = pins.*;
     zcu.single_threaded = opts.single_threaded;
-    zcu.cpu = opts.cpu;
-    zcu.backend = if (opts.release != null) .stage2_llvm else .stage2_x86_64;
-    zcu.link_libc = opts.link_libc;
+    zcu.cpu = opts.target.cpu;
+    zcu.backend = opts.backend;
+    // libSystem, macOS's libc, is linked into every executable.
+    zcu.link_libc = opts.link_libc or target == .aarch64_macos;
     zcu.test_filters = opts.test_filters;
     if (opts.release) |release| {
         var module: llvm = .init(gpa, &zcu, release);
@@ -222,8 +233,11 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
     emit.obj = opts.object;
     emit.own_mem = own_mem_now;
     emit.entry_name = opts.entry;
+    if (target == .aarch64_macos) emit.macos_min = opts.target.os.version_range.semver.min;
     emit.enableInlining(inline_ir.budget, false);
-    var link_inputs: ElfInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false, .dynamic = false, .shared_libs = &.{}, .lld = false, .arch = .x86_64 };
+    var link_inputs: ElfInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false, .dynamic = false, .shared_libs = &.{}, .lld = false, .arch = if (target.arch() == .aarch64) .aarch64 else .x86_64 };
+    var macho_inputs: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
+    const target_inputs: Emit.Inputs = if (target == .aarch64_macos) .{ .macho = &macho_inputs } else .{ .elf = &link_inputs };
     emit.has_inputs = opts.inputs.len != 0;
     var checks: Checks = .{ .gpa = gpa, .io = io };
     defer checks.deinit();
@@ -234,8 +248,8 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
     // A lazy edit build relinks from the manifest, which reads the inputs
     // itself (`Incremental.linkFrom`).
     if (opts.inputs.len != 0 and !lazy) {
-        for (opts.inputs) |in| if (in.archive) try link_inputs.addArchive(in.name, in.bytes, false) else try link_inputs.addObject(in.name, in.bytes);
-        emit.inputs = .{ .elf = &link_inputs };
+        for (opts.inputs) |in| if (in.archive) try target_inputs.addArchive(in.name, in.bytes, false) else try target_inputs.addObject(in.name, in.bytes);
+        emit.inputs = target_inputs;
     }
     try zcu.lint_covered.resize(gpa, fe.files.items.len, false);
     try zcu.analyzeAll(&emit);

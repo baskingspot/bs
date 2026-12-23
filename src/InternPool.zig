@@ -70,6 +70,28 @@ pub const Target = enum {
     aarch64_macos,
     aarch64_linux,
 
+    /// Null: bs does not compile for `t`.
+    pub fn of(t: *const std.Target) ?Target {
+        return switch (t.os.tag) {
+            .linux => switch (t.cpu.arch) {
+                .x86_64 => .x86_64_linux,
+                .aarch64 => .aarch64_linux,
+                else => null,
+            },
+            .macos => if (t.cpu.arch == .aarch64) .aarch64_macos else null,
+            else => null,
+        };
+    }
+
+    /// `builtin.zig_backend` of the code bs generates. Its x86_64 backend is
+    /// the self-hosted one's peer; its aarch64 backend follows LLVM's rules
+    /// (tail calls, vector layout), so aarch64 reports `.stage2_llvm` unless
+    /// `-fno-llvm` (`no_llvm`) asks for upstream's self-hosted backend.
+    pub fn backend(t: Target, no_llvm: bool) std.lang.CompilerBackend {
+        if (t == .x86_64_linux) return .stage2_x86_64;
+        return if (no_llvm) .stage2_aarch64 else .stage2_llvm;
+    }
+
     pub fn name(t: Target) []const u8 {
         return switch (t) {
             .x86_64_linux => "x86_64-linux",

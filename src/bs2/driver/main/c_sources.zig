@@ -333,7 +333,7 @@ test "zig cc and c++ observe header edits and clean a failed batch before retry"
         try tmp.dir.writeFile(io, .{ .sub_path = "include/base.h", .data = if (i == 1) "#include \"missing.h\"\n" else "#define BASE 1\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = if (i == 2) "local value.hpp" else "include/local value.hpp", .data = contents });
         var headers: std.ArrayList([]const u8) = .empty;
-        const result = compile(arena, io, zig, .{ .triple = "x86_64-linux", .cpu = null }, &sources, &options, cache, &diagnostics.writer, &headers, &history);
+        const result = compile(arena, io, zig, .{ .triple = "x86_64-linux" }, &sources, &options, cache, &diagnostics.writer, &headers, &history);
         const expected: []const []const u8 = switch (i) {
             0 => &.{ c_header, early, cpp_header, cpp_shadow },
             1 => &.{ c_header, shadow, cpp_header, cpp_shadow },

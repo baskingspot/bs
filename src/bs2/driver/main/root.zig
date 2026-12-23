@@ -48,7 +48,7 @@ pub fn main(init_std: std.process.Init) !u8 {
 }
 
 fn build(init: std.process.Init, command: cli.Command) !u8 {
-    if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return error.UnsupportedBackend;
+    if (builtin.os.tag != .linux) return error.UnsupportedBackend;
     const arena = init.arena.allocator();
     const io = init.io;
     var env: toolchain.Env = undefined;
@@ -94,9 +94,9 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         .translate_c => |t| .{ t.header, t.target, false },
         .@"test" => |t| .{ t.root, t.target, t.emit != .none and !t.no_exec },
     };
-    const platform = try target.resolve(triple, &builtin.target);
-    if (platform.cpu.arch != .x86_64 or platform.os.tag != .linux) return error.UnsupportedBackend;
-    if (run and (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux)) return error.CannotRunTarget;
+    var platform = try target.resolve(triple, &builtin.target);
+    if (platform.os.tag != .linux) return error.UnsupportedBackend;
+    if (run and (builtin.cpu.arch != platform.cpu.arch or builtin.os.tag != platform.os.tag)) return error.CannotRunTarget;
 
     const arena = init.arena.allocator();
     if (command == .translate_c) {
@@ -113,10 +113,11 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
 
     const opts = buildOptions(&command);
     if (opts.graph.modules.count() > 1) try opts.graph.locate(arena, try std.process.currentPathAlloc(io, arena));
+    if (opts.cpu) |name| platform.cpu = try resolveCpu(arena, io, &platform, name, errors);
     var session = Session.init(init.gpa);
     defer session.deinit();
     session.target = platform;
-    session.cpu = opts.cpu orelse platform.cpu.model;
+    session.no_llvm = opts.no_llvm;
     session.single_threaded = opts.single_threaded;
     if (opts.link_libc and platform.abi == .none) return error.UnsupportedTarget;
     session.link_libc = opts.link_libc;
@@ -162,6 +163,20 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             return 1;
         },
     };
+}
+
+/// An x86_64 build takes few CPUs, an aarch64 one those bs does.
+fn resolveCpu(arena: Allocator, io: Io, platform: *const std.Target, name: []const u8, errors: *Io.Writer) !std.Target.Cpu {
+    if (platform.cpu.arch == .x86_64) {
+        const v2 = &std.Target.x86.cpu.x86_64_v2;
+        if (std.mem.eql(u8, name, v2.name)) return v2.toCpu(.x86_64);
+        try errors.print("error: -mcpu {s}: bs2 compiles for x86_64 CPUs 'baseline' and 'x86_64_v2'\n", .{name});
+        return error.UnsupportedCpu;
+    }
+    const resolved = Core.cpu.resolveAarch64(arena, io, name, platform.os.tag == .macos);
+    const refused = resolved.refused orelse return resolved.cpu;
+    try errors.print("error: {s}\n", .{refused});
+    return error.UnsupportedCpu;
 }
 
 /// Each check that remains, with its line, then how many do.
@@ -296,9 +311,8 @@ const Revision = struct {
         }
         while (next < b.objects.len) : (next += 1) objects[next] = try r.readInput(b.objects[next]);
         if (b.c_sources.len != 0) {
-            const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
             var headers: std.ArrayList([]const u8) = .empty;
-            const batch = c_sources.compile(r.arena, r.host.process.io, try r.zig(), .{ .triple = triple, .cpu = b.cpu, .host = &builtin.target }, b.c_sources, b.c_options, try r.workDir(), &r.cc_errors.writer, &headers, r.host.history);
+            const batch = c_sources.compile(r.arena, r.host.process.io, try r.zig(), .{ .triple = nativeTriple(b), .mcpu = if (b.cpu) |cpu| try r.arena.print("-mcpu={s}", .{cpu}) else "-mcpu=baseline", .host = &builtin.target }, b.c_sources, b.c_options, try r.workDir(), &r.cc_errors.writer, &headers, r.host.history);
             for (headers.items) |header| try r.watch(header);
             for (objects[b.objects.len..], b.c_sources, try batch) |*input, source, bytes| {
                 const name = if (mode == .Lib) try r.arena.print("{s}.o", .{Dir.path.stem(source.path)}) else source.path;
@@ -307,6 +321,10 @@ const Revision = struct {
         }
         r.objects = objects;
         r.archives = archives;
+    }
+
+    fn nativeTriple(b: *const cli.Build) []const u8 {
+        return if (std.mem.eql(u8, b.target, "native")) @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.abi) else b.target;
     }
 
     /// Where Zig works for this driver.
@@ -321,6 +339,10 @@ const Revision = struct {
         const opts = buildOptions(&command);
         const mode = outputMode(command);
         const check = command.checkOnly();
+        if (opts.optimize != .debug and session.target.cpu.arch != .x86_64) {
+            try r.cc_errors.writer.print("error: bs2 compiles for {t}-{t} only in Debug; its release modes are for x86_64-linux\n", .{ session.target.cpu.arch, session.target.os.tag });
+            return error.UnsupportedReleaseTarget;
+        }
         const name = if (opts.listen) |l| l.name else switch (opts.emit) {
             .cache => |name| name,
             .path => |path| Dir.path.basename(path),
@@ -444,7 +466,7 @@ const Revision = struct {
         const root = try Dir.path.join(r.arena, &.{ lib, "compiler_rt.zig" });
         var key: std.ArrayList([]const u8) = .empty;
         const self = try Dir.cwd().statFile(io, "/proc/self/exe", .{});
-        try key.append(r.arena, try r.arena.print("compiler_rt {d} {d} {d} {s}", .{ self.inode, self.size, self.mtime.nanoseconds, session.cpu.name }));
+        try key.append(r.arena, try r.arena.print("compiler_rt {d} {d} {d} {s}", .{ self.inode, self.size, self.mtime.nanoseconds, session.target.cpu.model.name }));
         try key.append(r.arena, try Dir.cwd().readFileAlloc(io, root, r.arena, .limited(1 << 24)));
         var names: std.ArrayList([]const u8) = .empty;
         var dir = try Dir.cwd().openDir(io, try Dir.path.join(r.arena, &.{ lib, "compiler_rt" }), .{ .iterate = true });
@@ -464,7 +486,7 @@ const Revision = struct {
         var own = Session.init(session.gpa);
         defer own.deinit();
         own.target = try target.resolve("x86_64-linux", &builtin.target);
-        own.cpu = session.cpu;
+        own.target.cpu = session.target.cpu;
         own.optimize = .fast;
         own.compiler_rt = true;
         r.supply(&own, .{ .zig_lib_dir = lib, .root = root, .output = .Obj }) catch |err| {
@@ -497,12 +519,15 @@ const Revision = struct {
             if (!std.mem.eql(u8, arg, "--listen=-")) try key.append(r.arena, arg);
         }
         // What this system decides of a native target, which `builtin` states.
-        const linux = session.target.os.version_range.linux;
-        try key.append(r.arena, try r.arena.print("--bs-native={t},{f},{f},{f}", .{ session.target.abi, linux.range.min, linux.range.max, linux.glibc }));
+        const versions = &session.target.os.version_range;
+        try key.append(r.arena, if (session.target.os.tag == .macos)
+            try r.arena.print("--bs-native={f},{f}", .{ versions.semver.min, versions.semver.max })
+        else
+            try r.arena.print("--bs-native={t},{f},{f},{f}", .{ session.target.abi, versions.linux.range.min, versions.linux.range.max, versions.linux.glibc }));
         return .{
             .dirs = r.host.dirs,
             .args = key.items,
-            .target = try r.arena.print("x86_64-linux@{s}", .{session.cpu.name}),
+            .target = try session.cacheTarget(r.arena),
             // People edit std too, so its files are checked like any other.
             .trusted_lib = false,
             .output = "",
@@ -568,7 +593,7 @@ const Revision = struct {
     fn linkLibc(r: *Revision, opts: *const cli.Build, program: []const u8, name: []const u8, dest: ?[]const u8) !Output {
         const io = r.host.process.io;
         var hash: std.crypto.hash.Blake3 = .init(.{});
-        for ([_][]const u8{ try r.zig(), opts.target, @tagName(builtin.abi), if (opts.cpu) |cpu| cpu.name else "", if (opts.rdynamic) "-rdynamic" else "", r.lib.?.path, program }) |part| hashPart(&hash, part);
+        for ([_][]const u8{ try r.zig(), opts.target, nativeTriple(opts), opts.cpu orelse "", if (opts.rdynamic) "-rdynamic" else "", r.lib.?.path, program }) |part| hashPart(&hash, part);
         for ([_][]const Session.LinkInput{ r.objects, r.archives }) |inputs| for (inputs) |input| {
             const position: usize = input.objects_before orelse 0;
             hashPart(&hash, std.mem.asBytes(&position));
@@ -728,7 +753,7 @@ const Revision = struct {
                     .src_loc = try sourceLocation(&wip, d.at),
                 }, notes);
             }
-        } else if ((err == error.CCompilationFailed or err == error.LibcLinkFailed) and r.cc_errors.written().len != 0) {
+        } else if ((err == error.CCompilationFailed or err == error.LibcLinkFailed or err == error.UnsupportedReleaseTarget) and r.cc_errors.written().len != 0) {
             try wip.addRootErrorMessage(.{ .msg = try wip.addString(std.mem.trimEnd(u8, r.cc_errors.written(), "\n")) });
         } else {
             const message = if (r.reading) |input| try r.arena.print("cannot read {f}: {t}", .{ std.zig.fmtString(input), err }) else @errorName(err);
@@ -748,7 +773,7 @@ fn serve(host: *Host, session: *Session, command: cli.Command, root: []const u8)
     const stdout = Io.File.stdout();
     try stdout.writeStreamingAll(io, try wire.handshake(.{ .flags = .{
         .output_mode = outputMode(command),
-        .link_mode = Session.linkMode(session.target.abi, session.link_libc, outputMode(command)),
+        .link_mode = session.linkMode(outputMode(command)),
         .link_libc = session.link_libc,
         .link_libcpp = false,
         .link_libunwind = false,
@@ -810,7 +835,6 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
         var session = Session.init(std.heap.smp_allocator);
         defer session.deinit();
         session.target = try target.resolve("x86_64-linux-gnu", &builtin.target);
-        session.cpu = session.target.cpu.model;
         session.link_libc = command.build_exe.link_libc;
         var last: ?Digest = null;
         for ([_]Step{
@@ -865,7 +889,6 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
     var session = Session.init(std.heap.smp_allocator);
     defer session.deinit();
     session.target = try target.resolve("x86_64-linux", &builtin.target);
-    session.cpu = session.target.cpu.model;
     for ([_]struct { lib: []const u8, ok: bool }{
         .{ .lib = "pub fn value() u8 { return @embedFile(\"app.zig\")[0]; }", .ok = true },
         .{ .lib = "pub fn value() u8 { return @embedFile(\"none\")[0]; }", .ok = false },
@@ -879,6 +902,70 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
         var child = try std.process.spawn(io, .{ .argv = &.{try revision.cacheOutput(artifact.digest, "app")} });
         try testing.expectEqual('p', (try child.wait(io)).exited);
     }
+}
+
+test "the session's target decides the code, and a cache keeps each target's apart" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try Dir.path.join(arena, &.{ dir, "a.zig" });
+    var process: std.process.Init = undefined;
+    process.io = io;
+    process.gpa = std.heap.smp_allocator;
+    process.environ_map = try arena.create(std.process.Environ.Map);
+    process.environ_map.* = try testing.environ.createMap(arena);
+    // An exported string says what the program saw of its target.
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data =
+        \\const b = @import("builtin");
+        \\pub const panic = @import("std").debug.no_panic;
+        \\export const seen = "<" ++ @tagName(b.cpu.arch) ++ "-" ++ @tagName(b.os.tag) ++ " " ++ b.cpu.model.name ++ " " ++ @tagName(b.zig_backend) ++ ">";
+        \\
+    });
+    // One command line, as `native` is on hosts that share a cache.
+    const args = &[_][]const u8{ "build-obj", root, "--listen=-", "--cache-dir", dir };
+    const command = try cli.parse(arena, args);
+    const host: Host = .{ .process = process, .args = args, .dirs = .{ .local = dir, .global = dir } };
+    const Case = struct { triple: []const u8, cpu: ?[]const u8 = null, no_llvm: bool = false, magic: []const u8, machine: ?std.elf.EM = null, seen: []const u8 };
+    const cases = [_]Case{
+        .{ .triple = "x86_64-linux", .magic = "\x7fELF", .machine = .X86_64, .seen = "<x86_64-linux x86_64 stage2_x86_64>" },
+        .{ .triple = "x86_64-linux", .cpu = "x86_64_v2", .magic = "\x7fELF", .machine = .X86_64, .seen = "<x86_64-linux x86_64_v2 stage2_x86_64>" },
+        .{ .triple = "aarch64-linux", .magic = "\x7fELF", .machine = .AARCH64, .seen = "<aarch64-linux generic stage2_llvm>" },
+        .{ .triple = "aarch64-linux", .cpu = "neoverse_n1", .magic = "\x7fELF", .machine = .AARCH64, .seen = "<aarch64-linux neoverse_n1 stage2_llvm>" },
+        .{ .triple = "aarch64-linux", .no_llvm = true, .magic = "\x7fELF", .machine = .AARCH64, .seen = "<aarch64-linux generic stage2_aarch64>" },
+        .{ .triple = "aarch64-macos", .magic = "\xcf\xfa\xed\xfe", .seen = "<aarch64-macos apple_m1 stage2_llvm>" },
+    };
+    for ([_][]const u8{ "off", "on" }) |mode| {
+        try process.environ_map.put("BS_CACHE", mode);
+        for ([_]bool{ false, true }) |again| for (cases) |case| {
+            var session = Session.init(std.heap.smp_allocator);
+            defer session.deinit();
+            session.target = try target.resolve(case.triple, &builtin.target);
+            session.no_llvm = case.no_llvm;
+            var errors: Io.Writer.Allocating = .init(arena);
+            if (case.cpu) |name| session.target.cpu = try resolveCpu(arena, io, &session.target, name, &errors.writer);
+            var revision: Revision = .init(arena, &host, root);
+            const artifact = (try revision.update(&session, command)).artifact orelse return error.TestMissingArtifact;
+            try testing.expectEqual(again and std.mem.eql(u8, mode, "on"), artifact.cache_hit);
+            const image = try Dir.cwd().readFileAlloc(io, try revision.cacheOutput(artifact.digest, "a.o"), arena, .limited(1 << 24));
+            try testing.expectStringStartsWith(image, case.magic);
+            if (case.machine) |machine| try testing.expectEqual(@backingInt(machine), std.mem.readInt(u16, image[18..20], .little));
+            try testing.expect(std.mem.find(u8, image, case.seen) != null);
+        };
+    }
+
+    // No release code for a target whose IR bs does not write.
+    var session = Session.init(std.heap.smp_allocator);
+    defer session.deinit();
+    session.target = try target.resolve("aarch64-linux", &builtin.target);
+    session.optimize = .fast;
+    var revision: Revision = .init(arena, &host, root);
+    const errors = (try revision.update(&session, try cli.parse(arena, args ++ .{"-Ofast"}))).errors;
+    try testing.expectEqualStrings("error: bs2 compiles for aarch64-linux only in Debug; its release modes are for x86_64-linux", errors.nullTerminatedString(errors.getErrorMessage(errors.getMessages()[0]).msg));
 }
 
 test "an edit reuses nothing that earlier edits made out of date while no code reached it" {
@@ -925,7 +1012,6 @@ test "an edit reuses nothing that earlier edits made out of date while no code r
         var session = Session.init(std.heap.smp_allocator);
         defer session.deinit();
         session.target = try target.resolve("x86_64-linux", &builtin.target);
-        session.cpu = session.target.cpu.model;
         var revision: Revision = .init(arena, &host, root);
         const artifact = (try revision.update(&session, command)).artifact orelse return error.TestMissingArtifact;
         var child = try std.process.spawn(io, .{ .argv = &.{try revision.cacheOutput(artifact.digest, "a")} });
@@ -976,7 +1062,6 @@ test "--unproven names each check that remains, and what a program says removes 
     var session = Session.init(std.heap.smp_allocator);
     defer session.deinit();
     session.target = try target.resolve("x86_64-linux", &builtin.target);
-    session.cpu = session.target.cpu.model;
     const host: Host = .{ .process = process, .args = args, .dirs = .{ .local = root, .global = root } };
     var revision: Revision = .init(arena, &host, path);
     _ = try revision.build(&session, try cli.parse(arena, args), try Dir.path.join(arena, &.{ root, "a" }));

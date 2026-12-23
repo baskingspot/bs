@@ -27,8 +27,12 @@ pub const LinkInput = struct {
 };
 
 gpa: Allocator,
+/// What the build is for, with its CPU. Everything that depends on the
+/// target derives from it: bs's own target (`Core.Target`), the `builtin`
+/// modules, the cache's key (`cacheTarget`).
 target: std.Target = undefined,
-cpu: *const std.Target.Cpu.Model = undefined,
+/// `-fno-llvm`, which changes `builtin.zig_backend` on aarch64.
+no_llvm: bool = false,
 single_threaded: bool = false,
 link_libc: bool = false,
 /// With a mode other than Debug, `finish` returns LLVM IR, not an image.
@@ -88,8 +92,24 @@ pub fn deinit(s: *Session) void {
     s.* = undefined;
 }
 
-pub fn linkMode(abi: std.Target.Abi, link_libc: bool, output: std.lang.OutputMode) std.lang.LinkMode {
-    return if (link_libc and abi == .gnu and output == .Exe) .dynamic else .static;
+pub fn linkMode(s: *const Session, output: std.lang.OutputMode) std.lang.LinkMode {
+    if (s.target.os.tag == .macos) return .dynamic;
+    return if (s.link_libc and s.target.abi == .gnu and output == .Exe) .dynamic else .static;
+}
+
+/// As upstream's defaults, which take LLVM for a release mode.
+fn backend(s: *const Session) std.lang.CompilerBackend {
+    if (s.optimize != .debug) return .stage2_llvm;
+    return core.Target.of(&s.target).?.backend(s.no_llvm);
+}
+
+/// `Core.Cache.target`: no two targets, CPUs or backends share a cache entry.
+pub fn cacheTarget(s: *const Session, arena: Allocator) ![]const u8 {
+    var name: std.ArrayList(u8) = .empty;
+    try name.print(arena, "{s}@{s}", .{ core.Target.of(&s.target).?.name(), s.target.cpu.model.name });
+    for (s.target.cpu.features.ints) |word| try name.print(arena, ":{x}", .{word});
+    try name.print(arena, "={t}", .{s.backend()});
+    return name.items;
 }
 
 /// Starts a build and returns the first file it needs, absolute or relative
@@ -98,6 +118,8 @@ pub fn linkMode(abi: std.Target.Abi, link_libc: bool, output: std.lang.OutputMod
 /// borrowed until `finish` or `cancel`.
 pub fn start(s: *Session, request: Request) !?[]const u8 {
     if (s.run != null) return error.Busy;
+    const target = core.Target.of(&s.target) orelse return error.UnsupportedTarget;
+    if (s.optimize != .debug and target != .x86_64_linux) return error.UnsupportedTarget;
     _ = s.arena.reset(.retain_capacity);
     s.diagnostics = &.{};
     s.inputs = .empty;
@@ -220,7 +242,6 @@ const Run = struct {
     fn resolve(r: *Run) !core.Options {
         const s = r.session;
         const arena = r.arena.allocator();
-        const cpu = s.cpu.toCpu(.x86_64);
         const is_test = r.request.tests != null;
         const output: core.Builtin.OutputMode = switch (r.request.output) {
             .Exe => .Exe,
@@ -243,11 +264,12 @@ const Run = struct {
                 .glibc = if (s.link_libc and s.target.abi == .gnu) s.target.os.version_range.linux.glibc else null,
                 .musl = s.link_libc and s.target.abi == .musl,
                 .start_code = false,
-                .linux = s.target,
-                .cpu = cpu,
+                .linux = if (s.target.os.tag == .linux) s.target else null,
+                .macos = if (s.target.os.tag == .macos) s.target.os.version_range.semver else core.Builtin.macos_default,
+                .cpu = s.target.cpu,
+                .target = core.Target.of(&s.target).?,
                 .optimize = s.optimize,
-                // As upstream's defaults with its LLVM backend.
-                .zig_backend = if (s.optimize == .debug) .stage2_x86_64 else .stage2_llvm,
+                .zig_backend = s.backend(),
                 .error_tracing = s.optimize == .debug,
                 .valgrind = s.optimize == .debug,
                 .strip = s.strip,
@@ -300,7 +322,8 @@ const Run = struct {
                 .error_tracing = !release,
                 .no_builtin = s.compiler_rt,
             },
-            .cpu = cpu,
+            .target = s.target,
+            .backend = s.backend(),
             .output = output,
             .object = !exe or libc or r.request.check,
             .link_libc = libc,

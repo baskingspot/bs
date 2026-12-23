@@ -33,7 +33,7 @@ pub const usage =
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
     \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file)...; the first module is main.
     \\Main requires a .zig file. A dependency can name a binary file for @embedFile.
-    \\Executable options: -fentry=<export>, -target <triple> (default native), -mcpu baseline|native|x86_64_v2 (native uses baseline), -O Debug
+    \\Executable options: -fentry=<export>, -target <triple> (default native), -mcpu baseline|native|<cpu> (native uses baseline), -O Debug
     \\Zig module options: -fsingle-threaded or -fno-single-threaded (default)
     \\Additional inputs for build-exe, run and test: [file.c | file.cpp | file.o | lib.a]...
     \\For C and C++ sources: [-I dir]... [-D name[=value]]... (joined forms also accepted)
@@ -41,7 +41,8 @@ pub const usage =
     \\  -cflags [flags] -- replaces flags for following sources; -cflags -- clears them.
     \\  Supported: -I, -D, -U, -isystem, -idirafter, -include, -std=, -W warnings.
     \\Freestanding C++ only: use extern "C" interfaces. No C++ runtime, exceptions or RTTI.
-    \\x86_64-linux Debug: export fn main or pub fn main() void, u8, !void or !u8.
+    \\Targets: x86_64-linux, with -mcpu x86_64_v2, and aarch64-linux, with any aarch64 CPU and +feature or -feature, in Debug only.
+    \\Programs: export fn main or pub fn main() void, u8, !void or !u8.
     \\-lc selects the target C runtime (dynamic glibc or static musl) and its main entry point.
     \\Errors from main exit with status 1 without a stack trace. Only main with std.process.Init logs the error.
     \\
@@ -167,7 +168,11 @@ pub const Build = struct {
     no_exec: bool,
     emit: Emit,
     target: []const u8,
-    cpu: ?*const std.Target.Cpu.Model,
+    /// `-mcpu`'s value, which only the target can tell the meaning of.
+    /// Null, `baseline` and `native` are its baseline, which is null here.
+    cpu: ?[]const u8,
+    /// `-fno-llvm`.
+    no_llvm: bool,
     single_threaded: bool,
     /// Debug, or a mode that LLVM compiles bs's IR in.
     optimize: std.lang.Optimize,
@@ -189,9 +194,9 @@ pub const Build = struct {
 
 /// Zig 0.17's names and the older ones. ReleaseSmall is not supported yet.
 const optimize_names: std.StaticStringMap(std.lang.Optimize) = .initComptime(.{
-    .{ "debug", .debug },      .{ "Debug", .debug },
-    .{ "safe", .safe },        .{ "ReleaseSafe", .safe },
-    .{ "fast", .fast },        .{ "ReleaseFast", .fast },
+    .{ "debug", .debug }, .{ "Debug", .debug },
+    .{ "safe", .safe },   .{ "ReleaseSafe", .safe },
+    .{ "fast", .fast },   .{ "ReleaseFast", .fast },
 });
 
 /// Maker 0.17.1 uses the same compiler for its configurer and project steps.
@@ -284,7 +289,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var run_args: []const []const u8 = &.{};
     const ModuleTarget = struct {
         triple: ?[]const u8 = null,
-        cpu: ?*const std.Target.Cpu.Model = null,
+        cpu: ?[]const u8 = null,
         single_threaded: ?bool = null,
         optimize: ?std.lang.Optimize = null,
     };
@@ -292,6 +297,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var root_target: ?ModuleTarget = null;
     var listen = false;
     var strip = false;
+    var no_llvm = false;
     var emit_llvm_ir: ?[]const u8 = null;
     var c_options: std.ArrayList(cc.Option) = .empty;
     var graph: Graph = .empty;
@@ -308,10 +314,12 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             break;
         }
         // Maker can spell out the Debug defaults for each module.
-        if (!translate and (std.mem.eql(u8, arg, "-fno-llvm") or std.mem.eql(u8, arg, "-fno-strip") or std.mem.eql(u8, arg, "-fno-lto"))) continue;
+        if (!translate and (std.mem.eql(u8, arg, "-fno-strip") or std.mem.eql(u8, arg, "-fno-lto"))) continue;
         // As with bs, an executable is static and at a fixed address.
         if (executable and (std.mem.eql(u8, arg, "-fPIE") or std.mem.eql(u8, arg, "-fno-PIE"))) continue;
-        if (!translate and std.mem.eql(u8, arg, "-fno-sanitize-c")) {
+        if (!translate and std.mem.eql(u8, arg, "-fno-llvm")) {
+            no_llvm = true;
+        } else if (!translate and std.mem.eql(u8, arg, "-fno-sanitize-c")) {
             no_sanitize_c = true;
         } else if (!translate and std.mem.eql(u8, arg, "-fsingle-threaded")) {
             pending.single_threaded = true;
@@ -329,13 +337,9 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             };
             if (name.len == 0 or name[0] == '-') return error.MissingArgument;
             // As in target.resolve, native uses the platform baseline. Keep
-            // the explicit query so it cannot inherit a parent's v2 model.
-            pending.cpu = if (std.mem.eql(u8, name, "baseline") or std.mem.eql(u8, name, "native"))
-                &std.Target.x86.cpu.x86_64
-            else if (std.mem.eql(u8, name, "x86_64_v2"))
-                &std.Target.x86.cpu.x86_64_v2
-            else
-                return error.UnsupportedOption;
+            // the explicit query so it cannot inherit a parent's model.
+            if (std.mem.startsWith(u8, name, "native") and name.len != "native".len) return error.UnsupportedOption;
+            pending.cpu = if (std.mem.eql(u8, name, "native")) "baseline" else name;
         } else if (std.mem.cutPrefix(u8, arg, "-O")) |mode| {
             if (mode.len == 0) {
                 i += 1;
@@ -429,9 +433,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             // represent only the root's platform, with baseline CPU by default.
             if (root_target) |fixed| {
                 if (pending.triple != null or pending.cpu != null) {
-                    const baseline = &std.Target.x86.cpu.x86_64;
                     if (!std.mem.eql(u8, fixed.triple orelse "native", pending.triple orelse "native") or
-                        (fixed.cpu orelse baseline) != (pending.cpu orelse baseline)) return error.UnsupportedOption;
+                        !std.mem.eql(u8, fixed.cpu orelse "baseline", pending.cpu orelse "baseline")) return error.UnsupportedOption;
                 }
                 // A module inherits the root's mode.
                 if (pending.optimize) |o| if (o != fixed.optimize orelse .debug) return error.UnsupportedOption;
@@ -561,7 +564,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .no_exec = no_exec or listen,
         .run_args = run_args,
         .target = triple,
-        .cpu = platform.cpu,
+        .cpu = if (platform.cpu) |cpu| if (std.mem.eql(u8, cpu, "baseline")) null else cpu else null,
+        .no_llvm = no_llvm,
         .single_threaded = platform.single_threaded orelse false,
         .optimize = platform.optimize orelse .debug,
         .strip = strip,
@@ -765,15 +769,13 @@ test "Maker baseline and mixed-source CPU selection" {
     }
     for ([_][]const []const u8{ &.{ "-mcpu", "x86_64_v2" }, &.{"-mcpu=x86_64_v2"} }) |flags| {
         const command = try parse(a, try std.mem.concat(a, []const u8, &.{ &.{ "run", "app.zig", "file.c", "other.cpp" }, flags }));
-        try testing.expectEqualStrings("x86_64_v2", command.run.cpu.?.name);
+        try testing.expectEqualStrings("x86_64_v2", command.run.cpu.?);
         try testing.expectEqual(2, command.run.c_sources.len);
     }
     const repeated = try parse(a, &.{ "run", "app.zig", "-mcpu=baseline", "-mcpu=x86_64_v2" });
-    try testing.expectEqualStrings("x86_64_v2", repeated.run.cpu.?.name);
+    try testing.expectEqualStrings("x86_64_v2", repeated.run.cpu.?);
     try testing.expectError(error.MissingArgument, parse(a, &.{ "build-lib", "lib.zig", "-mcpu" }));
-    for ([_][]const u8{ "native+avx", "baseline+avx", "x86_64_v3" }) |cpu| {
-        try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "app.zig", "-mcpu", cpu }));
-    }
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "app.zig", "-mcpu", "native+avx" }));
 }
 
 test "Maker can disable LTO for a Debug executable" {
@@ -883,7 +885,7 @@ test "only a module without a target query inherits the root platform" {
         }
         const b = (try result).@"test";
         try testing.expectEqualStrings(if (expected == .native or expected == .native_v2) "native" else "x86_64-linux", b.target);
-        try testing.expectEqualStrings(if (expected == .native_v2 or expected == .linux_v2) "x86_64_v2" else "x86_64", if (b.cpu) |cpu| cpu.name else "x86_64");
+        try testing.expectEqualStrings(if (expected == .native_v2 or expected == .linux_v2) "x86_64_v2" else "baseline", b.cpu orelse "baseline");
     };
 }
 

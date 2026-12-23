@@ -72,7 +72,8 @@ pub fn validateFlags(flags: []const []const u8) !void {
 
 pub const Target = struct {
     triple: []const u8,
-    cpu: ?*const std.Target.Cpu.Model,
+    /// The whole argument that names the CPU.
+    mcpu: []const u8 = "-mcpu=baseline",
     host: ?*const std.Target = null,
 };
 
@@ -92,9 +93,7 @@ pub const Request = struct {
 /// Reserve max_fixed_args slots plus two per option and one per extra flag.
 /// Failure leaves storage unchanged. Prefix ambiguous paths with `./`.
 pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, InvalidArgument, NoSpaceLeft }![]const []const u8 {
-    const platform = target.resolve(request.target.triple, request.target.host) catch return error.UnsupportedTarget;
-    const cpu = request.target.cpu orelse platform.cpu.model;
-    const model = if (cpu == platform.cpu.model) "-mcpu=baseline" else if (platform.cpu.arch == .x86_64 and cpu == &std.Target.x86.cpu.x86_64_v2) "-mcpu=x86_64_v2" else return error.UnsupportedTarget;
+    _ = target.resolve(request.target.triple, request.target.host) catch return error.UnsupportedTarget;
     try validate(request.zig);
     for ([_][]const u8{ request.source, request.object, request.depfile }) |path| try validate(path);
     for (request.options) |option| switch (option) {
@@ -103,7 +102,7 @@ pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, I
 
     const cpp = request.language == .cpp;
     // Keep Debug checks without depending on a UBSan handler runtime.
-    const prefix = [_][]const u8{ request.zig, if (cpp) "c++" else "cc", "-target", request.target.triple, model, "-O0", "-g", "-fno-omit-frame-pointer", "-fPIC", "-fsanitize-trap=undefined" };
+    const prefix = [_][]const u8{ request.zig, if (cpp) "c++" else "cc", "-target", request.target.triple, request.target.mcpu, "-O0", "-g", "-fno-omit-frame-pointer", "-fPIC", "-fsanitize-trap=undefined" };
     const suffix = [_][]const u8{ "-MD", "-MV", "-MF", request.depfile, "-x", if (cpp) "c++" else "c", "-c", request.source, "-o", request.object };
     const flags: []const []const u8 = if (cpp) &cpp_flags else &.{};
     const fixed = prefix.len + flags.len + suffix.len + request.extra_flags.len;
@@ -141,7 +140,7 @@ test "source suffixes match Zig's case-sensitive C++ extensions" {
 test "Debug argv preserves option order, duplicates and argument boundaries" {
     const request: Request = .{
         .zig = "my tools/zig",
-        .target = .{ .triple = "aarch64-linux-gnu", .cpu = null },
+        .target = .{ .triple = "aarch64-linux-gnu" },
         .language = .cpp,
         .source = "src/a file.cpp",
         .object = "out/a.o",
@@ -167,7 +166,7 @@ test "Debug argv preserves option order, duplicates and argument boundaries" {
 
 test "C uses an explicit platform and no implicit options" {
     var storage: [32][]const u8 = undefined;
-    var request: Request = .{ .zig = "zig", .target = .{ .triple = "native", .cpu = null }, .language = .c, .source = "x.c", .object = "x.o", .depfile = "x.d", .options = &.{}, .extra_flags = &.{} };
+    var request: Request = .{ .zig = "zig", .target = .{ .triple = "native" }, .language = .c, .source = "x.c", .object = "x.o", .depfile = "x.d", .options = &.{}, .extra_flags = &.{} };
     for ([_][]const u8{ "native", "x86_64-macos", "aarch64-windows" }) |name| {
         request.target.triple = name;
         try testing.expectError(error.UnsupportedTarget, plan(&storage, request));
@@ -181,14 +180,12 @@ test "C uses an explicit platform and no implicit options" {
         try testing.expectEqualStrings("-mcpu=baseline", argv[4]);
         try testing.expectEqualStrings("c", argv[15]);
     }
-    request.target.cpu = &std.Target.x86.cpu.x86_64_v2;
-    try testing.expectError(error.UnsupportedTarget, plan(&storage, request));
     const host = try target.resolve("x86_64-linux-musl", null);
-    request.target = .{ .triple = "x86_64-native-gnu", .cpu = null, .host = &host };
+    request.target = .{ .triple = "x86_64-native-gnu", .host = &host };
     const native = try plan(&storage, request);
     try testing.expectEqualStrings("x86_64-native-gnu", native[3]);
     try testing.expectEqualStrings("-mcpu=baseline", native[4]);
-    request.target = .{ .triple = "x86_64-linux", .cpu = &std.Target.x86.cpu.x86_64_v2 };
+    request.target = .{ .triple = "x86_64-linux", .mcpu = "-mcpu=x86_64_v2" };
     for ([_]Language{ .c, .cpp }) |language_tag| {
         request.language = language_tag;
         const argv = try plan(&storage, request);

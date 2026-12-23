@@ -303,15 +303,10 @@ pub const Options = struct {
         return opts.use_llvm orelse (opts.optimize != .debug or opts.bs_target != .x86_64_linux);
     }
 
-    /// `builtin.zig_backend` of a compilation bs compiles: the backend that
-    /// compiles it. bs's x86_64 backend is the self-hosted one's peer,
-    /// `.stage2_x86_64`, in every mode; its aarch64 backend follows LLVM's
-    /// rules (tail calls, vector layout), so aarch64 reports `.stage2_llvm`
-    /// unless `-fno-llvm` asks for upstream's self-hosted backend.
+    /// `builtin.zig_backend` of a compilation bs compiles.
     pub fn zigBackend(opts: *const Options) std.lang.CompilerBackend {
         if (opts.use_llvm == true) return .stage2_llvm;
-        if (opts.bs_target == .x86_64_linux) return .stage2_x86_64;
-        return if (opts.use_llvm == false) .stage2_aarch64 else .stage2_llvm;
+        return opts.bs_target.backend(opts.use_llvm == false);
     }
 
     /// Why upstream zig of the same release compiles this rather than bs,
@@ -512,7 +507,7 @@ fn cacheTarget(arena: Allocator, opts: *const Options, env: *const std.process.E
     const forward_on = forwarding(env);
     const cpu_name = try cpu_mod.cacheName(arena, opts.cpu, cpu_mod.targetDefault(opts.bs_target.arch(), opts.bs_target == .aarch64_macos));
     const backend = opts.zigBackend();
-    const default_backend: std.lang.CompilerBackend = if (opts.bs_target == .x86_64_linux) .stage2_x86_64 else .stage2_llvm;
+    const default_backend = opts.bs_target.backend(false);
     const builtins = !opts.no_builtin and for (opts.modules) |m| {
         if (m.no_builtin.?) break false;
     } else true;
