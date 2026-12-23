@@ -23655,6 +23655,8 @@ fn hasUndefElem(sema: *Sema, ref: Ref) CompileError!bool {
 /// instruction (`vectorNative`), or null.
 fn vectorArith(sema: *Sema, block: *Block, tag: Zir.Inst.Tag, ty: Index, lhs: Ref, rhs: Ref) CompileError!?Ref {
     const float = Type.class(sema.ip, Type.childType(sema.ip, ty)) == .float;
+    // LLVM learns that they fit; bs's own backends take scalars.
+    const exact = !float and !block.want_safety and sema.ip.llvm;
     const op: vector.Op, const ir_tag: Ir.Inst.Tag = switch (tag) {
         .bit_and => .{ .bit_and, .bit_and },
         .bit_or => .{ .bit_or, .bit_or },
@@ -23663,21 +23665,22 @@ fn vectorArith(sema: *Sema, block: *Block, tag: Zir.Inst.Tag, ty: Index, lhs: Re
         .add_unsafe => if (float) .{ .add_float, .add_float } else .{ .add_wrap, .add_wrap },
         .subwrap => .{ .sub_wrap, .sub_wrap },
         .mulwrap => .{ .mul_wrap, .mul_wrap },
-        .add => if (float) .{ .add_float, .add_float } else return null,
-        .sub => if (float) .{ .sub_float, .sub_float } else return null,
-        .mul => if (float) .{ .mul_float, .mul_float } else return null,
+        .add => if (float) .{ .add_float, .add_float } else if (exact) .{ .add_wrap, .add_wrap } else return null,
+        .sub => if (float) .{ .sub_float, .sub_float } else if (exact) .{ .sub_wrap, .sub_wrap } else return null,
+        .mul => if (float) .{ .mul_float, .mul_float } else if (exact) .{ .mul_wrap, .mul_wrap } else return null,
         .div => if (float) .{ .div_float, .div_float } else return null,
         .min => if (float) .{ .min, .min_float } else .{ .min, .min_int },
         .max => if (float) .{ .max, .max_float } else .{ .max, .max_int },
         else => return null,
     };
     if (!try sema.vectorNative(block, op, ty, &.{ lhs, rhs })) return null;
+    if (exact and (tag == .add or tag == .sub or tag == .mul)) return try sema.addExactOp(block, ir_tag, lhs, rhs);
     const result = try sema.addBinOp(block, ir_tag, lhs, rhs);
     return result;
 }
 
 /// `lhs << rhs` or `lhs >> rhs` (`tag`, also exact) on vector type `ty` as
-/// one `shl` or `shr` (`vectorNative`), or null. SIMD shifts take one
+/// one `shl` or `shr` (`vectorNative`), or null. Outside LLVM, SIMD shifts take one
 /// amount for every lane, so `rhs`, already of the amount type, must be
 /// uniform: a comptime splat, or a runtime `@splat`. The amount type keeps
 /// it below the lanes' bits, which are a power of two (lanes are not
@@ -23696,13 +23699,15 @@ fn vectorShift(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, ty: Inde
     if (Type.class(ip, elem) != .int) return null;
     const len = ip.keyPayload(.vector_type, ty).len;
     const bits = Type.intInfo(ip, elem).bits;
-    if (bits == 0 or bits > 64) return null;
+    if (if (ip.llvm) !std.math.isPowerOfTwo(bits) else bits == 0 or bits > 64) return null;
     if (sema.typeOf(rhs) != try sema.vectorType(len, try sema.intType(.unsigned, Type.log2IntBits(bits)))) return null;
     if (!vector.native(&sema.zcu.cpu, ip, if (left) .shl else .shr, ty)) return null;
-    if (exact and block.want_safety and len > vector.max_bools) return null;
+    if (exact and block.want_safety and len > vector.max_bools and !ip.llvm) return null;
     if (try sema.hasUndefElem(lhs) or try sema.hasUndefElem(rhs)) return null;
     if (sema.resolveValue(lhs) != null and sema.resolveValue(rhs) != null) return null;
-    if (sema.resolveValue(rhs)) |v| {
+    if (ip.llvm) {
+        // Each lane can have its own amount.
+    } else if (sema.resolveValue(rhs)) |v| {
         const first = try sema.elemValue(v, 0);
         for (1..len) |i| if (try sema.elemValue(v, @intCast(i)) != first) return null;
     } else {
