@@ -6022,3 +6022,36 @@ pub const case_5685 = .{
     }.start,
     42,
 };
+
+pub const case_5686 = .{ struct {
+    fn check(ok: bool) void {
+        if (!ok) unreachable;
+    }
+    pub fn start() u8 {
+        const Other = enum { a, b };
+        const U = union(enum) { empty, data: u8, zero: u0, other: Other };
+        const tagged: U = .zero;
+        const init: U = .{ .zero = undefined };
+        comptime {
+            const S = struct { a: u0, b: u8, c: void };
+            const s: [2]S = undefined;
+            check(s[1].a + 0 == 0);
+            const v: @Vector(3, u0) = undefined;
+            check(@reduce(.Add, v) == 0);
+            const One = union(enum) { none: noreturn, only: u0 };
+            const one: One = undefined;
+            check(one == .only and one.only == 0);
+            const never: ?noreturn = undefined;
+            check(never == null);
+        }
+        const x = switch (tagged) {
+            .zero => |z| @as(u8, 21) + z,
+            else => 1,
+        };
+        const y = switch (init) {
+            .zero => |z| @as(u8, 21) + z,
+            else => 1,
+        };
+        return x + y;
+    }
+}.start, 42 };

@@ -3940,7 +3940,11 @@ fn zirString(sema: *Sema, s: Zir.NullTerminatedString) []const u8 {
     return sema.code.nullTerminatedString(s);
 }
 
-fn undefValue(sema: *Sema, ty: Index) !Index {
+/// `undefined` as a `ty`. As upstream, a type with one possible value has
+/// no undefined one, nor therefore do its fields and elements in an
+/// undefined aggregate.
+fn undefValue(sema: *Sema, ty: Index) Allocator.Error!Index {
+    if (sema.layoutResolved(ty)) if (try sema.onePossibleValue(ty)) |v| return v;
     return sema.intern(.{ .undef = ty });
 }
 
@@ -9847,7 +9851,7 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
                 try sema.addDeclaredHereNote(dest_ty);
                 return err;
             }
-            return .fromInterned(try sema.intern(.{ .un = .{ .ty = dest_ty, .tag = tv, .val = try sema.undefOrVoid(field_ty) } }));
+            return .fromInterned(try sema.intern(.{ .un = .{ .ty = dest_ty, .tag = tv, .val = try sema.undefValue(field_ty) } }));
         },
         .special => if (dest_ty == .calling_convention_type and sc == .enum_literal) {
             const v = val orelse return null;
@@ -9887,12 +9891,6 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
         else => {},
     }
     return null;
-}
-
-/// The value of a zero-bit type (`void`, `u0`, ...), as a union payload.
-fn undefOrVoid(sema: *Sema, ty: Index) !Index {
-    if (ty == .void_type) return .void_value;
-    return sema.undefValue(ty);
 }
 
 /// The index of field `name` of enum `ty`, or null.
@@ -13546,8 +13544,8 @@ fn analyzeLoad(sema: *Sema, block: *Block, src: Src, ptr: Ref) CompileError!Ref 
 }
 
 /// The only value of zero-bit runtime type `ty`, as upstream: loads of it
-/// are comptime-known. Null for types bs does not fold (unions, enums).
-fn onePossibleValue(sema: *Sema, ty: Index) CompileError!?Index {
+/// are comptime-known. Null for a type with several values, or none.
+fn onePossibleValue(sema: *Sema, ty: Index) Allocator.Error!?Index {
     const ip = sema.ip;
     switch (ip.indexToKey(ty)) {
         .simple_type => |s| return if (s == .void) .void_value else null,
@@ -13563,6 +13561,14 @@ fn onePossibleValue(sema: *Sema, ty: Index) CompileError!?Index {
             const elem = (try sema.onePossibleValue(a.child)) orelse return null;
             return try sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .repeated_elem = elem } } });
         },
+        .vector_type => |v| {
+            const elem: Index = if (v.len == 0) .none else (try sema.onePossibleValue(v.child)) orelse return null;
+            const elems = try sema.arena.alloc(Index, v.len);
+            @memset(elems, elem);
+            return try sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = elems } } });
+        },
+        // Only null, as the payload has no value.
+        .opt_type => |child| return if (Type.hasNoPossibleValue(ip, child)) try sema.intern(.{ .opt = .{ .ty = ty, .val = .none } }) else null,
         .tuple_type => |t| {
             const elems = try sema.arena.alloc(Index, t.types.len);
             for (elems, t.types, t.values) |*e, ft, fv| e.* = if (fv != .none) fv else (try sema.onePossibleValue(ft)) orelse return null;
@@ -13571,9 +13577,25 @@ fn onePossibleValue(sema: *Sema, ty: Index) CompileError!?Index {
         .struct_type => {
             // A `comptime` field has its value, part of the layout.
             const info = ip.structInfo(ty);
+            if (info.size != 0) return null;
             const elems = try sema.arena.alloc(Index, info.field_types.len);
             for (elems, info.field_types, 0..) |*e, ft, i| e.* = if (info.fieldIsComptime(i)) info.field_defaults[i] else (try sema.onePossibleValue(ft)) orelse return null;
             return try sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = elems } } });
+        },
+        // The one field that can be active, or any of a packed union's.
+        .union_type => {
+            const info = ip.structInfo(ty);
+            if (info.size != 0 or info.status != .have_layout) return null;
+            var active: ?u32 = null;
+            for (info.field_types, 0..) |ft, i| {
+                if (Type.hasNoPossibleValue(ip, ft)) continue;
+                if (active != null) return null;
+                active = @intCast(i);
+                if (info.layout == .@"packed") break;
+            }
+            const i = active orelse return null;
+            const val = (try sema.onePossibleValue(info.field_types[i])) orelse return null;
+            return try sema.intern(.{ .un = .{ .ty = ty, .tag = try sema.unionFieldTagValue(ty, i), .val = val } });
         },
         else => return null,
     }
@@ -23759,11 +23781,6 @@ fn vectorLen(sema: *Sema, ty: Index) ?u32 {
 
 /// An undefined `ty`, or its only value if it has one (as upstream, an
 /// undefined `u0` is 0).
-fn undefElem(sema: *Sema, ty: Index) !Index {
-    if (Type.isInt(sema.ip, ty) and Type.intInfo(sema.ip, ty).bits == 0) return sema.intValue(ty, 0);
-    return sema.undefValue(ty);
-}
-
 /// Element `i` of vector or array `v`.
 fn vectorElem(sema: *Sema, block: *Block, v: Ref, i: u32) CompileError!Ref {
     const elem_ty = Type.childType(sema.ip, sema.typeOf(v));
@@ -24179,7 +24196,7 @@ fn zirSelect(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
         fn call(op: Self, s: *Sema, blk: *Block, sr: Src, e: []const Ref) CompileError!Ref {
             const p = try s.coerce(blk, .bool_type, e[0], sr);
             if (s.resolveValue(p)) |pv| {
-                if (s.isUndef(pv)) return .fromInterned(try s.undefElem(op.elem_ty));
+                if (s.isUndef(pv)) return .fromInterned(try s.undefValue(op.elem_ty));
                 return if (pv == .bool_true) e[1] else e[2];
             }
             return s.select(blk, op.elem_ty, p, e[1], e[2]);
@@ -24228,7 +24245,7 @@ fn zirShuffle(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
     for (elems, 0..) |*e, i| {
         const m = try sema.elemValue(mask_val, i);
         if (sema.isUndef(m)) {
-            e.* = .fromInterned(try sema.undefElem(elem_ty));
+            e.* = .fromInterned(try sema.undefValue(elem_ty));
             continue;
         }
         const k = ip.intValue(i64, (try sema.coerce(block, .i32_type, .fromInterned(m), src)).toInterned().?).?;
