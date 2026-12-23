@@ -1562,11 +1562,14 @@ fn freeImports(gpa: Allocator, imports: []const Import) void {
     gpa.free(imports);
 }
 
+/// The most files `loadAll` starts from.
+const max_roots = 8;
+
 /// Loads, parses, and lowers the root file and every file reachable from it
 /// through `@import`. Returns false and adds messages to `errors` if any file
 /// failed to lower. Call once.
 pub fn loadAll(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip) !bool {
-    var roots: [8]Root = undefined;
+    var roots: [max_roots]Root = undefined;
     var n: usize = 0;
     roots[n] = .{ .module = .root, .sub_path = fe.module(.root).root_file };
     n += 1;
@@ -1600,7 +1603,7 @@ pub fn loadAll(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip) !bool {
         roots[n] = .{ .module = z, .sub_path = fe.module(z).root_file };
         n += 1;
     }
-    var indices: [8]?File.Index = undefined;
+    var indices: [max_roots]?File.Index = undefined;
     return fe.load(roots[0..n], indices[0..n], errors);
 }
 
@@ -1651,7 +1654,7 @@ fn load(fe: *Frontend, roots: []const Root, indices: []?File.Index, errors: *std
     var moved = false;
     defer l.deinit(moved);
 
-    var root_jobs: [5]*Job = undefined;
+    var root_jobs: [max_roots]*Job = undefined;
     {
         // Without a cache the first root already starts a helper.
         l.mutex.lockUncancelable(io);
@@ -2262,6 +2265,37 @@ test "loads a file and its imports" {
     try testing.expectError(error.AstGenFailed, fe.loadFile(.root, "d.zig"));
     try testing.expectEqual(1, fe.late_errors.items.len);
     try testing.expectEqual(1, fe.late_errors.items[0].errorMessageCount());
+}
+
+test "loads every file a compilation can start from" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The fuzzer's std is the same file as the program's, in another module.
+    for ([_][]const u8{ "std", "compiler_rt" }) |dir| try tmp.dir.createDirPath(io, dir);
+    for ([_][]const u8{ "runner.zig", "main.zig", "std/std.zig", "fuzzer.zig", "ubsan_rt.zig", ssp_sub_path, "c.zig" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const lib = try arena.allocator().print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var fe: Frontend = try .init(gpa, io, lib, .{
+        .root_src_path = try arena.allocator().print("{s}/runner.zig", .{lib}),
+        .main_src_path = try arena.allocator().print("{s}/main.zig", .{lib}),
+        .builtin_dir = "/nonexistent",
+        .fuzz = true,
+        .fuzzer_builtin_dir = "/nonexistent",
+        .c_runtimes = true,
+        .ubsan_rt = true,
+        .zigc = true,
+    });
+    defer fe.deinit();
+    var errors: std.zig.ErrorBundle.Wip = try .init(gpa);
+    defer errors.deinit();
+    try testing.expect(try fe.loadAll(&errors));
+    try testing.expectEqual(8, fe.files.items.len);
 }
 
 test "reuses cached ZIR, drops stale guessed imports, and reports errors in cached files" {
