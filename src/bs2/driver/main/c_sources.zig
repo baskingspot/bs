@@ -16,15 +16,6 @@ pub fn isSourceOrHeader(path: []const u8) bool {
     return cc.language(path) != null;
 }
 
-pub fn linkHint(path: []const u8, err: anyerror) ?[]const u8 {
-    if (cc.language(path) != .cpp) return null;
-    return switch (err) {
-        error.MissingSymbol => "use extern \"C\" interfaces and -lc for libc; bs2 does not link the C++ runtime",
-        error.UnsupportedObject, error.UnsupportedRelocation => "freestanding C++ only; give function templates internal linkage (static) and avoid dynamic initialization",
-        else => null,
-    };
-}
-
 /// The selected path borrows env or arena. When the caller needs Zig's
 /// directories, a successful `zig env` also establishes the version.
 pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map, dirs_out: ?*toolchain.Env) ![]const u8 {

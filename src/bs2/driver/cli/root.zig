@@ -12,21 +12,22 @@ const import_path = @import("import_path");
 const translate_c = @import("translate_c");
 
 pub const usage =
-    \\Usage: bs2 build-exe <root.zig> [options] [--cache-dir <dir>] [-fno-emit-bin | -femit-bin[=<path>]]
+    \\Usage: bs2 build-exe <root.zig> [options] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 build [steps] [options] [-- args...]
     \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 build-lib [root.zig] [file.c | file.cpp | file.o]... [-static] [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
-    \\       bs2 (build-exe | build-obj | build-lib) <root.zig> [options] [--name <name>] [--listen=- [--cache-dir <dir>]]
-    \\       bs2 run <root.zig> [options] [--cache-dir <dir>] [--name <name>] [-fno-emit-bin | -femit-bin[=<path>]] [-- args...]
+    \\       bs2 (build-exe | build-obj | build-lib) <root.zig> [options] [--name <name>] [--cache-dir <dir>] [--global-cache-dir <dir>] [--listen=-]
+    \\       bs2 run <root.zig> [options] [--name <name>] [-fno-emit-bin | -femit-bin[=<path>]] [-- args...]
     \\       bs2 translate-c <header.h> [-lc] [-I dir] [-isystem dir] [-idirafter dir] [-D name[=value]] [-target <triple>] [-O Debug]
     \\                [--cache-dir <dir>] [--global-cache-dir <dir>] [--listen=-]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
     \\                [-fno-emit-bin | -femit-bin[=<path>]] [--test-no-exec]
-    \\                [--name <name>] [--listen=- [--cache-dir <dir>]]
+    \\                [--name <name>] [--listen=-]
     \\       bs2 help | version
     \\Tests run by default. -fno-emit-bin checks only. --test-no-exec and --listen=- build without running.
     \\--name sets the default output name (name, name.o or libname.a). -femit-bin=<path> overrides it.
-    \\run and test use temporary binaries unless given an explicit path.
+    \\run and test keep their binaries in the cache directory unless given an explicit path.
+    \\--cache-dir (default: the project's .zig-cache) and --global-cache-dir hold what a rebuild after an edit reuses.
     \\Objects and static libraries contain all exports. No entry point is required.
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
     \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file)...; the first module is main.
@@ -74,7 +75,6 @@ pub const Command = union(enum) {
 
 pub const Listen = struct {
     name: []const u8,
-    cache_dir: []const u8,
     docs: ?Docs = null,
 
     pub const Docs = struct { root_name: []const u8, dependencies: []const usize };
@@ -145,7 +145,8 @@ pub const Graph = struct {
     }
 };
 
-const Emit = union(enum) { none, default, temporary: []const u8, path: []const u8 };
+/// `cache`: a file of this name in the cache directory.
+const Emit = union(enum) { none, default, cache: []const u8, path: []const u8 };
 
 const Archive = struct { path: []const u8, objects_before: usize };
 
@@ -154,7 +155,8 @@ pub const Build = struct {
     root: []const u8,
     graph: Graph,
     zig_lib_dir: ?[]const u8,
-    cache_dir: []const u8,
+    cache_dir: ?[]const u8,
+    global_cache_dir: ?[]const u8,
     c_sources: []const cc.Source,
     c_options: []const cc.Option,
     objects: []const []const u8,
@@ -168,7 +170,6 @@ pub const Build = struct {
     single_threaded: bool,
     link_libc: bool,
     rdynamic: bool,
-    pie: bool,
     listen: ?Listen,
     run_args: []const []const u8,
 
@@ -262,7 +263,6 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var emit: Emit = .default;
     var link_libc = false;
     var rdynamic = false;
-    var pie = false;
     var docs = false;
     var no_exec = false;
     var run_args: []const []const u8 = &.{};
@@ -290,10 +290,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         }
         // Maker can spell out the Debug defaults for each module.
         if (!translate and (std.mem.eql(u8, arg, "-fno-llvm") or std.mem.eql(u8, arg, "-fno-strip") or std.mem.eql(u8, arg, "-fno-lto"))) continue;
-        if (executable and (std.mem.eql(u8, arg, "-fPIE") or std.mem.eql(u8, arg, "-fno-PIE"))) {
-            pie = std.mem.eql(u8, arg, "-fPIE");
-            continue;
-        }
+        // As with bs, an executable is static and at a fixed address.
+        if (executable and (std.mem.eql(u8, arg, "-fPIE") or std.mem.eql(u8, arg, "-fno-PIE"))) continue;
         if (!translate and std.mem.eql(u8, arg, "-fno-sanitize-c")) {
             no_sanitize_c = true;
         } else if (!translate and std.mem.eql(u8, arg, "-fsingle-threaded")) {
@@ -471,8 +469,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         invalid_arg.* = "-rdynamic";
         return error.UnsupportedOption;
     }
-    if (link_libc and (entry != null or pie)) {
-        invalid_arg.* = if (pie) "-fPIE" else "-fentry";
+    if (link_libc and entry != null) {
+        invalid_arg.* = "-fentry";
         return error.UnsupportedOption;
     }
     if (no_sanitize_c and c_sources.items.len != 0) {
@@ -485,14 +483,12 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         invalid_arg.* = option.flag();
         return error.UnsupportedOption;
     };
-    const cache_dir = maker.fetchRemove(.@"--cache-dir");
     if (maker.fetchRemove(.@"--build-root")) |dir| {
         if (!listen and !std.mem.eql(u8, dir, ".")) {
             invalid_arg.* = "--build-root";
             return error.UnsupportedOption;
         }
     }
-    if (!listen and (maker.count() != 0 or (cache_dir != null and (!executable or is_test)))) return error.UnsupportedOption;
     if (listen and emit == .path) return error.ListenWithExplicitOutput;
     if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
     var listener: ?Listen = null;
@@ -505,11 +501,10 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         if (listen) {
             listener = .{
                 .name = basename,
-                .cache_dir = cache_dir orelse ".zig-cache",
                 .docs = if (docs) .{ .root_name = name, .dependencies = dependencies } else null,
             };
         } else if (run or is_test) {
-            emit = .{ .temporary = basename };
+            emit = .{ .cache = basename };
         } else {
             emit = .{ .path = basename };
         }
@@ -518,7 +513,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .root = file,
         .graph = graph,
         .zig_lib_dir = zig_lib_dir,
-        .cache_dir = cache_dir orelse ".zig-cache",
+        .cache_dir = maker.get(.@"--cache-dir"),
+        .global_cache_dir = maker.get(.@"--global-cache-dir"),
         .c_sources = c_sources.items,
         .c_options = c_options.items,
         .objects = objects.items,
@@ -533,7 +529,6 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .single_threaded = platform.single_threaded orelse false,
         .link_libc = link_libc,
         .rdynamic = rdynamic,
-        .pie = pie,
         .listen = listener,
     };
     if (is_test) return .{ .@"test" = build };
@@ -694,7 +689,7 @@ test "build-obj accepts a direct destination or a Maker listener but no entry" {
     defer arena.deinit();
     const cmd = try parse(arena.allocator(), &.{ "build-obj", "-Odebug", "-Mroot=src/math.zig", "--name", "lib", "--cache-dir", "cache", "--listen=-" });
     try testing.expect(cmd == .build_obj);
-    try testing.expectEqualDeep(Listen{ .name = "lib.o", .cache_dir = "cache" }, cmd.listener().?);
+    try testing.expectEqualDeep(Listen{ .name = "lib.o" }, cmd.listener().?);
 }
 
 test "thread mode defaults to multi, last flag wins and modules inherit" {
@@ -757,7 +752,7 @@ test "Maker links a Debug static Zig library with its generated include director
     const lib = try parse(a, &(.{ "build-lib", "-Odebug", "-Mroot=offset.zig" } ++ common ++ .{ "delta", "-static" } ++ tail));
     try testing.expect(lib == .build_lib);
     try testing.expectEqualStrings("offset.zig", lib.build_lib.root);
-    try testing.expectEqualDeep(Listen{ .name = "libdelta.a", .cache_dir = ".zig-cache" }, lib.listener().?);
+    try testing.expectEqualDeep(Listen{ .name = "libdelta.a" }, lib.listener().?);
     const check = try parse(a, &.{ "build-lib", "src/math.zig", "-fno-emit-bin", "--listen=-" });
     try testing.expect(check.checkOnly());
     try testing.expectEqualStrings("libmath.a", check.listener().?.name);
@@ -774,7 +769,7 @@ test "Maker links a Debug static Zig library with its generated include director
     try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "build-lib", "offset.zig", "--listen=-", "-femit-bin=x.a" }));
 }
 
-test "Zig source commands retain --zig-lib-dir without enabling Maker options" {
+test "Zig source commands take --zig-lib-dir and the cache directories" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -788,11 +783,11 @@ test "Zig source commands retain --zig-lib-dir without enabling Maker options" {
     try testing.expectError(error.DuplicateOption, parse(a, &.{ "run", "a.zig", "--zig-lib-dir", "a", "--zig-lib-dir", "b" }));
     try testing.expectError(error.MissingArgument, parse(a, &.{ "test", "a.zig", "--zig-lib-dir" }));
     const run = (try parse(a, &.{ "run", "a.zig", "--zig-lib-dir", "lib", "--cache-dir", "cache" })).run;
-    try testing.expectEqualStrings("cache", run.cache_dir);
-    try testing.expectEqualStrings(".zig-cache", (try parse(a, &.{ "build-exe", "a.zig" })).build_exe.cache_dir);
-    inline for (.{ "test", "build-obj", "build-lib" }) |cmd| {
-        try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "--cache-dir", "cache" }));
-    }
+    try testing.expectEqualStrings("cache", run.cache_dir.?);
+    try testing.expect((try parse(a, &.{ "build-exe", "a.zig" })).build_exe.cache_dir == null);
+    const both = (try parse(a, &.{ "test", "a.zig", "--cache-dir", "near", "--global-cache-dir", "far" })).@"test";
+    try testing.expectEqualStrings("near", both.cache_dir.?);
+    try testing.expectEqualStrings("far", both.global_cache_dir.?);
 }
 
 test "Maker repeats the root target across a diamond with private options modules" {
@@ -890,7 +885,7 @@ test "listen accepts one Maker root and confines output to its digest directory"
     const b = (try parse(a, &.{ "build-exe", "-Odebug", "-Mroot=src/app.zig", "--name", "tool", "--cache-dir", "cache", "--listen=-" })).build_exe;
     try testing.expectEqualStrings("src/app.zig", b.root);
     try testing.expectEqualStrings("tool", b.listen.?.name);
-    try testing.expectEqualStrings("cache", b.listen.?.cache_dir);
+    try testing.expectEqualStrings("cache", b.cache_dir.?);
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "a.zig", "--listen=-" }));
     try testing.expectError(error.InvalidOutput, parse(a, &.{ "build-exe", "a.zig", "--listen=-", "--name", "../bad" }));
     try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "build-exe", "a.zig", "-femit-bin=foo", "--listen=-" }));
@@ -924,7 +919,7 @@ test "test listener builds without running and keeps filters for check-only upda
     })).@"test";
     try testing.expect(check.no_exec and check.emit == .none);
     try testing.expectEqualStrings("suite", check.listen.?.name);
-    try testing.expectEqualStrings("cache", check.listen.?.cache_dir);
+    try testing.expectEqualStrings("cache", check.cache_dir.?);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "alpha", "beta" }), check.filters);
     try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "test", "app.zig", "--listen=-", "-femit-bin=foo" }));
 }
@@ -959,15 +954,12 @@ test "Maker can explicitly select threaded and unstripped modules" {
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "-fstrip", "app.zig" }));
 }
 
-test "Maker can select PIE for executables only" {
+test "executables ignore -fPIE and objects reject it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cmd = try parse(a, &.{ "build-exe", "-Mroot=app.zig", "-fno-PIE", "--listen=-" });
-    try testing.expectEqualStrings("app.zig", cmd.build_exe.root);
-    try testing.expect(!cmd.build_exe.pie);
-    try testing.expect((try parse(a, &.{ "build-exe", "-fPIE", "app.zig" })).build_exe.pie);
-    try testing.expect(!(try parse(a, &.{ "run", "-fPIE", "-fno-PIE", "app.zig" })).run.pie);
+    try testing.expect(try parse(a, &.{ "build-exe", "-Mroot=app.zig", "-fno-PIE", "--listen=-" }) == .build_exe);
+    try testing.expect(try parse(a, &.{ "run", "-lc", "-fPIE", "app.zig" }) == .run);
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-obj", "-fPIE", "app.zig" }));
 }
 
@@ -1051,7 +1043,7 @@ test "validate each --name as a basename independently of emission" {
     for ([_][]const u8{ "run", "test" }) |cmd| {
         try testing.expectError(error.InvalidOutput, parse(a, &.{ cmd, "a.zig", "--name", "sub/tool" }));
         const named = try parse(a, &.{ cmd, "a.zig", "--name", "suite", "-femit-bin=x", "-femit-bin" });
-        try testing.expectEqualStrings("suite", if (named == .run) named.run.emit.temporary else named.@"test".emit.temporary);
+        try testing.expectEqualStrings("suite", if (named == .run) named.run.emit.cache else named.@"test".emit.cache);
     }
     for ([_][]const u8{ "", ".", ".." }, [_][]const u8{ ".o", "..o", "...o" }) |name, expected| {
         try testing.expectEqualStrings(expected, (try parse(a, &.{ "build-obj", "a.zig", "--name", name })).build_obj.emit.path);
@@ -1080,7 +1072,7 @@ test "last test emission option wins independently of --test-no-exec" {
     const check = (try parse(a, &.{ "test", "-femit-bin=x", "a.zig", "-fno-emit-bin" })).@"test";
     try testing.expect(check.emit == .none);
     const run = (try parse(a, &.{ "test", "a.zig", "-femit-bin=x", "-femit-bin" })).@"test";
-    try testing.expectEqualStrings("test", run.emit.temporary);
+    try testing.expectEqualStrings("test", run.emit.cache);
     try testing.expect(!run.no_exec);
     const build = (try parse(a, &.{ "test", "--test-no-exec", "-fno-emit-bin", "a.zig", "-femit-bin=x=y" })).@"test";
     try testing.expectEqualStrings("x=y", build.emit.path);
@@ -1115,7 +1107,7 @@ test "generated option subsets and orderings preserve values across overrides" {
                 try testing.expectEqualStrings("src/a b.zig", build.root);
                 try testing.expectEqualDeep(@as(?[]const u8, if (mask & 1 != 0) "start_2" else null), build.entry);
                 try testing.expectEqualStrings(if (mask & 2 != 0) "x86_64-linux" else "native", build.target);
-                const expected: Emit = if (mask & 8 != 0) .{ .path = "out=a" } else if (kind == 0) .{ .temporary = "a b" } else .{ .path = "a b" };
+                const expected: Emit = if (mask & 8 != 0) .{ .path = "out=a" } else if (kind == 0) .{ .cache = "a b" } else .{ .path = "a b" };
                 try testing.expectEqualDeep(expected, build.emit);
                 for (groups[1..], 0..) |group, bit| {
                     if ((mask >> @intCast(bit)) & 1 == 0) continue;

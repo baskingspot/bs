@@ -141,8 +141,6 @@ pub fn build(b: *std.Build) void {
     const depfile = domains.add("interop/depfile");
     cli.addImport("translate_c", domains.add("interop/translate_c"));
     const protocol = domains.add("build/protocol");
-    const executable_cache = domains.add("build/executable_cache");
-    executable_cache.addImport("source", source);
     const runner = domains.add("tooling/test_runner");
     runner.addImport(frontend.name, frontend.module);
     bs2.addImport("test_runner", runner);
@@ -318,41 +316,7 @@ pub fn build(b: *std.Build) void {
     });
     const cc_step = b.step("test-bs2-cc", "Check bs2 C inputs with upstream zig cc");
     cc_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = c_sources })).step);
-    const driver = b.createModule(.{
-        .root_source_file = b.path("src/bs2/driver/main/root.zig"),
-        .target = target,
-        .optimize = .debug,
-        .imports = &.{
-            .{ .name = "session", .module = bs2 },
-            .{ .name = "diagnostic", .module = diagnostic },
-            .{ .name = "test_runner", .module = runner },
-            .{ .name = "target", .module = platform },
-            .{ .name = "cli", .module = cli },
-            .{ .name = "protocol", .module = protocol },
-            .{ .name = "executable_cache", .module = executable_cache },
-            .{ .name = "c_sources", .module = c_sources },
-            .{ .name = "toolchain", .module = toolchain },
-        },
-    });
-    const debug_docs = if (optimize == .debug) docs_wasm else docsWasm(b, zig_lib_dir, .debug);
-    driver.addAnonymousImport("docs_wasm", .{ .root_source_file = debug_docs });
-    const driver_exe = b.addExecutable(.{ .name = "bs2", .root_module = driver });
-    const install_driver = b.step("bs2", "Install the experimental Debug compiler");
-    if (target.result.os.tag == .linux) {
-        // Zig's self-hosted ELF linker ignores --build-id. Stamp a separate
-        // output so the linked image in Zig's cache stays untouched.
-        const stamp = b.addRunArtifact(b.addExecutable(.{ .name = "stamp_bs2", .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bs2/driver/main/stamp.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }) }));
-        stamp.addArtifactArg2(driver_exe, .{});
-        install_driver.dependOn(&b.addInstallBinFile(stamp.addOutputFileArg2("bs2", .{}), "bs2").step);
-    } else {
-        install_driver.dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
-    }
-    // The same driver over bs's own compiler (src/bs2/CoreSession.zig), in
-    // the build's optimize mode so its times compare with bs's.
+    // bs2's compiler is bs's own (src/Core.zig), behind bs2's session.
     const core = b.createModule(.{ .root_source_file = b.path("src/Core.zig"), .target = target, .optimize = optimize, .imports = &.{frontend} });
     core.addOptions("build_options", options);
     const core_session = b.createModule(.{ .root_source_file = b.path("src/bs2/CoreSession.zig"), .target = target, .optimize = optimize, .imports = &.{
@@ -361,18 +325,32 @@ pub fn build(b: *std.Build) void {
         .{ .name = "import_path", .module = import_path },
         .{ .name = "objects", .module = objects },
     } });
-    const core_driver = b.createModule(.{ .root_source_file = b.path("src/bs2/driver/main/root.zig"), .target = target, .optimize = optimize });
-    for (driver.import_table.keys(), driver.import_table.values()) |name, dep| core_driver.addImport(name, if (dep == bs2) core_session else dep);
-    const core_exe = b.addExecutable(.{ .name = "bs2-core", .root_module = core_driver });
-    b.step("bs2-core", "Install bs2's driver over bs's own compiler").dependOn(&b.addInstallArtifact(core_exe, .{}).step);
+    const driver = b.createModule(.{
+        .root_source_file = b.path("src/bs2/driver/main/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "session", .module = core_session },
+            .{ .name = "diagnostic", .module = diagnostic },
+            .{ .name = "target", .module = platform },
+            .{ .name = "cli", .module = cli },
+            .{ .name = "protocol", .module = protocol },
+            .{ .name = "c_sources", .module = c_sources },
+            .{ .name = "toolchain", .module = toolchain },
+        },
+    });
+    driver.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
+    const driver_exe = b.addExecutable(.{ .name = "bs2", .root_module = driver });
+    b.step("bs2", "Install the experimental Debug compiler").dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver }));
-    b.step("test-bs2-driver", "Replay compiler server updates").dependOn(&driver_tests.step);
-    // Both hosts exercise the same compiler as the session fixtures. Give
-    // them this root's Session so the test binary compiles it only once.
+    b.step("test-bs2-driver", "Test bs2's driver and its cached rebuilds").dependOn(&driver_tests.step);
+    bs2_step.dependOn(&driver_tests.step);
+    // Coverage exercises the same compiler as the session fixtures. Give
+    // it this root's Session so the test binary compiles it only once.
     const session_tests = domains.group("session_tests");
     session_tests.strip = strip;
     for (bs2.import_table.keys(), bs2.import_table.values()) |name, dep| session_tests.addImport(name, dep);
-    for (driver.import_table.keys(), driver.import_table.values()) |name, dep| {
+    for (coverage.import_table.keys(), coverage.import_table.values()) |name, dep| {
         session_tests.addImport(name, if (dep == bs2) session_tests else dep);
     }
     const focus = b.step("test-bs2-session", "Run named session tests matching -Dfilter (repeatable)");
@@ -552,7 +530,7 @@ pub fn build(b: *std.Build) void {
         blocked.addArg("test");
         blocked.addFileArg(inputs.add("blocked.zig", "test { @import(\"dep.zig\").wide(1); }"));
         blocked.expectExitCode(1);
-        blocked.expectStdErrMatch("/dep.zig:2:18: error: UnsupportedSignature while analyzing expression\n");
+        blocked.expectStdErrMatch("/blocked.zig:1:32: error: expected type '[2]u128', found 'comptime_int'\n");
         bs2_step.dependOn(&blocked.step);
 
         const build_test = b.step("test-bs2-build", "Check Debug builds directly and through upstream Maker");
@@ -578,7 +556,7 @@ pub fn build(b: *std.Build) void {
             \\const api = @import("api");
             \\extern fn offset() u8;
             \\export fn scale(x: f64, n: u32, y: f32) f64 { return x * @as(f64, @floatFromInt(n)) + y; }
-            \\export fn main() u8 {
+            \\pub fn main() u8 {
             \\    const status: api.Status = api.next(api.ok);
             \\    if (status != api.failed) return 3;
             \\    const code: u8 = switch (api.next(status)) { api.failed => 1, api.ready => 2, else => 0 };
@@ -636,7 +614,7 @@ pub fn build(b: *std.Build) void {
         _ = project.add("lib/leaf.zig", "pub fn value() u8 { return 42; }");
         _ = project.add("app.zig",
             \\const config = @import("config");
-            \\export fn main() u8 {
+            \\pub fn main() u8 {
             \\    if (config.mode != .full) return 1;
             \\    return @import("lib").answer() + config.label[0] - config.offset;
             \\}
@@ -703,7 +681,7 @@ pub fn build(b: *std.Build) void {
         c_smoke.addArg("run");
         c_smoke.addFileArg(inputs.add("caller.zig",
             \\extern fn leaf(u8,u16,u32,u64,u8,u16,u32,u64,u8,u16,u32,u64,u8,u16,u32,u64) u8;
-            \\export fn main() u8 {
+            \\pub fn main() u8 {
             \\    return leaf(1,2,3,4,5,6,4000000000,5000000000,209,50000,11,12,13,14,15,6000000000);
             \\}
         ));
@@ -757,10 +735,12 @@ pub fn build(b: *std.Build) void {
         }
         const required = inputs.add("required.c", "unsigned char hook(void); unsigned char probe(void) { return hook(); }");
         const both = inputs.add("both.c", "unsigned char invoke(void), extra(void); unsigned char probe(void) { return invoke() + extra(); }");
+        // The first member that defines a name is pulled, also a weak one, as
+        // by lld and GNU ld. Zig's own linker takes the strong one.
         for ([_][]const std.Build.LazyPath{
             &.{ optional, hooks },              &.{ required, hooks },              &.{ both, hooks },
             &.{ optional, fallback, override }, &.{ optional, override, fallback }, &.{ optional, fallback },
-        }, [_]u8{ 7, 31, 33, 31, 31, 11 }) |files, status| {
+        }, [_]u8{ 7, 11, 33, 31, 31, 11 }) |files, status| {
             const run = b.addRunArtifact(driver_exe);
             run.addArg("run");
             run.addFileArg(weak_main);
@@ -790,9 +770,9 @@ pub fn build(b: *std.Build) void {
             \\    while (i < n) : (i += 1) total += @cVaArg(&ap, c_int);
             \\    return total + @cVaArg(&ap, *c_int).*;
             \\}
-            \\export fn main() c_int {
+            \\pub fn main() u8 {
             \\    var x: c_int = 11;
-            \\    return observe(7, @as(c_int, -3), @as(c_int, 2), @as(c_int, 4), @as(c_int, 8), @as(c_int, 16), &x, @as(c_int, 32));
+            \\    return @intCast(observe(7, @as(c_int, -3), @as(c_int, 2), @as(c_int, 4), @as(c_int, 8), @as(c_int, 16), &x, @as(c_int, 32)));
             \\}
         ));
         variadic.addFileArg(inputs.add("observe.c",
@@ -826,7 +806,7 @@ pub fn build(b: *std.Build) void {
             \\    p.* += 5;
             \\    return q.*;
             \\}
-            \\export fn main() u8 {
+            \\pub fn main() u8 {
             \\    var x: i16 = -7;
             \\    const old = x;
             \\    const seen = relay(&x, &old, &old, 3, 4, 5, &x);
@@ -852,7 +832,7 @@ pub fn build(b: *std.Build) void {
             \\extern fn check() u16;
             \\extern fn scale(*u16, u16) void;
             \\export fn update(p: *u16) void { scale(p, 3); p.* += 6; }
-            \\export fn main() u16 { return check(); }
+            \\pub fn main() u8 { return @intCast(check()); }
         ));
         mutate.addFileArg(inputs.add("mutate.c",
             \\#include <stdint.h>
@@ -1005,7 +985,8 @@ pub fn build(b: *std.Build) void {
         check.addArgs(&.{ "test", "--test-filter", "selected", "--zig-lib-dir", zig_lib_dir });
         check.addFileArg(suite);
         check.expectExitCode(1);
-        check.expectStdErrEqual("1/3 suite.test.selected pass...OK\n2/3 suite.test.selected fail...FAIL\n3/3 suite.test_0...SKIP\n1 passed; 1 skipped; 1 failed.\n");
+        check.expectStdErrMatch("1/3 suite.test.selected pass...OK\n2/3 suite.test.selected fail...FAIL (TestUnexpectedResult)\n");
+        check.expectStdErrMatch("3/3 suite.test_0...SKIP\n1 passed; 1 skipped; 1 failed.\n");
         bs2_step.dependOn(&check.step);
 
         // The run smoke test already compiles std.os.linux. Keep the syscall

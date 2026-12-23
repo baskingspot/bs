@@ -18,9 +18,6 @@ pub const test_runner = compiler_prefix ++ "test_runner.zig";
 // The supplied Zig runner can import siblings in compiler:. Keep embedded
 // sources in their own namespace so those imports cannot claim their slots.
 const bs2_prefix = "bs2:";
-/// Files at the lib directory's top, such as compiler_rt, which the core
-/// session reads (src/bs2/CoreSession.zig).
-const lib_prefix = "lib:";
 pub const builtin = bs2_prefix ++ "builtin.zig";
 pub const test_allocator = bs2_prefix ++ "test_allocator.zig";
 pub const process_start = bs2_prefix ++ "process_start.zig";
@@ -37,7 +34,6 @@ pub fn library(name: []const u8) ?struct { directory: []const u8, relative: []co
     if (stdRelative(name)) |file| return .{ .directory = "std", .relative = file };
     if (mem.cutPrefix(u8, name, compiler_prefix)) |file| return .{ .directory = "compiler", .relative = file };
     if (mem.cutPrefix(u8, name, bs2_prefix)) |file| return .{ .directory = "bs2", .relative = file };
-    if (mem.cutPrefix(u8, name, lib_prefix)) |file| return .{ .directory = "", .relative = file };
     return null;
 }
 

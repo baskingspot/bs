@@ -14,12 +14,10 @@ pub const Inputs = struct {
     program: []const u8,
     objects: []const Input,
     archives: []const Input,
-    math: ?Input,
 
-    /// Borrow the inputs for one link. The driver owns the returned image.
-    pub fn link(inputs: Inputs, gpa: Allocator, arena: Allocator, io: Io, zig: []const u8, opts: *const cli.Build, errors: *Io.Writer) ![]u8 {
+    /// Borrow the inputs for one link, which works under `cache`. The driver owns the returned image.
+    pub fn link(inputs: Inputs, gpa: Allocator, arena: Allocator, io: Io, zig: []const u8, cache: []const u8, opts: *const cli.Build, errors: *Io.Writer) ![]u8 {
         const cwd = Dir.cwd();
-        const cache = try Dir.path.join(arena, &.{ opts.cache_dir, "bs2" });
         try cwd.createDirPath(io, cache);
         var nonce: [16]u8 = undefined;
         io.random(&nonce);
@@ -45,7 +43,6 @@ pub const Inputs = struct {
             try argv.append(arena, try stage(arena, io, dir, argv.items.len - first, "a", archive.bytes));
         }
         for (inputs.objects[next..]) |obj| try argv.append(arena, try stage(arena, io, dir, argv.items.len - first, "o", obj.bytes));
-        if (inputs.math) |obj| try argv.append(arena, try stage(arena, io, dir, argv.items.len - first, "o", obj.bytes));
         const result = try std.process.run(arena, io, .{
             .argv = argv.items,
             .stdout_limit = .limited(4096),
