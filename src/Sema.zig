@@ -16180,8 +16180,23 @@ fn zirMemcpy(sema: *Sema, block: *Block, inst: Zir.Inst.Index, tag: Ir.Inst.Tag)
         const da = try sema.addUnOp(block, .int_from_ptr, try sema.memRawPtr(block, dest));
         const sa = try sema.addUnOp(block, .int_from_ptr, source);
         const ok1 = try sema.addBinOp(block, .cmp_gte, sa, try sema.addBinOp(block, .add_wrap, da, bytes));
-        const ok2 = try sema.addBinOp(block, .cmp_gte, da, try sema.addBinOp(block, .add_wrap, sa, bytes));
-        try sema.addSafetyCheck(block, try sema.addBinOp(block, .bit_or, ok1, ok2), .memcpy_alias, .none, .none);
+        // `block { cond_br(ok1, { br }, { check ok2; br }) }`: joining the
+        // two with `bit_or` made both into registers first.
+        const done: Ir.Inst.Index = @fromBackingInt(@intCast(sema.ir_insts.len));
+        try sema.ir_insts.append(sema.gpa, .{ .tag = .block, .data = .{ .ty_pl = .{ .ty = .void_type, .payload = undefined } } });
+        const br: Ir.Inst = .{ .tag = .br, .data = .{ .br = .{ .block_inst = done, .operand = .void_value } } };
+        var before = block.child();
+        defer before.deinitInsts();
+        _ = try sema.addInst(&before, br);
+        var rest = block.child();
+        defer rest.deinitInsts();
+        const ok2 = try sema.addBinOp(&rest, .cmp_gte, da, try sema.addBinOp(&rest, .add_wrap, sa, bytes));
+        try sema.addSafetyCheck(&rest, ok2, .memcpy_alias, .none, .none);
+        _ = try sema.addInst(&rest, br);
+        var inner = block.child();
+        defer inner.deinitInsts();
+        try sema.addCondBr(&inner, ok1, before.instructions.items, rest.instructions.items, .{});
+        try sema.addBlock(block, done, .void_type, inner.instructions.items);
     }
     _ = try sema.addBinOp(block, tag, dest, source);
     return .void_value;
