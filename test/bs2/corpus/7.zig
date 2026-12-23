@@ -390,24 +390,6 @@ pub const case_4220 = .{ struct {
     }
 }.main, 0 };
 
-pub const case_4221 = .{ struct {
-    fn make(T: type) error{Missing}!*align(@alignOf(T)) T {
-        return @ptrFromInt(256);
-    }
-    fn inspect(p: anytype) usize {
-        return @sizeOf(@TypeOf(p.*)) + @intFromPtr(p);
-    }
-    fn check(T: type) u16 {
-        const opt = @typeInfo(T).pointer.child;
-        const U = @typeInfo(@typeInfo(opt).optional.child).pointer.child;
-        const p = make(U) catch return 1;
-        return @intCast(inspect(p));
-    }
-    pub fn start() u16 {
-        return check(*const ?*const union { x: u32, y: u8 });
-    }
-}.start, 264 };
-
 pub const case_4222 = .{ struct {
     fn Pair(comptime T: type) type {
         return struct { bits: T, words: []const T };
@@ -1189,31 +1171,6 @@ pub const case_4255 = .{ struct {
         if (f(3) != 103) return 1;
         if (f(4) != 7) return 2;
         return 42;
-    }
-}.start, 42 };
-
-pub const case_4256 = .{ struct {
-    const Raw = struct { items: []u64 };
-    const View = struct { items: []Slot };
-    const Index = enum(u32) { done = 42, _ };
-    const Node = struct { code: u32, tail: Index };
-    const Slot = union { wide: u64, entry: Entry };
-    const Entry = struct { node: Node };
-    var calls: u32 = 0;
-    fn idx(i: usize) usize {
-        calls += 1;
-        return i;
-    }
-    fn run(raw: *const anyopaque, i: usize) void {
-        const v: *const View = @ptrCast(@alignCast(raw));
-        v.items[idx(i)].entry.node.tail = .done;
-    }
-    pub fn start() u32 {
-        var data = [_]u64{ 10, 1, 39, 1 };
-        const raw = Raw{ .items = data[0..2] };
-        run(&raw, 1);
-        if (calls != 1 or data[0] != 10 or data[3] != 1) return 0;
-        return if (data[2] == 0x2a00000027) 42 else 0;
     }
 }.start, 42 };
 
@@ -4638,19 +4595,6 @@ pub const case_4417 = .{ struct {
     }
 }.start, 133 };
 
-pub const case_4418 = .{ struct {
-    const E = enum { signed, unsigned, zig_backend };
-    pub fn start() u8 {
-        const tag = .signed;
-        if (.signed != @typeInfo(i8).int.signedness) return 1;
-        if (@typeInfo(u8).int.signedness != .unsigned) return 2;
-        if (@import("builtin").zig_backend != .stage2_x86_64) return 3;
-        if (E.zig_backend != .zig_backend or tag != E.signed) return 4;
-        if (.two != .two or .hi == .ok) return 5;
-        return 42;
-    }
-}.start, 42 };
-
 pub const case_4419 = .{ struct {
     const Node = struct {
         const Index = enum(u32) { a = 9, b = 42, _ };
@@ -4670,16 +4614,6 @@ pub const case_4419 = .{ struct {
         return read(2, buf);
     }
 }.start, 42 };
-
-pub const case_4420 = .{ struct {
-    const Node = struct {
-        const Index = u16;
-        const Data = union { index: Index, byte: u8 };
-    };
-    pub fn start() usize {
-        return @sizeOf(Node.Data);
-    }
-}.start, 4 };
 
 pub const case_4421 = .{ struct {
     const Cell = extern union { word: u32, bytes: [12]u8 };

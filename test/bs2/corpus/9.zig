@@ -4216,40 +4216,6 @@ pub const case_5606 = .{ struct {
     }
 }.start, 42 };
 
-pub const case_5607 = .{ struct {
-    const Input = A;
-    const Child = Leaf;
-    const A = struct {
-        pub const width = 11;
-    };
-    const B = struct {
-        pub const width = 7;
-    };
-    fn Storage(comptime T: type, comptime U: type, comptime skip: comptime_int) type {
-        return union {
-            wide: Wide,
-            narrow: Narrow,
-            const Format = T;
-            const count = Format.width - skip;
-            const Wide = extern struct { bytes: [count]u8 };
-            const Item = U;
-            const Narrow = struct { bytes: [Item.width]u8 };
-        };
-    }
-    const Choice = union(enum) { a: Storage(B, Input, 5), b: Storage(A, B, 2) };
-    const Leaf = struct { n: u8 };
-    const Other = struct { n: u8 };
-    const Parent = struct { choice: Choice, child: Leaf };
-    fn offset(child: *Child) usize {
-        const parent: *Parent = @alignCast(@fieldParentPtr("child", child));
-        return @intFromPtr(child) - @intFromPtr(parent);
-    }
-    pub fn start() usize {
-        var storage: [64]u8 = undefined;
-        return offset(@ptrCast(&storage[32]));
-    }
-}.start, 13 };
-
 pub const case_5608 = .{ struct {
     const First = error{Empty};
     const Second = error{Full};

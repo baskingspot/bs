@@ -4,11 +4,11 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const Emit = @import("../Emit.zig");
 const Atom = @import("../link/Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Elf = @import("../link/Elf.zig");
 const ElfInput = @import("../link/ElfInput.zig");
-const Emit = @import("../Emit.zig");
 
 pub const Input = struct { name: []const u8, bytes: []const u8, archive: bool };
 

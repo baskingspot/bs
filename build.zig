@@ -109,12 +109,34 @@ pub fn build(b: *std.Build) void {
     const corpus = b.addRunArtifact(driver_exe);
     corpus.addArgs(&.{ "build-exe", "-mcpu", "baseline" });
     corpus.addFileArg(b.path("test/bs2/corpus/run.zig"));
+    corpus.addFileInput(b.path("test/bs2/corpus/debug.zig"));
     for (0..10) |i| corpus.addFileInput(b.path(b.fmt("test/bs2/corpus/{d}.zig", .{i})));
     const run_corpus = std.Build.Step.Run.create(b, "run bs2 corpus");
     run_corpus.addFileArg(corpus.addOutputFileArg2("corpus", .{ .prefix = "-femit-bin=" }));
     run_corpus.expectExitCode(0);
     corpus_step.dependOn(&run_corpus.step);
     bs2_step.dependOn(corpus_step);
+    // LLVM takes a minute per mode, so this is not in the default suite. What
+    // LLVM is told must not change what a program does: the corpus also runs
+    // without it.
+    const release_step = b.step("test-bs2-release", "Check test/bs2/corpus and upstream's test/behavior in bs2's release modes");
+    for ([_][]const u8{ "-OReleaseSafe", "-OReleaseFast", "-OReleaseFast" }, [_][]const u8{ "", "", "all,merge,forward" }) |mode, without| {
+        const compile = b.addRunArtifact(driver_exe);
+        compile.setEnvironmentVariable("BS_LLVM_WITHOUT", without);
+        compile.addArgs(&.{ "build-exe", "-mcpu", "baseline", mode });
+        compile.addFileArg(b.path("test/bs2/corpus/run.zig"));
+        for (0..10) |i| compile.addFileInput(b.path(b.fmt("test/bs2/corpus/{d}.zig", .{i})));
+        const run = std.Build.Step.Run.create(b, b.fmt("run bs2 corpus {s}", .{mode}));
+        run.addFileArg(compile.addOutputFileArg2("corpus", .{ .prefix = "-femit-bin=" }));
+        run.expectExitCode(0);
+        release_step.dependOn(&run.step);
+        if (without.len != 0) continue;
+        const behavior = b.addRunArtifact(driver_exe);
+        behavior.addArgs(&.{ "test", mode, "-target", "x86_64-linux" });
+        behavior.addFileArg(b.path("upstream/test/behavior.zig"));
+        behavior.expectExitCode(0);
+        release_step.dependOn(&behavior.step);
+    }
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
         const inputs = b.addWriteFiles();
         _ = inputs.add("lib.zig", "pub fn leaf() u8 { return 40; }");

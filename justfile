@@ -28,6 +28,11 @@ unit *ARGS:
 bs2-test:
     zig build test-bs2 --summary failures
 
+[doc("bs2's release modes, through LLVM: test/bs2/corpus and upstream's test/behavior in ReleaseSafe and ReleaseFast")]
+[group("test")]
+bs2-release:
+    zig build test-bs2-release --summary failures
+
 [doc("Check generated programs with upstream, then with bs2. Pass part of a case's name to run only those")]
 [group("test")]
 bs2-programs case="":

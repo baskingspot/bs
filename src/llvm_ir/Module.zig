@@ -11,19 +11,17 @@
 //! `llvm.`, which upstream Zig would name these functions.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const Allocator = std.mem.Allocator;
 
-const Frontend = @import("../Frontend.zig");
+const forward = @import("../codegen/forward.zig");
+const prove = @import("../codegen/prove.zig");
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const NavIndex = InternPool.NavIndex;
 const Ir = @import("../Ir.zig");
-const forward = @import("../codegen/forward.zig");
-const prove = @import("../codegen/prove.zig");
 const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");
-
 const FuncGen = @import("FuncGen.zig");
 const merge = @import("merge.zig").merge;
 
@@ -208,8 +206,8 @@ pub fn finish(m: *Module) !?[]u8 {
     };
     if (m.zcu.failed()) return null;
     // Debug info tells equal functions apart.
-    if (m.options.debug_info or !m.options.merge) return try out.toOwnedSlice();
-    return try merge(m.gpa, out.written());
+    const text = if (m.options.debug_info or !m.options.merge) try out.toOwnedSlice() else try merge(m.gpa, out.written());
+    return text;
 }
 
 fn write(m: *Module, w: *Writer) Error!void {
@@ -227,7 +225,7 @@ fn write(m: *Module, w: *Writer) Error!void {
     }
     // Of several exports of a name, the last strong one wins, else the
     // first, as in `Emit.userExport`.
-    var exported: std.StringArrayHashMapUnmanaged(usize) = .empty;
+    var exported: std.array_hash_map.String(usize) = .empty;
     defer exported.deinit(m.gpa);
     for (zcu.exports.items, 0..) |x, i| {
         const gop = try exported.getOrPut(m.gpa, ip.stringSlice(x.name));
@@ -547,7 +545,7 @@ pub fn constant(m: *Module, val: Index) Error![]const u8 {
             return a.print("bitcast (i{d} u0x{x} to {s})", .{ bits, key.float.bits(), try m.typeText(ty) });
         },
         .ptr => |p| {
-            const t = try m.pointer(val) orelse return "undef";
+            const t = try m.pointer(val);
             _ = p;
             return t;
         },
@@ -641,14 +639,19 @@ pub fn errorCode(m: *Module, name: InternPool.String) Error!u32 {
     return m.zcu.ip.errorValue(name) catch error.OutOfMemory;
 }
 
-/// The text of comptime-known pointer `val`; null if it points to something
-/// without runtime bits, which has no address.
-fn pointer(m: *Module, val: Index) Error!?[]const u8 {
+/// The text of comptime-known pointer `val`.
+fn pointer(m: *Module, val: Index) Error![]const u8 {
     const a = m.arena.allocator();
-    const t = try m.pointerTarget(val) orelse return if (m.options.safe) "inttoptr (i64 u0xAAAAAAAAAAAAAAAA to ptr)" else null;
+    const t = try m.pointerTarget(val) orelse {
+        // What has no bits has no address, but a pointer to it is not null,
+        // and aligned.
+        const alignment = m.pointeeAlign(Type.ptrInfo(m.ip, m.ip.typeOf(val)));
+        return a.print("inttoptr (i64 u0x{X} to ptr)", .{std.mem.alignBackward(u64, 0xaaaaaaaaaaaaaaaa, alignment)});
+    };
     if (t.symbol.len == 0) return if (t.offset == 0) "null" else try a.print("inttoptr (i64 {d} to ptr)", .{t.offset});
     if (t.offset == 0) return t.symbol;
-    return try a.print("getelementptr (i8, ptr {s}, i64 {d})", .{ t.symbol, t.offset });
+    const text = try a.print("getelementptr (i8, ptr {s}, i64 {d})", .{ t.symbol, t.offset });
+    return text;
 }
 
 /// `symbol` is empty for an address from an integer.
@@ -813,7 +816,7 @@ fn bytesOf(m: *Module, val: Index, out: []u8, base: u64, relocs: *std.ArrayList(
         },
         .ptr => |p| {
             if (p.base == .int) return std.mem.writeInt(u64, out[0..8], p.byte_offset, .little);
-            const t = try m.pointer(val) orelse return @memset(out, 0xaa);
+            const t = try m.pointer(val);
             @memset(out, 0);
             try relocs.append(m.gpa, .{ .offset = base, .text = t });
         },
@@ -869,8 +872,9 @@ fn bytesOf(m: *Module, val: Index, out: []u8, base: u64, relocs: *std.ArrayList(
                 },
                 else => {
                     if (Type.isPacked(ip, ty)) return m.bytesOfPacked(val, out);
-                    // A tuple's offsets add up; asking for each is quadratic.
-                    const is_tuple = ip.keyTag(ty) == .tuple_type;
+                    // A tuple's offsets add up; asking for each is quadratic. An
+                    // anonymous struct has its fields sorted by alignment.
+                    const is_tuple = ip.keyTag(ty) == .tuple_type and ip.keyPayload(.tuple_type, ty).names.len == 0;
                     var end: u64 = 0;
                     for (0..Type.fieldCount(ip, ty)) |i| {
                         const field = Type.fieldType(ip, ty, i);

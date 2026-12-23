@@ -2311,15 +2311,6 @@ pub const case_3714 = .{ struct {
     }
 }.start, 42 };
 
-pub const case_3715 = .{ struct {
-    pub fn start() u8 {
-        const Pair = packed struct { lo: u7, hi: u8 };
-        const Host = packed struct { pad: u9, pair: Pair };
-        const host: Host = undefined;
-        return @intFromBool(@TypeOf(&host.pair.hi) == *align(4:16:4) const u8);
-    }
-}.start, 1 };
-
 pub const case_3716 = .{ struct {
     const Pair = struct { x: u8, y: u8 };
     const Out = struct { pair: Pair, after: u8 };
@@ -5917,29 +5908,6 @@ pub const case_3885 = .{ struct {
     }
 }.start, 42 };
 
-pub const case_3886 = .{ struct {
-    const Word = u8;
-    const A = union { pair: struct { Word, Word }, second: u8 };
-    const B = union { pair: struct { Word, Word }, second: u8 };
-    const R = struct { a: A, b: A };
-    const Key = enum { a, b };
-    fn Child(comptime field: Key) type {
-        return @FieldType(R, @tagName(field));
-    }
-    fn items(comptime field: Key, bytes: [*]u8, n: usize) []Child(field) {
-        const F = Child(.a);
-        if (n == 0) return &[_]F{};
-        const p: [*]F = @ptrCast(@alignCast(bytes));
-        return p[0..n];
-    }
-    pub fn start() usize {
-        var data: [8]u64 = undefined;
-        const bytes: [*]u8 = @ptrCast(&data);
-        const xs = items(.b, bytes, 2);
-        return @intFromPtr(&xs[1]) - @intFromPtr(&xs[0]) + items(.b, bytes, 0).len;
-    }
-}.start, 3 };
-
 pub const case_3887 = .{ struct {
     const Input = union(enum) {
         number: A,
@@ -6971,29 +6939,6 @@ pub const case_3943 = .{ struct {
     }
 }.start, 82 };
 
-pub const case_3944 = .{ struct {
-    const Word = u32;
-    const A = union { pair: struct { Word, Word }, second: u8 };
-    const B = union { pair: struct { Word, Word }, second: u8 };
-    const R = struct { a: A, b: A };
-    const Key = enum { a, b };
-    fn Child(comptime field: Key) type {
-        return @FieldType(R, @tagName(field));
-    }
-    fn items(comptime field: Key, bytes: [*]u8, n: usize) []Child(field) {
-        const F = Child(.a);
-        if (n == 0) return &[_]F{};
-        const p: [*]F = @ptrCast(@alignCast(bytes));
-        return p[0..n];
-    }
-    pub fn start() usize {
-        var data: [8]u64 = undefined;
-        const bytes: [*]u8 = @ptrCast(&data);
-        const xs = items(.b, bytes, 2);
-        return @intFromPtr(&xs[1]) - @intFromPtr(&xs[0]) + items(.b, bytes, 0).len;
-    }
-}.start, 12 };
-
 pub const case_3945 = .{ struct {
     const R = struct { n: u32 };
     fn inc(r: R) R {
@@ -7801,16 +7746,6 @@ pub const case_3985 = .{ struct {
         return 17;
     }
 }.start, 51 };
-
-pub const case_3986 = .{ struct {
-    pub const Node = struct {
-        pub const Index = enum(u8) { root, _ };
-        pub const Data = union { pair: struct { Index, Index }, byte: u8 };
-    };
-    pub fn start() usize {
-        return @sizeOf(Node.Data) * 100 + @alignOf(Node.Data);
-    }
-}.start, 301 };
 
 pub const case_3987 = .{ struct {
     pub fn start() u8 {
@@ -10556,16 +10491,6 @@ pub const case_4110 = .{ struct {
         return fail(true) catch a + b + n;
     }
 }.start, 40 };
-
-pub const case_4111 = .{ struct {
-    pub const Node = struct {
-        pub const Index = enum(u64) { root, _ };
-        pub const Data = union { pair: struct { Index, Index }, byte: u8 };
-    };
-    pub fn start() usize {
-        return @sizeOf(Node.Data) * 100 + @alignOf(Node.Data);
-    }
-}.start, 2408 };
 
 pub const case_4112 = .{ struct {
     const Item = struct { n: u8 };

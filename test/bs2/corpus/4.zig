@@ -3475,40 +3475,6 @@ pub const case_2556 = .{ struct {
     }
 }.start, 42 };
 
-pub const case_2557 = .{ struct {
-    const Input = B;
-    const Child = Leaf;
-    const A = struct {
-        pub const width = 11;
-    };
-    const B = struct {
-        pub const width = 7;
-    };
-    fn Storage(comptime T: type, comptime U: type, comptime skip: comptime_int) type {
-        return union {
-            wide: Wide,
-            narrow: Narrow,
-            const Format = T;
-            const count = Format.width - skip;
-            const Wide = extern struct { bytes: [count]u8 };
-            const Item = U;
-            const Narrow = struct { bytes: [Item.width]u8 };
-        };
-    }
-    const Choice = union(enum) { a: Storage(B, Input, 5), b: Storage(A, B, 2) };
-    const Leaf = struct { n: u8 };
-    const Other = struct { n: u8 };
-    const Parent = struct { choice: Choice, child: Leaf };
-    fn offset(child: *Child) usize {
-        const parent: *Parent = @alignCast(@fieldParentPtr("child", child));
-        return @intFromPtr(child) - @intFromPtr(parent);
-    }
-    pub fn start() usize {
-        var storage: [64]u8 = undefined;
-        return offset(@ptrCast(&storage[32]));
-    }
-}.start, 11 };
-
 pub const case_2558 = .{ struct {
     const depth = 2;
     const Page = struct { rows: [depth + 1][3]u8, value: u8 };
@@ -11870,26 +11836,6 @@ pub const case_2953 = .{ struct {
         return size(Box(64)) + size(Box(65)) + size(Box(127)) + size(Box(128));
     }
 }.start, 56 };
-
-pub const case_2954 = .{ struct {
-    fn rows(x: u16) [2]@Vector(3, u16) {
-        return .{ .{ x, 3, 5 }, .{ 7, 11, x + 1 } };
-    }
-    fn copy(x: [2]@Vector(3, u16)) [2]@Vector(3, u16) {
-        return x;
-    }
-    pub fn start() u8 {
-        var r = rows(13);
-        const a = copy(r);
-        r[0] = .{ 29, 31, 37 };
-        const b = comptime copy(rows(17));
-        if (@intFromPtr(a[0..]) % 16 != 0 or @intFromPtr(b[0..]) % 16 != 0) return 1;
-        if (@intFromPtr(a[1..]) - @intFromPtr(a[0..]) != 16) return 2;
-        if (a[0][0] != 13 or a[0][1] != 3 or a[0][2] != 5) return 3;
-        if (a[1][0] != 7 or a[1][1] != 11 or a[1][2] != 14) return 4;
-        return @intCast(b[0][0] + b[1][2] * 2 + r[0][2]);
-    }
-}.start, 90 };
 
 pub const case_2955 = .{ struct {
     const Data = struct { bytes: ?[]align(8) const u8 };

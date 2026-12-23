@@ -23,6 +23,7 @@ const files = .{
 pub fn main() u8 {
     var failed: u32 = 0;
     inline for (files) |file| failed += check(file);
+    if (@import("builtin").mode == .debug) failed += check(@import("debug.zig"));
     if (failed == 0) return 0;
     std.debug.print("{d} cases failed\n", .{failed});
     return 1;

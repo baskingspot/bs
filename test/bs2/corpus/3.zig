@@ -5013,22 +5013,6 @@ pub const case_2034 = .{ struct {
     const section = ".rodata";
 }.start, 9 };
 
-pub const case_2035 = .{ struct {
-    const Outer = struct {
-        const Inner = struct {
-            n: usize,
-            u: U,
-            const U = union { small: u8, big: usize };
-        };
-        fn size() usize {
-            return @sizeOf(Inner);
-        }
-    };
-    pub fn start() usize {
-        return Outer.size();
-    }
-}.start, 24 };
-
 pub const case_2036 = .{ struct {
     fn next(i: *u32) !?u32 {
         if (i.* == 0) return null;

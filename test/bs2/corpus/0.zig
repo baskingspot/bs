@@ -6964,22 +6964,6 @@ pub const case_340 = .{ struct {
     }
 }.start, 42 };
 
-pub const case_341 = .{ struct {
-    fn size(comptime T: type) u8 {
-        return @sizeOf(T);
-    }
-    pub fn start() u8 {
-        const U = union {
-            fn H(comptime T: type) type {
-                return struct { x: T, y: u16 };
-            }
-            f0: H(*@This()),
-            f1: H(***@This()),
-        };
-        return size(U);
-    }
-}.start, 24 };
-
 pub const case_342 = .{ struct {
     const E = enum(u12) { a, b, c };
     const Tag = @typeInfo(E).@"enum".tag_type;
@@ -10804,15 +10788,6 @@ pub const case_516 = .{ struct {
         return (s.transport.vtable.read(&s.transport, 1) catch return 1)[0];
     }
 }.start, 42 };
-
-pub const case_517 = .{ struct {
-    fn unknown() u16 {
-        return undefined;
-    }
-    pub fn main() u16 {
-        return unknown();
-    }
-}.main, 43690 };
 
 pub const case_518 = .{ struct {
     fn check(comptime U: type, x: anytype) !void {

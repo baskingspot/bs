@@ -6,18 +6,17 @@
 //! is an offset, and LLVM removes the copies that no store tells apart.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const Allocator = std.mem.Allocator;
 
+const Ssa = @import("../codegen/Ssa.zig");
 const c_abi = @import("../codegen/x86_64/c_abi.zig");
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
 const Ref = Inst.Ref;
-const Ssa = @import("../codegen/Ssa.zig");
 const Type = @import("../Type.zig");
-
 const Module = @import("Module.zig");
 const Error = Module.Error;
 
@@ -33,7 +32,7 @@ allocas: *Writer,
 values: std.AutoHashMapUnmanaged(Inst.Index, Value),
 blocks: std.AutoHashMapUnmanaged(Inst.Index, Block),
 /// The two-part values made here, by name, in the order of the body.
-pairs: std.StringArrayHashMapUnmanaged(Pair),
+pairs: std.array_hash_map.String(Pair),
 next: u32,
 /// The label of the basic block being written.
 current: []const u8,
@@ -269,8 +268,9 @@ fn countUses(f: *FuncGen) Error!void {
     const uses = try f.arena.alloc(u32, tags.len);
     @memset(uses, 0);
     const Count = struct {
+        const Self = @This();
         uses: []u32,
-        pub fn use(c: @This(), ref: Ref) void {
+        pub fn use(c: Self, ref: Ref) void {
             if (ref.toIndex()) |i| c.uses[@backingInt(i)] += 1;
         }
     };
@@ -313,9 +313,10 @@ fn readInPlace(f: *FuncGen, load_inst: Inst.Index) Error!bool {
     var len: usize = 1;
     var pending = f.uses[@backingInt(load_inst)];
     const Hits = struct {
+        const Self = @This();
         parts: []const Inst.Index,
         n: *u32,
-        pub fn use(h: @This(), ref: Ref) void {
+        pub fn use(h: Self, ref: Ref) void {
             const i = ref.toIndex() orelse return;
             for (h.parts) |p| if (p == i) {
                 h.n.* += 1;
@@ -1819,24 +1820,26 @@ fn divide(f: *FuncGen, inst: Inst.Index, tag: Inst.Tag, x: @FieldType(Inst.Data,
     const vector = Type.class(f.ip, ty) == .vector;
     const float = Type.class(f.ip, Type.scalarType(f.ip, ty)) == .float;
     const bool_type: []const u8 = if (vector) try f.arena.print("<{d} x i1>", .{f.ip.keyPayload(.vector_type, ty).len}) else "i1";
-    if (float) return f.set(inst, .{ .value = switch (tag) {
-        .rem => try f.floatRemainder(ty, a, b),
-        .mod => mod: {
-            // Moved into the divisor's range from below.
-            const r = try f.floatRemainder(ty, a, b);
-            const moved = try f.floatRemainder(ty, try f.def("fadd{s} {s} {s}, {s}", .{ f.fast, t, r, b }), b);
-            const negative = try f.def("fcmp olt {s} {s}, zeroinitializer", .{ t, a });
-            break :mod try f.def("select {s} {s}, {s} {s}, {s} {s}", .{ bool_type, negative, t, moved, t, r });
+    if (float) return f.set(inst, .{
+        .value = switch (tag) {
+            .rem => try f.floatRemainder(ty, a, b),
+            .mod => mod: {
+                // Moved into the divisor's range from below.
+                const r = try f.floatRemainder(ty, a, b);
+                const moved = try f.floatRemainder(ty, try f.def("fadd{s} {s} {s}, {s}", .{ f.fast, t, r, b }), b);
+                const negative = try f.def("fcmp olt {s} {s}, zeroinitializer", .{ t, a });
+                break :mod try f.def("select {s} {s}, {s} {s}, {s} {s}", .{ bool_type, negative, t, moved, t, r });
+            },
+            else => rounded: {
+                const op = switch (tag) {
+                    .div_trunc => "trunc",
+                    .div_floor => "floor",
+                    else => "ceil",
+                };
+                break :rounded try f.floatCall(op, op, ty, &.{try f.def("fdiv{s} {s} {s}, {s}", .{ f.fast, t, a, b })});
+            },
         },
-        else => rounded: {
-            const op = switch (tag) {
-                .div_trunc => "trunc",
-                .div_floor => "floor",
-                else => "ceil",
-            };
-            break :rounded try f.floatCall(op, op, ty, &.{try f.def("fdiv{s} {s} {s}, {s}", .{ f.fast, t, a, b })});
-        },
-    } });
+    });
     const signed: u8 = if (f.m.isSigned(ty)) 's' else 'u';
     if (tag == .rem or (tag == .mod and signed == 'u')) return f.set(inst, .{ .value = try f.def("{c}rem {s} {s}, {s}", .{ signed, t, a, b }) });
     if (tag == .div_trunc or (tag == .div_floor and signed == 'u')) return f.set(inst, .{ .value = try f.def("{c}div{s} {s} {s}, {s}", .{ signed, f.dropsNothing(inst), t, a, b }) });

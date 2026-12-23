@@ -4722,20 +4722,6 @@ pub const case_3229 = .{ struct {
     }
 }.start, 42 };
 
-pub const case_3230 = .{ struct {
-    const Pair = packed struct { a: u7, b: u8 };
-    const Word = packed struct { lo: u5, pair: Pair, hi: u4 };
-    pub fn probe() u32 {
-        var word: Word = @bitCast(@as(u24, 0xaffff3));
-        const pair: *align(2:5:4) Pair = &word.pair;
-        pair.* = .{ .a = 9, .b = 0x52 };
-        pair.b += 1;
-        const read: *align(1:5:4) const Pair = pair;
-        if (@TypeOf(&read.b) != *align(1:12:4) const u8 or read.b != 0x53) return 0;
-        return @as(u24, @bitCast(word));
-    }
-}.probe, 10826035 };
-
 pub const case_3231 = .{ struct {
     const Options = struct { name: []const u8, width: u8 };
     fn Label(comptime opts: Options) type {
@@ -10936,15 +10922,6 @@ pub const case_3530 = .{ struct {
         return @as(usize, out[0]) * 256 + out[1];
     }
 }.main, 25959 };
-
-pub const case_3531 = .{ struct {
-    const b = @import("builtin");
-    pub fn start() u8 {
-        const backend = @tagName(b.zig_backend);
-        if (backend.len != 13 or backend[7] != 'x') return 1;
-        return @tagName(b.target.os.tag)[0];
-    }
-}.start, 108 };
 
 pub const case_3532 = .{ struct {
     fn leaf() u8 {

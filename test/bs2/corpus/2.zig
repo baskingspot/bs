@@ -486,15 +486,6 @@ pub const case_1224 = .{ struct {
     }
 }.start, 42 };
 
-pub const case_1225 = .{ struct {
-    pub fn start() u8 {
-        var value: ?[3]u8 = null;
-        value = undefined;
-        value.? = @splat(42);
-        return value.?[2];
-    }
-}.start, 42 };
-
 pub const case_1226 = .{ struct {
     fn Settings(comptime T: type) type {
         return struct { seed: T, flip: bool, mask: T };
@@ -1624,27 +1615,6 @@ pub const case_1278 = .{ struct {
         const store = Value{ .list = .{ .items = items, .n = 2 } };
         const it = store.list.iterator();
         return it.values[it.len - 1].number;
-    }
-}.start, 42 };
-
-pub const case_1279 = .{ struct {
-    const lo = @min(@as(i16, -2), 1);
-    const high = @max(@as(f32, -1), @min(@as(i64, 16777218), 20000000));
-    const inf: f32 = @bitCast(@as(u32, 0x7f800000));
-    fn check(x: f32, y: f64, i: i54, n: i25, z: u8) u8 {
-        if (@TypeOf(lo) != i2 or lo != -2 or high != 16777218.0) return 1;
-        if (@min(x, i, y) != -9007199254740992.0 or @min(x, n) != -16777216.0) return 2;
-        if (@as(u32, @bitCast(@min(x, inf))) != 0x80000000) return 3;
-        if (@as(u32, @bitCast(@max(x, -inf))) != 0x80000000) return 4;
-        if (@as(u64, @bitCast(@max(x, y))) != 0x8000000000000000) return 5;
-        if (@as(u32, @bitCast(@max(x, 0))) != 0) return 6;
-        if (@as(u32, @bitCast(@min(x, -0.0, 0))) != 0) return 7;
-        if (@TypeOf(@min(z, -1)) != i1 or @TypeOf(@max(n, z)) != u24) return 8;
-        if (@max(x, @min(@as(i64, 16777218), 18446744073709551615)) != high) return 9;
-        return 42;
-    }
-    pub fn start() u8 {
-        return check(-0.0, 0.0, -9007199254740992, -16777216, 255);
     }
 }.start, 42 };
 
@@ -5406,22 +5376,6 @@ pub const case_1459 = .{ struct {
     }
 }.start, 2 };
 
-pub const case_1460 = .{ struct {
-    const std = @import("std");
-    const builtin = @import("builtin");
-    const choice: std.builtin.CallingConvention = switch (builtin.mode) {
-        .safe, .fast => .@"inline",
-        .debug, .small => .c,
-    };
-    fn plus(n: u8) callconv(choice) u8 {
-        return n + 2;
-    }
-    pub fn start() u8 {
-        const f: *const fn (u8) callconv(.c) u8 = &plus;
-        return f(40);
-    }
-}.start, 42 };
-
 pub const case_1461 = .{ struct {
     const Slot = packed struct { x: u8, y: u8 };
     fn run(comptime T: type) u8 {
@@ -7731,16 +7685,6 @@ pub const case_1578 = .{ struct {
     }
 }.start, 207 };
 
-pub const case_1579 = .{ struct {
-    pub const Node = struct {
-        pub const Index = enum(u32) { root, _ };
-        pub const Data = union { pair: struct { Index, Index }, byte: u8 };
-    };
-    pub fn start() usize {
-        return @sizeOf(Node.Data) * 100 + @alignOf(Node.Data);
-    }
-}.start, 1204 };
-
 pub const case_1580 = .{ struct {
     const Node = struct { next: ?*Node, id: u8 };
     const State = struct { head: ?*Node };
@@ -8266,16 +8210,6 @@ pub const case_1604 = .{ struct {
         return read(&.{.x});
     }
 }.start, 42 };
-
-pub const case_1605 = .{ struct {
-    const Node = struct {
-        const Index = u64;
-        const Data = union { index: Index, byte: u8 };
-    };
-    pub fn start() usize {
-        return @sizeOf(Node.Data);
-    }
-}.start, 16 };
 
 pub const case_1606 = .{ struct {
     fn id(comptime T: type, x: T) T {
