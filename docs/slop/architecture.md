@@ -10559,7 +10559,7 @@ user modules (non-generic functions only) was proposed and not adopted.
   `// args: --error-format=json`, then the expected lines; see
   `addDiagTests` in build.zig). `zig build test-bs2-compile` compiles
   them in memory, in one process, and compares the errors exactly.
-  `test-diag` runs `bs build-exe -fno-emit-bin <case>` for the few whose
+  `test-diag` runs `bs2 build-exe -fno-emit-bin <case>` for the few whose
   errors need the real std or that compile for aarch64. `zig build
   test-upstream` checks that upstream rejects every case too.
 - **Fixes round-trip**: applying every `exact` fix must give a program

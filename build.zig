@@ -874,20 +874,22 @@ pub fn build(b: *std.Build) void {
     // A global cache holding the ZIR of the std files that every build
     // lowers, which the tests that need an empty global cache start from
     // instead of spending 5 s of CPU each on AstGen.
-    const zir = b.addRunArtifact(exe);
+    const zir = b.addRunArtifact(driver_exe);
     zir.setName("bs: global cache with std's ZIR");
     zir.addArgs(&.{ "build-exe", "-fno-emit-bin", "-target", "x86_64-linux" });
     zir.addFileArg(b.path("test/run/corpus.zig"));
     zir.addArg("--global-cache-dir");
     const std_zir = zir.addOutputDirectoryArg2("global", .{});
-    addRunTests(b, exe, run_step, edit_step, upstream_step, std_zir);
-    addObjAndRunTests(b, exe, link_step, edit_step, cache_step, std_zir);
-    const translate_c = addLinkInputTests(b, exe, link_step, cache_step, std_zir);
+    // bs2, whose driver is bs's: only lint, and what bs hands to upstream,
+    // are bs's alone.
+    addRunTests(b, driver_exe, run_step, edit_step, upstream_step, std_zir);
+    addObjAndRunTests(b, driver_exe, link_step, edit_step, cache_step, std_zir);
+    const translate_c = addLinkInputTests(b, driver_exe, link_step, cache_step, std_zir);
     if (b.graph.host.result.os.tag == .macos) {
         // On macOS, libc's headers are the SDK's, frameworks included, as
         // upstream's (`xcrun --show-sdk-path`); the lib directory has no
         // frameworks. bs links translate-c itself here, a large program.
-        const tc_sdk = b.addRunArtifact(exe);
+        const tc_sdk = b.addRunArtifact(driver_exe);
         tc_sdk.setName("bs translate-c takes libc's headers and frameworks from the macOS SDK");
         tc_sdk.addArg("translate-c");
         tc_sdk.addFileArg(b.path("test/link_input/tc_sdk/s.h"));
@@ -898,7 +900,7 @@ pub fn build(b: *std.Build) void {
         const rec = b.addSystemCommand(&.{"sh"});
         rec.setName("bs cache and inputs record on aarch64-macos");
         rec.addFileArg(b.path("test/obj/macos_cache.sh"));
-        rec.addArtifactArg2(exe, .{});
+        rec.addArtifactArg2(driver_exe, .{});
         _ = rec.addOutputDirectoryArg2("work", .{});
         rec.addCheck(.{ .expect_term = .{ .exited = 0 } });
         takes(b, &rec.step, 10);
@@ -908,7 +910,7 @@ pub fn build(b: *std.Build) void {
         const inputs = b.addSystemCommand(&.{"sh"});
         inputs.setName("bs build-exe with link inputs, cached, on aarch64-macos");
         inputs.addFileArg(b.path("test/link_input/macos_cache.sh"));
-        inputs.addArtifactArg2(exe, .{});
+        inputs.addArtifactArg2(driver_exe, .{});
         inputs.addArg(upstreamZig(b));
         inputs.addDirectoryArg2(b.path("test/link_input"), .{});
         addDirectoryInputs(b, inputs, "test/link_input", false);
@@ -917,11 +919,11 @@ pub fn build(b: *std.Build) void {
         takes(b, &inputs.step, 30);
         cache_step.dependOn(&inputs.step);
     }
-    addDiagTests(b, exe, diag_step, edit_step, upstream_step, std_zir);
+    addDiagTests(b, driver_exe, diag_step, edit_step, upstream_step, std_zir);
     // A failed build of a project whose minimum_zig_version is another
     // release's notes it (src/minimum_zig.zig).
     {
-        const run = b.addRunArtifact(exe);
+        const run = b.addRunArtifact(driver_exe);
         run.setName("bs notes an unsupported minimum_zig_version");
         run.addArgs(&.{ "build-exe", "-fno-emit-bin" });
         run.addFileArg(b.path("test/language/newer/main.zig"));
@@ -934,7 +936,7 @@ pub fn build(b: *std.Build) void {
     // on another one, goes to upstream zig (`Options.handOff`); bs itself
     // (`BS_FALLBACK=off`) refuses it.
     for ([_][]const u8{ "aarch64-linux", "aarch64-macos" }) |fuzz_target| for ([_]bool{ true, false }) |on_root| {
-        const run = b.addRunArtifact(exe);
+        const run = b.addRunArtifact(driver_exe);
         run.setName(b.fmt("bs -ffuzz for {s}{s}", .{ fuzz_target, if (on_root) "" else " on a dependency" }));
         run.setEnvironmentVariable("BS_FALLBACK", "off");
         run.addArgs(&.{ "build-exe", "-fno-emit-bin", "-target", fuzz_target });
@@ -960,11 +962,11 @@ pub fn build(b: *std.Build) void {
         diag_step.dependOn(&run.step);
     }
     addLintTests(b, exe, diag_step, cache_step, upstream_step, std_zir);
-    const build_test_step = addBuildTest(b, exe, build_web_wasm, translate_c);
+    const build_test_step = addBuildTest(b, driver_exe, exe, build_web_wasm, translate_c);
     // The two longest parts in halves, each a CI job of its own.
-    const run_halves = halve(b, run_step, &exe.step, &zir.step);
-    const link_halves = halve(b, link_step, &exe.step, &zir.step);
-    spreadBsUsers(b, &exe.step, &zir.step, &(run_halves ++ link_halves ++ [_]*std.Build.Step{ edit_step, cache_step, diag_step, build_test_step }));
+    const run_halves = halve(b, run_step, &driver_exe.step, &zir.step);
+    const link_halves = halve(b, link_step, &driver_exe.step, &zir.step);
+    spreadBsUsers(b, .{ &driver_exe.step, &exe.step }, &zir.step, &(run_halves ++ link_halves ++ [_]*std.Build.Step{ edit_step, cache_step, diag_step, build_test_step }));
 
     // Always ReleaseFast: a Debug build of bs says nothing about its speed.
     const bench_link = b.addExecutable(.{ .name = "bench-link", .root_module = b.createModule(.{
@@ -1394,7 +1396,7 @@ fn editInMemory(source: []const u8) bool {
 ///                               (`addPrograms` only)
 ///
 /// `inBs2Suite`'s programs are checked for x86_64-linux by bs2's default
-/// suite. `test` builds the others, and each for its other targets, with bs;
+/// suite. `test` builds the others, and each for its other targets, with bs2;
 /// `test-upstream` builds every program with upstream zig, the oracle.
 /// A run test's `//! flags:` and its source: the path, unless the flags
 /// give `-M` modules, whose files become inputs instead.
@@ -2679,21 +2681,22 @@ fn addObjAndRunTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
     test_step.dependOn(&std_test.step);
 }
 
-/// `bs build` end to end: test/build/check.sh builds test/build/hello
-/// with bs as the build runner's compiler, in the default global cache,
-/// where bs keeps the build runner it compiles once per bs binary. Its
+/// `bs2 build` end to end: test/build/check.sh builds test/build/hello
+/// with bs2 as the build runner's compiler, in the default global cache,
+/// where bs2 keeps the build runner it compiles once per bs2 binary. Its
 /// first part compiles the runner; the others wait for it and run at once,
 /// shape after `translate_c` has compiled translate-c there.
-fn addBuildTest(b: *std.Build, bs: *std.Build.Step.Compile, build_web_wasm: std.Build.LazyPath, translate_c: ?*std.Build.Step) *std.Build.Step {
+fn addBuildTest(b: *std.Build, bs2: *std.Build.Step.Compile, bs: *std.Build.Step.Compile, build_web_wasm: std.Build.LazyPath, translate_c: ?*std.Build.Step) *std.Build.Step {
     const host = b.graph.host.result;
-    const step = b.step("test-build", "Check `bs build` end to end on test/build/hello");
+    const step = b.step("test-build", "Check `bs2 build` end to end on test/build/hello");
     if (host.cpu.arch != .x86_64 or host.os.tag != .linux) return step;
     var first: ?*std.Build.Step = null;
-    for ([_][]const u8{ "build", "shape", "fuzz", "misc", "compiler", "doc" }, [_]u32{ 32, 5, 20, 8, 20, 2 }) |part, seconds| {
+    for ([_][]const u8{ "build", "shape", "fuzz", "misc", "compiler", "doc", "fallback" }, [_]u32{ 32, 5, 20, 8, 20, 2, 32 }) |part, seconds| {
         const run = b.addSystemCommand(&.{"sh"});
-        run.setName(b.fmt("bs build test/build/hello ({s})", .{part}));
+        run.setName(b.fmt("bs2 build test/build/hello ({s})", .{part}));
         run.addFileArg(b.path("test/build/check.sh"));
-        run.addArtifactArg2(bs, .{});
+        // Only bs hands compilations to upstream.
+        run.addArtifactArg2(if (std.mem.eql(u8, part, "fallback")) bs else bs2, .{});
         run.addDirectoryArg2(b.path("test/build/hello"), .{});
         _ = run.addOutputDirectoryArg2("work", .{});
         run.addFileArg(build_web_wasm);
@@ -2733,7 +2736,7 @@ fn addBuildTest(b: *std.Build, bs: *std.Build.Step.Compile, build_web_wasm: std.
 /// worker, as any count above one does; the output is the same for
 /// every count. And each declares the repository's .bs.zon, whose `lint`
 /// section bs reads as the lint config of the files it compiles there.
-fn spreadBsUsers(b: *std.Build, bs: *std.Build.Step, first: *std.Build.Step, roots: []const *std.Build.Step) void {
+fn spreadBsUsers(b: *std.Build, bs: [2]*std.Build.Step, first: *std.Build.Step, roots: []const *std.Build.Step) void {
     const Step = std.Build.Step;
     const workers = @max(1, (std.Thread.getCpuCount() catch 1) -| 1);
     const gates = b.allocator.alloc(*Step, workers) catch @panic("OOM");
@@ -2756,7 +2759,7 @@ fn spreadBsUsers(b: *std.Build, bs: *std.Build.Step, first: *std.Build.Step, roo
         while (i < seen.count()) : (i += 1) {
             const s = seen.keys()[i];
             for (s.dependencies.items) |d| seen.put(b.allocator, d, {}) catch @panic("OOM");
-            if (s != first and std.mem.findScalar(*Step, s.dependencies.items, bs) != null) users.append(b.allocator, s) catch @panic("OOM");
+            if (s != first and std.mem.findAny(*Step, s.dependencies.items, &bs) != null) users.append(b.allocator, s) catch @panic("OOM");
         }
         std.mem.sort(*Step, users.items, {}, struct {
             fn heavier(_: void, x: *Step, y: *Step) bool {

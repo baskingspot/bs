@@ -5,7 +5,7 @@
 #   $4 the build web client bs embeds (build-web.wasm)
 #   $5 the part to check, each its own build step: build, which compiles
 #      the build runner into the global cache, then shape, fuzz, misc,
-#      compiler and doc at once, each in its own copy
+#      compiler and doc at once, each in its own copy, and fallback
 set -eu
 unset ZIG_LOCAL_CACHE_DIR ZIG_LIB_DIR
 rm -rf "$3"
@@ -169,19 +169,20 @@ expect "error: root source file struct 'std' has no member named 'io'"
 if grep -qF -e "[no-member]" -e "note: candidates" -e "note: hint" "$work/log"; then fail "bs's code or notes in the build's error"; fi
 sed -i 's/std.io.print/std.debug.print/' src/main.zig
 
-# With fallback enabled, only the executable requests LLVM. The Debug
-# library stays with bs.
-BS_FALLBACK='' "$bs" build install run -Doptimize=debug >"$work/log" 2>&1 || fail "bs build handing -fllvm to zig"
-expect "howdy 2"
-expect "compiled"
-expect "hello (-fllvm)"
-if grep -qF 'answer (' "$work/log"; then fail "handed Debug library to zig"; fi
-
 # build.zig itself fails to compile.
 line=$(($(wc -l <build.zig) + 1))
 echo "fn unused() void { const y = 1; }" >>build.zig
 if "$bs" build >"$work/log" 2>&1; then fail "bs build succeeded with a broken build.zig"; fi
 expect "build.zig:$line:26: error: unused local constant"
+;;
+fallback)
+# bs, not bs2: with fallback enabled, only the executable requests LLVM. The
+# Debug library stays with bs.
+BS_FALLBACK='' "$bs" build install run -Doptimize=debug >"$work/log" 2>&1 || fail "bs build handing -fllvm to zig"
+expect "hello 2"
+expect "compiled"
+expect "hello (-fllvm)"
+if grep -qF 'answer (' "$work/log"; then fail "handed Debug library to zig"; fi
 ;;
 compiler)
 # The runner keys its configuration and its steps on the compiler's

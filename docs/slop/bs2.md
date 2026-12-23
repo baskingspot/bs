@@ -74,6 +74,7 @@ Only the checks of the driver itself start `bs2` as a process.
 These run on their own:
 
 - `zig build test-bs2-release` (`just bs2-release`) runs the corpus and upstream's `test/behavior` in ReleaseSafe and ReleaseFast, and the corpus once more with every fact and step that is optional left out. It also checks an error return trace and a stack overflow.
+- `test-run`, `test-edit`, `test-diag`, `test-link`, `test-cache` and `test-build` hold what needs a process of its own: aarch64-linux, objects and libraries that upstream links, musl, C++, translate-c, C sources through the cache, and `bs2 build`. They run `bs2`. Only the lint tests and the checks of what `bs` hands to upstream Zig run `bs`.
 - `zig build test-bs2-programs` (`just bs2-programs`) checks 15,232 generated programs, first with upstream, then with bs2, each as one test executable. It takes about 55 s.
 - `zig build test-bs2-cc` checks C and C++ inputs with the real toolchain.
 - `zig build test-bs2-build` checks a project through upstream's Maker.
