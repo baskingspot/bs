@@ -956,6 +956,9 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     opts.shared_names = shared_names.items;
     if (shared.items.len != 0 and !opts.link_libc and opts.bs_target != .aarch64_macos)
         setUnsupported(&opts, "bs links shared libraries only into executables and shared libraries that link libc ('{s}'); add -lc or build this step with upstream zig", arena, .{shared.items[0]});
+    // A static library takes nothing from one, as upstream's.
+    if (shared.items.len != 0 and opts.musl and command != .build_lib)
+        setUnsupported(&opts, "bs links musl only statically, without shared libraries ('{s}'); build this step with upstream zig", arena, .{shared.items[0]});
     // DT_RUNPATH: as upstream's `rpath_list`, deduplicated.
     if (native) try rpaths.appendSlice(arena, search_dirs.items[0..n_explicit_dirs]);
     var unique_rpaths: std.array_hash_map.String(void) = .empty;
@@ -1435,6 +1438,24 @@ test "an option bs has no code for is refused where it would change the output" 
         }
         const n = case.args.len - @as(usize, if (std.mem.eql(u8, case.args[case.args.len - 1], "-dynamic")) 1 else 0);
         try testing.expectEqualStrings(try a.print("bs does not support the option '{s} {s}'", .{ case.args[n - 2], case.args[n - 1] }), opts.unsupported.?);
+    }
+}
+
+test "a shared library is refused where the link is static" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    for ([_]struct { Command, []const u8, ?[]const u8 }{
+        .{ .build_exe, "aarch64-linux-musl", "bs links musl only statically, without shared libraries ('libf.so'); build this step with upstream zig" },
+        .{ .run, "x86_64-linux-musl", "bs links musl only statically, without shared libraries ('libf.so'); build this step with upstream zig" },
+        .{ .build_lib, "x86_64-linux-musl", null },
+        .{ .build_exe, "aarch64-linux-gnu", null },
+        .{ .build_exe, "aarch64-macos", null },
+    }) |case| {
+        const command, const target, const want = case;
+        const opts = try parseOptions(a, testing.io, &env, .modes, command, &.{ "main.zig", "libf.so", "-lc", "-target", target });
+        try testing.expectEqualDeep(want, opts.unsupported);
     }
 }
 

@@ -31,6 +31,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Fixed
 
+- Linking a shared library (`libf.so`) into a program for musl is an error that says bs links musl only statically. bs left the library out and reported its functions as undefined symbols.
 - An aarch64 Linux program with more than about 112 MB of constants, such as flow with its tree-sitter tables, links against musl. bs failed with `'.text.__cxa_thread_atexit' calls '…', which is out of range`: a call to a weak function that nothing defines was linked as a branch to address 0. It goes to the next instruction now, as upstream's.
 - On aarch64, Debug builds no longer copy large structs through the stack on their way to where they are stored: a function builds its result in its caller's variable, as on x86_64. A caller of std's `flate.Compress.init` needs 545 KiB of stack where it needed 1242 KiB, and deep calls that overflowed a 1 MiB stack fit.
 - A build after adding a C header that hides one it included (in an earlier `-I` directory, beside the source of a quoted include, or where `__has_include` found none) uses the new header, in C and C++ sources and in `b.addTranslateC`. bs kept the old object or translation until something else changed.
