@@ -55,7 +55,6 @@ test "listen: only complete updates run, and exit leaves later frames unread" {
 /// digest; errors travel as an ErrorBundle (`diag.toBundle`).
 pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Options) !void {
     const io = init.io;
-    const arena = init.arena.allocator();
     var in_buf: [256]u8 = undefined;
     var out_buf: [4096]u8 = undefined;
     var in = Io.File.stdin().readerStreaming(io, &in_buf);
@@ -76,28 +75,72 @@ pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Opt
         .pie = false,
     } });
 
-    const job: ?compilation.Job = if (opts.unsupported == null) try .init(init, args, opts) else null;
-    // The output goes where the build runner looks for it:
-    // `<local cache>/o/<hex digest>/<binary name>`, in one of the
-    // compilation's two directories. `zig build --watch` watches the
-    // output that run steps execute, also while it builds: a build that
-    // wrote into that directory would look like a change once it is done,
-    // and run them again. So a build that cannot leave the last output as
-    // it is writes into the other directory, as upstream's outputs move to
-    // a new digest's directory when they change.
-    const Out = struct { digest: [16]u8, bin: ?[]const u8, docs: ?[]const u8 };
-    var outs: [2]Out = undefined;
-    if (job) |*j| {
-        _, const key = try Incremental.compilationKey(arena, io, j.compile_args, j.zig_lib_dir, j.cache_target);
-        const name = try compilation.outputName(arena, opts.command, opts.dynamic, opts.version, j.stem, opts.bs_target == .aarch64_macos);
+    if (opts.unsupported) |msg| {
+        while (try nextUpdate(&server)) try serveUnsupported(&server, init.gpa, msg);
+        std.process.exit(0);
+    }
+    var listener: Listener = try .open(init, args, opts);
+    const root_node = std.Progress.start(io, .{});
+    defer root_node.end();
+    while (try nextUpdate(&server)) {
+        const reply = try listener.update(root_node);
+        if (reply.inputs.len != 0) try server.serveStringMessage(.file_system_inputs, reply.inputs);
+        switch (reply.outcome) {
+            .ok => |r| {
+                if (reply.output) |o| try server.serveEmitDigest(&o.digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
+                try server.serveErrorBundle(.error_bundle, .empty);
+            },
+            .errors => |diags| try serveErrors(&server, init.gpa, diags, opts.reference_trace),
+            .failed => try serveErrors(&server, init.gpa, &.{.{ .loc = null, .msg = "the link failed; its error is on bs's stderr" }}, null),
+        }
+    }
+    std.process.exit(0);
+}
+
+/// A compilation that is built again for each update.
+pub const Listener = struct {
+    init: std.process.Init,
+    job: compilation.Job,
+    outs: [2]Output,
+    /// Which bs `bs build` last ran with this local cache, an input of
+    /// every compilation, so that the runner's caches tell bs binaries
+    /// apart (`BuildRunner.compiler_file`).
+    compiler_id: ?[]const u8,
+
+    /// Where the build runner looks for an output:
+    /// `<local cache>/o/<hex digest>/<binary name>`.
+    pub const Output = struct { digest: [16]u8, bin: ?[]const u8, docs: ?[]const u8 };
+
+    pub const Reply = struct {
+        outcome: compilation.Outcome,
+        /// After a build that succeeded and had something to write.
+        output: ?Output,
+        /// The body of `file_system_inputs`.
+        inputs: []const u8,
+    };
+
+    pub fn open(init: std.process.Init, args: []const []const u8, opts: options.Options) !Listener {
+        const io = init.io;
+        const arena = init.arena.allocator();
+        const job: compilation.Job = try .init(init, args, opts);
+        // The output goes into one of the compilation's two directories.
+        // `zig build --watch` watches the output that run steps execute,
+        // also while it builds: a build that wrote into that directory
+        // would look like a change once it is done, and run them again. So
+        // a build that cannot leave the last output as it is writes into
+        // the other directory, as upstream's outputs move to a new
+        // digest's directory when they change.
+        var outs: [2]Output = undefined;
+        _, const key = try Incremental.compilationKey(arena, io, job.compile_args, job.zig_lib_dir, job.cache_target);
+        const name = try compilation.outputName(arena, opts.command, opts.dynamic, opts.version, job.stem, opts.bs_target == .aarch64_macos);
         // A step without a binary (`-fno-emit-bin`, such as a `check`
         // step) still writes one there when the cache can take the build:
         // the cache answers a build whose inputs did not change only from
-        // an output, and the runner sends such steps an update on
-        // every build. The runner does not look at the binary.
-        const hidden = opts.emit_bin == .none and j.cacheable();
+        // an output, and the runner sends such steps an update on every
+        // build. The runner does not look at the binary.
+        const hidden = opts.emit_bin == .none and job.cacheable();
         for (&outs, Incremental.outputDigests(key)) |*o, digest| {
-            const dir = try Io.Dir.path.join(arena, &.{ j.cache_dirs.local, "o", &std.fmt.bytesToHex(digest, .lower) });
+            const dir = try Io.Dir.path.join(arena, &.{ job.cache_dirs.local, "o", &std.fmt.bytesToHex(digest, .lower) });
             o.* = .{
                 .digest = digest,
                 .bin = switch (opts.emit_bin) {
@@ -108,65 +151,60 @@ pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Opt
                 .docs = switch (opts.emit_docs) {
                     .none => null,
                     .path => |p| p,
-                    .default => try arena.print("{s}/{s}-docs", .{ dir, j.stem }),
+                    .default => try arena.print("{s}/{s}-docs", .{ dir, job.stem }),
                 },
             };
         }
         // Upstream's compiler creates the local cache's `tmp`, where the
         // build runner then writes the configuration without creating it.
-        try Io.Dir.cwd().createDirPath(io, try Io.Dir.path.join(arena, &.{ j.cache_dirs.local, "tmp" }));
-    }
-    // Which bs `bs build` last ran with this local cache, an input of every
-    // compilation, so that the runner's caches tell bs binaries apart
-    // (`BuildRunner.compiler_file`).
-    const compiler_id: ?[]const u8 = if (job) |*j| id: {
-        const p = try Io.Dir.path.join(arena, &.{ j.cache_dirs.local, BuildRunner.compiler_file });
-        Io.Dir.cwd().access(io, p, .{}) catch break :id null;
-        break :id p;
-    } else null;
-    const root_node = std.Progress.start(io, .{});
-    defer root_node.end();
-
-    while (try nextUpdate(&server)) {
-        const j = if (job) |*j| j else {
-            try serveUnsupported(&server, init.gpa, opts.unsupported.?);
-            continue;
+        try Io.Dir.cwd().createDirPath(io, try Io.Dir.path.join(arena, &.{ job.cache_dirs.local, "tmp" }));
+        const id = try Io.Dir.path.join(arena, &.{ job.cache_dirs.local, BuildRunner.compiler_file });
+        return .{
+            .init = init,
+            .job = job,
+            .outs = outs,
+            .compiler_id = if (Io.Dir.cwd().access(io, id, .{})) |_| id else |_| null,
         };
+    }
+
+    pub fn update(l: *Listener, node: std.Progress.Node) !Reply {
+        const io = l.init.io;
+        const arena = l.init.arena.allocator();
+        const job = &l.job;
+        const cwd = Io.Dir.cwd();
         // The last output is the newer one: a build that leaves it
         // as it is does not touch it.
         var current: u1 = 0;
         var alt_path: ?[]const u8 = null;
-        if (opts.emit_bin != .path) if (outs[0].bin) |a| {
-            const b = outs[1].bin.?;
-            const ta = if (Io.Dir.cwd().statFile(io, a, .{})) |st| st.mtime.toNanoseconds() else |_| null;
-            const tb = if (Io.Dir.cwd().statFile(io, b, .{})) |st| st.mtime.toNanoseconds() else |_| null;
+        if (job.opts.emit_bin != .path) if (l.outs[0].bin) |a| {
+            const b = l.outs[1].bin.?;
+            const ta = if (cwd.statFile(io, a, .{})) |st| st.mtime.toNanoseconds() else |_| null;
+            const tb = if (cwd.statFile(io, b, .{})) |st| st.mtime.toNanoseconds() else |_| null;
             if (tb != null and (ta == null or tb.? > ta.?)) current = 1;
-            if (ta != null or tb != null) alt_path = outs[1 - current].bin;
-            try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(outs[current].bin.?).?);
-            if (alt_path) |p| try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(p).?);
+            if (ta != null or tb != null) alt_path = l.outs[1 - current].bin;
+            try cwd.createDirPath(io, Io.Dir.path.dirname(l.outs[current].bin.?).?);
+            if (alt_path) |p| try cwd.createDirPath(io, Io.Dir.path.dirname(p).?);
         };
-        const out_path = outs[current].bin;
+        const out_path = l.outs[current].bin;
         var inputs: std.ArrayList(u8) = .empty;
-        var inc = j.openCache(out_path);
+        var inc = job.openCache(out_path);
         defer if (inc) |*i| i.close();
-        const outcome = try compilation.compile(init, j, if (inc) |*i| i else null, out_path, alt_path, root_node, &inputs);
-        if (compiler_id) |p| try compilation.appendInput(arena, &inputs, p);
-        if (outcome == .ok and outcome.ok.at_alt) current = 1 - current;
-        const docs_path = outs[current].docs;
-        const prefixed = try prefixInputs(arena, io, inputs.items, .{ .zig_lib_dir = j.zig_lib_dir, .trusted_lib = j.trusted_lib, .cache_dirs = j.cache_dirs, .build_root = j.opts.build_root });
-        if (prefixed.len != 0) try server.serveStringMessage(.file_system_inputs, prefixed);
-        switch (outcome) {
-            .ok => |r| {
-                if (docs_path) |p| try compilation.emitDocs(init, j, p, r.cache_hit);
-                if (out_path != null or docs_path != null) try server.serveEmitDigest(&outs[current].digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
-                try server.serveErrorBundle(.error_bundle, .empty);
-            },
-            .errors => |diags| try serveErrors(&server, init.gpa, diags, opts.reference_trace),
-            .failed => try serveErrors(&server, init.gpa, &.{.{ .loc = null, .msg = "the link failed; its error is on bs's stderr" }}, null),
+        const outcome = try compilation.compile(l.init, job, if (inc) |*i| i else null, out_path, alt_path, node, &inputs);
+        if (l.compiler_id) |p| try compilation.appendInput(arena, &inputs, p);
+        var output: ?Output = null;
+        if (outcome == .ok) {
+            if (outcome.ok.at_alt) current = 1 - current;
+            const o = l.outs[current];
+            if (o.docs) |p| try compilation.emitDocs(l.init, job, p, outcome.ok.cache_hit);
+            if (o.bin != null or o.docs != null) output = o;
         }
+        return .{
+            .outcome = outcome,
+            .output = output,
+            .inputs = try prefixInputs(arena, io, inputs.items, .{ .zig_lib_dir = job.zig_lib_dir, .trusted_lib = job.trusted_lib, .cache_dirs = job.cache_dirs, .build_root = job.opts.build_root }),
+        };
     }
-    std.process.exit(0);
-}
+};
 
 /// Answers every update with `diags`, for a command bs does not
 /// implement.
