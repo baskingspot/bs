@@ -12639,8 +12639,7 @@ fn cmpFloat(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator, 
             .lt, .lte => !left_gt,
         }));
     }
-    if (lv) |v| if (sema.isUndef(v)) return .fromInterned(.undef_bool);
-    if (rv) |v| if (sema.isUndef(v)) return .fromInterned(.undef_bool);
+    if (sema.isUndefRef(lhs) or sema.isUndefRef(rhs)) return .fromInterned(.undef_bool);
     if (lv != null and rv != null) return .fromInterned(boolValue(sema.numCompare(lv.?, op, rv.?)));
     try sema.requireRuntime(block, src);
 
@@ -12724,7 +12723,6 @@ fn cmpOptional(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperato
         fn f(s: *Sema, b: *Block, sr: Src, r: Ref, is_opt: bool) CompileError!?Side {
             if (!is_opt) return .{ .nn = null, .payload = r };
             if (s.resolveValue(r)) |v| {
-                if (s.isUndef(v)) return s.fail(b, sr, "use of undefined value here causes illegal behavior", .{});
                 const pv = s.ip.keyPayload(.opt, v).val;
                 // Comptime-known null.
                 if (pv == .none) return null;
@@ -12733,6 +12731,7 @@ fn cmpOptional(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperato
             return .{ .nn = try s.analyzeIsNonNull(b, sr, r), .payload = try s.optionalPayload(b, sr, r, false) };
         }
     }.f;
+    if (sema.isUndefRef(lhs) or sema.isUndefRef(rhs)) return .fromInterned(.undef_bool);
     const l = try side(sema, block, src, lhs, l_opt);
     const r = try side(sema, block, src, rhs, r_opt);
     var eq: Ref = undefined;
@@ -12754,7 +12753,7 @@ fn cmpOptional(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperato
 }
 
 fn boolNot(sema: *Sema, block: *Block, operand: Ref) CompileError!Ref {
-    if (sema.resolveValue(operand)) |v| if (!sema.isUndef(v)) return .fromInterned(boolValue(v != .bool_true));
+    if (sema.resolveValue(operand)) |v| return if (sema.isUndef(v)) .fromInterned(.undef_bool) else .fromInterned(boolValue(v != .bool_true));
     return sema.addTyOp(block, .not, .bool_type, operand);
 }
 
@@ -12768,6 +12767,13 @@ fn boolOp(sema: *Sema, block: *Block, tag: Ir.Inst.Tag, a: Ref, b: Ref) CompileE
     if (av != null) return b;
     if (bv != null) return a;
     return sema.addBinOp(block, tag, a, b);
+}
+
+/// Whether `ref` is comptime-known to be undefined. As upstream, comparing
+/// with it gives an undefined bool, also when the other operand is only
+/// known at runtime.
+fn isUndefRef(sema: *Sema, ref: Ref) bool {
+    return if (sema.resolveValue(ref)) |v| sema.isUndef(v) else false;
 }
 
 fn compareOperatorName(op: std.math.CompareOperator) []const u8 {
@@ -12810,7 +12816,7 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
     }
     const is_eq = op == .eq or op == .neq;
     // The `undefined` literal compares to anything as an undefined bool.
-    if (lc == .undefined or rc == .undefined) return .fromInterned(try sema.undefValue(.bool_type));
+    if (lc == .undefined or rc == .undefined) return .fromInterned(.undef_bool);
 
     // Comparison with `null`.
     if (lc == .null or rc == .null) {
@@ -12822,18 +12828,16 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
             return sema.analyzeCmp(block, src, op, other, try sema.coerce(block, other_ty, if (lc == .null) lhs else rhs, src));
         if (Type.class(ip, other_ty) != .optional) return sema.fail(block, src, "comparison of '{f}' with null", .{sema.fmtType(other_ty)});
         const non_null = try sema.analyzeIsNonNull(block, src, other);
-        if (op == .neq) return non_null;
-        if (sema.resolveValue(non_null)) |v| return .fromInterned(boolValue(v != .bool_true));
-        return sema.addTyOp(block, .not, .bool_type, non_null);
+        return if (op == .neq) non_null else sema.boolNot(block, non_null);
     }
     if (is_eq and (lc == .optional or rc == .optional)) return sema.cmpOptional(block, src, op, lhs, rhs);
     if (is_eq and lt == .void_type and rt == .void_type) return .fromInterned(boolValue(op == .eq));
     if (is_eq and lt == rt and Type.isPacked(ip, lt)) {
         // Packed structs and unions compare as their backing integers.
         try sema.resolveLayout(block, src, lt);
+        if (sema.isUndefRef(lhs) or sema.isUndefRef(rhs)) return .fromInterned(.undef_bool);
         const backing = ip.structInfo(lt).tag_type;
         if (sema.resolveValue(lhs)) |a| if (sema.resolveValue(rhs)) |b| {
-            if (sema.isUndef(a) or sema.isUndef(b)) return .fromInterned(try sema.undefValue(.bool_type));
             const n = Type.intInfo(ip, backing).bits;
             const ab = try sema.bitsBuffer(n);
             const bb = try sema.bitsBuffer(n);
@@ -12902,21 +12906,23 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
         const ty = if (Type.class(ip, sema.typeOf(l0)) == .@"enum") sema.typeOf(l0) else sema.typeOf(r0);
         const l = try sema.coerce(block, ty, l0, src);
         const r = try sema.coerce(block, ty, r0, src);
-        if (sema.resolveValue(l)) |a| if (sema.resolveValue(r)) |b| {
-            if (sema.isUndef(a) or sema.isUndef(b)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
-            return .fromInterned(boolValue((a == b) == (op == .eq)));
-        };
+        if (sema.isUndefRef(l) or sema.isUndefRef(r)) return .fromInterned(.undef_bool);
+        if (sema.resolveValue(l)) |a| if (sema.resolveValue(r)) |b| return .fromInterned(boolValue((a == b) == (op == .eq)));
         try sema.requireRuntime(block, src);
         return sema.addBinOp(block, if (op == .eq) .cmp_eq else .cmp_neq, l, r);
     }
     if (lc == .error_set and rc == .error_set and is_eq) {
         const l = try sema.coerce(block, .anyerror_type, lhs, src);
         const r = try sema.coerce(block, .anyerror_type, rhs, src);
-        if (sema.resolveValue(l)) |a| if (sema.resolveValue(r)) |b| return .fromInterned(boolValue((a == b) == (op == .eq)));
+        if (sema.resolveValue(l)) |a| if (sema.resolveValue(r)) |b| {
+            if (sema.isUndef(a) or sema.isUndef(b)) return .fromInterned(.undef_bool);
+            return .fromInterned(boolValue((a == b) == (op == .eq)));
+        };
         try sema.requireRuntime(block, src);
         return sema.addBinOp(block, if (op == .eq) .cmp_eq else .cmp_neq, l, r);
     }
     if (lc == .bool and rc == .bool and is_eq) {
+        if (sema.isUndefRef(lhs) or sema.isUndefRef(rhs)) return .fromInterned(.undef_bool);
         if (sema.resolveValue(lhs)) |a| if (sema.resolveValue(rhs)) |b| return .fromInterned(boolValue((a == b) == (op == .eq)));
         try sema.requireRuntime(block, src);
         return sema.addBinOp(block, if (op == .eq) .cmp_eq else .cmp_neq, lhs, rhs);
@@ -12930,6 +12936,7 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
         // Only C pointers are ordered, as upstream.
         for ([_]Index{ lt, rt }) |t| if (Type.ptrInfo(ip, t).flags.size != .c)
             return sema.fail(block, src, "operator {s} not allowed for type '{f}'", .{ compareOperatorName(op), sema.fmtType(t) });
+        if (sema.isUndefRef(lhs) or sema.isUndefRef(rhs)) return .fromInterned(.undef_bool);
         // Ordered comparison compares addresses: comptime-known for
         // addresses from integers or within the same comptime memory.
         if (sema.resolveValue(lhs)) |a| if (sema.resolveValue(rhs)) |b| {
@@ -12957,8 +12964,8 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
         // The operands must have a peer type also when comptime-known, as
         // upstream: a many-pointer and a single pointer do not compare.
         const ty = try sema.resolvePeerTypesAt(block, src, &.{ lhs, rhs }, &.{ src.operandSrc(0), src.operandSrc(1) });
+        if (sema.isUndefRef(lhs) or sema.isUndefRef(rhs)) return .fromInterned(.undef_bool);
         if (sema.resolveValue(lhs)) |a| if (sema.resolveValue(rhs)) |b| {
-            if (sema.isUndef(a) or sema.isUndef(b)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
             const ka = ip.indexToKey(a);
             const kb = ip.indexToKey(b);
             if (ka == .ptr and kb == .ptr) {
@@ -13032,8 +13039,8 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
             if (res) |r| return .fromInterned(boolValue(r));
         }
     }
+    if (sema.isUndefRef(lhs) or sema.isUndefRef(rhs)) return .fromInterned(.undef_bool);
     if (lv != null and rv != null) {
-        if (sema.isUndef(lv.?) or sema.isUndef(rv.?)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
         var sa: [2]std.math.big.Limb = undefined;
         var sb: [2]std.math.big.Limb = undefined;
         const order = ip.intToBig(lv.?, &sa).order(ip.intToBig(rv.?, &sb));

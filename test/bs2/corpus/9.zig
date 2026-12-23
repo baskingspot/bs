@@ -5983,3 +5983,42 @@ pub const case_5684 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+pub const case_5685 = .{
+    struct {
+        const E = enum { a, b };
+        const P = packed struct { a: u4, b: u4 };
+        const U = union(enum) { x: u8, y };
+        var byte: u8 = 5;
+        var tag: E = .a;
+        var flag = true;
+        fn isComptime(comptime x: bool) void {
+            _ = x;
+        }
+        fn equal(b: u8, a: ?u8) void {
+            const n: u8 = undefined;
+            const o: ?u8 = undefined;
+            isComptime(b == n);
+            isComptime(n != b);
+            isComptime(n < b);
+            isComptime(b == undefined);
+            isComptime(a == o);
+            isComptime(o != null);
+            isComptime(!(o == null));
+        }
+        pub fn start() u8 {
+            equal(byte, byte);
+            isComptime(tag == @as(E, undefined));
+            isComptime(@as(anyerror, error.A) != @as(anyerror, undefined));
+            isComptime(flag == @as(bool, undefined));
+            isComptime(&byte == @as(*u8, undefined));
+            isComptime(P{ .a = 1, .b = 2 } == @as(P, undefined));
+            isComptime(@as(U, undefined) == .x);
+            isComptime(@as([*c]u8, undefined) < @as([*c]u8, &byte));
+            // The range of the type decides, whatever the value.
+            const n: u8 = undefined;
+            return if (n < 256 and n != -1) 42 else 0;
+        }
+    }.start,
+    42,
+};
