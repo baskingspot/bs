@@ -4,6 +4,8 @@
 # per system. It carries the tarball names and their sha256 checksums, which
 # .agents/setup checks with the same values; keep the two in step.
 #
+# It also carries LLVM's `opt` and `llc`, which bs's release modes run.
+#
 # This is not the org's `zig` flake module. bs pins one exact release, and
 # nixpkgs may not carry it, so the toolchain is the official build.
 { pkgs, system }:
@@ -63,4 +65,45 @@ in
     dontFixup = true;
     installPhase = "cp -r . $out";
   };
+
+  # LLVM's `opt` and `llc`, of the release that src/LlvmTools.zig names;
+  # nixpkgs carries another one. The tarball holds all of LLVM, so it is
+  # streamed, and the hash is of the two tools.
+  llvm =
+    let
+      llvmVersion = "23.1.8";
+      name = "LLVM-${llvmVersion}-Linux-X64";
+      tools =
+        pkgs.runCommand "llvm-tools-unpatched-${llvmVersion}"
+          {
+            nativeBuildInputs = [
+              pkgs.curl
+              pkgs.cacert
+              pkgs.zstd
+            ];
+            outputHashMode = "recursive";
+            outputHash = "sha256-EsXpjAHnruH6pHzqxXvWO0ONE2UWZax5BTF21Y3+mlY=";
+          }
+          ''
+            set -o pipefail
+            mkdir $out
+            curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-${llvmVersion}/${name}.tar.zst |
+              zstd -d --long=31 |
+              tar -x -C $out --strip-components=1 ${name}/bin/opt ${name}/bin/llc
+          '';
+    in
+    pkgs.stdenv.mkDerivation {
+      pname = "llvm-tools";
+      version = llvmVersion;
+      src = tools;
+      nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+      buildInputs = [
+        pkgs.stdenv.cc.cc.lib
+        pkgs.zlib
+      ];
+      dontConfigure = true;
+      dontBuild = true;
+      dontStrip = true;
+      installPhase = "cp -r . $out";
+    };
 }

@@ -66,8 +66,14 @@
             ++ pkgs.lib.optionals (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isx86_64) [
               pkgs.qemu-user
             ];
-            env.ZIG_DEBUG_CMD = "1";
-            env.ZIG_SRC = toolchain.zigSrc;
+            env = {
+              ZIG_DEBUG_CMD = "1";
+              ZIG_SRC = toolchain.zigSrc;
+            }
+            # bs's release modes run on x86_64 Linux only.
+            // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+              BS_LLVM = "${toolchain.llvm}/bin";
+            };
             shellHook = ''
               if [ ! -e upstream ] || [ -L upstream ]; then
                 ln -sfn "$ZIG_SRC" upstream
