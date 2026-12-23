@@ -85,6 +85,14 @@ pub fn hasDeclarationIdentity(a: *const Enum) bool {
     };
 }
 
+// The declaration alone names this type, as an address in a table does.
+pub fn identity(e: *const Enum) ?*const Inst.Data {
+    if (e.key.capture != null) return null;
+    const p = &e.key.file.program;
+    if (p.tag(e.key.index) != .extended or p.data(e.key.index).extended.opcode != .enum_decl) return null;
+    return &p.zir.instructions.items(.data)[@backingInt(e.key.index)];
+}
+
 // A queued specialization can borrow only declaration-owned field names.
 pub fn canQueue(e: *const Enum) bool {
     return e.key.capture == null and e.large_values == null and e.hasDeclarationIdentity();

@@ -267,6 +267,8 @@ const FrozenStorage = struct {
     backings: std.array_hash_map.Auto(Backing.Key, Backing) = .empty,
     views: std.ArrayList(View) = .empty,
     byte_views: std.ArrayList(ByteView) = .empty,
+    // Literals with a partial view, by their offset in this table.
+    split_strings: std.AutoHashMapUnmanaged(u32, void) = .empty,
     bytes: std.ArrayList(u8) = .empty,
     slots: std.ArrayList(constant_data.Table.Slot) = .empty,
     alignment: u32 = 1,
@@ -348,6 +350,7 @@ const FrozenStorage = struct {
                 .result => result = target,
             }
         }
+        f.keepSplitStrings(words);
         return result;
     }
 
@@ -385,7 +388,20 @@ const FrozenStorage = struct {
             try f.bytes.appendSlice(g.arena, input);
         }
         // Only a complete literal can be pooled by its visible bytes.
-        return .{ target.value_ptr.* + @as(u32, @intCast(start)), start == 0 and len + 1 == input.len and input[len] == 0 };
+        const complete = start == 0 and len + 1 == input.len and input[len] == 0;
+        if (!complete) try f.split_strings.put(g.arena, target.value_ptr.*, {});
+        return .{ target.value_ptr.* + @as(u32, @intCast(start)), complete };
+    }
+
+    // Pooling can move a literal to another table. Its partial views stay
+    // here, so the complete views of the same literal must stay too.
+    fn keepSplitStrings(f: *FrozenStorage, words: []RecordOutput.Word) void {
+        for (f.slots.items) |*slot| {
+            if (slot.string_descriptor and f.split_strings.contains(slot.target.interior)) slot.string_descriptor = false;
+        }
+        for (words) |*word| {
+            if (word.string_descriptor and f.split_strings.contains(word.interior.?)) word.string_descriptor = false;
+        }
     }
 
     fn sealedBytes(f: *FrozenStorage, g: *Graph, parent: *Sema, ptr: u64, len: u64, remaining: *usize) anyerror!?u32 {
@@ -1251,7 +1267,7 @@ pub const RecordOutput = struct {
                         out.contains_loans = true;
                     }
                     word.bytes = try readBytes(arena, mem, ptr, len);
-                    if (!graph.record_argument or graph.keep_sources) word.source = try graph.sliceSource(parent, ptr, len == 0);
+                    if (!graph.record_argument) word.source = try graph.sliceSource(parent, ptr, len == 0);
                     if (!graph.record_argument and word.source == null and mem.immutableBacking(ptr))
                         try storage.byte_views.append(graph.arena, .{ .ptr = ptr, .word = out.words.items.len });
                 }
@@ -1457,14 +1473,6 @@ pub fn prefixRecord(ctx: *Comptime, s: *Sema, ptr: ir.Ref, ty: *const Program.Re
     return out;
 }
 
-/// Read a table row whose slices name other constants, keeping their owners.
-pub fn prefixLinkedRow(ctx: *Comptime, s: *Sema, ptr: ir.Ref, ty: *const Program.Record) anyerror!*const RecordOutput {
-    const out = try s.arena.create(RecordOutput);
-    out.* = .{ .ty = ty, .words = .empty };
-    _ = try ctx.runPrefix(s, s, ptr, .{ .linked_row = out });
-    return out;
-}
-
 pub fn prefixRows(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref, ty: *const Program.Record, by_value: bool) anyerror![]const RecordOutput {
     var out: []const RecordOutput = undefined;
     _ = try ctx.runPrefix(s, s, ptr, .{ .rows = .{ .len = len, .ty = ty, .out = &out, .by_value = by_value } });
@@ -1544,7 +1552,6 @@ const Prefix = union(enum) {
     slice: struct { len: ir.Ref, bytes: *[]const u8 },
     string: struct { len: ir.Ref, out: *Program.Argument.String },
     record: *RecordOutput,
-    linked_row: *RecordOutput,
     rows: struct { len: ir.Ref, ty: *const Program.Record, out: *[]const RecordOutput, by_value: bool },
     table: struct { len: u32, ty: *const Program.Record, out: *constant_data.Table },
     finish_type,
@@ -1579,8 +1586,7 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     // Only execution storage is temporary. The full run owns the visits,
     // queued queries and branch charges; both runs spend lowering fuel.
     var graph: Graph = .{ .arena = s.arena, .mem = .initArena(a), .seals = .init(a), .file_initializer = null };
-    graph.record_argument = mode == .record or mode == .linked_row or mode == .rows or mode == .table;
-    graph.keep_sources = mode == .linked_row;
+    graph.record_argument = mode == .record or mode == .rows or mode == .table;
     graph.mem.seals = &graph.seals;
     // A folded constructor has no later runtime execution. Commit its
     // dependencies and quota once, including work after the last probe.
@@ -1632,7 +1638,6 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
         if (len != 0 and !graph.mem.immutableBacking(run.bits)) return error.RuntimeArgument;
         mode.slice.bytes.* = try readBytes(s.symbols, &graph.mem, run.bits, len);
     }
-    if (mode == .linked_row) try mode.linked_row.read(s.arena, parent, &graph, run.bits);
     if (mode == .record) try mode.record.read(s.arena, parent, &graph, run.bits);
     if (mode == .table) mode.table.out.* = try graph.freezeRows(parent, run.bits, mode.table.ty, mode.table.len);
     if (mode == .rows) {
@@ -2406,7 +2411,6 @@ const Graph = struct {
     prefix: ?*Sema = null,
     file_initializer: ?struct { path: []const u8, root: Inst.Index },
     record_argument: bool = false,
-    keep_sources: bool = false,
     outputs: Outputs = .{ .returned = false, .result = .{ .direct = .undefined_value } },
     // @extern function addresses have a symbol but no Zig declaration.
     decls: std.array_hash_map.String(?Files.Decl) = .empty,
@@ -2564,6 +2568,7 @@ const Graph = struct {
     fn freezeStrings(g: *Graph, parent: *Sema, ptr: u64, len: usize) !constant_data.Table {
         var storage: FrozenStorage = .{};
         _ = try storage.stringSlice(g, ptr, len);
+        storage.keepSplitStrings(&.{});
         return .{
             .alignment = 8,
             .bytes = try parent.arena.dupe(u8, storage.bytes.items),

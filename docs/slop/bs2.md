@@ -241,6 +241,8 @@ A slice can also point into a constant that the evaluation only read, as in `con
 
 Unnamed arrays, such as the operand of `f(&.{ 7, 8, 9 })`, have no owner, so the result keeps a copy. The freeze first collects every view, groups the views by allocation, then copies each allocation once. Two views therefore overlap in the result as they did in the evaluation. Byte fields of one record live outside the result table, so when two of them share an allocation, that allocation gets a symbol made from its contents. Zig may merge equal unnamed constants, but a named constant always keeps its own symbol.
 
+An `inline for` that captures rows by value reads each row in a frame of its own. The bytes come from that frame, but each slice's address comes from the relocations of the emitted table, so a captured row and `rows[i]` agree. A literal that a table views only in part is never pooled with another table's copy.
+
 Private fixed-array parameters snapshot the elements before evaluating the next argument. A pointer to an array borrows its elements instead. Array results use caller-owned storage. Zig 0.17.1 and bs2 objects matched 4,276,324 independent C checks of `std.sort.insertion`, `std.fmt.digits2`, `std.mem.readVarInt` and `std.mem.writeInt`, including untouched bytes around the modified ranges.
 
 Plain results and inferred error unions are distinct signature facts. A bare statement requires `void`. An explicit discard still evaluates its operand, including calls and checked casts to `u0`. Both tests and functions lower an early return or a trailing `unreachable` through the same control flow. A read of a top-level scalar constant records its type and value; changing `const` to `var` invalidates the read even if the initializer stays identical.

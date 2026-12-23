@@ -2648,3 +2648,46 @@ test "a factory slice reflects its tuple of imported enum and record" {
         .{ .path = "types.zig", .bytes = "pub const Index = enum(u32) { root, other, _ }; pub const Loc = struct { start: u32, end: u32 };" },
     }, "start", 12);
 }
+
+test "a union payload follows edits through its re-exported generic struct" {
+    const gen = "pub fn Diag(comptime K: type) type { return struct { kind: K, text: []const u8 }; }\n";
+    const kinds = "pub const Kind = enum { bad, worse };\n";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Error = union(enum) { parse: lib.Failure, other: u32 };
+        \\const Entry = struct { version: u8, diag: ?Error = null };
+        \\fn make(n: u8) Entry {
+        \\    if (n == 0) return .{ .version = 1 };
+        \\    return .{ .version = n, .diag = .{ .parse = .{ .kind = .worse, .text = "abc" } } };
+        \\}
+        \\export fn start() u8 {
+        \\    if (make(0).diag != null) return 1;
+        \\    return switch (make(4).diag.?) {
+        \\        .parse => |d| @as(u8, @backingInt(d.kind)) * 10 + @as(u8, @intCast(d.text.len)),
+        \\        .other => 2,
+        \\    };
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "const gen = @import(\"gen.zig\");\npub const Failure = gen.Failure;\n" },
+        .{ .path = "gen.zig", .bytes = gen ++ kinds ++ "pub const Failure = Diag(Kind);\n" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 13);
+    inline for (.{
+        .{ gen ++ "pub const Kind = enum { bad, middle, worse };\npub const Failure = Diag(Kind);\n", 23 },
+        .{ "pub fn Diag(comptime K: type) type { return struct { pad: u64 = 0, text: []const u8, kind: K }; }\n" ++ kinds ++ "pub const Failure = Diag(Kind);\n", 13 },
+        .{ gen ++ kinds ++ "const Failure = Diag(Kind);\n", error.PrivateFunction },
+        .{ gen ++ kinds ++ "pub const Failure = Diag(u8);\n", null },
+        .{ gen ++ kinds ++ "pub const Failure = Diag(Kind);\n", 13 },
+    }) |edit| {
+        files[2].bytes = edit[0];
+        if (@TypeOf(edit[1]) == comptime_int) {
+            try tests.checkFiles(&s, &files, "start", edit[1]);
+        } else if (s.compileFiles(&files, "start")) |image| {
+            s.gpa.free(image);
+            return error.TestExpectedError;
+        } else |err| if (@TypeOf(edit[1]) != @TypeOf(null)) try testing.expectEqual(edit[1], err);
+    }
+}

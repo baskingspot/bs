@@ -1526,6 +1526,47 @@ test "views of one backing overlap, equal named constants stay apart, and both f
     try tests.checkSource(&s, body ++ text ++ "const file = rows(&.{ .{ .x = 7 }, .{ .x = 8 }, .{ .x = 19 } });", "start", 52);
 }
 
+test "generated inline for rows keep the addresses of their slices" {
+    inline for (.{ 0, 5, 10, 15, 18, 27, 36, 49, 63, 68, 71, 73, 86, 101, 116 }) |mask| try regression(.inline_rows, mask);
+}
+
+test "inline for rows agree with their array for named and unnamed bytes, and follow edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\const P = struct { a: []const u8, b: ?[]const u8 };
+        \\fn row(v: []const u8) P { return .{ .a = v, .b = v[3..] }; }
+        \\fn pair(v: []const u8) [2][]const u8 { return .{ v[1..], v }; }
+        \\fn known(comptime v: []const u8) usize { return v[0]; }
+        \\fn agree() bool { inline for (rows, 0..) |p, i| if (p.a.ptr != rows[i].a.ptr) return false; return true; }
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    inline for (rows, 0..) |p, i| {
+        \\        if (p.a.ptr != rows[i].a.ptr or p.b.?.ptr != p.a.ptr + 3) return 1;
+        \\        const want = if (i == 0) k[0..].ptr else j[0..].ptr;
+        \\        if (i < 2 and p.a.ptr != want) return 2;
+        \\        if (known(p.a) != p.a[0]) return 3;
+        \\        sum += p.b.?[0];
+        \\    }
+        \\    if (!comptime agree()) return 4;
+        \\    const first = comptime pair("abcde");
+        \\    const other = comptime pair("abcde");
+        \\    inline for (first, other, 0..) |x, y, i| if (x.ptr != first[i].ptr or y.ptr != other[i].ptr) return 5;
+        \\    if (first[0].ptr != first[1].ptr + 1 or other[0].ptr != other[1].ptr + 1) return 6;
+        \\    return sum;
+        \\}
+        \\const j: [5]u8 = .{ 7, 8, 9, 10, 11 };
+        \\
+    ;
+    const named = "const k: [5]u8 = .{ 7, 8, 9, 10, 11 };\n";
+    const rows = "const rows = [_]P{ row(&k), row(&j), row(\"abc\\x16\"), row(\"abc\\x00\") };";
+    try tests.checkSource(&s, body ++ named ++ rows, "start", 42);
+    try tests.checkSource(&s, body ++ named ++ "const rows = [_]P{ row(&k), row(&j), row(\"abc\\x1a\"), row(\"abc\\x00\") };", "start", 46);
+    try tests.checkSource(&s, body ++ "const k: [5]u8 = .{ 7, 8, 9, 20, 11 };\n" ++ rows, "start", 52);
+}
+
 test "generated runtime arrays and mutable copies keep private storage" {
     inline for (0..16) |mask| try regression(.private, mask);
 }
@@ -1948,6 +1989,87 @@ test "a live catch break must yield the declared enum, even when its tags match"
         \\}
         \\pub fn main() u8 { const s = run(6) catch return 0; return @intFromEnum(s.b); }
     , error.TypeMismatch);
+}
+
+test "a write before a guarded catch break survives both exits" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn get(n: u8) !u8 {
+        \\    if (n > 5) return error.End;
+        \\    return 4;
+        \\}
+        \\fn run(n: u8) !u8 {
+        \\    var w: u8 = 1;
+        \\    const e = get(n) catch brk: {
+        \\        w = 9;
+        \\        if (n == 7) break :brk 3;
+        \\        return error.B;
+        \\    };
+        \\    return w + e;
+        \\}
+        \\pub fn main() u8 {
+        \\    const lost: u8 = run(6) catch |err| if (err == error.B) 2 else 1;
+        \\    return (run(2) catch 0) + (run(7) catch 0) * 3 + lost * 50;
+        \\}
+    }}, 141);
+}
+
+test "an enum catch keeps its write past a guarded break" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const E = enum { x, y };
+        \\fn get(n: u8) !E {
+        \\    if (n > 5) return error.End;
+        \\    return .x;
+        \\}
+        \\fn run(n: u8) !u8 {
+        \\    var w: u8 = 1;
+        \\    const e: E = get(n) catch |err| brk: {
+        \\        w = 9;
+        \\        if (n == 7) break :brk .y;
+        \\        return err;
+        \\    };
+        \\    return if (e == .y) w + 20 else w;
+        \\}
+        \\pub fn main() u8 {
+        \\    const lost: u8 = run(6) catch |err| if (err == error.End) 2 else 3;
+        \\    return (run(2) catch 0) + (run(7) catch 0) * 3 + lost * 50;
+        \\}
+    }}, 188);
+}
+
+test "generated catch keeps its write past guarded breaks and an early return" {
+    inline for (.{ 0, 9, 18, 39, 78, 93, 123 }) |mask| try regression(.written_catch, mask);
+}
+
+test "generated inline catch returns past the variable it wrote" {
+    inline for (.{ 0, 5, 11, 22, 31 }) |mask| try regression(.expanded_catch, mask);
+}
+
+test "an inline enum catch writes between its guards" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const E = enum { x, y, z };
+        \\fn get(n: u8) !E {
+        \\    if (n > 5) return error.End;
+        \\    return .x;
+        \\}
+        \\inline fn run(n: u8) !u8 {
+        \\    var w: u8 = 1;
+        \\    const e: E = get(n) catch |err| brk: {
+        \\        w = 2;
+        \\        if (n == 7) break :brk .y;
+        \\        w += 1;
+        \\        if (n == 8) break :brk .z;
+        \\        w += 5;
+        \\        return err;
+        \\    };
+        \\    return w * 3 + @backingInt(e);
+        \\}
+        \\fn check(n: u8) u8 {
+        \\    return run(n) catch |err| if (err == error.End) 4 else 5;
+        \\}
+        \\pub fn main() u8 {
+        \\    return check(2) + check(6) * 3 + check(7) * 5 + check(8) * 9;
+        \\}
+    }}, 149);
 }
 
 test "generated captured errors convert to a typed destination" {
@@ -2441,6 +2563,105 @@ test "a noinline body reflects on a union argument and recurses with its type" {
     }}, 42);
 }
 
+test "a comptime call takes the type of a literal with a runtime array" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn n(comptime T: type) usize { return @sizeOf(T); }
+        \\pub fn main() u8 {
+        \\    var r: [2]u16 = .{ 1, 2 };
+        \\    _ = &r;
+        \\    const v = .{ .b = r };
+        \\    const size = comptime n(@TypeOf(v));
+        \\    return @intCast(size + v.b[1] + 36);
+        \\}
+    }}, 42);
+}
+
+test "generated literal types keep runtime fields across comptime calls" {
+    inline for (0..8) |field| {
+        inline for (.{ 0, 8, 7 << 4, 13 << 4 }) |rest| try regression(.anonymous_arg, field | rest);
+    }
+}
+
+test "a queried literal keeps the types of its fields" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const E = enum(u8) { a, b, c };
+        \\const U = union(enum) { n: u32, none };
+        \\const S = struct { x: u16, y: u16 = 3 };
+        \\fn is(comptime T: type, comptime name: []const u8, comptime F: type) bool { return @FieldType(T, name) == F; }
+        \\pub fn main() u8 {
+        \\    var a: [2]u16 = .{ 1, 2 }; _ = &a;
+        \\    var e: ?E = .c; _ = &e;
+        \\    var u: U = .{ .n = 4 }; _ = &u;
+        \\    var s: [2]S = .{ .{ .x = 1 }, .{ .x = 2 } }; _ = &s;
+        \\    const v = .{ .a = a, .e = e, .u = u, .s = s };
+        \\    const T = @TypeOf(v);
+        \\    if (!comptime is(T, "a", [2]u16)) return 1;
+        \\    if (comptime is(T, "a", [2]i16)) return 2;
+        \\    if (!comptime is(T, "e", ?E)) return 3;
+        \\    if (comptime is(T, "e", ?u8)) return 4;
+        \\    if (!comptime is(T, "u", U)) return 5;
+        \\    if (!comptime is(T, "s", [2]S)) return 6;
+        \\    if (comptime is(T, "s", [3]S)) return 7;
+        \\    return 42;
+        \\}
+    }}, 42);
+}
+
+test "only a literal's own constants make its array fields comptime" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\fn n(comptime T: type) usize { return @sizeOf(T); }
+        \\const table: [2]u16 = .{ 1, 2 };
+        \\pub fn main() u8 {
+        \\    const typed: [2]u16 = .{ 1, 2 };
+        \\    var moved = [2]u16{ 1, 2 }; _ = &moved;
+        \\    var q: u16 = 1; _ = &q;
+        \\    const mixed = [2]u16{ q, 2 };
+        \\    if (comptime n(@TypeOf(.{ .b = table })) != 0) return 1;
+        \\    const a = .{ .b = typed, .c = @as(u8, 1) };
+        \\    if (comptime n(@TypeOf(a)) != 0) return 2;
+        \\    const b = .{ .b = moved };
+        \\    if (comptime n(@TypeOf(b)) != 4) return 3;
+        \\    const c = .{ .b = mixed };
+        \\    if (comptime n(@TypeOf(c)) != 4) return 4;
+        \\    return @intCast(a.b[1] + b.b[1] + c.b[1] + 36);
+        \\}
+    }}, 42);
+}
+
+test "a literal that holds a binding's address reads later writes" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const S = struct { x: u16, y: u16 = 3 };
+        \\fn n(comptime T: type) usize { return @sizeOf(T); }
+        \\pub fn main() u8 {
+        \\    var h: S = .{ .x = 5 };
+        \\    const named = .{ .b = &h, .c = @as(u8, 1) };
+        \\    const r = &h;
+        \\    const tuple = .{ r, @as(u8, 1) };
+        \\    const copy = .{ .b = h };
+        \\    h.x = 9;
+        \\    if (comptime n(@TypeOf(named)) != 8) return 1;
+        \\    if (comptime n(@TypeOf(copy)) != 4) return 2;
+        \\    return @intCast(named.b.x + tuple[0].x + copy.b.x + 19);
+        \\}
+    }}, 42);
+}
+
+test "an edit to a runtime field's type reaches a comptime query of its literal" {
+    var s = Session.init(std.testing.allocator);
+    defer s.deinit();
+    const query = "const E = enum { x, y };\nfn n(comptime T: type) usize { return @sizeOf(T); }\n";
+    const head = query ++ "export fn start() u32 {\n    var r: ";
+    const tail = " _ = &r;\n    const v = .{ .b = r, .a = @as(u8, 1) };\n    return comptime n(@TypeOf(v));\n}\n";
+    try tests.checkSource(&s, head ++ "[2]u16 = .{ 1, 2 };" ++ tail, "start", 4);
+    try tests.checkSource(&s, head ++ "[3]u16 = .{ 1, 2, 3 };" ++ tail, "start", 6);
+    try tests.checkSource(&s, head ++ "?u32 = 1;" ++ tail, "start", 8);
+    try tests.checkSource(&s, head ++ "?E = .y;" ++ tail, "start", 2);
+    try tests.checkSource(&s, head ++ "[2]u16 = .{ 1, 2 };" ++ tail, "start", 4);
+    // The queried function is not the edited one here.
+    const alias = "const E = u8;\nfn n(comptime T: type) usize { return @sizeOf(T) + 1; }\n";
+    try tests.checkSource(&s, alias ++ head[query.len..] ++ "[2]u16 = .{ 1, 2 };" ++ tail, "start", 5);
+}
+
 test "a declared pointer argument keeps its qualifiers and its declaration" {
     const head =
         \\const H = struct { n: u32 };
@@ -2620,6 +2841,110 @@ test "nullable pointer specializations follow their declarations" {
     }
 }
 
+test "a write through a nullable packed pointer keeps its neighbors" {
+    // Each action once on every carrier, across the branches.
+    inline for (0..8) |action| inline for (0..4) |shape| {
+        const branch = (action + shape) % 4;
+        try regression(.packed_write, shape | branch << 2 | action << 4 | (action + shape / 2) % 2 << 7 | shape % 2 << 8);
+    };
+    // A compound write through p.? checks p, and names it twice.
+    const files: []const File = &.{.{ .path = "root.zig", .bytes =
+        \\const K = packed struct { a: u4 = 1, n: u12 };
+        \\noinline fn add(p: ?*K) void { p.?.n += 1; }
+        \\pub fn main() u8 { add(null); return 42; }
+    }};
+    const mismatch = (try check.run(std.testing.allocator, .{ .files = files, .expected = 42 }, .propagate)).?;
+    try std.testing.expectEqual(error.ReachedUnreachable, mismatch.trap);
+}
+
+test "a packed literal reads the fields it already stored" {
+    const head =
+        \\const N = packed struct { lo: u4, hi: u4 = 9 };
+        \\const K = packed struct { a: u4 = 1, n: u12, i: N = .{ .lo = 5, .hi = 6 } };
+        \\const W = packed struct(u160) { a: u4 = 1, n: u12, i: N = .{ .lo = 5, .hi = 6 }, w: u108 = 77, t: u28 = 8 };
+        \\
+    ;
+    inline for (.{ "K", "W" }) |ty| inline for (.{
+        // The literal, then a, n, i.lo and i.hi after it, from 3, 42, 2 and 11.
+        .{ ".{ .a = @truncate(v.n), .n = v.a }", "10, 10, 5, 6" },
+        .{ ".{ .n = v.a, .a = @truncate(v.n) }", "3, 3, 5, 6" },
+        .{ ".{ .n = @as(u12, v.a) + v.i.lo }", "1, 5, 5, 6" },
+        .{ ".{ .n = 600, .i = .{ .lo = @truncate(v.n), .hi = v.i.lo }, .a = v.i.hi }", "8, 600, 8, 8" },
+        .{ ty ++ "{ .a = @truncate(v.n), .n = v.a }", "10, 3, 5, 6" },
+    }) |case| {
+        inline for (.{ "v: *" ++ ty ++ ") void { ", "p: ?*" ++ ty ++ ") void { if (p) |v| " }) |open| {
+            try written(&.{.{ .path = "root.zig", .bytes = head ++ "noinline fn set(" ++ open ++ "v.* = " ++ case[0] ++ "; }\n" ++
+                "pub fn main() u8 {\n    var h: " ++ ty ++ " = .{ .a = 3, .n = 42, .i = .{ .lo = 2, .hi = 11 } };\n    set(&h);\n" ++
+                "    const want: [4]u32 = .{ " ++ case[1] ++ " };\n" ++
+                "    if (h.a != want[0]) return 1;\n    if (h.n != want[1]) return 2;\n    if (h.i.lo != want[2]) return 3;\n    if (h.i.hi != want[3]) return 4;\n" ++
+                (if (comptime std.mem.eql(u8, ty, "W")) "    if (h.w != 77 or h.t != 8) return 5;\n" else "") ++ "    return 42;\n}\n" }}, 42);
+        }
+        // A nested literal stores into its parent the same way.
+        inline for (.{ "v", "x" }) |dest| try written(&.{.{ .path = "root.zig", .bytes = head ++ "noinline fn set(v: *" ++ ty ++ ") void {\n    var x = v.*;\n    _ = &x;\n    " ++
+            dest ++ ".i = .{ .lo = " ++ dest ++ ".i.hi, .hi = " ++ dest ++ ".i.lo };\n    " ++ (if (dest[0] == 'x') "v.* = x;" else "") ++ "\n}\n" ++
+            "pub fn main() u8 {\n    var h: " ++ ty ++ " = .{ .a = 3, .n = 42, .i = .{ .lo = 2, .hi = 11 } };\n    set(&h);\n" ++
+            "    if (h.a != 3 or h.i.lo != 11 or h.i.hi != 11) return 1;\n    return @intCast(h.n);\n}\n" }}, 42);
+    };
+}
+
+test "a nullable packed pointer rejects illegal writes and copies" {
+    const head =
+        \\const K = packed struct { a: u4 = 1, n: u12 };
+        \\const L = packed struct { a: u4 = 1, n: u12 };
+        \\
+    ;
+    inline for (.{ "noinline fn", "fn" }) |body| inline for (.{
+        .{ "?*T", "if (p) |v| v.n = 42;", null },
+        .{ "?*const T", "if (p) |v| v.n = 1;", error.TypeMismatch },
+        .{ "?*const T", "if (p) |v| v.n += 1;", error.TypeMismatch },
+        .{ "?*const T", "if (p) |v| v.* = .{ .n = 1 };", error.TypeMismatch },
+        .{ "?*const T", "if (p) |v| { const n = &v.n; n.* = 1; }", error.TypeMismatch },
+        .{ "?*T", "if (p) |v| v.* = L{ .n = 1 };", error.TypeMismatch },
+        .{ "?*T", "if (p) |v| { const c: L = v.*; _ = c; }", error.TypeMismatch },
+        .{ "?*T", "if (p) |v| { const c = v.*; c.n = 1; }", error.TypeMismatch },
+        .{ "?*T", "if (p) |v| v.n = 4096;", error.OutOfRange },
+        .{ "?*T", "if (p) |v| v.zz = 1;", error.MissingMember },
+        .{ "?*T", "if (p) |v| v.* = .{ .a = 1 };", error.MissingMember },
+        .{ "?*T", "if (p) |v| v.* = .{ .n = 1, .q = 2 };", error.MissingMember },
+        .{ "?*T", "p.n = 1;", error.TypeMismatch },
+        .{ "?*T", "const c = p.*; _ = c;", error.TypeMismatch },
+    }) |case| {
+        errdefer print("{s}: {s}\n", .{ case[0], case[1] });
+        const files: []const File = &.{.{ .path = "root.zig", .bytes = head ++ body ++ " set(comptime T: type, p: " ++ case[0] ++ ") void { " ++ case[1] ++ " }\npub fn main() u8 {\n    var h: K = .{ .n = 40 };\n    set(K, @as(" ++ (comptime case[0][0 .. case[0].len - 1]) ++ "K, &h));\n    return @intCast(h.n);\n}\n" }};
+        if (@TypeOf(case[2]) == @TypeOf(null))
+            try written(files, 42)
+        else
+            try std.testing.expectError(case[2], check.run(std.testing.allocator, .{ .files = files, .expected = 42 }, .propagate));
+    };
+}
+
+test "nullable packed writes follow the carrier they change" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const tail =
+        \\
+        \\noinline fn set(comptime T: type, p: ?*T) void { if (p) |v| { const c = v.*; v.* = .{ .n = c.n + 2 }; } }
+        \\export fn start() u32 {
+        \\    var k: K = .{ .a = 3, .n = 20 };
+        \\    set(K, null);
+        \\    set(K, &k);
+        \\    return @as(u32, k.a) * 100 + @as(u32, @intCast(k.n));
+        \\}
+    ;
+    inline for (.{
+        .{ "const K = packed struct { a: u4 = 1, n: u12 };", 122 },
+        .{ "const K = packed struct { n: u12, a: u4 = 1 };", 122 },
+        .{ "const K = packed struct { n: u12, a: u4 = 2 };", 222 },
+        .{ "const K = packed struct { pad: u30 = 0, n: u40, a: u9 = 2 };", 222 },
+        .{ "const K = packed struct { a: u4 = 1, n: u12 };", 122 },
+    }) |case| {
+        try tests.checkSource(&s, case[0] ++ tail, "start", case[1]);
+        try std.testing.expectEqual(2, s.committed.?.units.count());
+    }
+}
+
 test "generated enum tag aliases agree in signatures, conversions and type comparisons" {
     try regression(.backing, 0);
     try regression(.backing, 9);
@@ -2672,6 +2997,12 @@ test "a recursive type argument keeps the union's tag width and values in the re
     try regression(.recursive_tag, 96);
     try regression(.recursive_tag, 192);
     try regression(.recursive_tag, 230);
+    try regression(.recursive_tag, 288);
+    try regression(.recursive_tag, 289);
+    try regression(.recursive_tag, 318);
+    try regression(.recursive_tag, 355);
+    try regression(.recursive_tag, 417);
+    try regression(.recursive_tag, 486);
     try written(&.{.{ .path = "root.zig", .bytes =
         \\const U = union(enum(u16)) { a: u8 = 1, b: u8 = 513 };
         \\noinline fn make(T: type, n: u8) T { return @unionInit(T, "b", n); }
@@ -2680,6 +3011,21 @@ test "a recursive type argument keeps the union's tag width and values in the re
         \\    if (@intFromEnum(v) != 513) return 1;
         \\    return v.b;
         \\}
+    }}, 42);
+}
+
+test "a signed union discriminant survives a switch with a payload capture" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const U = union(enum(i16)) { low: u8 = -513, high: u8 = 257 };
+        \\noinline fn make(T: type, n: u8) T {
+        \\    if (n < 5) return .{ .low = n };
+        \\    return .{ .high = n };
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const v = make(U, n);
+        \\    return switch (v) { .low => |x| x * 10, .high => |x| x };
+        \\}
+        \\pub fn main() u8 { return read(3) + read(12); }
     }}, 42);
 }
 
@@ -3040,6 +3386,284 @@ test "a type function still rejects a length or an element read at runtime" {
     inline for (cases) |c| try expectRun(head ++ "pub fn main() u8 { var n: usize = 2; _ = &n; const b = " ++ c[0] ++ "{}; return if (b.x.len == 5) 42 else 1; }", c[1]);
 }
 
+test "generated union payloads follow a re-exported generic struct" {
+    // One mask per alias form and argument, alternating the other features.
+    inline for (.{ 0, 21, 58, 192, 218, 245, 367, 479, 511 }) |mask| try regression(.reexported, mask);
+}
+
+test "a union payload resolves a generic alias in the scope that declares it" {
+    const head = "const lib = @import(\"root.zig\");\npub fn Diag(comptime K: type) type { return struct { kind: K, text: []const u8, const Self = @This(); pub fn len(s: Self) usize { return s.text.len; } }; }\npub const Kind = enum { bad, worse };\n";
+    const entry = "const Entry = struct { version: u32, diag: ?Error = null };\n";
+    const tail =
+        \\fn make(n: u32) Entry {
+        \\    if (n == 0) return .{ .version = 1 };
+        \\    return .{ .version = n, .diag = .{ .parse = .{ .kind = .worse, .text = "abc" } } };
+        \\}
+        \\pub fn main() u8 {
+        \\    if (make(0).diag != null) return 1;
+        \\    return switch (make(4).diag.?) { .parse => |d| if (d.kind == .worse and d.len() == 3) 42 else 2, .other => 3 };
+        \\}
+        \\
+    ;
+    const failure = "pub const Failure = lib.Diag(Kind);\n";
+    inline for (.{
+        failure ++ "const Error = union(enum) { parse: lib.Failure, other: u32 };\n",
+        "const Error = union(enum) { const Failure = lib.Diag(Kind); parse: Failure, other: u32 };\n",
+        "const Error = union(enum) { const Failure = lib.Diag(Kind); parse: Error.Failure, other: u32 };\n",
+        "const S = struct { const Failure = lib.Diag(Kind); const Error = union(enum) { parse: Failure, other: u32 }; };\nconst Error = S.Error;\n",
+        failure ++ "const S = struct { const own = @import(\"root.zig\"); const Error = union(enum) { parse: own.Failure, other: u32 }; };\nconst Error = S.Error;\n",
+        "pub const S = struct { pub const Failure = lib.Last; };\npub const Last = lib.Diag(Kind);\nconst Error = union(enum) { parse: lib.S.Failure, other: u32 };\n",
+        "pub const S = struct { const Inner = lib.Diag(Kind); pub const Failure = Inner; };\nconst Error = union(enum) { parse: lib.S.Failure, other: u32 };\n",
+        "pub const Failure = if (true) lib.Diag(Kind) else u8;\nconst Error = union(enum) { parse: lib.Failure, other: u32 };\n",
+        "pub fn Wrap(comptime K: type) type { return lib.Diag(K); }\npub const Failure = lib.Wrap(Kind);\nconst Error = union(enum) { parse: lib.Failure, other: u32 };\n",
+        // Two instances of one generic are separate types.
+        failure ++ "pub const Other = lib.Diag(u8);\nconst Error = union(enum) { parse: lib.Failure, other: lib.Other };\n",
+    }) |decls| try expectRun(head ++ decls ++ entry ++ tail, null);
+    try expectRun(head ++ failure ++ "const Error = union(enum) { parse: lib.Missing, other: u32 };\n" ++ entry ++ tail, error.UnknownFunction);
+}
+
+test "a file struct's initializer resolves payloads imported from three files" {
+    const program: []const File = &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Workspace = @import("Workspace.zig");
+        \\pub fn main() u8 {
+        \\    const w = Workspace.init(42) catch return 1;
+        \\    return if (w.one.val == null) @intCast(w.one.key) else 2;
+        \\}
+        },
+        .{ .path = "Workspace.zig", .bytes =
+        \\const map = @import("map.zig");
+        \\const pipeline = @import("pipeline.zig");
+        \\pub const Entry = struct { version: u32, diagnostics: ?pipeline.Error = null };
+        \\pub const Workspace = @This();
+        \\one: map.Map(Entry),
+        \\pub fn init(n: u32) !Workspace {
+        \\    if (n == 0) return error.Zero;
+        \\    return .{ .one = .{ .key = n } };
+        \\}
+        },
+        .{ .path = "map.zig", .bytes = "pub fn Map(comptime V: type) type { return struct { key: u32, val: ?V = null }; }" },
+        .{ .path = "pipeline.zig", .bytes =
+        \\const Parser = @import("Parser.zig");
+        \\const semantic = @import("semantic.zig");
+        \\pub const Error = union(enum) { parse: Parser.Failure, semantic: semantic.Failure };
+        },
+        .{ .path = "Parser.zig", .bytes =
+        \\const diagnostic = @import("diagnostic.zig");
+        \\tokens: u32 = 0,
+        \\pub const Failure = diagnostic.Diagnostic(Kind);
+        \\pub const Kind = enum { bad, worse };
+        },
+        .{ .path = "semantic.zig", .bytes =
+        \\const diagnostic = @import("diagnostic.zig");
+        \\pub const Kind = enum { a, b, c };
+        \\pub const Failure = diagnostic.Diagnostic(Kind);
+        },
+        .{ .path = "diagnostic.zig", .bytes =
+        \\pub const Report = struct { message: []const u8 = "", code: ?[]const u8 = null };
+        \\pub fn Diagnostic(comptime Kind: type) type { return struct { kind: Kind, report: Report }; }
+        },
+    };
+    try std.testing.expectEqual(null, try check.run(std.testing.allocator, .{ .files = program, .expected = 42 }, .propagate));
+}
+
+test "an inferred var holding a struct's address reads and writes that struct" {
+    try regression(.rebound, 0);
+    // The same through a generic struct and a `r.*` copy.
+    try regression(.rebound, 7);
+}
+
+test "reassigning an inferred pointer variable moves only that variable" {
+    // Swap two variables while a const keeps the first address.
+    try regression(.rebound, 184);
+    // One branch reassigns, the other leaves the variable alone.
+    try regression(.rebound, 32);
+    // The same swap over const structs.
+    try regression(.rebound, 248);
+}
+
+test "an inferred pointer variable reaches every kind of field" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const S = struct { x: u16 };
+        \\const T = struct {
+        \\    e: enum { a, b } = .a, o: ?u32 = null, u: union(enum) { n: u32, none } = .none, a: [3]u8 = .{ 1, 2, 3 },
+        \\    s: []const u8 = "x", f: f32 = 1, n: S = .{ .x = 1 }, b: bool = false, p: ?*S = null, w: u128 = 1,
+        \\};
+        \\pub fn main() u8 {
+        \\    var k: S = .{ .x = 6 };
+        \\    var h: T = .{};
+        \\    var r = &h;
+        \\    _ = &r;
+        \\    if (@TypeOf(r) != *T or @sizeOf(@TypeOf(r)) != 8) return 1;
+        \\    r.e = .b; r.o = 4; r.u = .{ .n = 3 }; r.a[1] = 9; r.s = "abc";
+        \\    r.f = 2; r.n.x = 7; r.b = true; r.p = &k; r.w = 5;
+        \\    k.x = 1;
+        \\    if (h.e != .b or h.o.? != 4 or h.u.n != 3 or h.a[1] != 9 or h.s.len != 3) return 2;
+        \\    if (h.f != 2 or h.n.x != 7 or !h.b or h.p.?.x != 1 or h.w != 5) return 3;
+        \\    h.e = .a; h.o = null; h.a[1] = 5; h.n.x = 8; h.w = 6;
+        \\    if (r.e != .a or r.o != null or r.a[1] != 5 or r.n.x != 8 or r.w != 6) return 4;
+        \\    return 42;
+        \\}
+    }}, 42);
+}
+
+test "a comptime block can reassign an inferred pointer variable" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const S = struct { x: u8 };
+        \\pub fn main() u8 {
+        \\    return comptime blk: {
+        \\        var h: S = .{ .x = 5 };
+        \\        var k: S = .{ .x = 6 };
+        \\        var r = &h;
+        \\        r.x = 4;
+        \\        r = &k;
+        \\        r.x = 2;
+        \\        break :blk h.x * 10 + k.x;
+        \\    };
+        \\}
+    }}, 42);
+}
+
+test "an inferred pointer variable keeps its constness and pointee type" {
+    const head =
+        \\const S = struct { x: u8 };
+        \\const X = struct { x: u8 };
+        \\pub fn main() u8 { var h: S = .{ .x = 1 }; _ = &h; var k: S = .{ .x = 42 }; _ = &k; const c: S = .{ .x = 42 }; _ = &c; var x: X = .{ .x = 42 }; _ = &x;
+        \\
+    ;
+    const cases = .{
+        .{ "var r = &h; r = &k;", null },
+        .{ "var r = &c; r = &k;", null },
+        .{ "var r = &c; r = &k; r.x = 42;", error.TypeMismatch },
+        .{ "var r = &h; r = &c;", error.TypeMismatch },
+        .{ "var r = &h; r = &x;", error.TypeMismatch },
+        .{ "var r = &h; r = k;", error.TypeMismatch },
+        .{ "var r = &h; r = .{ .x = 42 };", error.TypeMismatch },
+        .{ "var r = h; r = &k;", error.TypeMismatch },
+    };
+    inline for (cases) |c| try expectRun(head ++ c[0] ++ " return r.x; }", c[1]);
+}
+
+test "an inferred variable follows an edit between a struct and its address" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\const S = struct { x: u32 };
+        \\export fn start() u32 {
+        \\    var h: S = .{ .x = 5 };
+        \\    var r =
+    ;
+    const tail =
+        \\ h;
+        \\    r.x += 1;
+        \\    h.x += 10;
+        \\    return h.x * 100 + r.x;
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 1506);
+    try tests.checkSource(&s, head ++ " &" ++ tail[1..], "start", 1616);
+    try tests.checkSource(&s, head ++ tail, "start", 1506);
+}
+
+test "the address of a slice variable reaches a helper through an imported alias" {
+    // Revo's shape: the element's own file imports the file that aliases it.
+    try regression(.slice_address, 7);
+    try regression(.slice_address, 68);
+    // An alias of an alias, and a helper beside the slice's owner.
+    try regression(.slice_address, 137);
+    try regression(.slice_address, 204);
+}
+
+test "the address of a slice field reaches a helper through an imported alias" {
+    try regression(.slice_address, 39);
+    try regression(.slice_address, 236);
+}
+
+test "an imported slice element keeps its declaration and constness behind a pointer" {
+    const head =
+        \\const vm = @import("vm.zig");
+        \\const Value = vm.Value;
+        \\fn step(p: *[]Value) usize { return p.len; }
+        \\fn other(p: *[]vm.Other) usize { return p.len; }
+        \\fn view(p: *const []const vm.Other) usize { return p.len; }
+        \\fn run(f: *vm.Fiber) usize {
+        \\    var regs = f.r[0..f.len];
+        \\    _ = &regs;
+        \\    var narrow: []const Value = f.r;
+        \\    _ = &narrow;
+        \\    return
+    ;
+    const tail =
+        \\;
+        \\}
+        \\pub fn main() u8 {
+        \\    var b = [_]Value{ .{ .bits = 1 }, .{ .bits = 2 } };
+        \\    var f: vm.Fiber = .{ .r = &b, .len = 2 };
+        \\    return @intCast(run(&f) + 40);
+        \\}
+    ;
+    const cases = .{
+        .{ "step(&regs)", null },
+        .{ "step(&f.r)", null },
+        // Equal layouts do not make two declarations one type.
+        .{ "other(&regs)", error.TypeMismatch },
+        .{ "other(&f.r)", error.TypeMismatch },
+        .{ "view(&narrow)", error.TypeMismatch },
+        .{ "step(&narrow)", error.TypeMismatch },
+    };
+    inline for (cases) |c| {
+        errdefer print("{s}\n", .{c[0]});
+        const result = check.run(std.testing.allocator, .{ .files = &.{
+            .{ .path = "root.zig", .bytes = head ++ " " ++ c[0] ++ tail },
+            .{ .path = "vm.zig", .bytes =
+            \\pub const Value = @import("mem.zig").Value;
+            \\pub const Other = @import("mem.zig").Other;
+            \\pub const Fiber = struct { r: []Value, len: usize };
+            },
+            .{ .path = "mem.zig", .bytes =
+            \\pub const Value = extern struct { bits: u64 };
+            \\pub const Other = extern struct { bits: u64 };
+            },
+        }, .expected = 42 }, .propagate);
+        if (@as(?anyerror, c[1])) |err| try std.testing.expectError(err, result) else try std.testing.expectEqual(null, try result);
+    }
+}
+
+test "a helper follows edits to the imported element behind a slice's address" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const vm = @import("vm.zig");
+        \\const Value = vm.Value;
+        \\fn step(p: *[]Value) void { p.* = p.*[1..]; }
+        \\fn run(f: *vm.Fiber) u64 {
+        \\    var regs = f.r[0..f.len];
+        \\    step(&regs);
+        \\    step(&f.r);
+        \\    return regs[0].bits * 100 + f.r.len * 10 + @sizeOf(Value);
+        \\}
+        \\export fn start() u64 {
+        \\    var b = [_]Value{ .{ .bits = 1 }, .{ .bits = 2 }, .{ .bits = 3 } };
+        \\    var f: vm.Fiber = .{ .r = &b, .len = 3 };
+        \\    return run(&f);
+        \\}
+    };
+    const vm: Session.Source = .{ .path = "vm.zig", .bytes =
+        \\pub const Value = @import("mem.zig").Value;
+        \\pub const Fiber = struct { r: []Value, len: usize };
+    };
+    const small: Session.Source = .{ .path = "mem.zig", .bytes = "pub const Value = extern struct { bits: u64 };" };
+    const large: Session.Source = .{ .path = "mem.zig", .bytes = "pub const Value = extern struct { pad: u64 = 0, bits: u64 };" };
+    try tests.checkFiles(&s, &.{ root, vm, small }, "start", 228);
+    try tests.checkFiles(&s, &.{ root, vm, large }, "start", 236);
+    try tests.checkFiles(&s, &.{ root, vm, small }, "start", 228);
+}
+
 test "generated allocators return slices of record pointers through two signatures" {
     inline for (.{ 32, 45, 58, 63, 96, 101, 126 }) |mask| try regression(.allocated, mask);
 }
@@ -3057,6 +3681,67 @@ test "an allocator's slice still rejects another pointer element" {
     inline for (.{ "*const Rec", "?*Rec", "*Twin", "*const Twin" }) |elem|
         try expectRun(allocated_head ++ promised ++ elem ++ ", n + 0 * @sizeOf(T)); }\n" ++ allocated_tail, error.TypeMismatch);
 }
+
+test "generic lists default to an empty slice and store values and pointers" {
+    // Records, enums and both unions, ordinary and optional, local and imported.
+    inline for (.{ 0, 4, 5, 6, 7, 25, 30, 47, 64, 69, 74, 77, 95, 133, 197, 206 }) |mask| try regression(.listed, mask);
+}
+
+test "a list hands back an enum pointer that reads, writes and compares" {
+    try written(&.{.{ .path = "root.zig", .bytes = pointer_list ++
+        \\const P = enum(u8) { low = 1, high = 42 };
+        \\fn set(p: *P) void { p.* = .high; }
+        \\pub fn main() u8 {
+        \\    var a: P = .low;
+        \\    var room: [2]?*P = undefined;
+        \\    var l: List(?*P) = .{};
+        \\    l.items = &room;
+        \\    l.add(&a);
+        \\    l.add(null);
+        \\    if (l.items[0] != &a or l.items[1] != null) return 1;
+        \\    set(l.items[0].?);
+        \\    if (a != .high) return 2;
+        \\    l.items[0].?.* = .low;
+        \\    if (a != .low) return 3;
+        \\    var plain: [1]*P = undefined;
+        \\    var k: List(*P) = .{};
+        \\    k.items = &plain;
+        \\    k.add(&a);
+        \\    set(k.items[0]);
+        \\    return @backingInt(a);
+        \\}
+    }}, 42);
+}
+
+test "a pointer list rejects another container, constness or null" {
+    inline for (.{ "enum(u8) { a, b }", "union(enum) { a: u8, b: u16 }" }, .{ ".a", ".{ .a = 1 }" }) |ty, value| {
+        const head = pointer_list ++ "const P = " ++ ty ++ ";\nconst Q = " ++ ty ++ ";\npub fn main() u8 {\n    ";
+        inline for (.{
+            "var x: Q = " ++ value ++ "; var l: List(*P) = .{}; l.add(&x);",
+            "const x: P = " ++ value ++ "; var l: List(*P) = .{}; l.add(&x);",
+            "var x: Q = " ++ value ++ "; var l: List(?*P) = .{}; l.add(&x);",
+            "const x: P = " ++ value ++ "; var l: List(?*P) = .{}; l.add(&x);",
+            "var l: List(*P) = .{}; l.add(null);",
+            "var room: [2]*Q = undefined; var l: List(*P) = .{}; l.items = &room;",
+        }) |body| try expectRun(head ++ body ++ " return 42;\n}\n", error.TypeMismatch);
+    }
+}
+
+const pointer_list =
+    \\fn List(comptime T: type) type {
+    \\    return struct {
+    \\        items: []T = &.{},
+    \\        len: usize = 0,
+    \\        const Self = @This();
+    \\        fn add(l: *Self, x: T) void {
+    \\            if (l.len == l.items.len) return;
+    \\            l.items[l.len] = x;
+    \\            l.len += 1;
+    \\        }
+    \\    };
+    \\}
+    \\
+;
 
 const allocated_head =
     \\const Rec = struct { v: u8 };

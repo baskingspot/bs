@@ -2178,7 +2178,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (body.len != 2 or p.tag(body[0]) != .decl_literal or try p.result(body) != body[0].toRef()) return null;
             observe_source = true;
         } else if (context != null and f.default_body != null and ty == .slice) {
-            empty_slice_default = try p.emptyCapturedSlice(f);
+            empty_slice_default = try p.emptyReference(f.default_body.?) or try p.emptyCapturedSlice(f);
             if (!empty_slice_default and (ty.slice.writable or !ty.slice.elem.same(.byte)) and !try p.undefinedDefault(f.default_body.?)) return null;
         } else if (context != null and f.default_body != null and ty == .sentinel_slice and ty.sentinel_slice.passing == .slice_z) {
             const body = f.default_body.?;
