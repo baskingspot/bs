@@ -154,6 +154,9 @@ macos_min: std.SemanticVersion,
 macos_sdk: ?std.SemanticVersion = null,
 /// `-fstrip`: link no debug info.
 strip: bool,
+/// Where `link` puts the bytes of an ELF object or static executable, owned
+/// by the caller, instead of writing a file (Core.zig).
+image: ?*[]u8 = null,
 /// `-fentry=<symbol>`, if given.
 entry_name: ?[]const u8 = null,
 /// `-ffuzz`: CodeGen instruments the main module family's functions with
@@ -1917,14 +1920,20 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
         }
         break :shared Elf.link(emit.gpa, io, dir, sub_path, emit.atoms.items, shared_options);
     } else if (emit.obj)
-        ElfObject.link(emit.gpa, io, dir, sub_path, emit.atoms.items, options, .{ .exports = emit.exports.items, .imports = imports })
-    else
-        Elf.link(emit.gpa, io, dir, sub_path, emit.atoms.items, options);
+        emit.linkObject(io, dir, sub_path, options, .{ .exports = emit.exports.items, .imports = imports })
+    else if (emit.image) |image| memory: {
+        image.* = Elf.emit(emit.gpa, io, emit.atoms.items, options) catch |err| break :memory err;
+    } else Elf.link(emit.gpa, io, dir, sub_path, emit.atoms.items, options);
     result catch |err| {
         try emit.linkFailed(err, diag);
         return false;
     };
     return true;
+}
+
+fn linkObject(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8, options: Elf.Options, symbols: ElfObject.Symbols) !void {
+    const image = emit.image orelse return ElfObject.link(emit.gpa, io, dir, sub_path, emit.atoms.items, options, symbols);
+    image.* = try ElfObject.emit(emit.gpa, io, emit.atoms.items, options, symbols);
 }
 
 /// A name compiler_rt exports its function `key` under (`rtNames`), or,

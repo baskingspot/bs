@@ -17,6 +17,9 @@ const target = @import("target");
 const runner = @import("test_runner");
 const toolchain = @import("toolchain");
 
+/// Whether the session runs bs's own compiler (src/bs2/CoreSession.zig).
+const is_core = @hasDecl(Session, "is_core");
+
 const libc = @import("libc.zig");
 const stamp = @import("stamp.zig");
 
@@ -165,15 +168,17 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     }
     const cwd = Dir.cwd();
     var session = Session.init(init.gpa);
-    session.abi = platform.abi;
-    session.linux_range = platform.os.version_range.linux.range;
-    session.glibc = platform.os.version_range.linux.glibc;
+    if (is_core) session.target = platform else {
+        session.abi = platform.abi;
+        session.linux_range = platform.os.version_range.linux.range;
+        session.glibc = platform.os.version_range.linux.glibc;
+    }
     session.cpu = opts.cpu orelse platform.cpu.model;
     session.single_threaded = opts.single_threaded;
     if (opts.link_libc and platform.abi == .none) return error.UnsupportedTarget;
     session.link_libc = opts.link_libc;
     session.pie = opts.pie;
-    var cache = caches(init, &session, command) catch null;
+    var cache = if (is_core) @as(?Caches, null) else caches(init, &session, command) catch null;
     defer if (cache) |*c| c.syntax.deinit();
     defer session.deinit();
     if (command.listener() != null) {
@@ -181,7 +186,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         return 0;
     }
     var failure_path: [Dir.max_path_bytes]u8 = undefined;
-    session.failure_path = &failure_path;
+    if (!is_core) session.failure_path = &failure_path;
     var revision: Revision = .init(init.arena.allocator(), root);
     const host: Host = .{
         .process = init,
@@ -189,29 +194,37 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     };
     const manifest = if (cache) |c| c.manifest else null;
     if (cache) |*c| revision.syntax = &c.syntax;
-    const cached = if (manifest) |path| host.reuse(&revision, opts, path) catch null else null;
+    const cached: ?Host.Hit = if (is_core) null else if (manifest) |path| host.reuse(&revision, opts, path) catch null else null;
     if (cached) |hit| if (hit == .published) return 0;
     if (cached == null and cache != null) revision.input_hash = .{};
     const analysis = if (cached == null) revision.analyze(host, &session, command) else {};
     try errors.writeAll(revision.cc_errors.written());
     analysis catch |err| {
-        if (session.diagnostic != null) {
+        if (hasDiagnostics(&session)) {
             for (try revision.diagnostics(&session)) |d| try d.write(errors);
-        } else if (revision.reading) |path| {
+            return 1;
+        }
+        if (revision.reading) |path| {
             try errors.print("bs2: cannot read {f}: {t}\n", .{ std.zig.fmtString(path), err });
-        } else if (session.failed_decl) |decl| {
-            try Diagnostic.writePrefix(errors, try revision.path(decl.file), decl.location);
-            try errors.print("{t} while analyzing declaration\n", .{err});
-        } else return err;
+            return 1;
+        }
+        if (is_core) return err;
+        const decl = session.failed_decl orelse return err;
+        try Diagnostic.writePrefix(errors, try revision.path(decl.file), decl.location);
+        try errors.print("{t} while analyzing declaration\n", .{err});
         return 1;
     };
     // The final supply analyzed all selected roots and their dependencies.
     if (command.checkOnly()) return 0;
-    const interactive = command == .@"test" and run and
+    const interactive = !is_core and command == .@"test" and run and
         (session.link_libc or revision.objects.len != 0 or revision.archives.len != 0 or session.mayPerformIo());
     const cc_end = revision.cc_errors.written().len;
     const image = if (cached) |hit| hit.image else revision.link(host, &session, command) catch |err| {
         try errors.writeAll(revision.cc_errors.written()[cc_end..]);
+        if (is_core and hasDiagnostics(&session)) {
+            for (try revision.diagnostics(&session)) |d| try d.write(errors);
+            return 1;
+        }
         if (revision.linkHint(err)) |hint| try errors.print("bs2: {s}\n", .{hint});
         return err;
     };
@@ -236,16 +249,17 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         const dir = Dir.path.dirname(path).?;
         cwd.deleteDir(io, dir) catch |err| std.log.warn("cannot remove {s}: {t}", .{ dir, err });
     };
-    if (manifest) |record| {
+    if (!is_core) if (manifest) |record| {
         if (cached == null) host.storeDirect(&revision, opts, record, image);
-    }
+    };
     if (!run) return 0;
     const exe = if (temporary or Dir.path.isAbsolute(path)) path else try init.arena.allocator().print("./{s}", .{path});
-    if (command == .@"test") {
+    // The core links Zig's own test runner, which reports by itself.
+    if (!is_core and command == .@"test") {
         const tests = session.committed.?.tests.?;
         return runTests(io, exe, tests, interactive, errors);
     }
-    const argv = try opts.runArgv(init.arena.allocator(), exe);
+    const argv: []const []const u8 = if (command == .@"test") &.{exe} else try opts.runArgv(init.arena.allocator(), exe);
     var child = try std.process.spawn(io, .{ .argv = argv });
     return switch (try child.wait(io)) {
         .exited => |code| code,
@@ -254,6 +268,10 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             return 1;
         },
     };
+}
+
+fn hasDiagnostics(session: *const Session) bool {
+    return if (is_core) session.diagnostics.len != 0 else session.diagnostic != null;
 }
 
 fn outputMode(command: cli.Command) std.builtin.OutputMode {
@@ -330,6 +348,10 @@ const Revision = struct {
     // changing the session's demand order or moving the trailing log.
     fn diagnostics(r: *Revision, session: *const Session) ![]const Diagnostic {
         var list: std.ArrayList(Diagnostic) = .empty;
+        if (is_core) {
+            for (session.diagnostics) |diag| try list.append(r.arena, try r.resolvePaths(diag));
+            return list.items;
+        }
         while (session.diagnosticAt(list.items.len)) |diag| try list.append(r.arena, try r.resolvePaths(diag));
         try Diagnostic.sort(list.items[session.frontend_count..], r.arena);
         return list.items;
@@ -376,6 +398,7 @@ const Revision = struct {
         const listen = opts.listen != null;
         if (listen) for (opts.c_sources) |source| try r.watch(source.path);
         if (r.root.len == 0) return host.linkInputs(r, opts, .Lib);
+        if (is_core) return r.analyzeCore(host, session, command, opts);
         const basename = Dir.path.basename(r.root);
         session.collect_object_errors = command == .build_obj;
         var requested: ?[]const u8 = switch (command) {
@@ -497,6 +520,36 @@ const Revision = struct {
         if (opts.objects.len + opts.archives.len + opts.c_sources.len != 0) try host.linkInputs(r, opts, outputMode(command));
     }
 
+    /// The core pulls archive members while it analyzes, so it takes the
+    /// link inputs first. A file the driver cannot read is the compiler's
+    /// to report, at its import.
+    fn analyzeCore(r: *Revision, host: anytype, session: *Session, command: cli.Command, opts: anytype) !void {
+        r.graph = opts.graph;
+        r.zig_lib_dir = try host.library(r, opts.zig_lib_dir);
+        if (opts.objects.len + opts.archives.len + opts.c_sources.len != 0) try host.linkInputs(r, opts, outputMode(command));
+        errdefer session.cancel();
+        var requested = try session.start(.{
+            .root = Dir.path.basename(r.root),
+            .output = outputMode(command),
+            .entry = opts.entry,
+            .tests = if (command == .@"test") opts.filters else null,
+            .modules = r.graph.modules,
+            .objects = r.objects,
+            .archives = r.archives,
+        });
+        var scratch = std.heap.ArenaAllocator.init(session.gpa);
+        defer scratch.deinit();
+        while (requested) |name| {
+            const input = try r.path(name);
+            if (opts.listen != null) try r.watch(input);
+            requested = if (host.readSource(scratch.allocator(), input, null)) |bytes| try session.supply(bytes) else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => try session.fail(err),
+            };
+            _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        }
+    }
+
     fn link(r: *Revision, host: anytype, session: *Session, command: cli.Command) ![]u8 {
         if (!session.link_libc or outputMode(command) != .Exe) return r.emit(session);
         const opts = switch (command) {
@@ -509,12 +562,13 @@ const Revision = struct {
             .program = obj,
             .objects = r.objects,
             .archives = r.archives,
-            .math = Session.mathObject(session.committed.?.math),
+            .math = if (is_core) null else Session.mathObject(session.committed.?.math),
         });
     }
 
     fn emit(r: *Revision, session: *Session) ![]u8 {
         if (r.root.len == 0) return Session.writeArchive(session.gpa, null, r.objects);
+        if (is_core) return session.finish();
         const image = try session.finishWithInputs(r.objects, r.archives);
         if (r.input_hash != null) {
             const limit = executable_cache.Entry.remaining(r.inputs.items);
@@ -562,7 +616,7 @@ const Revision = struct {
             if (command == .@"test") hash.addListOfBytes(options.filters) else hash.addOptionalBytes(options.entry);
         }
         try r.analyze(host, session, command);
-        errdefer if (session.state != .idle) session.cancel();
+        errdefer if (is_core or session.state != .idle) session.cancel();
         if (command.checkOnly()) {
             const hash = &r.input_hash.?;
             session.cancel();
@@ -609,7 +663,7 @@ const Revision = struct {
         var wip = try std.zig.ErrorBundle.Wip.init(r.arena);
         defer wip.deinit();
         var log: []const u8 = "";
-        if (session.diagnostic != null) {
+        if (hasDiagnostics(session)) {
             for (try r.diagnostics(session)) |d| {
                 log = d.compile_log;
                 var text: Io.Writer.Allocating = .init(r.arena);
@@ -913,6 +967,7 @@ const Host = struct {
     /// The manifest is an optional hint. Only the bytes supplied to a successful
     /// build describe its image, even if a source changed during publication.
     fn update(h: Host, r: *Revision, session: *Session, command: cli.Command, manifest: ?[]const u8) !protocol.Result {
+        if (is_core) return r.update(h, session, command);
         const path = manifest orelse return r.update(h, session, command);
         if (h.reuse(r, &command.build_exe, path) catch null) |hit| return hit.maker;
         r.input_hash = .{};
@@ -1187,7 +1242,7 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
     const stdout = Io.File.stdout();
     try stdout.writeStreamingAll(io, try wire.handshake(.{ .flags = .{
         .output_mode = outputMode(command),
-        .link_mode = Session.linkMode(session.abi, session.link_libc, outputMode(command)),
+        .link_mode = Session.linkMode(if (is_core) session.target.abi else session.abi, session.link_libc, outputMode(command)),
         .link_libc = session.link_libc,
         .link_libcpp = false,
         .link_libunwind = false,
@@ -1207,7 +1262,7 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
             var scratch = std.heap.ArenaAllocator.init(session.gpa);
             defer scratch.deinit();
             var revision: Revision = .init(scratch.allocator(), root);
-            if (session.committed == null) if (cache) |c| {
+            if (!is_core and session.committed == null) if (cache) |c| {
                 revision.syntax = &c.syntax;
             };
             const result = try host.update(&revision, session, command, manifest);

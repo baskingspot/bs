@@ -351,6 +351,20 @@ pub fn build(b: *std.Build) void {
     } else {
         install_driver.dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
     }
+    // The same driver over bs's own compiler (src/bs2/CoreSession.zig), in
+    // the build's optimize mode so its times compare with bs's.
+    const core = b.createModule(.{ .root_source_file = b.path("src/Core.zig"), .target = target, .optimize = optimize, .imports = &.{frontend} });
+    core.addOptions("build_options", options);
+    const core_session = b.createModule(.{ .root_source_file = b.path("src/bs2/CoreSession.zig"), .target = target, .optimize = optimize, .imports = &.{
+        .{ .name = "core", .module = core },
+        .{ .name = "diagnostic", .module = diagnostic },
+        .{ .name = "import_path", .module = import_path },
+        .{ .name = "objects", .module = objects },
+    } });
+    const core_driver = b.createModule(.{ .root_source_file = b.path("src/bs2/driver/main/root.zig"), .target = target, .optimize = optimize });
+    for (driver.import_table.keys(), driver.import_table.values()) |name, dep| core_driver.addImport(name, if (dep == bs2) core_session else dep);
+    const core_exe = b.addExecutable(.{ .name = "bs2-core", .root_module = core_driver });
+    b.step("bs2-core", "Install bs2's driver over bs's own compiler").dependOn(&b.addInstallArtifact(core_exe, .{}).step);
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver }));
     b.step("test-bs2-driver", "Replay compiler server updates").dependOn(&driver_tests.step);
     // Both hosts exercise the same compiler as the session fixtures. Give
