@@ -16351,12 +16351,12 @@ fn fieldPtrType(sema: *Sema, block: *Block, src: Src, p: InternPool.PtrType, fie
             .child = field_ty,
             .flags = .{ .is_const = p.flags.is_const, .is_volatile = p.flags.is_volatile, .address_space = p.flags.address_space, .alignment = alignment },
             .packed_offset = .{
-                // As upstream's `fieldPtrType`, by backend: LLVM (aarch64)
-                // hosts the bytes the bits need, the x86_64 backend the struct.
-                .host_size = if (p.packed_offset.host_size != 0) p.packed_offset.host_size else switch (ip.target) {
-                    .x86_64_linux => @intCast(Type.abiSize(ip, p.child)),
-                    .aarch64_macos, .aarch64_linux => @intCast((@as(u32, Type.packedBits(ip, p.child).?) + 7) / 8),
-                },
+                // As upstream's `fieldPtrType`, by backend: LLVM hosts the
+                // bytes the bits need, the x86_64 backend the struct.
+                .host_size = if (p.packed_offset.host_size != 0) p.packed_offset.host_size else if (sema.zcu.backend == .stage2_x86_64)
+                    @intCast(Type.abiSize(ip, p.child))
+                else
+                    @intCast((@as(u32, Type.packedBits(ip, p.child).?) + 7) / 8),
                 .bit_offset = p.packed_offset.bit_offset + Type.packedFieldBitOffset(ip, p.child, i),
             },
         });
