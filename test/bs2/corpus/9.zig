@@ -6676,3 +6676,60 @@ pub const case_5718 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+pub const case_5723 = .{ struct {
+    fn swapped(comptime n: comptime_int, comptime I: type, values: [n]I, expected: [n]I) bool {
+        var v: @Vector(n, I) = values;
+        _ = &v;
+        const got: [n]I = @byteSwap(v);
+        for (got, expected) |a, b| if (a != b) return false;
+        return true;
+    }
+    pub fn start() u8 {
+        if (!swapped(3, u8, .{ 1, 2, 3 }, .{ 1, 2, 3 })) return 1;
+        if (!swapped(2, u16, .{ 0x1234, 0xabcd }, .{ 0x3412, 0xcdab })) return 2;
+        if (!swapped(3, u24, .{ 0x123456, 0xabcdef, 1 }, .{ 0x563412, 0xefcdab, 0x010000 })) return 3;
+        if (!swapped(4, i32, .{ 0x12345678, -2, 0, 1 }, .{ 0x78563412, @bitCast(@as(u32, 0xfeffffff)), 0, 0x01000000 })) return 4;
+        if (!swapped(5, u72, .{ 1, 2, 3, 0x112233445566778899, 5 }, .{ 1 << 64, 2 << 64, 3 << 64, 0x998877665544332211, 5 << 64 })) return 5;
+        return 42;
+    }
+}.start, 42 };
+
+pub const case_5724 = .{ struct {
+    const Mixed = extern struct { a: f64, b: i32 };
+    const Floats = extern struct { a: f32, b: f32, c: f32 };
+    const Bytes = extern struct { a: u8, b: u8, c: u8 };
+    const Big = extern struct { a: i64, b: i64, c: i32 };
+    const Aligned = extern struct { a: i64 align(16) };
+    fn sum(rounds: c_int, ...) callconv(.c) f64 {
+        var list = @cVaStart();
+        defer @cVaEnd(&list);
+        var total: f64 = 0;
+        for (0..@intCast(rounds)) |_| {
+            const mixed = @cVaArg(&list, Mixed);
+            const floats = @cVaArg(&list, Floats);
+            const bytes = @cVaArg(&list, Bytes);
+            const big = @cVaArg(&list, Big);
+            const aligned = @cVaArg(&list, Aligned);
+            const wide = @cVaArg(&list, i128);
+            total = total * 3 + mixed.a + 2 * floats.a - floats.b + 5 * floats.c;
+            total += @floatFromInt(7 * mixed.b + bytes.a + 2 * @as(i32, bytes.b) - bytes.c);
+            total += @floatFromInt(big.a - 3 * big.b + 11 * @as(i64, big.c) + 13 * aligned.a);
+            total += @floatFromInt(@as(i64, @intCast(wide >> 64)) - @as(i64, @truncate(wide)));
+        }
+        return total;
+    }
+    // The registers run out in the second round.
+    pub fn start() u8 {
+        const mixed: Mixed = .{ .a = 1.5, .b = 2 };
+        const floats: Floats = .{ .a = 3.5, .b = 4, .c = 5 };
+        const bytes: Bytes = .{ .a = 6, .b = 7, .c = 8 };
+        const big: Big = .{ .a = 9, .b = 10, .c = 11 };
+        const aligned: Aligned = .{ .a = 12 };
+        const wide: i128 = (13 << 64) + 14;
+        const round = 29.5 + 26 + 256 - 1;
+        if (sum(1, mixed, floats, bytes, big, aligned, wide) != round) return 1;
+        if (sum(3, mixed, floats, bytes, big, aligned, wide, mixed, floats, bytes, big, aligned, wide, mixed, floats, bytes, big, aligned, wide) != 13 * round) return 2;
+        return 42;
+    }
+}.start, 42 };

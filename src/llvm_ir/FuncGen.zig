@@ -1062,7 +1062,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
     const type_text = if (ty.is_var_args) variadic: {
         var params: Writer.Allocating = .init(f.arena);
         var first_param = true;
-        var fixed: Registers = .{ .general = 6, .vector = 8 };
+        var fixed: Registers = .of(cc);
         if (res.in_memory) {
             try separate(&params.writer, &first_param);
             try params.writer.writeAll("ptr");
@@ -1108,6 +1108,73 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
 /// Makes `ptr`, memory of the emitter's own, the value of `inst`.
 fn setLoaded(f: *FuncGen, inst: Inst.Index, ty: Index, ptr: []const u8, a: Access) Error!void {
     try f.set(inst, if (f.m.repr(ty) == .memory) .{ .memory = ptr } else try f.load(ty, ptr, a));
+}
+
+/// Takes the next argument, of type `ty`, from the C `va_list` that `list`
+/// points to, and returns its address. LLVM's `va_arg` knows no aggregates,
+/// so this is the psABI's algorithm (3.5.7).
+fn vaArg(f: *FuncGen, ty: Index, list: []const u8) Error![]const u8 {
+    const size = Type.abiSize(f.ip, ty);
+    if (f.ip.keyPayload(.func_type, f.ip.keyPayload(.func, f.ir.func).ty).cc == .x86_64_win) {
+        // An 8-byte slot, with the address of what is not 1, 2, 4 or 8 bytes.
+        const at = try f.def("load ptr, ptr {s}, align 8", .{list});
+        try f.put("store ptr {s}, ptr {s}, align 8", .{ try f.offset(at, 8), list });
+        return if (size <= 8 and std.math.isPowerOfTwo(size)) at else f.def("load ptr, ptr {s}, align 8", .{at});
+    }
+    // The registers for each eightbyte.
+    const words: [2]c_abi.Eb = switch (c_abi.classify(f.ip, ty, false)) {
+        .int => .{ .int, .none },
+        .int_pair => .{ .int, .int },
+        .sse => .{ .sse, .none },
+        .agg => |ebs| ebs,
+        else => .{ .none, .none },
+    };
+    const overflow_at = try f.offset(list, 8);
+    const stack = try f.newName("l");
+    const done = try f.newName("l");
+    var in_registers: ?struct { at: []const u8, block: []const u8 } = null;
+    if (words[0] != .none or words[1] != .none) {
+        const saved = try f.def("load ptr, ptr {s}, align 8", .{try f.offset(list, 16)});
+        const Kind = struct { word: c_abi.Eb, field: u64, end: u64, step: u64 };
+        const kinds = [_]Kind{ .{ .word = .int, .field = 0, .end = 48, .step = 8 }, .{ .word = .sse, .field = 4, .end = 176, .step = 16 } };
+        var offsets: [2][]const u8 = undefined;
+        for (kinds, &offsets) |k, *o| {
+            const n = std.mem.countScalar(c_abi.Eb, &words, k.word);
+            if (n == 0) continue;
+            o.* = try f.def("load i32, ptr {s}, align 4", .{try f.offset(list, k.field)});
+            const enough = try f.def("icmp ule i32 {s}, {d}", .{ o.*, k.end - n * k.step });
+            const next = try f.newName("l");
+            try f.terminate("br i1 {s}, label {s}, label {s}", .{ enough, next, stack });
+            try f.start(next);
+        }
+        // A value in one register is read where it was saved; the words of
+        // others are not next to each other there.
+        const s = if (words[1] == .none) null else try f.slot(16, 16);
+        var at: []const u8 = undefined;
+        for (kinds, &offsets) |k, *o| for (words, 0..) |word, i| {
+            if (word != k.word) continue;
+            const wide = try f.def("zext i32 {s} to i64", .{o.*});
+            at = try f.def("getelementptr inbounds i8, ptr {s}, i64 {s}", .{ saved, wide });
+            if (s) |to| try f.put("store i64 {s}, ptr {s}, align 8", .{ try f.def("load i64, ptr {s}, align 8", .{at}), try f.offset(to, 8 * i) });
+            o.* = try f.def("add i32 {s}, {d}", .{ o.*, k.step });
+            try f.put("store i32 {s}, ptr {s}, align 4", .{ o.*, try f.offset(list, k.field) });
+        };
+        in_registers = .{ .at = s orelse at, .block = f.current };
+        try f.terminate("br label {s}", .{done});
+        try f.start(stack);
+    }
+    var at = try f.def("load ptr, ptr {s}, align 8", .{overflow_at});
+    const alignment = f.m.alignOf(ty);
+    if (alignment > 8) {
+        const past = try f.def("getelementptr inbounds i8, ptr {s}, i64 {d}", .{ at, alignment - 1 });
+        at = try f.def("call ptr @llvm.ptrmask.p0.i64(ptr {s}, i64 -{d})", .{ past, alignment });
+    }
+    try f.put("store ptr {s}, ptr {s}, align 8", .{ try f.offset(at, std.mem.alignForward(u64, size, 8)), overflow_at });
+    const registers = in_registers orelse return at;
+    const block_label = f.current;
+    try f.terminate("br label {s}", .{done});
+    try f.start(done);
+    return f.def("phi ptr [ {s}, %{s} ], [ {s}, %{s} ]", .{ registers.at, registers.block, at, block_label });
 }
 
 /// A copy of `v` that can be read in whole words.
@@ -1686,16 +1753,23 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
         },
         .byte_swap => {
             const ty = data.ty_op.ty;
+            if (f.m.repr(ty) == .none) return;
             const v = try f.operand(data.ty_op.operand);
-            const bits = f.m.intBits(ty) orelse return f.unsupported("@byteSwap of a vector", .{});
+            const bits = f.m.intBits(Type.scalarType(ip, ty)).?;
             if (bits == 8) return f.set(inst, .{ .value = v });
-            if (bits % 16 == 0) return f.set(inst, .{ .value = try f.def("call i{d} @llvm.bswap.i{d}(i{d} {s})", .{ bits, bits, bits, v }) });
             // LLVM swaps pairs of bytes only.
-            const wide = bits + 8;
-            const extended = try f.def("zext i{d} {s} to i{d}", .{ bits, v, wide });
-            const swapped = try f.def("call i{d} @llvm.bswap.i{d}(i{d} {s})", .{ wide, wide, wide, extended });
-            const low = try f.def("lshr i{d} {s}, 8", .{ wide, swapped });
-            try f.set(inst, .{ .value = try f.def("trunc i{d} {s} to i{d}", .{ wide, low, bits }) });
+            const wide = std.mem.alignForward(u64, bits, 16);
+            const t = try f.text(ty);
+            const int = try f.arena.print("i{d}", .{wide});
+            const lanes = if (Type.class(ip, ty) == .vector) ip.keyPayload(.vector_type, ty).len else null;
+            const w = if (lanes) |n| try f.arena.print("<{d} x {s}>", .{ n, int }) else int;
+            const name = if (lanes) |n| try f.arena.print("v{d}{s}", .{ n, int }) else int;
+            const extended = if (wide == bits) v else try f.def("zext {s} {s} to {s}", .{ t, v, w });
+            const swapped = try f.def("call {s} @llvm.bswap.{s}({s} {s})", .{ w, name, w, extended });
+            if (wide == bits) return f.set(inst, .{ .value = swapped });
+            const eight = if (lanes == null) "8" else try f.arena.print("splat ({s} 8)", .{int});
+            const low = try f.def("lshr {s} {s}, {s}", .{ w, swapped, eight });
+            try f.set(inst, .{ .value = try f.def("trunc {s} {s} to {s}", .{ w, low, t }) });
         },
         .bit_reverse => {
             const t = try f.text(data.ty_op.ty);
@@ -1821,8 +1895,11 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
         },
         .c_va_arg => {
             const ty = data.ty_op.ty;
-            if (f.m.repr(ty) != .value) return f.unsupported("@cVaArg of an aggregate", .{});
-            try f.set(inst, .{ .value = try f.def("va_arg ptr {s}, {s}", .{ try f.operand(data.ty_op.operand), try f.text(ty) }) });
+            if (f.m.repr(ty) == .none) return;
+            const at = try f.vaArg(ty, try f.operand(data.ty_op.operand));
+            // Callers promote a variadic f32 to f64, as C does.
+            if (ty == .f32_type) return f.set(inst, .{ .value = try f.def("fptrunc double {s} to float", .{try f.def("load double, ptr {s}, align 8", .{at})}) });
+            try f.set(inst, try f.load(ty, at, .{ .alignment = @min(8, f.m.alignOf(ty)) }));
         },
         .c_va_copy => {
             const s = try f.slot(24, 8);

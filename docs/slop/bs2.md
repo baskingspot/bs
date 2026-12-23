@@ -46,7 +46,7 @@ ReleaseSafe also touches each page of a large frame, so that a stack overflow hi
 
 - `-fsanitize-thread`, `-ffuzz` and link-time optimization are refused.
 - Debug info has functions, inlined calls and lines, but no variables or types: a debugger cannot print locals.
-- `@cVaArg` of an aggregate, address spaces other than the generic one, and `@byteSwap` of a vector fail the build.
+- Address spaces other than the generic one, and the calling conventions `x86_64_vectorcall`, `x86_64_regcall_v3_sysv` and `x86_64_interrupt`, fail the build.
 
 ## Unproven checks
 
