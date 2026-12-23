@@ -4702,7 +4702,9 @@ resolve externs by name. Rules, as ld's:
 - Then compiler_rt, as upstream links libcompiler_rt after the inputs.
 - Then shared libraries (abilists for `-lc`, `.so` inputs in stage C),
   which give imports.
-- An undefined weak name is 0. In a C-only executable the loader
+- An undefined weak name is 0, but an aarch64 branch to one goes to the
+  next instruction, as the ABI says and lld does: 0 may be out of its
+  range. In a C-only executable the loader
   relocates (upstream links it with lld), GOT loads and calls of one
   import it instead, weak and unversioned with no library needed
   (`weakImport`, in `Emit.InputResolver` and Incremental's resolver), so

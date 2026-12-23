@@ -1049,6 +1049,7 @@ fn compileCases(b: *std.Build) *std.Build.Module {
         .{ "weak_ref", ccObject(b, "weak_ref.c", "", false, &.{}) },
         .{ "a2", ccArchive(b, ccObject(b, "a2.c", "", false, &.{}), "liba2.a") },
         .{ "optional", ccObject(b, "weak_order.c", "_optional", false, &.{"-DOPTIONAL"}) },
+        .{ "optional_aarch64", ccObject(b, "weak_order.c", "_optional_aarch64", true, &.{"-DOPTIONAL"}) },
         .{ "required", ccObject(b, "weak_order.c", "_required", false, &.{"-DREQUIRED"}) },
         .{ "weak_def", ccObject(b, "weak_order.c", "_weak", false, &.{"-DWEAK"}) },
         .{ "strong_def", ccObject(b, "weak_order.c", "_strong", false, &.{"-DSTRONG"}) },

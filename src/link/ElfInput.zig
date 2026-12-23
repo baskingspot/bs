@@ -1579,6 +1579,12 @@ fn Converter(comptime Ctx: type) type {
                     return c.importA64(index, r, kind, .{ .key = key, .offset = 0, .import = true }),
                 else => {},
             };
+            // Other branches to one go to the next instruction, as the ABI
+            // says: address 0 may be out of a branch's range.
+            if (t.key == undefined_weak_key and kind == .aarch64_branch26) {
+                std.mem.writeInt(u32, (try c.writable(bytes, copy))[at..][0..4], insn & 0xfc000000 | 1, .little);
+                return;
+            }
             if (relaxed) |v| std.mem.writeInt(u32, (try c.writable(bytes, copy))[at..][0..4], v, .little);
             try c.add(r.r_offset, kind, t, r.r_addend);
         }

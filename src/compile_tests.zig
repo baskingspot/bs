@@ -269,6 +269,26 @@ test "weak and strong definitions, by the order of the inputs" {
     }
 }
 
+// Address 0 is out of a branch's range in an image whose code starts more
+// than 128 MiB up.
+test "an aarch64 call of an undefined weak function goes to the next instruction" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const built = try build(pool.allocator(), .{
+        .root = main_file,
+        .files = &.{.{ .path = main_file, .bytes = "extern fn probe() u8;\npub fn main() u8 {\n    return probe();\n}\n" }},
+        .inputs = &.{object("optional.o", cases.optional_aarch64)},
+        .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .cpu_model = .baseline },
+    });
+    try testing.expectEqualStrings("", built.errors);
+    var calls: usize = 0;
+    for (std.mem.bytesAsSlice(u32, findSymbol(built.image.?, "probe").?)) |word| if (word >> 26 == 0b100101) {
+        try testing.expectEqual(0x9400_0001, word);
+        calls += 1;
+    };
+    try testing.expectEqual(1, calls);
+}
+
 test "link errors" {
     var pool: std.heap.ArenaAllocator = .init(testing.allocator);
     defer pool.deinit();
