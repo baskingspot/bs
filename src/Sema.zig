@@ -5613,7 +5613,7 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
                 const gop = try sema.bool_vector_inits.getOrPut(sema.arena, ptr);
                 if (!gop.found_existing) {
                     const len = sema.vectorLen(Type.ptrInfo(sema.ip, sema.typeOf(ptr)).child).?;
-                    gop.value_ptr.* = try sema.analyzeAlloc(block, src, try sema.intern(.{ .array_type = .{ .len = len, .child = .bool_type } }), false, false);
+                    gop.value_ptr.* = try sema.analyzeAlloc(block, src, try sema.intern(.{ .array_type = .{ .len = len, .child = .bool_type } }), true, false);
                 }
                 break :blk sema.elemPtr(block, src, gop.value_ptr.*, index, false);
             }
@@ -16465,15 +16465,16 @@ fn loadElem(sema: *Sema, block: *Block, src: Src, ptr: Ref, uncasted_index: Ref)
                 const e = try sema.ptrElemPtrKey(ip.keyPayload(.slice, sv).ptr, ip.intValue(u64, sema.resolveValue(index).?).?, false);
                 if (try sema.comptimeLoadKey(block, src, e.key, e.elem_ty, .none)) |v| return .fromInterned(v);
             },
-            // Upstream indexes a comptime-known vector by value
-            // (`elemValArray`), which calls it an array when out of bounds.
-            .vector_type => if (try sema.comptimeLoadOrNull(block, src, pv) != null) {
-                const index = try sema.coerce(block, .usize_type, uncasted_index, src);
-                try sema.boundsCheck(block, src, index, .fromInterned(try sema.intValue(.usize_type, ip.keyPayload(.vector_type, p.child).len)), false, .array);
-            },
             else => {},
         }
     }
+    // Upstream indexes a comptime-known vector by value (`elemValArray`),
+    // also at a runtime index, which a pointer to an element cannot have.
+    if (sema.bc == null) if (sema.resolveValue(ptr)) |pv| if (ip.keyTag(pv) == .ptr) {
+        const p = Type.ptrInfo(ip, sema.typeOf(ptr));
+        if (p.flags.size == .one and ip.keyTag(p.child) == .vector_type)
+            if (try sema.comptimeLoadOrNull(block, src, pv)) |v| return sema.elemVal(block, src, .fromInterned(v), uncasted_index, true);
+    };
     const ep = try sema.elemPtr(block, src, ptr, uncasted_index, true);
     // As upstream's elemVal: an element of a comptime-only type cannot be
     // read at a runtime index.
@@ -18965,7 +18966,9 @@ fn zirValidatePtrArrayInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Com
         .vector_type => |v| {
             if (v.len != elem_ptrs.len) return sema.fail(block, src, "expected {d} vector elements; found {d}", .{ v.len, elem_ptrs.len });
             if (sema.bool_vector_inits.fetchRemove(arr_ptr)) |kv| {
-                const arr = try sema.analyzeLoad(block, src, kv.value);
+                // Comptime-known elements make a comptime-known vector.
+                const elems = if (kv.value.toIndex()) |i| try sema.foldConstAlloc(block, src, i) else null;
+                const arr = try sema.analyzeLoad(block, src, if (elems) |e| .fromInterned(e) else kv.value);
                 try sema.analyzeStore(block, src, arr_ptr, try sema.coerce(block, ty, arr, src));
             }
         },

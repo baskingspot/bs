@@ -5821,3 +5821,19 @@ pub const case_undefined_bool = .{ struct {
         return get(&o);
     }
 }.start, 42 };
+
+pub const case_5679 = .{ struct {
+    var index: usize = 1;
+    fn at(i: usize) u32 {
+        const v: @Vector(2, u32) = .{ 1, 2 };
+        return (v + v)[i];
+    }
+    pub fn start() u8 {
+        const flags: @Vector(3, bool) = .{ true, false, true };
+        const S = struct { v: @Vector(4, u7) };
+        const s: S = .{ .v = .{ 5, 6, 7, 8 } };
+        if (flags[index] or !flags[index + 1]) return 1;
+        if (s.v[index] != 6) return 2;
+        return if (at(index) == 4 and at(0) == 2) 42 else 3;
+    }
+}.start, 42 };
