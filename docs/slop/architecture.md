@@ -1948,7 +1948,7 @@ backend does, not scalarized. The split has three parts:
   Loads, stores, bitcasts and `aggregate_init` (a splat) are the usual
   tags on vector types.
 - **x86_64 lowering** (`src/codegen/x86_64/vector.zig`, called from
-  CodeGen's `genInst` and `planDeferred`): a vector of up to 16 bytes of
+  CodeGen's `genInst` and `elide.planDeferred`): a vector of up to 16 bytes of
   lanes is float class, so it lives in an XMM register like an f64
   (spilled to a 16-byte slot) and is passed in one in `.auto` calls
   (`autoClass`); longer ones, up to 128 bytes, live in memory and each
@@ -2302,7 +2302,7 @@ build, the passes, and the debug info treat them as Sema's inline calls
   `arg`s, and each `ret` a `br` out of the block; the callee's `dbg_stmt`s
   are already relative to its declaration, as inline records want. In
   CodeGen, a memory-class block with exactly one `br` computes its value
-  in the block's own slot (`planCopies`, `slot_alias`); without that,
+  in the block's own slot (`elide.blockResults`, `slot_alias`); without that,
   inlining made nbody 26% slower. The rule is general and stays on with
   inlining off. Likewise a `*const` alloc whose first use is its only
   store, of a constant in memory, is the constant's own memory
@@ -3439,7 +3439,9 @@ Each step keeps conformance at 2170/2170 and `BS_CACHE_CHECK` clean:
    ns per IR instruction within noise (229–235 for both, allocation
    about +2); std's tests 6.65/6.39 → 6.68/6.51 s, allocation 69–75 →
    74–77 ns per IR instruction, binary −26 KB.
-   Copy elision, after it, in six parts:
+   Copy elision, after it, in six parts. `src/codegen/elide.zig` decides
+   the last four for both backends, from the IR and `Ssa`; each backend
+   says which types live in memory and emits what was decided:
    - Forwarding (`Ssa.plan`, shared): a `*const` alloc whose uses are
      loads and one store of an instruction's value, which comes before
      the loads in the layout, is not emitted, nor is its store; each load
@@ -3469,7 +3471,8 @@ Each step keeps conformance at 2170/2170 and `BS_CACHE_CHECK` clean:
      that wants two registers is that register the same way
      (`pairFoldable`): no move into a register of its own before each
      bounds check.
-   - Initializers and results (`planCopies`, before liveness): a `*const`
+   - Initializers and results (`elide.initializers` and
+     `elide.resultAlloc`, before liveness): a `*const`
      alloc stored to once with a value that always lives in memory is that
      memory when the value is in place first (an argument in the incoming
      area, or a slot that is then not shared); a value initializes at most
@@ -3493,20 +3496,25 @@ Each step keeps conformance at 2170/2170 and `BS_CACHE_CHECK` clean:
      result: its frame 0xa88f8 → 0x38348 bytes (upstream 0x383f0), and a
      `var c = Compress.init(...) catch unreachable` caller's 0xb8928 →
      0x48388 (upstream 0xb8990).
-   - Call arguments and results (`planDeferred`, before allocation): a
+     On aarch64 these came later (2026-12-23): `Compress.init`'s frame
+     0xa88d0 → 0x38320, and the stack a caller of it needs 1242 → 545 KiB.
+     What is left of `init`'s frame is the slot its error path wraps the
+     error in, which is as large as the result.
+   - Call arguments and results (`elide.planDeferred`, before allocation): a
      load of a value in memory whose only user is a later `.auto` call, or
      the `ret` of a function returning through memory, in the same block,
      with nothing between that writes memory, is read in place by the call
-     or `ret` (`Home.deferred`), and its pointer lives until then.
-   - Stored aggregates (`planDeferred`): an `aggregate_init` or
+     or `ret` (x86_64: `Home.deferred`; aarch64: `views`, with those of
+     `view.plan`, when the pointer is an address or in a register), and
+     its pointer lives until then.
+   - Stored aggregates (`elide.planDeferred`): an `aggregate_init` or
      `union_init` in memory whose only user is the store right after it
      is built in the stored-to memory (`in_place`); no element is read
      from memory lazily, so writing it early changes nothing. So is the
      payload of a call's error union (`p.* = try f()`), copied straight
      from the call's result.
-   - Returned calls (`planRetCalls`, before allocation, both backends):
-     in a function returning through memory, a call of an `.auto`
-     function returning in memory whose value a `ret` returns, as it is,
+   - Returned calls (`elide.planRetCalls`): in a function returning
+     through memory, a call of an `.auto` function returning in memory whose value a `ret` returns, as it is,
      through an inferred error set's bitcast, or as an error union's
      payload (`return try f()` unwraps and rewraps it), gets the caller's
      result pointer, and the values between them read the result in

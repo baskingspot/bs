@@ -163,6 +163,57 @@ fn findSymbol(image: []const u8, wanted: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The bytes that aarch64 function `code` takes off sp in one step.
+fn frameSize(code: []const u8) u32 {
+    var size: u32 = 0;
+    for (std.mem.bytesAsSlice(u32, code)) |word| {
+        // `sub sp, sp, #imm{, lsl #12}`
+        if (word & 0xff80_03ff == 0xd100_03ff) size += (word >> 10 & 0xfff) << @intCast(12 * (word >> 22 & 1));
+    }
+    return size;
+}
+
+// A stack overflows sooner with each copy of a large result in a frame.
+test "aarch64 frames hold no copies of large results" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const source =
+        \\const Big = struct { a: [3000]u32, n: u32 };
+        \\noinline fn local(n: u32) Big {
+        \\    var b: Big = undefined;
+        \\    b.a = @splat(n);
+        \\    b.n = n;
+        \\    return b;
+        \\}
+        \\noinline fn fallible(n: u32) error{Never}!Big {
+        \\    return .{ .a = @splat(n), .n = n };
+        \\}
+        \\noinline fn both(n: u32) u32 {
+        \\    var b = fallible(n) catch unreachable;
+        \\    b.n += 1;
+        \\    const c = local(b.n);
+        \\    b = c;
+        \\    return b.a[n] + (&c).a[b.n];
+        \\}
+        \\pub fn main() u8 {
+        \\    return @truncate(both(1));
+        \\}
+    ;
+    const built = try build(pool.allocator(), .{
+        .root = main_file,
+        .files = &.{.{ .path = main_file, .bytes = source }},
+        .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .cpu_model = .baseline },
+    });
+    try testing.expectEqualStrings("", built.errors);
+    const size = 3001 * @sizeOf(u32);
+    inline for (.{ .{ "local", 0 }, .{ "fallible", 0 }, .{ "both", 2 } }) |case| {
+        const name, const copies = case;
+        const frame = frameSize(findSymbol(built.image.?, "main." ++ name).?);
+        errdefer print("{s} takes {d} bytes for {d} values of {d}\n", .{ name, frame, copies, size });
+        try testing.expectEqual(copies, frame / size);
+    }
+}
+
 // What two objects define in one COMDAT group is the first one's.
 test "COMDAT groups" {
     var pool: std.heap.ArenaAllocator = .init(testing.allocator);

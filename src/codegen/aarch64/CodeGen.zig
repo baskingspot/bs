@@ -60,6 +60,7 @@ const Atom = @import("../../link/Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Type = @import("../../Type.zig");
 const asm_src = @import("../asm_src.zig");
+const elide = @import("../elide.zig");
 const Ssa = @import("../Ssa.zig");
 const switch_br = @import("../switch_br.zig");
 const shared_vector = @import("../vector.zig");
@@ -103,9 +104,21 @@ slots_size: u32,
 out_args_size: u32,
 /// The slot holding the result pointer, for results returned in memory.
 ret_ptr_slot: ?Mem = null,
-/// From `planInPlace`: values built in the memory of the store that is
-/// their only user, with the store's pointer, by value. `Ref.none` is this
-/// function's result memory (an aggregate that a `ret` returns).
+/// The `alloc` whose memory is the result's (`elide.resultAlloc`).
+rvo_alloc: ?Inst.Index = null,
+/// From `elide.initializers`: per `*const` alloc, the value whose memory
+/// it is if that is in place, or `elide.no_copy`; and the values and
+/// blocks whose slots are not shared for that or for `slot_alias`.
+copy_of: std.AutoHashMapUnmanaged(u32, u32),
+copy_private: std.AutoHashMapUnmanaged(u32, void),
+/// From `elide.blockResults`: values whose slot is that of the block their
+/// `br` exits; and allocs that share one frame region with the call that
+/// initializes them and its block.
+slot_alias: std.AutoHashMapUnmanaged(u32, u32),
+payload_region: std.AutoHashMapUnmanaged(u32, [2]u32),
+/// From `elide.planDeferred`: values built in the memory of the store that
+/// is their only user, with the store's pointer, by value. `Ref.none` is
+/// this function's result memory (an aggregate that a `ret` returns).
 in_place: std.AutoHashMapUnmanaged(u32, Ref),
 /// The slot holding the error return trace pointer. In an `.auto`
 /// function (`trace_x15`), x15 saved around what may write it; in another,
@@ -167,7 +180,7 @@ tmp16_next: u32,
 /// Results in a register written to a scratch slot (`resultMem`), moved
 /// to the register when the instruction's code is done (`flushResults`).
 pending: std.ArrayList(Pending),
-/// Loads whose users read them in place (`view.plan`): such a load's home
+/// Loads whose users read them in place (`view.plan`, `elide`): such a load's home
 /// is the memory it points to (`Home.slot`) when its pointer is an
 /// address or in a register, and else a copy, as any other load's.
 views: std.DynamicBitSetUnmanaged,
@@ -270,8 +283,8 @@ const Home = union(enum) {
     vreg: VReg,
     /// The memory this many bytes into the function's own result, through
     /// the pointer the caller passed, read through x8: a call whose result
-    /// a `ret` returns (`planRetCalls`) writes it there, and its users read
-    /// it there. Such values are larger than 16 bytes, which the lowerings
+    /// a `ret` returns (`elide.planRetCalls`) writes it there, and its
+    /// users read it there, as do those of a load of `rvo_alloc`. Such values are larger than 16 bytes, which the lowerings
     /// that use x8 as scratch (`atomicRmw16`) never read.
     result: u32,
     /// A 16-byte value (`inPair`) whose eightbytes are in these registers;
@@ -324,6 +337,10 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
         .labels = try gpa.alloc(Encoder.Label, emit.ssa.blocks.items.len),
         .slots_size = 0,
         .out_args_size = 0,
+        .copy_of = .empty,
+        .copy_private = .empty,
+        .slot_alias = .empty,
+        .payload_region = .empty,
         .in_place = .empty,
         .saved = 0,
         .scratch_counts = @splat(.empty),
@@ -381,6 +398,10 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
         cg.tmp_slots.deinit(gpa);
         cg.tmp16_slots.deinit(gpa);
         cg.pending.deinit(gpa);
+        cg.copy_of.deinit(gpa);
+        cg.copy_private.deinit(gpa);
+        cg.slot_alias.deinit(gpa);
+        cg.payload_region.deinit(gpa);
         cg.in_place.deinit(gpa);
         cg.views.deinit(gpa);
         cg.stub_chains.deinit(gpa);
@@ -406,6 +427,7 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
         // x16-x17, so `returnError` keeps every register its callers'
         // values may hold (`callFree`).
         if (ir.func == emit.zcu.return_error) f.no_regs = true;
+        if (!f.no_regs) try cg.planCopies();
         // `clobbers` marks the values that want a register.
         try f.liveness(gpa, ir, &cg);
         try f.plan(gpa, ir, ip, &cg);
@@ -419,10 +441,10 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
                 try cg.views.resize(gpa, ir.instructions.len, false);
                 for (views.items) |l| cg.views.set(l);
             }
+            try cg.planDeferred();
             try cg.planScratch();
             try cg.allocateRegs();
-            try cg.planInPlace();
-            try cg.planRetCalls();
+            try elide.planRetCalls(&cg);
         }
     } else @memset(f.live.items(.fate), .normal);
 
@@ -675,18 +697,45 @@ fn flushResults(cg: *CodeGen) Error!void {
     cg.tmp16_next = 0;
 }
 
+/// The frame memory of the value `*const` alloc `a` is initialized with
+/// (`copy_of`), if the value has its own and is in place.
+fn initializerMem(cg: *CodeGen, a: u32) ?Mem {
+    if (cg.copy_of.count() == 0) return null;
+    const v = cg.copy_of.get(a) orelse return null;
+    if (v == elide.no_copy or cg.homes[v] != .slot or cg.ssa.live.items(.fwd)[v] != Ssa.no_tie) return null;
+    const m = cg.homes[v].slot;
+    return switch (m.base) {
+        .reg => |r| if (r == .sp or r == .x29) m else null,
+        .sym => null,
+    };
+}
+
 fn slotFor(cg: *CodeGen, inst: Inst.Index, ty: Index) Error!Home {
     if (!Type.hasRuntimeBits(cg.ip, ty)) {
         cg.homes[@backingInt(inst)] = .none;
         return .none;
     }
+    // Part of an alloc's frame region (`payload_region`), set when the
+    // alloc was emitted.
+    if (cg.payload_region.count() != 0 and cg.homes[@backingInt(inst)] == .slot) {
+        var it = cg.payload_region.valueIterator();
+        while (it.next()) |r| {
+            if (r[0] == @backingInt(inst) or r[1] == @backingInt(inst)) return cg.homes[@backingInt(inst)];
+        }
+    }
+    // The result of the block it exits, once that has its slot.
+    if (cg.slot_alias.count() != 0) if (cg.slot_alias.get(@backingInt(inst))) |blk| if (cg.homes[blk] == .slot) {
+        cg.homes[@backingInt(inst)] = cg.homes[blk];
+        return cg.homes[blk];
+    };
     // Values are only copied from and to, never addressed as a `*T`, so 16
     // bytes of alignment suffice (as in the x86_64 backend).
     const size = Type.abiSize(cg.ip, ty);
     const alignment = @min(Type.abiAlignment(cg.ip, ty), 16);
     // Values are emitted in layout order, so a slot whose value's interval
     // has ended can be shared; cold blocks' values get their own.
-    const class = if (cg.live and !cg.in_cold) Ssa.slotClass(size, alignment) else null;
+    const private = cg.copy_private.count() != 0 and cg.copy_private.contains(@backingInt(inst));
+    const class = if (cg.live and !cg.in_cold and !private) Ssa.slotClass(size, alignment) else null;
     const home: Home = .{ .slot = if (class) |c| blk: {
         const f = &cg.emit.ssa;
         const off = try f.takeSlot(cg.gpa, inst, c) orelse (try cg.allocSlot(c.size, c.alignment)).baseOff();
@@ -1334,13 +1383,21 @@ pub fn ovfFlagsOnly(_: *CodeGen, tag: Inst.Tag, bits: u16) bool {
 /// is done, after it read its operands.
 pub fn resultMem(cg: *CodeGen, inst: Inst.Index, ty: Index) Error!?Mem {
     if (cg.in_place.count() != 0) if (cg.in_place.get(@backingInt(inst))) |ptr| {
-        if (ptr != .none) {
-            const mem = try cg.ptrMem(ptr);
-            return mem;
+        // An address in memory goes through a register that no copy into
+        // it uses (`copyTo`).
+        const base: Reg = if (cg.ir.instructions.items(.tag)[@backingInt(inst)] == .unwrap_errunion_payload) .x11 else .x13;
+        if (ptr == .none) {
+            try cg.loadMem(base, cg.ret_ptr_slot.?, .usize_type);
+            return .at(base, 0);
         }
-        // x13: no copy into it uses it (`copyTo`).
-        try cg.loadMem(.x13, cg.ret_ptr_slot.?, .usize_type);
-        return .at(.x13, 0);
+        switch (try cg.locOf(ptr)) {
+            .addr => |m| return m,
+            .reg => |r| return .at(r, 0),
+            else => {
+                try cg.load(base, ptr);
+                return .at(base, 0);
+            },
+        }
     };
     if (cg.homes[@backingInt(inst)] == .reg or cg.homes[@backingInt(inst)] == .vreg or cg.homes[@backingInt(inst)] == .regs) {
         if (!Type.hasRuntimeBits(cg.ip, ty)) return null;
@@ -1354,7 +1411,7 @@ pub fn resultMem(cg: *CodeGen, inst: Inst.Index, ty: Index) Error!?Mem {
     };
 }
 
-fn passInRegs(cg: *CodeGen, ty: Index) bool {
+pub fn passInRegs(cg: *CodeGen, ty: Index) bool {
     const size = Type.abiSize(cg.ip, ty);
     return size == 1 or size == 2 or size == 4 or size == 8;
 }
@@ -1401,174 +1458,73 @@ fn outgoingArgsSize(cg: *CodeGen) u32 {
     return std.mem.alignForward(u32, max, 16);
 }
 
-/// The call whose result `ret` operand `v` is, as in the x86_64 backend's
-/// `retCall`: a call of an `.auto` function that returns it in memory, as
-/// it is, through bitcasts between error unions of one payload type, or as
-/// the payload of an error union.
-fn retCall(cg: *CodeGen, v0: Inst.Index) ?Inst.Index {
-    const ir = cg.ir;
-    const ip = cg.ip;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    var v = v0;
-    while (true) switch (tags[@backingInt(v)]) {
-        .call => {
-            const extra = ir.extraData(Ir.Call, datas[@backingInt(v)].pl_op.payload);
-            if (extra.data.flags.always_tail) return null;
-            if (cg.calleeType(datas[@backingInt(v)].pl_op.operand).cc != .auto or cg.autoClass(ir.typeOfIndex(v, ip)) != .memory) return null;
-            return v;
-        },
-        .bitcast => {
-            const src = datas[@backingInt(v)].ty_op.operand.toIndex() orelse return null;
-            const a = ir.typeOfIndex(src, ip);
-            const b = datas[@backingInt(v)].ty_op.ty;
-            if (a != b and (ip.keyTag(a) != .error_union_type or ip.keyTag(b) != .error_union_type or
-                ip.keyPayload(.error_union_type, a).payload_type != ip.keyPayload(.error_union_type, b).payload_type)) return null;
-            v = src;
-        },
-        // `return try f(x)`: the payload is unwrapped where it is wrapped.
-        .wrap_errunion_payload, .unwrap_errunion_payload => v = datas[@backingInt(v)].ty_op.operand.toIndex() orelse return null,
-        else => return null,
-    };
+/// Copy elision decided before liveness (`elide`).
+fn planCopies(cg: *CodeGen) Error!void {
+    elide.resultAlloc(cg);
+    try elide.initializers(cg);
+    try elide.blockResults(cg);
 }
 
-/// After allocation, in an `.auto` function that returns in memory: a
-/// call whose result a `ret` returns (`retCall`) gets the function's own
-/// result memory as its result (`Home.result`), and so do the values
-/// between them, as in the x86_64 backend's `planRetCalls`: each level of
-/// `return f(x)` held one more copy of a large result. The result's memory
-/// holds one such value at a time.
-fn planRetCalls(cg: *CodeGen) Error!void {
-    if (cg.fn_ty.cc != .auto or cg.autoClass(cg.fn_ty.return_type) != .memory) return;
-    const f = cg.ssa;
-    const ir = cg.ir;
-    const ip = cg.ip;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    const live = f.live.slice();
-    const def = live.items(.def);
-    const end = live.items(.end);
-    const fates = live.items(.fate);
-    const Chain = struct { ret_val: Inst.Index, call: Inst.Index, lo: u32, hi: u32, ok: bool };
-    var chains: std.ArrayList(Chain) = .empty;
-    defer chains.deinit(cg.gpa);
-    for (f.layout.items) |block| {
-        const b = f.blocks.items[@backingInt(block)];
-        if (b.term.tag != .ret) continue;
-        const o = datas[@backingInt(b.term.inst)].un_op.toIndex() orelse continue;
-        const c = cg.retCall(o) orelse continue;
-        var v = o;
-        var hi: u32 = 0;
-        var off: u32 = 0;
-        const ok = while (true) {
-            const vi = @backingInt(v);
-            if (tags[vi] == .wrap_errunion_payload) off += @intCast(Type.errorUnionLayout(ip, datas[vi].ty_op.ty).payload_offset);
-            if (tags[vi] == .unwrap_errunion_payload) {
-                const p: u32 = @intCast(Type.errorUnionLayout(ip, ir.typeOf(datas[vi].ty_op.operand, ip)).payload_offset);
-                if (off < p) break false;
-                off -= p;
-            }
-            if (fates[vi] != .normal or cg.homes[vi] != .none) break false;
-            hi = @max(hi, end[vi]);
-            if (v == c) break true;
-            v = datas[vi].ty_op.operand.toIndex().?;
-        };
-        if (ok) try chains.append(cg.gpa, .{ .ret_val = o, .call = c, .lo = def[@backingInt(c)], .hi = hi, .ok = true });
-    }
-    for (chains.items, 0..) |*x, i| {
-        for (chains.items[i + 1 ..]) |*y| {
-            if (x.call != y.call and x.lo <= y.hi and y.lo <= x.hi) {
-                x.ok = false;
-                y.ok = false;
-            }
-        }
-        // Nor as an aggregate built in the result's memory (`planInPlace`).
-        var it = cg.in_place.iterator();
-        while (it.next()) |e| if (e.value_ptr.* == .none and x.lo <= def[e.key_ptr.*] and def[e.key_ptr.*] <= x.hi) {
-            x.ok = false;
-        };
-    }
-    for (chains.items) |x| {
-        if (!x.ok) continue;
-        var v = x.ret_val;
-        var off: u32 = 0;
-        while (true) {
-            cg.homes[@backingInt(v)] = .{ .result = off };
-            if (v == x.call) break;
-            if (tags[@backingInt(v)] == .wrap_errunion_payload) off += @intCast(Type.errorUnionLayout(ip, datas[@backingInt(v)].ty_op.ty).payload_offset);
-            if (tags[@backingInt(v)] == .unwrap_errunion_payload) off -= @intCast(Type.errorUnionLayout(ip, ir.typeOf(datas[@backingInt(v)].ty_op.operand, ip)).payload_offset);
-            v = datas[@backingInt(v)].ty_op.operand.toIndex().?;
-        }
-    }
+/// Before allocation, after `view.plan`: the loads read in place and the
+/// aggregates and calls built in place (`elide.planDeferred`).
+fn planDeferred(cg: *CodeGen) Error!void {
+    if (cg.views.bit_length == 0) try cg.views.resize(cg.gpa, cg.ir.instructions.len, false);
+    const pred = try cg.gpa.alloc(u32, cg.ssa.blocks.items.len);
+    defer cg.gpa.free(pred);
+    try elide.planDeferred(cg, pred);
 }
 
-/// Before allocation, as in the x86_64 backend: an aggregate or union
-/// that a `ret` right after it returns in memory is built in this
-/// function's result memory, which nothing else in the function points to
-/// (`planRetCalls` keeps its values out of it there); and a call that
-/// returns in memory, whose only user is a store right after it to a
-/// fresh `var`, writes its result there: the alloc comes right before the
-/// call, so nothing has its address yet, the callee included.
-fn planInPlace(cg: *CodeGen) Error!void {
-    const f = cg.ssa;
-    const ir = cg.ir;
-    const ip = cg.ip;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    const fates = f.live.items(.fate);
-    const ret_mem = cg.fn_ty.cc == .auto and cg.autoClass(cg.fn_ty.return_type) == .memory;
-    for (f.layout.items) |block| {
-        const b = f.blocks.items[@backingInt(block)];
-        const values = f.blockInsts(block);
-        for (values, 0..) |u, k| {
-            if (tags[@backingInt(u)] != .store or fates[@backingInt(u)] != .normal) continue;
-            const bin = datas[@backingInt(u)].bin_op;
-            const v = bin.rhs.toIndex() orelse continue;
-            const vi = @backingInt(v);
-            const a = bin.lhs.toIndex() orelse continue;
-            if (tags[vi] != .call or tags[@backingInt(a)] != .alloc or fates[@backingInt(a)] != .normal) continue;
-            const info = Type.ptrInfo(ip, datas[@backingInt(a)].ty);
-            if (info.flags.is_const or info.flags.is_volatile) continue;
-            if (cg.calleeType(datas[vi].pl_op.operand).cc != .auto or cg.autoClass(cg.typeOf(bin.rhs)) != .memory) continue;
-            if (!cg.buildsInPlace(v, values[0..k])) continue;
-            const j = std.mem.findScalar(Inst.Index, values[0..k], v).?;
-            if (lastOf(tags, values[0..j]) != a) continue;
-            const extra = ir.extraData(Ir.Call, datas[vi].pl_op.payload);
-            if (std.mem.findScalar(Ref, ir.refSlice(extra.end, extra.data.args_len), bin.lhs) != null) continue;
-            try cg.in_place.put(cg.gpa, vi, bin.lhs);
-        }
-        if (ret_mem and b.term.tag == .ret and tags[@backingInt(b.term.inst)] == .ret) {
-            const v = datas[@backingInt(b.term.inst)].un_op.toIndex() orelse continue;
-            if (tags[@backingInt(v)] != .aggregate_init and tags[@backingInt(v)] != .union_init) continue;
-            if (ip.keyTag(ir.typeOfIndex(v, ip)) == .vector_type) continue;
-            if (cg.buildsInPlace(v, values)) try cg.in_place.put(cg.gpa, @backingInt(v), .none);
-        }
-    }
+// `elide` hooks.
+
+/// The result's memory is read through the pointer the caller passed.
+pub fn readResult(cg: *CodeGen, l: Inst.Index, _: bool) void {
+    cg.homes[@backingInt(l)] = .{ .result = 0 };
 }
 
-/// The last of `values`, ignoring debug markers.
-fn lastOf(tags: []const Inst.Tag, values: []const Inst.Index) ?Inst.Index {
-    for (0..values.len) |j| {
-        const x = values[values.len - 1 - j];
-        switch (tags[@backingInt(x)]) {
-            .dbg_stmt, .dbg_inline_begin, .dbg_inline_end => {},
-            else => return x,
-        }
-    }
-    return null;
+pub fn readInPlace(cg: *CodeGen, l: Inst.Index) void {
+    cg.views.set(@backingInt(l));
 }
 
-/// Whether value `v` may be built in place (`planInPlace`): its only user
-/// is the store or `ret` right after it, and it lives in memory with no
-/// home yet.
-fn buildsInPlace(cg: *CodeGen, v: Inst.Index, before: []const Inst.Index) bool {
-    const vi = @backingInt(v);
-    const live = cg.ssa.live.slice();
-    if (live.items(.uses)[vi] != 1 or live.items(.fate)[vi] != .normal) return false;
-    if (lastOf(cg.ir.instructions.items(.tag), before) != v) return false;
-    const ty = cg.ir.typeOfIndex(v, cg.ip);
-    if (Type.abiSize(cg.ip, ty) == 0 or cg.passInRegs(ty) or cg.inPair(ty) or cg.inVec(ty)) return false;
-    return cg.homes[vi] == .none;
+pub fn placed(cg: *CodeGen, inst: Inst.Index) bool {
+    return cg.homes[@backingInt(inst)] != .none or cg.lazy(inst);
+}
+
+pub fn lazy(cg: *CodeGen, inst: Inst.Index) bool {
+    return cg.views.isSet(@backingInt(inst));
+}
+
+pub fn loadsInPlace(cg: *CodeGen, ty: Index) bool {
+    return !cg.passInRegs(ty) and !cg.inPair(ty) and !cg.inVec(ty) and !cg.extendsWide(ty);
+}
+
+pub fn keptPointer(cg: *CodeGen, p: u32) ?u32 {
+    const reg = cg.ssa.live.items(.reg)[p];
+    // A variable `Ssa.plan` may keep in registers has no memory to read,
+    // and a slice's pointer read from the slice's registers is not a value
+    // of its own.
+    if (reg == Ssa.want_fold or (cg.ir.instructions.items(.tag)[p] == .alloc and Ssa.wants(reg))) return null;
+    return p;
+}
+
+pub fn deferOperands(_: *CodeGen, _: Inst.Index, _: []const Inst.Index) void {}
+
+pub fn convertsInPlace(_: *CodeGen, _: Inst.Index) bool {
+    return false;
+}
+
+pub fn aliased(_: *CodeGen, _: u32) bool {
+    return false;
+}
+
+/// The alignment of an `alloc` of pointer type `ty`'s memory.
+pub fn allocAlignment(cg: *CodeGen, ty: Index) u64 {
+    const info = Type.ptrInfo(cg.ip, ty);
+    return @max(Type.abiAlignment(cg.ip, info.child), if (info.flags.alignment == 0) 1 else @as(u64, 1) << @intCast(info.flags.alignment - 1));
+}
+
+/// The calling convention of call `data`'s callee.
+pub fn calleeCc(cg: *CodeGen, data: Inst.Data) InternPool.CallingConvention {
+    return cg.calleeType(data.pl_op.operand).cc;
 }
 
 fn calleeType(cg: *CodeGen, callee: Ref) InternPool.FuncType {
@@ -1585,9 +1541,9 @@ fn calleeType(cg: *CodeGen, callee: Ref) InternPool.FuncType {
 /// and 64 bits, and vectors of 2 to 16 bytes, `autoVec`), or in memory
 /// (arguments in the outgoing area, in 8-byte aligned slots; results
 /// through the pointer in x8).
-const AutoClass = enum { none, gpr, gpr_pair, fpr, memory };
+pub const AutoClass = enum { none, gpr, gpr_pair, fpr, memory };
 
-fn autoClass(cg: *CodeGen, ty: Index) AutoClass {
+pub fn autoClass(cg: *CodeGen, ty: Index) AutoClass {
     const ip = cg.ip;
     if (Type.class(ip, ty) == .float) return switch (Type.floatBits(ip, ty)) {
         16, 32, 64 => .fpr,
@@ -2864,7 +2820,11 @@ fn genTerm(cg: *CodeGen, term: Ssa.Term, next: Ssa.Block.Index) Error!void {
 /// Writes a `br`'s operand to its block's result.
 fn brResult(cg: *CodeGen, br: @FieldType(Inst.Data, "br")) Error!void {
     switch (cg.homes[@backingInt(br.block_inst)]) {
-        .slot => |m| try cg.copyTo(m, br.operand),
+        .slot => |m| {
+            // Computed there (`elide.blockResults`).
+            if (br.operand.toIndex()) |v| if (cg.homes[@backingInt(v)] == .slot and std.meta.eql(cg.homes[@backingInt(v)].slot, m)) return;
+            try cg.copyTo(m, br.operand);
+        },
         else => {},
     }
 }
@@ -3072,7 +3032,26 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             if (data.ty == .none or cg.homes[@backingInt(inst)] == .reg or cg.homes[@backingInt(inst)] == .vreg or cg.homes[@backingInt(inst)] == .regs) return;
             const info = Type.ptrInfo(ip, data.ty);
             const size = @max(Type.abiSize(ip, info.child), 1);
-            const alignment = @max(Type.abiAlignment(ip, info.child), if (info.flags.alignment == 0) 1 else @as(u64, 1) << @intCast(info.flags.alignment - 1));
+            const alignment = cg.allocAlignment(data.ty);
+            if (inst == cg.rvo_alloc) {
+                // The result's memory, through the pointer the caller passed.
+                cg.homes[@backingInt(inst)] = .{ .slot = cg.ret_ptr_slot.? };
+                return;
+            }
+            if (cg.payload_region.count() != 0) if (cg.payload_region.get(@backingInt(inst))) |r| {
+                // The error union its initializer unwraps, around it.
+                const eu_ty = ir.typeOfIndex(@fromBackingInt(r[0]), ip);
+                const region = try cg.allocSlot(Type.abiSize(ip, eu_ty), Type.abiAlignment(ip, eu_ty));
+                const payload = region.plus(Type.errorUnionLayout(ip, eu_ty).payload_offset);
+                cg.homes[r[0]] = .{ .slot = region };
+                cg.homes[r[1]] = .{ .slot = payload };
+                cg.homes[@backingInt(inst)] = .{ .frame_addr = payload };
+                return;
+            };
+            if (cg.initializerMem(@backingInt(inst))) |m| if (@rem(m.off, @as(i32, @intCast(@min(alignment, 16)))) == 0 and alignment <= 16) {
+                cg.homes[@backingInt(inst)] = .{ .frame_addr = m };
+                return;
+            };
             if (alignment <= 16) {
                 cg.homes[@backingInt(inst)] = .{ .frame_addr = try cg.allocSlot(size, alignment) };
                 return;
@@ -3088,6 +3067,8 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
         },
         .load => {
             const ty = data.ty_op.ty;
+            // Read in place from the result (`elide.resultAlloc`).
+            if (cg.homes[@backingInt(inst)] == .result) return;
             // A forwarded constant is the value stored (`Live.fwd`), whose
             // interval `Ssa.plan` extended over the load's.
             if (cg.live) {
@@ -3097,7 +3078,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                     return;
                 }
             }
-            // Read in place by its users (`view.plan`), whose pointer lives
+            // Read in place by its users (`view.plan`, `elide`), whose pointer lives
             // until they have.
             if (cg.views.bit_length != 0 and cg.views.isSet(@backingInt(inst))) switch (try cg.locOf(data.ty_op.operand)) {
                 .addr => |m| {
@@ -3144,8 +3125,12 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             try cg.copyLoaded(dst, .at(.x11, 0), ty);
         },
         .store => {
-            // Already there (`planInPlace`).
+            // Built there (`elide.planDeferred`).
             if (cg.in_place.count() != 0) if (data.bin_op.rhs.toIndex()) |v| if (cg.in_place.contains(@backingInt(v))) return;
+            // A `*const` alloc that is its initializer's memory, or an
+            // alloc that shares its initializer's region.
+            if (data.bin_op.lhs.toIndex()) |a| if (data.bin_op.rhs.toIndex()) |v| if (cg.homes[@backingInt(a)] == .frame_addr and cg.homes[@backingInt(v)] == .slot and
+                std.meta.eql(cg.homes[@backingInt(a)].frame_addr, cg.homes[@backingInt(v)].slot)) return;
             const val = vector.stored(cg, data.bin_op.rhs);
             const size = Type.abiSize(ip, cg.typeOf(val));
             if (size == 0) return;
@@ -3533,7 +3518,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             }
         },
         .unwrap_errunion_payload, .unwrap_errunion_err => {
-            // Read in place in the function's result (`planRetCalls`).
+            // Read in place in the function's result (`elide.planRetCalls`).
             if (cg.homes[@backingInt(inst)] == .result) return;
             const ty = data.ty_op.ty;
             const layout = Type.errorUnionLayout(ip, cg.typeOf(data.ty_op.operand));
@@ -3575,7 +3560,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             }
             const layout = Type.errorUnionLayout(ip, eu_ty);
             if (cg.homes[@backingInt(inst)] == .result) {
-                // Its payload is already there (`planRetCalls`).
+                // Its payload is already there (`elide.planRetCalls`).
                 const m = (try cg.locOf(inst.toRef())).mem;
                 return cg.storeReg(m.plus(layout.err_offset), .zr, 2);
             }
@@ -4588,9 +4573,9 @@ fn ret(cg: *CodeGen, operand: Ref) Error!void {
         .gpr_pair => try cg.loadPair(.x0, .x1, try cg.valOf(operand)),
         .fpr => try cg.loadFp(.v0, try cg.valOf(operand)),
         .memory => {
-            // Already there (`planRetCalls`).
+            // Already there (`elide.planRetCalls`).
             if (operand.toIndex()) |v| if (cg.homes[@backingInt(v)] == .result) return cg.epilogue();
-            // Built there (`planInPlace`).
+            // Built there (`elide.planDeferred`).
             if (operand.toIndex()) |v| if (cg.in_place.count() != 0 and cg.in_place.get(@backingInt(v)) == .none) return cg.epilogue();
             try cg.loadMem(.x11, cg.ret_ptr_slot.?, .usize_type);
             try cg.copyTo(.at(.x11, 0), operand);
@@ -4858,13 +4843,13 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     // so is a vector returned in v0.
     const vec_in_v0 = cg.inVec(ret_ty) and (if (is_c) cg.cRetClass(ret_ty) == .fpr else cg.autoClass(ret_ty) == .fpr);
     const in_reg = !tail and (cg.homes[@backingInt(inst)] == .reg or (cg.homes[@backingInt(inst)] == .vreg and (vec_in_v0 or !cg.inVec(ret_ty))));
-    // Written straight into this function's result (`planRetCalls`).
+    // Written straight into this function's result (`elide.planRetCalls`).
     const to_result: ?u32 = switch (cg.homes[@backingInt(inst)]) {
         .result => |off| off,
         else => null,
     };
     const in_pair = if (tail) null else cg.pairOf(inst.toRef());
-    // A fresh `var`'s memory (`planInPlace`) is a frame address the
+    // A fresh `var`'s memory (`elide.planDeferred`) is a frame address the
     // argument copies leave alone; otherwise the store copies the result.
     if (cg.in_place.count() != 0) if (cg.in_place.get(@backingInt(inst))) |p| if (switch (try cg.locOf(p)) {
         .addr => |m| m.base != .reg or (m.base.reg != .sp and m.base.reg != .x29),
@@ -6920,7 +6905,7 @@ fn genFloat(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Erro
 /// Whether a value of type `ty` read from memory is not simply its bytes:
 /// a wide integer that does not fill its limbs, which `loadMem` says may
 /// have been written as another type.
-fn extendsWide(cg: *CodeGen, ty: Index) bool {
+pub fn extendsWide(cg: *CodeGen, ty: Index) bool {
     return cg.isWideInt(ty) and Type.intInfo(cg.ip, ty).bits != 8 * Type.abiSize(cg.ip, ty);
 }
 
