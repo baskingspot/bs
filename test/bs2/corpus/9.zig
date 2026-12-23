@@ -6604,3 +6604,34 @@ pub const case_5711 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+pub const case_5712 = .{ struct {
+    pub fn start() usize {
+        const x: f32 align(4) = 3;
+        var y: f32 align(4) = 3;
+        const z align(4) = y;
+        y = z;
+        if (@typeInfo(@TypeOf(&y)).pointer.attrs.@"align" != 4) return 1;
+        if (@typeInfo(@TypeOf(&z)).pointer.attrs.@"align" != 4) return 2;
+        return @typeInfo(@TypeOf(&x)).pointer.attrs.@"align".?;
+    }
+}.start, 4 };
+
+pub const case_5713 = .{ struct {
+    fn alignment(p: anytype) usize {
+        return @typeInfo(@TypeOf(p)).pointer.attrs.@"align" orelse 0;
+    }
+    fn tried(a: *align(4) anyerror!u32, b: *anyerror!u32) !usize {
+        return alignment(&(try a.*)) * 10 + alignment(&(try b.*));
+    }
+    pub fn start() usize {
+        var o: ?u32 align(4) = 4;
+        var n: ?u32 = 5;
+        var e: anyerror!u32 align(4) = 4;
+        var f: anyerror!u32 = 4;
+        _ = .{ &o, &n, &e, &f };
+        if (alignment(&o.?) != 4 or alignment(&n.?) != 0) return 1;
+        if (o) |*q| if (alignment(q) != 4) return 2;
+        return tried(&e, &f) catch 3;
+    }
+}.start, 40 };

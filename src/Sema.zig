@@ -12930,7 +12930,7 @@ fn zirBoolBr(sema: *Sema, parent: *Block, inst: Zir.Inst.Index, is_or: bool) Com
 /// The type of a pointer to a local of type `ty` declared `align(alignment)`
 /// (0 if not), whose layout is resolved.
 fn allocPtrType(sema: *Sema, ty: Index, alignment: u64) !Index {
-    const flag: u6 = if (alignment == 0 or alignment == Type.abiAlignment(sema.ip, ty)) 0 else @intCast(std.math.log2_int(u64, alignment) + 1);
+    const flag: u6 = if (alignment == 0) 0 else @intCast(std.math.log2_int(u64, alignment) + 1);
     return sema.ptrType(.{ .child = ty, .flags = .{ .alignment = flag } });
 }
 
@@ -17411,7 +17411,6 @@ fn optionalPayloadPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, safe: bool
     // The operand pointer's attributes, alignment included, as upstream.
     var info = p;
     info.child = child;
-    if (info.flags.alignment != 0 and sema.naturalAlignment(child) == @as(u64, 1) << (info.flags.alignment - 1)) info.flags.alignment = 0;
     const result_ty = try sema.ptrType(info);
     // Memory known only at run time (a global `var`) is set and checked
     // at run time, through its comptime-known address, as upstream.
@@ -17613,7 +17612,6 @@ fn zirTry(sema: *Sema, parent: *Block, inst: Zir.Inst.Index, is_ptr: bool) Compi
         // pointer's attributes, alignment included.
         var info = Type.ptrInfo(sema.ip, sema.typeOf(operand));
         info.child = sema.ip.keyPayload(.error_union_type, ty).payload_type;
-        if (info.flags.alignment != 0 and sema.naturalAlignment(info.child) == @as(u64, 1) << (info.flags.alignment - 1)) info.flags.alignment = 0;
         return sema.addTyOp(parent, .unwrap_errunion_payload_ptr, try sema.ptrType(info), operand);
     }
     return sema.errUnionPayload(parent, src, operand);
