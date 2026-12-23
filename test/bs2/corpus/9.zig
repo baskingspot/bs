@@ -6271,3 +6271,211 @@ pub const case_5698 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+pub const case_5699 = .{ struct {
+    const E = error{ A, Z };
+    fn widen(x: ?error{Z}!u32) ?E!u32 {
+        return x;
+    }
+    fn nested(x: error{A}!?*u8) E!?*const u8 {
+        return x;
+    }
+    fn slices(x: ?error{Z}![]u8) ?anyerror![]const u8 {
+        return x;
+    }
+    pub fn start() u32 {
+        if (widen(null) != null) return 1;
+        if (widen(error.Z).?) |_| return 2 else |e| if (e != error.Z) return 3;
+        var b: u8 = 40;
+        const n = nested(&b) catch return 4;
+        b += 1;
+        if (n.?.* != 41) return 5;
+        if ((nested(null) catch return 6) != null) return 7;
+        if (nested(error.A)) |_| return 8 else |e| if (e != error.A) return 9;
+        var a = [_]u8{ 3, 4 };
+        const s = (slices(&a) orelse return 10) catch return 11;
+        a[1] = 1;
+        if (s.len != 2) return 12;
+        const known: ?error{Z}!u32 = 41;
+        const wide: ?E!u32 = comptime known;
+        const bad: ?error{Z}!u32 = error.Z;
+        const wide_bad: ?E!u32 = comptime bad;
+        if (wide_bad.?) |_| return 13 else |e| if (e != error.Z) return 14;
+        return (widen(41).? catch return 15) + (wide.? catch return 16) - 41 + s[1];
+    }
+}.start, 42 };
+
+pub const case_5700 = .{ struct {
+    fn many(p: ??[*]u8) ??[*]const u8 {
+        return p;
+    }
+    fn slice(p: ??[]u8) ??[]const u8 {
+        return p;
+    }
+    fn array(p: [2]?[*]u8) [2]?[*]const u8 {
+        return p;
+    }
+    fn vector(p: @Vector(2, *u8)) @Vector(2, *const u8) {
+        return p;
+    }
+    fn tuple(p: struct { *u8, ?[*:0]u8 }) struct { *const u8, ?[*:0]const u8 } {
+        return p;
+    }
+    fn state(p: ??[*]const u8) u8 {
+        if (p == null) return 1;
+        if (p.? == null) return 2;
+        return p.?.?[1];
+    }
+    pub fn start() u8 {
+        var a = [_:0]u8{ 17, 42 };
+        if (state(many(null)) != 1) return 1;
+        if (state(many(@as(?[*]u8, null))) != 2) return 2;
+        if (state(many(&a)) != 42) return 3;
+        if (slice(null) != null or slice(@as(?[]u8, null)).? != null or slice(&a).?.?[1] != 42) return 4;
+        const arr = array(.{ null, &a });
+        if (arr[0] != null or arr[1].?[0] != 17) return 5;
+        const v = vector(.{ &a[1], &a[0] });
+        if (v[0].* != 42 or v[1].* != 17) return 6;
+        const t = tuple(.{ &a[0], &a });
+        if (t[0].* != 17 or t[1].?[2] != 0) return 7;
+        const inner: ?[*]const u8 = null;
+        const known: ??[*]const volatile u8 = comptime @as(??[*]const u8, inner);
+        if (known == null or known.? != null) return 8;
+        return state(many(&a));
+    }
+}.start, 42 };
+
+pub const case_5701 = .{ struct {
+    fn one(p: *u16) *[1]u16 {
+        return p;
+    }
+    fn nested(p: *[2]u16) *[1][2]u16 {
+        return p;
+    }
+    fn c(p: *u16) *[1]c_ushort {
+        return p;
+    }
+    pub fn start() u16 {
+        var data = [_]u16{ 11, 0 };
+        const s = @as(*[1:0]u16, &data[0]);
+        s[0] += 1;
+        if (s[1] != 0) return 1;
+        one(&data[0])[0] += 10;
+        nested(&data)[0][0] += 10;
+        c(&data[0])[0] += 10;
+        const x: u16 = 5;
+        const k: *const [1]u16 = comptime &x;
+        if (k[0] != 5) return 2;
+        return data[0];
+    }
+}.start, 42 };
+
+pub const case_5702 = .{
+    struct {
+        fn zero(p: *u32) *allowzero u32 {
+            return p;
+        }
+        fn opt(p: ?*u32) ?*allowzero u32 {
+            return p;
+        }
+        fn asZero(p: ?*u32) *allowzero u32 {
+            return p;
+        }
+        fn asOpt(p: *allowzero u32) ?*u32 {
+            return p;
+        }
+        fn fromC(p: [*c]u32) ?*u32 {
+            return p;
+        }
+        fn toC(p: ?[*]u32) [*c]const u32 {
+            return p;
+        }
+        fn any(p: *allowzero const u32) *const anyopaque {
+            return p;
+        }
+        pub fn start() u32 {
+            var x: u32 = 40;
+            zero(&x).* += 1;
+            // Address zero, wrapped: not null.
+            if (opt(null) == null or @intFromPtr(opt(null).?) != 0) return 1;
+            opt(&x).?.* += 1;
+            if (@intFromPtr(asZero(null)) != 0 or asZero(&x).* != 42) return 2;
+            if (asOpt(@ptrFromInt(0)) != null or asOpt(&x).?.* != 42) return 3;
+            if (fromC(null) != null or fromC(&x).?.* != 42) return 4;
+            if (toC(null) != null or toC(@ptrCast(&x))[0] != 42) return 5;
+            if (any(&x) != @as(*const anyopaque, &x)) return 6;
+            const known: ?*u32 = null;
+            if (@intFromPtr(comptime @as(*allowzero u32, known)) != 0) return 7;
+            return x;
+        }
+    }.start,
+    42,
+};
+
+pub const case_5703 = .{ struct {
+    const E = error{ A, Z };
+    fn read(p: *const ?error{Z}!u8) *const ?E!u8 {
+        return p;
+    }
+    fn slice(p: []const ?*u8) []const ?*const u8 {
+        return p;
+    }
+    fn copy(out: []?E!u8, in: []const ?error{Z}!u8) void {
+        @memcpy(out, in);
+    }
+    pub fn start() u8 {
+        var x: ?error{Z}!u8 = error.Z;
+        const p = read(&x);
+        if (p.*.?) |_| return 1 else |e| if (e != error.Z) return 2;
+        x = 40;
+        var n: u8 = 1;
+        const s = slice(&.{ null, &n });
+        if (s[0] != null) return 3;
+        n = 2;
+        var out: [2]?E!u8 = undefined;
+        copy(&out, &.{ x, null });
+        if (out[1] != null) return 4;
+        if ((out[0].? catch 0) != 40) return 5;
+        const known: [2]?error{Z}!u8 = .{ null, 7 };
+        const seen: []const ?E!u8 = comptime &known;
+        if (comptime (seen[0] != null or (seen[1].? catch 0) != 7)) return 6;
+        return (p.*.? catch return 7) + s[1].?.*;
+    }
+}.start, 42 };
+
+pub const case_5704 = .{ struct {
+    fn pick(c: bool, a: ??[*]u8, b: ??[*]const u8) u8 {
+        const p = if (c) a else b;
+        if (@TypeOf(p) != ??[*]const u8) return 0;
+        return p.?.?[0];
+    }
+    fn pair(c: bool, a: [2]error{A}!*u8, b: [2]error{ A, B }!*const u8) u8 {
+        const p = if (c) a else b;
+        if (@TypeOf(p) != [2]error{ A, B }!*const u8) return 0;
+        return (p[1] catch return 0).*;
+    }
+    pub fn start() u8 {
+        var a = [_]u8{ 20, 1 };
+        const b = [_]u8{ 1, 2 };
+        return pick(true, &a, &b) + pick(false, &a, &b) + pair(true, .{ error.A, &a[0] }, .{ error.B, &b[0] }) + pair(false, .{ error.A, &a[0] }, .{ error.B, &b[0] });
+    }
+}.start, 42 };
+
+pub const case_5705 = .{ struct {
+    fn first(a: ??[*]const u8, b: *const volatile u8) ?error{Z}!u8 {
+        return if (a) |p| (if (p) |q| q[0] + b.* else error.Z) else null;
+    }
+    const F = fn (??[*]u8, *u8) ?anyerror!u8;
+    fn run(f: *const F, x: *u8) u8 {
+        if (f(null, x) != null) return 1;
+        if (f(@as(?[*]u8, null), x).?) |_| return 2 else |e| if (e != error.Z) return 3;
+        return f(@as([*]u8, @ptrCast(x)), x).? catch 4;
+    }
+    pub fn start() u8 {
+        var x: u8 = 21;
+        const direct: F = first;
+        const loaded = @as(*const *const F, @ptrCast(&@as(*const F, &first))).*;
+        if (run(direct, &x) != 42 or run(loaded, &x) != 42) return 5;
+        return run(&first, &x);
+    }
+}.start, 42 };

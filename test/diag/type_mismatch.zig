@@ -40,6 +40,23 @@ comptime {
     _ = &missing;
 }
 
+fn many(items: []const u8) [*]const u8 {
+    return items;
+}
+
+fn payload(p: ?[*c]u8) ?*u8 {
+    return p;
+}
+
+fn narrow() error{A}!u8 {
+    const e: error{ A, B } = comptime error.A;
+    return e;
+}
+
+comptime {
+    _ = .{ &many, &payload, &narrow };
+}
+
 // error
 // type_mismatch.zig:2:12: error[type-mismatch]: expected type 'u32', found 'usize'
 //   | return n;
@@ -59,4 +76,18 @@ comptime {
 //   | var t: struct { u8, comptime u8 = 3, u8, u16 } = .{n};
 //   note type_mismatch.zig:34:55: missing tuple field with index 3
 //   ref: comptime type_mismatch.zig:40:10
-// 4 errors
+// type_mismatch.zig:44:12: error[type-mismatch]: expected type '[*]const u8', found '[]const u8'
+//   | return items;
+//   note type_mismatch.zig:43:28: function return type declared here: fn many(items: []const u8) [*]const u8 {
+//   ref: comptime type_mismatch.zig:57:13
+// type_mismatch.zig:48:12: error[type-mismatch]: expected type '?*u8', found '?[*c]u8'
+//   | return p;
+//   note type_mismatch.zig:48:12: optional type child '[*c]u8' cannot cast into optional type child '*u8'
+//   note type_mismatch.zig:48:12: '[*c]u8' could have null values which are illegal in type '*u8'
+//   note type_mismatch.zig:47:24: function return type declared here: fn payload(p: ?[*c]u8) ?*u8 {
+//   ref: comptime type_mismatch.zig:57:20
+// type_mismatch.zig:53:12: error[type-mismatch]: expected type 'error{A}!u8', found 'error{A,B}'
+//   | return e;
+//   note type_mismatch.zig:51:21: function return type declared here: fn narrow() error{A}!u8 {
+//   ref: comptime type_mismatch.zig:57:30
+// 7 errors

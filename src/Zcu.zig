@@ -1719,7 +1719,7 @@ pub fn isStaleFunc(zcu: *Zcu, func: InternPool.Index) bool {
 /// coercion of a function to a generic function type makes a function of
 /// that type with the declaration's ZIR (`const f: fn (anytype, anytype)
 /// void = foo`), and its calls make instances of it. This checks what
-/// `Sema.fnTypeCoercible` asks of every such coercion that the two types
+/// `Sema.fnCoercibleInMemory` asks of every such coercion that the two types
 /// alone tell, and that holds through a chain of them (the parameter
 /// types need not: `anytype` between two types that do not coerce). The
 /// old function of a declaration that is not generic, or that changed its

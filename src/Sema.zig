@@ -7675,7 +7675,7 @@ fn zirErrorCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
         return sema.fail(block, src, "payload types of error unions must match", .{});
     const dest_set = if (dest_class == .error_union) ip.keyPayload(.error_union_type, dest_ty).error_set_type else dest_ty;
     const operand_set = if (operand_class == .error_union) ip.keyPayload(.error_union_type, operand_ty).error_set_type else operand_ty;
-    const superset = try sema.errorSetCoercible(block, src, operand_set, dest_set, .none);
+    const superset = try sema.errorSetCoercible(block, src, operand_set, dest_set);
     const dest_names = try sema.errorSetNames(block, src, dest_set);
 
     if (sema.resolveValue(operand)) |v| if (!sema.isUndef(v)) {
@@ -9019,10 +9019,7 @@ noinline fn failCoerce(sema: *Sema, block: *Block, src: Src, dest_ty: Index, ins
     if (Type.class(ip, dest_ty) == .pointer and Type.class(ip, actual) == .pointer) {
         const d = Type.ptrInfo(ip, dest_ty);
         const s = Type.ptrInfo(ip, actual);
-        if (s.flags.size == .slice and d.flags.size == .one and ip.keyTag(d.child) == .array_type and
-            !(s.flags.is_const and !d.flags.is_const) and !(s.flags.is_volatile and !d.flags.is_volatile) and
-            s.flags.address_space == d.flags.address_space and sema.ptrAlignOk(s, d))
-        {
+        if (s.flags.size == .slice and d.flags.size == .one and ip.keyTag(d.child) == .array_type and try sema.ptrAttributesCoerce(block, src, d, s)) {
             const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
             const v = sema.resolveValue(inst) orelse {
                 const err = sema.fail(block, src, "coercion from slice to array pointer type '{f}' requires length to be known at compile-time", .{sema.fmtType(dest_ty)});
@@ -9098,7 +9095,7 @@ noinline fn failTypeMismatch(sema: *Sema, block: *Block, src: Src, wanted: Index
         try sema.zcu.addNote(sema.file, span, "cannot convert optional to payload type", .{});
         try sema.zcu.addNote(sema.file, span, "consider using '.?', 'orelse', or 'if'", .{});
     }
-    try sema.noteTypeDifference(span, wanted, actual);
+    try sema.noteTypeDifference(block, src, wanted, actual);
     switch (ctx) {
         .none => {},
         .ret => |func| if (func != .none and !sema.isTestFunc(func)) if (try sema.fnTypeExprSrc(func, null)) |loc| {
@@ -9151,7 +9148,8 @@ noinline fn failTypeMismatch(sema: *Sema, block: *Block, src: Src, wanted: Index
 /// `InMemoryCoercionResult.report`. Where the types are unrelated (of
 /// different kinds, or different containers), notes where each is
 /// declared, as upstream's `no_match`.
-fn noteTypeDifference(sema: *Sema, span: Ast.Span, wanted_ty: Index, actual_ty: Index) CompileError!void {
+fn noteTypeDifference(sema: *Sema, block: *Block, src: Src, wanted_ty: Index, actual_ty: Index) CompileError!void {
+    const span = src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file)));
     const ip = sema.ip;
     const zcu = sema.zcu;
     const file = sema.file;
@@ -9227,7 +9225,7 @@ fn noteTypeDifference(sema: *Sema, span: Ast.Span, wanted_ty: Index, actual_ty: 
                 if (Type.optionalReprIsPtr(ip, w_child) and Type.optionalReprIsPtr(ip, a_child)) {
                     // Upstream compares optional pointers as pointers but
                     // reads their qualifiers from the optional types.
-                    return sema.notePtrDifference(span, wanted, actual, Type.ptrInfo(ip, w_child), Type.ptrInfo(ip, a_child), true);
+                    return sema.notePtrDifference(block, src, wanted, actual, Type.ptrInfo(ip, w_child), Type.ptrInfo(ip, a_child), true);
                 }
                 try zcu.addNote(file, span, "optional type child '{f}' cannot cast into optional type child '{f}'", .{ sema.fmtType(a_child), sema.fmtType(w_child) });
                 wanted = w_child;
@@ -9246,7 +9244,7 @@ fn noteTypeDifference(sema: *Sema, span: Ast.Span, wanted_ty: Index, actual_ty: 
                 } else if (a.flags.size == .slice and (w.flags.size == .many or w.flags.size == .c)) {
                     a.flags.size = w.flags.size;
                 }
-                return sema.notePtrDifference(span, wanted, actual, w, a, false);
+                return sema.notePtrDifference(block, src, wanted, actual, w, a, false);
             },
             .@"fn" => {
                 // In the order of upstream's `coerceInMemoryAllowedFns`.
@@ -9260,7 +9258,7 @@ fn noteTypeDifference(sema: *Sema, span: Ast.Span, wanted_ty: Index, actual_ty: 
                 if (w_generic != a_generic)
                     return zcu.addNote(file, span, "{s}generic function cannot cast into a {s}generic function", .{ if (a_generic) "" else "non-", if (w_generic) "" else "non-" });
                 const ret_ok = a.return_type == w.return_type or a.return_type == .noreturn_type or a.return_type == .generic_poison_type or
-                    sema.childCoercibleInMemory(a.return_type, w.return_type) or
+                    try sema.coercibleInMemory(block, src, w.return_type, a.return_type, false) or
                     (ip.keyTag(a.return_type) == .error_union_type and ip.keyTag(w.return_type) == .error_union_type and
                         ip.keyPayload(.error_union_type, a.return_type).payload_type == ip.keyPayload(.error_union_type, w.return_type).payload_type);
                 if (!ret_ok) {
@@ -9279,8 +9277,8 @@ fn noteTypeDifference(sema: *Sema, span: Ast.Span, wanted_ty: Index, actual_ty: 
                         if (a_ct != w_ct and !(a_ct and wp != .generic_poison_type and Type.isComptimeOnly(ip, wp)))
                             return zcu.addNote(file, span, "{s}comptime parameter {d} cannot cast into a {s}comptime parameter", .{ if (a_ct) "" else "non-", i, if (w_ct) "" else "non-" });
                     }
-                    if (ap == wp or ap == .generic_poison_type or wp == .generic_poison_type or sema.paramPtrCoercible(wp, ap) or
-                        sema.cPtrOptCoercibleInMemory(wp, ap) or sema.cPtrOptCoercibleInMemory(ap, wp)) continue;
+                    if (ap == wp or ap == .generic_poison_type or wp == .generic_poison_type or
+                        try sema.coercibleInMemory(block, src, ap, wp, false)) continue;
                     try zcu.addNote(file, span, "parameter {d} '{f}' cannot cast into '{f}'", .{ i, sema.fmtType(ap), sema.fmtType(wp) });
                     // The parameter casts the other way.
                     wanted = ap;
@@ -9303,7 +9301,8 @@ fn noteDeclaredPair(sema: *Sema, wanted: Index, actual: Index) CompileError!void
 /// The pointer part of `noteTypeDifference`, in the order of upstream's
 /// `coerceInMemoryAllowedPtrs`. `wanted` and `actual` are the types named
 /// in notes; `is_opt` when they are optional pointers.
-fn notePtrDifference(sema: *Sema, span: Ast.Span, wanted: Index, actual: Index, w: InternPool.PtrType, a: InternPool.PtrType, is_opt: bool) CompileError!void {
+fn notePtrDifference(sema: *Sema, block: *Block, src: Src, wanted: Index, actual: Index, w: InternPool.PtrType, a: InternPool.PtrType, is_opt: bool) CompileError!void {
+    const span = src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file)));
     const zcu = sema.zcu;
     const file = sema.file;
     const sizeName = struct {
@@ -9340,7 +9339,7 @@ fn notePtrDifference(sema: *Sema, span: Ast.Span, wanted: Index, actual: Index, 
         const arr = sema.ip.keyPayload(.array_type, w.child);
         if (a.child != arr.child) {
             try zcu.addNote(file, span, "pointer type child '{f}' cannot cast into pointer type child '{f}'", .{ sema.fmtType(a.child), sema.fmtType(arr.child) });
-            return sema.noteTypeDifference(span, arr.child, a.child);
+            return sema.noteTypeDifference(block, src, arr.child, a.child);
         }
         if (arr.sentinel != .none and arr.sentinel != a.sentinel) {
             if (a.sentinel != .none) return zcu.addNote(file, span, "pointer sentinel '{f}' cannot cast into pointer sentinel '{f}'", .{ sema.fmtValue(a.sentinel), sema.fmtValue(arr.sentinel) });
@@ -9350,7 +9349,7 @@ fn notePtrDifference(sema: *Sema, span: Ast.Span, wanted: Index, actual: Index, 
     }
     if (a.child != w.child) {
         try zcu.addNote(file, span, "pointer type child '{f}' cannot cast into pointer type child '{f}'", .{ sema.fmtType(a.child), sema.fmtType(w.child) });
-        return sema.noteTypeDifference(span, w.child, a.child);
+        return sema.noteTypeDifference(block, src, w.child, a.child);
     }
     if (a.packed_offset.host_size != w.packed_offset.host_size or a.packed_offset.bit_offset != w.packed_offset.bit_offset) {
         if (a.packed_offset.host_size != w.packed_offset.host_size)
@@ -9460,6 +9459,13 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
         }
     }
     switch (dc) {
+        .pointer, .optional, .error_union, .error_set, .@"fn", .array, .vector, .tuple => {
+            const from = try sema.typeNamingIes(inst);
+            if (try sema.coercibleInMemory(block, src, dest_ty, from, false)) return try sema.coerceInMemory(block, src, dest_ty, inst);
+        },
+        else => {},
+    }
+    switch (dc) {
         .int, .comptime_int => if (sc == .int or sc == .comptime_int) {
             if (val) |v| {
                 if (sema.isUndef(v)) return .fromInterned(try sema.undefValue(dest_ty));
@@ -9525,71 +9531,11 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
         .optional => {
             const child = Type.childType(ip, dest_ty);
             if (sc == .null) return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = .none } }));
-            if (sc == .optional) {
-                // `?*T` to `?*const T` and similar. Not `?*[N]T` to
-                // `?[*]T`, as upstream: only a plain `*[N]T` becomes a
-                // many pointer.
-                const s_child = Type.childType(ip, src_ty);
-                if (Type.class(ip, s_child) == .pointer and Type.class(ip, child) == .pointer and sema.ptrCoercibleInPlace(s_child, child) and
-                    !(Type.ptrInfo(ip, s_child).flags.size == .one and Type.ptrInfo(ip, child).flags.size == .many))
-                {
-                    if (val) |v| switch (ip.indexToKey(v)) {
-                        .opt => |o| {
-                            const payload: Index = if (o.val == .none) .none else (try sema.coercePtrTo(block, .fromInterned(o.val), child)).toInterned().?;
-                            return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = payload } }));
-                        },
-                        else => return .fromInterned(try sema.undefValue(dest_ty)),
-                    };
-                    if (Type.optionalReprIsPtr(ip, s_child) == Type.optionalReprIsPtr(ip, child)) return try sema.addTyOp(block, .bitcast, dest_ty, inst);
-                    // `?*T` to `?*allowzero T`: the null flag moves out of
-                    // the pointer.
-                    try sema.resolveLayout(block, src, dest_ty);
-                    const payload = try sema.coercePtrTo(block, try sema.addTyOp(block, .optional_payload, s_child, inst), child);
-                    const some = try sema.addTyOp(block, .wrap_optional, dest_ty, payload);
-                    const none: Ref = .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = .none } }));
-                    return try sema.select(block, dest_ty, try sema.addUnOp(block, .is_non_null, inst), some, none);
-                }
-                // `?u64` to `?usize`: integers of the same representation.
-                if (sema.sameScalarRepr(s_child, child)) {
-                    if (val) |v| switch (ip.indexToKey(v)) {
-                        .opt => |o| {
-                            const payload: Index = if (o.val == .none) .none else (try sema.coerce(block, child, .fromInterned(o.val), src)).toInterned().?;
-                            return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = payload } }));
-                        },
-                        else => return .fromInterned(try sema.undefValue(dest_ty)),
-                    };
-                    return try sema.addTyOp(block, .bitcast, dest_ty, inst);
-                }
-                // `?error{A}` to `?error{A,B}`: the same representation.
-                if (Type.class(ip, s_child) == .error_set and Type.class(ip, child) == .error_set) {
-                    if (val) |v| switch (ip.indexToKey(v)) {
-                        .opt => |o| {
-                            const payload: Index = if (o.val == .none) .none else ((try sema.coerceInner(block, child, .fromInterned(o.val), src)) orelse return null).toInterned().?;
-                            return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = payload } }));
-                        },
-                        else => return .fromInterned(try sema.undefValue(dest_ty)),
-                    };
-                    if (!try sema.errorSetCoercible(block, src, s_child, child, .none)) return null;
-                    return try sema.addTyOp(block, .bitcast, dest_ty, inst);
-                }
-                // `?T` to `??T`: wrapped like any payload.
-                if (Type.class(ip, child) != .optional) return null;
-            }
-            // `[*c]T` to `?*T` at run time: the optional pointer is the C
-            // pointer's representation, so a null C pointer is null, not a
-            // failed cast, as upstream's coerceCompatiblePtrs. (Upstream
-            // makes a comptime-known null one a non-null optional, which
-            // bs refuses: "null pointer casted".)
-            if (sc == .pointer and Type.ptrInfo(ip, src_ty).flags.size == .c and isOptionalNonC(ip, child)) c_opt: {
-                const s = Type.ptrInfo(ip, src_ty);
-                const d = ip.keyPayload(.ptr_type, child);
-                if (s.flags.alignment != d.flags.alignment) {
-                    try sema.resolveLayoutIfIdle(block, src, s.child);
-                    try sema.resolveLayoutIfIdle(block, src, d.child);
-                }
-                if (val != null or !sema.ptrCoercibleInPlace(src_ty, child)) break :c_opt;
-                return try sema.addTyOp(block, .bitcast, dest_ty, inst);
-            }
+            // `?*T` and `[*c]T` to `?*anyopaque`: null stays null.
+            if (AddressType.of(ip, dest_ty)) |d| if (d.ptr.child == .anyopaque_type) if (AddressType.of(ip, src_ty)) |s| {
+                if ((s.ptr.flags.size == .c or sc == .optional) and !sema.isDoublePtr(s.ptr.child) and try sema.ptrAttributesCoerce(block, src, d.ptr, s.ptr))
+                    return try sema.coerceInMemory(block, src, dest_ty, inst);
+            };
             try sema.checkIntPayload(block, src, dest_ty, src_ty, child, val);
             const payload = (try sema.coerceInner(block, child, inst, src)) orelse return null;
             if (sema.resolveValue(payload)) |pv| return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = pv } }));
@@ -9604,76 +9550,16 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
                 try sema.resolveLayout(block, src, dest_ty);
                 return try sema.addTyOp(block, .wrap_errunion_err, dest_ty, err);
             }
-            // Prefer an in-memory coercion. Otherwise try the whole error
-            // union as the payload, e.g. E!T into F!?(E!T).
-            if (sc == .error_union) eu: {
-                const s_eu = ip.keyPayload(.error_union_type, src_ty);
-                if (!sema.payloadCoercibleInMemory(s_eu.payload_type, eu.payload_type)) break :eu;
-                if (!try sema.errorSetCoercible(block, src, s_eu.error_set_type, eu.error_set_type, val orelse .none)) break :eu;
-                if (val) |v| return .fromInterned(switch (ip.indexToKey(v)) {
-                    .error_union => |e| try sema.intern(.{ .error_union = .{ .ty = dest_ty, .val = switch (e.val) {
-                        .err_name => e.val,
-                        .payload => |pv| .{ .payload = (try sema.coerce(block, eu.payload_type, .fromInterned(pv), src)).toInterned().? },
-                    } } }),
-                    else => try sema.undefValue(dest_ty),
-                });
-                return try sema.addTyOp(block, .bitcast, dest_ty, inst);
-            }
+            // An error union that does not coerce in memory may be the
+            // payload, e.g. E!T into F!?(E!T).
             try sema.checkIntPayload(block, src, dest_ty, src_ty, eu.payload_type, val);
             const payload = (try sema.coerceInner(block, eu.payload_type, inst, src)) orelse return null;
             if (sema.resolveValue(payload)) |pv| return .fromInterned(try sema.intern(.{ .error_union = .{ .ty = dest_ty, .val = .{ .payload = pv } } }));
             try sema.resolveLayout(block, src, dest_ty);
             return try sema.addTyOp(block, .wrap_errunion_payload, dest_ty, payload);
         },
-        .error_set => if (sc == .error_set) {
-            if (!try sema.errorSetCoercible(block, src, src_ty, dest_ty, if (val) |v| v else .none)) return null;
-            if (val) |v| return .fromInterned(switch (ip.indexToKey(v)) {
-                .err => |e| try sema.intern(.{ .err = .{ .ty = dest_ty, .name = e.name } }),
-                else => try sema.undefValue(dest_ty),
-            });
-            return try sema.addTyOp(block, .bitcast, dest_ty, inst);
-        },
         .pointer => switch (sc) {
-            .pointer => {
-                // Comparing an explicit alignment with a natural one needs
-                // the children's layouts.
-                const s = Type.ptrInfo(ip, src_ty);
-                const d = Type.ptrInfo(ip, dest_ty);
-                if (s.flags.alignment != d.flags.alignment) {
-                    try sema.resolveLayoutIfIdle(block, src, s.child);
-                    try sema.resolveLayoutIfIdle(block, src, d.child);
-                }
-                const r = (try sema.coercePtr(block, dest_ty, inst)) orelse return null;
-                // A null C pointer, as upstream's coerceCompatiblePtrs.
-                if (s.flags.size == .c and d.flags.size != .c and !d.flags.is_allowzero) if (val) |v| if (ip.keyTag(v) == .ptr) {
-                    const p = ip.keyPayload(.ptr, v);
-                    if (p.base == .int and p.byte_offset == 0) return sema.fail(block, src, "null pointer casted to type '{f}'", .{sema.fmtType(dest_ty)});
-                };
-                return r;
-            },
-            // `?[*:0]const u8` to `[*c]const u8`: an optional pointer is
-            // a C pointer's representation, so its pointer must coerce in
-            // place, without an array pointer's decay, as upstream.
-            .optional => if (Type.ptrInfo(ip, dest_ty).flags.size == .c) {
-                const s_child = Type.childType(ip, src_ty);
-                if (!isOptionalNonC(ip, s_child)) return null;
-                const s = ip.keyPayload(.ptr_type, s_child);
-                const d = Type.ptrInfo(ip, dest_ty);
-                if (s.flags.size == .one and ip.keyTag(s.child) == .array_type and s.child != d.child) return null;
-                if (s.flags.alignment != d.flags.alignment) {
-                    try sema.resolveLayoutIfIdle(block, src, s.child);
-                    try sema.resolveLayoutIfIdle(block, src, d.child);
-                }
-                if (!sema.ptrCoercibleInPlace(s_child, dest_ty)) return null;
-                if (val) |v| return switch (ip.indexToKey(v)) {
-                    .opt => |o| if (o.val == .none)
-                        .fromInterned(try sema.intern(.{ .ptr = .{ .ty = dest_ty, .base = .int, .byte_offset = 0 } }))
-                    else
-                        try sema.coercePtrTo(block, .fromInterned(o.val), dest_ty),
-                    else => .fromInterned(try sema.undefValue(dest_ty)),
-                };
-                return try sema.addTyOp(block, .bitcast, dest_ty, inst);
-            },
+            .pointer => return sema.coercePtr(block, src, dest_ty, inst),
             .null => if (Type.ptrInfo(ip, dest_ty).flags.size == .c)
                 return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = dest_ty, .base = .int, .byte_offset = 0 } })),
             .int, .comptime_int => if (Type.ptrInfo(ip, dest_ty).flags.size == .c) {
@@ -9691,50 +9577,19 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
                 if (signed) addr = try sema.addTyOp(block, .bitcast, .usize_type, addr);
                 return try sema.addTyOp(block, .ptr_from_int, dest_ty, addr);
             },
+            // A function body coerces as the pointer to it does.
             .@"fn" => {
-                // A function body coerces to a pointer to it.
-                // (See also the `.@"fn"` case below.)
-                const d = Type.ptrInfo(ip, dest_ty);
                 const v = val orelse return null;
-                // As upstream, which coerces `&f` on: to `*const anyopaque`
-                // too (Ghostty's `dladdr(main, …)`).
-                const opaque_dest = d.flags.size == .one and d.child == .anyopaque_type and d.flags.is_const;
-                // An extern function's address is the pointer the link
-                // binds, as `&f` gives it: comptime-known, as upstream.
-                if (d.flags.size == .one and (d.child == src_ty or opaque_dest) and ip.keyTag(v) == .extern_func)
-                    return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = dest_ty, .base = .{ .uav = .{ .val = v, .orig_ty = dest_ty } } } }));
-                if (d.flags.size != .one or ip.keyTag(v) != .func) return null;
-                if (d.child != src_ty and !opaque_dest and !try sema.fnTypeCoercible(block, src, v, d.child)) return null;
-                const f = ip.keyPayload(.func, v);
-                if (f.generic_owner != .none) return null;
-                // The function's alignment may only decrease, as for `&f`.
-                const fn_align = ip.getNav(f.owner_nav).alignment;
-                if ((sema.ptrAlignment(d) orelse 1) > @max(fn_align, sema.naturalAlignment(src_ty) orelse 1)) return null;
-                if (sema.fnHasRuntimeBits(src_ty)) try sema.queueFuncRef(src, v);
-                return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = dest_ty, .base = .{ .nav = f.owner_nav } } }));
+                if (ip.keyTag(v) == .extern_func) {
+                    // The pointer the link binds, as `&f` gives it.
+                    const ptr_ty = try sema.ptrType(.{ .child = src_ty, .flags = .{ .is_const = true } });
+                    const ptr = try sema.intern(.{ .ptr = .{ .ty = ptr_ty, .base = .{ .uav = .{ .val = v, .orig_ty = ptr_ty } } } });
+                    return sema.coerceInner(block, dest_ty, .fromInterned(ptr), src);
+                }
+                if (ip.keyTag(v) != .func or ip.keyPayload(.func, v).generic_owner != .none) return null;
+                return sema.coerceInner(block, dest_ty, try sema.navRef(block, src, ip.keyPayload(.func, v).owner_nav), src);
             },
             else => {},
-        },
-        // A function body coerces to a function type it can be called as;
-        // it keeps its own type.
-        .@"fn" => if (sc == .@"fn") {
-            const v = val orelse return null;
-            // An extern function retyped, as upstream's in-memory coercion.
-            if (ip.keyTag(v) == .extern_func) {
-                if (!try sema.fnTypeCoercible(block, src, v, dest_ty)) return null;
-                var f = ip.keyPayload(.extern_func, v);
-                f.ty = dest_ty;
-                return .fromInterned(try sema.intern(.{ .extern_func = f }));
-            }
-            if (ip.keyTag(v) != .func or !try sema.fnTypeCoercible(block, src, v, dest_ty)) return null;
-            // A generic function takes the parameter types of the type it
-            // coerces to, which its calls then coerce arguments to.
-            if (dest_ty != src_ty and Type.fnIsGeneric(ip, ip.keyPayload(.func_type, dest_ty))) {
-                var f = ip.keyPayload(.func, v);
-                f.ty = dest_ty;
-                return .fromInterned(try sema.intern(.{ .func = f }));
-            }
-            return inst;
         },
         .vector, .array => if ((dc == .vector and (sc == .array or sc == .vector)) or (dc == .array and sc == .vector)) {
             // Between arrays and vectors of the same length, element by
@@ -9775,19 +9630,14 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
             for (elems, 0..) |*e, k| e.* = (try sema.coerceInner(block, v.child, try sema.tupleField(block, inst, @intCast(k)), src)) orelse return null;
             return try sema.aggregate(block, src, dest_ty, elems);
         } else if (dc == .array and sc == .array) {
-            // `[N:s]T` to `[N]T`, and between element types with the same
-            // representation (`[N][:0]const u8` to `[N][]const u8`).
+            // `[N:s]T` to `[N]T`, which differ in size.
             const a = ip.keyPayload(.array_type, dest_ty);
             const s = ip.keyPayload(.array_type, src_ty);
-            if (a.len != s.len or a.sentinel != .none) return null;
-            if (a.child != s.child and !sema.childCoercibleInMemory(s.child, a.child)) return null;
+            if (a.len != s.len or a.sentinel != .none or !try sema.coercibleInMemory(block, src, a.child, s.child, false)) return null;
             if (val) |v| {
                 if (sema.isUndef(v)) return .fromInterned(try sema.undefValue(dest_ty));
                 const elems = try sema.arena.alloc(Index, a.len);
-                for (elems, 0..) |*e, i| {
-                    e.* = try sema.elemValue(v, i);
-                    if (a.child != s.child) e.* = (try sema.coerce(block, a.child, .fromInterned(e.*), src)).toInterned().?;
-                }
+                for (elems, 0..) |*e, i| e.* = try sema.retypeInMemory(try sema.elemValue(v, i), a.child);
                 return .fromInterned(try sema.intern(.{ .aggregate = .{ .ty = dest_ty, .storage = .{ .elems = elems } } }));
             }
             const ref = try sema.analyzeRef(block, src, inst);
@@ -10119,27 +9969,16 @@ fn tupleField(sema: *Sema, block: *Block, tuple: Ref, index: u32) CompileError!R
     return sema.addStructField(block, .struct_field_val, t.types[index], tuple, index);
 }
 
-/// Whether error set `src_ty` (or comptime-known error value `val`)
-/// coerces to error set `dest_ty`. Adds errors to the current function's
-/// inferred error set when `dest_ty` is it.
-fn errorSetCoercible(sema: *Sema, block: *Block, src: Src, src_ty: Index, dest_ty: Index, val: Index) CompileError!bool {
-    const ip = sema.ip;
+/// Whether error set `src_ty` coerces to error set `dest_ty`. Adds errors
+/// to the current function's inferred error set when `dest_ty` is it.
+fn errorSetCoercible(sema: *Sema, block: *Block, src: Src, src_ty: Index, dest_ty: Index) CompileError!bool {
     if (dest_ty == .anyerror_type) return true;
-    switch (ip.indexToKey(dest_ty)) {
-        .inferred_error_set_type => |func| {
-            if (func == sema.func) {
-                try sema.addInferredErrors(block, src, src_ty);
-            }
-            return true;
-        },
-        else => {},
+    if (sema.isOwnIes(dest_ty)) {
+        try sema.addInferredErrors(block, src, src_ty);
+        return true;
     }
-    const dest_names = (try sema.errorSetNames(block, src, dest_ty)) orelse return false;
-    if (val != .none and ip.keyTag(val) == .err) {
-        const name = ip.keyPayload(.err, val).name;
-        for (dest_names) |n| if (n == name) return true;
-        return false;
-    }
+    // Another function's inferred set without names is `anyerror`.
+    const dest_names = (try sema.errorSetNames(block, src, dest_ty)) orelse return sema.ip.keyTag(dest_ty) == .inferred_error_set_type;
     const src_names = (try sema.errorSetNames(block, src, src_ty)) orelse return false;
     outer: for (src_names) |s| {
         for (dest_names) |d| if (d == s) continue :outer;
@@ -10169,58 +10008,207 @@ fn ptrAlignment(sema: *Sema, p: InternPool.PtrType) ?u64 {
     return sema.naturalAlignment(p.child);
 }
 
-/// Whether a pointer of type `src_ty` can be used as `dest_ty` without
-/// changing its representation.
-fn ptrCoercibleInPlace(sema: *Sema, src_ty: Index, dest_ty: Index) bool {
+/// A type that is one address at run time: a pointer other than a slice, or
+/// an optional whose null is address zero.
+const AddressType = struct {
+    ptr: InternPool.PtrType,
+    /// Address zero is a value: a C or allowzero pointer, or null.
+    zero: bool,
+
+    fn of(ip: *const InternPool, ty: Index) ?AddressType {
+        switch (ip.keyTag(ty)) {
+            .ptr_type => {
+                const p = ip.keyPayload(.ptr_type, ty);
+                if (p.flags.size == .slice) return null;
+                return .{ .ptr = p, .zero = p.flags.is_allowzero or p.flags.size == .c };
+            },
+            .opt_type => {
+                const child = ip.keyPayload(.opt_type, ty);
+                if (!Type.optionalReprIsPtr(ip, child)) return null;
+                return .{ .ptr = ip.keyPayload(.ptr_type, child), .zero = true };
+            },
+            else => return null,
+        }
+    }
+};
+
+/// Whether memory holding a `src_ty` reads in place as a `dest_ty`, as
+/// upstream's `coerceInMemoryAllowed`: such a type coerces by value, and
+/// inside a pointer, optional, error union, array, vector, tuple or
+/// function type. With `mut`, `dest_ty` is also written through a pointer
+/// whose memory is then read as a `src_ty`, so it must hold both ways.
+/// As upstream, asking may add errors to the current function's inferred
+/// error set, so a coercion that is allowed must be made.
+fn coercibleInMemory(sema: *Sema, block: *Block, src: Src, dest_ty: Index, src_ty: Index, mut: bool) CompileError!bool {
+    if (dest_ty == src_ty) return true;
     const ip = sema.ip;
-    const s = Type.ptrInfo(ip, src_ty);
-    const d = Type.ptrInfo(ip, dest_ty);
-    if (s.flags.is_const and !d.flags.is_const) return false;
-    if (s.flags.is_volatile and !d.flags.is_volatile) return false;
-    if (s.flags.is_allowzero and !d.flags.is_allowzero and d.flags.size != .c) return false;
+    if (AddressType.of(ip, dest_ty)) |d| if (AddressType.of(ip, src_ty)) |s|
+        return sema.ptrCoercibleInMemory(block, src, d, s, mut);
+    const dc = Type.class(ip, dest_ty);
+    if (dc != Type.class(ip, src_ty)) return false;
+    switch (dc) {
+        // `u64` and `usize`, `i32` and `c_int`.
+        .int => return std.meta.eql(Type.intInfo(ip, dest_ty), Type.intInfo(ip, src_ty)),
+        // `f80` and `c_longdouble`.
+        .float => return Type.floatBits(ip, dest_ty) == Type.floatBits(ip, src_ty),
+        .pointer => {
+            const d = Type.ptrInfo(ip, dest_ty);
+            const s = Type.ptrInfo(ip, src_ty);
+            if (d.flags.size != .slice or s.flags.size != .slice) return false;
+            return sema.ptrCoercibleInMemory(block, src, .{ .ptr = d, .zero = d.flags.is_allowzero }, .{ .ptr = s, .zero = s.flags.is_allowzero }, mut);
+        },
+        .@"fn" => return sema.fnCoercibleInMemory(block, src, dest_ty, src_ty, mut),
+        .error_union => {
+            const d = ip.keyPayload(.error_union_type, dest_ty);
+            const s = ip.keyPayload(.error_union_type, src_ty);
+            return try sema.coercibleInMemory(block, src, d.payload_type, s.payload_type, mut) and
+                try sema.coercibleInMemory(block, src, d.error_set_type, s.error_set_type, mut);
+        },
+        .error_set => return try sema.errorSetCoercible(block, src, src_ty, dest_ty) and
+            (!mut or try sema.errorSetCoercible(block, src, dest_ty, src_ty)),
+        .array => {
+            const d = ip.keyPayload(.array_type, dest_ty);
+            const s = ip.keyPayload(.array_type, src_ty);
+            return d.len == s.len and try sema.coercibleInMemory(block, src, d.child, s.child, mut) and
+                try sema.sentinelsMatch(d.child, d.sentinel, s.sentinel);
+        },
+        .vector => {
+            const d = ip.keyPayload(.vector_type, dest_ty);
+            const s = ip.keyPayload(.vector_type, src_ty);
+            return d.len == s.len and try sema.coercibleInMemory(block, src, d.child, s.child, mut);
+        },
+        .optional => {
+            // Only one of them is an address.
+            if (AddressType.of(ip, dest_ty) != null or AddressType.of(ip, src_ty) != null) return false;
+            return sema.coercibleInMemory(block, src, Type.childType(ip, dest_ty), Type.childType(ip, src_ty), mut);
+        },
+        .tuple => {
+            const d = ip.keyPayload(.tuple_type, dest_ty);
+            const s = ip.keyPayload(.tuple_type, src_ty);
+            if (d.types.len != s.types.len or !std.mem.eql(InternPool.String, d.names, s.names)) return false;
+            if (!std.mem.eql(Index, d.values, s.values)) return false;
+            for (d.types, s.types) |dt, st| if (!try sema.coercibleInMemory(block, src, dt, st, mut)) return false;
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// `coercibleInMemory` of two addresses or two slices.
+fn ptrCoercibleInMemory(sema: *Sema, block: *Block, src: Src, dest: AddressType, source: AddressType, mut: bool) CompileError!bool {
+    const ip = sema.ip;
+    const d = dest.ptr;
+    const s = source.ptr;
+    if (s.flags.size != d.flags.size and s.flags.size != .c and d.flags.size != .c) return false;
+    // Read only, a pointer may gain qualifiers.
+    if (s.flags.is_const != d.flags.is_const and (mut or !d.flags.is_const)) return false;
+    if (s.flags.is_volatile != d.flags.is_volatile and (mut or !d.flags.is_volatile)) return false;
+    if (source.zero != dest.zero and (mut or !dest.zero)) return false;
     if (s.flags.address_space != d.flags.address_space) return false;
     if (@as(u32, @bitCast(s.packed_offset)) != @as(u32, @bitCast(d.packed_offset))) return false;
-    if (d.flags.alignment != s.flags.alignment) {
-        // The alignment may only decrease.
-        const sa = sema.ptrAlignment(s) orelse return false;
-        const da = sema.ptrAlignment(d) orelse return false;
-        if (da > sa) return false;
+    if (!try sema.coercibleInMemory(block, src, d.child, s.child, mut or !d.flags.is_const)) {
+        // `*[N:s]T` to `*[N]T`, though the arrays differ in size.
+        if (mut or ip.keyTag(s.child) != .array_type or ip.keyTag(d.child) != .array_type) return false;
+        const sa = ip.keyPayload(.array_type, s.child);
+        const da = ip.keyPayload(.array_type, d.child);
+        if (sa.len != da.len or sa.sentinel == .none or da.sentinel != .none) return false;
+        if (!try sema.coercibleInMemory(block, src, da.child, sa.child, !d.flags.is_const)) return false;
     }
-    const s_array: ?InternPool.ArrayType = if (ip.keyTag(s.child) == .array_type) ip.keyPayload(.array_type, s.child) else null;
-    // C pointers coerce to and from single and many pointers of the same child.
-    // Differently named integers of the same bits are one (`i32` and
-    // `c_int`), as upstream's `coerceInMemoryAllowed`.
-    if (s.flags.size == .c and d.flags.size != .slice) return s.child == d.child or sema.sameScalarRepr(s.child, d.child) or d.child == .anyopaque_type or sema.pointeeCoercible(s.child, d.child, d.flags.is_const);
-    if (d.flags.size == .c and s.flags.size != .slice)
-        return s.child == d.child or sema.sameScalarRepr(s.child, d.child) or d.child == .anyopaque_type or
-            (s.flags.size == .one and s_array != null and (s_array.?.child == d.child or sema.sameScalarRepr(s_array.?.child, d.child))) or
-            sema.pointeeCoercible(s.child, d.child, d.flags.is_const);
-    if (s.flags.size == d.flags.size) {
-        if (d.sentinel != .none and !sema.sentinelsMatch(s.sentinel, d.sentinel)) return false;
-        if (s.child == d.child or sema.sameScalarRepr(s.child, d.child)) return true;
-        // Through a const pointer, a child may gain qualifiers itself
-        // (`[]?[*:0]u8` to `[]const ?[*:0]const u8`).
-        if (sema.pointeeCoercible(s.child, d.child, d.flags.is_const)) return true;
-        if (d.child == .anyopaque_type and s.flags.size != .slice) return !sema.isDoublePtr(s.child);
-        if (Type.class(ip, s.child) == .@"fn" and Type.class(ip, d.child) == .@"fn") return sema.fnTypeCoercibleInMemory(s.child, d.child);
-        if (s.flags.size == .one and ip.keyTag(d.child) == .array_type) {
-            const b = ip.keyPayload(.array_type, d.child);
-            // `*[N:s]T` to `*[N]T`.
-            if (s_array) |a| if (a.len == b.len and b.sentinel == .none and
-                (a.child == b.child or sema.pointeeCoercible(a.child, b.child, d.flags.is_const))) return true;
-            // `*T` to `*[1]T`, arrays included (`*[3]u8` to `*[1][3]u8`).
-            return b.len == 1 and b.child == s.child and b.sentinel == .none;
+    if (!try sema.sentinelsMatch(d.child, d.sentinel, s.sentinel) and s.flags.size != .c and (mut or d.sentinel != .none)) return false;
+    // Children that coerce in memory share a natural alignment.
+    if (s.flags.alignment == d.flags.alignment) return true;
+    const sa = (try sema.pointeeAlignment(block, src, s)) orelse return false;
+    const da = (try sema.pointeeAlignment(block, src, d)) orelse return false;
+    return if (mut) da == sa else da <= sa;
+}
+
+/// `coercibleInMemory` of two function types, as upstream's
+/// `coerceInMemoryAllowedFns`: a function of type `src_ty` can be called as
+/// a `dest_ty`.
+fn fnCoercibleInMemory(sema: *Sema, block: *Block, src: Src, dest_ty: Index, src_ty: Index, mut: bool) CompileError!bool {
+    const ip = sema.ip;
+    const d = ip.keyPayload(.func_type, dest_ty);
+    const s = ip.keyPayload(.func_type, src_ty);
+    if (d.is_var_args != s.is_var_args or d.cc != s.cc) return false;
+    // The callee may assume less of the stack than the caller gives.
+    if (d.stack_align != s.stack_align) {
+        const da = stackAlignment(d);
+        const sa = stackAlignment(s);
+        if (if (mut) da != sa else da < sa) return false;
+    }
+    // Whether either is generic depends on its types' layouts.
+    for ([_]InternPool.FuncType{ s, d }) |f| {
+        for (f.param_types) |t| try sema.resolveLayout(block, src, t);
+        try sema.resolveLayout(block, src, f.return_type);
+    }
+    if (sema.fnHasRuntimeBits(dest_ty) != sema.fnHasRuntimeBits(src_ty)) return false;
+    if (s.return_type != .generic_poison_type and (s.return_type != .noreturn_type or mut) and
+        !try sema.coercibleInMemory(block, src, d.return_type, s.return_type, mut)) return false;
+    if (d.param_types.len != s.param_types.len or d.noalias_bits != s.noalias_bits) return false;
+    for (d.param_types, s.param_types, 0..) |dt, st, i| {
+        // A `comptime` parameter may drop the annotation where its type is
+        // comptime-only: it stays comptime-known either way.
+        if (i < 32) {
+            const bit = @as(u32, 1) << @intCast(i);
+            const is_ct = s.comptime_bits & bit != 0;
+            if (is_ct != (d.comptime_bits & bit != 0) and
+                (mut or !is_ct or dt == .generic_poison_type or !Type.isComptimeOnly(ip, dt))) return false;
         }
-        return false;
+        if (dt == .generic_poison_type or st == .generic_poison_type) continue;
+        // Parameters coerce the other way.
+        if (!try sema.coercibleInMemory(block, src, st, dt, mut)) return false;
     }
-    // `[*]T` to `*anyopaque`.
-    if (s.flags.size == .many and d.flags.size == .one and d.child == .anyopaque_type) return !sema.isDoublePtr(s.child);
-    // `*[N]T` to `[*]T`.
-    if (s.flags.size == .one and d.flags.size == .many) {
-        if (s_array) |a| return (a.child == d.child or sema.sameScalarRepr(a.child, d.child) or sema.pointeeCoercible(a.child, d.child, d.flags.is_const)) and
-            (d.sentinel == .none or d.sentinel == a.sentinel);
+    return true;
+}
+
+/// The stack alignment a function of type `f` assumes at its entry, as
+/// `stack_align` encodes an explicit one: 16 bytes on every target.
+fn stackAlignment(f: InternPool.FuncType) u6 {
+    return if (f.stack_align == 0) 5 else @intCast(f.stack_align);
+}
+
+/// Whether sentinel `s` satisfies sentinel `d` of element type `child`,
+/// which `s`'s type coerces to in memory; either may be `.none`.
+fn sentinelsMatch(sema: *Sema, child: Index, d: Index, s: Index) !bool {
+    if (s == d) return true;
+    if (s == .none or d == .none) return false;
+    return try sema.retypeInMemory(s, child) == d;
+}
+
+/// The alignment in bytes of what pointer `p` points to, or null while the
+/// layout it depends on is being resolved.
+fn pointeeAlignment(sema: *Sema, block: *Block, src: Src, p: InternPool.PtrType) CompileError!?u64 {
+    if (p.flags.alignment == 0) try sema.resolveLayoutIfIdle(block, src, p.child);
+    return sema.ptrAlignment(p);
+}
+
+/// Coerces `inst` to `dest_ty`, which `coercibleInMemory` allows.
+fn coerceInMemory(sema: *Sema, block: *Block, src: Src, dest_ty: Index, inst: Ref) CompileError!Ref {
+    const ip = sema.ip;
+    const src_ty = sema.typeOf(inst);
+    const dc = Type.class(ip, dest_ty);
+    const plain_ptr = Type.class(ip, src_ty) == .pointer and !(Type.isSlice(ip, src_ty) or AddressType.of(ip, src_ty).?.zero);
+    if (sema.resolveValue(inst)) |v| {
+        // Upstream makes a null C or allowzero pointer a non-null optional
+        // here, though a null one at run time.
+        if (dc == .optional and ip.keyTag(v) == .ptr and isNullPtr(ip, v))
+            return sema.fail(block, src, "null pointer casted to type '{f}'", .{sema.fmtType(Type.childType(ip, dest_ty))});
+        return .fromInterned(try sema.retypeInMemory(v, dest_ty));
     }
-    return false;
+    if (dc == .pointer) {
+        if (block.is_comptime and !block.discards_runtime) return sema.fail(block, .{ .base = block.src_base, .loc = .{ .node = .zero } }, "unable to evaluate comptime expression", .{});
+        return sema.addTyOp(block, .bitcast, dest_ty, inst);
+    }
+    try sema.resolveLayout(block, src, dest_ty);
+    // `*T` to `?*T` is known not to be null.
+    if (dc == .optional and plain_ptr)
+        return sema.addTyOp(block, .wrap_optional, dest_ty, try sema.coerceInMemory(block, src, Type.childType(ip, dest_ty), inst));
+    return sema.addTyOp(block, .bitcast, dest_ty, inst);
+}
+
+fn isNullPtr(ip: *const InternPool, val: Index) bool {
+    const p = ip.keyPayload(.ptr, val);
+    return p.base == .int and p.byte_offset == 0;
 }
 
 /// Whether a pointer to `child` is a double pointer, which does not coerce
@@ -10234,386 +10222,135 @@ fn isDoublePtr(sema: *Sema, child: Index) bool {
     };
 }
 
-/// Whether an error union payload of type `s` reads in place as a `d`.
-fn payloadCoercibleInMemory(sema: *Sema, s: Index, d: Index) bool {
+/// Whether a pointer's qualifiers, address space and alignment let it
+/// coerce from `s` to `d`, which may only add `const` and `volatile` and
+/// reduce the alignment, as upstream's `checkPtrAttributes`.
+fn ptrAttributesCoerce(sema: *Sema, block: *Block, src: Src, d: InternPool.PtrType, s: InternPool.PtrType) CompileError!bool {
     const ip = sema.ip;
-    if (s == d or sema.sameScalarRepr(s, d)) return true;
-    if (Type.class(ip, s) == .pointer and Type.class(ip, d) == .pointer) return sema.ptrCoercibleInPlace(s, d);
-    if (Type.class(ip, s) == .optional and Type.class(ip, d) == .optional) {
-        const sc = Type.childType(ip, s);
-        const dc = Type.childType(ip, d);
-        if (Type.class(ip, sc) == .pointer and Type.class(ip, dc) == .pointer) return sema.ptrCoercibleInPlace(sc, dc);
-        return sema.sameScalarRepr(sc, dc);
-    }
-    // `*T` as `?*T`: a pointer-like optional is its pointer.
-    if (Type.class(ip, s) == .pointer and Type.class(ip, d) == .optional) {
-        const sp = Type.ptrInfo(ip, s);
-        const dc = Type.childType(ip, d);
-        return sp.flags.size != .slice and sp.flags.size != .c and !sp.flags.is_allowzero and
-            Type.class(ip, dc) == .pointer and Type.optionalReprIsPtr(ip, dc) and sema.ptrCoercibleInPlace(s, dc);
-    }
-    return false;
-}
-
-/// Whether `a` and `b` are integer types of the same signedness and bits
-/// (`u64` and `usize`) or float types of the same bits (`f80` and
-/// `c_longdouble`), which coerce in memory, as upstream.
-fn sameScalarRepr(sema: *Sema, a: Index, b: Index) bool {
-    const ip = sema.ip;
-    const ac = Type.class(ip, a);
-    if (ac != Type.class(ip, b)) return false;
-    return switch (ac) {
-        .int => std.meta.eql(Type.intInfo(ip, a), Type.intInfo(ip, b)),
-        .float => Type.floatBits(ip, a) == Type.floatBits(ip, b),
+    // A pointer to nothing (`&.{}`) has no memory to write or misalign.
+    const empty = switch (ip.indexToKey(s.child)) {
+        .array_type => |a| a.lenIncludingSentinel() == 0 or
+            (a.len == 0 and d.sentinel == .none and d.flags.size != .c and d.flags.size != .many),
+        .tuple_type => |t| t.types.len == 0,
         else => false,
     };
-}
-
-/// Whether a value of type `src` can be read as a `dst` in place, where
-/// `dst` differs only by adding const or volatile to pointers inside it.
-fn childCoercibleInMemory(sema: *Sema, src: Index, dst: Index) bool {
-    if (src == dst or sema.sameScalarRepr(src, dst)) return true;
-    const ip = sema.ip;
-    // Error sets are error codes: a set reads as a superset of it, and an
-    // error union as one with a superset and a coercible payload, as
-    // upstream (`*const anyerror` from `*error{Foo}`).
-    if (Type.class(ip, src) == .error_set and Type.class(ip, dst) == .error_set) {
-        if (dst == .anyerror_type) return true;
-        const sn = ip.keyAs(.error_set_type, src) orelse return false;
-        const dn = ip.keyAs(.error_set_type, dst) orelse return false;
-        for (sn) |n| if (std.mem.findScalar(InternPool.String, dn, n) == null) return false;
-        return true;
-    }
-    const sk = ip.indexToKey(src);
-    const dk = ip.indexToKey(dst);
-    if (sk == .error_union_type and dk == .error_union_type)
-        return sema.childCoercibleInMemory(sk.error_union_type.error_set_type, dk.error_union_type.error_set_type) and
-            sema.childCoercibleInMemory(sk.error_union_type.payload_type, dk.error_union_type.payload_type);
-    // Arrays of the same length whose elements coerce, as upstream.
-    if (sk == .array_type and dk == .array_type) {
-        const sa = sk.array_type;
-        const da = dk.array_type;
-        if (sa.len != da.len) return false;
-        if (da.sentinel != .none and !sema.sentinelsMatch(sa.sentinel, da.sentinel)) return false;
-        return sema.childCoercibleInMemory(sa.child, da.child);
-    }
-    if (sk == .opt_type and dk == .opt_type) {
-        const sc = sk.opt_type;
-        const dc = dk.opt_type;
-        if (Type.class(ip, sc) != .pointer or Type.class(ip, dc) != .pointer) return false;
-        return sema.childCoercibleInMemory(sc, dc);
-    }
-    // A C pointer and an optional single or many pointer share a
-    // representation (`?[*]const u8` and `[*c]const u8`), as upstream.
-    if (sk == .ptr_type and sk.ptr_type.flags.size == .c and dk == .opt_type and isOptionalNonC(ip, dk.opt_type))
-        return sema.cPtrMatches(sk.ptr_type, ip.keyPayload(.ptr_type, dk.opt_type));
-    if (dk == .ptr_type and dk.ptr_type.flags.size == .c and sk == .opt_type and isOptionalNonC(ip, sk.opt_type))
-        return sema.cPtrMatches(ip.keyPayload(.ptr_type, sk.opt_type), dk.ptr_type);
-    // `*T` read as `?*T`: a pointer-like optional is its pointer, as
-    // upstream (`*const *anyopaque` to `*const ?*anyopaque`).
-    if (sk == .ptr_type and dk == .opt_type and sk.ptr_type.flags.size != .slice and !sk.ptr_type.flags.is_allowzero) {
-        const dc = dk.opt_type;
-        if (Type.class(ip, dc) == .pointer and Type.optionalReprIsPtr(ip, dc)) return sema.childCoercibleInMemory(src, dc);
-    }
-    if (sk != .ptr_type or dk != .ptr_type) return false;
-    const s = sk.ptr_type;
-    const d = dk.ptr_type;
-    // Read only, a single or many pointer reads as a C pointer, which
-    // allows zero, as upstream.
-    if (s.flags.size != d.flags.size and !(d.flags.size == .c and (s.flags.size == .one or s.flags.size == .many))) return false;
-    if (s.flags.is_const and !d.flags.is_const) return false;
+    if (s.flags.is_const and !d.flags.is_const and !empty) return false;
     if (s.flags.is_volatile and !d.flags.is_volatile) return false;
-    // Read only, a pointer may also allow zero.
-    if ((s.flags.is_allowzero or s.flags.size == .c) and !(d.flags.is_allowzero or d.flags.size == .c)) return false;
     if (s.flags.address_space != d.flags.address_space) return false;
     if (@as(u32, @bitCast(s.packed_offset)) != @as(u32, @bitCast(d.packed_offset))) return false;
-    if (s.flags.alignment != d.flags.alignment) {
-        // The alignment may only decrease.
-        const sa = sema.ptrAlignment(s) orelse return false;
-        const da = sema.ptrAlignment(d) orelse return false;
-        if (da > sa) return false;
-    }
-    if (d.sentinel != .none and !sema.sentinelsMatch(s.sentinel, d.sentinel)) return false;
-    if (s.child == d.child) return true;
-    return sema.pointeeCoercible(s.child, d.child, d.flags.is_const);
-}
-
-/// Whether a pointer to `s` reads in place as a pointer to `d` (const
-/// when `d_const`). Through a mutable pointer a store goes the other way,
-/// so the coercion must hold both ways, as upstream's `dest_is_mut`
-/// (`*?*S` to `[*c][*c]S`, `*[2]i32` to `*[2]c_int`).
-fn pointeeCoercible(sema: *Sema, s: Index, d: Index, d_const: bool) bool {
-    if (s == d or sema.sameScalarRepr(s, d)) return true;
-    return sema.childCoercibleInMemory(s, d) and (d_const or sema.childCoercibleInMemory(d, s));
-}
-
-fn isOptionalNonC(ip: *const InternPool, child: Index) bool {
-    if (ip.keyTag(child) != .ptr_type) return false;
-    const p = ip.keyPayload(.ptr_type, child);
-    return (p.flags.size == .one or p.flags.size == .many) and !p.flags.is_allowzero;
-}
-
-/// Whether a pointer `s` is aligned enough to be a `d`: the alignment may
-/// only decrease.
-fn ptrAlignOk(sema: *Sema, s: InternPool.PtrType, d: InternPool.PtrType) bool {
-    if (s.flags.alignment == d.flags.alignment and s.child == d.child) return true;
-    const sa = sema.ptrAlignment(s) orelse return false;
-    const da = sema.ptrAlignment(d) orelse return false;
+    if (empty or (s.flags.alignment == 0 and d.flags.alignment == 0)) return true;
+    const sa = (try sema.pointeeAlignment(block, src, s)) orelse return false;
+    const da = (try sema.pointeeAlignment(block, src, d)) orelse return false;
     return da <= sa;
 }
 
-/// Whether pointers `s` and `d`, one of them a C pointer, read each
-/// other's memory: the same child and alignment, gaining only qualifiers.
-fn cPtrMatches(sema: *Sema, s: InternPool.PtrType, d: InternPool.PtrType) bool {
-    if (s.flags.is_const and !d.flags.is_const) return false;
-    if (s.flags.is_volatile and !d.flags.is_volatile) return false;
-    if (s.flags.alignment != d.flags.alignment) return false;
-    if (@as(u32, @bitCast(s.packed_offset)) != @as(u32, @bitCast(d.packed_offset))) return false;
-    return s.child == d.child or sema.pointeeCoercible(s.child, d.child, d.flags.is_const);
-}
-
-/// Whether sentinel `s` satisfies sentinel `d`, which may be of a
-/// differently qualified type (`null` of `?[*:0]u8` and of
-/// `?[*:0]const u8`).
-fn sentinelsMatch(sema: *Sema, s: Index, d: Index) bool {
-    if (s == d) return true;
-    if (s == .none or d == .none) return false;
+/// Whether pointer type `src_ty` coerces to `dest_ty` by a pointer cast,
+/// though the two do not coerce in memory. Neither is a slice.
+fn ptrCastCoercible(sema: *Sema, block: *Block, src: Src, dest_ty: Index, src_ty: Index) CompileError!bool {
     const ip = sema.ip;
-    const sk = ip.indexToKey(s);
-    const dk = ip.indexToKey(d);
-    // Integers of one value and differently named types (`0` of `i32`
-    // and of `c_int`), which upstream coerces before comparing.
-    if (sk == .int and dk == .int) {
-        var sa: [2]std.math.big.Limb = undefined;
-        var da: [2]std.math.big.Limb = undefined;
-        return ip.intToBig(s, &sa).eql(ip.intToBig(d, &da));
+    const d = Type.ptrInfo(ip, dest_ty);
+    const s = Type.ptrInfo(ip, src_ty);
+    if (d.flags.size == .slice or s.flags.size == .slice) return false;
+    if (!try sema.ptrAttributesCoerce(block, src, d, s)) return false;
+    const mut = !d.flags.is_const;
+    if (s.flags.size == .one and d.flags.size == .one) {
+        // `*T` to `*[1]T`, and as upstream to `*[1:s]T`.
+        if (ip.keyAs(.array_type, d.child)) |a| if (a.len == 1 and try sema.coercibleInMemory(block, src, a.child, s.child, mut)) return true;
+    } else if (s.flags.size == .one) {
+        // `*[N]T` to `[*]T` and `[*c]T`.
+        if (ip.keyAs(.array_type, s.child)) |a| if (try sema.coercibleInMemory(block, src, d.child, a.child, mut) and
+            (d.sentinel == .none or try sema.sentinelsMatch(d.child, d.sentinel, a.sentinel))) return true;
     }
-    return sk == .opt and dk == .opt and sk.opt.val == .none and dk.opt.val == .none;
+    // C pointers to and from the others.
+    if ((s.flags.size == .c or d.flags.size == .c) and try sema.coercibleInMemory(block, src, d.child, s.child, mut)) return true;
+    // `*T` and `[*]T` to `*anyopaque`.
+    return d.child == .anyopaque_type and !sema.isDoublePtr(s.child);
 }
 
-fn coercePtr(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref) CompileError!?Ref {
+/// Coerces pointer `inst` to pointer type `dest_ty`, to which it does not
+/// coerce in memory.
+fn coercePtr(sema: *Sema, block: *Block, src: Src, dest_ty: Index, inst: Ref) CompileError!?Ref {
     const ip = sema.ip;
     const src_ty = sema.typeOf(inst);
-    if (sema.ptrCoercibleInPlace(src_ty, dest_ty)) {
+    const d = Type.ptrInfo(ip, dest_ty);
+    const s = Type.ptrInfo(ip, src_ty);
+    if (try sema.ptrCastCoercible(block, src, dest_ty, src_ty)) {
+        // At run time, `coercePtrTo` checks this.
+        if (!d.flags.is_allowzero and d.flags.size != .c) if (sema.resolveValue(inst)) |v| if (ip.keyTag(v) == .ptr and isNullPtr(ip, v))
+            return sema.fail(block, src, "null pointer casted to type '{f}'", .{sema.fmtType(dest_ty)});
         const result = try sema.coercePtrTo(block, inst, dest_ty);
         return result;
     }
-    const s = Type.ptrInfo(ip, src_ty);
-    const d = Type.ptrInfo(ip, dest_ty);
-    // A pointer to a zero-length array without a sentinel (`&.{}`) to a
-    // `[*]T` or `[*c]T` of any constness and alignment, as upstream's
-    // `checkPtrAttributes`: there is no memory to write or misalign.
-    if (s.flags.size == .one and (d.flags.size == .many or d.flags.size == .c) and ip.keyTag(s.child) == .array_type) {
-        const a = ip.keyPayload(.array_type, s.child);
-        if (a.len == 0 and a.sentinel == .none) {
-            var info = s;
-            info.flags.is_const = d.flags.is_const;
-            info.flags.alignment = d.flags.alignment;
-            if (sema.ptrCoercibleInPlace(try sema.ptrType(info), dest_ty)) {
-                const result = try sema.coercePtrTo(block, inst, dest_ty);
-                return result;
-            }
-        }
-    }
-    // `*[N]T` to `[]T`.
-    if (s.flags.size == .one and d.flags.size == .slice and ip.keyTag(s.child) == .array_type) {
-        const a = ip.keyPayload(.array_type, s.child);
-        if (a.child != d.child and !sema.sameScalarRepr(a.child, d.child) and !sema.pointeeCoercible(a.child, d.child, d.flags.is_const)) return null;
-        // A pointer to a zero-length array coerces to any slice, even a
-        // mutable one, as upstream, unless both have a sentinel (which is
-        // memory).
-        const len0 = a.len == 0 and (a.sentinel == .none or d.sentinel == .none);
-        if (s.flags.is_const and !d.flags.is_const and !len0) return null;
-        if (a.len != 0 and !sema.ptrAlignOk(s, d)) return null;
-        if (d.sentinel != .none and !sema.sentinelsMatch(a.sentinel, d.sentinel)) return null;
-        const many_ty = try sema.ptrType(.{ .child = d.child, .sentinel = d.sentinel, .flags = .{ .size = .many, .is_const = d.flags.is_const, .is_volatile = d.flags.is_volatile, .address_space = d.flags.address_space } });
-        const ptr = try sema.coercePtrTo(block, inst, many_ty);
-        const len: Ref = .fromInterned(try sema.intValue(.usize_type, a.len));
-        const result = try sema.makeSlice(block, dest_ty, ptr, len);
-        return result;
-    }
-    // A pointer to a tuple to a const slice or array pointer: the tuple
-    // coerced to an array, by reference, as upstream. An empty tuple
-    // coerces to any slice.
-    if (s.flags.size == .one and ip.keyTag(s.child) == .tuple_type and ip.keyPayload(.tuple_type, s.child).names.len == 0 and
-        (d.flags.size == .slice or (d.flags.size == .one and ip.keyTag(d.child) == .array_type)))
-    {
-        const n = ip.keyPayload(.tuple_type, s.child).types.len;
-        if (!d.flags.is_const and !(n == 0 and d.flags.size == .slice)) return null;
-        const array_ty = if (d.flags.size == .slice) try sema.intern(.{ .array_type = .{ .len = n, .child = d.child, .sentinel = d.sentinel } }) else d.child;
-        const src = block.nodeSrc(.zero);
-        const array = if (n == 0)
-            try sema.structInitEmpty(block, src, array_ty)
-        else
-            (try sema.coerceInner(block, array_ty, try sema.analyzeLoad(block, src, inst), src)) orelse return null;
-        return sema.coercePtr(block, dest_ty, try sema.analyzeRef(block, src, array));
-    }
+    const mut = !d.flags.is_const;
+    if (d.flags.size == .slice and s.flags.size == .one) switch (ip.indexToKey(s.child)) {
+        // `*[N]T` to `[]T`.
+        .array_type => |a| {
+            if (!try sema.ptrAttributesCoerce(block, src, d, s) or !try sema.coercibleInMemory(block, src, d.child, a.child, mut)) return null;
+            if (d.sentinel != .none and !try sema.sentinelsMatch(d.child, d.sentinel, a.sentinel)) return null;
+            const many_ty = try sema.elemValueType(dest_ty);
+            // Without the check for null that `coercePtrTo` makes of an
+            // allowzero pointer, as upstream.
+            const ptr = if (s.flags.is_allowzero and sema.resolveValue(inst) == null) ptr: {
+                try sema.requireRuntime(block, src);
+                break :ptr try sema.addTyOp(block, .bitcast, many_ty, inst);
+            } else try sema.coercePtrTo(block, inst, many_ty);
+            return try sema.makeSlice(block, dest_ty, ptr, .fromInterned(try sema.intValue(.usize_type, a.len)));
+        },
+        // A pointer to a tuple to a const slice: the tuple coerced to an
+        // array, by reference. An empty tuple coerces to any slice.
+        .tuple_type => |t| {
+            if (t.names.len != 0 or (mut and t.types.len != 0)) return null;
+            const array_ty = try sema.intern(.{ .array_type = .{ .len = t.types.len, .child = d.child, .sentinel = d.sentinel } });
+            const array = if (t.types.len == 0)
+                try sema.structInitEmpty(block, src, array_ty)
+            else
+                (try sema.coerceInner(block, array_ty, try sema.analyzeLoad(block, src, inst), src)) orelse return null;
+            return sema.coerceInner(block, dest_ty, try sema.analyzeRef(block, src, array), src);
+        },
+        else => return null,
+    };
+    if (s.flags.size != .slice) return null;
     // A comptime-known `[]T` to `*[N]T` of its length, as upstream.
-    if (s.flags.size == .slice and d.flags.size == .one and ip.keyTag(d.child) == .array_type) {
+    if (d.flags.size == .one and ip.keyTag(d.child) == .array_type) {
         const v = sema.resolveValue(inst) orelse return null;
         if (sema.isUndef(v) or ip.keyPayload(.slice, v).len == .undef_usize) return null;
         if (ip.intValue(u64, ip.keyPayload(.slice, v).len).? != ip.keyPayload(.array_type, d.child).len) return null;
-        const array_ptr = try sema.sliceToArrayPtr(block, block.nodeSrc(.zero), v);
-        return sema.coercePtr(block, dest_ty, array_ptr);
+        return sema.coerceInner(block, dest_ty, try sema.sliceToArrayPtr(block, src, v), src);
     }
-    // `[]T` to `[*]T`, keeping a sentinel.
-    if (s.flags.size == .slice and d.flags.size == .many) {
-        if (s.child != d.child and !sema.sameScalarRepr(s.child, d.child) and !sema.pointeeCoercible(s.child, d.child, d.flags.is_const)) return null;
-        if (s.flags.is_const and !d.flags.is_const) return null;
-        if (d.sentinel != .none and !sema.sentinelsMatch(s.sentinel, d.sentinel)) return null;
-        if (!sema.ptrAlignOk(s, d)) return null;
-        const raw = try sema.slicePtr(block, inst);
-        const result = try sema.coercePtrTo(block, raw, dest_ty);
-        return result;
-    }
-    // A zero-terminated `[:0]T` to `[*c]T`, as upstream.
-    if (s.flags.size == .slice and d.flags.size == .c) {
-        if (s.child != d.child and !sema.sameScalarRepr(s.child, d.child) and !sema.pointeeCoercible(s.child, d.child, d.flags.is_const)) return null;
-        if (s.flags.is_const and !d.flags.is_const) return null;
-        if (s.sentinel == .none or Type.class(ip, s.child) != .int or s.sentinel != try sema.intValue(s.child, 0)) return null;
-        const raw = try sema.slicePtr(block, inst);
-        const result = try sema.coercePtrTo(block, raw, dest_ty);
-        return result;
-    }
-    // A pointer to a function, to a pointer to a function type it can be
-    // called as (`&f` to `*const @TypeOf(f)` names its inferred error set).
-    if (s.flags.size == .one and d.flags.size == .one and Type.class(ip, s.child) == .@"fn" and Type.class(ip, d.child) == .@"fn") {
-        const v = sema.resolveValue(inst) orelse return null;
-        const k = ip.indexToKey(v);
-        if (k != .ptr or k.ptr.base != .nav or k.ptr.byte_offset != 0) return null;
-        const func = ip.getNav(k.ptr.base.nav).val;
-        if (ip.keyTag(func) != .func or ip.typeOf(func) != s.child) return null;
-        if (!sema.ptrAlignOk(s, d)) return null;
-        if (!try sema.fnTypeCoercible(block, block.nodeSrc(.zero), func, d.child)) return null;
-        return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = dest_ty, .base = k.ptr.base } }));
-    }
-    return null;
-}
-
-/// Whether function `func` can be called as a `dst`: the same type except
-/// that a `noreturn` function may stand for any return type, and a
-/// returned error set may be a subset of `dst`'s (resolving an inferred
-/// error set), as upstream.
-fn fnTypeCoercible(sema: *Sema, block: *Block, src_loc: Src, func: Index, dst: Index) CompileError!bool {
-    const ip = sema.ip;
-    const src = ip.typeOf(func);
-    if (Type.class(ip, dst) != .@"fn") return false;
-    const s = ip.keyPayload(.func_type, src);
-    const d = ip.keyPayload(.func_type, dst);
-    if (s.cc != d.cc or s.stack_align != d.stack_align or s.is_var_args != d.is_var_args or
-        s.param_types.len != d.param_types.len or s.noalias_bits != d.noalias_bits) return false;
-    // Whether either is generic, as upstream: from the parameter and return
-    // types' layouts, which a declaration has resolved already.
-    for (d.param_types) |b| try sema.resolveLayout(block, src_loc, b);
-    try sema.resolveLayout(block, src_loc, d.return_type);
-    if (sema.fnHasRuntimeBits(src) != sema.fnHasRuntimeBits(dst)) return false;
-    // As upstream, a `comptime` parameter may drop the annotation where its
-    // type is comptime-only: it stays comptime-known either way.
-    if (s.comptime_bits != d.comptime_bits) for (d.param_types, 0..) |b, i| {
-        if (i >= 32) break;
-        const bit = @as(u32, 1) << @intCast(i);
-        if (s.comptime_bits & bit == d.comptime_bits & bit) continue;
-        if (s.comptime_bits & bit == 0 or b == .generic_poison_type or !Type.isComptimeOnly(ip, b)) return false;
+    // `[:s]T` to `[*:s]T`, and `[:0]T` to `[*c]T`. As upstream, not `[]T`
+    // to `[*]T`, which takes `.ptr`.
+    const sentinel_ok = switch (d.flags.size) {
+        .many => d.sentinel != .none and try sema.sentinelsMatch(d.child, d.sentinel, s.sentinel),
+        .c => s.sentinel != .none and Type.class(ip, s.child) == .int and s.sentinel == try sema.intValue(s.child, 0),
+        .one, .slice => false,
     };
-    // Parameters coerce the other way, in memory; a generic one matches any.
-    for (s.param_types, d.param_types) |a, b| {
-        if (a == b or a == .generic_poison_type or b == .generic_poison_type) continue;
-        if (sema.paramPtrCoercible(b, a)) continue;
-        if (sema.cPtrOptCoercibleInMemory(b, a) or sema.cPtrOptCoercibleInMemory(a, b)) continue;
-        // A parameter may take more errors than `dst`'s passes, or be an
-        // integer of the same signedness and bits (`i32` for `c_int`).
-        if (sema.errorCoercibleInMemory(b, a) or sema.childCoercibleInMemory(b, a)) continue;
-        return false;
+    if (!sentinel_ok) return null;
+    if (!try sema.ptrAttributesCoerce(block, src, d, s) or !try sema.coercibleInMemory(block, src, d.child, s.child, mut)) return null;
+    const result = try sema.coercePtrTo(block, try sema.slicePtr(block, inst), dest_ty);
+    return result;
+}
+
+/// The type of `inst`, where a function's, or a pointer's to one, names
+/// the function's inferred error set (`typeOfWithIes`), so that the set is
+/// known where the function coerces.
+fn typeNamingIes(sema: *Sema, inst: Ref) CompileError!Index {
+    const ip = sema.ip;
+    const ty = sema.typeOf(inst);
+    switch (ip.keyTag(ty)) {
+        .func_type => return sema.typeOfWithIes(inst),
+        .ptr_type => {
+            var p = ip.keyPayload(.ptr_type, ty);
+            if (ip.keyTag(p.child) != .func_type) return ty;
+            const v = sema.resolveValue(inst) orelse return ty;
+            const k = ip.keyAs(.ptr, v) orelse return ty;
+            if (k.base != .nav or k.byte_offset != 0) return ty;
+            const func = ip.getNav(k.base.nav).val;
+            if (func == .none or ip.keyTag(func) != .func or ip.typeOf(func) != p.child) return ty;
+            p.child = try sema.typeOfWithIes(.fromInterned(func));
+            return sema.ptrType(p);
+        },
+        else => return ty,
     }
-    if (s.return_type == d.return_type or s.return_type == .noreturn_type or s.return_type == .generic_poison_type) return true;
-    if (sema.childCoercibleInMemory(s.return_type, d.return_type)) return true;
-    const sr = ip.indexToKey(s.return_type);
-    const dr = ip.indexToKey(d.return_type);
-    // A returned error set, alone or in an error union with the same
-    // payload, may be a subset of `dst`'s.
-    var set, const dst_set = if (sr == .error_union_type and dr == .error_union_type) sets: {
-        if (sr.error_union_type.payload_type != dr.error_union_type.payload_type) return false;
-        break :sets .{ sr.error_union_type.error_set_type, dr.error_union_type.error_set_type };
-    } else if (Type.class(ip, s.return_type) == .error_set and Type.class(ip, d.return_type) == .error_set)
-        .{ s.return_type, d.return_type }
-    else
-        return false;
-    if (set == .adhoc_inferred_error_set_type) set = try sema.intern(.{ .inferred_error_set_type = func });
-    return sema.errorSetCoercible(block, src_loc, set, dst_set, .none);
-}
-
-/// Whether a function of type `src` can be called as a `dst` (through a
-/// pointer cast `*const fn () error{}!void` to `*const fn () anyerror!void`):
-/// the same parameters, and a return value that coerces in memory. An
-/// inferred error set only matches itself or `anyerror` here.
-fn fnTypeCoercibleInMemory(sema: *Sema, src: Index, dst: Index) bool {
-    const ip = sema.ip;
-    const s = ip.keyPayload(.func_type, src);
-    const d = ip.keyPayload(.func_type, dst);
-    if (s.cc != d.cc or s.stack_align != d.stack_align or s.is_var_args != d.is_var_args or s.comptime_bits != d.comptime_bits or
-        s.param_types.len != d.param_types.len or s.noalias_bits != d.noalias_bits or
-        sema.fnHasRuntimeBits(src) != sema.fnHasRuntimeBits(dst)) return false;
-    // Parameters and the return value are copied, so they coerce as read
-    // only (`[*c]T` passes as `?*T`, `?*align(16) T` returns as `?*T`), as
-    // upstream's `coerceInMemoryAllowedFns` with `dest_is_mut` false.
-    for (s.param_types, d.param_types) |a, b| {
-        if (a == b or sema.paramPtrCoercible(b, a)) continue;
-        if (sema.errorCoercibleInMemory(b, a) or sema.childCoercibleInMemory(b, a)) continue;
-        return false;
-    }
-    if (s.return_type == d.return_type or s.return_type == .noreturn_type) return true;
-    return sema.errorCoercibleInMemory(s.return_type, d.return_type) or sema.childCoercibleInMemory(s.return_type, d.return_type);
-}
-
-/// Whether an error set or error union `s` reads in place as a `d`: its
-/// errors are a subset of `d`'s, and an error union's payload reads in
-/// place as `d`'s. An inferred error set only matches itself or `anyerror`.
-fn errorCoercibleInMemory(sema: *Sema, s: Index, d: Index) bool {
-    const ip = sema.ip;
-    const sk = ip.indexToKey(s);
-    const dk = ip.indexToKey(d);
-    const ss, const ds = if (sk == .error_union_type and dk == .error_union_type) sets: {
-        if (!sema.payloadCoercibleInMemory(sk.error_union_type.payload_type, dk.error_union_type.payload_type)) return false;
-        break :sets .{ sk.error_union_type.error_set_type, dk.error_union_type.error_set_type };
-    } else if (Type.class(ip, s) == .error_set and Type.class(ip, d) == .error_set)
-        .{ s, d }
-    else
-        return false;
-    if (ss == ds or ds == .anyerror_type) return true;
-    const sn = ip.indexToKey(ss);
-    const dn = ip.indexToKey(ds);
-    if (sn != .error_set_type or dn != .error_set_type) return false;
-    outer: for (sn.error_set_type) |n| {
-        for (dn.error_set_type) |m| if (n == m) continue :outer;
-        return false;
-    }
-    return true;
-}
-
-/// Whether a function's parameter of pointer type `to` accepts what a
-/// `from` parameter is passed, in memory: as upstream, a C pointer may be
-/// null, so it does not pass as a pointer that is not allowzero.
-fn paramPtrCoercible(sema: *Sema, from: Index, to: Index) bool {
-    const ip = sema.ip;
-    if (Type.class(ip, from) != .pointer or Type.class(ip, to) != .pointer) return false;
-    const f = Type.ptrInfo(ip, from);
-    const t = Type.ptrInfo(ip, to);
-    if (f.flags.size == .c and t.flags.size != .c and !t.flags.is_allowzero) return false;
-    return sema.ptrCoercibleInPlace(from, to);
-}
-
-/// Whether a C pointer and an optional pointer (`[*c]const u8` and
-/// `?[*:0]const u8`) have the same representation, as upstream's in-memory
-/// coercion allows between `from` and `to`.
-fn cPtrOptCoercibleInMemory(sema: *Sema, from: Index, to: Index) bool {
-    const ip = sema.ip;
-    if (Type.class(ip, from) != .pointer or Type.class(ip, to) != .optional) return false;
-    const c = Type.ptrInfo(ip, from);
-    const child = Type.childType(ip, to);
-    if (c.flags.size != .c or Type.class(ip, child) != .pointer) return false;
-    const o = Type.ptrInfo(ip, child);
-    if (o.flags.size == .slice or o.flags.size == .c or o.child != c.child) return false;
-    return (o.flags.is_const or !c.flags.is_const) and (o.flags.is_volatile or !c.flags.is_volatile);
 }
 
 /// `@TypeOf` a function with an inferred error set names that set, as
@@ -10957,7 +10694,7 @@ fn peerPair(sema: *Sema, block: *Block, src: Src, a: Index, b: Index) CompileErr
         const xa = ip.keyPayload(.array_type, a);
         const xb = ip.keyPayload(.array_type, b);
         if (xa.len == xb.len) {
-            const child = if (sema.childCoercibleInMemory(xa.child, xb.child)) xb.child else if (sema.childCoercibleInMemory(xb.child, xa.child)) xa.child else .none;
+            const child = if (try sema.coercibleInMemory(block, src, xb.child, xa.child, false)) xb.child else if (try sema.coercibleInMemory(block, src, xa.child, xb.child, false)) xa.child else .none;
             if (child != .none) return sema.intern(.{ .array_type = .{ .len = xa.len, .child = child, .sentinel = if (xa.sentinel == xb.sentinel) xa.sentinel else .none } });
         }
     }
@@ -10995,9 +10732,9 @@ fn peerPair(sema: *Sema, block: *Block, src: Src, a: Index, b: Index) CompileErr
         if (try sema.peerCPtr(a, b)) |t| return t;
         // The earlier peer first, when each reads as the other (`*u32`
         // and `*c_uint` give `*u32`), as upstream.
-        if (sema.ptrCoercibleInPlace(b, a)) return sema.withPeerAlignment(a, a, b);
-        if (sema.ptrCoercibleInPlace(a, b)) return sema.withPeerAlignment(b, a, b);
-        if (try sema.peerPtrs(a, b)) |t| return t;
+        if (try sema.peerPtrCoerces(block, src, a, b)) return sema.withPeerAlignment(a, a, b);
+        if (try sema.peerPtrCoerces(block, src, b, a)) return sema.withPeerAlignment(b, a, b);
+        if (try sema.peerPtrs(block, src, a, b)) |t| return t;
         // A pointer to a tuple (`&.{ 'x', 'y' }`) is a pointer to an array
         // of the other peer's elements.
         if (try sema.tuplePtrAsArrayPtr(a, b)) |t| return sema.peerPair(block, src, t, b);
@@ -11006,13 +10743,21 @@ fn peerPair(sema: *Sema, block: *Block, src: Src, a: Index, b: Index) CompileErr
     return sema.fail(block, src, "incompatible types: '{f}' and '{f}'", .{ sema.fmtType(a), sema.fmtType(b) });
 }
 
+/// Whether pointer type `from` coerces to `to` by a pointer cast that
+/// needs no check for null.
+fn peerPtrCoerces(sema: *Sema, block: *Block, src: Src, to: Index, from: Index) CompileError!bool {
+    if (try sema.coercibleInMemory(block, src, to, from, false)) return true;
+    if (Type.ptrInfo(sema.ip, from).flags.is_allowzero and !Type.ptrInfo(sema.ip, to).flags.is_allowzero) return false;
+    return sema.ptrCastCoercible(block, src, to, from);
+}
+
 /// The peer type of pointers to arrays, slices, and many-pointers with the
 /// same element type but different lengths or qualifiers, as upstream's
 /// pointer strategy: a slice (`*const [5:0]u8` and `*const [4:0]u8` give
 /// `[:0]const u8`), or a many-pointer when one peer is one. The sentinel
 /// survives only if both peers have it. Qualifiers (const, volatile,
 /// allowzero) combine, also for single pointers to one type.
-fn peerPtrs(sema: *Sema, a: Index, b: Index) !?Index {
+fn peerPtrs(sema: *Sema, block: *Block, src: Src, a: Index, b: Index) CompileError!?Index {
     const ip = sema.ip;
     const Seq = struct { elem: Index, sentinel: Index, size: InternPool.PtrType.Size, p: InternPool.PtrType, array: bool = false };
     const seq = struct {
@@ -11043,9 +10788,9 @@ fn peerPtrs(sema: *Sema, a: Index, b: Index) !?Index {
     // memory (`[:0]u8` to `[:0]const u8`), as upstream's
     // resolvePairInMemoryCoercible.
     if (sa.elem != sb.elem) {
-        if (sema.childCoercibleInMemory(sb.elem, sa.elem)) {
+        if (try sema.coercibleInMemory(block, src, sa.elem, sb.elem, false)) {
             sb.elem = sa.elem;
-        } else if (sema.childCoercibleInMemory(sa.elem, sb.elem)) {
+        } else if (try sema.coercibleInMemory(block, src, sb.elem, sa.elem, false)) {
             sa.elem = sb.elem;
         } else return null;
     }
@@ -14118,7 +13863,7 @@ fn mutLoadKey(sema: *Sema, key: InternPool.Ptr, load_ty: Index) !?Index {
 /// A store of `val` through `ptr` into a comptime variable, in place in
 /// the variable's tree (made on the first such store); false if `ptr`
 /// takes a step the tree does not model, for the general path to handle.
-fn mutStore(sema: *Sema, ptr: Index, val: Index) !bool {
+fn mutStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) CompileError!bool {
     const ip = sema.ip;
     var buf: [16]MutStep = undefined;
     const path = sema.mutPath(ptr, &buf) orelse return false;
@@ -14140,7 +13885,7 @@ fn mutStore(sema: *Sema, ptr: Index, val: Index) !bool {
             ty = try sema.elemTypeOf(ty, st.index);
         }
         const last = path.steps[path.steps.len - 1];
-        if (try sema.storedValue(val, ty)) |v| {
+        if (try sema.storedValue(block, src, val, ty)) |v| {
             stored = v;
         } else if (!last.is_elem or ip.keyTag(ip.typeOf(val)) != .array_type or ip.keyPayload(.array_type, ip.typeOf(val)).child != ty) {
             // Through a cast pointer, the bytes of that one value.
@@ -14389,11 +14134,13 @@ fn comptimeLoadKey(sema: *Sema, block: *Block, src: Src, key: InternPool.Ptr, lo
     };
     const v_ty = ip.typeOf(v);
     if (v_ty == load_ty or load_ty == .generic_poison_type or load_ty == .anyopaque_type) return v;
-    // A function body keeps its own type where it coerced to another
-    // function type (`coerceInner`), so a field or element of a function
-    // type may hold one.
-    if (Type.class(ip, load_ty) == .@"fn" and Type.class(ip, v_ty) == .@"fn") return v;
-    if (sema.childCoercibleInMemory(v_ty, load_ty)) {
+    // A declared function whose type names its inferred error set.
+    if (Type.class(ip, load_ty) == .@"fn" and Type.class(ip, v_ty) == .@"fn") {
+        if (!try sema.coercibleInMemory(block, src, load_ty, try sema.typeNamingIes(.fromInterned(v)), false)) return v;
+        const result = try sema.retypeInMemory(v, load_ty);
+        return result;
+    }
+    if (try sema.coercibleInMemory(block, src, load_ty, v_ty, false)) {
         const result = try sema.retypeInMemory(v, load_ty);
         return result;
     }
@@ -14427,15 +14174,15 @@ fn comptimeLoadStructural(sema: *Sema, block: *Block, src: Src, key: InternPool.
         .comptime_alloc => |id| blk: {
             const alloc = sema.comptime_allocs.getPtr(id) orelse
                 return sema.fail(block, src, "comptime variable is not accessible here", .{});
-            break :blk .atOffset(try sema.loadAtOffset(try sema.allocValue(alloc), key, load_ty));
+            break :blk .atOffset(try sema.loadAtOffset(block, src, try sema.allocValue(alloc), key, load_ty));
         },
         // An extern symbol's data is only known at run time.
-        .uav => |u| if (ip.keyTag(u.val) == .extern_var) .runtime else .atOffset(try sema.loadAtOffset(u.val, key, load_ty)),
+        .uav => |u| if (ip.keyTag(u.val) == .extern_var) .runtime else .atOffset(try sema.loadAtOffset(block, src, u.val, key, load_ty)),
         .nav => |n| blk: {
             try sema.ensureNavVal(block, src, n);
             const nav = ip.getNav(n);
             if (!nav.is_const) break :blk .runtime;
-            break :blk .atOffset(try sema.loadAtOffset(nav.val, key, load_ty));
+            break :blk .atOffset(try sema.loadAtOffset(block, src, nav.val, key, load_ty));
         },
         .int => .runtime,
         .field => |f| blk: {
@@ -14562,7 +14309,7 @@ fn subArray(sema: *Sema, val: Index, start: u64, load_ty: Index) !Index {
 /// element of array `val` that a pointer with a byte offset (from a
 /// many-pointer or a cast to the element type) addresses. Null if the
 /// pointer reinterprets memory in a way bs does not model.
-fn loadAtOffset(sema: *Sema, val: Index, key: InternPool.Ptr, load_ty: Index) !?Index {
+fn loadAtOffset(sema: *Sema, block: *Block, src: Src, val: Index, key: InternPool.Ptr, load_ty: Index) CompileError!?Index {
     const ip = sema.ip;
     if (val == .none) return val;
     const val_ty = ip.typeOf(val);
@@ -14600,7 +14347,7 @@ fn loadAtOffset(sema: *Sema, val: Index, key: InternPool.Ptr, load_ty: Index) !?
     }
     // Elements may be read through a pointer to an in-memory coercible
     // type (`[:0]const u8` elements as `[]const u8`).
-    const retype = load_ty != a.child and sema.childCoercibleInMemory(a.child, load_ty);
+    const retype = load_ty != a.child and try sema.coercibleInMemory(block, src, load_ty, a.child, false);
     if (load_ty != a.child and !retype) return if (key.byte_offset == 0) val else null;
     const elem = if (size == 0) try sema.elemValue(val, 0) else blk: {
         if (key.byte_offset % size != 0 or key.byte_offset / size > a.len) return null;
@@ -14609,28 +14356,63 @@ fn loadAtOffset(sema: *Sema, val: Index, key: InternPool.Ptr, load_ty: Index) !?
     return if (retype) try sema.retypeInMemory(elem, load_ty) else elem;
 }
 
-/// Value `val` as in-memory coercible type `ty` (see
-/// `childCoercibleInMemory`).
+/// Value `val` as type `ty`, to which its own type coerces in memory
+/// (`coercibleInMemory`), as upstream's `getCoerced`.
 fn retypeInMemory(sema: *Sema, val: Index, ty: Index) Allocator.Error!Index {
     const ip = sema.ip;
-    if (sema.isUndef(val)) return sema.undefValue(ty);
-    if (Type.class(ip, ty) == .int) return sema.bigToValue(ty, (try sema.bigValue(val)).toConst());
     if (ip.typeOf(val) == ty) return val;
-    return switch (ip.indexToKey(val)) {
-        .ptr, .slice, .opt => sema.retypePtrValue(val, ty),
-        .err => |e| sema.intern(.{ .err = .{ .ty = ty, .name = e.name } }),
-        .error_union => |e| sema.intern(.{ .error_union = .{ .ty = ty, .val = switch (e.val) {
+    if (sema.isUndef(val)) return sema.undefValue(ty);
+    switch (ip.indexToKey(val)) {
+        .int => return sema.retypeInt(val, ty),
+        .float => return sema.floatCast(val, ty),
+        .err => |e| return sema.intern(.{ .err = .{ .ty = ty, .name = e.name } }),
+        .error_union => |e| return sema.intern(.{ .error_union = .{ .ty = ty, .val = switch (e.val) {
             .err_name => e.val,
             .payload => |p| .{ .payload = try sema.retypeInMemory(p, ip.keyPayload(.error_union_type, ty).payload_type) },
         } } }),
-        .aggregate => if (ip.keyTag(ty) != .array_type) val else blk: {
-            const a = ip.keyPayload(.array_type, ty);
-            const elems = try sema.arena.alloc(Index, @intCast(a.lenIncludingSentinel()));
-            for (elems, 0..) |*e, i| e.* = if (i == a.len) a.sentinel else try sema.retypeInMemory(try sema.elemValue(val, i), a.child);
-            break :blk sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = elems } } });
+        // A function keeps its own type, except that a generic one takes the
+        // parameter types its calls then coerce arguments to.
+        .func => |k| {
+            if (!Type.fnIsGeneric(ip, ip.keyPayload(.func_type, ty))) return val;
+            var f = k;
+            f.ty = ty;
+            return sema.intern(.{ .func = f });
         },
-        else => val,
-    };
+        .extern_func => |k| {
+            var f = k;
+            f.ty = ty;
+            return sema.intern(.{ .extern_func = f });
+        },
+        .slice => return sema.retypePtrValue(val, ty),
+        // An address: null is zero in a pointer that allows it.
+        .ptr => return if (Type.class(ip, ty) == .optional)
+            sema.intern(.{ .opt = .{ .ty = ty, .val = if (isNullPtr(ip, val)) .none else try sema.retypePtrValue(val, Type.childType(ip, ty)) } })
+        else
+            sema.retypePtrValue(val, ty),
+        .opt => |o| return if (Type.class(ip, ty) == .optional)
+            sema.intern(.{ .opt = .{ .ty = ty, .val = if (o.val == .none) .none else try sema.retypeInMemory(o.val, Type.childType(ip, ty)) } })
+        else if (o.val == .none)
+            sema.intern(.{ .ptr = .{ .ty = ty, .base = .int, .byte_offset = 0 } })
+        else
+            sema.retypeInMemory(o.val, ty),
+        .aggregate => |a| {
+            if (a.storage == .repeated_elem)
+                return sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .repeated_elem = try sema.retypeInMemory(a.storage.repeated_elem, Type.childType(ip, ty)) } } });
+            const n: u64 = switch (ip.indexToKey(ty)) {
+                .array_type => |t| t.lenIncludingSentinel(),
+                .vector_type => |t| t.len,
+                .tuple_type => |t| t.types.len,
+                else => unreachable,
+            };
+            const elems = try sema.arena.alloc(Index, @intCast(n));
+            for (elems, 0..) |*e, i| e.* = try sema.retypeInMemory(try sema.elemValue(val, i), switch (ip.indexToKey(ty)) {
+                .tuple_type => |t| t.types[i],
+                else => Type.childType(ip, ty),
+            });
+            return sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = elems } } });
+        },
+        else => unreachable,
+    }
 }
 
 /// Pointer, slice or optional value `val` as pointer, slice or optional
@@ -14668,13 +14450,13 @@ fn isPtrAtRuntime(sema: *Sema, ty: Index) bool {
 
 /// What storing `val` leaves in memory of type `ty`: `val` as a `ty` if the
 /// types coerce in memory, or null for the store to reinterpret memory.
-fn storedValue(sema: *Sema, val: Index, ty: Index) !?Index {
+fn storedValue(sema: *Sema, block: *Block, src: Src, val: Index, ty: Index) CompileError!?Index {
     const ip = sema.ip;
     const val_ty = ip.typeOf(val);
     if (val_ty == ty) return val;
-    // A function body keeps its own type, as in `comptimeLoadKey`.
-    if (Type.class(ip, ty) == .@"fn" and Type.class(ip, val_ty) == .@"fn") return val;
-    if (!sema.childCoercibleInMemory(val_ty, ty)) return null;
+    // As in `comptimeLoadKey`.
+    const is_fn = Type.class(ip, ty) == .@"fn" and Type.class(ip, val_ty) == .@"fn";
+    if (!try sema.coercibleInMemory(block, src, ty, if (is_fn) try sema.typeNamingIes(.fromInterned(val)) else val_ty, false)) return if (is_fn) val else null;
     const stored = try sema.retypeInMemory(val, ty);
     return stored;
 }
@@ -14689,7 +14471,7 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
         return sema.comptimeStore(block, src, try sema.vectorElemAccessPtrValue(ptr), val);
     const key = sema.ip.keyPayload(.ptr, ptr);
     switch (key.base) {
-        .field, .elem => if (try sema.mutStore(ptr, val)) return,
+        .field, .elem => if (try sema.mutStore(block, src, ptr, val)) return,
         else => {},
     }
     switch (key.base) {
@@ -14700,7 +14482,7 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
             _ = try sema.allocValue(alloc);
             if (key.byte_offset == 0) {
                 // A store through a cast pointer writes the bytes it covers.
-                alloc.val = if (alloc.val == .none) val else (try sema.storedValue(val, sema.ip.typeOf(alloc.val))) orelse
+                alloc.val = if (alloc.val == .none) val else (try sema.storedValue(block, src, val, sema.ip.typeOf(alloc.val))) orelse
                     return sema.reinterpretStore(block, src, ptr, val);
                 alloc.mut = null;
             } else {
@@ -14712,7 +14494,7 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
                 const size = Type.abiSize(ip, a.child);
                 if (size == 0 or key.byte_offset % size != 0) return sema.reinterpretStore(block, src, ptr, val);
                 if (key.byte_offset / size >= a.len) return sema.reinterpretStore(block, src, ptr, val);
-                const elem = (try sema.storedValue(val, a.child)) orelse return sema.reinterpretStore(block, src, ptr, val);
+                const elem = (try sema.storedValue(block, src, val, a.child)) orelse return sema.reinterpretStore(block, src, ptr, val);
                 alloc.val = try sema.withElem(alloc.val, key.byte_offset / size, elem);
                 alloc.mut = null;
             }
@@ -14728,7 +14510,7 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
             if (parent_ty != Type.ptrInfo(sema.ip, sema.ip.typeOf(f.base)).child)
                 return sema.reinterpretStore(block, src, ptr, val);
             try sema.checkHasPayload(block, src, parent, f.index);
-            const elem = (try sema.storedValue(val, try sema.elemTypeOf(parent_ty, f.index))) orelse return sema.reinterpretStore(block, src, ptr, val);
+            const elem = (try sema.storedValue(block, src, val, try sema.elemTypeOf(parent_ty, f.index))) orelse return sema.reinterpretStore(block, src, ptr, val);
             try sema.comptimeStore(block, src, f.base, try sema.withElem(parent, f.index, elem));
         },
         .elem => |e| {
@@ -14751,7 +14533,7 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
             if (sema.ip.keyTag(parent_ty) == .vector_type) {
                 const v = sema.ip.keyPayload(.vector_type, parent_ty);
                 if (e.index >= v.len) return sema.reinterpretStore(block, src, ptr, val);
-                const elem = (try sema.storedValue(val, v.child)) orelse return sema.reinterpretStore(block, src, ptr, val);
+                const elem = (try sema.storedValue(block, src, val, v.child)) orelse return sema.reinterpretStore(block, src, ptr, val);
                 return sema.comptimeStore(block, src, e.base, try sema.withElem(parent, e.index, elem));
             }
             if (sema.ip.keyTag(parent_ty) != .array_type) {
@@ -14771,7 +14553,7 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
                 }
             }
             if (e.index >= a.lenIncludingSentinel()) return sema.reinterpretStore(block, src, ptr, val);
-            const elem = (try sema.storedValue(val, a.child)) orelse return sema.reinterpretStore(block, src, ptr, val);
+            const elem = (try sema.storedValue(block, src, val, a.child)) orelse return sema.reinterpretStore(block, src, ptr, val);
             try sema.comptimeStore(block, src, e.base, try sema.withElem(parent, e.index, elem));
         },
         else => return sema.fail(block, src, "unable to store to this memory at comptime", .{}),
@@ -15027,7 +14809,7 @@ fn readMem(sema: *Sema, block: *Block, src: Src, val: Index, offset: u64, ty: In
     // A zero-bit value needs no bytes, unless reading it reinterprets
     // memory without a defined layout (`[1]A` as `[1]B`), as upstream.
     if (size == 0) if (try sema.onePossibleValue(ty)) |v| {
-        if (sema.childCoercibleInMemory(sema.arrayBase(val_ty).ty, sema.arrayBase(ty).ty) or
+        if (try sema.coercibleInMemory(block, src, sema.arrayBase(ty).ty, sema.arrayBase(val_ty).ty, false) or
             (sema.wellDefinedLayout(ty) and sema.wellDefinedLayout(val_ty))) return v;
     };
     if (offset > Type.abiSize(ip, val_ty) or size > Type.abiSize(ip, val_ty) - offset)
@@ -16308,7 +16090,7 @@ fn zirMemcpy(sema: *Sema, block: *Block, inst: Zir.Inst.Index, tag: Ir.Inst.Tag)
         try sema.zcu.addNote(sema.file, source_src.span(tree), "source type '{f}' provides no length", .{sema.fmtType(sema.typeOf(source))});
         return err;
     }
-    if (d.elem != s.elem and !sema.childCoercibleInMemory(s.elem, d.elem)) return sema.fail(block, src, "pointer element type '{f}' cannot coerce into element type '{f}'", .{ sema.fmtType(s.elem), sema.fmtType(d.elem) });
+    if (!try sema.coercibleInMemory(block, src, d.elem, s.elem, false)) return sema.fail(block, src, "pointer element type '{f}' cannot coerce into element type '{f}'", .{ sema.fmtType(s.elem), sema.fmtType(d.elem) });
     try sema.resolveLayout(block, src, d.elem);
 
     var len = if (d.len != .none) d.len else s.len;
