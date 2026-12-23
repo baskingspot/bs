@@ -24,30 +24,22 @@ Maximize the production behavior we can verify independently, deterministically 
 
 ## First bs2 milestone
 
-Start with Zig 0.17.1 and static x86_64-linux Debug executables. Compile a small in-memory program, edit one declaration, then compare the incremental result with a clean build under different schedules and failures. Verify the executable on Linux. Defer Zig 0.16 in bs2; the product goal remains the latest two releases.
+Start with Zig 0.17.1 and static x86_64-linux Debug executables. Compile a small in-memory program, edit one declaration, then compare the incremental result with a clean build under different schedules and failures. Verify the executable on Linux.
 
 ## Existing compiler and compatibility goals
 
 bs is an independent Zig compiler aimed at Go-class compile speed. It does
-not track upstream: it compiles two pinned Zig releases, the current one
-and the one before it (today 0.17.1 and 0.16.0), each with the std
-library shipped with it. When a new release ships, bs adds it and drops
-the oldest.
+not track upstream: it compiles one pinned Zig release, 0.17.1, with the
+std library shipped with it (owner, 2026-12-23; it compiled 0.16.0 too
+until then).
 
 ### Existing compiler scope
 
-- Language version: each compilation is in exactly one of the supported
-  languages: the newest (0.17) unless the project opts into 0.16 with
-  `.zig_version = "0.16"` in its `.bs.zon`. `bs build` reads the root
-  package's `.bs.zon`, and dependencies use the root's language;
-  `build-exe`, `test` and `run` take `--zig-version`, else the nearest
-  `.bs.zon` (found as for lint), else the newest. `minimum_zig_version`
-  is a lower bound and selects nothing: when a 0.17 build fails, a
-  minimum of 0.16.x notes the `.bs.zon` fix, and one newer than the
-  newest release notes that bs doesn't know that release. Each language
-  is complete: its syntax, ZIR, semantics, std, compile errors and build
-  system, all through bs's own Sema, backends and linkers; C and C++ go
-  through the matching release's `zig cc` (`docs/slop/zig-0.16.md`).
+- Language version: Zig 0.17.1, complete: its syntax, ZIR, semantics, std,
+  compile errors and build system, all through bs's own Sema, backends
+  and linkers; C and C++ go through that release's `zig cc`. A project's
+  `minimum_zig_version` is a lower bound and selects nothing: when a build
+  fails, a minimum of another release is noted on the first error.
 - Targets: `x86_64-linux` (static ELF first), `aarch64-macos` (Mach-O,
   dynamically linked against libSystem, ad-hoc code signed), and
   `aarch64-linux` (static ELF, reusing the aarch64 backend and the ELF
@@ -96,9 +88,9 @@ the oldest.
   generation and the mode's `builtin.mode` and safety: its own build
   runner (ReleaseSafe, compiled in-process), and any compilation when
   `BS_FALLBACK=off` is set, which bs's tests use.
-- C interop is in scope: `-lc`, `@cImport`, and C and C++ source files.
+- C interop is in scope: `-lc`, translate-c, and C and C++ source files.
   translate-c (upstream's Aro-based Zig program in `lib/compiler/translate-c`)
-  is built by bs itself, so `@cImport` needs no LLVM. C and C++ source files
+  is built by bs itself, so it needs no LLVM. C and C++ source files
   are compiled by the user's upstream `zig cc`/`zig c++` (Clang), and C++
   links against libc++ and libc++abi built from the zig lib directory's
   sources as upstream builds them; bs never compiles C or C++ itself.
@@ -132,21 +124,13 @@ the oldest.
   exception, and no flag or environment variable reports a finding
   without failing. ziglint 0.8.1 is the oracle for those rules, as
   upstream zig is for the language. With lint off, everything
-  a supported release accepts must still compile and mean the same in
-  that language, and each release's std and `test/behavior` must
-  compile, since they are the conformance measure.
+  Zig 0.17.1 accepts must still compile and mean the same, and its std
+  and `test/behavior` must compile, since they are the conformance measure.
 
 ### Existing compiler architecture
 
-- Frontend: upstream's tokenizer, Ast, Parse, AstGen and Zir of the
-  newest supported release, vendored under `frontend/` (the `frontend`
-  module, outside `src/` so that ziglint does not hold upstream's code to
-  bs's rules) with upstream's notice, widened into one Ast and one ZIR
-  that hold every supported release. An older release adds its own
-  vendored Parse and builtin table, and AstGen lowers its trees with that
-  release's meaning wherever the two differ, as upstream's AstGen of that
-  release does (see `docs/slop/zig-0.16.md`). Do not reimplement them.
-  Sema branches on the language only where meaning differs.
+- Frontend: std's tokenizer, Ast, Parse, AstGen and Zir (`std.zig`). Do
+  not reimplement or vendor them.
 - Everything after ZIR is bs's own code: semantic analysis and comptime
   (Sema), the typed IR, the backends, and the linkers. A compilation in a
   release mode or with `-fllvm` is not bs's: upstream zig of the same
@@ -170,18 +154,17 @@ the oldest.
 
 ## Upstream reference
 
-- `.agents/setup` installs upstream `zig` 0.17.1 on `PATH` and zig 0.16.0
-  at `~/.cache/bs/zig-<host>-0.16.0` in orbs, and symlinks their source
-  trees at `upstream/` and `upstream-0.16/` (gitignored), which contain
+- `.agents/setup` installs upstream `zig` 0.17.1 on `PATH` in orbs, and
+  symlinks its source tree at `upstream/` (gitignored), which contains
   `src/Sema.zig`, `test/behavior/` and more. On a Mac satellite it leaves
   the owner's `zig` alone; use `~/.cache/bs/zig-aarch64-macos-0.17.1/zig`
   there.
-- Upstream `zig` of the same release is the oracle for each language.
+- Upstream `zig` 0.17.1 is the oracle for the language.
   When semantics are unclear, write a small program and compare bs's
-  behavior and output with that release's. Do not guess from memory.
-- Conformance measure: per language, the share of that release's
+  behavior and output with its. Do not guess from memory.
+- Conformance measure: the share of that release's
   `test/behavior` (and std, compile errors, cases, langref, c-abi) that bs
-  compiles and passes on each target. Keep both languages' numbers
+  compiles and passes on each target. Keep the numbers
   visible. Measure them with `tools/conformance/run.py` (see
   `docs/slop/architecture.md`).
 - Upstream is MIT licensed. Copying upstream code is allowed, but keep the
@@ -190,11 +173,9 @@ the oldest.
 
 ## Development
 
-- bs is written in Zig 0.17.1, independently of the languages it
-  compiles; its own Zig moves to the newest supported release when that
-  release is added. Build with `zig build`; test with `zig build test`.
-- A change to the existing compiler's Sema, frontend or caches runs the check chain in
-  both languages, once 0.16 has numbers, and reports 0.17 compile-time
+- bs is written in Zig 0.17.1. Build with `zig build`; test with `zig build test`.
+- A change to the existing compiler's Sema, frontend or caches runs the check chain and
+  reports compile-time
   numbers.
 - `docs/slop/architecture.md` fixes the existing compiler's boundaries between stages (analysis units,
   InternPool stable hashes, typed IR, Atoms, cache model). Follow it, and

@@ -19,28 +19,14 @@ Atoms ──Linker──▶ ELF / Mach-O, written once
 
 ### Frontend (`src/Frontend.zig`)
 
-- Uses upstream's `Ast.parse` and `AstGen.generate`, vendored under
-  `frontend/` (the `frontend` module, outside `src/` so that ziglint does
-  not check upstream's code) rather than taken from bs's own std, so that
-  bs can compile a second Zig release (docs/slop/zig-0.16.md). They are
-  0.17.1's, widened to hold Zig 0.16 too: `Ast.parse` takes the
-  compilation's language (0.16's own parser is frontend/v0_16/Parse.zig),
-  the tree records it, and AstGen lowers a 0.16 tree into the same ZIR
-  with 0.16's meaning, using extended opcodes for what 0.17 has no
-  instruction for. A 0.17 tree's ZIR is byte-identical to upstream's. Everything that reads syntax trees or ZIR
-  (Frontend, Sema, the caches, diag, the Linter, fmt, ast-check) takes
-  `frontend.Ast` and `frontend.Zir`; `frontend.errors` holds the
-  ErrorBundle helpers that take them. Configuration files bs reads itself
-  (build.zig.zon's language, `.ziglint.zon`) still parse with std's.
+- Uses std's `std.zig.Ast.parse` and `std.zig.AstGen.generate`.
 - Like upstream, lowers every file reachable through `@import` eagerly, so
   syntax errors in unreferenced files are reported the same way upstream
   reports them.
 - Files are discovered and lowered from a work queue: lowering a file
   reveals its imports. File indices are assigned afterwards, breadth-first
   in import order from the root, so they do not depend on thread timing.
-- ZIR is cached on disk per file, in `<cache>/bs/zir/` (0.17's; each
-  other Zig language has its own directory beside it, `cache.zirDir`,
-  `bs/zir-0.16`, with its own blobs, stat index and lint facts). Every file's
+- ZIR is cached on disk per file, in `<cache>/bs/zir/`. Every file's
   ZIR is in the global cache, keyed by content, so that a project's ZIR
   outlives its local cache and its worktrees and copies share it; each
   cache's index holds the stats of its own files: the local cache's the
@@ -50,10 +36,8 @@ Atoms ──Linker──▶ ELF / Mach-O, written once
   else the global cache (always for `run`); `--global-cache-dir`,
   `ZIG_GLOBAL_CACHE_DIR`, or `~/.cache/zig`.
   - `<32 hex digits>` (global cache): one source text's ZIR, named by a
-    128-bit hash of the source salted with a hash of the frontend's
-    sources (tools/frontend_hash.zig, run by build.zig) and the Zig
-    version that built bs, so a bs with another AstGen never reads this
-    one's ZIR. A header and
+    128-bit hash of the source salted with the Zig version that built
+    bs, so a bs with another AstGen never reads this one's ZIR. A header and
     the file's import names and error flag come first, then the ZIR arrays
     at their natural alignment, so the file is mapped and used in place.
     Written to an unnamed temporary file and linked into place; never
@@ -4025,31 +4009,7 @@ Each step keeps conformance at 2170/2170 and `BS_CACHE_CHECK` clean:
   LLVM backend) writes them; ELF units stay DW_LANG_Zig, as upstream's
   Linux default (the self-hosted backend) writes them, and gdb reads.
   std.debug (MachOFile looks for exactly this path and checks the UUID)
-  and lldb read it; neither reads DWARF inside the executable. Zig 0.16's
-  std.debug finds no dSYM: it reads only a debug map of STABS
-  (std/debug/MachOFile.zig), so a 0.16 compilation links with
-  `Options.stabs` (`Emit.machoStabs`, which relinks call too), and the
-  map points at the dSYM instead of object files: N_SO (comp dir), N_SO
-  (output name), an N_OSO with the dSYM's absolute path and mtime 0 (the
-  output stays a function of its inputs), then N_BNSYM, N_FUN, N_FUN
-  (size), N_ENSYM for each function, and a closing N_SO, after the local
-  symbols; the dSYM gets a symbol table (after its __DWARF segment) with
-  each N_FUN's name at the same address. That reader rejects a debug
-  object with two symbols of one name, so only a name's first function
-  gets an N_FUN (a serial pass hashes the __text atoms' names, for 0.16
-  only); an address in a later one resolves through the N_FUN before it,
-  and since every name has the same address in both tables, the address
-  it looks up in the DWARF is the address itself, which finds the right
-  unit and row. lldb (with the dSYM, and without it) accepts the map; it
-  needs the N_SOs before the N_OSO. Verified on a Mac satellite: a reader
-  built with zig 0.16 (MachOFile through the STABS) and the same built
-  with 0.17 (through the dSYM) resolve every function of a bs-built std
-  program (1905 functions, 7 names repeated) to the same name, unit, and
-  file:line:col, after a full link, a cache relink, and a relink with a C
-  object. As upstream 0.16's map names its cache's objects, the absolute
-  path means a 0.16 program whose dSYM is moved or deleted prints names
-  without file:line (a copied executable, such as an installed one, still
-  finds it). 0.17 links are unchanged. The dSYM is a new file each
+  and lldb read it; neither reads DWARF inside the executable. The dSYM is a new file each
   link, written with pwrite from per-thread buffers: a debugger may have
   the old one mapped. Unwinding uses `__TEXT,__unwind_info`, which
   std.debug's Mach-O unwinder requires (it reads __eh_frame only for
@@ -5063,8 +5023,7 @@ differs from the design above:
   merged one, a local's own), as both of upstream's linkers do, so a
   hidden global (libc_nonshared.a's `atexit`, `fstat`) is LOCAL HIDDEN;
   such a symbol never names its atom, whose own symbol has no
-  visibility (upstream 0.16's test/standalone/glibc_compat checks it,
-  2026-11-09). Keyed links only;
+  visibility (2026-11-09). Keyed links only;
   a numbered link rejects them until the cache relinks inputs.
 - .dynsym: an import of a library's function (STT_FUNC or
   STT_GNU_IFUNC there, or not data in glibc's abilists) is STT_FUNC, as
@@ -5660,15 +5619,6 @@ The other direction, bs's own relocatable output, is new:
   (`compiler_rt::memcmp`, as `Zcu.fileKey` names a module root). The
   stack protector's functions are left out: builds with C objects root
   compiler_rt/ssp.zig, so they are the compilation's own exports.
-  There is one table per Zig language (`zig_0_17`, `zig_0_16`), each
-  generated with that release's zig and lib directory; 0.16 keeps
-  compiler_rt in 270 files where 0.17 has 140, so 165 exports live
-  elsewhere. The backends name helpers by 0.17's declaration
-  (`udivmod.zig`'s `__divti3`); `Emit.requestCompilerRt` moves a 0.16
-  compilation's request to the declaration exporting the same symbol
-  (`Zcu.compilerRtDecl`: `comparef.zig`'s `__cmptf2` becomes
-  `cmptf2.zig`'s, `sqrt.zig`'s `sqrtq` stays, as 0.16 exports it under
-  that name).
   Function multiversioning's CPU model (fmv.zig, which
   `__builtin_cpu_init` and `__builtin_cpu_supports` use) is declared in
   a nested struct, which its key names
@@ -5826,7 +5776,6 @@ compilation (see "Integration" below).
 <global cache>/bs/store/lock               flock held by maintenance (merging, trimming)
 <global cache>/bs/store/trim               when packs were last trimmed
 <global cache>/bs/zir/<32 hex>             every file's ZIR, by content (Frontend); trimmed with the packs
-<global cache>/bs/zir-0.16/<32 hex>        the same for Zig 0.16 (`cache.zirDir`); trimmed with the packs too
 <local cache>/bs/c/trim                    when compilation directories were last scanned
 <local cache>/bs/c/<32 hex>/               one compilation, keyed by root, target, options, output
     lock          flock held by the build that owns the directory; its mtime is the last use
@@ -6023,10 +5972,10 @@ it and can flush every CPU's TLB.
 ### Integration (`src/Incremental.zig`; built 2026-11-02)
 
 - **Compilation key**: the bs binary's identity (inode, size, mtime, ctime), the
-  Zig language, the target, the working directory, the zig lib directory,
+  target, the working directory, the zig lib directory,
   and the command line. The store seed, part of every store key, is the
-  binary's identity, the language and the target only, so store entries
-  are shared across projects but not across languages.
+  binary's identity and the target only, so store entries are shared
+  across projects.
 - **No-edit builds** (`relinkIfUnchanged`, before the frontend): lock the
   compilation, map the manifest, stat its inputs (every file the frontend
   loaded, with content hashes and the racy-ctime rule); if none changed,
@@ -8287,46 +8236,10 @@ state. Built for step 1:
   runner configures and compiles again; programs still see upstream's
   version. The no-change cost is a read of the file and a stat per
   manifest (test/build/check.sh, `compiler`).
-- **Zig 0.16 projects** (src/Build16.zig, phase 6 of
-  docs/slop/zig-0.16.md, 2026-11-08). 0.16 keeps in the compiler what
-  0.17 moved into the runner, so `bs build` of a project whose
-  build.zig.zon selects 0.16 ports 0.16's `cmdBuild`: it parses 0.16's
-  `zig build` options (`--zig-lib-dir`, `--build-runner`, `--fork=`,
-  `--system`, `--fetch[=]`, `--seed`, …), fetches the packages with
-  upstream 0.17.1's fetcher (lib/compiler/Maker/Fetch.zig and what it
-  imports, copied from the lib directory by build.zig's `fetchModule` and
-  compiled into bs beside a stand-in Maker.zig, src/build16/Maker.zig:
-  the package format, hashes, `zig-pkg` and the generated
-  `dependencies.zig` did not change), writes `dependencies.zig` to
-  `<local cache>/o/<hash>/`, compiles 0.16's
-  `lib/compiler/build_runner.zig` in 0.16 with `--dep @build --dep
-  @dependencies` and a `-M` module per package build.zig (the root
-  package's is `--build-file`'s) into `<local
-  cache>/bs/build-runner/<hash of the arguments>/build`, one per build
-  file and package set as upstream's `o/<digest>`, since a project may
-  build several build files at once (zls's tests do), in process
-  (`BuildRunner.compileTool`; bs's cache makes an unchanged one a
-  no-change build), with the Progress display the whole command shares,
-  and runs it with
-  0.16's arguments (bs, lib, build root, local and global cache,
-  `--seed`, `-Z<nonce>`, the user's). Exit code 3 means lazy packages are
-  missing, their hashes in `<local cache>/tmp/<nonce>`: bs adds them to
-  the fetch and runs the runner again. `BS_ZIG_VERSION` in the runner's
-  environment puts every compilation it asks for in 0.16. A step that
-  runs `zig build` on a project of its own inherits it: `bs build` of a
-  project whose `.bs.zon` does not choose takes that language, as the
-  outer build's zig would, and one whose `.bs.zon` chooses takes its own
-  (`BuildRunner.run`). `serve` speaks
-  0.16's protocol to it: version "0.16.0", no `config` message, no
-  `build_root` path prefix (0.16 knows four). `--webui`, `--fuzz` and
-  `--time-report` start 0.16's web UI, which bs does not serve, and are
-  refused. The fetcher costs bs's binary its HTTP, TLS,
-  git and archive code.
 - **`bs doc <symbol>`** (`src/Doc.zig`, owner's request 2026-11-24) is
   rockorager's zigdoc in bs: the location, alias chain, category,
   signature, doc comments and members of a public declaration, in
-  zigdoc's format. It reads syntax only, with bs's frontend in the
-  language `--zig-version` or the nearest `.bs.zon` chooses, parsing a
+  zigdoc's format. It reads syntax only, parsing a
   file when a path first reaches it (1.5 ms for `std.ArrayList`, where
   zigdoc parses all of std up front; 33 ms for `vaxis.Window`, mostly
   the runner's check that the configuration is current). Values are classified as
@@ -8341,8 +8254,7 @@ state. Built for step 1:
   `std.Build.Configuration`, taking every compile step's imports by
   import name and its root module by step name. A module whose root the
   build generates (options, translate-c) is named in the error rather
-  than made, and a Zig 0.16 project, whose runner keeps no
-  configuration, has std alone.
+  than made.
 - **The compiler protocol** (`main.serve`, std's `std.zig.Server`): bs
   sends `zig_version` and the step's `config` (static, no libc), then
   answers each `update` with `file_system_inputs` (every file the build
@@ -8461,49 +8373,11 @@ Nothing else in a bs binary depends on where it was built: C and C++
 compiles find upstream zig as above, and the docs viewer and build web
 UI wasm are embedded.
 
-**Per language** (docs/slop/zig-0.16.md, phase 0, 2026-11-08). The lib
-directory and upstream zig are those of the compilation's language
-(`language.Language`, `toolchain.findZigFor`, `toolchain.libDir`'s
-`language`):
-
-- The language comes from `--zig-version`, else `BS_ZIG_VERSION` (which
-  `bs build` sets for every compilation it runs, so that dependencies
-  take the root package's language), else the `zig_version` of the
-  nearest `.bs.zon` (`.zig_version = "0.16"`; found as lint finds its
-  config, from the root source file's directory up to the nearest
-  `build.zig`), else the newest (`language.resolve`;
-  `language.forBuild` for `bs build`, which reads its build root's
-  `.bs.zon`; owner, 2026-11-09). An unsupported `zig_version` or flag is
-  an error at it. A `minimum_zig_version` chooses nothing: it is a lower
-  bound, which upstream zig does not check either. One of 0.16.x or
-  newer than the newest release rides along as `Choice.minimum_zon`
-  (`BS_ZIG_MINIMUM_ZON` from `bs build`): a failed build in the newest
-  notes, at that field, the `.bs.zon` that chooses 0.16, or that bs
-  does not know that release (`main.noteMinimum`; owner, 2026-11-09).
-  A `bs build` whose `.bs.zon` does
-  not choose takes an inherited `BS_ZIG_VERSION`, as a nested
-  `zig build` takes the outer build's zig; no user-facing switch beyond
-  the `.bs.zon` chooses for `bs build`.
-- 0.16's zig is `BS_ZIG_0_16`, else `~/.cache/bs/zig-<host>-0.16.0/zig`
-  (where `.agents/setup` installs it, never on PATH), else `zig` on
-  PATH, which is usually 0.17.1's and then fails the version check with
-  an error that says where to install 0.16.0. Its `zig env` answer is
-  kept as 0.17.1's, with the version in the key. The build tree's lib
-  directory is a fallback for the newest language only.
-- The language reaches `Frontend.language`, `Zcu.language` and
-  `Builtin.Options.language` (`builtin.zig_version`).
-- Every cache is the language's alone (phase 0b): the language is in
-  `Incremental.compilationKey`'s root, so in the store seed and the
-  compilation key and everything keyed from them (store entries, donors,
-  outputs, the build runner, the `bs/compiler` identity, translate-c,
-  the C batch summary); in `runBinPath`; and each language has its own
-  ZIR directory (`cache.zirDir`), because content hashes, AstGen's
-  `src_hash`es and paths do not tell the languages apart. 0.17's keys
-  and directory are named as before, so its caches stay warm. The
-  `--listen=-` version (`serve`, translate-c's) is the language's.
-  `BS_TEST_LANGUAGE_KEYS` compiles a language with the newest one's
-  frontend, Sema and builtin module, so that both languages read the
-  same sources; test/language/keys.sh uses it to check all of this.
+**One release.** bs compiles Zig 0.17.1 only (owner, 2026-12-23; until
+then it also compiled 0.16.0). A project's `minimum_zig_version` is a lower
+bound, which upstream does not check either, so bs builds the project
+anyway; when that build fails and the field names another release, the
+first error gets a note at it (`minimum_zig.note`).
 
 ## Fuzzing (designed and built 2026-11-03; x86_64-linux)
 
@@ -9188,59 +9062,6 @@ libraries as inputs. To be agreed with that thread.
   program): a header edit translates again, a touched header is
   `translate-c cached`.
 
-### Zig 0.16's `@cImport` (2026-11-09)
-
-0.16 still has `@cImport`, and 0.16's AstGen lowers it (`c_import`, with
-`c_include`, `c_define` and `c_undef` inside its body).
-
-- **Sema** (`zirCImport`) evaluates the body at comptime, and the three
-  builtins write upstream's C source into `Block.c_import_buf`:
-  `#include <x>`, `#define n v` (`#define n` for `void`) and `#undef n`.
-  `Zcu.c_importer` then runs `TranslateC.cImport`.
-- **translate-c** gets `bs translate-c`'s arguments for the compilation's
-  target, followed by the compilation's global C flags and the importing
-  module's (`Frontend.Module.cc_argv`, from the `-I`/`-D` flags that the
-  module's `-M` takes, as upstream's `cc_argv`). 0.16's `-mcpu` comes
-  from cpu016's tables. The key covers the source bytes. The source is
-  `cimport.h` next to the output, `<local>/o/<key>/cimport.zig`, so the
-  cache trims the two together.
-- **The result** is the root struct of a module of its own,
-  `=cimport@<key>` (`Frontend.cImportFile`), with the parent's options,
-  family and C flags. Sema adds that module and file while CodeGen
-  threads read `files` and `modules`, and while Sema's ZIR points into
-  `files`, so neither list may move. `Frontend.reserveCImports` leaves
-  room for 64 translations in a 0.16 compilation, at points where
-  nothing points into the lists. Past that, it is a compile error.
-- **Errors:** "C import failed" at the call, with upstream's note when
-  libc is not linked, then translate-c's own errors.
-- **Cache** (2026-11-09; before, a build that imported C was not
-  recorded, and every edit build of it was a full build). The importer
-  depends on the translation (`Dependee.c_import`, an index into
-  `Zcu.c_imports`, which holds each directory once): its node is keyed by
-  the directory's name, its result is the hash of `cimport.zig`, and its
-  source is that file's input, so it is a seed whenever the file's
-  contents changed. The translated file is an ordinary input of a module
-  of its own, and the manifest also gets inputs no node names
-  (`Incremental.translationInputs`): each translation's `cimport.h` as
-  `:cimport:<key>:<importing module>`, and every header it read as
-  `:c:<path>`, so that an edited header makes the next build an edit
-  build. An edit build first translates each `:cimport:` input's source
-  again with its importing module's flags (`Replay.remakeTranslations`;
-  the translation record answers in a few milliseconds when no header
-  changed) and loads its module, before files are matched to inputs:
-  green units' results can name the translation's types, and an edited
-  header rewrites `cimport.zig`, whose changes the seeds then map as any
-  file's. A translation that cannot be made again (its source trimmed,
-  its importing module gone, translate-c failing now) is left out: its
-  file's nodes are outdated, the importer's `c_import` dependency does
-  not decode, and analysis translates and reports as a full build does.
-  A donor's translations are another project's and are not made again.
-  Translations an edit build makes again but no longer uses stay in the
-  manifest until the next full build. On the program in
-  test/run/edit_cimport.sh with `-lc` and stdio.h, string.h and stdlib.h:
-  a Zig edit builds in 40 ms instead of 330, a header edit in 90 instead
-  of 380.
-
 ### Step 3, C sources, as built (2026-11-04)
 
 - **Options** (`main.parseOptions`), as upstream's: `-I`, `-isystem`,
@@ -9596,21 +9417,6 @@ options, as upstream's.
   libunwind.a; a static library or object only takes the flags, as
   upstream links the runtime libraries only into executables and shared
   libraries. Like C sources, `-lc++` roots ubsan_rt and ssp.
-- **Per language** (`CSource.Recipe`, 2026-11-08): a compilation's C
-  goes through its language's upstream zig (`toolchain.findZigFor`,
-  checked for that version) and lib directory, with the recipe of that
-  release. 0.16's differs from 0.17's in: musl's source list (0.16's has
-  33 sources that 0.17 replaced with zigc), `-fomit-frame-pointer` for
-  musl, no unwind tables for musl's and libc_nonshared.a's objects
-  (`build_crt_file`), no CPU features for assembly sources, no
-  `_LIBCPP_ASSERTION_SEMANTIC_DEFAULT`, no `-fno-sanitize=function`
-  with ReleaseSafe's trapping UBSan, and only the LLVM features
-  0.16's std.Target knows, so that Clang 21 does not warn about newer
-  ones. The lists come from the two source trees
-  (tools/upstream_lists.py writes src/upstream_lists.zig and checks that
-  libc++'s, libc++abi's and libunwind's lists are the same in both). Checked against upstream 0.16's `--verbose-cc` on
-  x86_64 and aarch64 Linux, glibc and musl, with libc++: every compile
-  line is the same up to paths and the CPU (bs clamps the native one).
 - **Runtime libraries** (`CSource.runtime_libs`, copied from upstream's
   `src/libs/libcxx.zig` and `libunwind.zig` with their MIT notice): each
   source with upstream's sub-compilation flags (ReleaseFast, PIC, no
@@ -9693,8 +9499,8 @@ to it. `-dynamic` with musl is `[unsupported]`. The glibc paths do not
 change.
 
 - **libc.a and crt1.o** (`src/Musl.zig`, copied from upstream's
-  `src/libs/musl.zig` with its notice): the source list (generated per
-  language into src/upstream_lists.zig; 1053 files on
+  `src/libs/musl.zig` with its notice): the source list (generated
+  into src/upstream_lists.zig; 1053 files on
   x86_64, where an architecture's directory replaces the generic source
   of the same name), compiled by upstream's Clang as runtime libraries
   (`CSource.musl_crt1`, `musl_libc`). They use the flags of upstream's
@@ -9793,7 +9599,7 @@ with a release mode (ReleaseSafe, ReleaseFast or ReleaseSmall) on its
 root module or any other `-M` module (a C-only module's is its C
 sources' `-O`), is compiled by upstream zig of the
 compilation's release
-(`toolchain.findZigFor`, version-checked by `CSource.checkZig`, as for C).
+(`toolchain.findZig`, version-checked by `CSource.checkZig`, as for C).
 `main.handToZig` execs zig with the same arguments minus bs's own
 (`--zig-version`, `--error-format`), so zig serves `--listen=-` itself
 and its cache entries sit beside bs's in the same directories. A
@@ -9817,7 +9623,7 @@ and so on) on stderr. A build step
 cannot print (a compiler's stderr fails the step), so it leaves its name,
 with the flag in the file, in the directory `BS_HANDOFF_DIR` names, which `bs build` makes under
 the global cache for its runner (`BuildRunner.startHandoffs`; the runner
-is now bs's child instead of its replacement, in both languages) and
+is now bs's child instead of its replacement) and
 reads when the runner ends: `note: upstream zig 0.17.1 compiled 3
 steps: a (-fllvm), b (-OReleaseFast), c (-OReleaseSafe)`. upstream's
 `zig build` writes nothing there, so a step that runs a nested build
@@ -9895,9 +9701,7 @@ global cache; "edit" appends a comment to the root file):
   build links against, as upstream's linker reads it: the system SDK's
   for a native build when Xcode or the Command Line Tools are installed,
   else the zig lib directory's (27.0) (`CSource.darwinSdkVersion`);
-  objects record none, as upstream's. A 0.16 compilation reads
-  `MinimalDisplayName`, as 0.16's linker does (its lib directory's file
-  has no `Version`).
+  objects record none, as upstream's.
 - Conformance is measured per test: the number of `upstream/test/behavior`
   tests bs compiles and passes, divided by the number upstream 0.17.1 passes
   on the same target with the same backend.
@@ -9934,8 +9738,7 @@ global cache; "edit" appends a comment to the root file):
   on a 4-CPU orb with four loops spinning, bs's build of std's tests
   hung there in 2 of 10 runs and upstream's in 1 of 9. The other
   measures (`--compile-errors`, `--cases`, `--standalone`, `--langref`,
-  `--incremental`) report and exit 0, and 0.16's measures are not in CI
-  yet. One failure is not explained: `os.linux.test.test.timer` failed
+  `--incremental`) report and exit 0. One failure is not explained: `os.linux.test.test.timer` failed
   once (`TestUnexpectedResult`) on x86_64-linux in CI's eight runs
   before the floor, and in none of 60 runs of bs's build in an orb. It
   fails the job if it recurs.
@@ -10703,8 +10506,7 @@ docs/slop/ziglint-in-bs.md. What is built:
   (every rule but Z033, Z024 at 120 bytes), and `.lint = false` or no
   `lint` section keeps lint off. bs's own repository keeps the same
   config twice, in `.bs.zon` for bs and `.ziglint.zon` for ziglint
-  (`just ziglint`). The `.bs.zon`'s `zig_version` is
-  the language's (`language.resolve`). `paths` are relative to the
+  (`just ziglint`). `paths` are relative to the
   config's directory, `.` when there are none. A file is
   covered as ziglint's walk would take it: a `paths` file, or a `.zig`
   file under a `paths` directory with no component starting with `.` or

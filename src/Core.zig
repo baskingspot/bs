@@ -67,14 +67,14 @@ pub const Cache = struct {
 
     /// The digests that name the compilation's two output directories.
     pub fn digests(c: *const Cache, gpa: Allocator, io: Io, zig_lib_dir: []const u8) ![2][16]u8 {
-        _, const key = try Incremental.compilationKey(gpa, io, c.args, zig_lib_dir, .newest, c.target);
+        _, const key = try Incremental.compilationKey(gpa, io, c.args, zig_lib_dir, c.target);
         return Incremental.outputDigests(key);
     }
 
     fn open(c: *const Cache, gpa: Allocator, arena: Allocator, io: Io, opts: *const Options) !Incremental {
         const fe = &opts.frontend;
         const tests_std = if (fe.main_src_path) |path| try Frontend.testsStd(gpa, opts.zig_lib_dir, path) else false;
-        var i: Incremental = try .open(gpa, io, c.dirs, c.args, opts.zig_lib_dir, .newest, c.trusted_lib, fe.root_name, tests_std, c.target, c.timing);
+        var i: Incremental = try .open(gpa, io, c.dirs, c.args, opts.zig_lib_dir, c.trusted_lib, fe.root_name, tests_std, c.target, c.timing);
         i.check = c.check;
         i.donors = c.donors;
         const link_objects = try arena.alloc([]const u8, opts.inputs.len);
@@ -179,7 +179,7 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
     }
     try zcu.lint_covered.resize(gpa, fe.files.items.len, false);
     try zcu.analyzeAll(&emit);
-    try zcu.checkExportCollisions(false);
+    try zcu.checkExportCollisions();
     if (try zcu.finalizeNames(arena)) |p| {
         pins.* = p;
         if (inc_opt) |i| i.endReplay();

@@ -23,8 +23,6 @@ const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const frontend = @import("frontend");
-
 const cache = @import("cache.zig");
 const atoms_codec = cache.atoms;
 const Hash = cache.Hash;
@@ -36,7 +34,6 @@ const Store = cache.Store;
 const Emit = @import("Emit.zig");
 const Frontend = @import("Frontend.zig");
 const InternPool = @import("InternPool.zig");
-const Language = @import("language.zig").Language;
 const Archive = @import("link/Archive.zig");
 const Atom = @import("link/Atom.zig");
 const Elf = @import("link/Elf.zig");
@@ -50,6 +47,7 @@ const MachO = @import("link/MachO.zig");
 const MachODylib = @import("link/MachODylib.zig");
 const MachOInput = @import("link/MachOInput.zig");
 const Replay = @import("Replay.zig");
+const compiler_rt_exports = @import("compiler_rt_exports.zig");
 const Zcu = @import("Zcu.zig");
 
 const Incremental = @This();
@@ -190,10 +188,6 @@ lld: bool,
 rdynamic: bool,
 /// `Emit.force_undefined`.
 force_undefined: []const []const u8,
-/// The compilation's Zig language (`open`'s `lang`), whose compiler_rt a
-/// relink with objects resolves their references against
-/// (`Zcu.compilerRtExport`).
-language: Language,
 /// `--entry`: the entry point's name (`Emit.entry_name`), which an object
 /// may define.
 entry_name: ?[]const u8 = null,
@@ -230,10 +224,10 @@ replay: ?*Replay = null,
 /// `zig_lib_dir` is the std that compilation uses, and `trusted_lib`
 /// whether it is the default one (`trustedLib`); `root_name` is
 /// `Frontend.Options.root_name`; `tests_std` is whether it tests the std
-/// module itself (`Frontend.testsStd`); `lang` is its Zig language.
-pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []const u8, zig_lib_dir: []const u8, lang: Language, trusted_lib: bool, root_name: []const u8, tests_std: bool, target: []const u8, timing: bool) !Incremental {
+/// module itself (`Frontend.testsStd`).
+pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []const u8, zig_lib_dir: []const u8, trusted_lib: bool, root_name: []const u8, tests_std: bool, target: []const u8, timing: bool) !Incremental {
     const build_start = Io.Clock.real.now(io);
-    const store_seed, const key = try compilationKey(gpa, io, args, zig_lib_dir, lang, target);
+    const store_seed, const key = try compilationKey(gpa, io, args, zig_lib_dir, target);
 
     const local = try Io.Dir.cwd().createDirPathOpen(io, dirs.local, .{});
     errdefer local.close(io);
@@ -252,7 +246,6 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .lock = lock,
         .store_seed = store_seed,
         .base_store_seed = store_seed,
-        .language = lang,
         .donor_key = undefined,
         .base_donor_key = try donorKey(gpa, io, store_seed, zig_lib_dir, root_name, tests_std, args),
         .donor_tag_seed = donorTagSeed(args),
@@ -339,13 +332,10 @@ fn trustedLib(gpa: Allocator, io: Io, zig_lib_dir: []const u8, trusted: bool) !?
     };
 }
 
-/// The store seed (the compiler's identity, the Zig language and the
-/// target) and the key of the compilation that `args` describes from the
-/// current directory (see `open`). Everything keyed from either is the
-/// language's alone: the language decides what the same source means
-/// (docs/slop/zig-0.16.md), and the per-declaration store's keys are
-/// content hashes that do not tell the languages apart.
-pub fn compilationKey(gpa: Allocator, io: Io, args: []const []const u8, zig_lib_dir: []const u8, lang: Language, target: []const u8) !struct { Hash, Hash } {
+/// The store seed (the compiler's identity and the target) and the key of
+/// the compilation that `args` describes from the current directory (see
+/// `open`).
+pub fn compilationKey(gpa: Allocator, io: Io, args: []const []const u8, zig_lib_dir: []const u8, target: []const u8) !struct { Hash, Hash } {
     // The compiler's identity: a rebuilt bs must not reuse what an older
     // one cached. The ctime too, which only the kernel sets: a different
     // bs copied over this file in place, keeping its inode, with the same
@@ -357,7 +347,7 @@ pub fn compilationKey(gpa: Allocator, io: Io, args: []const []const u8, zig_lib_
     const st = try exe_stat;
     var id: std.ArrayList(u8) = .empty;
     defer id.deinit(gpa);
-    try id.print(gpa, "bs\x00{d}\x00{d}\x00{d}\x00{d}\x00{s}\x00{s}\x00", .{ st.inode, st.size, st.mtime.toNanoseconds(), st.ctime.toNanoseconds(), lang.versionString(), target });
+    try id.print(gpa, "bs\x00{d}\x00{d}\x00{d}\x00{d}\x00{s}\x00", .{ st.inode, st.size, st.mtime.toNanoseconds(), st.ctime.toNanoseconds(), target });
     const store_seed = cache.hash(0, id.items);
     const cwd = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(cwd);
@@ -721,39 +711,6 @@ pub fn isLinkInput(key: []const u8) bool {
     return std.mem.startsWith(u8, key, link_input_prefix);
 }
 
-/// The key prefixes of the inputs of Zig 0.16's `@cImport` translations,
-/// which no node names (its `cimport.zig` is a module's file): each
-/// translation's source, `:cimport:<key>:<importing module>` at its
-/// `cimport.h`, which an edit build translates again before analysis
-/// (`Replay.create`), and the headers it read, `:c:<path>`, so that an
-/// edited header makes the build an edit build.
-pub const c_import_prefix = ":cimport:";
-pub const c_header_prefix = ":c:";
-
-pub fn isTranslationInput(key: []const u8) bool {
-    return std.mem.startsWith(u8, key, c_import_prefix) or std.mem.startsWith(u8, key, c_header_prefix);
-}
-
-pub const TranslationInput = struct { path: []const u8, key: []const u8 };
-
-/// The inputs of this build's translations (`isTranslationInput`), each
-/// path once, allocated in `arena`.
-pub fn translationInputs(arena: Allocator, zcu: *const Zcu) ![]const TranslationInput {
-    var out: std.ArrayList(TranslationInput) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    for (zcu.c_imports.items) |c| {
-        if (c.file == null) continue;
-        var it = std.mem.splitScalar(u8, c.inputs, 0);
-        const source = it.first();
-        try out.append(arena, .{ .path = source, .key = try std.mem.concat(arena, u8, &.{ c_import_prefix, Io.Dir.path.basename(c.dir), ":", zcu.fe.module(c.parent).name }) });
-        while (it.next()) |path| {
-            if (path.len == 0 or (try seen.getOrPut(arena, path)).found_existing) continue;
-            try out.append(arena, .{ .path = path, .key = try std.mem.concat(arena, u8, &.{ c_header_prefix, path }) });
-        }
-    }
-    return out.items;
-}
-
 /// Links manifest `m`'s live atoms from the packs into `sub_path`, and
 /// records the output's stat (`noteOutput`). Returns null, saying why
 /// under `BS_CACHE_TIMING`, if the packs or the manifest are damaged.
@@ -1001,7 +958,6 @@ fn linkMachO(
         .sdk = macos.sdk,
         .stack_size = inc.stack_size,
         .comp_dir = cwd,
-        .stabs = Emit.machoStabs(inc.language),
         .diag = &diag,
         .symbols = .{
             .atoms = in.numbered,
@@ -1202,17 +1158,15 @@ fn linkWithObjects(
         lld: bool,
         /// aarch64-macos, where every name is a library's (`importSym`).
         macho: bool,
-        /// Whose compiler_rt (`rtExport`).
-        language: Language,
 
         const Self = @This();
         pub fn zigExport(r: Self, name: []const u8) !?Atom.SymbolKey {
             return r.exports.get(name);
         }
 
-        pub fn rtExport(r: Self, name: []const u8) !?Atom.SymbolKey {
+        pub fn rtExport(_: Self, name: []const u8) !?Atom.SymbolKey {
             if (Emit.arrayBound(name)) |key| return key;
-            const e = Zcu.compilerRtExport(r.language, name) orelse return null;
+            const e = Zcu.compilerRtExport(name) orelse return null;
             var buf: [128]u8 = undefined;
             return .fromName(Zcu.compilerRtKey(&buf, e.file, e.decl));
         }
@@ -1262,7 +1216,6 @@ fn linkWithObjects(
         .requested_imports = &requested_imports,
         .lld = inc.lld,
         .macho = macho,
-        .language = inc.language,
     };
     // The archive members the Zig code's externs pull: those of the
     // linked nodes and the link's own atoms.
@@ -1295,7 +1248,7 @@ fn linkWithObjects(
     var link_imports = imports;
     if (inc.objects_changed or inc.baseRebound(.{ m.id, m.pack_id })) {
         // A damaged pack record (`LinkAtoms.check`): build from scratch.
-        const objects_only = sameObjectRequests(arena, inc.language, m, pack_atoms, &live, objects, &requested_imports) catch |err| switch (err) {
+        const objects_only = sameObjectRequests(arena, m, pack_atoms, &live, objects, &requested_imports) catch |err| switch (err) {
             error.InvalidInput => return inc.noLink("{t}", .{err}),
             else => |e| return e,
         } orelse return inc.noLink("the changed objects need other compiler_rt functions or imports than the last build's", .{});
@@ -1314,7 +1267,7 @@ fn linkWithObjects(
             };
             if (n != imports.len) return inc.noLink("the manifest's imports do not match the objects' requests", .{});
         }
-        const rebound = reboundSlots(arena, inc.language, m, pack_atoms, numbered, &live, objects, &export_keys, imports, glibc, shared) catch |err| switch (err) {
+        const rebound = reboundSlots(arena, m, pack_atoms, numbered, &live, objects, &export_keys, imports, glibc, shared) catch |err| switch (err) {
             error.InvalidInput => return inc.noLink("{t}", .{err}),
             else => |e| return e,
         };
@@ -1393,7 +1346,6 @@ fn linkWithObjects(
             .sdk = macos.sdk,
             .stack_size = inc.stack_size,
             .comp_dir = cwd,
-            .stabs = Emit.machoStabs(inc.language),
             .diag = &diag,
             .local_symbols = converted.symbols,
             .unwind = converted.unwind,
@@ -1430,7 +1382,6 @@ fn linkWithObjects(
 /// those, or null if the new objects ask for others.
 fn sameObjectRequests(
     arena: Allocator,
-    language: Language,
     m: *const Manifest,
     pack_atoms: *const Pack.LinkAtoms,
     live: *const std.bit_set.Dynamic,
@@ -1441,7 +1392,7 @@ fn sameObjectRequests(
     // compiler_rt functions, less those the Zig code needs (struck below).
     var old: std.array_hash_map.Auto(Atom.SymbolKey, void) = .empty;
     for (m.link_symbols) |ls| if (ls.kind == .import) try old.put(arena, @fromBackingInt(ls.key), {});
-    for (Zcu.compilerRtExports(language)) |e| {
+    for (compiler_rt_exports.exports) |e| {
         var buf: [128]u8 = undefined;
         const key: Atom.SymbolKey = .fromName(Zcu.compilerRtKey(&buf, e[1], e[2]));
         const n = m.symbol(@backingInt(key)) orelse continue;
@@ -1452,7 +1403,7 @@ fn sameObjectRequests(
     for (requested_imports.keys()) |key| try new.put(arena, key, {});
     var names: std.ArrayList([]const u8) = .empty;
     try objects.undefinedSince(0, &names, arena);
-    for (names.items) |name| if (Zcu.compilerRtExport(language, name)) |e| {
+    for (names.items) |name| if (Zcu.compilerRtExport(name)) |e| {
         var buf: [128]u8 = undefined;
         try new.put(arena, .fromName(Zcu.compilerRtKey(&buf, e.file, e.decl)), {});
     };
@@ -1502,7 +1453,6 @@ fn sameObjectRequests(
 /// the link then does not find.
 fn reboundSlots(
     arena: Allocator,
-    language: Language,
     m: *const Manifest,
     pack_atoms: *const Pack.LinkAtoms,
     numbered: []const Elf.NumberedAtom,
@@ -1536,7 +1486,7 @@ fn reboundSlots(
         const target: ?Emit.ExternTarget = if (export_keys.get(name)) |k| .{ .key = k } else if (in_object) |t|
             .{ .key = t.key, .addend = @intCast(t.offset) }
         else if (Emit.sectionBound(name) orelse Emit.arrayBound(name)) |k| .{ .key = k } else t: {
-            if (Zcu.compilerRtExport(language, name)) |e| {
+            if (Zcu.compilerRtExport(name)) |e| {
                 var buf: [128]u8 = undefined;
                 break :t .{ .key = .fromName(Zcu.compilerRtKey(&buf, e.file, e.decl)) };
             }
@@ -2129,7 +2079,6 @@ pub const Tag = enum(u8) {
     struct_defaults,
     func_inline,
     deprecation,
-    c_import,
 };
 
 /// Keys that are hashes already.
@@ -2183,7 +2132,6 @@ pub const DependeeContext = struct {
             .embed_file => |i| mix(7, i),
             .struct_defaults => |t| mix(8, @backingInt(t)),
             .deprecation => |n| mix(10, @backingInt(n)),
-            .c_import => |i| mix(11, i),
         };
     }
     pub fn eql(_: DependeeContext, a: Zcu.Dependee, b: Zcu.Dependee) bool {
@@ -2282,7 +2230,7 @@ pub const Recorder = struct {
             // With an edge to the unit that produces them.
             .nav_ty => |nav| try r.addUnit(.{ .nav_val = nav }),
             .func_ies, .func_inline => |func| try r.addUnit(.{ .func = func }),
-            .func_body, .namespace_name, .namespace, .embed_file, .deprecation, .c_import => no_node,
+            .func_body, .namespace_name, .namespace, .embed_file, .deprecation => no_node,
         };
         const gop = try r.dependees.getOrPut(r.gpa, d);
         if (!gop.found_existing) {
@@ -2354,7 +2302,6 @@ pub const Recorder = struct {
             .namespace => .namespace,
             .embed_file => .embed_file,
             .deprecation => .deprecation,
-            .c_import => .c_import,
         };
         const index, const new = try r.node(info.key, tag);
         info.node = index;
@@ -2469,7 +2416,7 @@ pub const Keyer = struct {
         return k.unit_buf.written();
     }
 
-    fn source(file: u32, inst: frontend.Zir.Inst.Index) Manifest.Source {
+    fn source(file: u32, inst: std.zig.Zir.Inst.Index) Manifest.Source {
         return .{ .input = file, .inst = @backingInt(inst) };
     }
 
@@ -2478,7 +2425,7 @@ pub const Keyer = struct {
         return source(ns.file, k.zcu.ip.containerType(ns.owner_type).?.zir_inst);
     }
 
-    fn srcHash(k: *Keyer, file: u32, inst: frontend.Zir.Inst.Index) Hash {
+    fn srcHash(k: *Keyer, file: u32, inst: std.zig.Zir.Inst.Index) Hash {
         return seeds.srcHash(&k.zcu.file(file).zir, inst);
     }
 
@@ -2607,19 +2554,6 @@ pub const Keyer = struct {
                     .key = try k.keyOf(.embed_file, &.{f.key}),
                     .result_hash = f.hash,
                     .source = .{ .input = @intCast(k.zcu.fe.files.items.len + i), .inst = Manifest.Source.no_inst },
-                };
-            },
-            // The translation's output, by its directory's name (the
-            // translation's key): its `cimport.zig`, whose input it names,
-            // so that an edit build that translated it again into other
-            // contents (a header changed) analyzes the importer again.
-            .c_import => |i| {
-                const c = k.zcu.c_imports.items[i];
-                const file = c.file.?;
-                return .{
-                    .key = try k.keyOf(.c_import, &.{Io.Dir.path.basename(c.dir)}),
-                    .result_hash = @bitCast(k.zcu.fe.files.items[file].content_hash),
-                    .source = .{ .input = file, .inst = Manifest.Source.no_inst },
                 };
             },
         }
@@ -3144,21 +3078,6 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
         const stat = Io.Dir.cwd().statFile(io, path_buf.items, .{}) catch return inc.lazyFallback("{s} is gone", .{path_buf.items});
         try d.setInput(known, path_buf.items, key_buf.items, stat, @bitCast(Frontend.hashSource(bytes)), inc.build_start);
     }
-    // Translations' inputs: new ones, and those whose contents changed.
-    {
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        for (try translationInputs(arena_state.allocator(), zcu)) |t| {
-            const hash = try inc.contentHash(t.path) orelse return inc.lazyFallback("{s} is gone", .{t.path});
-            const known = rp.by_path.get(t.path);
-            if (known) |in| {
-                if (m.input(in)[0].content_hash == hash and std.mem.eql(u8, m.inputKey(in), t.key)) continue;
-            } else n_inputs += 1;
-            const stat = Io.Dir.cwd().statFile(io, t.path, .{}) catch return inc.lazyFallback("{s} is gone", .{t.path});
-            try d.setInput(known, t.path, t.key, stat, hash, inc.build_start);
-        }
-    }
-
     // Results, with this build's items after the manifest's: those it
     // decoded keep their ids.
     var enc: results.Encoder = .{ .gpa = gpa, .zcu = zcu, .id_base = m.itemCount(), .file_inputs = file_inputs };
@@ -3752,7 +3671,7 @@ fn sameSubject(m: *const Manifest, enc: *const results.Encoder, old: []const u32
     if (old.len == 0) return true;
     if (old[0] != new[0]) return false;
     const tag: std.meta.Tag(results.Subject) = @fromBackingInt(@intCast(old[0]));
-    if (tag == .embed_file or tag == .c_import) return std.mem.eql(u32, old, new);
+    if (tag == .embed_file) return std.mem.eql(u32, old, new);
     if (!std.mem.eql(u32, old[2..], new[2..])) return false;
     const a = old[1];
     const b = new[1];
@@ -4458,7 +4377,7 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     if (inc.output != .obj) {
         var rt_arena: std.heap.ArenaAllocator = .init(gpa);
         defer rt_arena.deinit();
-        for (try Emit.rtNames(rt_arena.allocator(), inc.language, emit.atoms.items)) |rt| try b.addLinkSymbol(.rt_alias, @backingInt(rt.key), rt.name, 0);
+        for (try Emit.rtNames(rt_arena.allocator(), emit.atoms.items)) |rt| try b.addLinkSymbol(.rt_alias, @backingInt(rt.key), rt.name, 0);
         for (try emit.asmLabelNames(rt_arena.allocator())) |l| try b.addLinkSymbol(.asm_label, @backingInt(l.key), l.name, l.offset << 8 | @as(u8, @bitCast(l.label.?)));
     }
     for (emit.imports.keys(), emit.imports.values()) |name, flags| try b.addLinkSymbol(.import, @backingInt(Emit.importKey(name)), name, flags.bits());
@@ -4506,18 +4425,6 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
             try b.addInput(path_buf.items, key_buf.items, stat, content_hash, inc.build_start)
         else |_|
             try b.addUnstattedInput(path_buf.items, key_buf.items, content_hash);
-    }
-    // Translations' inputs, by contents.
-    {
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        for (try translationInputs(arena_state.allocator(), zcu)) |t| {
-            const hash = try inc.contentHash(t.path) orelse 0;
-            if (Io.Dir.cwd().statFile(io, t.path, .{})) |stat|
-                try b.addInput(t.path, t.key, stat, hash, inc.build_start)
-            else |_|
-                try b.addUnstattedInput(t.path, t.key, hash);
-        }
     }
     // Link-only inputs, by the same rule.
     for (0..inc.link_objects.len + inc.link_shared.len) |n| {
@@ -4627,7 +4534,6 @@ fn encodeResults(io: Io, r: *const Recorder, enc: *results.Encoder, words: *std.
             .namespace_name => |nn| .{ .namespace_name = .{ .owner = zcu.namespacePtr(nn.namespace).owner_type, .name = ip.stringSlice(nn.name) } },
             .namespace => |ns| .{ .namespace = zcu.namespacePtr(ns).owner_type },
             .embed_file => |i| .{ .embed_file = zcu.embed_files.values()[i].key },
-            .c_import => |i| .{ .c_import = Io.Dir.path.basename(zcu.c_imports.items[i].dir) },
         };
         const sj_start = words.items.len;
         if (try results.encodeSubject(enc, words, subject)) {
@@ -5043,7 +4949,7 @@ fn checkPredictionFallible(inc: *Incremental, r: *const Recorder, fe: *const Fro
         // As `Replay.create`: an input whose key names no file here (a
         // donor's) is changed; one this build did not read has no nodes,
         // nor has a link-only one or a translation's.
-        if (isLinkInput(m.inputKey(@intCast(j))) or isTranslationInput(m.inputKey(@intCast(j)))) continue;
+        if (isLinkInput(m.inputKey(@intCast(j)))) continue;
         if (!try inputKeyHolds(gpa, &path_buf, m, @intCast(j), fe)) try changed.append(gpa, .{ .input = @intCast(j), .file = null });
     }
     var seed_list: std.ArrayList(u32) = .empty;
@@ -5574,7 +5480,6 @@ fn checkResults(gpa: Allocator, zcu: *Zcu, r: *const Recorder, enc: *const resul
             .namespace_name => |nn| .{ .namespace_name = .{ .owner = zcu.namespacePtr(nn.namespace).owner_type, .name = ip.stringSlice(nn.name) } },
             .namespace => |ns| .{ .namespace = zcu.namespacePtr(ns).owner_type },
             .embed_file => |i| .{ .embed_file = zcu.embed_files.values()[i].key },
-            .c_import => |i| .{ .c_import = Io.Dir.path.basename(zcu.c_imports.items[i].dir) },
         };
         const got = results.decodeSubject(&d, words[sj[0]..][0..sj[1]]) catch null;
         if (got != null and subjectEql(got.?, want)) continue;
@@ -5610,7 +5515,6 @@ fn subjectEql(a: results.Subject, b: results.Subject) bool {
         .namespace => |t| t == b.namespace,
         .namespace_name => |nn| nn.owner == b.namespace_name.owner and std.mem.eql(u8, nn.name, b.namespace_name.name),
         .embed_file => |k| std.mem.eql(u8, k, b.embed_file),
-        .c_import => |k| std.mem.eql(u8, k, b.c_import),
     };
 }
 
@@ -5723,7 +5627,6 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
                     .namespace_name => |nn| w.print("{s} {s}", .{ z.namespacePtr(nn.namespace).key, z.ip.stringSlice(nn.name) }) catch {}, // ziglint-ignore: Z026 -- only names a unit in a message
                     .namespace => |ns| w.writeAll(z.namespacePtr(ns).key) catch {}, // ziglint-ignore: Z026 -- only names a unit in a message
                     .embed_file => |i| w.writeAll(z.embed_files.values()[i].key) catch {}, // ziglint-ignore: Z026 -- only names a unit in a message
-                    .c_import => |i| w.writeAll(z.c_imports.items[i].dir) catch {}, // ziglint-ignore: Z026 -- only names a unit in a message
                     .nav_val, .type_layout, .struct_defaults => {},
                 }
                 return;
@@ -5761,7 +5664,7 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
         fn isDependee(tag: u8) bool {
             const t = std.enums.fromInt(Tag, tag) orelse return false;
             return switch (t) {
-                .nav_ty, .func_body, .func_ies, .func_inline, .namespace_name, .namespace, .embed_file, .deprecation, .c_import => true,
+                .nav_ty, .func_body, .func_ies, .func_inline, .namespace_name, .namespace, .embed_file, .deprecation => true,
                 else => false,
             };
         }
@@ -5868,7 +5771,7 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
             .func_body, .func_ies, .func_inline => |f| f,
             .namespace_name => |nn| r.zcu.namespacePtr(nn.namespace).owner_type,
             .namespace => |ns| r.zcu.namespacePtr(ns).owner_type,
-            .embed_file, .c_import, .nav_val, .type_layout, .struct_defaults => continue,
+            .embed_file, .nav_val, .type_layout, .struct_defaults => continue,
         };
         const old = m.subject(pi);
         if (old.len == 0) continue;

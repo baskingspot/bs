@@ -13,8 +13,6 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 
-const Language = @import("frontend").Language;
-
 const InternPool = @import("../InternPool.zig");
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
@@ -337,8 +335,6 @@ pub const TemplateBuilder = struct {
 const Ctx = struct {
     ip: *const InternPool,
     names: Names = .render,
-    /// The language whose spelling values take (`@enumFromInt` in 0.16).
-    language: Language = .newest,
 };
 
 pub fn printType(ip: *const InternPool, ty: InternPool.Index, w: *Writer) Writer.Error!void {
@@ -349,12 +345,8 @@ pub fn printTypeIn(ip: *const InternPool, ty: InternPool.Index, w: *Writer, name
     return typeIn(.{ .ip = ip, .names = names }, ty, w);
 }
 
-pub fn printValueDepth(ip: *const InternPool, val: InternPool.Index, w: *Writer, level: u8) Writer.Error!void {
-    return valueIn(.{ .ip = ip }, val, w, level);
-}
-
-pub fn printValueIn(ip: *const InternPool, val: InternPool.Index, w: *Writer, level: u8, names: Names, language: Language) Writer.Error!void {
-    return valueIn(.{ .ip = ip, .names = names, .language = language }, val, w, level);
+pub fn printValueIn(ip: *const InternPool, val: InternPool.Index, w: *Writer, level: u8, names: Names) Writer.Error!void {
+    return valueIn(.{ .ip = ip, .names = names }, val, w, level);
 }
 
 /// The name of container type or named tuple `ty`.
@@ -589,7 +581,7 @@ fn valueIn(cx: Ctx, val: InternPool.Index, w: *Writer, level: u8) Writer.Error!v
             for (info.field_defaults, 0..) |tag, i| {
                 if (tag == e.int and i < info.field_names.len) return w.print(".{s}", .{cx.ip.stringSlice(info.field_names[i])});
             }
-            try w.writeAll(if (cx.language == .zig_0_16) "@enumFromInt(" else "@fromBackingInt(");
+            try w.writeAll("@fromBackingInt(");
             if (level == 0) return w.writeAll("...)");
             try valueIn(cx, e.int, w, level - 1);
             try w.writeAll(")");

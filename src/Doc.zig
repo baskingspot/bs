@@ -20,22 +20,18 @@
 
 const std = @import("std");
 
-const frontend = @import("frontend");
-
 const Frontend = @import("Frontend.zig");
-const language = @import("language.zig");
 const main = @import("main.zig");
 const toolchain = @import("toolchain.zig");
 
 const Doc = @This();
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Ast = frontend.Ast;
+const Ast = std.zig.Ast;
 const Configuration = std.Build.Configuration;
 
 arena: Allocator,
 io: Io,
-lang: language.Language,
 /// Parsed files by absolute path, each where it stays while more load.
 files: std.array_hash_map.String(*const Ast),
 /// Module names to the absolute paths of their root files.
@@ -106,7 +102,6 @@ const usage =
     \\  bs doc vaxis.Window
     \\
     \\Options:
-    \\  --zig-version [ver]   The language (0.16 or 0.17), else .bs.zon's, else 0.17
     \\  --zig-lib-dir [path]  The zig lib directory whose std to read
     \\  -h, --help            Print this help and exit
     \\
@@ -116,7 +111,6 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     const env = init.environ_map;
-    var version_flag: ?[]const u8 = null;
     var lib_flag: ?[]const u8 = null;
     var symbol: ?[]const u8 = null;
     var i: usize = 0;
@@ -125,9 +119,6 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             try Io.File.stdout().writeStreamingAll(io, usage);
             return;
-        } else if (std.mem.eql(u8, arg, "--zig-version")) {
-            i += 1;
-            version_flag = if (i < args.len) args[i] else main.fatal("expected an argument after {s}", .{arg});
         } else if (std.mem.eql(u8, arg, "--zig-lib-dir")) {
             i += 1;
             lib_flag = if (i < args.len) args[i] else main.fatal("expected an argument after {s}", .{arg});
@@ -143,13 +134,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     };
 
     const cwd = try std.process.currentPathAlloc(io, arena);
-    // As a compilation whose root file is in the working directory.
-    const choice = try language.resolve(arena, io, env, version_flag, try Io.Dir.path.join(arena, &.{ cwd, "build.zig" }));
     const dirs = Frontend.resolveCacheDirs(arena, io, env, .{ .local_is_global = true });
     const global = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, dirs.global });
-    const lib = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, (try toolchain.libDir(arena, io, env, global, lib_flag, choice.language)).path });
+    const lib = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, (try toolchain.libDir(arena, io, env, global, lib_flag)).path });
 
-    var d: Doc = .{ .arena = arena, .io = io, .lang = choice.language, .files = .empty, .modules = .empty, .generated = .empty, .depth = 0 };
+    var d: Doc = .{ .arena = arena, .io = io, .files = .empty, .modules = .empty, .generated = .empty, .depth = 0 };
     try d.modules.put(arena, "std", try Io.Dir.path.join(arena, &.{ lib, "std", "std.zig" }));
     var parts = std.mem.splitScalar(u8, sym, '.');
     const module_name = parts.first();
@@ -230,10 +219,6 @@ fn addBuildModules(d: *Doc, init: std.process.Init, cwd: []const u8) !void {
         if (Io.Dir.cwd().access(io, try Io.Dir.path.join(arena, &.{ dir, std.zig.build_zig_basename }), .{})) |_| break else |_| {}
         dir = Io.Dir.path.dirname(dir) orelse return;
     }
-    if (d.lang == .zig_0_16) {
-        try Io.File.stderr().writeStreamingAll(io, "note: bs doc reads build.zig's modules in Zig 0.17 projects only\n");
-        return;
-    }
     const self_exe = try std.process.executablePathAlloc(io, arena);
     const result = std.process.run(arena, io, .{
         .argv = &.{ self_exe, "build", "--print-configuration-path" },
@@ -299,7 +284,7 @@ fn load(d: *Doc, path: []const u8) !u32 {
     const bytes = try Io.Dir.cwd().readFileAlloc(d.io, path, d.arena, .limited(64 << 20));
     const source = try d.arena.dupeSentinel(u8, bytes, 0);
     const parsed = try d.arena.create(Ast);
-    parsed.* = try Ast.parse(d.arena, source, .{ .mode = .zig, .language = d.lang });
+    parsed.* = try Ast.parse(d.arena, source, .{ .mode = .zig });
     try d.files.put(d.arena, path, parsed);
     return @intCast(d.files.count() - 1);
 }
@@ -619,7 +604,7 @@ fn docComments(d: *Doc, decl: Decl) ![]const u8 {
     const t = d.tree(decl.file);
     var out: std.ArrayList(u8) = .empty;
     var tok: Ast.TokenIndex = if (decl.node == .root) 0 else firstDocComment(t, t.firstToken(decl.node)) orelse return "";
-    const tag: frontend.Token.Tag = if (decl.node == .root) .container_doc_comment else .doc_comment;
+    const tag: std.zig.Token.Tag = if (decl.node == .root) .container_doc_comment else .doc_comment;
     while (tok < t.tokens.len and t.tokenTag(tok) == tag) : (tok += 1) try appendDocLine(d.arena, &out, " ", t.tokenSlice(tok));
     return out.items;
 }

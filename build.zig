@@ -37,34 +37,6 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
     });
     exe_mod.addOptions("build_options", options);
-    // Upstream's parser and AstGen, vendored (frontend/frontend.zig): a
-    // module of their own, outside src/, which ziglint checks as bs's code.
-    const frontend: std.Build.Module.Import = .{ .name = "frontend", .module = b.createModule(.{
-        .root_source_file = b.path("frontend/frontend.zig"),
-        .target = target,
-        .optimize = optimize,
-    }) };
-    exe_mod.addImport(frontend.name, frontend.module);
-    // A hash of the frontend's sources, which the ZIR cache's keys include:
-    // ZIR one AstGen wrote is not reused by a bs with another.
-    const frontend_hash = b.addRunArtifact(b.addExecutable(.{ .name = "frontend_hash", .root_module = b.createModule(.{
-        .root_source_file = b.path("tools/frontend_hash.zig"),
-        .target = b.graph.host,
-    }) }));
-    frontend_hash.addDirectoryArg2(b.path("frontend"), .{});
-    const frontend_hash_zig = frontend_hash.addOutputFileArg2("frontend_hash.zig", .{});
-    _ = frontend_hash.addDepFileOutputArg2("frontend_hash.d", .{});
-    frontend.module.addAnonymousImport("frontend_hash", .{ .root_source_file = frontend_hash_zig });
-    // The same for the ReleaseFast tools below: a module's own optimize mode
-    // decides its unions' layout, and std's runtime_safety follows the
-    // root's, so a Debug frontend under a ReleaseFast root fails Ast's
-    // size check.
-    const frontend_fast: std.Build.Module.Import = .{ .name = "frontend", .module = b.createModule(.{
-        .root_source_file = b.path("frontend/frontend.zig"),
-        .target = target,
-        .optimize = .fast,
-    }) };
-    frontend_fast.module.addAnonymousImport("frontend_hash", .{ .root_source_file = frontend_hash_zig });
     // The autodocs viewer `-femit-docs` writes (src/Docs.zig).
     const docs_wasm = docsWasm(b, zig_lib_dir, optimize);
     exe_mod.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
@@ -72,10 +44,6 @@ pub fn build(b: *std.Build) void {
     // (src/BuildWeb.zig).
     const build_web_wasm = buildWebWasm(b, zig_lib_dir, optimize);
     exe_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
-    // Upstream 0.17.1's package fetcher, for `bs build` of Zig 0.16
-    // projects (src/Build16.zig).
-    const fetch = fetchModule(b, zig_lib_dir);
-    exe_mod.addImport("fetch", fetch);
 
     const exe = b.addExecutable(.{ .name = "bs", .root_module = exe_mod });
     // Comptime evaluation recurses on the native stack: a 1000-deep
@@ -102,7 +70,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = if (sanitize_thread) true else null,
     });
     test_mod.addOptions("build_options", options);
-    test_mod.addImport(frontend.name, frontend.module);
     addMachOInputs(b, test_mod);
     const unit_tests = b.addTest(.{ .root_module = test_mod });
     // CI runs the parts in parallel (.github/ci.yaml, `just test-steps`).
@@ -136,7 +103,7 @@ pub fn build(b: *std.Build) void {
     const cc_step = b.step("test-bs2-cc", "Check bs2 C inputs with upstream zig cc");
     cc_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = c_sources })).step);
     // bs2's compiler is bs's own (src/Core.zig).
-    const core = b.createModule(.{ .root_source_file = b.path("src/Core.zig"), .target = target, .optimize = optimize, .imports = &.{frontend} });
+    const core = b.createModule(.{ .root_source_file = b.path("src/Core.zig"), .target = target, .optimize = optimize });
     core.addOptions("build_options", options);
     const session = b.createModule(.{ .root_source_file = b.path("src/bs2/Session.zig"), .target = target, .optimize = optimize, .imports = &.{
         .{ .name = "core", .module = core },
@@ -846,16 +813,14 @@ pub fn build(b: *std.Build) void {
     sweep.expectExitCode(0);
     sweep.step.dependOn(&oracle.step);
     b.step("test-bs2-programs", "Check 15,232 generated Zig programs with upstream, then with bs2").dependOn(&sweep.step);
-    const run_step = b.step("test-run", "Build and run test/run's programs and test/language/zig016.zig");
+    const run_step = b.step("test-run", "Build and run test/run's programs");
     const edit_step = b.step("test-edit", "Edit and donor builds: test/run's programs with those headers, test/run's scripts, test/diag's edit builds");
-    const cache_step = b.step("test-cache", "Link inputs, objects, lint configs and languages through the cache");
+    const cache_step = b.step("test-cache", "Link inputs, objects, and lint configs through the cache");
     const link_step = b.step("test-link", "Objects, libraries, C, C++ and libc through bs's linkers");
-    const diag_step = b.step("test-diag", "Compile errors: test/diag, test/lint and unsupported languages");
+    const diag_step = b.step("test-diag", "Compile errors: test/diag, test/lint and unsupported Zig versions");
     const test_parts = [_]*std.Build.Step{ unit_step, run_step, edit_step, cache_step, link_step, diag_step };
     for (test_parts) |part| test_step.dependOn(part);
     unit_step.dependOn(&b.addRunArtifact(unit_tests).step);
-    const frontend_tests = b.addTest(.{ .root_module = frontend.module });
-    unit_step.dependOn(&b.addRunArtifact(frontend_tests).step);
     const upstream_step = b.step("test-upstream", "Run the run tests with upstream zig, the oracle");
     // A global cache holding the ZIR of the std files that every build
     // lowers, which the tests that need an empty global cache start from
@@ -904,26 +869,15 @@ pub fn build(b: *std.Build) void {
         cache_step.dependOn(&inputs.step);
     }
     addDiagTests(b, exe, diag_step, edit_step, upstream_step, std_zir);
-    // The language a compilation is in (src/language.zig): a version bs
-    // does not compile is an error at the flag; a minimum_zig_version of
-    // 0.16.x or 0.18.0 builds as 0.17, and a failed build notes the
-    // .bs.zon that chooses 0.16, or that bs does not know 0.18. And
-    // compile errors only 0.16 has: a weak export of a name exported twice,
-    // and an export of a name compiler_rt exports in an object that
-    // bundles compiler_rt.
-    for ([_]struct { []const u8, []const u8, []const []const u8, []const []const u8 }{
-        .{ "newer", "build-exe", &.{}, &.{ "newer/main.zig:6:42: error[compile-error]: built as Zig 0.17", "newer/build.zig.zon:5:28: bs built this as Zig 0.17: minimum_zig_version '0.18.0' names a release this bs does not know; it knows Zig languages up to 0.17" } },
-        .{ "newer", "build-exe", &.{ "--zig-version", "0.18" }, &.{"--zig-version '0.18': bs compiles Zig 0.16 and 0.17"} },
-        .{ "min016", "build-exe", &.{}, &.{ "min016/main.zig:6:42: error[compile-error]: built as Zig 0.17", "min016/build.zig.zon:5:28: bs built this as Zig 0.17: minimum_zig_version '0.16.0' does not choose the language; if this is Zig 0.16 code, put `.zig_version = \"0.16\"` in a .bs.zon beside the build.zig.zon" } },
-        .{ "export016", "build-exe", &.{ "--zig-version", "0.16" }, &.{ "export016/main.zig:16:5: error[bad-export]: exported symbol collision: weak_twice", "export016/main.zig:18:5: error[bad-export]: exported symbol collision: weak_and_strong", "export016/main.zig:17:5: other symbol here", "2 errors" } },
-        .{ "compiler_rt016", "build-obj", &.{ "--zig-version", "0.16", "-fcompiler-rt" }, &.{ "compiler_rt016/main.zig:9:5: error[bad-export]: exported symbol collision: memcpy", "compiler_rt exports it ('memcpyFast' in lib/compiler_rt/memcpy.zig)", "1 error" } },
-    }) |case| {
+    // A failed build of a project whose minimum_zig_version is another
+    // release's notes it (src/minimum_zig.zig).
+    {
         const run = b.addRunArtifact(exe);
-        run.setName(b.fmt("bs language of test/language/{s}{s}", .{ case[0], if (case[2].len == 0) "" else " with --zig-version" }));
-        run.addArgs(&.{ case[1], "-fno-emit-bin" });
-        run.addFileArg(b.path(b.fmt("test/language/{s}/main.zig", .{case[0]})));
-        run.addArgs(case[2]);
-        for (case[3]) |m| run.addCheck(.{ .expect_stderr_match = m });
+        run.setName("bs notes an unsupported minimum_zig_version");
+        run.addArgs(&.{ "build-exe", "-fno-emit-bin" });
+        run.addFileArg(b.path("test/language/newer/main.zig"));
+        run.addCheck(.{ .expect_stderr_match = "newer/main.zig:6:42: error[compile-error]: built as Zig 0.17" });
+        run.addCheck(.{ .expect_stderr_match = "newer/build.zig.zon:5:28: bs compiles only Zig 0.17.1, and this project's minimum_zig_version is '0.18.0'" });
         run.addCheck(.{ .expect_term = .{ .exited = 1 } });
         diag_step.dependOn(&run.step);
     }
@@ -956,30 +910,6 @@ pub fn build(b: *std.Build) void {
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
         diag_step.dependOn(&run.step);
     }
-    // A Zig 0.16 program means what it means in 0.16: test/language/zig016.sh.
-    {
-        const z16 = b.addSystemCommand(&.{"sh"});
-        z16.setName("bs Zig 0.16 meanings");
-        z16.addFileArg(b.path("test/language/zig016.sh"));
-        z16.addArtifactArg2(exe, .{});
-        z16.addFileArg(b.path("test/language/zig016.zig"));
-        _ = z16.addOutputDirectoryArg2("work", .{});
-        z16.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &z16.step, 5);
-        run_step.dependOn(&z16.step);
-    }
-    // Each language's caches are its own: test/language/keys.sh.
-    {
-        const keys = b.addSystemCommand(&.{"sh"});
-        keys.setName("bs language cache keys");
-        keys.addFileArg(b.path("test/language/keys.sh"));
-        keys.addArtifactArg2(exe, .{});
-        keys.addFileArg(b.path("bench/workloads/hello/hello.zig"));
-        _ = keys.addOutputDirectoryArg2("work", .{});
-        keys.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &keys.step, 15);
-        cache_step.dependOn(&keys.step);
-    }
     addLintTests(b, exe, diag_step, cache_step, upstream_step, std_zir);
     const build_test_step = addBuildTest(b, exe, build_web_wasm, translate_c);
     // The two longest parts in halves, each a CI job of its own.
@@ -992,20 +922,17 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/bench_link.zig"),
         .target = target,
         .optimize = .fast,
-        .imports = &.{frontend_fast},
     }) });
     const bench_intern = b.addExecutable(.{ .name = "bench-intern", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bench_intern.zig"),
         .target = target,
         .optimize = .fast,
-        .imports = &.{frontend_fast},
     }) });
     b.step("bench-intern", "Measure InternPool get() throughput on a Sema-like key mix").dependOn(&b.addRunArtifact(bench_intern).step);
     const bench_cache = b.addExecutable(.{ .name = "bench-cache", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bench_cache.zig"),
         .target = target,
         .optimize = .fast,
-        .imports = &.{frontend_fast},
     }) });
     b.step("bench-cache", "Measure cache storage: manifest, pack, relink from the pack, global store").dependOn(&b.addRunArtifact(bench_cache).step);
     const bench_link_run = b.addRunArtifact(bench_link);
@@ -1020,10 +947,8 @@ pub fn build(b: *std.Build) void {
         .optimize = .fast,
     });
     bench_bs_mod.addOptions("build_options", options);
-    bench_bs_mod.addImport(frontend_fast.name, frontend_fast.module);
     bench_bs_mod.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
     bench_bs_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
-    bench_bs_mod.addImport("fetch", fetch);
     const bench_bs = b.addExecutable(.{ .name = "bs", .root_module = bench_bs_mod });
     bench_bs.stack_size = exe.stack_size;
     const bench_codegen_run = b.addRunArtifact(bench_bs);
@@ -1986,7 +1911,7 @@ fn addLintTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std.Buil
         \\printf 'pub fn main() void {}\nfn Bad() void {}\ntest {\n    _ = &Bad;\n}\n' > main.zig
         \\c="--cache-dir l --global-cache-dir g -target x86_64-linux"
         \\"$bs" build-exe main.zig $c
-        \\printf '.{ .zig_version = "0.17" }\n' > .bs.zon
+        \\printf '.{}\n' > .bs.zon
         \\"$bs" build-exe main.zig $c
         \\printf '.{ .lint = .{} }\n' > .bs.zon
         \\if "$bs" build-exe main.zig $c 2>log; then echo "the build with lint on passed"; exit 1; fi
@@ -2009,7 +1934,7 @@ fn addLintTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std.Buil
         \\printf 'const lib = @import("lib.zig");\npub fn main() void {\n    lib.thing();\n}\n' > main.zig
         \\printf '/// Deprecated: gone soon.\npub fn thing() void {}\n' > lib.zig
         \\"$bs" build-exe main.zig $c
-        \\printf '.{ .zig_version = "0.17", .lint = .{} }\n' > .bs.zon
+        \\printf '.{ .lint = .{} }\n' > .bs.zon
         \\if "$bs" build-exe main.zig $c 2>log; then echo "the build with a config passed"; exit 1; fi
         \\grep -q "main.zig:3:9: error\[deprecated, Z011\]: 'thing' is deprecated: Deprecated: gone soon." log || { cat log; exit 1; }
         \\# And it reads doc comments, which no source hash covers:
@@ -2544,18 +2469,6 @@ fn addObjAndRunTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
         takes(b, &em.step, 10);
         edit_step.dependOn(&em.step);
     }
-    // Edits of a Zig 0.16 program that imports C: test/run/edit_cimport.sh.
-    {
-        const ci = b.addSystemCommand(&.{"sh"});
-        ci.setName("bs edit of a program that imports C");
-        ci.addFileArg(b.path("test/run/edit_cimport.sh"));
-        ci.addArtifactArg2(bs, .{});
-        _ = ci.addOutputDirectoryArg2("work", .{});
-        ci.addDirectoryArg2(std_zir, .{});
-        ci.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &ci.step, 15);
-        edit_step.dependOn(&ci.step);
-    }
     // An error in a unit a failing edit no longer reaches:
     // test/run/edit_unreached_error.sh.
     {
@@ -2703,16 +2616,6 @@ fn addBuildTest(b: *std.Build, bs: *std.Build.Step.Compile, build_web_wasm: std.
         if (std.mem.eql(u8, part, "shape")) if (translate_c) |tc| run.step.dependOn(tc);
         step.dependOn(&run.step);
     }
-    // `bs build` of a Zig 0.16 project: test/build16/check.sh.
-    const v0_16 = b.addSystemCommand(&.{"sh"});
-    v0_16.setName("bs build test/build16 (Zig 0.16)");
-    v0_16.addFileArg(b.path("test/build16/check.sh"));
-    v0_16.addArtifactArg2(bs, .{});
-    v0_16.addDirectoryArg2(b.path("test/build16"), .{});
-    _ = v0_16.addOutputDirectoryArg2("work", .{});
-    v0_16.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    takes(b, &v0_16.step, 30);
-    step.dependOn(&v0_16.step);
     return step;
 }
 
@@ -2983,20 +2886,6 @@ fn buildWebWasm(b: *std.Build, zig_lib_dir: []const u8, optimize: std.lang.Optim
     cmd.addArgs(&.{ "--dep", "Walk" });
     cmd.addPrefixedFileArg("-Mhtml_render=", .{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "docs", "wasm", "html_render.zig" }) });
     return cmd.addOutputFileArg2("build-web.wasm", .{ .prefix = "-femit-bin=" });
-}
-
-/// lib/compiler/Maker/Fetch.zig of `zig_lib_dir` and the files it
-/// imports, as a module rooted at src/build16/Maker.zig, which stands in
-/// for the Maker.zig they import: upstream 0.17.1's package fetcher,
-/// unchanged, which bs runs for `bs build` of Zig 0.16 projects, whose
-/// packages 0.16's compiler fetched in the same format (src/Build16.zig).
-fn fetchModule(b: *std.Build, zig_lib_dir: []const u8) *std.Build.Module {
-    const files = b.addWriteFiles();
-    for ([_][]const u8{ "Fetch.zig", "Fetch/git.zig", "Package.zig", "Package/Manifest.zig" }) |sub| {
-        _ = files.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "compiler", "Maker", sub }) }, b.pathJoin(&.{ "Maker", sub }));
-    }
-    const root = files.addCopyFile(b.path("src/build16/Maker.zig"), "Maker.zig");
-    return b.createModule(.{ .root_source_file = root });
 }
 
 /// Upstream zig, the oracle the tests compare bs with: the zig running

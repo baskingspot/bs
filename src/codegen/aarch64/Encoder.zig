@@ -1186,15 +1186,6 @@ pub fn mulHigh(e: *Encoder, signed: bool, dst: Reg, src1: Reg, src2: Reg) !void 
     e.word(base | (src2.zrEnc() << 16) | (src1.zrEnc() << 5) | dst.zrEnc());
 }
 
-/// smull/umull: the 64-bit product of two w registers into an x register
-/// (smaddl/umaddl with xzr).
-pub fn mulLong(e: *Encoder, signed: bool, dst: Reg, src1: Reg, src2: Reg) !void {
-    e.writes(dst);
-    try e.reserve();
-    const base: u32 = if (signed) 0x9b207c00 else 0x9ba07c00;
-    e.word(base | (src2.zrEnc() << 16) | (src1.zrEnc() << 5) | dst.zrEnc());
-}
-
 /// udiv/sdiv. Division by zero gives 0; it does not trap.
 pub fn div(e: *Encoder, signed: bool, width: Width, dst: Reg, src1: Reg, src2: Reg) !void {
     e.writes(dst);

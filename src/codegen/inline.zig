@@ -6,8 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const frontend = @import("frontend");
-const Zir = frontend.Zir;
+const Zir = std.zig.Zir;
 
 const cache = @import("../cache.zig");
 const Incremental = @import("../Incremental.zig");

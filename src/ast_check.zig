@@ -12,8 +12,8 @@ const process = std.process;
 const fatal = std.process.fatal;
 const Color = std.zig.Color;
 
-const frontend = @import("frontend");
-const Ast = frontend.Ast;
+const AstGen = std.zig.AstGen;
+const Ast = std.zig.Ast;
 
 const usage_ast_check =
     \\Usage: zig ast-check [file]
@@ -90,14 +90,14 @@ pub fn run(arena: Allocator, io: Io, args: []const []const u8) !void {
     var wip_errors: std.zig.ErrorBundle.Wip = try .init(arena);
     switch (mode) {
         .zig => {
-            const zir = try frontend.AstGen.generate(arena, tree);
+            const zir = try AstGen.generate(arena, tree);
             if (zir.hasCompileErrors())
-                try frontend.errors.addZirErrorMessages(&wip_errors, zir, tree, source, display_path);
+                try wip_errors.addZirErrorMessages(zir, tree, source, display_path);
         },
         .zon => {
-            const zoir = try frontend.ZonGen.generate(arena, tree, .{});
+            const zoir = try std.zig.ZonGen.generate(arena, tree, .{});
             if (zoir.hasCompileErrors())
-                try frontend.errors.addZoirErrorMessages(&wip_errors, zoir, tree, source, display_path);
+                try wip_errors.addZoirErrorMessages(zoir, tree, source, display_path);
         },
     }
     var error_bundle = try wip_errors.toOwnedBundle("");

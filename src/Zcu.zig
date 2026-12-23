@@ -12,9 +12,8 @@ const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const frontend = @import("frontend");
-const Ast = frontend.Ast;
-const Zir = frontend.Zir;
+const Ast = std.zig.Ast;
+const Zir = std.zig.Zir;
 
 const cache = @import("cache.zig");
 const compiler_rt_exports = @import("compiler_rt_exports.zig");
@@ -25,7 +24,6 @@ const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
 const Ir = @import("Ir.zig");
 const IrPrint = @import("Ir/print.zig");
-const Language = @import("language.zig").Language;
 const Linter = @import("lint/Linter.zig");
 const lint_rules = @import("lint/rules.zig");
 const Replay = @import("Replay.zig");
@@ -37,9 +35,6 @@ const Zcu = @This();
 gpa: Allocator,
 io: Io,
 fe: *Frontend,
-/// The Zig language the compilation's sources are in
-/// (`Frontend.syntax_language`), fixed for its lifetime.
-language: Language,
 ip: InternPool,
 /// Root struct type of each file, `.none` until imported.
 file_root_types: std.ArrayList(InternPool.Index),
@@ -172,16 +167,6 @@ exports: std.ArrayList(Export),
 global_asm: std.ArrayList(GlobalAsm),
 /// Files read by `@embedFile`, each once; `Dependee.embed_file` indexes it.
 embed_files: std.array_hash_map.String(EmbedFile),
-/// Zig 0.16's `@cImport`: translates C source for a module's C flags
-/// (main sets it, to `TranslateC.cImport`); null where nothing can.
-c_importer: ?CImporter = null,
-/// The translations this build's `@cImport`s made, each directory once
-/// (`Dependee.c_import` indexes it), with those an edit build made again
-/// before analysis (`Replay.create`).
-c_imports: std.ArrayList(CImport),
-/// translate-c's errors (ErrorBundle message bodies) of the failed
-/// `@cImport`s, reported after Sema's, as upstream's.
-c_import_errors: std.ArrayList([]const u8),
 /// compiler_rt functions that CodeGen calls and the functions and
 /// variables the link resolves names to, by the stable key of their
 /// declaration; `analyzeAll` resolves each to its declaration (`.none`
@@ -478,9 +463,6 @@ pub const Dependee = union(enum) {
     /// (`deprecation`): Z011 reads it, and doc comments are not in ZIR,
     /// so no source hash covers them.
     deprecation: InternPool.NavIndex,
-    /// The output of translation `c_imports[index]` (Zig 0.16's
-    /// `@cImport`), which reads headers no source hash covers.
-    c_import: u32,
 };
 
 /// A file read by `@embedFile`.
@@ -570,32 +552,11 @@ pub const ErrorMsg = struct {
     pub const Note = struct { file: u32, span: Ast.Span, msg: []const u8, count: u32 = 1, call: ?diag.CallKind = null, decl: bool = false, embed: bool = false, no_loc: bool = false };
 };
 
-/// A translation of Zig 0.16's `@cImport` (`TranslateC.cImport`), in
-/// memory that outlives the Zcu.
-pub const CImport = struct {
-    /// The directory of its `cimport.zig`, named by the translation's key.
-    dir: []const u8,
-    /// The files translate-c read, zero-separated, `cimport.h` first.
-    inputs: []const u8,
-    /// An ErrorBundle message body, when translate-c reported errors.
-    errors: ?[]const u8,
-    /// The module that imported it, whose options its module has
-    /// (`Frontend.cImportFile`), and its `cimport.zig`: set once loaded.
-    parent: Frontend.Module.Index = undefined,
-    file: ?u32 = null,
-};
-
-pub const CImporter = struct {
-    ctx: *anyopaque,
-    run: *const fn (ctx: *anyopaque, c_src: []const u8, cc_argv: []const []const u8) anyerror!CImport,
-};
-
 pub fn init(gpa: Allocator, io: Io, fe: *Frontend) !Zcu {
     var zcu: Zcu = .{
         .gpa = gpa,
         .io = io,
         .fe = fe,
-        .language = fe.syntax_language,
         .ip = try .init(gpa, io, 1),
         .arena = .init(gpa),
         .deprecations_arena = .init(gpa),
@@ -638,8 +599,6 @@ pub fn init(gpa: Allocator, io: Io, fe: *Frontend) !Zcu {
         .exports = .empty,
         .global_asm = .empty,
         .embed_files = .empty,
-        .c_imports = .empty,
-        .c_import_errors = .empty,
         .rt_helpers = .empty,
         .is_test = false,
         .single_threaded = false,
@@ -662,7 +621,6 @@ pub fn init(gpa: Allocator, io: Io, fe: *Frontend) !Zcu {
     };
     errdefer zcu.deinit();
     try zcu.file_root_types.appendNTimes(gpa, .none, fe.files.items.len);
-    try fe.reserveCImports();
     return zcu;
 }
 
@@ -715,8 +673,6 @@ pub fn deinit(zcu: *Zcu) void {
     zcu.exports.deinit(gpa);
     zcu.global_asm.deinit(gpa);
     zcu.embed_files.deinit(gpa);
-    zcu.c_imports.deinit(gpa);
-    zcu.c_import_errors.deinit(gpa);
     zcu.rt_helpers.deinit(gpa);
     zcu.test_functions.deinit(gpa);
     zcu.errors.deinit(gpa);
@@ -860,29 +816,15 @@ pub fn addDeclNote(zcu: *Zcu, file_index: u32, span: Ast.Span, comptime fmt: []c
 
 /// Fails on two strong exports of one name, as upstream's
 /// `processExports`: an error at the later export, with a note at the
-/// first. In Zig 0.16 a weak export collides too, with a strong one or
-/// with another weak one; 0.17 lets the linker choose among those.
-/// `compiler_rt`: an object built with `-fcompiler-rt`, whose compiler_rt
-/// 0.16 analyzes with the program, so that an export of a name it exports
-/// (`memcpy`) collides too.
-pub fn checkExportCollisions(zcu: *Zcu, compiler_rt: bool) !void {
+/// first. The linker chooses among weak ones.
+pub fn checkExportCollisions(zcu: *Zcu) !void {
     var first: std.AutoHashMapUnmanaged(InternPool.String, usize) = .empty;
     defer first.deinit(zcu.gpa);
     for (zcu.exports.items, 0..) |x, i| {
-        if (x.linkage != .strong and zcu.language != .zig_0_16) continue;
+        if (x.linkage != .strong) continue;
         const gop = try first.getOrPut(zcu.gpa, x.name);
         if (!gop.found_existing) {
             gop.value_ptr.* = i;
-            // bs puts only the compiler_rt functions a program calls in
-            // the object, but reports the collision as 0.16 does, at the
-            // program's export (0.16's error is at compiler_rt's).
-            if (compiler_rt and zcu.language == .zig_0_16) {
-                const name = zcu.ip.stringSlice(x.name);
-                if (compilerRtExport(.zig_0_16, name)) |rt| {
-                    try zcu.addError(x.file, try x.span(zcu), "exported symbol collision: {s}", .{name});
-                    try zcu.appendNote(.{ .file = x.file, .span = try x.span(zcu), .msg = try zcu.arena.allocator().print("compiler_rt exports it ('{s}' in lib/compiler_rt{s}{s}), which -fcompiler-rt puts in this object", .{ rt.decl, if (rt.file.len == 0) ".zig" else "/", rt.file }), .no_loc = true });
-                }
-            }
             continue;
         }
         const other = zcu.exports.items[gop.value_ptr.*];
@@ -980,7 +922,6 @@ pub fn diagnostics(zcu: *const Zcu, arena: Allocator, paths: diag.Paths) ![]diag
         try out.append(arena, .{ .code = e.code, .loc = if (e.no_loc) null else try zcu.diagLocIn(arena, paths, e.file, e.embed, e.span), .msg = e.msg, .notes = notes.items, .refs = try zcu.referenceTrace(arena, paths, e.unit), .candidates = e.candidates, .hint = e.hint, .fixes = fixes });
     }
     if (zcu.compile_logs.items.len != 0) try zcu.compileLogDiagnostics(arena, paths, &out);
-    for (zcu.c_import_errors.items) |body| try diag.fromBundle(arena, paths, try std.zig.Server.allocErrorBundle(arena, body), &out);
     return out.items;
 }
 
@@ -1922,76 +1863,22 @@ pub fn requestCompilerRtKey(zcu: *Zcu, key: []const u8) ![]const u8 {
 
 pub const RtExport = struct { file: []const u8, decl: []const u8 };
 
-/// `language`'s compiler_rt exports (src/compiler_rt_exports.zig).
-pub fn compilerRtExports(language: Language) []const compiler_rt_exports.Export {
-    return switch (language) {
-        .zig_0_16 => &compiler_rt_exports.zig_0_16,
-        .zig_0_17 => &compiler_rt_exports.zig_0_17,
-    };
-}
-
 /// The compiler_rt function or variable exporting `name` (`__eqtf2`,
-/// `__udivti3`, `sinf`, `sqrtf128`, `memcpy`, `__cpu_model`, ...) in
-/// `language`'s lib directory, or null if its compiler_rt does not export
-/// `name`. For `@extern` references and C objects, which upstream
-/// resolves against the compiler_rt it links. The tables are upstream's
-/// export lists (src/compiler_rt_exports.zig); the memory functions are
-/// the ones upstream exports in Debug builds (not `.small`).
-pub fn compilerRtExport(language: Language, name: []const u8) ?RtExport {
-    const maps = comptime blk: {
-        var m: [2]std.StaticStringMap(RtExport) = undefined;
-        for (&m, [2]Language{ .zig_0_16, .zig_0_17 }) |*map, l| {
-            const list = compilerRtExports(l);
-            @setEvalBranchQuota(200 * list.len);
-            var kvs: [list.len]struct { []const u8, RtExport } = undefined;
-            for (&kvs, list) |*kv, e| kv.* = .{ e[0], .{ .file = e[1], .decl = e[2] } };
-            map.* = .initComptime(kvs);
-        }
-        break :blk m;
+/// `__udivti3`, `sinf`, `sqrtf128`, `memcpy`, `__cpu_model`, ...) in the
+/// lib directory, or null if compiler_rt does not export `name`. For
+/// `@extern` references and C objects, which upstream resolves against
+/// the compiler_rt it links. The table is upstream's export list; the
+/// memory functions are the ones upstream exports in Debug builds (not
+/// `.small`).
+pub fn compilerRtExport(name: []const u8) ?RtExport {
+    const map = comptime blk: {
+        const list = &compiler_rt_exports.exports;
+        @setEvalBranchQuota(200 * list.len);
+        var kvs: [list.len]struct { []const u8, RtExport } = undefined;
+        for (&kvs, list) |*kv, e| kv.* = .{ e[0], .{ .file = e[1], .decl = e[2] } };
+        break :blk std.StaticStringMap(RtExport).initComptime(kvs);
     };
-    return maps[@backingInt(language)].get(name);
-}
-
-/// The declaration in `language`'s compiler_rt of function `name` in
-/// `file_name`, as the backends name it in 0.17's (`compilerRtKey`): the
-/// same in 0.17; in 0.16, which keeps compiler_rt in other files, the
-/// declaration exporting the same symbol. A declaration of `language`'s
-/// own (a key from the cache's manifest) stays as it is.
-pub fn compilerRtDecl(language: Language, file_name: []const u8, name: []const u8) RtExport {
-    const same: RtExport = .{ .file = file_name, .decl = name };
-    if (language == .zig_0_17) return same;
-    for (compilerRtExports(language)) |e| if (std.mem.eql(u8, e[1], file_name) and std.mem.eql(u8, e[2], name)) return same;
-    // A declaration is named after the symbol it exports (`sqrtq`, which
-    // 0.17 exports as `sqrtf128` only), else after one of its aliases
-    // (`__cmptf2` for `__lttf2`).
-    if (compilerRtExport(language, name)) |e| return e;
-    for (compilerRtExports(.zig_0_17)) |e| if (std.mem.eql(u8, e[1], file_name) and std.mem.eql(u8, e[2], name)) {
-        if (compilerRtExport(language, e[0])) |found| return found;
-    };
-    return same;
-}
-test compilerRtDecl {
-    // Every function 0.17's backends can name has its 0.16 declaration:
-    // the one exporting the same symbol, in 0.16's other files.
-    const t = std.testing;
-    for (compilerRtExports(.zig_0_17)) |e| {
-        const d = compilerRtDecl(.zig_0_16, e[1], e[2]);
-        const in_0_16 = for (compilerRtExports(.zig_0_16)) |o| {
-            if (std.mem.eql(u8, o[1], d.file) and std.mem.eql(u8, o[2], d.decl)) break true;
-        } else false;
-        if (!in_0_16) {
-            // Only what 0.16 does not have at all.
-            try t.expect(compilerRtExport(.zig_0_16, e[0]) == null);
-            try t.expect(compilerRtExport(.zig_0_16, e[2]) == null);
-        }
-    }
-    const lt = compilerRtDecl(.zig_0_16, "comparef.zig", "__cmptf2");
-    try t.expectEqualStrings("cmptf2.zig", lt.file);
-    const sqrt = compilerRtDecl(.zig_0_16, "sqrt.zig", "sqrtq");
-    try t.expectEqualStrings("sqrtq", sqrt.decl);
-    const float = compilerRtDecl(.zig_0_16, "float_from_int.zig", "__floatsidf");
-    try t.expectEqualStrings("floatsidf.zig", float.file);
-    try t.expectEqualStrings("comparef.zig", compilerRtDecl(.zig_0_17, "comparef.zig", "__cmptf2").file);
+    return map.get(name);
 }
 
 /// The files analysis starts from: builtin, std (whose start code imports
@@ -2046,7 +1933,6 @@ fn resolveCompilerRt(zcu: *Zcu, key: []const u8) !void {
         else => return zcu.addError(0, no_span, "unable to load compiler_rt file '{s}': {t}", .{ sub_path, err }),
     } orelse return zcu.addError(0, no_span, "compiler_rt file '{s}' not found", .{sub_path});
     try zcu.file_root_types.appendNTimes(zcu.gpa, .none, zcu.fe.files.items.len - zcu.file_root_types.items.len);
-    try zcu.fe.reserveCImports();
     var ty = try zcu.fileRootType(@backingInt(file_index));
     // A dotted name is in a nested container (fmv.zig's `x86`).
     var parts = std.mem.splitScalar(u8, name, '.');

@@ -13,7 +13,6 @@ const Builtin = @import("Builtin.zig");
 const cache = @import("cache.zig");
 const inline_ir = @import("codegen/inline.zig");
 const cpu_mod = @import("cpu.zig");
-const cpu016 = @import("cpu016.zig");
 const CSource = @import("CSource.zig");
 const diag = @import("diag.zig");
 const Doc = @import("Doc.zig");
@@ -26,7 +25,7 @@ const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
 const Ir = @import("Ir.zig");
 const IrPrint = @import("Ir/print.zig");
-const language = @import("language.zig");
+const minimum_zig = @import("minimum_zig.zig");
 const Archive = @import("link/Archive.zig");
 const ElfInput = @import("link/ElfInput.zig");
 const ElfMerge = @import("link/ElfMerge.zig");
@@ -44,19 +43,15 @@ const toolchain = @import("toolchain.zig");
 const TranslateC = @import("TranslateC.zig");
 const Zcu = @import("Zcu.zig");
 
-pub const zig_version = "0.17.1";
-
 /// Upstream's (src/main.zig).
 const thread_stack_size = 60 << 20;
 
 const usage =
     \\Usage: bs [command] [options]
     \\
-    \\bs is a fast Debug-mode compiler for Zig 0.17.1, and for Zig 0.16.0
-    \\in a project whose .bs.zon says .zig_version = "0.16". It needs
-    \\upstream zig 0.17.1 on PATH (or in BS_ZIG), and zig 0.16.0 for 0.16
-    \\(BS_ZIG_0_16): bs compiles that zig's std and runs its `zig cc` for
-    \\C. --zig-lib-dir or ZIG_LIB_DIR name another lib directory.
+    \\bs is a fast Debug-mode compiler for Zig 0.17.1. It needs upstream
+    \\zig 0.17.1 on PATH (or in BS_ZIG): bs compiles that zig's std and
+    \\runs its `zig cc` for C. --zig-lib-dir or ZIG_LIB_DIR name another lib directory.
     \\
     \\Commands:
     \\  build            Build project from build.zig
@@ -114,15 +109,9 @@ pub const Options = struct {
     /// without it the clamped host CPU for the native target, else the
     /// baseline.
     cpu: std.Target.Cpu = cpu_mod.baseline,
-    /// `-mcpu`, as given (`cpu016.resolve`).
-    mcpu: ?[]const u8 = null,
     /// The target `target` names (`checkTarget`).
     bs_target: InternPool.Target = .x86_64_linux,
     zig_lib_dir: ?[]const u8 = null,
-    /// `--zig-version`, as given.
-    zig_version: ?[]const u8 = null,
-    /// The Zig language the compilation is in, and why (`language.resolve`).
-    language: language.Choice = .{ .language = .newest, .source = .default },
     /// `--cache-dir` and `--global-cache-dir`.
     cache_dir: ?[]const u8 = null,
     global_cache_dir: ?[]const u8 = null,
@@ -263,8 +252,6 @@ pub const Options = struct {
     /// `-fllvm` (true) or `-fno-llvm` (false): the backend upstream would
     /// use (`llvmBackend`), which bs does not.
     use_llvm: ?bool = null,
-    /// `-fcompiler-rt` (true) or `-fno-compiler-rt` (false), as given.
-    compiler_rt: ?bool = null,
     function_sections: bool = false,
     data_sections: bool = false,
     /// `--verbose-cc`: print each Clang command line, as upstream.
@@ -304,9 +291,6 @@ pub const Options = struct {
     /// test` the module under test), which other modules' `--dep`s name.
     root_name: []const u8 = "root",
     root_deps: []const []const u8 = &.{},
-    /// The root module's C flags (`-I`, `-D`, ...), which its C sources
-    /// and Zig 0.16's `@cImport`s take after `c_global_cc_argv`.
-    root_cc_argv: []const []const u8 = &.{},
     modules: []const Frontend.ModuleArg = &.{},
 
     /// Whether upstream would compile this with LLVM, as its
@@ -377,11 +361,8 @@ const forwarded_commands: std.StaticStringMap(void) = .initComptime(.{ .{"cc"}, 
 /// mapping, zeroing and unmapping it, which was 0.3 ms and 68 of the 282
 /// page faults of a `zig build` compile step that the cache answers.
 ///
-/// The package fetcher's debug log (`bs build` of a Zig 0.16 project,
-/// Build16.zig) stays off, as in upstream's ReleaseSafe build runner.
 pub const std_options: std.Options = .{
     .signal_stack_size = if (std.debug.default_enable_segfault_handler) 1 << 18 else null,
-    .log_scope_levels = &.{.{ .scope = .fetch, .level = .info }},
 };
 
 pub fn main(init_std: std.process.Init) !void {
@@ -421,10 +402,7 @@ pub fn main(init_std: std.process.Init) !void {
     else if (std.mem.eql(u8, cmd, "test-obj"))
         .test_obj
     else if (std.mem.eql(u8, cmd, "version")) {
-        // The language's, as a `zig version` inside a Zig 0.16 build (a
-        // step's own `zig build`, zls's version check) runs zig 0.16.
-        const lang = (try language.resolve(arena, init.io, init.environ_map, null, null)).language;
-        try Io.File.stdout().writeStreamingAll(init.io, try arena.print("{s}\n", .{lang.versionString()}));
+        try Io.File.stdout().writeStreamingAll(init.io, toolchain.version ++ "\n");
         return;
     } else if (std.mem.eql(u8, cmd, "fmt")) {
         return zig_fmt.run(init.gpa, arena, init.io, raw_args[2..]);
@@ -440,7 +418,7 @@ pub fn main(init_std: std.process.Init) !void {
             if (std.mem.eql(u8, a, "--listen=-")) break true;
         } else false;
         const d: []const diag.Diagnostic = &.{.{ .code = .unsupported, .loc = null, .msg = msg }};
-        if (listen) return serveFailure(init, (try language.resolve(arena, init.io, init.environ_map, null, null)).language, d, .Exe);
+        if (listen) return serveFailure(init, d, .Exe);
         printDiagnostics(init.io, d, .text) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
         std.process.exit(1);
     } else fatal("unknown command: {s}", .{cmd});
@@ -469,7 +447,7 @@ pub fn main(init_std: std.process.Init) !void {
         .default => if (run_test)
             try testBinPath(arena, init.io, job.bsLocal(arena), job.stem)
         else if (command == .run or command == .@"test")
-            try runBinPath(arena, init.io, job.bsLocal(arena), job.compile_args, job.zig_lib_dir, job.opts.language.language, job.stem)
+            try runBinPath(arena, init.io, job.bsLocal(arena), job.compile_args, job.zig_lib_dir, job.stem)
         else
             try outputName(arena, command, opts.dynamic, opts.version, job.stem, opts.bs_target == .aarch64_macos),
     };
@@ -601,8 +579,6 @@ pub const Job = struct {
     builtin_dir: []const u8,
     /// The fuzzer's `builtin` (`-ffuzz` on an executable), else null.
     fuzzer_builtin_dir: ?[]const u8,
-    /// Zig 0.16: the CPU in 0.16's names, as builtin states it.
-    cpu_016: ?cpu016.Names,
     /// The target as the cache keys it (`cacheTarget`).
     cache_target: []const u8,
     /// The command line that keys the compilation in the cache.
@@ -626,13 +602,10 @@ pub const Job = struct {
             .global = opts.global_cache_dir,
             .local_is_global = command == .run,
         });
-        const lib = try toolchain.libDir(arena, init_.io, init_.environ_map, cache_dirs.global, opts.zig_lib_dir, opts.language.language);
+        const lib = try toolchain.libDir(arena, init_.io, init_.environ_map, cache_dirs.global, opts.zig_lib_dir);
         const zig_lib_dir = lib.path;
         const is_test = command.isTest();
-        // The newest under BS_TEST_LANGUAGE_KEYS, as the frontend's.
-        const builtin_language: language.Language = if (init_.environ_map.get("BS_TEST_LANGUAGE_KEYS") != null) .newest else opts.language.language;
         const builtin_opts: Builtin.Options = .{
-            .language = builtin_language,
             .output_mode = switch (command) {
                 .build_obj, .test_obj => .Obj,
                 .build_lib => .Lib,
@@ -656,7 +629,6 @@ pub const Job = struct {
             .macos = opts.macos_version,
             .link_libcpp = opts.link_libcpp,
             .cpu = opts.cpu,
-            .cpu_016 = if (builtin_language == .zig_0_16) try cpu016.resolve(arena, opts.bs_target.arch(), opts.bs_target == .aarch64_macos, opts.mcpu, opts.target == null or std.mem.eql(u8, opts.target.?, "native"), opts.cpu) else null,
             .target = opts.bs_target,
         };
         const builtin_dir = try Builtin.writeToCache(arena, init_.io, try Io.Dir.path.join(arena, &.{ cache_dirs.global, "bs" }), builtin_opts);
@@ -672,7 +644,7 @@ pub const Job = struct {
         }
         var job_opts = opts;
         job_opts.modules = modules;
-        if (opts.bs_target == .aarch64_macos) job_opts.macos_sdk = try CSource.darwinSdkVersion(arena, init_.io, init_.environ_map, cache_dirs.global, zig_lib_dir, opts.native_os, opts.language.language);
+        if (opts.bs_target == .aarch64_macos) job_opts.macos_sdk = try CSource.darwinSdkVersion(arena, init_.io, init_.environ_map, cache_dirs.global, zig_lib_dir, opts.native_os);
         // An executable or test that fuzzes links the fuzzer, whose
         // module family has a builtin of its own, as upstream's separate
         // compilation of it (a static library) does. A program other
@@ -680,7 +652,6 @@ pub const Job = struct {
         // fuzzer calls back itself (upstream's test/standalone/libfuzzer).
         const fuzzer_builtin_dir: ?[]const u8 = if (opts.fuzz and (is_test or command == .build_exe or command == .run))
             try Builtin.writeToCache(arena, init_.io, try Io.Dir.path.join(arena, &.{ cache_dirs.global, "bs" }), .{
-                .language = builtin_opts.language,
                 .output_mode = .Lib,
                 .is_test = false,
                 .single_threaded = opts.single_threaded,
@@ -690,7 +661,6 @@ pub const Job = struct {
                 .error_tracing = false,
                 .valgrind = false,
                 .cpu = opts.cpu,
-                .cpu_016 = builtin_opts.cpu_016,
                 .linux = opts.linux,
                 .target = opts.bs_target,
             })
@@ -736,7 +706,6 @@ pub const Job = struct {
             .cache_dirs = cache_dirs,
             .builtin_dir = builtin_dir,
             .fuzzer_builtin_dir = fuzzer_builtin_dir,
-            .cpu_016 = builtin_opts.cpu_016,
             .cache_target = try cacheTarget(arena, &opts, init_.environ_map),
             .compile_args = compile_args.items,
             .link_objects = link_objects,
@@ -780,7 +749,7 @@ pub const Job = struct {
         const tests_std = job.opts.command.isTest() and
             (Frontend.testsStd(job.gpa, job.zig_lib_dir, job.opts.root_src_path) catch fatal("out of memory", .{}));
         // A cache that cannot be opened (a full disk, say) costs reuse, not the build.
-        var i = Incremental.open(job.gpa, job.io, job.cache_dirs, job.compile_args, job.zig_lib_dir, job.opts.language.language, job.trusted_lib, job.opts.root_name, tests_std, job.cache_target, env.get("BS_CACHE_TIMING") != null) catch |err| {
+        var i = Incremental.open(job.gpa, job.io, job.cache_dirs, job.compile_args, job.zig_lib_dir, job.trusted_lib, job.opts.root_name, tests_std, job.cache_target, env.get("BS_CACHE_TIMING") != null) catch |err| {
             std.log.warn("unable to use the cache: {t}", .{err});
             return null;
         };
@@ -829,17 +798,6 @@ pub const Job = struct {
     }
 };
 
-/// `Zcu.c_importer` of a compilation: `TranslateC.cImport` for its job.
-const CImporter = struct {
-    init: std.process.Init,
-    job: *const Job,
-
-    fn run(ctx: *anyopaque, c_src: []const u8, cc_argv: []const []const u8) anyerror!Zcu.CImport {
-        const c: *CImporter = @ptrCast(@alignCast(ctx));
-        return TranslateC.cImport(c.init, c.job, c_src, cc_argv);
-    }
-};
-
 pub const Outcome = union(enum) {
     /// `cache_hit`: the inputs had not changed and the output was relinked
     /// from the cache. `at_alt`: the build wrote `alt_path`, not `out_path`.
@@ -856,34 +814,19 @@ pub const Outcome = union(enum) {
 /// (`serve`).
 pub fn compile(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, out_path: ?[]const u8, alt_path: ?[]const u8, prog: std.Progress.Node, inputs: ?*std.ArrayList(u8)) !Outcome {
     const outcome = try compileJob(init, job, inc_opt, out_path, alt_path, prog, inputs);
-    if (outcome == .errors and outcome.errors.len != 0) if (job.opts.language.minimum_zon) |zon| {
-        if (job.opts.language.language == language.Language.newest) return .{ .errors = try noteMinimum(init.arena.allocator(), init.io, job, outcome.errors, zon) };
-    };
+    if (outcome == .errors and outcome.errors.len != 0) return .{ .errors = try noteMinimum(init.arena.allocator(), init.io, job, outcome.errors) };
     return outcome;
 }
 
-/// `diags` with a note on the first error about the `minimum_zig_version`
-/// of the `build.zig.zon` at `zon`, for a build in 0.17 that failed: a
-/// lower bound, it does not choose the language (language.zig). For
-/// 0.16.x the note names the `.bs.zon` that builds the project as 0.16;
-/// for a release newer than the newest, that bs does not know it.
-fn noteMinimum(arena: Allocator, io: Io, job: *const Job, diags: []const diag.Diagnostic, zon: []const u8) ![]const diag.Diagnostic {
-    const field = try language.minimumField(arena, io, zon) orelse return diags;
-    const paths: diag.Paths = try .init(arena, io, job.zig_lib_dir);
-    const offset: u32 = @intCast(field.offset);
-    const newest = language.Language.newest;
-    const note: diag.Note = .{
-        .loc = try paths.loc(arena, zon, field.source, offset, offset, offset + @as(u32, @intCast(field.value.len)) + 2, false),
-        .msg = switch (field.kind) {
-            .zig_0_16 => try arena.print("bs built this as Zig {s}: minimum_zig_version '{s}' does not choose the language; if this is Zig 0.16 code, put `.zig_version = \"0.16\"` in a .bs.zon beside the build.zig.zon", .{ newest.name(), field.value }),
-            .newer => try arena.print("bs built this as Zig {s}: minimum_zig_version '{s}' names a release this bs does not know; it knows Zig languages up to {s}", .{ newest.name(), field.value, newest.name() }),
-        },
-    };
-    // Not on a lint finding, which is the same in either language.
+/// `diags` with `minimum_zig.note` on the first error that is not a lint
+/// finding.
+fn noteMinimum(arena: Allocator, io: Io, job: *const Job, diags: []const diag.Diagnostic) ![]const diag.Diagnostic {
     const i = for (diags, 0..) |d, i| switch (d.code) {
         .style, .deprecated, .@"lint-config" => {},
         else => break i,
     } else return diags;
+    if (job.opts.root_src_path.len == 0) return diags;
+    const note = try minimum_zig.note(arena, io, try .init(arena, io, job.zig_lib_dir), job.opts.root_src_path) orelse return diags;
     const out = try arena.dupe(diag.Diagnostic, diags);
     out[i].notes = try std.mem.concat(arena, diag.Note, &.{ out[i].notes, &.{note} });
     return out;
@@ -1013,7 +956,7 @@ const InputsRecord = struct {
     fn open(arena: Allocator, job: *const Job) ?InputsRecord {
         const io = job.io;
         const start = Io.Clock.real.now(io);
-        _, const key = Incremental.compilationKey(arena, io, job.compile_args, job.zig_lib_dir, job.opts.language.language, job.cache_target) catch return null;
+        _, const key = Incremental.compilationKey(arena, io, job.compile_args, job.zig_lib_dir, job.cache_target) catch return null;
         const local = Io.Dir.cwd().createDirPathOpen(io, job.cache_dirs.local, .{}) catch return null;
         defer local.close(io);
         const dir = cache.compilationDir(io, local, key) catch return null;
@@ -1183,7 +1126,7 @@ fn compileCOnly(init: std.process.Init, job: *const Job, batch: ?*CSource.Batch,
     const io = init.io;
     // The stamp covers the C objects and the output, not object inputs.
     const stamp_path: ?[]const u8 = if (out_path != null and job.opts.link_inputs.len == 0) path: {
-        _, const key = try Incremental.compilationKey(arena, io, job.compile_args, job.zig_lib_dir, job.opts.language.language, "c archive");
+        _, const key = try Incremental.compilationKey(arena, io, job.compile_args, job.zig_lib_dir, "c archive");
         break :path try Io.Dir.path.join(arena, &.{ job.bsLocal(arena), "car", &std.fmt.bytesToHex(@as([16]u8, @bitCast(key)), .lower) });
     } else null;
     // Object inputs alone (no batch) go into the output every build.
@@ -1328,7 +1271,6 @@ fn startC(init: std.process.Init, job: *const Job) !*CSource.Batch {
     // `Module.create`.
     const macos = opts.bs_target == .aarch64_macos;
     return CSource.start(init.gpa, init.io, init.environ_map, opts.c_sources, .{
-        .language = opts.language.language,
         .zig_lib_dir = job.zig_lib_dir,
         .local_cache = job.cache_dirs.local,
         .glibc_version = if (macos) null else opts.glibc_version,
@@ -1399,9 +1341,6 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     const plain = try plainC(arena, &opts, c_batch);
     const fe_node = prog.start("Load Sources", 0);
     var fe: Frontend = try .init(init.gpa, init.io, job.zig_lib_dir, .{
-        .language = opts.language.language,
-        // With 0.17's frontend and Sema, as test/language/keys.sh says.
-        .syntax_language = if (init.environ_map.get("BS_TEST_LANGUAGE_KEYS") != null) .newest else null,
         .root_src_path = if (is_test) test_runner else if (opts.c_root) try Builtin.writeCMain(arena, init.io, try Io.Dir.path.join(arena, &.{ job.cache_dirs.global, "bs" }), plain) else opts.root_src_path,
         .root_dir = opts.root_dir,
         .builtin_dir = job.builtin_dir,
@@ -1409,7 +1348,6 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
         .custom_test_runner = is_test and opts.test_runner != null,
         .root_name = opts.root_name,
         .root_deps = opts.root_deps,
-        .root_cc_argv = opts.root_cc_argv,
         .modules = opts.modules,
         .fuzz = opts.root_fuzz,
         .error_tracing = opts.error_tracing,
@@ -1469,10 +1407,6 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
         Incremental.inputPath(arena, &path_buf, &fe, f.module, f.sub_path) catch {};
         appendInput(arena, list, path_buf.items) catch {};
     };
-    // Zig 0.16's `@cImport`s translate with this job's target and flags.
-    var c_importer: CImporter = .{ .init = init, .job = job };
-    zcu.c_importer = .{ .ctx = &c_importer, .run = CImporter.run };
-    defer if (inputs) |list| for (zcu.c_imports.items) |c| appendCInputs(arena, list, c.inputs) catch {};
     zcu.is_test = is_test;
     zcu.name_pins = pins.*;
     zcu.single_threaded = opts.single_threaded;
@@ -1666,9 +1600,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     try zcu.lint_covered.resize(init.gpa, fe.files.items.len, false);
     for (lint_state.covered_files.items) |i| zcu.lint_covered.set(i);
     try zcu.analyzeAll(&emit);
-    // As upstream, `-fcompiler-rt` makes an object's compiler_rt part of
-    // the compilation.
-    try zcu.checkExportCollisions(opts.command.isObj() and opts.compiler_rt == true);
+    try zcu.checkExportCollisions();
     if (bench_runs != 0) try emit.benchCodegen(bench_runs);
     stages.markSplit("sema", "codegen", emit.codegen_ns);
     sema_node.end();
@@ -1760,7 +1692,6 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     if (rec) |r| if (linked) {
         var c_inputs: std.ArrayList(u8) = .empty;
         if (c_batch) |b| try c_inputs.appendSlice(arena, (try b.wait()).inputs);
-        for (zcu.c_imports.items) |c| try appendInput(arena, &c_inputs, c.inputs);
         try r.write(arena, init.io, job, &fe, &zcu, c_inputs.items, bin_path);
         lint_state.record(init.io, r.dir);
     };
@@ -1794,8 +1725,7 @@ fn printEnv(init: std.process.Init) !void {
     const cwd = try std.process.currentPathAlloc(io, arena);
     const dirs = Frontend.resolveCacheDirs(arena, io, env, .{ .local_is_global = true });
     // As `version`.
-    const lang = (try language.resolve(arena, io, env, null, null)).language;
-    const lib_dir = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, (try toolchain.libDir(arena, io, env, dirs.global, null, lang)).path });
+    const lib_dir = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, (try toolchain.libDir(arena, io, env, dirs.global, null)).path });
     var buf: [4096]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &buf);
     var serializer: std.zon.Serializer = .{ .writer = &out.interface };
@@ -1804,7 +1734,7 @@ fn printEnv(init: std.process.Init) !void {
     try root.field("lib_dir", lib_dir, .{});
     try root.field("std_dir", try Io.Dir.path.join(arena, &.{ lib_dir, "std" }), .{});
     try root.field("global_cache_dir", try Io.Dir.path.resolveAlloc(arena, &.{ cwd, dirs.global }), .{});
-    try root.field("version", lang.versionString(), .{});
+    try root.field("version", @as([]const u8, toolchain.version), .{});
     try root.field("target", "x86_64-linux-none", .{});
     var env_struct = try root.beginStructField("env", .{});
     inline for (@typeInfo(std.zig.EnvVar).@"enum".field_names) |field_name| {
@@ -2143,11 +2073,8 @@ fn serve(init: std.process.Init, args: []const []const u8, opts: Options) !void 
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
     // The release whose build runner asks: it fails the step on another.
-    try server.serveStringMessage(.zig_version, opts.language.language.versionString());
-    // Zig 0.16's protocol has no `config` message, and its runner knows
-    // four path prefixes, without 0.17's `build_root` (`prefixInputs`).
-    const v0_16 = opts.language.language == .zig_0_16;
-    if (!v0_16) try server.serveConfig(.{ .flags = .{
+    try server.serveStringMessage(.zig_version, toolchain.version);
+    try server.serveConfig(.{ .flags = .{
         .output_mode = switch (opts.command) {
             .build_obj, .test_obj => .Obj,
             .build_lib => .Lib,
@@ -2172,7 +2099,7 @@ fn serve(init: std.process.Init, args: []const []const u8, opts: Options) !void 
     const Out = struct { digest: [16]u8, bin: ?[]const u8, docs: ?[]const u8 };
     var outs: [2]Out = undefined;
     if (job) |*j| {
-        _, const key = try Incremental.compilationKey(arena, io, j.compile_args, j.zig_lib_dir, j.opts.language.language, j.cache_target);
+        _, const key = try Incremental.compilationKey(arena, io, j.compile_args, j.zig_lib_dir, j.cache_target);
         const name = try outputName(arena, opts.command, opts.dynamic, opts.version, j.stem, opts.bs_target == .aarch64_macos);
         // A step without a binary (`-fno-emit-bin`, such as a `check`
         // step) still links one there when the cache can take the build:
@@ -2237,7 +2164,7 @@ fn serve(init: std.process.Init, args: []const []const u8, opts: Options) !void 
         if (compiler_id) |p| try appendInput(arena, &inputs, p);
         if (outcome == .ok and outcome.ok.at_alt) current = 1 - current;
         const docs_path = outs[current].docs;
-        const prefixed = try prefixInputs(arena, io, inputs.items, .{ .zig_lib_dir = j.zig_lib_dir, .trusted_lib = j.trusted_lib, .cache_dirs = j.cache_dirs, .build_root = if (v0_16) null else j.opts.build_root });
+        const prefixed = try prefixInputs(arena, io, inputs.items, .{ .zig_lib_dir = j.zig_lib_dir, .trusted_lib = j.trusted_lib, .cache_dirs = j.cache_dirs, .build_root = j.opts.build_root });
         if (prefixed.len != 0) try server.serveStringMessage(.file_system_inputs, prefixed);
         switch (outcome) {
             .ok => |r| {
@@ -2254,15 +2181,15 @@ fn serve(init: std.process.Init, args: []const []const u8, opts: Options) !void 
 
 /// Answers every update with `diags`, for a command bs does not
 /// implement.
-fn serveFailure(init: std.process.Init, lang: language.Language, diags: []const diag.Diagnostic, output_mode: std.lang.OutputMode) !void {
+fn serveFailure(init: std.process.Init, diags: []const diag.Diagnostic, output_mode: std.lang.OutputMode) !void {
     const io = init.io;
     var in_buf: [256]u8 = undefined;
     var out_buf: [4096]u8 = undefined;
     var in = Io.File.stdin().readerStreaming(io, &in_buf);
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
-    try server.serveStringMessage(.zig_version, lang.versionString());
-    if (lang != .zig_0_16) try server.serveConfig(.{ .flags = .{ .output_mode = output_mode, .link_mode = .static, .link_libc = false, .link_libcpp = false, .link_libunwind = false, .pie = false } });
+    try server.serveStringMessage(.zig_version, toolchain.version);
+    try server.serveConfig(.{ .flags = .{ .output_mode = output_mode, .link_mode = .static, .link_libc = false, .link_libcpp = false, .link_libunwind = false, .pie = false } });
     while (try nextUpdate(&server)) try serveErrors(&server, init.gpa, diags, null);
     std.process.exit(0);
 }
@@ -2395,16 +2322,13 @@ fn runExe(init: std.process.Init, path: []const u8, run_args: []const []const u8
 }
 
 /// Where `bs run` puts the program: a directory of the cache per
-/// compilation, so that running it again relinks in place. A program
-/// in another Zig language is another program.
-fn runBinPath(arena: Allocator, io: Io, cache_dir: []const u8, compile_args: []const []const u8, zig_lib_dir: []const u8, lang: language.Language, stem: []const u8) ![]const u8 {
+/// compilation, so that running it again relinks in place.
+fn runBinPath(arena: Allocator, io: Io, cache_dir: []const u8, compile_args: []const []const u8, zig_lib_dir: []const u8, stem: []const u8) ![]const u8 {
     var h: std.hash.Wyhash = .init(0);
     const cwd = try std.process.currentPathAlloc(io, arena);
     h.update(cwd);
     h.update(&.{0});
     h.update(zig_lib_dir);
-    h.update(&.{0});
-    h.update(lang.versionString());
     for (compile_args) |a| {
         h.update(&.{0});
         h.update(a);
@@ -2498,6 +2422,7 @@ const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
     .{"-fstack-check"},                  .{"-fno-stack-check"},
     .{"-fstack-protector"},              .{"-fno-stack-protector"},
     .{"-fomit-frame-pointer"},           .{"-fno-omit-frame-pointer"},
+    .{"-fcompiler-rt"},                  .{"-fno-compiler-rt"},
     .{"-fno-PIC"},                       .{"-fno-PIE"},
     .{"-fbuiltin"},                      .{"-fno-builtin"},
     .{"-mred-zone"},                     .{"-mno-red-zone"},
@@ -2571,7 +2496,7 @@ const unsupported_flags: std.StaticStringMap([]const u8) = .initComptime(.{
 /// Runs upstream zig of the compilation's release in place of bs, for a
 /// compilation with `-fllvm` or a release mode (`Options.handOff`; `why`
 /// is that flag), with the same command line (`args`, the command first)
-/// but bs's own flags (`--zig-version`, `--error-format`). Under
+/// but bs's own flags (`--error-format`). Under
 /// `--listen=-` zig answers the build runner itself, and the step's name
 /// and `why` go to `BuildRunner.handoff_env`'s directory for `bs build` to
 /// report (a compiler's stderr would fail the step); on the command line
@@ -2581,33 +2506,32 @@ const unsupported_flags: std.StaticStringMap([]const u8) = .initComptime(.{
 fn handToZig(init: std.process.Init, args: []const []const u8, opts: *const Options, why: []const u8) !noreturn {
     const arena = init.arena.allocator();
     const io = init.io;
-    const lang = opts.language.language;
     const refuse = struct {
         fn f(i: std.process.Init, o: *const Options, msg: []const u8) !noreturn {
             const d: []const diag.Diagnostic = &.{.{ .code = .unsupported, .loc = null, .msg = msg }};
             if (o.listen) {
-                try serveFailure(i, o.language.language, d, .Exe);
+                try serveFailure(i, d, .Exe);
                 std.process.exit(0);
             }
             printDiagnostics(i.io, d, o.error_format) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
             std.process.exit(1);
         }
     }.f;
-    const need = try arena.print("{s}, which bs hands to upstream zig {s} (BS_FALLBACK=off builds it with bs),", .{ why, lang.versionString() });
-    const found = toolchain.findZigFor(arena, io, init.environ_map, lang);
+    const need = try arena.print("{s}, which bs hands to upstream zig {s} (BS_FALLBACK=off builds it with bs),", .{ why, toolchain.version });
+    const found = toolchain.findZig(arena, io, init.environ_map);
     const zig = found.found orelse
-        try refuse(init, opts, try arena.print("{s} needs it in {s}, on PATH, or at {s}", .{ need, toolchain.envVar(lang), found.looked }));
-    if (try CSource.checkZig(arena, io, zig, lang, why)) |msg| try refuse(init, opts, msg);
+        try refuse(init, opts, try arena.print("{s} needs it in BS_ZIG, on PATH, or at {s}", .{ need, found.looked }));
+    if (try CSource.checkZig(arena, io, zig, why)) |msg| try refuse(init, opts, msg);
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(arena, zig);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--zig-version") or std.mem.eql(u8, a, "--error-format")) {
+        if (std.mem.eql(u8, a, "--error-format")) {
             i += 1;
             continue;
         }
-        if (std.mem.startsWith(u8, a, "--zig-version=") or std.mem.startsWith(u8, a, "--error-format=")) continue;
+        if (std.mem.startsWith(u8, a, "--error-format=")) continue;
         try argv.append(arena, a);
     }
     const name = opts.name orelse Io.Dir.path.stem(if (opts.root_src_path.len != 0) opts.root_src_path else if (opts.c_sources.len != 0) opts.c_sources[0].path else opts.root_name);
@@ -2741,8 +2665,6 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             mcpu = if (arg.len > "-mcpu".len) arg["-mcpu=".len..] else nextArg(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--zig-lib-dir")) {
             opts.zig_lib_dir = nextArg(args, &i, arg);
-        } else if (std.mem.eql(u8, arg, "--zig-version")) {
-            opts.zig_version = nextArg(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--cache-dir")) {
             opts.cache_dir = nextArg(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--global-cache-dir")) {
@@ -2809,8 +2731,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             // module, and `--dep`s on it name nothing.
             const eq = std.mem.findScalar(u8, spec, '=');
             const takes: enum { rootless, root, module } = if (eq == null) .rootless else if (root == null and !rootless_root) .root else .module;
-            // The module's C files, arguments and options; its C flags
-            // are also its `@cImport`s'.
+            // The module's C files, arguments and options.
             const module_cc = try cc_argv.toOwnedSlice(arena);
             switch (takes) {
                 .rootless => {
@@ -2825,7 +2746,6 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
                     root = spec[eq.? + 1 ..];
                     opts.root_name = spec[0..eq.?];
                     opts.root_deps = try deps.toOwnedSlice(arena);
-                    opts.root_cc_argv = module_cc;
                     root_fuzz = fuzz;
                     root_mode = mode;
                     root_c_flags = c_flags;
@@ -2834,7 +2754,6 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
                     .name = spec[0..eq.?],
                     .path = spec[eq.? + 1 ..],
                     .deps = try deps.toOwnedSlice(arena),
-                    .cc_argv = module_cc,
                     .no_builtin = c_flags.no_builtin,
                     .sanitize_c = c_flags.sanitize_c,
                     .fuzz = fuzz,
@@ -2898,10 +2817,6 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             // bs uses its own backend either way; the flag chooses the one
             // `builtin.zig_backend` names (`llvmBackend`).
             opts.use_llvm = arg[2] == 'l';
-        } else if (std.mem.eql(u8, arg, "-fcompiler-rt") or std.mem.eql(u8, arg, "-fno-compiler-rt")) {
-            // Changes only Zig 0.16's export collisions (`Zcu.checkExportCollisions`):
-            // bs links the compiler_rt functions a program uses either way.
-            opts.compiler_rt = arg[2] == 'c';
         } else if (ignored_flags.has(arg)) {
             // Changes nothing bs does.
         } else if (ignored_flags_with_arg.has(arg)) {
@@ -3043,7 +2958,6 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             opts.c_only = true;
     }
     opts.root_src_path = root orelse if (opts.unsupported != null or opts.c_only or opts.c_root) "" else fatal("expected a root source file", .{});
-    opts.language = try language.resolve(arena, io, environ_map, opts.zig_version, root);
     opts.test_filters = test_filters.items;
     opts.force_undefined = force_undefined.items;
     // As upstream: `-L` directories that do not exist are left out, and
@@ -3153,7 +3067,6 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         c_flags.optimize = mode.optimize;
         root_c_flags = c_flags;
         const module_cc = try cc_argv.toOwnedSlice(arena);
-        if (positional_root) opts.root_cc_argv = module_cc;
         for (c_files.items[c_owned..]) |*f| {
             f.cc_argv = module_cc;
             f.flags = c_flags;
@@ -3299,7 +3212,6 @@ fn unsupportedTarget(opts: *Options, arena: Allocator, target: []const u8) void 
 /// (`cpu.targetDefault`). `zig build` passes `-mcpu baseline` with an
 /// explicit target and `-mcpu native` for `-Dcpu=native`.
 pub fn resolveCpu(opts: *Options, arena: Allocator, io: Io, mcpu: ?[]const u8) void {
-    opts.mcpu = mcpu;
     const native = opts.target == null or std.mem.eql(u8, opts.target.?, "native");
     const macos = opts.bs_target == .aarch64_macos;
     if (opts.bs_target == .x86_64_linux) {
@@ -3649,9 +3561,8 @@ test {
     _ = @import("BlockCache.zig");
     _ = @import("ToolRecord.zig");
     _ = @import("cache.zig");
-    _ = @import("language.zig");
+    _ = @import("minimum_zig.zig");
     _ = @import("cpu.zig");
-    _ = @import("cpu016.zig");
     _ = @import("link/Atom.zig");
     _ = @import("link/Elf.zig");
     _ = @import("link/VersionScript.zig");

@@ -38,8 +38,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
-const frontend = @import("frontend");
-const Ast = frontend.Ast;
+const Ast = std.zig.Ast;
 
 const rules = @import("rules.zig");
 

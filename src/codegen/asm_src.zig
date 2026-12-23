@@ -5,8 +5,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const frontend = @import("frontend");
-const Ast = frontend.Ast;
+const Ast = std.zig.Ast;
 
 const InternPool = @import("../InternPool.zig");
 const Atom = @import("../link/Atom.zig");
@@ -61,7 +60,7 @@ pub fn find(zcu: *Zcu, func: InternPool.Index, inl: ?Atom.Debug.Inline, files: [
 }
 
 /// The token that closes the parentheses after `asm` token `t`.
-fn closes(tags: []const frontend.Token.Tag, t: u32) u32 {
+fn closes(tags: []const std.zig.Token.Tag, t: u32) u32 {
     var k = t + 1;
     if (k < tags.len and tags[k] == .keyword_volatile) k += 1;
     var depth: u32 = 0;

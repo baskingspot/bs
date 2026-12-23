@@ -1,10 +1,9 @@
-//! Upstream zig as bs finds it at run time, one release per language bs
-//! compiles (`language.Language`): the zig whose lib directory bs
+//! Upstream zig as bs finds it at run time: the zig whose lib directory bs
 //! compiles against (std, compiler_rt, the build runner, translate-c,
 //! libc's sources), and whose `zig clang` compiles C (`CSource`). A
 //! released bs has no build tree, so the only build-time path here is the
-//! last fallback, for development builds of the newest language (see
-//! "Finding upstream zig" in docs/slop/architecture.md).
+//! last fallback, for development builds (see "Finding upstream zig" in
+//! docs/slop/architecture.md).
 
 const std = @import("std");
 const Io = std.Io;
@@ -13,37 +12,18 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const cache = @import("cache.zig");
-const Language = @import("language.zig").Language;
 const main = @import("main.zig");
+
+/// The Zig release whose language bs compiles and whose upstream zig it uses.
+pub const version = "0.17.1";
 
 pub const Found = struct { found: ?[]const u8, looked: []const u8 };
 
-/// Upstream zig 0.17.1 (`findZigFor`).
+/// Upstream zig: `BS_ZIG`, else `zig` on PATH, else where `.agents/setup`
+/// installs it.
 pub fn findZig(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) Found {
-    return findZigFor(arena, io, environ, .zig_0_17);
-}
-
-/// The environment variable that names the upstream zig of `language`.
-pub fn envVar(language: Language) []const u8 {
-    return switch (language) {
-        .zig_0_16 => "BS_ZIG_0_16",
-        .zig_0_17 => "BS_ZIG",
-    };
-}
-
-/// The upstream zig of `language`. For the newest: `BS_ZIG`, else `zig`
-/// on PATH, else where `.agents/setup` installs it. For 0.16:
-/// `BS_ZIG_0_16`, else where `.agents/setup` installs it, else `zig` on
-/// PATH, which is usually the newest release's.
-pub fn findZigFor(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, language: Language) Found {
-    if (environ.get(envVar(language))) |p| return .{ .found = p, .looked = p };
-    return switch (language) {
-        .zig_0_17 => onPath(arena, io, environ) orelse installed(arena, io, environ, language),
-        .zig_0_16 => blk: {
-            const in_cache = installed(arena, io, environ, language);
-            break :blk if (in_cache.found != null) in_cache else onPath(arena, io, environ) orelse in_cache;
-        },
-    };
+    if (environ.get("BS_ZIG")) |p| return .{ .found = p, .looked = p };
+    return onPath(arena, io, environ) orelse installed(arena, io, environ);
 }
 
 fn onPath(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) ?Found {
@@ -56,8 +36,7 @@ fn onPath(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) ?Fo
     return null;
 }
 
-fn installed(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, language: Language) Found {
-    const version = language.versionString();
+fn installed(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) Found {
     const home = environ.get("HOME") orelse return .{ .found = null, .looked = "~/.cache/bs" };
     const host = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag);
     const subs = [_][]const u8{
@@ -75,16 +54,16 @@ fn installed(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, 
 const Check = union(enum) { lib_dir: []const u8, bad: []const u8 };
 
 /// Asks `zig` for its version and lib directory (`zig version`, then
-/// `zig env`), once per binary and version: its lib directory is kept in
+/// `zig env`), once per binary: its lib directory is kept in
 /// `<global cache>/bs/zig/<hash>`, keyed by the binary's real path, inode,
-/// size, mtime and ctime, and the version for any but the newest, so that
-/// a build reads one small file instead of running zig (2–5 ms).
-fn check(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, zig: []const u8, version: []const u8) !Check {
+/// size, mtime and ctime, so that a build reads one small file instead of
+/// running zig (2–5 ms).
+fn check(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, zig: []const u8) !Check {
     const cwd = Io.Dir.cwd();
     const memo: ?[]const u8 = memo: {
         const real = cwd.realPathFileAlloc(io, zig, arena) catch break :memo null;
         const st = cwd.statFile(io, real, .{}) catch break :memo null;
-        const key = try arena.print("{s}\x00{d}\x00{d}\x00{d}\x00{d}{s}", .{ real, st.inode, st.size, st.mtime.toNanoseconds(), st.ctime.toNanoseconds(), if (std.mem.eql(u8, version, Language.newest.versionString())) "" else version });
+        const key = try arena.print("{s}\x00{d}\x00{d}\x00{d}\x00{d}", .{ real, st.inode, st.size, st.mtime.toNanoseconds(), st.ctime.toNanoseconds() });
         break :memo try arena.print("{s}/bs/zig/{x:0>32}", .{ global_cache, cache.hash(0, key) });
     };
     // `zig` may be a version manager's shim that picks another zig later,
@@ -131,12 +110,12 @@ pub const LibDir = struct { path: []const u8, trusted: bool };
 /// default. One given explicitly is trusted if it is the default too, as
 /// under `bs build`, which passes the default to every step. Exits with an
 /// error when the default is needed and there is none.
-pub fn libDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, override: ?[]const u8, language: Language) !LibDir {
-    const explicit = override orelse environ.get("ZIG_LIB_DIR") orelse return switch (try defaultLibDir(arena, io, environ, global_cache, language)) {
+pub fn libDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, override: ?[]const u8) !LibDir {
+    const explicit = override orelse environ.get("ZIG_LIB_DIR") orelse return switch (try defaultLibDir(arena, io, environ, global_cache)) {
         .path => |p| .{ .path = p, .trusted = true },
         .missing => |msg| main.fatal("{s}", .{msg}),
     };
-    const default = switch (try defaultLibDir(arena, io, environ, global_cache, language)) {
+    const default = switch (try defaultLibDir(arena, io, environ, global_cache)) {
         .path => |p| p,
         .missing => return .{ .path = explicit, .trusted = false },
     };
@@ -146,27 +125,20 @@ pub fn libDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map,
     return .{ .path = explicit, .trusted = std.mem.eql(u8, a, b) };
 }
 
-/// The lib directory of `language`'s upstream zig (`findZigFor`), else, in
-/// a development build of the newest, the one bs was built with, if it is
-/// still there. Otherwise why there is none, for the user.
-fn defaultLibDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, language: Language) !union(enum) { path: []const u8, missing: []const u8 } {
-    const version = language.versionString();
-    const zig = findZigFor(arena, io, environ, language);
-    const bad: ?[]const u8 = if (zig.found) |p| switch (try check(arena, io, environ, global_cache, p, version)) {
+/// The lib directory of upstream zig (`findZig`), else the one bs was
+/// built with, if it is still there. Otherwise why there is none, for the user.
+fn defaultLibDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8) !union(enum) { path: []const u8, missing: []const u8 } {
+    const zig = findZig(arena, io, environ);
+    const bad: ?[]const u8 = if (zig.found) |p| switch (try check(arena, io, environ, global_cache, p)) {
         .lib_dir => |lib| return .{ .path = lib },
         .bad => |why| why,
     } else null;
-    if (language == Language.newest) {
-        const built = try Io.Dir.path.join(arena, &.{ build_options.zig_lib_dir, "std", "std.zig" });
-        if (Io.Dir.cwd().access(io, built, .{})) |_| return .{ .path = build_options.zig_lib_dir } else |_| {}
-    }
+    const built = try Io.Dir.path.join(arena, &.{ build_options.zig_lib_dir, "std", "std.zig" });
+    if (Io.Dir.cwd().access(io, built, .{})) |_| return .{ .path = build_options.zig_lib_dir } else |_| {}
     const need = try arena.print("bs needs upstream zig {s}, whose std library it compiles", .{version});
-    const fix = switch (language) {
-        .zig_0_17 => try arena.print("install zig {s} and put it on PATH (or set BS_ZIG to it), or pass --zig-lib-dir <its lib directory>", .{version}),
-        .zig_0_16 => try arena.print("install zig {s} in ~/.cache/bs/zig-{s}-{s} (or set BS_ZIG_0_16 to it), or pass --zig-lib-dir <its lib directory>", .{ version, @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag), version }),
-    };
+    const fix = try arena.print("install zig {s} and put it on PATH (or set BS_ZIG to it), or pass --zig-lib-dir <its lib directory>", .{version});
     return .{ .missing = if (bad) |why|
         try arena.print("{s}, and {s}; {s}", .{ need, why, fix })
     else
-        try arena.print("{s}, and found no zig in {s}, on PATH, or at {s}; {s}", .{ need, envVar(language), zig.looked, fix }) };
+        try arena.print("{s}, and found no zig in BS_ZIG, on PATH, or at {s}; {s}", .{ need, zig.looked, fix }) };
 }

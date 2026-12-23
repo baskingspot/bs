@@ -248,9 +248,6 @@ expect "error: 'add' is declared in 'hello' but is not pub"
 expect "error: build.zig generates the root file of module 'c'"
 ! "$bs" doc nope >"$work/log" 2>&1 || fail "bs doc nope succeeded"
 expect "error: no module 'nope'; the modules are std, "
-"$bs" doc --zig-version 0.16 std.ArrayList >"$work/log" 2>&1 || fail "bs doc --zig-version 0.16 std.ArrayList"
-expect "0.16.0/lib/std/std.zig:49"
-expect "has been passed to an allocator's resize or free function."
 ;;
 *)
     fail "unknown part '$part'"

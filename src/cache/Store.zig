@@ -32,8 +32,7 @@
 //! fall out of use.
 //!
 //! The global cache's ZIR (`<global cache>/bs/zir/<32 hex>`, every
-//! project's, `Frontend`, and the other languages' beside it,
-//! `cache.zirDir`) counts and goes with the packs: each file is a
+//! project's, `Frontend`) counts and goes with the packs: each file is a
 //! candidate by its mtime, which a build that maps it renews daily.
 //!
 //! Pack file: `PackHeader`; entries, each 16-byte aligned (`Header`,
@@ -50,7 +49,6 @@ const testing = std.testing;
 
 const cache = @import("../cache.zig");
 const Hash = cache.Hash;
-const Language = @import("../language.zig").Language;
 const Atom = @import("../link/Atom.zig");
 const atoms_codec = @import("atoms.zig");
 
@@ -381,11 +379,6 @@ pub const Entry = struct {
 
     pub fn atomCount(e: Entry) u32 {
         return e.header().atoms_len;
-    }
-
-    /// The length of the atom records.
-    pub fn atomsBytes(e: Entry) u64 {
-        return e.header().atoms_bytes;
     }
 
     /// Decodes the entry's atoms into `out`, which has `atomCount()` items,
@@ -822,7 +815,7 @@ fn maintainIfDue(store: *const Store, gpa: Allocator, io: Io, new_bytes: u64) vo
     _ = maintain(gpa, io, store.dir, .{ .trim = trim_due, .now = now, .max_bytes = store.max_bytes }) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
 }
 
-const CandidateKind = union(enum) { pack, donor, zir: Language };
+const CandidateKind = union(enum) { pack, donor, zir };
 const Candidate = struct { name: []const u8, size: u64, mtime: Io.Timestamp, order: i64, live: ?*const PackFile, kind: CandidateKind = .pack };
 
 const Eviction = struct {
@@ -868,14 +861,11 @@ const Eviction = struct {
     }
 };
 
-/// The global cache's ZIR directories, one per language (`cache.zirDir`).
-const ZirDirs = [@typeInfo(Language).@"enum".field_names.len]?Io.Dir;
-
-fn deleteCandidate(io: Io, dir: Io.Dir, donors: ?Io.Dir, zirs: *const ZirDirs, kind: CandidateKind, name: []const u8) !void {
+fn deleteCandidate(io: Io, dir: Io.Dir, donors: ?Io.Dir, zirs: ?Io.Dir, kind: CandidateKind, name: []const u8) !void {
     switch (kind) {
         .pack => try dir.deleteFile(io, name),
         .donor => try donors.?.deleteTree(io, name),
-        .zir => |lang| try zirs[@backingInt(lang)].?.deleteFile(io, name),
+        .zir => try zirs.?.deleteFile(io, name),
     }
 }
 
@@ -962,14 +952,9 @@ pub fn maintain(gpa: Allocator, io: Io, dir: Io.Dir, options: MaintainOptions) !
             });
         }
     }
-    var zirs: ZirDirs = @splat(null);
-    defer for (&zirs) |*z| if (z.*) |*d| d.close(io);
-    for (&zirs, 0..) |*z, i| {
-        const lang: Language = @fromBackingInt(@as(u8, @intCast(i)));
-        var path_buf: [32]u8 = undefined;
-        const path = std.mem.print(&path_buf, ".." ++ Io.Dir.path.sep_str ++ "{s}", .{cache.zirDir(lang)}) catch unreachable;
-        z.* = dir.openDir(io, path, .{ .iterate = true }) catch null;
-        const d = z.* orelse continue;
+    var zirs: ?Io.Dir = dir.openDir(io, ".." ++ Io.Dir.path.sep_str ++ "zir", .{ .iterate = true }) catch null;
+    defer if (zirs) |*d| d.close(io);
+    if (zirs) |d| {
         var it = d.iterate();
         while (try it.next(io)) |e| {
             var hash: [16]u8 = undefined;
@@ -982,13 +967,13 @@ pub fn maintain(gpa: Allocator, io: Io, dir: Io.Dir, options: MaintainOptions) !
                 .mtime = st.mtime,
                 .order = std.math.minInt(i64),
                 .live = null,
-                .kind = .{ .zir = lang },
+                .kind = .zir,
             });
         }
     }
     var eviction: Eviction = .init(candidates.items, options);
     for (eviction.expired) |c| {
-        deleteCandidate(io, dir, donors, &zirs, c.kind, c.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+        deleteCandidate(io, dir, donors, zirs, c.kind, c.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
         result.deleted += 1;
     }
     if (options.trim) try dir.writeFile(io, .{ .sub_path = "trim", .data = "" });
@@ -996,7 +981,7 @@ pub fn maintain(gpa: Allocator, io: Io, dir: Io.Dir, options: MaintainOptions) !
     // A compilation directory's links keep occupying space until that
     // directory drops them (`cache.maintainCompilations`).
     while (eviction.next()) |c| {
-        deleteCandidate(io, dir, donors, &zirs, c.kind, c.name) catch continue;
+        deleteCandidate(io, dir, donors, zirs, c.kind, c.name) catch continue;
         eviction.removed(c);
         result.evicted += 1;
     }

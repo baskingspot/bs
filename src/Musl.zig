@@ -10,13 +10,16 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-/// The sources of libc.a for `arch` among a language's `src_files`
-/// (`CSource.Recipe.musl_sources`), relative to the lib directory's
+const upstream_lists = @import("upstream_lists.zig");
+
+/// The sources of libc.a for `arch` among upstream's
+/// (`upstream_lists.musl_src_files`), relative to the lib directory's
 /// `libc/`, in upstream's order: `musl/src/<dir>/<arch>/<name>.{s,S,c}`
 /// replaces `musl/src/<dir>/<name>.*`, and other architectures'
 /// directories are left out. (x86_64 and aarch64 take no time32 compat
 /// sources.)
-pub fn sources(arena: Allocator, arch: std.Target.Cpu.Arch, src_files: []const []const u8) ![]const []const u8 {
+pub fn sources(arena: Allocator, arch: std.Target.Cpu.Arch) ![]const []const u8 {
+    const src_files: []const []const u8 = &upstream_lists.musl_src_files;
     const arch_name = archName(arch);
     var table: std.StringHashMapUnmanaged(void) = .empty;
     for (src_files) |f| try table.put(arena, f, {});

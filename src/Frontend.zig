@@ -1,5 +1,5 @@
-//! Source to ZIR. Loads the root file, parses it with `frontend.Ast`, lowers it
-//! with `frontend.AstGen`, and follows its `@import`s until every reachable
+//! Source to ZIR. Loads the root file, parses it with `std.zig.Ast`, lowers it
+//! with `AstGen`, and follows its `@import`s until every reachable
 //! file has ZIR. Like upstream, this happens eagerly for all reachable files;
 //! semantic analysis later touches only what it references.
 //!
@@ -24,13 +24,10 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const builtin = @import("builtin");
 
-const frontend = @import("frontend");
-const Ast = frontend.Ast;
-const AstGen = frontend.AstGen;
-const Zir = frontend.Zir;
+const AstGen = std.zig.AstGen;
+const Ast = std.zig.Ast;
+const Zir = std.zig.Zir;
 
-const zirDir = @import("cache.zig").zirDir;
-const Language = @import("language.zig").Language;
 const LintConfig = @import("lint/Config.zig");
 const Linter = @import("lint/Linter.zig");
 
@@ -66,12 +63,6 @@ lint: ?*const LintConfig = null,
 root_name: []const u8,
 /// See `Options.load_std`.
 load_std: bool,
-/// The Zig language of the compilation (`Options.language`), which keys
-/// the caches.
-language: Language,
-/// The language sources are parsed and lowered in: `language`, but for
-/// `Options.syntax_language`.
-syntax_language: Language,
 /// The root module of the fuzzer's family (`Options.fuzzer_builtin_dir`),
 /// whose `=std@fuzzer` and `=builtin@fuzzer` follow it. Their names hold
 /// an '=', which no `-M` name can, so no other module's keys are theirs.
@@ -143,9 +134,6 @@ pub const Module = struct {
     no_builtin: bool = false,
     /// `name` is `gpa`'s (an extra builtin's, `ModuleArg.builtin_dir`).
     owned_name: bool = false,
-    /// Its C flags (`-I`, `-D`, ...), which Zig 0.16's `@cImport` passes
-    /// to translate-c (`Zcu.c_import`). Not owned.
-    cc_argv: []const []const u8 = &.{},
 
     pub const Index = enum(u32) {
         root,
@@ -171,8 +159,6 @@ pub const ModuleArg = struct {
     path: []const u8,
     /// `name` or `name=module`.
     deps: []const []const u8,
-    /// Its C flags (`Module.cc_argv`).
-    cc_argv: []const []const u8 = &.{},
     /// Its `-ffuzz` or `-fno-fuzz`, if any; after `main.parseOptions`, the
     /// flag it inherits otherwise.
     fuzz: ?bool = null,
@@ -249,11 +235,6 @@ pub const Stats = struct {
 pub const Options = struct {
     /// Root source file of the root module (the test runner under `bs test`).
     root_src_path: []const u8,
-    /// The Zig language of the compilation (`language.resolve`).
-    language: Language = .newest,
-    /// Parse and lower in this language instead, with `language`'s caches
-    /// (test/language/keys.sh).
-    syntax_language: ?Language = null,
     /// The root module's directory when it is not the root file's own:
     /// upstream roots translate-c, whose root file imports `../util.zig`,
     /// at `lib/compiler`. `root_src_path` starts with it and a '/'.
@@ -273,8 +254,6 @@ pub const Options = struct {
     /// modules.
     root_name: []const u8 = "root",
     root_deps: []const []const u8 = &.{},
-    /// The C flags of the module `root_name` names (`Module.cc_argv`).
-    root_cc_argv: []const []const u8 = &.{},
     modules: []const ModuleArg = &.{},
     /// `-ffuzz` on the main module, which std, builtin and the test runner
     /// inherit.
@@ -315,7 +294,7 @@ pub fn testsStd(gpa: Allocator, zig_lib_dir: []const u8, main_src_path: []const 
 }
 
 pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !Frontend {
-    var fe: Frontend = .{ .gpa = gpa, .io = io, .zig_lib_dir = zig_lib_dir, .load_std = options.load_std, .root_name = options.root_name, .language = options.language, .syntax_language = options.syntax_language orelse options.language, .caches = .{ null, null }, .zir_save_failed = .init(false), .files = .empty, .file_map = .empty, .modules = .empty, .zon_imports = .empty, .main_module = .root, .any_error_tracing = true, .ssp_root = false, .stats = .{}, .late_errors = .empty };
+    var fe: Frontend = .{ .gpa = gpa, .io = io, .zig_lib_dir = zig_lib_dir, .load_std = options.load_std, .root_name = options.root_name, .caches = .{ null, null }, .zir_save_failed = .init(false), .files = .empty, .file_map = .empty, .modules = .empty, .zon_imports = .empty, .main_module = .root, .any_error_tracing = true, .ssp_root = false, .stats = .{}, .late_errors = .empty };
     errdefer fe.deinit();
     // The root module and the module under test are named by their roles,
     // not their `-M` name (`root_name`): cache keys name modules
@@ -381,8 +360,6 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
     fe.modules.items[@backingInt(fe.main_module)].deps = try resolve(&fe, options.root_name, options.root_deps);
     if (options.custom_test_runner) fe.modules.items[@backingInt(Module.Index.root)].deps = try gpa.dupe(Dep, fe.modules.items[@backingInt(fe.main_module)].deps);
     for (options.modules, first_extra..) |m, k| fe.modules.items[k].deps = try resolve(&fe, options.root_name, m.deps);
-    fe.modules.items[@backingInt(fe.main_module)].cc_argv = options.root_cc_argv;
-    for (options.modules, first_extra..) |m, k| fe.modules.items[k].cc_argv = m.cc_argv;
     // `-ffuzz` per module: the main module's flag for it, std, builtin
     // and the test runner; each other module's resolved by `main`.
     for ([_]Module.Index{ .root, .std, .builtin, fe.main_module }) |m| fe.modules.items[@backingInt(m)].fuzz = options.fuzz;
@@ -448,62 +425,6 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
         try fe.modules.append(gpa, .{ .name = "=zigc", .root_dir = try gpa.dupe(u8, zig_lib_dir), .root_file = try gpa.dupe(u8, "c.zig"), .cache = .global, .error_tracing = options.error_tracing, .no_builtin = true });
     }
     return fe;
-}
-
-/// The Zig 0.16 `@cImport` translations one compilation can hold: Sema
-/// adds each one's module and file (`cImportFile`) in the room
-/// `reserveCImports` made, as nothing that points into `files` and
-/// `modules` (Sema's ZIR, CodeGen's reads) may move then.
-pub const c_import_room = 64;
-
-/// Makes `c_import_room` room in `files` and `modules` in a Zig 0.16
-/// compilation. Call where nothing points into them.
-pub fn reserveCImports(fe: *Frontend) !void {
-    if (fe.syntax_language != .zig_0_16) return;
-    try fe.files.ensureUnusedCapacity(fe.gpa, c_import_room);
-    try fe.modules.ensureUnusedCapacity(fe.gpa, c_import_room);
-}
-
-/// Zig 0.16's `@cImport` in module `parent`: loads the translation's
-/// `cimport.zig` in `dir`, which names the translation, as the root of a
-/// module of its own, made once per directory. The module has `parent`'s
-/// options, family and C flags, as upstream's, and no dependencies:
-/// translate-c's output imports std alone, which is loaded. Returns
-/// `error.NoRoom` past `c_import_room`; else as `loadFile`.
-pub fn cImportFile(fe: *Frontend, parent: Module.Index, dir: []const u8) !?File.Index {
-    const gpa = fe.gpa;
-    var name_buf: [64]u8 = undefined;
-    const name = std.mem.print(&name_buf, "=cimport@{s}", .{Io.Dir.path.basename(dir)}) catch return error.NameTooLong;
-    const mod: Module.Index = for (fe.modules.items, 0..) |m, k| {
-        if (std.mem.eql(u8, m.name, name)) break @fromBackingInt(@intCast(k));
-    } else mod: {
-        if (fe.modules.items.len == fe.modules.capacity or fe.files.items.len == fe.files.capacity) return error.NoRoom;
-        const p = fe.module(parent);
-        const abs = try Io.Dir.cwd().realPathFileAlloc(fe.io, dir, gpa);
-        errdefer gpa.free(abs);
-        const owned_name = try gpa.dupe(u8, name);
-        errdefer gpa.free(owned_name);
-        const root_dir = try gpa.dupe(u8, dir);
-        errdefer gpa.free(root_dir);
-        fe.modules.appendAssumeCapacity(.{
-            .name = owned_name,
-            .owned_name = true,
-            .root_dir = root_dir,
-            .root_file = try gpa.dupe(u8, "cimport.zig"),
-            // As `enableCache` sets it for the modules there were then.
-            .abs_root_dir = abs,
-            .cache = .local,
-            .std_mod = p.std_mod,
-            .root_mod = p.root_mod,
-            .builtin_mod = p.builtin_mod,
-            .fuzz = p.fuzz,
-            .error_tracing = p.error_tracing,
-            .safety = p.safety,
-            .cc_argv = p.cc_argv,
-        });
-        break :mod @fromBackingInt(@intCast(fe.modules.items.len - 1));
-    };
-    return fe.loadFile(mod, "cimport.zig");
 }
 
 /// compiler_rt's stack protector, a root with C objects (`ssp_root`).
@@ -599,7 +520,7 @@ fn mapOrLower(fe: *const Frontend, f: *File) Allocator.Error!void {
     };
     if (!std.mem.eql(u8, &hashSource(src), &f.content_hash))
         std.process.fatal("'{s}' changed during compilation", .{f.display_path});
-    const ast = try Ast.parse(arena, src, .{ .mode = .zig, .language = fe.syntax_language });
+    const ast = try Ast.parse(arena, src, .{ .mode = .zig });
     const zir = try AstGen.generate(arena, ast);
     if (fe.blobCache()) |blobs| blobs.saveZir(gpa, io, f.content_hash, &zir, try .of(arena, &zir)) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     var insts = try zir.instructions.toMultiArrayList().clone(gpa);
@@ -746,7 +667,7 @@ fn syntaxOf(fe: *const Frontend, index: File.Index) Allocator.Error!*const Synta
     // Spans into a different source than the ZIR came from would be wrong.
     if (!std.mem.eql(u8, &hashSource(src), &f.content_hash))
         std.process.fatal("'{s}' changed during compilation", .{f.display_path});
-    f.syntax = .{ .source = src, .tree = try Ast.parse(fe.gpa, src, .{ .mode = .zig, .language = fe.syntax_language }) };
+    f.syntax = .{ .source = src, .tree = try Ast.parse(fe.gpa, src, .{ .mode = .zig }) };
     return &f.syntax.?;
 }
 
@@ -796,8 +717,8 @@ pub fn enableCache(fe: *Frontend, dirs: CacheDirs) !void {
     const start = Io.Clock.awake.now(fe.io);
     defer fe.stats.open_ns = @intCast(start.durationTo(Io.Clock.awake.now(fe.io)).toNanoseconds());
     const same = std.mem.eql(u8, dirs.local, dirs.global);
-    fe.caches[@backingInt(CacheKind.local)] = try .openOrWarn(gpa, fe.io, dirs.local, fe.language, same);
-    if (!same) fe.caches[@backingInt(CacheKind.global)] = try .openOrWarn(gpa, fe.io, dirs.global, fe.language, true);
+    fe.caches[@backingInt(CacheKind.local)] = try .openOrWarn(gpa, fe.io, dirs.local, same);
+    if (!same) fe.caches[@backingInt(CacheKind.global)] = try .openOrWarn(gpa, fe.io, dirs.global, true);
     for (fe.modules.items) |*m| {
         m.abs_root_dir = Io.Dir.cwd().realPathFileAlloc(fe.io, m.root_dir, gpa) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -849,10 +770,7 @@ fn blobCache(fe: *const Frontend) ?*const CacheDir {
     return null;
 }
 
-/// Cache layout, in `<cache dir>/bs/zir/` for 0.17 and in another
-/// directory for each other language (`cache.zirDir`), so that nothing in
-/// it is shared between languages: not the ZIR of the same source text,
-/// nor a path's stats, imports or lint facts:
+/// Cache layout, in `<cache dir>/bs/zir/`:
 /// - `<32 hex digits>`: the ZIR of one source text, named by `hashSource`.
 ///   Written once to a temporary file and linked into place; never changed
 ///   but for its mtime, which a build that maps it renews once a day, so
@@ -876,10 +794,10 @@ const CacheDir = struct {
     /// its mtime renewed when it is mapped.
     renew_before_ns: i96,
 
-    /// Opens `lang`'s cache in `path`, or warns and returns null if it
+    /// Opens the cache in `path`, or warns and returns null if it
     /// cannot (a full disk, for one): the build goes on without it.
-    fn openOrWarn(gpa: Allocator, io: Io, path: []const u8, lang: Language, global: bool) Allocator.Error!?CacheDir {
-        const full = try Io.Dir.path.join(gpa, &.{ path, "bs", zirDir(lang) });
+    fn openOrWarn(gpa: Allocator, io: Io, path: []const u8, global: bool) Allocator.Error!?CacheDir {
+        const full = try Io.Dir.path.join(gpa, &.{ path, "bs", "zir" });
         defer gpa.free(full);
         const dir = Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => Io.Dir.cwd().createDirPathOpen(io, full, .{ .open_options = .{ .iterate = true } }) catch |e| {
@@ -1337,8 +1255,8 @@ comptime {
 }
 
 /// The seed of the hashes that name cached ZIR and index it by path: the
-/// sources of the AstGen that produced it, and the Zig that built them.
-const zir_salt = std.hash.Wyhash.hash(frontend.source_hash, "bs zir " ++ builtin.zig_version_string);
+/// Zig that built bs, whose std has the AstGen that produced it.
+const zir_salt = std.hash.Wyhash.hash(0, "bs zir " ++ builtin.zig_version_string);
 
 /// Names cached ZIR: two seeded Wyhash passes, salted with `zir_salt`. Not
 /// cryptographic; twice as fast as Blake3, which took 5% of a cold build's
@@ -1824,7 +1742,7 @@ fn load(fe: *Frontend, roots: []const Root, indices: []?File.Index, errors: *std
         // Not `f.zir.hasCompileErrors()`: that would fault in a page of every file.
         if (!job.has_errors) continue;
         const syntax = try fe.syntaxOf(@fromBackingInt(@intCast(index)));
-        try frontend.errors.addZirErrorMessages(errors, f.zir, syntax.tree, syntax.source, f.display_path);
+        try errors.addZirErrorMessages(f.zir, syntax.tree, syntax.source, f.display_path);
         if (f.zir.loweringFailed()) ok = false;
     }
 
@@ -1971,7 +1889,7 @@ fn lowerFile(fe: *Frontend, l: *Loader, job: *Job, arena_state: *std.heap.ArenaA
         }
     }
 
-    const ast = try Ast.parse(arena, src, .{ .mode = .zig, .language = fe.syntax_language });
+    const ast = try Ast.parse(arena, src, .{ .mode = .zig });
     const zir = try AstGen.generate(arena, ast);
     const summary: Summary = try .of(arena, &zir);
     job.how = .lowered;
@@ -2168,10 +2086,7 @@ fn addUnreadable(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip, importer: *con
     const note_loc = try fe.tokenLoc(errors, importer, token);
     try errors.addRootErrorMessage(.{
         // As upstream, the file by its base name; its path is the location.
-        .msg = if (fe.language == .zig_0_16)
-            try errors.printString("unable to load '{s}': {t}", .{ Io.Dir.path.basename(path), err })
-        else
-            try errors.printString("unable to load \"{s}\": {t}", .{ Io.Dir.path.basename(path), err }),
+        .msg = try errors.printString("unable to load \"{s}\": {t}", .{ Io.Dir.path.basename(path), err }),
         .src_loc = try wholeFileLoc(errors, path),
         .notes_len = 1,
     });
@@ -2219,7 +2134,7 @@ fn tokenLoc(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip, job: *const Job, to
         else => return .none,
     };
     defer gpa.free(src);
-    var tokenizer: frontend.Tokenizer = .init(src);
+    var tokenizer: std.zig.Tokenizer = .init(src);
     var tok = tokenizer.next();
     for (0..t) |_| tok = tokenizer.next();
     const lc = std.zig.findLineColumn(src, tok.loc.start);

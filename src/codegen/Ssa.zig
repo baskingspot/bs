@@ -88,7 +88,7 @@ var_load_loops: std.ArrayList(u32),
 /// Scratch for `deadFills`.
 fills: Fills,
 /// Per narrowing `intcast` that follows its safety check in the same body
-/// (`build`): the check's condition, for `heldBits`. A cast without its
+/// (`build`): the check's condition, for `heldRec`. A cast without its
 /// check (runtime safety off) has none.
 checked_casts: std.AutoHashMapUnmanaged(u32, Inst.Ref),
 
@@ -2033,17 +2033,6 @@ fn fillsOut(f: *const Ssa, ir: *const Ir, block: u32, n: usize, out: *[max_fill_
     }
 }
 
-/// How many low bits of the register holding unsigned integer `r` may be
-/// set, at most 64: the backends hold an integer extended to 64 bits and
-/// normalize one after an operation that may set bits above its type
-/// (`rawBits`), so a normalization `rawBits` shows to change nothing can
-/// be left out. A load of memory may find any bits in the bytes it reads
-/// (a `u3` written through a `@ptrCast` pointer), so it is bounded by its
-/// width, not its type.
-pub fn heldBits(f: *const Ssa, ir: *const Ir, ip: *const InternPool, r: Inst.Ref) u8 {
-    return f.heldRec(ir, ip, r, 6);
-}
-
 /// For `inst`, an operation on unsigned integers of at most 64 bits: how
 /// many low bits its result may have before the lowering normalizes it to
 /// its type. The normalization changes nothing when this is at most the
@@ -2052,6 +2041,13 @@ pub fn rawBits(f: *const Ssa, ir: *const Ir, ip: *const InternPool, inst: Inst.I
     return f.rawRec(ir, ip, inst, 6);
 }
 
+/// How many low bits of the register holding unsigned integer `r` may be
+/// set, at most 64: the backends hold an integer extended to 64 bits and
+/// normalize one after an operation that may set bits above its type
+/// (`rawBits`), so a normalization `rawBits` shows to change nothing can
+/// be left out. A load of memory may find any bits in the bytes it reads
+/// (a `u3` written through a `@ptrCast` pointer), so it is bounded by its
+/// width, not its type.
 fn heldRec(f: *const Ssa, ir: *const Ir, ip: *const InternPool, r: Inst.Ref, depth: u8) u8 {
     if (r.toInterned()) |v| {
         if (ip.keyTag(v) != .int) return 64;

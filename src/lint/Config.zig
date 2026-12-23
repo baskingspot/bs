@@ -87,10 +87,9 @@ const Zon = struct {
 };
 
 /// `.bs.zon`: a `lint` section turns lint on, with ziglint's defaults for
-/// `true` or `.{}`; `.lint = false` or no `lint` section keeps it off. Its
-/// `zig_version` is the language's (language.zig).
-const BsZon = struct { lint: ?Zon = null, zig_version: ?[]const u8 = null };
-const BsZonSwitch = struct { lint: bool, zig_version: ?[]const u8 = null };
+/// `true` or `.{}`; `.lint = false` or no `lint` section keeps it off.
+const BsZon = struct { lint: ?Zon = null };
+const BsZonSwitch = struct { lint: bool };
 
 /// Reads the `.bs.zon` `discover` found at `path`: its `lint` section,
 /// or off without one. A config bs cannot read, with an unknown field or

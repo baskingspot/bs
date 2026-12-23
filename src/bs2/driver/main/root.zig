@@ -300,7 +300,7 @@ const Revision = struct {
         r.graph = opts.graph;
         const environ = r.host.process.environ_map;
         _ = try toolchain.libraryOverride(opts.zig_lib_dir, environ.get("ZIG_LIB_DIR"));
-        r.lib = try Core.toolchain.libDir(r.arena, io, environ, r.host.dirs.global, opts.zig_lib_dir, .newest);
+        r.lib = try Core.toolchain.libDir(r.arena, io, environ, r.host.dirs.global, opts.zig_lib_dir);
         // Zig links libc, and an archive needs its other members.
         const linked = !check and mode != .Lib and !(mode == .Exe and opts.link_libc);
         var cache = try r.cacheRequest(session);

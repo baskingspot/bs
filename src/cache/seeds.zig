@@ -30,8 +30,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
-const frontend = @import("frontend");
-const Zir = frontend.Zir;
+const Zir = std.zig.Zir;
 
 const Frontend = @import("../Frontend.zig");
 const Tag = @import("../Incremental.zig").Tag;
@@ -178,7 +177,7 @@ fn isSeed(
             if (o == null or w == null) return (o == null) != (w == null);
             return o.? != w.?;
         },
-        .nav_ty, .func_ies, .func_inline, .content, .link, .embed_file, .deprecation, .c_import => return true,
+        .nav_ty, .func_ies, .func_inline, .content, .link, .embed_file, .deprecation => return true,
     }
 }
 

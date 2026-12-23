@@ -24,8 +24,7 @@ const Limb = std.math.big.Limb;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
-const frontend = @import("frontend");
-const Zir = frontend.Zir;
+const Zir = std.zig.Zir;
 
 const InternPool = @This();
 

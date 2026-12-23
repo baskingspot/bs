@@ -1369,27 +1369,6 @@
    ]
   },
   {
-   "name": "zig-msgpack",
-   "url": "https://github.com/zigcc/zig-msgpack",
-   "commit": "5884caaa3fcbcd315dbe88c3033e1fc60142071a",
-   "zig_version": "0.16",
-   "ref": "main",
-   "license": "MIT",
-   "build": [
-    [
-     "install"
-    ],
-    [
-     "test"
-    ]
-   ],
-   "targets": [
-    {
-     "name": "test"
-    }
-   ]
-  },
-  {
    "name": "zig-toml",
    "url": "https://github.com/sam701/zig-toml",
    "commit": "ad204acbf239a2b819d86845f8ba650532786126",

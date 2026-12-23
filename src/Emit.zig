@@ -17,8 +17,6 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
-const frontend = @import("frontend");
-
 const Builtin = @import("Builtin.zig");
 const cache = @import("cache.zig");
 const CodeGenA64 = @import("codegen/aarch64/CodeGen.zig");
@@ -34,6 +32,7 @@ const Ssa = @import("codegen/Ssa.zig");
 const unroll = @import("codegen/unroll.zig");
 const shared_vector = @import("codegen/vector.zig");
 const CodeGen = @import("codegen/x86_64/CodeGen.zig");
+const compiler_rt_exports = @import("compiler_rt_exports.zig");
 const CSource = @import("CSource.zig");
 const Diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
@@ -41,7 +40,6 @@ const InternPool = @import("InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("Ir.zig");
 const IrPrint = @import("Ir/print.zig");
-const Language = @import("language.zig").Language;
 const Atom = @import("link/Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Elf = @import("link/Elf.zig");
@@ -1261,7 +1259,7 @@ const InputResolver = struct {
     /// compiler_rt's, and the bounds of the init and fini arrays.
     pub fn rtExport(r: InputResolver, name: []const u8) !?SymbolKey {
         if (arrayBound(name)) |key| return key;
-        if (Zcu.compilerRtExport(r.emit.zcu.language, name) == null or r.emit.libcFirst(name)) return null;
+        if (Zcu.compilerRtExport(name) == null or r.emit.libcFirst(name)) return null;
         return r.emit.rtExport(name);
     }
 
@@ -1592,7 +1590,7 @@ pub fn exportsView(emit: *const Emit) ExportsView {
 }
 
 /// `Zcu.addError`, from CodeGen: a worker keeps the error for the merge.
-pub fn addError(emit: *Emit, file_index: u32, span: frontend.Ast.Span, comptime fmt: []const u8, args: anytype) !void {
+pub fn addError(emit: *Emit, file_index: u32, span: std.zig.Ast.Span, comptime fmt: []const u8, args: anytype) !void {
     if (!emit.is_worker) {
         const zcu = emit.zcu;
         return zcu.errors.append(zcu.gpa, .{
@@ -1851,7 +1849,7 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
         if (emit.shared) for (emit.exports.items) |x| if (x.visibility != .hidden)
             try dylib_exports.append(emit.gpa, .{ .key = x.key, .name = x.name, .offset = x.offset, .weak = x.weak });
         const dylib: MachO.Dylib = .{ .install_name = emit.install_name orelse sub_path, .current_version = emit.dylib_version, .exports = dylib_exports.items };
-        MachO.link(emit.gpa, io, dir, sub_path, emit.atoms.items, .{ .entry = emit.entry orelse undefined, .dylib = if (emit.shared) &dylib else null, .libs = libs, .rpaths = rpaths.items, .imports = imports, .values = emit.error_values.items, .diag = &diag, .debug = if (emit.strip) &.{} else emit.debug.items, .comp_dir = cwd, .stabs = machoStabs(emit.zcu.language), .stack_size = emit.stack_size, .min_os = emit.macos_min, .sdk = emit.macos_sdk, .aliases = emit.aliases.items, .local_symbols = emit.input_symbols, .unwind = emit.input_unwind }) catch |err| {
+        MachO.link(emit.gpa, io, dir, sub_path, emit.atoms.items, .{ .entry = emit.entry orelse undefined, .dylib = if (emit.shared) &dylib else null, .libs = libs, .rpaths = rpaths.items, .imports = imports, .values = emit.error_values.items, .diag = &diag, .debug = if (emit.strip) &.{} else emit.debug.items, .comp_dir = cwd, .stack_size = emit.stack_size, .min_os = emit.macos_min, .sdk = emit.macos_sdk, .aliases = emit.aliases.items, .local_symbols = emit.input_symbols, .unwind = emit.input_unwind }) catch |err| {
             try emit.linkFailed(err, diag);
             return false;
         };
@@ -1862,7 +1860,7 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
     // An object's exports are its global symbols (`ElfObject`).
     const local_symbols = if (emit.obj and !emit.shared) emit.input_symbols else l: {
         const a = alias_arena.allocator();
-        break :l try std.mem.concat(a, Elf.LocalSymbol, &.{ emit.input_symbols, try aliasSymbols(a, emit.exports.items, try std.mem.concat(a, RtName, &.{ try rtNames(a, emit.zcu.language, emit.atoms.items), try emit.asmLabelNames(a) })) });
+        break :l try std.mem.concat(a, Elf.LocalSymbol, &.{ emit.input_symbols, try aliasSymbols(a, emit.exports.items, try std.mem.concat(a, RtName, &.{ try rtNames(a, emit.atoms.items), try emit.asmLabelNames(a) })) });
     };
     const options: Elf.Options = .{ .entry = emit.entry, .arch = if (emit.zcu.ip.target.arch() == .aarch64) .aarch64 else .x86_64, .values = emit.error_values.items, .diag = &diag, .debug = emit.debug.items, .comp_dir = cwd, .stack_size = emit.stack_size, .pic = emit.pic != .none, .local_symbols = local_symbols, .input_sections = emit.input_sections, .aliases = emit.aliases.items, .strip = emit.strip };
     const imports = try emit.gpa.alloc(ElfObject.Import, emit.imports.count());
@@ -1916,7 +1914,7 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
         // The version script's locals are hidden.
         if (emit.version_script != null) {
             const a = alias_arena.allocator();
-            shared_options.local_symbols = try std.mem.concat(a, Elf.LocalSymbol, &.{ emit.input_symbols, try aliasSymbols(a, exports, try std.mem.concat(a, RtName, &.{ try rtNames(a, emit.zcu.language, emit.atoms.items), try emit.asmLabelNames(a) })) });
+            shared_options.local_symbols = try std.mem.concat(a, Elf.LocalSymbol, &.{ emit.input_symbols, try aliasSymbols(a, exports, try std.mem.concat(a, RtName, &.{ try rtNames(a, emit.atoms.items), try emit.asmLabelNames(a) })) });
         }
         break :shared Elf.link(emit.gpa, io, dir, sub_path, emit.atoms.items, shared_options);
     } else if (emit.obj)
@@ -1955,14 +1953,14 @@ pub fn asmLabelNames(emit: *const Emit, arena: Allocator) ![]const RtName {
 }
 
 /// The names compiler_rt exports the functions of `atoms` under (atoms
-/// named `compiler_rt.<...>`), as `language`'s compiler_rt does.
-pub fn rtNames(arena: Allocator, language: Language, atoms: []const Atom) ![]const RtName {
+/// named `compiler_rt.<...>`), as compiler_rt does.
+pub fn rtNames(arena: Allocator, atoms: []const Atom) ![]const RtName {
     var by_key: std.AutoHashMapUnmanaged(SymbolKey, void) = .empty;
     for (atoms) |atom| if (std.mem.startsWith(u8, atom.name, "compiler_rt.")) try by_key.put(arena, atom.key, {});
     var out: std.ArrayList(RtName) = .empty;
     if (by_key.count() == 0) return out.items;
     var buf: [128]u8 = undefined;
-    for (Zcu.compilerRtExports(language)) |e| {
+    for (compiler_rt_exports.exports) |e| {
         const key: SymbolKey = .fromName(Zcu.compilerRtKey(&buf, e[1], e[2]));
         if (by_key.contains(key)) try out.append(arena, .{ .key = key, .name = e[0] });
     }
@@ -2153,20 +2151,18 @@ fn addContentUse(emit: *Emit, key: SymbolKey) !void {
     if (emit.uav_capturing != 0) try emit.uav_uses.append(emit.gpa, key);
 }
 
-/// `Zcu.requestCompilerRt` on behalf of the current unit, for the
-/// declaration as 0.17's compiler_rt names it (`Zcu.compilerRtDecl`).
+/// `Zcu.requestCompilerRt` on behalf of the current unit.
 pub fn requestCompilerRt(emit: *Emit, file_name: []const u8, name: []const u8) ![]const u8 {
     try emit.syncPending();
-    const d = Zcu.compilerRtDecl(emit.zcu.language, file_name, name);
     var buf: [128]u8 = undefined;
-    const key = try emit.requestRtKey(Zcu.compilerRtKey(&buf, d.file, d.decl));
+    const key = try emit.requestRtKey(Zcu.compilerRtKey(&buf, file_name, name));
     try emit.addRef(.{ .rt = key });
     return key;
 }
 
 /// `Zcu.requestCompilerRtExport` on behalf of the current unit.
 pub fn requestCompilerRtExport(emit: *Emit, name: []const u8) !?[]const u8 {
-    const e = Zcu.compilerRtExport(emit.zcu.language, name) orelse return null;
+    const e = Zcu.compilerRtExport(name) orelse return null;
     const result = try emit.requestCompilerRt(e.file, e.decl);
     return result;
 }
@@ -2224,13 +2220,6 @@ pub fn externSlotName(emit: *Emit, name: []const u8, off: i64) Allocator.Error![
 fn parseExternSlot(slot: []const u8) struct { []const u8, i64 } {
     const nul = std.mem.findScalar(u8, slot, 0) orelse return .{ slot, 0 };
     return .{ slot[0..nul], std.fmt.parseInt(i64, slot[nul + 1 ..], 10) catch unreachable };
-}
-
-/// The key relocations name an imported symbol by (see `useImport`).
-/// Whether `language`'s std.debug reads a Mach-O executable's debug info
-/// through STABS (`MachO.Options.stabs`) rather than from the dSYM.
-pub fn machoStabs(language: Language) bool {
-    return language == .zig_0_16;
 }
 
 /// Binds each of `imports` (`lib` 0) to the first of `libs` that exports
@@ -2571,7 +2560,7 @@ fn libcFirst(emit: *const Emit, name: []const u8) bool {
 
 /// The compiler_rt function exported as `name`, requested, or null.
 fn rtExport(emit: *Emit, name: []const u8) !?SymbolKey {
-    const e = Zcu.compilerRtExport(emit.zcu.language, name) orelse return null;
+    const e = Zcu.compilerRtExport(name) orelse return null;
     var buf: [128]u8 = undefined;
     return .fromName(try emit.requestRtKey(Zcu.compilerRtKey(&buf, e.file, e.decl)));
 }

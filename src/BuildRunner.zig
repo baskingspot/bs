@@ -15,11 +15,9 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
-const Build16 = @import("Build16.zig");
 const cache = @import("cache.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
-const language = @import("language.zig");
 const main = @import("main.zig");
 const toolchain = @import("toolchain.zig");
 
@@ -39,27 +37,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const cwd = try std.process.currentPathAlloc(io, arena);
     const dirs = Frontend.resolveCacheDirs(arena, io, env, .{ .local_is_global = true });
     const global = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, dirs.global });
-    // The root package's language is every compilation's (`BS_ZIG_VERSION`
-    // for every compilation the runner asks for, so that a dependency's
-    // .bs.zon does not choose), chosen by its .bs.zon.
-    var choice: language.Choice = if (try buildRoot(arena, io, cwd, user_args)) |root| try language.forBuild(arena, io, root) else .{ .language = .newest, .source = .default };
-    // A project whose .bs.zon does not choose, that a step of an outer
-    // build runs `zig build` on (zls's tests do), is in the outer build's
-    // language, as with that build's zig; one whose .bs.zon chooses is in
-    // its own.
-    if (choice.source == .default) if (env.get("BS_ZIG_VERSION")) |v| {
-        choice.language = language.Language.fromVersion(v) orelse main.fatal("BS_ZIG_VERSION '{s}': bs compiles {s}", .{ v, language.supported });
-        choice.source = .env;
-    };
-    // Zig 0.16 fetches and runs its build runner from the compiler.
-    if (choice.language == .zig_0_16) return Build16.run(init, args, choice);
-    const lib = try toolchain.libDir(arena, io, env, global, lib_override, choice.language);
-    try env.put("BS_ZIG_VERSION", choice.language.name());
-    if (choice.minimum_zon) |zon| try env.put(language.minimum_zon_env, zon) else _ = env.swapRemove(language.minimum_zon_env);
+    const lib = try toolchain.libDir(arena, io, env, global, lib_override);
     const zig_lib_dir = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, lib.path });
 
     // One runner per bs binary, zig lib directory and mode.
-    const seed, _ = try Incremental.compilationKey(arena, io, &.{}, zig_lib_dir, choice.language, "x86_64-linux");
+    const seed, _ = try Incremental.compilationKey(arena, io, &.{}, zig_lib_dir, "x86_64-linux");
     const runner_hash = cache.hash(2, try std.mem.concat(arena, u8, &.{ std.mem.asBytes(&seed), zig_lib_dir, tool_mode }));
     const runner_dir = try arena.print("{s}/bs/o/{x:0>32}", .{ global, runner_hash });
     try Io.Dir.cwd().createDirPath(io, runner_dir);
@@ -113,7 +95,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     var child = std.process.spawn(io, .{ .argv = argv.items, .environ_map = env }) catch |err|
         main.fatal("failed to spawn build runner {s}: {t}", .{ runner_path, err });
     const term = child.wait(io) catch |err| main.fatal("failed to wait build runner {s}: {t}", .{ runner_path, err });
-    reportHandoffs(arena, io, handoffs, choice.language);
+    reportHandoffs(arena, io, handoffs);
     // As upstream's `zig build` reports its runner's end.
     const cmd = try std.mem.join(arena, " ", argv.items);
     switch (term) {
@@ -142,7 +124,7 @@ pub fn startHandoffs(arena: Allocator, io: Io, env: *std.process.Environ.Map, gl
 /// After the runner: names the steps that upstream zig compiled (`-fllvm`
 /// or a release mode), each with that flag, so that a user sees which of
 /// the build's binaries bs did not make, and removes the directory.
-pub fn reportHandoffs(arena: Allocator, io: Io, dir_path: []const u8, lang: language.Language) void {
+pub fn reportHandoffs(arena: Allocator, io: Io, dir_path: []const u8) void {
     defer Io.Dir.cwd().deleteTree(io, dir_path) catch {}; // ziglint-ignore: Z026 -- a leftover temporary directory is harmless
     var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
     defer dir.close(io);
@@ -159,7 +141,7 @@ pub fn reportHandoffs(arena: Allocator, io: Io, dir_path: []const u8, lang: lang
         }
     }.lt);
     const list = std.mem.join(arena, ", ", names.items) catch return;
-    const msg = arena.print("note: upstream zig {s} compiled {d} step{s}: {s}\n", .{ lang.versionString(), names.items.len, if (names.items.len == 1) "" else "s", list }) catch return;
+    const msg = arena.print("note: upstream zig {s} compiled {d} step{s}: {s}\n", .{ toolchain.version, names.items.len, if (names.items.len == 1) "" else "s", list }) catch return;
     Io.File.stderr().writeStreamingAll(io, msg) catch {}; // ziglint-ignore: Z026 -- a note
 }
 

@@ -515,14 +515,6 @@ pub const Debug = struct {
         pub const inherit = std.math.maxInt(u32);
     };
 
-    /// The path of local file index `local`, which must be in range.
-    pub fn localFile(d: *const Debug, local: u32) []const u8 {
-        if (local == 0) return d.file;
-        var start: usize = 0;
-        for (1..local) |_| start = std.mem.findScalarPos(u8, d.files, start, 0).? + 1;
-        return d.files[start..std.mem.findScalarPos(u8, d.files, start, 0).?];
-    }
-
     /// The path of unit `k` of `inline_units`, which must be in range
     /// (see `Inline.unit`).
     pub fn inlineUnit(d: *const Debug, k: u32) []const u8 {

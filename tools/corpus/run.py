@@ -67,29 +67,12 @@ def setup(proj, zig, refresh):
     return src, record(proj, zig, src, cmds_path)
 
 
-def choose_language(path, zig_version):
-    """Writes a `.bs.zon` that chooses bs's language for the project at
-    `path` (the manifest's `zig_version`)."""
-    with open(os.path.join(path, ".bs.zon"), "w") as f:
-        f.write(f'.{{ .zig_version = "{zig_version}" }}\n')
-
-
-def oracle(proj, zig):
-    """The upstream zig a project is recorded and compared with: `zig`, or
-    for a project of Zig 0.16 code (`zig_version`) zig 0.16.0, as bs finds
-    it (BS_ZIG_0_16, else .agents/setup's)."""
-    if proj.get("zig_version") != "0.16":
-        return zig
-    machine = "aarch64-macos" if sys.platform == "darwin" else f"{os.uname().machine}-linux"
-    return os.environ.get("BS_ZIG_0_16") or os.path.expanduser(f"~/.cache/bs/zig-{machine}-0.16.0/zig")
-
-
 def checkout(proj, zig):
     """Clone the project at its pinned commit and fetch its data packages."""
     src = os.path.join(WORK, "src", proj["name"])
     proj["fetched"] = {
         "src": src,
-        "zig_lib": os.path.join(REPO_DIR, "upstream-0.16" if proj.get("zig_version") == "0.16" else "upstream", "lib"),
+        "zig_lib": os.path.join(REPO_DIR, "upstream", "lib"),
         "gen": os.path.join(WORK, "gen", proj["name"]),
     }
     if "copy" in proj:
@@ -114,8 +97,6 @@ def checkout(proj, zig):
     if proj.get("submodules"):
         # Vendored C sources (buzz's mimalloc, pcre2, ...).
         sh(["git", "submodule", "update", "--quiet", "--init", "--recursive"], src)
-    if proj.get("zig_version"):
-        choose_language(src, proj["zig_version"])
     # Data packages a target's run needs (`fetch`), unpacked under .work/fetch/.
     for name, url in proj.get("fetch", {}).items():
         h = sh([zig, "fetch", url], WORK).stdout.strip()
@@ -149,9 +130,6 @@ def record(proj, zig, src, cmds_path):
         for line in p.stderr.splitlines():
             if line.startswith("info(verbose): "):
                 words = shlex.split(line[len("info(verbose): ") :])
-            elif line.startswith(zig + " "):
-                # zig 0.16 prints the bare command line.
-                words = shlex.split(line)
             else:
                 continue
             if len(words) >= 2 and words[1] == "translate-c":
@@ -737,9 +715,8 @@ def main():
     tool_secs = None if args.list else warm_translate_c(os.path.abspath(args.bs))
     for proj in projects:
         log(f"{proj['name']} {proj['commit'][:12]}")
-        zig = oracle(proj, args.zig)
-        compilers = [("bs", os.path.abspath(args.bs))] + ([] if args.bs_only else [("zig", zig)])
-        src, cmds = setup(proj, zig, args.refresh)
+        compilers = [("bs", os.path.abspath(args.bs))] + ([] if args.bs_only else [("zig", args.zig)])
+        src, cmds = setup(proj, args.zig, args.refresh)
         if args.list:
             for name, words in cmds.items():
                 print(

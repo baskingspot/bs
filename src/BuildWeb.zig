@@ -13,6 +13,7 @@ const Io = std.Io;
 
 const cache = @import("cache.zig");
 const main = @import("main.zig");
+const toolchain = @import("toolchain.zig");
 
 const wasm = @embedFile("build_web_wasm");
 
@@ -37,7 +38,7 @@ pub fn serve(init: std.process.Init, opts: *const main.Options) !void {
     var in = Io.File.stdin().readerStreaming(io, &in_buf);
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
-    try server.serveStringMessage(.zig_version, main.zig_version);
+    try server.serveStringMessage(.zig_version, toolchain.version);
     while (try main.nextUpdate(&server)) {
         var d = try Io.Dir.cwd().createDirPathOpen(io, dir, .{});
         defer d.close(io);

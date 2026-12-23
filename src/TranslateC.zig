@@ -25,12 +25,10 @@ const builtin = @import("builtin");
 
 const BuildRunner = @import("BuildRunner.zig");
 const cache = @import("cache.zig");
-const cpu016 = @import("cpu016.zig");
 const CSource = @import("CSource.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
-const language = @import("language.zig");
 const main = @import("main.zig");
 const toolchain = @import("toolchain.zig");
 const ToolRecord = @import("ToolRecord.zig");
@@ -38,10 +36,6 @@ const Zcu = @import("Zcu.zig");
 
 const Request = struct {
     source: []const u8,
-    /// `@cImport`'s C source, in place of `source`: written to
-    /// `cimport.h` in the output's directory, whose key covers the
-    /// contents, so that the output is `cimport.zig`, as upstream's.
-    c_src: ?[]const u8 = null,
     target: InternPool.Target,
     link_libc: bool,
     /// The target's glibc, which the target triple names: the native
@@ -58,9 +52,6 @@ const Request = struct {
     /// `-mcpu`, as for a compilation (`cpu.resolve`): it sets the macros
     /// the headers see (`__SSE4_1__`).
     cpu: std.Target.Cpu,
-    /// Zig 0.16: `cpu` in 0.16's names (`cpu016.resolve`), which 0.16's
-    /// translate-c takes in `-mcpu`.
-    cpu_016: ?cpu016.Names = null,
     /// The user's C flags (include directories, macros), in order.
     cc_args: []const []const u8,
     /// `std.zig.system.NativePaths`' include directories, after libc's:
@@ -72,9 +63,6 @@ const Request = struct {
     native_abi: bool = false,
     listen: bool,
     zig_lib: toolchain.LibDir,
-    /// The Zig language of the translation: of the Zig it writes, and of
-    /// the translate-c that writes it.
-    language: language.Language,
     cache_dirs: Frontend.CacheDirs,
     build_root: ?[]const u8,
     unsupported: ?[]const u8,
@@ -174,7 +162,6 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
     // `requiresLibC`, so its headers are always on the include path.
     if (opts.bs_target == .aarch64_macos) opts.link_libc = true;
     const cache_dirs = Frontend.resolveCacheDirs(arena, io, init.environ_map, .{ .local = opts.cache_dir, .global = opts.global_cache_dir });
-    const choice = try language.resolve(arena, io, init.environ_map, null, null);
     return .{
         .source = source orelse if (opts.unsupported != null) "" else main.fatal("expected a C source file to translate", .{}),
         .target = opts.bs_target,
@@ -183,13 +170,11 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
         .macos_version = opts.macos_version,
         .musl = if (opts.linux) |t| t.abi == .musl else false,
         .cpu = opts.cpu,
-        .cpu_016 = if (choice.language == .zig_0_16 and opts.unsupported == null) try cpu016.resolve(arena, opts.bs_target.arch(), opts.bs_target == .aarch64_macos, mcpu, std.mem.eql(u8, target, "native"), opts.cpu) else null,
         .cc_args = cc_args.items,
         .native_includes = native_includes,
         .native_abi = std.mem.eql(u8, target, "native"),
         .listen = opts.listen,
-        .zig_lib = try toolchain.libDir(arena, io, init.environ_map, cache_dirs.global, opts.zig_lib_dir, choice.language),
-        .language = choice.language,
+        .zig_lib = try toolchain.libDir(arena, io, init.environ_map, cache_dirs.global, opts.zig_lib_dir),
         .cache_dirs = cache_dirs,
         .build_root = opts.build_root,
         .unsupported = opts.unsupported,
@@ -226,9 +211,8 @@ fn serve(init: std.process.Init, req: *const Request) !void {
     var in = Io.File.stdin().readerStreaming(io, &in_buf);
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
-    try server.serveStringMessage(.zig_version, req.language.versionString());
-    // Zig 0.16's protocol has no `config` message.
-    if (req.language != .zig_0_16) try server.serveConfig(.{ .flags = .{
+    try server.serveStringMessage(.zig_version, toolchain.version);
+    try server.serveConfig(.{ .flags = .{
         .output_mode = .Obj,
         .link_mode = if (req.link_libc and !req.musl) .dynamic else .static,
         .link_libc = req.link_libc,
@@ -280,7 +264,7 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
 
     // As the build runner, translate-c from the default lib directory is
     // trusted not to change.
-    const exe, const exe_hash, const use = try ensureBinary(init, lib, req.language, global, req.zig_lib.trusted, req.c_src != null);
+    const exe, const exe_hash, const use = try ensureBinary(init, lib, global, req.zig_lib.trusted);
     defer if (use) |f| f.close(io);
 
     // Upstream's arguments, with the depfile and output paths left for
@@ -311,33 +295,22 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
     for (libc_dirs.includes) |d| try argv.appendSlice(arena, &.{ "-isystem", d });
     for (req.native_includes) |d| try argv.appendSlice(arena, &.{ "-isystem", d });
     for (libc_dirs.frameworks) |d| try argv.appendSlice(arena, &.{ "-iframework", d });
-    const mcpu = if (req.cpu_016) |names| try mcpu016Arg(arena, target.cpu.arch, names) else try mcpuArg(arena, &target);
+    const mcpu = try mcpuArg(arena, &target);
     try argv.appendSlice(arena, &.{ "-O0", "-target", try target.zigTriple(arena), mcpu });
     try argv.appendSlice(arena, req.cc_args);
 
     // The key: the binary's contents, which bs's code generation makes
     // (a new bs that builds the same bytes keeps the records), the working
-    // directory and the arguments, and the source's path or `@cImport`'s
-    // source itself.
+    // directory and the arguments, and the source's path.
     var key_args: std.ArrayList([]const u8) = .empty;
     try key_args.appendSlice(arena, argv.items[1..]);
-    try key_args.append(arena, if (req.c_src) |c_src| try std.mem.concat(arena, u8, &.{ "@cImport\x00", c_src }) else try Io.Dir.path.resolveAlloc(arena, &.{ cwd_path, req.source }));
+    try key_args.append(arena, try Io.Dir.path.resolveAlloc(arena, &.{ cwd_path, req.source }));
     const key = try ToolRecord.key(arena, io, "translate-c", &std.fmt.bytesToHex(@as([16]u8, @bitCast(exe_hash)), .lower), lib, key_args.items);
     const digest: [16]u8 = @bitCast(key);
     const hex = std.fmt.bytesToHex(digest, .lower);
     const record_path = try Io.Dir.path.join(arena, &.{ local, "bs", "tc", &hex });
     const out_dir = try Io.Dir.path.join(arena, &.{ local, "o", &hex });
-    // `@cImport`'s source goes beside its output, where the cache's
-    // trimming deletes both, unless it is there from an earlier build.
-    const source_arg = if (req.c_src) |c_src| path: {
-        const h_path = try Io.Dir.path.join(arena, &.{ out_dir, "cimport.h" });
-        if (cwd.access(io, h_path, .{})) |_| {} else |_| {
-            try cwd.createDirPath(io, out_dir);
-            try cache.writeReplace(io, cwd, h_path, &.{c_src});
-        }
-        break :path h_path;
-    } else req.source;
-    const source = try Io.Dir.path.resolveAlloc(arena, &.{ cwd_path, source_arg });
+    const source = try Io.Dir.path.resolveAlloc(arena, &.{ cwd_path, req.source });
     const out_path = try Io.Dir.path.join(arena, &.{ out_dir, try arena.print("{s}.zig", .{Io.Dir.path.stem(source)}) });
 
     var old_output: ?cache.Hash = null;
@@ -358,7 +331,7 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
     defer cwd.deleteFile(io, dep_path) catch {};
     defer cwd.deleteFile(io, tmp_out) catch {};
     // The source as given, as upstream, so that diagnostics name it so.
-    try argv.appendSlice(arena, &.{ "-MD", "-MV", "-MF", dep_path, source_arg, "-o", tmp_out });
+    try argv.appendSlice(arena, &.{ "-MD", "-MV", "-MF", dep_path, req.source, "-o", tmp_out });
     if (init.environ_map.get("ZIG_VERBOSE_CC") != null) std.log.info("{f}", .{std.zig.SubprocessCommand{ .argv = argv.items }});
     const res = std.process.run(arena, io, .{
         .argv = argv.items,
@@ -390,38 +363,6 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
     return .{ .digest = digest, .cache_hit = false, .out_path = out_path, .inputs = inputs };
 }
 
-/// Zig 0.16's `@cImport`: translates `c_src` for `job`'s target with
-/// upstream's arguments (`Compilation.cImport`), after the compilation's
-/// C flags those of the importing module, `cc_argv`. The translation is
-/// recorded and reused as `bs translate-c`'s.
-pub fn cImport(init: std.process.Init, job: *const main.Job, c_src: []const u8, cc_argv: []const []const u8) !Zcu.CImport {
-    const opts = &job.opts;
-    const macos = opts.bs_target == .aarch64_macos;
-    const req: Request = .{
-        .source = "cimport.h",
-        .c_src = c_src,
-        .target = opts.bs_target,
-        // Darwin always links libc (libSystem), as in `parse`.
-        .link_libc = opts.link_libc or macos,
-        .glibc_version = if (macos) null else opts.glibc_version,
-        .macos_version = opts.macos_version,
-        .musl = if (opts.linux) |t| t.abi == .musl else false,
-        .cpu = opts.cpu,
-        .cpu_016 = job.cpu_016,
-        .cc_args = try std.mem.concat(init.arena.allocator(), []const u8, &.{ opts.c_global_cc_argv, cc_argv }),
-        .native_includes = opts.c_native_includes,
-        .native_abi = opts.target == null or std.mem.eql(u8, opts.target.?, "native"),
-        .listen = false,
-        .zig_lib = .{ .path = job.zig_lib_dir, .trusted = job.trusted_lib },
-        .language = opts.language.language,
-        .cache_dirs = job.cache_dirs,
-        .build_root = null,
-        .unsupported = null,
-    };
-    const r = try translate(init, &req);
-    return .{ .dir = Io.Dir.path.dirname(r.out_path).?, .inputs = r.inputs, .errors = r.errors };
-}
-
 /// Upstream's `-mcpu`: the model and every feature, each `+` or `-`.
 fn mcpuArg(arena: Allocator, target: *const std.Target) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
@@ -433,30 +374,16 @@ fn mcpuArg(arena: Allocator, target: *const std.Target) ![]const u8 {
     return buf.items;
 }
 
-/// 0.16's `-mcpu`, as `mcpuArg`, from 0.16's tables.
-fn mcpu016Arg(arena: Allocator, arch: std.Target.Cpu.Arch, names: cpu016.Names) ![]const u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    try buf.print(arena, "-mcpu={s}", .{names.model});
-    var on = names.features;
-    for (cpu016.features(arch)) |feature| {
-        // `names.features` is in the tables' order.
-        const enabled = on.len != 0 and std.mem.eql(u8, on[0], feature.name);
-        if (enabled) on = on[1..];
-        try buf.print(arena, "{c}{s}", .{ "-+"[@intFromBool(enabled)], feature.name });
-    }
-    return buf.items;
-}
-
 /// Builds translate-c once per bs binary and zig lib directory, into
 /// `<global cache>/bs/o/<hash>/translate-c`, as the build runner, and
 /// returns its path and the hash of its contents, kept beside it in
 /// `translate-c.hash` while the binary stats as the stamp says. Also
 /// returns the directory's use (`cache.useTool`), held while the binary
-/// runs. `separate` builds it in a child process.
-fn ensureBinary(init: std.process.Init, lib: []const u8, lang: language.Language, global: []const u8, trusted: bool, separate: bool) !struct { []const u8, cache.Hash, ?Io.File } {
+/// runs.
+fn ensureBinary(init: std.process.Init, lib: []const u8, global: []const u8, trusted: bool) !struct { []const u8, cache.Hash, ?Io.File } {
     const arena = init.arena.allocator();
     const io = init.io;
-    const seed, _ = try Incremental.compilationKey(arena, io, &.{}, lib, lang, "x86_64-linux");
+    const seed, _ = try Incremental.compilationKey(arena, io, &.{}, lib, "x86_64-linux");
     const dir_hash = cache.hash(3, try std.mem.concat(arena, u8, &.{ std.mem.asBytes(&seed), lib }));
     const dir = try arena.print("{s}/bs/o/{x:0>32}", .{ global, dir_hash });
     const exe = try Io.Dir.path.join(arena, &.{ dir, "translate-c" });
@@ -487,25 +414,9 @@ fn ensureBinary(init: std.process.Init, lib: []const u8, lang: language.Language
         try arena.print("-Maro={s}/compiler/aro/aro.zig", .{lib}),
     };
     const root = try arena.print("{s}/compiler/translate-c/main.zig", .{lib});
-    if (!separate) {
-        const prog = std.Progress.start(io, .{ .root_name = "Compiling translate-c (first time setup)" });
-        defer prog.end();
-        try BuildRunner.compileTool(init, dir, compile_args, prog, "translate-c", root, try arena.print("{s}/compiler", .{lib}));
-    } else {
-        // `@cImport`, in the middle of a compilation, which compileTool's
-        // change of directory and progress display would disturb: the
-        // same build in a child bs, from the same directory, which keys
-        // its cache the same way.
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(arena, try std.process.executablePathAlloc(io, arena));
-        try argv.appendSlice(arena, compile_args[1..]);
-        try argv.appendSlice(arena, &.{ "--bs-root-dir", try arena.print("{s}/compiler", .{lib}), "--zig-version", lang.versionString() });
-        var env = try init.environ_map.clone(arena);
-        _ = env.swapRemove("ZIG_PROGRESS");
-        const r = std.process.run(arena, io, .{ .argv = argv.items, .cwd = .{ .path = dir }, .environ_map = &env }) catch |err|
-            main.fatal("unable to run bs to compile translate-c: {t}", .{err});
-        if (!r.term.success()) main.fatal("bs could not compile translate-c ({s}):\n{s}", .{ root, r.stderr });
-    }
+    const prog = std.Progress.start(io, .{ .root_name = "Compiling translate-c (first time setup)" });
+    defer prog.end();
+    try BuildRunner.compileTool(init, dir, compile_args, prog, "translate-c", root, try arena.print("{s}/compiler", .{lib}));
     // The binary's contents, hashed again only when it changed.
     if (BuildRunner.toolUnchanged(io, exe, stamp)) if (readHash(io, hash_path)) |h| return .{ exe, h, use };
     const content = cache.hash(0, try Io.Dir.cwd().readFileAlloc(io, exe, arena, .unlimited));

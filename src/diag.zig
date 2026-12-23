@@ -10,7 +10,7 @@ const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
-const frontend = @import("frontend");
+const build_options = @import("build_options");
 
 /// A kind of error, stable once released: never renamed or reused. Text
 /// output shows it as `error[<name>]`; `unclassified` is not shown.
@@ -434,9 +434,7 @@ fn quoted(msg: []const u8) ?[]const u8 {
 /// without generic arguments (`array_list.Aligned`); a name of `*` covers
 /// every missing name of the container. Seeded from
 /// `tools/diag/std_removed.py` (0.11 to 0.15 against 0.17, most used
-/// first); every replacement is checked against 0.17's std, and against
-/// 0.16's for an entry 0.16's std lacks the name of too, since a hint
-/// fires in either language (docs/slop/zig-0.16.md, "diag's fixes").
+/// first); every replacement is checked against 0.17's std.
 const migrations = [_]struct { []const u8, []const u8, []const u8 }{
     .{ "std", "io", "std.io is now std.Io: take `init: std.process.Init` in main, then `var w = std.Io.File.stdout().writer(init.io, &buffer);`, print with `w.interface.print(...)` and `w.interface.flush()`; std.debug.print writes to stderr without io" },
     .{ "std", "io.AnyWriter", "std.io.AnyWriter is now `*std.Io.Writer`: take `w: *std.Io.Writer` and pass `&file_writer.interface`, or `&aw.writer` of a std.Io.Writer.Allocating" },
@@ -646,7 +644,7 @@ pub fn typeInfoFix(arena: Allocator, name: []const u8, names: []const []const u8
         } else try snake.append(arena, c);
     }
     for (names) |n| if (std.mem.eql(u8, n, snake.items)) {
-        const text = if (frontend.Token.getKeyword(n) != null) try arena.print("@\"{s}\"", .{n}) else n;
+        const text = if (std.zig.Token.getKeyword(n) != null) try arena.print("@\"{s}\"", .{n}) else n;
         const fix = try rawFix(arena, .exact, &.{.{ .start = start, .end = @intCast(start + name.len), .text = text }});
         return fix;
     };
@@ -1073,7 +1071,7 @@ fn renderJson(w: *Writer, d: Diagnostic) Writer.Error!void {
 // ---------------------------------------------------------------------------
 // Fixes (step 5)
 
-const Ast = frontend.Ast;
+const Ast = std.zig.Ast;
 
 /// The fix for AstGen error `code` with message `msg` at byte `main` of
 /// `tree`'s source, if bs knows one.
@@ -1215,7 +1213,7 @@ pub fn tryFix(arena: Allocator, tree: *const Ast, start: u32, end: u32, payload_
 /// an optional, `catch` for an `orelse` of an error union. Null when `at`
 /// is not that keyword, or for a `catch` with an error capture, whose body
 /// needs the error.
-pub fn keywordFix(arena: Allocator, tree: *const Ast, at: u32, from: frontend.Token.Tag, to: []const u8) !?RawFix {
+pub fn keywordFix(arena: Allocator, tree: *const Ast, at: u32, from: std.zig.Token.Tag, to: []const u8) !?RawFix {
     const tok = tokenAt(tree, at) orelse return null;
     if (tree.tokenTag(tok) != from or (tok + 1 < tree.tokens.len and tree.tokenTag(tok + 1) == .pipe)) return null;
     const fix = try rawFix(arena, .maybe, &.{.{ .start = at, .end = tokenEnd(tree, tok), .text = to }});
@@ -2464,21 +2462,14 @@ fn matchFormat(fmt: []const u8, msg: []const u8) bool {
     }
 }
 
-/// bs's AstGen's error format strings (0.17.1's and 0.16.0's) and their
-/// codes, the specific ones before the general ones they also match. The
-/// "every AstGen error format has a code" test checks this list against
-/// frontend/AstGen.zig itself.
+/// AstGen's error format strings and their codes, the specific ones before
+/// the general ones they also match. The "every AstGen error format has a
+/// code" test checks this list against std's AstGen.zig itself.
 const astgen_codes = [_]struct { []const u8, Code }{
     // The frontend's, for an imported file it cannot read.
     .{ "unable to load \"{s}\": {s}", .@"bad-import" },
-    // The frontend's, for an imported file it cannot read, in Zig 0.16.
-    .{ "unable to load '{s}': {s}", .@"bad-import" },
     // The frontend's, for a file two modules reach.
     .{ "file exists in modules '{s}' and '{s}'", .@"bad-import" },
-    // Zig 0.16's @cImport.
-    .{ "C define valid only inside C import block", .@"misplaced-builtin" },
-    .{ "{s} valid only inside C import block", .@"misplaced-builtin" },
-    .{ "cannot nest @cImport", .@"misplaced-builtin" },
     .{ "unused block label", .@"unused-label" },
     .{ "unused for loop label", .@"unused-label" },
     .{ "unused switch label", .@"unused-label" },
@@ -2659,8 +2650,10 @@ test matchFormat {
 
 test "every AstGen error format has a code" {
     const gpa = testing.allocator;
-    // bs's AstGen, which lowers both languages.
-    const src = frontend.astgen_source;
+    const path = try std.fs.path.join(gpa, &.{ build_options.zig_lib_dir, "std", "zig", "AstGen.zig" });
+    defer gpa.free(path);
+    const src = try Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .unlimited);
+    defer gpa.free(src);
     // The first string literal of every `fail*(` and `appendError*(` call
     // is an error's format string.
     var checked: usize = 0;
@@ -2701,9 +2694,9 @@ test "every Sema, linker and backend error format has a code" {
     var missing: usize = 0;
     inline for (.{ "Sema.zig", "Zcu.zig", "Emit.zig" }) |name| {
         const src: [:0]const u8 = @embedFile(name);
-        var tokens: std.ArrayList(frontend.Token) = .empty;
+        var tokens: std.ArrayList(std.zig.Token) = .empty;
         defer tokens.deinit(gpa);
-        var it: frontend.Tokenizer = .init(src);
+        var it: std.zig.Tokenizer = .init(src);
         while (true) {
             const t = it.next();
             if (t.tag == .eof) break;

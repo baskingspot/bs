@@ -41,8 +41,7 @@
           ...
         }:
         let
-          # The pinned upstream Zig releases: 0.17.1 builds bs, 0.16.0 is the
-          # release before, for BS_ZIG_0_16 (nix/toolchain.nix).
+          # The pinned upstream Zig release (nix/toolchain.nix).
           toolchain = import ./nix/toolchain.nix { inherit pkgs system; };
           orgPkgs = pkgs.extend inputs.baskingspot.overlays.default;
         in
@@ -69,14 +68,9 @@
             ];
             env.ZIG_DEBUG_CMD = "1";
             env.ZIG_SRC = toolchain.zigSrc;
-            env.ZIG_SRC_0_16 = toolchain.zigOldSrc;
-            env.BS_ZIG_0_16 = "${toolchain.zigOld}/zig";
             shellHook = ''
               if [ ! -e upstream ] || [ -L upstream ]; then
                 ln -sfn "$ZIG_SRC" upstream
-              fi
-              if [ ! -e upstream-0.16 ] || [ -L upstream-0.16 ]; then
-                ln -sfn "$ZIG_SRC_0_16" upstream-0.16
               fi
             '';
           };

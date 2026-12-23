@@ -15,7 +15,7 @@ The compiler core makes decisions in memory. The driver handles I/O. Our first m
 
 The instructions below describe the working compiler we use as a reference during the rewrite.
 
-bs compiles two Zig releases, 0.17.1 and 0.16.0, each with the std library that ships with it, for x86_64 and aarch64 Linux and Apple Silicon macOS. A project builds as 0.17 unless its `.bs.zon` says `.zig_version = "0.16"`. It takes the same commands and flags as `zig build-exe`, `zig build-obj`, `zig run`, `zig test`, and `zig build`, so a project's own `build.zig` builds with it unchanged. Every build has debug semantics: safety checks stay on, and the output keeps line tables and frame pointers. For fast mode, use upstream `zig`.
+bs compiles Zig 0.17.1, with the std library that ships with it, for x86_64 and aarch64 Linux and Apple Silicon macOS. It takes the same commands and flags as `zig build-exe`, `zig build-obj`, `zig run`, `zig test`, and `zig build`, so a project's own `build.zig` builds with it unchanged. Every build has debug semantics: safety checks stay on, and the output keeps line tables and frame pointers. For fast mode, use upstream `zig`.
 
 Its compile errors are written for coding agents: an exact location, the facts needed to fix the error, and the fix when bs knows it, in a form a program can parse. A project that asks for it, with a `lint` section in `.bs.zon`, also gets [ziglint](https://github.com/rockorager/ziglint)'s rules as compile errors in its own files.
 
@@ -23,7 +23,7 @@ bs is incubating.
 
 ## Install
 
-bs needs upstream Zig 0.17.1 on `PATH`: it compiles that release's std library, and hands C and C++ sources to its `zig cc`. Without it, or with another version, bs stops and says so. `--zig-lib-dir` or `ZIG_LIB_DIR` point it at a lib directory instead. A project on Zig 0.16 also needs zig 0.16.0, in `BS_ZIG_0_16` or as `zig` on `PATH`.
+bs needs upstream Zig 0.17.1 on `PATH`: it compiles that release's std library, and hands C and C++ sources to its `zig cc`. Without it, or with another version, bs stops and says so. `--zig-lib-dir` or `ZIG_LIB_DIR` point it at a lib directory instead.
 
 With Homebrew, on macOS or Linux:
 
@@ -57,7 +57,7 @@ zig build -Doptimize=fast
 
 The compiler is `zig-out/bin/bs`. A debug build of bs is about ten times slower, so time only a fast one.
 
-C and C++ sources, `-lc`, and `@cImport` go through upstream's `zig cc` and translate-c. bs looks for upstream `zig` in `BS_ZIG`, then on `PATH`. bs compiles the std library of that zig, which must be 0.17.1; a bs built from source falls back to the lib directory of the zig that built it.
+C and C++ sources and `-lc` go through upstream's `zig cc`. bs looks for upstream `zig` in `BS_ZIG`, then on `PATH`. bs compiles the std library of that zig, which must be 0.17.1; a bs built from source falls back to the lib directory of the zig that built it.
 
 ## Use it
 
