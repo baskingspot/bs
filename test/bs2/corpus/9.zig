@@ -6635,3 +6635,35 @@ pub const case_5713 = .{ struct {
         return tried(&e, &f) catch 3;
     }
 }.start, 40 };
+
+pub const case_5714 = .{ struct {
+    const E = enum { a, b, c };
+    const S = struct { f: *const E };
+    fn make() S {
+        return .{ .f = &@as(E, .b) };
+    }
+    pub fn start() bool {
+        return make().f.* == .b;
+    }
+}.start, 1 };
+
+pub const case_5715 = .{ struct {
+    const E = enum { a, b, c };
+    const U = union(enum) { none, f: *const E };
+    fn make() *const U {
+        return &@as(U, .{ .f = &@as(E, .b) });
+    }
+    pub fn start() bool {
+        return make().f.* == .b;
+    }
+}.start, 1 };
+
+pub const case_5716 = .{ struct {
+    const E = enum { a, b, c };
+    fn make() ?[]const *const E {
+        return &.{ &@as(E, .c), &@as(E, .b) };
+    }
+    pub fn start() bool {
+        return make().?[1].* == .b;
+    }
+}.start, 1 };

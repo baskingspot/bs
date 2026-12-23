@@ -13320,6 +13320,16 @@ fn validateErrorUnionPayload(sema: *Sema, block: *Block, src: Src, payload: Inde
     }
 }
 
+/// As upstream, loading a value of an uninstantiable type is illegal
+/// behavior, before memory is read, also at comptime. Null for other types.
+/// The layout of `ty` is resolved.
+fn loadUninstantiable(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!?Ref {
+    if (ty == .noreturn_type or !Type.hasNoPossibleValue(sema.ip, ty)) return null;
+    if (block.is_comptime) return sema.fail(block, src, "cannot load uninstantiable type '{f}'", .{sema.fmtType(ty)});
+    if (block.want_safety) try sema.addPanic(block, .load_uninstantiable_type, .none, .none) else _ = try sema.addInst(block, .{ .tag = .unreach, .data = .{ .no_op = {} } });
+    return .unreachable_value;
+}
+
 fn analyzeLoad(sema: *Sema, block: *Block, src: Src, ptr: Ref) CompileError!Ref {
     const ip = sema.ip;
     const ptr_ty = sema.typeOf(ptr);
@@ -13327,13 +13337,8 @@ fn analyzeLoad(sema: *Sema, block: *Block, src: Src, ptr: Ref) CompileError!Ref 
     const info = Type.ptrInfo(ip, ptr_ty);
     if (info.flags.vector_index != 0) return sema.analyzeLoad(block, src, try sema.vectorElemAccessPtr(block, src, ptr));
     if (Type.class(ip, info.child) == .@"opaque") return sema.fail(block, src, "cannot load opaque type '{f}'", .{sema.fmtType(info.child)});
-    // As upstream, loading an uninstantiable type is illegal behavior,
-    // before memory is read, also at comptime.
-    if (Type.hasNoPossibleValue(ip, info.child) and info.child != .noreturn_type and sema.layoutResolved(info.child)) {
-        if (block.is_comptime) return sema.fail(block, src, "cannot load uninstantiable type '{f}'", .{sema.fmtType(info.child)});
-        if (block.want_safety) try sema.addPanic(block, .load_uninstantiable_type, .none, .none) else _ = try sema.addInst(block, .{ .tag = .unreach, .data = .{ .no_op = {} } });
-        return .unreachable_value;
-    }
+    const known = sema.layoutResolved(info.child);
+    if (known) if (try sema.loadUninstantiable(block, src, info.child)) |r| return r;
     if (sema.resolveValue(ptr)) |pv| if (!sema.bcForeign(pv)) {
         // Under @TypeOf only the type matters, also through a generic
         // function's runtime parameter, which stands as undefined.
@@ -13344,6 +13349,7 @@ fn analyzeLoad(sema: *Sema, block: *Block, src: Src, ptr: Ref) CompileError!Ref 
         if (try sema.comptimeLoadOrNull(block, src, pv)) |v| return .fromInterned(v);
     };
     _ = try sema.localLayout(block, src, info.child, .resolve, sema.bcLocal(ptr));
+    if (!known) if (try sema.loadUninstantiable(block, src, info.child)) |r| return r;
     const zero_bit = !Type.hasRuntimeBits(ip, info.child) and !Type.isComptimeOnly(ip, info.child);
     // Even at comptime, through a runtime pointer.
     if (zero_bit) if (try sema.onePossibleValue(info.child)) |v| return .fromInterned(v);
