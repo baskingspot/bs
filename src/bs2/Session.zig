@@ -259,6 +259,7 @@ const Run = struct {
                 .debug_info = !s.strip,
                 .unwind_tables = true,
                 .merge = true,
+                .forward = true,
             } else null,
         };
     }

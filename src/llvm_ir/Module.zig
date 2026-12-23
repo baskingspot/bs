@@ -19,6 +19,7 @@ const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const NavIndex = InternPool.NavIndex;
 const Ir = @import("../Ir.zig");
+const forward = @import("../codegen/forward.zig");
 const prove = @import("../codegen/prove.zig");
 const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");
@@ -54,6 +55,7 @@ defined: std.AutoHashMapUnmanaged(Index, void),
 subprograms: std.AutoHashMapUnmanaged(Index, u32),
 files: std.AutoHashMapUnmanaged(u32, u32),
 scratch: prove.Scratch,
+forward_scratch: std.ArrayList(u32),
 /// Why the function being lowered cannot be.
 reason: []const u8,
 
@@ -75,6 +77,9 @@ pub const Options = struct {
     unwind_tables: bool,
     /// Equal functions become one.
     merge: bool,
+    /// Copies and loads whose value is at hand go (`codegen/forward.zig`),
+    /// and aggregates are read in place where nothing can write them.
+    forward: bool,
 };
 
 /// What LLVM is told about the program beyond its instructions. Each kind
@@ -135,6 +140,7 @@ pub fn init(gpa: Allocator, zcu: *Zcu, options: Options) Module {
         .subprograms = .empty,
         .files = .empty,
         .scratch = .{},
+        .forward_scratch = .empty,
         .reason = "",
     };
 }
@@ -154,6 +160,7 @@ pub fn deinit(m: *Module) void {
     m.subprograms.deinit(gpa);
     m.files.deinit(gpa);
     m.scratch.deinit(gpa);
+    m.forward_scratch.deinit(gpa);
     m.* = undefined;
 }
 
@@ -161,6 +168,7 @@ pub fn deinit(m: *Module) void {
 /// where it is declared.
 pub fn function(m: *Module, zcu: *Zcu, ir: *const Ir) !void {
     // Sema hands the body over; nothing else reads it.
+    if (m.options.forward) _ = try forward.run(m.gpa, m.ip, @constCast(ir), &m.forward_scratch);
     if (m.options.facts.proofs) _ = try prove.run(m.gpa, m.ip, @constCast(ir), &m.scratch, false);
     const start = m.functions.written().len;
     m.reason = "";

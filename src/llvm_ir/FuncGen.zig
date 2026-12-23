@@ -15,6 +15,7 @@ const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
 const Ref = Inst.Ref;
+const Ssa = @import("../codegen/Ssa.zig");
 const Type = @import("../Type.zig");
 
 const Module = @import("Module.zig");
@@ -52,6 +53,21 @@ location: []const u8,
 /// The current instruction's: ` fast` in float operations under
 /// `@setFloatMode(.optimized)`, else empty.
 fast: []const u8,
+/// How often each instruction is an operand.
+uses: []const u32,
+/// Whole stores to each `const` local.
+const_stores: std.AutoHashMapUnmanaged(Inst.Index, u32),
+/// The body being written, by a number of its own, and what follows the
+/// current instruction in it.
+body: u32,
+bodies: u32,
+rest: []const Inst.Index,
+/// `const` locals without memory yet, and the body each is in. One
+/// initialized from a value in memory is that memory.
+unplaced: std.AutoHashMapUnmanaged(Inst.Index, u32),
+/// Loads, and parts of them, that are still the memory they read
+/// (`readInPlace`).
+in_place: std.AutoHashMapUnmanaged(Inst.Index, void),
 /// The basic block being written has ended: nothing runs until `start`.
 ended: bool,
 
@@ -110,8 +126,16 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
         .column = 0,
         .location = "",
         .fast = "",
+        .uses = &.{},
+        .const_stores = .empty,
+        .body = 0,
+        .bodies = 0,
+        .rest = &.{},
+        .unplaced = .empty,
+        .in_place = .empty,
         .ended = false,
     };
+    try f.countUses();
     const subprogram = if (m.options.debug_info) try m.subprogram(ir.func) else 0;
     try f.scopes.append(a, .{ .subprogram = subprogram, .base_line = m.baseLine(ir.func), .call = null, .line = 0, .column = 0 });
     try f.locate();
@@ -220,7 +244,10 @@ fn typeOf(f: *const FuncGen, ref: Ref) Index {
 }
 
 fn get(f: *FuncGen, ref: Ref) Error!Value {
-    if (ref.toIndex()) |i| return f.values.get(i) orelse .none;
+    if (ref.toIndex()) |i| {
+        if (f.unplaced.remove(i)) try f.place(i);
+        return f.values.get(i) orelse .none;
+    }
     const val = ref.toInterned().?;
     const ty = f.ip.typeOf(val);
     return switch (f.m.repr(ty)) {
@@ -228,6 +255,109 @@ fn get(f: *FuncGen, ref: Ref) Error!Value {
         .value => .{ .value = try f.m.constant(val) },
         .memory => .{ .memory = if (!f.m.options.safe and f.ip.keyTag(val) == .undef) try f.slotFor(ty) else try f.m.constantSymbol(val, 0) },
     };
+}
+
+/// Gives local `inst` memory of its own.
+fn place(f: *FuncGen, inst: Inst.Index) Error!void {
+    const p = Type.ptrInfo(f.ip, f.ir.instructions.items(.data)[@backingInt(inst)].ty);
+    try f.set(inst, .{ .value = try f.slot(if (Type.hasRuntimeBits(f.ip, p.child)) Type.abiSize(f.ip, p.child) else 0, f.m.pointeeAlign(p)) });
+}
+
+fn countUses(f: *FuncGen) Error!void {
+    const tags = f.ir.instructions.items(.tag);
+    const datas = f.ir.instructions.items(.data);
+    const uses = try f.arena.alloc(u32, tags.len);
+    @memset(uses, 0);
+    const Count = struct {
+        uses: []u32,
+        pub fn use(c: @This(), ref: Ref) void {
+            if (ref.toIndex()) |i| c.uses[@backingInt(i)] += 1;
+        }
+    };
+    for (tags, datas, 0..) |tag, data, i| {
+        Ssa.forEachOperand(f.ir, @fromBackingInt(@intCast(i)), Count{ .uses = uses });
+        if (tag != .store) continue;
+        const local = data.bin_op.lhs.toIndex() orelse continue;
+        if (tags[@backingInt(local)] != .alloc) continue;
+        const p = Type.ptrInfo(f.ip, datas[@backingInt(local)].ty);
+        if (!p.flags.is_const or p.flags.is_volatile or f.m.repr(p.child) != .memory or f.m.pointeeAlign(p) > f.m.alignOf(p.child)) continue;
+        const gop = try f.const_stores.getOrPutValue(f.arena, local, 0);
+        // Undefined memory is not another value's.
+        gop.value_ptr.* += if (data.bin_op.rhs.toInterned()) |v| if (f.ip.keyTag(v) == .undef) 2 else 1 else 1;
+    }
+    f.uses = uses;
+}
+
+/// Whether nothing writes the memory `ptr` points to after the first load
+/// through it: it is in a `const`.
+fn immutable(f: *const FuncGen, ptr: Ref) bool {
+    var ref = ptr;
+    while (ref.toIndex()) |i| {
+        const data = f.ir.instructions.items(.data)[@backingInt(i)];
+        switch (f.ir.instructions.items(.tag)[@backingInt(i)]) {
+            .alloc => return data.ty != .none and Type.ptrInfo(f.ip, data.ty).flags.is_const,
+            .struct_field_ptr => ref = f.ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand,
+            else => return false,
+        }
+    }
+    return false;
+}
+
+/// Whether all that uses the value that `load` reads, an aggregate in
+/// memory, comes before anything can write that memory, so that it needs no
+/// copy. Finds the uses in what follows the load in its body.
+fn readInPlace(f: *FuncGen, load_inst: Inst.Index) Error!bool {
+    const tags = f.ir.instructions.items(.tag);
+    var parts: [8]Inst.Index = undefined;
+    parts[0] = load_inst;
+    var len: usize = 1;
+    var pending = f.uses[@backingInt(load_inst)];
+    const Hits = struct {
+        parts: []const Inst.Index,
+        n: *u32,
+        pub fn use(h: @This(), ref: Ref) void {
+            const i = ref.toIndex() orelse return;
+            for (h.parts) |p| if (p == i) {
+                h.n.* += 1;
+            };
+        }
+    };
+    const near = 64;
+    for (f.rest[0..@min(f.rest.len, near)]) |i| {
+        if (pending == 0) break;
+        var hits: u32 = 0;
+        Ssa.forEachOperand(f.ir, i, Hits{ .parts = parts[0..len], .n = &hits });
+        const tag = tags[@backingInt(i)];
+        switch (tag) {
+            .store => {
+                if (hits != pending) return false;
+                const local = f.ir.instructions.items(.data)[@backingInt(i)].bin_op.lhs.toIndex();
+                if (local) |l| if (f.const_stores.get(l) == 1) return false;
+                pending = 0;
+            },
+            // These copy it at once.
+            .ret, .wrap_optional, .wrap_errunion_payload, .aggregate_init, .union_init => {
+                if (tag == .ret and hits != pending) return false;
+                pending -= hits;
+            },
+            .struct_field_val, .array_elem_val, .optional_payload, .unwrap_errunion_payload, .unwrap_errunion_err, .bitcast, .get_union_tag, .is_null, .is_non_null, .is_err, .is_non_err => {
+                if (hits == 0) continue;
+                pending -= hits;
+                // A part in memory is that memory too.
+                if (f.m.repr(f.ir.typeOfIndex(i, f.ip)) != .memory) continue;
+                if (len == parts.len) return false;
+                parts[len] = i;
+                len += 1;
+                pending += f.uses[@backingInt(i)];
+            },
+            .alloc, .dbg_stmt, .struct_field_ptr, .ptr_elem_ptr, .slice_elem_ptr, .slice_ptr, .slice_len, .slice, .ptr_add, .int_from_ptr, .ptr_from_int, .int_from_bool, .load => if (hits != 0) return false,
+            .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .wrap_errunion_err, .optional_payload_ptr, .unwrap_errunion_payload_ptr => if (hits != 0) return false,
+            else => if (hits != 0 or !onlyValue(tag)) return false,
+        }
+    }
+    if (pending != 0) return false;
+    for (parts[0..len]) |i| try f.in_place.put(f.arena, i, {});
+    return true;
 }
 
 /// The text of a value held as one.
@@ -904,8 +1034,13 @@ fn ret(f: *FuncGen, ref: Ref) Error!void {
 // -- Control flow --------------------------------------------------------------------
 
 fn lowerBody(f: *FuncGen, insts: []const Inst.Index) Error!void {
-    for (insts) |i| {
+    const outer = f.body;
+    defer f.body = outer;
+    f.bodies += 1;
+    f.body = f.bodies;
+    for (insts, 1..) |i, next| {
         if (f.ended) return;
+        f.rest = insts[next..];
         try f.lower(i);
     }
 }
@@ -1091,21 +1226,35 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
         .arg => {},
         .alloc => {
             if (data.ty == .none) return;
-            const p = Type.ptrInfo(ip, data.ty);
-            try f.set(inst, .{ .value = try f.slot(if (Type.hasRuntimeBits(ip, p.child)) Type.abiSize(ip, p.child) else 0, f.m.pointeeAlign(p)) });
+            if (f.m.options.forward and f.const_stores.get(inst) == 1) return f.unplaced.put(f.arena, inst, f.body);
+            try f.place(inst);
         },
         .load => {
             const a = try f.access(f.typeOf(data.ty_op.operand));
             if (f.m.repr(data.ty_op.ty) == .none) return;
+            if (f.m.options.forward and f.m.repr(data.ty_op.ty) == .memory and !a.is_volatile and a.alignment >= f.m.alignOf(data.ty_op.ty) and
+                (f.immutable(data.ty_op.operand) or try f.readInPlace(inst)))
+                return f.set(inst, .{ .memory = try f.operand(data.ty_op.operand) });
             try f.set(inst, try f.load(data.ty_op.ty, try f.operand(data.ty_op.operand), a));
         },
         .store => {
             const ty = f.typeOf(data.bin_op.rhs);
+            if (data.bin_op.lhs.toIndex()) |local| if (f.unplaced.get(local) == f.body) {
+                _ = f.unplaced.remove(local);
+                return f.set(local, .{ .value = try f.memory(data.bin_op.rhs) });
+            };
             const a = try f.access(f.typeOf(data.bin_op.lhs));
             if (f.m.repr(ty) == .none) return;
             if (data.bin_op.rhs.toInterned()) |c| if (ip.keyTag(c) == .undef) {
                 if (!f.m.options.safe) return;
                 return f.put("call void @llvm.memset.p0.i64(ptr align {d} {s}, i8 u0xAA, i64 {d}, i1 {})", .{ a.alignment, try f.operand(data.bin_op.lhs), Type.abiSize(ip, ty), a.is_volatile });
+            };
+            if (data.bin_op.rhs.toIndex()) |v| if (f.in_place.contains(v)) {
+                // The two may overlap, unless one is a new local.
+                const from = try f.memory(data.bin_op.rhs);
+                const to = try f.operand(data.bin_op.lhs);
+                const op: []const u8 = if (f.tagOf(data.bin_op.lhs) == .alloc) "memcpy" else "memmove";
+                return f.put("call void @llvm.{s}.p0.p0.i64(ptr align {d} {s}, ptr align {d} {s}, i64 {d}, i1 {})", .{ op, a.alignment, to, f.m.alignOf(ty), from, Type.abiSize(ip, ty), a.is_volatile });
             };
             try f.store(ty, if (f.m.repr(ty) == .memory) .{ .memory = try f.memory(data.bin_op.rhs) } else try f.get(data.bin_op.rhs), try f.operand(data.bin_op.lhs), a);
         },
