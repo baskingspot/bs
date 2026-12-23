@@ -21463,7 +21463,7 @@ fn analyzeCall(
             try sema.addPanic(block, .noreturn_returned, .none, .none);
             return .unreachable_value;
         }
-        return sema.endIfNoReturn(block, call);
+        return sema.callResult(block, call);
     }
     if (comptime_call) {
         const vals = try sema.arena.alloc(Index, args.len);
@@ -21555,7 +21555,7 @@ fn analyzeCall(
     try sema.ir_extra.appendSlice(sema.gpa, @ptrCast(call_args));
     const call = try sema.addInst(block, .{ .tag = .call, .data = .{ .pl_op = .{ .operand = .fromInterned(callee_func), .payload = payload } } });
     if (modifier == .always_tail) return sema.tailRet(block, src, if (coerced) fn_ty_index else try sema.typeOfWithIes(.fromInterned(callee_func)), call);
-    const result = try sema.endIfNoReturn(block, call);
+    const result = try sema.callResult(block, call);
     return if (coerced) sema.coerce(block, ret_ty, result, src) else result;
 }
 
@@ -21613,12 +21613,14 @@ fn checkTailResult(sema: *Sema, block: *Block, src: Src, result: Ref) CompileErr
     if (!ies) _ = try sema.coerceCtx(block, dest_ty, result, src, .{ .ret = func });
 }
 
-/// A call whose return type has no possible value other than `noreturn`
-/// (`struct { n: noreturn }`) does not return either, as upstream: the
-/// block ends after it. Its return type's layout is resolved.
-fn endIfNoReturn(sema: *Sema, block: *Block, call: Ref) CompileError!Ref {
+/// The result of run-time call `call`, as upstream: comptime-known if its
+/// type has one value. A return type with no possible value other than
+/// `noreturn` (`struct { n: noreturn }`) does not return either: the block
+/// ends after it. The type's layout is resolved.
+fn callResult(sema: *Sema, block: *Block, call: Ref) CompileError!Ref {
     const ret_ty = sema.typeOf(call);
-    if (ret_ty == .noreturn_type or !Type.hasNoPossibleValue(sema.ip, ret_ty)) return call;
+    if (ret_ty == .noreturn_type) return call;
+    if (!Type.hasNoPossibleValue(sema.ip, ret_ty)) return if (try sema.onePossibleValue(ret_ty)) |v| .fromInterned(v) else call;
     _ = try sema.addInst(block, .{ .tag = .unreach, .data = .{ .no_op = {} } });
     return .unreachable_value;
 }

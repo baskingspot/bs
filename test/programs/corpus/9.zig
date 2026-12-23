@@ -6851,3 +6851,20 @@ pub const case_5726 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+/// The result of a call whose type has one value is comptime-known.
+pub const case_5727 = .{ struct {
+    const U = union(enum) { only: u32 };
+    var calls: u32 = 0;
+    noinline fn tag(_: *const U) @typeInfo(U).@"union".tag_type.? {
+        calls += 1;
+        return .only;
+    }
+    pub fn start() u32 {
+        var u: U = .{ .only = 3 };
+        _ = &u;
+        const name = @tagName(tag(&u));
+        if (@TypeOf(name) != *const [4:0]u8 or name[3] != 'y') return 0;
+        return calls * 10 + u.only;
+    }
+}.start, 13 };
