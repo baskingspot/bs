@@ -75,6 +75,10 @@ pub const Options = struct {
     /// Line tables.
     debug_info: bool,
     unwind_tables: bool,
+    /// A stack overflow hits the guard page, whatever a frame's size.
+    stack_check: bool,
+    /// Functions check on return that no buffer overran (needs libc).
+    stack_protector: bool,
     /// Equal functions become one.
     merge: bool,
     /// Copies and loads whose value is at hand go (`codegen/forward.zig`),
@@ -318,8 +322,11 @@ fn write(m: *Module, w: *Writer) Error!void {
     try w.writeAll(m.tables.written());
     try w.writeAll(m.functions.written());
 
-    try w.print("attributes #0 = {{ nounwind{s} \"frame-pointer\"=\"{s}\" \"target-cpu\"=\"{s}\"{s} }}\n", .{
+    try w.print("attributes #0 = {{ nounwind{s}{s}{s} \"frame-pointer\"=\"{s}\" \"target-cpu\"=\"{s}\"{s} }}\n", .{
         if (m.options.unwind_tables) " uwtable(async)" else "",
+        if (m.options.stack_check) " \"probe-stack\"=\"inline-asm\"" else "",
+        // Upstream's `default_stack_protector_buffer_size`.
+        if (m.options.stack_protector) " sspstrong \"stack-protector-buffer-size\"=\"4\"" else "",
         if (m.options.safe) "all" else "none",
         zcu.cpu.model.llvm_name orelse "x86-64-v2",
         if (m.options.no_builtin) " \"no-builtins\"" else "",

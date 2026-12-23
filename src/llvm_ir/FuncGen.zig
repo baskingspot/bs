@@ -42,6 +42,9 @@ return_type: Index,
 return_pointer: []const u8,
 /// How a C function returns.
 c_return: c_abi.Class,
+/// The error return trace that this function passes on: its first
+/// parameter, or what `set_err_return_trace` set.
+trace: []const u8,
 /// The body reads or writes address 0.
 null_is_valid: bool,
 scopes: std.ArrayList(Scope),
@@ -125,6 +128,7 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
         .cc = convention(ty.cc),
         .return_type = ty.return_type,
         .return_pointer = "",
+        .trace = "null",
         .c_return = if (ty.cc == .c) c_abi.classify(m.ip, ty.return_type, true) else .none,
         .null_is_valid = false,
         .scopes = .empty,
@@ -915,6 +919,11 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
     try w.print("define internal {s}{s}{s} @.f{d}(", .{ conventionText(cc), extensionPrefix(f.extension(cc, ty.return_type)), res.text, @backingInt(f.ir.func) });
     var first = true;
     var regs: Registers = .{ .general = 6, .vector = 8 };
+    if (cc == .auto and f.m.zcu.fe.any_error_tracing) {
+        f.trace = "%trace";
+        try separate(w, &first);
+        try w.writeAll("ptr %trace");
+    }
     if (res.in_memory) {
         f.return_pointer = "%result";
         regs.general -= 1;
@@ -996,6 +1005,10 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
     var first = true;
     var regs: Registers = .{ .general = 6, .vector = 8 };
     var slot_ptr: []const u8 = "";
+    if (cc == .auto and f.m.zcu.fe.any_error_tracing) {
+        try separate(w, &first);
+        try w.print("ptr {s}", .{f.trace});
+    }
     if (res.in_memory) {
         slot_ptr = try f.slotFor(ret_ty);
         regs.general -= 1;
@@ -1758,8 +1771,11 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
             const s = try f.m.navSymbol(@fromBackingInt(data.ty_pl.payload));
             try f.set(inst, .{ .value = if (f.m.zcu.single_threaded) s else try f.def("call ptr @llvm.threadlocal.address.p0(ptr {s})", .{s}) });
         },
-        .err_return_trace, .set_err_return_trace => return f.unsupported("error return traces", .{}),
-        .save_err_return_trace_index => if (data.ty_pl.ty != .none) return f.unsupported("error return traces", .{}),
+        .err_return_trace => try f.set(inst, .{ .value = f.trace }),
+        .set_err_return_trace => f.trace = try f.operand(data.un_op),
+        .save_err_return_trace_index => if (data.ty_pl.ty != .none) try f.set(inst, .{
+            .value = if (std.mem.eql(u8, f.trace, "null")) "0" else try f.def("load i64, ptr {s}, align 8", .{try f.offset(f.trace, Type.fieldOffset(ip, data.ty_pl.ty, data.ty_pl.payload))}),
+        }),
 
         .block => {
             const x = ir.extraData(Ir.Block, data.ty_pl.payload);

@@ -131,12 +131,24 @@ pub fn build(b: *std.Build) void {
         run.expectExitCode(0);
         release_step.dependOn(&run.step);
         if (without.len != 0) continue;
+        const trace = b.addRunArtifact(driver_exe);
+        trace.addArgs(&.{ "run", mode, "-ferror-tracing" });
+        trace.addFileArg(b.path("test/bs2/release/trace.zig"));
+        trace.expectExitCode(1);
+        for ([_][]const u8{ "error: Low\n", "trace.zig:7:16: ", "trace.zig:12:16: ", "trace.zig:18:16: " }) |line| trace.expectStdErrMatch(line);
+        release_step.dependOn(&trace.step);
         const behavior = b.addRunArtifact(driver_exe);
         behavior.addArgs(&.{ "test", mode, "-target", "x86_64-linux" });
         behavior.addFileArg(b.path("upstream/test/behavior.zig"));
         behavior.expectExitCode(0);
         release_step.dependOn(&behavior.step);
     }
+    const deep = b.addRunArtifact(driver_exe);
+    deep.addArgs(&.{ "run", "-OReleaseSafe" });
+    deep.addFileArg(b.path("test/bs2/release/deep.zig"));
+    deep.expectStdErrMatch("Segmentation fault at address ");
+    deep.expectStdErrMatch(" in deep (");
+    release_step.dependOn(&deep.step);
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
         const inputs = b.addWriteFiles();
         _ = inputs.add("lib.zig", "pub fn leaf() u8 { return 40; }");

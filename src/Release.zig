@@ -15,8 +15,8 @@ const Core = @import("Core.zig");
 const diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
-const LlvmTools = @import("LlvmTools.zig");
 const Archive = @import("link/Archive.zig");
+const LlvmTools = @import("LlvmTools.zig");
 
 /// A file the build read, and the hash of its contents then.
 pub const Source = struct { path: []const u8, hash: Frontend.Hash };
@@ -59,6 +59,9 @@ pub fn compile(init: std.process.Init, job: *const compilation.Job, frontend: Fr
             .executable = static,
             .debug_info = !opts.strip,
             .unwind_tables = opts.unwind_tables != .none,
+            .stack_check = opts.optimize == .safe,
+            // Without libc, start code runs before it could be checked.
+            .stack_protector = opts.optimize == .safe and opts.link_libc,
             .merge = true,
             .thread = true,
             .prune = true,
@@ -170,6 +173,8 @@ pub fn compilerRt(init: std.process.Init, job: *const compilation.Job) !File {
             .executable = false,
             .debug_info = false,
             .unwind_tables = false,
+            .stack_check = false,
+            .stack_protector = false,
             .merge = true,
             .thread = true,
             .prune = true,
