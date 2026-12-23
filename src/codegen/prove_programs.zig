@@ -8,6 +8,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+// ast-grep-ignore: public-struct-field-default -- record: unsigned unless it says
 pub const Int = struct {
     signed: bool = false,
     bits: u7,
@@ -59,6 +60,7 @@ pub const Expr = union(enum) {
     bits: struct { enum { clz, ctz, popCount }, u8 },
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: a coin has no operands
 pub const Cond = struct { op: enum { lt, le, eq, ne, coin }, a: Expr = .{ .k = 0 }, b: Expr = .{ .k = 0 } };
 
 /// What `prove` should do with a check: `any` for a random program's.
@@ -111,6 +113,7 @@ pub const Place = enum { local, field, inner, payload, node };
 
 pub const Case = struct { lo: i64, hi: i64, k: i64 };
 
+// ast-grep-ignore: public-struct-field-default -- record: each case says what it is about
 pub const Program = struct {
     name: []const u8 = "",
     /// The variables' types. The first `inputs` start as the inputs, the
@@ -143,7 +146,7 @@ pub fn render(p: *const Program, name: []const u8, w: *Io.Writer, sites: *[max_s
         // `t` and `q` point to one struct, `u` to another, which only
         // `cur` ever is instead of `t`.
         var each: [64]u8 = undefined;
-        const all = std.fmt.bufPrint(&each, "a: {f}, b: {f}, c: {f}, d: {f}", .{ fmt(p.types[0]), fmt(p.types[1]), fmt(p.types[2]), fmt(p.types[3]) }) catch unreachable;
+        const all = std.mem.print(&each, "a: {f}, b: {f}, c: {f}, d: {f}", .{ fmt(p.types[0]), fmt(p.types[1]), fmt(p.types[2]), fmt(p.types[3]) }) catch unreachable;
         try w.print("const T{s} = struct {{ {s}, s: []const u8, in: struct {{ {s} }}, opt: ?struct {{ {s} }} }};\n", .{ name, all, all, all });
         try w.print("export fn drive{s}(in: [*]const u8, ptr: [*]const u8, n: u8, coins: u8) u64 {{ var x: T{s} = undefined; var y: T{s} = undefined; return {s}(in, ptr, n, coins, &x, &x, &y); }}\n", .{ name, name, name, name });
         try w.print("noinline fn {s}(in: [*]const u8, ptr: [*]const u8, n: u8, coins: u8, t0: *T{s}, q0: *T{s}, u: *T{s}) u64 {{\n", .{ name, name, name, name });
@@ -987,6 +990,7 @@ pub const fields = [_]Program{
 /// Makes programs shaped like what the rules reason about: variables that
 /// start at an input or a constant, conditions between them, and loops
 /// whose bodies step some of them on some paths.
+// ast-grep-ignore: public-struct-field-default -- generator state: `program` sets it
 pub const Random = struct {
     r: std.Random,
     arena: Allocator,

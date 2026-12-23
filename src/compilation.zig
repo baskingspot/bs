@@ -2,16 +2,16 @@
 //! cache's answer to the linked output (`compile`).
 
 const std = @import("std");
-
-const build_options = @import("build_options");
-
 const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const build_options = @import("build_options");
 
 const Builtin = @import("Builtin.zig");
 const cache = @import("cache.zig");
+const Checks = @import("codegen/Checks.zig");
+const inline_ir = @import("codegen/inline.zig");
 const cpu_mod = @import("cpu.zig");
 const CSource = @import("CSource.zig");
 const diag = @import("diag.zig");
@@ -21,16 +21,6 @@ const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
 const Ir = @import("Ir.zig");
-const minimum_zig = @import("minimum_zig.zig");
-const options = @import("options.zig");
-const Release = @import("Release.zig");
-const Sema = @import("Sema.zig");
-const toolchain = @import("toolchain.zig");
-const ToolRecord = @import("ToolRecord.zig");
-const Unproven = @import("Unproven.zig");
-const Zcu = @import("Zcu.zig");
-const Checks = @import("codegen/Checks.zig");
-const inline_ir = @import("codegen/inline.zig");
 const IrPrint = @import("Ir/print.zig");
 const Archive = @import("link/Archive.zig");
 const ElfInput = @import("link/ElfInput.zig");
@@ -44,6 +34,14 @@ const Tbd = @import("link/Tbd.zig");
 const VersionScript = @import("link/VersionScript.zig");
 const LintConfig = @import("lint/Config.zig");
 const Linter = @import("lint/Linter.zig");
+const minimum_zig = @import("minimum_zig.zig");
+const options = @import("options.zig");
+const Release = @import("Release.zig");
+const Sema = @import("Sema.zig");
+const toolchain = @import("toolchain.zig");
+const ToolRecord = @import("ToolRecord.zig");
+const Unproven = @import("Unproven.zig");
+const Zcu = @import("Zcu.zig");
 
 /// The target as the cache keys it, salting the store seed and so the
 /// compilation and donor keys. Instrumented atoms (`-ffuzz`) differ from
@@ -476,9 +474,9 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
 
 test "edit retries preserve the strongest replay restriction so far" {
     const ReplayMode = Incremental.ReplayMode;
-    const lazy = ReplayMode.parse("");
-    const eager = ReplayMode.parse("eager");
-    const off = ReplayMode.parse("off");
+    const lazy: ReplayMode = .parse("");
+    const eager: ReplayMode = .parse("eager");
+    const off: ReplayMode = .parse("off");
     try testing.expectEqual(.lazy, lazy);
     try testing.expectEqual(.eager, lazy.retry(error.LazyFallback).?);
     try testing.expectEqual(.off, lazy.retry(error.NamesFullBuild).?);
@@ -1177,7 +1175,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     emit.strip = opts.strip;
     emit.entry_name = opts.entry;
     emit.fuzz = opts.fuzz;
-    var checks: Checks = .{ .gpa = init.gpa, .io = init.io };
+    var checks: Checks = .init(init.gpa, init.io);
     defer checks.deinit();
     if (opts.unproven) emit.checks = &checks;
     emit.prove_on = proving(job.environ_map);

@@ -3,6 +3,7 @@
 //! the real std.
 
 const std = @import("std");
+const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -103,7 +104,7 @@ test "compile errors" {
         }
         const got = try build(arena, program);
         testing.expectEqualStrings(want.items, got.errors) catch {
-            std.debug.print("in {s}\n", .{name});
+            print("in {s}\n", .{name});
             failed += 1;
         };
     }
@@ -128,7 +129,7 @@ test "a program compiled from memory runs, and a file nobody supplies is an erro
     try testing.expectEqual(std.process.Child.Term{ .exited = 7 + 'A' }, ran.term);
 
     const missing = try build(arena, .{ .root = files[0].path, .files = files[0..2] });
-    try testing.expect(std.mem.startsWith(u8, missing.errors, "none/app.zig:1:63: error[bad-import]: failed opening \"data\": FileNotFound\n"));
+    try testing.expectStringStartsWith(missing.errors, "none/app.zig:1:63: error[bad-import]: failed opening \"data\": FileNotFound\n");
 }
 
 const main_file = "main.zig";
@@ -194,10 +195,10 @@ test "link errors" {
     const arena = pool.allocator();
     // One error names every object that refers to a symbol.
     const undefined_in_objects = try link(arena, "extern fn undef1(c_int) c_int;\nextern fn undef2(c_int) c_int;\npub fn main() u8 {\n    return @intCast(undef1(1) + undef2(2));\n}\n", &.{ object("undef1.o", cases.undef1), object("undef2.o", cases.undef2) });
-    try testing.expect(std.mem.startsWith(u8, undefined_in_objects.errors, "main.zig:1:1: error[compile-error]: undefined symbol: nope (referenced by undef1.o, undef2.o)\n"));
+    try testing.expectStringStartsWith(undefined_in_objects.errors, "main.zig:1:1: error[compile-error]: undefined symbol: nope (referenced by undef1.o, undef2.o)\n");
     // A static image has no loader to call the resolver.
     const ifunc = try link(arena, "extern fn c_pick(c_int) c_int;\npub fn main() u8 {\n    return @intCast(c_pick(1));\n}\n", &.{object("ifunc.o", cases.ifunc)});
-    try testing.expect(std.mem.startsWith(u8, ifunc.errors, "main.zig:1:1: error[compile-error]: ifunc.o: bs links GNU indirect functions "));
+    try testing.expectStringStartsWith(ifunc.errors, "main.zig:1:1: error[compile-error]: ifunc.o: bs links GNU indirect functions ");
     // A discarded load still links what it reads, as upstream's Debug code.
     const dead_load = try link(arena, "extern var nope: u8;\nvar p: *u8 = &nope;\npub fn main() void {\n    _ = p.*;\n}\n", &.{});
     try testing.expect(std.mem.find(u8, dead_load.errors, "undefined symbol: nope") != null);

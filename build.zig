@@ -1248,7 +1248,7 @@ fn addSharedLibrary(b: *std.Build, bs: *std.Build.Step.Compile, compile: *std.Bu
     const file = lib.addOutputFileArg2(b.fmt("lib{s}.so", .{name}), .{ .prefix = if (std.mem.eql(u8, name, "bsinputs")) "-femit-bin=" else "-o" });
     compile.addFileArg(file);
     compile.addArg("-rpath");
-    compile.addDirectoryArg(file.dirname());
+    compile.addDirectoryArg2(file.dirname(), .{});
 }
 
 fn ccArchive(b: *std.Build, object: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {

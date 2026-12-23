@@ -22,11 +22,10 @@ const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-const builtin = @import("builtin");
-
-const AstGen = std.zig.AstGen;
 const Ast = std.zig.Ast;
+const AstGen = std.zig.AstGen;
 const Zir = std.zig.Zir;
+const builtin = @import("builtin");
 
 const LintConfig = @import("lint/Config.zig");
 const Linter = @import("lint/Linter.zig");
@@ -562,7 +561,7 @@ fn mapOrLower(fe: *const Frontend, f: *File) Allocator.Error!void {
     };
     if (!std.mem.eql(u8, &hashSource(src), &f.content_hash))
         std.process.fatal("'{s}' changed during compilation", .{f.display_path});
-    const ast = try Ast.parse(arena, src, .{ .mode = .zig });
+    const ast: Ast = try .parse(arena, src, .{ .mode = .zig });
     const zir = try AstGen.generate(arena, ast);
     if (fe.blobCache()) |blobs| blobs.saveZir(gpa, io, f.content_hash, &zir, try .of(arena, &zir)) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     var insts = try zir.instructions.toMultiArrayList().clone(gpa);
@@ -1939,7 +1938,7 @@ fn lowerFile(fe: *Frontend, l: *Loader, job: *Job, arena_state: *std.heap.ArenaA
         }
     }
 
-    const ast = try Ast.parse(arena, src, .{ .mode = .zig });
+    const ast: Ast = try .parse(arena, src, .{ .mode = .zig });
     const zir = try AstGen.generate(arena, ast);
     const summary: Summary = try .of(arena, &zir);
     job.how = .lowered;

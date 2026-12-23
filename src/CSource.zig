@@ -26,10 +26,10 @@ const cpu_mod = @import("cpu.zig");
 const diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
+const ar = @import("link/Archive.zig");
 const Musl = @import("Musl.zig");
 const toolchain = @import("toolchain.zig");
 const ToolRecord = @import("ToolRecord.zig");
-const ar = @import("link/Archive.zig");
 
 const CSource = @This();
 
@@ -81,6 +81,7 @@ pub const Lang = enum {
 /// The per-module options that change a C compile, as upstream's
 /// `Module.create` resolves them: unset takes the root module's, then the
 /// Debug default.
+// ast-grep-ignore: public-struct-field-default -- options bag: unset inherits
 pub const Flags = struct {
     sanitize_c: ?std.zig.SanitizeC = null,
     no_builtin: ?bool = null,

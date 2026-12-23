@@ -2678,7 +2678,7 @@ test "manifest log recovery at every byte and replacement of a damaged suffix" {
     try states[3].check(&complete, ends[3], gpa);
 
     // Reopen from the same untouched base after every possible short write.
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var committed: usize = 0;
     for (0..bytes.len + 1) |cut| {

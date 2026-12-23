@@ -4,6 +4,7 @@
 //! replayed the last is compared with a full build (`BS_CACHE_VERIFY`).
 
 const std = @import("std");
+const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
@@ -23,12 +24,12 @@ tmp: testing.TmpDir,
 path: []const u8,
 /// What the last build wrote to stderr: the cache's timing lines, and what a
 /// check that failed found.
-log: []const u8 = "",
+log: []const u8,
 /// The last build's compile errors.
-errors: []const u8 = "",
+errors: []const u8,
 
 pub fn init(p: *Project, arena: Allocator) !void {
-    p.* = .{ .arena = arena, .threaded = .init(std.heap.smp_allocator, .{ .stack_size = stack_size }), .tmp = testing.tmpDir(.{}), .path = undefined };
+    p.* = .{ .arena = arena, .threaded = .init(std.heap.smp_allocator, .{ .stack_size = stack_size }), .tmp = testing.tmpDir(.{}), .path = undefined, .log = "", .errors = "" };
     p.path = try p.tmp.dir.realPathFileAlloc(p.threaded.io(), ".", arena);
     for (stub.files) |f| try p.write(try arena.print("lib/{s}", .{f.path}), f.bytes);
 }
@@ -36,6 +37,7 @@ pub fn init(p: *Project, arena: Allocator) !void {
 pub fn deinit(p: *Project) void {
     p.tmp.cleanup();
     p.threaded.deinit();
+    p.* = undefined;
 }
 
 /// Runs `check` on a project of its own.
@@ -96,6 +98,7 @@ pub fn parse(start: *const std.process.Init, command: core.options.Command, args
     return opts;
 }
 
+// ast-grep-ignore: public-struct-field-default -- options bag: each test sets what it is about
 pub const Options = struct {
     verify: bool = true,
     eager: bool = false,
@@ -122,7 +125,7 @@ pub const Options = struct {
 /// Builds without the cache.
 pub fn full(p: *Project, program: []const u8, options: Options) !void {
     _ = p.compile(program, options, .off, options.output) catch |err| {
-        std.debug.print("{s}{s}\n", .{ p.log, p.errors });
+        print("{s}{s}\n", .{ p.log, p.errors });
         return err;
     };
 }
@@ -133,10 +136,16 @@ const Mode = enum { cached, full, off };
 
 /// Returns the errors, or null for a build that succeeded.
 pub fn build(p: *Project, program: []const u8, options: Options) !?[]const u8 {
-    const replayed = p.compile(program, options, .cached, options.output) catch |err| return try p.failure(err);
+    const replayed = p.compile(program, options, .cached, options.output) catch |err| {
+        const found = try p.failure(err);
+        return found;
+    };
     if (replayed and options.verify) {
         const said = p.log;
-        _ = p.compile(program, options, .full, options.output) catch |err| return try p.failure(err);
+        _ = p.compile(program, options, .full, options.output) catch |err| {
+            const found = try p.failure(err);
+            return found;
+        };
         p.log = said;
     }
     return null;
@@ -144,7 +153,7 @@ pub fn build(p: *Project, program: []const u8, options: Options) !?[]const u8 {
 
 fn failure(p: *Project, err: anyerror) ![]const u8 {
     if (err == error.CompileErrors) return p.errors;
-    std.debug.print("{s}\n", .{p.log});
+    print("{s}\n", .{p.log});
     return err;
 }
 
@@ -210,7 +219,7 @@ fn compile(p: *Project, program: []const u8, options: Options, mode: Mode, outpu
 /// a build without it.
 pub fn expectFull(p: *Project, program: []const u8, options: Options, log: []const u8) !void {
     if (try p.build(program, options)) |errors| {
-        std.debug.print("{s}\n", .{errors});
+        print("{s}\n", .{errors});
         return error.CompileErrors;
     }
     try p.expectLog(log);
@@ -227,7 +236,7 @@ pub fn read(p: *Project, path: []const u8) ![]const u8 {
 /// Builds a program that must compile and runs it.
 pub fn result(p: *Project, program: []const u8, options: Options) !std.process.RunResult {
     if (try p.build(program, options)) |errors| {
-        std.debug.print("{s}\n", .{errors});
+        print("{s}\n", .{errors});
         return error.CompileErrors;
     }
     return std.process.run(p.arena, p.threaded.io(), .{ .argv = &.{try p.at(options.output)} });
@@ -250,7 +259,7 @@ pub fn expectLog(p: *const Project, text: []const u8) !void {
 
 pub fn expectContains(text: []const u8, part: []const u8) !void {
     if (std.mem.find(u8, text, part) != null) return;
-    std.debug.print("expected '{s}' in:\n{s}\n", .{ part, text });
+    print("expected '{s}' in:\n{s}\n", .{ part, text });
     return error.TestExpectedContains;
 }
 

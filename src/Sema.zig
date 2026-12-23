@@ -18,9 +18,8 @@ const BigIntConst = std.math.big.int.Const;
 const BigInt = std.math.big.int.Managed;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-
-const AstGen = std.zig.AstGen;
 const Ast = std.zig.Ast;
+const AstGen = std.zig.AstGen;
 const Zir = std.zig.Zir;
 
 const prove = @import("codegen/prove.zig");
@@ -7913,7 +7912,7 @@ fn importZon(sema: *Sema, block: *Block, src: Src, path: []const u8, dep: ?Front
     };
     try sema.declareDependency(.{ .embed_file = index });
     const source = try sema.arena.dupeSentinel(u8, sema.zcu.embed_files.values()[index].bytes, 0);
-    var tree = try Ast.parse(gpa, source, .{ .mode = .zon });
+    var tree: Ast = try .parse(gpa, source, .{ .mode = .zon });
     defer tree.deinit(gpa);
     // Syntax errors point into the ZON file, as upstream, which reports
     // them as the file's own.
@@ -23729,7 +23728,10 @@ fn vectorArith(sema: *Sema, block: *Block, tag: Zir.Inst.Tag, ty: Index, lhs: Re
         else => return null,
     };
     if (!try sema.vectorNative(block, op, ty, &.{ lhs, rhs })) return null;
-    if (exact and (tag == .add or tag == .sub or tag == .mul)) return try sema.addExactOp(block, ir_tag, lhs, rhs);
+    if (exact and (tag == .add or tag == .sub or tag == .mul)) {
+        const result = try sema.addExactOp(block, ir_tag, lhs, rhs);
+        return result;
+    }
     const result = try sema.addBinOp(block, ir_tag, lhs, rhs);
     return result;
 }
@@ -23773,7 +23775,10 @@ fn vectorShift(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, ty: Inde
         for (elems[1..]) |e| if (e != elems[0]) return null;
     }
     const op: Ir.Inst.Tag = if (left) .shl else .shr;
-    if (exact and !block.want_safety) return try sema.addExactOp(block, op, lhs, rhs);
+    if (exact and !block.want_safety) {
+        const result = try sema.addExactOp(block, op, lhs, rhs);
+        return result;
+    }
     const result = try sema.addBinOp(block, op, lhs, rhs);
     if (exact) {
         const back = try sema.addBinOp(block, if (left) .shr else .shl, result, rhs);
@@ -24458,7 +24463,7 @@ fn testRoot(parts: []const []const u8) !Frontend {
     try fe.files.ensureUnusedCapacity(gpa, 1);
     const source = try std.mem.concatWithSentinel(gpa, u8, parts, 0);
     errdefer gpa.free(source);
-    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    var tree: Ast = try .parse(gpa, source, .{ .mode = .zig });
     errdefer tree.deinit(gpa);
     var zir = try AstGen.generate(gpa, tree);
     errdefer zir.deinit(gpa);
@@ -24529,7 +24534,7 @@ test "analysis queues emit exactly the reachable functions under shuffled schedu
     const gpa = testing.allocator;
     for (0..32) |seed| {
         errdefer print("analysis graph seed {d}\n", .{seed});
-        var rng = std.Random.DefaultPrng.init(seed);
+        var rng: std.Random.DefaultPrng = .init(seed);
         var edges: [8]u8 = undefined;
         var source: Io.Writer.Allocating = .init(gpa);
         defer source.deinit();
@@ -24780,11 +24785,11 @@ test "prove: random programs' checks agree with running them" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var rng = std.Random.DefaultPrng.init(0);
+    var rng: std.Random.DefaultPrng = .init(0);
     var random: prove_programs.Random = .{ .r = rng.random(), .arena = arena_state.allocator() };
     const programs = try arena_state.allocator().alloc(prove_programs.Program, 400);
     for (programs) |*p| p.* = try random.program();
-    const r = try ProvePrograms.check(programs);
+    const r: ProvePrograms = try .check(programs);
     // Enough are proven that a wrong rule would show.
     try testing.expect(r.proven * 3 > r.safe);
 }

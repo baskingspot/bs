@@ -23,6 +23,7 @@
 //! build at 145 MB more peak memory, 16 MiB 0.6 s at 32 MB.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
 const BlockCache = @import("BlockCache.zig");
@@ -36,7 +37,7 @@ const use_safe = builtin.mode == .debug or (builtin.mode == .safe and !builtin.l
 const use_block_cache = builtin.mode != .debug and !builtin.link_libc;
 
 /// `gpa` must not move: the allocator points into it.
-pub fn init(gpa: *Gpa, process: std.process.Init) std.mem.Allocator {
+pub fn init(gpa: *Gpa, process: std.process.Init) Allocator {
     gpa.block_cache = .init(std.heap.smp_allocator, 16 << 20);
     if (use_safe) {
         gpa.safe = if (builtin.mode == .safe) .init(gpa.block_cache.allocator(), .{}) else .init(std.heap.page_allocator, .{
@@ -50,4 +51,5 @@ pub fn init(gpa: *Gpa, process: std.process.Init) std.mem.Allocator {
 /// Reports leaks, as std.start does for the allocator it made.
 pub fn deinit(gpa: *Gpa) void {
     if (use_safe) _ = gpa.safe.deinit();
+    gpa.* = undefined;
 }

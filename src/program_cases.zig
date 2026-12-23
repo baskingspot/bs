@@ -5,7 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const Program = struct { files: []const File, expected: u8 };
+pub const Program = struct { files: []const File, expected: u8 };
 const File = struct { path: []const u8, bytes: [:0]const u8 };
 
 pub const Family = enum {

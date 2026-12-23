@@ -23,7 +23,6 @@ const BigIntConst = std.math.big.int.Const;
 const Limb = std.math.big.Limb;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-
 const Zir = std.zig.Zir;
 
 const InternPool = @This();
@@ -2568,7 +2567,7 @@ comptime {
 test "pool initialization releases partial state at every allocation failure" {
     const Scenario = struct {
         fn run(gpa: Allocator) !void {
-            var ip = try InternPool.init(gpa, testing.io, 1);
+            var ip: InternPool = try .init(gpa, testing.io, 1);
             ip.deinit();
         }
     };

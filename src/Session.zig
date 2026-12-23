@@ -5,6 +5,7 @@
 //! `compilation.zig` instead, which has the cache.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Io = std.Io;
 const Dir = Io.Dir;
 const File = Io.File;
@@ -16,22 +17,22 @@ pub const Session = @This();
 
 gpa: Allocator,
 /// What the build is for, with its CPU.
-target: std.Target = undefined,
-single_threaded: bool = false,
-link_libc: bool = false,
+target: std.Target,
+single_threaded: bool,
+link_libc: bool,
 /// With a mode other than Debug, `finish` returns LLVM IR, not an image.
-optimize: std.lang.Optimize = .debug,
+optimize: std.lang.Optimize,
 /// No debug info in a release mode.
-strip: bool = false,
+strip: bool,
 /// What LLVM is told about the program.
-facts: core.llvm.Facts = .{},
+facts: core.llvm.Facts,
 run: ?*Run = null,
 /// The failed build's diagnostics, until the next `start` or `deinit`.
 arena: std.heap.ArenaAllocator,
-diagnostics: []const core.diag.Diagnostic = &.{},
+diagnostics: []const core.diag.Diagnostic,
 /// The Zig sources and embedded files the build read, absolute or relative
 /// to the working directory, for the same time.
-inputs: std.array_hash_map.String(void) = .empty,
+inputs: std.array_hash_map.String(void),
 
 /// Where the generated `builtin` module is. Not a path the caller is asked
 /// for.
@@ -41,6 +42,7 @@ const first_handle = 1 << 30;
 /// As bs's own threads (src/main.zig).
 const stack_size = 60 << 20;
 
+// ast-grep-ignore: public-struct-field-default -- options bag: what a test asks of a build
 pub const Request = struct {
     zig_lib_dir: []const u8,
     /// The root file, as the driver opens it.
@@ -57,7 +59,18 @@ pub const Request = struct {
 };
 
 pub fn init(gpa: Allocator) Session {
-    return .{ .gpa = gpa, .arena = .init(gpa) };
+    return .{
+        .gpa = gpa,
+        .target = undefined,
+        .single_threaded = false,
+        .link_libc = false,
+        .optimize = .debug,
+        .strip = false,
+        .facts = .{},
+        .arena = .init(gpa),
+        .diagnostics = &.{},
+        .inputs = .empty,
+    };
 }
 
 pub fn deinit(s: *Session) void {
@@ -137,7 +150,7 @@ pub fn finish(s: *Session) ![]u8 {
     const r = s.run orelse return error.Idle;
     defer s.cancel();
     r.decide(.link);
-    std.debug.assert(r.wait() == .done);
+    assert(r.wait() == .done);
     const result = try r.result orelse return error.LinkFailed;
     r.result = @as(?core.Result, null);
     return switch (result) {
@@ -403,7 +416,7 @@ const Run = struct {
     fn realPathFile(userdata: ?*anyopaque, _: Dir, path: []const u8, buffer: []u8) Dir.RealPathFileError!usize {
         var fixed: std.heap.FixedBufferAllocator = .init(buffer);
         const absolute = Dir.path.resolveAllocPosix(fixed.allocator(), &.{ of(userdata).cwd, path }) catch return error.NameTooLong;
-        std.mem.copyForwards(u8, buffer[0..absolute.len], absolute);
+        @memmove(buffer[0..absolute.len], absolute);
         return absolute.len;
     }
 

@@ -53,11 +53,11 @@ const view = @import("../view.zig");
 const asm_insn = @import("asm_insn.zig");
 const asm_sse = @import("asm_sse.zig");
 const atomic128 = @import("atomic128.zig");
+const c_abi = @import("c_abi.zig");
 const Encoder = @import("Encoder.zig");
 const Mem = Encoder.Mem;
 const Reg = Encoder.Reg;
 const Size = Encoder.Size;
-const c_abi = @import("c_abi.zig");
 const int128 = @import("int128.zig");
 const vector = @import("vector.zig");
 

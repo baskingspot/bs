@@ -11,7 +11,8 @@
 //! `llvm.`, which upstream Zig would name these functions.
 
 const std = @import("std");
-const Writer = std.Io.Writer;
+const Io = std.Io;
+const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 
 const forward = @import("../codegen/forward.zig");
@@ -130,6 +131,7 @@ pub const Facts = struct {
     pub const none: Facts = .{ .by_ref = false, .pointers = false, .no_alias = false, .lengths = false, .ranges = false, .no_wrap = false, .hints = false, .proofs = false };
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: strong and visible unless it says
 pub const Extern = struct {
     kind: enum { function, data, thread_local },
     /// The declaration, for a function LLVM must know the type of.

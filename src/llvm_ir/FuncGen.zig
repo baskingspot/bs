@@ -6,7 +6,8 @@
 //! is an offset, and LLVM removes the copies that no store tells apart.
 
 const std = @import("std");
-const Writer = std.Io.Writer;
+const Io = std.Io;
+const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 
 const Ssa = @import("../codegen/Ssa.zig");

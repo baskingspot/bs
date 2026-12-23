@@ -29,7 +29,6 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-
 const Zir = std.zig.Zir;
 
 const InternPool = @import("../InternPool.zig");

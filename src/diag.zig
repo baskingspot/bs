@@ -9,7 +9,6 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-
 const build_options = @import("build_options");
 
 /// A kind of error, stable once released: never renamed or reused. Text
@@ -2657,7 +2656,7 @@ test matchFormat {
 
 test "every AstGen error format has a code" {
     const gpa = testing.allocator;
-    const path = try std.fs.path.join(gpa, &.{ build_options.zig_lib_dir, "std", "zig", "AstGen.zig" });
+    const path = try Io.Dir.path.join(gpa, &.{ build_options.zig_lib_dir, "std", "zig", "AstGen.zig" });
     defer gpa.free(path);
     const src = try Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .unlimited);
     defer gpa.free(src);

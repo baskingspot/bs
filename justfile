@@ -28,7 +28,7 @@ unit *ARGS:
 [doc("The default suite: at most 60 s once the compiler is built")]
 [group("test")]
 fast:
-    zig build test-fast -j{{ num_cpus() * 2 }} --summary failures
+    zig build test-fast -j$(({{ num_cpus() }} * 2)) --summary failures
 
 [doc("The release modes, through LLVM: test/programs/corpus and upstream's test/behavior and test/c_abi in ReleaseSafe and ReleaseFast")]
 [group("test")]

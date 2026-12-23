@@ -21,6 +21,7 @@ const LlvmTools = @import("LlvmTools.zig");
 /// A file the build read, and the hash of its contents then.
 pub const Source = struct { path: []const u8, hash: Frontend.Hash };
 
+// ast-grep-ignore: public-struct-field-default -- result: an object or errors
 pub const Built = struct {
     /// The object's path in the local cache, unless there are errors.
     object: []const u8 = "",

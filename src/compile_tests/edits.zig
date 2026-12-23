@@ -2,6 +2,7 @@
 //! edit, in this process (`Project`). What a build linked runs as a child.
 
 const std = @import("std");
+const print = std.debug.print;
 const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
 const testing = std.testing;
@@ -43,7 +44,7 @@ fn eachCase(wanted: []const []const u8, comptime check: fn (*Project, []const u8
             for (cases.edits, 0..) |case, i| {
                 if (i % children.len != n) continue;
                 checkCase(case[0], case[1], wanted, check) catch |err| {
-                    std.debug.print("in {s}: {t}\n", .{ case[0], err });
+                    print("in {s}: {t}\n", .{ case[0], err });
                     failed = 1;
                 };
             }
@@ -550,7 +551,7 @@ test "errors in an edit of a program that compiled" {
             };
             try p.write(name, code);
             if (try p.build(name, .{})) |errors| {
-                std.debug.print("{s}\n", .{errors});
+                print("{s}\n", .{errors});
                 return error.CompileErrors;
             }
             try p.write(name, source);

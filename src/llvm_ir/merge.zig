@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 const Hasher = @import("../InternPool.zig").Hasher;
 
@@ -135,9 +136,9 @@ fn symbolPos(text: []const u8, from: usize, end: usize) ?struct { start: usize, 
 }
 
 fn expectMerged(expected: []const u8, text: []const u8) !void {
-    const got = try merge(std.testing.allocator, text);
-    defer std.testing.allocator.free(got);
-    try std.testing.expectEqualStrings(expected, got);
+    const got = try merge(testing.allocator, text);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(expected, got);
 }
 
 test "equal functions and constants become one, and so do those that use them" {

@@ -37,7 +37,6 @@ const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-
 const Ast = std.zig.Ast;
 
 const rules = @import("rules.zig");

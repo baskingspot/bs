@@ -8,25 +8,25 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub const Builtin = @import("Builtin.zig");
-pub const cli = @import("cli.zig");
-pub const compilation = @import("compilation.zig");
 const inline_ir = @import("codegen/inline.zig");
-pub const diag = @import("diag.zig");
 const Emit = @import("Emit.zig");
-pub const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
 const ElfInput = @import("link/ElfInput.zig");
 const MachOInput = @import("link/MachOInput.zig");
+const Sema = @import("Sema.zig");
+const Zcu = @import("Zcu.zig");
+
+pub const Builtin = @import("Builtin.zig");
+pub const cli = @import("cli.zig");
+pub const compilation = @import("compilation.zig");
+pub const diag = @import("diag.zig");
+pub const Frontend = @import("Frontend.zig");
+pub const Target = InternPool.Target;
 pub const llvm = @import("llvm_ir/Module.zig");
 pub const options = @import("options.zig");
 pub const protocol = @import("protocol.zig");
-const Sema = @import("Sema.zig");
 pub const Unproven = @import("Unproven.zig");
-const Zcu = @import("Zcu.zig");
-
-pub const Target = InternPool.Target;
 
 pub const Input = struct { name: []const u8, bytes: []const u8, archive: bool };
 

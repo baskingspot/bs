@@ -1,5 +1,6 @@
 //! compiler_rt's `fmod`, for what `@rem` of `f64` calls. It is right for
 //! what the tests give it: small positive numbers.
+
 const builtin = @import("builtin");
 const arch = builtin.cpu.arch;
 

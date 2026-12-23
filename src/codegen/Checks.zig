@@ -19,8 +19,8 @@ const Checks = @This();
 
 gpa: Allocator,
 io: Io,
-mutex: Io.Mutex = .init,
-sites: std.array_hash_map.Auto(Site, Count) = .empty,
+mutex: Io.Mutex,
+sites: std.array_hash_map.Auto(Site, Count),
 
 /// Line and column count from 0. `handler` is the function of
 /// `std.lang.panic`, or of the root's `panic`, that a failed check calls.
@@ -41,8 +41,13 @@ pub const Bounds = struct {
     len: ?u64,
 };
 
+pub fn init(gpa: Allocator, io: Io) Checks {
+    return .{ .gpa = gpa, .io = io, .mutex = .init, .sites = .empty };
+}
+
 pub fn deinit(c: *Checks) void {
     c.sites.deinit(c.gpa);
+    c.* = undefined;
 }
 
 /// Counts the checks of a function `prove.run` is done with.

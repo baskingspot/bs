@@ -9,9 +9,8 @@ const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const process = std.process;
 const fatal = std.process.fatal;
-const Color = std.zig.Color;
-
 const AstGen = std.zig.AstGen;
+const Color = std.zig.Color;
 
 const usage_fmt =
     \\Usage: zig fmt [file]...
@@ -318,7 +317,7 @@ fn fmtPathFile(
         break :mode .zig;
     };
 
-    var tree = try std.zig.Ast.parse(gpa, source_code, .{ .mode = mode });
+    var tree: std.zig.Ast = try .parse(gpa, source_code, .{ .mode = mode });
     defer tree.deinit(gpa);
 
     if (tree.errors.len != 0) {

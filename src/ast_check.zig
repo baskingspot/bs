@@ -10,10 +10,9 @@ const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const process = std.process;
 const fatal = std.process.fatal;
-const Color = std.zig.Color;
-
-const AstGen = std.zig.AstGen;
 const Ast = std.zig.Ast;
+const AstGen = std.zig.AstGen;
+const Color = std.zig.Color;
 
 const usage_ast_check =
     \\Usage: zig ast-check [file]
@@ -85,7 +84,7 @@ pub fn run(arena: Allocator, io: Io, args: []const []const u8) !void {
     };
 
     const mode: Ast.Mode = if (force_zon or mem.endsWith(u8, display_path, ".zon")) .zon else .zig;
-    const tree = try Ast.parse(arena, source, .{ .mode = mode });
+    const tree: Ast = try .parse(arena, source, .{ .mode = mode });
 
     var wip_errors: std.zig.ErrorBundle.Wip = try .init(arena);
     switch (mode) {

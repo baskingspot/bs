@@ -1,12 +1,15 @@
 //! A std for the programs of bs's tests: `std.lang` is the real one, and
 //! the start code and panic handlers are as small as they can be. The start
 //! code has std's call chain, so that errors keep their reference traces.
+
 const root = @import("root");
-const std = @This();
 
 pub const lang = @import("lang.zig");
 
+const std = @This();
+
 /// What a generated `builtin.zig` names.
+// ast-grep-ignore: public-struct-field-default -- as in std
 pub const Target = struct {
     cpu: Cpu,
     os: Os,
@@ -14,6 +17,7 @@ pub const Target = struct {
     ofmt: ObjectFormat = .elf,
     dynamic_linker: DynamicLinker = .none,
 
+    // ast-grep-ignore: public-struct-field-default -- as in std
     pub const Cpu = struct {
         arch: Arch,
         model: *const Model = &x86.cpu.x86_64,
@@ -74,6 +78,7 @@ pub const Target = struct {
 
 pub const debug = struct {
     pub const simple_panic = no_panic;
+    // ziglint-ignore: Z028 -- as in std
     pub const no_panic = @import("debug/no_panic.zig");
 
     pub fn defaultPanic(_: []const u8, _: ?usize) noreturn {
@@ -228,6 +233,7 @@ fn write(fd: usize, bytes: []const u8) void {
 }
 
 const start = struct {
+    // ziglint-ignore: Z031 -- the entry point's name
     fn _start() callconv(.naked) noreturn {
         asm volatile (
             \\ xorl %%ebp, %%ebp

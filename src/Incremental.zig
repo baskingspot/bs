@@ -31,6 +31,7 @@ const Pack = cache.Pack;
 const results = cache.results;
 const seeds = cache.seeds;
 const Store = cache.Store;
+const compiler_rt_exports = @import("compiler_rt_exports.zig");
 const Emit = @import("Emit.zig");
 const Frontend = @import("Frontend.zig");
 const InternPool = @import("InternPool.zig");
@@ -47,7 +48,6 @@ const MachO = @import("link/MachO.zig");
 const MachODylib = @import("link/MachODylib.zig");
 const MachOInput = @import("link/MachOInput.zig");
 const Replay = @import("Replay.zig");
-const compiler_rt_exports = @import("compiler_rt_exports.zig");
 const Zcu = @import("Zcu.zig");
 
 const Incremental = @This();
@@ -208,7 +208,7 @@ lint_changed: bool,
 lint_sig: ?[16]u8 = null,
 /// Whether `check` and `verify` end the process when they are done, as bs's
 /// do. Otherwise the caller reads `check_failed`.
-exits: bool = true,
+exits: bool,
 /// For `verify`: the command line and environment to build again with.
 verify_argv: []const []const u8,
 verify_environ: ?*std.process.Environ.Map = null,
@@ -276,6 +276,7 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .renew_output = false,
         .verify = .off,
         .lint_changed = false,
+        .exits = true,
         .verify_argv = &.{},
     };
     inc.donor_key = inc.base_donor_key;
