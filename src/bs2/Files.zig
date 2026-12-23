@@ -816,8 +816,12 @@ pub const Decl = struct {
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
             .const_slice_table => |child| switch (child) {
                 .nested => |int| try writer.print("SS{d};", .{@backingInt(int)}),
+                .enumeration => |e| {
+                    if (e.key.capture != null) return error.UnsupportedSignature;
+                    try writer.print("SE{d}:{s}:{d};", .{ e.key.file.path.len, e.key.file.path, @backingInt(e.key.index) });
+                },
                 .packed_record => |r| try writer.print("SP{d}:{s}:{d};", .{ r.decl.file.path.len, r.decl.file.path, @backingInt(r.decl.inst) }),
-                .incomplete, .enumeration => return error.UnsupportedSignature,
+                .incomplete => return error.UnsupportedSignature,
                 .record => |r| {
                     if (r.factory != null) return error.UnsupportedSignature;
                     try writer.print("SR{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });

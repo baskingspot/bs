@@ -80,7 +80,7 @@ pub const Unit = struct {
     first: ?Diagnostic = null,
     text: std.ArrayList(u8) = .empty,
     previous: ?*const Logs = null,
-    calls: std.StringHashMapUnmanaged(void) = .empty,
+    calls: std.array_hash_map.String(void) = .empty,
 
     // Re-evaluating a memoizable call must still resolve its result, but
     // only its first invocation contributes output. Keep the entire run,
@@ -91,6 +91,19 @@ pub const Unit = struct {
         }
         unit.text.shrinkRetainingCapacity(start);
         if (start == 0) unit.first = null;
+    }
+
+    pub const Mark = struct { first: ?Diagnostic, text: usize, calls: usize };
+
+    pub fn mark(unit: *const Unit) Mark {
+        return .{ .first = unit.first, .text = unit.text.items.len, .calls = unit.calls.count() };
+    }
+
+    /// Forget what a run logged before evaluating the same expression again.
+    pub fn rewind(unit: *Unit, to: Mark) void {
+        unit.first = to.first;
+        unit.text.shrinkRetainingCapacity(to.text);
+        unit.calls.shrinkRetainingCapacity(to.calls);
     }
 
     pub fn record(unit: *Unit, arena: Allocator, site: Diagnostic, line: []const u8) !void {
@@ -116,8 +129,7 @@ pub const Logs = struct {
 
     pub fn collect(logs: *Logs, arena: Allocator, unit: Unit) !void {
         if (unit.first == null) return;
-        var keys = unit.calls.keyIterator();
-        while (keys.next()) |key| try logs.calls.put(arena, try arena.dupe(u8, key.*), {});
+        for (unit.calls.keys()) |key| try logs.calls.put(arena, try arena.dupe(u8, key), {});
         try logs.units.append(arena, .{ .first = unit.first, .text = .fromOwnedSlice(try arena.dupe(u8, unit.text.items)) });
     }
 

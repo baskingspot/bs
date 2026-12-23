@@ -491,6 +491,12 @@ fn stringRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     return .initialized(symbol, .rodata, bytes, alignment, pointers);
 }
 
+/// Whether rows of bytes are written as integers instead of as strings.
+fn byteRows(p: *const Program, operands: []const Ref) bool {
+    for (operands) |operand| if ((aggregate.referenceOperands(&p.zir, operand.toIndex() orelse return false) catch null) == null) return false;
+    return operands.len != 0;
+}
+
 /// Slice descriptors first, then each literal's integers.
 fn integerRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, operands: []const Ref, scalar: Program.Scalar, alignment: u32) !Data {
     const child = scalar.layout();
@@ -573,7 +579,7 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
     };
     if (kind == .rodata and elem == .slice and array.sentinel == null) {
         const nested = elem.slice.child == .nested and elem.slice.child.nested == Program.Element.byte.scalar.integer;
-        if (nested or elem.same(Sema.string_element)) return stringRows(arena, scratch, p, symbol, operands, if (nested) .nested else .flat, layout.alignment);
+        if (nested or (elem.same(Sema.string_element) and !byteRows(p, operands))) return stringRows(arena, scratch, p, symbol, operands, if (nested) .nested else .flat, layout.alignment);
         const row = elem.slice;
         if (row.child == .integer and !row.writable and !row.optional and row.sentinel == null and row.alignment == null)
             return integerRows(arena, scratch, p, symbol, operands, .{ .integer = row.child.integer }, layout.alignment);
@@ -1596,9 +1602,16 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
                 @memset(row[field.offset..][0..layout.size], 0xaa);
                 continue;
             }
-            const operand = defaults.literalSplat(body, value) orelse return error.UnsupportedSignature;
-            if (a.elem == .optional_record_address and operand == .null_value) continue;
-            if (a.elem != .scalar) return error.UnsupportedSignature;
+            const splat = defaults.literalSplat(body, value);
+            if (a.elem == .optional_record_address and splat == .null_value) continue;
+            const operand = (if (a.elem == .scalar) splat else null) orelse {
+                const sema = if (global) |writer| writer.sema else null;
+                if (sema == null) return error.UnsupportedSignature;
+                const file = sema.?.files.by_path.get(record.file).?;
+                const layout = try a.elem.layout().array(a.len);
+                try sema.?.fieldElements(file, record.inst, record.baseline, row[field.offset..][0..layout.size], a, value);
+                continue;
+            };
             const stride = a.elem.layout().size;
             const bytes = row[field.offset..];
             try write(defaults, bytes, a.elem.scalar, operand);
@@ -1744,7 +1757,13 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
                 @memset(bytes, 0xaa);
                 continue;
             }
-            if (array.elem != .vector) return error.UnsupportedSignature;
+            if (array.elem != .vector) {
+                const writer = global.?;
+                const sema = writer.sema orelse return error.UnsupportedSignature;
+                const owner = if (writer.scope) |scope| scope.inst else if (writer.decl.enclosing) |e| e.owner else null;
+                try sema.fieldElements(writer.decl.file, owner, writer.decl.decl.src_node, bytes, array, item.operand);
+                continue;
+            }
             const literal = try p.arrayInit(item.operand.toIndex() orelse return error.TypeMismatch);
             if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .struct_init_field_type) return error.UnsupportedSignature;
             if (literal.operands.len != array.len) return error.ArrayLengthMismatch;

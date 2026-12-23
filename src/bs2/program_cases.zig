@@ -102,6 +102,9 @@ pub const Family = enum {
     parcel,
     constructed,
     issue,
+    catalog,
+    ledger,
+    overwrite,
     reply,
     addressed,
     unwrapped,
@@ -263,6 +266,9 @@ pub const Family = enum {
             .parcel => Parcel,
             .constructed => Constructed,
             .issue => Issue,
+            .catalog => Catalog,
+            .ledger => Ledger,
+            .overwrite => Overwrite,
             .reply => Reply,
             .addressed => Addressed,
             .unwrapped => Unwrapped,
@@ -7283,6 +7289,188 @@ const Inferred = packed struct(u7) {
         if (r.storage == .global) try w.writeAll("    const before = h.k;\n    h.k = &.c;\n    if (read(h.k) != 43 or h.k == before) return 4;\n");
         try w.writeAll("    return 42;\n}\n");
         return single(a, &source, 42);
+    }
+};
+
+// zwasm walks tables of opcodes and specializes a call for each. The loop's
+// function can also take ordinary arguments, evaluated or truly runtime.
+const Catalog = packed struct(u6) {
+    enumerated: bool,
+    rows: bool,
+    imported: bool,
+    arguments: bool,
+    runtime: bool,
+    guarded: bool,
+
+    fn render(r: Catalog, a: Allocator, _: Family) !Program {
+        const ty = if (r.enumerated) "Op" else "u8";
+        const one, const four, const nine = if (r.enumerated) .{ ".one", ".four", ".nine" } else .{ "1", "4", "9" };
+        const open, const row = if (r.rows) .{ "&.{ ", "[]const " } else .{ "", "" };
+        const between, const close = if (r.rows) .{ " }, &.{}, &.{ ", " }" } else .{ ", ", "" };
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (r.enumerated) try w.writeAll("pub const Op = enum(u8) { one = 1, four = 4, nine = 9 };\n");
+        try w.print("pub const list = [_]{s}{s}{{ {s}{s}, {s}{s}{s}{s} }};\n", .{ row, ty, open, one, four, between, nine, close });
+        const files = try a.alloc(File, if (r.imported) 2 else 1);
+        if (r.imported) {
+            files[1] = .{ .path = "ops.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+            try w.writeAll("const list = @import(\"ops.zig\").list;\n");
+            if (r.enumerated) try w.writeAll("const Op = @import(\"ops.zig\").Op;\n");
+        }
+        try w.print("fn cost(comptime op: {s}) u8 {{ return @sizeOf([{s}]u8); }}\n", .{ ty, if (r.enumerated) "@backingInt(op)" else "op" });
+        try w.print("fn sum({s}{s}{s}) u8 {{\n    var n: u8 = {s};\n", .{
+            if (r.arguments) "start: u8" else "",
+            if (r.arguments and r.guarded) ", skip: " else "",
+            if (r.arguments and r.guarded) ty else "",
+            if (r.arguments) "start" else "3",
+        });
+        const loop = if (r.runtime) "inline for" else "for";
+        if (r.rows) try w.print("    {s} (list) |ops| {{\n", .{loop});
+        try w.print("    {s}{s} ({s}) |op| {{ ", .{ if (r.rows) "    " else "", loop, if (r.rows) "ops" else "list" });
+        if (r.guarded) {
+            if (r.arguments) try w.writeAll("if (op != skip) ") else try w.print("if (op != @as({s}, {s})) ", .{ ty, four });
+        }
+        try w.print("n = n * 2 + cost(op); }}\n{s}    return n;\n}}\n", .{if (r.rows) "    }\n" else ""});
+        const skipped = if (!r.guarded) "" else if (r.runtime) ", skip" else try a.print(", {s}", .{four});
+        const input = if (!r.arguments) "" else try a.print("{s}{s}", .{ if (r.runtime) "start" else "3", skipped });
+        if (!r.runtime) {
+            try w.print("const total = sum({s});\npub fn main() u8 {{ return total; }}\n", .{input});
+        } else {
+            try w.writeAll("pub fn main() u8 {\n");
+            if (r.arguments) try w.writeAll("    var start: u8 = 3;\n    _ = &start;\n");
+            if (r.arguments and r.guarded) try w.print("    var skip: {s} = {s};\n    _ = &skip;\n", .{ ty, four });
+            try w.print("    return sum({s});\n}}\n", .{input});
+        }
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        // 3 -> 7 -> 18 -> 45, or 3 -> 7 -> 23 when the guard skips four.
+        return .{ .files = files, .expected = if (r.guarded) 23 else 45 };
+    }
+};
+
+// Tables of fixed rows. Each element specializes a call, however the table
+// was declared and whether its rows are literals or named constants.
+const Ledger = packed struct(u7) {
+    element: enum(u2) { unsigned, signed, enumerated, boolean },
+    home: enum(u2) { file, imported, namespace, local },
+    named: bool,
+    cube: bool,
+    runtime: bool,
+
+    fn render(r: Ledger, a: Allocator, _: Family) !Program {
+        const ty = switch (r.element) {
+            .unsigned => "u16",
+            .signed => "i8",
+            .enumerated => "Op",
+            .boolean => "bool",
+        };
+        const one, const four, const nine = switch (r.element) {
+            .unsigned, .signed => .{ "1", "4", "9" },
+            .enumerated => .{ ".one", ".four", ".nine" },
+            .boolean => .{ "true", "false", "true" },
+        };
+        const number: [3]u8 = if (r.element == .boolean) .{ 1, 0, 1 } else .{ 1, 4, 9 };
+        const row = if (r.cube) try a.print("[2][2]{s}", .{ty}) else try a.print("[2]{s}", .{ty});
+        const first = if (r.cube)
+            try a.print(".{{ .{{ {s}, {s} }}, .{{ {s}, {s} }} }}", .{ one, four, nine, four })
+        else
+            try a.print(".{{ {s}, {s} }}", .{ one, four });
+        const second = if (r.cube)
+            try a.print(".{{ .{{ {s}, {s} }}, @splat({s}) }}", .{ four, nine, one })
+        else
+            try a.print(".{{ {s}, {s} }}", .{ nine, four });
+        const order: []const u8 = if (r.cube) &.{ 0, 1, 2, 1, 1, 2, 0, 0 } else &.{ 0, 1, 2, 1 };
+
+        var table: Io.Writer.Allocating = .init(a);
+        if (r.named) try table.writer.print("const first: {s} = {s};\n", .{ row, first });
+        try table.writer.print("{s}const list = [_]{s}{{ {s}, {s} }};\n", .{
+            if (r.home == .imported or r.home == .namespace) "pub " else "", row, if (r.named) "first" else first, second,
+        });
+        const enumeration = "pub const Op = enum(u8) { one = 1, four = 4, nine = 9 };\n";
+
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const files = try a.alloc(File, if (r.home == .imported) 2 else 1);
+        if (r.home == .imported) {
+            files[1] = .{ .path = "ops.zig", .bytes = try a.printSentinel("{s}{s}", .{ if (r.element == .enumerated) enumeration else "", table.written() }, 0) };
+            try w.writeAll("const ops = @import(\"ops.zig\");\n");
+            if (r.element == .enumerated) try w.writeAll("const Op = ops.Op;\n");
+        } else if (r.element == .enumerated) try w.writeAll(enumeration);
+        switch (r.home) {
+            .file => try w.writeAll(table.written()),
+            .namespace => try w.print("const ops = struct {{\n{s}}};\n", .{table.written()}),
+            .imported, .local => {},
+        }
+        try w.print("fn cost(comptime op: {s}) u8 {{ return @sizeOf([{s}]u8); }}\nfn sum(start: u8) u8 {{\n", .{ ty, switch (r.element) {
+            .unsigned, .signed => "op",
+            .enumerated => "@backingInt(op)",
+            .boolean => "@intFromBool(op)",
+        } });
+        if (r.home == .local) try w.writeAll(table.written());
+        const loop = if (r.runtime) "inline for" else "for";
+        const list = if (r.home == .file or r.home == .local) "list" else "ops.list";
+        try w.print("    var n = start;\n    {s} ({s}) |row| {{ ", .{ loop, list });
+        if (r.cube)
+            try w.print("{s} (row) |ops_row| {{ {s} (ops_row) |op| {{ n = n *% 2 +% cost(op); }} }}", .{ loop, loop })
+        else
+            try w.print("{s} (row) |op| {{ n = n *% 2 +% cost(op); }}", .{loop});
+        try w.writeAll(" }\n    return n;\n}\n");
+        try w.writeAll(if (r.runtime)
+            "pub fn main() u8 {\n    var start: u8 = 3;\n    _ = &start;\n    return sum(start);\n}\n"
+        else
+            "const total = sum(3);\npub fn main() u8 { return total; }\n");
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        var expected: u8 = 3;
+        for (order) |index| expected = expected *% 2 +% number[index];
+        return .{ .files = files, .expected = expected };
+    }
+};
+
+// Reads through a const view must see each write to the variable behind it,
+// even though an expanded loop knows every index.
+const Overwrite = packed struct(u6) {
+    view: enum(u2) { pointer, slice, row, captured },
+    field: bool,
+    loop: bool,
+    late: bool,
+    whole: bool,
+
+    fn render(r: Overwrite, a: Allocator, _: Family) !Program {
+        const storage = if (r.field) "box.rows" else "rows";
+        const literal = ".{ .{ 1, 2 }, .{ 3, 4 } }";
+        const write = try a.print("    {s}{s};\n", .{ storage, if (r.whole) "[0] = .{ x, x }" else "[0][1] = x" });
+        const view = switch (r.view) {
+            .pointer => try a.print("    const view: *const [2][2]u8 = &{s};\n", .{storage}),
+            .slice => try a.print("    const view: []const [2]u8 = &{s};\n", .{storage}),
+            .row => try a.print("    const view = &{s}[0];\n", .{storage}),
+            .captured => if (r.field) "    const owner = &box;\n    const view = &owner.rows;\n" else "    const view = &rows;\n",
+        };
+        const read = if (r.view == .row)
+            if (r.loop) "    inline for (view) |v| n = n *% 2 +% v;\n" else "    inline for (0..2) |i| n = n *% 2 +% view[i];\n"
+        else if (r.loop)
+            "    inline for (0..2) |i| {\n        inline for (view[i]) |v| n = n *% 2 +% v;\n    }\n"
+        else
+            "    inline for (0..2) |i| {\n        inline for (0..2) |j| n = n *% 2 +% view[i][j];\n    }\n";
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        if (r.field) try w.writeAll("const Box = struct { rows: [2][2]u8, tail: u8 };\n");
+        try w.writeAll("fn sum(x: u8) u8 {\n");
+        if (r.field)
+            try w.print("    var box: Box = .{{ .rows = {s}, .tail = 0 }};\n", .{literal})
+        else
+            try w.print("    var rows: [2][2]u8 = {s};\n", .{literal});
+        // A late write follows a first read of the same elements.
+        try w.print("{s}    var n: u8 = 0;\n{s}{s}{s}    return n;\n}}\npub fn main() u8 {{ return sum(7); }}\n", .{ view, if (r.late) read else "", write, read });
+        const files = try a.alloc(File, 1);
+        files[0] = .{ .path = "root.zig", .bytes = try source.toOwnedSliceSentinel(0) };
+        const before = [_]u8{ 1, 2, 3, 4 };
+        const after = [_]u8{ if (r.whole) 7 else 1, 7, 3, 4 };
+        const count: usize = if (r.view == .row) 2 else 4;
+        var expected: u8 = 0;
+        if (r.late) for (before[0..count]) |v| {
+            expected = expected *% 2 +% v;
+        };
+        for (after[0..count]) |v| expected = expected *% 2 +% v;
+        return .{ .files = files, .expected = expected };
     }
 };
 

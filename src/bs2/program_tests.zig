@@ -657,6 +657,39 @@ test "generated union variants preserve a factory's argument through qualified a
     try regression(.issue, 63);
 }
 
+test "generated catalogs specialize a call per declared element" {
+    try regression(.catalog, 0);
+    try regression(.catalog, 1);
+    try regression(.catalog, 6);
+    try regression(.catalog, 7);
+}
+
+test "generated catalogs specialize inside a function with other arguments" {
+    try regression(.catalog, 8);
+    try regression(.catalog, 11);
+    try regression(.catalog, 24);
+    try regression(.catalog, 31);
+}
+
+test "generated catalogs specialize below a condition" {
+    try regression(.catalog, 32);
+    try regression(.catalog, 43);
+    try regression(.catalog, 59);
+    try regression(.catalog, 63);
+}
+
+test "generated ledgers specialize a call per element of a fixed row" {
+    inline for (.{ 0, 2, 6, 11, 14, 19, 26, 37, 45, 58, 63 }) |mask| try regression(.ledger, mask);
+}
+
+test "generated ledgers specialize inside a function with a runtime argument" {
+    inline for (.{ 64, 71, 78, 82, 89, 93, 104, 115, 122, 127 }) |mask| try regression(.ledger, mask);
+}
+
+test "generated views observe writes to the variable they borrow" {
+    inline for (.{ 0, 1, 3, 4, 7, 16, 21, 38, 48 }) |mask| try regression(.overwrite, mask);
+}
+
 test "a generated callback constant accepts an inline prototype with or without an optional" {
     try regression(.reply, 16);
     try regression(.reply, 17);

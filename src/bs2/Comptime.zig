@@ -223,6 +223,8 @@ loops: std.ArrayList(LoopKey) = .empty,
 // Loops whose live calls need a comptime argument on each iteration.
 unrolled: std.array_hash_map.Auto(LoopKey, void) = .empty,
 unroll_request: ?struct { depth: usize, key: LoopKey } = null,
+// The evaluation depth of a trial pass.
+trial: ?usize = null,
 
 pub const LoopKey = struct { file: *const Files.File, block: Inst.Index };
 
@@ -1358,8 +1360,9 @@ pub const Outputs = struct {
     pub fn setArray(out: *Outputs, elem: Program.Element, len: usize, sentinel: ?u64) !void {
         switch (elem) {
             .vector, .packed_record => {},
-            .row => |row| if (row.leaf.elem != .integer) return error.UnsupportedExpression,
+            .row => |row| if (row.leaf.elem != .integer and row.leaf.elem != .boolean) return error.UnsupportedExpression,
             .enumeration => |ty| _ = try ty.runtimeTag(),
+            .enum_row => |row| _ = try row.elem.runtimeTag(),
             .scalar => if (elem.scalar != .integer and elem.scalar != .boolean) return error.UnsupportedExpression,
             .wide_integer => if (!elem.wide_integer.ty.isWordPair()) return error.UnsupportedExpression,
             .slice => {},
@@ -1367,7 +1370,7 @@ pub const Outputs = struct {
         }
         if (elem == .slice) {
             const row = elem.slice;
-            if (row.child != .integer or row.writable or row.optional or row.alignment != null or row.sentinel != null or sentinel != null or len == 0) return error.UnsupportedExpression;
+            if ((row.child != .integer and row.child != .enumeration) or row.writable or row.optional or row.alignment != null or row.sentinel != null or sentinel != null or len == 0) return error.UnsupportedExpression;
             if (len > max_values / 2) return error.NoSpaceLeft;
             out.result = .{ .slices = .{ .elem = elem, .len = @intCast(len) } };
             return;
@@ -1479,10 +1482,11 @@ pub fn prefixRows(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref, ty: *const
     return out;
 }
 
-pub fn prefixTable(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: u32, ty: *const Program.Record) anyerror!constant_data.Table {
-    var out: constant_data.Table = undefined;
-    _ = try ctx.runPrefix(s, s, ptr, .{ .table = .{ .len = len, .ty = ty, .out = &out } });
-    return out;
+/// Copy the rows and their backing storage before the prefix frame expires.
+pub fn prefixTable(ctx: *Comptime, s: *Sema, ptr: ir.Ref, elem: Program.Element, len: usize) anyerror!constant_data.Table {
+    var table: constant_data.Table = undefined;
+    _ = try ctx.runPrefix(s, s, ptr, .{ .table = .{ .elem = elem, .len = len, .out = &table } });
+    return table;
 }
 
 pub fn prefixSlice(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref) anyerror![]const u8 {
@@ -1542,6 +1546,40 @@ pub fn prefixSliceLen(ctx: *Comptime, s: *Sema, slot: ir.Ref) anyerror!u64 {
     return ctx.runPrefix(s, s, slot, .slice_len);
 }
 
+/// What an execution adds to the shared evaluation state. Run it again and
+/// each addition would happen twice, or outlive a result that is not real.
+const Speculation = struct {
+    memo: usize,
+    namespaces: usize,
+    namespace_errors: usize,
+    templates: usize,
+    queries: usize,
+    sites: usize,
+    snapshots: usize,
+
+    fn begin(ctx: *const Comptime) Speculation {
+        return .{
+            .memo = ctx.memo.count(),
+            .namespaces = ctx.checked_namespaces.count(),
+            .namespace_errors = if (ctx.namespace_errors) |batch| batch.entries.count() else 0,
+            .templates = ctx.templates.items.len,
+            .queries = ctx.queries.items.len,
+            .sites = ctx.overflow_sites.items.len,
+            .snapshots = ctx.snapshots.items.len,
+        };
+    }
+
+    fn discard(saved: Speculation, ctx: *Comptime) void {
+        ctx.memo.shrinkRetainingCapacity(saved.memo);
+        ctx.checked_namespaces.shrinkRetainingCapacity(saved.namespaces);
+        if (ctx.namespace_errors) |batch| batch.entries.shrinkRetainingCapacity(saved.namespace_errors);
+        ctx.templates.shrinkRetainingCapacity(saved.templates);
+        ctx.queries.shrinkRetainingCapacity(saved.queries);
+        ctx.overflow_sites.shrinkRetainingCapacity(saved.sites);
+        ctx.snapshots.shrinkRetainingCapacity(saved.snapshots);
+    }
+};
+
 const Prefix = union(enum) {
     word,
     pair: struct { right: ir.Ref, out: *u64 },
@@ -1553,7 +1591,7 @@ const Prefix = union(enum) {
     string: struct { len: ir.Ref, out: *Program.Argument.String },
     record: *RecordOutput,
     rows: struct { len: ir.Ref, ty: *const Program.Record, out: *[]const RecordOutput, by_value: bool },
-    table: struct { len: u32, ty: *const Program.Record, out: *constant_data.Table },
+    table: struct { elem: Program.Element, len: usize, out: *constant_data.Table },
     finish_type,
 };
 
@@ -1597,26 +1635,13 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
         return run.bits;
     }
     const branches = ctx.budget.branches;
-    const checked = ctx.checked_namespaces;
-    ctx.checked_namespaces = try checked.clone(ctx.scratch);
-    const failures = if (ctx.namespace_errors) |batch| batch.entries.count() else 0;
-    const templates = ctx.templates.items.len;
-    const queries = ctx.queries.items.len;
-    const sites = ctx.overflow_sites.items.len;
-    const snapshots = ctx.snapshots.items.len;
-    const memo = ctx.memo.count();
+    const effects: Speculation = .begin(ctx);
     if (s == parent) graph.prefix = s;
     const probing = ctx.probing;
     ctx.probing = true;
     defer {
         ctx.probing = probing;
-        ctx.memo.shrinkRetainingCapacity(memo);
-        ctx.checked_namespaces = checked;
-        if (ctx.namespace_errors) |batch| batch.entries.shrinkRetainingCapacity(failures);
-        ctx.templates.shrinkRetainingCapacity(templates);
-        ctx.queries.shrinkRetainingCapacity(queries);
-        ctx.overflow_sites.shrinkRetainingCapacity(sites);
-        ctx.snapshots.shrinkRetainingCapacity(snapshots);
+        effects.discard(ctx);
     }
     const wrapper = try graph.bind(s, body);
     const run = try execute(a, &graph, parent, wrapper, null);
@@ -1639,7 +1664,15 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
         mode.slice.bytes.* = try readBytes(s.symbols, &graph.mem, run.bits, len);
     }
     if (mode == .record) try mode.record.read(s.arena, parent, &graph, run.bits);
-    if (mode == .table) mode.table.out.* = try graph.freezeRows(parent, run.bits, mode.table.ty, mode.table.len);
+    if (mode == .table) {
+        const table = mode.table;
+        table.out.* = switch (table.elem) {
+            .record => |ty| try graph.freezeRows(parent, run.bits, ty, table.len),
+            .slice => graph.freezeSlices(parent, run.bits, table.elem, table.len) catch |err|
+                return if (err == error.UnsupportedBody) error.RuntimeArgument else err,
+            else => unreachable,
+        };
+    }
     if (mode == .rows) {
         const rows = mode.rows;
         const len = run.slots[rows.len];
@@ -1661,24 +1694,47 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
 /// Lower loops for the interpreter first. When a live call inside one needs
 /// a comptime argument, evaluate again with that loop expanded. Lowering only
 /// resolves the calls it reaches, so a dead call never selects a loop.
+///
+/// Each failure finds one loop. Expanding every known loop in full each time
+/// would cost the square of their number, so trial passes expand only a first
+/// iteration to find the rest. Nothing but the choice of loops survives a trial.
 pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, request: Request) anyerror!Value {
     const enclosing = ctx.loops.items.len;
     const failure = .{ parent.diagnostic, parent.failed_decl, parent.failed_expr, parent.failed_stmt, parent.reason, parent.location, parent.error_file };
     const budget = ctx.budget;
+    const effects: Speculation = .begin(ctx);
+    const log = ctx.log.mark();
+    const exports = if (ctx.function_exports) |list| list.items.len else 0;
+    const visits = parent.evaluations.items.len;
+    const enclosing_trial = ctx.trial;
+    defer ctx.trial = enclosing_trial;
+    ctx.trial = null;
+    var several = false;
     while (true) {
         ctx.unroll_request = null;
         return ctx.evaluateOnce(parent, owner, root, request) catch |err| {
-            if (err != error.RuntimeArgument) return err;
-            const loop = ctx.unroll_request orelse return err;
+            if (err == error.OutOfMemory) return err;
             // An enclosing evaluation owns the loops around this expression.
-            if (loop.depth <= enclosing) return err;
-            const slot = try ctx.unrolled.getOrPut(ctx.scratch, loop.key);
-            if (slot.found_existing) return err;
+            const found = err == error.RuntimeArgument and ctx.unroll_request != null and ctx.unroll_request.?.depth > enclosing and
+                !(try ctx.unrolled.getOrPut(ctx.scratch, ctx.unroll_request.?.key)).found_existing;
+            if (!found and ctx.trial == null) return err;
+            // One loop is common. Look for more only once a second one appears.
+            ctx.trial = if (found and several) ctx.depth + 1 else null;
+            several = several or found;
             parent.diagnostic, parent.failed_decl, parent.failed_expr, parent.failed_stmt, parent.reason, parent.location, parent.error_file = failure;
             ctx.budget = budget;
+            effects.discard(ctx);
+            ctx.log.rewind(log);
+            if (ctx.function_exports) |*list| list.shrinkRetainingCapacity(exports);
+            parent.evaluations.shrinkRetainingCapacity(visits);
             continue;
         };
     }
+}
+
+/// Whether this evaluation only looks for loops to expand.
+pub fn trying(ctx: *const Comptime) bool {
+    return ctx.trial == ctx.depth;
 }
 
 fn evaluateOnce(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, request: Request) anyerror!Value {
@@ -1749,6 +1805,8 @@ fn evaluateOnce(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
         return err;
     };
     const run = try execute(a, &graph, parent, wrapper, requirement);
+    // Callee bodies are lowered as they run, so only now is every loop known.
+    if (ctx.trying()) return error.TrialFinished;
     graph.record_argument = request == .record and request.record.argument;
     return finish(ctx, parent, &graph, run.bits, run.slots);
 }
@@ -2119,7 +2177,8 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
                     break :view table;
                 },
                 .named_address => try graph.freezeNamedSlice(parent, bits, len, slice.elem),
-                else => try graph.freezeStrings(parent, bits, len),
+                .slice => try graph.freezeSlices(parent, bits, slice.elem, len),
+                else => unreachable,
             };
             break :blk .{ .table_slice = .{ .elem = slice.elem, .len = len, .table = table, .start = start } };
         },
@@ -2192,7 +2251,9 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         .slices => |rows| blk: {
             const table = try parent.symbols.create(constant_data.Table);
             table.* = try graph.freezeSlices(parent, bits, rows.elem, rows.len);
-            break :blk .{ .records = .{ .elem = rows.elem, .storage = .{ .frozen = .{ .table = table, .count = rows.len } }, .sentinel = null } };
+            var elem = rows.elem;
+            if (elem.slice.child == .enumeration) elem.slice.child.enumeration = try parent.resultEnum(elem.slice.child.enumeration);
+            break :blk .{ .records = .{ .elem = elem, .storage = .{ .frozen = .{ .table = table, .count = rows.len } }, .sentinel = null } };
         },
         .extern_union => |u| .{ .extern_union = .{ .owner = u.owner, .bytes = try readBytes(parent.symbols, &graph.mem, bits, u.size) } },
         .aggregate => |out| blk: {
@@ -2563,17 +2624,6 @@ const Graph = struct {
                 word.bits = v.ptr - entry.first;
             } else word.source = .{ .base = .{ .named = entry.binding.? }, .offset = @intCast(v.ptr - entry.first) };
         }
-    }
-
-    fn freezeStrings(g: *Graph, parent: *Sema, ptr: u64, len: usize) !constant_data.Table {
-        var storage: FrozenStorage = .{};
-        _ = try storage.stringSlice(g, ptr, len);
-        storage.keepSplitStrings(&.{});
-        return .{
-            .alignment = 8,
-            .bytes = try parent.arena.dupe(u8, storage.bytes.items),
-            .slots = try parent.arena.dupe(constant_data.Table.Slot, storage.slots.items),
-        };
     }
 
     fn freezeNamedRecord(parent: *Sema, binding: *const Sema.Binding) !*const constant_data.Table {
@@ -2978,7 +3028,8 @@ const Graph = struct {
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
         const ctx = parent.evaluation;
-        const cache = if (g.prefix != null and request == .arguments) PrefixLeaf.entry(parent, owner, request.arguments) else null;
+        // A trial's callee can skip iterations, so its body is not reusable.
+        const cache = if (g.prefix != null and !ctx.trying() and request == .arguments) PrefixLeaf.entry(parent, owner, request.arguments) else null;
         const prior = if (cache) |map| map.get(owner.symbol) else null;
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         if (prior) |leaf| if (leaf.matches(ctx, request.arguments)) {

@@ -9,6 +9,769 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "mutations of enum arrays in struct fields leave their copies alone across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Kind = lib.Kind;
+        \\const State = lib.State;
+        \\const Pair = struct { items: [2]State, tail: u16 };
+        \\var global: State = .{ .k = .{ .a, .b, .c } };
+        \\fn hash(s: *const State) u32 {
+        \\    var n: u32 = s.n;
+        \\    for (s.k) |e| n = n *% 7 +% @backingInt(e);
+        \\    for (s.rows) |row| {
+        \\        for (row) |e| n = n *% 7 +% @backingInt(e);
+        \\    }
+        \\    for (s.flags) |f| n = n *% 2 +% @intFromBool(f);
+        \\    return n;
+        \\}
+        \\fn list(ks: []const Kind) u32 {
+        \\    var n: u32 = 0;
+        \\    for (ks) |e| n = n *% 7 +% @backingInt(e);
+        \\    return n;
+        \\}
+        \\fn size(comptime e: Kind) u32 {
+        \\    return @sizeOf([@backingInt(e)]u16);
+        \\}
+        \\fn reset(s: *State, x: Kind) void {
+        \\    s.k = .{ x, .a, x };
+        \\}
+        \\fn local(x: Kind, i: usize) u32 {
+        \\    var s = lib.start;
+        \\    const held = s.k;
+        \\    const view = &s.k;
+        \\    s.k[i] = x;
+        \\    const mid = list(&held) *% 31 +% list(view);
+        \\    s.k = .{ .b, x, .b };
+        \\    s.rows[1] = s.rows[0];
+        \\    s.flags[i] = false;
+        \\    return mid *% 31 +% hash(&s) *% 31 +% list(&held);
+        \\}
+        \\fn shared(x: Kind, i: usize) u32 {
+        \\    const before = global.k;
+        \\    global.k = lib.start.k;
+        \\    global.k[i] = x;
+        \\    const copy = global;
+        \\    reset(&global, x);
+        \\    global.rows[0][i] = x;
+        \\    return list(&before) *% 31 +% hash(&copy) *% 31 +% hash(&global);
+        \\}
+        \\fn nested(x: Kind, i: usize) u32 {
+        \\    var p: Pair = .{ .items = .{ lib.start, .{ .k = @splat(x) } }, .tail = 5 };
+        \\    const old = p.items[0].k;
+        \\    p.items[i].k = p.items[1 - i].k;
+        \\    p.items[1 - i].k = .{ x, x, .a };
+        \\    const w = &p.items[i].k;
+        \\    w[2] = .b;
+        \\    return hash(&p.items[0]) *% 31 +% hash(&p.items[1]) *% 31 +% list(&old) +% p.tail;
+        \\}
+        \\fn fixed(from: u32) u32 {
+        \\    var n = from;
+        \\    inline for (lib.start.k) |e| n = n *% 7 +% size(e);
+        \\    return n *% 7 +% size(lib.start.k[1]) +% list(lib.start.k[1..]) +% @as(u32, lib.start.k.len);
+        \\}
+        \\export fn locals() u32 {
+        \\    var x: Kind = .c;
+        \\    var i: usize = 1;
+        \\    _ = .{ &x, &i };
+        \\    return local(x, i) *% 31 +% fixed(1);
+        \\}
+        \\export fn globals() u32 {
+        \\    var x: Kind = .c;
+        \\    var i: usize = 1;
+        \\    _ = .{ &x, &i };
+        \\    return shared(x, i);
+        \\}
+        \\export fn items() u32 {
+        \\    var x: Kind = .c;
+        \\    var i: usize = 1;
+        \\    _ = .{ &x, &i };
+        \\    return nested(x, i);
+        \\}
+    ;
+    const revisions = [_]struct { [:0]const u8, [3]u32 }{
+        .{
+            \\pub const Kind = enum(u8) { a = 1, b = 2, c = 5 };
+            \\pub const State = struct {
+            \\    n: u8 = 3,
+            \\    k: [3]Kind,
+            \\    rows: [2][2]Kind = .{ .{ .a, .b }, .{ .c, .c } },
+            \\    flags: [2]bool = .{ true, true },
+            \\};
+            \\pub const start: State = .{ .k = .{ .c, .a, .b } };
+            ,
+            .{ 2162721707, 402731268, 772118065 },
+        },
+        .{
+            \\pub const Kind = enum(u8) { a = 1, b = 2, c = 5 };
+            \\pub const State = struct {
+            \\    n: u8 = 3,
+            \\    k: [3]Kind,
+            \\    rows: [2][2]Kind = .{ .{ .a, .b }, .{ .c, .c } },
+            \\    flags: [2]bool = .{ true, true },
+            \\};
+            \\pub const start: State = .{ .k = .{ .c, .b, .b } };
+            ,
+            .{ 2162930568, 402731268, 774202140 },
+        },
+        .{
+            \\pub const Kind = enum(u8) { a = 1, b = 2, c = 5 };
+            \\pub const State = struct {
+            \\    n: u8 = 3,
+            \\    k: [3]Kind,
+            \\    rows: [2][2]Kind = .{ .{ .a, .b }, .{ .c, .a } },
+            \\    flags: [2]bool = .{ true, true },
+            \\};
+            \\pub const start: State = .{ .k = .{ .c, .b, .b } };
+            ,
+            .{ 2162930568, 402730756, 774201148 },
+        },
+        .{
+            \\pub const Kind = enum(u8) { a = 1, b = 3, c = 5 };
+            \\pub const State = struct {
+            \\    n: u8 = 3,
+            \\    k: [3]Kind,
+            \\    rows: [2][2]Kind = .{ .{ .a, .b }, .{ .c, .a } },
+            \\    flags: [2]bool = .{ true, true },
+            \\};
+            \\pub const start: State = .{ .k = .{ .c, .b, .b } };
+            ,
+            .{ 2624834627, 403034773, 776595100 },
+        },
+    };
+    for (revisions) |revision| {
+        const source, const expected = revision;
+        for ([_][]const u8{ "locals", "globals", "items" }, expected) |entry, value| {
+            try tests.checkFiles(&s, &.{
+                .{ .path = "root.zig", .bytes = root },
+                .{ .path = "lib.zig", .bytes = source },
+            }, entry, value);
+        }
+    }
+}
+
+test "fixed rows of enums, integers and bools specialize calls across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const ops = @import("ops.zig");
+        \\const Kind = ops.Kind;
+        \\fn cost(comptime k: Kind) i32 {
+        \\    const Pad = [if (k == .b) 3 else 5]u8;
+        \\    return @as(i32, @backingInt(k)) + @sizeOf(Pad);
+        \\}
+        \\fn size(comptime w: u16) i32 {
+        \\    return @sizeOf([w]u16);
+        \\}
+        \\fn pairs(from: i32, skip: Kind) i32 {
+        \\    var n = from;
+        \\    inline for (ops.pairs) |row| {
+        \\        inline for (row) |k| if (k != skip) {
+        \\            n = n * 2 + cost(k);
+        \\        };
+        \\    }
+        \\    return n + cost(ops.pairs[1][0]);
+        \\}
+        \\fn cube(from: i32) i32 {
+        \\    var n = from;
+        \\    inline for (&ops.Group.cube) |*plane| {
+        \\        for (plane) |row| {
+        \\            for (row) |k| n = n * 2 + @backingInt(k);
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\fn widths(from: i32) i32 {
+        \\    const local = [_][2]u16{ ops.widths[0], .{ 4, 1 }, @splat(2) };
+        \\    var n = from;
+        \\    for (local) |row| {
+        \\        for (row) |w| if (w != 4) {
+        \\            n = n * 2 + size(w);
+        \\        };
+        \\    }
+        \\    return n;
+        \\}
+        \\fn table(rows: *const [3][2]Kind, tail: []const [2]Kind, flags: *const [2][3]bool, i: usize) i32 {
+        \\    return @backingInt(rows[i][1]) + @as(i32, @backingInt(tail[i][0])) * 10 + @as(i32, @intFromBool(flags[i][2])) * 100;
+        \\}
+        \\const folded = widths(1);
+        \\export fn start() i32 {
+        \\    var one: i32 = 1;
+        \\    var i: usize = 1;
+        \\    var skip: Kind = .b;
+        \\    _ = .{ &one, &i, &skip };
+        \\    return pairs(one, skip) + cube(one) * 3 + folded * 5 + table(&ops.pairs, ops.pairs[1..], &ops.flags, i) * 7;
+        \\}
+    ;
+    const revisions = [_]struct { [:0]const u8, i32 }{
+        .{
+            \\pub const Kind = enum(i8) { a = -3, b = 0, c = 7 };
+            \\const first = [2]Kind{ .c, .a };
+            \\pub const pairs = [_][2]Kind{ first, .{ .b, .c }, @splat(.a) };
+            \\pub const Group = struct {
+            \\    const mid: Kind = .c;
+            \\    pub const cube: [2][2][2]Kind = .{ .{ .{ .a, mid }, .{ .b, .b } }, .{ .{ .c, .a }, @splat(mid) } };
+            \\};
+            \\pub const widths = [_][2]u16{ .{ 3, 4 }, .{ 1, 1 } };
+            \\pub const flags = [_][3]bool{ .{ true, false, false }, .{ false, false, true } };
+            ,
+            2411,
+        },
+        .{
+            \\pub const Kind = enum(i8) { a = -3, b = 0, c = 7 };
+            \\const first = [2]Kind{ .b, .a };
+            \\pub const pairs = [_][2]Kind{ first, .{ .b, .c }, @splat(.a) };
+            \\pub const Group = struct {
+            \\    const mid: Kind = .c;
+            \\    pub const cube: [2][2][2]Kind = .{ .{ .{ .a, mid }, .{ .b, .b } }, .{ .{ .c, .a }, @splat(mid) } };
+            \\};
+            \\pub const widths = [_][2]u16{ .{ 3, 4 }, .{ 1, 1 } };
+            \\pub const flags = [_][3]bool{ .{ true, false, false }, .{ false, false, true } };
+            ,
+            2203,
+        },
+        .{
+            \\pub const Kind = enum(i8) { a = -3, b = 2, c = 7 };
+            \\const first = [2]Kind{ .b, .a };
+            \\pub const pairs = [_][2]Kind{ first, .{ .b, .c }, @splat(.a) };
+            \\pub const Group = struct {
+            \\    const mid: Kind = .c;
+            \\    pub const cube: [2][2][2]Kind = .{ .{ .{ .a, mid }, .{ .b, .b } }, .{ .{ .c, .a }, @splat(mid) } };
+            \\};
+            \\pub const widths = [_][2]u16{ .{ 3, 4 }, .{ 1, 1 } };
+            \\pub const flags = [_][3]bool{ .{ true, false, false }, .{ false, false, true } };
+            ,
+            2493,
+        },
+        .{
+            \\pub const Kind = enum(i8) { a = -3, b = 2, c = 7 };
+            \\const first = [2]Kind{ .b, .a };
+            \\pub const pairs = [_][2]Kind{ first, .{ .b, .c }, @splat(.a) };
+            \\pub const Group = struct {
+            \\    const mid: Kind = .a;
+            \\    pub const cube: [2][2][2]Kind = .{ .{ .{ .a, mid }, .{ .b, .b } }, .{ .{ .c, .a }, @splat(mid) } };
+            \\};
+            \\pub const widths = [_][2]u16{ .{ 5, 4 }, .{ 1, 1 } };
+            \\pub const flags = [_][3]bool{ .{ true, false, false }, .{ false, true, false } };
+            ,
+            -57,
+        },
+        .{
+            \\pub const Kind = enum(i8) { a = -3, b = 2, c = 7 };
+            \\const first = [2]Kind{ .b, .a };
+            \\pub const pairs = [_][2]Kind{ first, .{ .b, .c }, .{ .a, .b } };
+            \\pub const Group = struct {
+            \\    const mid: Kind = .a;
+            \\    pub const cube: [2][2][2]Kind = .{ .{ .{ .a, mid }, .{ .b, .b } }, .{ .{ .c, .a }, @splat(mid) } };
+            \\};
+            \\pub const widths = [_][2]u16{ .{ 4, 5 }, .{ 1, 1 } };
+            \\pub const flags = [_][3]bool{ .{ true, false, false }, .{ false, true, false } };
+            ,
+            -101,
+        },
+    };
+    for (revisions) |revision| {
+        const source, const expected = revision;
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "ops.zig", .bytes = source },
+        }, "start", @as(u32, @bitCast(expected)));
+    }
+}
+
+test "a loop over an array of rows sees none of its body's writes" {
+    const writes = [_][]const u8{ "t[1] = .{ x, x };", "t[1][0] = x;", "t[1] = w;", "t = .{ .{ x, x }, .{ x, x } };" };
+    inline for (writes) |write| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s,
+            \\fn sum(x: u16, w: [2]u16) u16 {
+            \\    var t: [2][2]u16 = .{ .{ 1, 2 }, .{ 2, 3 } };
+            \\    var n: u16 = 1;
+            \\    for (t) |row| {
+            \\        n = n * 4 + row[0];
+            \\
+        ++ write ++
+            \\
+            \\    }
+            \\    return n + t[1][0] * 5 - (w[0] + x) / 2;
+            \\}
+            \\export fn start() u16 { return sum(5, .{ 5, 5 }); }
+        , "start", 42);
+    }
+}
+
+test "calls specialized below a condition follow edits to the declared table" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const ops = @import("ops.zig");
+        \\fn cost(comptime k: ops.Kind, comptime w: u8) i32 {
+        \\    const Pad = [w]u8;
+        \\    return @as(i32, @backingInt(k)) * 3 + @as(i32, @sizeOf(Pad));
+        \\}
+        \\fn flat(from: i32, skip: u8) i32 {
+        \\    var n = from;
+        \\    inline for (ops.widths) |w| if (w != skip) {
+        \\        n = n * 2 + cost(.b, w);
+        \\    };
+        \\    return n;
+        \\}
+        \\fn plain(from: i32, skip: u8) i32 {
+        \\    var n = from;
+        \\    inline for (ops.widths) |w| if (w != skip) {
+        \\        n = n * 2 + w;
+        \\    };
+        \\    return n;
+        \\}
+        \\fn rows(from: i32, skip: ops.Kind) i32 {
+        \\    var n = from;
+        \\    inline for (ops.list) |row| {
+        \\        inline for (row, 1..) |k, i| {
+        \\            if (k != skip) n = n * 2 + cost(k, i);
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\fn folded(from: i32, skip: ops.Kind) i32 {
+        \\    var n = from;
+        \\    for (ops.list) |row| {
+        \\        for (row, 1..) |k, i| {
+        \\            if (k != skip) n = n * 2 + cost(k, i);
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\const total = folded(1, .b) - folded(0, .c);
+        \\export fn start() i32 {
+        \\    var one: i32 = 1;
+        \\    var width: u8 = 3;
+        \\    var kind: ops.Kind = .b;
+        \\    _ = .{ &one, &width, &kind };
+        \\    return flat(one, width) * 1000 + plain(one, width) * 100 + rows(one, kind) * 10 + total;
+        \\}
+    ;
+    const revisions = [_]struct { [:0]const u8, i32 }{
+        .{
+            \\pub const Kind = enum(i8) { a = -3, b = 0, c = 7 };
+            \\pub const widths = [_]u8{ 2, 3, 5 };
+            \\pub const list = [_][]const Kind{ &.{ .c, .a }, &.{}, &.{ .b, .b, .c } };
+            ,
+            15490,
+        },
+        .{
+            \\pub const Kind = enum(i8) { a = -3, b = 0, c = 7 };
+            \\pub const widths = [_]u8{ 2, 4, 5 };
+            \\pub const list = [_][]const Kind{ &.{ .c, .a }, &.{}, &.{ .b, .b, .c } };
+            ,
+            33090,
+        },
+        .{
+            \\pub const Kind = enum(i8) { a = -3, b = 4, c = 7 };
+            \\pub const widths = [_]u8{ 2, 4, 5 };
+            \\pub const list = [_][]const Kind{ &.{ .c, .a }, &.{}, &.{ .b, .b, .c } };
+            ,
+            117054,
+        },
+        .{
+            \\pub const Kind = enum(i8) { a = -3, b = 4, c = 7 };
+            \\pub const widths = [_]u8{ 2, 4, 5 };
+            \\pub const list = [_][]const Kind{ &.{ .c, .c }, &.{}, &.{ .b, .a, .c } };
+            ,
+            119115,
+        },
+        .{
+            \\pub const Kind = enum(i8) { a = -3, b = 4, c = 7 };
+            \\pub const widths = [_]u8{ 2, 4, 5 };
+            \\pub const list = [_][]const Kind{ &.{ .c, .c, .b }, &.{ .a, .c } };
+            ,
+            119079,
+        },
+    };
+    for (revisions) |revision| {
+        const source, const expected = revision;
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "ops.zig", .bytes = source },
+        }, "start", @as(u32, @bitCast(expected)));
+    }
+}
+
+test "an evaluated call specializes on immutable storage only" {
+    const cases = [_]struct { ?anyerror, [:0]const u8 }{
+        // Arguments and earlier iterations supply the rows.
+        .{
+            null,
+            \\fn sq(comptime k: u16) u16 { return k * k; }
+            \\fn sum(x: u16) u16 {
+            \\    var n = x;
+            \\    for (1..3) |i| {
+            \\        const list = [_]u16{ x, @intCast(i), 4 };
+            \\        for (list) |k| { if (k != 4) n += sq(k); }
+            \\    }
+            \\    return n;
+            \\}
+            \\const total = sum(3) + 8 * sum(1) - 48;
+            \\export fn start() u8 { return total; }
+        },
+        // An array read through a pointer is not the array's own binding.
+        .{
+            null,
+            \\const Box = struct { rows: [2][2]u16, tail: [2]u16 };
+            \\fn sum(x: u16) u16 {
+            \\    var box: Box = .{ .rows = .{ .{ 1, 2 }, .{ 3, 4 } }, .tail = .{ 1, 2 } };
+            \\    const p = &box;
+            \\    const rows: []const [2]u16 = &box.rows;
+            \\    box.rows[1][0] = x;
+            \\    box.tail[0] = x;
+            \\    var n: u16 = 0;
+            \\    inline for (0..2) |i| {
+            \\        inline for (0..2) |j| n += p.rows[i][j] + rows[i][j];
+            \\        n += p.tail[i];
+            \\    }
+            \\    return n;
+            \\}
+            \\export fn start() u16 { return sum(8) + 2; }
+        },
+        // A row keeps the values its source held when the table was built.
+        .{
+            null,
+            \\fn sum(x: u16) u16 {
+            \\    var row = [_]u16{ 1, 2 };
+            \\    row[0] = x;
+            \\    const list = [_][2]u16{ row, .{ 3, 4 } };
+            \\    row[1] = 9;
+            \\    var n: u16 = 0;
+            \\    inline for (list) |r| {
+            \\        inline for (r) |k| n = n * 2 + k;
+            \\    }
+            \\    return n + row[1];
+            \\}
+            \\export fn start() u16 { return sum(2) - 1; }
+        },
+        .{
+            error.RuntimeArgument,
+            \\fn sq(comptime k: u16) u16 { return k * k; }
+            \\fn sum(x: u16) u16 {
+            \\    const list = [_][2]u16{ .{ 1, x }, .{ 3, 4 } };
+            \\    return sq(list[0][1]);
+            \\}
+            \\export fn start() u16 { return sum(2); }
+        },
+        .{
+            error.RuntimeArgument,
+            \\fn sq(comptime k: u16) u16 { return k * k; }
+            \\export fn start() u16 {
+            \\    var list = [_][2]u16{ .{ 1, 2 }, .{ 3, 4 } };
+            \\    list[0][0] = 3;
+            \\    return sq(list[0][1]);
+            \\}
+        },
+        // A const view still sees writes to the variable behind it.
+        .{
+            null,
+            \\fn sq(comptime k: u16) u16 { return k * k; }
+            \\fn sum() u16 {
+            \\    var list = [_]u16{ 1, 2, 3 };
+            \\    const view: []const u16 = &list;
+            \\    var n: u16 = 0;
+            \\    for (0..3) |i| {
+            \\        n += sq(view[0]) + sq(view[i]);
+            \\        list[0] += 1;
+            \\    }
+            \\    return n;
+            \\}
+            \\const total = sum() + 14;
+            \\export fn start() u8 { return total; }
+        },
+        .{
+            error.RuntimeArgument,
+            \\fn sq(comptime k: u16) u16 { return k * k; }
+            \\export fn start() u16 {
+            \\    var x: u16 = 3;
+            \\    _ = &x;
+            \\    const list = [_]u16{ x, 2 };
+            \\    var n: u16 = 0;
+            \\    inline for (list) |k| { if (k != x) n += sq(k); }
+            \\    return n;
+            \\}
+        },
+        .{
+            error.RuntimeArgument,
+            \\fn sq(comptime k: u16) u16 { return k * k; }
+            \\export fn start() u16 {
+            \\    var list = [_]u16{ 3, 2 };
+            \\    list[0] = 1;
+            \\    const copy = list;
+            \\    var n: u16 = 0;
+            \\    inline for (copy) |k| { if (k != 2) n += sq(k); }
+            \\    return n;
+            \\}
+        },
+        .{
+            error.RuntimeArgument,
+            \\var list = [_]u16{ 3, 2 };
+            \\fn sq(comptime k: u16) u16 { return k * k; }
+            \\export fn start() u16 {
+            \\    var n: u16 = 0;
+            \\    inline for (&list) |k| { if (k != 2) n += sq(k); }
+            \\    return n;
+            \\}
+        },
+        .{
+            error.RuntimeArgument,
+            \\const list = [_]u16{ 3, 2 };
+            \\fn sq(comptime k: u16) u16 { return k * k; }
+            \\export fn start() u16 {
+            \\    var i: usize = 1;
+            \\    _ = &i;
+            \\    return sq(list[i]);
+            \\}
+        },
+    };
+    for (cases) |case| {
+        const failure, const source = case;
+        var s = Session.init(gpa);
+        defer s.deinit();
+        if (failure) |err| try testing.expectError(err, s.compile(source, "start")) else try tests.checkSource(&s, source, "start", 42);
+    }
+}
+
+test "loops that specialize calls log each compile log once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.ComptimeError, s.compile(
+        \\fn sq(comptime k: u16) u16 { return k * k; }
+        \\fn total() u16 {
+        \\    var n: u16 = 0;
+        \\    @compileLog("first");
+        \\    for ([_]u16{ 1, 2, 3 }) |k| n += sq(k);
+        \\    @compileLog("second");
+        \\    for ([_]u16{ 1, 2, 3 }) |k| n += sq(k);
+        \\    for ([_]u16{ 1, 2, 3 }) |k| n += sq(k);
+        \\    @compileLog("third");
+        \\    return n;
+        \\}
+        \\const got = total();
+        \\export fn start() u8 { return @intCast(got); }
+    , "start"));
+    try testing.expectEqualStrings(
+        \\@as(*const [5:0]u8, "first")
+        \\@as(*const [6:0]u8, "second")
+        \\@as(*const [5:0]u8, "third")
+        \\
+    , s.diagnostic.?.compile_log);
+}
+
+test "a trial for expandable loops leaves no partial sums" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\// The pass that looks for loops to expand runs one iteration of each. Its
+        \\// partial sums reach these checks and must not reach the result.
+        \\fn sq(comptime k: u16) u16 {
+        \\    return k * k;
+        \\}
+        \\const list = [_]u16{ 1, 2, 3 };
+        \\fn sum(from: u16) u16 {
+        \\    var n = from;
+        \\    for ([_]u16{ 1, 2, 3 }) |k| n += sq(k);
+        \\    return n;
+        \\}
+        \\fn total() u16 {
+        \\    var table: [3]u16 = undefined;
+        \\    for (list, 0..) |k, i| table[i] = sq(k + 1); // 4, 9, 16
+        \\    var n: u16 = 0;
+        \\    for (table) |x| n += x;
+        \\    if (n != 29) unreachable;
+        \\    for (list) |k| n += sq(k - 1); // 5
+        \\    for (list) |a| {
+        \\        for (list) |b| n += sq(a + b); // 29, 50, 77
+        \\    }
+        \\    if (n != 190) unreachable;
+        \\    return n + sum(0) - sum(6);
+        \\}
+        \\fn unchecked() u16 {
+        \\    var n: u16 = 0;
+        \\    for (list) |k| n += sq(k); // 14
+        \\    for (list) |k| n += sq(k + 1); // 29
+        \\    for (list) |k| n += sq(k - 1); // 5
+        \\    return n;
+        \\}
+        \\const got = total();
+        \\const again = unchecked();
+        \\export fn start() u8 {
+        \\    return @intCast(got + again - 190);
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "tables of enum slices reject other element types and runtime rows" {
+    const prefix =
+        \\const E = enum(u4) { a = 1, b = 5, c = 12 };
+        \\const F = enum(u4) { a = 1, b = 5, c = 12 };
+        \\fn w(comptime t: []const []const E) u8 { return @as(u8, @backingInt(t[1][0])) + 30; }
+        \\
+    ;
+    const cases = [_]struct { ?anyerror, []const u8 }{
+        .{ null, "const list = [_][]const E{ &.{.a}, &.{.c} };\nexport fn start() u8 { return w(&list); }" },
+        .{ null, "export fn start() u8 { const list = [_][]const E{ &.{.a}, &.{.c} }; return w(&list); }" },
+        .{ error.TypeMismatch, "const list = [_][]const F{ &.{.a}, &.{.c} };\nexport fn start() u8 { return w(&list); }" },
+        .{ error.MissingMember, "const list = [_][]const E{ &.{.a}, &.{.d} };\nexport fn start() u8 { return w(&list); }" },
+        .{ error.TypeMismatch, "const list = [_][]const E{&.{.a}};\nexport fn start() u8 { const t: []const []E = &list; return @intCast(t.len); }" },
+        .{ error.RuntimeArgument, "export fn start() u8 { var e: E = .c; _ = &e; const list = [_][]const E{ &.{.a}, &.{e} }; return w(&list); }" },
+    };
+    for (cases) |case| {
+        const failure, const body = case;
+        var s = Session.init(gpa);
+        defer s.deinit();
+        const source = try std.mem.concatWithSentinel(gpa, u8, &.{ prefix, body }, 0);
+        defer gpa.free(source);
+        if (failure) |err| try testing.expectError(err, s.compile(source, "start")) else try tests.checkSource(&s, source, "start", 42);
+    }
+}
+
+test "tables of enum slices reach runtime and comptime readers across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const ops = @import("ops.zig");
+        \\const local = [_][]const ops.Kind{ &.{.b}, ops.list[2], &.{} };
+        \\const Set = struct { bias: i32, rows: []const []const ops.Kind };
+        \\fn w(x: []const ops.Kind) i32 {
+        \\    var n: i32 = @intCast(x.len);
+        \\    for (x) |v| n = n * 3 + @backingInt(v);
+        \\    return n;
+        \\}
+        \\fn at(t: []const []const ops.Kind, i: usize) i32 {
+        \\    return w(t[i]);
+        \\}
+        \\fn sum(s: Set) i32 {
+        \\    var n = s.bias;
+        \\    for (s.rows, 1..) |row, k| n += w(row) * @as(i32, @intCast(k));
+        \\    return n;
+        \\}
+        \\fn typed(comptime t: []const []const ops.Kind) i32 {
+        \\    var n: i32 = 0;
+        \\    for (t) |row| n = n * 2 + w(row);
+        \\    return n;
+        \\}
+        \\fn each(comptime t: anytype) i32 {
+        \\    var n: i32 = 0;
+        \\    inline for (t) |row| n = n * 2 + comptime w(row);
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var i: usize = 2;
+        \\    _ = &i;
+        \\    const joined = ops.list ++ local;
+        \\    if (at(&ops.list, i) != 88) return 1;
+        \\    if (sum(.{ .bias = -7, .rows = &ops.list }) != 293) return 2;
+        \\    if (comptime typed(&joined) != 2044) return 3;
+        \\    if (each(local) != 188) return 4;
+        \\    return 42;
+        \\}
+        },
+        .{ .path = "ops.zig", .bytes =
+        \\pub const Kind = enum(i8) { a = -3, b = 0, c = 7 };
+        \\pub const list = [_][]const Kind{ &.{ .c, .a }, &.{  }, &.{ .b, .b, .c } };
+        },
+    }, "start", 42);
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const ops = @import("ops.zig");
+        \\const local = [_][]const ops.Kind{ &.{.b}, ops.list[2], &.{} };
+        \\const Set = struct { bias: i32, rows: []const []const ops.Kind };
+        \\fn w(x: []const ops.Kind) i32 {
+        \\    var n: i32 = @intCast(x.len);
+        \\    for (x) |v| n = n * 3 + @backingInt(v);
+        \\    return n;
+        \\}
+        \\fn at(t: []const []const ops.Kind, i: usize) i32 {
+        \\    return w(t[i]);
+        \\}
+        \\fn sum(s: Set) i32 {
+        \\    var n = s.bias;
+        \\    for (s.rows, 1..) |row, k| n += w(row) * @as(i32, @intCast(k));
+        \\    return n;
+        \\}
+        \\fn typed(comptime t: []const []const ops.Kind) i32 {
+        \\    var n: i32 = 0;
+        \\    for (t) |row| n = n * 2 + w(row);
+        \\    return n;
+        \\}
+        \\fn each(comptime t: anytype) i32 {
+        \\    var n: i32 = 0;
+        \\    inline for (t) |row| n = n * 2 + comptime w(row);
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var i: usize = 2;
+        \\    _ = &i;
+        \\    const joined = ops.list ++ local;
+        \\    if (at(&ops.list, i) != 148) return 1;
+        \\    if (sum(.{ .bias = -7, .rows = &ops.list }) != 473) return 2;
+        \\    if (comptime typed(&joined) != 2664) return 3;
+        \\    if (each(local) != 328) return 4;
+        \\    return 42;
+        \\}
+        },
+        .{ .path = "ops.zig", .bytes =
+        \\pub const Kind = enum(i8) { a = -3, b = 5, c = 7 };
+        \\pub const list = [_][]const Kind{ &.{ .c, .a }, &.{  }, &.{ .b, .b, .c } };
+        },
+    }, "start", 42);
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const ops = @import("ops.zig");
+        \\const local = [_][]const ops.Kind{ &.{.b}, ops.list[2], &.{} };
+        \\const Set = struct { bias: i32, rows: []const []const ops.Kind };
+        \\fn w(x: []const ops.Kind) i32 {
+        \\    var n: i32 = @intCast(x.len);
+        \\    for (x) |v| n = n * 3 + @backingInt(v);
+        \\    return n;
+        \\}
+        \\fn at(t: []const []const ops.Kind, i: usize) i32 {
+        \\    return w(t[i]);
+        \\}
+        \\fn sum(s: Set) i32 {
+        \\    var n = s.bias;
+        \\    for (s.rows, 1..) |row, k| n += w(row) * @as(i32, @intCast(k));
+        \\    return n;
+        \\}
+        \\fn typed(comptime t: []const []const ops.Kind) i32 {
+        \\    var n: i32 = 0;
+        \\    for (t) |row| n = n * 2 + w(row);
+        \\    return n;
+        \\}
+        \\fn each(comptime t: anytype) i32 {
+        \\    var n: i32 = 0;
+        \\    inline for (t) |row| n = n * 2 + comptime w(row);
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var i: usize = 2;
+        \\    _ = &i;
+        \\    const joined = ops.list ++ local;
+        \\    if (at(&ops.list, i) != 8) return 1;
+        \\    if (sum(.{ .bias = -7, .rows = &ops.list }) != 55) return 2;
+        \\    if (comptime typed(&joined) != 656) return 3;
+        \\    if (each(local) != 48) return 4;
+        \\    return 42;
+        \\}
+        },
+        .{ .path = "ops.zig", .bytes =
+        \\pub const Kind = enum(i8) { a = -3, b = 5, c = 7 };
+        \\pub const list = [_][]const Kind{ &.{ .c }, &.{ .a, .b }, &.{ .b } };
+        },
+    }, "start", 42);
+}
+
 test "a dead call in a loop resolves no declaration" {
     var s = Session.init(gpa);
     defer s.deinit();

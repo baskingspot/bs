@@ -280,6 +280,10 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 try w.record(store.lhs, .scalar);
             }
         },
+        // The literal's own stores only name its components.
+        .validate_ptr_array_init => if (bindings.loopWritesInput(aggregate.Stores.destination(&p.zir, inst), input.snapshot)) {
+            w.copy_input = true;
+        },
         .validate_ptr_struct_init => {
             const dest = aggregate.Stores.destination(&p.zir, inst);
             if (try memorySlot(input, dest, bindings)) continue;

@@ -6052,7 +6052,7 @@ test "an undefined nested record needs its extent but not a field encoder" {
     try testing.expectEqualSlices(u8, &@as([12]u8, @splat(0xaa)), bytes[@offsetOf(Action, "mask")..][0..12]);
     try testing.expectEqual(3, bytes[@offsetOf(Action, "flags")]);
     s.cancel();
-    try testing.expectError(error.UnsupportedSignature, s.begin(head ++ " .{ .flags = 3, .mask = 1 }" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " .{ .flags = 3, .mask = 1 }" ++ tail, "start"));
 }
 
 test "a global factory selects a qualified record member for a field default" {

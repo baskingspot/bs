@@ -2638,6 +2638,7 @@ pub const Record = struct {
 
         pub fn count(a: FieldArray) u32 {
             if (a.elem == .row) return a.len * a.elem.row.count();
+            if (a.elem == .enum_row) return a.len * a.elem.enum_row.count();
             return a.len + @as(u32, @intFromBool(a.sentinel != null));
         }
 
@@ -2645,6 +2646,8 @@ pub const Record = struct {
             return switch (a.elem) {
                 .row => |row| row.leaf.elem,
                 .scalar => |leaf| leaf,
+                .enumeration => |e| .{ .integer = e.tag },
+                .enum_row => |row| .{ .integer = row.elem.tag },
                 else => error.UnsupportedBody,
             };
         }
@@ -3256,7 +3259,7 @@ pub const Element = union(enum) {
     row: Row,
     vector_row: VectorRow,
     packed_row: struct { elem: PackedElement, len: u32 },
-    enum_row: struct { elem: *const Enum, len: u32 },
+    enum_row: EnumRow,
     record_row: struct { record: *const Record, len: u32 },
     slice_row: struct { elem: Slice, len: u32 },
     vector: Vector,
@@ -3421,6 +3424,29 @@ pub const Element = union(enum) {
         }
     };
 
+    pub const EnumRow = struct {
+        elem: *const Enum,
+        len: u32,
+        // The inner length of a row that holds rows itself.
+        inner: ?u32 = null,
+
+        pub fn init(elem: *const Enum, len: u64, inner: ?u32) !EnumRow {
+            const row: EnumRow = .{ .elem = elem, .len = std.math.cast(u32, len) orelse return error.Overflow, .inner = inner };
+            const rows = try (Scalar{ .integer = try elem.runtimeTag() }).layout().array(inner orelse 1);
+            _ = try rows.array(row.len);
+            return row;
+        }
+
+        pub fn count(r: EnumRow) u32 {
+            return r.len * (r.inner orelse 1);
+        }
+
+        pub fn element(r: EnumRow) Element {
+            const inner = r.inner orelse return .{ .enumeration = r.elem };
+            return .{ .enum_row = .{ .elem = r.elem, .len = inner } };
+        }
+    };
+
     pub const Slice = struct {
         child: union(enum) { integer: Int, nested: Int, record: *const Record, packed_record: *const PackedElement, incomplete: *const Inst.Data, enumeration: *const Enum, union_storage: *const UnionStorage },
         writable: bool,
@@ -3513,7 +3539,7 @@ pub const Element = union(enum) {
         if (a == .prototype and b == .prototype) return std.mem.eql(u8, a.prototype.symbol, b.prototype.symbol);
         // Each lowering can build its own view of one enum declaration.
         if (a == .enumeration and b == .enumeration) return a.enumeration.sameType(b.enumeration);
-        if (a == .enum_row and b == .enum_row) return a.enum_row.len == b.enum_row.len and a.enum_row.elem.sameType(b.enum_row.elem);
+        if (a == .enum_row and b == .enum_row) return a.enum_row.len == b.enum_row.len and a.enum_row.inner == b.enum_row.inner and a.enum_row.elem.sameType(b.enum_row.elem);
         if (a == .record and b == .record) return a.record.same(b.record);
         if (a == .packed_record and b == .packed_record) {
             const x = a.packed_record;
@@ -3573,7 +3599,7 @@ pub const Element = union(enum) {
             .wide_row => |r| .{ .elem = .{ .wide_integer = r.elem }, .len = r.len },
             .vector_row => |r| .{ .elem = .{ .vector = r.vector }, .len = r.len },
             .packed_row => |r| .{ .elem = .{ .packed_record = r.elem }, .len = r.len },
-            .enum_row => |r| .{ .elem = .{ .enumeration = r.elem }, .len = r.len },
+            .enum_row => |r| .{ .elem = r.element(), .len = r.len },
             .record_row => |r| .{ .elem = .{ .record = r.record }, .len = r.len },
             .slice_row => |r| .{ .elem = .{ .slice = r.elem }, .len = r.len },
             else => null,
@@ -3586,7 +3612,7 @@ pub const Element = union(enum) {
         if (e == .enumeration) return (Scalar{ .integer = e.enumeration.tag }).layout();
         if (e == .union_storage) return e.union_storage.storage.layout;
         if (e == .row) return e.row.leaf.elem.layout().array(e.row.count()) catch unreachable;
-        if (e == .enum_row) return (Scalar{ .integer = e.enum_row.elem.tag }).layout().array(e.enum_row.len) catch unreachable;
+        if (e == .enum_row) return (Scalar{ .integer = e.enum_row.elem.tag }).layout().array(e.enum_row.count()) catch unreachable;
         if (e == .record_row) return e.record_row.record.layout.array(e.record_row.len) catch unreachable;
         if (e == .slice_row) return e.rowInfo().?.elem.layout().array(e.slice_row.len) catch unreachable;
         if (e == .packed_row) return e.packed_row.elem.layout.array(e.packed_row.len) catch unreachable;
@@ -4021,8 +4047,10 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
         .splat_op_result_ty => {},
         .splat => {
             const field = try p.globalInitField(record, value, i.toRef()) orelse return error.UnsupportedExpression;
-            if (field.ty != .array_storage) return error.UnsupportedExpression;
+            if (field.ty != .array_storage and field.ty != .array) return error.UnsupportedExpression;
         },
+        // A field writer reaches every element of its own array.
+        .validate_array_init_result_ty, .array_init, .array_init_elem_type => {},
         .str, .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value, .elem_type, .struct_init_ref, .struct_init_empty_ref_result => {},
         .decl_ref, .validate_ref_ty, .decl_val, .int, .int_big, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_const, .save_err_ret_index => if (block == null) return error.UnsupportedExpression,
@@ -10006,7 +10034,10 @@ pub const Signature = struct {
             return .{ .slice = try .fromInfo(elem.pointer) };
         if (elem == .vector) return .{ .vector = elem.vector };
         if (elem == .ref) if (elem.ref.toIndex()) |i| {
-            if (p.tag(i) == .ptr_type) if (try pointer.decode(&p.zir, elem.ref)) |ptr| return Element.sliceType(ptr);
+            if (p.tag(i) == .ptr_type) if (try pointer.decode(&p.zir, elem.ref)) |ptr| {
+                if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumSliceRow(ptr)) |row| return row;
+                return Element.sliceType(ptr);
+            };
             if (p.tag(i) == .vector_type) {
                 const bin = p.storeOperands(i);
                 const count = try dimension(instance, p, params, bin.lhs, 0);
@@ -10092,6 +10123,36 @@ pub const Signature = struct {
             break :blk ty.wordPair() orelse try ty.integer();
         };
         return .initMode(elem, len, array.mode);
+    }
+
+    /// An array type as the element of a pointer to an array or of a slice.
+    fn rowElement(p: *const Program, array: generic.Array, count: u64, resolver: anytype) !Element {
+        const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
+        var rows: ?u32 = null;
+        var leaf = array;
+        var width = count;
+        if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
+            const row = try p.arrayType(array.elem);
+            if (row.sentinel != .none) return error.UnsupportedSignature;
+            rows = len;
+            leaf.elem = row.elem_type;
+            width = try resolvedDimension(&.{}, p, array.params, row.len, 0, resolver);
+        };
+        if (leaf.elem == .bool_type) {
+            const row: Element.Row = .{ .leaf = .{ .elem = .boolean, .len = std.math.cast(u32, width) orelse return error.UnsupportedSignature }, .rows = rows };
+            try row.validate();
+            return .{ .row = row };
+        }
+        if (@TypeOf(resolver) != @TypeOf(null)) if (leaf.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
+            const ty = try resolver.signatureType(leaf.elem);
+            if (ty == .enum_type) {
+                const inner = std.math.cast(u32, width) orelse return error.UnsupportedSignature;
+                return .{ .enum_row = if (rows) |n| try .init(ty.enum_type, n, inner) else try .init(ty.enum_type, inner, null) };
+            }
+        };
+        const row: Element.Row = .{ .leaf = try fixedArrayLen(&.{}, p, leaf, width, resolver), .rows = rows };
+        try row.validate();
+        return .{ .row = row };
     }
 
     fn arrayDimension(instance: []const Argument, p: *const Program, array: generic.Array, resolver: anytype) !u64 {
@@ -13263,12 +13324,15 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
     if (ty.size == .one) array.mode = if (ty.flags.is_mutable) .writable else .read_only;
     if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
         const row = try p.arrayType(array.elem);
-        const width = try Signature.dimension(&.{}, p, array.params, row.len, 0);
-        const leaf = try FixedArray.init(try intType(row.elem_type), width);
+        if (row.sentinel != .none) return error.UnsupportedSignature;
+        var inner = array;
+        inner.elem = row.elem_type;
+        inner.len = row.len;
+        const elem = try Signature.rowElement(p, inner, try Signature.dimension(&.{}, p, array.params, row.len, 0), resolver);
         const len = try Signature.dimension(&.{}, p, array.params, array.len, 0);
-        _ = try leaf.layout().array(len);
+        _ = try elem.layout().array(len);
         return .{
-            .payload = .{ .elem = .{ .row = .{ .leaf = leaf, .rows = null } }, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature },
+            .payload = .{ .elem = elem, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature },
             .passing = passing,
             .alignment = alignment,
         };
@@ -15008,8 +15072,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 if ((passing == .slice or passing == .mutable_slice) and ref.toIndex() != null and p.tag(ref.toIndex().?) == .array_type) {
                     const array = try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 2], ref, &.{}) orelse return error.UnsupportedSignature;
                     const len = try Signature.arrayDimension(&.{}, p, array, resolver);
-                    const leaf = try Signature.fixedArrayLen(&.{}, p, array, len, resolver);
-                    nested = .{ .row = .{ .leaf = leaf, .rows = null } };
+                    nested = try Signature.rowElement(p, array, len, resolver);
                 }
             }
             if (nested == null and passing.terminated()) nested = try p.optionalElement(ref);
@@ -15041,7 +15104,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         if (nested == null and (passing == .many or passing == .mutable_many or passing == .slice or passing == .mutable_slice) and !external) {
             if (try pointer.decode(&p.zir, ref)) |child| {
                 if (child.passing.isSlice()) {
-                    nested = try Element.sliceElement(p, child);
+                    if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal) nested = try resolver.enumSliceRow(child);
+                    if (nested == null) nested = try Element.sliceElement(p, child);
                     if (nested.?.slice.child == .nested and !passing.isSlice()) return error.UnsupportedSignature;
                 } else {
                     if (passing == .mutable_slice or passing == .mutable_many or child.passing != .many_z or child.elem != .u8_type) return error.UnsupportedSignature;
