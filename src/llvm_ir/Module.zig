@@ -292,7 +292,6 @@ fn write(m: *Module, w: *Writer) Error!void {
     var tags: usize = 0;
     var bodies: std.ArrayList(struct { val: Index, text: []const u8 }) = .empty;
     defer bodies.deinit(m.gpa);
-    if (m.uses_error_names) try m.errorNames(&data.writer);
     while (true) {
         if (navs < m.used_navs.count()) {
             const nav = m.used_navs.keys()[navs];
@@ -309,6 +308,8 @@ fn write(m: *Module, w: *Writer) Error!void {
             try bodies.append(m.gpa, .{ .val = val, .text = try m.initializer(val) });
         } else break;
     }
+    // An error that only a constant holds has its number by now.
+    if (m.uses_error_names) try m.errorNames(&data.writer);
     for (bodies.items) |b| try w.print("@.c{d} = private unnamed_addr constant {s}, align {d}\n", .{ @backingInt(b.val), b.text, m.used_constants.get(b.val).? });
     if (m.uses_error_count) try w.print("@.error_count = private unnamed_addr constant i32 {d}\n", .{ip.error_names.items.len});
     try w.writeAll(data.written());

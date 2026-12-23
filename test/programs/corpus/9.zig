@@ -6750,3 +6750,22 @@ pub const case_5719 = .{ struct {
         return sum(7, .{ 1, 2, 3 });
     }
 }.start, 1507 };
+
+pub const case_5725 = .{ struct {
+    noinline fn named(which: u8) ![40]u8 {
+        if (which == 0) return error.OnlyInAConstant;
+        if (which == 1) return error.AlsoOnlyThere;
+        return @splat(which);
+    }
+    noinline fn length(which: u8) usize {
+        _ = named(which) catch |err| return @errorName(err).len;
+        return 0;
+    }
+    // The errors' numbers are first needed after the code is written.
+    pub fn start() u8 {
+        var which: u8 = 0;
+        _ = &which;
+        if (length(which) != 15 or length(which + 1) != 13 or length(which + 2) != 0) return 1;
+        return 42;
+    }
+}.start, 42 };
