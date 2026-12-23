@@ -6197,6 +6197,11 @@ fn asmInst(cg: *CodeGen, mnemonic: []const u8, ops: []const AsmOperand, line: []
         if (eql(u8, mnemonic, "dmb")) return e.dmb(opt);
         return e.raw(System.dsb | (@as(u32, @backingInt(opt)) << 8));
     }
+    if (eql(u8, mnemonic, "isb")) {
+        // Its only named option is what it does without one.
+        if (ops.len != 1 or ops[0] != .name or !eql(u8, ops[0].name, "sy")) return cg.asmUnsupported(line);
+        return e.raw(System.isb);
+    }
     if (eql(u8, mnemonic, "mrs")) {
         const rt = reg(ops, 0) orelse return cg.asmUnsupported(line);
         if (ops.len != 2 or ops[1] != .name) return cg.asmUnsupported(line);

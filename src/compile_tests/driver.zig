@@ -154,6 +154,8 @@ test "the target decides the code, and a cache keeps each target's apart" {
                 \\const b = @import("builtin");
                 \\pub const panic = @import("std").debug.no_panic;
                 \\export const seen = "<" ++ @tagName(b.cpu.arch) ++ "-" ++ @tagName(b.os.tag) ++ " " ++ b.cpu.model.name ++ " " ++ @tagName(b.zig_backend) ++ ">";
+                \\// What compiler_rt's __clear_cache ends with.
+                \\export fn sync() void { if (b.cpu.arch == .aarch64) asm volatile ("isb sy"); }
                 \\
             );
             const root = try p.at("a.zig");
@@ -176,6 +178,7 @@ test "the target decides the code, and a cache keeps each target's apart" {
                 try testing.expectStringStartsWith(image, case.magic);
                 if (case.machine) |machine| try testing.expectEqual(@backingInt(machine), std.mem.readInt(u16, image[18..20], .little));
                 try testing.expect(std.mem.find(u8, image, case.seen) != null);
+                try testing.expectEqual(case.machine != .X86_64, std.mem.find(u8, image, "\xdf\x3f\x03\xd5") != null);
             };
         }
     }.check);
