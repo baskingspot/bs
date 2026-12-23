@@ -1380,8 +1380,8 @@ fn convertMachOInputs(emit: *Emit, in: *MachOInput) !bool {
     try emit.error_values.appendSlice(emit.gpa, converted.values);
     emit.input_symbols = converted.symbols;
     emit.input_unwind = converted.unwind;
-    // A dylib exports the objects' globals too, as upstream's.
-    if (emit.shared) try emit.exports.appendSlice(emit.gpa, try in.dynamicExports(InputResolver{ .emit = emit }));
+    // The image exports the objects' globals too, as upstream's.
+    emit.input_exports = try in.dynamicExports(InputResolver{ .emit = emit });
     return true;
 }
 
@@ -1855,14 +1855,10 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
             var it = std.mem.splitScalar(u8, r, ':');
             while (it.next()) |p| try rpaths.append(emit.gpa, p);
         }
-        // A dylib exports what other images can bind to: not hidden
-        // symbols, such as compiler_rt's.
-        var dylib_exports: std.ArrayList(MachO.Export) = .empty;
-        defer dylib_exports.deinit(emit.gpa);
-        if (emit.shared) for (emit.exports.items) |x| if (x.visibility != .hidden)
-            try dylib_exports.append(emit.gpa, .{ .key = x.key, .name = x.name, .offset = x.offset, .weak = x.weak });
-        const dylib: MachO.Dylib = .{ .install_name = emit.install_name orelse sub_path, .current_version = emit.dylib_version, .exports = dylib_exports.items };
-        const options: MachO.Options = .{ .entry = emit.entry orelse undefined, .dylib = if (emit.shared) &dylib else null, .libs = libs, .rpaths = rpaths.items, .imports = imports, .values = emit.error_values.items, .diag = &diag, .debug = if (emit.strip) &.{} else emit.debug.items, .comp_dir = cwd, .stack_size = emit.stack_size, .min_os = emit.macos_min, .sdk = emit.macos_sdk, .aliases = emit.aliases.items, .local_symbols = emit.input_symbols, .unwind = emit.input_unwind };
+        const exports = try machoExports(emit.gpa, emit.exports.items, emit.input_exports);
+        defer emit.gpa.free(exports);
+        const dylib: MachO.Dylib = .{ .install_name = emit.install_name orelse sub_path, .current_version = emit.dylib_version };
+        const options: MachO.Options = .{ .entry = emit.entry orelse undefined, .dylib = if (emit.shared) &dylib else null, .exports = exports, .libs = libs, .rpaths = rpaths.items, .imports = imports, .values = emit.error_values.items, .diag = &diag, .debug = if (emit.strip) &.{} else emit.debug.items, .comp_dir = cwd, .stack_size = emit.stack_size, .min_os = emit.macos_min, .sdk = emit.macos_sdk, .aliases = emit.aliases.items, .local_symbols = emit.input_symbols, .unwind = emit.input_unwind };
         // An image in memory has no dSYM.
         const result: anyerror!void = if (emit.image) |image| memory: {
             image.* = MachO.emit(emit.gpa, io, emit.atoms.items, options) catch |err| break :memory err;
@@ -2236,6 +2232,18 @@ pub fn externSlotName(emit: *Emit, name: []const u8, off: i64) Allocator.Error![
 fn parseExternSlot(slot: []const u8) struct { []const u8, i64 } {
     const nul = std.mem.findScalar(u8, slot, 0) orelse return .{ slot, 0 };
     return .{ slot[0..nul], std.fmt.parseInt(i64, slot[nul + 1 ..], 10) catch unreachable };
+}
+
+/// What an aarch64-macos image exports, an executable too: a plugin binds
+/// to its host. That is the Zig code's `exports` and the objects', but not
+/// hidden ones, such as compiler_rt's, nor std's stand-in for the Mach
+/// header, which the linker defines. Owned by the caller.
+pub fn machoExports(gpa: Allocator, exports: []const ElfObject.Export, input_exports: []const ElfDynamic.Export) ![]MachO.Export {
+    var out: std.ArrayList(MachO.Export) = .empty;
+    errdefer out.deinit(gpa);
+    for ([_][]const ElfDynamic.Export{ exports, input_exports }) |list| for (list) |x| if (x.visibility != .hidden and !std.mem.eql(u8, x.name, MachO.mh_execute_header))
+        try out.append(gpa, .{ .key = x.key, .name = x.name, .offset = x.offset, .weak = x.weak });
+    return out.toOwnedSlice(gpa);
 }
 
 /// Binds each of `imports` (`lib` 0) to the first of `libs` that exports

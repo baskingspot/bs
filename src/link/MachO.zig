@@ -100,6 +100,10 @@ pub const Options = struct {
     /// Link a dynamic library (MH_DYLIB) instead of an executable. Not
     /// with `symbols`.
     dylib: ?*const Dylib = null,
+    /// What other images can bind to besides an executable's
+    /// `__mh_execute_header`: names without Darwin's leading underscore,
+    /// unique, of atoms (at `offset` in them) the link defines.
+    exports: []const Export = &.{},
     /// Libraries other than libSystem that imports bind to (`Import.lib`),
     /// loaded in this order after it.
     libs: []const Lib = &.{},
@@ -165,6 +169,8 @@ pub const Symbols = struct {
     /// number takes precedence over an import, as a key does, and an import
     /// over a value; of imports with the same number the first wins.
     imports: []const u32 = &.{},
+    /// The numbers of `Options.exports`' atoms, parallel to them.
+    exports: []const u32 = &.{},
     /// The numbers of `Options.aliases`, parallel to them.
     aliases: []const Elf.NumberedAlias = &.{},
     entry: u32,
@@ -184,9 +190,6 @@ pub const Dylib = struct {
     /// `major << 16 | minor << 8 | patch`, as LC_ID_DYLIB holds them.
     current_version: u32 = 0x10000,
     compatibility_version: u32 = 0x10000,
-    /// Names without Darwin's leading underscore, unique, of atoms (at
-    /// `offset` in them) the link defines.
-    exports: []const Export,
 };
 
 // ast-grep-ignore: public-struct-field-default -- record: what its declaration says
@@ -459,7 +462,8 @@ const value_tag = 1 << 31;
 const no_fixup = std.math.maxInt(u64);
 const dylinker_path = "/usr/lib/dyld";
 const libsystem_path = "/usr/lib/libSystem.B.dylib";
-const mh_execute_header = "__mh_execute_header";
+/// Without Darwin's leading underscore, as in `Export`.
+pub const mh_execute_header = "_mh_execute_header";
 
 /// Links `atoms` into the buffer `out.buffer(io, len)` returns. The phases
 /// are those of `Elf.build`: deduplicate, place per chunk, place chunks,
@@ -478,7 +482,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
     const n_partitions = std.math.ceilPowerOfTwoAssert(usize, @min(n_threads, 8));
 
     const numbered = options.symbols;
-    if (numbered) |s| if (s.atoms.len != n_atoms or s.entry >= s.len or s.imports.len != options.imports.len or s.aliases.len != options.aliases.len or options.local_symbols.len != 0 or options.dylib != null or options.unwind.len != 0) return error.InvalidSymbols;
+    if (numbered) |s| if (s.atoms.len != n_atoms or s.entry >= s.len or s.imports.len != options.imports.len or s.aliases.len != options.aliases.len or s.exports.len != options.exports.len or options.local_symbols.len != 0 or options.dylib != null or options.unwind.len != 0) return error.InvalidSymbols;
     var symbols: SymbolTable = if (numbered == null) try .init(n_atoms + options.aliases.len, n_partitions) else .empty;
     defer symbols.deinit();
     // With numbered symbols, each number's address, import, or value.
@@ -700,28 +704,37 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
         strtab_len += 1 + ls.name.len + 1;
     }
     const n_locals = std.math.add(u32, n_atom_syms, @intCast(local_atoms.len)) catch return error.OutOfMemory;
-    // A dylib's exports, sorted by name, with their atoms; an executable
-    // exports `__mh_execute_header` only.
-    const exports = try gpa.alloc(Export, if (dylib) |d| d.exports.len else 0);
+    // The exports, sorted by name, with their atoms.
+    const Exported = struct { x: Export, atom: u32 };
+    const exports = try gpa.alloc(Exported, options.exports.len);
     defer gpa.free(exports);
-    const export_atoms = try gpa.alloc(u32, exports.len);
-    defer gpa.free(export_atoms);
-    if (dylib) |d| {
-        @memcpy(exports, d.exports);
-        std.mem.sortUnstable(Export, exports, {}, struct {
-            fn lt(_: void, a: Export, b: Export) bool {
-                return std.mem.lessThan(u8, a.name, b.name);
-            }
-        }.lt);
-        for (exports, export_atoms) |x, *atom| {
-            atom.* = @intCast(symbols.get(x.key) orelse {
-                diag.* = .{ .atom = x.name, .target = x.key };
-                return error.UndefinedSymbol;
-            });
-            strtab_len += 1 + x.name.len + 1;
+    if (numbered) |s| {
+        // Finds the atoms by number in `addrs`, before it holds addresses.
+        const wanted = unset - 1;
+        @memset(addrs, unset);
+        for (s.exports) |n| {
+            if (n >= addrs.len) return error.InvalidSymbols;
+            addrs[n] = wanted;
         }
-    } else strtab_len += mh_execute_header.len + 1;
-    const n_ext: u32 = if (dylib == null) 1 else @intCast(exports.len);
+        for (s.atoms, 0..) |n, i| {
+            if (n.symbol < addrs.len and addrs[n.symbol] == wanted) addrs[n.symbol] = @intCast(i);
+        }
+        for (exports, options.exports, s.exports) |*e, x, n| {
+            if (addrs[n] == wanted) return error.InvalidSymbols;
+            e.* = .{ .x = x, .atom = addrs[n] };
+        }
+    } else for (exports, options.exports) |*e, x| e.* = .{ .x = x, .atom = @intCast(symbols.get(x.key) orelse {
+        diag.* = .{ .atom = x.name, .target = x.key };
+        return error.UndefinedSymbol;
+    }) };
+    std.mem.sortUnstable(Exported, exports, {}, struct {
+        fn lt(_: void, a: Exported, b: Exported) bool {
+            return std.mem.lessThan(u8, a.x.name, b.x.name);
+        }
+    }.lt);
+    for (exports) |e| strtab_len += 1 + e.x.name.len + 1;
+    if (dylib == null) strtab_len += 1 + mh_execute_header.len + 1;
+    const n_ext: u32 = @intCast(exports.len + @intFromBool(dylib == null));
 
     var values: SymbolTable = .empty;
     defer values.deinit();
@@ -869,21 +882,29 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
     const cf: ChainedFixupsLayout = .init(n_segs, @intFromBool(dylib == null), seg_present, fixups_seg, seg_start, seg_file_end, bind_imports);
     const fixups_off = linkedit_off;
     const trie_off = fixups_off + cf.size;
-    // A dylib's exports trie, from where its atoms went.
+    // The exports trie, from where the atoms went.
     const base = base_address;
     for (&l.section_addrs, starts) |*sa, st| sa.* = base + st;
-    const trie: []const u8 = if (dylib == null) exports_trie else trie: {
-        const entries = try gpa.alloc(TrieEntry, exports.len);
-        defer gpa.free(entries);
-        for (entries, exports, export_atoms) |*e, x, atom| e.* = .{
-            .name = x.name,
-            .flags = (if (places[atom].section == thread_vars) macho.EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL else 0) |
-                (if (x.weak) macho.EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION else 0),
-            .offset = l.atomAddr(atom) + x.offset - base,
-        };
-        break :trie try buildExportsTrie(gpa, entries);
+    const trie = trie: {
+        var entries: std.ArrayList(TrieEntry) = try .initCapacity(gpa, n_ext);
+        defer entries.deinit(gpa);
+        var header_due = dylib == null;
+        for (exports) |e| {
+            if (header_due and std.mem.lessThan(u8, mh_execute_header, e.x.name)) {
+                entries.appendAssumeCapacity(.{ .name = mh_execute_header, .flags = 0, .offset = 0 });
+                header_due = false;
+            }
+            entries.appendAssumeCapacity(.{
+                .name = e.x.name,
+                .flags = (if (places[e.atom].section == thread_vars) macho.EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL else 0) |
+                    (if (e.x.weak) macho.EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION else 0),
+                .offset = l.atomAddr(e.atom) + e.x.offset - base,
+            });
+        }
+        if (header_due) entries.appendAssumeCapacity(.{ .name = mh_execute_header, .flags = 0, .offset = 0 });
+        break :trie try buildExportsTrie(gpa, entries.items);
     };
-    defer if (dylib != null) gpa.free(trie);
+    defer gpa.free(trie);
     // Function starts: ULEB128 deltas between the file offsets of
     // successive functions, from 0, then a 0 and padding to 8 bytes.
     // Without them lldb takes the binary for stripped and does not unwind
@@ -1049,7 +1070,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
     @memcpy(buf[trie_off..][0..trie.len], trie);
 
     // Symbols after the atoms': those within atoms, the exported ones
-    // (__mh_execute_header, or a dylib's exports), then the imports
+    // (an executable's __mh_execute_header first), then the imports
     // (undefined), and their names.
     {
         var sym_off = symtab_off + @as(u64, n_atom_syms) * @sizeOf(macho.nlist_64);
@@ -1066,11 +1087,13 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
         if (dylib == null) {
             writeStruct(buf[sym_off..], nlist(@intCast(str_off), macho.N_SECT | macho.N_EXT, 1, macho.REFERENCED_DYNAMICALLY, base));
             sym_off += @sizeOf(macho.nlist_64);
-            @memcpy(buf[strtab_off + str_off ..][0..mh_execute_header.len], mh_execute_header);
-            buf[strtab_off + str_off + mh_execute_header.len] = 0;
-            str_off += mh_execute_header.len + 1;
+            const name = "_" ++ mh_execute_header ++ "\x00";
+            @memcpy(buf[strtab_off + str_off ..][0..name.len], name);
+            str_off += name.len;
         }
-        for (exports, export_atoms) |x, atom| {
+        for (exports) |e| {
+            const x = e.x;
+            const atom = e.atom;
             writeStruct(buf[sym_off..], nlist(@intCast(str_off), macho.N_SECT | macho.N_EXT, sect_index[places[atom].section], if (x.weak) macho.N_WEAK_DEF else 0, l.atomAddr(atom) + x.offset));
             sym_off += @sizeOf(macho.nlist_64);
             buf[strtab_off + str_off] = '_';
@@ -1106,7 +1129,12 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
         .filetype = if (dylib == null) macho.MH_EXECUTE else macho.MH_DYLIB,
         .ncmds = ncmds,
         .sizeofcmds = sizeofcmds,
-        .flags = @as(u32, if (undefs) 0 else macho.MH_NOUNDEFS) | macho.MH_DYLDLINK | macho.MH_TWOLEVEL | @as(u32, if (dylib == null) macho.MH_PIE else macho.MH_NO_REEXPORTED_DYLIBS) | @as(u32, if (has_tlv) macho.MH_HAS_TLV_DESCRIPTORS else 0),
+        .flags = @as(u32, if (undefs) 0 else macho.MH_NOUNDEFS) | macho.MH_DYLDLINK | macho.MH_TWOLEVEL | @as(u32, if (dylib == null) macho.MH_PIE else macho.MH_NO_REEXPORTED_DYLIBS) | @as(u32, if (has_tlv) macho.MH_HAS_TLV_DESCRIPTORS else 0) |
+            // Without it dyld doesn't offer weak exports to other images'
+            // weak definitions of the same name.
+            @as(u32, for (exports) |e| {
+                if (e.x.weak) break macho.MH_WEAK_DEFINES;
+            } else 0),
     });
     if (dylib == null) w.put(macho.segment_command_64{ .cmdsize = @sizeOf(macho.segment_command_64), .segname = name16("__PAGEZERO"), .vmsize = base });
     for (seg_present, 0..) |p, seg| if (p) {
@@ -2588,10 +2616,6 @@ fn buildExportsTrie(gpa: Allocator, entries: []const TrieEntry) Allocator.Error!
     return out;
 }
 
-/// An exports trie with the one symbol every executable exports,
-/// `__mh_execute_header` at offset 0: the root node, with no terminal and
-/// one edge to the child at offset 0x17, then the child, with a terminal of
-/// flags 0 and address 0 and no edges; zero-padded to 8 bytes.
 /// Bytes left free after the load commands.
 const header_pad = 32;
 
@@ -2608,11 +2632,6 @@ inline fn writeUleb(out: []u8, value: u64) u32 {
     }
     out[i] = @intCast(v);
     return i + 1;
-}
-
-const exports_trie = "\x00\x01" ++ mh_execute_header ++ "\x00\x17" ++ "\x02\x00\x00\x00" ++ "\x00\x00\x00\x00\x00";
-comptime {
-    assert(2 + mh_execute_header.len + 2 == 0x17 and exports_trie.len % 8 == 0);
 }
 
 /// The chained fixups blob (`LC_DYLD_CHAINED_FIXUPS`): a
@@ -2998,11 +3017,37 @@ test "an alias links as a reference to its target, with numbered symbols too" {
         .{ .key = write_alias, .target = write, .addend = 0 },
         .{ .key = v_alias, .target = v, .addend = 0 },
     };
-    const want = try emit(gpa, io, &atoms[1], .{ .entry = main, .imports = &imports, .values = &values });
+    // An executable exports too, on both sides of its header's name, one
+    // atom under two names.
+    const exports = [_]Export{
+        .{ .key = msg, .name = "tail", .offset = 3 },
+        .{ .key = msg, .name = "Msg", .weak = true },
+        .{ .key = main, .name = "main" },
+    };
+    const want = try emit(gpa, io, &atoms[1], .{ .entry = main, .exports = &exports, .imports = &imports, .values = &values });
     defer gpa.free(want);
-    const linked = try emit(gpa, io, &atoms[0], .{ .entry = main, .imports = &imports, .values = &values, .aliases = &aliases });
+    const linked = try emit(gpa, io, &atoms[0], .{ .entry = main, .exports = &exports, .imports = &imports, .values = &values, .aliases = &aliases });
     defer gpa.free(linked);
     try testing.expectEqualSlices(u8, want, linked);
+
+    const mh = std.mem.bytesToValue(macho.mach_header_64, want[0..@sizeOf(macho.mach_header_64)]);
+    try testing.expect(mh.flags & macho.MH_WEAK_DEFINES != 0);
+    const trie = trie: {
+        var at: usize = @sizeOf(macho.mach_header_64);
+        for (0..mh.ncmds) |_| {
+            const d = std.mem.bytesToValue(macho.linkedit_data_command, want[at..][0..@sizeOf(macho.linkedit_data_command)]);
+            if (d.cmd == .DYLD_EXPORTS_TRIE) break :trie want[d.dataoff..][0..d.datasize];
+            at += d.cmdsize;
+        }
+        return error.TestUnexpectedResult;
+    };
+    const msg_off = std.mem.find(u8, want, "hi from dyld").?;
+    const main_off = std.mem.find(u8, want, "\xc0\x03\x5f\xd6").?;
+    try testing.expectEqual([2]u64{ 0, 0 }, trieLookup(trie, "__mh_execute_header").?);
+    try testing.expectEqual([2]u64{ 0, main_off }, trieLookup(trie, "_main").?);
+    try testing.expectEqual([2]u64{ macho.EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION, msg_off }, trieLookup(trie, "_Msg").?);
+    try testing.expectEqual([2]u64{ 0, msg_off + 3 }, trieLookup(trie, "_tail").?);
+    try testing.expectEqual(null, trieLookup(trie, "_table"));
 
     // Numbers: the atoms, the import, the value, then the aliases.
     const numbering = [_]SymbolKey{ main, msg, .fromName("table"), write, v, msg_alias, write_alias, v_alias };
@@ -3013,11 +3058,12 @@ test "an alias links as a reference to its target, with numbered symbols too" {
         n.* = .{ .symbol = @intCast(i), .targets = @intCast(targets.items.len) };
         for (a.targets) |t| try targets.append(gpa, @intCast(std.mem.findScalar(SymbolKey, &numbering, t).?));
     }
-    const numbered = try emit(gpa, io, &atoms[0], .{ .entry = main, .imports = &imports, .aliases = &aliases, .symbols = .{
+    const numbered = try emit(gpa, io, &atoms[0], .{ .entry = main, .exports = &exports, .imports = &imports, .aliases = &aliases, .symbols = .{
         .atoms = &numbered_atoms,
         .targets = targets.items,
         .values = &.{.{ .symbol = 4, .value = 5 }},
         .imports = &.{3},
+        .exports = &.{ 1, 1, 0 },
         .aliases = &.{ .{ .symbol = 5, .target = 1 }, .{ .symbol = 6, .target = 3 }, .{ .symbol = 7, .target = 4 } },
         .entry = 0,
         .len = numbering.len,
@@ -3914,8 +3960,8 @@ test "a dylib has its install name, exports and fixups, and no __PAGEZERO or ent
         .{ .key = f, .name = "f", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
         .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{f}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
     };
-    const dylib: Dylib = .{ .install_name = "@rpath/libt.dylib", .current_version = 0x10203, .exports = &.{ .{ .key = ptr, .name = "ptr" }, .{ .key = f, .name = "f", .weak = true } } };
-    const out = try emit(gpa, io, &atoms, .{ .entry = undefined, .dylib = &dylib, .imports = &.{.{ .key = write, .name = "write" }}, .threads = 1 });
+    const dylib: Dylib = .{ .install_name = "@rpath/libt.dylib", .current_version = 0x10203 };
+    const out = try emit(gpa, io, &atoms, .{ .entry = undefined, .dylib = &dylib, .exports = &.{ .{ .key = ptr, .name = "ptr" }, .{ .key = f, .name = "f", .weak = true } }, .imports = &.{.{ .key = write, .name = "write" }}, .threads = 1 });
     defer gpa.free(out);
 
     const mh = std.mem.bytesToValue(macho.mach_header_64, out[0..@sizeOf(macho.mach_header_64)]);

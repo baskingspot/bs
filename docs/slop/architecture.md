@@ -5576,9 +5576,14 @@ The other direction, bs's own relocatable output, is new:
   dynamicExports`). It is named `lib<name>.dylib` (`lib<name>.<version>
   .dylib`), as upstream's, and keeps the executable's preferred base,
   which dyld slides (upstream's starts at 0). Its dSYM symbolizes panics
-  inside it. One difference from upstream: std's weak
-  `_mh_execute_header` is exported as it is, where upstream's linker
-  drops it.
+  inside it.
+- An executable exports the same symbols after its `__mh_execute_header`
+  (`Emit.machoExports`), as upstream's with or without `-rdynamic`, so a
+  plugin can bind to its host. A numbered relink gets their atoms'
+  numbers (`MachO.Symbols.exports`). An image with weak exports has
+  `MH_WEAK_DEFINES`, so that dyld uses its definitions for later images'
+  weak ones, as upstream's; bs's own images don't bind their weak
+  definitions to earlier images' (`MH_BINDS_TO_WEAK`).
 - Executables link against Mach-O dylibs given by path
   (`zig build`'s `linkLibrary` of a dynamic library passes its path and
   `-rpath`): `MachODylib` reads the install name, versions and exports

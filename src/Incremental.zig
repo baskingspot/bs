@@ -787,7 +787,7 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
             defer for (maps.items) |*mm| mm.destroy(io);
             return inc.linkWithInputs(arena, &maps, m, &input, in.numbered, exports.items, rt_aliases.items, imports.items, null, &.{}, out_dir, sub_path, cwd, gathered);
         }
-        return inc.linkMachO(arena, m, &input, in, values.items, imports.items, out_dir, sub_path, cwd, gathered, checked);
+        return inc.linkMachO(arena, m, &input, in, values.items, exports.items, imports.items, out_dir, sub_path, cwd, gathered, checked);
     }
     var glibc_loaded: ?Glibc = null;
     defer if (glibc_loaded) |*g| g.deinit();
@@ -919,6 +919,7 @@ fn linkMachO(
     input: *Pack.LinkAtoms,
     in: Manifest.LinkInput,
     values: []const Elf.NumberedValue,
+    elf_exports: []const ElfObject.Export,
     elf_imports: []ElfObject.Import,
     out_dir: Io.Dir,
     sub_path: []const u8,
@@ -947,9 +948,14 @@ fn linkMachO(
         .symbol = m.symbol(@backingInt(a.key)).?,
         .target = m.symbol(@backingInt(a.target)) orelse return inc.noLink("an extern slot's target has no symbol number", .{}),
     };
+    const exports = try Emit.machoExports(arena, elf_exports, &.{});
+    const export_numbers = try arena.alloc(u32, exports.len);
+    for (export_numbers, exports) |*n, x| n.* = m.symbol(@backingInt(x.key)) orelse
+        return inc.noLink("export '{s}' has no symbol number", .{x.name});
     var diag: Elf.Diagnostic = .{};
     MachO.linkInput(gpa, io, out_dir, sub_path, input.*, .{
         .entry = @fromBackingInt(m.entry),
+        .exports = exports,
         .libs = libs,
         .rpaths = try inc.machoRpaths(arena),
         .imports = imports,
@@ -965,6 +971,7 @@ fn linkMachO(
             .targets_tail = in.targets_tail,
             .values = values,
             .imports = import_numbers,
+            .exports = export_numbers,
             .aliases = numbered_aliases,
             .entry = m.entry_symbol,
             .len = m.symbolLen(),
@@ -1342,6 +1349,7 @@ fn linkWithObjects(
         const macos = inc.macos.?;
         MachO.linkInput(gpa, io, out_dir, sub_path, with_inputs, .{
             .entry = entry,
+            .exports = try Emit.machoExports(arena, exports, try objects.dynamicExports(resolver)),
             .libs = libs,
             .rpaths = try inc.machoRpaths(arena),
             .imports = macho_imports,
