@@ -839,7 +839,7 @@ pub fn destroy(b: *Batch) void {
 pub fn cTarget(io: Io, glibc_version: ?std.SemanticVersion, musl: bool, cpu: std.Target.Cpu) !std.Target {
     var buf: [64]u8 = undefined;
     const text = if (glibc_version) |v| try std.mem.print(&buf, "{t}-linux-gnu.{f}", .{ cpu.arch, v }) else try std.mem.print(&buf, "{t}-linux-{s}", .{ cpu.arch, if (musl) "musl" else "none" });
-    const query = try std.Target.Query.parse(.{ .arch_os_abi = text, .cpu_features = "baseline" });
+    const query: std.Target.Query = try .parse(.{ .arch_os_abi = text, .cpu_features = "baseline" });
     var target = try std.zig.system.resolveTargetQuery(io, query);
     target.cpu = cpu;
     return target;

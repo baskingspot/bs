@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 3) return error.Usage;
     const bytes = try Io.Dir.cwd().readFileAlloc(io, args[2], arena, .unlimited);
     const source = try arena.dupeSentinel(u8, bytes, 0);
-    var tree = try Ast.parse(arena, source, .{});
+    var tree: Ast = try .parse(arena, source, .{});
     var out_buf: [1 << 16]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &out.interface;

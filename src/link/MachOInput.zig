@@ -919,7 +919,7 @@ fn Converter(comptime Ctx: type) type {
             const fields = try c.in.arena.alloc([3]?Target, n);
             @memset(fields, @splat(null));
             for (0..s.nreloc) |k| {
-                const r = Reloc.read(raw[k * 8 ..][0..8]);
+                const r: Reloc = .read(raw[k * 8 ..][0..8]);
                 const slot: usize = switch (r.address % 32) {
                     0 => 0,
                     16 => 1,
@@ -1000,7 +1000,7 @@ fn Converter(comptime Ctx: type) type {
             var addend: ?i64 = null;
             var k: usize = 0;
             while (k < s.nreloc) : (k += 1) {
-                const r = Reloc.read(raw[k * 8 ..][0..8]);
+                const r: Reloc = .read(raw[k * 8 ..][0..8]);
                 const ty = std.enums.fromInt(macho.reloc_type_arm64, r.type) orelse return c.fail("{s}: unknown relocation type {d} in '{s}'", .{ o.path, r.type, c.sectName(index) });
                 if (ty == .ARM64_RELOC_ADDEND) {
                     addend = @as(i24, @bitCast(r.symbolnum));
@@ -1025,7 +1025,7 @@ fn Converter(comptime Ctx: type) type {
                         // A - B + field, with the UNSIGNED for A next: a
                         // constant when A and B share an atom.
                         if (k + 1 >= s.nreloc) return c.fail("{s}: SUBTRACTOR without its UNSIGNED in '{s}'", .{ o.path, c.sectName(index) });
-                        const n = Reloc.read(raw[(k + 1) * 8 ..][0..8]);
+                        const n: Reloc = .read(raw[(k + 1) * 8 ..][0..8]);
                         k += 1;
                         if (n.type != @backingInt(macho.reloc_type_arm64.ARM64_RELOC_UNSIGNED) or n.address != r.address or !r.external or !n.external)
                             return c.fail("{s}: malformed SUBTRACTOR pair in '{s}'", .{ o.path, c.sectName(index) });

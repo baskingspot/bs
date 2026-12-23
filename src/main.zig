@@ -434,7 +434,7 @@ pub fn main(init_std: std.process.Init) !void {
         std.process.exit(1);
     }
 
-    const job = try Job.init(init, args, opts);
+    const job: Job = try .init(init, args, opts);
     // The command line that describes the compilation: `bs run`'s
     // arguments after `--` are the program's.
     // As upstream's, `bs run` and `bs test` put a binary without a path in

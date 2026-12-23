@@ -263,7 +263,7 @@ pub fn linkInput(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, inpu
             error.FileNotFound => {},
             else => |e| return e,
         };
-        var dsym: DsymFile = .{ .file = try dsym_parent.createFile(io, dsym_name, .{}) };
+        var dsym: DsymFile = .{ .file = try dsym_parent.createFile(io, dsym_name, .{}), .io = io };
         defer dsym.file.close(io);
         errdefer dsym_parent.deleteFile(io, dsym_name) catch {};
         try build(gpa, io, input, o, &out, &dsym);
@@ -292,10 +292,11 @@ pub fn emitInput(gpa: Allocator, io: Io, input: anytype, options: Options) Error
     return out.buf;
 }
 
-/// The dSYM's DWARF file, written with pwrite from a buffer per thread, one
-/// contiguous range at a time, as `Elf.link` writes, rather than through a
-/// mapping, which would fault in and zero every page of the new file.
-const DsymFile = struct { file: Io.File };
+/// The dSYM's DWARF file, written with positional writes from a buffer per
+/// thread, one contiguous range at a time, as `Elf.link` writes, rather
+/// than through a mapping, which would fault in and zero every page of the
+/// new file.
+const DsymFile = Elf.Target.File;
 
 /// An executable and its dSYM's DWARF file, owned by the caller.
 pub const Emitted = struct { exe: []u8, dsym: []u8 };
@@ -510,6 +511,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
     const entry_addend: i64 = if (entry_alias) |i| options.aliases[i].addend else 0;
     var l: Link = .{
         .gpa = gpa,
+        .io = io,
         .input = input,
         .n_atoms = n_atoms,
         .n_debug = n_debug,
@@ -943,8 +945,8 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
         if (@TypeOf(dsym_out) == *Elf.MemoryOutput) {
             l.dsym = .{ .memory = try dsym_out.buffer(io, dsym_layout.dwarf_end) };
         } else {
-            try dsym_out.file.setLength(io, dsym_layout.dwarf_end);
-            l.dsym = .{ .file = dsym_out.file.handle };
+            try dsym_out.file.setLength(dsym_out.io, dsym_layout.dwarf_end);
+            l.dsym = .{ .file = dsym_out.* };
             for (debug_chunks) |*c| {
                 const lens = c.lens();
                 l.dsym_scratch_len = @max(l.dsym_scratch_len, lens.info + lens.ranges + lens.aranges + lens.line);
@@ -1562,6 +1564,7 @@ fn LinkOf(comptime Input: type) type {
         const Self = @This();
 
         gpa: Allocator,
+        io: Io,
         input: Input,
         n_atoms: usize,
         n_debug: usize,
@@ -2059,7 +2062,7 @@ fn LinkOf(comptime Input: type) type {
         fn putDsym(l: *Self, offset: u64, bytes: []const u8) Error!void {
             switch (l.dsym) {
                 .memory => |m| @memcpy(m[offset..][0..bytes.len], bytes),
-                .file => |fd| try Elf.pwriteAll(fd, bytes, offset),
+                .file => |f| f.file.writePositionalAll(l.io, bytes, offset) catch |err| return Elf.writeError(err),
             }
         }
 
@@ -2192,16 +2195,18 @@ fn LinkOf(comptime Input: type) type {
             }
             if (write) {
                 if (l.has_dsym) w.finish();
-                if (l.has_dsym and l.dsym == .file) {
-                    const fd = l.dsym.file;
-                    const n_u = units.len;
-                    for (units, pieces[0..n_u], pieces[n_u..][0..n_u], pieces[2 * n_u ..][0..n_u], pieces[3 * n_u ..][0..n_u]) |u, i, r, ln, a| {
-                        Elf.pwriteAll(fd, i, l.dsym_info_off + u.info_off) catch l.fail(l.chunks.len + chunk, begin, error.WriteFailed, .{});
-                        Elf.pwriteAll(fd, r, l.dsym_ranges_off + u.ranges_off) catch l.fail(l.chunks.len + chunk, begin, error.WriteFailed, .{});
-                        Elf.pwriteAll(fd, ln, l.dsym_line_off + u.line_off) catch l.fail(l.chunks.len + chunk, begin, error.WriteFailed, .{});
-                        Elf.pwriteAll(fd, a, l.dsym_aranges_off + u.aranges_off) catch l.fail(l.chunks.len + chunk, begin, error.WriteFailed, .{});
-                    }
-                }
+                if (l.has_dsym) switch (l.dsym) {
+                    .memory => {},
+                    .file => |f| {
+                        const n_u = units.len;
+                        for (units, pieces[0..n_u], pieces[n_u..][0..n_u], pieces[2 * n_u ..][0..n_u], pieces[3 * n_u ..][0..n_u]) |u, i, r, ln, a| {
+                            f.file.writePositionalAll(l.io, i, l.dsym_info_off + u.info_off) catch |err| l.fail(l.chunks.len + chunk, begin, Elf.writeError(err), .{});
+                            f.file.writePositionalAll(l.io, r, l.dsym_ranges_off + u.ranges_off) catch |err| l.fail(l.chunks.len + chunk, begin, Elf.writeError(err), .{});
+                            f.file.writePositionalAll(l.io, ln, l.dsym_line_off + u.line_off) catch |err| l.fail(l.chunks.len + chunk, begin, Elf.writeError(err), .{});
+                            f.file.writePositionalAll(l.io, a, l.dsym_aranges_off + u.aranges_off) catch |err| l.fail(l.chunks.len + chunk, begin, Elf.writeError(err), .{});
+                        }
+                    },
+                };
                 assert(n == l.unwind_pages[chunk].count);
                 for (0..unwindPageCount(n)) |k| writeStruct(page[k * 0x1000 ..], macho.unwind_info_regular_second_level_page_header{
                     .entryPageOffset = unwind_page_header_size,
@@ -3618,7 +3623,7 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
     // functions in every debug chunk to their names and rows; the second
     // instruction of each is on line i + 2, column 5.
     const di_gpa = std.debug.getDebugInfoAllocator();
-    var mf = try std.debug.MachOFile.load(di_gpa, io, path, .aarch64);
+    var mf: std.debug.MachOFile = try .load(di_gpa, io, path, .aarch64);
     defer mf.deinit(di_gpa);
     const samples = [_]usize{ 0, 9, 997, Dwarf.chunk_len - 1, Dwarf.chunk_len, 3001, dup, n - 1 };
     for (samples) |index| {
@@ -3953,7 +3958,7 @@ test "a dylib has its install name, exports and fixups, and no __PAGEZERO or ent
     // What an executable linking against it reads back.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const read = try MachODylib.parse(arena_state.allocator(), "libt.dylib", out);
+    const read: MachODylib = try .parse(arena_state.allocator(), "libt.dylib", out);
     try testing.expectEqualStrings("@rpath/libt.dylib", read.install_name);
     try testing.expectEqual(0x10203, read.current_version);
     try testing.expectEqual(2, read.exports.count());

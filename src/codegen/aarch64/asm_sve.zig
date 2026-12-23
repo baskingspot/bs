@@ -113,7 +113,7 @@ const Kind = union(enum) {
     ldst: struct { load: bool, size: u2 },
 
     fn of(m: []const u8) ?Kind {
-        const map = std.StaticStringMap(Kind).initComptime(.{
+        const map: std.StaticStringMap(Kind) = .initComptime(.{
             .{ "cntb", Kind{ .cnt = 0 } },                              .{ "cnth", Kind{ .cnt = 1 } },
             .{ "cntw", Kind{ .cnt = 2 } },                              .{ "cntd", Kind{ .cnt = 3 } },
             .{ "whilelt", Kind{ .@"while" = 0x25200400 } },             .{ "whilele", Kind{ .@"while" = 0x25200410 } },
@@ -220,7 +220,7 @@ fn zReg(tok: []const u8) ?Sized {
 }
 
 fn patternOf(tok: []const u8) ?u32 {
-    const map = std.StaticStringMap(u32).initComptime(.{
+    const map: std.StaticStringMap(u32) = .initComptime(.{
         .{ "pow2", 0 },  .{ "vl1", 1 },   .{ "vl2", 2 },    .{ "vl3", 3 },    .{ "vl4", 4 },
         .{ "vl5", 5 },   .{ "vl6", 6 },   .{ "vl7", 7 },    .{ "vl8", 8 },    .{ "vl16", 9 },
         .{ "vl32", 10 }, .{ "vl64", 11 }, .{ "vl128", 12 }, .{ "vl256", 13 }, .{ "mul4", 29 },

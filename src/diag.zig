@@ -538,7 +538,7 @@ const migrations = [_]struct { []const u8, []const u8, []const u8 }{
     .{ "lang.Type", "*", "@typeInfo's fields are lowercase: .int, .pointer, .@\"struct\", .@\"enum\", .@\"union\", .@\"fn\"" },
 };
 
-const migration_map = std.StaticStringMap([]const u8).initComptime(kvs: {
+const migration_map: std.StaticStringMap([]const u8) = .initComptime(kvs: {
     @setEvalBranchQuota(100_000);
     var kvs: [migrations.len]struct { []const u8, []const u8 } = undefined;
     for (migrations, &kvs) |m, *kv| kv.* = .{ m[0] ++ "\x00" ++ m[1], m[2] };
@@ -661,7 +661,7 @@ pub fn nextName(source: []const u8, offset: u32) ?[]const u8 {
 
 /// What replaced builtins of older releases (`@intToEnum`), by name with
 /// its `@`; checked against 0.17's builtin list.
-const builtin_hints = std.StaticStringMap([]const u8).initComptime(.{
+const builtin_hints: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "@intToEnum", "renamed to @enumFromInt, which takes its type from the result: `@as(E, @enumFromInt(x))`" },
     .{ "@enumToInt", "renamed to @intFromEnum: `@intFromEnum(e)`" },
     .{ "@intToFloat", "renamed to @floatFromInt, which takes its type from the result: `@as(f64, @floatFromInt(x))`" },
@@ -1661,7 +1661,7 @@ pub fn nameIn(text: []const u8, name: []const u8) ?u32 {
 /// Builtins of older releases that 0.17 renamed, as calls of the new
 /// ones: the old argument count and the replacement, where `{0}` and `{1}`
 /// stand for the old arguments.
-const builtin_rewrites = std.StaticStringMap(struct { u8, []const u8 }).initComptime(.{
+const builtin_rewrites: std.StaticStringMap(struct { u8, []const u8 }) = .initComptime(.{
     .{ "@intToEnum", .{ 2, "@as({0}, @enumFromInt({1}))" } },
     .{ "@enumToInt", .{ 1, "@intFromEnum({0})" } },
     .{ "@intToFloat", .{ 2, "@as({0}, @floatFromInt({1}))" } },
@@ -1676,7 +1676,7 @@ const builtin_rewrites = std.StaticStringMap(struct { u8, []const u8 }).initComp
 
 /// Casts that took their type as their first argument before 0.11 and
 /// take it from the result type now; checked against 0.17's builtins.
-const result_type_casts = std.StaticStringMap(void).initComptime(.{
+const result_type_casts: std.StaticStringMap(void) = .initComptime(.{
     .{"@intCast"},     .{"@truncate"},     .{"@bitCast"},      .{"@floatCast"},  .{"@ptrCast"},
     .{"@enumFromInt"}, .{"@floatFromInt"}, .{"@intFromFloat"}, .{"@ptrFromInt"}, .{"@errorCast"},
 });
