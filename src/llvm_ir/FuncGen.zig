@@ -795,7 +795,9 @@ fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Regi
                         .int_pair => 2,
                         else => 0,
                     };
-                    regs.general -|= general;
+                    // A register left over by a value that needs two is still
+                    // free for a later argument.
+                    if (general <= regs.general) regs.general -= general;
                     if (class == .sse) regs.vector -|= 1;
                     // LLVM would pass a vector in a vector register.
                     if (how == .value and !(class == .int and is_vector)) return .value;
