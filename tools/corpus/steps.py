@@ -13,6 +13,11 @@ and contents) are the same. On aarch64-macos (a Mac satellite), pass
 
     python3 tools/corpus/steps.py --bs zig-out/bin/bs
     python3 tools/corpus/steps.py --projects zls,zio --bs-only
+    python3 tools/corpus/steps.py --target aarch64-linux --results steps-aarch64-linux
+
+`--target` passes `-Dtarget` to both; on another architecture their run
+steps go through qemu's user-mode emulator, with the glibc in
+/usr/<target>. A project without that option fails in both.
 
 Results go to .work/steps.json and .work/steps.md (`--results NAME`).
 """
@@ -158,6 +163,7 @@ def main():
     ap.add_argument("--bs", default=os.path.join(run.REPO_DIR, "zig-out", "bin", "bs"))
     ap.add_argument("--zig", default="zig")
     ap.add_argument("--bs-only", action="store_true", help="skip the upstream builds (reuse their last results)")
+    ap.add_argument("--target", help="-Dtarget for both compilers (default: none, the host)")
     ap.add_argument("--timeout", type=int, default=3600, help="seconds per build (default 3600)")
     ap.add_argument("--results", default="steps", help="name of the results files in .work (default: steps)")
     args = ap.parse_args()
@@ -174,6 +180,7 @@ def main():
         with open(path) as f:
             old = {(r["project"], tuple(r["args"])): r for r in json.load(f)}
     bs = os.path.abspath(args.bs)
+    extra = [f"-Dtarget={args.target}", "-fqemu", "--libc-runtimes", "/usr"] if args.target else []
     for proj in projects:
         run.log(f"{proj['name']} {proj['commit'][:12]}")
         # bs's build runner names itself by its real path (macOS's /tmp is
@@ -186,8 +193,8 @@ def main():
             key = (proj["name"], tuple(steps))
             prev = old.get(key, {})
             res = {"project": proj["name"], "args": steps}
-            res["zig"] = prev.get("zig") if args.bs_only else build(args.zig, src, steps, args.timeout)
-            res["bs"] = build(bs, src, steps, args.timeout)
+            res["zig"] = prev.get("zig") if args.bs_only else build(args.zig, src, [*steps, *extra], args.timeout)
+            res["bs"] = build(bs, src, [*steps, *extra], args.timeout)
             res["verdict"] = compare(res["zig"], res["bs"], compilers)
             run.log(f"  {' '.join(steps)} => {res['verdict']}")
             old[key] = res
