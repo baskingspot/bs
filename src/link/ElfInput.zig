@@ -41,7 +41,8 @@ commons: std.array_hash_map.String(Common),
 /// COMDAT group signatures, each kept in its first object.
 groups: std.StringHashMapUnmanaged(void),
 /// Names the loaded objects reference without defining, in first-use
-/// order; some may be defined later (by a member pulled after).
+/// order; some may be defined later (by a member pulled after). Not weak
+/// references, which pull no archive member.
 undefs: std.array_hash_map.String(void),
 /// Problems found while loading, as messages for the caller to report.
 errors: std.ArrayList([]const u8),
@@ -251,7 +252,7 @@ fn load(in: *ElfInput, o: Object) Error!void {
             if (!v.found_existing or vis < v.value_ptr.*) v.value_ptr.* = vis;
         }
         if (sym.st_shndx == elf.SHN_UNDEF or (sym.st_shndx < elf.SHN_LORESERVE and obj.discarded[sym.st_shndx])) {
-            if (!in.defs.contains(name)) try in.undefs.put(in.arena, name, {});
+            if (bind == elf.STB_GLOBAL and !in.defs.contains(name)) try in.undefs.put(in.arena, name, {});
             continue;
         }
         if (sym.st_shndx == elf.SHN_COMMON) {
