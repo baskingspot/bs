@@ -635,7 +635,8 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
         f.return_pointer = "%result";
         regs.general -= 1;
         try separate(w, &first);
-        try w.print("ptr noalias nonnull sret([{d} x i8]) align {d} %result", .{ Type.abiSize(f.ip, ty.return_type), f.m.alignOf(ty.return_type) });
+        // This function writes it and never reads it back.
+        try w.print("ptr dead_on_unwind noalias nonnull writeonly captures(none) sret([{d} x i8]) align {d} %result", .{ Type.abiSize(f.ip, ty.return_type), f.m.alignOf(ty.return_type) });
     }
     const tags = f.ir.instructions.items(.tag);
     const datas = f.ir.instructions.items(.data);
@@ -715,7 +716,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
         slot_ptr = try f.slotFor(ret_ty);
         regs.general -= 1;
         try separate(w, &first);
-        try w.print("ptr noalias nonnull sret([{d} x i8]) align {d} {s}", .{ Type.abiSize(ip, ret_ty), f.m.alignOf(ret_ty), slot_ptr });
+        try w.print("ptr dead_on_unwind noalias nonnull writeonly captures(none) sret([{d} x i8]) align {d} {s}", .{ Type.abiSize(ip, ret_ty), f.m.alignOf(ret_ty), slot_ptr });
     }
     for (f.ir.refSlice(x.end, x.data.args_len), 0..) |arg, i| {
         const arg_ty = f.typeOf(arg);

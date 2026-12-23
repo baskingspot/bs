@@ -17641,7 +17641,8 @@ fn zirTry(sema: *Sema, parent: *Block, inst: Zir.Inst.Index, is_ptr: bool) Compi
     try sema.analyzeBodyInner(&err_block, body);
     var inner = parent.child();
     defer inner.deinitInsts();
-    try sema.addCondBr(&inner, is_non_err, ok_block.instructions.items, err_block.instructions.items, .{ .@"else" = true, .else_hint = err_block.hint });
+    // As upstream, errors are unlikely.
+    try sema.addCondBr(&inner, is_non_err, ok_block.instructions.items, err_block.instructions.items, .{ .@"else" = true, .then_hint = .likely, .else_hint = if (err_block.hint == .cold) .cold else .unlikely });
     try sema.addBlock(parent, block_inst, .void_type, inner.instructions.items);
     if (is_ptr) {
         // As upstream's runtime `try_ptr`, the result keeps the operand
@@ -17747,6 +17748,8 @@ fn zirSwitchBlockErrUnion(sema: *Sema, parent: *Block, inst: Zir.Inst.Index) Com
         const chosen = if (v == .bool_true) &then_block else &else_block;
         try outer.instructions.appendSlice(gpa, chosen.instructions.items);
     } else {
+        // As upstream, errors are unlikely.
+        else_block.hint = .unlikely;
         try sema.addCondBr(&outer, cond, then_block.instructions.items, else_block.instructions.items, userArms(&then_block, &else_block));
     }
     return sema.resolveBlock(parent, src, &outer, &label.merges);
@@ -25006,7 +25009,7 @@ test "dump: inferred error sets resolve through the callee's body" {
         \\    %13 = cond_br(%4, {
         \\      %6 = unwrap_errunion_payload(u8, %2)
         \\      %7 = br(%5, %6)
-        \\    }, {
+        \\    }, unlikely {
         \\      %8 = unwrap_errunion_err(@typeInfo(@typeInfo(@TypeOf(t.g)).@"fn".return_type.?).error_union.error_set, %2)
         \\      %12 = switch_br(%8, [<@typeInfo(@typeInfo(@TypeOf(t.g)).@"fn".return_type.?).error_union.error_set, error.Zero>] => {
         \\        %9 = br(%5, <u8, 1>)
