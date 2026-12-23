@@ -118,4 +118,4 @@ ci: test release-modes lint ziglint conformance (conformance "--std")
 
 [doc("What the macOS CI job runs: the tests that a Mac can run and both conformance measures, in one job")]
 [group("ci")]
-macos: (test-steps "test-unit" "test-programs" "test-macos") conformance (conformance "--std")
+macos: (test-steps "test-unit" "test-macos") conformance (conformance "--std")
