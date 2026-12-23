@@ -8194,6 +8194,8 @@ state. Built for step 1:
   `-fsingle-threaded`, `-freference-trace`, `--listen=-`, ...); ignored,
   because it changes nothing bs does (link layout, C-only settings,
   settings bs always has: `-static`, `-fno-PIE`, ...);
+  refused only where they would change the output (`-iquote`, `--libc`,
+  `--dynamic-linker`, `--image-base`, `-z`: `options.LinkSetting`);
   unsupported, which makes the compile fail with an `[unsupported]`
   diagnostic naming the option and the way out; and unknown, also
   `[unsupported]`. Response files (`@file`, which the runner writes for

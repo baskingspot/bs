@@ -14,6 +14,7 @@ const diag = @import("diag.zig");
 const Front = @import("Front.zig");
 const Frontend = @import("Frontend.zig");
 const InternPool = @import("InternPool.zig");
+const Glibc = @import("link/Glibc.zig");
 
 pub const Command = enum {
     build_exe,
@@ -368,11 +369,35 @@ const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
 
 /// Ignored options that take a parameter.
 const ignored_flags_with_arg: std.StaticStringMap(void) = .initComptime(.{
-    .{"-iquote"},          .{"-rpath"},                 .{"--libc"},
-    .{"--sysroot"},        .{"--error-limit"},          .{"--debug-log"},
-    .{"--dynamic-linker"}, .{"-z"},                     .{"--image-base"},
+    .{"--error-limit"},    .{"--debug-log"},
     .{"-current_version"}, .{"-compatibility_version"},
 });
+
+/// An option with a parameter that bs has no code for. It is accepted where
+/// it asks for what bs does anyway, or changes nothing upstream does.
+const LinkSetting = struct {
+    name: Name,
+    value: []const u8,
+
+    const Name = enum { @"-iquote", @"--libc", @"--dynamic-linker", @"--image-base", @"-z" };
+
+    fn holds(s: LinkSetting, opts: *const Options) bool {
+        const macos = opts.bs_target == .aarch64_macos;
+        const executable = !opts.command.isObj() and opts.command != .build_lib;
+        return switch (s.name) {
+            // Not one of upstream's either.
+            .@"-iquote" => false,
+            .@"--libc" => !opts.link_libc and !macos,
+            .@"--dynamic-linker" => !executable or if (macos)
+                std.mem.eql(u8, s.value, "/usr/lib/dyld")
+            else
+                !opts.link_libc or opts.musl or std.mem.eql(u8, s.value, Glibc.interp(if (opts.bs_target.arch() == .aarch64) .aarch64 else .x86_64)),
+            .@"--image-base" => !executable and !opts.dynamic,
+            // ELF only, and how bs links.
+            .@"-z" => macos or (!executable and !opts.dynamic) or std.mem.eql(u8, s.value, "relro") or std.mem.eql(u8, s.value, "now"),
+        };
+    }
+};
 
 /// Include directory options of C, with their group's bit (upstream's
 /// `ClangSearchSanitizer`, which drops a directory given twice in a group).
@@ -420,6 +445,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     var opts: Options = .{ .front = front, .command = command, .root_src_path = undefined };
     var test_filters: std.ArrayList([]const u8) = .empty;
     var link_inputs: std.ArrayList([]const u8) = .empty;
+    var link_settings: std.ArrayList(LinkSetting) = .empty;
     // `-l` names, resolved against `lib_dirs` once all arguments are read.
     var libs: std.ArrayList(LibQuery) = .empty;
     var lib_dirs: std.ArrayList([]const u8) = .empty;
@@ -684,6 +710,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             // bs uses its own backend either way; the flag chooses the one
             // `builtin.zig_backend` names (`llvmBackend`).
             opts.use_llvm = arg[2] == 'l';
+        } else if (std.meta.stringToEnum(LinkSetting.Name, arg)) |name| {
+            try link_settings.append(arena, .{ .name = name, .value = nextArg(args, &i, arg) });
         } else if (ignored_flags.has(arg)) {
             // Changes nothing bs does.
         } else if (ignored_flags_with_arg.has(arg)) {
@@ -986,6 +1014,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     opts.fuzz = opts.root_fuzz or for (modules.items) |m| {
         if (m.fuzz.?) break true;
     } else false;
+    for (link_settings.items) |setting| if (!setting.holds(&opts))
+        setUnsupported(&opts, "{s} does not support the option '{t} {s}'", arena, .{ front.name, setting.name, setting.value });
     if (opts.throughLlvm()) {
         if (opts.bs_target != .x86_64_linux)
             setUnsupported(&opts, "{s} compiles for {s} only in Debug ('{s}'); its release modes are for x86_64-linux", arena, .{ front.name, opts.bs_target.name(), Options.releaseFlag(opts.optimize).? });
@@ -1331,6 +1361,45 @@ test "a front with LLVM hands nothing off, and its root module's mode decides wh
         try testing.expectEqual(case.backend, opts.zigBackend());
         if (case.refused) |msg| try testing.expectEqualStrings(msg, opts.unsupported.?) else try testing.expectEqual(null, opts.unsupported);
     }
+}
+
+test "an option bs has no code for is refused where it would change the output" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    const gnu = [_][]const u8{ "-lc", "-target", "x86_64-linux-gnu" };
+    const macos = [_][]const u8{ "-target", "aarch64-macos" };
+    const Case = struct { command: Command = .build_exe, args: []const []const u8, target: []const []const u8 = &.{}, refused: bool = true };
+    for ([_]Front{ .bs, .bs2 }) |front| for ([_]Case{
+        .{ .args = &.{ "-iquote", "dir" } },
+        .{ .args = &.{ "--libc", "libc.txt" }, .refused = false },
+        .{ .args = &.{ "--libc", "libc.txt" }, .target = &gnu },
+        .{ .args = &.{ "--libc", "libc.txt" }, .target = &macos },
+        .{ .args = &.{ "--dynamic-linker", "/ld.so" }, .refused = false },
+        .{ .args = &.{ "--dynamic-linker", "/ld.so" }, .target = &gnu },
+        .{ .args = &.{ "--dynamic-linker", "/ld.so" }, .target = &gnu, .command = .build_obj, .refused = false },
+        .{ .args = &.{ "--dynamic-linker", "/lib64/ld-linux-x86-64.so.2" }, .target = &gnu, .refused = false },
+        .{ .args = &.{ "--dynamic-linker", "/usr/lib/dyld" }, .target = &macos, .refused = false },
+        .{ .args = &.{ "--dynamic-linker", "/ld.so" }, .target = &macos },
+        .{ .args = &.{ "--image-base", "0x400000" } },
+        .{ .args = &.{ "--image-base", "0x400000" }, .command = .build_lib, .refused = false },
+        .{ .args = &.{ "--image-base", "0x400000", "-dynamic" }, .command = .build_lib },
+        .{ .args = &.{ "-z", "now", "-z", "relro" }, .refused = false },
+        .{ .args = &.{ "-z", "now", "-z", "norelro" } },
+        .{ .args = &.{ "-z", "lazy", "-dynamic" }, .command = .build_lib },
+        .{ .args = &.{ "-z", "defs" }, .command = .build_obj, .refused = false },
+        .{ .args = &.{ "-z", "lazy" }, .target = &macos, .refused = false },
+    }) |case| {
+        const args = try std.mem.concat(a, []const u8, &.{ case.args, case.target, &.{"main.zig"} });
+        const opts = try parseOptions(a, testing.io, &env, front, case.command, args);
+        if (!case.refused) {
+            try testing.expectEqual(null, opts.unsupported);
+            continue;
+        }
+        const n = case.args.len - @as(usize, if (std.mem.eql(u8, case.args[case.args.len - 1], "-dynamic")) 1 else 0);
+        try testing.expectEqualStrings(try a.print("{s} does not support the option '{s} {s}'", .{ front.name, case.args[n - 2], case.args[n - 1] }), opts.unsupported.?);
+    };
 }
 
 test "checkTarget reads the macOS versions an aarch64-macos target names" {
