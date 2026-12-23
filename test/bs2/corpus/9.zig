@@ -6164,3 +6164,60 @@ pub const case_5692 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+pub const case_5693 = .{ struct {
+    fn read(x: *u8) u8 {
+        switch (x.*) {
+            inline 1, 2 => |*p| {
+                if (@TypeOf(p) != *const u8) return 1;
+                comptime if (p.* == 0) unreachable;
+                x.* = 9;
+                return p.*;
+            },
+            else => |*p| {
+                if (@TypeOf(p) != *u8) return 2;
+                p.* += 1;
+                return x.*;
+            },
+        }
+    }
+    pub fn start() u8 {
+        var a: u8 = 2;
+        var b: u8 = 39;
+        if (read(&a) != 2 or a != 9) return 3;
+        return read(&b) + 2;
+    }
+}.start, 42 };
+
+pub const case_5694 = .{ struct {
+    const P = packed struct(u8) { a: u4, b: u4 };
+    fn read(x: P) u8 {
+        return switch (x) {
+            .{ .a = 1, .b = 2 } => |v| comptime (v.a + @as(u8, v.b) * 10),
+            inline .{ .a = 3, .b = 4 }, .{ .a = 5, .b = 6 } => |v| comptime (v.a + @as(u8, v.b) * 10),
+            else => |v| v.a,
+        };
+    }
+    pub fn start() u8 {
+        if (read(.{ .a = 1, .b = 2 }) != 21) return 1;
+        if (read(.{ .a = 3, .b = 4 }) != 43) return 2;
+        if (read(.{ .a = 5, .b = 6 }) != 65) return 3;
+        return read(.{ .a = 7, .b = 7 }) + 35;
+    }
+}.start, 42 };
+
+pub const case_5695 = .{ struct {
+    fn run(n: u8) u8 {
+        return sw: switch (n) {
+            1, 2 => |*p| continue :sw p.* + 5,
+            3 => |*p| {
+                _ = p;
+                continue :sw 34;
+            },
+            else => |*p| p.*,
+        };
+    }
+    pub fn start() u8 {
+        return run(1) + run(3) + run(2) - 5;
+    }
+}.start, 42 };

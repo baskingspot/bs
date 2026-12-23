@@ -19,6 +19,17 @@ pub fn main() void {
     _ = first("a");
 }
 
+fn capture(x: *u8) void {
+    switch (x.*) {
+        inline 1, 2 => |*p| p.* = 3,
+        else => {},
+    }
+}
+
+comptime {
+    _ = &capture;
+}
+
 // error
 // type_mismatch.zig:2:12: error[type-mismatch]: expected type 'u32', found 'usize'
 //   | return n;
@@ -31,4 +42,7 @@ pub fn main() void {
 //   note type_mismatch.zig:18:10: unsigned 32-bit int cannot represent all possible unsigned 64-bit values
 //   note type_mismatch.zig:5:12: parameter type declared here: fn take(x: u32) void {
 //   fix? type_mismatch.zig:18:10-18:13: "@intCast(big)"
-// 2 errors
+// type_mismatch.zig:24:30: error[assign-to-const]: cannot assign to constant
+//   | inline 1, 2 => |*p| p.* = 3,
+//   ref: comptime type_mismatch.zig:30:10
+// 3 errors

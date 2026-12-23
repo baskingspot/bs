@@ -18505,9 +18505,10 @@ fn switchLoop(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, opera
     // operand, and `continue :sw x` passes a pointer to `x`.
     const is_ref = operand_ptr != .none;
     const slot_ty = if (is_ref) sema.typeOf(operand_ptr) else operand_ty;
-    // `continue :sw x` coerces `x` to the switch instruction, which
-    // stands for the operand type (captures use placeholders).
-    try sema.inst_map.put(gpa, inst, .fromInterned(operand_ty));
+    // `continue :sw x` coerces `x`, or a pointer to it, to the switch
+    // instruction, which stands for the slot's type (captures use
+    // placeholders).
+    try sema.inst_map.put(gpa, inst, .fromInterned(slot_ty));
     defer sema.inst_map.remove(inst);
     // The prongs of one iteration, whose by-reference captures point to
     // that iteration's operand.
@@ -18676,7 +18677,13 @@ fn switchCapture(sema: *Sema, block: *Block, src: Src, c: SwitchCase, operand: R
     if (c.capture == .by_ref) {
         // A pointer to the union's payload, else to the operand.
         if (c.operand_ptr == .none) return sema.failUnsupported(block, src, "this switch capture by reference");
-        if (Type.class(ip, ty) != .@"union" or c.items.len == 0) return c.operand_ptr;
+        if (Type.class(ip, ty) != .@"union" or Type.isPacked(ip, ty) or c.items.len == 0) {
+            // An inline prong points to its item, not to the operand, as
+            // upstream: a `*const T`, which a store to the operand does
+            // not change.
+            if (c.is_inline) return sema.analyzeRef(block, src, try sema.switchItemValue(block, src, c, ty));
+            return c.operand_ptr;
+        }
         const info = ip.structInfo(ty);
         const i = info.fieldIndex(ip, sema.enumTagName(c.items[0]).?).?;
         var ptr = try sema.fieldPtrAt(block, src, c.operand_ptr, info.field_types[i], i);
@@ -18728,9 +18735,9 @@ fn switchCapture(sema: *Sema, block: *Block, src: Src, c: SwitchCase, operand: R
         }
         return sema.addTyOp(block, .bitcast, set, operand);
     }
-    if (Type.isPacked(ip, ty)) return operand;
     // A prong with one item knows its value, as upstream.
-    if (Type.class(ip, ty) != .@"union") return if (c.is_inline or (c.items.len == 1 and c.ranges.len == 0 and !c.has_under)) .fromInterned(c.items[0]) else operand;
+    if (Type.class(ip, ty) != .@"union" or Type.isPacked(ip, ty))
+        return if (c.is_inline or (c.items.len == 1 and c.ranges.len == 0 and !c.has_under)) try sema.switchItemValue(block, src, c, ty) else operand;
     if (c.items.len == 0) return operand;
     const info = ip.structInfo(ty);
     const name = sema.enumTagName(c.items[0]).?;
@@ -18751,6 +18758,13 @@ fn switchCapture(sema: *Sema, block: *Block, src: Src, c: SwitchCase, operand: R
         if (try sema.onePossibleValue(info.field_types[i])) |v| return .fromInterned(v);
     try sema.requireRuntime(block, src);
     return sema.addStructField(block, .struct_field_val, info.field_types[i], operand, i);
+}
+
+/// The one item of prong `c` as a value of the operand's type `ty`: the
+/// items of a switch on a packed type are its bits.
+fn switchItemValue(sema: *Sema, block: *Block, src: Src, c: SwitchCase, ty: Index) CompileError!Ref {
+    const item: Ref = .fromInterned(c.items[0]);
+    return if (Type.isPacked(sema.ip, ty)) sema.reinterpretBits(block, src, ty, item) else item;
 }
 
 /// The payload capture of a prong over union fields of different types:
