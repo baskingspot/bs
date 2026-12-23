@@ -1553,6 +1553,10 @@ upstream ReleaseSafe's (`bench/runtime.py`, below).
   in their ops: a value's known range, a block that is a failing check's
   cold path (the cold marks below), and that an operation cannot overflow
   after a check. Step 4's cold marks are the first such fact.
+  The IR carries what the source promises and its operations do not say
+  (`Ir.Inst.Facts`, `Ir.CondBr.Arms`, `Ir.Cmpxchg.Flags`, `Ir.cold`):
+  results that are exact, float modes, atomic orders and branch hints.
+  bs's own backends ignore them; they are for LLVM.
 - **Safety checks stay.** Sema's checks are semantics; the backend keeps
   every one. It only makes them cheap: the failing path moves out of line,
   and the check reads the flags its operation set.
@@ -8466,7 +8470,7 @@ upstream's LLVM build finds a planted out-of-bounds write behind a
   for free; the cost is analyzing the std code fuzzer.zig reaches a
   second time, once per project (it is cached like any other unit).
 - **Coverage points**, upstream's set. Sema marks the arms of the
-  branches the user wrote (`Ir.CondBr.cover`, upstream's
+  branches the user wrote (`Ir.CondBr.arms`, upstream's
   `then_cov`/`else_cov`): both arms of a ZIR `condbr` (`if`, `while`,
   `orelse`, `catch`), of `and`/`or`, and of the error check of
   `catch |e| switch`, and the error arm of `try`. Branches Sema adds

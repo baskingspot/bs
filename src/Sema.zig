@@ -385,6 +385,9 @@ pub const Block = struct {
     /// same either way here; only `undefined` operands are treated
     /// differently, as upstream.
     float_optimized: bool = false,
+    /// The `@branchHint` its body starts with, which AstGen allows only in
+    /// an arm of a branch or in a function.
+    hint: std.lang.BranchHint = .none,
     /// A `comptime` block in a runtime function body: as upstream, it may
     /// compute runtime-known values, whose instructions are dropped, as
     /// long as nothing comptime (a branch, a constant, its result) needs
@@ -2196,6 +2199,7 @@ pub fn analyzeFuncBody(zcu: *Zcu, func_index: Index) CompileError!Ir {
         .disable_instrumentation = sema.disable_instrumentation,
         .disable_intrinsics = sema.disable_intrinsics,
         .ret_lens = &.{},
+        .cold = block.hint == .cold,
     };
     _ = &ir;
     return ir;
@@ -3386,6 +3390,7 @@ fn addInst(sema: *Sema, block: *Block, inst: Ir.Inst) !Ref {
     };
     const index: Ir.Inst.Index = @fromBackingInt(@intCast(sema.ir_insts.len));
     try sema.ir_insts.append(sema.gpa, inst);
+    if (block.float_optimized) sema.ir_insts.items(.facts)[@backingInt(index)].optimized = true;
     try block.instructions.append(sema.gpa, index);
     return index.toRef();
 }
@@ -3413,6 +3418,12 @@ fn addExtra(sema: *Sema, value: anytype) !u32 {
 
 fn addBinOp(sema: *Sema, block: *Block, tag: Ir.Inst.Tag, lhs: Ref, rhs: Ref) !Ref {
     return sema.addInst(block, .{ .tag = tag, .data = .{ .bin_op = .{ .lhs = lhs, .rhs = rhs } } });
+}
+
+/// `addBinOp` where the program promises that the result is exact
+/// (`Ir.Inst.Facts`).
+fn addExactOp(sema: *Sema, block: *Block, tag: Ir.Inst.Tag, lhs: Ref, rhs: Ref) !Ref {
+    return sema.addInst(block, .{ .tag = tag, .data = .{ .bin_op = .{ .lhs = lhs, .rhs = rhs } }, .facts = .{ .exact = true } });
 }
 
 fn addTyOp(sema: *Sema, block: *Block, tag: Ir.Inst.Tag, ty: Index, operand: Ref) !Ref {
@@ -3723,13 +3734,19 @@ fn addSafetyCheck(sema: *Sema, block: *Block, ok: Ref, id: PanicId, lhs: Ref, rh
     };
 }
 
-/// `cover`: the arms of a branch the user wrote, which `-ffuzz` makes
-/// coverage points; `.{}` for a branch Sema adds itself.
-fn addCondBr(sema: *Sema, block: *Block, cond: Ref, then_body: []const Ir.Inst.Index, else_body: []const Ir.Inst.Index, cover: Ir.CondBr.Cover) !void {
-    const payload = try sema.addExtra(Ir.CondBr{ .then_body_len = @intCast(then_body.len), .else_body_len = @intCast(else_body.len), .cover = cover });
+/// `arms`: `userArms` for a branch the user wrote; `.{}` for a branch Sema
+/// adds itself.
+fn addCondBr(sema: *Sema, block: *Block, cond: Ref, then_body: []const Ir.Inst.Index, else_body: []const Ir.Inst.Index, arms: Ir.CondBr.Arms) !void {
+    const payload = try sema.addExtra(Ir.CondBr{ .then_body_len = @intCast(then_body.len), .else_body_len = @intCast(else_body.len), .arms = arms });
     try sema.appendBody(then_body);
     try sema.appendBody(else_body);
     _ = try sema.addInst(block, .{ .tag = .cond_br, .data = .{ .pl_op = .{ .operand = cond, .payload = payload } } });
+}
+
+/// A branch the user wrote: `-ffuzz` makes both arms coverage points, and
+/// each has its `@branchHint`.
+fn userArms(then_block: *const Block, else_block: *const Block) Ir.CondBr.Arms {
+    return .{ .then = true, .@"else" = true, .then_hint = then_block.hint, .else_hint = else_block.hint };
 }
 
 /// Emits a block from instructions analyzed into `child_block`.
@@ -3770,7 +3787,7 @@ fn intern(sema: *Sema, key: InternPool.Key) !Index {
 
 fn typeOf(sema: *Sema, ref: Ref) Index {
     if (ref.toInterned()) |i| return sema.ip.typeOf(i);
-    const ir: Ir = .{ .instructions = sema.ir_insts.slice(), .extra = sema.ir_extra.items, .func = .none, .main_block = 0, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
+    const ir: Ir = .{ .instructions = sema.ir_insts.slice(), .extra = sema.ir_extra.items, .func = .none, .main_block = 0, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{}, .cold = false };
     return ir.typeOfIndex(ref.toIndex().?, sema.ip);
 }
 
@@ -4494,7 +4511,12 @@ fn analyzeBodyInner(sema: *Sema, block: *Block, start_body: []const Zir.Inst.Ind
             },
 
             .extended => switch (data.extended.opcode) {
-                .dbg_empty_stmt, .branch_hint => {
+                .branch_hint => {
+                    try sema.zirBranchHint(block, data.extended.operand);
+                    i += 1;
+                    continue;
+                },
+                .dbg_empty_stmt => {
                     i += 1;
                     continue;
                 },
@@ -4799,7 +4821,7 @@ fn zirCondbr(sema: *Sema, parent: *Block, inst: Zir.Inst.Index) CompileError!?[]
         break :err try sema.addTyOp(&else_block, .unwrap_errunion_err, sema.ip.keyPayload(.error_union_type, sema.typeOf(eu)).error_set_type, eu);
     } else .none;
     try sema.analyzeErrorUnwrapBody(&else_block, else_body, err);
-    try sema.addCondBr(parent, cond, then_block.instructions.items, else_block.instructions.items, .both);
+    try sema.addCondBr(parent, cond, then_block.instructions.items, else_block.instructions.items, userArms(&then_block, &else_block));
     return null;
 }
 
@@ -7416,14 +7438,26 @@ fn zirBuiltinExtern(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
     return sema.addInst(block, .{ .tag = if (is_tls) .extern_tls else if (pcrel) .extern_pcrel else .extern_ptr, .data = .{ .ty_pl = .{ .ty = ty, .payload = @backingInt(try sema.getString(name)) } } });
 }
 
-// Atomics. x86_64 loads and stores are atomic for every ordering bs
-// needs; stores, read-modify-writes, and cmpxchg use locked instructions,
-// which are sequentially consistent, so orderings are only validated.
+// `@branchHint` and atomics
 
-fn atomicOrder(sema: *Sema, block: *Block, src: Src, ref: Zir.Inst.Ref) CompileError!std.lang.AtomicOrder {
+fn zirBranchHint(sema: *Sema, block: *Block, payload: u32) CompileError!void {
+    const extra = sema.code.extraData(Zir.Inst.UnNode, payload).data;
+    const src = sema.callArgSrc(block.nodeSrc(extra.node), false, 0);
+    const ty = try sema.stdLangType(block, src, "BranchHint");
+    const val = try sema.resolveConstValue(block, src, try sema.coerce(block, ty, sema.resolveInst(extra.operand), src), "operand to '@branchHint' must be comptime-known");
+    if (sema.isUndef(val)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
+    block.hint = std.meta.stringToEnum(std.lang.BranchHint, sema.enumTagName(val).?).?;
+}
+
+// x86_64 loads and stores are atomic for every ordering bs
+// needs; stores, read-modify-writes, and cmpxchg use locked instructions,
+// which are sequentially consistent, so the orderings only matter to
+// LLVM (`Ir.Inst.Facts.order`, `Ir.Cmpxchg.Flags`).
+
+fn atomicOrder(sema: *Sema, block: *Block, src: Src, ref: Zir.Inst.Ref) CompileError!Ir.AtomicOrder {
     const ty = try sema.stdLangType(block, src, "AtomicOrder");
     const val = try sema.resolveConstValue(block, src, try sema.coerce(block, ty, sema.resolveInst(ref), src), "atomic order must be comptime-known");
-    return std.meta.stringToEnum(std.lang.AtomicOrder, sema.enumTagName(val).?).?;
+    return std.meta.stringToEnum(Ir.AtomicOrder, sema.enumTagName(val).?).?;
 }
 
 fn atomicElemType(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!void {
@@ -7492,12 +7526,13 @@ fn zirAtomicLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     const elem_ty = try sema.resolveType(block, sema.callArgSrc(src, false, 0), extra.elem_type);
     try sema.atomicElemType(block, sema.callArgSrc(src, false, 0), elem_ty);
     const ptr = try sema.coerce(block, try sema.ptrType(.{ .child = elem_ty, .flags = .{ .is_const = true } }), sema.resolveInst(extra.ptr), sema.callArgSrc(src, false, 1));
-    switch (try sema.atomicOrder(block, sema.callArgSrc(src, false, 2), extra.ordering)) {
+    const order = try sema.atomicOrder(block, sema.callArgSrc(src, false, 2), extra.ordering);
+    switch (order) {
         .release, .acq_rel => return sema.fail(block, sema.callArgSrc(src, false, 2), "@atomicLoad atomic ordering must not be release or acq_rel", .{}),
         else => {},
     }
     if (block.is_comptime or Type.abiSize(sema.ip, elem_ty) == 0) return sema.analyzeLoad(block, src, ptr);
-    return sema.addTyOp(block, .atomic_load, elem_ty, ptr);
+    return sema.addInst(block, .{ .tag = .atomic_load, .data = .{ .ty_op = .{ .ty = elem_ty, .operand = ptr } }, .facts = .{ .order = order } });
 }
 
 fn zirAtomicStore(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
@@ -7506,7 +7541,8 @@ fn zirAtomicStore(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     const src = block.nodeSrc(data.src_node);
     const ptr, const elem_ty = try sema.atomicPtr(block, src, extra.ptr, false);
     const operand = try sema.coerce(block, elem_ty, sema.resolveInst(extra.operand), sema.callArgSrc(src, false, 2));
-    switch (try sema.atomicOrder(block, sema.callArgSrc(src, false, 3), extra.ordering)) {
+    const order = try sema.atomicOrder(block, sema.callArgSrc(src, false, 3), extra.ordering);
+    switch (order) {
         .acquire, .acq_rel => return sema.fail(block, sema.callArgSrc(src, false, 3), "@atomicStore atomic ordering must not be acquire or acq_rel", .{}),
         else => {},
     }
@@ -7514,7 +7550,7 @@ fn zirAtomicStore(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     if (block.is_comptime) {
         try sema.analyzeStore(block, src, ptr, operand);
     } else {
-        _ = try sema.addBinOp(block, .atomic_store, ptr, operand);
+        _ = try sema.addInst(block, .{ .tag = .atomic_store, .data = .{ .bin_op = .{ .lhs = ptr, .rhs = operand } }, .facts = .{ .order = order } });
     }
     return .void_value;
 }
@@ -7530,7 +7566,8 @@ fn zirAtomicRmw(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
     const op_val = try sema.resolveConstValue(block, op_src, try sema.coerce(block, op_ty, sema.resolveInst(extra.operation), op_src), "'@atomicRmw' operation must be comptime-known");
     const op: std.lang.AtomicRmwOp = @fromBackingInt(@intCast(ip.intValue(u64, ip.keyPayload(.enum_tag, op_val).int).?));
     const operand = try sema.coerce(block, elem_ty, sema.resolveInst(extra.operand), sema.callArgSrc(src, false, 3));
-    if (try sema.atomicOrder(block, sema.callArgSrc(src, false, 4), extra.ordering) == .unordered)
+    const order = try sema.atomicOrder(block, sema.callArgSrc(src, false, 4), extra.ordering);
+    if (order == .unordered)
         return sema.fail(block, sema.callArgSrc(src, false, 4), "@atomicRmw atomic ordering must not be unordered", .{});
     const class = Type.class(ip, elem_ty);
     // Integers, packed structs, and pointers allow every operation.
@@ -7564,7 +7601,7 @@ fn zirAtomicRmw(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
     if (class == .float and op != .Xchg and Type.floatBits(ip, elem_ty) != 32 and Type.floatBits(ip, elem_ty) != 64)
         return sema.failUnsupported(block, src, "@atomicRmw arithmetic on f16, f80, and f128");
     const payload = try sema.addExtra(Ir.AtomicRmw{ .ptr = ptr, .operand = operand, .op = @backingInt(op) });
-    return sema.addInst(block, .{ .tag = .atomic_rmw, .data = .{ .ty_pl = .{ .ty = elem_ty, .payload = payload } } });
+    return sema.addInst(block, .{ .tag = .atomic_rmw, .data = .{ .ty_pl = .{ .ty = elem_ty, .payload = payload } }, .facts = .{ .order = order } });
 }
 
 /// `@cmpxchgStrong` and `@cmpxchgWeak`.
@@ -7581,9 +7618,9 @@ fn zirCmpxchg(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
     const failure_src = sema.callArgSrc(src, false, 5);
     const success = try sema.atomicOrder(block, success_src, extra.success_order);
     const failure = try sema.atomicOrder(block, failure_src, extra.failure_order);
-    if (@backingInt(success) < @backingInt(std.lang.AtomicOrder.monotonic))
+    if (@backingInt(success) < @backingInt(Ir.AtomicOrder.monotonic))
         return sema.fail(block, success_src, "success atomic ordering must be monotonic or stricter", .{});
-    if (@backingInt(failure) < @backingInt(std.lang.AtomicOrder.monotonic))
+    if (@backingInt(failure) < @backingInt(Ir.AtomicOrder.monotonic))
         return sema.fail(block, failure_src, "failure atomic ordering must be monotonic or stricter", .{});
     if (@backingInt(failure) > @backingInt(success))
         return sema.fail(block, failure_src, "failure atomic ordering must be no stricter than success", .{});
@@ -7600,7 +7637,7 @@ fn zirCmpxchg(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
         }
         return sema.coerce(block, result_ty, old, src);
     }
-    const payload = try sema.addExtra(Ir.Cmpxchg{ .ptr = ptr, .expected = expected, .new = new });
+    const payload = try sema.addExtra(Ir.Cmpxchg{ .ptr = ptr, .expected = expected, .new = new, .flags = .{ .success = success, .failure = failure, .weak = ext.small == 0 } });
     return sema.addInst(block, .{ .tag = .cmpxchg, .data = .{ .ty_pl = .{ .ty = result_ty, .payload = payload } } });
 }
 
@@ -11303,7 +11340,7 @@ fn analyzeArithmetic(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, un
     const safety = block.want_safety;
     switch (tag) {
         .add, .sub, .mul => {
-            if (!safety) return sema.addBinOp(block, switch (tag) {
+            if (!safety) return sema.addExactOp(block, switch (tag) {
                 .add => .add_wrap,
                 .sub => .sub_wrap,
                 else => .mul_wrap,
@@ -11338,7 +11375,8 @@ fn analyzeArithmetic(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, un
                 try sema.signedBound(block, ty, if (tag == .mul_sat) try sema.addBinOp(block, .xor, lhs, rhs) else lhs);
             return sema.select(block, ty, overflowed, bound, result);
         },
-        .addwrap, .add_unsafe => return sema.addBinOp(block, .add_wrap, lhs, rhs),
+        .add_unsafe => return sema.addExactOp(block, .add_wrap, lhs, rhs),
+        .addwrap => return sema.addBinOp(block, .add_wrap, lhs, rhs),
         .subwrap => return sema.addBinOp(block, .sub_wrap, lhs, rhs),
         .mulwrap => return sema.addBinOp(block, .mul_wrap, lhs, rhs),
         .bit_and => return sema.addBinOp(block, .bit_and, lhs, rhs),
@@ -11377,8 +11415,10 @@ fn analyzeArithmetic(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, un
                     try sema.addSafetyCheck(block, ok, .exact_division_remainder, .none, .none);
                 }
             }
+            // Checked above, or promised.
+            if (tag == .div_exact) return sema.addExactOp(block, .div_trunc, lhs, rhs);
             return sema.addBinOp(block, switch (tag) {
-                .div, .div_trunc, .div_exact => .div_trunc,
+                .div, .div_trunc => .div_trunc,
                 .div_floor => if (signed) .div_floor else .div_trunc,
                 .div_ceil => .div_ceil,
                 .rem, .mod_rem => .rem,
@@ -11678,8 +11718,11 @@ fn analyzeShift(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, lhs: Re
         const ok = try sema.addBinOp(block, .cmp_lt, rhs, .fromInterned(try sema.intValue(shift_ty, bits)));
         try sema.addSafetyCheck(block, ok, .shift_rhs_too_big, .none, .none);
     }
-    const result = try sema.addBinOp(block, if (left) .shl else .shr, lhs, rhs);
-    if (block.want_safety and (tag == .shl_exact or tag == .shr_exact)) {
+    const op: Ir.Inst.Tag = if (left) .shl else .shr;
+    const exact = tag == .shl_exact or tag == .shr_exact;
+    if (exact and !block.want_safety) return sema.addExactOp(block, op, lhs, rhs);
+    const result = try sema.addBinOp(block, op, lhs, rhs);
+    if (exact) {
         // Exact shifts shift out only zeros: shifting back restores lhs.
         const back = try sema.addBinOp(block, if (left) .shr else .shl, result, rhs);
         const ok = try sema.addBinOp(block, .cmp_eq, back, lhs);
@@ -13044,9 +13087,9 @@ fn zirBoolBr(sema: *Sema, parent: *Block, inst: Zir.Inst.Index, is_or: bool) Com
     var inner = parent.child();
     defer inner.deinitInsts();
     if (is_or) {
-        try sema.addCondBr(&inner, lhs, short_block.instructions.items, rhs_block.instructions.items, .both);
+        try sema.addCondBr(&inner, lhs, short_block.instructions.items, rhs_block.instructions.items, userArms(&short_block, &rhs_block));
     } else {
-        try sema.addCondBr(&inner, lhs, rhs_block.instructions.items, short_block.instructions.items, .both);
+        try sema.addCondBr(&inner, lhs, rhs_block.instructions.items, short_block.instructions.items, userArms(&rhs_block, &short_block));
     }
     try sema.addBlock(parent, block_inst, .bool_type, inner.instructions.items);
     // `x and false` is false and `x or true` is true whatever `x`, as
@@ -17514,7 +17557,7 @@ fn zirTry(sema: *Sema, parent: *Block, inst: Zir.Inst.Index, is_ptr: bool) Compi
     try sema.analyzeBodyInner(&err_block, body);
     var inner = parent.child();
     defer inner.deinitInsts();
-    try sema.addCondBr(&inner, is_non_err, ok_block.instructions.items, err_block.instructions.items, .{ .@"else" = true });
+    try sema.addCondBr(&inner, is_non_err, ok_block.instructions.items, err_block.instructions.items, .{ .@"else" = true, .else_hint = err_block.hint });
     try sema.addBlock(parent, block_inst, .void_type, inner.instructions.items);
     if (is_ptr) {
         // As upstream's runtime `try_ptr`, the result keeps the operand
@@ -17621,7 +17664,7 @@ fn zirSwitchBlockErrUnion(sema: *Sema, parent: *Block, inst: Zir.Inst.Index) Com
         const chosen = if (v == .bool_true) &then_block else &else_block;
         try outer.instructions.appendSlice(gpa, chosen.instructions.items);
     } else {
-        try sema.addCondBr(&outer, cond, then_block.instructions.items, else_block.instructions.items, .both);
+        try sema.addCondBr(&outer, cond, then_block.instructions.items, else_block.instructions.items, userArms(&then_block, &else_block));
     }
     return sema.resolveBlock(parent, src, &outer, &label.merges);
 }
@@ -22158,6 +22201,7 @@ fn bcFinish(sema: *Sema, ok: bool, n_errors: usize, params: []const Zcu.Bytecode
         .disable_instrumentation = false,
         .disable_intrinsics = false,
         .ret_lens = &.{},
+        .cold = false,
     };
     errdefer ir.instructions.deinit(gpa);
     var in_frame = try bcInFrame(gpa, &ir);
@@ -23452,8 +23496,10 @@ fn vectorShift(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, ty: Inde
         const elems: []const Ref = @ptrCast(sema.ir_extra.items[payload + 1 ..][0..len]);
         for (elems[1..]) |e| if (e != elems[0]) return null;
     }
-    const result = try sema.addBinOp(block, if (left) .shl else .shr, lhs, rhs);
-    if (exact and block.want_safety) {
+    const op: Ir.Inst.Tag = if (left) .shl else .shr;
+    if (exact and !block.want_safety) return try sema.addExactOp(block, op, lhs, rhs);
+    const result = try sema.addBinOp(block, op, lhs, rhs);
+    if (exact) {
         const back = try sema.addBinOp(block, if (left) .shr else .shl, result, rhs);
         const eq = try sema.analyzeCmp(block, src, .eq, back, lhs);
         const payload = try sema.addExtra(Ir.Reduce{ .operand = eq, .op = @backingInt(Ir.ReduceOp.@"and") });
@@ -24323,7 +24369,7 @@ test "prove: guarded checks agree with exhaustive byte inputs" {
             for (tags, 0..) |tag, i| {
                 if (tag != .cond_br) continue;
                 const branch = data[i].pl_op;
-                if (ir.extraData(Ir.CondBr, branch.payload).data.cover.then) continue;
+                if (ir.extraData(Ir.CondBr, branch.payload).data.arms.then) continue;
                 try testing.expect(branch.operand.toIndex() != null);
                 const stats = try prove.run(gpa, &z.ip, ir, &self.scratch, false);
                 try testing.expectEqual(1, stats.checks);
@@ -24636,6 +24682,33 @@ test "dump: inferred error sets resolve through the callee's body" {
         \\fn t.panic.corruptSwitch() noreturn {
         \\  %0 = dbg_stmt(2:9)
         \\  %1 = trap()
+        \\}
+        \\
+    );
+}
+
+test "facts for LLVM" {
+    // `+` promises that it does not overflow; `+%` does not.
+    try expectAnalysis(
+        \\export fn f(a: u8, b: u8, c: u8) u8 {
+        \\    @setRuntimeSafety(false);
+        \\    return @divExact(@shlExact(a + b, @as(u3, @truncate(c))), a +% b);
+        \\}
+    ,
+        \\fn t.f(u8, u8, u8) u8 callconv(.c) {
+        \\  %0 = arg(u8, 0)
+        \\  %1 = arg(u8, 1)
+        \\  %2 = arg(u8, 2)
+        \\  %3 = dbg_stmt(3:34)
+        \\  %4 = add_wrap(%0, %1) exact
+        \\  %5 = dbg_stmt(3:47)
+        \\  %6 = trunc(u3, %2)
+        \\  %7 = shl(%4, %6) exact
+        \\  %8 = add_wrap(%0, %1)
+        \\  %9 = dbg_stmt(3:12)
+        \\  %10 = div_trunc(%7, %8) exact
+        \\  %11 = dbg_stmt(3:5)
+        \\  %12 = ret(%10)
         \\}
         \\
     );

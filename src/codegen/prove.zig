@@ -770,7 +770,7 @@ const Walker = struct {
                 // Sema's own branches, and the user's (`if (!ok)
                 // unreachable`, `std.debug.assert`) but under `-ffuzz`,
                 // where they are coverage points.
-                const check = cond.toIndex() != null and (!w.fuzz or @as(u32, @bitCast(x.data.cover)) == 0) and (isCold(ir, then_body) or isCold(ir, else_body));
+                const check = cond.toIndex() != null and (!w.fuzz or !x.data.arms.then and !x.data.arms.@"else") and (isCold(ir, then_body) or isCold(ir, else_body));
                 // A check is decided only when a fact proves which side
                 // runs, and only toward the side that passes: the failing
                 // side never becomes the only one. Otherwise each side
