@@ -19959,6 +19959,8 @@ fn analyzePtrCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index, flags: Zir.I
     const dest_ty = try sema.castDestType(block, src, dest_ref, false);
     var operand = sema.resolveInst(operand_ref);
     const ip = sema.ip;
+    const op: PtrCast = .{ .src = src, .operand_src = src.castOperand(), .name = flags.needResultTypeBuiltinName(), .flags = flags };
+    try sema.checkCastAllowsZero(block, op, sema.typeOf(operand), dest_ty);
     // An undefined pointer may be cast only where null is allowed, as
     // upstream.
     if (sema.resolveValue(operand)) |v| if (sema.isUndef(v) and Type.class(ip, sema.typeOf(operand)) == .pointer and Type.class(ip, dest_ty) == .pointer) {
@@ -19982,7 +19984,7 @@ fn analyzePtrCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index, flags: Zir.I
     if (opt_slice and Type.class(ip, dest_ty) == .optional and Type.class(ip, Type.childType(ip, dest_ty)) == .pointer) {
         if (sema.resolveValue(operand)) |v| if (!sema.isUndef(v) and ip.keyPayload(.opt, v).val == .none)
             return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = .none } }));
-        const child = try sema.ptrCastInner(block, src, flags, Type.childType(ip, dest_ty), try sema.optionalPayload(block, src, operand, false));
+        const child = try sema.ptrCastInner(block, op, Type.childType(ip, dest_ty), try sema.optionalPayload(block, src, operand, false));
         if (sema.resolveValue(child)) |cv| return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = cv } }));
         return sema.addTyOp(block, .bitcast, dest_ty, child);
     }
@@ -19999,13 +20001,13 @@ fn analyzePtrCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index, flags: Zir.I
             try sema.requireRuntime(block, src);
             try sema.addSafetyCheck(block, try sema.addUnOp(block, .is_non_null, operand), .cast_to_null, .none, .none);
         }
-        return sema.ptrCastInner(block, src, flags, dest_ty, try sema.optionalPayload(block, src, operand, false));
+        return sema.ptrCastInner(block, op, dest_ty, try sema.optionalPayload(block, src, operand, false));
     }
     // Optional pointers: null stays null in an optional result; otherwise
     // the pointer must not be null.
     if (optPtr(ip, sema.typeOf(operand))) {
         if (optPtr(ip, dest_ty)) {
-            const child = try sema.ptrCastInner(block, src, flags, Type.childType(ip, dest_ty), try sema.addTyOpOrFold(block, Type.childType(ip, sema.typeOf(operand)), operand));
+            const child = try sema.ptrCastInner(block, op, Type.childType(ip, dest_ty), try sema.addTyOpOrFold(block, Type.childType(ip, sema.typeOf(operand)), operand));
             if (sema.resolveValue(operand)) |v| if (!sema.isUndef(v) and ip.keyPayload(.opt, v).val == .none) return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = .none } }));
             if (sema.resolveValue(child)) |cv| return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = cv } }));
             return sema.addTyOp(block, .bitcast, dest_ty, operand);
@@ -20027,7 +20029,7 @@ fn analyzePtrCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index, flags: Zir.I
         // a C pointer is not checked for null.
         var info = Type.ptrInfo(ip, Type.childType(ip, dest_ty));
         if (info.flags.size != .slice) info.flags.is_allowzero = true;
-        const child = try sema.ptrCastInner(block, src, flags, try sema.ptrType(info), operand);
+        const child = try sema.ptrCastInner(block, op, try sema.ptrType(info), operand);
         if (sema.resolveValue(child)) |cv| {
             if (sema.isUndef(cv)) return .fromInterned(try sema.undefValue(dest_ty));
             if (ip.keyTag(cv) != .ptr) return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = cv } }));
@@ -20046,7 +20048,7 @@ fn analyzePtrCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index, flags: Zir.I
             if (p.base == .int and p.byte_offset == 0) return sema.fail(block, src.castOperand(), "null pointer casted to type '{f}'", .{sema.fmtType(dest_ty)});
         }
     };
-    return sema.ptrCastInner(block, src, flags, dest_ty, operand);
+    return sema.ptrCastInner(block, op, dest_ty, operand);
 }
 
 /// `ty_op` to `ty` (a bitcast between optional and plain pointers), or the
@@ -20085,8 +20087,73 @@ fn pointerSizeString(size: std.lang.Type.Pointer.Size) []const u8 {
     };
 }
 
-fn ptrCastInner(sema: *Sema, block: *Block, src: Src, flags: Zir.Inst.FullPtrCastFlags, dest_ty: Index, operand: Ref) CompileError!Ref {
+/// A pointer cast: its expression, its operand's, the builtin errors name,
+/// and what the `@ptrCast`, `@alignCast` and so on around it allow.
+const PtrCast = struct {
+    src: Src,
+    operand_src: Src,
+    name: []const u8,
+    flags: Zir.Inst.FullPtrCastFlags,
+};
+
+/// As upstream's ptrCastFull: only `@ptrCast` makes a pointer that may be
+/// null one that may not.
+fn checkCastAllowsZero(sema: *Sema, block: *Block, op: PtrCast, src_ty: Index, dest_ty: Index) CompileError!void {
+    if (op.flags.ptr_cast) return;
+    const allowsZero = struct {
+        fn f(ip: *InternPool, ty: Index) ?bool {
+            return switch (Type.class(ip, ty)) {
+                .pointer => Type.ptrInfo(ip, ty).flags.is_allowzero or Type.ptrInfo(ip, ty).flags.size == .c,
+                .optional => if (Type.class(ip, Type.childType(ip, ty)) == .pointer) true else null,
+                else => null,
+            };
+        }
+    }.f;
+    if (!(allowsZero(sema.ip, src_ty) orelse return) or (allowsZero(sema.ip, dest_ty) orelse return)) return;
+    const err = sema.fail(block, op.src, "'{f}' could have null values which are illegal in type '{f}'", .{ sema.fmtType(src_ty), sema.fmtType(dest_ty) });
+    try sema.zcu.addNote(sema.file, op.src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "use @ptrCast to assert the pointer is not null", .{});
+    return err;
+}
+
+/// What only `@ptrCast` may change, other than a pointer's size, as
+/// upstream's ptrCastFull: the element type, the sentinel, and which bits
+/// of its host integer the pointer is to.
+fn checkCastElem(sema: *Sema, block: *Block, op: PtrCast, s: InternPool.PtrType, d: InternPool.PtrType) CompileError!void {
     const ip = sema.ip;
+    const array: ?InternPool.ArrayType = if (d.flags.size == .slice and s.flags.size == .one) ip.keyPayload(.array_type, s.child) else null;
+    const child = if (array) |a| a.child else s.child;
+    const span = op.src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file)));
+    if (!try sema.coercibleInMemory(block, op.src, d.child, child, !d.flags.is_const)) {
+        const err = sema.fail(block, op.src, "pointer element type '{f}' cannot coerce into element type '{f}'", .{ sema.fmtType(child), sema.fmtType(d.child) });
+        try sema.noteTypeDifference(block, op.src, d.child, child);
+        try sema.zcu.addNote(sema.file, span, "use @ptrCast to cast pointer element type", .{});
+        return err;
+    }
+    if (d.sentinel != .none and s.flags.size != .c and !try sema.sentinelsMatch(d.child, d.sentinel, s.sentinel) and
+        !(array != null and try sema.sentinelsMatch(d.child, d.sentinel, array.?.sentinel)))
+    {
+        const err = if (s.sentinel == .none)
+            sema.fail(block, op.src, "destination pointer requires '{f}' sentinel", .{sema.fmtValue(d.sentinel)})
+        else
+            sema.fail(block, op.src, "pointer sentinel '{f}' cannot coerce into pointer sentinel '{f}'", .{ sema.fmtValue(s.sentinel), sema.fmtValue(d.sentinel) });
+        try sema.zcu.addNote(sema.file, span, "use @ptrCast to cast pointer sentinel", .{});
+        return err;
+    }
+    inline for (.{ "host_size", "bit_offset" }, .{ "host size", "bit offset" }) |field, name| {
+        const from = @field(s.packed_offset, field);
+        const to = @field(d.packed_offset, field);
+        if (from != to) {
+            const err = sema.fail(block, op.src, "pointer {s} '{d}' cannot coerce into pointer {s} '{d}'", .{ name, from, name, to });
+            try sema.zcu.addNote(sema.file, span, "use @ptrCast to cast pointer " ++ name, .{});
+            return err;
+        }
+    }
+}
+
+fn ptrCastInner(sema: *Sema, block: *Block, op: PtrCast, dest_ty: Index, operand: Ref) CompileError!Ref {
+    const ip = sema.ip;
+    const src = op.src;
+    const flags = op.flags;
     const src_ty = sema.typeOf(operand);
     // The destination first, as upstream's `checkPtrType`.
     switch (Type.class(ip, dest_ty)) {
@@ -20100,12 +20167,11 @@ fn ptrCastInner(sema: *Sema, block: *Block, src: Src, flags: Zir.Inst.FullPtrCas
         else => return sema.fail(block, src, "expected pointer type, found '{f}'", .{sema.fmtType(dest_ty)}),
     }
     if (Type.class(sema.ip, src_ty) != .pointer)
-        return sema.fail(block, src.castOperand(), "expected pointer type, found '{f}'", .{sema.fmtType(src_ty)});
+        return sema.fail(block, op.operand_src, "expected pointer type, found '{f}'", .{sema.fmtType(src_ty)});
     if (Type.class(sema.ip, dest_ty) != .pointer)
         return sema.failUnsupported(block, src, "pointer casts involving non-pointer types");
     const d = Type.ptrInfo(sema.ip, dest_ty);
     const s = Type.ptrInfo(sema.ip, src_ty);
-    if (s.flags.is_const and !d.flags.is_const and !flags.const_cast) return sema.fail(block, src, "@ptrCast discards const qualifier", .{});
     // As upstream's ptrCastFull: only @ptrCast changes a pointer's size,
     // other than `*[N]T` to `[]T` and to or from a C pointer.
     if (!flags.ptr_cast and s.flags.size != d.flags.size and s.flags.size != .c and d.flags.size != .c and
@@ -20117,6 +20183,7 @@ fn ptrCastInner(sema: *Sema, block: *Block, src: Src, flags: Zir.Inst.FullPtrCas
         try sema.zcu.addNote(sema.file, src.span(tree), "{s}", .{if (to_many) "use 'ptr' field to convert slice to many pointer" else "use @ptrCast to change pointer size"});
         return err;
     }
+    if (!flags.ptr_cast) try sema.checkCastElem(block, op, s, d);
     // Only @alignCast raises the alignment, as upstream.
     if (!flags.align_cast) {
         try sema.resolveLayout(block, src, s.child);
@@ -20124,9 +20191,9 @@ fn ptrCastInner(sema: *Sema, block: *Block, src: Src, flags: Zir.Inst.FullPtrCas
         const sa = sema.ptrAlignment(s) orelse 1;
         const da = sema.ptrAlignment(d) orelse 1;
         if (da > sa) {
-            const err = sema.fail(block, src, "{s} increases pointer alignment", .{flags.needResultTypeBuiltinName()});
+            const err = sema.fail(block, src, "{s} increases pointer alignment", .{op.name});
             const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
-            try sema.zcu.addNote(sema.file, sema.callArgSrc(src, false, 0).span(tree), "'{f}' has alignment '{d}'", .{ sema.fmtType(src_ty), sa });
+            try sema.zcu.addNote(sema.file, op.operand_src.span(tree), "'{f}' has alignment '{d}'", .{ sema.fmtType(src_ty), sa });
             try sema.zcu.addNote(sema.file, src.span(tree), "'{f}' has alignment '{d}'", .{ sema.fmtType(dest_ty), da });
             try sema.zcu.addNote(sema.file, src.span(tree), "use @alignCast to assert pointer alignment", .{});
             return err;
@@ -20135,8 +20202,8 @@ fn ptrCastInner(sema: *Sema, block: *Block, src: Src, flags: Zir.Inst.FullPtrCas
     if (s.flags.address_space != d.flags.address_space) {
         const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
         if (!flags.addrspace_cast) {
-            const err = sema.fail(block, src, "{s} changes pointer address space", .{flags.needResultTypeBuiltinName()});
-            try sema.zcu.addNote(sema.file, src.castOperand().span(tree), "'{f}' has address space '{t}'", .{ sema.fmtType(src_ty), s.flags.address_space });
+            const err = sema.fail(block, src, "{s} changes pointer address space", .{op.name});
+            try sema.zcu.addNote(sema.file, op.operand_src.span(tree), "'{f}' has address space '{t}'", .{ sema.fmtType(src_ty), s.flags.address_space });
             try sema.zcu.addNote(sema.file, src.span(tree), "'{f}' has address space '{t}'", .{ sema.fmtType(dest_ty), d.flags.address_space });
             try sema.zcu.addNote(sema.file, src.span(tree), "use @addrSpaceCast to cast pointer address space", .{});
             return err;
@@ -20152,7 +20219,14 @@ fn ptrCastInner(sema: *Sema, block: *Block, src: Src, flags: Zir.Inst.FullPtrCas
         }.f;
         if (!x86(s.flags.address_space) or !x86(d.flags.address_space)) {
             const err = sema.fail(block, src, "invalid address space cast", .{});
-            try sema.zcu.addNote(sema.file, src.castOperand().span(tree), "address space '{t}' is not compatible with address space '{t}'", .{ s.flags.address_space, d.flags.address_space });
+            try sema.zcu.addNote(sema.file, op.operand_src.span(tree), "address space '{t}' is not compatible with address space '{t}'", .{ s.flags.address_space, d.flags.address_space });
+            return err;
+        }
+    }
+    inline for (.{ "const", "volatile" }) |q| {
+        if (@field(s.flags, "is_" ++ q) and !@field(d.flags, "is_" ++ q) and !@field(flags, q ++ "_cast")) {
+            const err = sema.fail(block, src, "{s} discards {s} qualifier", .{ op.name, q });
+            try sema.zcu.addNote(sema.file, src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "use @" ++ q ++ "Cast to discard " ++ q ++ " qualifier", .{});
             return err;
         }
     }
@@ -20168,7 +20242,7 @@ fn ptrCastInner(sema: *Sema, block: *Block, src: Src, flags: Zir.Inst.FullPtrCas
             if (sema.resolveValue(operand)) |v| {
                 const p = if (s.flags.size == .slice and !sema.isUndef(v)) ip.keyPayload(.slice, v).ptr else v;
                 if (ip.keyTag(p) == .ptr and ip.keyPayload(.ptr, p).base == .int and ip.keyPayload(.ptr, p).byte_offset % da != 0)
-                    return sema.fail(block, sema.callArgSrc(src, false, 0), "pointer address 0x{X} is not aligned to {d} bytes", .{ ip.keyPayload(.ptr, p).byte_offset, da });
+                    return sema.fail(block, op.operand_src, "pointer address 0x{X} is not aligned to {d} bytes", .{ ip.keyPayload(.ptr, p).byte_offset, da });
             } else if (block.want_safety and !block.is_comptime) {
                 const raw = if (s.flags.size == .slice) try sema.slicePtr(block, operand) else operand;
                 const addr = try sema.addUnOp(block, .int_from_ptr, raw);
