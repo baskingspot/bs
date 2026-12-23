@@ -18,6 +18,8 @@ pub const Frontend = @import("Frontend.zig");
 pub const Gpa = @import("Gpa.zig");
 pub const Incremental = @import("Incremental.zig");
 const ElfInput = @import("link/ElfInput.zig");
+pub const llvm = @import("llvm_ir/Module.zig");
+pub const llvm_link = @import("llvm_ir/link.zig");
 const Sema = @import("Sema.zig");
 pub const toolchain = @import("toolchain.zig");
 const Zcu = @import("Zcu.zig");
@@ -47,6 +49,10 @@ pub const Options = struct {
     unproven: bool = false,
     /// Null: every build is a full one, and its image stays in memory.
     cache: ?Cache,
+    /// The result is LLVM IR (`src/llvm_ir/`), not an image; `inputs`, `entry`
+    /// and `cache` are for the link, which is another call
+    /// (`llvm_link.link`).
+    release: ?llvm.Options,
 };
 
 /// A safety check outside the Zig library, one-based as a diagnostic.
@@ -109,12 +115,14 @@ pub const Cache = struct {
 pub const Result = union(enum) {
     /// Owned by `gpa`.
     image: []u8,
+    /// Owned by `gpa`.
+    llvm_ir: []u8,
     /// `Cache.output` holds the image. `unchanged`: no input changed since
     /// the last build.
     written: struct { unchanged: bool },
 };
 
-/// Compiles for x86_64-linux in Debug. The host gets a failed build's
+/// Compiles for x86_64-linux. The host gets a failed build's
 /// diagnostics (`failed`), which live in `arena`, any build's inputs
 /// (`input`), some more than once, before an image in memory is linked the
 /// say in whether to (`analyzed`), and then the checks (`checked`, if
@@ -165,13 +173,41 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
     var zcu: Zcu = try .init(gpa, io, &fe);
     defer zcu.deinit();
     zcu.ip.target = .x86_64_linux;
+    zcu.ip.llvm = opts.release != null;
     zcu.is_test = opts.is_test;
     zcu.name_pins = pins.*;
     zcu.single_threaded = opts.single_threaded;
     zcu.cpu = opts.cpu;
-    zcu.backend = .stage2_x86_64;
+    zcu.backend = if (opts.release != null) .stage2_llvm else .stage2_x86_64;
     zcu.link_libc = opts.link_libc;
     zcu.test_filters = opts.test_filters;
+    if (opts.release) |release| {
+        var module: llvm = .init(gpa, &zcu, release);
+        defer module.deinit();
+        try zcu.lint_covered.resize(gpa, fe.files.items.len, false);
+        try zcu.analyzeAll(&module);
+        try zcu.checkExportCollisions();
+        if (try zcu.finalizeNames(arena)) |p| {
+            pins.* = p;
+            return error.NamesRerun;
+        }
+        if (opts.is_test) Sema.populateTestFunctions(&zcu) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+        const text = if (zcu.failed()) null else try module.finish();
+        try loadedInputs(arena, &fe, &zcu, null, host);
+        if (text) |t| {
+            errdefer gpa.free(t);
+            if (!try host.analyzed()) {
+                gpa.free(t);
+                return null;
+            }
+            return .{ .llvm_ir = t };
+        }
+        try diags.appendSlice(arena, try zcu.diagnostics(arena, paths));
+        return stop(host, diags.items);
+    }
     const own_mem_now = own_mem.* orelse (if (inc_opt) |i| i.prevOwnMem() else null) orelse Emit.predictOwnMem(&fe);
     if (inc_opt) |i| {
         i.setOwnMem(own_mem_now);

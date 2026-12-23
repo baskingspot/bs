@@ -18,6 +18,7 @@ const target = @import("target");
 const toolchain = @import("toolchain");
 
 const libc = @import("libc.zig");
+const Llvm = @import("llvm_tools.zig");
 
 const Digest = std.Build.Cache.BinDigest;
 
@@ -119,6 +120,8 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     session.single_threaded = opts.single_threaded;
     if (opts.link_libc and platform.abi == .none) return error.UnsupportedTarget;
     session.link_libc = opts.link_libc;
+    session.optimize = opts.optimize;
+    session.strip = opts.strip;
     const args = try init.minimal.args.toSlice(arena);
     var host: Host = .{
         .process = init,
@@ -336,6 +339,7 @@ const Revision = struct {
         r.lib = try Core.toolchain.libDir(r.arena, io, environ, r.host.dirs.global, opts.zig_lib_dir);
         // Zig links libc, and an archive needs its other members.
         const linked = !check and mode != .Lib and !(mode == .Exe and opts.link_libc);
+        if (opts.optimize != .debug) return r.release(session, command, name, dest);
         var cache = try r.cacheRequest(session);
         const digests = try cache.digests(r.arena, io, r.lib.?.path);
         const paths: [2][]const u8 = .{ try r.cacheOutput(digests[0], name), try r.cacheOutput(digests[1], name) };
@@ -373,6 +377,103 @@ const Revision = struct {
         const program = image orelse try cwd.readFileAlloc(io, cache.output, r.arena, .limited(1 << 30));
         if (mode == .Lib) return r.withDocs(opts, try r.store(try r.library(program), name, dest, mode));
         return r.withDocs(opts, try r.linkLibc(opts, program, name, dest));
+    }
+
+    /// Through LLVM. Every update analyzes the whole program; LLVM's work
+    /// is reused while its input is the same.
+    fn release(r: *Revision, session: *Session, command: cli.Command, name: []const u8, dest: ?[]const u8) !Output {
+        const io = r.host.process.io;
+        const opts = buildOptions(&command);
+        const mode = outputMode(command);
+        try r.analyze(session, command, null);
+        const ir = (try session.finish()).?;
+        defer session.gpa.free(ir);
+        if (opts.emit_llvm_ir) |path| try Dir.cwd().writeFile(io, .{ .sub_path = path, .data = ir });
+        if (command.checkOnly()) return r.withDocs(opts, .{ .path = "", .digest = @splat(0), .hit = false });
+        const errors = &r.cc_errors.writer;
+        const tools: Llvm = try .find(r.arena, io, r.host.process.environ_map, errors);
+        const static = mode == .Exe and !opts.link_libc;
+        const object = try tools.compile(r.arena, io, ir, try r.objectPath(r.host.dirs.local, &.{ ir, if (static) "static" else "pic" }), .{ .static = static, .sections = false }, errors);
+        switch (mode) {
+            .Obj => return r.withDocs(opts, try r.store(object, name, dest, mode)),
+            .Lib => return r.withDocs(opts, try r.store(try r.library(object), name, dest, mode)),
+            .Exe => if (opts.link_libc) return r.withDocs(opts, try r.linkLibc(opts, object, name, dest)),
+        }
+        var inputs: std.ArrayList(Core.llvm_link.Input) = .empty;
+        try inputs.append(r.arena, .{ .name = "bs2.o", .bytes = object, .archive = false });
+        var next: usize = 0;
+        for (r.archives) |a| {
+            while (next < a.objects_before orelse r.objects.len) : (next += 1) try inputs.append(r.arena, .{ .name = r.objects[next].name, .bytes = r.objects[next].bytes, .archive = false });
+            try inputs.append(r.arena, .{ .name = a.name, .bytes = a.bytes, .archive = true });
+        }
+        for (r.objects[next..]) |o| try inputs.append(r.arena, .{ .name = o.name, .bytes = o.bytes, .archive = false });
+        const result = try Core.llvm_link.link(session.gpa, r.arena, io, .{
+            .inputs = inputs.items,
+            .compiler_rt = .{ .name = "compiler_rt.o", .bytes = try r.compilerRt(session, tools), .archive = false },
+            .entry = opts.entry orelse "_start",
+            .comp_dir = try std.process.currentPathAlloc(io, r.arena),
+        });
+        switch (result) {
+            .image => |image| {
+                defer session.gpa.free(image);
+                return r.withDocs(opts, try r.store(image, name, dest, mode));
+            },
+            .errors => |messages| {
+                for (messages) |m| try errors.print("error: {s}\n", .{m});
+                return error.LinkFailed;
+            },
+        }
+    }
+
+    /// Where LLVM's object for `key` is kept.
+    fn objectPath(r: *Revision, cache_dir: []const u8, key: []const []const u8) ![]const u8 {
+        var hash: std.crypto.hash.Blake3 = .init(.{});
+        hashPart(&hash, Llvm.version);
+        for (key) |part| hashPart(&hash, part);
+        var digest: Digest = undefined;
+        hash.final(&digest);
+        return r.arena.print("{s}/bs2/llvm/{x}.o", .{ cache_dir, &digest });
+    }
+
+    /// The object of `lib/compiler_rt.zig`, which `bs2` compiles in
+    /// ReleaseFast as upstream does. It is made again when compiler_rt's
+    /// own files change, or bs2 does.
+    fn compilerRt(r: *Revision, session: *const Session, tools: Llvm) ![]const u8 {
+        const io = r.host.process.io;
+        const lib = r.lib.?.path;
+        const root = try Dir.path.join(r.arena, &.{ lib, "compiler_rt.zig" });
+        var key: std.ArrayList([]const u8) = .empty;
+        const self = try Dir.cwd().statFile(io, "/proc/self/exe", .{});
+        try key.append(r.arena, try r.arena.print("compiler_rt {d} {d} {d} {s}", .{ self.inode, self.size, self.mtime.nanoseconds, session.cpu.name }));
+        try key.append(r.arena, try Dir.cwd().readFileAlloc(io, root, r.arena, .limited(1 << 24)));
+        var names: std.ArrayList([]const u8) = .empty;
+        var dir = try Dir.cwd().openDir(io, try Dir.path.join(r.arena, &.{ lib, "compiler_rt" }), .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(r.arena);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| if (entry.kind == .file) try names.append(r.arena, try r.arena.dupe(u8, entry.path));
+        std.mem.sortUnstable([]const u8, names.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lessThan);
+        for (names.items) |path| try key.appendSlice(r.arena, &.{ path, try dir.readFileAlloc(io, path, r.arena, .limited(1 << 24)) });
+        const path = try r.objectPath(r.host.dirs.global, key.items);
+        if (Dir.cwd().readFileAlloc(io, path, r.arena, .limited(1 << 28))) |bytes| return bytes else |_| {}
+
+        var own = Session.init(session.gpa);
+        defer own.deinit();
+        own.target = try target.resolve("x86_64-linux", &builtin.target);
+        own.cpu = session.cpu;
+        own.optimize = .fast;
+        own.compiler_rt = true;
+        r.supply(&own, .{ .zig_lib_dir = lib, .root = root, .output = .Obj }) catch |err| {
+            for (own.diagnostics) |d| try d.write(&r.cc_errors.writer);
+            return err;
+        };
+        const ir = (try own.finish()).?;
+        defer session.gpa.free(ir);
+        return tools.compile(r.arena, io, ir, path, .{ .static = true, .sections = true }, &r.cc_errors.writer);
     }
 
     /// A library's members stay whole: whatever links it resolves them.
@@ -427,11 +528,10 @@ const Revision = struct {
 
     fn analyze(r: *Revision, session: *Session, command: cli.Command, cache: ?Core.Cache) !void {
         const opts = buildOptions(&command);
-        errdefer session.cancel();
         defer for (session.inputs.keys()) |input| {
             r.watch(input) catch {}; // ziglint-ignore: Z026 -- out of memory loses a watch
         };
-        var requested = try session.start(.{
+        try r.supply(session, .{
             .zig_lib_dir = r.lib.?.path,
             .root = r.root,
             .output = outputMode(command),
@@ -445,6 +545,12 @@ const Revision = struct {
             .unproven = opts.unproven,
             .cache = cache,
         });
+    }
+
+    /// Analyzes with the files the session asks for.
+    fn supply(r: *Revision, session: *Session, request: Session.Request) !void {
+        errdefer session.cancel();
+        var requested = try session.start(request);
         var scratch = std.heap.ArenaAllocator.init(session.gpa);
         defer scratch.deinit();
         while (requested) |path| {

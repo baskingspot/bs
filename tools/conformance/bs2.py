@@ -3,6 +3,7 @@
     zig build bs2
     python3 tools/conformance/bs2.py zig-out/bin/bs2 > comparison.jsonl
     python3 tools/conformance/bs2.py --std zig-out/bin/bs2 > std.jsonl
+    python3 tools/conformance/bs2.py -O ReleaseSafe zig-out/bin/bs2 > safe.jsonl
 
 bs2 compiles the same behavior.zig or std.zig once and runs its tests by
 protocol index. Compare by full name, never by discovery order. Any extra
@@ -128,6 +129,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("bs2", type=Path)
     parser.add_argument("--std", action="store_true", help="compare std.zig instead of behavior.zig")
+    parser.add_argument(
+        "-O",
+        dest="optimize",
+        default="Debug",
+        choices=["Debug", "ReleaseSafe", "ReleaseFast"],
+        help="the mode of both compilers",
+    )
     parser.add_argument("--run-timeout", type=float, default=5, help="seconds per test")
     args = parser.parse_args()
     if subprocess.check_output(["zig", "version"], text=True).strip() != "0.17.1":
@@ -135,7 +143,7 @@ def main():
     root = STD if args.std else BEHAVIOR
     tree = root.parent if args.std else root.with_suffix("")
     files = {str(p.relative_to(tree)) for p in tree.rglob("*.zig")}
-    test = ["test", root, "-target", "x86_64-linux-musl", "-O", "Debug"]
+    test = ["test", root, "-target", "x86_64-linux-musl", "-O", args.optimize]
     if args.std:
         test.extend(["--zig-lib-dir", tree.parent])
     run = subprocess.run(["zig", *test], check=False, stderr=subprocess.PIPE, text=True)

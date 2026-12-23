@@ -31,6 +31,14 @@ target: std.Target = undefined,
 cpu: *const std.Target.Cpu.Model = undefined,
 single_threaded: bool = false,
 link_libc: bool = false,
+/// With a mode other than Debug, `finish` returns LLVM IR, not an image.
+optimize: std.lang.Optimize = .debug,
+/// No debug info in a release mode.
+strip: bool = false,
+/// What LLVM is told about the program.
+facts: core.llvm.Facts = .{},
+/// The program is compiler_rt itself (`lib/compiler_rt.zig`).
+compiler_rt: bool = false,
 run: ?*Run = null,
 /// The failed build's diagnostics, until the next `start` or `deinit`.
 arena: std.heap.ArenaAllocator,
@@ -142,7 +150,8 @@ fn next(s: *Session) !?[]const u8 {
     }
 }
 
-/// Links the analyzed program in memory. The caller owns the bytes. Null
+/// Links the analyzed program in memory, or returns its LLVM IR in a
+/// release mode. The caller owns the bytes. Null
 /// if the build had a cache: its image is in the cache's `output`.
 pub fn finish(s: *Session) !?[]u8 {
     const r = s.run orelse return error.Idle;
@@ -152,7 +161,7 @@ pub fn finish(s: *Session) !?[]u8 {
     const result = try r.result orelse return error.LinkFailed;
     r.result = @as(?core.Result, null);
     return switch (result) {
-        .image => |image| image,
+        .image, .llvm_ir => |bytes| bytes,
         .written => null,
     };
 }
@@ -168,7 +177,10 @@ pub fn cancel(s: *Session) void {
     r.decide(.stop);
     r.thread.join();
     // `next` or `finish` already returned an error.
-    if (r.result catch null) |result| if (result == .image) s.gpa.free(result.image);
+    if (r.result catch null) |result| switch (result) {
+        .image, .llvm_ir => |bytes| s.gpa.free(bytes),
+        .written => {},
+    };
     r.destroy();
     s.run = null;
 }
@@ -233,6 +245,12 @@ const Run = struct {
                 .start_code = false,
                 .linux = s.target,
                 .cpu = cpu,
+                .optimize = s.optimize,
+                // As upstream's defaults with its LLVM backend.
+                .zig_backend = if (s.optimize == .debug) .stage2_x86_64 else .stage2_llvm,
+                .error_tracing = s.optimize == .debug,
+                .valgrind = s.optimize == .debug,
+                .strip = s.strip,
             };
             if (r.request.cache) |c| {
                 dir.* = try core.Builtin.writeToCache(arena, real, try Dir.path.join(arena, &.{ c.dirs.global, "bs" }), builtin_options);
@@ -250,7 +268,8 @@ const Run = struct {
             .deps = try depArgs(arena, m.deps),
             .builtin_dir = if ((m.single_threaded orelse single_threaded) == single_threaded) null else dirs[@intFromBool(!single_threaded)],
         };
-        const inputs = try arena.alloc(core.Input, if (exe and !libc and !r.request.check) r.request.objects.len + r.request.archives.len else 0);
+        const release = s.optimize != .debug;
+        const inputs = try arena.alloc(core.Input, if (exe and !libc and !r.request.check and !release) r.request.objects.len + r.request.archives.len else 0);
         if (inputs.len != 0) {
             var i: usize = 0;
             var o: usize = 0;
@@ -277,6 +296,9 @@ const Run = struct {
                 .root_deps = if (modules.count() != 0) try depArgs(arena, modules.values()[0].deps) else &.{},
                 .modules = args,
                 .c_runtimes = inputs.len != 0,
+                .optimize = s.optimize,
+                .error_tracing = !release,
+                .no_builtin = s.compiler_rt,
             },
             .cpu = cpu,
             .output = output,
@@ -289,6 +311,15 @@ const Run = struct {
             .inputs = inputs,
             .unproven = r.request.unproven,
             .cache = r.request.cache,
+            .release = if (release) .{
+                .safe = s.optimize == .safe,
+                .facts = s.facts,
+                .comp_dir = r.cwd,
+                .no_builtin = s.compiler_rt,
+                .executable = exe and !libc,
+                .debug_info = !s.compiler_rt and !s.strip,
+                .unwind_tables = !s.compiler_rt,
+            } else null,
         };
     }
 

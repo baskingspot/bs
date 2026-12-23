@@ -169,6 +169,12 @@ pub const Build = struct {
     target: []const u8,
     cpu: ?*const std.Target.Cpu.Model,
     single_threaded: bool,
+    /// Debug, or a mode that LLVM compiles bs's IR in.
+    optimize: std.lang.Optimize,
+    /// No debug info; only in a release mode.
+    strip: bool,
+    /// Where to write the IR that LLVM gets.
+    emit_llvm_ir: ?[]const u8,
     link_libc: bool,
     rdynamic: bool,
     unproven: bool,
@@ -180,6 +186,13 @@ pub const Build = struct {
         return std.mem.concat(gpa, []const u8, &.{ &.{exe}, b.run_args });
     }
 };
+
+/// Zig 0.17's names and the older ones. ReleaseSmall is not supported yet.
+const optimize_names: std.StaticStringMap(std.lang.Optimize) = .initComptime(.{
+    .{ "debug", .debug },      .{ "Debug", .debug },
+    .{ "safe", .safe },        .{ "ReleaseSafe", .safe },
+    .{ "fast", .fast },        .{ "ReleaseFast", .fast },
+});
 
 /// Maker 0.17.1 uses the same compiler for its configurer and project steps.
 /// Match the tool's root and reserved imports, never an artifact name alone.
@@ -273,10 +286,13 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         triple: ?[]const u8 = null,
         cpu: ?*const std.Target.Cpu.Model = null,
         single_threaded: ?bool = null,
+        optimize: ?std.lang.Optimize = null,
     };
     var pending: ModuleTarget = .{};
     var root_target: ?ModuleTarget = null;
     var listen = false;
+    var strip = false;
+    var emit_llvm_ir: ?[]const u8 = null;
     var c_options: std.ArrayList(cc.Option) = .empty;
     var graph: Graph = .empty;
     var deps: import_path.Deps = .empty;
@@ -323,12 +339,11 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         } else if (std.mem.cutPrefix(u8, arg, "-O")) |mode| {
             if (mode.len == 0) {
                 i += 1;
-                if (i == args.len) return error.ExpectedDebug;
+                if (i == args.len) return error.MissingArgument;
             }
-            const value = if (mode.len == 0) args[i] else mode;
-            if (!std.mem.eql(u8, value, "debug") and !std.mem.eql(u8, value, "Debug")) {
-                return if (mode.len == 0) error.ExpectedDebug else error.UnsupportedOption;
-            }
+            const optimize = optimize_names.get(if (mode.len == 0) args[i] else mode) orelse return error.UnsupportedOption;
+            if (translate and optimize != .debug) return error.ExpectedDebug;
+            pending.optimize = optimize;
         } else if (std.mem.eql(u8, arg, "--listen=-")) {
             if (run) return error.UnsupportedOption;
             if (listen) return error.DuplicateOption;
@@ -418,6 +433,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
                     if (!std.mem.eql(u8, fixed.triple orelse "native", pending.triple orelse "native") or
                         (fixed.cpu orelse baseline) != (pending.cpu orelse baseline)) return error.UnsupportedOption;
                 }
+                // A module inherits the root's mode.
+                if (pending.optimize) |o| if (o != fixed.optimize orelse .debug) return error.UnsupportedOption;
             } else root_target = pending;
             pending = .{};
         } else if (std.mem.cutPrefix(u8, arg, "-fentry=")) |name| {
@@ -433,6 +450,11 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             emit = .default;
         } else if (std.mem.eql(u8, arg, "-fno-emit-bin")) {
             emit = .none;
+        } else if (!translate and std.mem.eql(u8, arg, "-fstrip")) {
+            strip = true;
+        } else if (!translate and std.mem.startsWith(u8, arg, "-femit-llvm-ir=")) {
+            emit_llvm_ir = arg["-femit-llvm-ir=".len..];
+            if (emit_llvm_ir.?.len == 0) return error.InvalidOutput;
         } else if (is_test and std.mem.eql(u8, arg, "--test-no-exec")) {
             no_exec = true;
         } else if (is_test and std.mem.eql(u8, arg, "--test-filter")) {
@@ -473,6 +495,10 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     // The checks of what a build generates, as text for whoever asked.
     if (unproven and (listen or emit == .none)) {
         invalid_arg.* = "--unproven";
+        return error.UnsupportedOption;
+    }
+    if ((platform.optimize orelse .debug) == .debug and (strip or emit_llvm_ir != null)) {
+        invalid_arg.* = if (strip) "-fstrip" else "-femit-llvm-ir";
         return error.UnsupportedOption;
     }
     if (rdynamic and !link_libc) {
@@ -537,6 +563,9 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .target = triple,
         .cpu = platform.cpu,
         .single_threaded = platform.single_threaded orelse false,
+        .optimize = platform.optimize orelse .debug,
+        .strip = strip,
+        .emit_llvm_ir = emit_llvm_ir,
         .link_libc = link_libc,
         .rdynamic = rdynamic,
         .unproven = unproven,
@@ -963,6 +992,9 @@ test "Maker can explicitly select threaded and unstripped modules" {
         try testing.expectEqual(single, cmd.build_exe.single_threaded);
     }
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "-fstrip", "app.zig" }));
+    const release = (try parse(a, &.{ "build-exe", "-fstrip", "-Ofast", "app.zig", "-fno-emit-bin", "-femit-llvm-ir=app.ll" })).build_exe;
+    try testing.expect(release.strip);
+    try testing.expectEqualStrings("app.ll", release.emit_llvm_ir.?);
 }
 
 test "executables ignore -fPIE and objects reject it" {
@@ -1011,7 +1043,9 @@ test "test shares build validation but has its own options" {
     const a = arena.allocator();
     try testing.expectError(error.MissingRoot, parse(a, &.{ "test", "--test-filter", "a.zig" }));
     try testing.expectError(error.MissingTestFilter, parse(a, &.{ "test", "a.zig", "--test-filter" }));
-    try testing.expectError(error.ExpectedDebug, parse(a, &.{ "test", "a.zig", "-O", "ReleaseFast" }));
+    try testing.expectEqual(.fast, (try parse(a, &.{ "test", "a.zig", "-O", "ReleaseFast" })).@"test".optimize);
+    try testing.expectEqual(.safe, (try parse(a, &.{ "test", "a.zig", "-Osafe" })).@"test".optimize);
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "-OReleaseFast", "--dep", "b", "-Mroot=a.zig", "-ODebug", "-Mb=b.zig" }));
     const repeated = try parse(a, &.{ "test", "-target", "native", "a.zig", "-target", "x86_64-linux" });
     try testing.expectEqualStrings("x86_64-linux", repeated.@"test".target);
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "a.zig", "-fentry=start" }));
@@ -1168,7 +1202,7 @@ test "malformed builds fail before reaching the host" {
     try testing.expectError(error.MissingRoot, parse(testing.allocator, &.{ "run", "-O", "Debug" }));
     try testing.expectError(error.InvalidRoot, parse(testing.allocator, &.{ "build-exe", "a.hpp" }));
     try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "run", "a.zig", "b.zig" }));
-    for ([_][]const u8{ "--", "-OReleaseFast", "-fentry", "-lfoo" }) |arg| {
+    for ([_][]const u8{ "--", "-OReleaseSmall", "-fentry", "-lfoo" }) |arg| {
         try testing.expectError(error.UnsupportedOption, parse(testing.allocator, &.{ "build-exe", "a.zig", arg }));
     }
     try testing.expectError(error.InvalidEntry, parse(testing.allocator, &.{ "run", "a.zig", "-fentry=" }));
@@ -1176,6 +1210,6 @@ test "malformed builds fail before reaching the host" {
     try testing.expectError(error.InvalidOutput, parse(testing.allocator, &.{ "build-exe", "a.zig", "-femit-bin=" }));
     try testing.expectError(error.MissingTarget, parse(testing.allocator, &.{ "run", "a.zig", "-target" }));
     try testing.expectError(error.MissingTarget, parse(testing.allocator, &.{ "run", "a.zig", "-target", "-O" }));
-    try testing.expectError(error.ExpectedDebug, parse(testing.allocator, &.{ "run", "a.zig", "-O" }));
-    try testing.expectError(error.ExpectedDebug, parse(testing.allocator, &.{ "run", "a.zig", "-O", "ReleaseSafe" }));
+    try testing.expectError(error.MissingArgument, parse(testing.allocator, &.{ "run", "a.zig", "-O" }));
+    try testing.expectError(error.UnsupportedOption, parse(testing.allocator, &.{ "run", "a.zig", "-O", "ReleaseSmall" }));
 }

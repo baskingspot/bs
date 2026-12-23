@@ -1,0 +1,74 @@
+//! Runs LLVM's tools for the release modes: `opt` optimizes the IR that
+//! src/llvm_ir/ writes, `llc` makes an object of it.
+
+const std = @import("std");
+const Io = std.Io;
+const Dir = Io.Dir;
+const Allocator = std.mem.Allocator;
+
+pub const version = "23.1.8";
+
+const Tools = @This();
+
+/// The directory of `opt` and `llc`.
+dir: []const u8,
+
+/// `BS_LLVM` names a directory with the tools; otherwise they are where
+/// `.agents/setup` puts them.
+pub fn find(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, errors: *Io.Writer) !Tools {
+    const dir = environ.get("BS_LLVM") orelse try Dir.path.join(arena, &.{ environ.get("HOME") orelse "", ".cache/bs/llvm-" ++ version, "bin" });
+    const opt = try Dir.path.join(arena, &.{ dir, "opt" });
+    const run = std.process.run(arena, io, .{ .argv = &.{ opt, "--version" } }) catch |err| {
+        try errors.print("error: the release modes need LLVM " ++ version ++ "'s opt and llc: cannot run '{s}': {t}; run .agents/setup, or set BS_LLVM to their directory\n", .{ opt, err });
+        return error.NoLlvm;
+    };
+    if (std.mem.find(u8, run.stdout, "LLVM version " ++ version ++ "\n") == null) {
+        try errors.print("error: the release modes need LLVM " ++ version ++ ", and '{s}' is another version\n", .{opt});
+        return error.NoLlvm;
+    }
+    return .{ .dir = dir };
+}
+
+pub const Options = struct {
+    /// Code for a fixed address.
+    static: bool,
+    /// A section per function, so that a link can drop some.
+    sections: bool,
+};
+
+/// Compiles `ir` to an object at `path`, unless an earlier call did, and
+/// returns its bytes. `path` must name the contents of `ir` and `options`.
+pub fn compile(tools: Tools, arena: Allocator, io: Io, ir: []const u8, path: []const u8, options: Options, errors: *Io.Writer) ![]const u8 {
+    const cwd = Dir.cwd();
+    if (cwd.readFileAlloc(io, path, arena, .limited(1 << 30))) |bytes| return bytes else |_| {}
+    try cwd.createDirPath(io, Dir.path.dirname(path).?);
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const source = try arena.print("{s}.{x}.ll", .{ path, &nonce });
+    const optimized = try arena.print("{s}.{x}.bc", .{ path, &nonce });
+    const object = try arena.print("{s}.{x}.o", .{ path, &nonce });
+    try cwd.writeFile(io, .{ .sub_path = source, .data = ir });
+    // Failed runs leave the IR, which the error names.
+    try tools.exec(arena, io, &.{ try Dir.path.join(arena, &.{ tools.dir, "opt" }), "-passes=default<O3>", source, "-o", optimized }, errors);
+    defer cwd.deleteFile(io, optimized) catch {}; // ziglint-ignore: Z026 -- a leftover file in the cache is harmless
+    try tools.exec(arena, io, &.{
+        try Dir.path.join(arena, &.{ tools.dir, "llc" }),
+        "-O3",
+        "-filetype=obj",
+        if (options.static) "-relocation-model=static" else "-relocation-model=pic",
+        if (options.sections) "-function-sections=true" else "-function-sections=false",
+        optimized,
+        "-o",
+        object,
+    }, errors);
+    try cwd.deleteFile(io, source);
+    try cwd.rename(object, cwd, path, io);
+    return cwd.readFileAlloc(io, path, arena, .limited(1 << 30));
+}
+
+fn exec(_: Tools, arena: Allocator, io: Io, argv: []const []const u8, errors: *Io.Writer) !void {
+    const result = try std.process.run(arena, io, .{ .argv = argv });
+    if (result.term.success()) return;
+    try errors.print("error: LLVM rejected bs's IR, a bug in bs ({s}):\n{s}", .{ try std.mem.join(arena, " ", argv), result.stderr[0..@min(result.stderr.len, 4096)] });
+    return error.LlvmFailed;
+}
