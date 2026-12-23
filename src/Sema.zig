@@ -12973,8 +12973,7 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
                 else if ((a_int and ka.ptr.byte_offset == 0) or (b_int and kb.ptr.byte_offset == 0))
                     false
                 else if (!a_int and !b_int)
-                    sema.comptimePtrsEqual(ka.ptr, kb.ptr) orelse
-                        (try sema.comptimePtrOffset(block, src, a) == try sema.comptimePtrOffset(block, src, b))
+                    try sema.comptimePtrsEqual(block, src, ka.ptr, kb.ptr)
                 else
                     null;
                 if (known) |eq| return .fromInterned(boolValue(eq == (op == .eq)));
@@ -14132,65 +14131,32 @@ fn comptimePtrRoot(sema: *Sema, ptr: Index) !PtrRoot {
     }
 }
 
-/// Whether two comptime-known pointers into memory (not from integers)
-/// are equal, or null if bs cannot tell without their layouts.
-fn comptimePtrsEqual(sema: *Sema, a: InternPool.Ptr, b: InternPool.Ptr) ?bool {
-    if (std.meta.eql(a.base, b.base) and a.byte_offset == b.byte_offset) return true;
-    // Pointers into different allocations differ.
-    const ra = sema.ptrRootBase(a);
-    const rb = sema.ptrRootBase(b);
-    if (!std.meta.eql(ra, rb)) return false;
-    // The same allocation: compare byte offsets into it, when known.
-    const oa = sema.ptrRootOffset(a) orelse return null;
-    const ob = sema.ptrRootOffset(b) orelse return null;
-    return oa == ob;
-}
-
-/// The byte offset of comptime pointer `ptr` into its allocation, or null
-/// if a layout on the way is not known (a packed field, or a type whose
-/// layout is unresolved).
-fn ptrRootOffset(sema: *Sema, ptr: InternPool.Ptr) ?u64 {
+/// Whether two comptime-known pointers into memory (not from integers) are
+/// equal. As upstream's, they are when they take the same way to it: the
+/// fields of a type without a defined layout have no known offsets, so one
+/// is equal only to itself, not to a field that a cast to another type puts
+/// at its address.
+fn comptimePtrsEqual(sema: *Sema, block: *Block, src: Src, a_ptr: InternPool.Ptr, b_ptr: InternPool.Ptr) CompileError!bool {
     const ip = sema.ip;
-    const known = struct {
-        fn f(p: *InternPool, ty: Index) bool {
-            return switch (p.indexToKey(ty)) {
-                .struct_type, .union_type, .enum_type => p.structInfo(ty).status == .have_layout,
-                .array_type => |a| f(p, a.child),
-                .vector_type => |v| f(p, v.child),
-                .opt_type => |c| f(p, c),
-                .error_union_type => |e| f(p, e.payload_type),
-                .tuple_type => |t| for (t.types) |ft| {
-                    if (!f(p, ft)) break false;
-                } else true,
-                else => true,
-            };
-        }
-    }.f;
-    switch (ptr.base) {
-        .field => |f| {
-            const parent = ip.keyPayload(.ptr, f.base);
-            const agg = Type.ptrInfo(ip, parent.ty).child;
-            if (!known(ip, agg) or Type.isPacked(ip, agg) or Type.isSlice(ip, agg)) return null;
-            if (ip.keyTag(agg) == .struct_type or ip.keyTag(agg) == .tuple_type) {
-                if (Type.comptimeFieldValue(ip, agg, f.index) != .none) return null;
-            }
-            return (sema.ptrRootOffset(parent) orelse return null) + Type.fieldOffset(ip, agg, f.index) + ptr.byte_offset;
-        },
-        .elem => |e| {
-            const parent = ip.keyPayload(.ptr, e.base);
-            // The element type is the base's: a pointer cast keeps the base
-            // (`@as(*u32, @ptrCast(&bytes[4]))` is 4 bytes in, not 16).
-            const base_ty = Type.ptrInfo(ip, parent.ty);
-            const elem_ty = switch (ip.indexToKey(base_ty.child)) {
-                .array_type => |a| if (base_ty.flags.size == .one) a.child else base_ty.child,
-                .vector_type => |v| if (base_ty.flags.size == .one) v.child else base_ty.child,
-                else => base_ty.child,
-            };
-            const size = if (e.index == 0) 0 else if (known(ip, elem_ty)) Type.abiSize(ip, elem_ty) else return null;
-            return (sema.ptrRootOffset(parent) orelse return null) + e.index * size + ptr.byte_offset;
-        },
-        .int => return null,
-        else => return ptr.byte_offset,
+    var a = a_ptr;
+    var b = b_ptr;
+    if (!std.meta.eql(sema.ptrRootBase(a), sema.ptrRootBase(b))) return false;
+    while (true) {
+        if (std.meta.eql(a.base, b.base)) return a.byte_offset == b.byte_offset;
+        while (try sema.ptrOutward(block, src, a)) |outer| a = outer;
+        while (try sema.ptrOutward(block, src, b)) |outer| b = outer;
+        if (a.byte_offset != b.byte_offset) return false;
+        const a_base: Index, const b_base: Index = switch (a.base) {
+            .field => |f| if (b.base == .field and f.index == b.base.field.index) .{ f.base, b.base.field.base } else return false,
+            .elem => |e| if (b.base == .elem and e.index == b.base.elem.index) .{ e.base, b.base.elem.base } else return false,
+            // The allocation, the same for both.
+            else => return b.base != .field and b.base != .elem,
+        };
+        const a_child = Type.ptrInfo(ip, ip.typeOf(a_base)).child;
+        const b_child = Type.ptrInfo(ip, ip.typeOf(b_base)).child;
+        if (a_child != b_child and (a.base == .field or sema.memElemType(ip.typeOf(a_base)) != sema.memElemType(ip.typeOf(b_base)))) return false;
+        a = ip.keyPayload(.ptr, a_base);
+        b = ip.keyPayload(.ptr, b_base);
     }
 }
 

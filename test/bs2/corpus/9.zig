@@ -5861,3 +5861,26 @@ pub const case_5680 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+pub const case_5681 = .{ struct {
+    fn check(ok: bool) void {
+        if (!ok) unreachable;
+    }
+    pub fn start() u8 {
+        const A = struct { x: u32, y: u32 };
+        const B = extern struct { lo: u16, hi: u16, last: u32 };
+        const C = struct { first: u32, last: u32 };
+        const a: A = .{ .x = 1, .y = 42 };
+        const b: *const B = @ptrCast(&a);
+        const c: *const C = @ptrCast(&a);
+        comptime {
+            check(&b.last != &a.y);
+            check(&a.y != &c.last);
+            check(&b.last != &c.last);
+            check(&c.last == &c.last);
+            const grid = [2][2]u8{ .{ 1, 2 }, .{ 3, 4 } };
+            check(@as([*]const u8, @ptrCast(&grid)) + 2 == @as([*]const u8, &grid[1]));
+        }
+        return a.y;
+    }
+}.start, 42 };

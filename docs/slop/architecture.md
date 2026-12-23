@@ -7667,8 +7667,7 @@ in, the measurements above say that almost never happens.
     `ptrCoercibleInPlace` and `peerAlignment` (through `ptrAlignment` and
     `naturalAlignment`, so coercion legality and peer types),
     `optionalPayloadPtr`, the `try_ptr` and packed-union field pointer
-    types, `comptimePtrsEqual` and `ptrRootOffset` (which can return
-    null, "can't tell"), and `failTypeMismatch`'s uninstantiable note.
+    types, and `failTypeMismatch`'s uninstantiable note.
 - *`Type.comptimeOnly`.* The `.computing` marker moves into a per-worker
   set. Only final answers are written to `ContainerInfo.comptime_only`,
   by a CAS from `.unknown`, and any thread that wins writes the same
