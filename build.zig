@@ -231,6 +231,12 @@ pub fn build(b: *std.Build) void {
             \\    if (cell.cmpxchgStrong(17, 301, .acquire, .monotonic) != null) return 61;
             \\    const old = cell.cmpxchgStrong(17, 42, .acquire, .monotonic) orelse return 62;
             \\    if (old != 301 or cell.swap(55, .release) != 301 or cell.raw != 55) return 63;
+            \\    var wide: std.atomic.Value(u128) = .{ .raw = 1 << 100 };
+            \\    if (wide.fetchAdd(7, .seq_cst) != 1 << 100 or wide.load(.seq_cst) != (1 << 100) + 7) return 68;
+            \\    if (wide.cmpxchgStrong(7, 1, .seq_cst, .seq_cst).? != (1 << 100) + 7) return 69;
+            \\    if (wide.cmpxchgStrong((1 << 100) + 7, 9, .seq_cst, .seq_cst) != null or wide.swap(3, .seq_cst) != 9) return 70;
+            \\    wide.store(1 << 65, .seq_cst);
+            \\    if (@atomicRmw(u128, &wide.raw, .Nand, 1 << 65, .seq_cst) != 1 << 65 or wide.raw != ~@as(u128, 1 << 65)) return 71;
             \\    var letters: [26]u8 = undefined;
             \\    for ("qwertyuiopasdfghjklzxcvbnm", 0..) |c, i| letters[i] = c;
             \\    std.mem.sortUnstable(u8, &letters, {}, std.sort.asc(u8));

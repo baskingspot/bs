@@ -5233,13 +5233,18 @@ fn borrowReg(cg: *CodeGen, inst: Inst.Index, avoid: u16) Error!struct { Reg, u16
     const r: Reg = for ([_]Reg{ .r10, .rdx, .rcx }) |r| {
         if (used & r.bit() == 0) break r;
     } else unreachable;
+    return cg.saveReg(r);
+}
+
+/// Saves `r` on the stack until `giveBack`.
+pub fn saveReg(cg: *CodeGen, r: Reg) Error!struct { Reg, u16 } {
     try cg.e.push(r);
     return .{ r, cg.e.written };
 }
 
-/// Restores the register `borrowReg` saved, which then counts as not
+/// Restores the register `saveReg` saved, which then counts as not
 /// written unless it was before.
-fn giveBack(cg: *CodeGen, b: struct { Reg, u16 }) Error!void {
+pub fn giveBack(cg: *CodeGen, b: struct { Reg, u16 }) Error!void {
     const r, const written = b;
     try cg.e.pop(r);
     cg.e.written = cg.e.written & ~r.bit() | written & r.bit();

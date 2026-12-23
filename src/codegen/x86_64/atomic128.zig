@@ -13,7 +13,7 @@
 //!
 //! These instructions are clobber points (`CodeGen.clobbers`), so the
 //! caller-saved registers are free. rbx is callee-saved and may hold a
-//! value, so it is pushed and popped around its use: frame slots are
+//! value, so it is saved around its use (`CodeGen.saveReg`): frame slots are
 //! rbp-relative, and no outgoing arguments are being set up. Operands are
 //! read into registers before rbx is written, and put in memory
 //! (`memOf`, which may copy through rax, xmm0, r10 and r11) before any
@@ -57,10 +57,10 @@ fn storeOld(cg: *CodeGen, inst: Inst.Index, ty: InternPool.Index) Error!void {
 pub fn load(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const e = &cg.e;
     try cg.load(ptr_reg, data.ty_op.operand);
-    try e.push(.rbx);
+    const rbx = try cg.saveReg(.rbx);
     for ([_]Reg{ .rax, .rdx, .rbx, .rcx }) |r| try e.alu(.xor, .dword, .{ .reg = r }, .{ .reg = r });
     try e.lockCmpxchg16b(Mem.at(ptr_reg, 0));
-    try e.pop(.rbx);
+    try cg.giveBack(rbx);
     try storeOld(cg, inst, data.ty_op.ty);
 }
 
@@ -74,14 +74,14 @@ pub fn store(cg: *CodeGen, data: Inst.Data) Error!void {
     const m: Mem = .at(ptr_reg, 0);
     try e.mov(.qword, .{ .reg = .rax }, .{ .mem = m });
     try e.mov(.qword, .{ .reg = .rdx }, .{ .mem = offsetMem(m, 8) });
-    try e.push(.rbx);
+    const rbx = try cg.saveReg(.rbx);
     try e.mov(.qword, .{ .reg = .rbx }, .{ .reg = .rsi });
     try e.mov(.qword, .{ .reg = .rcx }, .{ .reg = .rdi });
     const top = try e.newLabel();
     e.bind(top);
     try e.lockCmpxchg16b(m);
     try e.jcc(.ne, .{ .label = top });
-    try e.pop(.rbx);
+    try cg.giveBack(rbx);
 }
 
 /// `@cmpxchgStrong` and `@cmpxchgWeak` (cmpxchg16b does not fail
@@ -94,11 +94,11 @@ pub fn cmpxchg(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     try cg.load(ptr_reg, x.ptr);
     try loadValue(cg, .rax, .rdx, expected);
     try loadValue(cg, .rsi, .rdi, new);
-    try e.push(.rbx);
+    const rbx = try cg.saveReg(.rbx);
     try e.mov(.qword, .{ .reg = .rbx }, .{ .reg = .rsi });
     try e.mov(.qword, .{ .reg = .rcx }, .{ .reg = .rdi });
     try e.lockCmpxchg16b(Mem.at(ptr_reg, 0));
-    try e.pop(.rbx);
+    try cg.giveBack(rbx);
     try e.setcc(.ne, .{ .reg = .r8 });
     const opt_ty = data.ty_pl.ty;
     const dst = try cg.resultMem(inst, opt_ty) orelse return;
@@ -122,7 +122,7 @@ pub fn rmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const m: Mem = .at(ptr_reg, 0);
     try e.mov(.qword, .{ .reg = .rax }, .{ .mem = m });
     try e.mov(.qword, .{ .reg = .rdx }, .{ .mem = offsetMem(m, 8) });
-    try e.push(.rbx);
+    const rbx = try cg.saveReg(.rbx);
     const top = try e.newLabel();
     e.bind(top);
     if (op == .Xchg) {
@@ -177,6 +177,6 @@ pub fn rmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     }
     try e.lockCmpxchg16b(m);
     try e.jcc(.ne, .{ .label = top });
-    try e.pop(.rbx);
+    try cg.giveBack(rbx);
     try storeOld(cg, inst, ty);
 }
