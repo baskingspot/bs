@@ -6221,3 +6221,17 @@ pub const case_5695 = .{ struct {
         return run(1) + run(3) + run(2) - 5;
     }
 }.start, 42 };
+
+pub const case_5696 = .{ struct {
+    const S = struct { a: [0]type, b: u8, c: [0]fn (u8) noreturn };
+    fn get(s: *const S) u8 {
+        return s.b;
+    }
+    pub fn start() u8 {
+        if (@sizeOf([0]fn (u8) noreturn) != 0 or @sizeOf([0]comptime_int) != 0) return 1;
+        if (@sizeOf(S) != @alignOf(fn (u8) noreturn)) return 2;
+        var s: S = .{ .a = .{}, .b = 41, .c = .{} };
+        s.b += 1;
+        return get(&s);
+    }
+}.start, 42 };

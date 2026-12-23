@@ -272,7 +272,10 @@ pub threadlocal var codegen_worker: bool = false;
 fn comptimeOnly(ip: *const InternPool, ty: Index, hit_cycle: *bool) bool {
     return switch (class(ip, ty)) {
         .type, .comptime_int, .comptime_float, .enum_literal, .null, .undefined, .@"fn", .special => true,
-        .array, .vector, .optional => comptimeOnly(ip, childType(ip, ty), hit_cycle),
+        // Without elements, one possible value, whatever the element type.
+        .array => ip.keyPayload(.array_type, ty).lenIncludingSentinel() != 0 and comptimeOnly(ip, childType(ip, ty), hit_cycle),
+        .vector => ip.keyPayload(.vector_type, ty).len != 0 and comptimeOnly(ip, childType(ip, ty), hit_cycle),
+        .optional => comptimeOnly(ip, childType(ip, ty), hit_cycle),
         .error_union => comptimeOnly(ip, ip.keyPayload(.error_union_type, ty).payload_type, hit_cycle),
         .tuple => {
             const t = ip.keyPayload(.tuple_type, ty);
