@@ -28,6 +28,7 @@ pub const usage =
     \\--name sets the default output name (name, name.o or libname.a). -femit-bin=<path> overrides it.
     \\run and test keep their binaries in the cache directory unless given an explicit path.
     \\--cache-dir (default: the project's .zig-cache) and --global-cache-dir hold what a rebuild after an edit reuses.
+    \\--unproven lists the safety checks in the program's own files that the compiler could not prove away.
     \\Objects and static libraries contain all exports. No entry point is required.
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
     \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file)...; the first module is main.
@@ -170,6 +171,7 @@ pub const Build = struct {
     single_threaded: bool,
     link_libc: bool,
     rdynamic: bool,
+    unproven: bool,
     listen: ?Listen,
     run_args: []const []const u8,
 
@@ -263,6 +265,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var emit: Emit = .default;
     var link_libc = false;
     var rdynamic = false;
+    var unproven = false;
     var docs = false;
     var no_exec = false;
     var run_args: []const []const u8 = &.{};
@@ -365,6 +368,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             link_libc = true;
         } else if (executable and std.mem.eql(u8, arg, "-rdynamic")) {
             rdynamic = true;
+        } else if (!translate and std.mem.eql(u8, arg, "--unproven")) {
+            unproven = true;
         } else if (library and std.mem.eql(u8, arg, "-static")) {
             continue;
         } else if ((executable or library) and std.mem.eql(u8, arg, "-cflags")) {
@@ -465,6 +470,11 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     if (deps.count() != 0) return error.MissingModule;
     const dependencies = try graph.validate(arena);
     if (docs and (!listen or file.len == 0)) return error.UnsupportedOption;
+    // The checks of what a build generates, as text for whoever asked.
+    if (unproven and (listen or emit == .none)) {
+        invalid_arg.* = "--unproven";
+        return error.UnsupportedOption;
+    }
     if (rdynamic and !link_libc) {
         invalid_arg.* = "-rdynamic";
         return error.UnsupportedOption;
@@ -529,6 +539,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .single_threaded = platform.single_threaded orelse false,
         .link_libc = link_libc,
         .rdynamic = rdynamic,
+        .unproven = unproven,
         .listen = listener,
     };
     if (is_test) return .{ .@"test" = build };

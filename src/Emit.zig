@@ -20,6 +20,7 @@ const testing = std.testing;
 const Builtin = @import("Builtin.zig");
 const cache = @import("cache.zig");
 const CodeGenA64 = @import("codegen/aarch64/CodeGen.zig");
+const Checks = @import("codegen/Checks.zig");
 const deadblock = @import("codegen/deadblock.zig");
 const Dispatch = @import("codegen/Dispatch.zig");
 const forward = @import("codegen/forward.zig");
@@ -275,6 +276,8 @@ forward_scratch: std.ArrayList(u32),
 /// Whether `prove.run` removes the checks it proves (`BS_PROVE=off`
 /// turns it off, to compare a program's behavior with and without).
 prove_on: bool,
+/// Counts the checks `prove.run` leaves (`Core.Options.unproven`).
+checks: ?*Checks = null,
 /// Whether `forward.run` forwards copies and loads (`BS_FORWARD=off`
 /// turns it off, to compare a program's behavior with and without).
 forward_on: bool,
@@ -790,6 +793,7 @@ pub fn startPool(emit: *Emit, threads: usize, fuzz: ?u64, late: bool) !void {
         w.own_mem = emit.own_mem;
         w.fuzz = emit.fuzz;
         w.prove_on = emit.prove_on;
+        w.checks = emit.checks;
         w.forward_on = emit.forward_on;
         w.pic = emit.pic;
         w.shared = emit.shared;
@@ -1392,6 +1396,7 @@ fn generateFunction(emit: *Emit, ir: *const Ir) Allocator.Error!void {
     const t1 = Io.Timestamp.now(io, .awake);
     emit.codegen_stats.forward_ns += @intCast(t0.durationTo(t1).nanoseconds);
     const st: prove.Stats = if (!emit.prove_on) .{} else try prove.run(emit.gpa, &emit.zcu.ip, @constCast(ir), &emit.prove_scratch, emit.fuzz);
+    if (emit.checks) |c| try c.add(emit.zcu, ir);
     // A block whose value only a check read loses it when prove decides the check.
     if (st.proven_other != 0) _ = try deadblock.run(emit.gpa, &emit.zcu.ip, @constCast(ir), &emit.deadblock_scratch);
     emit.codegen_stats.prove_ns += @intCast(t1.durationTo(.now(io, .awake)).nanoseconds);

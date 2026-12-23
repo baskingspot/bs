@@ -145,6 +145,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         return 1;
     };
     try errors.writeAll(revision.cc_errors.written());
+    if (opts.unproven) try writeUnproven(arena, io, session.checks, errors);
     if (!run) return 0;
     // A bare name would be looked up in PATH.
     const exe = if (std.mem.findScalar(u8, output.path, '/') != null) output.path else try arena.print("./{s}", .{output.path});
@@ -158,6 +159,38 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             return 1;
         },
     };
+}
+
+/// Each check that remains, with its line, then how many do.
+fn writeUnproven(arena: Allocator, io: Io, checks: []const Core.Check, w: *Io.Writer) !void {
+    var copies: usize = 0;
+    var left: usize = 0;
+    var places: usize = 0;
+    var path: []const u8 = "";
+    var lines: std.mem.SplitIterator(u8, .scalar) = undefined;
+    var line: u32 = 0;
+    var text: ?[]const u8 = null;
+    for (checks) |c| {
+        copies += c.copies;
+        left += c.left;
+        if (c.left == 0) continue;
+        places += 1;
+        if (!std.mem.eql(u8, path, c.path)) {
+            path = c.path;
+            // A file gone since is still named.
+            lines = std.mem.splitScalar(u8, Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 28)) catch "", '\n');
+            line = 0;
+        }
+        while (line < c.line) : (line += 1) text = lines.next();
+        const at: Diagnostic.Site = .{ .file = c.path, .line = c.line, .column = c.column };
+        try w.print("{f}: unproven: {s}", .{ at, c.message });
+        if (c.index) |index| try w.print(", index {c}{d}", .{ @as(u8, if (index.signedness == .signed) 'i' else 'u'), index.bits });
+        if (c.len) |len| try w.print(", length {d}", .{len});
+        if (c.left != c.copies) try w.print(", in {d} of {d} copies", .{ c.left, c.copies });
+        try w.writeByte('\n');
+        if (text) |t| try w.print("    {s}\n", .{std.mem.trim(u8, t, " \t\r")});
+    }
+    try w.print("{d} of {d} checks proven. {d} remain, at {d} places.\n", .{ copies - left, copies, left, places });
 }
 
 fn buildOptions(command: *const cli.Command) *const cli.Build {
@@ -317,7 +350,7 @@ const Revision = struct {
             cache.output = paths[last];
             if (times[0] != null or times[1] != null) cache.alt_output = paths[1 - last];
         }
-        const cached = !std.mem.eql(u8, environ.get("BS_CACHE") orelse "", "off");
+        const cached = !opts.unproven and !std.mem.eql(u8, environ.get("BS_CACHE") orelse "", "off");
         if (cached) {
             for ([_]?[]const u8{ cache.output, cache.alt_output }) |path| if (path) |p| {
                 if (dest == null or p.ptr != dest.?.ptr) try cwd.createDirPath(io, Dir.path.dirname(p).?);
@@ -409,6 +442,7 @@ const Revision = struct {
             .module_roots = r.graph.roots.items,
             .objects = r.objects,
             .archives = r.archives,
+            .unproven = opts.unproven,
             .cache = cache,
         });
         var scratch = std.heap.ArenaAllocator.init(session.gpa);
@@ -791,4 +825,65 @@ test "an edit reuses nothing that earlier edits made out of date while no code r
         var child = try std.process.spawn(io, .{ .argv = &.{try revision.cacheOutput(artifact.digest, "a")} });
         try testing.expectEqual(step.exit, (try child.wait(io)).exited);
     }
+}
+
+test "--unproven names each check that remains, and what a program says removes its check" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try Dir.path.join(arena, &.{ root, "a.zig" });
+    var process: std.process.Init = undefined;
+    process.io = io;
+    process.gpa = std.heap.smp_allocator;
+    process.environ_map = try arena.create(std.process.Environ.Map);
+    process.environ_map.* = try testing.environ.createMap(arena);
+    // `get` is inlined twice, once where its index is known.
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data =
+        \\const std = @import("std");
+        \\pub const panic = std.debug.no_panic;
+        \\var table: [8]u8 = @splat(0);
+        \\inline fn get(i: u8) u8 {
+        \\    return table[i];
+        \\}
+        \\export fn plain(s: [*]const u8, n: usize, i: usize) u8 {
+        \\    return s[0..n][i];
+        \\}
+        \\export fn asserted(s: [*]const u8, n: usize, i: usize) u8 {
+        \\    std.debug.assert(i < n);
+        \\    return s[0..n][i];
+        \\}
+        \\export fn guarded(s: [*]const u8, n: usize, i: usize) u8 {
+        \\    return if (i < n) s[0..n][i] else get(@truncate(i & 7));
+        \\}
+        \\export fn unknown(i: u8) u8 {
+        \\    return get(i);
+        \\}
+        \\pub fn main() void {}
+        \\
+    });
+    const args = &[_][]const u8{ "build-exe", path, "--unproven", "-femit-bin=a" };
+    var session = Session.init(std.heap.smp_allocator);
+    defer session.deinit();
+    session.target = try target.resolve("x86_64-linux", &builtin.target);
+    session.cpu = session.target.cpu.model;
+    const host: Host = .{ .process = process, .args = args, .dirs = .{ .local = root, .global = root } };
+    var revision: Revision = .init(arena, &host, path);
+    _ = try revision.build(&session, try cli.parse(arena, args), try Dir.path.join(arena, &.{ root, "a" }));
+    var out: Io.Writer.Allocating = .init(arena);
+    try writeUnproven(arena, io, session.checks, &out.writer);
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    const shown = std.mem.cutPrefix(u8, path, try arena.print("{s}/", .{cwd})) orelse path;
+    try testing.expectEqualStrings(try arena.print(
+        \\{s}:5:17: unproven: the index may be out of bounds, index u8, length 8, in 1 of 2 copies
+        \\    return table[i];
+        \\{s}:8:19: unproven: the index may be out of bounds
+        \\    return s[0..n][i];
+        \\3 of 5 checks proven. 2 remain, at 2 places.
+        \\
+    , .{ shown, shown }), out.written());
 }

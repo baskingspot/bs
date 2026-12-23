@@ -38,6 +38,8 @@ diagnostics: []const Diagnostic = &.{},
 /// The Zig sources and embedded files the build read, absolute or relative
 /// to the working directory, for the same time.
 inputs: std.array_hash_map.String(void) = .empty,
+/// The program's own checks, if the request asked, for the same time.
+checks: []const core.Check = &.{},
 
 /// Where the generated `builtin` modules are without a cache. Not a path
 /// the driver is asked for.
@@ -62,6 +64,8 @@ pub const Request = struct {
     module_roots: []const []const u8 = &.{},
     objects: []const LinkInput = &.{},
     archives: []const LinkInput = &.{},
+    /// `checks` after `finish`; no cache.
+    unproven: bool = false,
     /// Null: a full build, whose image `finish` returns.
     cache: ?core.Cache = null,
 };
@@ -89,6 +93,7 @@ pub fn start(s: *Session, request: Request) !?[]const u8 {
     _ = s.arena.reset(.retain_capacity);
     s.diagnostics = &.{};
     s.inputs = .empty;
+    s.checks = &.{};
     const r = try s.gpa.create(Run);
     r.* = .{ .session = s, .request = request, .arena = .init(s.gpa), .threaded = undefined, .thread = undefined };
     r.threaded = .init(s.gpa, .{ .stack_size = stack_size });
@@ -282,6 +287,7 @@ const Run = struct {
             .test_filters = r.request.tests orelse &.{},
             .entry = r.request.entry,
             .inputs = inputs,
+            .unproven = r.request.unproven,
             .cache = r.request.cache,
         };
     }
@@ -323,6 +329,13 @@ const Run = struct {
         const arena = r.session.arena.allocator();
         const entry = try r.session.inputs.getOrPut(arena, path);
         if (!entry.found_existing) entry.key_ptr.* = try arena.dupe(u8, path);
+    }
+
+    /// Called by the compiler with the program's checks.
+    pub fn checked(r: *Run, checks: []const core.Check) !void {
+        const out = try r.session.arena.allocator().dupe(core.Check, checks);
+        for (out) |*c| c.path = try r.session.arena.allocator().dupe(u8, c.path);
+        r.session.checks = out;
     }
 
     /// Called by the compiler with the errors of a failed build.

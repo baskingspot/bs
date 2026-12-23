@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 pub const Archive = @import("link/Archive.zig");
 pub const Builtin = @import("Builtin.zig");
 const Manifest = @import("cache.zig").Manifest;
+const Checks = @import("codegen/Checks.zig");
 const inline_ir = @import("codegen/inline.zig");
 pub const diag = @import("diag.zig");
 const Emit = @import("Emit.zig");
@@ -41,8 +42,27 @@ pub const Options = struct {
     entry: ?[]const u8,
     /// An executable's objects and archives, in link order.
     inputs: []const Input,
+    /// Report the safety checks the compiler could not prove away. Only
+    /// functions a build generates are seen, so this needs a null `cache`.
+    unproven: bool = false,
     /// Null: every build is a full one, and its image stays in memory.
     cache: ?Cache,
+};
+
+/// A safety check outside the Zig library, one-based as a diagnostic.
+pub const Check = struct {
+    path: []const u8,
+    line: u32,
+    column: u32,
+    /// What may be wrong where it fails.
+    message: []const u8,
+    /// Its copies in inlined calls and generic instances, and those the
+    /// check remains in.
+    copies: u32,
+    left: u32,
+    /// The index's type, if not `usize`, and the length, if constant.
+    index: ?std.lang.Type.Int,
+    len: ?u64,
 };
 
 /// Where a build finds the last one's work and leaves its own.
@@ -96,8 +116,9 @@ pub const Result = union(enum) {
 
 /// Compiles for x86_64-linux in Debug. The host gets a failed build's
 /// diagnostics (`failed`), which live in `arena`, any build's inputs
-/// (`input`), some more than once, and, before an image in memory is
-/// linked, the say in whether to (`analyzed`). Returns null if the build
+/// (`input`), some more than once, before an image in memory is linked the
+/// say in whether to (`analyzed`), and then the checks (`checked`, if
+/// `Options.unproven`). Returns null if the build
 /// failed or the host stopped it.
 pub fn compile(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host: anytype) !?Result {
     // A cache that cannot be opened costs reuse, not the build.
@@ -168,6 +189,9 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
     emit.enableInlining(inline_ir.budget, false);
     var link_inputs: ElfInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false, .dynamic = false, .shared_libs = &.{}, .lld = false, .arch = .x86_64 };
     emit.has_inputs = opts.inputs.len != 0;
+    var checks: Checks = .{ .gpa = gpa, .io = io };
+    defer checks.deinit();
+    if (opts.unproven) emit.checks = &checks;
     try emit.startPool((std.Thread.getCpuCount() catch 1) - 1, null, false);
     if (inc_opt) |i| try i.beginReplay(&fe, &zcu, &emit, mode);
     const lazy = if (zcu.replay) |r| r.lazy else false;
@@ -208,6 +232,7 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
     const ready = try emit.finish();
     if (zcu.failed()) return stop(host, try zcu.diagnostics(arena, paths));
     if (!ready) return stop(host, &.{});
+    if (opts.unproven) try host.checked(try ownChecks(arena, paths, &fe, &zcu, &checks));
     if (opts.cache) |c| {
         const path = c.alt_output orelse c.output;
         const linked = if (inc_opt) |i| linked: {
@@ -222,6 +247,38 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
         if (linked) return .{ .written = .{ .unchanged = false } };
     } else if (try emit.link(io, cwd, "a.out")) return .{ .image = image };
     return stop(host, if (emit.link_diagnostic) |d| try arena.dupe(diag.Diagnostic, &.{d}) else &.{});
+}
+
+/// The checks in the program's own files, in source order.
+fn ownChecks(arena: Allocator, paths: diag.Paths, fe: *const Frontend, zcu: *const Zcu, checks: *const Checks) ![]const Check {
+    var out: std.ArrayList(Check) = .empty;
+    var path: std.ArrayList(u8) = .empty;
+    for (checks.sites.keys(), checks.sites.values()) |site, n| {
+        const f = zcu.file(site.file);
+        try Incremental.inputPath(arena, &path, fe, f.module, f.sub_path);
+        const shown, const in_lib = try paths.display(arena, path.items);
+        if (in_lib) continue;
+        try out.append(arena, .{
+            .path = try arena.dupe(u8, shown),
+            .line = site.line + 1,
+            .column = site.column + 1,
+            .message = Checks.kinds.get(zcu.ip.stringSlice(site.handler)).?,
+            .copies = n.copies,
+            .left = n.left,
+            .index = if (n.bounds) |b| if (b.index) |i| .{ .signedness = i.signedness, .bits = i.bits } else null else null,
+            .len = if (n.bounds) |b| b.len else null,
+        });
+    }
+    std.mem.sort(Check, out.items, {}, struct {
+        fn before(_: void, a: Check, b: Check) bool {
+            return switch (std.mem.order(u8, a.path, b.path)) {
+                .lt => true,
+                .gt => false,
+                .eq => if (a.line != b.line) a.line < b.line else if (a.column != b.column) a.column < b.column else std.mem.lessThan(u8, a.message, b.message),
+            };
+        }
+    }.before);
+    return out.items;
 }
 
 /// What this build opened, and what the last one recorded, for a build that
