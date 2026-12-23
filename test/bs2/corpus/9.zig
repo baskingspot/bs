@@ -6667,3 +6667,46 @@ pub const case_5716 = .{ struct {
         return make().?[1].* == .b;
     }
 }.start, 1 };
+
+pub const case_5717 = .{ struct {
+    const U = packed union(i200) { bits: u200, signed: i200 };
+    fn read(v: U) u8 {
+        const n = @backingInt(v);
+        if (v.signed != n) return 0;
+        if (n == @as(i200, 10)) return 1;
+        if (n == @as(i200, @bitCast(@as(u200, (1 << 199) + 11)))) return 2;
+        if (n != @as(i200, @bitCast(@as(u200, (1 << 199) + 10)))) return 3;
+        return 42;
+    }
+    pub fn start() u8 {
+        return read(.{ .bits = (1 << 199) + 10 });
+    }
+}.start, 42 };
+
+pub const case_5718 = .{ struct {
+    fn Wide(n: u16) type {
+        return struct {
+            const Un = @Int(.unsigned, n);
+            const Sn = @Int(.signed, n);
+            const U = packed union(Sn) { bits: Un, signed: Sn };
+            fn signed(v: U) Sn {
+                return v.signed;
+            }
+            fn stored(v: *U, x: Un) bool {
+                v.bits = x;
+                return v.signed < 0 and v.signed == @as(Sn, @bitCast(x));
+            }
+            fn check() bool {
+                var x: Un = (1 << (n - 1)) + 10;
+                _ = &x;
+                var u: U = .{ .bits = x };
+                const want: Sn = @bitCast(x);
+                return signed(u) == want and stored(&u, x + 1);
+            }
+        };
+    }
+    pub fn start() u8 {
+        inline for (.{ 65, 100, 127, 128, 129, 200, 255, 256 }, 1..) |n, i| if (!Wide(n).check()) return i;
+        return 42;
+    }
+}.start, 42 };

@@ -1532,6 +1532,20 @@ fn extendLoaded(cg: *CodeGen, reg: Reg, ty: Index) Error!void {
     try cg.e.shift(if (info.signedness == .signed) .sar else .shr, .qword, .{ .reg = reg }, shift);
 }
 
+/// Whether a value of type `ty` read from memory is not simply its bytes:
+/// a wide integer that does not fill its limbs, which `extendLoaded` says
+/// may have been written as another type.
+fn extendsWide(cg: *CodeGen, ty: Index) bool {
+    return cg.isWideInt(ty) and Type.intInfo(cg.ip, ty).bits != 8 * Type.abiSize(cg.ip, ty);
+}
+
+/// `loadMem` for a value that lives in memory: loads it from `src` to
+/// `dst`, as `copyMem` does.
+fn copyLoaded(cg: *CodeGen, dst: Mem, src: Mem, ty: Index) Error!void {
+    try cg.copyMem(dst, src, Type.abiSize(cg.ip, ty));
+    if (cg.extendsWide(ty)) try cg.normalizeWide(dst, ty);
+}
+
 fn loadError(cg: *CodeGen, reg: Reg, name: InternPool.String) Error!void {
     const key = try cg.emit.useError(name);
     try cg.e.movImmValue(reg, key);
@@ -2148,7 +2162,7 @@ fn loadRegs(cg: *CodeGen, d: Regs, ref: Ref) Error!void {
 /// For `view.plan`: a load of `ty` in memory, which nothing else plans,
 /// through a pointer that is not an address folded into its users.
 pub fn viewable(cg: *CodeGen, l: Inst.Index, ty: Index) bool {
-    if (cg.homes[@backingInt(l)] != .none or cg.passInRegs(ty) or cg.inPair(ty)) return false;
+    if (cg.homes[@backingInt(l)] != .none or cg.passInRegs(ty) or cg.inPair(ty) or cg.extendsWide(ty)) return false;
     const p = cg.ir.instructions.items(.data)[@backingInt(l)].ty_op.operand.toIndex() orelse return true;
     return cg.addr_base[@backingInt(p)] == no_base;
 }
@@ -3510,7 +3524,7 @@ fn planCopies(cg: *CodeGen) Error!void {
     const tags = ir.instructions.items(.tag);
     const datas = ir.instructions.items(.data);
     const ret_ty = cg.fn_ty.return_type;
-    if (cg.fn_ty.cc == .auto and cg.autoClass(ret_ty) == .memory) rvo: {
+    if (cg.fn_ty.cc == .auto and cg.autoClass(ret_ty) == .memory and !cg.extendsWide(ret_ty)) rvo: {
         var rvo: ?Inst.Index = null;
         for (f.layout.items) |block| {
             const b = f.blocks.items[@backingInt(block)];
@@ -4394,7 +4408,7 @@ pub fn deferLoad(cg: *CodeGen, arg: Ref, before: []const Inst.Index, prev: []con
     if (tags[li] != .load or uses[li] != 1 or fate[li] != .normal or fwd[li] != Ssa.no_tie) return;
     if (cg.homes[li] != .none) return; // the result's own alloc (`planCopies`)
     const ty = datas[li].ty_op.ty;
-    if (Type.abiSize(cg.ip, ty) == 0 or cg.passInRegs(ty) or cg.inPair(ty)) return;
+    if (Type.abiSize(cg.ip, ty) == 0 or cg.passInRegs(ty) or cg.inPair(ty) or cg.extendsWide(ty)) return;
     if (!Ssa.removable(ir, cg.ip, l)) return; // volatile
     const found = for (0..@min(before.len + prev.len, 32)) |j| {
         const v = if (j < before.len) before[before.len - 1 - j] else prev[prev.len + before.len - 1 - j];
@@ -6024,7 +6038,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             // A pointer in memory goes through the result's register.
             if (cg.passInRegs(ty)) return cg.loadResult(inst, ty, try cg.ptrMemVia(data.ty_op.operand, if (cg.xmmOf(inst.toRef()) != null) .rax else cg.destReg(inst)));
             const dst = try cg.resultMem(inst, ty) orelse return;
-            try cg.copyMem(dst, try cg.ptrMem(data.ty_op.operand), Type.abiSize(ip, data.ty_op.ty));
+            try cg.copyLoaded(dst, try cg.ptrMem(data.ty_op.operand), ty);
         },
         .store => {
             const val = data.bin_op.rhs;
@@ -6390,7 +6404,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             if (cg.passInRegs(ty)) return cg.loadResult(inst, ty, offsetMem(try cg.memOf(sf.operand), off));
             const dst = try cg.resultMem(inst, ty) orelse return;
             const src = try cg.memOf(sf.operand);
-            try cg.copyMem(dst, offsetMem(src, off), Type.abiSize(ip, ty));
+            try cg.copyLoaded(dst, offsetMem(src, off), ty);
         },
         .ptr_elem_ptr, .slice_elem_ptr, .ptr_add => {
             const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
@@ -6441,7 +6455,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             }
             const dst = try cg.resultMem(inst, ty) orelse return;
             try cg.elemAddr(.r10, tag == .slice_elem_val, data.bin_op.lhs, data.bin_op.rhs, size);
-            try cg.copyMem(dst, Mem.at(.r10, 0), size);
+            try cg.copyLoaded(dst, Mem.at(.r10, 0), ty);
         },
         .array_elem_val => {
             const ty = ir.typeOfIndex(inst, ip);
@@ -6462,7 +6476,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 return cg.storeReg(dst, .rax, 1);
             }
             try cg.scaleAdd(.r10, .rcx, size);
-            try cg.copyMem(dst, Mem.at(.r10, 0), size);
+            try cg.copyLoaded(dst, Mem.at(.r10, 0), ty);
         },
         .slice_ptr, .slice_len => {
             if (cg.pairOf(data.ty_op.operand)) |p| {
@@ -6546,7 +6560,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 return cg.setResult(inst, child, d);
             }
             const dst = try cg.resultMem(inst, child) orelse return;
-            try cg.copyMem(dst, try cg.memOf(data.ty_op.operand), Type.abiSize(ip, child));
+            try cg.copyLoaded(dst, try cg.memOf(data.ty_op.operand), child);
         },
         .optional_payload_ptr, .optional_payload_ptr_set => {
             const d = cg.destReg(inst);
@@ -6630,7 +6644,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             }
             const dst = try cg.resultMem(inst, ty) orelse return;
             const src = try cg.memOf(data.ty_op.operand);
-            try cg.copyMem(dst, offsetMem(src, off), Type.abiSize(ip, ty));
+            try cg.copyLoaded(dst, offsetMem(src, off), ty);
         },
         .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set => {
             const eu_ty = Type.ptrInfo(ip, cg.typeOf(data.ty_op.operand)).child;

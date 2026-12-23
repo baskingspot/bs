@@ -1225,7 +1225,7 @@ pub fn termClobbers(_: *CodeGen, _: Ssa.Block.Index) bool {
 
 /// For `view.plan`: a load of `ty` in memory, which nothing else plans.
 pub fn viewable(cg: *CodeGen, l: Inst.Index, ty: Index) bool {
-    return cg.homes[@backingInt(l)] == .none and !cg.passInRegs(ty) and !cg.inPair(ty) and !cg.inVec(ty);
+    return cg.homes[@backingInt(l)] == .none and !cg.passInRegs(ty) and !cg.inPair(ty) and !cg.inVec(ty) and !cg.extendsWide(ty);
 }
 
 /// Whether `ty`'s values live in two general-purpose registers when they
@@ -3137,7 +3137,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             }
             const dst = try cg.resultMem(inst, ty) orelse return;
             try cg.load(.x11, data.ty_op.operand);
-            try cg.copyMem(dst, .at(.x11, 0), Type.abiSize(ip, ty));
+            try cg.copyLoaded(dst, .at(.x11, 0), ty);
         },
         .store => {
             // Already there (`planInPlace`).
@@ -3399,7 +3399,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 return cg.setResult(inst, ty, d);
             }
             const dst = try cg.resultMem(inst, ty) orelse return;
-            try cg.copyMem(dst, src.plus(off), Type.abiSize(ip, ty));
+            try cg.copyLoaded(dst, src.plus(off), ty);
         },
         .ptr_elem_ptr, .slice_elem_ptr, .ptr_add => {
             const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
@@ -3441,7 +3441,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 return cg.setResult(inst, ty, d);
             }
             const dst = try cg.resultMem(inst, ty) orelse return;
-            try cg.copyMem(dst, .at(.x12, 0), size);
+            try cg.copyLoaded(dst, .at(.x12, 0), ty);
         },
         .array_elem_val => {
             const ty = ir.typeOfIndex(inst, ip);
@@ -3459,7 +3459,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 return cg.storeReg(dst, .x9, 1);
             }
             try cg.scaleAdd(.x12, .x10, size);
-            try cg.copyMem(dst, .at(.x12, 0), size);
+            try cg.copyLoaded(dst, .at(.x12, 0), ty);
         },
         .slice_ptr, .slice_len => {
             if (cg.pairOf(data.ty_op.operand)) |p| {
@@ -3505,7 +3505,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 return cg.setResult(inst, child, d);
             }
             const dst = try cg.resultMem(inst, child) orelse return;
-            try cg.copyMem(dst, src, Type.abiSize(ip, child));
+            try cg.copyLoaded(dst, src, child);
         },
         .optional_payload_ptr, .optional_payload_ptr_set => {
             try cg.load(.x9, data.ty_op.operand);
@@ -3548,7 +3548,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 return cg.setResult(inst, ty, d);
             }
             const dst = try cg.resultMem(inst, ty) orelse return;
-            try cg.copyMem(dst, src.plus(off), Type.abiSize(ip, ty));
+            try cg.copyLoaded(dst, src.plus(off), ty);
         },
         .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set => {
             const eu_ty = Type.ptrInfo(ip, cg.typeOf(data.ty_op.operand)).child;
@@ -6906,6 +6906,20 @@ fn genFloat(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Erro
 }
 
 // ---------------------------------------------------------------- wide integers
+
+/// Whether a value of type `ty` read from memory is not simply its bytes:
+/// a wide integer that does not fill its limbs, which `loadMem` says may
+/// have been written as another type.
+fn extendsWide(cg: *CodeGen, ty: Index) bool {
+    return cg.isWideInt(ty) and Type.intInfo(cg.ip, ty).bits != 8 * Type.abiSize(cg.ip, ty);
+}
+
+/// `loadMem` for a value that lives in memory: loads it from `src` to
+/// `dst`, as `copyMem` does.
+fn copyLoaded(cg: *CodeGen, dst: Mem, src: Mem, ty: Index) Error!void {
+    try cg.copyMem(dst, src, Type.abiSize(cg.ip, ty));
+    if (cg.extendsWide(ty)) try cg.normalizeWide(dst, ty);
+}
 
 fn isWideInt(cg: *CodeGen, ty: Index) bool {
     // An enum is its integer tag.
