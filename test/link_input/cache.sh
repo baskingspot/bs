@@ -1,14 +1,15 @@
 #!/bin/sh
 # shellcheck disable=SC2086 # $args and $cmd are argument lists, split on purpose
 # shellcheck disable=SC2016 # $ in the sed and grep patterns is x86 assembly, not the shell's
-# `zig build test`: an executable with object and archive inputs through
-# the cache. The objects are link-only inputs: each build, edited in a
-# scratch copy, must give the bytes of a build without the cache, and edit
-# builds check themselves against full builds (BS_CACHE_VERIFY,
-# BS_CACHE_CHECK). C sources' objects are link inputs the same way.
+# `zig build test`: an executable with C sources, or with objects and libc,
+# through the cache (src/bs2/compile_tests/edits.zig has objects without
+# libc). The objects are link-only inputs: each build, edited in a scratch
+# copy, must give the bytes of a build without the cache, and edit builds
+# check themselves against full builds (BS_CACHE_VERIFY, BS_CACHE_CHECK).
+# C sources' objects are link inputs the same way.
 #   $1 bs  $2 upstream zig  $3 test/link_input  $4 scratch directory
 #   $5 the part to check, each its own build step, so that they run at once:
-#      objects, c-sources, lc-objects, shared, shared-objects
+#      c-sources, lc-objects, shared, shared-objects
 #   $6 a global cache holding std's ZIR, which the empty one starts from
 set -eu
 unset ZIG_LOCAL_CACHE_DIR ZIG_GLOBAL_CACHE_DIR BS_CACHE BS_CACHE_VERIFY BS_CACHE_CHECK
@@ -18,24 +19,13 @@ bs=$(realpath "$1") zig=$2 src=$(realpath "$3") work=$(realpath "$4") part=$5
 mkdir -p "$work/global/bs"
 cp -r "$6/bs/zir" "$work/global/bs"
 cd "$work"
-cp "$src"/main.zig "$src"/lib.c "$src"/tls.c "$src"/tlsie.c "$src"/a1.c "$src"/a2.c "$src"/libc.c "$src"/libc_main.zig "$src"/copy.c "$src"/asm_main.zig "$src"/asm.h "$src"/asm_cpp.S "$src"/asm_plain.s .
+cp "$src"/libc.c "$src"/libc_main.zig "$src"/copy.c "$src"/asm_main.zig "$src"/asm.h "$src"/asm_cpp.S "$src"/asm_plain.s .
 export BS_ZIG="$zig"
 
 fail() {
     echo "bs link input cache check failed: $1" >&2
     [ -f log ] && cat log >&2
     exit 1
-}
-
-objects() {
-    "$zig" cc -fcommon -c lib.c -o lib.o
-    "$zig" cc -fPIC -c tls.c -o tls.o
-    "$zig" cc -fPIC -c tlsie.c -o tlsie.o
-    for a in a1 a2; do
-        "$zig" cc -c $a.c -o $a.o
-        rm -f lib$a.a
-        "$zig" ar rcs lib$a.a $a.o
-    done
 }
 
 # $1 what the build must say (BS_CACHE_TIMING), $2 what the program
@@ -64,63 +54,6 @@ eager() {
 }
 
 case $part in
-objects)
-args="build-exe main.zig lib.o tls.o tlsie.o liba1.a -la2 -L."
-objects
-build "no manifest" "hello from C"
-build "not relinking" "hello from C"
-# A relink from the manifest converts the inputs again.
-rm main
-build "no input changed; relinked" "hello from C"
-# An object changed: a declaration's data (`c_refs`) names its atoms,
-# which its relink cannot bind again, so it builds, with nothing to
-# analyze.
-sed -i 's/hello from C/HELLO from C/' lib.c
-objects
-build "not relinking: UndefinedSymbol (atom 'main.c_refs')" "HELLO from C"
-eager "an object changed"
-# Data that the Zig code's comptime extern pointers name moves in its
-# section: the slots and the variable's data are bound again.
-sed -i 's|/\* PAD \*/|int c_pad[16] = {1};|' lib.c
-objects
-build "not relinking: UndefinedSymbol (atom 'main.c_refs')" "extern data data 30 30"
-eager "extern data moved"
-# An archive's member changed.
-sed -i 's/1 + a2/2 + a2/' a1.c
-objects
-build "not relinking: UndefinedSymbol (atom 'main.fn_table')" "HELLO from C"
-# The Zig code changed.
-sed -i 's/{d} {d} {d}\\n", .{ c_tls()/{d} {d} {d}!\\n", .{ c_tls()/' main.zig
-build "inputs changed, first $work/main.zig" "HELLO from C"
-lazy "the Zig code changed"
-grep -qF -- "!" out || fail "the Zig edit did not take"
-# An edit to data that a comptime extern pointer names: a lazy build
-# cannot bind it to the objects, which its relink converts, so it goes
-# eager.
-sed -i 's/.msg = c_msg + 7/.msg = c_msg + 6/' main.zig
-build "a declaration's data takes the address of a link input's symbol" "extern data  data 30 30"
-eager "the extern data's offset changed"
-# A constant that a function reads, whose addresses the link binds as
-# the slots (aliases of `extaddr` keys): a lazy edit relinks with them.
-sed -i 's/{ c_msg, c_msg + 7 }/{ c_msg, c_msg + 8 }/' main.zig
-build "inputs changed, first $work/main.zig" "extern data ata 26 111 2"
-lazy "a function's constant changed"
-# A new external symbol in one: the externs changed, so it is eager.
-sed -i 's/fn_table\[i\](1) });/fn_table[i](1) });\n    std.debug.print("more {d}\\n", .{([_]*const fn () callconv(.c) c_int{@extern(*const fn () callconv(.c) c_int, .{ .name = "unused_member_fn" })})[i]()});/' main.zig
-build "external symbols changed" "more 1"
-eager "a function's constant names a new symbol"
-# Without BS_CACHE_VERIFY, whose full build writes a new base, a lazy
-# edit build leaves a log; a relink from it links what the edit build did.
-sed -i 's/{d} {d} {d}!\\n"/{d} {d} {d}?\\n"/' main.zig
-BS_CACHE_TIMING=1 "$bs" $args --cache-dir local --global-cache-dir global -femit-bin=main >cached.log 2>&1 || fail "an edit without verifying"
-lazy "an edit without verifying"
-mv main edited
-BS_CACHE_TIMING=1 "$bs" $args --cache-dir local --global-cache-dir global -femit-bin=main >log 2>&1 || fail "a relink from the log"
-grep -qF "no input changed; relinked" log || fail "expected a relink from the log"
-cmp -s main edited || fail "the relink from the log differs from the edit build's output"
-{ ./main >out 2>&1 && grep -qF -- "?" out; } || fail "the relink from the log lost the edit"
-;;
-
 c-sources)
 # C sources: their records' objects are the link inputs. An edited source
 # keeps its object's path, so the build must not take the old object for

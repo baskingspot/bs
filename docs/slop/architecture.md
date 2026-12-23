@@ -135,7 +135,7 @@ Atoms ──Linker──▶ ELF / Mach-O, written once
   exist even if no import is analyzed: the frontend checks each
   (`Frontend.zon_imports`), and the cache records those Sema did not
   read as inputs with no nodes, keyed as embedded files, so that the
-  up-to-date check sees one deleted (test/run/edit_zon_unreferenced.sh).
+  up-to-date check sees one deleted (src/bs2/compile_tests/edits.zig).
 
 ### Analysis units
 
@@ -2463,10 +2463,11 @@ build, the passes, and the debug info treat them as Sema's inline calls
   (std's handlers take theirs in registers), and the stubs stop growing
   near `epilogue`'s 16 bits. A stub of a call inlined from another module
   is in that module's compile unit, as all of the call's code is (see
-  "Debug info"), so its frame names that module. `zig build test`
-  compares `test/run/panic_inlined.zig`'s, `panic_module_inlined.zig`'s,
-  `panic_module_nested.zig`'s and `panic_trace.zig`'s traces with
-  those of the same programs built with `BS_INLINE=0`. Limit: a hardware
+  "Debug info"), so its frame names that module. `zig build test-bs2-run`
+  checks the traces of `test/run/panic_inlined.zig`,
+  `panic_module_inlined.zig`, `panic_module_nested.zig` and
+  `panic_trace.zig` against their `//! frames:` headers, which a build
+  with `BS_INLINE=0` gives too. Limit: a hardware
   fault (a segfault from a bad pointer, a division trap) in inlined code
   has no stub, so the signal handler's trace shows the callee's line
   under the caller's name and loses the inlined callers. aarch64's
@@ -6781,7 +6782,7 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
   each old test's container (`Resolver.container`, `fileRootType`),
   whose scan queued the tests again: after an edit that stopped a file
   from being imported, that file's tests still ran
-  (test/run/edit_test_unreached.sh; fastmem 0.2.0's
+  (src/bs2/compile_tests/edits.zig; fastmem 0.2.0's
   `-Dx86-dispatch=false` tests after a default build).
 - Known limits: a unit is red, not loaded, if a result or dependency
   cannot be made (`BS_CACHE_CHECK` prints each one; none in hello or
@@ -6800,7 +6801,7 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
   byte for byte (so `base_line`s too). Not the output's bytes: a lazy
   build links in manifest order with its new nodes last. A difference
   fails the build. Under `--listen=-` (a build step) the child listens too,
-  on a pipe with one update of its own. `zig build test` runs it in test/run's edit scripts
+  on a pipe with one update of its own. `zig build test-bs2-compile` runs it on test/run's edits
   (`rebuild-without`, `rebuild-replace`, `rebuild-lib-without` headers:
   each edit is built forward and back, verified, then relinked):
   test/run/edit.zig (a body, a signature, a field type, a defaulted and a
@@ -6984,7 +6985,7 @@ records only what changed, and links from the manifest.
   (no `func_inline` edge, so not outdated), whose referrer now fails
   before referring to it. Until 2026-11-06 such a unit's errors were
   printed though a full build never analyzes it (the edit hunter, seeds
-  5201 and 5202 on the zig compiler; test/run/edit_unreached_error.sh).
+  5201 and 5202 on the zig compiler; src/bs2/compile_tests/edits.zig).
   The check costs a walk of the graph, and only failing lazy builds pay
   it. Such a unit's records can name a function as it was: a thread's
   entry point under the old `std.Thread.spawn` instance names the old
@@ -7121,7 +7122,7 @@ analyzing everything.
   and named the donor's module by its name. Its embedded files' input
   keys carry the same tag (`Incremental.embedKey`); without it, every
   edit build took them for a donor's, changed, and a donor of the same
-  program replayed eagerly (test/run/edit_embed_dep_key.sh). In an eager replay, a function's atom is loaded only if its debug
+  program replayed eagerly (src/bs2/compile_tests/edits.zig). In an eager replay, a function's atom is loaded only if its debug
   info names paths this build's would (`Replay.debug_paths`): source paths
   are as the compiler opened them, so with relative paths a worktree's
   functions load, and with absolute ones only std's do.
@@ -10556,12 +10557,11 @@ user modules (non-generic functions only) was proposed and not adopted.
 - **Corpus**: `test/diag/<case>.zig`, one mistake per file, with bs's
   exact stderr in a trailing comment block (`// error`, an optional
   `// args: --error-format=json`, then the expected lines; see
-  `addDiagTests` in build.zig). `zig build test` runs
-  `bs build-exe -fno-emit-bin <case>` from `test/diag` and compares
-  stderr exactly. `zig build test-upstream` checks that upstream rejects
-  every case too.
-  `zig build test-bs2-compile` compiles the cases that do not need the
-  real std in memory, in one process.
+  `addDiagTests` in build.zig). `zig build test-bs2-compile` compiles
+  them in memory, in one process, and compares the errors exactly.
+  `test-diag` runs `bs build-exe -fno-emit-bin <case>` for the few whose
+  errors need the real std or that compile for aarch64. `zig build
+  test-upstream` checks that upstream rejects every case too.
 - **Fixes round-trip**: applying every `exact` fix must give a program
   that compiles, or that fails with the case's next expected error.
   `python3 tools/diag/roundtrip.py [--all] test/diag/*.zig` checks it

@@ -1,5 +1,5 @@
 #!/bin/sh
-# `zig build test-bs2-driver`: BS_CACHE_VERIFY=1 under `--listen=-`, as a
+# `zig build test-bs2-compile`: BS_CACHE_VERIFY=1 under `--listen=-`, as a
 # build step runs it. The verifying child must not read the build runner's
 # messages or write into the answers to them.
 #   $1 bs2  $2 scratch directory

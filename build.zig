@@ -1140,6 +1140,17 @@ fn inPrograms(source: []const u8) bool {
     return !std.mem.eql(u8, headerLine(source, "targets") orelse "", "aarch64-linux");
 }
 
+/// Whether bs2's default suite checks a test/run program for x86_64-linux,
+/// so that `test-run` and `test-edit` build it only for other targets.
+fn inBs2Suite(file: []const u8, source: []const u8) bool {
+    // Built on one thread and on four, which only `test-run` compares.
+    if (isThreadChecked(file)) return false;
+    if (headerLine(source, "donor-libc") != null) return false;
+    // compileCases' programs.
+    for ([_][]const u8{ "memcpy_own.zig", "shuffle_same_operand.zig" }) |f| if (std.mem.eql(u8, file, f)) return true;
+    return inPrograms(source) or editInMemory(source);
+}
+
 /// The value of a program's `//! key: value` header line.
 fn headerLine(source: []const u8, key: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, source, '\n');
@@ -1378,8 +1389,13 @@ fn editInMemory(source: []const u8) bool {
 ///                               a full build, then relinks it, which
 ///                               must give a full build's bytes
 ///
-/// `test` builds each with bs and checks it; `test-upstream` does the same
-/// with upstream zig, so every program is checked against the oracle.
+///   //! frames: <function>:<line>:<column> ...
+///                               the frames of its own file in its trace
+///                               (`addPrograms` only)
+///
+/// `inBs2Suite`'s programs are checked for x86_64-linux by bs2's default
+/// suite. `test` builds the others, and each for its other targets, with bs;
+/// `test-upstream` builds every program with upstream zig, the oracle.
 /// A run test's `//! flags:` and its source: the path, unless the flags
 /// give `-M` modules, whose files become inputs instead.
 fn addFlags(b: *std.Build, r: *std.Build.Step.Run, flags: []const []const u8, src_path: []const u8) void {
@@ -1538,8 +1554,10 @@ fn addRunTests(b: *std.Build, bs: *std.Build.Step.Compile, run_step: *std.Build.
             if (i > 0 and std.mem.eql(u8, expect.flags.items[i - 1], "-target") and std.mem.find(u8, f, "native") != null) break true;
         } else false) continue;
         const test_step = if (expect.rebuild_without.items.len != 0 or expect.lib_edit != null or expect.donor_without != null or expect.donor_libc) edit_step else run_step;
+        const in_bs2 = inBs2Suite(file, source);
 
         for ([_]bool{ false, true }) |upstream| {
+            if (!upstream and in_bs2) continue;
             const compile = if (upstream) blk: {
                 const r = b.addSystemCommand(&.{ upstreamZig(b), "build-exe" });
                 r.addArgs(if (expect.upstream_llvm) &.{"-fllvm"} else &.{ "-fno-llvm", "-fno-lld" });
@@ -1756,11 +1774,6 @@ fn addRunTests(b: *std.Build, bs: *std.Build.Step.Compile, run_step: *std.Build.
                 same.addFileArg(serial_bin);
                 test_step.dependOn(&same.step);
             }
-            // A panic or an error return in inlined code has the stack or
-            // error return trace of the program built without inlining
-            // (docs/slop/architecture.md, "Synthetic panic frames"),
-            // addresses aside.
-            if (!upstream and host_runs_bs_output and isTraceChecked(file)) traceCheck(b, test_step, bs, src_path, name, "x86_64-linux", &.{}, bin);
             // The x86_64-linux build runs only on an x86_64-linux host,
             // which builds it too; elsewhere it adds nothing.
             if (!upstream and !host_runs_bs_output) continue;
@@ -1823,10 +1836,13 @@ fn addRunTests(b: *std.Build, bs: *std.Build.Step.Compile, run_step: *std.Build.
             run.addCheck(.{ .expect_term = if (expect.signal) |sig| .{ .signal = sig } else .{ .exited = expect.exit.? } });
             test_step.dependOn(&run.step);
         }
-        // The x86_64 programs' traces check aarch64's stubs too.
+        // A panic or an error return in inlined code has the stack or
+        // error return trace of the program built without inlining
+        // (docs/slop/architecture.md, "Synthetic panic frames"),
+        // addresses aside. For x86_64, `//! frames:` gives the trace.
         if (isTraceChecked(file)) {
-            if (host_runs_macos_output) traceCheck(b, test_step, bs, src_path, name, "aarch64-macos", &.{}, null);
-            if (aarch64_linux_runner) |runner| traceCheck(b, test_step, bs, src_path, name, "aarch64-linux", runner, null);
+            if (host_runs_macos_output) traceCheck(b, test_step, bs, src_path, name, "aarch64-macos", &.{});
+            if (aarch64_linux_runner) |runner| traceCheck(b, test_step, bs, src_path, name, "aarch64-linux", runner);
         }
         if (expect.aarch64_linux) for ([_]bool{ false, true }) |upstream| {
             const rebuild = !upstream and expect.rebuild_without.items.len != 0;
@@ -1912,15 +1928,10 @@ fn earlierVersion(b: *std.Build, source: []const u8, edits: []const [2][]const u
 /// Checks that `src_path`'s stack or error return trace built for `target`
 /// is that of the program built without inlining (docs/slop/architecture.md,
 /// "Synthetic panic frames"), addresses and thread ids aside; `runner`
-/// prefixes the runs. `inlined` is the program as built for `target`
-/// already, if a run test built it.
-fn traceCheck(b: *std.Build, test_step: *std.Build.Step, bs: *std.Build.Step.Compile, src_path: []const u8, name: []const u8, target: []const u8, runner: []const []const u8, inlined: ?std.Build.LazyPath) void {
+/// prefixes the runs.
+fn traceCheck(b: *std.Build, test_step: *std.Build.Step, bs: *std.Build.Step.Compile, src_path: []const u8, name: []const u8, target: []const u8, runner: []const []const u8) void {
     var out: [2]std.Build.LazyPath = undefined;
     for (&out, [_]?[]const u8{ null, "0" }) |*o, inline_env| {
-        if (inline_env == null) if (inlined) |bin| {
-            o.* = bin;
-            continue;
-        };
         const c = b.addRunArtifact(bs);
         c.setName(b.fmt("compile {s} for {s}{s}", .{ name, target, if (inline_env != null) " (BS_INLINE=0)" else "" }));
         c.addArgs(&.{ "build-exe", "-target", target });
@@ -2035,6 +2046,8 @@ fn addDiagTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std.Buil
             expected.append(b.allocator, '\n') catch @panic("OOM");
         }
 
+        // bs2's default suite checks the rest (src/bs2/compile_tests).
+        const in_bs2 = diagInMemory(source);
         const run = b.addRunArtifact(bs);
         run.setName(b.fmt("diag {s}", .{file}));
         run.setCwd(b.path("test/diag"));
@@ -2052,8 +2065,8 @@ fn addDiagTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std.Buil
         run.addCheck(.{ .expect_stderr_exact = expected.items });
         run.addCheck(.{ .expect_term = .{ .exited = 1 } });
         takes(b, &run.step, 2);
-        test_step.dependOn(&run.step);
-        if (earlier) |text| {
+        if (!in_bs2) test_step.dependOn(&run.step);
+        if (earlier) |text| if (!in_bs2) {
             // The same errors from an edit build, whose cache holds the
             // earlier version's build.
             const files = b.addWriteFiles();
@@ -2087,7 +2100,7 @@ fn addDiagTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std.Buil
             edit.addCheck(.{ .expect_term = .{ .exited = 1 } });
             takes(b, &edit.step, 5);
             edit_step.dependOn(&edit.step);
-        }
+        };
 
         if (bs_only) continue;
         const up = b.addSystemCommand(&.{ upstreamZig(b), "build-exe", "-fno-emit-bin" });
@@ -2592,31 +2605,6 @@ fn addObjAndRunTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
         cache_step.dependOn(&cache.step);
     }
 
-    // Donors kept per program: test/run/donor_own.sh.
-    {
-        const donor = b.addSystemCommand(&.{"sh"});
-        donor.setName("bs donor own");
-        donor.addFileArg(b.path("test/run/donor_own.sh"));
-        donor.addArtifactArg2(bs, .{});
-        _ = donor.addOutputDirectoryArg2("work", .{});
-        donor.addDirectoryArg2(std_zir, .{});
-        donor.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &donor.step, 15);
-        edit_step.dependOn(&donor.step);
-    }
-    // A donor whose modules give an import name another module:
-    // test/run/donor_module_deps.sh.
-    {
-        const deps = b.addSystemCommand(&.{"sh"});
-        deps.setName("bs donor module deps");
-        deps.addFileArg(b.path("test/run/donor_module_deps.sh"));
-        deps.addArtifactArg2(bs, .{});
-        _ = deps.addOutputDirectoryArg2("work", .{});
-        deps.addDirectoryArg2(std_zir, .{});
-        deps.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &deps.step, 10);
-        edit_step.dependOn(&deps.step);
-    }
     // Donors across musl's -lc: test/run/donor_musl_libc.sh.
     {
         const dm = b.addSystemCommand(&.{"sh"});
@@ -2645,164 +2633,6 @@ fn addObjAndRunTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
         takes(b, &sl.step, 15);
         edit_step.dependOn(&sl.step);
     }
-    // A compiler_rt edit without its old ZIR: test/run/edit_rt_old_zir.sh.
-    {
-        const rt = b.addSystemCommand(&.{"sh"});
-        rt.setName("bs compiler_rt edit without old ZIR");
-        rt.addFileArg(b.path("test/run/edit_rt_old_zir.sh"));
-        rt.addArtifactArg2(bs, .{});
-        _ = rt.addOutputDirectoryArg2("work", .{});
-        rt.addArg(defaultZigLibDir(b));
-        rt.addDirectoryArg2(std_zir, .{});
-        rt.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &rt.step, 15);
-        edit_step.dependOn(&rt.step);
-    }
-    // Edits after a function's type changed: test/run/edit_subject.sh.
-    {
-        const sj = b.addSystemCommand(&.{"sh"});
-        sj.setName("bs edit after a function type change");
-        sj.addFileArg(b.path("test/run/edit_subject.sh"));
-        sj.addArtifactArg2(bs, .{});
-        _ = sj.addOutputDirectoryArg2("work", .{});
-        sj.addDirectoryArg2(std_zir, .{});
-        sj.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &sj.step, 10);
-        edit_step.dependOn(&sj.step);
-    }
-    // An edit to a module with `--dep`s that embeds a file:
-    // test/run/edit_embed_dep_key.sh.
-    {
-        const ek = b.addSystemCommand(&.{"sh"});
-        ek.setName("bs edit of a module with --deps that embeds a file");
-        ek.addFileArg(b.path("test/run/edit_embed_dep_key.sh"));
-        ek.addArtifactArg2(bs, .{});
-        _ = ek.addOutputDirectoryArg2("work", .{});
-        ek.addDirectoryArg2(std_zir, .{});
-        ek.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &ek.step, 10);
-        edit_step.dependOn(&ek.step);
-    }
-    // A deleted ZON file that the program imports but does not analyze:
-    // test/run/edit_zon_unreferenced.sh.
-    {
-        const zu = b.addSystemCommand(&.{"sh"});
-        zu.setName("bs build after an unanalyzed ZON import is deleted");
-        zu.addFileArg(b.path("test/run/edit_zon_unreferenced.sh"));
-        zu.addArtifactArg2(bs, .{});
-        _ = zu.addOutputDirectoryArg2("work", .{});
-        zu.addDirectoryArg2(std_zir, .{});
-        zu.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &zu.step, 10);
-        edit_step.dependOn(&zu.step);
-    }
-    // An edit to a compiler_rt helper's requester: test/run/edit_rt_request.sh.
-    {
-        const rq = b.addSystemCommand(&.{"sh"});
-        rq.setName("bs compiler_rt requester edit");
-        rq.addFileArg(b.path("test/run/edit_rt_request.sh"));
-        rq.addArtifactArg2(bs, .{});
-        _ = rq.addOutputDirectoryArg2("work", .{});
-        rq.addDirectoryArg2(std_zir, .{});
-        rq.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &rq.step, 10);
-        edit_step.dependOn(&rq.step);
-    }
-    // A test's edit that adds an error name: test/run/edit_error_names_table.sh.
-    {
-        const en = b.addSystemCommand(&.{"sh"});
-        en.setName("bs test edit adding an error name");
-        en.addFileArg(b.path("test/run/edit_error_names_table.sh"));
-        en.addArtifactArg2(bs, .{});
-        _ = en.addOutputDirectoryArg2("work", .{});
-        en.addDirectoryArg2(std_zir, .{});
-        en.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &en.step, 10);
-        edit_step.dependOn(&en.step);
-    }
-    // A deleted `@embedFile`d file: test/run/edit_embed_gone.sh.
-    {
-        const em = b.addSystemCommand(&.{"sh"});
-        em.setName("bs edit around a deleted embedded file");
-        em.addFileArg(b.path("test/run/edit_embed_gone.sh"));
-        em.addArtifactArg2(bs, .{});
-        _ = em.addOutputDirectoryArg2("work", .{});
-        em.addDirectoryArg2(std_zir, .{});
-        em.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &em.step, 10);
-        edit_step.dependOn(&em.step);
-    }
-    // An error in a unit a failing edit no longer reaches:
-    // test/run/edit_unreached_error.sh.
-    {
-        const ue = b.addSystemCommand(&.{"sh"});
-        ue.setName("bs edit with an error in a unit no longer reached");
-        ue.addFileArg(b.path("test/run/edit_unreached_error.sh"));
-        ue.addArtifactArg2(bs, .{});
-        _ = ue.addOutputDirectoryArg2("work", .{});
-        ue.addDirectoryArg2(std_zir, .{});
-        ue.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &ue.step, 10);
-        edit_step.dependOn(&ue.step);
-    }
-    // `bs test` after an import of a file with tests went:
-    // test/run/edit_test_unreached.sh.
-    {
-        const tu = b.addSystemCommand(&.{"sh"});
-        tu.setName("bs test after an import of a file with tests went");
-        tu.addFileArg(b.path("test/run/edit_test_unreached.sh"));
-        tu.addArtifactArg2(bs, .{});
-        _ = tu.addOutputDirectoryArg2("work", .{});
-        tu.addDirectoryArg2(std_zir, .{});
-        tu.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &tu.step, 15);
-        edit_step.dependOn(&tu.step);
-    }
-
-    const bs_run = b.addRunArtifact(bs);
-    bs_run.setName("bs run args");
-    bs_run.addArg("run");
-    bs_run.addFileArg(b.path("test/obj/args.zig"));
-    bs_run.addArgs(&.{ "--", "a", "b c", "" });
-    bs_run.addCheck(.{ .expect_stdout_exact = "[a][b c][]\n" });
-    bs_run.addCheck(.{ .expect_term = .{ .exited = 43 } });
-    takes(b, &bs_run.step, 5);
-    test_step.dependOn(&bs_run.step);
-
-    // Modules rooted at a ZON file and at a plain file.
-    const mods = b.addRunArtifact(bs);
-    mods.addArgs(&.{ "build-exe", "--dep", "config", "--dep", "version", "--dep", "back" });
-    mods.addPrefixedFileArg("-Mapp=", b.path("test/obj/modules.zig"));
-    mods.addPrefixedFileArg("-Mconfig=", b.path("test/obj/mod/config.zon"));
-    mods.addPrefixedFileArg("-Mversion=", b.path("test/obj/mod/version"));
-    mods.addArgs(&.{ "--dep", "app" });
-    mods.addPrefixedFileArg("-Mback=", b.path("test/obj/mod/back.zig"));
-    const mods_bin = mods.addOutputFileArg2("modules", .{ .prefix = "-femit-bin=" });
-    const mods_run = std.Build.Step.Run.create(b, "run modules");
-    mods_run.addFileArg(mods_bin);
-    mods_run.addCheck(.{ .expect_stdout_exact = "bs 3 0.17.0-dev 30 31 app\n" });
-    mods_run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    test_step.dependOn(&mods_run.step);
-
-    // `@src()` names the root module by its `-M` name; a second build
-    // (`bs run` without `-M`) shares the first one's global cache, so it
-    // takes the first as its donor if the donor key lets it.
-    const src_app = b.addRunArtifact(bs);
-    src_app.setName("bs run @src module app");
-    src_app.addArg("run");
-    src_app.addPrefixedFileArg("-Mapp=", b.path("test/obj/mod/srcmod.zig"));
-    src_app.addArg("--global-cache-dir");
-    const src_cache = src_app.addOutputDirectoryArg2("src-module-cache", .{});
-    src_app.addCheck(.{ .expect_stdout_exact = "app\n" });
-    takes(b, &src_app.step, 5);
-    const src_stem = b.addRunArtifact(bs);
-    src_stem.setName("bs run @src module stem");
-    src_stem.addArg("run");
-    src_stem.addFileArg(b.path("test/obj/mod/srcmod.zig"));
-    src_stem.addArg("--global-cache-dir");
-    src_stem.addDirectoryArg2(src_cache, .{});
-    src_stem.addCheck(.{ .expect_stdout_exact = "srcmod\n" });
-    test_step.dependOn(&src_stem.step);
 
     // -fno-emit-bin: as upstream's, `bs test` compiles the tests and runs
     // nothing; this test fails if it runs.
@@ -2814,20 +2644,15 @@ fn addObjAndRunTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
     no_bin_test.addCheck(.{ .expect_term = .{ .exited = 0 } });
     test_step.dependOn(&no_bin_test.step);
 
-    // A module under test that imports itself by its `-M` name. It is
-    // named "root" like upstream's test runner, and another module "main";
-    // the cache check fails if a module shares a cache key with the test
-    // runner or the module under test.
-    const self_test = b.addRunArtifact(bs);
-    self_test.setName("bs test self import");
-    self_test.setEnvironmentVariable("BS_CACHE_CHECK", "1");
-    self_test.addArgs(&.{ "test", "--dep", "self=root", "--dep", "main" });
-    self_test.addPrefixedFileArg("-Mroot=", b.path("test/obj/mod/self.zig"));
-    self_test.addPrefixedFileArg("-Mmain=", b.path("test/obj/mod/seven.zig"));
-    self_test.addCheck(.{ .expect_stderr_match = "All 2 tests passed." });
-    self_test.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    takes(b, &self_test.step, 5);
-    test_step.dependOn(&self_test.step);
+    const bs_run = b.addRunArtifact(bs);
+    bs_run.setName("bs run args");
+    bs_run.addArg("run");
+    bs_run.addFileArg(b.path("test/obj/args.zig"));
+    bs_run.addArgs(&.{ "--", "a", "b c", "" });
+    bs_run.addCheck(.{ .expect_stdout_exact = "[a][b c][]\n" });
+    bs_run.addCheck(.{ .expect_term = .{ .exited = 43 } });
+    takes(b, &bs_run.step, 5);
+    test_step.dependOn(&bs_run.step);
 
     // Testing std itself after testing a file that uses std, in one global
     // cache: std's containers have tests among their roots only when std
@@ -3370,19 +3195,6 @@ fn addLinkInputTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
     objc_run.addFileArg(objc_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
     objc_run.addCheck(.{ .expect_term = .{ .exited = 3 } });
     test_step.dependOn(&objc_run.step);
-    // A C source's strong definition replaces a weak export of the Zig
-    // code, for the Zig code's references too, as in ld.
-    const wdef_exe = b.addRunArtifact(bs);
-    wdef_exe.setName("bs build-exe with a C definition over a weak Zig export");
-    wdef_exe.addArg("build-exe");
-    wdef_exe.addFileArg(b.path("test/link_input/weak_export_main.zig"));
-    wdef_exe.addFileArg(b.path("test/link_input/weak_export.c"));
-    wdef_exe.setEnvironmentVariable("BS_ZIG", zig);
-    const wdef_run = std.Build.Step.Run.create(b, "run bs build with a C definition over a weak Zig export");
-    wdef_run.addFileArg(wdef_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
-    wdef_run.addCheck(.{ .expect_stderr_exact = "2 20\n" });
-    wdef_run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    test_step.dependOn(&wdef_run.step);
     // musl, linked statically from libc.a and crt1.o that bs builds from
     // the zig lib directory's sources with upstream's Clang: the same C
     // source, an executable of C only, and C++ with -lc++, on x86_64 and
@@ -3591,29 +3403,20 @@ fn addLinkInputTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
         addAarch64LinuxSharedTests(b, bs, test_step, runner, &cxx_exe.step);
     }
     // Thread-locals through TLS descriptors (-mtls-dialect=gnu2), which
-    // the link relaxes to local-exec: Clang's, with _TLS_MODULE_BASE_
-    // (upstream's own linker cannot link those; LLD's output prints the
-    // same), and GCC's, static and with -lc.
+    // the link relaxes to local-exec: GCC's, with -lc.
     {
         const expect_tls = "main: 507 9 5 9 true\nset: 2121 31 21 31 true\nthread: 507 9 5 9 true\nafter: 2121 31 21 31 true\n";
-        const tls_variants = [_]struct { name: []const u8, cc: []const []const u8, lc: bool }{
-            .{ .name = "zig cc", .cc = &.{ zig, "cc" }, .lc = false },
-            .{ .name = "cc -fPIC", .cc = &.{ cc orelse "", "-fPIC" }, .lc = false },
-            .{ .name = "cc -fPIC", .cc = &.{ cc orelse "", "-fPIC" }, .lc = true },
-        };
-        for (tls_variants) |v| {
-            if (v.cc[0].len == 0) continue;
-            const obj = b.addSystemCommand(v.cc);
+        if (cc) |gcc| {
+            const obj = b.addSystemCommand(&.{ gcc, "-fPIC" });
             obj.addArgs(&.{ "-mtls-dialect=gnu2", "-c" });
             obj.addFileArg(b.path("test/link_input/tlsdesc.c"));
             const tls_exe = b.addRunArtifact(bs);
-            tls_exe.setName(b.fmt("bs build-exe{s} with a {s} -mtls-dialect=gnu2 object", .{ if (v.lc) " -lc" else "", v.name }));
-            tls_exe.addArg("build-exe");
-            if (v.lc) tls_exe.addArgs(&.{ "-lc", "-target", "x86_64-linux-gnu" });
+            tls_exe.setName("bs build-exe -lc with a GCC -mtls-dialect=gnu2 object");
+            tls_exe.addArgs(&.{ "build-exe", "-lc", "-target", "x86_64-linux-gnu" });
             tls_exe.addFileArg(b.path("test/link_input/tlsdesc_main.zig"));
             tls_exe.addFileArg(obj.addOutputFileArg2("tlsdesc.o", .{ .prefix = "-o" }));
             tls_exe.setEnvironmentVariable("BS_CACHE", "off");
-            const tls_run = std.Build.Step.Run.create(b, b.fmt("run bs{s} link of a {s} -mtls-dialect=gnu2 object", .{ if (v.lc) " -lc" else "", v.name }));
+            const tls_run = std.Build.Step.Run.create(b, "run bs -lc link of a GCC -mtls-dialect=gnu2 object");
             tls_run.addFileArg(tls_exe.addOutputFileArg2("tlsdesc", .{ .prefix = "-femit-bin=" }));
             tls_run.addCheck(.{ .expect_stderr_exact = expect_tls });
             tls_run.addCheck(.{ .expect_term = .{ .exited = 0 } });
@@ -3811,49 +3614,9 @@ fn addLinkInputTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
         preload.addCheck(.{ .expect_stdout_exact = "fn=42 data=7 ptr=0\n" });
         test_step.dependOn(&preload.step);
     }
-    // compiler_rt for C: f128 and f16 conversions, comparisons and
-    // arithmetic, 128-bit division, lock-based atomics and the CPU model
-    // of function multiversioning (data as well as functions), which bs
-    // generates from upstream's compiler_rt (baseline, so that f16 needs
-    // it too). Two more objects reference a name nothing defines: one
-    // error names both.
-    {
-        const rt_c = b.addSystemCommand(&.{ zig, "cc", "-mcpu=baseline", "-Wno-atomic-alignment", "-c" });
-        rt_c.addFileArg(b.path("test/link_input/rt.c"));
-        const rt_o = rt_c.addOutputFileArg2("rt.o", .{ .prefix = "-o" });
-        const rt_exe = b.addRunArtifact(bs);
-        rt_exe.setName("bs build-exe with a C object calling compiler_rt");
-        rt_exe.addArg("build-exe");
-        rt_exe.addFileArg(b.path("test/link_input/rt_main.zig"));
-        rt_exe.addFileArg(rt_o);
-        rt_exe.setEnvironmentVariable("BS_CACHE", "off");
-        const rt_run = std.Build.Step.Run.create(b, "run bs link of a C object calling compiler_rt");
-        rt_run.addFileArg(rt_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
-        rt_run.addCheck(.{ .expect_stderr_exact = "2.25 1 0 -6 0.375 1024 25 2.5 56\n" });
-        rt_run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        test_step.dependOn(&rt_run.step);
-        const undef = b.addRunArtifact(bs);
-        undef.setName("bs build-exe reports an undefined symbol once");
-        undef.addArg("build-exe");
-        undef.addFileArg(b.path("test/link_input/rt_main.zig"));
-        undef.addFileArg(rt_o);
-        for ([_][]const u8{ "undef1", "undef2" }) |name| {
-            const u = b.addSystemCommand(&.{ zig, "cc", b.fmt("-DUNDEF={s}", .{name}), "-c" });
-            u.addFileArg(b.path("test/link_input/undef.c"));
-            undef.addFileArg(u.addOutputFileArg2(b.fmt("{s}.o", .{name}), .{ .prefix = "-o" }));
-        }
-        undef.setEnvironmentVariable("BS_CACHE", "off");
-        _ = undef.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" });
-        undef.addCheck(.{ .expect_stderr_match = "undef1.o, " });
-        undef.addCheck(.{ .expect_stderr_match = "undef2.o)\n" });
-        undef.addCheck(.{ .expect_stderr_match = "\n1 error\n" });
-        undef.addCheck(.{ .expect_term = .{ .exited = 1 } });
-        test_step.dependOn(&undef.step);
-    }
     // GNU indirect functions: through a stub and a slot the loader fills
     // (R_X86_64_IRELATIVE) in an executable linking glibc and in a shared
-    // library, as upstream's; refused in a static executable, where
-    // nothing would call the resolvers.
+    // library, as upstream's.
     {
         const expect_ifunc = "42 42 6 15 9 true true\n";
         const o = b.addSystemCommand(&.{ zig, "cc", "-fPIC", "-c" });
@@ -3886,27 +3649,6 @@ fn addLinkInputTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
         ifunc_lib_run.addCheck(.{ .expect_stderr_exact = expect_ifunc });
         ifunc_lib_run.addCheck(.{ .expect_term = .{ .exited = 0 } });
         test_step.dependOn(&ifunc_lib_run.step);
-        const ifunc_static = b.addRunArtifact(bs);
-        ifunc_static.setName("bs build-exe refuses GNU indirect functions without libc");
-        ifunc_static.addArg("build-exe");
-        ifunc_static.addFileArg(b.path("test/link_input/ifunc_main.zig"));
-        ifunc_static.addFileArg(ifunc_o);
-        ifunc_static.setEnvironmentVariable("BS_CACHE", "off");
-        _ = ifunc_static.addOutputFileArg2("ifunc", .{ .prefix = "-femit-bin=" });
-        ifunc_static.addCheck(.{ .expect_stderr_match = "ifunc.o: bs links GNU indirect functions (STT_GNU_IFUNC, from __attribute__((ifunc)) or __attribute__((target_clones))) only into executables that link libc and shared libraries, whose loader calls their resolvers: c_triple\n" });
-        ifunc_static.addCheck(.{ .expect_term = .{ .exited = 1 } });
-        test_step.dependOn(&ifunc_static.step);
-    }
-    {
-        const dead = b.addRunArtifact(bs);
-        dead.setName("bs build-exe links the data a discarded load reads");
-        dead.addArg("build-exe");
-        dead.addFileArg(b.path("test/link_input/dead_load.zig"));
-        dead.setEnvironmentVariable("BS_CACHE", "off");
-        _ = dead.addOutputFileArg2("dead_load", .{ .prefix = "-femit-bin=" });
-        dead.addCheck(.{ .expect_stderr_match = "undefined symbol: nope" });
-        dead.addCheck(.{ .expect_term = .{ .exited = 1 } });
-        test_step.dependOn(&dead.step);
     }
     // A C++ source with -lc++: libc++, libc++abi and libunwind built from
     // the lib directory as upstream builds them, exceptions through C++
@@ -3986,70 +3728,6 @@ fn addLinkInputTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
     tc_musl.addCheck(.{ .expect_stdout_match = "generic-musl/features.h" });
     takes(b, &tc_musl.step, 13);
     test_step.dependOn(&tc_musl.step);
-    // SysV aggregates between Zig and C both ways: INTEGER, SSE and mixed
-    // eightbytes, odd sizes, MEMORY, registers running out, a function
-    // pointer, and variadic aggregates. Upstream prints the same except
-    // `zig_va`, whose @cVaArg of aggregates its self-hosted backend gets
-    // wrong (32791); C's answer is 55.
-    const abi_exe = b.addRunArtifact(bs);
-    abi_exe.setName("bs build-exe with C aggregates");
-    abi_exe.addArgs(&.{ "build-exe", "-lc", "-target", "x86_64-linux-gnu" });
-    abi_exe.addFileArg(b.path("test/link_input/abi_main.zig"));
-    abi_exe.addFileArg(b.path("test/link_input/abi.c"));
-    abi_exe.setEnvironmentVariable("BS_ZIG", zig);
-    const abi_run = std.Build.Step.Run.create(b, "run bs build with C aggregates");
-    abi_run.addFileArg(abi_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
-    abi_run.addCheck(.{ .expect_stdout_exact = "c_s16 1 2 0.5 1.5 4 5 6\nc_mix 7 0.5 3.25 9.5 10 11 12 13 14 15\nc_dsi 5 1 2 3 4 5 6 7 8 9\nptr 30 60\nzig_mix 103 101.5 102.25\nzig_dsi 0.75 1 2 3\nzig_va 55\n" });
-    abi_run.addCheck(.{ .expect_stderr_exact = "2 3 | 14 1 6.5 | 1.5 2.5 3.5 | 3 2 1 | 0.25 { 7, 8, 9 }\nc_va 55\nzig_s16 10 20 0.5 0.25 1 2 3\nzig_mix 3 1.5 2.25 4.5 { 1, 2, 3 } 4 5 6\nzig_dsi 9 1 2 3 4 5 6 7 8 9\n" });
-    abi_run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    test_step.dependOn(&abi_run.step);
-
-    // The Win64 convention (`.x86_64_win`, C's ms_abi) both ways.
-    const win_exe = b.addRunArtifact(bs);
-    win_exe.setName("bs build-exe with Win64 calls");
-    win_exe.addArgs(&.{ "build-exe", "-lc", "-target", "x86_64-linux-gnu" });
-    win_exe.addFileArg(b.path("test/link_input/win64_main.zig"));
-    win_exe.addFileArg(b.path("test/link_input/win64.c"));
-    win_exe.setEnvironmentVariable("BS_ZIG", zig);
-    const win_run = std.Build.Step.Run.create(b, "run bs build with Win64 calls");
-    win_run.addFileArg(win_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
-    win_run.addCheck(.{ .expect_stdout_exact = "c_win_mix 1 2.5 3 4 5.5 6 7 8 9.5 10.5 11 12.5\nva u64 1\nva f64 2.5\nva u64 3\nva f64 4.5\nzig via ptr 32.5\nzig byref 15 77\nzig va 109.75 42\n" });
-    win_run.addCheck(.{ .expect_stderr_exact = "byref 42 9 mix 32.5 s8 2 1 u128 80000000000000000\nzig_win_mix 1 2.5 3 4 5.5 6 7 8 9.5 10.5 11 12.5\nsum 42\n" });
-    win_run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    test_step.dependOn(&win_run.step);
-
-    // Bool vectors of 65 to 128 elements as C arguments, one GPR each.
-    const vb_exe = b.addRunArtifact(bs);
-    vb_exe.setName("bs build-exe with C bool vectors");
-    vb_exe.addArgs(&.{ "build-exe", "-lc", "-target", "x86_64-linux-gnu" });
-    vb_exe.addFileArg(b.path("test/link_input/vecbool_main.zig"));
-    vb_exe.addFileArg(b.path("test/link_input/vecbool.c"));
-    vb_exe.setEnvironmentVariable("BS_ZIG", zig);
-    const vb_run = std.Build.Step.Run.create(b, "run bs build with C bool vectors");
-    vb_run.addFileArg(vb_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
-    vb_run.addCheck(.{ .expect_stdout_exact = "c_v 10010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010011\nc_iv 1 2 3 4  10010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010011\nc_v7 1 2 3 4 5 6 7  10010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010011\nc_v 10010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010010011\n" });
-    vb_run.addCheck(.{ .expect_stderr_exact = "zig_v 01001010010100101001010010100101001010010100101001010010100101001010010100101001010010100101001010010100101001010010100101001010\nzig_iv -1 -2 -3 -4 01001010010100101001010010100101001010010100101001010010100101001010010100101001010010100101001010010100101001010010100101001010\nzig_v 01001010010100101001010010100101001010010100101001010010100101001010010100101001010010100101001010010100101001010010100101001010\n" });
-    vb_run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    test_step.dependOn(&vb_run.step);
-
-    // Assembly sources: `.S` through the preprocessor (an include and a
-    // `-D` from `-cflags`), `.s` as is, as upstream passes them to Clang.
-    // `asm_abs_value`, a global absolute symbol, binds from the other
-    // object and from a Zig extern.
-    const asm_exe = b.addRunArtifact(bs);
-    asm_exe.setName("bs build-exe with assembly sources");
-    asm_exe.addArg("build-exe");
-    asm_exe.addFileArg(b.path("test/link_input/asm_main.zig"));
-    asm_exe.addArgs(&.{ "-cflags", "-DASM_EXTRA=100", "--" });
-    asm_exe.addFileArg(b.path("test/link_input/asm_cpp.S"));
-    asm_exe.addFileArg(b.path("test/link_input/asm_plain.s"));
-    asm_exe.setEnvironmentVariable("BS_ZIG", zig);
-    const asm_run = std.Build.Step.Run.create(b, "run bs build with assembly sources");
-    asm_run.addFileArg(asm_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
-    asm_run.addCheck(.{ .expect_stderr_exact = "142 42 1234 1234\n" });
-    asm_run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-    test_step.dependOn(&asm_run.step);
-
     // LLVM IR sources: `.ll` text and `.bc` bitcode go to Clang without
     // the preprocessor, as upstream's, with `-cflags` (mcl's `.ll` files
     // in evm.zig get C++ flags).
@@ -4224,44 +3902,23 @@ fn addLinkInputTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
         test_step.dependOn(&r.step);
     }
 
-    // Constructors run in priority order across two objects, before main;
-    // the destructor runs only with -lc, whose exit runs the fini array.
+    // Constructors run in priority order across two objects, before main,
+    // and the destructor after it, from -lc's exit.
     var ctors: [2]std.Build.LazyPath = undefined;
     for (&ctors, [_][]const u8{ "-USECOND", "-DSECOND" }, 0..) |*o, def, i| {
         const cc_ctor = b.addSystemCommand(&.{ zig, "cc", "-fPIC", def, "-c" });
         cc_ctor.addFileArg(b.path("test/link_input/ctor.c"));
         o.* = cc_ctor.addOutputFileArg2(b.fmt("ctor{d}.o", .{i}), .{ .prefix = "-o" });
     }
-    for ([_][]const []const u8{ &.{"build-exe"}, &.{ "build-exe", "-lc", "-target", "x86_64-linux-gnu" } }, [_][]const u8{ "", "fini\n" }) |args, fini| {
+    {
         const ctor_exe = b.addRunArtifact(bs);
-        ctor_exe.addArgs(args);
+        ctor_exe.addArgs(&.{ "build-exe", "-lc", "-target", "x86_64-linux-gnu" });
         ctor_exe.addFileArg(b.path("test/link_input/ctor_main.zig"));
         for (ctors) |o| ctor_exe.addFileArg(o);
         ctor_exe.setEnvironmentVariable("BS_CACHE", "off");
-        const r = std.Build.Step.Run.create(b, b.fmt("run bs link of C constructors{s}", .{if (fini.len == 0) "" else " with -lc"}));
+        const r = std.Build.Step.Run.create(b, "run bs link of C constructors with -lc");
         r.addFileArg(ctor_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
-        r.addCheck(.{ .expect_stderr_exact = b.fmt("{{ 101, 150, 200, 1, 2 }}\n{s}", .{fini}) });
-        r.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        test_step.dependOn(&r.step);
-    }
-
-    // Two objects with the same COMDAT group, in both orders: the first
-    // object's copy is kept, and both objects reach it.
-    var comdats: [2]std.Build.LazyPath = undefined;
-    for (&comdats, [_][]const u8{ "comdat1.s", "comdat2.s" }) |*o, src| {
-        const as = b.addSystemCommand(&.{ zig, "cc", "-c" });
-        as.addFileArg(b.path(b.fmt("test/link_input/{s}", .{src})));
-        o.* = as.addOutputFileArg2(b.fmt("{s}.o", .{src[0..7]}), .{ .prefix = "-o" });
-    }
-    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }, [_][]const u8{ "11 11\n", "22 22\n" }) |order, expect_comdat| {
-        const comdat_exe = b.addRunArtifact(bs);
-        comdat_exe.addArg("build-exe");
-        comdat_exe.addFileArg(b.path("test/link_input/comdat_main.zig"));
-        for (order) |k| comdat_exe.addFileArg(comdats[k]);
-        comdat_exe.setEnvironmentVariable("BS_CACHE", "off");
-        const r = std.Build.Step.Run.create(b, b.fmt("run bs link of COMDAT groups ({d} first)", .{order[0] + 1}));
-        r.addFileArg(comdat_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
-        r.addCheck(.{ .expect_stderr_exact = expect_comdat });
+        r.addCheck(.{ .expect_stderr_exact = "{ 101, 150, 200, 1, 2 }\nfini\n" });
         r.addCheck(.{ .expect_term = .{ .exited = 0 } });
         test_step.dependOn(&r.step);
     }
@@ -4291,7 +3948,7 @@ fn addLinkInputTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
 
     // Objects and archives through the cache: test/link_input/cache.sh,
     // whose parts run at once.
-    for ([_][]const u8{ "objects", "c-sources", "lc-objects", "shared", "shared-objects" }) |part| {
+    for ([_][]const u8{ "c-sources", "lc-objects", "shared", "shared-objects" }) |part| {
         const cache = b.addSystemCommand(&.{"sh"});
         cache.setName(b.fmt("bs build-exe with link inputs, cached ({s})", .{part}));
         cache.addFileArg(b.path("test/link_input/cache.sh"));
@@ -4303,7 +3960,7 @@ fn addLinkInputTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
         cache.addArg(part);
         cache.addDirectoryArg2(std_zir, .{});
         cache.addCheck(.{ .expect_term = .{ .exited = 0 } });
-        takes(b, &cache.step, if (std.mem.eql(u8, part, "objects")) 38 else 18);
+        takes(b, &cache.step, 18);
         cache_step.dependOn(&cache.step);
     }
     return &tc_native.step;
