@@ -322,7 +322,7 @@ fn write(m: *Module, w: *Writer) Error!void {
     try w.writeAll(m.tables.written());
     try w.writeAll(m.functions.written());
 
-    try w.print("attributes #0 = {{ nounwind{s}{s}{s} \"frame-pointer\"=\"{s}\" \"target-cpu\"=\"{s}\"{s} }}\n", .{
+    try w.print("attributes #0 = {{ nounwind{s}{s}{s} \"frame-pointer\"=\"{s}\" \"target-cpu\"=\"{s}\"{s} \"target-features\"=\"", .{
         if (m.options.unwind_tables) " uwtable(async)" else "",
         if (m.options.stack_check) " \"probe-stack\"=\"inline-asm\"" else "",
         // Upstream's `default_stack_protector_buffer_size`.
@@ -331,6 +331,15 @@ fn write(m: *Module, w: *Writer) Error!void {
         zcu.cpu.model.llvm_name orelse "x86-64-v2",
         if (m.options.no_builtin) " \"no-builtins\"" else "",
     });
+    // `-mcpu` can add features to the model's and take them away. Those go
+    // last: a feature that is on turns on what it needs.
+    var first = true;
+    for ([_]bool{ true, false }) |on| for (zcu.cpu.arch.allFeaturesList(), 0..) |feature, i| {
+        if (zcu.cpu.features.isEnabled(@intCast(i)) != on) continue;
+        try w.print("{s}{c}{s}", .{ if (first) "" else ",", @as(u8, if (on) '+' else '-'), feature.llvm_name orelse continue });
+        first = false;
+    };
+    try w.writeAll("\" }\n");
     // `@branchHint`: FuncGen's `!prof` and `!unpredictable`.
     try w.writeAll(
         \\!6 = !{!"branch_weights", i32 2000, i32 1}

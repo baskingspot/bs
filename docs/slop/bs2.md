@@ -44,7 +44,7 @@ ReleaseSafe also touches each page of a large frame, so that a stack overflow hi
 
 ### What Zig's release modes have and these lack
 
-- `-fsanitize-thread`, `-ffuzz`, link-time optimization, and CPUs past x86-64-v2 are refused.
+- `-fsanitize-thread`, `-ffuzz` and link-time optimization are refused.
 - `-fno-stack-check`, `-fno-stack-protector`, `-fno-omit-frame-pointer` and `-mno-red-zone` are accepted and change nothing.
 - Debug info has functions, inlined calls and lines, but no variables or types: a debugger cannot print locals.
 - ReleaseFast drops frame pointers, which Zig keeps. Stack traces do not need them, but a profiler that walks frames does.
