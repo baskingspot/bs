@@ -7,6 +7,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+pub const Archive = @import("link/Archive.zig");
 pub const Builtin = @import("Builtin.zig");
 const Manifest = @import("cache.zig").Manifest;
 const inline_ir = @import("codegen/inline.zig");

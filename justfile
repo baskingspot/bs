@@ -18,33 +18,20 @@ build *ARGS:
 release-build TARGET DIR:
     zig build install -Doptimize=fast -Dstrip -Dtarget={{ TARGET }} --prefix {{ DIR }}
 
-[doc("Debug edit loop: run native unit, property, model and simulation tests, plus bs2's Linux smoke tests")]
+[doc("Debug edit loop: bs's unit tests and bs2's default suite")]
 [group("test")]
 unit *ARGS:
     zig build test-unit --summary failures {{ ARGS }}
 
-# Give Maker enough jobs to start all session shards together.
-[doc("Run only bs2's Debug tests and Linux smoke checks")]
+[doc("bs2's default suite: at most 60 s once the compiler is built")]
 [group("test")]
-bs2-test jobs="64":
-    zig build test-bs2 --seed=0xb52 -j{{ quote(jobs) }} --summary all
+bs2-test:
+    zig build test-bs2 --summary failures
 
-[doc("Keep bs2 Debug compilers live. Click Rebuild in Zig's web UI after edits")]
-[group("test")]
-bs2-live jobs="12":
-    zig build test-bs2 --webui=127.0.0.1:0 -fincremental --seed=0xb52 -j{{ quote(jobs) }} --summary all
-
-[doc("Keep a Debug session test compiler live. Pass one or more test name substrings and click Rebuild after edits")]
-[group("test")]
-[positional-arguments]
-bs2-focus +filters:
-    #!/usr/bin/env bash
-    exec zig build test-bs2-session "${@/#/-Dfilter=}" --webui=127.0.0.1:0 -fincremental --seed=0xb52 --summary all
-
-[doc("Keep the Debug program checker live. Click Rebuild after edits. Pass a case name to replay just that program")]
+[doc("Check generated programs with upstream, then with bs2. Pass part of a case's name to run only those")]
 [group("test")]
 bs2-programs case="":
-    zig build test-bs2-programs {{ if case == "" { "" } else { quote("-Dcase=" + case) } }} --webui=127.0.0.1:0 -fincremental --seed=0xb52 --summary all
+    zig build test-bs2-programs {{ if case == "" { "" } else { quote("-Dcase=" + case) } }} --summary failures
 
 [doc("Unit tests, run tests, and the end-to-end checks in build.zig")]
 [group("test")]

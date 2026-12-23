@@ -1,6 +1,6 @@
 //! The process boundary: arguments, the listener protocol, C sources, libc
 //! and archives. The session compiles; with a cache it also reads the Zig
-//! sources and writes the output itself (src/bs2/CoreSession.zig).
+//! sources and writes the output itself (src/bs2/Session.zig).
 
 const std = @import("std");
 const Io = std.Io;
@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 
 const c_sources = @import("c_sources");
 const cli = @import("cli");
-const Diagnostic = @import("diagnostic").Diagnostic;
+const Diagnostic = @import("diagnostic");
 const protocol = @import("protocol");
 const Session = @import("session").Session;
 const Core = Session.Core;
@@ -294,7 +294,7 @@ const Revision = struct {
         try r.linkInputs(opts, mode);
         if (r.root.len == 0) {
             if (check) return .{ .path = "", .digest = @splat(0), .hit = false };
-            return r.store(try Session.writeArchive(r.arena, null, r.objects), name, dest, mode);
+            return r.store(try r.library(null), name, dest, mode);
         }
 
         r.graph = opts.graph;
@@ -338,8 +338,16 @@ const Revision = struct {
             return r.withDocs(opts, .{ .path = dest orelse paths[at], .digest = digests[at], .hit = hit });
         }
         const program = image orelse try cwd.readFileAlloc(io, cache.output, r.arena, .limited(1 << 30));
-        if (mode == .Lib) return r.withDocs(opts, try r.store(try Session.writeArchive(r.arena, program, r.objects), name, dest, mode));
+        if (mode == .Lib) return r.withDocs(opts, try r.store(try r.library(program), name, dest, mode));
         return r.withDocs(opts, try r.linkLibc(opts, program, name, dest));
+    }
+
+    /// A library's members stay whole: whatever links it resolves them.
+    fn library(r: *Revision, program: ?[]const u8) ![]u8 {
+        var members: std.ArrayList(Core.Archive.Input) = .empty;
+        if (program) |bytes| try members.append(r.arena, .{ .name = "bs2.o", .bytes = bytes });
+        for (r.objects) |o| try members.append(r.arena, .{ .name = Dir.path.basename(o.name), .bytes = o.bytes });
+        return Core.Archive.build(r.arena, members.items);
     }
 
     fn modified(io: Io, path: []const u8) ?Io.Timestamp {
@@ -551,15 +559,15 @@ const Revision = struct {
         return result;
     }
 
-    fn sourceLocation(src_path: std.zig.ErrorBundle.String, item: anytype) std.zig.ErrorBundle.SourceLocation {
-        return .{
-            .src_path = src_path,
-            .line = item.location.line - 1,
-            .column = item.location.column - 1,
-            .span_start = item.span.start,
-            .span_main = item.span.main,
-            .span_end = item.span.end,
-        };
+    fn sourceLocation(wip: *std.zig.ErrorBundle.Wip, at: Diagnostic.Site) !std.zig.ErrorBundle.SourceLocationIndex {
+        return wip.addSourceLocation(.{
+            .src_path = try wip.addString(at.file),
+            .line = at.line - 1,
+            .column = at.column - 1,
+            .span_start = at.span.start,
+            .span_main = at.span.main,
+            .span_end = at.span.end,
+        });
     }
 
     fn failure(r: *Revision, session: *const Session, err: anyerror) !std.zig.ErrorBundle {
@@ -569,19 +577,15 @@ const Revision = struct {
         if (session.diagnostics.len != 0) {
             for (session.diagnostics) |d| {
                 log = d.compile_log;
-                var text: Io.Writer.Allocating = .init(r.arena);
-                try d.writeMessage(&text.writer);
-                const src_path = try wip.addString(d.file);
                 const notes = try r.arena.alloc(std.zig.ErrorBundle.ErrorMessage, d.notes.len);
                 for (notes, d.notes) |*dest, note| dest.* = .{
                     .msg = try wip.addString(note.message),
-                    .src_loc = try wip.addSourceLocation(sourceLocation(if (note.file) |file| try wip.addString(file) else src_path, note)),
+                    .src_loc = try sourceLocation(&wip, note.at),
                 };
                 try wip.addRootErrorMessageWithNotes(.{
-                    // Only the final newline belongs to writeMessage, not @compileError.
-                    .msg = try wip.addString(std.mem.cutSuffix(u8, text.written(), "\n").?),
+                    .msg = try wip.addString(d.message),
                     .notes_len = @intCast(notes.len),
-                    .src_loc = try wip.addSourceLocation(sourceLocation(src_path, d)),
+                    .src_loc = try sourceLocation(&wip, d.at),
                 }, notes);
             }
         } else if ((err == error.CCompilationFailed or err == error.LibcLinkFailed) and r.cc_errors.written().len != 0) {

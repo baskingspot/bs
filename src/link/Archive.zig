@@ -26,6 +26,16 @@ pub const Input = struct { name: []const u8, bytes: []const u8 };
 
 /// Writes the archive of `members`, in order, to `ar_path`.
 pub fn write(gpa: Allocator, io: Io, dir: Io.Dir, ar_path: []const u8, members: []const Input) !void {
+    const bytes = try build(gpa, members);
+    defer gpa.free(bytes);
+    var atomic = try dir.createFileAtomic(io, ar_path, .{ .replace = true });
+    defer atomic.deinit(io);
+    try atomic.file.writeStreamingAll(io, bytes);
+    try atomic.replace(io);
+}
+
+/// The archive of `members`, in order. The caller frees it.
+pub fn build(gpa: Allocator, members: []const Input) ![]u8 {
     // Each member's symbols, and how many.
     var names: std.ArrayList(u8) = .empty;
     defer names.deinit(gpa);
@@ -80,11 +90,7 @@ pub fn write(gpa: Allocator, io: Io, dir: Io.Dir, ar_path: []const u8, members: 
         }
     }
     std.mem.writeInt(u64, out.items[index_start..][0..8], count, .big);
-
-    var atomic = try dir.createFileAtomic(io, ar_path, .{ .replace = true });
-    defer atomic.deinit(io);
-    try atomic.file.writeStreamingAll(io, out.items);
-    try atomic.replace(io);
+    return out.toOwnedSlice(gpa);
 }
 
 /// Writes a Darwin archive of arm64 Mach-O `members`, in order, to

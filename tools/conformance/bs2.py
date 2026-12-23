@@ -1,23 +1,12 @@
 """Gate bs2 execution against the live Zig 0.17.1 Linux Debug runner.
 
     zig build bs2
-    python3 tools/conformance/bs2.py --native zig-out/bin/bs2 > comparison.jsonl
-    python3 tools/conformance/bs2.py --std --native zig-out/bin/bs2 > std.jsonl
+    python3 tools/conformance/bs2.py zig-out/bin/bs2 > comparison.jsonl
+    python3 tools/conformance/bs2.py --std zig-out/bin/bs2 > std.jsonl
 
-Native mode compiles the same behavior.zig or std.zig once and runs its tests by
+bs2 compiles the same behavior.zig or std.zig once and runs its tests by
 protocol index. Compare by full name, never by discovery order. Any extra
 test fails the gate, even in a file Zig did not select.
-
-For the separate recursive top-level series:
-
-    zig build coverage-bs2 -- --execute --jsonl > isolated.jsonl
-    python3 tools/conformance/bs2.py isolated.jsonl > comparison.jsonl
-    zig build coverage-bs2 -- --execute --jsonl --std > isolated-std.jsonl
-    python3 tools/conformance/bs2.py --std isolated-std.jsonl > std.jsonl
-
-Both isolated sweeps supplement namespace tests selected by Zig. Behavior
-also needs its suite root, which is outside the swept directory. Both
-report missing tests as failures and require exact skips.
 """
 
 import argparse
@@ -86,53 +75,17 @@ def inventory(tests, files, std):
         path = sources[prefix]
         tail = full[len(prefix) + 1 :]
         name = Path(path).stem + "." + tail
-        nested = not re.match(r"(?:test\.|decltest\.|test_\d+$)", tail)
         key = path, name
         if key in result:
             raise ValueError(f"duplicate Zig key: {key}")
-        result[key] = full, outcome, nested
+        result[key] = full, outcome
     return result
 
 
-def read_rows(rows, lines, source):
-    for line in lines:
-        row = json.loads(line)
-        key = row["path"], row["name"]
-        if key in rows:
-            raise ValueError(f"duplicate bs2 key: {key}")
-        rows[key] = row, source
-
-
-def supplement(rows, *args, std=False):
-    cmd = ["zig", "build", "coverage-bs2", "--", "--execute", "--jsonl"]
-    if std:
-        cmd.append("--std")
-    cmd.extend(args)
-    read_rows(rows, subprocess.check_output(cmd, text=True).splitlines(), "supplement")
-
-
-def unselected_tests(files):
-    # Zig 0.17.1's remaining files have only simple, column-zero test
-    # declarations. Reject unfamiliar spellings rather than exempting a file.
-    for path in files:
-        unnamed = 0
-        for line in (BEHAVIOR.with_suffix("") / path).read_text().splitlines():
-            if not line.startswith("test "):
-                continue
-            if line == "test {":
-                tail = f"test_{unnamed}"
-                unnamed += 1
-            elif match := re.fullmatch(r'test "([^"\\]*)" \{', line):
-                tail = "test." + match[1]
-            else:
-                raise ValueError(f"unknown test declaration in {path}: {line}")
-            yield path, Path(path).stem + "." + tail
-
-
-def native_rows(args, files, test):
+def run_bs2(args, files, test):
     with tempfile.TemporaryDirectory() as workdir:
         binary = Path(workdir).resolve() / "suite"
-        subprocess.run([args.native, *test, "--test-no-exec", f"-femit-bin={binary}"], check=True)
+        subprocess.run([args.bs2, *test, "--test-no-exec", f"-femit-bin={binary}"], check=True)
         names, err = query_test_names(binary, args, workdir)
         if names is None:
             raise ValueError(f"bs2 test metadata unavailable: {err}")
@@ -145,38 +98,37 @@ def native_rows(args, files, test):
         if status != "ok":
             raise ValueError(log)
     rows = {}
-    for (path, name), (full, i, _) in tests.items():
+    for (path, name), (full, i) in tests.items():
         result, detail = results[i]
         row = {"path": path, "name": name, "runner": full, "result": result}
         if detail:
             row["detail"] = detail
-        rows[path, name] = row, "native"
+        rows[path, name] = row
     return rows
 
 
-def compare(expected, rows, unselected):
-    for key in sorted(expected.keys() | rows.keys() | unselected):
+def compare(expected, rows):
+    for key in sorted(expected.keys() | rows.keys()):
         path, name = key
-        full, want, _ = expected.get(key, (None, None, False))
-        row, source = rows.get(key, ({"path": path, "name": name, "result": "missing"}, None))
-        if source is None:
+        full, want = expected.get(key, (None, None))
+        row = rows.get(key)
+        if row is None:
+            row = {"path": path, "name": name, "result": "missing"}
             status = "missing"
         elif want is None:
-            status = "unselected" if key in unselected else "unexpected"
+            status = "unexpected"
         elif row["result"] != want:
             status = "mismatch"
         else:
             status = want
-        yield dict(row, runner=full or row.get("runner"), expected=want, source=source, status=status)
+        yield dict(row, runner=full or row.get("runner"), expected=want, status=status)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("isolated", type=Path, nargs="?")
-    mode.add_argument("--native", type=Path, metavar="BS2")
+    parser.add_argument("bs2", type=Path)
     parser.add_argument("--std", action="store_true", help="compare std.zig instead of behavior.zig")
-    parser.add_argument("--run-timeout", type=float, default=5, help="seconds per native test")
+    parser.add_argument("--run-timeout", type=float, default=5, help="seconds per test")
     args = parser.parse_args()
     if subprocess.check_output(["zig", "version"], text=True).strip() != "0.17.1":
         raise ValueError("expected Zig 0.17.1")
@@ -190,33 +142,15 @@ def main():
     if run.returncode:
         sys.exit(run.stderr)
     expected = inventory(runner(run.stderr), files, args.std)
-    unselected = set()
-    if args.native:
-        rows = native_rows(args, files, test)
-    else:
-        rows = {}
-        with args.isolated.open() as stream:
-            read_rows(rows, stream, "isolated")
-        if not args.std:
-            supplement(rows, "--file", BEHAVIOR.name)
-        exact = []
-        for (path, name), (_, _, nested) in expected.items():
-            if nested and (path, name) not in rows:
-                exact.extend((path if args.std else f"behavior/{path}", name))
-        if exact:
-            supplement(rows, "--exact", *exact, std=args.std)
-        if args.std:
-            unselected = rows.keys() - expected.keys()
-        else:
-            unselected = set(unselected_tests(files - {path for path, _ in expected}))
+    rows = run_bs2(args, files, test)
     counts = Counter()
-    for row in compare(expected, rows, unselected):
+    for row in compare(expected, rows):
         print(json.dumps(row, ensure_ascii=False))
         counts[row["status"]] += 1
-    wanted = Counter(outcome for _, outcome, _ in expected.values())
+    wanted = Counter(outcome for _, outcome in expected.values())
     print(f"Zig selected {len(expected)}: {wanted['pass']} pass, {wanted['skip']} skip", file=sys.stderr)
     print("bs2: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())), file=sys.stderr)
-    return int(bool(counts.keys() - {"pass", "skip", "unselected"}))
+    return int(bool(counts.keys() - {"pass", "skip"}))
 
 
 if __name__ == "__main__":

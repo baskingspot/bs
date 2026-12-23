@@ -296,7 +296,6 @@ test "build discovers the release and paths in one env probe and rejects a misma
 
 test "zig cc and c++ observe header edits and clean a failed batch before retry" {
     const testing = std.testing;
-    const Reader = @import("elf_object").Reader;
     const io = testing.io;
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
@@ -349,9 +348,8 @@ test "zig cc and c++ observe header edits and clean a failed batch before retry"
             try testing.expectEqualStrings("", diagnostics.written());
             const objects = try result;
             try testing.expectEqual(2, objects.len);
-            for (objects, [_][]const u8{ "first", if (i == 0) "before" else "after" }) |bytes, name| {
-                var reader = try Reader.init(bytes);
-                try testing.expectEqualStrings(name, (try reader.next()).?.name);
+            for (objects, [_][]const u8{ "\x00first\x00", if (i == 0) "\x00before\x00" else "\x00after\x00" }) |bytes, name| {
+                try testing.expect(std.mem.find(u8, bytes, name) != null);
             }
         }
         var dir = try tmp.dir.openDir(io, "cache", .{ .iterate = true });

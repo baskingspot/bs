@@ -5,9 +5,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const ProgramFamily = @import("ProgramFamily.zig");
-const File = ProgramFamily.File;
-const Program = ProgramFamily.Program;
+const Program = struct { files: []const File, expected: u8 };
+const File = struct { path: []const u8, bytes: [:0]const u8 };
 
 pub const Family = enum {
     value,
@@ -7474,32 +7473,25 @@ const Overwrite = packed struct(u6) {
     }
 };
 
-// Compile the same files together under upstream Debug. A generator error
-// or wrong prediction must stop the sweep before bs2 gets any blame.
+// The index of a family's program is the feature mask, so every subset has
+// an independently checked result. Upstream runs the same suite before bs2:
+// a generator error or wrong prediction must not get bs2 any blame.
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     var dir = try Io.Dir.cwd().createDirPathOpen(init.io, args[1], .{});
     defer dir.close(init.io);
     var suite: Io.Writer.Allocating = .init(a);
-    const families = std.enums.values(Family);
-    var groups: [families.len]ProgramFamily = undefined;
-    inline for (families, &groups) |family, *group| {
-        const programs = try a.alloc(Program, 1 << @bitSizeOf(family.Options()));
-        group.* = .{ .name = @tagName(family), .programs = programs };
-        for (programs, 0..) |*program, mask| {
+    inline for (comptime std.enums.values(Family)) |family| {
+        for (0..1 << @bitSizeOf(family.Options())) |mask| {
             const name = try a.print("{t}-{d}", .{ family, mask });
-            program.* = try family.render(a, @intCast(mask));
+            const program = try family.render(a, @intCast(mask));
             try dir.createDirPath(init.io, name);
             for (program.files) |file| try dir.writeFile(init.io, .{ .sub_path = try a.print("{s}/{s}", .{ name, file.path }), .data = file.bytes });
             try suite.writer.print("test \"{0s}\" {{ try @import(\"std\").testing.expectEqual(@as(u8, {1d}), @import(\"{0s}/root.zig\").main()); }}\n", .{ name, program.expected });
         }
     }
-    try dir.writeFile(init.io, .{ .sub_path = "oracle.zig", .data = suite.written() });
-    // Pass the same inputs as data so editing a generator cannot rebuild Sema.
-    var cases: Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(&groups, .{}, &cases.writer);
-    try dir.writeFile(init.io, .{ .sub_path = "cases.json", .data = cases.written() });
+    try dir.writeFile(init.io, .{ .sub_path = "suite.zig", .data = suite.written() });
 }
 
 // A noinline specialization keeps its own frame. Pass a declared type, or a

@@ -2,16 +2,6 @@ const std = @import("std");
 
 const zon = @import("build.zig.zon");
 
-const codegen_tests = @import("src/bs2/codegen_tests.zig");
-const extended = @import("src/bs2/compiler/ir/extended.zig");
-const fused = @import("src/bs2/compiler/ir/fused.zig");
-const component_tests = @import("src/bs2/component_tests.zig");
-const declaration_tests = @import("src/bs2/declaration_tests.zig");
-const host_tests = @import("src/bs2/host_tests.zig");
-const leaf_tests = @import("src/bs2/leaf_tests.zig");
-const math_symbols = @import("src/bs2/math_symbols.zig");
-const syntax_tests = @import("src/bs2/syntax_tests.zig");
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -37,7 +27,7 @@ pub fn build(b: *std.Build) void {
     // ThreadSanitizer intercepts; std's SafeAllocator hands memory between
     // threads in ways it cannot see, and every reuse then looks like a race.
     const sanitize_thread = b.option(bool, "sanitize-thread", "Build bs with ThreadSanitizer (use with -Doptimize=fast)") orelse false;
-    const strip = b.option(bool, "strip", "Omit debug info in bs or the bs2 session test binaries");
+    const strip = b.option(bool, "strip", "Omit debug info in bs");
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -119,18 +109,9 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run bs's Debug unit and integration tests");
     const unit_step = b.step("test-unit", "Run bs's unit tests");
     const bs2_step = b.step("test-bs2", "Check bs2 domains and compile edited programs");
-    const bs2 = b.createModule(.{ .root_source_file = b.path("src/bs2/Session.zig"), .target = target, .optimize = .debug });
-    bs2.addImport(frontend.name, frontend.module);
-    bs2.addAnonymousImport("builtin_source", .{ .root_source_file = b.path("src/Builtin.zig"), .imports = &.{frontend} });
-    bs2.addAnonymousImport("std_start", .{ .root_source_file = std.Build.LazyPath.zig_lib.path(b, "std/start.zig") });
     const domains: Bs2Domains = .{ .b = b, .target = target, .suite = bs2_step };
-    const source = domains.add("common/source");
     const diagnostic = domains.add("common/diagnostic");
-    diagnostic.addImport("source", source);
-    bs2.addImport("source", source);
     const import_path = domains.add("common/import_path");
-    bs2.addImport("import_path", import_path);
-    bs2.addImport("diagnostic", diagnostic);
     const platform = domains.add("common/target");
     const cli = domains.add("driver/cli");
     cli.addImport("import_path", import_path);
@@ -141,168 +122,7 @@ pub fn build(b: *std.Build) void {
     const depfile = domains.add("interop/depfile");
     cli.addImport("translate_c", domains.add("interop/translate_c"));
     const protocol = domains.add("build/protocol");
-    const runner = domains.add("tooling/test_runner");
-    runner.addImport(frontend.name, frontend.module);
-    bs2.addImport("test_runner", runner);
-    bs2.addImport("test_protocol", domains.add("tooling/test_protocol"));
-    const startup = b.addObject(.{ .name = "test_start", .root_module = b.createModule(.{
-        .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux }),
-        .optimize = .debug,
-    }) });
-    startup.root_module.addAssemblyFile(b.path("src/bs2/test_start.s"));
-    const text = b.addObjCopy(startup.getEmittedBin(), .{ .format = .binary, .only_section = ".text" });
-    bs2.addAnonymousImport("test_start.bin", .{ .root_source_file = text.getOutput() });
-    mathRuntime(b, bs2);
-    const atom = domains.add("link/atom");
-    const objects = domains.add("link/objects");
-    const archive = domains.add("link/archive");
-    objects.addImport("archive", archive);
-    const elf_object = domains.add("link/elf_object");
-    objects.addImport("elf_object", elf_object);
-    objects.addImport("atom", atom);
-    bs2.addImport("objects", objects);
-    const dwarf = domains.add("link/dwarf");
-    dwarf.addImport("atom", atom);
-    dwarf.addImport("import_path", import_path);
-    objects.addImport("dwarf", dwarf);
-    const elf = domains.add("link/elf");
-    elf.addImport("atom", atom);
-    elf.addImport("dwarf", dwarf);
-    bs2.addImport("atom", atom);
-    bs2.addImport("elf", elf);
-    const relocatable = domains.add("link/elf_relocatable");
-    relocatable.addImport("atom", atom);
-    relocatable.addImport("dwarf", dwarf);
-    bs2.addImport("elf_relocatable", relocatable);
-    const types = domains.add("compiler/types");
-    bs2.addImport("types", types);
-    bs2.addImport("bit_cast", domains.add("compiler/bit_cast"));
-    const compile_log = domains.add("compiler/compile_log");
-    compile_log.addImport("diagnostic", diagnostic);
-    bs2.addImport("compile_log", compile_log);
-    bs2.addImport("extern_type", domains.add("compiler/extern_type"));
-    bs2.addImport("field_parent", domains.add("compiler/field_parent"));
-    bs2.addImport("module_asm", domains.add("compiler/module_asm"));
-    bs2.addImport("value_flow", domains.add("compiler/value_flow"));
-    const error_sets = domains.add("compiler/error_sets");
-    bs2.addImport("error_sets", error_sets);
-    inline for (.{ "enum_tags", "packed_value", "pointer_type", "vector_scan", "wide_literal" }) |name| {
-        const module = domains.add("compiler/" ++ name);
-        module.addImport("types", types);
-        bs2.addImport(name, module);
-    }
-    const word_math = domains.add("compiler/word_math");
-    bs2.import_table.get("wide_literal").?.addImport("word_math", word_math);
-    const names = domains.add("compiler/names");
-    names.addImport(frontend.name, frontend.module);
-    bs2.addImport("names", names);
-    const zon_values = domains.add("compiler/zon_values");
-    zon_values.addImport(frontend.name, frontend.module);
-    zon_values.addImport("names", names);
-    bs2.addImport("zon_values", zon_values);
-    const function_coercion = domains.add("compiler/function_coercion");
-    function_coercion.addImport("names", names);
-    bs2.addImport("function_coercion", function_coercion);
-    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "expression_site", "generic", "local_namespace", "backend", "cleanups", "comptime_call", "enum_decl", "union_decl", "asm_operand", "syscall_asm", "undefined_math" }) |name| {
-        const module = domains.add("compiler/" ++ name);
-        module.addImport(frontend.name, frontend.module);
-        if (comptime std.mem.eql(u8, name, "backend") or std.mem.eql(u8, name, "error_flow") or std.mem.eql(u8, name, "generic") or std.mem.eql(u8, name, "local_namespace")) module.addImport("names", names);
-        bs2.addImport(name, module);
-    }
-    bs2.import_table.get("error_flow").?.addImport("error_sets", error_sets);
-    bs2.import_table.get("comptime_call").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
-    bs2.import_table.get("expression_site").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
-    bs2.import_table.get("expression_site").?.addImport("iteration", bs2.import_table.get("iteration").?);
-    bs2.import_table.get("iteration").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
-    bs2.import_table.get("iteration").?.addImport("cleanups", bs2.import_table.get("cleanups").?);
-    bs2.import_table.get("local_namespace").?.addImport("iteration", bs2.import_table.get("iteration").?);
-    const comptime_budget = domains.add("compiler/comptime_budget");
-    bs2.addImport("comptime_budget", comptime_budget);
-    const ir = domains.add("compiler/ir");
-    ir.addImport("comptime_budget", comptime_budget);
-    ir.addImport("word_math", word_math);
-    ir.addImport("half", domains.add("compiler/half"));
-    ir.addImport("types", types);
-    const memory = domains.add("compiler/memory");
-    ir.addImport("memory", memory);
-    bs2.addImport("memory", memory);
-    bs2.addImport("ir", ir);
-    bs2.import_table.get("syscall_asm").?.addImport("ir", ir);
-    const scalar_peers = domains.add("compiler/scalar_peers");
-    scalar_peers.addImport("types", types);
-    scalar_peers.addImport("ir", ir);
-    scalar_peers.addImport("wide_literal", bs2.import_table.get("wide_literal").?);
-    bs2.addImport("scalar_peers", scalar_peers);
-    const integer_ir = domains.add("compiler/integer_ir");
-    integer_ir.addImport("types", types);
-    integer_ir.addImport("ir", ir);
-    bs2.addImport("integer_ir", integer_ir);
-    inline for (.{ "assignment_join", "atomic_rules", "byte_loop", "call_outputs", "constant_joins", "cursor_window", "float_coercion", "reduction" }) |name| {
-        const module = domains.add("compiler/" ++ name);
-        module.addImport("ir", ir);
-        bs2.addImport(name, module);
-    }
-    bs2.import_table.get("byte_loop").?.addImport("memory", memory);
-    const integer_facts = domains.add("compiler/integer_facts");
-    integer_facts.addImport("ir", ir);
-    integer_facts.addImport("cursor_window", bs2.import_table.get("cursor_window").?);
-    bs2.addImport("integer_facts", integer_facts);
-    const call_layout = domains.add("compiler/call_layout");
-    call_layout.addImport("ir", ir);
-    call_layout.addImport("pointer_type", bs2.import_table.get("pointer_type").?);
-    bs2.addImport("call_layout", call_layout);
-    _ = domains.add("codegen/aarch64");
-    const copies = domains.add("codegen/parallel_copies");
-    copies.addImport("ir", ir);
-    bs2.addImport("parallel_copies", copies);
-    bs2.addImport("sysv_amd64", domains.add("codegen/sysv_amd64"));
-    bs2.addImport("x86_64", domains.add("codegen/x86_64"));
-    bs2.import_table.get("x86_64").?.addImport("ir", ir);
-    bs2.addImport("scheduler", domains.add("session/scheduler"));
-    bs2.addImport("dependency_graph", domains.add("session/dependency_graph"));
-    const atom_cache = domains.add("session/atom_cache");
-    atom_cache.addImport("atom", atom);
-    bs2.addImport("atom_cache", atom_cache);
-    const declaration_cache = domains.add("session/declaration_cache");
-    declaration_cache.addImport("atom", atom);
-    bs2.addImport("declaration_cache", declaration_cache);
-
-    // Only test-bs2 batches tests. Keep the encoders cheap to rebuild and
-    // the frontend out of the other leaf and component tests.
-    const codegen = domains.group("codegen_tests");
-    codegen.addImport("ir", ir);
-    codegen.addImport("types", types);
-    codegen.addImport("wide_literal", bs2.import_table.get("wide_literal").?);
-    codegen.addImport("pointer_type", bs2.import_table.get("pointer_type").?);
-    codegen.addImport("target", platform);
-    codegen.addImport("atom", atom);
-    codegen.addImport("import_path", import_path);
-    _ = domains.group("leaf_tests");
-    const components = domains.group("component_tests");
-    for ([_]*std.Build.Module{ diagnostic, ir, cli, elf, relocatable, objects }) |component| {
-        const deps = component.import_table;
-        for (deps.keys(), deps.values()) |name, dep| components.addImport(name, dep);
-    }
-    // Syntax imports names, aggregate and cleanups as dependencies.
-    // Run their own tests under another root to avoid duplicate modules.
-    domains.group("declaration_tests").addImport(frontend.name, frontend.module);
-    const syntax = domains.group("syntax_tests");
-    syntax.addImport("aggregate", bs2.import_table.get("aggregate").?);
-    syntax.addImport("error_sets", error_sets);
-    syntax.addImport(frontend.name, frontend.module);
-    syntax.addImport("names", names);
-    syntax.addImport("iteration", bs2.import_table.get("iteration").?);
-    syntax.addImport("ir", ir);
-    syntax.addImport("cursor_window", bs2.import_table.get("cursor_window").?);
     unit_step.dependOn(bs2_step);
-    const coverage = domains.add("tooling/coverage");
-    coverage.addImport("session", bs2);
-    coverage.addImport("import_path", import_path);
-    coverage.addImport("test_runner", runner);
-    coverage.addImport(frontend.name, frontend.module);
-    const measure = b.addRunArtifact(b.addExecutable(.{ .name = "coverage-bs2", .root_module = coverage }));
-    measure.addPassthruArgs();
-    b.step("coverage-bs2", "Count behavior test roots bs2 can compile and link in Debug").dependOn(&measure.step);
     const c_sources = b.createModule(.{
         .root_source_file = b.path("src/bs2/driver/main/c_sources.zig"),
         .target = target,
@@ -311,26 +131,24 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cc", .module = cc },
             .{ .name = "depfile", .module = depfile },
             .{ .name = "toolchain", .module = toolchain },
-            .{ .name = "elf_object", .module = elf_object },
         },
     });
     const cc_step = b.step("test-bs2-cc", "Check bs2 C inputs with upstream zig cc");
     cc_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = c_sources })).step);
-    // bs2's compiler is bs's own (src/Core.zig), behind bs2's session.
+    // bs2's compiler is bs's own (src/Core.zig).
     const core = b.createModule(.{ .root_source_file = b.path("src/Core.zig"), .target = target, .optimize = optimize, .imports = &.{frontend} });
     core.addOptions("build_options", options);
-    const core_session = b.createModule(.{ .root_source_file = b.path("src/bs2/CoreSession.zig"), .target = target, .optimize = optimize, .imports = &.{
+    const session = b.createModule(.{ .root_source_file = b.path("src/bs2/Session.zig"), .target = target, .optimize = optimize, .imports = &.{
         .{ .name = "core", .module = core },
         .{ .name = "diagnostic", .module = diagnostic },
         .{ .name = "import_path", .module = import_path },
-        .{ .name = "objects", .module = objects },
     } });
     const driver = b.createModule(.{
         .root_source_file = b.path("src/bs2/driver/main/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "session", .module = core_session },
+            .{ .name = "session", .module = session },
             .{ .name = "diagnostic", .module = diagnostic },
             .{ .name = "target", .module = platform },
             .{ .name = "cli", .module = cli },
@@ -345,14 +163,6 @@ pub fn build(b: *std.Build) void {
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver }));
     b.step("test-bs2-driver", "Test bs2's driver and its cached rebuilds").dependOn(&driver_tests.step);
     bs2_step.dependOn(&driver_tests.step);
-    // Coverage exercises the same compiler as the session fixtures. Give
-    // it this root's Session so the test binary compiles it only once.
-    const session_tests = domains.group("session_tests");
-    session_tests.strip = strip;
-    for (bs2.import_table.keys(), bs2.import_table.values()) |name, dep| session_tests.addImport(name, dep);
-    for (coverage.import_table.keys(), coverage.import_table.values()) |name, dep| {
-        session_tests.addImport(name, if (dep == bs2) session_tests else dep);
-    }
     // Thousands of small programs in one executable: one compile, one run.
     const corpus_step = b.step("test-bs2-corpus", "Compile test/bs2/corpus with bs2 and check every program's result");
     const corpus = b.addRunArtifact(driver_exe);
@@ -364,25 +174,6 @@ pub fn build(b: *std.Build) void {
     run_corpus.expectExitCode(0);
     corpus_step.dependOn(&run_corpus.step);
     bs2_step.dependOn(corpus_step);
-    const focus = b.step("test-bs2-session", "Run named session tests matching -Dfilter (repeatable)");
-    if (b.option([]const []const u8, "filter", "Test name substring for test-bs2-session")) |filters| {
-        const root = b.createModule(.{
-            .root_source_file = b.path("src/bs2/session_focus.zig"),
-            .target = target,
-            .optimize = .debug,
-            .strip = strip,
-        });
-        for (session_tests.import_table.keys(), session_tests.import_table.values()) |name, dep| {
-            root.addImport(name, if (dep == session_tests) root else dep);
-        }
-        const selection = b.addOptions();
-        selection.addOption([]const []const u8, "filters", filters);
-        root.addOptions("selection", selection);
-        const run = b.addRunArtifact(b.addTest(.{ .name = "session_focus", .root_module = root, .filters = filters }));
-        // Running a few tests costs less than hashing the Debug binary for a cached result.
-        run.has_side_effects = true;
-        focus.dependOn(&run.step);
-    } else focus.dependOn(&b.addFail("Pass -Dfilter='test name substring'").step);
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
         const inputs = b.addWriteFiles();
         _ = inputs.add("lib.zig", "pub fn leaf() u8 { return 40; }");
@@ -1042,69 +833,19 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = .debug,
     }) });
-    // Cache the generated suite between Sema edits. A live oracle would
-    // keep reading the previous output directory after a generator edit.
-    generator.incremental = false;
-    const programs = b.addRunArtifact(generator);
-    const sources = programs.addOutputDirectoryArg2("programs", .{});
-    const oracle_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = sources.path(b, "oracle.zig"),
+    const suite = b.addRunArtifact(generator).addOutputDirectoryArg2("programs", .{}).path(b, "suite.zig");
+    const oracle = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = suite,
         .target = b.graph.host,
         .optimize = .debug,
-    }) });
-    oracle_tests.incremental = false;
-    const oracle = b.addRunArtifact(oracle_tests);
-    const replay = b.createModule(.{
-        .root_source_file = b.path("src/bs2/program_check.zig"),
-        .target = target,
-        .optimize = .debug,
-    });
-    for (bs2.import_table.keys(), bs2.import_table.values()) |name, dep| replay.addImport(name, dep);
-    const sweep = b.addRunArtifact(b.addExecutable(.{ .name = "check-programs", .root_module = replay }));
-    sweep.addFileArg(sources.path(b, "cases.json"));
-    if (b.option([]const u8, "case", "Replay one generated Zig program by name")) |name| sweep.addArg(name);
-    sweep.has_side_effects = true;
+    }) }));
+    const sweep = b.addRunArtifact(driver_exe);
+    sweep.addArgs(&.{ "test", "-mcpu", "baseline" });
+    if (b.option([]const u8, "case", "Run only the generated programs whose name contains this")) |name| sweep.addArgs(&.{ "--test-filter", name });
+    sweep.addFileArg(suite);
+    sweep.expectExitCode(0);
     sweep.step.dependOn(&oracle.step);
-    b.step("test-bs2-programs", "Compare small legal Zig programs with upstream Debug").dependOn(&sweep.step);
-    const bench_bs2 = b.addExecutable(.{ .name = "bench-bs2", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/bs2/bench.zig"),
-        .target = target,
-        .optimize = .debug,
-        .imports = &.{.{ .name = "session", .module = bs2 }},
-    }) });
-    b.step("bench-bs2", "Measure in-memory Debug revision throughput").dependOn(&b.addRunArtifact(bench_bs2).step);
-    // Only the standalone benchmark driver invokes LLVM, never the build.
-    const reduction_tool = b.createModule(.{
-        .root_source_file = b.path("tools/llvm_reduction/main.zig"),
-        .target = target,
-        .optimize = .debug,
-        .imports = &.{ .{ .name = "session", .module = bs2 }, .{ .name = "ir", .module = ir } },
-    });
-    reduction_tool.addImport("reduction", bs2.import_table.get("reduction").?);
-    const emit_reduction = b.addExecutable(.{ .name = "emit-reduction", .root_module = reduction_tool });
-    const reductions = b.step("test-bs2-reduction", "Test and install the Debug reduction emitter without LLVM");
-    reductions.dependOn(&b.addInstallArtifact(emit_reduction, .{}).step);
-    reductions.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = reduction_tool })).step);
-    const llvm_program = b.createModule(.{
-        .root_source_file = b.path("tools/llvm_program/main.zig"),
-        .target = target,
-        .optimize = .debug,
-        .imports = &.{ .{ .name = "session", .module = bs2 }, .{ .name = "ir", .module = ir } },
-    });
-    llvm_program.addImport("byte_loop", bs2.import_table.get("byte_loop").?);
-    llvm_program.addImport("cursor_window", bs2.import_table.get("cursor_window").?);
-    llvm_program.addImport("integer_facts", integer_facts);
-    llvm_program.addImport("sysv_amd64", bs2.import_table.get("sysv_amd64").?);
-    llvm_program.addImport("import_path", import_path);
-    llvm_program.addImport("cli", cli);
-    llvm_program.addImport("reduction", bs2.import_table.get("reduction").?);
-    llvm_program.addAnonymousImport("reduction_emitter", .{
-        .root_source_file = b.path("tools/llvm_reduction/reduction.zig"),
-        .imports = &.{ .{ .name = "ir", .module = ir }, .{ .name = "reduction", .module = bs2.import_table.get("reduction").? } },
-    });
-    const llvm_program_step = b.step("test-bs2-llvm-program", "Test and install the Debug whole-program emitter without LLVM");
-    llvm_program_step.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "emit-program", .root_module = llvm_program }), .{}).step);
-    llvm_program_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = llvm_program })).step);
+    b.step("test-bs2-programs", "Check 15,232 generated Zig programs with upstream, then with bs2").dependOn(&sweep.step);
     const run_step = b.step("test-run", "Build and run test/run's programs and test/language/zig016.zig");
     const edit_step = b.step("test-edit", "Edit and donor builds: test/run's programs with those headers, test/run's scripts, test/diag's edit builds");
     const cache_step = b.step("test-cache", "Link inputs, objects, lint configs and languages through the cache");
@@ -1346,7 +1087,7 @@ pub fn build(b: *std.Build) void {
         const fail = b.addFail("Tests require Debug. Omit -Doptimize or use -Doptimize=debug.");
         for (b.top_level_steps.values()) |top| {
             const name = top.step.name;
-            if (!std.mem.startsWith(u8, name, "test") and !std.mem.eql(u8, name, "coverage-bs2") and !std.mem.eql(u8, name, "bench-bs2")) continue;
+            if (!std.mem.startsWith(u8, name, "test")) continue;
             top.step.dependencies.clearRetainingCapacity();
             top.step.dependOn(&fail.step);
         }
@@ -1367,41 +1108,7 @@ const Bs2Domains = struct {
         });
         const step = d.b.step("test-" ++ name, "Run bs2 " ++ name ++ " tests");
         step.dependOn(&d.b.addRunArtifact(d.b.addTest(.{ .root_module = module })).step);
-        // New domains run independently until a batch imports them.
-        inline for (.{ codegen_tests, component_tests, declaration_tests, host_tests, leaf_tests, syntax_tests }) |batch| if (@hasDecl(batch, name)) return module;
         d.suite.dependOn(step);
-        return module;
-    }
-
-    // Zig only collects tests in the main module. Import domain files by
-    // path there, keeping each named dependency outside its consumer's group.
-    fn group(d: Bs2Domains, comptime name: []const u8) *std.Build.Module {
-        const module = d.b.createModule(.{
-            .root_source_file = d.b.path("src/bs2/" ++ name ++ ".zig"),
-            .target = d.target,
-            .optimize = .debug,
-        });
-        // Session execution takes as long as compilation. Share one binary
-        // across independent processes so each has its own std.testing state.
-        const sharded = std.mem.eql(u8, name, "session_tests") and d.target.result.os.tag == .linux and d.target.result.cpu.arch == .x86_64;
-        if (sharded) module.addAnonymousImport("zig_test_runner", .{
-            .root_source_file = std.Build.LazyPath.zig_lib.path(d.b, "compiler/test_runner.zig"),
-        });
-        const tests = d.b.addTest(.{
-            .name = name,
-            .root_module = module,
-            .test_runner = if (sharded) .{ .path = d.b.path("tools/session_runner.zig"), .mode = .server } else null,
-        });
-        const count: usize = if (sharded) 4 else 1;
-        for (0..count) |i| {
-            const run = d.b.addRunArtifact(tests);
-            if (sharded) {
-                const shard = d.b.fmt("{d}/{d}", .{ i + 1, count });
-                run.setName(d.b.fmt("run test session_tests {s}", .{shard}));
-                run.addArg(d.b.fmt("--shard={s}", .{shard}));
-            }
-            d.suite.dependOn(&run.step);
-        }
         return module;
     }
 };
@@ -3235,74 +2942,6 @@ fn defaultZigLibDir(b: *std.Build) []const u8 {
     const zig_exe = std.Io.Dir.cwd().realPathFileAlloc(io, zig, b.allocator) catch |err|
         std.debug.panic("unable to resolve zig executable path '{s}': {t}", .{ zig, err });
     return b.pathJoin(&.{ std.Io.Dir.path.dirname(zig_exe).?, "lib" });
-}
-
-/// Use the pinned compiler_rt's range reduction and rounding without a system
-/// libm. Keep the big integer routines out of scalar-only executables.
-fn mathRuntime(b: *std.Build, bs2: *std.Build.Module) void {
-    const rt = b.addObject(.{ .name = "compiler_rt", .use_llvm = true, .root_module = b.createModule(.{
-        .root_source_file = b.path("src/bs2/math_runtime.zig"),
-        .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 } }),
-        .optimize = .debug,
-        .pic = true,
-        .stack_check = false,
-        .stack_protector = false,
-        .unwind_tables = .none,
-        .valgrind = false,
-        .error_tracing = false,
-    }) });
-    // Otherwise LLVM re-emits the unchanged runtime on each live Debug edit.
-    rt.incremental = false;
-    rt.link_function_sections = true;
-    rt.link_data_sections = true;
-    rt.bundle_compiler_rt = false;
-    // Link Zig's normal Debug compiler-rt separately. Importing its sources
-    // into the wrapper adds a checked u7 cast that traps on f128 underflow.
-    const bundled = b.addObject(.{ .name = "math", .use_llvm = true, .root_module = b.createModule(.{
-        .target = rt.root_module.resolved_target.?,
-        .optimize = .debug,
-        .pic = true,
-    }) });
-    bundled.root_module.addObject(rt);
-    bundled.bundle_compiler_rt = true;
-    bundled.link_function_sections = true;
-    bundled.link_data_sections = true;
-    const script = b.addWriteFiles().add("runtime.ld", "SECTIONS { /DISCARD/ : { *(.debug*) } }");
-    const tool = b.addExecutable(.{ .name = "math_object", .root_module = b.createModule(.{
-        .root_source_file = b.path("tools/math_object.zig"),
-        .target = b.graph.host,
-        .optimize = .debug,
-    }) });
-    tool.incremental = false;
-    const runtimes = [_]math_symbols.Runtime{ .scalar, .wide, .unary };
-    inline for (.{ "math.o", "wide_math.o", "unary_math.o" }, runtimes) |name, runtime| {
-        const math = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-r", "--gc-sections", "-T" });
-        math.addFileArg(script);
-        for (math_symbols.symbols(extended.Unary)) |entry| {
-            const symbol, const required = entry;
-            if (runtime.includes(required)) math.addArgs(&.{ "-u", symbol });
-        }
-        math.addArgs(&.{ "-u", "__udivmodti4" });
-        if (runtime.includes(.wide)) {
-            math.addArgs(&.{ "-u", "__bs_word_math" });
-            math.addArgs(&.{ "-u", "__bs2_fma16" });
-            inline for (.{ false, true }) |quad| {
-                math.addArgs(&.{ "-u", fused.symbol(quad), "-u", fused.castSymbol(quad) });
-                inline for (.{ 16, 32, 64 }) |bits| math.addArgs(&.{ "-u", fused.widenSymbol(quad, bits), "-u", fused.narrowSymbol(quad, bits) });
-            }
-            inline for (std.enums.values(extended.Op)) |op|
-                math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
-        }
-        if (runtime.includes(.unary)) {
-            inline for (std.enums.values(extended.Unary)) |op|
-                math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
-        }
-        math.addFileArg(bundled.getEmittedBin());
-        math.addArg("-o");
-        const trim = b.addRunArtifact(tool);
-        trim.addFileArg(math.addOutputFileArg("exports.o"));
-        bs2.addAnonymousImport(name, .{ .root_source_file = trim.addOutputFileArg(name) });
-    }
 }
 
 /// Upstream zig builds the docs viewer and web client. Debug bs embeds
