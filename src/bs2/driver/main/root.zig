@@ -357,7 +357,8 @@ const Revision = struct {
             .dirs = r.host.dirs,
             .args = key.items,
             .target = try r.arena.print("x86_64-linux@{s}", .{session.cpu.name}),
-            .trusted_lib = r.lib.?.trusted,
+            // People edit std too, so its files are checked like any other.
+            .trusted_lib = false,
             .output = "",
             .alt_output = null,
             .timing = environ.get("BS_CACHE_TIMING") != null,
@@ -383,8 +384,6 @@ const Revision = struct {
         const opts = buildOptions(&command);
         errdefer session.cancel();
         defer for (session.inputs.keys()) |input| {
-            const lib = r.lib.?;
-            if (lib.trusted and std.mem.startsWith(u8, input, lib.path)) continue;
             r.watch(input) catch {}; // ziglint-ignore: Z026 -- out of memory loses a watch
         };
         var requested = try session.start(.{
