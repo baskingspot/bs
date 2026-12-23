@@ -295,7 +295,10 @@ fn storedBitcast(cg: *CodeGen, inst: Inst.Index) bool {
     const tags = cg.ir.instructions.items(.tag);
     for (insts[1..]) |x| {
         if (isDbg(tags[@backingInt(x)])) continue;
-        return tags[@backingInt(x)] == .store and cg.ir.instructions.items(.data)[@backingInt(x)].bin_op.rhs == inst.toRef();
+        // A dead store sets a variable whose loads read the bitcast itself
+        // (`Ssa.Live.fwd`), which its uses do not count.
+        return tags[@backingInt(x)] == .store and cg.ir.instructions.items(.data)[@backingInt(x)].bin_op.rhs == inst.toRef() and
+            live.items(.fate)[@backingInt(x)] != .dead;
     }
     return false;
 }

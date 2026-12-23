@@ -182,7 +182,18 @@ noinline fn search(hay: []const u8, needle: u8) void {
     mix(@intFromBool(std.mem.eql(u8, hay[1..], hay[0 .. hay.len - 1])));
 }
 
+/// A variable that only takes another's lanes under another name of their
+/// type, and is only read: both reads see the cast's value.
+noinline fn renamed(from: @Vector(4, u32)) bool {
+    var a = from;
+    var b: @Vector(4, c_uint) = a;
+    _ = .{ &a, &b };
+    const eq: [4]bool = a == b;
+    return std.mem.eql(bool, &eq, &@as([4]bool, @splat(true)));
+}
+
 pub fn main() void {
+    if (!renamed(.{ 1, 2, 3, 0xffffffff })) @panic("a renamed vector lost its lanes");
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64 }) |T| {
         inline for (.{ 2, 3, 4, 16, 33 }) |n| {
             if (n * @sizeOf(T) <= 128) {
