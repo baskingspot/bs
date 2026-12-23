@@ -2139,6 +2139,7 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "pointer value not based on parent struct", .@"bad-cast" },
     .{ "field '{s}' has index '{d}' but pointer value is index '{d}' of struct '{f}'", .@"bad-cast" },
     .{ "cannot get @fieldParentPtr of a comptime field", .@"comptime-required" },
+    .{ "cannot get @fieldParentPtr of 'len' field of tuple", .@"bad-cast" },
     .{ "pointer computation here causes illegal behavior", .@"out-of-bounds" },
     .{ "asm cannot output to const '{s}'", .@"assign-to-const" },
     .{ "extern union does not support enum tag type", .@"bad-type" },

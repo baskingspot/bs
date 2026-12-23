@@ -7751,22 +7751,31 @@ fn zirFieldParentPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileEr
     // As upstream, the result type may be an optional pointer.
     const result_ty = try sema.castDestType(block, src, extra.parent_ptr_type, false);
     const dest_ty = if (Type.class(ip, result_ty) == .optional and Type.class(ip, Type.childType(ip, result_ty)) == .pointer) Type.childType(ip, result_ty) else result_ty;
-    const flags: Zir.Inst.FullPtrCastFlags = @bitCast(@as(u5, @truncate(ext.small)));
-    if (dest_ty != result_ty) return sema.coerce(block, result_ty, try sema.fieldParentPtr(block, src, extra, dest_ty, flags.align_cast), src);
-    return sema.fieldParentPtr(block, src, extra, dest_ty, flags.align_cast);
+    const op: PtrCast = .{ .src = src, .operand_src = sema.callArgSrc(src, false, 1), .name = "@fieldParentPtr", .flags = @bitCast(@as(u5, @truncate(ext.small))) };
+    return sema.coerce(block, result_ty, try sema.fieldParentPtr(block, op, extra, dest_ty), src);
 }
 
-fn fieldParentPtr(sema: *Sema, block: *Block, src: Src, extra: Zir.Inst.FieldParentPtr, dest_ty: Index, align_cast: bool) CompileError!Ref {
+/// As upstream: the operand is cast to the pointer the field has through a
+/// `dest_ty`, stepped back to the parent, and the result, which has only
+/// the field's alignment yet, is cast to `dest_ty`. Each cast makes the
+/// checks of its own.
+fn fieldParentPtr(sema: *Sema, block: *Block, op: PtrCast, extra: Zir.Inst.FieldParentPtr, dest_ty: Index) CompileError!Ref {
     const ip = sema.ip;
+    const src = op.src;
     if (Type.class(ip, dest_ty) != .pointer or Type.ptrInfo(ip, dest_ty).flags.size != .one)
         return sema.fail(block, src, "expected single pointer type, found '{f}'", .{sema.fmtType(dest_ty)});
-    const parent_ty = Type.ptrInfo(ip, dest_ty).child;
+    const dest = Type.ptrInfo(ip, dest_ty);
+    const parent_ty = dest.child;
     const name = try sema.resolveConstString(block, src, sema.resolveInst(extra.field_name));
+    const name_src = sema.callArgSrc(src, false, 0);
     try sema.resolveLayout(block, src, parent_ty);
-    const field_index: u32 = switch (ip.keyTag(parent_ty)) {
-        .struct_type => try sema.structFieldIndex(block, sema.callArgSrc(src, false, 0), parent_ty, name),
-        .union_type => try sema.unionFieldIndex(block, sema.callArgSrc(src, false, 0), parent_ty, name),
-        .tuple_type => try sema.structFieldIndex(block, sema.callArgSrc(src, false, 0), parent_ty, name),
+    const field_index: u32 = switch (ip.indexToKey(parent_ty)) {
+        .struct_type => try sema.structFieldIndex(block, name_src, parent_ty, name),
+        .union_type => try sema.unionFieldIndex(block, name_src, parent_ty, name),
+        .tuple_type => |t| index: {
+            if (t.names.len == 0 and std.mem.eql(u8, name, "len")) return sema.fail(block, src, "cannot get @fieldParentPtr of 'len' field of tuple", .{});
+            break :index try sema.structFieldIndex(block, name_src, parent_ty, name);
+        },
         else => return sema.fail(block, src, "expected struct or union type, found '{f}'", .{sema.fmtType(parent_ty)}),
     };
     const is_comptime_field = switch (ip.indexToKey(parent_ty)) {
@@ -7774,26 +7783,40 @@ fn fieldParentPtr(sema: *Sema, block: *Block, src: Src, extra: Zir.Inst.FieldPar
         .tuple_type => |t| t.values[field_index] != .none,
         else => false,
     };
-    if (is_comptime_field) return sema.fail(block, sema.callArgSrc(src, false, 0), "cannot get @fieldParentPtr of a comptime field", .{});
-    // As upstream: a field less aligned than the parent pointer needs an
-    // `@alignCast`. A packed struct's or union's field pointers keep the
-    // parent's alignment.
-    if (!align_cast and !Type.isPacked(ip, parent_ty)) {
-        const dest_align = Type.ptrInfo(ip, dest_ty).flags.alignment;
-        const parent_align: u64 = if (dest_align != 0) @as(u64, 1) << (dest_align - 1) else Type.abiAlignment(ip, parent_ty);
-        const field_flag = try sema.fieldPtrAlignment(block, src, dest_align, parent_ty, field_index);
-        const field_align: u64 = if (field_flag != 0) @as(u64, 1) << (field_flag - 1) else Type.abiAlignment(ip, Type.fieldType(ip, parent_ty, field_index));
-        if (field_align < parent_align) {
-            const err = sema.fail(block, src, "{s} increases pointer alignment", .{"@fieldParentPtr"});
-            const span = src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file)));
-            try sema.zcu.addNote(sema.file, span, "parent pointer type '{f}' has alignment '{d}'; field '{s}' limits it to '{d}'", .{ sema.fmtType(dest_ty), parent_align, name, field_align });
-            try sema.zcu.addNote(sema.file, span, "use @alignCast to assert pointer alignment", .{});
-            return err;
-        }
+    if (is_comptime_field)
+        return sema.fail(block, name_src, "cannot get @fieldParentPtr of a comptime field", .{});
+    const operand = sema.resolveInst(extra.field_ptr);
+    const field_ptr_ty = try sema.fieldPtrType(block, src, dest, Type.fieldType(ip, parent_ty, field_index), field_index);
+    try sema.checkCastAllowsZero(block, op, sema.typeOf(operand), field_ptr_ty);
+    const field_ptr = try sema.ptrCastInner(block, op, field_ptr_ty, operand);
+    const field_align = sema.ptrAlignment(Type.ptrInfo(ip, field_ptr_ty)).?;
+    const parent_align = sema.ptrAlignment(dest).?;
+    const unaligned_ty = if (field_align == parent_align) dest_ty else ty: {
+        var info = dest;
+        info.flags.alignment = @intCast(std.math.log2_int(u64, field_align) + 1);
+        break :ty try sema.ptrType(info);
+    };
+    const parent_ptr = try sema.fieldPtrParent(block, op, field_ptr, unaligned_ty, name, field_index);
+    if (field_align == parent_align) return parent_ptr;
+    if (!op.flags.align_cast) {
+        const err = sema.fail(block, src, "{s} increases pointer alignment", .{op.name});
+        const span = src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file)));
+        try sema.zcu.addNote(sema.file, span, "parent pointer type '{f}' has alignment '{d}'; field '{s}' limits it to '{d}'", .{ sema.fmtType(dest_ty), parent_align, name, field_align });
+        try sema.zcu.addNote(sema.file, span, "use @alignCast to assert pointer alignment", .{});
+        return err;
     }
-    const field_ptr = sema.resolveInst(extra.field_ptr);
-    if (Type.class(ip, sema.typeOf(field_ptr)) != .pointer) return sema.fail(block, sema.callArgSrc(src, false, 1), "expected pointer type, found '{f}'", .{sema.fmtType(sema.typeOf(field_ptr))});
-    if (sema.resolveValue(field_ptr)) |v| if (!sema.isUndef(v)) {
+    return sema.ptrCastInner(block, .{ .src = src, .operand_src = src, .name = op.name, .flags = op.flags }, dest_ty, parent_ptr);
+}
+
+/// The pointer, of type `ty`, to the struct or union whose field `name`,
+/// at `field_index`, `field_ptr` points to.
+fn fieldPtrParent(sema: *Sema, block: *Block, op: PtrCast, field_ptr: Ref, ty: Index, name: []const u8, field_index: u32) CompileError!Ref {
+    const ip = sema.ip;
+    const src = op.src;
+    const parent_ty = Type.ptrInfo(ip, ty).child;
+    const offset = Type.fieldOffset(ip, parent_ty, field_index);
+    if (sema.resolveValue(field_ptr)) |v| {
+        if (sema.isUndef(v)) return sema.fail(block, op.operand_src, "use of undefined value here causes illegal behavior", .{});
         var k = ip.keyPayload(.ptr, v);
         // A field's first element, cast back to the field's type (or
         // reached by pointer arithmetic), is the field's address, as
@@ -7806,31 +7829,21 @@ fn fieldParentPtr(sema: *Sema, block: *Block, src: Src, extra: Zir.Inst.FieldPar
         const of_parent = k.base == .field and k.byte_offset == 0 and
             Type.ptrInfo(ip, ip.typeOf(k.base.field.base)).child == parent_ty;
         if (of_parent and k.base.field.index == field_index)
-            return sema.coercePtrTo(block, .fromInterned(k.base.field.base), dest_ty);
+            return sema.coercePtrTo(block, .fromInterned(k.base.field.base), ty);
         // As upstream: a comptime-known pointer must be the field's, or for
         // an extern struct lie far enough into the value it points into.
-        const layout = if (ip.keyTag(parent_ty) == .tuple_type) .auto else ip.structInfo(parent_ty).layout;
-        const ptr_src = sema.callArgSrc(src, false, 1);
-        if (layout == .auto) {
-            if (!of_parent) return sema.fail(block, ptr_src, "pointer value not based on parent struct", .{});
-            return sema.fail(block, src, "field '{s}' has index '{d}' but pointer value is index '{d}' of struct '{f}'", .{ name, field_index, k.base.field.index, sema.fmtType(parent_ty) });
+        switch (if (ip.keyTag(parent_ty) == .tuple_type) .auto else ip.structInfo(parent_ty).layout) {
+            .auto => {
+                if (!of_parent) return sema.fail(block, op.operand_src, "pointer value not based on parent struct", .{});
+                return sema.fail(block, src, "field '{s}' has index '{d}' but pointer value is index '{d}' of struct '{f}'", .{ name, field_index, k.base.field.index, sema.fmtType(parent_ty) });
+            },
+            .@"extern", .@"packed" => return .fromInterned(try sema.ptrSubtract(block, op.operand_src, k, offset, ty)),
         }
-        if (layout == .@"extern" and ip.keyTag(parent_ty) == .struct_type)
-            return .fromInterned(try sema.ptrSubtract(block, ptr_src, k, Type.fieldOffset(ip, parent_ty, field_index), dest_ty));
-    };
-    try sema.requireRuntime(block, src);
-    // A packed struct field's pointer has the struct's address (a bit
-    // pointer into its backing integer); its type must say which field.
-    if (Type.isPackedStruct(ip, parent_ty)) {
-        const fp = Type.ptrInfo(ip, sema.typeOf(field_ptr));
-        const dp = Type.ptrInfo(ip, dest_ty);
-        if (fp.packed_offset.bit_offset != dp.packed_offset.bit_offset + Type.packedFieldBitOffset(ip, parent_ty, field_index))
-            return sema.fail(block, src, "pointer type '{f}' is not a pointer to field '{s}' of '{f}'", .{ sema.fmtType(sema.typeOf(field_ptr)), name, sema.fmtType(parent_ty) });
     }
-    const offset = Type.fieldOffset(ip, parent_ty, field_index);
+    try sema.requireRuntime(block, src);
     const addr = try sema.addUnOp(block, .int_from_ptr, field_ptr);
     const parent_addr = if (offset == 0) addr else try sema.addBinOp(block, .sub_wrap, addr, .fromInterned(try sema.intValue(.usize_type, offset)));
-    return sema.addTyOp(block, .ptr_from_int, dest_ty, parent_addr);
+    return sema.addTyOp(block, .ptr_from_int, ty, parent_addr);
 }
 
 fn zirImport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
@@ -16324,17 +16337,17 @@ fn comptimeFieldPtr(sema: *Sema, is_const: bool, val: Index) CompileError!Ref {
     return .fromInterned(ptr);
 }
 
-fn fieldPtrAt(sema: *Sema, block: *Block, src: Src, ptr: Ref, field_ty: Index, i: u32) CompileError!Ref {
+/// The type of a pointer to field `i`, of type `field_ty`, through pointer
+/// type `p` to its aggregate, as upstream's `fieldPtrType`.
+fn fieldPtrType(sema: *Sema, block: *Block, src: Src, p: InternPool.PtrType, field_ty: Index, i: u32) CompileError!Index {
     const ip = sema.ip;
-    const p = Type.ptrInfo(ip, sema.typeOf(ptr));
+    if (Type.isPacked(ip, p.child)) try sema.resolveLayout(block, src, p.child);
     if (Type.isPackedStruct(ip, p.child)) {
         // A bit pointer into the struct's backing integer, at the same
         // address as the struct.
-        try sema.resolveLayout(block, src, p.child);
-        const bit_offset = p.packed_offset.bit_offset + Type.packedFieldBitOffset(ip, p.child, i);
         // The struct pointer's alignment, always explicit, as upstream.
         const alignment: u6 = if (p.flags.alignment != 0) p.flags.alignment else @intCast(std.math.log2_int(u64, Type.abiAlignment(ip, p.child)) + 1);
-        const result_ty = try sema.ptrType(.{
+        return sema.ptrType(.{
             .child = field_ty,
             .flags = .{ .is_const = p.flags.is_const, .is_volatile = p.flags.is_volatile, .address_space = p.flags.address_space, .alignment = alignment },
             .packed_offset = .{
@@ -16344,27 +16357,37 @@ fn fieldPtrAt(sema: *Sema, block: *Block, src: Src, ptr: Ref, field_ty: Index, i
                     .x86_64_linux => @intCast(Type.abiSize(ip, p.child)),
                     .aarch64_macos, .aarch64_linux => @intCast((@as(u32, Type.packedBits(ip, p.child).?) + 7) / 8),
                 },
-                .bit_offset = bit_offset,
+                .bit_offset = p.packed_offset.bit_offset + Type.packedFieldBitOffset(ip, p.child, i),
             },
         });
-        if (sema.resolveValue(ptr)) |pv| {
-            if (!sema.isUndef(pv) and try sema.comptimePtrRoot(pv) != .int) {
-                return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = result_ty, .base = .{ .field = .{ .base = pv, .index = i } } } }));
-            }
-        }
-        if (block.is_comptime and !block.discards_runtime) return sema.runtimeDummy(result_ty);
-        return sema.packedFieldPtr(block, ptr, result_ty, i);
     }
-    if (ip.keyTag(p.child) == .union_type and Type.isPacked(ip, p.child)) {
+    if (Type.isPacked(ip, p.child)) {
         // The union's address, alignment, and bit offset, as upstream.
-        try sema.resolveLayout(block, src, p.child);
         var info = p;
         info.child = field_ty;
         if (p.flags.alignment == 0) {
             const align_bytes = Type.abiAlignment(ip, p.child);
             info.flags.alignment = if (sema.naturalAlignment(field_ty) == align_bytes) 0 else @intCast(std.math.log2_int(u64, align_bytes) + 1);
         }
-        const result_ty = try sema.ptrType(info);
+        return sema.ptrType(info);
+    }
+    return sema.ptrType(.{
+        .child = field_ty,
+        .flags = .{
+            .size = .one,
+            .is_const = p.flags.is_const,
+            .is_volatile = p.flags.is_volatile,
+            .alignment = try sema.fieldPtrAlignment(block, src, p.flags.alignment, p.child, i),
+            .address_space = p.flags.address_space,
+        },
+    });
+}
+
+fn fieldPtrAt(sema: *Sema, block: *Block, src: Src, ptr: Ref, field_ty: Index, i: u32) CompileError!Ref {
+    const ip = sema.ip;
+    const p = Type.ptrInfo(ip, sema.typeOf(ptr));
+    if (Type.isPacked(ip, p.child)) {
+        const result_ty = try sema.fieldPtrType(block, src, p, field_ty, i);
         if (sema.resolveValue(ptr)) |pv| {
             if (!sema.isUndef(pv) and try sema.comptimePtrRoot(pv) != .int) {
                 return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = result_ty, .base = .{ .field = .{ .base = pv, .index = i } } } }));
@@ -16386,16 +16409,7 @@ fn fieldPtrAt(sema: *Sema, block: *Block, src: Src, ptr: Ref, field_ty: Index, i
         }
         break :hit entry.result;
     } else miss: {
-        const result_ty = try sema.ptrType(.{
-            .child = field_ty,
-            .flags = .{
-                .size = .one,
-                .is_const = p.flags.is_const,
-                .is_volatile = p.flags.is_volatile,
-                .alignment = try sema.fieldPtrAlignment(block, src, p.flags.alignment, p.child, i),
-                .address_space = p.flags.address_space,
-            },
-        });
+        const result_ty = try sema.fieldPtrType(block, src, p, field_ty, i);
         entry.* = .{ .ptr_ty = ptr_ty, .field_ty = field_ty, .index = i, .result = result_ty };
         break :miss result_ty;
     };
