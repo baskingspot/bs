@@ -13,6 +13,7 @@ const inline_ir = @import("codegen/inline.zig");
 pub const diag = @import("diag.zig");
 const Emit = @import("Emit.zig");
 pub const Frontend = @import("Frontend.zig");
+pub const Gpa = @import("Gpa.zig");
 pub const Incremental = @import("Incremental.zig");
 const ElfInput = @import("link/ElfInput.zig");
 const Sema = @import("Sema.zig");

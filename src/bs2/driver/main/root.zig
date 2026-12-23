@@ -21,7 +21,11 @@ const libc = @import("libc.zig");
 
 const Digest = std.Build.Cache.BinDigest;
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn main(init_std: std.process.Init) !u8 {
+    var init = init_std;
+    var gpa: Core.Gpa = undefined;
+    init.gpa = gpa.init(init_std);
+    defer gpa.deinit();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var buf: [4096]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(init.io, &buf);

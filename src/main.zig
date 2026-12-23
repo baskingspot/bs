@@ -7,7 +7,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const ast_check = @import("ast_check.zig");
-const BlockCache = @import("BlockCache.zig");
 const BuildRunner = @import("BuildRunner.zig");
 const BuildWeb = @import("BuildWeb.zig");
 const Builtin = @import("Builtin.zig");
@@ -22,6 +21,7 @@ const Docs = @import("Docs.zig");
 const Emit = @import("Emit.zig");
 const zig_fmt = @import("fmt.zig");
 const Frontend = @import("Frontend.zig");
+const Gpa = @import("Gpa.zig");
 const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
 const Ir = @import("Ir.zig");
@@ -384,34 +384,6 @@ pub const std_options: std.Options = .{
     .log_scope_levels = &.{.{ .scope = .fetch, .level = .info }},
 };
 
-/// The general-purpose allocator of a ReleaseSafe bs: std's SafeAllocator,
-/// as std.start would pick, but over SmpAllocator instead of the page
-/// allocator. Over the page allocator it reuses no memory, so every freed
-/// bucket and large block is unmapped, and with CodeGen workers each unmap
-/// interrupts every other core to flush its TLB: std's tests took 14 s on
-/// one thread and 17 s on four. It still catches double and mismatched
-/// frees and corrupted allocation footers; a write after free no longer
-/// faults, since the memory stays mapped.
-///
-/// A Debug bs's is std.start's choice, SafeAllocator over the page
-/// allocator (a write after free faults), without the stack trace it
-/// records per allocation, which made a Debug bs 3–4x slower and
-/// `zig build test` with it (2026-11-04). `BS_ALLOC_TRACES=<frames>`
-/// records them again, to find where a leaked or doubly freed block came
-/// from. That holds with libc linked too: a bs for macOS always links
-/// libSystem, and std.start still picks SafeAllocator with traces there,
-/// which on aarch64-macos unwind through DWARF CFI and made a Debug bs
-/// about 4x slower.
-var safe_gpa: std.heap.SafeAllocator = undefined;
-const own_gpa = builtin.mode == .debug or (builtin.mode == .safe and !builtin.link_libc);
-
-/// A ReleaseFast or ReleaseSafe bs keeps up to 16 MiB of freed large
-/// blocks for reuse (`BlockCache`), under the ReleaseSafe SafeAllocator.
-/// More buys little: on ghostty's lib-vt, 128 MiB took 1 s off a 9.9 s
-/// cold build at 145 MB more peak memory, 16 MiB 0.6 s at 32 MB.
-var block_cache: BlockCache = .init(std.heap.smp_allocator, 16 << 20);
-const use_block_cache = builtin.mode != .debug and !builtin.link_libc;
-
 pub fn main(init_std: std.process.Init) !void {
     var init = init_std;
     // Worker threads get upstream's stack size (its src/main.zig,
@@ -420,16 +392,9 @@ pub fn main(init_std: std.process.Init) !void {
     // passes its `Io.Threaded` as the io's userdata, and no thread is
     // spawned yet.
     @as(*Io.Threaded, @ptrCast(@alignCast(init.io.userdata.?))).stack_size = thread_stack_size;
-    if (own_gpa) {
-        safe_gpa = if (builtin.mode == .safe) .init(block_cache.allocator(), .{}) else .init(std.heap.page_allocator, .{
-            .stack_trace_frames = if (init.environ_map.get("BS_ALLOC_TRACES")) |v| std.fmt.parseInt(usize, v, 10) catch 7 else 0,
-        });
-        init.gpa = safe_gpa.allocator();
-    } else if (use_block_cache) init.gpa = block_cache.allocator();
-    // Reports leaks, as std.start does for the allocator it made.
-    defer if (own_gpa) {
-        _ = safe_gpa.deinit();
-    };
+    var gpa: Gpa = undefined;
+    init.gpa = gpa.init(init_std);
+    defer gpa.deinit();
     const arena = init.arena.allocator();
     const raw_args = try init.minimal.args.toSlice(arena);
     if (raw_args.len < 2) fatalUsage();
@@ -3681,7 +3646,7 @@ pub fn fatal(comptime format: []const u8, args: anytype) noreturn {
 
 test {
     _ = Frontend;
-    _ = BlockCache;
+    _ = @import("BlockCache.zig");
     _ = @import("ToolRecord.zig");
     _ = @import("cache.zig");
     _ = @import("language.zig");
