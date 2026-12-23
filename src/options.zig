@@ -1390,7 +1390,8 @@ test "stack options resolve as upstream's, each module's from the one that depen
         .{ .root = &.{ "-Ofast", "-fomit-frame-pointer", "-fno-omit-frame-pointer" }, .dep = &.{ "-fstack-check", "-mno-red-zone" }, .want = .{ .{}, .{ .check = true, .red_zone = false } } },
         .{ .root = &.{"-Ofast"}, .dep = &.{"-fstack-protector"}, .want = .{ .{}, .{ .protector = true } }, .refused = true },
     }) |case| {
-        const args = try std.mem.concat(a, []const u8, &.{ &.{ "--dep", "dep" }, case.root, &.{"-Mroot=main.zig"}, case.dep, &.{"-Mdep=dep.zig"} });
+        // A case's own target comes later, and wins.
+        const args = try std.mem.concat(a, []const u8, &.{ &.{ "-target", "x86_64-linux", "--dep", "dep" }, case.root, &.{"-Mroot=main.zig"}, case.dep, &.{"-Mdep=dep.zig"} });
         const opts = try parseOptions(a, testing.io, &env, .modes, .build_exe, args);
         try testing.expectEqual(case.refused, opts.unsupported != null);
         for (case.want, [_]Frontend.CodeFlags{ opts.code, opts.modules[0].code }) |want, got|
