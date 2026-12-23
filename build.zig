@@ -353,6 +353,17 @@ pub fn build(b: *std.Build) void {
     for (coverage.import_table.keys(), coverage.import_table.values()) |name, dep| {
         session_tests.addImport(name, if (dep == bs2) session_tests else dep);
     }
+    // Thousands of small programs in one executable: one compile, one run.
+    const corpus_step = b.step("test-bs2-corpus", "Compile test/bs2/corpus with bs2 and check every program's result");
+    const corpus = b.addRunArtifact(driver_exe);
+    corpus.addArgs(&.{ "build-exe", "-mcpu", "baseline" });
+    corpus.addFileArg(b.path("test/bs2/corpus/run.zig"));
+    for (0..10) |i| corpus.addFileInput(b.path(b.fmt("test/bs2/corpus/{d}.zig", .{i})));
+    const run_corpus = std.Build.Step.Run.create(b, "run bs2 corpus");
+    run_corpus.addFileArg(corpus.addOutputFileArg2("corpus", .{ .prefix = "-femit-bin=" }));
+    run_corpus.expectExitCode(0);
+    corpus_step.dependOn(&run_corpus.step);
+    bs2_step.dependOn(corpus_step);
     const focus = b.step("test-bs2-session", "Run named session tests matching -Dfilter (repeatable)");
     if (b.option([]const []const u8, "filter", "Test name substring for test-bs2-session")) |filters| {
         const root = b.createModule(.{
