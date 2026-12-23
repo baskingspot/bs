@@ -487,7 +487,7 @@ pub const Batch = struct {
     }
 
     /// Writes the batch's summary (`Summary`) when every source's object is
-    /// done and no file is too new to trust its mtime; else the next build
+    /// done and no file is too new to trust its ctime; else the next build
     /// checks the records. Best effort.
     pub fn writeSummary(b: *Batch) void {
         b.writeSummaryOrFail() catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
@@ -564,17 +564,17 @@ pub fn objectPaths(b: *const Batch, arena: Allocator) ![]const []const u8 {
 }
 
 /// For a batch that compiled nothing (`misses == 0`): what its objects and
-/// the archive at `archive_path` are on disk (path, inode, size, mtime),
+/// the archive at `archive_path` are on disk (path, inode, size, ctime),
 /// or null if one is missing. An archive written from these objects keeps
 /// its stamp until one of them changes.
 pub fn archiveStamp(b: *const Batch, arena: Allocator, archive_path: []const u8) !?cache.Hash {
     var id: std.ArrayList(u8) = .empty;
     for (b.jobs) |j| if (j.archive == null) {
         const st = Io.Dir.cwd().statFile(b.io, j.out_path, .{}) catch return null;
-        try id.print(arena, "{s}\x00{d}\x00{d}\x00{d}\x00", .{ j.out_path, st.inode, st.size, st.mtime.toNanoseconds() });
+        try id.print(arena, "{s}\x00{d}\x00{d}\x00{d}\x00", .{ j.out_path, st.inode, st.size, st.ctime.toNanoseconds() });
     };
     const st = Io.Dir.cwd().statFile(b.io, archive_path, .{}) catch return null;
-    try id.print(arena, "{s}\x00{d}\x00{d}\x00{d}\x00", .{ archive_path, st.inode, st.size, st.mtime.toNanoseconds() });
+    try id.print(arena, "{s}\x00{d}\x00{d}\x00{d}\x00", .{ archive_path, st.inode, st.size, st.ctime.toNanoseconds() });
     return cache.hash(3, id.items);
 }
 
@@ -592,7 +592,7 @@ pub fn hitInputs(b: *const Batch, arena: Allocator) ![]const u8 {
 
 /// A batch's summary, `<local cache>/bs/cb/<key>`: its sources' objects
 /// in order, then every file their records list, each once, with the
-/// stats (inode, size, mtime) they had when a build found every object
+/// stats (inode, size, ctime) they had when a build found every object
 /// done. A build whose files all still stat so takes the objects without
 /// computing Clang's arguments or reading a record (SDL3: 473 records
 /// listing 190k files, a few thousand distinct). The key covers bs,
@@ -602,10 +602,10 @@ pub fn hitInputs(b: *const Batch, arena: Allocator) ![]const u8 {
 /// A summary older than `renew_ns` is not used, so that a build checks
 /// the records again and renews their mtimes, by which the cache trims.
 const Summary = struct {
-    const magic = "ZAPCB001".*;
+    const magic = "ZAPCB002".*;
     const renew_ns = std.time.ns_per_hour;
     const Header = extern struct { magic: [8]u8 = magic, objects: u32, files: u32, paths_len: u32, _pad: u32 = 0 };
-    const Entry = extern struct { inode: u64, size: u64, mtime: i64, path_len: u32, _pad: u32 = 0 };
+    const Entry = extern struct { inode: u64, size: u64, ctime: i64, path_len: u32, _pad: u32 = 0 };
 
     fn path(arena: Allocator, io: Io, cwd: []const u8, local: []const u8, lib: []const u8, zig_id: []const u8, common: Common, sources: []const CSource, o: Options) ![]const u8 {
         _, const bs_key = try Incremental.compilationKey(arena, io, &.{}, lib, o.language, "c batch");
@@ -621,12 +621,12 @@ const Summary = struct {
         return Io.Dir.path.join(arena, &.{ local, "bs", "cb", &std.fmt.bytesToHex(key, .lower) });
     }
 
-    /// Appends file `p` with its stat, unless its mtime is too new to
+    /// Appends file `p` with its stat, unless its ctime is too new to
     /// trust (ToolRecord's racy window).
     fn add(arena: Allocator, io: Io, start_ns: ?i96, entries: *std.ArrayList(Entry), paths: *std.ArrayList(u8), p: []const u8) !void {
         const st = try Io.Dir.cwd().statFile(io, p, .{});
-        if (start_ns) |ns| if (st.mtime.toNanoseconds() >= ns - 2 * std.time.ns_per_s) return error.RacyMtime;
-        try entries.append(arena, .{ .inode = @intCast(st.inode), .size = st.size, .mtime = @intCast(st.mtime.toNanoseconds()), .path_len = @intCast(p.len) });
+        if (start_ns) |ns| if (st.ctime.toNanoseconds() >= ns - 2 * std.time.ns_per_s) return error.RacyCtime;
+        try entries.append(arena, .{ .inode = @intCast(st.inode), .size = st.size, .ctime = @intCast(st.ctime.toNanoseconds()), .path_len = @intCast(p.len) });
         try paths.appendSlice(arena, p);
     }
 
@@ -651,7 +651,7 @@ const Summary = struct {
             if (e.path_len > paths.len - at) return false;
             const fst = cwd.statFile(io, paths[at..][0..e.path_len], .{}) catch return false;
             at += e.path_len;
-            if (e.inode != fst.inode or e.size != fst.size or e.mtime != fst.mtime.toNanoseconds()) return false;
+            if (e.inode != fst.inode or e.size != fst.size or e.ctime != fst.ctime.toNanoseconds()) return false;
         }
         at = 0;
         for (entries[0..header.objects], sources, b.jobs[0..sources.len]) |e, src, *j| {
@@ -714,7 +714,7 @@ pub fn start(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, so
     // other bytes.
     const zig_id = if (zig.found) |p| id: {
         const st = Io.Dir.cwd().statFile(io, p, .{}) catch break :id "";
-        break :id try s.print("{s}\x00{d}\x00{d}\x00{d}", .{ p, st.inode, st.size, st.mtime.toNanoseconds() });
+        break :id try s.print("{s}\x00{d}\x00{d}\x00{d}", .{ p, st.inode, st.size, st.ctime.toNanoseconds() });
     } else "";
     var target = if (o.macos) try macosTarget(io, o.macos_version) else try cTarget(io, o.glibc_version, o.musl, o.cpu);
     target.cpu = o.cpu;
@@ -1597,7 +1597,7 @@ fn nativeLibcIncludes(arena: Allocator, io: Io, environ: *const std.process.Envi
         break :p null;
     };
     const exe_stat = if (exe_path) |p| Io.Dir.cwd().statFile(io, p, .{}) catch null else null;
-    if (exe_stat) |st| try key.print(arena, "{s}\x00{d}\x00{d}\x00{d}\x00", .{ exe_path.?, st.inode, st.size, st.mtime.toNanoseconds() });
+    if (exe_stat) |st| try key.print(arena, "{s}\x00{d}\x00{d}\x00{d}\x00", .{ exe_path.?, st.inode, st.size, st.ctime.toNanoseconds() });
     for ([_][]const u8{ "PATH", "CPATH", "C_INCLUDE_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH", "NIX_CFLAGS_COMPILE", "NIX_CC" }) |name|
         try key.print(arena, "{s}={s}\x00", .{ name, environ.get(name) orelse "" });
     const record = try libcRecordPath(arena, global_cache, key.items);

@@ -16,7 +16,7 @@ const testing = std.testing;
 const cache = @import("cache.zig");
 
 /// A record: `Header`, `n` `Entry`s, then the paths.
-const record_magic = "ZAPTC002".*;
+const record_magic = "ZAPTC003".*;
 const Header = extern struct {
     magic: [8]u8 = record_magic,
     output_hash: cache.Hash,
@@ -26,20 +26,20 @@ const Header = extern struct {
 const Entry = extern struct {
     inode: u64,
     size: u64,
-    /// Nanoseconds, or `racy_mtime` when the file was too new to trust.
-    mtime: i64,
+    /// Nanoseconds, or `racy_ctime` when the file was too new to trust.
+    ctime: i64,
     path_len: u32,
     _pad: u32 = 0,
     hash: cache.Hash,
 
     /// A file changed within the timestamp granularity of its last read
-    /// could change again without changing its mtime, so it is recorded
-    /// with this mtime and rehashed by the next build (Frontend's rule).
-    const racy_mtime = std.math.minInt(i64);
+    /// could change again without changing its ctime, so it is recorded
+    /// with this ctime and rehashed by the next build (Frontend's rule).
+    const racy_ctime = std.math.minInt(i64);
     const racy_window_ns = 2 * std.time.ns_per_s;
 
     fn matches(e: Entry, st: Io.File.Stat) bool {
-        return e.mtime != racy_mtime and e.inode == st.inode and e.size == st.size and e.mtime == st.mtime.toNanoseconds();
+        return e.ctime != racy_ctime and e.inode == st.inode and e.size == st.size and e.ctime == st.ctime.toNanoseconds();
     }
 
     /// A changed timestamp alone need not start Clang. After a content
@@ -52,11 +52,11 @@ const Entry = extern struct {
 };
 
 fn entry(st: Io.File.Stat, hash: cache.Hash, path_len: usize, start_ns: i96) Entry {
-    const mtime: i64 = @intCast(st.mtime.toNanoseconds());
+    const ctime: i64 = @intCast(st.ctime.toNanoseconds());
     return .{
         .inode = @intCast(st.inode),
         .size = st.size,
-        .mtime = if (mtime >= start_ns - Entry.racy_window_ns) Entry.racy_mtime else mtime,
+        .ctime = if (ctime >= start_ns - Entry.racy_window_ns) Entry.racy_ctime else ctime,
         .path_len = @intCast(path_len),
         .hash = hash,
     };
@@ -146,7 +146,7 @@ test "header edits: a racy stat needs content verification until a later build" 
     var st: Io.File.Stat = undefined;
     st.inode = 12;
     st.size = 3;
-    st.mtime = .fromNanoseconds(100);
+    st.ctime = .fromNanoseconds(100);
     const boundary = 100 + Entry.racy_window_ns;
     for ([_]i96{ boundary - 1, boundary, boundary + 1 }) |start| {
         var e = entry(st, cache.hash(0, "abc"), 7, start);

@@ -1027,19 +1027,19 @@ const InputsRecord = struct {
     link_hashes: ?[]const Frontend.Hash = null,
 
     const file_name = "inputs";
-    const magic = "bsinp1\n";
+    const magic = "bsinp2\n";
     /// One input, followed by its path. `reported`: the build reports it
     /// as an input (`file_system_inputs`); link inputs are not.
-    const Entry = extern struct { inode: u64, size: u64, mtime: i64, hash: Frontend.Hash, path_len: u32, reported: u32 };
+    const Entry = extern struct { inode: u64, size: u64, ctime: i64, hash: Frontend.Hash, path_len: u32, reported: u32 };
     /// The output, followed by its path.
-    const Output = extern struct { inode: u64, size: u64, mtime: i64, path_len: u64 };
-    /// The mtime of an input whose stat proves nothing: it changed so
+    const Output = extern struct { inode: u64, size: u64, ctime: i64, path_len: u64 };
+    /// The ctime of an input whose stat proves nothing: it changed so
     /// close to the build's start that an edit in the same timestamp tick
     /// could follow the read. The next check hashes it.
-    const racy_mtime = std.math.minInt(i64);
+    const racy_ctime = std.math.minInt(i64);
 
     fn racy(r: *const InputsRecord, stat: Io.File.Stat) bool {
-        return stat.mtime.toNanoseconds() >= r.start.toNanoseconds() - 2 * std.time.ns_per_s;
+        return stat.ctime.toNanoseconds() >= r.start.toNanoseconds() - 2 * std.time.ns_per_s;
     }
 
     /// Opens the compilation's directory under its lock, which is held until
@@ -1114,14 +1114,14 @@ const InputsRecord = struct {
             if (bytes.len - pos - @sizeOf(Entry) < e.path_len) return false;
             const path = bytes[pos + @sizeOf(Entry) ..][0..e.path_len];
             const stat = cwd.statFile(io, path, .{}) catch return false;
-            if (e.mtime == racy_mtime or stat.inode != e.inode or stat.size != e.size or stat.mtime.toNanoseconds() != e.mtime) {
+            if (e.ctime == racy_ctime or stat.inode != e.inode or stat.size != e.size or stat.ctime.toNanoseconds() != e.ctime) {
                 const src = cwd.readFileAlloc(io, path, arena, .unlimited) catch return false;
                 if (!std.mem.eql(u8, &Frontend.hashSource(src), &e.hash)) return false;
                 // The same contents under a new stat: the next check
                 // trusts the new one, unless it is still too new.
                 e.inode = @intCast(stat.inode);
                 e.size = stat.size;
-                e.mtime = if (r.racy(stat)) racy_mtime else @intCast(stat.mtime.toNanoseconds());
+                e.ctime = if (r.racy(stat)) racy_ctime else @intCast(stat.ctime.toNanoseconds());
                 @memcpy(bytes[pos..][0..@sizeOf(Entry)], std.mem.asBytes(&e));
                 dirty = true;
             }
@@ -1133,11 +1133,11 @@ const InputsRecord = struct {
         var o = std.mem.bytesToValue(Output, bytes[pos..][0..@sizeOf(Output)]);
         if (bytes.len - pos - @sizeOf(Output) != o.path_len or !std.mem.eql(u8, bytes[pos + @sizeOf(Output) ..], out_path)) return false;
         const stat = cwd.statFile(io, out_path, .{}) catch return false;
-        if (stat.inode != o.inode or stat.size != o.size or stat.mtime.toNanoseconds() != o.mtime) return false;
+        if (stat.inode != o.inode or stat.size != o.size or stat.ctime.toNanoseconds() != o.ctime) return false;
         if (renew) {
             cache.setTimestamps(io, cwd, out_path, .{ .access_timestamp = .now, .modify_timestamp = .now }) catch return false;
             const renewed = cwd.statFile(io, out_path, .{}) catch return false;
-            o.mtime = @intCast(renewed.mtime.toNanoseconds());
+            o.ctime = @intCast(renewed.ctime.toNanoseconds());
             @memcpy(bytes[pos..][0..@sizeOf(Output)], std.mem.asBytes(&o));
             dirty = true;
         }
@@ -1176,7 +1176,7 @@ const InputsRecord = struct {
         }
         try buf.appendSlice(arena, std.mem.asBytes(&std.mem.zeroes(Entry)));
         const stat = Io.Dir.cwd().statFile(io, out_path, .{}) catch return;
-        const o: Output = .{ .inode = @intCast(stat.inode), .size = stat.size, .mtime = @intCast(stat.mtime.toNanoseconds()), .path_len = out_path.len };
+        const o: Output = .{ .inode = @intCast(stat.inode), .size = stat.size, .ctime = @intCast(stat.ctime.toNanoseconds()), .path_len = out_path.len };
         try buf.appendSlice(arena, std.mem.asBytes(&o));
         try buf.appendSlice(arena, out_path);
         cache.writeReplace(io, r.dir, file_name, &.{buf.items}) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
@@ -1189,7 +1189,7 @@ const InputsRecord = struct {
         const e: Entry = .{
             .inode = @intCast(stat.inode),
             .size = stat.size,
-            .mtime = if (r.racy(stat)) racy_mtime else @intCast(stat.mtime.toNanoseconds()),
+            .ctime = if (r.racy(stat)) racy_ctime else @intCast(stat.ctime.toNanoseconds()),
             .hash = hash,
             .path_len = @intCast(path.len),
             .reported = @intFromBool(reported),

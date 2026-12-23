@@ -73,8 +73,6 @@ pub fn main(init: std.process.Init) !void {
     for (input_paths, 0..) |*p, i| {
         const name = try arena.print("file{d}.zig", .{i});
         try inputs_dir.writeFile(io, .{ .sub_path = name, .data = "pub fn f() void {}\n" });
-        // Old enough to trust their stats.
-        try inputs_dir.setTimestamps(io, name, .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s) } });
         p.* = try arena.print("{s}/src/{s}", .{ work_path, name });
     }
 
@@ -103,7 +101,8 @@ pub fn main(init: std.process.Init) !void {
         _ = try builder.addNode(.{ .key = rand.int(u128), .result_hash = rand.int(u128), .src_hash = rand.int(u128), .deps = &deps, .atoms = refs[lo..hi], .symbols = symbols[lo..hi] });
     }
     for (0..n_other_nodes) |_| _ = try builder.addNode(.{ .key = rand.int(u128), .result_hash = rand.int(u128) });
-    const build_start = Io.Clock.real.now(io);
+    // Late enough to trust the stats of the files just written.
+    const build_start: Io.Timestamp = .fromNanoseconds(std.math.maxInt(i64));
     for (input_paths) |p| try builder.addInput(p, p, try cwd.statFile(io, p, .{}), rand.int(u128), build_start);
     for (0..n_errors) |i| {
         const name = try arena.print("Error{d}", .{i});

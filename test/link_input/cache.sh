@@ -232,12 +232,13 @@ lazy "-lc: a function's constant changed"
 
 # A library of C only: an unchanged build keeps the archive and takes the
 # objects from the batch summary, and a header edit after it still
-# compiles again and writes the archive. The files are older than the
-# racy window, so that the first build writes the summary.
+# compiles again and writes the archive. The wait makes the files older
+# than the racy window, so that the first build writes the summary: a
+# ctime cannot be set back.
 printf '#define LIBV 1\n' >libv.h
 printf '#include "libv.h"\nint libv_a(void) { return LIBV; }\n' >libv_a.c
 printf '#include "libv.h"\nint libv_b(void) { return LIBV + 1; }\n' >libv_b.c
-touch -d '1 minute ago' libv.h libv_a.c libv_b.c
+sleep 2.1
 clib() { BS_CACHE_TIMING=1 "$bs" build-lib libv_a.c libv_b.c --cache-dir local --global-cache-dir global -femit-bin=libv.a >log 2>&1 || fail "C library: $1"; }
 clib "first build"
 first=$(stat -c %i libv.a)
@@ -336,12 +337,13 @@ cp "$src"/shared.c "$src"/shared.map .
 echo 'char shared_pad[1 << 21] = {1};' >pad.c
 big() {
     "$zig" cc -shared -fPIC shared.c pad.c -Wl,--version-script=shared.map -Wl,-soname,libshared.so -o libshared.so
-    touch -d '-1 min' libshared.so
+    sleep 2.1 # Older than the racy window.
 }
 big
 build "inputs changed, first $work/libshared.so" "42 46"
 build "not relinking" "42 46"
-touch -d '-30 sec' libshared.so
+touch libshared.so
+sleep 2.1
 build "inputs changed, first $work/libshared.so" "42 46"
 eager ".so by its stat: the library was touched"
 sed -i 's/^int shared_twice.*$//; s/global: shared_twice;//' shared.c shared.map

@@ -61,12 +61,14 @@ Atoms ──Linker──▶ ELF / Mach-O, written once
     day (the `fstat` the mapping needs anyway tells when). The local cache
     holds ZIR only if the global one cannot be opened.
   - `index` (both caches): sorted fixed-size records (path hash, inode,
-    size, mtime, content hash), read whole at startup and replaced through
+    size, ctime, content hash), read whole at startup and replaced through
     a temporary file when a build learns new stats. Concurrent builds lose
     at most each other's new records, which costs a rehash, not
-    correctness. A file modified within 2 s of the build's start is
-    recorded with an mtime that never matches, so a same-tick edit cannot
-    hide behind an unchanged stat. A record whose ZIR is gone (trimmed, or
+    correctness. A file changed within 2 s of the build's start is
+    recorded with a ctime that never matches, so a same-tick edit cannot
+    hide behind an unchanged stat. The stat's time is the ctime, which only
+    the kernel sets, so a file rewritten in place with its size and mtime
+    restored is still rehashed (2026-12-23). A record whose ZIR is gone (trimmed, or
     in a local cache from before ZIR moved to the global one) is a probe
     miss: the file is hashed, and lowered if no ZIR has its content.
   - Trimming: the global cache's ZIR counts toward `BS_CACHE_MAX_SIZE`
@@ -4919,16 +4921,16 @@ thread's abilists imports. No bytes come from it.
   atoms whose keys stay the same. Zig code reaches every extern through
   its slot, whose atom the link writes, so this holds by construction.
 - Objects and archives are link-only manifest inputs: hashed by
-  content, with the same stat and racy-mtime rule as source files, and
+  content, with the same stat and racy-ctime rule as source files, and
   no node depends on them. A link-only input of 1 MiB or more
   (objects, archives and shared libraries alike) is recorded by a hash
-  of its stat instead (inode, size, mtime: `Incremental.hashedByStat`),
+  of its stat instead (inode, size, ctime: `Incremental.hashedByStat`),
   unless it is racy, so a build never reads a large library whole to
   hash it (2026-11-05: LLVM 15's 117 MB cost 89 ms per full record).
   That is as sound as the stat check, which trusts a matching stat
   anyway; a stat-hashed input whose stat changed counts as changed even
   if only touched (`sameContents` tells the two kinds apart by the
-  recorded size and racy mtime). A racy one is hashed by content,
+  recorded size and racy ctime). A racy one is hashed by content,
   mapped rather than copied (`contentHash`; siv's 76 MB libsiv.so, linked
   just before the programs that use it, costs 26 ms instead of 60). Changing one invalidates nothing, but it
   blocks the skip-the-link fast path and forces a relink (built: see
@@ -5881,8 +5883,8 @@ compilation (see "Integration" below).
 - **Manifest** (`cache/Manifest.zig`): nodes (80 bytes: key, result hash,
   `src_hash`, ranges into the edge, reverse-edge, and atom-reference
   arrays, `tag`), an open-addressing key table, edges, reverse edges, atom
-  references, input stat records (path, size, mtime, inode, content hash,
-  with a sentinel for racy mtimes), error names in code order, and each
+  references, input stat records (path, size, ctime, inode, content hash,
+  with a sentinel for racy ctimes), error names in code order, and each
   node's references (`refs`, indexed by a per-node `ref_starts` array,
   with the names they use in `ref_names`). Rewriting
   the base costs ~20–35 ms here, so an edit build appends a log record
@@ -6020,14 +6022,14 @@ it and can flush every CPU's TLB.
 
 ### Integration (`src/Incremental.zig`; built 2026-11-02)
 
-- **Compilation key**: the bs binary's identity (inode, size, mtime), the
+- **Compilation key**: the bs binary's identity (inode, size, mtime, ctime), the
   Zig language, the target, the working directory, the zig lib directory,
   and the command line. The store seed, part of every store key, is the
   binary's identity, the language and the target only, so store entries
   are shared across projects but not across languages.
 - **No-edit builds** (`relinkIfUnchanged`, before the frontend): lock the
   compilation, map the manifest, stat its inputs (every file the frontend
-  loaded, with content hashes and the racy-mtime rule); if none changed,
+  loaded, with content hashes and the racy-ctime rule); if none changed,
   link the records in place from the packs (`Pack.LinkAtoms`) with the manifest's
   numbered symbols, entry, and error codes. Frontend, Sema, and CodeGen do not run. A
   conformance unit loading 562 files (std in test mode): 0.64–0.9 ms in
@@ -6042,7 +6044,7 @@ it and can flush every CPU's TLB.
   lib directory is checked in full.
   The generated 24.5k-atom program below relinks in 5.2–7.6 ms (5.3 ms
   steady), against 7.4–9.5 (7.9 steady) when it decoded first.
-  If the output still has the inode, size, and mtime the last link left
+  If the output still has the inode, size, and ctime the last link left
   it with (the compilation directory's `output` file, written after each
   successful link and deleted before each link starts), the build does
   not link at all and leaves the output untouched, so a `zig build`
@@ -8924,8 +8926,8 @@ so static links compile as before.
   new bs that builds the same binary keeps the records), the source path and the arguments that reach Aro (target, glibc version,
   include directories, defines, flags, in order); file contents are not
   in it. The record holds every file Aro read (the source and each header
-  from its `-MD` depfile) with its stat (inode, size, mtime, under the
-  frontend index's racy-mtime rule) and content hash, and the output's
+  from its `-MD` depfile) with its stat (inode, size, ctime, under the
+  frontend index's racy-ctime rule) and content hash, and the output's
   content hash.
 - **The output** is `<local cache>/o/<key>/<name>.zig` and the digest
   bs reports is the key, so it does not move when a header changes. The
@@ -9166,8 +9168,8 @@ libraries as inputs. To be agreed with that thread.
   Debug, compiled by bs from `<global cache>/bs/o/<hash>/` like the
   build runner (`BuildRunner.compileTool`, `toolUnchanged`).
 - **Records** (`<local cache>/bs/tc/<key>`): a header (magic
-  `ZAPTC002`, the output's hash, counts), one 48-byte entry per file
-  (inode, size, mtime or racy, path length, content hash), then the
+  `ZAPTC003`, the output's hash, counts), one 48-byte entry per file
+  (inode, size, ctime or racy, path length, content hash), then the
   absolute paths. The key (`ToolRecord.key` over the binary's content
   hash, kept in `translate-c.hash` beside it and recomputed when the
   binary's stat stamp changes, Aro's arguments and the source's absolute
@@ -9502,7 +9504,7 @@ libraries as inputs. To be agreed with that thread.
   A library of C only (`c_only`) has no Zig to cache and stays outside
   `Incremental`; when no source compiles, it keeps its archive if the
   archive and every object stat as when it was written (a stamp of
-  their paths, inodes, sizes and mtimes at `<local>/bs/car/<key>`),
+  their paths, inodes, sizes and ctimes at `<local>/bs/car/<key>`),
   as upstream's cache hit does: SDL3's unchanged `bs build` went from
   0.85 s to 0.07 s (upstream 0.06 s), since writing its 70 MB archive
   dominated. The records' checks share one stat per file

@@ -268,11 +268,11 @@ pub fn compileTool(init: std.process.Init, dir: []const u8, compile_args: []cons
 }
 
 /// A tool's stat, as `noteTool` recorded it after the last check.
-const RunnerStat = extern struct { inode: u64, size: u64, mtime: i64 };
+const RunnerStat = extern struct { inode: u64, size: u64, ctime: i64 };
 
 fn runnerStat(io: Io, path: []const u8) ?RunnerStat {
     const st = Io.Dir.cwd().statFile(io, path, .{}) catch return null;
-    return .{ .inode = @intCast(st.inode), .size = st.size, .mtime = @intCast(st.mtime.toNanoseconds()) };
+    return .{ .inode = @intCast(st.inode), .size = st.size, .ctime = @intCast(st.ctime.toNanoseconds()) };
 }
 
 pub fn toolUnchanged(io: Io, runner_path: []const u8, stamp_path: []const u8) bool {

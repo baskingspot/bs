@@ -503,8 +503,10 @@ pub const Input = extern struct {
     content_hash: Hash,
     inode: u64,
     size: u64,
-    /// Nanoseconds, or `racy_mtime` (see `Builder.addInput`).
-    mtime: i64,
+    /// Nanoseconds, or `racy_ctime` (see `Builder.addInput`). The ctime,
+    /// not the mtime: only the kernel sets it, so a file rewritten in place
+    /// with its size and mtime restored (`rsync --inplace -t`) still differs.
+    ctime: i64,
     path: StrRef,
     /// The file's unit-key prefix, `<module name>:<path within it>`
     /// (`Zcu.fileKey`), with the module's `--dep`s after its name
@@ -514,28 +516,28 @@ pub const Input = extern struct {
     /// nodes as its own (a donor's, see `Replay.create`).
     key: StrRef,
 
-    pub const racy_mtime = std.math.minInt(i64);
+    pub const racy_ctime = std.math.minInt(i64);
 
     pub fn matches(in: Input, stat: Io.File.Stat) bool {
-        return in.mtime != racy_mtime and in.inode == stat.inode and in.size == stat.size and
-            in.mtime == stat.mtime.toNanoseconds();
+        return in.ctime != racy_ctime and in.inode == stat.inode and in.size == stat.size and
+            in.ctime == stat.ctime.toNanoseconds();
     }
 
-    /// Whether a file of `stat` is too new to trust: modified within 2 s
+    /// Whether a file of `stat` is too new to trust: changed within 2 s
     /// of the build's start, it could change again within the timestamp
     /// granularity without changing its stat, so it is recorded to be
     /// rehashed next time.
     pub fn racy(stat: Io.File.Stat, build_start: Io.Timestamp) bool {
-        return stat.mtime.toNanoseconds() >= build_start.toNanoseconds() - 2 * std.time.ns_per_s;
+        return stat.ctime.toNanoseconds() >= build_start.toNanoseconds() - 2 * std.time.ns_per_s;
     }
 
     fn init(stat: Io.File.Stat, content_hash: Hash, build_start: Io.Timestamp, path: StrRef, key: StrRef) Input {
-        const mtime: i64 = @intCast(stat.mtime.toNanoseconds());
+        const ctime: i64 = @intCast(stat.ctime.toNanoseconds());
         return .{
             .content_hash = content_hash,
             .inode = @intCast(stat.inode),
             .size = stat.size,
-            .mtime = if (racy(stat, build_start)) racy_mtime else mtime,
+            .ctime = if (racy(stat, build_start)) racy_ctime else ctime,
             .path = path,
             .key = key,
         };
@@ -545,8 +547,8 @@ pub const Input = extern struct {
 const Section = enum { nodes, table, edges, redges, rref_starts, rref_nodes, reached_bits, stale_nodes, atom_refs, inputs, error_names, bases, symbols, numbered, targets, error_symbols, debug_files, debug_atoms, files, ref_starts, refs, ref_names, sources, source_names, items, item_starts, results, result_starts, subjects, subject_starts, link_symbols, type_names, type_name_starts, type_name_index, atom_names, atom_name_bytes, strings };
 const SectionRange = extern struct { offset: u64, len: u64 };
 
-const magic = "ZAPMAN19".*;
-const log_magic = "ZAPMLG08".*;
+const magic = "ZAPMAN20".*;
+const log_magic = "ZAPMLG09".*;
 const record_magic: u32 = 0x5a524543;
 const log_name = "manifest.log";
 
@@ -2233,7 +2235,7 @@ pub const Builder = struct {
     /// hashes it again. Keeps input indices equal to the build's file
     /// indices, which `Source.input` relies on.
     pub fn addUnstattedInput(b: *Builder, path: []const u8, key: []const u8, content_hash: Hash) !void {
-        try b.inputs.append(b.gpa, .{ .content_hash = content_hash, .inode = 0, .size = 0, .mtime = Input.racy_mtime, .path = try b.addString(path), .key = try b.addString(key) });
+        try b.inputs.append(b.gpa, .{ .content_hash = content_hash, .inode = 0, .size = 0, .ctime = Input.racy_ctime, .path = try b.addString(path), .key = try b.addString(key) });
     }
 
     /// Assigns the next error code to `name`, whose symbol key is `key`.
@@ -2728,9 +2730,6 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
     defer gpa.free(a_path);
     const b_path = try Io.Dir.path.join(gpa, &.{ base_path, "b.zig" });
     defer gpa.free(b_path);
-    const old_time: Io.Timestamp = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s);
-    try tmp.dir.setTimestamps(io, "a.zig", .{ .modify_timestamp = .{ .new = old_time } });
-    try tmp.dir.setTimestamps(io, "b.zig", .{ .modify_timestamp = .{ .new = old_time } });
     const t = testing;
 
     try t.expectEqual(null, try Manifest.open(gpa, io, tmp.dir));
@@ -2751,7 +2750,7 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
         _ = try b.addNode(.{ .key = 103, .result_hash = 4, .atoms = &.{.init(160, 16)}, .symbols = &.{
             .{ .key = 0xa3, .targets = &.{ 0xa1, 0xb0 }, .name = "c" },
         } });
-        try b.addInput(a_path, "root:a.zig", try tmp.dir.statFile(io, "a.zig", .{}), 55, Io.Clock.real.now(io));
+        try b.addInput(a_path, "root:a.zig", try tmp.dir.statFile(io, "a.zig", .{}), 55, .fromNanoseconds(std.math.maxInt(i64)));
         try t.expectEqual(1, try b.addErrorName("OutOfMemory", 0xe1));
         try t.expectEqual(2, try b.addErrorName("Overflow", 0xe2));
         b.entry = 0xa1;
@@ -2793,7 +2792,16 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
     defer changed.deinit(gpa);
     try m.changedInputs(gpa, io, null, &changed);
     try t.expectEqual(0, changed.items.len);
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "aa" });
+    // Rewritten in place with its size and mtime kept, once the clock that
+    // stamps files has ticked.
+    const was = try tmp.dir.statFile(io, "a.zig", .{});
+    while (true) {
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "z" });
+        try tmp.dir.setTimestamps(io, "a.zig", .{ .modify_timestamp = .{ .new = was.mtime } });
+        const is = try tmp.dir.statFile(io, "a.zig", .{});
+        try t.expect(is.inode == was.inode and is.size == was.size and is.mtime.toNanoseconds() == was.mtime.toNanoseconds());
+        if (is.ctime.toNanoseconds() != was.ctime.toNanoseconds()) break;
+    }
     try m.changedInputs(gpa, io, null, &changed);
     try t.expectEqualSlices(u32, &.{0}, changed.items);
     // A trusted directory's inputs are not checked; a sibling whose name

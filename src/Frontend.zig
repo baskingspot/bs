@@ -7,7 +7,7 @@
 //! its imports, which become new work. With a cache (`enableCache`), ZIR is
 //! stored on disk per file, named by the hash of the file's contents, and a
 //! per-cache-directory stat index maps each path to the content hash it had
-//! at a given (inode, size, mtime). A file whose stat matches is neither read
+//! at a given (inode, size, ctime). A file whose stat matches is neither read
 //! nor hashed; its ZIR is mapped from the cache. Sources and syntax trees are
 //! not kept; they are reloaded on demand (`tree`, `source`) to render errors.
 //!
@@ -98,6 +98,10 @@ stats: Stats,
 /// AstGen errors in files `loadFile` loaded, for the caller to report
 /// with its own.
 late_errors: std.ArrayList(std.zig.ErrorBundle),
+/// The real clock at the build's start (`Loader.start_ns`), or null to read
+/// it. Tests set it past the racy window, so that the index trusts files
+/// they have just written: no call can make a ctime old.
+start_ns: ?i96 = null,
 
 // ast-grep-ignore: public-struct-field-default -- module state: filled as it loads files
 pub const Module = struct {
@@ -1204,7 +1208,7 @@ const CacheDir = struct {
     }
 };
 
-const index_magic = "ZAPZIX02".*;
+const index_magic = "ZAPZIX03".*;
 const blob_magic = "ZAPZIR01".*;
 
 /// A `superseded` list record (`CacheDir.sweepSuperseded`).
@@ -1235,8 +1239,8 @@ const IndexEntry = extern struct {
     path_hash: u64,
     inode: u64,
     size: u64,
-    /// Nanoseconds, or `racy_mtime` when the file was too new to trust.
-    mtime: i64,
+    /// Nanoseconds, or `racy_ctime` when the file was too new to trust.
+    ctime: i64,
     content_hash: Hash,
     /// The file's `Summary`: its import names at `names_off` in the
     /// index's names, so that a stat hit learns its imports without
@@ -1250,9 +1254,9 @@ const IndexEntry = extern struct {
     renewed_ns: i64 = 0,
 
     /// A file changed within the timestamp granularity of its last read
-    /// could change again without changing its mtime, so its entry is
-    /// stored with this mtime and is rehashed by the next build.
-    const racy_mtime = std.math.minInt(i64);
+    /// could change again without changing its ctime, so its entry is
+    /// stored with this ctime and is rehashed by the next build.
+    const racy_ctime = std.math.minInt(i64);
     const racy_window_ns = 2 * std.time.ns_per_s;
 
     fn order(path_hash: u64, e: IndexEntry) std.math.Order {
@@ -1260,8 +1264,8 @@ const IndexEntry = extern struct {
     }
 
     fn matches(e: IndexEntry, stat: Io.File.Stat) bool {
-        return e.mtime != racy_mtime and e.inode == stat.inode and e.size == stat.size and
-            e.mtime == stat.mtime.toNanoseconds();
+        return e.ctime != racy_ctime and e.inode == stat.inode and e.size == stat.size and
+            e.ctime == stat.ctime.toNanoseconds();
     }
 };
 
@@ -1408,7 +1412,7 @@ const Loader = struct {
     /// Every job by `file_map` key. Owns the keys.
     jobs: std.StringHashMapUnmanaged(*Job) = .empty,
     failure: ?anyerror = null,
-    /// Start of the build on the real clock, for `IndexEntry.racy_mtime`.
+    /// Start of the build on the real clock, for `IndexEntry.racy_ctime`.
     start_ns: i96,
     group: Io.Group = .init,
 
@@ -1718,7 +1722,7 @@ fn load(fe: *Frontend, roots: []const Root, indices: []?File.Index, errors: *std
     const start = Io.Clock.awake.now(io);
     var l: Loader = .{
         .fe = fe,
-        .start_ns = Io.Clock.real.now(io).toNanoseconds(),
+        .start_ns = fe.start_ns orelse Io.Clock.real.now(io).toNanoseconds(),
         .max_helpers = @intCast(@max(std.Thread.getCpuCount() catch 1, 1) - 1),
     };
     var moved = false;
@@ -1947,12 +1951,12 @@ fn lowerFile(fe: *Frontend, l: *Loader, job: *Job, arena_state: *std.heap.ArenaA
     f.content_hash = hashSource(src);
     if (cache != null) {
         const stat = job.stat.?;
-        const mtime: i64 = @intCast(stat.mtime.toNanoseconds());
+        const ctime: i64 = @intCast(stat.ctime.toNanoseconds());
         job.index_update = .{ .entry = .{
             .path_hash = pathHash(mod, f.sub_path),
             .inode = @intCast(stat.inode),
             .size = stat.size,
-            .mtime = if (mtime >= l.start_ns - IndexEntry.racy_window_ns) IndexEntry.racy_mtime else mtime,
+            .ctime = if (ctime >= l.start_ns - IndexEntry.racy_window_ns) IndexEntry.racy_ctime else ctime,
             .content_hash = f.content_hash,
             .renewed_ns = @intCast(l.start_ns),
         }, .names = "" };
@@ -2335,14 +2339,9 @@ test "reuses cached ZIR, drops stale guessed imports, and reports errors in cach
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const old: Io.File.SetTimestamp = .{ .new = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s) };
     try tmp.dir.writeFile(io, .{ .sub_path = "main.zig", .data = "const a = @import(\"a.zig\");\npub fn main() void { a.f(); }\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const c = @import(\"c.zig\");\npub fn f() void {\n    c.g();\n}\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "c.zig", .data = "pub fn g() void {}\n" });
-    // Old enough that the index trusts their stats.
-    try tmp.dir.setTimestamps(io, "main.zig", .{ .modify_timestamp = old });
-    try tmp.dir.setTimestamps(io, "a.zig", .{ .modify_timestamp = old });
-    try tmp.dir.setTimestamps(io, "c.zig", .{ .modify_timestamp = old });
     const base = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer gpa.free(base);
     const root = try Io.Dir.path.join(gpa, &.{ base, "main.zig" });
@@ -2359,6 +2358,7 @@ test "reuses cached ZIR, drops stale guessed imports, and reports errors in cach
         fn init(r: *Self, root_path: []const u8, cache_path: []const u8) !void {
             r.fe = try .init(gpa, io, "/nonexistent", .{ .root_src_path = root_path, .builtin_dir = "/nonexistent", .load_std = false });
             errdefer r.fe.deinit();
+            r.fe.start_ns = Io.Clock.real.now(io).toNanoseconds() + 2 * IndexEntry.racy_window_ns;
             try r.fe.enableCache(.{ .local = cache_path, .global = cache_path });
             r.errors = try .init(gpa);
             errdefer r.errors.deinit();
@@ -2448,12 +2448,10 @@ test "drops the ZIR of edited sources once no build maps it" {
     const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const old: Io.File.SetTimestamp = .{ .new = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s) };
     const sources = [_][]const u8{ "pub const x = 1;\n", "pub const x = 2;\n", "pub const x = 3;\n" };
     try tmp.dir.createDirPath(io, "a");
     try tmp.dir.createDirPath(io, "b");
     try tmp.dir.writeFile(io, .{ .sub_path = "b/main.zig", .data = sources[1] });
-    try tmp.dir.setTimestamps(io, "b/main.zig", .{ .modify_timestamp = old });
     const base = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer gpa.free(base);
     const global = try Io.Dir.path.join(gpa, &.{ base, "global" });
@@ -2466,8 +2464,6 @@ test "drops the ZIR of edited sources once no build maps it" {
             defer gpa.free(path);
             if (src) |s| {
                 try dir.writeFile(io, .{ .sub_path = path, .data = s });
-                // Old enough that the index trusts it, and another stat per source.
-                try dir.setTimestamps(io, path, .{ .modify_timestamp = .{ .new = .fromNanoseconds((1_000_000_000 + @as(i96, s[14])) * std.time.ns_per_s) } });
             }
             const root = try Io.Dir.path.join(gpa, &.{ b, path });
             defer gpa.free(root);

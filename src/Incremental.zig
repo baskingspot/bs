@@ -572,7 +572,7 @@ fn hashedByStat(inc: *const Incremental, stat: Io.File.Stat) bool {
 }
 
 fn statHash(stat: Io.File.Stat) Hash {
-    const words = [3]u64{ @intCast(stat.inode), stat.size, @bitCast(@as(i64, @intCast(stat.mtime.toNanoseconds()))) };
+    const words = [3]u64{ @intCast(stat.inode), stat.size, @bitCast(@as(i64, @intCast(stat.ctime.toNanoseconds()))) };
     return cache.hash(0x7374_6174, std.mem.asBytes(&words));
 }
 
@@ -582,7 +582,7 @@ fn sameContents(inc: *const Incremental, m: *const Manifest, i: u32) !bool {
     const in, const path = m.input(i);
     // Recorded by its stat (`hashedByStat`, whose rule `Input.init`
     // applies to the same stat), which changed.
-    if (isLinkInput(m.inputKey(i)) and in.size >= hashed_by_stat_min and in.mtime != Manifest.Input.racy_mtime) return false;
+    if (isLinkInput(m.inputKey(i)) and in.size >= hashed_by_stat_min and in.ctime != Manifest.Input.racy_ctime) return false;
     return try inc.contentHash(path) == in.content_hash;
 }
 
@@ -623,7 +623,7 @@ fn donorSharesLinkInputs(inc: *const Incremental, m: *const Manifest) !bool {
 /// a `zig build` runner copies and rehashes an output whose mtime moved.
 const output_name = "output";
 
-const OutputStat = extern struct { inode: u64, size: u64, mtime: i64 };
+const OutputStat = extern struct { inode: u64, size: u64, ctime: i64 };
 
 /// Whether `sub_path` still has the stat `noteOutput` recorded for it.
 /// With `renew_output`, also renews its mtime, recording the new stat.
@@ -634,7 +634,7 @@ fn outputUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u8) boo
     if (bytes.len < @sizeOf(OutputStat) or !std.mem.eql(u8, bytes[@sizeOf(OutputStat)..], sub_path)) return false;
     const want = std.mem.bytesToValue(OutputStat, bytes[0..@sizeOf(OutputStat)]);
     const stat = out_dir.statFile(io, sub_path, .{}) catch return false;
-    if (stat.inode != want.inode or stat.size != want.size or stat.mtime.toNanoseconds() != want.mtime) return false;
+    if (stat.inode != want.inode or stat.size != want.size or stat.ctime.toNanoseconds() != want.ctime) return false;
     if (inc.renew_output) {
         cache.setTimestamps(io, out_dir, sub_path, .{ .access_timestamp = .now, .modify_timestamp = .now }) catch return false;
         inc.noteOutput(out_dir, sub_path);
@@ -647,7 +647,7 @@ pub fn noteOutput(inc: *const Incremental, out_dir: Io.Dir, sub_path: []const u8
     const io = inc.io;
     if (sub_path.len > 4096) return;
     const stat = out_dir.statFile(io, sub_path, .{}) catch return;
-    const os: OutputStat = .{ .inode = @intCast(stat.inode), .size = stat.size, .mtime = @intCast(stat.mtime.toNanoseconds()) };
+    const os: OutputStat = .{ .inode = @intCast(stat.inode), .size = stat.size, .ctime = @intCast(stat.ctime.toNanoseconds()) };
     cache.writeReplace(io, inc.dir, output_name, &.{ std.mem.asBytes(&os), sub_path }) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
 }
 
