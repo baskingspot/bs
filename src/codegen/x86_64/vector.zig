@@ -24,6 +24,7 @@ const Ir = @import("../../Ir.zig");
 const Inst = Ir.Inst;
 const Ref = Inst.Ref;
 const Type = @import("../../Type.zig");
+const elide = @import("../elide.zig");
 const Ssa = @import("../Ssa.zig");
 const shared = @import("../vector.zig");
 const Lane = shared.Lane;
@@ -133,7 +134,7 @@ fn inGpr(ip: *const InternPool, ty: Index) bool {
     };
 }
 
-/// For `CodeGen.storeInPlace`: whether bitcast `inst`, of a vector that an
+/// For `elide.planDeferred`: whether bitcast `inst`, of a vector that an
 /// operation here computed to an array or integer in memory of the same
 /// size, writes the stored-to memory itself (`CodeGen.resultMem`): its
 /// operand gets its own register or slot (no `Home` yet), not memory the
@@ -169,7 +170,7 @@ fn readsChunks(cg: *CodeGen, inst: Inst.Index) bool {
     };
 }
 
-/// For `CodeGen.planDeferred`: the vector operands of `inst` that are loads
+/// For `elide.planDeferred`: the vector operands of `inst` that are loads
 /// used only by it are read in place (`Home.deferred`), and so are loads
 /// seen through a bitcast to a vector used only by it (`Home.view`), when
 /// the load's memory covers the vector's chunks. `before` are the values
@@ -197,7 +198,7 @@ pub fn deferOperands(cg: *CodeGen, inst: Inst.Index, before: []const Inst.Index)
             const data = c.ir.instructions.items(.data)[ii];
             switch (tags[ii]) {
                 .load => {
-                    c.deferLoad(ref, t.before, &.{}, t.at);
+                    elide.deferLoad(c, ref, t.before, &.{}, t.at);
                     // No register either.
                     if (c.homes[ii] == .deferred) live.items(.reg)[ii] = Ssa.no_reg;
                 },
@@ -208,7 +209,7 @@ pub fn deferOperands(cg: *CodeGen, inst: Inst.Index, before: []const Inst.Index)
                     // its own position, which a view would move here.
                     if (c.homes[@backingInt(l)] != .none) return;
                     if (Type.abiSize(ip, c.typeOf(data.ty_op.operand)) < Type.abiSize(ip, data.ty_op.ty)) return;
-                    c.deferLoad(data.ty_op.operand, t.before, &.{}, t.at);
+                    elide.deferLoad(c, data.ty_op.operand, t.before, &.{}, t.at);
                     if (c.homes[@backingInt(l)] != .deferred) return;
                     c.homes[ii] = .view;
                     live.items(.reg)[ii] = Ssa.no_reg;

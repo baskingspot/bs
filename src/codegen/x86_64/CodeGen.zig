@@ -47,6 +47,8 @@ const Atom = @import("../../link/Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Type = @import("../../Type.zig");
 const asm_src = @import("../asm_src.zig");
+const elide = @import("../elide.zig");
+const no_copy = elide.no_copy;
 const Ssa = @import("../Ssa.zig");
 const switch_br = @import("../switch_br.zig");
 const view = @import("../view.zig");
@@ -105,12 +107,12 @@ const_alias: std.AutoHashMapUnmanaged(u32, Index),
 /// From `planCopies`: values whose slot is that of the block their `br`
 /// exits, by value.
 slot_alias: std.AutoHashMapUnmanaged(u32, u32),
-/// From `planPayloadRegions`: allocs that share one frame region with the
+/// From `elide.blockResults`: allocs that share one frame region with the
 /// error union of the call whose payload initializes them, by alloc: the
 /// call and the block that unwraps it. The region holds the error union,
 /// and the alloc and the block are its payload.
 payload_region: std.AutoHashMapUnmanaged(u32, [2]u32),
-/// From `planDeferred`: aggregates and calls built in the memory of the
+/// From `elide.planDeferred`: aggregates and calls built in the memory of the
 /// store that is their only user, with the store's pointer, by value.
 /// `Ref.none` is this function's result memory (an aggregate that a `ret`
 /// returns).
@@ -213,7 +215,7 @@ holding: bool,
 /// its terminator writes neither memory nor the register. A block whose
 /// only predecessor that is (`only_pred`) keeps `held`. Else `no_base`.
 held_from: u32,
-/// From `planDeferred`: per block, its only predecessor after forwarding;
+/// From `elide.planDeferred`: per block, its only predecessor after forwarding;
 /// `maxInt` for none, `maxInt - 1` for several.
 only_pred: std.ArrayList(u32),
 /// From `planVarShares`: loads of promoted variables in memory that read
@@ -301,13 +303,13 @@ const Home = union(enum) {
     /// The value is the address `base + off`, a register holding another
     /// value (`addrFoldable`).
     reg_addr: struct { base: Reg, off: i32 },
-    /// A load read in place by its only user (see `planDeferred`), or by
+    /// A load read in place by its only user (see `elide.planDeferred`), or by
     /// users that each read a part of it (`view.plan`): the value is the
     /// memory its pointer points to.
     deferred,
     /// The memory this many bytes into the function's own result, through
     /// the pointer the caller passed: a call whose result a `ret` returns
-    /// (`planRetCalls`) writes it there, and its users read it there.
+    /// (`elide.planRetCalls`) writes it there, and its users read it there.
     result: u32,
     /// Nothing reads the value and computing it has no effect: it is not
     /// emitted (pass 2).
@@ -868,7 +870,7 @@ pub fn resultMem(cg: *CodeGen, inst: Inst.Index, ty: Index) Error!?Mem {
     };
 }
 
-fn passInRegs(cg: *CodeGen, ty: Index) bool {
+pub fn passInRegs(cg: *CodeGen, ty: Index) bool {
     const size = Type.abiSize(cg.ip, ty);
     return size == 1 or size == 2 or size == 4 or size == 8;
 }
@@ -880,9 +882,9 @@ const c_arg_regs = [_]Reg{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
 /// 1-, 2-, 4-, or 8-byte value extended like a load), in an SSE register,
 /// or in memory (arguments by reference, results through a pointer in
 /// rdi; see `autoArgs`).
-const AutoClass = enum { none, gpr, gpr_pair, sse, memory };
+pub const AutoClass = enum { none, gpr, gpr_pair, sse, memory };
 
-fn autoClass(cg: *CodeGen, ty: Index) AutoClass {
+pub fn autoClass(cg: *CodeGen, ty: Index) AutoClass {
     return autoClassOf(cg.ip, ty);
 }
 
@@ -1036,13 +1038,13 @@ fn argRef(cg: *CodeGen, ref: Ref) Error!?ArgRef {
 }
 
 /// The memory of a `*const` alloc that by-reference argument `ref`, a
-/// load read in place (`deferLoad`), reads, if nothing can write it
+/// load read in place (`elide.deferLoad`), reads, if nothing can write it
 /// during the call: a by-reference argument's copy (`ref_alias`), or an
 /// alloc whose address no instruction uses but its stores and its loads,
 /// directly or through field and element pointers. The callee cannot
 /// reach such an alloc but through this argument, and its stores are its
-/// initializers, none of which `deferLoad` saw between the load and the
-/// call. Its slot outlives the call (`deferLoad`).
+/// initializers, none of which `elide.deferLoad` saw between the load and the
+/// call. Its slot outlives the call (`elide.deferLoad`).
 fn sealedRef(cg: *CodeGen, ref: Ref) Error!?ArgRef {
     const l = ref.toIndex() orelse return null;
     if (cg.homes[@backingInt(l)] != .deferred) return null;
@@ -1499,7 +1501,7 @@ fn loadMem(cg: *CodeGen, reg: Reg, m: Mem, ty: Index) Error!void {
 /// Loads a value of type `ty` from memory that a register of that type
 /// wrote, extended (a spill slot or an argument slot), so a narrow integer
 /// needs no `extendLoaded`. Narrow integers are never deferred loads
-/// (`deferLoad`), so the slots `locOf` gives them are of this kind.
+/// (`elide.deferLoad`), so the slots `locOf` gives them are of this kind.
 fn loadKnown(cg: *CodeGen, reg: Reg, m: Mem, ty: Index) Error!void {
     const size = Type.abiSize(cg.ip, ty);
     switch (size) {
@@ -1536,7 +1538,7 @@ fn extendLoaded(cg: *CodeGen, reg: Reg, ty: Index) Error!void {
 /// Whether a value of type `ty` read from memory is not simply its bytes:
 /// a wide integer that does not fill its limbs, which `extendLoaded` says
 /// may have been written as another type.
-fn extendsWide(cg: *CodeGen, ty: Index) bool {
+pub fn extendsWide(cg: *CodeGen, ty: Index) bool {
     return cg.isWideInt(ty) and Type.intInfo(cg.ip, ty).bits != 8 * Type.abiSize(cg.ip, ty);
 }
 
@@ -2886,7 +2888,15 @@ fn planRegisters(cg: *CodeGen) Error!void {
             else => {},
         };
     }
-    try cg.planDeferred();
+    // Loads whose users read parts of them in place.
+    {
+        var views: std.ArrayList(u32) = .empty;
+        defer views.deinit(cg.gpa);
+        try view.plan(f, cg.gpa, ir, cg.ip, cg, &views);
+        for (views.items) |l| cg.homes[l] = .deferred;
+    }
+    try cg.only_pred.resize(cg.gpa, f.blocks.items.len);
+    try elide.planDeferred(cg, cg.only_pred.items);
     try cg.planRotates();
     try cg.planMulWide();
     try int128.plan(cg);
@@ -2980,7 +2990,7 @@ fn planRegisters(cg: *CodeGen) Error!void {
     while (aliases.next()) |a| cg.split.unset(a.*);
     var consts = cg.const_alias.keyIterator();
     while (consts.next()) |a| cg.split.unset(a.*);
-    try cg.planRetCalls();
+    try elide.planRetCalls(cg);
     cg.plain_args = try cg.plainArgs();
     try cg.planScratch();
     var restrictions: [scratch_regs.len + 1]Ssa.Restriction = undefined;
@@ -3046,7 +3056,7 @@ fn planRegisters(cg: *CodeGen) Error!void {
 /// load's value for as long as it is read, so the load needs no slot of
 /// its own and no copy into it. As `Live.share`, but without its limit on
 /// the interval's length, and with a value built in place in the variable
-/// (`planDeferred`) writing it where the value is computed.
+/// (`elide.planDeferred`) writing it where the value is computed.
 fn planVarShares(cg: *CodeGen) Error!void {
     const ir = cg.ir;
     const f = cg.ssa;
@@ -3090,7 +3100,7 @@ fn planVarShares(cg: *CodeGen) Error!void {
                 const n = cg.var_counts.getPtr(v) orelse continue;
                 n.* += 1;
                 // A value built in place writes the variable where it is
-                // computed (`planDeferred`).
+                // computed (`elide.planDeferred`).
                 const built = if (bin.rhs.toIndex()) |r| cg.in_place.contains(@backingInt(r)) else false;
                 const pos = if (built) def[@backingInt(bin.rhs.toIndex().?)] else Ssa.valuePos(k);
                 try cg.var_stores.append(cg.gpa, .{ .v = v, .pos = pos, .rhs = bin.rhs });
@@ -3504,100 +3514,15 @@ fn genSplit(cg: *CodeGen, inst: Inst.Index, q: u32) Error!void {
     }
 }
 
-/// Copy elision decided from the IR before liveness (step 2 of the
-/// optimizing backend's successors in docs/slop/architecture.md):
-/// - Return value: in a function that returns through memory, an `alloc`
-///   of the result type whose load every `ret` returns (the load being
-///   the last value of the `ret`'s block, so nothing else reads it) is the
-///   result's memory: its home is the pointer the caller passed, and the
-///   load and the copy at the `ret` go (`rvo_alloc`). The caller's result
-///   memory is a slot of its own, which nothing else can reach.
-/// - Initializers: a `*const` alloc stored to once, with a value that
-///   always lives in memory, is that memory (`copy_of`) if the value is
-///   in place when the alloc is emitted; its slot is not shared
-///   (`copy_private`), and values do not change, so the memory holds the
-///   initializer for as long as the alloc's address is used. A value
-///   initializes at most one alloc, so allocs keep distinct addresses.
+/// Copy elision decided before liveness (`elide`), and `const_alias`.
 fn planCopies(cg: *CodeGen) Error!void {
-    const ir = cg.ir;
-    const ip = cg.ip;
-    const f = cg.ssa;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    const ret_ty = cg.fn_ty.return_type;
-    if (cg.fn_ty.cc == .auto and cg.autoClass(ret_ty) == .memory and !cg.extendsWide(ret_ty)) rvo: {
-        var rvo: ?Inst.Index = null;
-        for (f.layout.items) |block| {
-            const b = f.blocks.items[@backingInt(block)];
-            if (b.term.tag != .ret) continue;
-            // A constant is copied to the result's memory as usual.
-            const l = datas[@backingInt(b.term.inst)].un_op.toIndex() orelse continue;
-            const last: ?Inst.Index = for (0..b.len) |k| {
-                const v = f.blockInsts(block)[b.len - 1 - k];
-                if (tags[@backingInt(v)] != .dbg_stmt) break v;
-            } else null;
-            // An error in a slot of its own is copied as usual: it does not
-            // overlap the result's memory.
-            if (tags[@backingInt(l)] == .wrap_errunion_err) continue;
-            // A call's result that the callee writes there (`planRetCalls`).
-            if (cg.retCall(l) != null) continue;
-            if (tags[@backingInt(l)] != .load) break :rvo;
-            const a = datas[@backingInt(l)].ty_op.operand.toIndex() orelse break :rvo;
-            if (tags[@backingInt(a)] != .alloc or datas[@backingInt(a)].ty == .none) break :rvo;
-            const a_ty = datas[@backingInt(a)].ty;
-            // A `*const` one is forwarded instead (`Ssa.plan`).
-            const flags = Type.ptrInfo(ip, a_ty).flags;
-            if (Type.ptrInfo(ip, a_ty).child != ret_ty or flags.is_volatile or flags.is_const) break :rvo;
-            if (cg.allocAlignment(a_ty) > @min(Type.abiAlignment(ip, ret_ty), 16)) break :rvo;
-            if (rvo != null and rvo.? != a) break :rvo;
-            if (last != l and !cg.rvoEarlyLoad(l, a)) break :rvo;
-            rvo = a;
-        }
-        const a = rvo orelse break :rvo;
-        cg.rvo_alloc = a;
-        for (f.layout.items) |block| {
-            const b = f.blocks.items[@backingInt(block)];
-            if (b.term.tag != .ret) continue;
-            const l = datas[@backingInt(b.term.inst)].un_op.toIndex() orelse continue;
-            if (tags[@backingInt(l)] != .load) continue;
-            // A load read before its block (an error union's check for
-            // the error return trace) reads the result's memory.
-            const last: ?Inst.Index = for (0..b.len) |k| {
-                const v = f.blockInsts(block)[b.len - 1 - k];
-                if (tags[@backingInt(v)] != .dbg_stmt) break v;
-            } else null;
-            if (cg.homes[@backingInt(l)] != .deferred) cg.homes[@backingInt(l)] = if (last == l) .dead else .deferred;
-        }
-    }
-    const gpa = cg.gpa;
-    for (f.values.items(.inst)) |inst| {
-        if (tags[@backingInt(inst)] != .store) continue;
-        const bin = datas[@backingInt(inst)].bin_op;
-        const a = bin.lhs.toIndex() orelse continue;
-        if (tags[@backingInt(a)] != .alloc) {
-            // A store into part of an alloc: it is not a copy.
-            if (cg.frameRoot(bin.lhs)) |root| try cg.copy_of.put(gpa, @backingInt(root), no_copy);
-            continue;
-        }
-        if (datas[@backingInt(a)].ty == .none) continue;
-        const info = Type.ptrInfo(ip, datas[@backingInt(a)].ty);
-        if (!info.flags.is_const or info.flags.is_volatile or a == cg.rvo_alloc) continue;
-        const gop = try cg.copy_of.getOrPut(gpa, @backingInt(a));
-        if (gop.found_existing) {
-            gop.value_ptr.* = no_copy;
-            continue;
-        }
-        gop.value_ptr.* = no_copy;
-        const v = bin.rhs.toIndex() orelse continue;
-        const ty = cg.typeOf(bin.rhs);
-        const size = Type.abiSize(ip, ty);
-        if (size == 0 or cg.passInRegs(ty) or cg.inPair(ty)) continue;
-        if ((try cg.copy_private.getOrPut(gpa, @backingInt(v))).found_existing) continue;
-        gop.value_ptr.* = @backingInt(v);
-    }
+    elide.resultAlloc(cg);
+    try elide.initializers(cg);
     // A copy of a by-reference argument is the argument's memory, which
     // does not change during the call: the alloc is the argument's pointer.
     if (cg.fn_ty.cc == .auto) {
+        const tags = cg.ir.instructions.items(.tag);
+        const datas = cg.ir.instructions.items(.data);
         var it = cg.copy_of.iterator();
         while (it.next()) |e| {
             const v = e.value_ptr.*;
@@ -3608,352 +3533,62 @@ fn planCopies(cg: *CodeGen) Error!void {
                 e.value_ptr.* = no_copy;
                 continue;
             }
-            try cg.ref_alias.put(gpa, e.key_ptr.*, {});
+            try cg.ref_alias.put(cg.gpa, e.key_ptr.*, {});
         }
     }
     try cg.planConstAliases();
-    // Block results in memory: the value the block's only `br` passes is
-    // computed in the block's slot (`slot_alias`), which is not shared.
-    var brs: std.array_hash_map.Auto(u32, u32) = .empty;
-    defer brs.deinit(gpa);
-    for (f.layout.items) |block| {
-        const t = f.blocks.items[@backingInt(block)].term;
-        if (t.tag != .jump or tags[@backingInt(t.inst)] != .br) continue;
-        const br = datas[@backingInt(t.inst)].br;
-        const gop = try brs.getOrPut(gpa, @backingInt(br.block_inst));
-        gop.value_ptr.* = if (gop.found_existing) no_copy else if (br.operand.toIndex()) |v| @backingInt(v) else no_copy;
-    }
-    for (brs.keys(), brs.values()) |blk, v| {
-        if (v == no_copy) continue;
-        const ty = datas[blk].ty_pl.ty;
-        if (ir.typeOfIndex(@fromBackingInt(v), ip) != ty) continue;
-        if (Type.abiSize(ip, ty) == 0 or cg.passInRegs(ty) or cg.inPair(ty) or cg.inFloat(ty)) continue;
-        try cg.copy_private.put(gpa, blk, {});
-        try cg.slot_alias.put(gpa, v, blk);
-    }
-    try cg.planPayloadRegions();
+    try elide.blockResults(cg);
 }
 
-/// `var x = f() catch unreachable` and the like, with a result in memory:
-/// alloc `x` stored once, outside loops, with a block whose only `br`
-/// passes the payload of call `f()`'s error union, which is otherwise only
-/// tested for an error. The call's result, the block's and `x` share one
-/// frame region (`payload_region`): the error union, whose payload is the
-/// block's result and `x`, so neither the unwrap nor the store copies.
-/// The call is the block's and the alloc's first writer: every other use of
-/// `x` comes after the store in the layout, and outside loops a block
-/// comes after the ones that reach it.
-fn planPayloadRegions(cg: *CodeGen) Error!void {
-    const ir = cg.ir;
-    const ip = cg.ip;
-    const f = cg.ssa;
-    const gpa = cg.gpa;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    var any = false;
-    var it = cg.slot_alias.iterator();
-    while (it.next()) |e| {
-        const v = e.key_ptr.*;
-        if (tags[v] != .unwrap_errunion_payload) continue;
-        const w = datas[v].ty_op.operand.toIndex() orelse continue;
-        if (tags[@backingInt(w)] == .call) any = true;
-    }
-    if (!any) return;
-    // Uses by instruction, and the one user of those used once (the last
-    // one seen otherwise), with the user's layout position.
-    const n = ir.instructions.len;
-    const scratch = try gpa.alloc(u32, 3 * n);
-    defer gpa.free(scratch);
-    const uses = scratch[0..n];
-    const user = scratch[n .. 2 * n];
-    const pos = scratch[2 * n ..];
-    @memset(uses, 0);
-    @memset(pos, std.math.maxInt(u32));
-    const Count = struct {
-        uses: []u32,
-        user: []u32,
-        at: u32,
-        const Self = @This();
-        pub fn use(c: Self, r: Ref) void {
-            const i = @backingInt(r.toIndex() orelse return);
-            c.uses[i] += 1;
-            c.user[i] = c.at;
-        }
+// `elide` hooks.
+
+pub fn readResult(cg: *CodeGen, l: Inst.Index, last: bool) void {
+    if (cg.homes[@backingInt(l)] != .deferred) cg.homes[@backingInt(l)] = if (last) .dead else .deferred;
+}
+
+pub fn readInPlace(cg: *CodeGen, l: Inst.Index) void {
+    cg.homes[@backingInt(l)] = .deferred;
+}
+
+pub fn placed(cg: *CodeGen, inst: Inst.Index) bool {
+    return cg.homes[@backingInt(inst)] != .none;
+}
+
+pub fn lazy(cg: *CodeGen, inst: Inst.Index) bool {
+    return switch (cg.homes[@backingInt(inst)]) {
+        .deferred, .view => true,
+        else => false,
     };
-    var p: u32 = 0;
-    for (f.layout.items) |block| {
-        for (f.blockInsts(block)) |inst| {
-            pos[@backingInt(inst)] = p;
-            p += 1;
-            Ssa.forEachOperand(ir, inst, Count{ .uses = uses, .user = user, .at = @backingInt(inst) });
-        }
-        const t = f.blocks.items[@backingInt(block)].term;
-        if (t.tag != .fallthrough and t.tag != .noreturn) Ssa.forEachOperand(ir, t.inst, Count{ .uses = uses, .user = user, .at = @backingInt(t.inst) });
-        p += 1;
-    }
-    var it2 = cg.slot_alias.iterator();
-    while (it2.next()) |e| {
-        const v = e.key_ptr.*;
-        const blk = e.value_ptr.*;
-        if (tags[v] != .unwrap_errunion_payload or uses[v] != 1 or uses[blk] != 1) continue;
-        const w = @backingInt(datas[v].ty_op.operand.toIndex() orelse continue);
-        if (tags[w] != .call or pos[w] == std.math.maxInt(u32)) continue;
-        const eu_ty = ir.typeOfIndex(@fromBackingInt(w), ip);
-        if (cg.passInRegs(eu_ty) or cg.inPair(eu_ty) or Type.abiAlignment(ip, eu_ty) > 16) continue;
-        const st = user[blk];
-        if (tags[st] != .store or datas[st].bin_op.rhs.toIndex() != @as(Inst.Index, @fromBackingInt(blk))) continue;
-        const x = @backingInt(datas[st].bin_op.lhs.toIndex() orelse continue);
-        if (tags[x] != .alloc or datas[x].ty == .none or pos[x] == std.math.maxInt(u32) or pos[x] > pos[w]) continue;
-        if (cg.rvo_alloc) |r| if (@backingInt(r) == x) continue;
-        const info = Type.ptrInfo(ip, datas[x].ty);
-        if (info.flags.is_volatile or info.child != ir.typeOfIndex(@fromBackingInt(v), ip) or cg.allocAlignment(datas[x].ty) > 16) continue;
-        if (cg.copy_of.get(x)) |c| if (c != no_copy) continue;
-        if (cg.ref_alias.contains(x) or cg.const_alias.contains(x)) continue;
-        // The store is outside loops; the call's other users test it.
-        const ok = for (f.layout.items) |block| {
-            const values = f.blockInsts(block);
-            if (values.len != 0 and pos[@backingInt(values[0])] <= pos[st] and pos[st] <= pos[@backingInt(values[values.len - 1])]) {
-                break f.block_loop.items[@backingInt(block)] == Ssa.no_loop;
-            }
-        } else false;
-        if (!ok) continue;
-        // Every use of `x` other than the store comes after it, and the
-        // call's users are the unwrap and error tests.
-        const Check = struct {
-            x: u32,
-            w: u32,
-            v: u32,
-            st: u32,
-            at: u32,
-            pos: []const u32,
-            tags: []const Inst.Tag,
-            bad: *bool,
-            const Self = @This();
-            pub fn use(c: Self, r: Ref) void {
-                const i = @backingInt(r.toIndex() orelse return);
-                if (i == c.x and c.at != c.st and !(c.pos[c.at] != std.math.maxInt(u32) and c.pos[c.at] > c.pos[c.st])) c.bad.* = true;
-                if (i == c.w and c.at != c.v) switch (c.tags[c.at]) {
-                    .is_err, .is_non_err, .unwrap_errunion_err => {},
-                    else => c.bad.* = true,
-                };
-            }
-        };
-        var bad = false;
-        for (f.layout.items) |block| {
-            for (f.blockInsts(block)) |inst| {
-                Ssa.forEachOperand(ir, inst, Check{ .x = x, .w = w, .v = v, .st = st, .at = @backingInt(inst), .pos = pos, .tags = tags, .bad = &bad });
-            }
-            const t = f.blocks.items[@backingInt(block)].term;
-            if (t.tag != .fallthrough and t.tag != .noreturn) {
-                // A terminator that reads `x` or the call (other than the
-                // unwrap's `br`, which passes `v`) keeps the copies.
-                var tr = false;
-                const Reads = struct {
-                    a: u32,
-                    b: u32,
-                    found: *bool,
-                    const Self = @This();
-                    pub fn use(c: Self, r: Ref) void {
-                        const i = @backingInt(r.toIndex() orelse return);
-                        if (i == c.a or i == c.b) c.found.* = true;
-                    }
-                };
-                Ssa.forEachOperand(ir, t.inst, Reads{ .a = x, .b = w, .found = &tr });
-                if (tr) bad = true;
-            }
-            if (bad) break;
-        }
-        if (bad) continue;
-        try cg.payload_region.put(gpa, x, .{ w, blk });
-        try cg.copy_private.put(gpa, w, {});
-    }
 }
 
-/// Whether load `l` of alloc `a`, returned by a `ret` in a later block,
-/// still holds `a`'s memory wherever it is used, so that `a` can be the
-/// result's memory (`rvo_alloc`) with `l` read in place: `l` is in no
-/// loop, its other users only test it for an error, and `a`'s address
-/// (or one derived from it) is only loaded from, or stored to before `l`,
-/// in the layout, which puts a block after the ones that reach it outside
-/// loops.
-fn rvoEarlyLoad(cg: *CodeGen, l: Inst.Index, a: Inst.Index) bool {
-    const ir = cg.ir;
-    const f = cg.ssa;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    const Uses = struct {
-        target: Inst.Index,
-        found: bool = false,
-        const Self = @This();
-        pub fn use(u: *Self, r: Ref) void {
-            if (r.toIndex() == u.target) u.found = true;
-        }
-    };
-    var before = true;
-    // The pointers derived from `a`, by layout position; few.
-    var derived: [128]Inst.Index = undefined;
-    derived[0] = a;
-    var n: usize = 1;
-    for (f.layout.items) |block| {
-        const values = f.blockInsts(block);
-        for (values) |v| {
-            const vi = @backingInt(v);
-            if (v == l) {
-                if (f.block_loop.items[@backingInt(block)] != Ssa.no_loop) return false;
-                before = false;
-                continue;
-            }
-            var u: Uses = .{ .target = l };
-            Ssa.forEachOperand(ir, v, &u);
-            if (u.found) switch (tags[vi]) {
-                .is_err, .is_non_err => {},
-                else => return false,
-            };
-            for (derived[0..n]) |d| {
-                var du: Uses = .{ .target = d };
-                Ssa.forEachOperand(ir, v, &du);
-                if (!du.found) continue;
-                switch (tags[vi]) {
-                    .load => {},
-                    .store => if (datas[vi].bin_op.lhs != d.toRef() or datas[vi].bin_op.rhs == d.toRef() or !before) return false,
-                    .struct_field_ptr, .errunion_payload_ptr_set, .optional_payload_ptr_set, .ptr_elem_ptr, .ptr_add => {
-                        if (tags[vi] == .errunion_payload_ptr_set or tags[vi] == .optional_payload_ptr_set) {
-                            if (!before) return false;
-                        }
-                        if (tags[vi] == .ptr_elem_ptr or tags[vi] == .ptr_add) {
-                            if (ir.extraData(Ir.Bin, datas[vi].ty_pl.payload).data.lhs != d.toRef()) return false;
-                        }
-                        if (n == derived.len) return false;
-                        derived[n] = v;
-                        n += 1;
-                    },
-                    else => return false,
-                }
-                break;
-            }
-        }
-        const t = f.blocks.items[@backingInt(block)].term;
-        if (t.tag != .ret) {
-            var u: Uses = .{ .target = l };
-            Ssa.forEachOperand(ir, t.inst, &u);
-            if (u.found and t.tag != .fallthrough and t.tag != .noreturn) return false;
-            for (derived[0..n]) |d| {
-                var du: Uses = .{ .target = d };
-                Ssa.forEachOperand(ir, t.inst, &du);
-                if (du.found and t.tag != .fallthrough and t.tag != .noreturn) return false;
-            }
-        }
-    }
-    return !before;
+pub fn loadsInPlace(cg: *CodeGen, ty: Index) bool {
+    return !cg.passInRegs(ty) and !cg.inPair(ty) and !cg.extendsWide(ty);
 }
 
-/// Before allocation, copies decided with liveness:
-/// - A load of a value that lives in memory whose only user is a later
-///   `.auto` call, a store, or the `ret` of a function that returns
-///   through memory, in the same block or the next one on its path (whose
-///   only predecessor it is), with nothing between that may write memory,
-///   is not copied to a slot of its own: the call, store or `ret` copies
-///   the value from where the load points (`Home.deferred`). The pointer
-///   then lives until that use. The call copies its arguments one at a
-///   time, and neither the outgoing area nor the caller's result memory
-///   overlaps the memory read. A store's destination must be the memory
-///   read or not overlap it (`sameOrDisjoint`): the copy goes forward,
-///   where upstream's ReleaseSafe build copies with `memmove`.
-/// - An aggregate or union in memory whose only user is a store right
-///   after it is built in the stored-to memory (`in_place`). The store's
-///   pointer is live across the aggregate's lowering, which clobbers, so
-///   it is not in a register the lowering writes. The elements are values
-///   already computed, and none is read from memory lazily (a deferred
-///   load's only user is a call or `ret`, and an aggregate with an element
-///   read in place, `.deferred` or `.view`, is not built in place), so
-///   writing the memory early changes nothing. So is one that a `ret`
-///   right after it returns, in this function's result memory, which
-///   nothing else in the function points to (`planRetCalls` keeps its
-///   values out of it there).
-/// - A call that returns in memory, whose only user is a store right after
-///   it to a fresh `var`, writes its result there: the alloc comes right
-///   before the call, so nothing has its address yet, the callee included.
-fn planDeferred(cg: *CodeGen) Error!void {
-    const ir = cg.ir;
-    const f = cg.ssa;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    const fate = f.live.items(.fate);
-    const ret_deferred = cg.fn_ty.cc == .auto and cg.autoClass(cg.fn_ty.return_type) == .memory;
-    // Loads whose users read parts of them in place (`view.plan`).
-    {
-        var views: std.ArrayList(u32) = .empty;
-        defer views.deinit(cg.gpa);
-        try view.plan(f, cg.gpa, ir, cg.ip, cg, &views);
-        for (views.items) |l| cg.homes[l] = .deferred;
-    }
-    // Each block's predecessor when it has exactly one, after forwarding.
-    try cg.only_pred.resize(cg.gpa, f.blocks.items.len);
-    const pred = cg.only_pred.items;
-    const pos = try cg.gpa.alloc(u32, f.blocks.items.len);
-    defer cg.gpa.free(pos);
-    const none = std.math.maxInt(u32);
-    @memset(pred[0..f.blocks.items.len], none);
-    for (f.layout.items, 0..) |block, li| pos[@backingInt(block)] = @intCast(li);
-    for (f.blocks.items, 0..) |b, bi| {
-        // An empty block forwarded to its target emits nothing.
-        if (@backingInt(f.fwd.items[bi]) != bi) continue;
-        const t = b.term;
-        switch (t.tag) {
-            .jump, .fallthrough => cg.addPred(pred, t.succ[0], @intCast(bi)),
-            .branch => for (t.succ) |x| cg.addPred(pred, x, @intCast(bi)),
-            .switch_br => {
-                const extra = ir.extraData(Ir.SwitchBr, datas[@backingInt(t.inst)].pl_op.payload);
-                for (f.switchCases(t, extra.data.cases_len)) |c| cg.addPred(pred, @backingInt(c), @intCast(bi));
-                cg.addPred(pred, t.succ[1], @intCast(bi));
-            },
-            .noreturn, .ret, .unreach => {},
-        }
-    }
-    for (f.layout.items, 0..) |block, li| {
-        const b = f.blocks.items[@backingInt(block)];
-        // A load may also be read where it is used in the next block on
-        // its path, if that block's only predecessor, earlier in the
-        // layout, branches to it without writing memory.
-        const prev: []const Inst.Index = if (pred[@backingInt(block)] < none - 1 and pos[pred[@backingInt(block)]] < li) prev: {
-            const p: Ssa.Block.Index = @fromBackingInt(pred[@backingInt(block)]);
-            const t = f.blocks.items[@backingInt(p)].term;
-            if (t.tag == .jump) {
-                if (tags[@backingInt(t.inst)] != .br) break :prev &.{};
-                const ty = cg.typeOf(datas[@backingInt(t.inst)].br.operand);
-                if (Type.abiSize(cg.ip, ty) != 0 and !cg.passInRegs(ty)) break :prev &.{};
-            }
-            break :prev f.blockInsts(p);
-        } else &.{};
-        const values = f.blockInsts(block);
-        for (values, 0..) |u, k| {
-            if (fate[@backingInt(u)] != .normal) continue;
-            switch (tags[@backingInt(u)]) {
-                .call => {
-                    const data = datas[@backingInt(u)];
-                    const callee_fn_ty = cg.typeOf(data.pl_op.operand);
-                    const callee_ty = if (Type.class(cg.ip, callee_fn_ty) == .pointer) Type.ptrInfo(cg.ip, callee_fn_ty).child else callee_fn_ty;
-                    if (cg.ip.keyPayload(.func_type, callee_ty).cc != .auto) continue;
-                    const extra = ir.extraData(Ir.Call, data.pl_op.payload);
-                    for (ir.refSlice(extra.end, extra.data.args_len)) |arg| cg.deferLoad(arg, values[0..k], prev, f.live.items(.def)[@backingInt(u)]);
-                },
-                .store => {
-                    const bin = datas[@backingInt(u)].bin_op;
-                    // Not the initializer of a `*const` alloc that is its
-                    // memory (`planCopies`), which needs a slot.
-                    if (bin.rhs.toIndex()) |l| if (tags[@backingInt(l)] == .load and !cg.copy_private.contains(@backingInt(l)) and
-                        cg.sameOrDisjoint(datas[@backingInt(l)].ty_op.operand, bin.lhs))
-                        cg.deferLoad(bin.rhs, values[0..k], prev, f.live.items(.def)[@backingInt(u)]);
-                    try cg.storeInPlace(u, values[0..k]);
-                },
-                else => vector.deferOperands(cg, u, values[0..k]),
-            }
-        }
-        if (ret_deferred and b.term.tag == .ret and tags[@backingInt(b.term.inst)] == .ret) {
-            cg.deferLoad(datas[@backingInt(b.term.inst)].un_op, values, prev, 2 * (b.start + b.len) + 1);
-            try cg.retInPlace(datas[@backingInt(b.term.inst)].un_op, values);
-        }
-    }
+pub fn keptPointer(cg: *CodeGen, p: u32) ?u32 {
+    const base = cg.addr_base[p];
+    // A copy of a by-reference argument (`ref_alias`) is the argument's
+    // pointer, in its register or folded into the argument's
+    // (`addr_base`), which then stays alive instead.
+    if (cg.ref_alias.count() != 0 and cg.ref_alias.contains(p)) return if (base != no_base) base else p;
+    // A folded address keeps its base, not itself, alive.
+    if (base != no_base) return null;
+    // A variable `Ssa.plan` may keep in a register (a 16-byte vector) has
+    // no memory to read.
+    if (cg.ir.instructions.items(.tag)[p] == .alloc and Ssa.wants(cg.ssa.live.items(.reg)[p])) return null;
+    return p;
+}
+
+pub fn deferOperands(cg: *CodeGen, inst: Inst.Index, before: []const Inst.Index) void {
+    vector.deferOperands(cg, inst, before);
+}
+
+pub fn convertsInPlace(cg: *CodeGen, inst: Inst.Index) bool {
+    return vector.bitcastInPlace(cg, inst);
+}
+
+pub fn aliased(cg: *CodeGen, a: u32) bool {
+    return cg.ref_alias.contains(a) or cg.const_alias.contains(a);
 }
 
 const Rotate = struct { x: Ref, k: u8 };
@@ -4208,353 +3843,6 @@ fn loadFactor(cg: *CodeGen, r: Reg, fa: Factor) Error!void {
     }
 }
 
-/// The call whose result `ret` operand `v` is: a call of an `.auto`
-/// function that returns it in memory, as it is, through bitcasts
-/// between error unions of one payload type (an inferred error set's),
-/// or as the payload of an error union (`wrap_errunion_payload`).
-fn retCall(cg: *CodeGen, v0: Inst.Index) ?Inst.Index {
-    const ir = cg.ir;
-    const ip = cg.ip;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    var v = v0;
-    while (true) switch (tags[@backingInt(v)]) {
-        .call => {
-            if (cg.calleeCc(datas[@backingInt(v)]) != .auto or cg.autoClass(ir.typeOfIndex(v, ip)) != .memory) return null;
-            return v;
-        },
-        .bitcast => {
-            const src = datas[@backingInt(v)].ty_op.operand.toIndex() orelse return null;
-            const a = ir.typeOfIndex(src, ip);
-            const b = datas[@backingInt(v)].ty_op.ty;
-            if (a != b and (ip.keyTag(a) != .error_union_type or ip.keyTag(b) != .error_union_type or
-                ip.keyPayload(.error_union_type, a).payload_type != ip.keyPayload(.error_union_type, b).payload_type)) return null;
-            v = src;
-        },
-        // `return try f(x)`: the payload is unwrapped where it is wrapped.
-        .wrap_errunion_payload, .unwrap_errunion_payload => v = datas[@backingInt(v)].ty_op.operand.toIndex() orelse return null,
-        else => return null,
-    };
-}
-
-/// Before allocation, in a function that returns in memory: a call whose
-/// result a `ret` returns (`retCall`) gets the function's own result
-/// memory as its result (`Home.result`), and so do the values between
-/// them, so the callee writes it there and nothing copies it. Upstream
-/// does the same; without it, each level of `return f(x)` with a large
-/// result held one more copy of it in its frame (sandopolis's 64 MiB test
-/// stack overflowed). The result's memory holds one such value at a time:
-/// calls whose values live at the same time as another's, or as the
-/// result's own alloc (`rvo_alloc`), keep their slots.
-fn planRetCalls(cg: *CodeGen) Error!void {
-    if (cg.fn_ty.cc != .auto or cg.autoClass(cg.fn_ty.return_type) != .memory) return;
-    const f = cg.ssa;
-    const ir = cg.ir;
-    const ip = cg.ip;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    const live = f.live.slice();
-    const def = live.items(.def);
-    const end = live.items(.end);
-    const fate = live.items(.fate);
-    const Chain = struct { ret_val: Inst.Index, call: Inst.Index, lo: u32, hi: u32, ok: bool };
-    var chains: std.ArrayList(Chain) = .empty;
-    defer chains.deinit(cg.gpa);
-    for (f.layout.items) |block| {
-        const b = f.blocks.items[@backingInt(block)];
-        if (b.term.tag != .ret) continue;
-        const o = datas[@backingInt(b.term.inst)].un_op.toIndex() orelse continue;
-        const c = cg.retCall(o) orelse continue;
-        var v = o;
-        var hi: u32 = 0;
-        var off: u32 = 0;
-        const ok = while (true) {
-            const vi = @backingInt(v);
-            if (tags[vi] == .wrap_errunion_payload) off += @intCast(Type.errorUnionLayout(ip, datas[vi].ty_op.ty).payload_offset);
-            if (tags[vi] == .unwrap_errunion_payload) {
-                const p: u32 = @intCast(Type.errorUnionLayout(ip, ir.typeOf(datas[vi].ty_op.operand, ip)).payload_offset);
-                if (off < p) break false;
-                off -= p;
-            }
-            if (fate[vi] != .normal or cg.homes[vi] != .none) break false;
-            hi = @max(hi, end[vi]);
-            if (v == c) break true;
-            v = datas[vi].ty_op.operand.toIndex().?;
-        };
-        // One `ret` may be reached from several blocks' values only
-        // through a block result, which is not a chain.
-        if (ok) try chains.append(cg.gpa, .{ .ret_val = o, .call = c, .lo = def[@backingInt(c)], .hi = hi, .ok = true });
-    }
-    for (chains.items, 0..) |*x, i| {
-        for (chains.items[i + 1 ..]) |*y| {
-            if (x.call == y.call) continue;
-            if (x.lo <= y.hi and y.lo <= x.hi) {
-                x.ok = false;
-                y.ok = false;
-            }
-        }
-        if (cg.rvo_alloc) |a| if (x.lo <= end[@backingInt(a)] and def[@backingInt(a)] <= x.hi) {
-            x.ok = false;
-        };
-        // Nor as an aggregate built in the result's memory (`retInPlace`).
-        var it = cg.in_place.iterator();
-        while (it.next()) |e| if (e.value_ptr.* == .none and x.lo <= def[e.key_ptr.*] and def[e.key_ptr.*] <= x.hi) {
-            x.ok = false;
-        };
-    }
-    for (chains.items) |x| {
-        if (!x.ok) continue;
-        var v = x.ret_val;
-        var off: u32 = 0;
-        while (true) {
-            cg.homes[@backingInt(v)] = .{ .result = off };
-            if (v == x.call) break;
-            if (tags[@backingInt(v)] == .wrap_errunion_payload) off += @intCast(Type.errorUnionLayout(ip, datas[@backingInt(v)].ty_op.ty).payload_offset);
-            if (tags[@backingInt(v)] == .unwrap_errunion_payload) off -= @intCast(Type.errorUnionLayout(ip, ir.typeOf(datas[@backingInt(v)].ty_op.operand, ip)).payload_offset);
-            v = datas[@backingInt(v)].ty_op.operand.toIndex().?;
-        }
-    }
-}
-
-/// Whether pointers `a` and `b` to values of one type point to the same
-/// memory or to memory that does not overlap: elements of one array, or
-/// memory in different locals or global variables.
-fn sameOrDisjoint(cg: *CodeGen, a: Ref, b: Ref) bool {
-    if (a == b) return true;
-    const ir = cg.ir;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    if (a.toIndex()) |ai| if (b.toIndex()) |bi| {
-        const ta = tags[@backingInt(ai)];
-        if ((ta == .ptr_elem_ptr or ta == .slice_elem_ptr) and tags[@backingInt(bi)] == ta and
-            ir.extraData(Ir.Bin, datas[@backingInt(ai)].ty_pl.payload).data.lhs == ir.extraData(Ir.Bin, datas[@backingInt(bi)].ty_pl.payload).data.lhs)
-            return true;
-    };
-    const ra = cg.ptrRoot(a);
-    const rb = cg.ptrRoot(b);
-    if (ra == .none or rb == .none) return false;
-    return !std.meta.eql(ra, rb);
-}
-
-/// The object pointer `ref` points into, if `sameOrDisjoint` can tell:
-/// a local (an `alloc`) or a global variable or constant.
-const PtrRoot = union(enum) { none, alloc: u32, nav: InternPool.NavIndex, uav: Index };
-
-fn ptrRoot(cg: *CodeGen, ref: Ref) PtrRoot {
-    const ir = cg.ir;
-    const ip = cg.ip;
-    var cur = ref;
-    for (0..8) |_| {
-        if (cur.toInterned()) |v0| {
-            var v = v0;
-            for (0..8) |_| {
-                if (ip.keyTag(v) != .ptr) return .none;
-                switch (ip.keyPayload(.ptr, v).base) {
-                    .nav => |n| {
-                        // Extern declarations of one name are one object.
-                        // By the declaration, not its value: a variable
-                        // whose address code took may have only its type
-                        // resolved (see `ptrToZeroBit`), and the Sema
-                        // thread resolves the value whenever it gets to
-                        // it, so the code must not depend on when.
-                        if (ip.getNav(n).linkage == .@"extern") return .none;
-                        return .{ .nav = n };
-                    },
-                    .uav => |u| return if (ip.keyTag(u.val) == .extern_var or ip.keyTag(u.val) == .extern_func) .none else .{ .uav = u.val },
-                    .field => |f| v = f.base,
-                    .elem => |el| v = el.base,
-                    else => return .none,
-                }
-            }
-            return .none;
-        }
-        const i = cur.toIndex() orelse return .none;
-        const data = ir.instructions.items(.data)[@backingInt(i)];
-        switch (ir.instructions.items(.tag)[@backingInt(i)]) {
-            .alloc => return .{ .alloc = @backingInt(i) },
-            .struct_field_ptr => cur = ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand,
-            .ptr_elem_ptr, .ptr_add => cur = ir.extraData(Ir.Bin, data.ty_pl.payload).data.lhs,
-            else => return .none,
-        }
-    }
-    return .none;
-}
-
-/// Records `from` as a predecessor of block `to` (`planDeferred`):
-/// `pred` holds the only one, or `maxInt - 1` once there are several.
-fn addPred(cg: *CodeGen, pred: []u32, to: u32, from: u32) void {
-    const t = @backingInt(cg.ssa.fwd.items[to]);
-    pred[t] = if (pred[t] == std.math.maxInt(u32)) from else std.math.maxInt(u32) - 1;
-}
-
-/// Defers load `arg` (`planDeferred`) if it is one of the last `before`
-/// values, or of the `prev` values that run before them, with only values
-/// that write no memory after it, and its only user is at position `at`.
-pub fn deferLoad(cg: *CodeGen, arg: Ref, before: []const Inst.Index, prev: []const Inst.Index, at: u32) void {
-    const ir = cg.ir;
-    const f = cg.ssa;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    const live = f.live.slice();
-    const uses = live.items(.uses);
-    const def = live.items(.def);
-    const end = live.items(.end);
-    const crosses = live.items(.crosses);
-    const fate = live.items(.fate);
-    const share = live.items(.share);
-    const fwd = live.items(.fwd);
-    const cl = f.clobbers.items;
-    const l = arg.toIndex() orelse return;
-    const li = @backingInt(l);
-    if (tags[li] != .load or uses[li] != 1 or fate[li] != .normal or fwd[li] != Ssa.no_tie) return;
-    if (cg.homes[li] != .none) return; // the result's own alloc (`planCopies`)
-    const ty = datas[li].ty_op.ty;
-    if (Type.abiSize(cg.ip, ty) == 0 or cg.passInRegs(ty) or cg.inPair(ty) or cg.extendsWide(ty)) return;
-    if (!Ssa.removable(ir, cg.ip, l)) return; // volatile
-    const found = for (0..@min(before.len + prev.len, 32)) |j| {
-        const v = if (j < before.len) before[before.len - 1 - j] else prev[prev.len + before.len - 1 - j];
-        if (v == l) break true;
-        switch (tags[@backingInt(v)]) {
-            .dbg_stmt, .dbg_inline_begin, .dbg_inline_end => {},
-            // A block's result is written by its `br`s, which are
-            // terminators.
-            .block => {},
-            else => if (!Ssa.removable(ir, cg.ip, v)) break false,
-        }
-    } else false;
-    if (!found) return;
-    const ptr = datas[li].ty_op.operand;
-    if (ptr.toIndex()) |p0| {
-        var p = @backingInt(p0);
-        // A copy of a by-reference argument (`ref_alias`) is the
-        // argument's pointer, in its register or folded into the
-        // argument's (`addr_base`), which then stays alive instead.
-        if (cg.ref_alias.count() != 0 and cg.ref_alias.contains(p)) {
-            if (cg.addr_base[p] != no_base) p = cg.addr_base[p];
-        } else {
-            // A folded address keeps its base, not itself, alive.
-            if (cg.addr_base[p] != no_base) return;
-            // A variable `Ssa.plan` may keep in a register (a 16-byte
-            // vector) has no memory to read.
-            if (tags[p] == .alloc and Ssa.wants(live.items(.reg)[p])) return;
-        }
-        if (fwd[p] != Ssa.no_tie) p = fwd[p];
-        if (share[p] != Ssa.no_tie or fate[p] != .normal) return;
-        end[p] = @max(end[p], at);
-        crosses[p] = crosses[p] or cl[at][0] != cl[def[p]][0] or cl[at][1] != cl[def[p]][1];
-    }
-    cg.homes[li] = .deferred;
-}
-
-/// The last of the `before` values, ignoring debug markers.
-fn lastOf(cg: *CodeGen, before: []const Inst.Index) ?Inst.Index {
-    const tags = cg.ir.instructions.items(.tag);
-    for (0..before.len) |j| {
-        const x = before[before.len - 1 - j];
-        switch (tags[@backingInt(x)]) {
-            .dbg_stmt, .dbg_inline_begin, .dbg_inline_end => {},
-            else => return x,
-        }
-    }
-    return null;
-}
-
-/// Whether value `v`, an aggregate or a call, may be built in place: its
-/// only user is the store or `ret` that follows it, and it lives in
-/// memory with no home planned yet.
-fn buildsInPlace(cg: *CodeGen, v: Inst.Index, before: []const Inst.Index) bool {
-    const vi = @backingInt(v);
-    const live = cg.ssa.live.slice();
-    if (live.items(.uses)[vi] != 1 or live.items(.fate)[vi] != .normal) return false;
-    if (cg.lastOf(before) != v) return false;
-    const ty = cg.ir.typeOfIndex(v, cg.ip);
-    if (Type.abiSize(cg.ip, ty) == 0 or cg.passInRegs(ty) or cg.inPair(ty) or cg.inFloat(ty)) return false;
-    // An initializer that is its `*const` alloc's memory (`planCopies`).
-    if (cg.copy_private.count() != 0 and cg.copy_private.contains(vi)) return false;
-    return cg.homes[vi] == .none;
-}
-
-/// Builds the aggregate that store `st` stores in place (`planDeferred`)
-/// if it is the last of the `before` values, ignoring debug markers.
-fn storeInPlace(cg: *CodeGen, st: Inst.Index, before: []const Inst.Index) Error!void {
-    const ir = cg.ir;
-    const ip = cg.ip;
-    const tags = ir.instructions.items(.tag);
-    const datas = ir.instructions.items(.data);
-    const bin = datas[@backingInt(st)].bin_op;
-    const v = bin.rhs.toIndex() orelse return;
-    const vi = @backingInt(v);
-    // `x.* = try f()`: the payload of a call's result is copied straight
-    // to the store's memory; the call's own memory does not overlap it.
-    const unwrap = tags[vi] == .unwrap_errunion_payload and if (datas[vi].ty_op.operand.toIndex()) |c| tags[@backingInt(c)] == .call else false;
-    if (tags[vi] == .call) {
-        // `var x = f()`: the call's result memory is x if nothing has x's
-        // address yet. A `*const` alloc already shares the call's memory
-        // (`planCopies`).
-        const a = bin.lhs.toIndex() orelse return;
-        if (tags[@backingInt(a)] != .alloc or a == cg.rvo_alloc) return;
-        const info = Type.ptrInfo(ip, datas[@backingInt(a)].ty);
-        if (info.flags.is_const or info.flags.is_volatile) return;
-        if (cg.copy_of.count() != 0) if (cg.copy_of.get(@backingInt(a))) |c| if (c != no_copy) return;
-        if (cg.calleeCc(datas[vi]) != .auto or cg.autoClass(cg.typeOf(bin.rhs)) != .memory) return;
-        if (cg.ssa.live.items(.fate)[@backingInt(a)] != .normal) return;
-        const k = std.mem.findScalar(Inst.Index, before, v) orelse return;
-        if (cg.lastOf(before[0..k]) != a) return;
-        const extra = ir.extraData(Ir.Call, datas[vi].pl_op.payload);
-        for (ir.refSlice(extra.end, extra.data.args_len)) |arg| if (arg == bin.lhs or cg.frameRoot(arg) == a) return;
-    } else if (tags[vi] != .aggregate_init and tags[vi] != .union_init and !unwrap and !(tags[vi] == .bitcast and vector.bitcastInPlace(cg, v))) return;
-    if (!cg.buildsInPlace(v, before)) return;
-    if (Type.ptrInfo(ip, cg.typeOf(bin.lhs)).flags.is_volatile) return;
-    // An element read in place (`view.plan`) would read the memory after
-    // earlier elements wrote it.
-    var one: [1]Ref = undefined;
-    const elems: []const Ref = switch (tags[vi]) {
-        .aggregate_init => elems: {
-            const agg = ir.extraData(Ir.Aggregate, datas[vi].ty_pl.payload);
-            break :elems ir.refSlice(agg.end, agg.data.len);
-        },
-        .union_init => elems: {
-            one[0] = ir.extraData(Ir.StructField, datas[vi].ty_pl.payload).data.operand;
-            break :elems &one;
-        },
-        else => &.{},
-    };
-    for (elems) |e| if (e.toIndex()) |ei| switch (cg.homes[@backingInt(ei)]) {
-        .deferred, .view => return,
-        else => {},
-    };
-    try cg.in_place.put(cg.gpa, vi, bin.lhs);
-}
-
-/// Builds the aggregate that a `ret` returns in this function's result
-/// memory (`planDeferred`) if it is the last of the block's `values`.
-fn retInPlace(cg: *CodeGen, operand: Ref, values: []const Inst.Index) Error!void {
-    const v = operand.toIndex() orelse return;
-    const tag = cg.ir.instructions.items(.tag)[@backingInt(v)];
-    if (tag != .aggregate_init and tag != .union_init) return;
-    if (!cg.buildsInPlace(v, values)) return;
-    try cg.in_place.put(cg.gpa, @backingInt(v), .none);
-}
-
-/// A `copy_of` entry for an alloc that is not a copy.
-const no_copy = std.math.maxInt(u32);
-
-/// The `alloc` that pointer `ref` is a field or element of, if any.
-fn frameRoot(cg: *CodeGen, ref: Ref) ?Inst.Index {
-    var cur = ref;
-    for (0..8) |_| {
-        const i = cur.toIndex() orelse return null;
-        const data = cg.ir.instructions.items(.data)[@backingInt(i)];
-        switch (cg.ir.instructions.items(.tag)[@backingInt(i)]) {
-            .alloc => return i,
-            .struct_field_ptr => cur = cg.ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand,
-            .ptr_elem_ptr, .ptr_add => cur = cg.ir.extraData(Ir.Bin, data.ty_pl.payload).data.lhs,
-            else => return null,
-        }
-    }
-    return null;
-}
-
 /// How wide to write an error union's error code: through the padding
 /// before the payload, up to 8 bytes, so that reading the error union as
 /// whole words later forwards from the store instead of stalling on it.
@@ -4587,7 +3875,7 @@ fn varXmm(cg: *CodeGen, ptr: Ref) ?Encoder.Xmm {
 }
 
 /// The alignment of an `alloc` of pointer type `ty`'s memory.
-fn allocAlignment(cg: *CodeGen, ty: Index) u64 {
+pub fn allocAlignment(cg: *CodeGen, ty: Index) u64 {
     const info = Type.ptrInfo(cg.ip, ty);
     return @max(Type.abiAlignment(cg.ip, info.child), if (info.flags.alignment == 0) 1 else @as(u64, 1) << @intCast(info.flags.alignment - 1));
 }
@@ -5068,7 +4356,7 @@ fn retInRegs(cg: *CodeGen, ref: Ref) bool {
 }
 
 /// The calling convention of call `data`'s callee.
-fn calleeCc(cg: *CodeGen, data: Inst.Data) InternPool.CallingConvention {
+pub fn calleeCc(cg: *CodeGen, data: Inst.Data) InternPool.CallingConvention {
     const callee_fn_ty = cg.typeOf(data.pl_op.operand);
     const callee_ty = if (Type.class(cg.ip, callee_fn_ty) == .pointer) Type.ptrInfo(cg.ip, callee_fn_ty).child else callee_fn_ty;
     return cg.ip.keyPayload(.func_type, callee_ty).cc;
@@ -6045,7 +5333,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             const val = data.bin_op.rhs;
             const size = Type.abiSize(ip, cg.typeOf(val));
             if (size == 0) return;
-            // Built in place (`planDeferred`).
+            // Built in place (`elide.planDeferred`).
             if (cg.in_place.count() != 0) if (val.toIndex()) |v| if (cg.in_place.contains(@backingInt(v))) return;
             // A `*const` alloc that is its initializer's memory (`planCopies`).
             if (cg.ref_alias.count() != 0) if (data.bin_op.lhs.toIndex()) |a| if (cg.ref_alias.contains(@backingInt(a))) return;
@@ -6610,7 +5898,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             }
         },
         .unwrap_errunion_payload, .unwrap_errunion_err => {
-            // Read in place in the function's result (`planRetCalls`).
+            // Read in place in the function's result (`elide.planRetCalls`).
             if (cg.homes[@backingInt(inst)] == .result) return;
             const ty = data.ty_op.ty;
             const eu_ty = cg.typeOf(data.ty_op.operand);
@@ -6689,7 +5977,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             }
             const layout = Type.errorUnionLayout(ip, eu_ty);
             if (cg.homes[@backingInt(inst)] == .result) {
-                // Its payload is already there (`planRetCalls`).
+                // Its payload is already there (`elide.planRetCalls`).
                 const m = (try cg.locOf(inst.toRef())).mem;
                 return cg.e.mov(errFieldSize(layout), .{ .mem = offsetMem(m, layout.err_offset) }, .{ .imm = 0 });
             }
@@ -7750,9 +7038,9 @@ fn ret(cg: *CodeGen, operand: Ref, next: Ssa.Block.Index) Error!void {
                 // Read in place from the result's own alloc (`planCopies`),
                 // not from a constant address when there is none.
                 .deferred => cg.rvo_alloc != null and cg.ir.instructions.items(.data)[@backingInt(l)].ty_op.operand.toIndex() == cg.rvo_alloc,
-                // Already there (`planRetCalls`).
+                // Already there (`elide.planRetCalls`).
                 .result => true,
-                // Built there (`retInPlace`).
+                // Built there (`elide.planDeferred`).
                 else => cg.in_place.count() != 0 and cg.in_place.get(@backingInt(l)) == .none,
             } else false;
             if (!rvo) {
@@ -7796,12 +7084,12 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const in_rax = cg.passInRegs(ret_ty) and if (is_c) cg.cRetClass(ret_ty) == .int else if (is_win) cg.winClass(ret_ty, true) == .int else ret_class == .gpr;
     const in_pair = cg.pairOf(inst.toRef());
     const in_xmm = cg.xmmOf(inst.toRef());
-    // Written straight into this function's result (`planRetCalls`).
+    // Written straight into this function's result (`elide.planRetCalls`).
     const to_result: ?u32 = switch (cg.homes[@backingInt(inst)]) {
         .result => |off| off,
         else => null,
     };
-    // A fresh `var`'s memory (`storeInPlace`) is a frame address the
+    // A fresh `var`'s memory (`elide.planDeferred`) is a frame address the
     // argument copies leave alone; otherwise the store copies the result.
     if (cg.in_place.count() != 0) if (cg.in_place.get(@backingInt(inst))) |p| if (switch (try cg.locOf(p)) {
         .addr => |m| m.base != .reg or m.base.reg != .rbp,
