@@ -78,6 +78,19 @@ comptime {
     p.* = 3;
 }
 
+// An undefined slice has no length to check an end against.
+comptime {
+    var undef: []u8 = undefined;
+    _ = undef[0..10];
+    undef = &.{};
+}
+
+comptime {
+    var undef: []u8 = undefined;
+    _ = undef[0..];
+    undef = &.{};
+}
+
 pub fn main() void {}
 
 // error
@@ -106,4 +119,8 @@ pub fn main() void {}
 //   | _ = p.*;
 // comptime_failures.zig:78:9: error[null-value]: attempt to use null value
 //   | p.* = 3;
-// 12 errors
+// comptime_failures.zig:84:14: error[undefined-value]: slice of undefined
+//   | _ = undef[0..10];
+// comptime_failures.zig:90:14: error[undefined-value]: use of undefined value here causes illegal behavior
+//   | _ = undef[0..];
+// 14 errors

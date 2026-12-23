@@ -17066,6 +17066,11 @@ fn zirSlice(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
     // the start.
     var bounds: ?[2]Ref = null;
     if (len != .none) {
+        // Also before the length is compared with the end below.
+        if (sema.resolveValue(len)) |v| if (sema.isUndef(v)) {
+            const end_known = (end_ref != .none or len_ref != .none) and sema.resolveValue(end) != null;
+            return if (end_known) sema.fail(block, src, "slice of undefined", .{}) else sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
+        };
         // The sliced object's sentinel may be included, and a slice sentinel
         // must be within the object.
         const len_s = if (ptr_sentinel == .none) len else try sema.analyzeArithmetic(block, src, .add, len, .fromInterned(.one_usize));

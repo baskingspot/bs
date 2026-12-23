@@ -2379,6 +2379,7 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "cannot index into empty vector", .@"out-of-bounds" },
     .{ "cannot index into empty array", .@"out-of-bounds" },
     .{ "slice of null pointer", .@"null-value" },
+    .{ "slice of undefined", .@"undefined-value" },
     .{ "non-zero length slice of undefined pointer", .@"undefined-value" },
     .{ "non-scalar sentinel type '{f}'", .@"bad-type" },
     .{ "comptime dereference requires '{f}' to have a well-defined layout", .@"bad-type" },
