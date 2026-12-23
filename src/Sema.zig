@@ -16988,11 +16988,6 @@ fn zirSlice(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
                     if (cp.flags.size == .c) if (try sema.resolveDefinedValue(block, src, obj)) |v| {
                         const k = ip.keyPayload(.ptr, v);
                         if (k.base == .int and k.byte_offset == 0) return sema.fail(block, src, "slice of null pointer", .{});
-                    } else if (block.want_safety and !block.is_comptime) {
-                        // As upstream: a run-time C pointer sliced must not
-                        // be null.
-                        const addr = try sema.addUnOp(block, .int_from_ptr, obj);
-                        try sema.addSafetyCheck(block, try sema.addBinOp(block, .cmp_neq, addr, .fromInterned(.zero_usize)), .unwrap_null, .none, .none);
                     };
                     elem_ty = cp.child;
                     ptr_sentinel = cp.sentinel;
@@ -17066,14 +17061,14 @@ fn zirSlice(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
         const casted = try sema.coerce(block, elem_ty, sema.resolveInst(sentinel_ref), sentinel_src);
         break :blk try sema.resolveConstValue(block, sentinel_src, casted, "slice sentinel value must be comptime-known");
     } else .none;
+    // The end and the length it must not exceed, checked at run time after
+    // the start.
+    var bounds: ?[2]Ref = null;
     if (len != .none) {
         // The sliced object's sentinel may be included, and a slice sentinel
         // must be within the object.
         const len_s = if (ptr_sentinel == .none) len else try sema.analyzeArithmetic(block, src, .add, len, .fromInterned(.one_usize));
-        // As upstream, comptime-known bounds only need `end` within the
-        // object; the sentinel check then reads the containing memory.
         const both_known = sema.resolveValue(end) != null and sema.resolveValue(len) != null;
-        const end_s = if (slice_sentinel == .none or both_known) end else try sema.analyzeArithmetic(block, src, .add, end, .fromInterned(.one_usize));
         // As upstream: a comptime-known end past the object, at the end.
         if (both_known and !sema.isUndef(sema.resolveValue(end).?) and !sema.isUndef(sema.resolveValue(len).?)) {
             const ev = ip.intValue(u64, sema.resolveValue(end).?).?;
@@ -17085,7 +17080,12 @@ fn zirSlice(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
                 .single => sema.fail(block, end_src, "end index {d} out of bounds for slice of single-item pointer", .{ev}),
             };
         }
-        try sema.boundsCheck(block, src, end_s, len_s, true, .range);
+        // As upstream, a result of comptime-known length only needs a known
+        // `end` within the object; the sentinel check then reads the
+        // containing memory. A result of run-time length may not include the
+        // sentinel of a comptime-known slice.
+        const len_known = if (slice_len != .none) sema.resolveValue(slice_len) != null else sema.resolveValue(start) != null and sema.resolveValue(end) != null;
+        bounds = .{ if (slice_sentinel == .none or both_known and len_known) end else try sema.analyzeArithmetic(block, src, .add, end, .fromInterned(.one_usize)), if (len_of == .slice and !len_known and sema.resolveValue(len) != null) len else len_s };
     }
     const start_val = sema.resolveValue(start);
     const end_val = sema.resolveValue(end);
@@ -17107,6 +17107,22 @@ fn zirSlice(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
     } else if (block.want_safety and !block.is_comptime and !start_zero) {
         const ok = try sema.addBinOp(block, .cmp_lte, start, end);
         try sema.addSafetyCheck(block, ok, .start_greater_than_end, start, end);
+    }
+    if (many_obj != .none and block.want_safety and !block.is_comptime and sema.resolveValue(many_obj) == null and Type.ptrInfo(ip, sema.typeOf(many_obj)).flags.size == .c) {
+        // A run-time C pointer sliced must not be null.
+        const addr = try sema.addUnOp(block, .int_from_ptr, many_obj);
+        try sema.addSafetyCheck(block, try sema.addBinOp(block, .cmp_neq, addr, .fromInterned(.zero_usize)), .unwrap_null, .none, .none);
+    }
+    if (bounds) |b| {
+        const past_end = if (sema.resolveValue(b[0])) |e| if (sema.resolveValue(b[1])) |l|
+            !sema.isUndef(e) and !sema.isUndef(l) and ip.intValue(u64, e).? > ip.intValue(u64, l).?
+        else
+            false else false;
+        // Only the sentinel of a run-time start is past the object here.
+        if (!past_end)
+            try sema.boundsCheck(block, src, b[0], b[1], true, .range)
+        else if (block.want_safety and !block.is_comptime)
+            try sema.addSafetyCheck(block, .fromInterned(.bool_false), .out_of_bounds, b[0], b[1]);
     }
 
     // The result keeps an explicit alignment as far as the start allows.
