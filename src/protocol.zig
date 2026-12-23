@@ -191,6 +191,12 @@ pub const Listener = struct {
         var inc = job.openCache(out_path);
         defer if (inc) |*i| i.close();
         const outcome = try compilation.compile(l.init, job, if (inc) |*i| i else null, out_path, alt_path, node, &inputs);
+        // `finishRecord` ends a verifying child whose nodes are the edit
+        // build's, so this one could not build what the edit build did.
+        if (inc) |i| if (i.verify == .full) {
+            if (outcome == .errors) try diag.printDiagnostics(io, outcome.errors, .text);
+            std.process.exit(1);
+        };
         if (l.compiler_id) |p| try compilation.appendInput(arena, &inputs, p);
         var output: ?Output = null;
         if (outcome == .ok) {

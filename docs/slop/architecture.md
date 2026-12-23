@@ -6749,7 +6749,8 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
   results, dependencies (by key and kind), references, and atom records
   byte for byte (so `base_line`s too). Not the output's bytes: a lazy
   build links in manifest order with its new nodes last. A difference
-  fails the build. `zig build test` runs it in test/run's edit scripts
+  fails the build. Under `--listen=-` (a build step) the child listens too,
+  on a pipe with one update of its own. `zig build test` runs it in test/run's edit scripts
   (`rebuild-without`, `rebuild-replace`, `rebuild-lib-without` headers:
   each edit is built forward and back, verified, then relinked):
   test/run/edit.zig (a body, a signature, a field type, a defaulted and a

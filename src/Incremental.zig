@@ -2719,7 +2719,14 @@ fn verifyReplay(inc: *Incremental) !void {
     argv[0] = self;
     // The child takes the compilation's lock.
     inc.lock.close(io);
-    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env });
+    // Under `--listen=-`, this process's stdin and stdout belong to the
+    // build runner: the child gets an update of its own to build, and its
+    // answer goes nowhere.
+    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .ignore });
+    const update: std.zig.Client.Message.Header = .{ .tag = .update, .bytes_len = 0 };
+    child.stdin.?.writeStreamingAll(io, std.mem.asBytes(&update)) catch {}; // ziglint-ignore: Z026 -- a child that is gone already failed, which its exit code says
+    child.stdin.?.close(io);
+    child.stdin = null;
     const term = child.wait(io);
     inc.lock = try cache.lock(io, inc.dir);
     switch (try term) {

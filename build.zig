@@ -100,8 +100,16 @@ pub fn build(b: *std.Build) void {
     driver_exe.stack_size = exe.stack_size;
     b.step("bs2", "Install the experimental Debug compiler").dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver }));
-    b.step("test-bs2-driver", "Test bs2's driver and its cached rebuilds").dependOn(&driver_tests.step);
-    bs2_step.dependOn(&driver_tests.step);
+    const driver_step = b.step("test-bs2-driver", "Test bs2's driver and its cached rebuilds");
+    driver_step.dependOn(&driver_tests.step);
+    if (target.result.os.tag == .linux) {
+        const verify_listen = b.addSystemCommand(&.{"sh"});
+        verify_listen.addFileArg(b.path("test/bs2/verify_listen.sh"));
+        verify_listen.addArtifactArg(driver_exe);
+        _ = verify_listen.addOutputDirectoryArg("verify_listen");
+        driver_step.dependOn(&verify_listen.step);
+    }
+    bs2_step.dependOn(driver_step);
     b.step("test-bs2-session", "Test compiling from memory").dependOn(&session_tests.step);
     bs2_step.dependOn(&session_tests.step);
     // Thousands of small programs in one executable: one compile, one run.
