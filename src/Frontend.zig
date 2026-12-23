@@ -1725,7 +1725,12 @@ fn load(fe: *Frontend, roots: []const Root, indices: []?File.Index, errors: *std
     defer l.deinit(moved);
 
     var root_jobs: [5]*Job = undefined;
-    for (roots, root_jobs[0..roots.len]) |r, *j| j.* = try l.getJob(r.module, r.sub_path);
+    {
+        // Without a cache the first root already starts a helper.
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        for (roots, root_jobs[0..roots.len]) |r, *j| j.* = try l.getJob(r.module, r.sub_path);
+    }
     l.work(.main);
     l.group.await(io) catch {}; // ziglint-ignore: Z026 -- bs never cancels this group
     if (l.failure) |err| return err;
