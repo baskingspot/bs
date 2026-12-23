@@ -151,9 +151,14 @@ pub const Family = enum {
     anchored,
     chosen,
     redispatch,
+    accessed,
     nullable,
     packed_write,
     address,
+    assigned,
+    replaced,
+    assigned_exit,
+    located,
     static_array,
     static_field,
     comptime_view,
@@ -169,6 +174,9 @@ pub const Family = enum {
     rebound,
     anonymous_arg,
     slice_address,
+    optional_default,
+    inferred,
+    unread,
 
     fn Options(comptime family: Family) type {
         return switch (family) {
@@ -304,9 +312,14 @@ pub const Family = enum {
             .anchored => Anchored,
             .chosen => Chosen,
             .redispatch => Redispatch,
+            .accessed => Accessed,
             .nullable => Nullable,
             .packed_write => PackedWrite,
             .address => Address,
+            .assigned => Assigned,
+            .replaced => Replaced,
+            .assigned_exit => AssignedExit,
+            .located => Located,
             .static_array => StaticArray,
             .static_field => StaticField,
             .comptime_view => ComptimeView,
@@ -322,12 +335,71 @@ pub const Family = enum {
             .rebound => Rebound,
             .anonymous_arg => AnonymousArg,
             .slice_address => SliceAddress,
+            .optional_default => OptionalDefault,
+            .inferred => Inferred,
+            .unread => Unread,
         };
     }
 
     pub fn render(comptime family: Family, a: Allocator, mask: @Int(.unsigned, @bitSizeOf(family.Options()))) !Program {
         const options: family.Options() = @bitCast(mask);
         return options.render(a, family);
+    }
+};
+
+// A length reads `n` alone, so Zig checks `a` without giving it storage.
+const Unread = packed struct(u7) {
+    field: enum(u4) { byte, optional, float, tag, record, tagged, pointer, record_pointer, union_pointer, slice, records, array, callback, nested, empty, wide },
+    named: bool,
+    inferred: bool,
+    default: bool,
+
+    fn render(r: Unread, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty: []const u8, const literal: []const u8, const name: []const u8 = switch (r.field) {
+            .byte => .{ "u8", "255", "small" },
+            .optional => .{ "?u8", "null", "maybe" },
+            .float => .{ "f32", "1", "ratio" },
+            .tag => .{ "Tag", ".x", ".last" },
+            .record => .{ "Point", ".{ .z = small }", "point" },
+            .tagged => .{ "Kind", ".{ .num = 3 }", ".eight" },
+            .pointer => .{ "*const u8", "&3", "&cell" },
+            .record_pointer => .{ "?*const Point", "&.{}", "&point" },
+            .union_pointer => .{ "*const Kind", "&.c", "&Kind.eight" },
+            .slice => .{ "[]const u8", "&.{ 1, small }", "text" },
+            .records => .{ "[]const Point", "&.{ .{}, point }", "&points" },
+            .array => .{ "[2]u8", ".{ 1, small }", "pair" },
+            .callback => .{ "*const fn () u8", "&get", "get" },
+            .nested => .{ "struct { p: Point = .{}, k: ?*const Kind }", ".{ .k = null }", ".{ .p = point, .k = &.eight }" },
+            .empty => .{ "[0]Point", ".{}", "undefined" },
+            .wide => .{ "u128", "1 << 127", "small" },
+        };
+        const value = if (r.named) name else literal;
+        try w.writeAll(
+            \\const Tag = enum { x, y, const last: Tag = .y; };
+            \\const Point = struct { z: u8 = 1 };
+            \\const Kind = union(enum) { num: u8, c, const eight: Kind = .{ .num = 8 }; };
+            \\const small: u16 = 30;
+            \\const maybe: ?u8 = 4;
+            \\const ratio: f64 = 1.5;
+            \\const point = Point{ .z = 2 };
+            \\const points = [1]Point{point};
+            \\const pair = [2]u8{ 1, 2 };
+            \\const text: []const u8 = "hey";
+            \\var cell: u8 = 7;
+            \\fn get() u8 { return 1; }
+            \\
+        );
+        try w.print("const Holder = struct {{ a: {s}{s}{s}, n: u8 }};\n", .{ ty, if (r.default) " = " else "", if (r.default) value else "" });
+        try w.print("const h{s}{{ {s}{s}{s}.n = 42 }};\n", .{
+            if (r.inferred) " = Holder" else ": Holder = .",
+            if (r.default) "" else ".a = ",
+            if (r.default) "" else value,
+            if (r.default) "" else ", ",
+        });
+        try w.writeAll("var bytes: [h.n]u8 = undefined;\npub fn main() u8 {\n    return bytes.len;\n}\n");
+        return single(a, &source, 42);
     }
 };
 
@@ -6798,6 +6870,422 @@ const Converting = packed struct(u7) {
     }
 };
 
+// A labeled block replaces an optional that already has a value. The store
+// supplies the result type, and an exit can still read the old value.
+const Assigned = packed struct(u8) {
+    kind: enum(u3) { word, wide, small, flag, float, record, mixed, address },
+    exits: Exits,
+    place: Place,
+
+    const Exits = enum(u3) { pair, literal, folded, capture, keep, loop, prongs, cleanup };
+    const Place = enum(u2) { local, field, pointer, element };
+    const Kind = enum { word, wide, small, flag, float, record, mixed, address, choice, double, bytes, words };
+
+    fn render(r: Assigned, a: Allocator, _: Family) !Program {
+        return replacement(a, switch (r.kind) {
+            inline else => |kind| @field(Kind, @tagName(kind)),
+        }, r.exits, r.place);
+    }
+
+    fn replacement(a: Allocator, kind: Kind, exits: Exits, place: Place) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        // Every literal equals make(1). The numbers are code(make(n)).
+        const ty, const value, const literal, const code, const made: [4]u8 = switch (kind) {
+            .word => .{ "u32", "n + 10", "11", "v", .{ 11, 12, 13, 14 } },
+            .wide => .{ "u64", "@as(u64, n + 10) << 40", "11 << 40", "@as(u32, @intCast(v >> 40))", .{ 11, 12, 13, 14 } },
+            .small => .{ "u7", "@as(u7, @intCast(n + 90))", "91", "@as(u32, v)", .{ 91, 92, 93, 94 } },
+            .flag => .{ "bool", "n > 2", "false", "@as(u32, @intFromBool(v))", .{ 1, 1, 1, 2 } },
+            .choice => .{ "E", "@fromBackingInt(@as(u8, @intCast(n)))", ".b", "@as(u32, @backingInt(v))", .{ 1, 2, 3, 4 } },
+            .float => .{ "f32", "@as(f32, @floatFromInt(n)) + 0.5", "1.5", "@as(u32, @intFromFloat(v * 2))", .{ 2, 4, 6, 8 } },
+            .double => .{ "f64", "@as(f64, @floatFromInt(n)) + 0.25", "1.25", "@as(u32, @intFromFloat(v * 4))", .{ 2, 6, 10, 14 } },
+            .bytes => .{ "[]const u8", "text[n..]", "\"bcdefgh\"", "@as(u32, @intCast(v.len))", .{ 9, 8, 7, 6 } },
+            .words => .{ "[]const u32", "numbers[n..]", "&.{ 20, 30, 40 }", "v[0] + @as(u32, @intCast(v.len))", .{ 15, 24, 33, 42 } },
+            .record => .{ "R", ".{ .x = n, .y = n + 5 }", ".{ .x = 1, .y = 6 }", "v.x + @as(u32, @intCast(v.y))", .{ 6, 8, 10, 12 } },
+            .mixed => .{ "M", ".{ .name = text[n..], .id = n }", ".{ .name = \"bcdefgh\", .id = 1 }", "v.id * 10 + @as(u32, @intCast(v.name.len))", .{ 9, 18, 27, 36 } },
+            .address => .{ "*const R", "&rows[n]", "&rows[1]", "v.x + @as(u32, @intCast(v.y))", .{ 6, 8, 10, 12 } },
+        };
+        try w.writeAll(
+            \\const E = enum(u8) { a, b, c, d };
+            \\const R = struct { x: u32, y: u64 };
+            \\const M = struct { name: []const u8, id: u32 };
+            \\const rows = [_]R{ .{ .x = 0, .y = 5 }, .{ .x = 1, .y = 6 }, .{ .x = 2, .y = 7 }, .{ .x = 3, .y = 8 } };
+            \\const text: []const u8 = "abcdefgh";
+            \\const numbers = [_]u32{ 10, 20, 30, 40 };
+            \\var gate: u32 = 0;
+            \\
+        );
+        try w.print("fn make(n: u32) {s} {{ return {s}; }}\n", .{ ty, value });
+        try w.print("fn maybe(n: u32) ?{s} {{ return if (n == 3) null else make(n); }}\n", .{ty});
+        try w.print("fn code(x: ?{s}) u32 {{ const v = x orelse return 0; return 1 + {s}; }}\n", .{ ty, code });
+        const target = switch (place) {
+            .local => "r",
+            .field => "s.item",
+            .pointer => "p.*",
+            .element => "xs[1]",
+        };
+        switch (place) {
+            .local => try w.print("fn pick(n: u32) ?{0s} {{\n    var r: ?{0s} = make(2);\n", .{ty}),
+            .field => try w.print("const S = struct {{ before: u32, item: ?{s}, after: u32 }};\nfn set(s: *S, n: u32) void {{\n", .{ty}),
+            .pointer => try w.print("fn set(p: *?{s}, n: u32) void {{\n", .{ty}),
+            .element => try w.print("fn set(xs: []?{s}, n: u32) void {{\n", .{ty}),
+        }
+        try w.print("    {s} = blk: {{\n", .{target});
+        switch (exits) {
+            .pair => try w.writeAll("        if (n == 0) break :blk null;\n        break :blk make(n);\n"),
+            .literal => try w.print("        if (n == 0) break :blk {s};\n        break :blk maybe(n);\n", .{literal}),
+            .folded => try w.writeAll("        if (n == 0) break :blk null;\n        if (n == 1) break :blk maybe(3);\n        break :blk make(n);\n"),
+            .capture => try w.print("        if (maybe(n)) |x| {{\n            if (n == 1) break :blk null;\n            break :blk x;\n        }}\n        break :blk {s};\n", .{literal}),
+            .keep => try w.print("        if (n == 0) break :blk {s};\n        if (n == 1) break :blk null;\n        break :blk make(n);\n", .{target}),
+            .loop => try w.writeAll("        for (0..4) |i| {\n            if (i == n) break :blk maybe(n);\n        }\n        break :blk null;\n"),
+            .prongs => try w.print("        switch (n) {{\n            0 => break :blk null,\n            1 => {{\n                gate += 2;\n                break :blk {s};\n            }},\n            2 => break :blk maybe(n),\n            else => {{}},\n        }}\n        break :blk make(n);\n", .{literal}),
+            .cleanup => try w.print("        defer gate += 1;\n        const x = maybe(n) orelse {{\n            gate += 4;\n            break :blk {s};\n        }};\n        break :blk x;\n", .{literal}),
+        }
+        try w.writeAll("    };\n");
+        switch (place) {
+            .local => try w.writeAll("    return r;\n}\n"),
+            .field => try w.print("}}\nfn pick(n: u32) ?{s} {{\n    var s: S = .{{ .before = 3, .item = make(2), .after = 4 }};\n    set(&s, n);\n    if (s.before != 3 or s.after != 4) gate += 100;\n    return s.item;\n}}\n", .{ty}),
+            .pointer => try w.print("}}\nfn pick(n: u32) ?{0s} {{\n    var r: ?{0s} = make(2);\n    set(&r, n);\n    return r;\n}}\n", .{ty}),
+            .element => try w.print("}}\nfn pick(n: u32) ?{0s} {{\n    var xs = [_]?{0s}{{ null, make(2), null }};\n    set(&xs, n);\n    if (xs[0] != null or xs[2] != null) gate += 100;\n    return xs[1];\n}}\n", .{ty}),
+        }
+        const want: [4]u8 = switch (exits) {
+            .pair, .prongs => .{ 0, made[1], made[2], made[3] },
+            .literal => .{ made[1], made[1], made[2], 0 },
+            .folded => .{ 0, 0, made[2], made[3] },
+            .capture => .{ made[0], 0, made[2], made[1] },
+            .keep => .{ made[2], 0, made[2], made[3] },
+            .loop => .{ made[0], made[1], made[2], 0 },
+            .cleanup => .{ made[0], made[1], made[2], made[1] },
+        };
+        try w.writeAll("pub fn main() u8 {\n    gate = 0;\n");
+        for (want, 0..) |n, i| try w.print("    if (code(pick({d})) != {d}) return {d};\n", .{ i, n, i + 1 });
+        try w.print("    return if (gate == {d}) 42 else 5;\n}}\n", .{@as(u8, switch (exits) {
+            .prongs => 2,
+            .cleanup => 8,
+            else => 0,
+        })});
+        return single(a, &source, 42);
+    }
+};
+
+// The kinds that a pointer or a slice element cannot hold yet.
+const Replaced = packed struct(u6) {
+    kind: enum(u2) { choice, double, bytes, words },
+    exits: Assigned.Exits,
+    field: bool,
+
+    fn render(r: Replaced, a: Allocator, _: Family) !Program {
+        return Assigned.replacement(a, switch (r.kind) {
+            inline else => |kind| @field(Assigned.Kind, @tagName(kind)),
+        }, r.exits, if (r.field) .field else .local);
+    }
+};
+
+// Each way to leave a block that assigns a record literal. A break stores
+// the literal through the destination instead of giving the block a value.
+const AssignedExit = packed struct(u7) {
+    form: enum(u4) { missing, failed, failure, named, chain, checked, known, arms, all_arms, scan, unrolled, drained, deferred, only, certain, exchange },
+    optional: bool,
+    place: enum(u2) { local, pointer, element, loop },
+
+    fn render(r: AssignedExit, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(
+            \\const R = struct { x: u32, name: []const u8 };
+            \\const Mode = enum { a, b };
+            \\const mode: Mode = .a;
+            \\var gate: u32 = 0;
+            \\fn bump(n: u32) bool { gate = gate *% 3 +% n +% 1; return n == 2; }
+            \\fn fail(n: u32) !u32 { if (n == 1) return error.One; if (n == 3) return error.Three; return n; }
+            \\fn maybe(n: u32) ?R { return if (n == 3) null else make(n); }
+            \\fn make(n: u32) R { return .{ .x = n + 5, .name = "abcdef"[n..] }; }
+            \\
+        );
+        const ty = if (r.optional) "?R" else "R";
+        const old = if (r.optional) ".?" else "";
+        const target = switch (r.place) {
+            .local, .loop => "r",
+            .pointer => "p.*",
+            .element => "xs[n & 1]",
+        };
+        switch (r.place) {
+            .local, .loop => try w.print("fn pick(n: u32) {s} {{\n    var r: {s} = make(4);\n", .{ ty, ty }),
+            .pointer => try w.print("fn set(p: *{s}, n: u32) void {{\n", .{ty}),
+            .element => try w.print("fn set(xs: []{s}, n: u32) void {{\n", .{ty}),
+        }
+        if (r.place == .loop) try w.writeAll("    for (0..1) |_| {\n");
+        try w.print("    {s} = blk: {{\n        ", .{target});
+        const lit = ".{ .x = 1, .name = \"wxyz\" }";
+        switch (r.form) {
+            .missing => try w.print("const v = maybe(n) orelse break :blk {s};\n        if (bump(n)) break :blk v;\n        break :blk make(n + 1);\n", .{lit}),
+            .failed => try w.print("const v = fail(n) catch break :blk {0s};\n        if (bump(v)) break :blk make(v);\n        break :blk {0s};\n", .{lit}),
+            .failure => try w.print("const v = fail(n) catch |e| {{\n            gate += if (e == error.One) 3 else 4;\n            break :blk {s};\n        }};\n        break :blk make(v);\n", .{lit}),
+            .named => try w.print("const v = fail(n) catch |e| switch (e) {{\n            error.One => break :blk {s},\n            error.Three => 2,\n        }};\n        break :blk make(v);\n", .{lit}),
+            .chain => try w.print("if (bump(n)) {{\n            break :blk {s};\n        }} else if (n == 1) {{\n            gate += 1;\n            break :blk make(3);\n        }} else {{\n            break :blk make(1);\n        }}\n", .{lit}),
+            .checked => try w.print("if (fail(n)) |v| {{\n            break :blk make(v);\n        }} else |e| {{\n            if (e == error.One) break :blk {s};\n        }}\n        break :blk make(4);\n", .{lit}),
+            .known => try w.print("gate += n;\n        switch (mode) {{\n            .a => break :blk {s},\n            .b => {{}},\n        }}\n        break :blk make(n);\n", .{lit}),
+            .arms => try w.print("switch (n) {{\n            0 => break :blk {s},\n            1, 2 => |v| {{\n                if (bump(v)) break :blk make(1);\n            }},\n            else => break :blk make(0),\n        }}\n        gate += 4;\n        break :blk make(n);\n", .{lit}),
+            .all_arms => try w.print("switch (n) {{\n            0 => break :blk {0s},\n            1, 2 => |v| break :blk make(v),\n            else => {{\n                gate += 4;\n                break :blk {0s};\n            }},\n        }}\n", .{lit}),
+            .scan => try w.print("var i: u32 = 0;\n        while (i < 4) : (i += 1) {{\n            if (bump(i)) continue;\n            if (i == n) break :blk {s};\n        }}\n        break :blk make(n);\n", .{lit}),
+            .unrolled => try w.print("inline for (0..3) |i| {{\n            if (i == n) break :blk {s};\n        }}\n        break :blk make(n);\n", .{lit}),
+            .drained => try w.print("var m: ?u32 = n;\n        while (m) |v| {{\n            if (v == 1) break :blk {s};\n            m = if (v == 0) null else v - 2;\n            if (v == 3) break :blk make(2);\n        }}\n        break :blk make(n);\n", .{lit}),
+            .deferred => try w.print("defer gate = gate *% 2 +% 1;\n        {{\n            defer gate += 5;\n            if (bump(n)) break :blk {s};\n        }}\n        break :blk make(n);\n", .{lit}),
+            .only => try w.print("gate += n;\n        break :blk {s};\n", .{lit}),
+            .certain => try w.print("if (n < 9) break :blk {s};\n        unreachable;\n", .{lit}),
+            .exchange => try w.print("if (n == 0) break :blk .{{ .x = {0s}{1s}.x + 1, .name = {0s}{1s}.name[{0s}{1s}.x - 10 ..] }};\n        break :blk {2s};\n", .{ target, old, lit }),
+        }
+        try w.writeAll("    };\n");
+        switch (r.place) {
+            .local => try w.writeAll("    return r;\n}\n"),
+            .loop => try w.writeAll("    }\n    return r;\n}\n"),
+            .pointer => try w.print("}}\nfn pick(n: u32) {0s} {{\n    var r: {0s} = make(4);\n    set(&r, n);\n    return r;\n}}\n", .{ty}),
+            .element => try w.print("}}\nfn pick(n: u32) {0s} {{\n    var xs = [_]{0s}{{ make(4), make(4) }};\n    set(&xs, n);\n    return xs[n & 1];\n}}\n", .{ty}),
+        }
+        const want: [2]u32 = switch (r.form) {
+            .missing => .{ 48053, 18 },
+            .failed => .{ 21941, 6 },
+            .failure => .{ 46517, 7 },
+            .named => .{ 46523, 0 },
+            .chain => .{ 47963, 67 },
+            .checked => .{ 46523, 0 },
+            .known => .{ 21845, 6 },
+            .arms => .{ 23483, 21 },
+            .all_arms => .{ 23477, 4 },
+            .scan => .{ 21941, 96610 },
+            .unrolled => .{ 21851, 0 },
+            .drained => .{ 46523, 0 },
+            .deferred => .{ 47963, 3469 },
+            .only => .{ 21845, 6 },
+            .certain => .{ 21845, 0 },
+            .exchange => .{ 50517, 0 },
+        };
+        try w.print(
+            \\pub fn main() u8 {{
+            \\    gate = 0;
+            \\    var sum: u32 = 0;
+            \\    for (0..4) |i| {{
+            \\        const v: ?R = pick(@intCast(i));
+            \\        sum = sum * 16 + v.?.x + @as(u32, @intCast(v.?.name.len));
+            \\    }}
+            \\    if (sum != {d}) return 1;
+            \\    return if (gate == {d}) 42 else 2;
+            \\}}
+            \\
+        , .{ want[0], want[1] });
+        return single(a, &source, 42);
+    }
+};
+
+// A labeled block assigned to an element or a field whose index, slice or
+// pointer changes while the block runs. The store keeps the first location.
+const Located = packed struct(u10) {
+    kind: enum(u3) { word, small, signed, large, flag, double, choice, record },
+    exits: enum(u3) { literals, made, missing, failed, chain, prongs, counted, old },
+    place: enum(u2) { element, slice, field, nested },
+    move: enum(u2) { none, store, hidden, loop },
+
+    fn render(r: Located, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const ty, const first, const second, const made = switch (r.kind) {
+            .word => .{ "u32", "9", "7", "n + 20" },
+            .small => .{ "u8", "9", "7", "@truncate(n + 20)" },
+            .signed => .{ "i16", "-9", "7", "@intCast(n + 20)" },
+            .large => .{ "u64", "9 << 40", "7", "n + 20" },
+            .flag => .{ "bool", "false", "true", "n > 2" },
+            .double => .{ "f64", "9.5", "7", "@floatFromInt(n)" },
+            .choice => .{ "E", ".c", ".d", "if (n > 2) .a else .b" },
+            .record => .{ "R", ".{ .x = 9, .y = 1 }", ".{ .x = 7, .y = 5 }", ".{ .x = n, .y = 6 }" },
+        };
+        const start = switch (r.kind) {
+            .flag => "true",
+            .choice => ".a",
+            .record => ".{ .x = 1, .y = 2 }",
+            else => "1",
+        };
+        try w.writeAll(
+            \\const E = enum(u8) { a, b, c, d };
+            \\const R = struct { x: u32, y: u64 };
+            \\var gate: u32 = 0;
+            \\fn maybe(n: u32) ?u32 { return if (n == 1) null else n; }
+            \\fn fail(n: u32) !u32 { return if (n == 1) error.One else n; }
+            \\
+        );
+        try w.print("const T = {s};\nconst H = struct {{ v: T, w: []T }};\n", .{ty});
+        try w.writeAll(
+            \\fn step(i: *usize) void { i.* = 2; }
+            \\fn same(x: T, y: T) u32 {
+            \\
+        );
+        try w.print("    return {s};\n}}\n", .{if (r.kind == .record) "@as(u32, @intFromBool(x.x == y.x)) & @intFromBool(x.y == y.y)" else "@intFromBool(x == y)"});
+        try w.writeAll("fn set(h: *H, g: *H, n: u32) void {\n    if (h == g) return;\n");
+        const setup, const moved, const hidden, const target = switch (r.place) {
+            .element => .{ "var i: usize = 1;\n    const q = h.w;", "i = 2;", "step(&i);", "q[i]" },
+            .slice => .{ "var q: []T = h.w;", "q = g.w;", "if (n != 9) q = g.w;", "q[1]" },
+            .field => .{ "var p: *H = h;", "p = g;", "if (n != 9) p = g;", "p.v" },
+            .nested => .{ "var i: usize = 1;", "i = 2;", "step(&i);", "h.w[i]" },
+        };
+        try w.print("    {s}\n", .{setup});
+        if (r.move == .loop) try w.writeAll("    for (0..1) |_| {\n");
+        try w.print("    {s} = blk: {{\n", .{target});
+        if (r.exits == .old) try w.print("        const old = {s};\n", .{target});
+        if (r.move != .none) try w.print("        {s}\n", .{if (r.move == .hidden) hidden else moved});
+        switch (r.exits) {
+            .literals => try w.print("        if (n == 0) break :blk {s};\n        break :blk {s};\n", .{ first, second }),
+            .made => try w.print("        if (n == 0) break :blk {s};\n        break :blk {s};\n", .{ first, made }),
+            .missing => try w.print("        const v = maybe(n) orelse break :blk {s};\n        if (v == 0) break :blk {s};\n        break :blk {s};\n", .{ first, second, made }),
+            .failed => try w.print("        const v = fail(n) catch break :blk {s};\n        if (v == 0) break :blk {s};\n        break :blk {s};\n", .{ first, second, made }),
+            .chain => try w.print("        if (n == 0) {{\n            break :blk {s};\n        }} else if (n == 1) {{\n            break :blk {s};\n        }} else {{\n            break :blk {s};\n        }}\n", .{ first, second, made }),
+            .prongs => try w.print("        switch (n) {{\n            0 => break :blk {s},\n            1 => break :blk {s},\n            else => break :blk {s},\n        }}\n", .{ first, second, made }),
+            .counted => try w.print("        if (n == 0) {{\n            gate += 1;\n            break :blk {s};\n        }}\n        gate += 2;\n        break :blk {s};\n", .{ first, made }),
+            .old => try w.print("        if (n == 0) break :blk old;\n        break :blk {s};\n", .{second}),
+        }
+        try w.writeAll("    };\n");
+        if (r.move == .loop) try w.writeAll("    }\n");
+        if (r.move == .none) try w.print("    {s}\n", .{moved});
+        // The destination holds the chosen value and every other slot its first one.
+        try w.print("}}\nfn check(n: u32, want: T) bool {{\n    const start: T = {s};\n", .{start});
+        try w.print("    var a: [3]T = .{{ {0s}, {0s}, {0s} }};\n    var b: [3]T = .{{ {0s}, {0s}, {0s} }};\n", .{start});
+        try w.writeAll("    var h: H = .{ .v = a[0], .w = &a };\n    var g: H = .{ .v = b[0], .w = &b };\n    set(&h, &g, n);\n");
+        try w.print("    const chosen = same({s}, want);\n", .{if (r.place == .field) "h.v" else "a[1]"});
+        try w.print("    const other = same({s}, start);\n", .{if (r.place == .field) "a[1]" else "h.v"});
+        try w.writeAll("    return chosen + other + same(a[0], start) + same(a[2], start) + same(b[1], start) + same(g.v, start) == 6;\n}\n");
+        try w.print("fn make(n: u32) T {{ return {s}; }}\npub fn main() u8 {{\n    gate = 0;\n", .{made});
+        for (0..4) |n| {
+            const literal: ?[]const u8 = switch (r.exits) {
+                .literals => if (n == 0) first else second,
+                .made, .counted => if (n == 0) first else null,
+                .missing, .failed => if (n == 0) second else if (n == 1) first else null,
+                .chain, .prongs => if (n == 0) first else if (n == 1) second else null,
+                .old => if (n == 0) start else second,
+            };
+            if (literal) |value| {
+                try w.print("    if (!check({d}, {s})) return {d};\n", .{ n, value, n + 1 });
+            } else try w.print("    if (!check({0d}, make({0d}))) return {1d};\n", .{ n, n + 1 });
+        }
+        try w.print("    return if (gate == {d}) 42 else 5;\n}}\n", .{@as(u8, if (r.exits == .counted) 7 else 0)});
+        return single(a, &source, 42);
+    }
+};
+
+// The members differ in order, so a pointer to the wrong union misreads its tag.
+const union_fields =
+    \\const Kind = union(enum) {
+    \\    num: u8,
+    \\    c,
+    \\    const eight: @This() = .{ .num = 8 };
+    \\};
+    \\const Twin = union(enum) {
+    \\    c,
+    \\    num: u8,
+    \\    const eight: @This() = .{ .num = 80 };
+    \\};
+    \\fn read(k: ?*const Kind) u8 {
+    \\    return if (k) |p| switch (p.*) { .num => |n| n, .c => 43 } else 99;
+    \\}
+    \\fn readTwin(t: ?*const Twin) u8 {
+    \\    return if (t) |p| switch (p.*) { .num => |n| n, .c => 50 } else 98;
+    \\}
+    \\fn noise(n: u32) u32 {
+    \\    var k: [8]u32 = @splat(n);
+    \\    _ = &k;
+    \\    return if (n == 0) 0 else noise(n - 1) + k[n % 8];
+    \\}
+    \\
+;
+
+const OptionalDefault = packed struct(u7) {
+    literal: enum(u2) { tag, payload, declared, cell },
+    storage: enum(u2) { local, constant, global, nested },
+    supplied: enum(u2) { omitted, absent, payload, named },
+    changed: bool,
+
+    fn render(r: OptionalDefault, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const default: []const u8, const default_value: u8 = switch (r.literal) {
+            .tag => .{ "&.c", 43 },
+            .payload => .{ "&.{ .num = 4 }", 4 },
+            .declared => .{ "&.eight", 8 },
+            .cell => .{ "&cell", 17 },
+        };
+        const init: []const u8, const value: u8 = switch (r.supplied) {
+            .omitted => .{ ".{ .n = 3 }", default_value },
+            .absent => .{ ".{ .k = null, .n = 3 }", 99 },
+            .payload => .{ ".{ .k = &.{ .num = 9 }, .n = 3 }", 9 },
+            .named => .{ ".{ .k = &named, .n = 3 }", 23 },
+        };
+        try w.writeAll(union_fields);
+        try w.writeAll("const named: Kind = .{ .num = 23 };\n");
+        if (r.literal == .cell) try w.writeAll("var cell: Kind = .{ .num = 16 };\n");
+        try w.print("const Holder = struct {{ n: u8 = 1, k: ?*const Kind = {s}, t: ?*const Twin = &.eight }};\nconst plain: Holder = .{{}};\n", .{default});
+        switch (r.storage) {
+            .local => try w.print("fn make() Holder {{\n    return {s};\n}}\n", .{init}),
+            .constant => try w.print("const h: Holder = {s};\n", .{init}),
+            .global => try w.print("var h: Holder = {s};\n", .{init}),
+            .nested => try w.print("const Outer = struct {{ m: u8, h: Holder }};\nvar outer: Outer = .{{ .m = 3, .h = {s} }};\n", .{init}),
+        }
+        try w.writeAll("pub fn main() u8 {\n");
+        if (r.storage == .local) try w.writeAll("    var h = make();\n");
+        const by_value = r.storage == .constant and r.literal == .cell;
+        try w.print("    const p = {s}{s};\n    if (noise(3) != 6) return 1;\n", .{ if (by_value) "" else "&", if (r.storage == .nested) "outer.h" else "h" });
+        // A default that names a variable must see this write.
+        if (r.literal == .cell) try w.writeAll("    cell = .{ .num = 17 };\n");
+        try w.print("    const before = p.k;\n    if (p.n != 3 or read(before) != {d} or readTwin(p.t) != 80) return 2;\n", .{value});
+        try w.print("    if ((before == null) != {} or (before == plain.k) != {}) return 3;\n", .{ r.supplied == .absent, r.supplied == .omitted });
+        if (r.changed and r.storage != .constant) {
+            try w.print("    p.k = if (before == null) plain.k else null;\n    if (read(p.k) != {d}) return 4;\n    p.k = before;\n    p.t = null;\n    if (readTwin(p.t) != 98 or readTwin(plain.t) != 80) return 5;\n", .{if (r.supplied == .absent) default_value else 99});
+        } else if (r.changed) {
+            try w.print("    var copy = p{s};\n    copy.k = null;\n    if (read(copy.k) != 99) return 4;\n", .{if (by_value) "" else ".*"});
+        } else if (r.storage == .local) try w.writeAll("    h.n += 1;\n");
+        try w.print("    if (read(plain.k) != {d}) return 6;\n    return if (p.k == before and read(p.k) == {d}) 42 else 7;\n}}\n", .{ default_value, value });
+        return single(a, &source, 42);
+    }
+};
+
+const Inferred = packed struct(u7) {
+    storage: enum(u2) { constant, global, member, local },
+    literal: enum(u2) { empty, scalar, pointer, both },
+    use: enum(u2) { field, copy, address, method },
+    optional: bool,
+
+    fn render(r: Inferred, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        const init = switch (r.literal) {
+            .empty => "Holder{}",
+            .scalar => "Holder{ .n = 3 }",
+            .pointer => "Holder{ .k = &.{ .num = 9 } }",
+            .both => "Holder{ .n = 3, .k = &.{ .num = 9 } }",
+        };
+        const value: u8 = if (r.literal == .empty or r.literal == .scalar) 8 else 9;
+        const n: u8 = if (r.literal == .empty or r.literal == .pointer) 2 else 3;
+        try w.writeAll(union_fields);
+        try w.print("const Holder = struct {{\n    n: u8 = 2,\n    k: {s}*const Kind = &.eight,\n    t: *const Twin = &.eight,\n    fn sum(self: Holder) u8 {{\n        return read(self.k) + self.n;\n    }}\n    fn count(self: *const Holder) u8 {{\n        return self.n;\n    }}\n}};\n", .{if (r.optional) "?" else ""});
+        switch (r.storage) {
+            .constant => try w.print("const h = {s};\nvar row: [h.n]u8 = undefined;\n", .{init}),
+            .global => try w.print("var h = {s};\n", .{init}),
+            .member => try w.print("const Scope = struct {{\n    const h = {s};\n}};\n", .{init}),
+            .local => {},
+        }
+        try w.writeAll("pub fn main() u8 {\n");
+        if (r.storage == .local) try w.print("    const h = {s};\n", .{init});
+        const name = if (r.storage == .member) "Scope.h" else "h";
+        try w.writeAll("    if (noise(3) != 6) return 1;\n");
+        if (r.storage == .constant) try w.print("    if (row.len != {d}) return 2;\n", .{n});
+        switch (r.use) {
+            .field => try w.print("    if ({0s}.n != {1d} or read({0s}.k) != {2d} or readTwin({0s}.t) != 80) return 3;\n", .{ name, n, value }),
+            .copy => try w.print("    var copy = {0s};\n    copy.n += 1;\n    if (copy.k != {0s}.k or copy.n != {1d} or {0s}.n != {2d} or read(copy.k) != {3d}) return 3;\n", .{ name, n + 1, n, value }),
+            .address => try w.print("    const p = &{0s};\n    if (p.k != {0s}.k or p.n != {1d} or read(p.k) != {2d} or readTwin(p.t) != 80) return 3;\n", .{ name, n, value }),
+            .method => try w.print("    if ({0s}.sum() != {1d} or {0s}.count() != {2d}) return 3;\n", .{ name, value + n, n }),
+        }
+        if (r.storage == .global) try w.writeAll("    const before = h.k;\n    h.k = &.c;\n    if (read(h.k) != 43 or h.k == before) return 4;\n");
+        try w.writeAll("    return 42;\n}\n");
+        return single(a, &source, 42);
+    }
+};
+
 // Compile the same files together under upstream Debug. A generator error
 // or wrong prediction must stop the sweep before bs2 gets any blame.
 pub fn main(init: std.process.Init) !void {
@@ -7126,6 +7614,135 @@ const PackedWrite = packed struct(u9) {
             \\}}
             \\
         , .{ arg, @as(u8, if (r.action == .alias) 8 else 3), @as(i8, if (r.action == .alias or r.action == .typed) -3 else 7) });
+        return single(a, &source, 42);
+    }
+};
+
+// A redispatching switch follows a type's elements while an inner switch
+// reads a second union, whose variant a call can make known.
+const Accessed = packed struct(u8) {
+    subject: enum(u2) { param, local, pointer, field },
+    arms: enum(u2) { returns, captures, redispatches, fallback },
+    guarded: bool,
+    known: bool,
+    recursive: bool,
+    fallible: bool,
+
+    const accesses = [_][]const u8{
+        ".{ .single = 3 }",
+        ".{ .single = 4 }",
+        ".{ .open = 2 }",
+        ".{ .range = .{ .bounds = .{ 2, 5 }, .len = 3 } }",
+        ".{ .range = .{ .bounds = null, .len = 3 } }",
+    };
+
+    fn found(r: Accessed) [accesses.len]bool {
+        return switch (r.arms) {
+            .returns, .redispatches => .{ false, false, true, true, false },
+            .captures => .{ true, false, true, true, false },
+            .fallback => .{ false, false, true, false, false },
+        };
+    }
+
+    fn render(r: Accessed, a: Allocator, _: Family) !Program {
+        var source: Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll(
+            \\const Ty = struct { data: Data };
+            \\const Data = union(enum) {
+            \\    ptr: struct { elem: *const Ty, one: bool },
+            \\    array: struct { elem: *const Ty, len: ?u64 },
+            \\    other: u32,
+            \\};
+            \\const Access = union(enum) {
+            \\    single: u64,
+            \\    open: u32,
+            \\    range: struct { bounds: ?struct { u64, u64 }, len: u32 },
+            \\};
+            \\const Holder = struct { pad: u8, access: Access };
+            \\var steps: u32 = 0;
+            \\
+        );
+        const param, const subject = switch (r.subject) {
+            .param => .{ "rhs: Access", "rhs" },
+            .local => .{ "rhs: Access", "held" },
+            .pointer => .{ "rhs: *const Access", "rhs.*" },
+            .field => .{ "rhs: Holder", "rhs.access" },
+        };
+        try w.print("fn elem(t: Ty, {s}, depth: u32) {s}?*const Ty {{\n", .{ param, if (r.fallible) "error{Deep}!" else "" });
+        if (r.fallible) try w.writeAll("    if (depth > 9) return error.Deep;\n") else if (!r.recursive) try w.writeAll("    steps += depth;\n");
+        if (r.recursive) try w.writeAll("    if (depth != 0) return elem(t, rhs, depth - 1);\n");
+        if (r.subject == .local) try w.writeAll("    const held = rhs;\n");
+        try w.writeAll("    const e = sw: switch (t.data) {\n");
+        try w.writeAll(if (r.guarded)
+            "        .ptr => |info| switch (info.one) {\n            true => continue :sw info.elem.data,\n            false => break :sw info.elem,\n        },\n"
+        else
+            "        .ptr => |info| continue :sw info.elem.data,\n");
+        try w.print("        .array => |info| switch ({s}) {{\n", .{subject});
+        const range =
+            \\            .range => |span| {
+            \\                const lo, const hi = span.bounds orelse return null;
+            \\                if (hi - lo != span.len) return null;
+            \\                break :sw info.elem;
+            \\            },
+            \\
+        ;
+        switch (r.arms) {
+            .returns => try w.writeAll("            .single => return null,\n            .open => break :sw info.elem,\n" ++ range),
+            .captures => try w.writeAll(
+                "            .single => |n| break :sw if (n == 3) info.elem else null,\n" ++
+                    "            .open => |n| {\n                if (n == 0) return null;\n                steps += n;\n                break :sw info.elem;\n            },\n" ++ range,
+            ),
+            .redispatches => try w.writeAll("            .single => continue :sw .{ .other = 1 },\n            .open => break :sw info.elem,\n" ++ range),
+            .fallback => try w.writeAll("            .open => break :sw info.elem,\n            else => return null,\n"),
+        }
+        try w.writeAll(
+            \\        },
+            \\        .other => return null,
+            \\    };
+            \\    steps += 1;
+            \\    return e;
+            \\}
+            \\
+        );
+        const expected = r.found();
+        const arg = switch (r.subject) {
+            .param, .local => .{ "", "" },
+            .pointer => .{ "&", "" },
+            .field => .{ ".{ .pad = 1, .access = ", " }" },
+        };
+        // Each known variant gets a frame of its own.
+        if (r.known) for (accesses, expected, 0..) |access, hit, n| {
+            const value = if (r.subject == .pointer) try a.print("Access{s}", .{access[1..]}) else access;
+            try w.print("fn check{d}(t: Ty, base: *const Ty) bool {{\n    const e = elem(t, {s}{s}{s}, {d}){s};\n    return {s};\n}}\n", .{
+                n,                                                             arg[0], value, arg[1], n % 2, if (r.fallible) " catch return false" else "",
+                if (hit) "e == base" else "e == null and base.data == .other",
+            });
+        };
+        try w.writeAll(
+            \\pub fn main() u8 {
+            \\    const base: Ty = .{ .data = .{ .other = 7 } };
+            \\    const arr: Ty = .{ .data = .{ .array = .{ .elem = &base, .len = 3 } } };
+            \\    const one: Ty = .{ .data = .{ .ptr = .{ .elem = &arr, .one = true } } };
+            \\
+        );
+        if (r.known) {
+            for (0..accesses.len) |n| try w.print("    if (!check{0d}(one, &base)) return {0d};\n", .{n});
+        } else {
+            try w.writeAll("    const accesses = [_]Access{\n");
+            for (accesses) |access| try w.print("        {s},\n", .{access});
+            try w.writeAll("    };\n    var hits: u32 = 0;\n");
+            try w.print("    for (0..accesses.len) |n| {{\n        const e = elem(one, {s}accesses[n]{s}, @intCast(n % 2)){s};\n", .{ arg[0], arg[1], if (r.fallible) " catch return 9" else "" });
+            try w.writeAll("        if (e) |p| {\n            if (p != &base) return 8;\n            hits |= @as(u32, 1) << @intCast(n);\n        }\n    }\n");
+            var hits: u32 = 0;
+            for (expected, 0..) |hit, n| hits |= @as(u32, @intFromBool(hit)) << @intCast(n);
+            try w.print("    if (hits != {d}) return 10;\n", .{hits});
+        }
+        var count: u32 = if (r.fallible or r.recursive) 0 else accesses.len / 2;
+        for (expected) |hit| count += @intFromBool(hit);
+        // A null break still reaches the code after the switch.
+        if (r.arms == .captures) count += 1 + 2;
+        try w.print("    return if (steps == {d}) 42 else 7;\n}}\n", .{count});
         return single(a, &source, 42);
     }
 };

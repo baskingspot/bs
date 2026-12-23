@@ -3458,10 +3458,19 @@ exported_members: std.array_hash_map.Auto(Inst.Index, struct { value: Typed, enu
 replaying: bool,
 reads: std.ArrayList(Program.Read),
 checking_defaults: std.ArrayList(*const Program.Record),
+unread_checked: std.AutoHashMapUnmanaged(UnreadField.Key, void) = .empty,
+proving: bool = false,
+unread_failure: ?UnreadField.Issue = null,
 // Most expanded calls bind only a few locals. Keep their keys contiguous
 // so small scopes can search without hashing or touching the large values.
 locals: std.array_hash_map.Auto(Inst.Ref, Local),
 spare_locals: std.array_hash_map.Auto(Inst.Ref, Local) = .empty,
+// Subscripts of the assignments whose right side is a block. An inline loop
+// lowers the same assignment again and must read its subscript again.
+held: std.array_hash_map.Auto(Inst.Ref, void) = .empty,
+// The pointer or slice variable that located an assignment's destination
+// before its block ran. The store reads this copy instead of the variable.
+moved: std.array_hash_map.Auto(Inst.Ref, struct { variable: Inst.Ref, cursor: *Cursor }) = .empty,
 // A binding owns its slot even if another binding shares its SSA value.
 const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: ScalarPointer, wide: IntegerSlot, extended: @FieldType(Local, "extended_slot"), enumeration: @FieldType(Local, "enum_slot"), pointer_slot: ir.Ref }),
 // Borrow the initializer refs of const arrays in this lowering only. A
@@ -7477,6 +7486,21 @@ fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []c
     unreachable;
 }
 
+// A union pointer in `const h = H{ ... }` needs its field's type and storage,
+// and an omitted field needs its default. Evaluate those as annotated constants.
+fn literalConstant(s: *Sema, root: Files.Decl, initializer: Inst.Index, member: ?[]const u8, reached: *std.ArrayList(Files.Namespace)) !?Local {
+    const p = &root.file.program;
+    if (p.tag(initializer) != .struct_init and p.tag(initializer) != .struct_init_empty) return null;
+    const bound: Files.ScalarDecl = .{ .file = root.file, .decl = root.decl, .index = p.decls.getIndex(p.zir.nullTerminatedString(root.decl.name)) orelse return null };
+    const record = try s.literalRecord(bound, (try s.readStruct(p, initializer)).ty) orelse return null;
+    // constantRecord reads only this file's records.
+    if (p.tag(initializer) == .struct_init and std.mem.eql(u8, record.file, root.file.path) and !try s.holdsUnionPointer(record)) return null;
+    const ptr = if (member) |name| try s.pointsToUnion(record, record.fields[try record.fieldIndex(name)]) else false;
+    var walk: ScalarWalk = .{ .reached = reached.* };
+    defer reached.* = walk.reached;
+    return s.readRecordConstant(bound, &walk, null, if (ptr) member else null);
+}
+
 fn constantFactoryRecord(s: *Sema, file: *const Files.File, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace)) !?*const Program.Record {
     const p = &file.program;
     const index = p.decls.getIndex(try p.declName(ref)) orelse return null;
@@ -8120,7 +8144,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             const owner = &bound.file.program;
             if (receiver) |out| if (bound.owner) |container| if (bound.decl.type_body == null) {
                 const initializer = (try owner.result(bound.decl.value_body.?)).toIndex() orelse return err;
-                const value = if (owner.tag(initializer) == .struct_init) literal: {
+                const value = if (owner.tag(initializer) == .struct_init or owner.tag(initializer) == .struct_init_empty) literal: {
                     var base = bound;
                     base.field = null;
                     break :literal try s.recordConstant(base, &walk) orelse return err;
@@ -8210,7 +8234,15 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
                 }
             }
         }
-        const local = try s.constantRecord(root, r.initializer, r.path[0..last], reached, origin);
+        const local = if (try s.literalConstant(root, r.initializer, null, reached)) |whole| member: {
+            var value = whole;
+            for (r.path[0..last]) |name| {
+                if (value != .record) return error.TypeMismatch;
+                const ty = value.record.ty;
+                value = try s.recordField(value.record, ty.fields[try ty.fieldIndex(name)], .none, .none);
+            }
+            break :member value;
+        } else try s.constantRecord(root, r.initializer, r.path[0..last], reached, origin);
         if (local != .record) return error.TypeMismatch;
         const record = local.record;
         out.* = record;
@@ -11869,10 +11901,15 @@ fn breakType(s: *Sema, block: Inst.Index) !?Program.Scalar {
 const OptionalBreaks = struct {
     scalar: ?Program.Scalar = null,
     slice: ?Program.Result.Slice = null,
+    variant: ?*const UnionSlot = null,
+    nullable: bool = true,
 
-    fn read(s: *const Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result) !?OptionalBreaks {
+    fn read(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result) !?OptionalBreaks {
         const p = &s.file.program;
-        if (statements.len < 2 or p.tree.nodeTag(statements[statements.len - 1]) != .@"break") return null;
+        if (statements.len == 0) return null;
+        const last = statements[statements.len - 1];
+        const final = p.tree.nodeTag(last) == .@"break";
+        if (!final and p.tree.fullIf(last) == null and p.tree.fullSwitch(last) == null) return null;
         const body = p.blockBody(block);
         if (!hasEarlierBreak(p, block, body)) return null;
         for (@backingInt(block)..@backingInt(body[body.len - 1]) + 1) |n| {
@@ -11881,6 +11918,7 @@ const OptionalBreaks = struct {
             // An initializer names its result type itself, so another exit has the cast.
             const cast = breakCast(p, p.data(inst).@"break".operand) orelse continue;
             const dest = cast.dest_type.toIndex() orelse continue;
+            if (!final and p.tag(dest) != .elem_type) continue;
             switch (p.tag(dest)) {
                 .ret_type => return switch (result) {
                     // An enum's integer tag cannot type a literal.
@@ -11895,12 +11933,54 @@ const OptionalBreaks = struct {
                     if (child.toIndex()) |ty| if (p.tag(ty) == .ptr_type and nullBreak(p, block)) return null;
                     return .{ .scalar = if (child.toIndex() == null) Program.Scalar.fromElementRef(child) catch null else null };
                 },
+                .elem_type => return s.assignedBreaks(block, dest),
                 else => {},
             }
         }
         return null;
     }
 };
+
+// An assignment's breaks take their type from the optional they replace.
+fn assignedBreaks(s: *Sema, block: Inst.Index, dest: Inst.Index) !?OptionalBreaks {
+    const p = &s.file.program;
+    const ptr = s.resultLocationPtr(dest) catch return null;
+    if (s.cursorAt(ptr)) |cursor| if (cursor.passing.isSlice())
+        return if (cursor.optional) .{ .slice = cursor.sequenceType() } else null;
+    if (s.pointerLocal(ptr)) |local| switch (local) {
+        .descriptor => |slot| return if (slot.child.optional) .{ .slice = slot.child.sequenceType() } else null,
+        .optional_union_storage => |slot| {
+            const variant = try s.arena.create(UnionSlot);
+            variant.* = try s.unionSlot(slot.ty, null);
+            return .{ .variant = variant };
+        },
+        else => {},
+    };
+    if (s.fieldTarget(ptr, false) catch null) |field| {
+        if (field.ty == .slice) return if (field.ty.slice.optional) .{ .slice = sliceFieldType(field.ty) } else null;
+        if (field.ty == .optional_tag) return .{};
+    }
+    if (s.elementTarget(ptr)) |target| if (s.addressLocal(target.lhs)) |base| {
+        const elem = switch (base) {
+            .sequence => |seq| seq.elem,
+            .cursor => |cursor| cursor.elem,
+            else => return if (nullBreak(p, block)) .{} else null,
+        };
+        return switch (elem) {
+            .scalar => |ty| if (ty == .optional) .{ .scalar = ty.optional.scalar() } else .{ .scalar = ty, .nullable = false },
+            .wide_integer => |wide| .{ .scalar = .{ .integer = wide.ty }, .nullable = false },
+            .enumeration => .{ .nullable = false },
+            .wide_optional => |payload| .{ .scalar = payload.scalar() },
+            .slice => |ty| if (ty.optional) .{ .slice = ty.sequenceType() } else null,
+            else => if (nullBreak(p, block)) .{} else null,
+        };
+    };
+    const ty = s.resultLocationType(dest, null) catch return if (nullBreak(p, block)) .{} else null;
+    // An enum's integer tag cannot type a literal.
+    const named = try s.enumTarget(dest.toRef()) != null;
+    if (ty != .optional) return .{ .scalar = if (named) null else ty, .nullable = false };
+    return .{ .scalar = if (named) null else ty.optional.scalar() };
+}
 
 fn valueBlock(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32) !?Local {
     const p = &s.file.program;
@@ -11915,9 +11995,14 @@ fn valueBlock(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, re
     {
         var joined: LoopValue = .{ .depth = depth, .arg_type = try s.breakType(inst), .allow_descriptor = true };
         if (optional) |ty| {
-            joined.nullable = true;
+            joined.nullable = ty.nullable;
+            if (!ty.nullable) joined.declared = ty.scalar;
             if (ty.scalar != null) joined.arg_type = ty.scalar;
             if (ty.slice) |slice| if (!slice.passing.allowZero()) try joined.startSlice(s, slice);
+            if (ty.variant) |slot| {
+                joined.union_peer = slot;
+                joined.ty = .{ .integer = usize_type };
+            }
         }
         const value = try s.loopValue(inst, joined);
         try s.bindConst(inst.toRef(), value);
@@ -13304,7 +13389,7 @@ fn blockStep(s: *Sema, w: *StatementList, inst: Inst.Index) anyerror!StatementLi
         return .next;
     }
     // The final break's conditional writes the record in either arm.
-    if (w.record_exit) |dest| if (label) |scope| if (dest.optional and w.count == statements.len and scope.statements.len > w.count and iteration.breakOperand(p.tree, scope.statements[w.count]) == node) {
+    if (w.record_exit) |dest| if (label) |scope| if ((dest.optional or dest.assigned) and w.count == statements.len and scope.statements.len > w.count and iteration.breakOperand(p.tree, scope.statements[w.count]) == node) {
         if (try s.selectRecordExit(inst, node, dest, depth)) {
             w.record_exit = null;
             return .next;
@@ -13472,9 +13557,25 @@ fn blockStep(s: *Sema, w: *StatementList, inst: Inst.Index) anyerror!StatementLi
             }
         }
     };
-    // The store supplies the result type for the labeled RHS.
+    // Aggregate breaks write the destination instead of giving a value.
     if (w.store == null and w.count < statements.len and p.tree.nodeTag(statements[w.count]) == .assign and
-        ungroup(p.tree, p.tree.nodeData(statements[w.count]).node_and_node[1]) == node and (breakPair(p.tree, nested) or tailBreaks(p.tree, node, 0))) return .next;
+        ungroup(p.tree, p.tree.nodeData(statements[w.count]).node_and_node[1]) == node)
+    {
+        const exit = try assignedExit(p, inst);
+        const dest = exit orelse if (w.index + 1 < body.len and p.tag(body[w.index + 1]) == .store_node) p.storeOperands(body[w.index + 1]).lhs else return unsupported;
+        const slot = try s.holdDestination(inst, dest, exit != null);
+        if (exit != null) {
+            const target: CatchLabel.RecordExit = if (slot != null and slot.? == .record)
+                .{ .ref = dest, .value = slot.?.record }
+            else
+                .{ .ref = dest, .value = undefined, .assigned = true, .variant = if (slot) |address| address.union_slot else null };
+            if (try s.labeledStatement(inst, nested, result, depth, .{ .record = target })) return .done;
+            w.count += 1;
+            return .next;
+        }
+        // The store supplies the result type for the labeled RHS.
+        if (breakPair(p.tree, nested) or tailBreaks(p.tree, node, 0)) return .next;
+    }
     if (w.store == null and w.count < statements.len and p.tree.nodeTag(statements[w.count]) == .assign and
         w.index + 1 < body.len and p.tag(body[w.index + 1]) == .store_node and p.storeOperands(body[w.index + 1]).rhs == inst.toRef())
     {
@@ -13554,6 +13655,11 @@ fn storeStep(s: *Sema, w: *StatementList, inst: Inst.Index) anyerror!StatementLi
                 w.record_exit = null;
                 return .next;
             }
+            if (dest.assigned) {
+                if (dest.variant) |slot| try s.assignUnion(slot, operands.rhs) else try s.assign(operands, null);
+                w.record_exit = null;
+                return .next;
+            }
             if (dest.optional and operands.rhs == .null_value) {
                 w.record_exit = null;
                 return .next;
@@ -13561,6 +13667,8 @@ fn storeStep(s: *Sema, w: *StatementList, inst: Inst.Index) anyerror!StatementLi
             const src = try s.recordOperand(operands.rhs, dest.value.ty, depth);
             if (src.borrows_local) return unsupported;
             try s.copyRecordFields(dest.value.ptr, src);
+        } else if (dest.assigned and aggregate.Stores.destination(&p.zir, inst) == dest.ref) {
+            if (dest.variant) |slot| try s.initUnionElement(slot, inst, &w.components) else try s.assignAggregate(inst, &w.components);
         } else if (p.tag(inst) == .validate_ptr_struct_init and aggregate.Stores.destination(&p.zir, inst) == dest.ref) {
             try s.initRecordAt(dest.value, inst, &w.components);
         } else return unsupported;
@@ -14012,7 +14120,7 @@ fn switchStep(s: *Sema, w: *StatementList, stmt: Ast.Node.Index, block: Inst.Ind
             return .next;
         }
         if (label) |scope| if (s.catch_label) |outer| {
-            if (w.count < statements.len and scope.target == outer.target and scope.continue_block == null and switch_cases.exitArm(p.zir, dispatch, scope.target) != null) {
+            if ((w.count < statements.len or w.record_exit != null) and scope.target == outer.target and scope.continue_block == null and switch_cases.exitArm(p.zir, dispatch, scope.target) != null) {
                 const key, var sw = try s.decodeSwitch(block, depth, .loop_statement);
                 scope.ends_break = try outer.splitSwitchExits(s, key, &sw, stmt, result, depth, .statement, null);
                 const tail = if (scope.ends_break) scope.target else null;
@@ -14133,6 +14241,7 @@ fn switchStep(s: *Sema, w: *StatementList, stmt: Ast.Node.Index, block: Inst.Ind
     }
     if (label) |scope| if (scope.continue_block == null and p.tree.nodeTag(target) == .@"break") {
         if ((p.voidTarget(sel.body[sel.body.len - 1]) catch null) == scope.target) {
+            if (s.catch_label) |outer| if (outer.target == scope.target) try outer.storeExit(s, sel.body);
             s.exit_defers = cleanups.firstRun(p.zir, sel.body);
             scope.ends_break = true;
             return .stopped;
@@ -14147,6 +14256,7 @@ fn switchStep(s: *Sema, w: *StatementList, stmt: Ast.Node.Index, block: Inst.Ind
         const edge = try s.conditionBranch(expr, guard.condition, 0);
         if (edge == .runtime) return error.UnsupportedCondition;
         if (edge.known) {
+            if (s.catch_label) |outer| if (outer.target == scope.target) try outer.storeExit(s, guard.yes);
             s.exit_defers = cleanups.firstRun(p.zir, guard.yes);
             scope.ends_break = true;
             return .stopped;
@@ -14443,6 +14553,13 @@ fn controlInitializerStep(s: *Sema, w: *StatementList, ref: Inst.Ref, init_node:
         if (switch_cases.errorFallback(p.zir, p.zir.getSwitchBlock(i))) |ret| {
             if (try s.guardedSwitch(i, ret, result)) return .done;
             return .next;
+        }
+        if (p.zir.getSwitchBlock(i).has_continue) {
+            // A specialized argument can leave only prongs that return.
+            var value: LoopValue = .{ .depth = depth, .arg_type = null, .allow_descriptor = true };
+            if (try s.switchLoop(i, depth, &value)) return .done;
+            try s.bindConst(ref, try value.loadResult(s, i));
+            return null;
         }
     };
     if (ref.toIndex()) |block| if (p.tag(block) == .block and try s.errorLoopBinding(block, init_node, depth)) return .next;
@@ -16061,7 +16178,8 @@ const LayoutQuery = struct {
             .{ .layout = t.layout, .payload_offset = t.payloadOffset(), .tag_offset = t.tag_offset }
         else
             try q.sema.unionStorage(try q.sema.namedUnion(q.file, inst));
-        const u = try q.sema.symbols.create(Program.Element.UnionStorage);
+        // A constant that names this global can outlive its evaluation.
+        const u = try q.sema.evaluation.symbols.create(Program.Element.UnionStorage);
         u.* = .{ .inst = inst, .storage = storage, .tagged = tagged };
         return .{ .union_storage = u };
     }
@@ -17967,7 +18085,7 @@ const LayoutQuery = struct {
                 else => {},
             };
             // The field can declare its optional payload or slice element inline.
-            if (parent != null and field.type_body.len > 2 and namespace.containerIndex(&p.zir, field.type_body[0].toRef()) != null)
+            if (parent != null and field.type_body.len > 2 and (namespace.containerIndex(&p.zir, field.type_body[0].toRef()) != null or isTupleDecl(p, field.type_body[0])))
                 return .{ .layout = try q.payloadLayout(q.file, inst, depth), .offsets = &.{} };
             var ty = try p.scalarBody(field.type_body);
             if (ty.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
@@ -19700,12 +19818,24 @@ fn projectRecord(s: *Sema, bound: Files.ScalarDecl, def: TypeDefinition, walk: *
         for (literal.fields) |input| {
             if (try supplied.fetchPut(s.arena, input.name, input.operand) != null) return error.DuplicateName;
         }
+        const unread: UnreadField.Input = .{
+            .schema = .{ .file = def.file, .inst = index },
+            .literal = literal,
+            .site = .{ .file = current.file, .ref = i.toRef(), .baseline = decl.src_node, .owner = current.owner },
+        };
+        // Inside a proof, mark this constant as in use before following the
+        // selected field: the field itself can lead back here.
+        if (s.proving and bound.field != null) try UnreadField.prove(s, current.decl, walk, i, unread);
+        // The proof checks unused defaults apart.
+        const skip_defaults = s.proving and !UnreadField.usesDefaults(def.file, record, &supplied);
         var result: ?Projection = null;
         var fields = record.iterateFields();
-        while (fields.next()) |field| {
+        while (fields.next()) |declared| {
+            var field = declared;
             const key = source.zir.nullTerminatedString(field.name);
             const input = supplied.fetchRemove(key);
             if (input == null and field.default_body == null) return error.MissingMember;
+            if (skip_defaults and !field.is_comptime) field.default_body = null;
             const selected = if (bound.field) |name| std.mem.eql(u8, key, name) else true;
             if (!selected and !(field.is_comptime and input != null)) continue;
             if (selected and !unwrap and field.type_body.len == 2) if (try functionPrototype(source, try source.result(field.type_body))) |proto| {
@@ -19761,10 +19891,824 @@ fn projectRecord(s: *Sema, bound: Files.ScalarDecl, def: TypeDefinition, walk: *
             result = try s.projectScalarValue(resolved.?, ty, unwrap);
         }
         if (supplied.count() != 0) return error.MissingMember;
-        return if (bound.field != null) result else null;
+        if (bound.field == null) return null;
+        if (!s.proving) try UnreadField.prove(s, current.decl, walk, i, unread);
+        return result;
     }
     return error.ExpressionTooDeep;
 }
+
+// Demanding one field of a record constant type checks its whole initializer
+// and every default. This reports the mistakes the declarations prove; a form
+// it cannot decide stays accepted, because nothing reads the value.
+const UnreadField = struct {
+    const Issue = error{ MissingFile, DependencyLoop, TypeMismatch, MissingMember, ArrayLengthMismatch, OutOfRange, OutOfMemory, UnsupportedExpression };
+    const Value = struct {
+        file: *const Files.File,
+        ref: Inst.Ref,
+        baseline: Ast.Node.Index,
+        owner: ?Inst.Index,
+
+        fn container(v: Value) ?names.Container {
+            const owner = v.owner orelse return null;
+            return if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
+        }
+
+        fn with(v: Value, ref: Inst.Ref) Value {
+            var other = v;
+            other.ref = ref;
+            return other;
+        }
+    };
+    const Container = struct { file: *const Files.File, inst: Inst.Index };
+    const Reference = struct { mutable: bool, child: Value };
+    // Type operands keep their own file and scope until they are compared.
+    const Type = union(enum) {
+        scalar: Program.Scalar,
+        record: Container,
+        enumeration: Container,
+        @"union": Container,
+        optional: Value,
+        pointer: Reference,
+        slice: Reference,
+        array: Value,
+        callback: Value,
+        function,
+        type_value,
+
+        fn container(ty: Type) ?Container {
+            return switch (ty) {
+                .record, .enumeration, .@"union" => |c| c,
+                else => null,
+            };
+        }
+
+        // Identity, not coercion, decides what a pointer can point to.
+        // Arrays and other pointers have coercions of their own.
+        fn differs(ty: Type, other: Type) bool {
+            if (ty.container()) |a| return if (other.container()) |b| !std.meta.eql(a, b) else true;
+            return ty == .scalar and (other != .scalar or !std.meta.eql(ty.scalar, other.scalar));
+        }
+    };
+
+    sema: *Sema,
+    walk: *ScalarWalk,
+
+    // Failed probes must not leave a report behind for a later error.
+    fn restore(u: UnreadField, before: *const State, err: anyerror) Issue!void {
+        const s = u.sema;
+        // The probe read another constant whose own check failed.
+        if (s.unread_failure) |failure| return failure;
+        inline for (@typeInfo(State).@"struct".field_names) |name| @field(s, name) = @field(before, name);
+        switch (err) {
+            // Discovery must load the file before a later pass can decide.
+            error.OutOfMemory, error.MissingFile => |failure| return failure,
+            else => {},
+        }
+        // Replay refuses some queries that fresh analysis answers. Accepting
+        // here could reuse code for an edited, now invalid field.
+        if (s.replaying) return error.UnsupportedExpression;
+    }
+
+    const State = struct {
+        diagnostic: ?Diagnostic,
+        reason: ?Reason,
+        failed_decl: ?Failure,
+        failed_expr: ?Failure,
+        failed_stmt: ?Failure,
+        failed_range: ?RangeFailure,
+        error_file: ?*const Files.File,
+        location: Location,
+    };
+
+    fn state(u: UnreadField) State {
+        var out: State = undefined;
+        inline for (@typeInfo(State).@"struct".field_names) |name| @field(out, name) = @field(u.sema, name);
+        return out;
+    }
+
+    fn reject(u: UnreadField, v: Value, err: Issue) Issue {
+        u.sema.expressionFailure(v.file, v.baseline, v.ref);
+        return err;
+    }
+
+    const Input = struct { schema: Container, literal: aggregate.StructInit, site: Value };
+    const Work = union(enum) {
+        initializer: Input,
+        defaults: Container,
+        constant: struct { ty: Value, value: Value },
+    };
+
+    const Key = struct { file: *const Files.File, inst: Inst.Index, kind: std.meta.Tag(Work) };
+
+    // A demanded record constant is checked once per revision, away from the
+    // reader: neither its scope nor the field it reads can change the result.
+    fn prove(s: *Sema, decl: Program.Decl, walk: *ScalarWalk, inst: Inst.Index, input: Input) Issue!void {
+        return proveOnce(s, decl, walk, inst, input) catch |err| {
+            if (err != error.OutOfMemory and err != error.MissingFile) s.unread_failure = err;
+            return err;
+        };
+    }
+
+    fn proveOnce(s: *Sema, decl: Program.Decl, walk: *ScalarWalk, inst: Inst.Index, input: Input) Issue!void {
+        const work: Work = .{ .initializer = input };
+        const key: Key = .{ .file = input.site.file, .inst = inst, .kind = .initializer };
+        if (s.unread_checked.contains(key)) return;
+        if (s.files.discovery) |*d| {
+            if (s.proving) return (UnreadField{ .sema = s, .walk = walk }).share(key, work, 0);
+            const proofs = &d.record_proofs;
+            if (proofs.done.getPtr(key)) |proof| if (proof.settled) {
+                try proof.replay(s, walk);
+                for (proof.defaults) |c| try proofs.done.getPtr(defaultsKey(c)).?.replay(s, walk);
+                return;
+            };
+            var evaluation = Comptime.init(s.evaluation.gpa, s.evaluation.scratch, s.evaluation.symbols);
+            var child = init(s.arena, s.symbols, s.files, .{ .file = key.file, .decl = decl, .symbol = key.file.path, .enclosing = null, .instance = &.{} }, &evaluation);
+            child.proving = true;
+            child.location = s.location;
+            const u: UnreadField = .{ .sema = &child, .walk = walk };
+            u.settle(key, work) catch |err| {
+                const failure = u.state();
+                inline for (@typeInfo(State).@"struct".field_names) |name| @field(s, name) = @field(failure, name);
+                return err;
+            };
+            if (proofs.done.getPtr(key)) |proof| if (proof.settled) return;
+        }
+        // This proof has effects a later reader must repeat, so make it here.
+        s.unread_failure = null;
+        errdefer s.unread_checked.clearRetainingCapacity();
+        try s.unread_checked.put(s.arena, key, {});
+        try (UnreadField{ .sema = s, .walk = walk }).run(work, 0);
+    }
+
+    fn demand(u: UnreadField, key: Key, work: Work, depth: u32) Issue!void {
+        if (u.sema.proving) return u.share(key, work, depth);
+        if (u.sema.unread_checked.contains(key)) return;
+        try u.sema.unread_checked.put(u.sema.arena, key, {});
+        try u.run(work, depth);
+    }
+
+    // Zig needs no default to build a literal that names every field, so a
+    // default can read that literal. Comptime fields need not be named.
+    fn usesDefaults(file: *const Files.File, decl: frontend.Zir.UnwrappedStructDecl, supplied: *const std.StringHashMapUnmanaged(Inst.Ref)) bool {
+        var fields = decl.iterateFields();
+        while (fields.next()) |field| {
+            if (!field.is_comptime and !supplied.contains(file.program.zir.nullTerminatedString(field.name))) return true;
+        }
+        return false;
+    }
+
+    fn defaultsKey(c: Container) Key {
+        return .{ .file = c.file, .inst = c.inst, .kind = .defaults };
+    }
+
+    // Prove one constant, then the defaults that no literal below it used.
+    // Those start apart: a default can read a literal that does not need it.
+    fn settle(u: UnreadField, key: Key, work: Work) Issue!void {
+        const files = u.sema.files;
+        const a = files.discovery.?.arena;
+        const proofs = &files.discovery.?.record_proofs;
+        // Nested in another proof, which settles this one's defaults too.
+        if (proofs.depth != 0) return u.share(key, work, 0);
+        defer {
+            proofs.open.clearRetainingCapacity();
+            proofs.defaults.clearRetainingCapacity();
+            proofs.partial = false;
+        }
+        try u.share(key, work, 0);
+        var i: usize = 0;
+        while (i < proofs.defaults.items.len) : (i += 1) {
+            const c = proofs.defaults.items[i];
+            try u.share(defaultsKey(c), .{ .defaults = c }, 0);
+        }
+        if (proofs.partial) return;
+        const proof = proofs.done.getPtr(key).?;
+        proof.defaults = try a.dupe(Container, proofs.defaults.items);
+        proof.settled = true;
+    }
+
+    // Save the proof with everything it read, for the next reader to repeat.
+    // Reaching a constant that is still being proven is a dependency loop.
+    fn share(u: UnreadField, key: Key, work: Work, depth: u32) Issue!void {
+        const s = u.sema;
+        const files = s.files;
+        const a = files.discovery.?.arena;
+        const proofs = &files.discovery.?.record_proofs;
+        if (proofs.done.getPtr(key)) |proof| {
+            try proof.replay(s, u.walk);
+            for (proof.defaults) |c| try proofs.postpone(a, c);
+            return;
+        }
+        if (proofs.open.get(key)) |running| {
+            if (running) {
+                s.reason = .{ .lowering = "dependency loop: the value of this constant depends on itself" };
+                return error.DependencyLoop;
+            }
+            proofs.partial = true;
+            return;
+        }
+        if (proofs.depth == 32) {
+            proofs.partial = true;
+            return;
+        }
+        const partial = proofs.partial;
+        const defaults = proofs.defaults;
+        const outer = files.observations.take();
+        const reads_output_mode = files.reads_output_mode;
+        const visits = s.evaluations.items.len;
+        try proofs.open.put(a, key, true);
+        proofs.depth += 1;
+        proofs.partial = false;
+        proofs.defaults = .empty;
+        files.reads_output_mode = false;
+        defer {
+            proofs.depth -= 1;
+            files.mergeObservations(outer);
+            files.reads_output_mode = files.reads_output_mode or reads_output_mode;
+        }
+        errdefer {
+            _ = proofs.open.swapRemove(key);
+            proofs.partial = partial;
+            proofs.defaults = defaults;
+        }
+        var walk: ScalarWalk = .{};
+        try (UnreadField{ .sema = s, .walk = &walk }).run(work, depth);
+        for (s.evaluations.items[visits..]) |v| try walk.reached.appendSlice(s.arena, v.reached);
+        try u.walk.reached.appendSlice(s.arena, walk.reached.items);
+        if (!quiet(s)) proofs.partial = true;
+        const found = proofs.defaults.items;
+        if (proofs.partial) {
+            // Another path can reach this constant again; do not repeat it.
+            proofs.open.getPtr(key).?.* = false;
+        } else {
+            var unique: std.ArrayList(Files.Namespace) = .empty;
+            next: for (walk.reached.items) |ns| {
+                for (unique.items) |other| if (ns.file == other.file and ns.container == other.container and ns.test_scope == other.test_scope) continue :next;
+                try unique.append(s.arena, ns);
+            }
+            try proofs.done.put(a, key, .{
+                .reached = try Files.Namespace.saveVisits(a, unique.items),
+                .observations = files.observations,
+                .reads_output_mode = files.reads_output_mode,
+                .defaults = found,
+            });
+            _ = proofs.open.swapRemove(key);
+            proofs.partial = partial;
+        }
+        proofs.defaults = defaults;
+        for (found) |c| try proofs.postpone(a, c);
+    }
+
+    // Namespace visits and file observations are the only effects saved.
+    fn quiet(s: *const Sema) bool {
+        const c = s.evaluation;
+        return c.queries.items.len == 0 and c.templates.items.len == 0 and c.log.first == null and
+            c.checked_namespaces.count() == 0 and !c.reads_error_codes and
+            s.queries.items.len == 0 and s.bindings.items.len == 0 and s.scalars.items.len == 0 and
+            s.imports.items.len == 0 and s.reads.items.len == 0 and s.export_aliases.count() == 0;
+    }
+
+    fn run(u: UnreadField, work: Work, depth: u32) Issue!void {
+        switch (work) {
+            .initializer => |input| try u.record(input, depth),
+            .constant => |c| try u.check(c.ty, c.value, depth),
+            .defaults => |c| {
+                const p = &c.file.program;
+                const decl = p.zir.getStructDecl(c.inst);
+                const schema: Value = .{ .file = c.file, .ref = .none, .baseline = decl.fields_baseline_src_node, .owner = c.inst };
+                var fields = decl.iterateFields();
+                while (fields.next()) |field| if (field.default_body) |body|
+                    try u.check(schema.with(p.result(field.type_body) catch .none), schema.with(p.scalarBody(body) catch .none), depth);
+            },
+        }
+    }
+
+    fn record(u: UnreadField, input: Input, depth: u32) Issue!void {
+        const c = input.schema;
+        const p = &c.file.program;
+        const decl = p.zir.getStructDecl(c.inst);
+        const schema: Value = .{ .file = c.file, .ref = .none, .baseline = decl.fields_baseline_src_node, .owner = c.inst };
+        var supplied: std.StringHashMapUnmanaged(Inst.Ref) = .empty;
+        for (input.literal.fields) |field| try supplied.put(u.sema.arena, field.name, field.operand);
+        if (u.sema.proving and !usesDefaults(c.file, decl, &supplied)) {
+            const discovery = &u.sema.files.discovery.?;
+            try discovery.record_proofs.postpone(discovery.arena, c);
+        } else try u.demand(defaultsKey(c), .{ .defaults = c }, depth);
+        var fields = decl.iterateFields();
+        while (fields.next()) |field| {
+            if (supplied.fetchRemove(p.zir.nullTerminatedString(field.name))) |entry| {
+                try u.check(schema.with(p.result(field.type_body) catch .none), input.site.with(entry.value), depth);
+            } else if (field.default_body == null) return u.reject(input.site, error.MissingMember);
+        }
+        if (supplied.count() != 0) return u.reject(input.site, error.MissingMember);
+    }
+
+    fn resolve(u: UnreadField, ty: Value) !?Type {
+        const s = u.sema;
+        const p = &ty.file.program;
+        if (ty.ref == .none) return null;
+        const ref = try p.typeOperand(ty.ref);
+        if (ref == .void_type) return .{ .scalar = .void_value };
+        if (p.typeValue(ref).scalar()) |number| {
+            if (number != .optional and number != .optional_context) return .{ .scalar = number };
+        } else |_| {}
+        if (ref.toIndex()) |i| switch (p.tag(i)) {
+            .optional_type => return .{ .optional = ty.with(p.data(i).un_node.operand) },
+            .array_type => return .{ .array = ty.with(ref) },
+            .extended => return containerType(ty.file, i),
+            .ptr_type => if (p.data(i).ptr_type.size == .one) if (pointer.plainChild(&p.zir, p.data(i).ptr_type)) |child| {
+                if (try functionPrototype(p, child) != null) return .{ .callback = ty.with(child) };
+            } else |_| {},
+            .decl_val, .field_ptr_load, .decl_ref, .field_ptr => {
+                var fields: [names.max_fields][]const u8 = undefined;
+                const path = try names.readLexical(&p.zir, ref, null, &fields);
+                var origin: Files.Origin = .empty;
+                const scope = if (ty.container()) |c| try namespace.lexicalScope(&p.zir, &p.decls, c.owner, path) orelse c else null;
+                if (s.files.memberType(s.arena, ty.file, scope, path, &u.walk.reached, &origin)) |def| {
+                    if (def.ref.toIndex()) |inst| if (def.file.program.tag(inst) == .extended) return containerType(def.file, inst);
+                } else |err| if (err == error.OutOfMemory or err == error.MissingFile) return err;
+                const def = try s.typeDefinition(ty.file, path, &u.walk.reached);
+                if (def.reified_int != null or (def.file == ty.file and def.ref == ref)) return null;
+                return u.resolve(.{ .file = def.file, .ref = def.ref, .baseline = def.baseline, .owner = null });
+            },
+            else => {},
+        };
+        const ptr = try pointer.decode(&p.zir, ref) orelse return null;
+        const child: Reference = .{ .mutable = ptr.passing == .writable or ptr.passing == .mutable_slice, .child = ty.with(ptr.elem) };
+        return switch (ptr.passing) {
+            .read_only, .writable => .{ .pointer = child },
+            .slice, .mutable_slice => .{ .slice = child },
+            else => null,
+        };
+    }
+
+    fn containerType(file: *const Files.File, i: Inst.Index) ?Type {
+        const c: Container = .{ .file = file, .inst = i };
+        return switch (file.program.data(i).extended.opcode) {
+            .struct_decl => .{ .record = c },
+            .enum_decl => .{ .enumeration = c },
+            .union_decl => .{ .@"union" = c },
+            else => null,
+        };
+    }
+
+    fn check(u: UnreadField, ty: Value, value: Value, depth: u32) Issue!void {
+        if (value.ref == .none or value.ref == .undef or depth >= 32) return;
+        // The fields before this one must not use up its budget, nor this
+        // check the caller's. The initializers' own size bounds the total.
+        const remaining = u.walk.remaining;
+        defer u.walk.remaining = remaining;
+        u.walk.remaining = 4096;
+        const before = u.state();
+        const previous = .{ u.walk.container, u.walk.captures };
+        defer u.walk.container, u.walk.captures = previous;
+        u.walk.captures = null;
+        u.walk.container = value.container();
+        var level = depth;
+        const v = value.with(u.sema.selectedOperand(value.file, value.ref, u.walk, &level, value.baseline) catch |err| return u.restore(&before, err));
+        const dest = (u.resolve(ty) catch |err| return u.restore(&before, err)) orelse return;
+        try u.against(dest, v, false, depth, &before);
+    }
+
+    fn against(u: UnreadField, dest: Type, v: Value, nullable: bool, depth: u32, before: *const State) Issue!void {
+        const s = u.sema;
+        const p = &v.file.program;
+        if (dest == .optional) {
+            if (v.ref == .null_value) return;
+            const child = try u.known(dest.optional, before) orelse return;
+            return u.against(child, v, true, depth, before);
+        }
+        if (dest == .scalar) return u.scalar(dest.scalar, v, nullable, depth, before);
+        const inst = v.ref.toIndex() orelse {
+            if (v.ref == .null_value and nullable) return;
+            return if (literalType(p, v.ref) == null or v.ref == .null_value) u.reject(v, error.TypeMismatch);
+        };
+        const tag = p.tag(inst);
+        switch (tag) {
+            .int, .float, .float128 => return u.reject(v, error.TypeMismatch),
+            .str => switch (dest) {
+                .slice => |ptr| {
+                    if (ptr.mutable) return u.reject(v, error.TypeMismatch);
+                    const child = try u.known(ptr.child, before) orelse return;
+                    if (child.differs(.{ .scalar = .{ .integer = comptime Program.intType(.u8_type) catch unreachable } })) return u.reject(v, error.TypeMismatch);
+                    return;
+                },
+                .pointer => |ptr| {
+                    const child = try u.known(ptr.child, before) orelse return;
+                    return if (child == .scalar or child.container() != null) u.reject(v, error.TypeMismatch);
+                },
+                else => return u.reject(v, error.TypeMismatch),
+            },
+            .enum_literal, .decl_literal, .decl_literal_no_coerce => return u.named(dest, v, depth, before),
+            .decl_val, .field_ptr_load => {
+                const from = try u.typeOf(v, depth, before) orelse return;
+                if (from == .optional and nullable) {
+                    const child = try u.known(from.optional, before) orelse return;
+                    return if (dest.differs(child)) u.reject(v, error.TypeMismatch);
+                }
+                if (dest == .callback and (from == .function or from == .callback)) return u.callback(dest.callback, v, before);
+                return if (try u.incompatible(dest, from, before)) u.reject(v, error.TypeMismatch);
+            },
+            .decl_ref, .field_ptr, .ref, .struct_init_ref, .array_init_ref, .struct_init_empty_ref_result => switch (dest) {
+                .pointer, .slice, .callback => {},
+                else => return u.reject(v, error.TypeMismatch),
+            },
+            .struct_init, .struct_init_empty, .struct_init_empty_result, .array_init => switch (dest) {
+                .pointer, .slice, .callback, .enumeration => return u.reject(v, error.TypeMismatch),
+                else => {},
+            },
+            else => {},
+        }
+        switch (dest) {
+            .scalar, .optional, .enumeration, .function, .type_value => {},
+            .record => |c| {
+                const literal = s.readStruct(p, inst) catch |err| return u.restore(before, err);
+                if (try u.explicit(literal.ty, dest, v, before)) return u.reject(v, error.TypeMismatch);
+                try u.record(.{ .schema = c, .literal = literal, .site = v }, depth + 1);
+            },
+            .@"union" => |c| {
+                const literal = s.readStruct(p, inst) catch |err| return u.restore(before, err);
+                if (try u.explicit(literal.ty, dest, v, before)) return u.reject(v, error.TypeMismatch);
+                try u.payload(c, literal, v, depth + 1);
+            },
+            .array => |ty| {
+                const array = ty.file.program.arrayType(ty.ref) catch |err| return u.restore(before, err);
+                if (stringBytes(p, inst)) |bytes| {
+                    const count = ty.file.program.integer(array.len) catch |err| return u.restore(before, err);
+                    return if (count != bytes.len) u.reject(v, error.ArrayLengthMismatch);
+                }
+                if (tag == .struct_init) return u.reject(v, error.TypeMismatch);
+                if (tag != .array_init and tag != .struct_init_empty_result) return;
+                const literal = p.arrayInit(inst) catch |err| return u.restore(before, err);
+                const len = ty.file.program.integer(array.len) catch |err| return u.restore(before, err);
+                if (len != literal.operands.len) return u.reject(v, error.ArrayLengthMismatch);
+                if (p.arrayType(literal.ty)) |own| {
+                    const want = try u.known(ty.with(array.elem_type), before) orelse return;
+                    const got = try u.known(v.with(own.elem_type), before) orelse return;
+                    if (want.differs(got)) return u.reject(v, error.TypeMismatch);
+                } else |_| {}
+                for (literal.operands) |operand| try u.check(ty.with(array.elem_type), v.with(operand), depth + 1);
+            },
+            .pointer => |ptr| try u.address(ptr, v, depth, before),
+            .slice => |ptr| {
+                const ref = referenceBase(p, v.ref);
+                const base = ref.toIndex() orelse return;
+                if (p.tag(base) == .decl_ref or p.tag(base) == .field_ptr) {
+                    const from = try u.typeOf(v.with(ref), depth, before) orelse return;
+                    if (from != .array) return u.reject(v, error.TypeMismatch);
+                    const elem = (from.array.file.program.arrayType(from.array.ref) catch |err| return u.restore(before, err)).elem_type;
+                    const want = try u.known(ptr.child, before) orelse return;
+                    const got = try u.known(from.array.with(elem), before) orelse return;
+                    return if (want.differs(got)) u.reject(v, error.TypeMismatch);
+                }
+                if (p.tag(base) != .array_init and p.tag(base) != .array_init_ref) return;
+                const literal = aggregate.arrayInit(&p.zir, base) catch |err| return u.restore(before, err);
+                if (p.arrayType(literal.ty)) |array| {
+                    const want = try u.known(ptr.child, before) orelse return;
+                    const got = try u.known(v.with(array.elem_type), before) orelse return;
+                    if (want.differs(got)) return u.reject(v, error.TypeMismatch);
+                } else |_| {}
+                for (literal.operands) |operand| try u.check(ptr.child, v.with(operand), depth + 1);
+            },
+            .callback => |proto| try u.callback(proto, v, before),
+        }
+    }
+
+    fn scalar(u: UnreadField, ty: Program.Scalar, v: Value, nullable: bool, depth: u32, before: *const State) Issue!void {
+        const s = u.sema;
+        const p = &v.file.program;
+        if (v.ref.toIndex()) |i| switch (p.tag(i)) {
+            .str, .struct_init, .array_init, .enum_literal, .decl_literal => return u.reject(v, error.TypeMismatch),
+            .decl_ref, .field_ptr, .ref, .struct_init_ref, .array_init_ref, .struct_init_empty_ref_result => return u.reject(v, error.TypeMismatch),
+            .struct_init_empty_result => return if (ty != .void_value) u.reject(v, error.TypeMismatch),
+            // The truncated width comes from the field, not the operand.
+            .truncate => return,
+            else => {},
+        };
+        const value = s.scalarExpr(v.file, v.ref, u.walk, depth, v.baseline) catch |err| {
+            switch (err) {
+                error.OutOfMemory, error.MissingFile, error.OutOfRange => |failure| return failure,
+                else => if (s.unread_failure) |failure| return failure,
+            }
+            const from = try u.typeOf(v, depth, before);
+            try u.restore(before, err);
+            const other = from orelse return if (v.ref.toIndex()) |i| if (stringBytes(p, i) != null) u.reject(v, error.TypeMismatch);
+            if (other == .optional and nullable) {
+                const child = try u.known(other.optional, before) orelse return;
+                return if ((Type{ .scalar = ty }).differs(child)) u.reject(v, error.TypeMismatch);
+            }
+            return if (other != .scalar) u.reject(v, error.TypeMismatch);
+        };
+        if (value == .undefined_default or (value == .null_value and nullable)) return;
+        _ = s.coerceScalar(value, ty) catch |err| switch (err) {
+            error.UnsupportedExpression => return u.restore(before, err),
+            error.OutOfRange => return u.reject(v, error.OutOfRange),
+            else => return u.reject(v, error.TypeMismatch),
+        };
+    }
+
+    fn stringBytes(p: *const Program, i: Inst.Index) ?[]const u8 {
+        if (p.tag(i) != .deref and p.tag(i) != .load) return null;
+        const str = p.data(i).un_node.operand.toIndex() orelse return null;
+        return if (p.tag(str) == .str) p.data(str).str.get(p.zir) else null;
+    }
+
+    // `.name` must be a member of the destination. A declaration can hold
+    // any coercible value, so compare its type when it states one.
+    fn named(u: UnreadField, dest: Type, v: Value, depth: u32, before: *const State) Issue!void {
+        const c = dest.container() orelse {
+            const plain = switch (dest) {
+                .slice, .array => true,
+                .pointer => |ptr| (try u.known(ptr.child, before) orelse return) == .scalar,
+                else => false,
+            };
+            return if (plain) u.reject(v, error.TypeMismatch);
+        };
+        const p = &c.file.program;
+        const name = literalName(&v.file.program, v.ref) catch |err| return u.restore(before, err);
+        if (names.findMember(&p.zir, .file, p.zir.typeDecls(c.inst), name) catch |err| return u.restore(before, err)) |member| {
+            const from = try u.declared(.{ .file = c.file, .decl = p.zir.getDeclaration(member), .index = null, .owner = c.inst }, true, depth, before) orelse return;
+            return if (from == .optional or try u.incompatible(dest, from, before)) u.reject(v, error.TypeMismatch);
+        }
+        switch (dest) {
+            .enumeration => {
+                var fields = p.zir.getEnumDecl(c.inst).iterateFields();
+                while (fields.next()) |field| if (std.mem.eql(u8, p.zir.nullTerminatedString(field.name), name)) return;
+            },
+            .@"union" => {
+                const decl = p.zir.getUnionDecl(c.inst);
+                var fields = decl.iterateFields();
+                while (fields.next()) |field| if (std.mem.eql(u8, p.zir.nullTerminatedString(field.name), name)) {
+                    const body = field.type_body orelse return;
+                    const site: Value = .{ .file = c.file, .ref = p.result(body) catch .none, .baseline = decl.fields_baseline_src_node, .owner = c.inst };
+                    const ty = try u.known(site, before) orelse return;
+                    // A payload with one possible value needs no initializer.
+                    const needed = switch (ty) {
+                        .scalar => |x| x != .void_value and !(x == .integer and x.integer.bits() == 0),
+                        .optional, .pointer, .slice, .callback => true,
+                        else => false,
+                    };
+                    return if (needed) u.reject(v, error.TypeMismatch);
+                };
+            },
+            else => {},
+        }
+        return u.reject(v, error.MissingMember);
+    }
+
+    fn payload(u: UnreadField, c: Container, literal: aggregate.StructInit, v: Value, depth: u32) Issue!void {
+        const p = &c.file.program;
+        const decl = p.zir.getUnionDecl(c.inst);
+        if (literal.fields.len != 1) return u.reject(v, error.TypeMismatch);
+        var fields = decl.iterateFields();
+        while (fields.next()) |field| {
+            if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.name), literal.fields[0].name)) continue;
+            const ref: Inst.Ref = if (field.type_body) |body| p.result(body) catch .none else .void_type;
+            return u.check(.{ .file = c.file, .ref = ref, .baseline = decl.fields_baseline_src_node, .owner = c.inst }, v.with(literal.fields[0].operand), depth);
+        }
+        return u.reject(v, error.MissingMember);
+    }
+
+    fn address(u: UnreadField, ptr: Reference, v: Value, depth: u32, before: *const State) Issue!void {
+        const p = &v.file.program;
+        const child = try u.known(ptr.child, before) orelse return;
+        const base = v.with(referenceBase(p, v.ref));
+        const inst = base.ref.toIndex() orelse return;
+        switch (p.tag(inst)) {
+            .decl_ref, .field_ptr => {
+                const from = try u.typeOf(base, depth, before) orelse return;
+                if (child.differs(from)) return u.reject(v, error.TypeMismatch);
+                const target = (try u.bind(base, before)).?;
+                if (ptr.mutable and target.decl.kind == .@"const") return u.reject(v, error.TypeMismatch);
+            },
+            .struct_init, .struct_init_empty, .struct_init_empty_result, .decl_literal => if (child.container() != null) return u.against(child, base, false, depth + 1, before),
+            .struct_init_ref => {
+                const literal = u.sema.readStructOrRef(p, inst) catch |err| return u.restore(before, err);
+                if (try u.explicit(literal.ty, child, base, before)) return u.reject(v, error.TypeMismatch);
+                switch (child) {
+                    .record => |c| try u.record(.{ .schema = c, .literal = literal, .site = v }, depth + 1),
+                    .@"union" => |c| try u.payload(c, literal, v, depth + 1),
+                    else => {},
+                }
+            },
+            else => {},
+        }
+    }
+
+    // Only parameters and results that share one representation in both
+    // signatures can be compared without function coercion rules.
+    fn callback(u: UnreadField, ty: Value, v: Value, before: *const State) Issue!void {
+        const p = &v.file.program;
+        const ref = referenceBase(p, v.ref);
+        const inst = ref.toIndex() orelse return;
+        const read = switch (p.tag(inst)) {
+            .decl_ref, .field_ptr => false,
+            .decl_val, .field_ptr_load => true,
+            else => return,
+        };
+        const bound = try u.bind(v.with(ref), before) orelse return;
+        if (bound.field != null) {
+            _ = try u.typeOf(v.with(ref), 0, before);
+            return;
+        }
+        const b = &bound.file.program;
+        if (!b.isFunctionDecl(bound.decl)) {
+            const from = try u.declared(bound, read, 0, before) orelse return;
+            return if (!read or from != .callback) u.reject(v, error.TypeMismatch);
+        }
+        const a = &ty.file.program;
+        const proto = (functionPrototype(a, ty.ref) catch |err| return u.restore(before, err)) orelse return;
+        const func = (b.result(bound.decl.value_body orelse return) catch return).toIndex() orelse return;
+        const want = a.zir.getFnInfo(proto);
+        const got = b.zir.getFnInfo(func);
+        if (Program.generic.hasGenericParameters(b.zir, func)) return;
+        if (want.total_params_len != got.total_params_len) return u.reject(v, error.TypeMismatch);
+        if (want.ret_ty_body.len == 0) if (a.typeValue(want.ret_ty_ref).scalar()) |_| {
+            const fallible = got.inferred_error_set or (got.ret_ty_body.len != 0 and errorUnion(b, got.ret_ty_body));
+            if (fallible) return u.reject(v, error.TypeMismatch);
+            if (got.ret_ty_body.len == 0) if (scalarPair(a, want.ret_ty_ref, b, got.ret_ty_ref)) |same| if (!same) return u.reject(v, error.TypeMismatch);
+        } else |_| {};
+        for (want.param_body[0..want.total_params_len], got.param_body[0..got.total_params_len]) |x, y| {
+            if (a.tag(x) != .param or b.tag(y) != .param) return;
+            const lhs = prototypeParameter(a, x) catch return;
+            const rhs = prototypeParameter(b, y) catch return;
+            if (scalarPair(a, lhs, b, rhs)) |same| if (!same) return u.reject(v, error.TypeMismatch);
+        }
+    }
+
+    fn errorUnion(p: *const Program, body: []const Inst.Index) bool {
+        const ref = p.result(body) catch return false;
+        return p.tag(ref.toIndex() orelse return false) == .error_union_type;
+    }
+
+    fn scalarPair(a: *const Program, x: Inst.Ref, b: *const Program, y: Inst.Ref) ?bool {
+        const lhs = a.typeValue(x).scalar() catch return null;
+        const rhs = b.typeValue(y).scalar() catch return null;
+        return std.meta.eql(lhs, rhs);
+    }
+
+    // A literal that names its own type can only become that type.
+    fn explicit(u: UnreadField, ref: Inst.Ref, dest: Type, v: Value, before: *const State) Issue!bool {
+        const p = &v.file.program;
+        const ty = p.typeOperand(ref) catch return false;
+        const i = ty.toIndex() orelse return false;
+        if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return false;
+        const from = (u.resolve(v.with(ty)) catch |err| {
+            try u.restore(before, err);
+            return false;
+        }) orelse return false;
+        return u.incompatible(dest, from, before);
+    }
+
+    fn incompatible(u: UnreadField, dest: Type, from: Type, before: *const State) Issue!bool {
+        switch (dest) {
+            .scalar, .optional, .function, .type_value => return false,
+            // An enum initializes a union it tags, and a union yields its tag.
+            .@"union" => if (from == .enumeration) return false,
+            .enumeration => if (from == .@"union") return false,
+            .record => {},
+            .callback => return from != .callback and from != .function,
+            .array => |ty| {
+                if (from != .array) return true;
+                return u.elementsDiffer(ty, from.array, before);
+            },
+            .pointer, .slice => |ptr| {
+                const other = switch (from) {
+                    .pointer => |x| x,
+                    .slice => |x| x,
+                    .callback, .function => return dest == .slice,
+                    else => return true,
+                };
+                const b = try u.known(other.child, before) orelse return false;
+                if (dest == .pointer and from == .slice) return true;
+                if (dest == .slice and from == .pointer) return b == .scalar or b.container() != null;
+                const a = try u.known(ptr.child, before) orelse return false;
+                return a.differs(b) or (ptr.mutable and !other.mutable);
+            },
+        }
+        return if (from.container()) |c| !std.meta.eql(dest.container().?, c) else true;
+    }
+
+    fn known(u: UnreadField, ty: Value, before: *const State) Issue!?Type {
+        return u.resolve(ty) catch |err| {
+            try u.restore(before, err);
+            return null;
+        };
+    }
+
+    fn elementsDiffer(u: UnreadField, x: Value, y: Value, before: *const State) Issue!bool {
+        const a = x.file.program.arrayType(x.ref) catch return false;
+        const b = y.file.program.arrayType(y.ref) catch return false;
+        const want = try u.known(x.with(a.elem_type), before) orelse return false;
+        const got = try u.known(y.with(b.elem_type), before) orelse return false;
+        if (want.differs(got)) return true;
+        const m = x.file.program.integer(a.len) catch return false;
+        const n = y.file.program.integer(b.len) catch return false;
+        return m != n;
+    }
+
+    // The declared type of a named value, or null when it is not evident.
+    fn typeOf(u: UnreadField, v: Value, depth: u32, before: *const State) Issue!?Type {
+        const p = &v.file.program;
+        const inst = v.ref.toIndex() orelse return null;
+        const tag = p.tag(inst);
+        switch (tag) {
+            .decl_val, .field_ptr_load, .decl_ref, .field_ptr => {},
+            else => return null,
+        }
+        if (tag == .field_ptr_load) {
+            const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
+            const name = p.zir.nullTerminatedString(field.field_name_start);
+            if (try u.known(v.with(referenceBase(p, field.lhs)), before)) |ty| if (ty.container()) |c| if (ty != .record) {
+                const z = &c.file.program.zir;
+                const labels = if (ty == .enumeration) z.getEnumDecl(c.inst).field_names else z.getUnionDecl(c.inst).field_names;
+                // A union's field names a value of its tag type.
+                for (labels) |label| if (std.mem.eql(u8, z.nullTerminatedString(label), name)) return .{ .enumeration = c };
+                const member = names.findMember(z, .file, z.typeDecls(c.inst), name) catch return null;
+                if (member == null) return u.reject(v, error.MissingMember);
+            };
+        }
+        const read = tag == .decl_val or tag == .field_ptr_load;
+        var bound = try u.bind(v, before) orelse return null;
+        if (bound.field != null) {
+            // Reading one field demands the constant that holds it.
+            bound.field = null;
+            if (read) _ = try u.declared(bound, true, depth, before);
+            return null;
+        }
+        if (read and bound.decl.kind == .@"var") return u.reject(v, error.UnsupportedExpression);
+        return u.declared(bound, read, depth, before);
+    }
+
+    fn bind(u: UnreadField, v: Value, before: *const State) Issue!?Files.ScalarDecl {
+        var fields: [names.max_fields][]const u8 = undefined;
+        const zir = &v.file.program.zir;
+        const path = names.readLexical(zir, v.ref, null, &fields) catch |err| {
+            try u.restore(before, err);
+            return null;
+        };
+        const bound = u.sema.bindConstant(v.file, path, u.walk, null) catch |err| {
+            try u.restore(before, err);
+            return null;
+        };
+        return if (bound.receiver != null or bound.factory != null) null else bound;
+    }
+
+    fn declared(u: UnreadField, bound: Files.ScalarDecl, read: bool, depth: u32, before: *const State) Issue!?Type {
+        const p = &bound.file.program;
+        if (p.isFunctionDecl(bound.decl)) return .function;
+        const site: Value = .{ .file = bound.file, .ref = .none, .baseline = bound.decl.src_node, .owner = bound.owner };
+        const init_ref = p.result(bound.decl.value_body orelse return null) catch return null;
+        const ty = if (bound.decl.type_body) |body| site.with(p.result(body) catch return null) else named: {
+            const i = init_ref.toIndex() orelse return null;
+            const ref = switch (p.tag(i)) {
+                .struct_init, .struct_init_empty => (u.sema.readStruct(p, i) catch return null).ty,
+                .array_init => (aggregate.arrayInit(&p.zir, i) catch return null).ty,
+                .extended => return if (containerType(bound.file, i) != null) .type_value else null,
+                else => return null,
+            };
+            break :named site.with(ref);
+        };
+        // Reading a constant demands its own initializer too.
+        if (read and bound.decl.kind == .@"const" and bound.decl.linkage == .normal) if (init_ref.toIndex()) |i| {
+            try u.demand(.{ .file = bound.file, .inst = i, .kind = .constant }, .{ .constant = .{ .ty = ty, .value = site.with(init_ref) } }, depth + 1);
+        };
+        return u.known(ty, before);
+    }
+};
+
+/// Checks of record constants, shared by every reader in one revision. An
+/// edit starts another discovery, so nothing here can outlive its sources.
+pub const RecordProofs = struct {
+    const Proof = struct {
+        reached: Target,
+        observations: Files.Observations,
+        reads_output_mode: bool,
+        // Declared defaults this proof left for later. Once settled, these
+        // are all of them, each with a proof of its own.
+        defaults: []const UnreadField.Container,
+        settled: bool = false,
+
+        fn replay(proof: *const Proof, s: *Sema, walk: *ScalarWalk) !void {
+            try walk.reached.appendSlice(s.arena, proof.reached);
+            s.files.mergeObservations(proof.observations);
+            if (proof.reads_output_mode) s.files.reads_output_mode = true;
+        }
+    };
+
+    done: std.AutoHashMapUnmanaged(UnreadField.Key, Proof) = .empty,
+    // Checks still running, and finished ones that could not be saved.
+    open: std.array_hash_map.Auto(UnreadField.Key, bool) = .empty,
+    depth: usize = 0,
+    // The running check relies on something that cannot be saved.
+    partial: bool = false,
+    defaults: std.ArrayList(UnreadField.Container) = .empty,
+
+    fn postpone(proofs: *RecordProofs, arena: std.mem.Allocator, c: UnreadField.Container) !void {
+        for (proofs.defaults.items) |other| if (std.meta.eql(c, other)) return;
+        try proofs.defaults.append(arena, c);
+    }
+};
 
 fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32) anyerror!ScalarValue {
     return s.scalarBindingValue(bound, walk, depth, false);
@@ -19783,7 +20727,6 @@ fn bindingProjection(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
         s.conversionFailure(bound.file, node);
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
     };
-    if (bound.receiver != null) return error.TypeMismatch;
     // A sibling initializer sees its own container. A file constant
     // reached from a method must not inherit the method's namespace.
     const previous = walk.container;
@@ -19796,6 +20739,16 @@ fn bindingProjection(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
     } else if (bound.owner != walk.owner() or bound.index != null or (captures != null and captures.?.file != bound.file)) {
         walk.captures = null;
         walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
+    }
+    if (bound.receiver) |literal| {
+        const i = literal.initializer;
+        if (literal.path.len != 1 or (p.tag(i) != .struct_init and p.tag(i) != .struct_init_empty)) return error.TypeMismatch;
+        // `const h = H{ ... }` names its own type, so read it like an annotated constant.
+        const def = try s.packedDefinition(bound.file, (try s.readStruct(p, i)).ty, walk);
+        var field = bound;
+        field.receiver = null;
+        field.field = literal.path[0];
+        return try s.projectRecord(field, def, walk, depth, unwrap) orelse error.MissingMember;
     }
     if (bound.field) |name| return s.projectedField(bound, name, walk, depth, unwrap);
     const decl = bound.decl;
@@ -23451,9 +24404,10 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
     // Reading a comptime integer must not emit stores for its siblings.
     if (projection) |name| {
         const field = record.fields[try record.fieldIndex(name)];
-        if (field.ty == .record_pointer and field.ty.record_pointer.optional) {
+        if (field.ty == .record_pointer) {
             const word = frozen.wordAt(field.offset);
-            if (!word.poison and word.bits == 0 and word.global == null and word.interior == null and word.bytes == null) return .null_value;
+            if (word.poison) return error.Uninitialized;
+            if (field.ty.record_pointer.optional and word.bits == 0 and word.global == null and word.interior == null and word.bytes == null) return .null_value;
         }
         if (!field.fixed and field.ty == .scalar and field.ty.scalar == .integer and !field.ty.scalar.zeroBit()) {
             const word = frozen.wordAt(field.offset);
@@ -23959,8 +24913,15 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     if (try s.fileLiteral(bound, walk.reached.items)) |local| return local;
     if (try s.capturedAlias(i, bound, walk.reached.items)) |value| return value;
     if (bound.receiver) |r| {
+        const root = bound.file.declaration(bound.index.?);
+        if (try s.literalConstant(root, r.initializer, r.path[0], &walk.reached)) |record| {
+            if (record == .null_value and r.path.len == 1) return record;
+            var value = record;
+            for (r.path) |name| value = try s.loadLocalMember(i, base, value, name);
+            return value;
+        }
         var origin: Files.Origin = .empty;
-        return s.constantRecord(bound.file.declaration(bound.index.?), r.initializer, r.path, &walk.reached, &origin);
+        return s.constantRecord(root, r.initializer, r.path, &walk.reached, &origin);
     }
     if (bound.decl.value_body) |body| {
         const owner = &bound.file.program;
@@ -38037,6 +38998,12 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
         if (s.variables.get(ptr)) |v| return v.enum_type;
         if (s.pointerLocal(ptr)) |v| if (v == .enum_slot) return v.enum_slot.ty;
         if (try s.resultField(ptr, 0)) |field| if (field.ty == .tag) return s.fieldEnum(field.record, field.ty);
+        if (s.destinationElement(ptr)) |elem| if (elem == .enumeration) return elem.enumeration;
+        if (s.fieldTarget(ptr, false) catch null) |field| switch (field.ty) {
+            .tag => return s.fieldEnum(field.record, field.ty),
+            .optional_tag => |tag| return s.fieldEnum(field.record, .{ .tag = tag }),
+            else => {},
+        };
     };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i) or p.tag(i) == .optional_payload_unsafe) try s.bindLocal(ref);
     if (try s.findLocal(ref)) |local| return if (local == .enum_type) local.enum_type else null;
@@ -40393,6 +41360,10 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                     return .{ .signedness = std.meta.stringToEnum(std.lang.Signedness, name) orelse return error.TypeMismatch };
                 }
             };
+            if (field.lhs.toIndex()) |dest| if (p.tag(dest) == .elem_type) if (s.resultLocationPtr(dest) catch null) |ptr| {
+                if (s.locals.get(ptr)) |slot| if (slot == .optional_union_storage)
+                    return s.unionFromTag(slot.optional_union_storage.ty, .{ .enum_literal = p.zir.nullTerminatedString(field.field_name_start) }, depth + 1, null);
+            };
             if (try s.optionalEnumTarget(field.lhs)) |ty| return s.optionalEnum(i, ty, .{ .enum_literal = p.zir.nullTerminatedString(field.field_name_start) });
             const ty = try s.enumTarget(field.lhs) orelse return error.UnsupportedExpression;
             return s.enumValue(i, ty, .{ .enum_literal = p.zir.nullTerminatedString(field.field_name_start) });
@@ -40655,7 +41626,9 @@ fn constantMemberAddress(s: *Sema, path: names.Path) !Local {
     const bound = try s.bindConstant(s.file, path, &walk, null);
     if (bound.field != null or bound.receiver != null or bound.decl.kind != .@"const") return error.UnsupportedExpression;
     try bound.file.program.checkDecl(bound.decl);
-    if (bound.decl.type_body == null) {
+    const value = if (bound.decl.value_body) |body| (try bound.file.program.result(body)).toIndex() else null;
+    const literal = if (value) |i| bound.file.program.tag(i) == .struct_init or bound.file.program.tag(i) == .struct_init_empty else false;
+    if (bound.decl.type_body == null and !literal) {
         var target = path;
         target.fields = try s.arena.dupe([]const u8, path.fields);
         const binding = try s.qualifiedData(target, s.next_order, bound, walk.reached) orelse return error.UnsupportedExpression;
@@ -41749,7 +42722,7 @@ fn inferSwitch(s: *Sema, i: Inst.Index, ref: Inst.Ref, depth: u32, expected: ?Pr
     const p = &s.file.program;
     if (p.zir.getSwitchBlock(i).has_continue or switch_cases.nestedExit(p.zir, i)) {
         var value: LoopValue = .{ .depth = depth, .arg_type = expected, .allow_descriptor = true };
-        _ = try s.switchLoop(i, depth, &value);
+        if (try s.switchLoop(i, depth, &value)) return error.UnsupportedExpression;
         return value.loadResult(s, i);
     }
     if (try s.typeSwitch(i)) |sel| {
@@ -56314,13 +57287,22 @@ fn loadOptionalStorage(s: *Sema, storage: RecordValue) !Local {
 fn assignOptionalLocal(s: *Sema, storage: RecordValue, rhs: Inst.Ref, stores: ?*aggregate.Stores) !void {
     if (storage.borrow != .writable) return error.UnsupportedBody;
     if (rhs == .undef) return s.poisonElement(storage.ptr, .{ .optional_record = storage.ty });
-    const value = try s.optionalRecordValue(storage.ty, rhs, stores);
+    // Zig marks the optional present, then initializes its payload in place.
+    // Each field can still read the old value of the fields after it.
+    const literal = if (stores) |components| if (rhs.toIndex()) |i| if (s.file.program.tag(i) == .validate_ptr_struct_init) blk: {
+        const zir = &s.file.program.zir;
+        try s.storePresence(storage.ptr, storage.ty.layout, .{ .known = true });
+        const fields = try components.record(zir, i, try s.arena.alloc(aggregate.InitField, aggregate.Stores.components(zir, i).len));
+        break :blk s.initRecord(storage.ptr, 0, storage.ty, fields, components, 0) catch |err| return s.structFailure(i, s.recordOwner(storage.ty), fields, err);
+    } else null else null else null;
+    const value: RecordValue = if (literal) |borrows| .{ .ty = storage.ty, .ptr = storage.ptr, .borrows_local = borrows } else try s.optionalRecordValue(storage.ty, rhs, stores);
     if (!storage.local_projection and value.borrows_local and storage.ty.publishesBorrow()) return error.UnsupportedBody;
     if (storage.writer) |ref| if (storage.local_projection and !storage.borrows_local) {
         const owner = s.locals.getPtr(ref) orelse return error.UnsupportedBody;
         if (owner.* != .optional_record_storage) return error.UnsupportedBody;
         try TupleStorage.markBorrow(s, &owner.optional_record_storage.borrows_local);
     };
+    if (literal != null) return;
     const present = try s.optionalCompare(.neq, .{ .optional_record = value });
     if (s.evaluation.depth == 0 and !value.borrows_local and value.ty.fields.len == 1 and
         value.ty.fields[0].ty == .slice and !value.ty.fields[0].fixed and (present == .runtime or present.known))
@@ -64896,14 +65878,22 @@ fn namedSliceVariantDefault(s: *Sema, record: *const Program.Record, field: Prog
 }
 
 fn unionPointerDefault(s: *Sema, record: *const Program.Record, field: Program.Record.Field) !bool {
-    const ptr = field.ty.record_pointer;
-    if (ptr.optional or ptr.writable or ptr.array_len != null) return false;
     const p = &s.files.by_path.get(record.file).?.program;
-    const i = (p.result(field.default_body orelse return false) catch return false).toIndex() orelse return false;
-    switch (p.tag(i)) {
+    const value = p.result(field.default_body orelse return false) catch return false;
+    // Another optional default could pass for null, so check them all here.
+    if (field.ty.record_pointer.optional) {
+        if (value == .null_value) return false;
+    } else switch (p.tag(value.toIndex() orelse return false)) {
         .ref, .struct_init_ref, .decl_ref => {},
         else => return false,
     }
+    return s.pointsToUnion(record, field);
+}
+
+fn pointsToUnion(s: *Sema, record: *const Program.Record, field: Program.Record.Field) !bool {
+    if (field.ty != .record_pointer) return false;
+    const ptr = field.ty.record_pointer;
+    if (ptr.writable or ptr.array_len != null) return false;
     const elem = s.pointee(record, ptr, .pointer) catch |err| switch (err) {
         error.OutOfMemory, error.MissingFile => return err,
         else => return false,
@@ -64914,18 +65904,33 @@ fn unionPointerDefault(s: *Sema, record: *const Program.Record, field: Program.R
 // A constant read through this field needs the whole record, whose default
 // has the pointer's type.
 fn defaultsUnionPointer(s: *Sema, bound: Files.ScalarDecl, ty: Inst.Ref, name: []const u8) !bool {
+    const record = try s.literalRecord(bound, ty) orelse return false;
+    const field = record.fields[record.fieldIndex(name) catch return false];
+    const body = field.default_body orelse return false;
+    const p = &s.files.by_path.get(record.file).?.program;
+    return !try p.undefinedDefault(body) and try s.pointsToUnion(record, field);
+}
+
+fn holdsUnionPointer(s: *Sema, record: *const Program.Record) !bool {
+    for (record.fields) |field| {
+        if (field.ty == .record) {
+            if (try s.holdsUnionPointer(field.ty.record)) return true;
+        } else if (try s.pointsToUnion(record, field)) return true;
+    }
+    return false;
+}
+
+fn literalRecord(s: *Sema, bound: Files.ScalarDecl, ty: Inst.Ref) !?*const Program.Record {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const scope: ?Program.Enclosing = if (bound.owner) |owner| .{ .source = null, .prefix = "", .owner = owner, .factory = null } else null;
     var params: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = scope, .call = &reached };
-    const record = record: {
+    return record: {
         const nested = params.nestedRecord(ty) catch |err| break :record err;
         break :record nested orelse params.fileRecord(ty, .value);
     } catch |err| switch (err) {
-        error.OutOfMemory, error.MissingFile => return err,
-        else => return false,
-    } orelse return false;
-    const field = record.fields[record.fieldIndex(name) catch return false];
-    return field.ty == .record_pointer and try s.unionPointerDefault(record, field);
+        error.OutOfMemory, error.MissingFile => err,
+        else => null,
+    };
 }
 
 fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, layout: u32, depth: u32, parent_overridden: bool) !bool {
@@ -64982,7 +65987,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (overridden and (info.value == .slice or try s.constArrayField(file, record.inst, info.raw.ty) != null)) continue;
             const owner = &file.program;
             const body = field.default_body orelse return error.UnsupportedBody;
-            if (!field.fixed and try owner.undefinedDefault(body)) if (try pointer.decode(&owner.zir, info.raw.ty)) |ty| {
+            if (!field.fixed and try owner.undefinedDefault(body)) if (try pointer.decode(&owner.zir, optionalChild(owner, info.raw.ty) orelse info.raw.ty)) |ty| {
                 if (ty.passing.isSingle() or ty.passing.isMany()) {
                     if (overridden) continue;
                     try s.poisonElement(try s.fieldPtr(ptr, offset + field.offset), .{ .scalar = .{ .integer = usize_type } });
@@ -65021,7 +66026,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 scope.file = file;
                 scope.enclosing = if (record.inst == .main_struct_inst) null else .{ .source = null, .prefix = record.name, .owner = record.inst, .factory = record.factory };
                 var child = try s.constantRowContext(scope);
-                const value = child.unionReference(info.raw.ty, try owner.result(body), depth + 1);
+                const value = child.unionReference(optionalChild(owner, info.raw.ty) orelse info.raw.ty, try owner.result(body), depth + 1);
                 s.resumeOutput(&child);
                 if (try value) |addr| {
                     // Zig checks the default even when this literal overrides it.
@@ -72570,6 +73575,155 @@ fn selectRecordExit(s: *Sema, block: Inst.Index, node: Ast.Node.Index, dest: Cat
     return true;
 }
 
+// Zig finds an assignment's destination before it evaluates a block on the
+// right. Bind the values that locate it, so the block cannot move the store.
+// Breaks that initialize an aggregate behind a moved variable write the returned
+// address: their operands must still read the variable's new value.
+fn holdDestination(s: *Sema, block: Inst.Index, dest: Inst.Ref, literal: bool) !?Local {
+    const p = &s.file.program;
+    var ref = dest;
+    while (ref.toIndex()) |i| {
+        if (s.elementTarget(ref)) |target| {
+            if (target.rhs.toIndex()) |index| if (p.tag(index) != .int and (s.held.contains(target.rhs) or !s.locals.contains(target.rhs))) {
+                _ = s.locals.swapRemove(target.rhs);
+                const value = try s.infer(target.rhs, 0, .{ .integer = usize_type });
+                if (value != .integer) return error.UnsupportedBody;
+                try s.locals.put(s.arena, target.rhs, value);
+                try s.held.put(s.arena, target.rhs, {});
+            };
+            // An index out of bounds must stop the program before the block runs.
+            if (s.addressLocal(target.lhs)) |array| if (array == .sequence or array == .cursor) {
+                _ = try s.checkedElement(ref, target, 0, .store);
+            };
+            if (s.fieldTarget(target.lhs, false) catch null) |list| if (list.ty == .slice or list.ty == .array) {
+                _ = try s.infer(ref, 0, null);
+            };
+            ref = target.lhs;
+        } else switch (p.tag(i)) {
+            .ref_deref => ref = p.data(i).un_node.operand,
+            .field_ptr => ref = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data.lhs,
+            else => break,
+        }
+        // The pointer or slice that leads to the storage can itself change.
+        const field = try s.heldField(block, ref);
+        if (field == null and !s.movesPointer(block, ref)) continue;
+        if (field == null and p.tag(ref.toIndex().?) != .load) {
+            // The block still uses the variable, so copy what it points to.
+            const variable = s.cursorAt(ref) orelse return error.UnsupportedBody;
+            if (literal) {
+                var address = try s.infer(dest, 0, null);
+                if (address == .tagged_field and address.tagged_field.writable and !address.tagged_field.ty.mayBorrowPointer()) {
+                    const ty = try s.unionShapeOf(address) orelse return error.UnsupportedBody;
+                    address = .{ .union_slot = try s.taggedSlot(ty, address.tagged_field) };
+                    address.union_slot.writable = true;
+                } else if (address == .incomplete_pointer and !address.incomplete_pointer.optional) {
+                    if (try s.pointedUnion(address.incomplete_pointer)) |slot| address = .{ .union_slot = slot };
+                }
+                const writable = switch (address) {
+                    .record => |record| record.borrow == .writable and !record.ty.hasBorrow(.any),
+                    .union_slot => |slot| slot.writable,
+                    else => false,
+                };
+                return if (writable) address else error.UnsupportedBody;
+            }
+            const cursor = try s.arena.create(Cursor);
+            cursor.* = variable.*;
+            const words: u32 = if (variable.passing.isSlice()) 2 else 1;
+            cursor.slot = try s.stackSpace(.{ .size = words * 8, .alignment = 8 });
+            for (0..words) |n| {
+                const offset: u32 = @intCast(n * 8);
+                const word = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = variable.slot, .offset = offset } } });
+                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = cursor.slot, .offset = offset, .value = word } } });
+            }
+            if (variable.borrow_slot) |slot| {
+                cursor.borrow_slot = try s.stackSpace(.{ .size = 1, .alignment = 1 });
+                const flag = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot, .offset = 0 } } });
+                _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = cursor.borrow_slot.?, .offset = 0, .value = flag } } });
+            }
+            try s.moved.put(s.arena, dest, .{ .variable = ref, .cursor = cursor });
+            return null;
+        }
+        _ = s.locals.swapRemove(ref);
+        try s.locals.put(s.arena, ref, field orelse try s.infer(ref, 0, null));
+        try s.held.put(s.arena, ref, {});
+        return null;
+    }
+    return null;
+}
+
+// A block can replace a pointer or slice field by a store or through any call.
+fn heldField(s: *Sema, block: Inst.Index, ref: Inst.Ref) !?Local {
+    const p = &s.file.program;
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .field_ptr and p.tag(i) != .field_ptr_load) return null;
+    if (s.held.contains(ref)) _ = s.locals.swapRemove(ref);
+    if (s.locals.contains(ref) or !writesMemory(p, block)) return null;
+    if (p.tag(i) == .field_ptr_load) return try s.infer(ref, 0, null);
+    const field = s.fieldTarget(ref, false) catch null orelse return null;
+    switch (field.ty) {
+        .slice => |ty| if (ty.optional) return null,
+        .record_pointer, .single => return try s.fieldLocal(i, 0),
+        else => return null,
+    }
+    const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset } } });
+    const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset + 8 } } });
+    return .{ .sequence = .sliceValue(sliceFieldType(field.ty), ref, ptr, len) };
+}
+
+// Whether a block can write more than its own and its caller's variables.
+fn writesMemory(p: *const Program, block: Inst.Index) bool {
+    const body = p.blockBody(block);
+    for (@backingInt(block)..@backingInt(body[body.len - 1])) |n| {
+        const inst: Inst.Index = @fromBackingInt(@intCast(n));
+        if (error_flow.isCall(p.tag(inst))) return true;
+        if (p.tag(inst) != .store_node) continue;
+        const dest = p.storeOperands(inst).lhs.toIndex() orelse return true;
+        switch (p.tag(dest)) {
+            .alloc_mut, .alloc_inferred_mut => {},
+            else => return true,
+        }
+    }
+    return false;
+}
+
+fn movesPointer(s: *Sema, block: Inst.Index, ref: Inst.Ref) bool {
+    const p = &s.file.program;
+    const i = ref.toIndex() orelse return false;
+    const variable = if (p.tag(i) == .load) p.data(i).un_node.operand else if (s.cursorAt(ref) != null) ref else return false;
+    // Another pointer or a callee can write a variable whose address was taken.
+    if (p.addresses.contains(variable) and writesMemory(p, block)) return true;
+    const body = p.blockBody(block);
+    for (@backingInt(block)..@backingInt(body[body.len - 1])) |n| {
+        const inst: Inst.Index = @fromBackingInt(@intCast(n));
+        if (p.tag(inst) == .store_node and p.storeOperands(inst).lhs == variable) return true;
+    }
+    return false;
+}
+
+// The destination that a block's breaks write before they leave with void.
+fn assignedExit(p: *const Program, block: Inst.Index) !?Inst.Ref {
+    const body = p.blockBody(block);
+    if (body.len == 0) return null;
+    var dest: ?Inst.Ref = null;
+    for (@backingInt(block)..@backingInt(body[body.len - 1]) + 1) |n| {
+        const inst: Inst.Index = @fromBackingInt(@intCast(n));
+        switch (p.tag(inst)) {
+            .store_node => dest = p.storeOperands(inst).lhs,
+            .validate_ptr_struct_init, .validate_ptr_array_init => dest = aggregate.Stores.destination(&p.zir, inst),
+            .restore_err_ret_index_unconditional, .@"defer" => {},
+            .extended => if (p.data(inst).extended.opcode != .restore_err_ret_index) {
+                dest = null;
+            },
+            .@"break" => {
+                if (try p.breakTarget(inst) == block) return if (p.data(inst).@"break".operand == .void_value) dest else null;
+                dest = null;
+            },
+            else => dest = null,
+        }
+    }
+    return null;
+}
+
 fn storeRecordExit(s: *Sema, dest: CatchLabel.RecordExit, body: []const Inst.Index) !void {
     var components: aggregate.Stores = .empty;
     var whole: ?Inst.Ref = null;
@@ -72577,6 +73731,22 @@ fn storeRecordExit(s: *Sema, dest: CatchLabel.RecordExit, body: []const Inst.Ind
         const store = if (s.file.program.tag(inst) == .store_node) s.file.program.storeOperands(inst) else null;
         // A value or null stores through the result pointer itself.
         if (store != null and store.?.lhs == dest.ref) whole = store.?.rhs else try s.collectComponents(&components, &.{inst});
+    }
+    if (!dest.assigned and !dest.optional) {
+        if (whole) |rhs| {
+            const src = try s.recordOperand(rhs, dest.value.ty, 0);
+            if (src.borrows_local) return error.UnsupportedBody;
+            try s.copyRecordFields(dest.value.ptr, src);
+        } else try s.initRecordAt(dest.value, (try components.take(dest.ref)).toIndex().?, &components);
+        if (components.values.count() != 0) return error.UnsupportedBody;
+        return;
+    }
+    if (dest.assigned) {
+        if (whole) |rhs| return if (dest.variant) |slot| s.assignUnion(slot, rhs) else s.assign(.{ .lhs = dest.ref, .rhs = rhs }, null);
+        const literal = (try components.take(dest.ref)).toIndex().?;
+        if (dest.variant) |slot| try s.initUnionElement(slot, literal, &components) else try s.assignAggregate(literal, &components);
+        if (components.values.count() != 0) return error.UnsupportedBody;
+        return;
     }
     const value = try s.optionalRecordValue(dest.value.ty, whole orelse try components.take(dest.ref), &components);
     if (components.values.count() != 0 or value.borrows_local) return error.UnsupportedBody;
@@ -74708,15 +75878,18 @@ const PointerLayout = struct {
         fn unionPointer(f: Field, s: *Sema, ns: Files.Namespace) !?Program.Record.FieldType {
             const file = s.files.by_path.values()[ns.file];
             const p = &file.program;
-            const child = constPointee(p, f.raw.ty) orelse return null;
+            const ty = optionalChild(p, f.raw.ty);
+            const child = constPointee(p, ty orelse f.raw.ty) orelse return null;
             if (p.tag(child.toIndex().?) != .decl_val) return null;
             const query: LayoutQuery = .{ .sema = s, .file = file };
             const elem = try query.globalPointee(child, if (ns.container == .main_struct_inst) null else ns.container);
             if (elem != .incomplete or try s.pointedUnionType(elem.incomplete, false) == null) return null;
-            return p.namedPointerField(s.arena, ns.container, .{ .elem = child, .passing = .read_only }) catch |err| switch (err) {
+            var field = p.namedPointerField(s.arena, ns.container, .{ .elem = child, .passing = .read_only }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                else => null,
+                else => return null,
             };
+            field.record_pointer.optional = ty != null;
+            return field;
         }
 
         raw: *const aggregate.Field,
@@ -75383,6 +76556,9 @@ const PointerLayout = struct {
             const empty_slice_default = if (f.raw.default_body) |body| try emptySliceDefault(p, ns.container, ty, body) else false;
             if (mode == .global) {
                 if (f.raw.align_body != null) return error.UnsupportedSignature;
+                if (ty == .optional_storage) if (try f.unionPointer(s, ns)) |ptr| {
+                    ty = ptr;
+                };
                 if (ty == .optional_error or ty == .optional_anyerror or ty == .optional_storage) if (f.raw.default_body) |body| {
                     if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
                 };
@@ -75440,7 +76616,7 @@ const PointerLayout = struct {
                         }
                     },
                     .optional_error, .optional_anyerror, .optional_storage, .optional_record, .optional_single, .optional_context => if (!try nullDefault(p, f.raw.*, body)) {
-                        ty = .layout_only;
+                        ty = if (ty == .optional_storage and !f.underaligned and f.explicit_alignment == null) try f.unionPointer(s, ns) orelse .layout_only else .layout_only;
                     },
                     .layout_only => if (body.len == 1 and try p.result(body) == .undef) {
                         ty = try f.singleScalar(s, ns) orelse .layout_only;
@@ -76296,6 +77472,7 @@ const PointerLayout = struct {
             if (field != null and child == ref) field.?.value = .{ .scalar = scalar };
             return scalar.layout().withPresence(child != ref);
         }
+        if (isTupleDecl(p, child.toIndex().?)) return tupleStorage(s, file, scope, child.toIndex().?, child != ref, field, reached);
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.readLexical(&p.zir, child, null, &fields);
         var origin: Files.Origin = .empty;
@@ -76405,19 +77582,16 @@ const PointerLayout = struct {
             else => return err,
         };
         if (ns) |n| return recordFieldStorage(s, n, child != ref, field, depth, reached);
+        if (sibling == null and path.fields.len == 0 and path.start == .decl) tuple: {
+            const decl = p.decls.get(path.start.decl) orelse break :tuple;
+            if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) break :tuple;
+            const body = decl.value_body orelse break :tuple;
+            const root = (try p.result(body)).toIndex() orelse break :tuple;
+            if (!isTupleDecl(p, root) or body.len < 2 or body[body.len - 2] != root) break :tuple;
+            try p.checkDecl(decl);
+            return tupleStorage(s, file, null, root, child != ref, field, reached);
+        }
         if (child != ref) {
-            if (sibling == null and path.fields.len == 0 and path.start == .decl) tuple: {
-                const decl = p.decls.get(path.start.decl) orelse break :tuple;
-                if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) break :tuple;
-                const body = decl.value_body orelse break :tuple;
-                const root = (try p.result(body)).toIndex() orelse break :tuple;
-                if (!isTupleDecl(p, root) or body.len < 2 or body[body.len - 2] != root) break :tuple;
-                try p.checkDecl(decl);
-                var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = reached };
-                const record = try params.tupleResult(root, null, &.{}, &.{});
-                if (field) |f| f.value = .{ .optional_record = record };
-                return record.layout.withPresence(true);
-            }
             if (path.fields.len != 0 and sibling == null) {
                 const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
                 if (try reflectedTag(s, bound, true, field)) |layout| return layout;
@@ -76699,6 +77873,14 @@ const PointerLayout = struct {
             else => return null,
         };
         return payload;
+    }
+
+    fn tupleStorage(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, optional: bool, field: ?*Field, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = reached };
+        const tuple = try resultTuple(s, file, scope, i, .{ .resolver = &params, .decl = null, .formals = &.{}, .args = &.{} }, reached);
+        const record = tuple.record orelse return error.UnsupportedSignature;
+        if (field) |f| f.value = if (optional) .{ .optional_record = record } else .{ .record = record };
+        return record.layout.withPresence(optional);
     }
 
     fn optionalStorage(payload: Layout, field: ?*Field) !Layout {
@@ -83638,6 +84820,13 @@ fn assignRecordPointer(s: *Sema, slot: RecordValue, rhs: Inst.Ref) !void {
 }
 
 fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
+    if (s.moved.fetchSwapRemove(store.lhs)) |entry| {
+        const variable = s.locals.getPtr(entry.value.variable) orelse return error.UnsupportedBody;
+        const current = variable.*;
+        variable.* = .{ .cursor = entry.value.cursor };
+        defer s.locals.getPtr(entry.value.variable).?.* = current;
+        return s.assign(store, conditional);
+    }
     if (conditional == null and try s.storeUnionCell(store, null)) return;
     const base_ref = s.pointerBase(store.lhs);
     const program = &s.file.program;
@@ -85836,7 +87025,9 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
                 const stmts = p.tree.blockStatements(&buf, handler) orelse return error.UnsupportedBody;
                 if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return error.UnsupportedBody;
                 const actions = stmts[0 .. stmts.len - 1];
-                const instructions = body[1 .. body.len - 1];
+                // The break stores the record that the label assigns.
+                const stores = if (s.catch_label) |scope| scope.target == tail.scope.target and scope.record_exit != null else false;
+                const instructions = body[1 .. body.len - @intFromBool(!stores)];
                 if (edge == .runtime) {
                     if (try p.result(cond.yes) != unwrap.payload) return error.UnsupportedBody;
                     s.runtime_depth += 1;
@@ -86912,6 +88103,8 @@ const LoopValue = struct {
     null_break: bool = false,
     // Another break of a labeled block supplies null.
     nullable: bool = false,
+    // The destination that every break of an assigned block stores to.
+    declared: ?Program.Scalar = null,
     exhausted: ir.Ref = undefined,
     slice: ?*Cursor = null,
     wide: ?Int = null,
@@ -87030,7 +88223,7 @@ const LoopValue = struct {
             target.local_storage = target.local_storage or addr.local;
             return addr.ptr;
         }
-        if (v.optional_address and v.outer == null) {
+        if (v.optional_address and v.outer == null and v.pointer_peers == null) {
             const addr = try s.optionalSingleValue(v.address.?.ty, returnOperand(&s.file.program, operand), v.depth + 1);
             v.address.?.local_storage = v.address.?.local_storage or addr.local_storage;
             return addr.ptr;
@@ -87097,9 +88290,18 @@ const LoopValue = struct {
 
     fn join(v: *LoopValue, s: *Sema, value: Local) !ir.Ref {
         // A label's breaks can load, build or copy the same declared union.
-        const local: Local = if ((v.error_breaks != null or v.union_peer != null) and value == .tagged_field and !value.tagged_field.borrows_local) blk: {
+        const local: Local = if ((v.error_breaks != null or v.union_peer != null or v.nullable) and value == .tagged_field and !value.tagged_field.borrows_local) blk: {
             const ty = try s.unionShapeOf(value) orelse break :blk value;
             break :blk .{ .union_slot = try s.taggedSlot(ty, value.tagged_field) };
+        } else if (v.declared) |ty| switch (ty) {
+            .integer => |int| if (int.isWordPair())
+                .{ .wide = try s.wideOperand(value, int) }
+            else if (value == .integer and value.integer == .literal)
+                .{ .integer = .typed(int, try s.coerce(value.integer, int)) }
+            else
+                value,
+            .float => |float| if (value == .float) value else .{ .float = try s.coerceFloat(value, float) },
+            else => value,
         } else value;
         if (v.error_breaks) |errors| {
             if (errors.codes.names.count() != 0 or (v.ty == null and v.literals.items.len == 0 and (local == .captured_error or local == .error_literal))) {
@@ -87180,11 +88382,15 @@ const LoopValue = struct {
             return slot.ptr;
         };
         // Copy a present union into this arm's slot. Null keeps address zero.
-        if (v.nullable and local == .optional_union_slot) {
+        if (v.nullable and (local == .optional_union_slot or local == .optional_tagged)) {
             v.null_break = true;
             const zero = try s.coerce(.{ .literal = 0 }, usize_type);
             const present = try s.optionalCompare(.neq, local);
-            const payload: Local = .{ .union_slot = local.optional_union_slot };
+            const payload: Local = if (local == .optional_union_slot) .{ .union_slot = local.optional_union_slot } else .{ .tagged_field = .{
+                .ptr = local.optional_tagged.value,
+                .ty = local.optional_tagged.ty.optional_tagged,
+                .borrows_local = local.optional_tagged.borrows_local,
+            } };
             if (present == .known and present.known) return v.join(s, payload);
             if (present == .known) return zero;
             const yes = try s.endArm(try v.join(s, payload));
@@ -87247,7 +88453,7 @@ const LoopValue = struct {
             return s.stackOptional(local.optional);
         }
         if (v.wide_optional != null) return error.TypeMismatch;
-        if (v.outer != null and v.pointer_peers != null and local == .optional_single) {
+        if ((v.outer != null or v.allow_descriptor) and v.pointer_peers != null and local == .optional_single) {
             const ptr = local.optional_single;
             if (!ptr.ty.passing.isSingle() or ptr.ty.passing.isVolatile() or ptr.ty.nested or ptr.ty.tagged()) return error.TypeMismatch;
             if (ptr.ty.child != .record and ptr.ty.child != .incomplete) return error.TypeMismatch;
@@ -89592,7 +90798,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                         // loop. No path can execute the remaining statements.
                         if (outer_block != null or base != s.deferred.items.len) return error.UnsupportedBody;
                         var inner: LoopValue = .{ .depth = v.depth, .arg_type = v.arg_type, .outer = block };
-                        _ = try s.switchLoop(inst, 0, &inner);
+                        if (try s.switchLoop(inst, 0, &inner)) return error.UnsupportedBody;
                         v.ref = try v.join(s, inner.result());
                         closed = try current_loop.repeat(s, current_loop.carried, flow.edge(.@"break"), result);
                         break;
@@ -89638,6 +90844,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     pos += ptr + 1;
                     count += 1;
                     continue;
+                }
+                if (iteration.assignedBlock(p.tree, p.zir, s.baseline, parts[0][pos..], statements[count..])) |extent| {
+                    const terminated = try s.statementsBeforeReturn(statements[count..][0..1], parts[0][pos..][0..extent], result, 0, null);
+                    pos += extent - 1;
+                    count += 1;
+                    if (!terminated) continue;
+                    closed = try s.closedRepeat(header);
+                    break;
                 }
                 if (iteration.discardedFallback(p.tree, node, statements[count..])) {
                     const terminated = try s.statementsBeforeReturn(statements[count..][0..1], &.{inst}, result, 0, null);
@@ -90723,6 +91937,8 @@ pub fn loopBorrowedField(s: *const Sema, ref: Inst.Ref) bool {
     return switch (obj) {
         .record => |r| r.writable(root),
         .incomplete_pointer => |ptr| ptr.writable and !ptr.optional,
+        // A pointer variable's field is in memory that no iteration carries.
+        .cursor => |cursor| cursor.pointsToRecord(),
         else => false,
     };
 }
@@ -93279,7 +94495,9 @@ const SliceExit = struct {
 // A caught failure runs its cleanups once. Carry the decision through
 // enclosing conditionals and reopen the exit to bypass each outer tail.
 const CatchLabel = struct {
-    const RecordExit = struct { ref: Inst.Ref, value: RecordValue, optional: bool = false };
+    // An assigned exit stores to the source destination, which holds a value
+    // that the block can still read. Other exits fill a fresh slot.
+    const RecordExit = struct { ref: Inst.Ref, value: RecordValue, optional: bool = false, assigned: bool = false, variant: ?UnionSlot = null };
     const UnionExit = struct { ref: Inst.Ref, slot: UnionSlot };
     prong_if: ?Inst.Index = null,
     union_exit: ?UnionExit = null,
@@ -93424,8 +94642,17 @@ const CatchLabel = struct {
         const incoming = s.variables;
         s.variables = try incoming.clone(s.arena);
         defer s.variables = incoming;
-        if (body) |failure| try s.runActions(label.base, cleanups.firstRun(s.file.program.zir, failure), false);
+        if (body) |failure| {
+            try label.storeExit(s, failure);
+            try s.runActions(label.base, cleanups.firstRun(s.file.program.zir, failure), false);
+        }
         try label.finishExit(s, split, saved);
+    }
+
+    // A bare break can carry the record that its label initializes.
+    fn storeExit(label: *const CatchLabel, s: *Sema, body: []const Inst.Index) !void {
+        const dest = label.record_exit orelse return;
+        if (body.len > 1 and (s.file.program.voidTarget(body[body.len - 1]) catch null) == label.target) try s.storeRecordExit(dest, body);
     }
 
     fn finishExit(label: *CatchLabel, s: *Sema, split: ir.Ref, saved: ?ir.Ref) !void {
@@ -101953,10 +103180,34 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, expected: ?Program.Scalar) !Pr
         return value.ty;
     }
     if (try s.globalBinding(ptr)) |binding| return binding.dependency.kind.global.scalar();
+    if (s.destinationElement(ptr)) |elem| switch (elem) {
+        .scalar => |ty| return ty,
+        .wide_integer => |wide| return .{ .integer = wide.ty },
+        else => {},
+    };
     const alloc = ptr.toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(alloc) == .array_init_elem_ptr or p.tag(alloc) == .struct_init_field_ptr) return expected orelse error.UnsupportedExpression;
     if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc_comptime_mut and p.tag(alloc) != .alloc) return error.UnsupportedExpression;
     return s.variableType(try s.boundType(p.data(alloc).un_node.operand));
+}
+
+// The type of an element, or of a pointer's target, whose address is not bound yet.
+fn destinationElement(s: *Sema, ptr: Inst.Ref) ?Program.Element {
+    const p = &s.file.program;
+    if (s.elementTarget(ptr)) |target| {
+        if (s.addressLocal(target.lhs)) |array| return switch (array) {
+            inline .sequence, .cursor => |seq| seq.elem,
+            else => null,
+        };
+        const field = s.fieldTarget(target.lhs, false) catch null orelse return null;
+        return if (field.ty == .slice and !field.ty.slice.optional) field.ty.slice.elem else null;
+    }
+    const deref = ptr.toIndex() orelse return null;
+    if (p.tag(deref) != .ref_deref) return null;
+    const load = p.data(deref).un_node.operand.toIndex() orelse return null;
+    if (p.tag(load) != .load) return null;
+    const cursor = s.cursorAt(p.data(load).un_node.operand) orelse return null;
+    return if (cursor.passing.isSingle() and !cursor.optional and cursor.word_view == null) cursor.elem else null;
 }
 
 fn variableType(s: *const Sema, target: Program.TypeValue) !Program.Scalar {
@@ -106686,6 +107937,11 @@ fn unionLiteralRef(s: *const Sema, ref: Inst.Ref) bool {
     const i = ref.toIndex() orelse return false;
     const base = referenceBase(p, ref);
     return p.tag(i) == .ref and p.tag(base.toIndex() orelse return false) == .decl_literal and !s.locals.contains(base);
+}
+
+fn optionalChild(p: *const Program, ty: Inst.Ref) ?Inst.Ref {
+    const i = ty.toIndex() orelse return null;
+    return if (p.tag(i) == .optional_type) p.data(i).un_node.operand else null;
 }
 
 // The declared child of an unqualified *const T.
@@ -113499,7 +114755,7 @@ fn unionParameterArgument(s: *Sema, c: *PreparedCall, op: *CallOperand) anyerror
     };
     // A body that cannot expand reads the caller's snapshot.
     if (ordinary and !c.inline_only and sig.passing[index] == .value and u.fields.runtimeTagged(s) and
-        (noInline(callee, decl.decl) or (c.spec.* != null and c.expansion == null and s.expandingDecl(decl)))) c.union_frame = true;
+        (noInline(callee, decl.decl) or s.expandingDecl(decl))) c.union_frame = true;
     if (c.union_frame) {
         const slot = saved orelse try s.unionInput(i, arg, u, depth + 1);
         const span = try sig.place(&frame.layout, index);
@@ -127886,8 +129142,11 @@ fn bindSwitchSnapshot(s: *Sema, block: frontend.Zir.UnwrappedSwitchBlock, input:
 fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result: Program.Result, depth: u32, mode: switch_cases.Mode, tail: ?Inst.Index) anyerror!bool {
     var temporary: ?Inst.Ref = null;
     defer if (temporary) |ref| assert(s.locals.swapRemove(ref));
-    const key, const sw = if (try s.switchPointee(i)) |slot| try s.pointeeSwitch(i, depth, mode, slot) else blk: {
-        const block = s.file.program.zir.getSwitchBlock(i);
+    const block = s.file.program.zir.getSwitchBlock(i);
+    const key, const sw = if (try s.switchPointee(i)) |slot| pointee: {
+        if (tail == null and switch_cases.hasCapture(block)) return s.dispatchUnion(i, node, slot, depth, .statement);
+        break :pointee try s.pointeeSwitch(i, depth, mode, slot);
+    } else blk: {
         const ref = block.main_operand;
         const input = s.infer(ref, depth + 1, null) catch |err| {
             const p = &s.file.program;
@@ -128653,9 +129912,15 @@ const SwitchLoop = struct {
             if (try p.breakTarget(end) != loop.owner) return error.UnsupportedBody;
             const inner = p.data(end).@"break".operand.toIndex() orelse return error.UnsupportedBody;
             if (p.tag(inner) != .switch_block) return error.UnsupportedBody;
+            const outer = s.body_result orelse .plain_void;
             if (p.zir.getSwitchBlock(inner).has_continue) {
                 if (try s.switchLoop(inner, depth + 1, null)) return;
-            } else if (try s.runtimeStatementSwitch(inner, target, s.body_result orelse .plain_void, depth + 1, .known_statement, null)) return;
+            } else if (try s.typeSwitch(inner)) |sel| {
+                // A specialized parameter already knows its variant.
+                defer s.endSelection(inner, sel);
+                const chosen = try switch_cases.statement(sel.index, p.tree, target);
+                if (try s.selectedStatements(inner, chosen, sel.body, outer, depth + 1)) return;
+            } else if (try s.runtimeStatementSwitch(inner, target, outer, depth + 1, .known_statement, null)) return;
             if (loop.value != null) return error.UnsupportedBody;
         }
         const result = s.body_result orelse .plain_void;
@@ -128932,9 +130197,11 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     };
     try s.closeLoop(carried[0..len], null, first, header, guard, try s.closedRepeat(header));
     s.loop_return = outer_return;
+    // Without a break there may be no type to join, and nothing runs next.
+    const terminates = loop.first_break == null and if (result_value) |v| v.ty == null and v.arg_type == null else true;
     if (writes.has_return) {
         // Without a break, every edge that leaves the loop carries a return.
-        if (!expression_form and loop.first_break == null) {
+        if (terminates) {
             try s.finishExit(saved_result);
             return true;
         }
@@ -128943,6 +130210,10 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
         try s.afterGuard(taken.runtime);
     }
     const value = result_value orelse return false;
+    if (terminates) {
+        try s.endTrap();
+        return true;
+    }
     if (value.ty == null) value.ty = value.arg_type;
     try value.finish(s, seed, active, null);
     if (loop.constant_result) |bits| value.ref = try s.add(.{ .width = value.ty.?.storage(), .kind = .{ .constant = bits } });
@@ -129060,6 +130331,16 @@ fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, ar
             const variables = try s.variables.clone(s.arena);
             return variables;
         }
+    };
+    // Lower the statements before the arm's break. The break itself can
+    // still store the record that its label assigns.
+    if (dispatch.tail_label) |target| if (s.catch_label) |label| if (label.target == target and label.record_exit != null and valueTarget(&s.file.program, arm.body) == @backingInt(target)) {
+        const tree = s.file.program.tree;
+        const node = try switch_cases.statement(arm.index, tree, stmt);
+        var buf: [2]Ast.Node.Index = undefined;
+        const stmts = tree.blockStatements(&buf, node) orelse &.{node};
+        if (stmts.len != 0 and tree.nodeTag(stmts[stmts.len - 1]) == .@"break")
+            return s.lowerArm(block, .{ .statements = stmts[0 .. stmts.len - 1] }, arm.body, result, depth, null);
     };
     if (dispatch.destination) |dest| switch (switch_cases.armEnd(zir, dest.target, arm.body)) {
         .live => return s.lowerArm(block, .{ .destination = dest }, arm.body, result, depth, null),

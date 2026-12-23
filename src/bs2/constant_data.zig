@@ -1553,8 +1553,18 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
         }
         // A checked null default is already present in the zeroed row.
         if (field.ty == .optional_storage or field.ty == .optional_many or (field.ty == .record_pointer and field.ty.record_pointer.optional)) {
-            if (field.default_body == null) missing += 1;
-            continue;
+            const body = field.default_body orelse {
+                missing += 1;
+                continue;
+            };
+            const value = try defaults.result(body);
+            if (field.ty != .record_pointer or value == .null_value) continue;
+            if (value == .undef) {
+                for (init) |item| {
+                    if (std.mem.eql(u8, item.name, field.name)) break;
+                } else @memset(row[field.offset..][0..8], 0xaa);
+                continue;
+            }
         }
         if (field.ty == .record and field.default_body != null) {
             const child = field.ty.record;

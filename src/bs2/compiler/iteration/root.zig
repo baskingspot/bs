@@ -592,6 +592,17 @@ pub fn assignedSwitch(tree: Ast, zir: Zir, baseline: Node, body: []const Inst.In
     return body.len == 1 or z.tag(body[1]) != .store_node or z.bin(body[1]).rhs != body[0].toRef();
 }
 
+/// A labeled block assigned to an existing destination. Returns how many
+/// instructions carry the assignment: its breaks can store by themselves.
+pub fn assignedBlock(tree: Ast, zir: Zir, baseline: Node, body: []const Inst.Index, remaining: []const Node) ?usize {
+    const z: Reader = .{ .zir = zir };
+    if (remaining.len == 0 or tree.nodeTag(remaining[0]) != .assign or discardRhs(tree, remaining[0]) != null or z.tag(body[0]) != .block) return null;
+    const node = ungroup(tree, tree.nodeData(remaining[0]).node_and_node[1]);
+    var buf: [2]Node = undefined;
+    if (z.data(body[0]).pl_node.src_node.toAbsolute(baseline) != node or tree.blockStatements(&buf, node) == null) return null;
+    return if (body.len > 1 and z.tag(body[1]) == .store_node and z.bin(body[1]).rhs == body[0].toRef()) 2 else 1;
+}
+
 // AstGen pushes the discard into each prong, leaving no check after the switch.
 pub fn discardedSwitch(tree: Ast, zir: Zir, inst: Inst.Index, baseline: Node, remaining: []const Node) ?Node {
     if (remaining.len == 0) return null;
@@ -680,6 +691,11 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 if (scope == .step) continue;
                 const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
                 if (assignedSwitch(tree, zir, baseline, body[pos..], statements[n..])) {
+                    n += 1;
+                    continue;
+                }
+                if (assignedBlock(tree, zir, baseline, body[pos..], statements[n..])) |len| {
+                    pos += len - 1;
                     n += 1;
                     continue;
                 }

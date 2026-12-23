@@ -787,6 +787,130 @@ test "a namespace option projects in the selected initializer and field default 
     try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
 }
 
+test "a projected record rejects an edit that breaks only its unread fields" {
+    const valid = .{ "pub const limit = 7;", "pub const Tag = enum { p, q };", "pub const Kind = union(enum) { num: u8, c };" };
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\"); export fn start() u8 { return lib.settings.n; }" },
+        .{ .path = "lib.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\pub const Settings = struct { a: u8, tag: types.Tag = .p, k: *const types.Kind, n: u8 };
+        \\pub const settings: Settings = .{ .a = types.limit, .tag = .q, .k = &.{ .num = types.limit }, .n = 5 };
+        },
+        .{ .path = "types.zig", .bytes = valid[0] ++ valid[1] ++ valid[2] },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "pub const limit = 300;" ++ valid[1] ++ valid[2], error.OutOfRange },
+        .{ valid[0] ++ "pub const Tag = enum { p, r };" ++ valid[2], error.MissingMember },
+        .{ valid[0] ++ "pub const Tag = enum { q, r };" ++ valid[2], error.MissingMember },
+        .{ valid[0] ++ valid[1] ++ "pub const Kind = union(enum) { num: u2, c };", error.OutOfRange },
+        .{ valid[0] ++ valid[1] ++ "pub const Kind = union(enum) { other: u8, c };", error.MissingMember },
+    }) |edit| {
+        files[2].bytes = valid[0] ++ valid[1] ++ valid[2];
+        try tests.checkFiles(&s, &files, "start", 5);
+        files[2].bytes = edit[0];
+        try testing.expectError(edit[1], s.compileFiles(&files, "start"));
+    }
+    files[2].bytes = "pub const limit = 8;" ++ valid[1] ++ valid[2];
+    try tests.checkFiles(&s, &files, "start", 5);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "readers of one record constant follow dependency edits and ignore unrelated ones" {
+    const readers =
+        \\const lib = @import("lib.zig");
+        \\fn first() u8 { return lib.settings.n; }
+        \\fn second() u8 { return lib.settings.a; }
+        \\fn third() u8 { return lib.settings.n + 1; }
+        \\
+    ;
+    const all = readers ++ "export fn start() u8 { return first() + second() + third(); }";
+    const last = readers ++ "export fn start() u8 { return third(); }";
+    const limits = "pub const limit: u16 = 7; pub const small: u8 = 4; ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = all },
+        .{ .path = "lib.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\const Settings = struct { a: u8, b: u8 = types.small, k: *const types.Kind = &.{ .num = 1 }, n: u8 };
+        \\const other: Settings = .{ .a = 1, .n = types.limit };
+        \\pub const settings: Settings = .{ .a = 9, .b = other.b, .n = 5 };
+        },
+        .{ .path = "types.zig", .bytes = limits ++ "pub const Kind = union(enum) { num: u8 };" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 20);
+    // The constant still checks, so all four functions keep their code.
+    for ([_][:0]const u8{
+        limits ++ "pub const Kind = union(enum) { num: u8 }; pub const unrelated: u8 = 3;",
+        "pub const limit: u16 = 8; pub const small: u8 = 6; pub const Kind = union(enum) { c, num: u16 };",
+    }) |bytes| {
+        files[2].bytes = bytes;
+        try tests.checkFiles(&s, &files, "start", 20);
+        try testing.expectEqual(4, s.committed.?.reused);
+    }
+    inline for (.{
+        .{ "pub const limit: u16 = 256; pub const small: u8 = 4; pub const Kind = union(enum) { num: u8 };", error.OutOfRange },
+        .{ "pub const limit: u16 = 7; pub const small = 256; pub const Kind = union(enum) { num: u8 };", error.OutOfRange },
+        .{ limits ++ "pub const Kind = union(enum) { word: u8 };", error.MissingMember },
+    }) |edit| {
+        const valid = files[2].bytes;
+        files[2].bytes = edit[0];
+        for ([_][:0]const u8{ all, last, all }) |root| {
+            files[0].bytes = root;
+            try testing.expectError(edit[1], s.compileFiles(&files, "start"));
+        }
+        files[2].bytes = valid;
+        try tests.checkFiles(&s, &files, "start", 20);
+        try testing.expectEqual(4, s.committed.?.reused);
+    }
+}
+
+test "an edit can close and repair a dependency loop between unread fields" {
+    const diamond = "const s = @import(\"s.zig\"); const H = @import(\"root.zig\").H; pub const l: H = .{ .a = s.s.n }; pub const r: H = .{ .b = s.s.n };";
+    const open = "const lib = @import(\"lib.zig\"); const H = @import(\"root.zig\").H; pub const s: H = .{ .a = 7 };";
+    const closed = "const lib = @import(\"lib.zig\"); const H = @import(\"root.zig\").H; pub const s: H = .{ .a = lib.r.n };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\pub const H = struct { a: u8 = 1, b: u8 = 2, n: u8 = 5 };
+        \\const h: H = .{ .a = lib.l.n, .b = lib.r.n };
+        \\fn first() u8 { return h.n; }
+        \\fn second() u8 { return lib.r.n; }
+        \\export fn start() u8 { return first() + second(); }
+        },
+        .{ .path = "lib.zig", .bytes = diamond },
+        .{ .path = "s.zig", .bytes = closed },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    // Closed from the start, then repaired, closed and repaired again.
+    try testing.expectError(error.DependencyLoop, s.compileFiles(&files, "start"));
+    for (0..2) |i| {
+        files[2].bytes = open;
+        try tests.checkFiles(&s, &files, "start", 10);
+        if (i != 0) try testing.expectEqual(3, s.committed.?.reused);
+        files[2].bytes = closed;
+        try testing.expectError(error.DependencyLoop, s.compileFiles(&files, "start"));
+        try testing.expectError(error.DependencyLoop, s.compileFiles(&files, "start"));
+    }
+}
+
+test "an unread field loads the library file that declares its type" {
+    const root = "const S = struct { tag: @import(\"std\").kinds.Tag, n: u8 }; const settings: S = .{ .tag = .q, .n = 5 }; var bytes: [settings.n]u8 = undefined; export fn start() u8 { return bytes.len; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "std:std.zig", .bytes = "pub const kinds = @import(\"kinds.zig\");" },
+        .{ .path = "std:kinds.zig", .bytes = "pub const Tag = enum { p, q };" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 5);
+    files[2].bytes = "pub const Tag = enum { p, r };";
+    try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
+}
+
 test "a runtime failure reads the whole namespace record selected by a root override" {
     const root =
         \\const lib = @import("lib.zig");

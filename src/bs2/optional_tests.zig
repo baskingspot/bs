@@ -2190,6 +2190,71 @@ test "a union pointer follows edits through an alias, a default and an aggregate
     }
 }
 
+test "a union pointer default edit leaves no stale reader" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Kind = union(enum) { num: u8, c, const eight: @This() = .{ .num = 8 }; };
+        \\fn read(k: ?*const Kind) u8 { return if (k) |p| switch (p.*) { .num => |n| n, .c => 30 } else 50; }
+        \\const typed: Holder = .{ .n = 3 };
+        \\const inferred = Holder{ .n = 5 };
+        \\var cell = Holder{ .n = 7 };
+        \\fn byTyped() u8 { return read(typed.k); }
+        \\fn byInferred() u8 { return read(inferred.k); }
+        \\fn byCell() u8 { return read(cell.k); }
+        \\fn byCopy() u8 { const copy = inferred; return if (copy.k == typed.k) 1 else 0; }
+        \\fn plain() u8 { return 1; }
+        \\export fn start() u8 { return byTyped() + byInferred() + byCell() + byCopy() + plain(); }
+        \\const Holder = struct { n: u8 = 1, k: ?*const Kind =
+        \\
+    ;
+    const steps = [_]struct { [:0]const u8, u8 }{
+        .{ "&.{ .num = 4 } };", 14 },
+        .{ "&.{ .num = 6 } };", 20 },
+        .{ "&.eight };", 26 },
+        .{ "null };", 152 },
+        .{ "&base };\nconst base: Kind = .{ .num = 2 };", 8 },
+        .{ "&base };\nconst base: Kind = .{ .num = 3 };", 11 },
+        .{ "&base };\nvar base: Kind = .{ .num = 3 };", 11 },
+        .{ "&base };\nvar base: Kind = .{ .num = 5 };", 17 },
+        .{ "&.{ .num = 4 } };", 14 },
+    };
+    inline for (steps, 0..) |step, i| {
+        try tests.checkSource(&s, head ++ step[0], "start", step[1]);
+        // Functions that use a union are always analyzed again, so only
+        // start and plain can be reused.
+        try testing.expectEqual(if (i == 0) 0 else 2, s.committed.?.reused);
+    }
+}
+
+test "a scalar read of an inferred record follows its union pointer field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const h = lib.Holder{ .n = 5 };
+        \\const e = lib.Holder{};
+        \\fn plain() u8 { return 1; }
+        \\fn number() u8 { return h.n; }
+        \\export fn start() u8 { return number() + e.n + plain(); }
+    ;
+    const head = "pub const Kind = union(enum) { num: u8, c };\npub const Holder = struct { n: u8 = 2, k: ";
+    const steps = [_]struct { [:0]const u8, anyerror!u64 }{
+        .{ "u8 = 9 };", 8 },
+        .{ "?*const Kind = &.c };", 8 },
+        .{ "?*const Kind = &.{ .num = 300 } };", error.OutOfRange },
+        .{ "?*const Kind = &.{ .num = 30 } };", 8 },
+        .{ "?*const Kind = 9 };", error.TypeMismatch },
+        .{ "?*const Kind = null };", 8 },
+    };
+    inline for (steps) |step| {
+        const files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = head ++ step[0] } };
+        if (step[1]) |value| {
+            try tests.checkFiles(&s, &files, "start", value);
+        } else |err| try testing.expectError(err, s.beginFiles(&files, "start"));
+    }
+}
+
 test "a stored union pointer resolves its literal in the declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

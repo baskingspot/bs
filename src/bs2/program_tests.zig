@@ -911,6 +911,207 @@ test "each accepted union pointer shape checks its type and payload" {
     try expectRun(head ++ "pub fn main() u8 { const p: *const Bare = &other; return p.num; }", error.TypeMismatch);
 }
 
+test "an optional union pointer default supplies an omitted field" {
+    try regression(.optional_default, 0);
+    try regression(.optional_default, 69);
+    try regression(.optional_default, 74);
+    try regression(.optional_default, 13);
+    try regression(.optional_default, 75);
+}
+
+test "null replaces an optional union pointer default" {
+    try regression(.optional_default, 80);
+    try regression(.optional_default, 21);
+    try regression(.optional_default, 90);
+    try regression(.optional_default, 93);
+}
+
+test "a constant naming a union pointer variable can be copied" {
+    try regression(.optional_default, 7);
+    try regression(.optional_default, 71);
+}
+
+test "an inferred literal reads its union pointer field and defaults" {
+    try regression(.inferred, 0);
+    try regression(.inferred, 100);
+    try regression(.inferred, 24);
+    try regression(.inferred, 60);
+    try regression(.inferred, 112);
+}
+
+test "an inferred literal holds a union pointer in a variable or a container" {
+    try regression(.inferred, 1);
+    try regression(.inferred, 93);
+    try regression(.inferred, 34);
+    try regression(.inferred, 114);
+    try regression(.inferred, 14);
+}
+
+test "optional and inferred records check each union pointer" {
+    const head =
+        \\const Kind = union(enum) { num: u8, c, const eight: @This() = .{ .num = 8 }; };
+        \\const Twin = union(enum) { num: u8, c };
+        \\const twin: Twin = .{ .num = 42 };
+        \\const kind: Kind = .{ .num = 42 };
+        \\const byte: u8 = 42;
+        \\fn read(k: ?*const Kind) u8 { return if (k) |p| p.num else 42; }
+        \\
+    ;
+    const values = [_]struct { []const u8, ?anyerror }{
+        .{ "null", null },
+        .{ "&kind", null },
+        .{ "&.{ .num = 42 }", null },
+        .{ "&twin", error.TypeMismatch },
+        .{ "&Twin{ .num = 42 }", error.TypeMismatch },
+        .{ "&byte", error.TypeMismatch },
+        .{ "&.{ .num = 300 }", error.OutOfRange },
+        .{ "&.{ .nope = 1 }", error.MissingMember },
+        .{ "&.nope", error.MissingMember },
+        .{ "42", error.TypeMismatch },
+        .{ "true", error.TypeMismatch },
+        .{ ".c", error.TypeMismatch },
+    };
+    const defaults = [_][]const u8{
+        "pub fn main() u8 { var h: Holder = .{}; h.n += 1; return read(h.k); }",
+        "const h: Holder = .{};\npub fn main() u8 { return read(h.k); }",
+        "var h: Holder = .{};\npub fn main() u8 { return read(h.k); }",
+        "const h = Holder{};\npub fn main() u8 { return read(h.k); }",
+        // Zig checks a default that the literal overrides.
+        "pub fn main() u8 { var h: Holder = .{ .k = &kind }; h.n += 1; return read(h.k); }",
+        "const h: Holder = .{ .k = null };\npub fn main() u8 { return read(h.k); }",
+        "var h: Holder = .{ .k = &kind };\npub fn main() u8 { return read(h.k); }",
+        "const h = Holder{ .k = null };\npub fn main() u8 { return read(h.k); }",
+    };
+    inline for (values) |value| {
+        const holder = head ++ "const Holder = struct { n: u8 = 1, k: ?*const Kind = " ++ value[0] ++ " };\n";
+        inline for (defaults) |use| try expectRun(holder ++ use, value[1]);
+        const literal = head ++ "const Holder = struct { n: u8 = 42, k: ?*const Kind = null };\nconst h = Holder{ .k = " ++ value[0] ++ " };\n";
+        try expectRun(literal ++ "pub fn main() u8 { return read(h.k); }", value[1]);
+        try expectRun(literal ++ "pub fn main() u8 { return h.n; }", value[1]);
+    }
+    const unset = head ++ "const Holder = struct { n: u8 = 1, k: ?*const Kind = undefined };\n";
+    try expectRun(unset ++ "var h: Holder = .{};\nvar g: Holder = .{ .k = null };\npub fn main() u8 { h.k = g.k; return read(h.k); }", null);
+    try expectRun(unset ++ "const h = Holder{ .n = q };\nconst q: u8 = 42;\nconst Scope = struct { const q: u8 = 1; const n: u8 = h.n; fn get() u8 { return n; } };\npub fn main() u8 { return Scope.get(); }", null);
+    try expectRun(unset ++ "const h = Holder{};\npub fn main() u8 { return if (h.k == null) 42 else 1; }", error.Uninitialized);
+    const required = head ++ "const Holder = struct { n: u8, k: *const Kind = &.eight };\n";
+    try expectRun(required ++ "const h = Holder{ .n = 42 };\npub fn main() u8 { return h.n; }", null);
+    try expectRun(required ++ "const h = Holder{};\npub fn main() u8 { return read(h.k); }", error.MissingMember);
+    try expectRun(required ++ "const h = Holder{ .n = 42, .z = 1 };\npub fn main() u8 { return h.n; }", error.MissingMember);
+    try expectRun(required ++ "const h = Holder{ .n = 42, .k = null };\npub fn main() u8 { return h.n; }", error.TypeMismatch);
+    try expectRun(required ++ "const Other = struct { n: u8, k: *const Kind = &.eight };\nvar h: Holder = Other{ .n = 42 };\npub fn main() u8 { return h.n; }", error.TypeMismatch);
+}
+
+test "reading one record field checks the unread fields" {
+    const head =
+        \\const P = struct { z: u8 = 1 };
+        \\const Q = struct { z: u8 = 1 };
+        \\const E = enum { x, y, const last: E = .y; const count: u8 = 2; };
+        \\const F = enum { x, y };
+        \\const K = union(enum) { num: u8, c, const eight: K = .{ .num = 8 }; };
+        \\const byte: u8 = 7;
+        \\const word: u16 = 300;
+        \\const small: u16 = 30;
+        \\const pair = [2]u8{ 1, 2 };
+        \\const words = [2]u16{ 1, 2 };
+        \\const p: P = .{ .z = 2 };
+        \\const q = Q{};
+        \\const late: P = .{ .z = word };
+        \\const maybe: ?u16 = 3;
+        \\var cell: u8 = 7;
+        \\fn get() u8 { return 1; }
+        \\fn take(_: u8) u8 { return 1; }
+        \\fn fails() !u8 { return error.Nope; }
+        \\
+    ;
+    // Each field type, then values Zig accepts and values it rejects.
+    inline for (.{
+        .{ "u8", .{ "small", "'a'", "undefined", "@truncate(word)", "E.count", "p.z", "cell_size" }, .{ "word", "-1", "true", "null", "\"a\"", ".x", ".{}", "E.x", "&byte", "P", "cell", "maybe", "late.z" } },
+        .{ "?u8", .{ "null", "byte" }, .{ "word", "true", "maybe", "p" } },
+        .{ "bool", .{ "word == 300", "!false" }, .{ "1", "byte" } },
+        .{ "f32", .{ "1", "1.5" }, .{ "true", "null" } },
+        .{ "E", .{ ".x", ".last", "E.y", "undefined" }, .{ ".z", "E.z", ".count", "F.x", "1", "null" } },
+        .{ "P", .{ ".{}", "p", "P{ .z = 3 }", ".{ .z = small }" }, .{ ".{ .z = word }", ".{ .w = 1 }", "Q{}", "q", "late", "&p", "null" } },
+        .{ "K", .{ ".c", ".eight", ".{ .num = 3 }", ".{ .c = {} }" }, .{ ".num", ".nope", ".{ .num = word }", ".{ .c = 1 }", ".{}", "p" } },
+        .{ "*const u8", .{ "&byte", "&cell", "&3" }, .{ "&word", "&p", "&pair", "byte", "\"a\"", "null" } },
+        .{ "*u8", .{"&cell"}, .{"&byte"} },
+        .{ "?*const K", .{ "null", "&.c", "&K.eight", "&.{ .num = 3 }" }, .{ "&p", "&.num", "&.{ .num = word }" } },
+        .{ "[]const u8", .{ "\"\"", "&pair", "&.{ 1, 2 }" }, .{ "&byte", "pair", "&words", "&.{word}", ".{ 1, 2 }", "null" } },
+        .{ "[]const P", .{ "&.{ .{}, p }", "&.{}" }, .{ "&.{.{ .z = word }}", "&.{q}" } },
+        .{ "[2]u8", .{ ".{ 1, 2 }", "pair", "\"ab\".*", "@splat(1)" }, .{ ".{1}", ".{ 1, word }", "words", "\"abc\".*", "p" } },
+        .{ "*const fn () u8", .{ "&get", "get" }, .{ "&take", "&fails", "&byte", "null" } },
+    }) |row| {
+        const ty = row[0];
+        inline for (.{ "const h: H = .", "const h = H" }) |decl| {
+            inline for (.{ row[1], row[2] }, .{ true, false }) |values, valid| inline for (values) |value| {
+                errdefer std.debug.print("{s} = {s}\n", .{ ty, value });
+                const source = head ++ "const cell_size = @sizeOf(P);\nconst H = struct { a: " ++ ty ++ ", n: u8 = 1 };\n" ++ decl ++ "{ .a = " ++ value ++
+                    ", .n = 42 };\nvar bytes: [h.n]u8 = undefined;\npub fn main() u8 { return bytes.len; }\n";
+                if (check.run(std.testing.allocator, .{ .files = &.{.{ .path = "root.zig", .bytes = source }}, .expected = 42 }, .propagate)) |failure| {
+                    try std.testing.expectEqual(null, failure);
+                    try std.testing.expect(valid);
+                } else |err| {
+                    try std.testing.expect(!valid);
+                    switch (err) {
+                        error.OutOfRange, error.TypeMismatch, error.MissingMember, error.ArrayLengthMismatch, error.UnsupportedExpression => {},
+                        else => return err,
+                    }
+                }
+            };
+        }
+    }
+}
+
+test "record constants that depend on each other through unread fields are a dependency loop" {
+    const loop = error.DependencyLoop;
+    const h = "const H = struct { a: u8 = 1, b: u8 = 2, n: u8 = 42 };\n";
+    const read = "var bytes: [h.n]u8 = undefined;\npub fn main() u8 { return bytes.len; }\n";
+    inline for (.{
+        .{ "const h: H = .{ .a = g.n };\nconst g: H = .{ .a = h.n };\n", loop },
+        .{ "const h = H{ .a = g.n };\nconst g = H{ .a = h.n };\n", loop },
+        .{ "const h: H = .{ .a = g.a };\nconst g: H = .{ .a = h.a };\n", loop },
+        .{ "const h: H = .{ .a = h.n };\n", loop },
+        .{ "const h: H = .{ .a = x };\nconst x: u8 = g.n;\nconst g: H = .{ .b = y };\nconst y = h.n;\n", loop },
+        // The loop need not include the constant that is read.
+        .{ "const h: H = .{ .a = g.n };\nconst g: H = .{ .a = k.n };\nconst k: H = .{ .a = g.n };\n", loop },
+        // Two paths to one constant are not a loop, unless it leads back.
+        .{ "const h: H = .{ .a = l.n, .b = r.n };\nconst l: H = .{ .a = s.n };\nconst r: H = .{ .b = s.n };\nconst s: H = .{ .a = 7 };\n", null },
+        .{ "const h: H = .{ .a = l.n, .b = r.n };\nconst l: H = .{ .a = s.n };\nconst r: H = .{ .b = s.n };\nconst s: H = .{ .a = r.n };\n", loop },
+        // An untaken branch reads nothing.
+        .{ "const h: H = .{ .a = if (true) 1 else g.n };\nconst g: H = .{ .a = h.n };\n", null },
+    }) |case| try expectRun(h ++ case[0] ++ read, case[1]);
+    // A pointer needs only the type of the constant it points to.
+    try expectRun("const P = struct { p: *const P, n: u8 = 42 };\nconst h: P = .{ .p = &g };\nconst g: P = .{ .p = &h };\n" ++ read, null);
+    const enums = "const E = enum { p, q };\nconst H = struct { e: E, f: E = .q, n: u8 = 42 };\nconst h: H = .{ .e = g.f };\nconst g: H = .{ .e = ";
+    try expectRun(enums ++ "h.f };\n" ++ read, loop);
+    try expectRun(enums ++ ".p };\n" ++ read, null);
+    // Defaults can read a literal that names every field, and no other.
+    const self = "const H = struct { a: u8 = h.n, n: u8 = 42 };\nconst h: H = .{ .a = 1";
+    try expectRun(self ++ ", .n = 42 };\n" ++ read, null);
+    try expectRun(self ++ " };\n" ++ read, loop);
+    const late = "const H = struct { a: u8 = g.n, n: u8 = 42 };\nconst G = struct { a: u8, n: u8 = 42 };\nconst h: G = .{ .a = g.n };\nconst g: G = .{ .a = k.a };\nconst k: H = .{ .a = 1";
+    try expectRun(late ++ ", .n = 5 };\n" ++ read, null);
+    try expectRun(late ++ " };\n" ++ read, loop);
+}
+
+test "reading one record field checks every default, but only once demanded" {
+    const read = "var bytes: [h.n]u8 = undefined;\npub fn main() u8 { return bytes.len; }\n";
+    // An override does not hide its default, nor does a nested literal.
+    try expectRun("const H = struct { a: u8 = 300, n: u8 = 42 };\nconst h: H = .{ .a = 1 };\n" ++ read, error.OutOfRange);
+    try expectRun("const H = struct { a: u8 = 300, n: u8 = 42 };\nconst h = H{ .a = 1 };\n" ++ read, error.OutOfRange);
+    try expectRun("const G = struct { a: u8 = 300 };\nconst H = struct { g: G = .{ .a = 1 }, n: u8 = 42 };\nconst h: H = .{};\n" ++ read, error.OutOfRange);
+    // A constant read through an unread field is demanded too.
+    const pair = "const H = struct { a: u8, n: u8 = 42 };\nconst g: H = .{ .a = ";
+    try expectRun(pair ++ "1 };\nconst h: H = .{ .a = g.n };\n" ++ read, null);
+    try expectRun(pair ++ "true };\nconst h: H = .{ .a = g.n };\n" ++ read, error.TypeMismatch);
+    try expectRun(pair ++ "null };\nconst x: u8 = g.n;\nconst h = H{ .a = x };\n" ++ read, error.TypeMismatch);
+    // Names resolve in the scope that wrote them.
+    try expectRun("const S = struct {\n    const E = enum { p };\n    const h: H = .{ .a = .p };\n    const H = struct { const start: E = .p; a: E, b: E = start, n: u8 = 42 };\n};\nconst h = S.h;\n" ++ read, null);
+    try expectRun("const S = struct {\n    const E = enum { p };\n    const h: H = .{ .a = .q };\n    const H = struct { a: E, n: u8 = 42 };\n};\nconst h = S.h;\n" ++ read, error.MissingMember);
+    // Records can point at each other, and unused ones are never checked.
+    try expectRun("const H = struct { next: ?*const H = null, n: u8 = 42 };\nconst h: H = .{ .next = &g };\nconst g: H = .{ .next = &h };\n" ++ read, null);
+    try expectRun("const H = struct { a: u8 = 300, const n: u8 = 42; };\nconst g: H = .{ .a = 400 };\nconst h = H;\n" ++ read, null);
+}
+
 fn expectRun(comptime source: [:0]const u8, expected: ?anyerror) !void {
     errdefer print("{s}\n", .{source});
     const result = check.run(std.testing.allocator, .{ .files = &.{.{ .path = "root.zig", .bytes = source }}, .expected = 42 }, .propagate);
@@ -1484,6 +1685,263 @@ test "a comptime slice keeps the count of zero-bit rows without freezing storage
         \\    const rows = comptime view(&.{ .{}, .{} });
         \\    const none = comptime view(&.{});
         \\    return if (rows.len == 2 and none.len == 0) 42 else 1;
+        \\}
+    }}, 42);
+}
+
+test "an assigned block keeps the destination behind a pointer or slice field" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const V = struct { x: u32, y: u32 };
+        \\const H = struct { q: *V, other: *V, list: []u32, spare: []u32 };
+        \\fn turn(h: *H) void {
+        \\    h.q = h.other;
+        \\    h.list = h.spare;
+        \\}
+        \\fn field(h: *H, n: u32) void {
+        \\    h.q.x = blk: {
+        \\        turn(h);
+        \\        if (n == 0) break :blk 9;
+        \\        break :blk n;
+        \\    };
+        \\}
+        \\fn record(h: *H, n: u32) void {
+        \\    h.q.* = blk: {
+        \\        turn(h);
+        \\        if (n == 0) break :blk .{ .x = 9, .y = h.q.y };
+        \\        break :blk .{ .x = n, .y = n };
+        \\    };
+        \\}
+        \\fn element(h: *H, n: u32) void {
+        \\    h.list[1] = blk: {
+        \\        turn(h);
+        \\        if (n == 0) break :blk 9;
+        \\        break :blk n;
+        \\    };
+        \\}
+        \\fn run(which: u32, n: u32) u32 {
+        \\    var a: V = .{ .x = 1, .y = 2 };
+        \\    var b: V = .{ .x = 3, .y = 4 };
+        \\    var c = [_]u32{ 5, 6 };
+        \\    var d = [_]u32{ 7, 8 };
+        \\    var h: H = .{ .q = &a, .other = &b, .list = &c, .spare = &d };
+        \\    if (which == 0) field(&h, n) else if (which == 1) record(&h, n) else element(&h, n);
+        \\    if (b.x != 3 or b.y != 4 or d[1] != 8) return 0;
+        \\    return a.x * 100 + a.y * 10 + c[1];
+        \\}
+        \\pub fn main() u8 {
+        \\    if (run(0, 0) != 926 or run(0, 5) != 526) return 1;
+        \\    if (run(1, 0) != 946 or run(1, 5) != 556) return 2;
+        \\    if (run(2, 0) != 129 or run(2, 5) != 125) return 3;
+        \\    return 42;
+        \\}
+    }}, 42);
+}
+
+test "an assigned block checks its destination's index before it runs" {
+    const mismatch = try check.run(std.testing.allocator, .{ .files = &.{.{ .path = "root.zig", .bytes =
+        \\fn set(xs: []u32, i: usize) u8 {
+        \\    xs[i] = blk: {
+        \\        if (i == 2) return 7;
+        \\        break :blk 9;
+        \\    };
+        \\    return 8;
+        \\}
+        \\pub fn main() u8 {
+        \\    var xs = [_]u32{ 1, 2 };
+        \\    return set(&xs, 2);
+        \\}
+    }}, .expected = 7 }, .propagate);
+    try std.testing.expectEqual(error.OutOfBounds, mismatch.?.trap);
+}
+
+test "an assignment finds its destination before its block runs" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const R = struct { x: u32, y: u64 };
+        \\fn element(n: u32) u32 {
+        \\    var xs = [_]?u32{ 1, 2, 3 };
+        \\    var i: usize = 0;
+        \\    xs[i] = blk: {
+        \\        i = 2;
+        \\        if (n == 0) break :blk null;
+        \\        break :blk n;
+        \\    };
+        \\    return (xs[0] orelse 8) * 16 + xs[1].? * 4 + xs[2].?;
+        \\}
+        \\fn record(n: u32) u32 {
+        \\    var xs = [_]?R{ null, .{ .x = 1, .y = 2 }, null };
+        \\    for (0..2) |k| {
+        \\        var i: usize = k;
+        \\        xs[i] = blk: {
+        \\            i = 2;
+        \\            if (n == 0) break :blk xs[1];
+        \\            break :blk .{ .x = n + @as(u32, @intCast(i + k)), .y = 1 };
+        \\        };
+        \\    }
+        \\    if (xs[2] != null) return 0;
+        \\    return xs[0].?.x * 10 + xs[1].?.x;
+        \\}
+        \\fn pointee(n: u32) u32 {
+        \\    var a: u32 = 1;
+        \\    var b: u32 = 2;
+        \\    var p = &a;
+        \\    p.* = blk: {
+        \\        p = &b;
+        \\        if (n == 0) break :blk 9;
+        \\        break :blk n;
+        \\    };
+        \\    return a * 16 + b + p.*;
+        \\}
+        \\const List = struct {
+        \\    items: []u32,
+        \\    other: []u32,
+        \\    fn swap(l: *List) void { l.items = l.other; }
+        \\};
+        \\fn field(n: u32) u32 {
+        \\    var a = [_]u32{ 1, 2 };
+        \\    var b = [_]u32{ 3, 4 };
+        \\    var l: List = .{ .items = &a, .other = &b };
+        \\    const list = &l;
+        \\    list.items[1] = blk: {
+        \\        list.swap();
+        \\        if (n == 0) break :blk 9;
+        \\        break :blk n + 7;
+        \\    };
+        \\    return a[1] * 10 + list.items[1];
+        \\}
+        \\pub fn main() u8 {
+        \\    if (element(0) != 139 or element(4) != 75) return 1;
+        \\    if (record(0) != 11 or record(3) != 56) return 2;
+        \\    if (pointee(0) != 148 or pointee(5) != 84) return 3;
+        \\    if (field(0) != 94 or field(3) != 104) return 4;
+        \\    return 42;
+        \\}
+    }}, 42);
+}
+
+test "a record literal replaces an optional field by field" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const R = struct { x: u32, y: u64 };
+        \\fn whole(n: u32) u64 {
+        \\    var r: ?R = .{ .x = 1, .y = 2 };
+        \\    r = .{ .x = @intCast(r.?.y + n), .y = r.?.x };
+        \\    return r.?.x * 10 + r.?.y;
+        \\}
+        \\fn block(n: u32) u64 {
+        \\    var r: ?R = .{ .x = 1, .y = 2 };
+        \\    r = blk: {
+        \\        if (n == 0) break :blk null;
+        \\        break :blk .{ .x = @intCast(r.?.y), .y = r.?.x };
+        \\    };
+        \\    const v = r orelse return 3;
+        \\    return v.x * 10 + v.y;
+        \\}
+        \\fn revived(n: u32) u64 {
+        \\    var r: ?R = null;
+        \\    r = blk: {
+        \\        if (n == 0) break :blk null;
+        \\        break :blk .{ .x = n, .y = if (r == null) 7 else 8 };
+        \\    };
+        \\    return r.?.y;
+        \\}
+        \\pub fn main() u8 {
+        \\    if (whole(0) != 22 or whole(3) != 55) return 1;
+        \\    if (block(0) != 3 or block(1) != 22) return 2;
+        \\    if (revived(1) != 8) return 3;
+        \\    return 42;
+        \\}
+    }}, 42);
+}
+
+test "a guarded break stores the record of an annotated block" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const R = struct { x: u32, y: u64 };
+        \\fn maybe(n: u32) ?R { return if (n == 3) null else .{ .x = n, .y = n + 5 }; }
+        \\fn fail(n: u32) !u32 { return if (n == 1) error.One else n; }
+        \\fn missing(n: u32) R {
+        \\    const r: R = blk: {
+        \\        const v = maybe(n) orelse break :blk .{ .x = 30, .y = 4 };
+        \\        if (n == 1) break :blk v;
+        \\        break :blk .{ .x = 8, .y = 1 };
+        \\    };
+        \\    return r;
+        \\}
+        \\fn failed(n: u32) R {
+        \\    const r: R = blk: {
+        \\        const v = fail(n) catch break :blk .{ .x = 20, .y = 3 };
+        \\        break :blk .{ .x = v, .y = 1 };
+        \\    };
+        \\    return r;
+        \\}
+        \\pub fn main() u8 {
+        \\    if (missing(3).x != 30 or missing(1).y != 6 or missing(0).x != 8) return 1;
+        \\    if (failed(1).x != 20 or failed(1).y != 3 or failed(7).x != 7) return 2;
+        \\    return 42;
+        \\}
+    }}, 42);
+}
+
+test "an assigned block stores before its defers for a literal and after them for a value" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const R = struct { x: u32, y: u64 };
+        \\const U = union(enum) { some: u32, none };
+        \\fn record(n: u32) u64 {
+        \\    var r: ?R = .{ .x = 1, .y = 2 };
+        \\    r = blk: {
+        \\        defer r = null;
+        \\        if (n == 0) break :blk .{ .x = 3, .y = 4 };
+        \\        break :blk .{ .x = 7, .y = 8 };
+        \\    };
+        \\    return if (r) |v| v.x + v.y else 3;
+        \\}
+        \\fn scalar(n: u32) u64 {
+        \\    var r: ?u32 = 5;
+        \\    r = blk: {
+        \\        defer r = 6;
+        \\        if (n == 0) break :blk null;
+        \\        if (n == 1) break :blk r;
+        \\        break :blk n;
+        \\    };
+        \\    return r orelse 3;
+        \\}
+        \\fn first() U { return .{ .some = 4 }; }
+        \\fn variant(n: u32) ?U {
+        \\    var r: ?U = first();
+        \\    r = blk: {
+        \\        if (n == 0) break :blk .none;
+        \\        if (n == 1) break :blk null;
+        \\        break :blk r;
+        \\    };
+        \\    return r;
+        \\}
+        \\pub fn main() u8 {
+        \\    if (record(0) != 3 or record(1) != 3) return 1;
+        \\    if (scalar(0) != 3 or scalar(1) != 5 or scalar(9) != 9) return 2;
+        \\    if (variant(0).? != .none or variant(1) != null) return 3;
+        \\    return switch (variant(2).?) { .some => |x| @intCast(x + 38), .none => 4 };
+        \\}
+    }}, 42);
+}
+
+test "an assigned block in a loop can continue or break the loop" {
+    try written(&.{.{ .path = "root.zig", .bytes =
+        \\const R = struct { x: u32, y: u64 };
+        \\fn run(n: u32) u32 {
+        \\    var r: ?R = null;
+        \\    var sum: u32 = 0;
+        \\    for (0..5) |k| {
+        \\        r = blk: {
+        \\            if (k == 1) continue;
+        \\            if (k == n + 2) break;
+        \\            if (k == 0) break :blk .{ .x = 3, .y = k };
+        \\            break :blk .{ .x = r.?.x + 1, .y = 1 };
+        \\        };
+        \\        sum += r.?.x;
+        \\    }
+        \\    return sum * 10 + r.?.x;
+        \\}
+        \\pub fn main() u8 {
+        \\    if (run(0) != 33 or run(1) != 74 or run(9) != 186) return 1;
+        \\    return 42;
         \\}
     }}, 42);
 }
@@ -3384,6 +3842,80 @@ test "a type function still rejects a length or an element read at runtime" {
         .{ "Buf(h[0..n].len)", error.RuntimeArgument },
     };
     inline for (cases) |c| try expectRun(head ++ "pub fn main() u8 { var n: usize = 2; _ = &n; const b = " ++ c[0] ++ "{}; return if (b.x.len == 5) 42 else 1; }", c[1]);
+}
+
+test "a redispatching switch reads a second union whose variant the call makes known" {
+    try expectRun(
+        \\const Ty = struct { data: Data, val: bool };
+        \\const Data = union(enum) {
+        \\    ptr: struct { elem: *const Ty, one: bool },
+        \\    array: struct { elem: *const Ty, len: ?u64 },
+        \\    other: u32,
+        \\};
+        \\const Access = union(enum) { single: u64, open: u32 };
+        \\fn elem(t: Ty, rhs: Access) ?*const Ty {
+        \\    const e = sw: switch (t.data) {
+        \\        .ptr => |info| switch (info.one) {
+        \\            true => switch (info.elem.data) {
+        \\                .array => continue :sw info.elem.data,
+        \\                else => return null,
+        \\            },
+        \\            false => break :sw info.elem,
+        \\        },
+        \\        .array => |info| switch (rhs) {
+        \\            .single => return null,
+        \\            .open => break :sw info.elem,
+        \\        },
+        \\        .other => return null,
+        \\    };
+        \\    return e;
+        \\}
+        \\pub fn main() u8 {
+        \\    const base: Ty = .{ .data = .{ .other = 7 }, .val = true };
+        \\    const arr: Ty = .{ .data = .{ .array = .{ .elem = &base, .len = 3 } }, .val = false };
+        \\    const one: Ty = .{ .data = .{ .ptr = .{ .elem = &arr, .one = true } }, .val = false };
+        \\    if (elem(one, .{ .single = 3 }) != null) return 1;
+        \\    return if (elem(one, .{ .open = 2 }).? == &base) 42 else 2;
+        \\}
+    , null);
+}
+
+test "recursive fallible calls take a union by value for every payload kind" {
+    inline for (.{
+        .{ "u32", "7", "x" },
+        .{ "?u32", "7", "x.?" },
+        .{ "Pair", ".{ .a = 7 }", "x.a" },
+        .{ "?Pair", ".{ .a = 7 }", "x.?.a" },
+        .{ "*const u32", "&seven", "x.*" },
+        .{ "[]const u8", "\"abcdefg\"", "@as(u32, @intCast(x.len))" },
+    }) |c| inline for (.{ "error{Low}", "" }) |set| try expectRun("const Pair = struct { a: u32, b: u64 = 1 };\n" ++
+        "const Access = union(enum) { single: u32, open: u64 };\nconst seven: u32 = 7;\n" ++
+        "fn f(n: u32, r: Access) " ++ set ++ "!" ++ c[0] ++ " {\n    if (n == 40) return error.Low;\n" ++
+        "    if (n == 0 and r == .single) return " ++ c[1] ++ ";\n    return f(if (n == 0) 40 else n - 1, r);\n}\n" ++
+        "pub fn main() u8 {\n    const x = f(3, .{ .single = 5 }) catch return 1;\n" ++
+        "    if (f(2, .{ .open = 5 })) |_| return 2 else |_| {}\n    return @intCast(" ++ c[2] ++ " * 6);\n}\n", null);
+}
+
+test "a redispatching switch joins a pointer with a later optional pointer" {
+    try expectRun(
+        \\const Node = struct { v: u32, w: u32 };
+        \\fn pick(p: *const Node, m: ?*const Node, n: u32, q: u32) u32 {
+        \\    const e = sw: switch (n) {
+        \\        0 => break :sw p,
+        \\        1 => break :sw if (q == 2) p else null,
+        \\        2 => break :sw m,
+        \\        else => continue :sw n % 3,
+        \\    };
+        \\    return if (e) |node| node.v else 1;
+        \\}
+        \\pub fn main() u8 {
+        \\    const a: Node = .{ .v = 5, .w = 1 };
+        \\    const b: Node = .{ .v = 9, .w = 1 };
+        \\    if (pick(&a, null, 2, 1) != 1 or pick(&a, &b, 5, 1) != 9) return 1;
+        \\    if (pick(&a, &b, 1, 2) != 5 or pick(&a, &b, 4, 1) != 1) return 2;
+        \\    return if (pick(&a, null, 0, 1) == 5) 42 else 3;
+        \\}
+    , null);
 }
 
 test "generated union payloads follow a re-exported generic struct" {

@@ -10820,6 +10820,47 @@ test "discovery observations follow nested reads and memo hits across callers" {
     try testing.expect(files.discovery.?.arms.count() != 0);
 }
 
+test "every reader of a record constant shares one proof and all its observations" {
+    // Start from either end. `full` needs no default, so one can read it.
+    for ([_][]const []const u8{ &.{ "left", "right", "other", "plain" }, &.{ "right", "left", "plain", "other" } }) |order| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var files = Files.empty;
+        defer files.releaseExcept(gpa, &.empty);
+        _ = try analysisRoot(&files, a, "pub const limit = 7;");
+        try files.enqueue(a, "std:reader.zig");
+        var diagnostic: ?Diagnostic = null;
+        try files.observe(gpa, a, .{ .bytes =
+            \\const root = @import("root");
+            \\const H = struct { a: u8 = 1, b: u8 = 2, n: u8 = 5 };
+            \\const L = struct { a: u8 = full.n, b: u8 = root.limit, n: u8 };
+            \\const full: L = .{ .a = 1, .b = 2, .n = 5 };
+            \\const first: H = .{ .a = second.n, .b = alone.n };
+            \\const second: H = .{ .a = full.n };
+            \\const alone: H = .{ .a = 3 };
+            \\fn left() u8 { return first.n; }
+            \\fn right() u8 { return second.n; }
+            \\fn other() u8 { return first.a; }
+            \\fn plain() u8 { return alone.n; }
+        }, &.empty, .{ .first = &diagnostic });
+        try testing.expect(diagnostic == null);
+        const file = files.by_path.get("std:reader.zig").?;
+        files.discovery = .{ .arena = a };
+        const proofs = &files.discovery.?.record_proofs;
+        for (0..2) |pass| for (order) |name| {
+            errdefer std.debug.print("reading {s}\n", .{name});
+            const before = proofs.done.count();
+            const expected: Files.Observations = .{ .root = !std.mem.eql(u8, name, "plain") };
+            try testing.expectEqualDeep(expected, try observeFunction(&files, a, file, name));
+            if (pass == 1) try testing.expectEqual(before, proofs.done.count());
+            try testing.expectEqual(0, proofs.open.count());
+        };
+        // Four constants and the defaults of both structs.
+        try testing.expectEqual(6, proofs.done.count());
+    }
+}
+
 test "root membership checks visibility and keeps other root reads broad" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();

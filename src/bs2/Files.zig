@@ -24,6 +24,7 @@ const Int = @import("types").Int;
 const Enum = @import("Enum.zig");
 const Program = @import("Program.zig");
 const DiscoveryTables = @import("Sema.zig").DiscoveryTables;
+const RecordProofs = @import("Sema.zig").RecordProofs;
 const TypeCalls = @import("Sema.zig").TypeCalls;
 
 pub const Source = @import("source").Source;
@@ -75,6 +76,7 @@ self_pointees: std.StringHashMapUnmanaged(*const Inst.Data) = .empty,
 discovery: ?struct {
     arena: Allocator,
     type_calls: TypeCalls = .empty,
+    record_proofs: RecordProofs = .{},
     tables: DiscoveryTables = .{},
     literal_tables: std.AutoHashMapUnmanaged(struct { *const Program, Inst.Index }, []const u8) = .empty,
     missing_module: ?struct { file: *const File, literal: []const u8 } = null,
@@ -2047,7 +2049,7 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
             }
             if (type_end == null and (kind == .call or kind == .projection) and rest < fields.len and decl.linkage == .normal) {
                 const value = if (decl.type_body != null) try p.scalarResult(body, ref) else ref;
-                if (value.toIndex()) |i| if ((decl.type_body == null and p.tag(i) == .struct_init) or
+                if (value.toIndex()) |i| if ((decl.type_body == null and (p.tag(i) == .struct_init or p.tag(i) == .struct_init_empty)) or
                     (direct_method and (p.tag(i) == .call or p.tag(i) == .field_call)))
                 {
                     if (decl.type_body == null) _ = try p.scalarResult(body, ref);
@@ -2120,8 +2122,8 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                     const nested = try files.selectedBody(scratch, p, found.value_body orelse return error.ExpectedNamespace, reached);
                     if (kind == .projection and rest + 2 == fields.len) {
                         if ((try p.result(nested)).toIndex()) |value| if (switch (p.tag(value)) {
-                            .struct_init, .struct_init_anon, .call, .field_call => true,
-                            .array_init, .array_init_ref, .array_cat, .str, .struct_init_empty => std.mem.eql(u8, fields[rest + 1], "len"),
+                            .struct_init, .struct_init_empty, .struct_init_anon, .call, .field_call => true,
+                            .array_init, .array_init_ref, .array_cat, .str => std.mem.eql(u8, fields[rest + 1], "len"),
                             else => false,
                         }) return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };
                     }

@@ -4910,6 +4910,10 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
             return record.fields;
         };
     }
+    // Naming the record's own declaration needs no layout from this file's table.
+    if (elem == .record and elem.record.factory == null and std.mem.eql(u8, p.file_path, elem.record.file)) if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
+        if (p.decls.get(try p.declName(ref))) |decl| if (namespace.container(&p.zir, decl)) |inst| return if (inst == elem.record.inst) record.fields else error.TypeMismatch;
+    };
     if (ref != .none) {
         const actual = try p.element(ref);
         if (actual != .record or elem != .record or !actual.record.sameType(elem.record)) return error.TypeMismatch;

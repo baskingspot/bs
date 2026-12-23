@@ -346,6 +346,33 @@ test "persistent reachability recovers from a failed suffix and never commits sp
     try tests.checkFiles(&s, &files, "start", 45);
 }
 
+test "disk graph rebuilds readers of an inferred union pointer default" {
+    const head =
+        \\const Kind = union(enum) { num: u8, c };
+        \\const inferred = Holder{ .n = 5 };
+        \\var cell: Holder = .{};
+        \\fn read(k: ?*const Kind) u8 { return if (k) |p| switch (p.*) { .num => |n| n, .c => 30 } else 50; }
+        \\fn byInferred() u8 { return read(inferred.k); }
+        \\fn byCell() u8 { return read(cell.k); }
+        \\fn plain() u8 { return inferred.n; }
+        \\fn other() u8 { return 1; }
+        \\export fn start() u8 { return byInferred() + byCell() + plain() + other(); }
+        \\const Holder = struct { n: u8 = 1, k: ?*const Kind =
+        \\
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    inline for (.{
+        .{ "&.{ .num = 4 } };", 14, 0 },
+        .{ "&.{ .num = 6 } };", 18, 2 },
+        .{ "&.c };", 66, 2 },
+        .{ "null };", 106, 2 },
+        .{ "&base };\nvar base: Kind = .{ .num = 7 };", 20, 2 },
+        .{ "&.{ .num = 4 } };", 14, 2 },
+    }) |step| saved = try diskRevision(pool.allocator(), saved, &.{.{ .path = "root.zig", .bytes = head ++ step[0] }}, step[1], step[2]);
+}
+
 test "disk graph separates runtime calls from transitive constant reads" {
     const entry = "export fn start() u8 { return adjust(input()); }\n";
     const adjust = "fn adjust(n: u8) u8 { return n + bias; }\n";
@@ -1757,6 +1784,31 @@ test "library replay guards root options for generic calls with byte string tupl
             .{ .path = "std:std.zig", .bytes = lib },
         }, step[2], step[3]);
     }
+}
+
+test "library replay guards root values read only by an unread field" {
+    const lib =
+        \\const S = struct { a: u8, n: u8 };
+        \\const settings: S = .{ .a = @import("root").depth, .n = 5 };
+        \\pub fn first() u8 { return settings.n; }
+        \\pub fn second() u8 { return settings.n + 1; }
+    ;
+    const both = "export fn start() u8 { return @import(\"std\").first() + @import(\"std\").second(); } pub const depth = ";
+    const one = "export fn start() u8 { return @import(\"std\").second(); } pub const depth = ";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const library: Session.Source = .{ .path = "std:std.zig", .bytes = lib };
+    const saved = try diskRevision(pool.allocator(), &.{}, &.{ .{ .path = "root.zig", .bytes = both ++ "7;" }, library }, 11, 0);
+    // The second reader reused the first one's check, not its dependencies.
+    for ([_][:0]const u8{ both ++ "300;", one ++ "300;" }) |root| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        _ = try s.request("root.zig", "start");
+        s.restoreDeclarations(saved);
+        try testing.expectEqualStrings(library.path, (try s.supplyAndGenerate(root)).?);
+        try testing.expectError(error.OutOfRange, s.supplyAndGenerate(lib));
+    }
+    _ = try diskRevision(pool.allocator(), saved, &.{ .{ .path = "root.zig", .bytes = one ++ "8;" }, library }, 6, 0);
 }
 
 test "library replay restores aggregate literals and private callbacks in binding order" {
