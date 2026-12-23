@@ -605,7 +605,8 @@ lowers the loop body as a runtime `loop` on a fresh Sema, as `bcLower`
 lowers a function body, except:
 
 - the walker's current values (its `inst_map`) are constants, which the
-  next iteration's code may use;
+  next iteration's code may use; a loop that names one of its run-time
+  values, as `@TypeOf(x)` may, is refused;
 - the walker's comptime variables are *foreign*: a pointer into a comptime
   allocation the lowering Sema does not own lowers to run-time `load` and
   `store` (`bcForeign`), which the evaluator executes against the walker's

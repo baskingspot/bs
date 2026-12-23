@@ -22120,6 +22120,9 @@ const BcLowering = struct {
     /// The ZIR `osr` indexes: the loop's file. Bodies of other files
     /// (inline callees, generic parameter types) are not part of the loop.
     osr_code: ?*const Zir = null,
+    /// The instructions before this one stand for the walker's run-time
+    /// values (`bcLowerLoop`), which have a type but no value.
+    runtime_end: u32 = 0,
     /// `resolveInst` may hand out a run-time comptime_int.
     comptime_int_ok: bool = false,
     /// Functions whose inferred error set types a call lowered as a
@@ -22161,9 +22164,15 @@ fn bcOsrVar(sema: *Sema, block: *Block) bool {
 }
 
 /// Lowering: refuses a run-time comptime_int, which an element read
-/// makes (`runtimeElemAccess`), unless `@intCast` takes it.
+/// makes (`runtimeElemAccess`), unless `@intCast` takes it, and a
+/// run-time value of the walker's, whose type is all a comptime loop can
+/// ask for.
 noinline fn bcResolve(sema: *Sema, r: Ref) Ref {
     const bc = sema.bc.?;
+    if (r.toIndex()) |i| if (@backingInt(i) < bc.runtime_end) {
+        bc.refused = true;
+        return r;
+    };
     if (bc.comptime_int_ok or r.toInterned() != null or sema.typeOf(r) != .comptime_int_type) return r;
     bc.refused = true;
     return .fromInterned(.zero);
@@ -22304,11 +22313,14 @@ fn bcLowerLoop(sema: *Sema, block: *Block, body: []const Zir.Inst.Index) Allocat
     l.func = sema.func;
     l.fn_ret_ty = ret_ty;
     l.branch_quota = sema.branch_quota;
-    // The walker's values, which are comptime-known, stand as constants.
+    // The walker's comptime-known values stand as constants.
     l.inst_map = .{ .start = sema.inst_map.start, .items = try gpa.dupe(Ref, sema.inst_map.items) };
     for (l.inst_map.items) |*r| if (r.* != .none and r.toInterned() == null) {
-        r.* = .none;
+        const value = try l.reserveInst();
+        l.ir_insts.set(@backingInt(value), .{ .tag = .arg, .data = .{ .arg = .{ .ty = sema.typeOf(r.*), .index = 0 } } });
+        r.* = value.toRef();
     };
+    bc.runtime_end = @intCast(l.ir_insts.len);
     const loop_inst = try l.reserveInst();
     var root = l.rootBlock(block.namespace, block.src_base, false);
     defer root.deinitInsts();

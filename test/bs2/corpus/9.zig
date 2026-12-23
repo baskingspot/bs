@@ -6733,3 +6733,20 @@ pub const case_5724 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+/// A comptime loop, long enough for the evaluator to take over, that asks
+/// for the types of run-time values.
+pub const case_5719 = .{ struct {
+    fn sum(x: u16, y: [3]u8) u32 {
+        var a = y;
+        _ = &a;
+        return x + comptime blk: {
+            var n: u32 = 0;
+            for (0..600) |i| n += if (i % 2 == 0) @sizeOf(@TypeOf(x)) else a.len;
+            break :blk n;
+        };
+    }
+    pub fn start() u32 {
+        return sum(7, .{ 1, 2, 3 });
+    }
+}.start, 1507 };
