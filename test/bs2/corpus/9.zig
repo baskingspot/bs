@@ -6098,3 +6098,29 @@ pub const case_5688 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+pub const case_5689 = .{
+    struct {
+        var small: f32 = -0.0;
+        var pair: @Vector(2, f32) = .{ 1, 2 };
+        fn check(ok: bool) void {
+            if (!ok) unreachable;
+        }
+        pub fn start() u8 {
+            // f32 cannot hold 16777217, but does not need to.
+            if (@min(small, 16777217, -3) != -3) return 1;
+            if (@max(16777217, small, @as(f32, 33554432)) != 33554432) return 2;
+            const v = @min(@Vector(2, i32){ 16777217, 3 }, pair, @Vector(2, i32){ 0, 16777217 });
+            if (v[0] != 0 or v[1] != 2) return 3;
+            comptime {
+                check(@min(@as(f32, 1), 16777217) == 1);
+                check(@max(3, 2.5, 1) == 3);
+                const n: u8 = undefined;
+                _ = @min(@as(u8, 3), n);
+                _ = @max(@Vector(2, u8){ 1, 2 }, @as(@Vector(2, u8), undefined));
+            }
+            return 42;
+        }
+    }.start,
+    42,
+};

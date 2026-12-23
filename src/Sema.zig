@@ -12108,14 +12108,7 @@ fn analyzeFloatArithmetic(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Ta
     const rv = sema.resolveValue(rhs);
 
     if (tag == .min or tag == .max) {
-        if (lv != null and rv != null) {
-            const a = lv.?;
-            const b = rv.?;
-            if (sema.isUndef(a) or sema.isUndef(b)) return .fromInterned(try sema.undefValue(ty));
-            if (sema.isNan(a)) return .fromInterned(b);
-            if (sema.isNan(b)) return .fromInterned(a);
-            return .fromInterned(if (sema.numCompare(a, if (tag == .min) .lt else .gt, b)) a else b);
-        }
+        if (lv != null and rv != null) return .fromInterned(sema.minMaxValue(tag, lv.?, rv.?));
         try sema.requireRuntime(block, src);
         return sema.addBinOp(block, if (tag == .min) .min_float else .max_float, lhs, rhs);
     }
@@ -12362,29 +12355,58 @@ fn analyzeMinMax(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, operan
         .{ try sema.intFittingRange(r_min.?, r_max.?), try sema.intFittingRange(o_min.?, o_max.?) };
     const result_ty = if (vector_len) |len| try sema.vectorType(len, result_scalar) else result_scalar;
     const inter_ty = if (vector_len) |len| try sema.vectorType(len, inter_scalar) else inter_scalar;
-    if (Type.isInt(ip, result_scalar) and Type.intInfo(ip, result_scalar).bits == 0) {
-        const zero: Ref = .fromInterned(try sema.intValue(result_scalar, 0));
-        if (vector_len) |len| {
-            const elems = try sema.arena.alloc(Ref, len);
-            @memset(elems, zero);
-            return sema.aggregate(block, src, result_ty, elems);
-        }
-        return zero;
-    }
+    if (try sema.onePossibleValue(result_ty)) |v| return .fromInterned(v);
 
-    // Comptime-known operands first, then runtime ones, in order.
+    // Comptime-known operands first, compared by value: as upstream, only
+    // the one they fold to must fit the type.
+    const known = try sema.arena.alloc(Index, vector_len orelse 1);
+    @memset(known, .none);
+    var all_known = true;
+    for (operands) |o| {
+        const v = sema.resolveValue(o) orelse {
+            all_known = false;
+            continue;
+        };
+        for (known, 0..) |*k, i| {
+            const elem = if (vector_len == null) v else try sema.elemValue(v, i);
+            k.* = if (k.* == .none) elem else sema.minMaxValue(tag, k.*, elem);
+        }
+    }
     var cur: Ref = .none;
-    for ([_]bool{ true, false }) |known| for (operands) |o| {
-        if ((sema.resolveValue(o) != null) != known) continue;
+    var known_undef = false;
+    if (known[0] != .none) {
+        const scalar = if (all_known) result_scalar else inter_scalar;
+        known_undef = for (known) |k| {
+            if (!sema.isUndef(k)) break false;
+        } else true;
+        for (known) |*k| k.* = if (sema.isUndef(k.*)) try sema.undefValue(scalar) else sema.resolveValue(try sema.coerce(block, scalar, .fromInterned(k.*), src)).?;
+        cur = .fromInterned(if (vector_len == null) known[0] else try sema.intern(.{ .aggregate = .{ .ty = if (all_known) result_ty else inter_ty, .storage = .{ .elems = known } } }));
+        if (all_known) return if (known_undef) .fromInterned(try sema.undefValue(result_ty)) else cur;
+    }
+    // Then the runtime-known ones, in order.
+    for (operands) |o| {
+        if (sema.resolveValue(o) != null) continue;
         const x = try sema.coerce(block, inter_ty, o, src);
+        if (known_undef) continue;
         cur = if (cur == .none) x else try sema.analyzeArithmetic(block, src, tag, cur, x);
-    };
+    }
+    if (known_undef) return .fromInterned(try sema.undefValue(result_ty));
     if (result_ty == inter_ty) return cur;
     // The result fits: no safety check.
     return if (vector_len != null)
         (try sema.vectorCast(block, src, result_ty, cur, intCastUnchecked)).?
     else
         sema.intCastUnchecked(block, src, result_ty, cur);
+}
+
+/// The smaller (`.min`) or larger of numbers `a` and `b`, which may differ
+/// in type, as upstream's `Value.numberMin`: undefined if either is, and
+/// not a NaN if either is a number.
+fn minMaxValue(sema: *Sema, tag: Zir.Inst.Tag, a: Index, b: Index) Index {
+    if (sema.isUndef(a)) return a;
+    if (sema.isUndef(b) or sema.isNan(a)) return b;
+    if (sema.isNan(b)) return a;
+    return if (sema.numOrder(a, b) == @as(std.math.Order, if (tag == .min) .lt else .gt)) a else b;
 }
 
 /// Whether an element of comptime-known vector `val` is undefined; its
