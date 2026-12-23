@@ -2824,6 +2824,8 @@ user branches are coverage points and are only learned from.
   paths one of which changed it. A check's failing side (only a call of
   its `noreturn` handler) does not change it, since nothing after it
   runs. Loading `self.len` twice with no write between is one value.
+  A load of a slice's `len` field reads the length a load of the whole
+  slice has (`self.items.len += 1` after `assert(self.items.len < n)`).
   A store to a slice's `len` field forwards to the next load of that
   slice, with no other write between (a store is a write, so it starts
   a new version, under which it records the length): after
@@ -2900,7 +2902,8 @@ user branches are coverage points and are only learned from.
   or from `x <= y` when `b >= 1`, for an exact subtraction; `a <= a + b`
   for an exact unsigned addition; and `(x - k) + k` after an exact `x -
   k` cannot overflow. Constant bounds come from exact additions and
-  subtractions, `%`, `@mod`, `&`, `>>` of unsigned values, `@intCast`,
+  subtractions, `%`, `@mod`, `&`, `>>`, `/`, `@clz`, `@ctz` and
+  `@popCount` of unsigned values, `@intCast`,
   `@truncate`, `@min`, `@max`, exact unsigned products, unsigned `<<`
   that can shift out no bits (`(1 << a) - 1`), an exact `c * x` being
   at least `c` when another exact product of `x` is above a value (`2 *
@@ -2931,45 +2934,84 @@ user branches are coverage points and are only learned from.
   after `i + 32 < s.len` keeps none of its three checks, nor does the
   next block's at `i + 16`, derived from the exact `i += 16` that made
   the new `i`, not from a later load.
-- **Loops.** A variable the loop does not store (none of its stores,
-  in nested bodies and inlined calls' blocks too, names it, and its
-  address goes nowhere a callee could write it; at most 32 checked)
-  holds in it what it
-  held before, so its loads there name that value and facts from before
-  the loop on it apply (`for (0..@min(a.len, b.len)) |i|` indexing `a`,
-  `@min` being Sema's `if (a < b) a else b` block). A fact from before a
-  loop on a variable the loop loads,
-  `v + c < y`, is a candidate at the loop's start, where loads of `v`
-  before any store name the variable at the loop's entry. The body is
-  walked assuming the candidates; at every `repeat` each must hold for
-  what `v` holds there (from the exit test before it, such as
-  findScalarPos's `if (i + 32 >= s.len) break`), which by induction makes
-  them hold at every iteration's start. If one does not, every decision
-  of that walk is undone and the body walked again without them, so a
-  loop is walked at most twice, and loops nested in a walk with
-  candidates take none. An unsigned variable stored before the loop
-  whose stores in it are each a constant within its bound, a difference
-  that did not wrap, a remainder, a mask, or a minimum
-  (`index -= 2`, `i = (i + 1) & mask`) is a candidate `v <= hi` for its
-  largest value before the loop; `repeat` also accepts a value whose
-  own bounds keep it within. Likewise a constant lower bound before the
-  loop, `k <= v` (`16 <= i` past `while (i < 16)`), is a candidate when
-  the loop's stores to `v` are each a sum, an `|`, a maximum, or a
-  constant, and holds at `repeat` by `v`'s own bounds there; and an
-  unsigned variable holding a constant before the loop, whose stores
-  in it each add a multiple of `m >= 2` or store a constant of the same
-  remainder, keeps `v % m` (`stride`): `repeat` accepts the start's
-  value plus an exact multiple of `m`, and bounds round to that
-  remainder, so `i` counting from 0 by 4 below 32 is at most 28 and
-  `st[i + 3]` keeps no check. The store shapes only pick candidates;
-  `repeat` is what proves them, and it counts only additions that
-  cannot wrap: a wrapping `i +%= m`, or an `@addWithOverflow` whose
-  overflow bit nothing checks, has bounds only where its operands' keep
-  it from wrapping and is no exact multiple, so a counter that crosses
-  2^bits fails the walk (`prove_wrap_lower.zig`,
-  `prove_wrap_stride.zig`). Variables changed in a failed walk are
-  restored from an undo log of their versions, which also restores them
-  between a `cond_br`'s or `switch_br`'s sides.
+- **Loops.** A variable the loop does not store (none of its stores, in
+  nested bodies and inlined calls' blocks too, names it, and its address
+  goes nowhere a callee could write it; at most 32 checked) holds in it
+  what it held before, so its loads there name that value and facts from
+  before the loop on it apply (`for (0..@min(a.len, b.len)) |i|` indexing
+  `a`, `@min` being Sema's `if (a < b) a else b` block). A fact from
+  before a loop on a variable the loop loads, `v + c < y`, is a candidate
+  at the loop's start, where loads of `v` before any store name the
+  variable at the loop's entry. The body is walked assuming the
+  candidates; at every `repeat` each must hold for what `v` holds there
+  (from the exit test before it, such as findScalarPos's `if (i + 32 >=
+  s.len) break`), which by induction makes them hold at every iteration's
+  start. If some do not, every decision of that walk is undone and the
+  body walked again with the others, up to three times, then once without
+  any. Loops nested in such a walk take candidates of their own while the
+  function's walk is under eight times its instructions, which keeps the
+  pass linear. An unsigned variable stored before the loop whose stores in
+  it are each a constant within its bound, a difference that did not wrap,
+  a remainder, a mask, or a minimum (`index -= 2`, `i = (i + 1) & mask`)
+  is a candidate `v <= hi` for its largest value before the loop; `repeat`
+  also accepts a value whose own bounds keep it within. Likewise a
+  constant lower bound before the loop, `k <= v` (`16 <= i` past `while (i
+  < 16)`), is a candidate when the loop's stores to `v` are each a sum, an
+  `|`, a maximum, or a constant, and holds at `repeat` by `v`'s own bounds
+  there; and an unsigned variable holding a constant before the loop,
+  whose stores in it each add a multiple of `m >= 2` or store a constant
+  of the same remainder, keeps `v % m` (`stride`): `repeat` accepts the
+  start's value plus an exact multiple of `m`, and bounds round to that
+  remainder, so `i` counting from 0 by 4 below 32 is at most 28 and `st[i
+  + 3]` keeps no check. The store shapes only pick candidates; `repeat` is
+  what proves them, and it counts only additions that cannot wrap: a
+  wrapping `i +%= m`, or an `@addWithOverflow` whose overflow bit nothing
+  checks, has bounds only where its operands' keep it from wrapping and is
+  no exact multiple, so a counter that crosses 2^bits fails the walk
+  (`prove_wrap_lower.zig`, `prove_wrap_stride.zig`). Variables changed in
+  a failed walk are restored from an undo log of their versions, which
+  also restores them between a `cond_br`'s or `switch_br`'s sides. What an
+  unsigned variable held before the loop is a candidate too, `v <= v0`,
+  when the loop may make it less (`hi = mid` in a binary search of
+  `s[0..hi]`), and `i <= n` when the loop runs while `i < n` or `i != n`,
+  with `n` from before it: that holds after the loop too, so
+  `out[0..count]` there is in bounds.
+- **Counters and sums.** For a variable `c` whose stores in the loop add
+  at most `S` along any path of one iteration, and a variable `i` that
+  each iteration steps by at least `I`, two candidates join the others.
+  `c <= i` (`pair`), when it holds before the loop and `S <= I`: so `i <
+  s.len` shows that `c + 1` does not overflow and `out[c]` is in bounds
+  (`for (s) |x| if (x == k) { out[n] = x; n += 1; }`). And `c <= c0 + S *
+  ((i - i0) / I)` (`sum`), which with the largest `i` bounds a sum
+  (`total += byte` over a `[200]u8` into a `u16`). `S` is a guess from
+  one scan of the body, in which the sides of a branch count as their
+  largest; `repeat` proves each by comparing what `c` and `i` hold there
+  with what they held at the start (`above`, `over`). `i` must not wrap;
+  `c` may, which only makes it less. A sum needs a constant bound on the
+  iterations. A slice's length is not bounded by the size of its
+  elements: `ptr[0..maxInt(usize)]` is legal to make, and upstream panics
+  on its `len + 1`.
+- **Merges.** Where paths merge, a variable or a block's value keeps
+  what held of it at every `br` to the block: its bounds, up to three
+  relations to values from before the block, up to two values it is at
+  most a constant above and one it is at least a constant above, and the
+  bounds of another value less it (`Join`). So a count stepped on one
+  side of an `if` is still within 1 of what it was, and `reg - base` with
+  `base` picked by a `switch` on `reg` does not overflow. Only values
+  computed before the block are named: a value of one path may
+  contradict another path's facts. A variable first stored after an
+  earlier `br` had its value from the block's start there, unless that
+  `br` left a loop in the block.
+- **Chains.** From a value `x`, `bound` follows facts `t + c < z`, `t + c
+  <= z` and `t == z`, candidates, and what is known of merges, keeping
+  the largest `k` with `x + k <= z`, through at most six values, each
+  compared once with the 64 recent facts. `a < b`, `b <= c`, `c < d` give
+  `a + 2 <= d`. `t + c` must be exact: after a `+%` that wrapped it says
+  nothing. Two more links: `a / k`, `a >> k`, `a % k`, `a & b` and
+  `@min(a, b)` are at most `a`, and the first two below it when `1 <= a`
+  and the divisor is at least 2 (`partOf`); and `a + b <= z` when `b` is
+  at most `z - a` (`room`), as in `lo + (hi - lo) / 2` and `i + n` after
+  `n <= s.len - i`. A binary search keeps no check.
 - **Dead blocks after it** (`src/codegen/deadblock.zig`, after
   `prove.run`, in functions where it proved a check whose condition is
   not a compare). A decided check
@@ -2993,7 +3035,9 @@ user branches are coverage points and are only learned from.
   check.
 - **Turning it off.** `BS_PROVE=off` keeps every check (its own cache
   target, `+noprove`). A program whose output or panic differs between
-  on and off has found a bug in a proof, with no oracle needed. The
+  on and off has found a bug in a proof, with no oracle needed. (A mode
+  that keeps every check and traps where a proven one fails would find no
+  more: with `off` that check is there and fails.) The
   soundness argument for each rule is next to it in `prove.zig`; the run
   tests `prove_wrap`, `prove_load`, `prove_width`, and `prove_exit`
   each hold a program whose check a rule once removed unproven, and
@@ -3005,7 +3049,15 @@ user branches are coverage points and are only learned from.
   `prove_rem_len`, `prove_lower`, `prove_stride`, `prove_shl`,
   `prove_multiple`, and `prove_invariant` one that a wrong offset, loop,
   memory, range, product, returned-length, forwarding, or `bool` rule
-  would remove.
+  would remove, as `prove_loop_outer` and `prove_len_field` do.
+- **Testing a rule.** `src/codegen/prove_programs.zig` holds small
+  programs over 2- to 4-bit integers with an interpreter that runs each
+  on all inputs, so whether a check can fail is known without `prove`.
+  `named` has a program per rule, and beside it those the rule nearly
+  applies to, whose check must stay and does fail for some input. The
+  random programs next to them are half variations of the same shapes. A
+  new rule needs both kinds: removing any one condition of a rule must
+  make a test fail, or the condition is untested or not needed.
 
 #### Compile-time budget and how it is measured
 

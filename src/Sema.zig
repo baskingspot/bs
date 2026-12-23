@@ -24,6 +24,7 @@ const Ast = std.zig.Ast;
 const Zir = std.zig.Zir;
 
 const prove = @import("codegen/prove.zig");
+const prove_programs = @import("codegen/prove_programs.zig");
 const vector = @import("codegen/vector.zig");
 const diag = @import("diag.zig");
 const OriginKind = @import("diag.zig").OriginKind;
@@ -24617,6 +24618,130 @@ test "prove: guarded checks agree with exhaustive byte inputs" {
     try testAnalyzeWithSink(source.written(), &sink, &errors.writer);
     try testing.expectEqualStrings("", errors.written());
     try testing.expectEqual(safe.len, sink.count);
+}
+
+/// Analyzes `prove_programs.Program`s and runs `prove` on them: no check
+/// that fails for some input may go, nor one whose `want` is `kept`, nor
+/// may one whose `want` is `gone` stay.
+const ProvePrograms = struct {
+    programs: []const prove_programs.Program,
+    sites: []const []const prove_programs.Site,
+    scratch: prove.Scratch = .{},
+    /// Checks never seen to fail, and those of them proven.
+    safe: usize = 0,
+    proven: usize = 0,
+    seen: usize = 0,
+    wrong: usize = 0,
+
+    fn check(programs: []const prove_programs.Program) !ProvePrograms {
+        const gpa = testing.allocator;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var source: Io.Writer.Allocating = .init(arena);
+        try source.writer.writeAll(prove_programs.prelude);
+        const sites = try arena.alloc([]const prove_programs.Site, programs.len);
+        for (programs, sites, 0..) |*p, *of, i| {
+            const buf = try arena.create([prove_programs.max_sites]prove_programs.Site);
+            of.* = try prove_programs.render(p, try arena.print("case{d}", .{i}), &source.writer, buf);
+        }
+        var errors: Io.Writer.Allocating = .init(arena);
+        var self: ProvePrograms = .{ .programs = programs, .sites = sites };
+        defer self.scratch.deinit(gpa);
+        try testAnalyzeWithSink(source.written(), &self, &errors.writer);
+        if (errors.written().len != 0) print("{s}\n", .{source.written()});
+        try testing.expectEqualStrings("", errors.written());
+        try testing.expectEqual(programs.len, self.seen);
+        try testing.expectEqual(0, self.wrong);
+        return self;
+    }
+
+    pub fn function(self: *ProvePrograms, z: *Zcu, ir: *Ir) !void {
+        const nav = z.ip.getNav(z.ip.keyPayload(.func, ir.func).owner_nav);
+        const name = z.ip.stringSlice(nav.name);
+        if (!std.mem.startsWith(u8, name, "case")) return;
+        const k = std.fmt.parseInt(usize, name[4..], 10) catch return;
+        self.seen += 1;
+        const sites = self.sites[k];
+        // A check Sema decided itself is not there to begin with.
+        var before: [prove_programs.max_sites]bool = @splat(false);
+        var left = before;
+        var line: u32 = 0;
+        remaining(ir, ir.mainBody(), &line, sites, &before);
+        _ = try prove.run(testing.allocator, &z.ip, ir, &self.scratch, false);
+        remaining(ir, ir.mainBody(), &line, sites, &left);
+        var failed: [prove_programs.max_sites]bool = undefined;
+        prove_programs.run(&self.programs[k], &failed);
+        for (sites, 0..) |site, i| {
+            if (!before[i]) continue;
+            const bad: ?[]const u8 = if (failed[i] and !left[i])
+                "fails for some input, but prove removed it"
+            else if (site.want == .gone and left[i])
+                "should go"
+            else if (site.want == .kept and !left[i])
+                "should stay"
+            else if (site.want == .kept and !failed[i])
+                "never fails, so it is no near miss"
+            else
+                null;
+            if (bad) |b| {
+                var buf: [prove_programs.max_sites]prove_programs.Site = undefined;
+                var text: Io.Writer.Allocating = .init(testing.allocator);
+                defer text.deinit();
+                _ = try prove_programs.render(&self.programs[k], name, &text.writer, &buf);
+                print("{s}\n{s} \"{s}\": the check on line {d} {s}\n", .{ text.written(), name, self.programs[k].name, site.line + 1, b });
+                self.wrong += 1;
+            }
+            self.safe += @intFromBool(!failed[i]);
+            self.proven += @intFromBool(!left[i]);
+        }
+    }
+
+    /// Sets in `left` the sites whose check still branches.
+    fn remaining(ir: *const Ir, insts: []const Ir.Inst.Index, line: *u32, sites: []const prove_programs.Site, left: *[prove_programs.max_sites]bool) void {
+        for (insts) |inst| {
+            const data = ir.instructions.items(.data)[@backingInt(inst)];
+            switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
+                .dbg_stmt => line.* = data.dbg_stmt.line,
+                .block, .loop => {
+                    const x = ir.extraData(Ir.Block, data.ty_pl.payload);
+                    remaining(ir, ir.bodySlice(x.end, x.data.body_len), line, sites, left);
+                },
+                .cond_br => {
+                    const x = ir.extraData(Ir.CondBr, data.pl_op.payload);
+                    const then_body = ir.bodySlice(x.end, x.data.then_body_len);
+                    const else_body = ir.bodySlice(x.end + then_body.len, x.data.else_body_len);
+                    if (data.pl_op.operand.toIndex() != null and (cold(ir, then_body) or cold(ir, else_body))) for (sites, 0..) |site, i| {
+                        if (site.line == line.*) left[i] = true;
+                    };
+                    remaining(ir, then_body, line, sites, left);
+                    remaining(ir, else_body, line, sites, left);
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn cold(ir: *const Ir, insts: []const Ir.Inst.Index) bool {
+        return insts.len != 0 and ir.instructions.items(.tag)[@backingInt(insts[insts.len - 1])] == .unreach;
+    }
+};
+
+test "prove: each rule removes its checks and keeps those it nearly applies to" {
+    _ = try ProvePrograms.check(&prove_programs.named);
+}
+
+test "prove: random programs' checks agree with running them" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var rng = std.Random.DefaultPrng.init(0);
+    var random: prove_programs.Random = .{ .r = rng.random(), .arena = arena_state.allocator() };
+    const programs = try arena_state.allocator().alloc(prove_programs.Program, 400);
+    for (programs) |*p| p.* = try random.program();
+    const r = try ProvePrograms.check(programs);
+    // Enough are proven that a wrong rule would show.
+    try testing.expect(r.proven * 3 > r.safe);
 }
 
 test "prove: empty ranges cannot supply a shift count or a widened multiplication bound" {

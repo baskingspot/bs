@@ -22,8 +22,11 @@
 //! additions, subtractions, and multiplications whose operands' bounds
 //! exclude overflow (`i + 1` after `i < len`, `n - 1` after `n >= 2`),
 //! and the same through constant offsets (`s[i..][0..16]` after `i + 32 <
-//! s.len`, `offsetHolds`), with facts from before a loop kept at its
-//! start when they hold again at its back edges (`speculate`).
+//! s.len`, `offsetHolds`) and chains of facts (`chain`), with facts from
+//! before a loop, and what its counters and sums are at most (`counters`),
+//! kept at its start when they hold again at its back edges
+//! (`speculate`), and what held of a value on each of several paths kept
+//! where they merge (`Join`).
 //! Runs on the CodeGen worker, before `CodeGen.generate`; reads the
 //! InternPool only.
 
@@ -60,7 +63,7 @@ pub const Scratch = struct {
     value: std.ArrayList(Term) = .empty,
     facts: std.ArrayList(Fact) = .empty,
     exits: std.ArrayList(Exit) = .empty,
-    /// Per integer `block` exited only with constants so far: their
+    /// Per `bool` `block` exited only with constants so far: their
     /// bounds; `poisoned` once exited with another value.
     results: std.AutoHashMapUnmanaged(u32, Walker.Range) = .empty,
     exit_facts: std.ArrayList(Fact) = .empty,
@@ -74,9 +77,9 @@ pub const Scratch = struct {
     /// walk passed (`markChecked`), and the value reads `wrap` made
     /// wrapping operations.
     exact: std.bit_set.Dynamic = .{},
-    /// The loop walked with candidate facts at its start (`Walker.spec`):
-    /// the candidates, the instructions its decisions changed, and the
-    /// enclosing blocks' exits before it.
+    /// The loops walked with candidate facts at their start
+    /// (`Walker.spec`): the candidates, the instructions their decisions
+    /// changed, and the enclosing blocks' exits before each.
     cands: std.ArrayList(Cand) = .empty,
     undo: std.ArrayList(Undo) = .empty,
     saved_exits: std.ArrayList(Exit) = .empty,
@@ -115,8 +118,24 @@ pub const Scratch = struct {
     loop_index: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     loop_stored: std.ArrayList(LoopStored) = .empty,
     loop_stack: std.ArrayList(u32) = .empty,
+    /// Per instruction the scan reached: how many it had reached with it,
+    /// else 0.
+    place: std.ArrayList(u32) = .empty,
+    /// The steps the scan counted, for the ends of branches (`Path`).
+    paths: std.ArrayList(Path) = .empty,
+    /// Per instruction: how many were walked before it (`Walker.seq`).
+    order: std.ArrayList(u32) = .empty,
+    /// What open blocks' exits have in common so far (`Exit.joins`), and
+    /// per value merged from several exits, what held at all of them.
+    joins: std.ArrayList(Join) = .empty,
+    phis: std.AutoHashMapUnmanaged(Term, Phi) = .empty,
 
     pub fn deinit(s: *Scratch, gpa: Allocator) void {
+        s.paths.deinit(gpa);
+        s.place.deinit(gpa);
+        s.order.deinit(gpa);
+        s.joins.deinit(gpa);
+        s.phis.deinit(gpa);
         s.loop_index.deinit(gpa);
         s.loop_stored.deinit(gpa);
         s.loop_stack.deinit(gpa);
@@ -234,6 +253,54 @@ const Exit = struct {
     is_int: bool = false,
     ints: u32 = 0,
     last_int: u32 = 0,
+    /// What the block's value and the variables stored in it have in
+    /// common at the `br`s so far (`joins[joins.start..][0..joins.len]`);
+    /// and at the block's start, the length of `vlog`, the innermost
+    /// loop's entry, `clock` and `seq`. `closed`: a variable not in
+    /// `joins` may not have held at every `br` what it held at the
+    /// block's start.
+    joins: Span = .{},
+    vfrom: u32 = 0,
+    stamp: u32 = 0,
+    clock: u32 = 0,
+    seq: u32 = 0,
+    closed: bool = false,
+};
+
+/// At most, or at least, `x + k`.
+const Near = struct { x: Term, k: u64 };
+
+/// What is known of a value that is one of several (`Join`): its bounds;
+/// that it is at most each of `ups`, and at least `low`.
+const Phi = struct {
+    lo: i128,
+    hi: i128,
+    ups: [2]Near = undefined,
+    n_ups: u8 = 0,
+    low: ?Near = null,
+    /// The bounds of another value less this one.
+    gap: ?Gap = null,
+};
+
+const Gap = struct { y: Term, lo: i128, hi: i128 };
+
+/// `value op y` (`left`) or `y op value`.
+const Rel = struct { op: Op, left: bool, signed: bool, bits: u8, y: Term };
+
+/// What holds of a value at every `br` to a block so far: of variable `v`,
+/// or of the block's own value (`own_value`). `same`: the one value it had
+/// at all of them (`Term.none` when they differ).
+const Join = struct {
+    v: u32,
+    info: Type.IntInfo,
+    same: Term,
+    phi: Phi,
+    /// No `br` had more than a constant so far, so `phi.ups` names none.
+    consts: bool,
+    rels: [3]Rel = undefined,
+    n_rels: u8 = 0,
+
+    const own_value = std.math.maxInt(u32);
 };
 
 /// A `br` to an integer block: its value, and unless a constant, what
@@ -275,7 +342,9 @@ const Key = struct {
 /// A candidate fact at a loop's start: `v + c op y` (`upper`), with `v`
 /// variable `v`'s value there (`base`, the variable at the loop's entry
 /// stamp), `c` added exactly, and `y` and `bits` as in a `Fact`
-/// (unsigned); `y op v` (`lower`, `c` 0); or `v % c == y` (`stride`).
+/// (unsigned); `y op v` (`lower`, `c` 0); `v % c == y` (`stride`); `v <=
+/// y` for variable `w`'s value there `y` (`pair`); or `v <= lim + c * ((y -
+/// from) / step)`, for the same `y` (`sum`).
 const Cand = struct {
     v: u32,
     base: Term,
@@ -283,7 +352,11 @@ const Cand = struct {
     op: Op,
     bits: u8,
     y: Term,
-    kind: enum(u8) { upper, lower, stride } = .upper,
+    kind: enum(u8) { upper, lower, stride, pair, sum } = .upper,
+    w: u32 = 0,
+    lim: i128 = 0,
+    from: i128 = 0,
+    step: u64 = 0,
 };
 
 /// What a loop's body (with the bodies in it) stores to variables: per
@@ -296,6 +369,14 @@ const LoopStored = struct {
     n: u8 = 0,
     all: bool = false,
     vars: [32]LoopVar = undefined,
+    /// The places (`Scratch.place`) of the instructions in it: above
+    /// `start`, up to `end`.
+    start: u32 = 0,
+    end: u32 = 0,
+
+    fn contains(ls: *const LoopStored, place: u32) bool {
+        return place > ls.start and place <= ls.end;
+    }
 
     fn find(ls: *const LoopStored, a: u32) ?*const LoopVar {
         for (ls.vars[0..ls.n]) |*lv| if (lv.v == a) return lv;
@@ -317,7 +398,21 @@ const LoopVar = struct {
     /// others' differences from it.
     first: ?i128 = null,
     spread: u64 = 0,
+    /// Whether every store adds a constant to the variable, and whether a
+    /// loop in this one stores it.
+    steps: bool = true,
+    inner: bool = false,
+    /// The most one iteration adds to the variable, likely: along each
+    /// path, the sum of what its stores add, a constant stored counted as
+    /// added, and a value of variable `copy`; the largest `u64` when a
+    /// store does anything else.
+    total: u64 = 0,
+    copy: ?u32 = null,
 };
+
+/// A change of `LoopVar.total` in the scan: of variable `v` of loop
+/// `loop`, from `old`, and to `new` at the end of the branch it is in.
+const Path = struct { loop: u32, v: u8, old: u64, new: u64 = 0 };
 
 /// `gcd(a, b)`, with 0 standing for no value.
 fn gcd0(a: u64, b: u64) u64 {
@@ -371,6 +466,14 @@ pub fn run(gpa: Allocator, ip: *const InternPool, ir: *Ir, scratch: *Scratch, fu
     scratch.load_lens.clearRetainingCapacity();
     scratch.loop_index.clearRetainingCapacity();
     scratch.loop_stored.clearRetainingCapacity();
+    scratch.cands.clearRetainingCapacity();
+    scratch.undo.clearRetainingCapacity();
+    scratch.saved_exits.clearRetainingCapacity();
+    scratch.joins.clearRetainingCapacity();
+    scratch.phis.clearRetainingCapacity();
+    try scratch.order.resize(gpa, n);
+    try scratch.place.resize(gpa, n);
+    @memset(scratch.place.items, 0);
     classify(ip, ir, scratch.kind.items);
     var w: Walker = .{ .gpa = gpa, .ip = ip, .ir = ir, .s = scratch, .fuzz = fuzz };
     try w.body(ir.mainBody());
@@ -495,6 +598,17 @@ fn allocCast(ir: *const Ir, ip: *const InternPool, r: Inst.Ref) ?u32 {
     return null;
 }
 
+/// A loop walked assuming candidates `Scratch.cands[first..][0..n]`.
+const Spec = struct {
+    loop: Inst.Index,
+    first: usize,
+    n: usize,
+    /// A bit per candidate that did not hold at a `repeat`.
+    failed: u32 = 0,
+    /// The one around it.
+    outer: ?*Spec,
+};
+
 const Walker = struct {
     gpa: Allocator,
     ip: *const InternPool,
@@ -512,9 +626,12 @@ const Walker = struct {
     /// `step`'s count, and how deep in `assume` and `decide` it is.
     steps: u32 = 0,
     nest: u32 = 0,
-    /// The loop being walked with candidate facts at its start
-    /// (`Scratch.cands`), and whether they held at each `repeat` so far.
-    spec: ?struct { loop: Inst.Index, ok: bool } = null,
+    /// The innermost loop being walked with candidate facts at its start.
+    spec: ?*Spec = null,
+    /// How many instructions the scan of loops reached (`Scratch.place`).
+    places: u32 = 0,
+    /// How many instructions were walked (`Scratch.order`).
+    seq: u32 = 0,
     /// The version of memory (all but variables and `*const` allocs, which
     /// only their own loads and stores reach) that a load reads here: it
     /// changes at each instruction that may write memory or let another
@@ -600,6 +717,8 @@ const Walker = struct {
         const s = w.s;
         const ii = @backingInt(inst);
         const data = ir.instructions.items(.data)[ii];
+        s.order.items[ii] = w.seq;
+        w.seq += 1;
         switch (ir.instructions.items(.tag)[ii]) {
             .alloc => switch (s.kind.items[ii]) {
                 .variable => {
@@ -640,11 +759,16 @@ const Walker = struct {
             },
             .load => {
                 s.loads.items[ii] = try w.loadTerm(inst, data);
-                // The length a store wrote into the slice loaded.
+                // The length a store wrote into the slice loaded, or a load
+                // of its `len` field read (`loadTerm`); else its own, which
+                // a later load of the `len` field reads. A volatile load's
+                // length is its own: the next one may read another.
                 const t = s.loads.items[ii];
-                if (t.tag == .inst and Type.isSlice(w.ip, data.ty_op.ty)) {
-                    const key: Key = .{ .tag = .slice_len, .ty = .none, .x = w.mem, .a = w.term(data.ty_op.operand), .b = .none };
-                    if (s.numbers.get(key)) |len| try s.load_lens.put(w.gpa, t.a, len) else _ = s.load_lens.remove(t.a);
+                if (t.tag == .inst and Type.isSlice(w.ip, data.ty_op.ty) and !Type.ptrInfo(w.ip, w.ir.typeOf(data.ty_op.operand, w.ip)).flags.is_volatile) {
+                    _ = s.load_lens.remove(t.a);
+                    const own = w.lenOf(t).?;
+                    const len = try w.numberOf(w.lenKey(w.term(data.ty_op.operand)), own);
+                    if (!len.eql(own)) try s.load_lens.put(w.gpa, t.a, len);
                 }
             },
             .block => {
@@ -660,11 +784,17 @@ const Walker = struct {
                     .is_int = data.ty_pl.ty != .bool_type and w.intInfo(inst.toRef()) != null,
                     .from = @intCast(from),
                     .nfrom = @intCast(s.nlog.items.len),
+                    .vfrom = @intCast(s.vlog.items.len),
+                    .stamp = w.stamp,
+                    .clock = w.clock,
+                    .seq = w.seq,
                 });
                 try w.body(insts);
                 const exit = s.exits.pop().?;
                 s.facts.shrinkRetainingCapacity(depth);
-                // A block exited by one `br` has its value.
+                // A block exited by one `br` has its value. (A walk of it
+                // under other assumptions may have left another.)
+                s.canon.items[ii] = .none;
                 if (exit.facts.count == 1 and data.ty_pl.ty != .void_type and data.ty_pl.ty != .noreturn_type)
                     s.canon.items[ii] = w.term(exit.operand);
                 if (exit.is_bool) {
@@ -712,6 +842,10 @@ const Walker = struct {
                 // when those are its only exits: its body ends in an
                 // instruction that does not continue.
                 if (exit.facts.count != 0 and closed) try s.facts.appendSlice(w.gpa, s.exit_facts.items[exit.facts.start..][0..exit.facts.len]);
+                // A walk of the block under other assumptions may have
+                // left one.
+                if (exit.is_int) _ = s.phis.remove(.{ .tag = .inst, .a = ii });
+                if (exit.facts.count >= 2 and closed) for (s.joins.items[exit.joins.start..][0..exit.joins.len]) |j| try w.joined(ii, j);
             },
             // The body is walked once. Facts found in it are dropped at its
             // end: they held in one iteration, not before the next. Loads
@@ -736,7 +870,9 @@ const Walker = struct {
                 // A write later in the loop reaches its start.
                 w.changeMem();
                 const ls = try w.loopInfo(inst, insts);
-                if (w.spec == null and try w.speculate(inst, insts, &ls)) {
+                // In a loop walked with candidates, only while the walk took
+                // few steps: each level of nesting may walk it again.
+                if ((w.spec == null or w.seq < max_walks * ir.instructions.len) and try w.speculate(inst, insts, &ls)) {
                     s.facts.shrinkRetainingCapacity(depth);
                     w.dropNumbers(nlen);
                     try w.merge(from);
@@ -755,8 +891,13 @@ const Walker = struct {
             // A back edge of the loop walked with candidates: each must
             // hold for the variable's value here, the next iteration's
             // start (`repeatHolds`).
-            .repeat => if (w.spec) |*sp| if (sp.loop == data.repeat.loop_inst and sp.ok) {
-                sp.ok = w.repeatHolds();
+            .repeat => {
+                var spec = w.spec;
+                while (spec) |sp| : (spec = sp.outer) if (sp.loop == data.repeat.loop_inst) {
+                    for (s.cands.items[sp.first..][0..sp.n], 0..) |g, k| if (!w.repeatHolds(g)) {
+                        sp.failed |= @as(u32, 1) << @intCast(k);
+                    };
+                };
             },
             .br => {
                 try w.exitTo(data.br.block_inst, data.br.operand);
@@ -904,7 +1045,7 @@ const Walker = struct {
                 key.ty = ir.typeOfIndex(inst, w.ip);
                 key.a = w.term(data.bin_op.lhs);
                 key.b = w.term(data.bin_op.rhs);
-                if (w.simplify(tag, key.ty, key.a, key.b)) |t| {
+                if (w.simplify(tag, key.ty, key.a, key.b) orelse w.fold(tag, key.ty, key.a, key.b)) |t| {
                     w.s.canon.items[ii] = t;
                     return;
                 }
@@ -937,12 +1078,19 @@ const Walker = struct {
                 if (tag == .struct_field_ptr) key.ty = Type.ptrInfo(w.ip, ir.typeOf(sf.operand, w.ip)).child;
                 key.a = w.term(sf.operand);
                 key.x = sf.index;
-                // `(x - c) + c` is `x`.
+                // `(x - c) + c` is `x`, and `0 + 1` is 1.
                 if (tag == .struct_field_val and sf.index == 0) if (sf.operand.toIndex()) |op| {
-                    const otag = ir.instructions.items(.tag)[@backingInt(op)];
-                    if (otag == .add_with_overflow or otag == .sub_with_overflow) {
+                    const wrapping: ?Inst.Tag = switch (ir.instructions.items(.tag)[@backingInt(op)]) {
+                        .add_with_overflow => .add_wrap,
+                        .sub_with_overflow => .sub_wrap,
+                        .mul_with_overflow => .mul_wrap,
+                        else => null,
+                    };
+                    if (wrapping) |wt| {
                         const bin = ir.extraData(Ir.Bin, ir.instructions.items(.data)[@backingInt(op)].ty_pl.payload).data;
-                        if (w.simplify(if (otag == .add_with_overflow) .add_wrap else .sub_wrap, data.ty_pl.ty, w.term(bin.lhs), w.term(bin.rhs))) |t| {
+                        const a = w.term(bin.lhs);
+                        const b = w.term(bin.rhs);
+                        if (w.simplify(wt, data.ty_pl.ty, a, b) orelse w.fold(wt, data.ty_pl.ty, a, b)) |t| {
                             w.s.canon.items[ii] = t;
                             return;
                         }
@@ -1011,6 +1159,25 @@ const Walker = struct {
         }
         if (tag == .add_wrap and inner.tag == .sub_wrap and inner.b.eql(b)) return inner.a;
         return null;
+    }
+
+    /// `a op b` (wrapping, in type `ty`) of two constants, as a constant,
+    /// when the exact result is within the type: then nothing wrapped. A
+    /// count that starts at 0 and that unrolled code adds constants to
+    /// (`inline for (fields) |f| n += 1`) is a constant at each step.
+    fn fold(w: *const Walker, tag: Inst.Tag, ty: Index, a: Term, b: Term) ?Term {
+        if (!a.isConst() or !b.isConst() or Type.class(w.ip, ty) != .int) return null;
+        const info = Type.intInfo(w.ip, ty);
+        if (info.bits > 64 or info.bits == 0) return null;
+        const v = switch (tag) {
+            .add_wrap => a.value() + b.value(),
+            .sub_wrap => a.value() - b.value(),
+            .mul_wrap => std.math.mul(i128, a.value(), b.value()) catch return null,
+            else => return null,
+        };
+        const lim = limits(info);
+        if (v < lim.lo or v > lim.hi) return null;
+        return if (v >= 0) .konst(@intCast(v)) else .neg(@intCast(v));
     }
 
     /// For `t` the value of an overflow operation `tag` (or the wrapping
@@ -1115,10 +1282,345 @@ const Walker = struct {
             // hold after it anyway), at most the 16 most recent.
             const all = s.facts.items[e.depth..];
             const inside = all[all.len -| 16..];
+            try w.joinExit(k, operand);
             if (e.is_int) try w.intExit(k, operand, inside);
             try w.meet(&s.exit_facts, &s.exits.items[k].facts, inside);
             return;
         }
+    }
+
+    /// A `br` to block `exits[k]` with `operand`: joins what is known here
+    /// of the block's value and of the variables stored in the block with
+    /// what held at its other `br`s. Like `meet`'s, a span of `joins` is
+    /// never written once made.
+    fn joinExit(w: *Walker, k: usize, operand: Inst.Ref) Allocator.Error!void {
+        const s = w.s;
+        const e = s.exits.items[k];
+        // This `br` leaves a loop in the block, so any store in the loop may
+        // have run before it; or more were stored than are looked at below.
+        if (w.stamp != e.stamp or s.stored.items.len - e.from > 32) s.exits.items[k].closed = true;
+        if (!e.is_int and s.stored.items.len == e.from) return;
+        const first = e.facts.count == 0;
+        const start: u32 = @intCast(s.joins.items.len);
+        // Those joined before.
+        for (0..e.joins.len) |i| {
+            var j = s.joins.items[e.joins.start + i];
+            w.join(&j, &e, if (j.v == Join.own_value) w.term(operand) else w.varTerm(j.v));
+            try s.joins.append(w.gpa, j);
+        }
+        if (first and e.is_int and !w.isUndef(operand))
+            try s.joins.append(w.gpa, w.newJoin(&e, Join.own_value, w.intInfo(e.block.toRef()).?, w.term(operand)));
+        // A variable first stored after the earlier `br`s held there what
+        // it held at the block's start.
+        if (!e.closed) {
+            const stored = s.stored.items[e.from..];
+            next: for (0..@min(stored.len, 32)) |i| {
+                const v = stored[stored.len - 1 - i];
+                if (s.kind.items[v] != .variable or s.joins.items.len - start >= 8) continue;
+                for (s.joins.items[start..]) |j| if (j.v == v) continue :next;
+                const info = w.varInfo(v) orelse continue;
+                if (first) {
+                    try s.joins.append(w.gpa, w.newJoin(&e, v, info, w.varTerm(v)));
+                } else {
+                    // The facts found in the block since hold on the path
+                    // here, not at the earlier `br`s.
+                    const n = s.facts.items.len;
+                    s.facts.items.len = e.depth;
+                    var j = w.newJoin(&e, v, info, w.startTerm(&e, v));
+                    s.facts.items.len = n;
+                    w.join(&j, &e, w.varTerm(v));
+                    try s.joins.append(w.gpa, j);
+                }
+            }
+        }
+        s.exits.items[k].joins = .{ .start = start, .len = @intCast(s.joins.items.len - start) };
+    }
+
+    /// What variable `v` held at the start of block `e`, on the path
+    /// walked: what the first store since then replaced, else what it
+    /// holds here.
+    fn startTerm(w: *const Walker, e: *const Exit, v: u32) Term {
+        const s = w.s;
+        const st: VarState = for (s.vlog.items[e.vfrom..]) |x| {
+            if (x.v == v) break x;
+        } else .{ .v = v, .version = s.version.items[v], .value = s.value.items[v] };
+        if (st.version <= e.stamp) return .{ .tag = .variable, .a = v, .b = e.stamp };
+        return if (st.value.tag != .none) st.value else .{ .tag = .variable, .a = v, .b = st.version };
+    }
+
+    /// What is known of value `t` (of variable `v`, or `Join.own_value`) at
+    /// the first `br` to `e`.
+    fn newJoin(w: *const Walker, e: *const Exit, v: u32, info: Type.IntInfo, t: Term) Join {
+        const r = w.joinRange(t, info);
+        var j: Join = .{ .v = v, .info = info, .same = t, .phi = .{ .lo = r.lo, .hi = r.hi }, .consts = t.isConst() };
+        if (info.signedness == .unsigned and !t.isConst()) w.nearest(&j.phi, e, t, 0);
+        // Its relations to other values: from the facts found in the
+        // block, a constant's from the constants they compare.
+        const s = w.s;
+        const all = s.facts.items[e.depth..];
+        for (all[all.len -| 16..]) |f| {
+            if (f.op == .ne or f.signed != (info.signedness == .signed)) continue;
+            for ([2]bool{ true, false }) |left| {
+                // `x op y`, or `y op x`.
+                const x = if (left) f.a else f.b;
+                const y = if (left) f.b else f.a;
+                if (y.isConst() or !w.definedBefore(e, y)) continue;
+                // A fact's type holds the value on its right.
+                const bits: u8 = if (left) f.bits else @max(f.bits, @as(u8, @intCast(info.bits)));
+                if (x.eql(t)) {
+                    addRel(&j, .{ .op = if (f.op == .lt) .lt else .le, .left = left, .signed = f.signed, .bits = bits, .y = y });
+                } else if (t.isConst() and x.isConst()) {
+                    // Which case a value is in picks the constant (`switch
+                    // (reg) { 3...9 => 3, 32...63 => 32 }`), so it is
+                    // close to it.
+                    if (j.phi.gap == null) j.phi.gap = w.gap(.{ .y = y, .lo = 0, .hi = 0 }, t, info);
+                    // `t <= x <= y`, or `y <= x <= t`.
+                    if (if (left) t.value() > x.value() else t.value() < x.value()) continue;
+                    addRel(&j, .{ .op = if (f.op == .lt or t.value() != x.value()) .lt else .le, .left = left, .signed = f.signed, .bits = bits, .y = y });
+                }
+            }
+        }
+        // The loop's candidates on the variable, where they hold here too.
+        for (s.cands.items) |g| if (g.kind == .upper and g.c == 0 and g.v == v and !g.y.isConst()) {
+            const rel: Rel = .{ .op = g.op, .left = true, .signed = false, .bits = g.bits, .y = g.y };
+            if (w.relates(t, rel, info)) addRel(&j, rel);
+        };
+        return j;
+    }
+
+    /// Whether `r` holds of `t`, a value of type `info`: compared as
+    /// integers of a type that holds both.
+    fn relates(w: *const Walker, t: Term, r: Rel, info: Type.IntInfo) bool {
+        const f: Fact = .{ .op = r.op, .signed = r.signed, .bits = r.bits, .a = if (r.left) t else r.y, .b = if (r.left) r.y else t };
+        return w.provesDirect(f, .{ .signedness = info.signedness, .bits = @max(r.bits, info.bits) }) == true;
+    }
+
+    fn addRel(j: *Join, r: Rel) void {
+        if (j.n_rels == j.rels.len) return;
+        for (j.rels[0..j.n_rels]) |o| if (std.meta.eql(o, r)) return;
+        j.rels[j.n_rels] = r;
+        j.n_rels += 1;
+    }
+
+    /// Keeps in `j` what holds of `t` too, its value at another `br` to
+    /// `e`.
+    fn join(w: *const Walker, j: *Join, e: *const Exit, t: Term) void {
+        if (!j.same.eql(t)) j.same = .none;
+        const r = w.joinRange(t, j.info);
+        j.phi.lo = @min(j.phi.lo, r.lo);
+        const largest = j.phi.hi;
+        j.phi.hi = @max(j.phi.hi, r.hi);
+        if (j.info.signedness == .unsigned) {
+            if (j.consts and !t.isConst()) {
+                // The constants before are at most `x + largest` for every
+                // unsigned `x`, but at least none.
+                w.nearest(&j.phi, e, t, @intCast(largest));
+                j.phi.low = null;
+            } else if (!j.consts) {
+                var n: u8 = 0;
+                for (j.phi.ups[0..j.phi.n_ups]) |u| if (w.above(t, u.x, 3)) |k| {
+                    j.phi.ups[n] = .{ .x = u.x, .k = @max(u.k, k) };
+                    n += 1;
+                };
+                j.phi.n_ups = n;
+                if (j.phi.low) |*l| if (w.over(t, l.x, 3)) |k| {
+                    l.k = @min(l.k, k);
+                } else {
+                    j.phi.low = null;
+                };
+            }
+        }
+        if (j.phi.gap) |old| {
+            const g = w.gap(old, t, j.info);
+            j.phi.gap = .{ .y = old.y, .lo = @min(old.lo, g.lo), .hi = @max(old.hi, g.hi) };
+        }
+        j.consts = j.consts and t.isConst();
+        var n: u8 = 0;
+        for (j.rels[0..j.n_rels]) |q| {
+            if (!w.relates(t, q, j.info)) continue;
+            j.rels[n] = q;
+            n += 1;
+        }
+        j.n_rels = n;
+    }
+
+    /// The bounds of `g.y - t`, for `t` of type `info`, by their own.
+    fn gap(w: *const Walker, g: Gap, t: Term, info: Type.IntInfo) Gap {
+        const a = w.joinRange(g.y, .{ .signedness = info.signedness, .bits = 64 });
+        const b = w.joinRange(t, info);
+        return .{ .y = g.y, .lo = a.lo - b.hi, .hi = a.hi - b.lo };
+    }
+
+    /// The bounds of `a - b`, from theirs, `ra` and `rb`, from `b` as a
+    /// merged value, and from the facts.
+    fn lessRange(w: *const Walker, a: Term, b: Term, ra: Range, rb: Range) Range {
+        var r: Range = .{ .lo = ra.lo - rb.hi, .hi = ra.hi - rb.lo };
+        if (w.phi(b)) |p| if (p.gap) |g| if (g.y.eql(a)) {
+            r = .{ .lo = @max(r.lo, g.lo), .hi = @min(r.hi, g.hi) };
+        };
+        // Known to be apart (`hi - lo` where `lo < hi`).
+        if (r.lo < 1) for (w.recent()) |f| {
+            if (f.op == .lt and f.a.eql(b) and f.b.eql(a)) r.lo = 1;
+        };
+        return r;
+    }
+
+    /// The bounds of `t` here; those of its type where the facts
+    /// contradict each other (a path that never runs).
+    fn joinRange(w: *const Walker, t: Term, info: Type.IntInfo) Range {
+        const r = w.range(t, info);
+        return if (r.hi < r.lo) limits(info) else r;
+    }
+
+    /// Sets the values known before `e` that unsigned `t` is near: the
+    /// value it adds to, and one that is at most (the loop's `pair`).
+    /// `least`, for the constants joined before.
+    fn nearest(w: *const Walker, p: *Phi, e: *const Exit, t: Term, least: u64) void {
+        var x = t;
+        for (0..4) |_| {
+            if (w.definedBefore(e, x)) break;
+            x = w.addedTo(x) orelse return;
+        } else return;
+        if (x.isConst()) return;
+        if (w.above(t, x, 3)) |k| {
+            p.ups[p.n_ups] = .{ .x = x, .k = @max(k, least) };
+            p.n_ups += 1;
+        }
+        if (w.over(t, x, 3)) |k| p.low = .{ .x = x, .k = k };
+        for (w.s.cands.items) |g| if (g.kind == .pair and p.n_ups < p.ups.len and g.base.eql(x))
+            if (w.above(t, g.y, 3)) |k| {
+                p.ups[p.n_ups] = .{ .x = g.y, .k = @max(k, least) };
+                p.n_ups += 1;
+            };
+    }
+
+    /// Whether `t`, a value named on the path here, was computed before
+    /// block `e` started. Then every path through the block has it. A
+    /// value of one path only must not be compared with another path's:
+    /// what is known of it holds where it was computed, and on the other
+    /// path it may contradict what holds there.
+    fn definedBefore(w: *const Walker, e: *const Exit, t: Term) bool {
+        return switch (t.tag) {
+            .none => false,
+            .konst, .neg, .interned, .len_interned => true,
+            .variable, .len_variable => t.b <= e.clock,
+            .inst, .len_inst => w.s.order.items[t.a] < e.seq,
+        };
+    }
+
+    /// The operands of an addition (wrapping or an overflow operation's
+    /// value) of unsigned integers.
+    fn sumOperands(w: *const Walker, t: Term) ?[2]Term {
+        if (t.tag != .inst) return null;
+        const ty = w.ir.typeOfIndex(@fromBackingInt(t.a), w.ip);
+        if (Type.class(w.ip, ty) != .int) return null;
+        const op = w.wrapOperands(t, ty) orelse return null;
+        if (op.tag != .add_wrap or Type.intInfo(w.ip, ty).signedness == .signed) return null;
+        return .{ op.a, op.b };
+    }
+
+    /// The operand of a sum or an exact difference that likely is the
+    /// value before, or what `t` is a part of (`partOf`).
+    fn addedTo(w: *const Walker, t: Term) ?Term {
+        const p = w.sumOperands(t) orelse w.exactOperands(t, .sub_with_overflow) orelse {
+            var buf: [2]Part = undefined;
+            const parts = w.partOf(t, &buf);
+            return if (parts.len == 0) null else parts[0].of;
+        };
+        return if (p[0].isConst()) p[1] else p[0];
+    }
+
+    /// The least `k` found with `t <= x + k`, for unsigned `t` and `x`: a
+    /// constant is at most itself above any `x`; `a + b` at most the
+    /// largest `b` above what bounds `a`, even when it wrapped, which
+    /// makes it less; an exact `a - b` at most `a`; a part (`partOf`) at
+    /// most the whole; and a merged value or a loop's `pair` what it is
+    /// known to be near.
+    fn above(w: *const Walker, t: Term, x: Term, depth: u8) ?u64 {
+        if (t.eql(x)) return 0;
+        if (t.isConst()) return if (t.value() >= 0) @intCast(t.value()) else null;
+        if (depth == 0) return null;
+        if (w.sumOperands(t)) |p| {
+            const info = w.intInfo(@as(Inst.Index, @fromBackingInt(t.a)).toRef()) orelse return null;
+            var least: ?u64 = null;
+            for ([2][2]Term{ p, .{ p[1], p[0] } }) |q| {
+                if (q[0].isConst()) continue;
+                const k = w.above(q[0], x, depth - 1) orelse continue;
+                const r = w.range(q[1], info);
+                if (r.hi < r.lo) return null;
+                least = @min(least orelse std.math.maxInt(u64), std.math.add(u64, k, @intCast(r.hi)) catch continue);
+            }
+            return least;
+        }
+        if (w.exactOperands(t, .sub_with_overflow)) |p| if (!p[0].isConst()) {
+            const info = w.intInfo(@as(Inst.Index, @fromBackingInt(t.a)).toRef()) orelse return null;
+            return if (info.signedness == .signed) null else w.above(p[0], x, depth - 1);
+        };
+        var buf: [2]Part = undefined;
+        for (w.partOf(t, &buf)) |p| if (w.above(p.of, x, depth - 1)) |k| return k;
+        if (w.phi(t)) |p| for (p.ups[0..p.n_ups]) |u| if (w.above(u.x, x, depth - 1)) |k| return std.math.add(u64, k, u.k) catch null;
+        for (w.s.cands.items) |g| if (g.kind == .pair and g.base.eql(t) and !g.y.eql(t)) if (w.above(g.y, x, depth - 1)) |k| return k;
+        return null;
+    }
+
+    /// The largest `k` found with `x + k <= t`, for unsigned `t` and `x`:
+    /// through sums that did not wrap, and merged values.
+    fn over(w: *const Walker, t: Term, x: Term, depth: u8) ?u64 {
+        if (t.eql(x)) return 0;
+        if (depth == 0) return null;
+        if (w.exactOperands(t, .add_with_overflow)) |p| {
+            const info = w.intInfo(@as(Inst.Index, @fromBackingInt(t.a)).toRef()) orelse return null;
+            if (info.signedness == .signed) return null;
+            for ([2][2]Term{ p, .{ p[1], p[0] } }) |q| {
+                if (q[0].isConst()) continue;
+                const k = w.over(q[0], x, depth - 1) orelse continue;
+                return std.math.add(u64, k, @intCast(@max(w.range(q[1], info).lo, 0))) catch null;
+            }
+            return null;
+        }
+        // Constants added with `+%` that a fact shows did not wrap (a
+        // `for` loop's index).
+        const o = w.offset(t, false);
+        if (o.c != 0 and w.isExact(t, o)) return std.math.add(u64, w.over(o.x, x, depth - 1) orelse return null, o.c) catch null;
+        if (w.phi(t)) |p| if (p.low) |l| return std.math.add(u64, w.over(l.x, x, depth - 1) orelse return null, l.k) catch null;
+        return null;
+    }
+
+    /// What is known of `t` as a merged value.
+    fn phi(w: *const Walker, t: Term) ?*const Phi {
+        if (w.s.phis.count() == 0) return null;
+        switch (t.tag) {
+            .variable => {},
+            .inst => if (w.ir.instructions.items(.tag)[t.a] != .block) return null,
+            else => return null,
+        }
+        return w.s.phis.getPtr(t);
+    }
+
+    /// After block `ii`, left by at least two `br`s: what held of a value
+    /// at each of them (`j`) holds of the merged one.
+    fn joined(w: *Walker, ii: u32, j: Join) Allocator.Error!void {
+        const s = w.s;
+        const t: Term = if (j.v == Join.own_value) blk: {
+            // One value at every `br`.
+            if (j.same.tag != .none) {
+                s.canon.items[ii] = j.same;
+                return;
+            }
+            break :blk .{ .tag = .inst, .a = ii };
+        } else blk: {
+            if (j.same.tag != .none) return w.setVar(j.v, s.version.items[j.v], j.same);
+            // `merge` gave it a new version.
+            break :blk w.varTerm(j.v);
+        };
+        try s.phis.put(w.gpa, t, j.phi);
+        for (j.rels[0..j.n_rels]) |r| try s.facts.append(w.gpa, .{
+            .op = r.op,
+            .signed = r.signed,
+            .bits = r.bits,
+            .a = if (r.left) t else r.y,
+            .b = if (r.left) r.y else t,
+        });
     }
 
     /// Sets `sp` to the facts that held at every exit counted in it and at
@@ -1265,10 +1767,10 @@ const Walker = struct {
     /// A `br` exiting `block` with `operand`: the bounds of the block's
     /// value.
     fn result(w: *Walker, block: Inst.Index, operand: Inst.Ref) Allocator.Error!void {
-        // A `bool` value is 0 or 1, decided or not.
-        const t: Term = if (w.ir.typeOfIndex(block, w.ip) == .bool_type)
-            if (w.boolValue(operand)) |b| .konst(@intFromBool(b)) else .none
-        else if (w.intInfo(block.toRef()) != null) w.term(operand) else return;
+        // A `bool` value is 0 or 1, decided or not. (An integer's bounds
+        // are its `Join`'s.)
+        if (w.ir.typeOfIndex(block, w.ip) != .bool_type) return;
+        const t: Term = if (w.boolValue(operand)) |b| .konst(@intFromBool(b)) else .none;
         const gop = try w.s.results.getOrPut(w.gpa, @backingInt(block));
         if (!t.isConst()) {
             gop.value_ptr.* = poisoned;
@@ -1306,22 +1808,7 @@ const Walker = struct {
             },
             // Equal slices have equal lengths; a `slice` has the length
             // it was made with.
-            .slice_len => {
-                const t = w.term(data.ty_op.operand);
-                // The length a `slice` was made with (`asBytes`, `@ptrCast`).
-                if (t.tag == .inst and ir.instructions.items(.tag)[t.a] == .slice)
-                    return w.term(ir.extraData(Ir.Bin, ir.instructions.items(.data)[t.a].ty_pl.payload).data.rhs);
-                // The length a callee returns: its argument (`Ir.ret_lens`).
-                if (w.retLenArg(t)) |arg| return w.term(arg);
-                // The length a store wrote (`forwardStore`).
-                if (t.tag == .inst) if (w.s.load_lens.get(t.a)) |len| return len;
-                return switch (t.tag) {
-                    .inst => .{ .tag = .len_inst, .a = t.a },
-                    .variable => .{ .tag = .len_variable, .a = t.a, .b = t.b },
-                    .interned => .{ .tag = .len_interned, .a = t.a },
-                    else => .{ .tag = .inst, .a = @backingInt(i) },
-                };
-            },
+            .slice_len => return w.lenOf(w.term(data.ty_op.operand)) orelse .{ .tag = .inst, .a = @backingInt(i) },
             // A widening cast of the same signedness keeps the value (terms
             // are values, not bit patterns; `Fact.bits` bounds them).
             .intcast => if (w.widens(r, data.ty_op.operand)) return w.term(data.ty_op.operand),
@@ -1333,6 +1820,30 @@ const Walker = struct {
         return .{ .tag = .inst, .a = @backingInt(i) };
     }
 
+    /// The length of slice `t`.
+    fn lenOf(w: *const Walker, t: Term) ?Term {
+        const ir = w.ir;
+        // The length a `slice` was made with (`asBytes`, `@ptrCast`).
+        if (t.tag == .inst and ir.instructions.items(.tag)[t.a] == .slice)
+            return w.term(ir.extraData(Ir.Bin, ir.instructions.items(.data)[t.a].ty_pl.payload).data.rhs);
+        // The length a callee returns: its argument (`Ir.ret_lens`).
+        if (w.retLenArg(t)) |arg| return w.term(arg);
+        // The length a store wrote (`forwardStore`).
+        if (t.tag == .inst) if (w.s.load_lens.get(t.a)) |len| return len;
+        return switch (t.tag) {
+            .inst => .{ .tag = .len_inst, .a = t.a },
+            .variable => .{ .tag = .len_variable, .a = t.a, .b = t.b },
+            .interned => .{ .tag = .len_interned, .a = t.a },
+            else => null,
+        };
+    }
+
+    /// What `numbers` holds the length of the slice at pointer `p` under,
+    /// in the memory version here.
+    fn lenKey(w: *const Walker, p: Term) Key {
+        return .{ .tag = .slice_len, .ty = .none, .x = w.mem, .a = p, .b = .none };
+    }
+
     /// After a store of `val` through `ptr`, which changed memory: when
     /// `ptr` is a slice's `len` field, a load of the slice has length
     /// `val` until memory changes again (`self.items.len = n` then
@@ -1342,25 +1853,31 @@ const Walker = struct {
     /// more compile instructions for no measured run-time win.
     fn forwardStore(w: *Walker, ptr: Inst.Ref, val: Inst.Ref) Allocator.Error!void {
         if (w.isUndef(val)) return;
+        if (Type.ptrInfo(w.ip, w.ir.typeOf(ptr, w.ip)).flags.is_volatile) return;
+        const p = w.slicePtr(ptr) orelse return;
+        _ = try w.numberOf(w.lenKey(p), w.term(val));
+    }
+
+    /// The pointer to a slice whose `len` field `ptr` points to: of a field
+    /// pointer instruction, or a constant field address
+    /// (`&global.items.len`).
+    fn slicePtr(w: *const Walker, ptr: Inst.Ref) ?Term {
         const ir = w.ir;
         const ip = w.ip;
-        if (Type.ptrInfo(ip, ir.typeOf(ptr, ip)).flags.is_volatile) return;
-        // The slice pointer whose `len` field `ptr` is: a field pointer
-        // instruction, or a constant field address (`&global.items.len`).
         const slice_ptr: Inst.Ref = if (ptr.toIndex()) |pi| blk: {
-            if (ir.instructions.items(.tag)[@backingInt(pi)] != .struct_field_ptr) return;
+            if (ir.instructions.items(.tag)[@backingInt(pi)] != .struct_field_ptr) return null;
             const sf = ir.extraData(Ir.StructField, ir.instructions.items(.data)[@backingInt(pi)].ty_pl.payload).data;
-            if (sf.index != 1) return;
+            if (sf.index != 1) return null;
             break :blk sf.operand;
         } else blk: {
             const c = ptr.toInterned().?;
-            if (ip.keyTag(c) != .ptr) return;
+            if (ip.keyTag(c) != .ptr) return null;
             const k = ip.keyPayload(.ptr, c);
-            if (k.byte_offset != 0 or k.base != .field or k.base.field.index != 1) return;
+            if (k.byte_offset != 0 or k.base != .field or k.base.field.index != 1) return null;
             break :blk .fromInterned(k.base.field.base);
         };
-        if (!Type.isSlice(ip, Type.childType(ip, ir.typeOf(slice_ptr, ip)))) return;
-        _ = try w.numberOf(.{ .tag = .slice_len, .ty = .none, .x = w.mem, .a = w.term(slice_ptr), .b = .none }, w.term(val));
+        if (!Type.isSlice(ip, Type.childType(ip, ir.typeOf(slice_ptr, ip)))) return null;
+        return w.term(slice_ptr);
     }
 
     /// For `t` a call's result, or its error union's payload, where the
@@ -1423,6 +1940,10 @@ const Walker = struct {
         // Other memory: a load of the same address and type from the same
         // version of memory (`mem`) reads the same value.
         if (Type.ptrInfo(w.ip, w.ir.typeOf(data.ty_op.operand, w.ip)).flags.is_volatile) return own;
+        // A load of a slice's `len` field reads the length a load of the
+        // whole slice has: the same bytes of one version of memory
+        // (`self.items.len += 1` after `assert(self.items.len < n)`).
+        if (w.slicePtr(data.ty_op.operand)) |p| return w.numberOf(w.lenKey(p), own);
         return w.numberOf(.{ .tag = .load, .ty = data.ty_op.ty, .x = w.mem, .a = w.term(data.ty_op.operand), .b = .none }, own);
     }
 
@@ -1544,47 +2065,177 @@ const Walker = struct {
     }
 
     /// Whether `x + d < y` (`.lt`) or `x + d <= y` (`.le`, when not the
-    /// first) follows from a fact or loop candidate, for any `y` when
-    /// null. From an unsigned `x + c < y` or `x + c <= y` whose left side
-    /// is exactly `x + c` (`offset`) and `d <= c`: `x + d <= x + c`, and
-    /// `x + d < x + c` when `d < c`.
-    /// The fact's right side may be `y - k`, exact, which adds `k` to `c`. Only facts of types at most `bits`
-    /// wide (any when 0) count, so `x + d` is at most `y`, at most the
-    /// maximum of `bits`.
+    /// first) follows from a chain of facts, loop candidates and what is
+    /// known of merged values, for any `y` when null. For a null `y` only
+    /// facts of types at most `bits` wide count: `x + d` is then at most
+    /// a value of that type, and so at most its maximum.
+    ///
+    /// Each step keeps a value `t` and a `k` with `x + k <= t`, starting
+    /// from `x` and 0, as integers of any size: from a fact `t + c <= z`
+    /// follows `x + (k + c) <= z`, and from `t + c < z` `x + (k + c + 1)
+    /// <= z`, integers being whole. The fact's left side must be `t + c`
+    /// exactly (`offset`): after a sum that wrapped, `t + c` is above it.
+    /// So `x + d <= y` is `d <= k` where `t` is `y`, and `<` is `d < k`.
+    /// The chain's facts compare values of one signedness, and steps other
+    /// than facts and equalities are of unsigned values only.
     fn bound(w: *const Walker, x: Term, d: u64, y: ?Term, bits: u16) ?Op {
+        return w.chain(x, d, y, bits, false);
+    }
+
+    /// The values a chain goes through, `x` included: each is compared
+    /// with every recent fact once, so a chain costs at most this many
+    /// passes over them, and has at most one fact less.
+    const max_chain = 6;
+
+    fn chain(w: *const Walker, x: Term, d: u64, y: ?Term, bits: u16, signed: bool) ?Op {
+        const Link = struct { t: Term, k: i128 };
+        const Links = struct {
+            buf: [max_chain]Link = undefined,
+            n: usize = 0,
+
+            const Self = @This();
+
+            fn add(l: *Self, t: Term, k: i128) void {
+                if (l.n == max_chain or t.tag == .none or t.isConst()) return;
+                // A chain back to a value adds nothing to it.
+                for (l.buf[0..l.n]) |o| if (o.t.eql(t) and o.k >= k) return;
+                l.buf[l.n] = .{ .t = t, .k = k };
+                l.n += 1;
+            }
+        };
+        var links: Links = .{};
+        links.buf[0] = .{ .t = x, .k = 0 };
+        links.n = 1;
         var best: ?Op = null;
-        for (w.recent()) |g| {
-            if (g.signed or (g.op != .lt and g.op != .le) or (bits != 0 and g.bits > bits)) continue;
-            // `x + c < y - k`, the subtraction exact, is `x + c + k < y`
-            // (`for (1..n) |j|` counts to `n - 1`, and `j` is that count
-            // plus one).
-            var k: u64 = 0;
-            if (y) |b| if (!g.b.eql(b)) {
-                if (g.b.tag != .inst) continue;
-                const bt = w.ir.instructions.items(.tag)[g.b.a];
-                if (bt != .struct_field_val and bt != .sub_wrap) continue;
-                const p = w.exactOperands(g.b, .sub_with_overflow) orelse continue;
-                if (!p[0].eql(b) or p[1].tag != .konst) continue;
-                k = @intCast(p[1].value());
+        var at: usize = 0;
+        while (at < links.n) : (at += 1) {
+            const l = links.buf[at];
+            if (y) |b| if (at != 0 and l.t.eql(b) and l.k >= d) {
+                if (l.k > d) return .lt;
+                best = .le;
             };
-            const o = w.offset(g.a, true);
-            // A constant `x` is below any unsigned `z + c` with `x <= c`
-            // (`0 < n` from `i < n`).
-            const dx: u64 = if (o.x.eql(x)) d else if (x.tag == .konst) std.math.add(u64, d, @intCast(x.value())) catch continue else continue;
-            const c = std.math.add(u64, o.c, k) catch continue;
-            if (c < dx) continue;
-            if (g.op == .lt or c > dx) return .lt;
-            best = .le;
-        }
-        for (w.s.cands.items) |g| {
-            if (g.kind != .upper or (bits != 0 and g.bits > bits)) continue;
-            const dx: u64 = if (g.base.eql(x)) d else if (x.tag == .konst) std.math.add(u64, d, @intCast(x.value())) catch continue else continue;
-            if (g.c < dx) continue;
-            if (y) |b| if (!g.y.eql(b)) continue;
-            if (g.op == .lt or g.c > dx) return .lt;
-            best = .le;
+            for (w.recent()) |g| {
+                if (g.signed != signed or g.op == .ne) continue;
+                for ([2]bool{ true, false }) |forward| {
+                    if (!forward and g.op != .eq) break;
+                    const left = if (forward) g.a else g.b;
+                    const z = if (forward) g.b else g.a;
+                    const o: Offset = if (signed) .{ .x = left, .c = 0, .bits = 0 } else w.offset(left, true);
+                    // A constant `x` is at most `t + x` for any unsigned `t`
+                    // (`0 < n` from `i < n`).
+                    const c: i128 = if (o.x.eql(l.t)) o.c else if (at == 0 and !signed and x.tag == .konst) @as(i128, o.c) - x.value() else continue;
+                    const k = l.k + c + @intFromBool(g.op == .lt);
+                    if (y == null) {
+                        if (k >= d and (bits == 0 or g.bits <= bits)) return if (k > d) .lt else .le;
+                    } else if (z.eql(y.?) and k >= d) {
+                        if (k > d) return .lt;
+                        best = .le;
+                    }
+                    links.add(z, k);
+                }
+            }
+            if (signed) continue;
+            for (w.s.cands.items) |g| switch (g.kind) {
+                .upper => {
+                    const c: i128 = if (g.base.eql(l.t)) g.c else if (at == 0 and x.tag == .konst) @as(i128, g.c) - x.value() else continue;
+                    const k = l.k + c + @intFromBool(g.op == .lt);
+                    if (y == null) {
+                        if (k >= d and (bits == 0 or g.bits <= bits)) return if (k > d) .lt else .le;
+                    } else if (g.y.eql(y.?) and k >= d) {
+                        if (k > d) return .lt;
+                        best = .le;
+                    }
+                    links.add(g.y, k);
+                },
+                .pair => if (g.base.eql(l.t)) links.add(g.y, l.k),
+                .lower, .stride, .sum => {},
+            };
+            if (w.phi(l.t)) |p| for (p.ups[0..p.n_ups]) |u| links.add(u.x, l.k - u.k);
+            // `t` is at most, or below, what it is a part of; and at most
+            // `z` when it is `a + b` with `b` at most `z - a`.
+            var buf: [2]Part = undefined;
+            for (w.partOf(l.t, &buf)) |p| links.add(p.of, l.k + @intFromBool(p.less));
+            if (w.sumOperands(l.t)) |p| for ([2][2]Term{ p, .{ p[1], p[0] } }) |q| if (w.room(q[0], q[1])) |r|
+                links.add(r.of, l.k + @intFromBool(r.less));
+            // `t` is `z - c`, exact, so `t + c <= z` (`for (1..n) |j|`
+            // counts to `n - 1`, and `j` is that count plus one); or `z +
+            // c`, or less when that wrapped.
+            if (w.exactOperands(l.t, .sub_with_overflow)) |p| {
+                if (p[1].tag == .konst) links.add(p[0], l.k + p[1].value()) else links.add(p[0], l.k);
+            } else {
+                const o = w.offset(l.t, false);
+                if (o.c != 0) links.add(o.x, l.k - o.c);
+            }
         }
         return best;
+    }
+
+    /// A value another is at most, or below (`less`).
+    const Part = struct { of: Term, less: bool, bits: u16 };
+
+    /// The values unsigned `t` is at most by how it is computed: `a / b`
+    /// and `a >> b` at most `a`, and below it when `a` is at least 1 and
+    /// what divides it at least 2; `a % b` at most `a`; `a & b` and
+    /// `@min(a, b)` at most either.
+    fn partOf(w: *const Walker, t: Term, buf: *[2]Part) []const Part {
+        if (t.tag != .inst) return &.{};
+        const ir = w.ir;
+        const tag = ir.instructions.items(.tag)[t.a];
+        switch (tag) {
+            .div_trunc, .div_floor, .shr, .rem, .mod, .bit_and, .min_int => {},
+            else => return &.{},
+        }
+        const bin = ir.instructions.items(.data)[t.a].bin_op;
+        const info = w.intInfo(bin.lhs) orelse return &.{};
+        if (info.signedness == .signed) return &.{};
+        const a = w.term(bin.lhs);
+        const b = w.term(bin.rhs);
+        buf[0] = .{ .of = a, .less = false, .bits = info.bits };
+        buf[1] = .{ .of = b, .less = false, .bits = info.bits };
+        switch (tag) {
+            .bit_and, .min_int => return buf,
+            .rem, .mod => {},
+            else => {
+                const least: i128 = if (tag == .shr) 1 else 2;
+                const by = w.rangeIn(b, w.intInfo(bin.rhs) orelse return buf[0..1], 1);
+                buf[0].less = by.lo >= least and w.rangeIn(a, info, 1).lo >= 1;
+            },
+        }
+        return buf[0..1];
+    }
+
+    /// The `z` with `a + b` at most it, or below: when `b` is, or a fact
+    /// or `partOf` puts it at most, a difference `z - a` that did not wrap
+    /// (`n - i` for `i + b` after `b < n - i`, and `lo + (hi - lo) / 2`).
+    fn room(w: *const Walker, a: Term, b: Term) ?Part {
+        if (w.lessThis(b, a)) |z| return z;
+        var buf: [2]Part = undefined;
+        for (w.partOf(b, &buf)) |p| if (w.lessThis(p.of, a)) |z| return .{ .of = z.of, .less = p.less, .bits = z.bits };
+        for (w.recent()) |g| {
+            if (g.signed or g.op == .ne) continue;
+            const d = if (g.a.eql(b)) g.b else if (g.op == .eq and g.b.eql(b)) g.a else continue;
+            if (w.lessThis(d, a)) |z| return .{ .of = z.of, .less = g.op == .lt, .bits = z.bits };
+        }
+        return null;
+    }
+
+    /// For unsigned `d` as `z - a` that did not wrap, `z`, of `bits`.
+    fn lessThis(w: *const Walker, d: Term, a: Term) ?Part {
+        if (d.tag != .inst) return null;
+        const ir = w.ir;
+        switch (ir.instructions.items(.tag)[d.a]) {
+            .struct_field_val, .sub_wrap => {},
+            else => return null,
+        }
+        const info = w.intInfo(@as(Inst.Index, @fromBackingInt(d.a)).toRef()) orelse return null;
+        if (info.signedness == .signed) return null;
+        const z = if (w.exactOperands(d, .sub_with_overflow)) |p| (if (p[1].eql(a)) p[0] else return null) else blk: {
+            const op = w.wrapOperands(d, ir.typeOfIndex(@fromBackingInt(d.a), w.ip)) orelse return null;
+            if (op.tag != .sub_wrap or !op.b.eql(a)) return null;
+            if (!w.holds(.{ .op = .le, .signed = false, .bits = @intCast(info.bits), .a = a, .b = op.a })) return null;
+            break :blk op.a;
+        };
+        return .{ .of = z, .less = false, .bits = info.bits };
     }
 
     /// Whether unsigned `f`, `a < b` or `a <= b`, follows by `bound` from
@@ -1592,7 +2243,8 @@ const Walker = struct {
     /// shows `x + d` within its type), or holds as `x + c <= x + d` (`<`
     /// when `c < d`) with `a` and `b` exactly those (`isExact`).
     fn offsetHolds(w: *const Walker, f: Fact) bool {
-        if (f.signed or (f.op != .lt and f.op != .le)) return false;
+        if (f.op != .lt and f.op != .le) return false;
+        if (f.signed) return if (w.chain(f.a, 0, f.b, 0, true)) |op| f.op == .le or op == .lt else false;
         const a = w.offset(f.a, false);
         if (w.bound(a.x, a.c, f.b, a.bits)) |op| if (f.op == .le or op == .lt) return true;
         const b = w.offset(f.b, false);
@@ -1613,13 +2265,15 @@ const Walker = struct {
     /// c` (`offset`), with `x` what a variable holds there. In the body,
     /// loads of the variable not after a store are the variable at the
     /// loop's entry stamp, which the candidate names. Walks the body
-    /// assuming them (`spec`); returns whether they held at every
-    /// `repeat`, and else undoes what that walk changed.
+    /// assuming them (`spec`), and where some did not hold at every
+    /// `repeat`, undoes what that walk changed and walks it again with the
+    /// others; returns whether a walk's candidates all held.
     fn speculate(w: *Walker, loop: Inst.Index, insts: []const Inst.Index, ls: *const LoopStored) Allocator.Error!bool {
         const s = w.s;
         const gpa = w.gpa;
         const stamp = w.tick();
-        s.cands.clearRetainingCapacity();
+        const first = s.cands.items.len;
+        defer s.cands.shrinkRetainingCapacity(first);
         // A variable the loop does not store keeps its value (`pinInvariant`),
         // so facts on it hold in the loop without being candidates.
         for (w.recent()) |g| {
@@ -1628,17 +2282,17 @@ const Walker = struct {
             const v = w.variableOf(o.x) orelse continue;
             if (!ls.has(v)) continue;
             try s.cands.append(gpa, .{ .v = v, .base = .{ .tag = .variable, .a = v, .b = stamp }, .c = o.c, .op = g.op, .bits = g.bits, .y = g.b });
-            if (s.cands.items.len == 8) break;
+            if (s.cands.items.len - first == 8) break;
         }
         // An unsigned variable's largest value before the loop, when the
         // loop only stores to it what is likely no larger (`shrinks`): a
         // count down (`index -= 2`) or a mask (`idx & mask`).
         const st = s.stored.items;
         for (0..@min(st.len, 16)) |j| {
-            if (s.cands.items.len >= 12) break;
+            if (s.cands.items.len - first >= 12) break;
             const v = st[st.len - 1 - j];
             if (s.kind.items[v] != .variable or !ls.has(v)) continue;
-            if (for (s.cands.items) |g| (if (g.v == v) break true) else false) continue;
+            if (for (s.cands.items[first..]) |g| (if (g.v == v) break true) else false) continue;
             const info = w.varInfo(v) orelse continue;
             if (info.signedness == .signed) continue;
             const r = w.range(w.varTerm(v), info);
@@ -1655,76 +2309,243 @@ const Walker = struct {
         // only stores to it what is likely no smaller (`LoopVar.grows`): a count
         // up (`i += 4`).
         for (w.recent()) |g| {
-            if (s.cands.items.len >= 12) break;
+            if (s.cands.items.len - first >= 12) break;
             if (g.signed or (g.op != .lt and g.op != .le) or !g.a.isConst()) continue;
             const v = w.variableOf(g.b) orelse continue;
             if (!g.b.eql(w.varTerm(v)) or !ls.has(v)) continue;
-            if (for (s.cands.items) |c| (if (c.v == v and c.kind == .lower) break true) else false) continue;
+            if (for (s.cands.items[first..]) |c| (if (c.v == v and c.kind == .lower) break true) else false) continue;
             if (!ls.all) if (ls.find(v)) |lv| if (!lv.grows) continue;
             if (ls.all) continue;
             try s.cands.append(gpa, .{ .kind = .lower, .v = v, .base = .{ .tag = .variable, .a = v, .b = stamp }, .c = 0, .op = g.op, .bits = g.bits, .y = g.a });
         }
         for (0..@min(st.len, 16)) |j| {
-            if (s.cands.items.len >= 12) break;
+            if (s.cands.items.len - first >= 12) break;
             const v = st[st.len - 1 - j];
             if (s.kind.items[v] != .variable or !ls.has(v)) continue;
             const t = w.varTerm(v);
             if (t.tag != .konst) continue;
             const info = w.varInfo(v) orelse continue;
             if (info.signedness == .signed) continue;
-            if (for (s.cands.items) |c| (if (c.v == v and c.kind == .stride) break true) else false) continue;
+            if (for (s.cands.items[first..]) |c| (if (c.v == v and c.kind == .stride) break true) else false) continue;
             if (ls.all) continue;
             const m = stride(ls.find(v) orelse continue, t.value());
             if (m < 2) continue;
             try s.cands.append(gpa, .{ .kind = .stride, .v = v, .base = .{ .tag = .variable, .a = v, .b = stamp }, .c = m, .op = .eq, .bits = @intCast(info.bits), .y = .konst(@intCast(@mod(t.value(), m))) });
         }
-        if (s.cands.items.len == 0) return false;
+        // What a variable the loop only makes less, or may, held before
+        // (`hi = mid` in a binary search of `s[0..hi]`).
+        if (!ls.all) for (ls.vars[0..ls.n]) |*lv| {
+            if (s.cands.items.len - first >= 12) break;
+            // Not one that only adds to it.
+            if (lv.inner or (lv.copy == null and lv.total != std.math.maxInt(u64))) continue;
+            if (std.mem.findScalar(u32, st[st.len -| 16..], lv.v) == null) continue;
+            const info = w.varInfo(lv.v) orelse continue;
+            const t = w.varTerm(lv.v);
+            if (info.signedness == .signed or t.isConst() or t.tag == .none) continue;
+            try s.cands.append(gpa, .{ .v = lv.v, .base = .{ .tag = .variable, .a = lv.v, .b = stamp }, .c = 0, .op = .le, .bits = @intCast(info.bits), .y = t });
+        };
+        // `i <= n` where the loop runs while `i < n` (or `i != n`), which
+        // holds where it ends too: with `count <= i`, `out[0..count]` after
+        // it is in bounds.
+        if (w.loopLimit(insts, ls)) |l| if (s.cands.items.len - first < 12) {
+            const info = w.varInfo(l.v).?;
+            const bits: u8 = @intCast(@max(info.bits, l.bits));
+            const known = for (s.cands.items[first..]) |g| {
+                if (g.v == l.v and g.kind == .upper and g.y.eql(l.y)) break true;
+            } else false;
+            if (!known and w.provesDirect(.{ .op = .le, .signed = false, .bits = bits, .a = w.varTerm(l.v), .b = l.y }, .{ .signedness = .unsigned, .bits = bits }) == true)
+                try s.cands.append(gpa, .{ .v = l.v, .base = .{ .tag = .variable, .a = l.v, .b = stamp }, .c = 0, .op = .le, .bits = bits, .y = l.y });
+        };
+        try w.counters(ls, stamp, first);
+        for (0..3) |_| {
+            if (s.cands.items.len - first == 0) return false;
+            const failed = try w.speculateOnce(loop, insts, ls, first);
+            if (failed == 0) return true;
+            // Those that held may have because of those that did not.
+            const again = w.tick();
+            var n = first;
+            for (s.cands.items[first..], 0..) |g, k| if (failed & (@as(u32, 1) << @intCast(k)) == 0) {
+                s.cands.items[n] = g;
+                s.cands.items[n].base.b = again;
+                if (g.kind == .pair or g.kind == .sum) s.cands.items[n].y.b = again;
+                n += 1;
+            };
+            s.cands.shrinkRetainingCapacity(n);
+        }
+        return false;
+    }
+
+    const Limit = struct { v: u32, y: Term, bits: u16 };
+
+    /// For a loop whose body starts by comparing `v < y` or `v != y`, with
+    /// `v` an unsigned variable it only adds constants to, and `y` a value
+    /// from before the loop: both.
+    fn loopLimit(w: *const Walker, insts: []const Inst.Index, ls: *const LoopStored) ?Limit {
+        if (ls.all) return null;
+        const ir = w.ir;
+        const datas = ir.instructions.items(.data);
+        var rest = insts;
+        var i: usize = 0;
+        for (0..16) |_| {
+            if (i == rest.len) return null;
+            const ii = @backingInt(rest[i]);
+            i += 1;
+            switch (ir.instructions.items(.tag)[ii]) {
+                .block => {
+                    const x = ir.extraData(Ir.Block, datas[ii].ty_pl.payload);
+                    rest = ir.bodySlice(x.end, x.data.body_len);
+                    i = 0;
+                },
+                .cmp_lt, .cmp_neq => {
+                    const bin = datas[ii].bin_op;
+                    const v = w.loadedVar(bin.lhs) orelse return null;
+                    const lv = ls.find(v) orelse return null;
+                    const info = w.varInfo(v) orelse return null;
+                    if (!lv.steps or info.signedness == .signed) return null;
+                    return .{ .v = v, .y = w.before(bin.rhs, ls) orelse return null, .bits = info.bits };
+                },
+                .cond_br, .switch_br, .loop => return null,
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    /// The value of `r`, used in the loop about to be walked, when it is
+    /// one from before the loop: computed there, or in the loop a load of a
+    /// variable the loop does not store or of a `*const` alloc stored
+    /// before it, or the length of such a slice.
+    fn before(w: *const Walker, r: Inst.Ref, ls: *const LoopStored) ?Term {
+        const i = r.toIndex() orelse return w.term(r);
+        const s = w.s;
+        // An instruction outside the loop used in it ran before it.
+        if (!ls.contains(s.place.items[@backingInt(i)])) return w.term(r);
+        const data = w.ir.instructions.items(.data)[@backingInt(i)];
+        switch (w.ir.instructions.items(.tag)[@backingInt(i)]) {
+            .load => {
+                const p = @backingInt(data.ty_op.operand.toIndex() orelse return null);
+                switch (s.kind.items[p]) {
+                    .variable => return if (ls.has(p)) null else w.varTerm(p),
+                    .constant => return if (ls.contains(s.place.items[p]) or s.value.items[p].tag == .none) null else s.value.items[p],
+                    .other, .stored_once => return null,
+                }
+            },
+            .slice_len => return w.lenOf(w.before(data.ty_op.operand, ls) orelse return null),
+            else => return null,
+        }
+    }
+
+    /// Adds the candidates on what the loop counts, for each variable `c`
+    /// whose stores each add at most a bounded amount (`LoopVar.total`, `S`
+    /// for all that one iteration's path runs), and a variable `i` every
+    /// store of which adds a constant, at least `I` in all at each
+    /// `repeat` (`repeatHolds` shows both):
+    ///
+    /// - `c <= i` at the loop's start (`pair`), when it holds before the
+    ///   loop and `S <= I`: each iteration adds at most as much to `c` as
+    ///   to `i`. Then `i < len` bounds `c`, and `c + 1`.
+    /// - `c <= c0 + S * ((i - i0) / I)` there (`sum`): `n` iterations have
+    ///   added at most `n * S` to `c` and at least `n * I` to `i`.
+    ///
+    /// `i` does not wrap (`over` counts only additions that cannot). `c`
+    /// may: that only makes it less.
+    fn counters(w: *Walker, ls: *const LoopStored, stamp: u32, first: usize) Allocator.Error!void {
+        const s = w.s;
+        if (ls.all or ls.n < 2) return;
+        const most = std.math.maxInt(u64);
+        for (ls.vars[0..ls.n]) |*c| {
+            if (c.inner or c.total == most) continue;
+            const ci = w.varInfo(c.v) orelse continue;
+            if (ci.signedness == .signed) continue;
+            const st = s.stored.items;
+            const last = st[st.len -| 16..];
+            // Stored before the loop (not declared in it).
+            if (std.mem.findScalar(u32, last, c.v) == null) continue;
+            const c0 = w.varTerm(c.v);
+            // The last variables stored before the loop first: a `for`
+            // loop's index is.
+            var found: usize = 0;
+            for (0..last.len) |j| {
+                const v = st[st.len - 1 - j];
+                if (v == c.v or found == 2 or s.kind.items[v] != .variable) continue;
+                const i = ls.find(v) orelse continue;
+                if (!i.steps or i.inner or i.step == 0 or (c.copy != null and c.copy != v)) continue;
+                const ii = w.varInfo(v) orelse continue;
+                if (ii.signedness == .signed) continue;
+                // Tried already.
+                if (std.mem.findScalar(u32, st[st.len - j ..], v) != null) continue;
+                found += 1;
+                const base: Term = .{ .tag = .variable, .a = c.v, .b = stamp };
+                const y: Term = .{ .tag = .variable, .a = v, .b = stamp };
+                const bits: u8 = @intCast(@max(ci.bits, ii.bits));
+                const wide: Type.IntInfo = .{ .signedness = .unsigned, .bits = bits };
+                const y0 = w.varTerm(v);
+                if (s.cands.items.len - first < 24 and c.total <= i.step and w.provesDirect(.{ .op = .le, .signed = false, .bits = bits, .a = c0, .b = y0 }, wide) == true)
+                    try s.cands.append(w.gpa, .{ .kind = .pair, .v = c.v, .base = base, .c = 0, .op = .le, .bits = bits, .y = y, .w = v });
+                const rc = w.range(c0, ci);
+                const ri = w.range(y0, ii);
+                if (s.cands.items.len - first < 24 and c.copy == null and rc.lo <= rc.hi and ri.lo <= ri.hi and rc.hi < limits(ci).hi)
+                    try s.cands.append(w.gpa, .{ .kind = .sum, .v = c.v, .base = base, .c = c.total, .op = .le, .bits = bits, .y = y, .w = v, .lim = rc.hi, .from = ri.lo, .step = i.step });
+            }
+        }
+    }
+
+    /// Walks loop `loop` assuming the candidates; returns a bit for each
+    /// that failed at a `repeat`, and then undoes what the walk changed.
+    fn speculateOnce(w: *Walker, loop: Inst.Index, insts: []const Inst.Index, ls: *const LoopStored, first: usize) Allocator.Error!u32 {
+        const s = w.s;
+        const gpa = w.gpa;
+        const stamp = s.cands.items[first].base.b;
         // What a failed walk must restore.
         const depth = s.facts.items.len;
         const stats = w.stats;
         const from = s.stored.items.len;
-        s.undo.clearRetainingCapacity();
-        s.saved_exits.clearRetainingCapacity();
+        const undo = s.undo.items.len;
+        const saved = s.saved_exits.items.len;
+        defer s.saved_exits.shrinkRetainingCapacity(saved);
         try s.saved_exits.appendSlice(gpa, s.exits.items);
         const log = s.vlog.items.len;
         const nlen = s.nlog.items.len;
         // A candidate with no offset is a fact, which every rule reads.
-        for (s.cands.items) |g| switch (g.kind) {
+        for (s.cands.items[first..]) |g| switch (g.kind) {
             .upper => if (g.c == 0) try s.facts.append(gpa, .{ .op = g.op, .signed = false, .bits = g.bits, .a = g.base, .b = g.y }),
             .lower => try s.facts.append(gpa, .{ .op = g.op, .signed = false, .bits = g.bits, .a = g.y, .b = g.base }),
-            .stride => {},
+            .pair => try s.facts.append(gpa, .{ .op = .le, .signed = false, .bits = g.bits, .a = g.base, .b = g.y }),
+            .stride, .sum => {},
         };
         const outer = w.stamp;
         w.stamp = stamp;
         try w.pinInvariant(ls, outer);
-        w.spec = .{ .loop = loop, .ok = true };
+        var spec: Spec = .{ .loop = loop, .first = first, .n = s.cands.items.len - first, .outer = w.spec };
+        w.spec = &spec;
         try w.body(insts);
-        const ok = w.spec.?.ok;
-        w.spec = null;
+        w.spec = spec.outer;
         w.stamp = outer;
-        s.cands.clearRetainingCapacity();
-
-        if (ok) return true;
+        if (spec.failed == 0) {
+            // Nothing undoes it any more.
+            if (w.spec == null) s.undo.clearRetainingCapacity();
+            return 0;
+        }
         const ir = w.ir;
         var k = s.undo.items.len;
-        while (k > 0) {
+        while (k > undo) {
             k -= 1;
             const u = s.undo.items[k];
             ir.instructions.items(.tag)[u.i] = u.tag;
             ir.instructions.items(.data)[u.i] = u.data;
             s.exact.setValue(u.i, u.exact);
         }
+        s.undo.shrinkRetainingCapacity(undo);
         w.stats = stats;
         s.facts.shrinkRetainingCapacity(depth);
         // Blocks push and pop their exits in balance.
-        assert(s.exits.items.len == s.saved_exits.items.len);
-        @memcpy(s.exits.items, s.saved_exits.items);
+        @memcpy(s.exits.items, s.saved_exits.items[saved..]);
         // The variables hold again what they held before the loop (the
         // exits' snapshots the walk took stay unused in `snaps`).
         w.rollback(log);
         w.dropNumbers(nlen);
         s.stored.shrinkRetainingCapacity(from);
-        return false;
+        return spec.failed;
     }
 
     /// What loop `loop` (with body `insts`) stores (`LoopStored`), from
@@ -1733,6 +2554,7 @@ const Walker = struct {
         const s = w.s;
         if (s.loop_index.get(@backingInt(loop))) |k| return s.loop_stored.items[k];
         s.loop_stack.clearRetainingCapacity();
+        s.paths.clearRetainingCapacity();
         try w.scanLoop(loop, insts);
         return s.loop_stored.items[s.loop_index.get(@backingInt(loop)).?];
     }
@@ -1740,11 +2562,12 @@ const Walker = struct {
     fn scanLoop(w: *Walker, loop: Inst.Index, insts: []const Inst.Index) Allocator.Error!void {
         const s = w.s;
         const k: u32 = @intCast(s.loop_stored.items.len);
-        try s.loop_stored.append(w.gpa, .{});
+        try s.loop_stored.append(w.gpa, .{ .start = w.places });
         try s.loop_index.put(w.gpa, @backingInt(loop), k);
         try s.loop_stack.append(w.gpa, k);
         try w.scanLoops(insts);
         _ = s.loop_stack.pop();
+        s.loop_stored.items[k].end = w.places;
     }
 
     /// Records each store to a variable in `insts` (and the bodies in
@@ -1755,6 +2578,8 @@ const Walker = struct {
         for (insts) |inst| {
             const ii = @backingInt(inst);
             const data = ir.instructions.items(.data)[ii];
+            w.places += 1;
+            s.place.items[ii] = w.places;
             switch (ir.instructions.items(.tag)[ii]) {
                 .store => if (data.bin_op.lhs.toIndex()) |p| if (s.kind.items[@backingInt(p)] == .variable) {
                     const a = @backingInt(p);
@@ -1788,6 +2613,7 @@ const Walker = struct {
                             },
                         }
                     };
+                    const added = w.addedBy(a, data.bin_op.rhs, t);
                     for (s.loop_stack.items) |k| {
                         const ls = &s.loop_stored.items[k];
                         if (ls.all) continue;
@@ -1803,6 +2629,18 @@ const Walker = struct {
                             break :add &ls.vars[ls.n - 1];
                         };
                         lv.grows = lv.grows and grows;
+                        lv.steps = lv.steps and added != null and !t.isConst() and added.?.constant;
+                        if (k != s.loop_stack.items[s.loop_stack.items.len - 1]) {
+                            lv.inner = true;
+                        } else {
+                            const old = lv.total;
+                            lv.total = if (added) |x| old +| x.most else std.math.maxInt(u64);
+                            if (added) |x| if (x.copy) |c| {
+                                if (lv.copy != null and lv.copy != c) lv.total = std.math.maxInt(u64);
+                                lv.copy = c;
+                            };
+                            if (lv.total != old) try s.paths.append(w.gpa, .{ .loop = k, .v = @intCast(lv - &ls.vars[0]), .old = old });
+                        }
                         if (t.isConst()) {
                             if (lv.first) |f0| {
                                 lv.spread = gcd0(lv.spread, @intCast(@min(@abs(t.value() - f0), std.math.maxInt(u64))));
@@ -1820,16 +2658,86 @@ const Walker = struct {
                 },
                 .cond_br => {
                     const x = ir.extraData(Ir.CondBr, data.pl_op.payload);
-                    try w.scanLoops(ir.bodySlice(x.end, x.data.then_body_len + x.data.else_body_len));
+                    const from = s.paths.items.len;
+                    try w.scanBranch(ir.bodySlice(x.end, x.data.then_body_len));
+                    try w.scanBranch(ir.bodySlice(x.end + x.data.then_body_len, x.data.else_body_len));
+                    w.endBranches(from);
                 },
                 .switch_br => {
+                    const from = s.paths.items.len;
                     var it = ir.switchCases(data.pl_op.payload);
-                    while (it.next()) |c| try w.scanLoops(c.body);
-                    try w.scanLoops(it.elseBody());
+                    while (it.next()) |c| try w.scanBranch(c.body);
+                    try w.scanBranch(it.elseBody());
+                    w.endBranches(from);
                 },
                 else => {},
             }
         }
+    }
+
+    /// Scans one side of a branch, and puts each `LoopVar.total` back to
+    /// what it was before, for the other sides: one iteration runs one.
+    fn scanBranch(w: *Walker, insts: []const Inst.Index) Allocator.Error!void {
+        const s = w.s;
+        const from = s.paths.items.len;
+        try w.scanLoops(insts);
+        const paths = s.paths.items[from..];
+        for (paths) |*p| p.new = s.loop_stored.items[p.loop].vars[p.v].total;
+        var k = paths.len;
+        while (k > 0) {
+            k -= 1;
+            s.loop_stored.items[paths[k].loop].vars[paths[k].v].total = paths[k].old;
+        }
+    }
+
+    /// After a branch's sides (`scanBranch`, their steps from `from`):
+    /// each total is the largest of any side's.
+    fn endBranches(w: *Walker, from: usize) void {
+        for (w.s.paths.items[from..]) |p| {
+            const t = &w.s.loop_stored.items[p.loop].vars[p.v].total;
+            t.* = @max(t.*, p.new);
+        }
+    }
+
+    const Added = struct { most: u64, constant: bool = false, copy: ?u32 = null };
+
+    /// The most a store of `r` (term `t`) to unsigned variable `a` likely
+    /// adds to it (`LoopVar.total`); null when it stores anything but a
+    /// sum with its value, a constant, or another variable plus one.
+    fn addedBy(w: *const Walker, a: u32, r: Inst.Ref, t: Term) ?Added {
+        const info = w.varInfo(a) orelse return null;
+        if (info.signedness == .signed) return null;
+        if (t.isConst()) return .{ .most = @intCast(t.value()) };
+        if (w.loadedVar(r)) |v| return if (v == a) .{ .most = 0 } else .{ .most = 0, .copy = v };
+        const ir = w.ir;
+        const datas = ir.instructions.items(.data);
+        const i = r.toIndex() orelse return null;
+        const bin: Ir.Bin = switch (ir.instructions.items(.tag)[@backingInt(i)]) {
+            .add_wrap => .{ .lhs = datas[@backingInt(i)].bin_op.lhs, .rhs = datas[@backingInt(i)].bin_op.rhs },
+            .struct_field_val => blk: {
+                const sf = ir.extraData(Ir.StructField, datas[@backingInt(i)].ty_pl.payload).data;
+                const op = sf.operand.toIndex() orelse return null;
+                if (sf.index != 0 or ir.instructions.items(.tag)[@backingInt(op)] != .add_with_overflow) return null;
+                break :blk ir.extraData(Ir.Bin, datas[@backingInt(op)].ty_pl.payload).data;
+            },
+            else => return null,
+        };
+        for ([2]Ir.Bin{ bin, .{ .lhs = bin.rhs, .rhs = bin.lhs } }) |b| {
+            const v = w.loadedVar(b.lhs) orelse continue;
+            const by = w.term(b.rhs);
+            const hi = w.rangeIn(by, info, 1).hi;
+            if (hi < 0) return null;
+            return .{ .most = @intCast(hi), .constant = v == a and by.isConst(), .copy = if (v == a) null else v };
+        }
+        return null;
+    }
+
+    /// The variable `r` is a load of.
+    fn loadedVar(w: *const Walker, r: Inst.Ref) ?u32 {
+        const i = r.toIndex() orelse return null;
+        if (w.ir.instructions.items(.tag)[@backingInt(i)] != .load) return null;
+        const p = w.ir.instructions.items(.data)[@backingInt(i)].ty_op.operand.toIndex() orelse return null;
+        return if (w.s.kind.items[@backingInt(p)] == .variable) @backingInt(p) else null;
     }
 
     /// At a loop's start (`stamp` set, `outer` the enclosing one's): the
@@ -1866,45 +2774,54 @@ const Walker = struct {
         return null;
     }
 
-    /// Whether every candidate holds at a `repeat`, for what its variable
+    /// Whether candidate `g` holds at a `repeat`, for what its variable
     /// holds here: unchanged since the loop's start, by `bound` on the
     /// value itself, or as `x + c0` (`offset`) with `x + c0 + c op y` from
     /// `bound`, which also shows no addition in `x + c0` wrapped.
-    fn repeatHolds(w: *const Walker) bool {
-        for (w.s.cands.items) |g| {
-            const now = w.varTerm(g.v);
-            if (now.eql(g.base)) continue;
-            switch (g.kind) {
-                .upper => {},
-                // At least the constant by the value's own bounds (`i + 1`
-                // exact, with `i` at least it).
-                .lower => {
-                    const lo = w.range(now, .{ .signedness = .unsigned, .bits = g.bits }).lo;
-                    if (lo > g.y.value() or (g.op == .le and lo == g.y.value())) continue;
-                    return false;
-                },
-                // The value at the start plus a multiple of the step,
-                // exactly, or a constant of the same remainder.
-                .stride => {
-                    if (now.tag == .konst and @mod(now.value(), g.c) == g.y.value()) continue;
-                    const o = w.offset(now, true);
-                    if (o.x.eql(g.base) and o.c % g.c == 0) continue;
-                    return false;
-                },
-            }
-            // Within a constant bound by the value's own bounds.
-            if (g.c == 0 and g.y.isConst()) {
-                const hi = w.range(now, .{ .signedness = .unsigned, .bits = g.bits }).hi;
-                if (hi < g.y.value() or (g.op == .le and hi == g.y.value())) continue;
-            }
-            // A fact on the value itself.
-            if (w.bound(now, g.c, g.y, 0)) |op| if (g.op == .le or op == .lt) continue;
-            const o = w.offset(now, false);
-            const c = std.math.add(u64, o.c, g.c) catch return false;
-            const op = w.bound(o.x, c, g.y, o.bits) orelse return false;
-            if (g.op == .lt and op != .lt) return false;
+    fn repeatHolds(w: *const Walker, g: Cand) bool {
+        const now = w.varTerm(g.v);
+        switch (g.kind) {
+            .upper => {},
+            // At least the constant by the value's own bounds (`i + 1`
+            // exact, with `i` at least it).
+            .lower => {
+                if (now.eql(g.base)) return true;
+                const lo = w.range(now, .{ .signedness = .unsigned, .bits = g.bits }).lo;
+                return lo > g.y.value() or (g.op == .le and lo == g.y.value());
+            },
+            // The value at the start plus a multiple of the step,
+            // exactly, or a constant of the same remainder.
+            .stride => {
+                if (now.eql(g.base)) return true;
+                if (now.tag == .konst and @mod(now.value(), g.c) == g.y.value()) return true;
+                const o = w.offset(now, true);
+                return o.x.eql(g.base) and o.c % g.c == 0;
+            },
+            // At most `i + k`, `i` the index at the start, which holds at
+            // least `i + k` now. (`above` reads `c <= i` at the start.)
+            .pair => {
+                const least = w.over(w.varTerm(g.w), g.y, 3) orelse return false;
+                return (w.above(now, g.y, 4) orelse return false) <= least;
+            },
+            // At most `c + S`, with the index at least `i + I`: then
+            // `c0 + S * ((i - i0) / I) + S <= c0 + S * ((i + I - i0) / I)`.
+            .sum => {
+                const least = w.over(w.varTerm(g.w), g.y, 3) orelse return false;
+                return least >= g.step and (w.above(now, g.base, 4) orelse return false) <= g.c;
+            },
         }
-        return true;
+        if (now.eql(g.base)) return true;
+        // Within a constant bound by the value's own bounds.
+        if (g.c == 0 and g.y.isConst()) {
+            const hi = w.range(now, .{ .signedness = .unsigned, .bits = g.bits }).hi;
+            if (hi < g.y.value() or (g.op == .le and hi == g.y.value())) return true;
+        }
+        // A fact on the value itself.
+        if (w.bound(now, g.c, g.y, 0)) |op| if (g.op == .le or op == .lt) return true;
+        const o = w.offset(now, false);
+        const c = std.math.add(u64, o.c, g.c) catch return false;
+        const op = w.bound(o.x, c, g.y, o.bits) orelse return false;
+        return g.op == .le or op == .lt;
     }
 
     /// The integer type variable `v` (an alloc) holds, if at most 64 bits.
@@ -2012,6 +2929,10 @@ const Walker = struct {
     }
 
     const max_steps = 256;
+
+    /// How many times over a function's instructions are walked before
+    /// loops in loops take no candidates.
+    const max_walks = 8;
 
     fn assumeStep(w: *Walker, cond: Inst.Ref, truth: bool) Allocator.Error!void {
         if (cond.toIndex() == null) return;
@@ -2207,6 +3128,9 @@ const Walker = struct {
                 // `(x - k) + k` when `x - k` did not wrap: the sum is `x`.
                 if (w.exactOperands(a, .sub_with_overflow)) |p| if (p[1].eql(b)) return true;
                 if (w.exactOperands(b, .sub_with_overflow)) |p| if (p[1].eql(a)) return true;
+                // At most a value `z` that `z - a` was computed from, in
+                // this type or a narrower one.
+                if (!signed) for ([2][2]Term{ .{ a, b }, .{ b, a } }) |q| if (w.room(q[0], q[1])) |r| if (r.bits <= info.bits) return true;
                 // `t + k`, `t` as `x + c` (`offset`), when `bound` gives `x +
                 // c + k <= y` from a fact of a type no wider than this one
                 // (or the chain's), so the sum is at most its maximum.
@@ -2219,7 +3143,8 @@ const Walker = struct {
                 return false;
             },
             .sub_with_overflow => {
-                if (ra.lo - rb.hi >= lim.lo and ra.hi - rb.lo <= lim.hi) return true;
+                const r = w.lessRange(a, b, ra, rb);
+                if (r.lo >= lim.lo and r.hi <= lim.hi) return true;
                 // `a - b` with `b <= a`, unsigned: `0 <= a - b <= a`.
                 if (!signed and w.holds(.{ .op = .le, .signed = false, .bits = @intCast(info.bits), .a = b, .b = a })) return true;
                 return false;
@@ -2271,6 +3196,20 @@ const Walker = struct {
 
     const Range = struct { lo: i128, hi: i128 };
 
+    /// The most a `sum` is while its loop's index is at most `i` (at
+    /// least where it starts): the index has grown by at least `step` in
+    /// each iteration before, so there were at most `(i - from) / step`,
+    /// each adding at most `c`.
+    fn sumLimit(g: Cand, i: i128) i128 {
+        const trips = @divFloor(i - g.from, g.step);
+        return g.lim +| @as(i128, g.c) *| trips;
+    }
+
+    /// How many bits it takes to write `v`, 0 for 0.
+    fn bitLen(v: i128) u8 {
+        return 128 - @as(u8, @clz(@as(u128, @intCast(v))));
+    }
+
     fn limits(info: Type.IntInfo) Range {
         const bits: u7 = @intCast(info.bits);
         return if (info.signedness == .signed)
@@ -2310,15 +3249,12 @@ const Walker = struct {
                 r = .{ .lo = @max(r.lo, lim.lo), .hi = @min(r.hi, lim.hi) };
             }
             blk_none: switch (ir.instructions.items(.tag)[t.a]) {
-                .block => if (w.s.results.get(t.a)) |b| if (b.lo <= b.hi) {
-                    r = .{ .lo = @max(r.lo, b.lo), .hi = @min(r.hi, b.hi) };
-                },
                 .add_wrap, .sub_wrap, .mul_wrap => |tag| if (depth > 0) if (w.intInfo(@as(Inst.Index, @fromBackingInt(@intCast(t.a))).toRef())) |own| {
                     const a = w.rangeIn(w.term(data.bin_op.lhs), own, depth - 1);
                     const b = w.rangeIn(w.term(data.bin_op.rhs), own, depth - 1);
                     const exact: Range = switch (tag) {
                         .add_wrap => .{ .lo = a.lo + b.lo, .hi = a.hi + b.hi },
-                        .sub_wrap => .{ .lo = a.lo - b.hi, .hi = a.hi - b.lo },
+                        .sub_wrap => w.lessRange(w.term(data.bin_op.lhs), w.term(data.bin_op.rhs), a, b),
                         // Unsigned operands only (a product's bounds are
                         // its operands' then). Two 64-bit operands' sum
                         // fits an i128, but even their smallest product
@@ -2347,7 +3283,7 @@ const Walker = struct {
                     var exact: Range = if (add != null)
                         .{ .lo = a.lo + b.lo, .hi = a.hi + b.hi }
                     else if (sub != null)
-                        .{ .lo = a.lo - b.hi, .hi = a.hi - b.lo }
+                        w.lessRange(p[0], p[1], a, b)
                     else if (a.lo >= 0 and b.lo >= 0)
                         .{ .lo = a.lo * b.lo, .hi = std.math.mul(i128, a.hi, b.hi) catch break :blk_none }
                     else
@@ -2385,6 +3321,35 @@ const Walker = struct {
                     const m: Range = if (tag == .min_int) .{ .lo = @min(a.lo, b.lo), .hi = @min(a.hi, b.hi) } else .{ .lo = @max(a.lo, b.lo), .hi = @max(a.hi, b.hi) };
                     r = .{ .lo = @max(r.lo, m.lo), .hi = @min(r.hi, m.hi) };
                 },
+                // `a / b` of values not negative, rounded down: at least
+                // the least `a` over the largest `b`, at most the largest
+                // `a` over the least `b` (0 divides nothing).
+                .div_trunc, .div_floor => if (depth > 0) if (w.intInfo(@as(Inst.Index, @fromBackingInt(@intCast(t.a))).toRef())) |own| {
+                    const a = w.rangeIn(w.term(data.bin_op.lhs), own, depth - 1);
+                    const b = w.rangeIn(w.term(data.bin_op.rhs), own, depth - 1);
+                    if (a.lo < 0 or b.lo < 0 or a.hi < a.lo or b.hi < 1 or b.hi < b.lo) break :blk_none;
+                    r = .{ .lo = @max(r.lo, @divFloor(a.lo, b.hi)), .hi = @min(r.hi, @divFloor(a.hi, @max(b.lo, 1))) };
+                },
+                // Of an unsigned value of `n` bits that takes `k` bits to
+                // write (0 for 0): `n - k` leading zeros, at most `n`
+                // trailing zeros and below `k` unless it is 0, and at
+                // most `k` ones, at least one unless it is 0. More for a
+                // larger value.
+                .clz, .ctz, .popcount => |tag| if (depth > 0) {
+                    const from = w.intInfo(data.ty_op.operand) orelse break :blk_none;
+                    if (from.signedness == .signed) break :blk_none;
+                    const a = w.rangeIn(w.term(data.ty_op.operand), from, depth - 1);
+                    if (a.lo < 0 or a.hi < a.lo) break :blk_none;
+                    const n: i128 = from.bits;
+                    const lo: i128 = bitLen(a.lo);
+                    const hi: i128 = bitLen(a.hi);
+                    const m: Range = switch (tag) {
+                        .clz => .{ .lo = n - hi, .hi = n - lo },
+                        .ctz => .{ .lo = 0, .hi = if (a.lo >= 1) hi - 1 else n },
+                        else => .{ .lo = @intFromBool(a.lo >= 1), .hi = hi },
+                    };
+                    r = .{ .lo = @max(r.lo, m.lo), .hi = @min(r.hi, m.hi) };
+                },
                 // Unsigned (or not negative) `a % b` is below `b` and at
                 // most `a`; `a & b` at most either; `a >> b` at most `a`
                 // shifted by `b`'s least value.
@@ -2405,6 +3370,21 @@ const Walker = struct {
                 else => {},
             }
         }
+        // A merged value's bounds, and those of the values it is near.
+        if (w.phi(t)) |p| {
+            r = .{ .lo = @max(r.lo, p.lo), .hi = @min(r.hi, p.hi) };
+            if (depth > 0) {
+                for (p.ups[0..p.n_ups]) |u| r.hi = @min(r.hi, w.rangeIn(u.x, info, depth - 1).hi + u.k);
+                if (p.low) |l| r.lo = @max(r.lo, w.rangeIn(l.x, info, depth - 1).lo + l.k);
+            }
+        }
+        // A loop's sum, by how far its index is.
+        if (t.tag == .variable and depth > 0) for (w.s.cands.items) |g| {
+            if (g.kind != .sum or !g.base.eql(t)) continue;
+            const i = w.rangeIn(g.y, w.varInfo(g.w) orelse continue, depth - 1);
+            if (i.hi < g.from) continue;
+            r.hi = @min(r.hi, sumLimit(g, i.hi));
+        };
         for (w.recent()) |f| {
             if (f.signed != signed) continue;
             const lim = limits(.{ .signedness = info.signedness, .bits = f.bits });
