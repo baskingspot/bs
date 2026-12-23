@@ -734,8 +734,10 @@ const vreg_count = 10;
 /// bits 0-4 and d8/d9 through d14/d15 in bits 8-11 of `saved`, compact
 /// unwind's frame-mode bits. A value that meets an inline assembly
 /// statement (an operand, its result, or one live across it) takes none
-/// of the registers an assembly statement names (`asmRegs`); the
-/// statement saves those around itself for the others.
+/// of the registers an assembly statement names (`asmRegs`), and the
+/// prologue saves the callee-saved ones for the caller, as LLVM does: a
+/// call to JIT code that breaks the ABI relies on an empty statement that
+/// clobbers them.
 fn allocateRegs(cg: *CodeGen) Error!void {
     const f = &cg.emit.ssa;
     const live = f.live.slice();
@@ -755,8 +757,10 @@ fn allocateRegs(cg: *CodeGen) Error!void {
     defer counts.deinit(cg.gpa);
     var restrictions: [scratch_regs.len + 3]Ssa.Restriction = undefined;
     var n_restrictions: usize = 0;
+    var asm_regs: u32 = 0;
     if (try f.asmCounts(cg.gpa, cg.ir, &counts)) |c| {
-        restrictions[0] = .{ .regs = cg.asmRegs(), .counts = c };
+        asm_regs = cg.asmRegs();
+        restrictions[0] = .{ .regs = asm_regs, .counts = c };
         n_restrictions = 1;
     }
     // The lowerings that write each scratch register; a clobber point
@@ -780,7 +784,7 @@ fn allocateRegs(cg: *CodeGen) Error!void {
         n_restrictions += 1;
     }
     try int128.plan(cg);
-    const used = f.allocate(alloc_regs.len, float_regs.len + vreg_count, survives, cg.pair_base, &cg.split, restrictions[0..n_restrictions]);
+    const used = f.allocate(alloc_regs.len, float_regs.len + vreg_count, survives, cg.pair_base, &cg.split, restrictions[0..n_restrictions]) | asm_regs;
     for (0..5) |k| if (used >> @intCast(2 * k) & 3 != 0) {
         cg.saved |= @as(u16, 1) << @intCast(k);
     };
@@ -5114,8 +5118,8 @@ fn cVaArg(cg: *CodeGen, inst: Inst.Index, ty: Index, list: Ref) Error!void {
 // scratch registers: `{xN}` constraints that register, `r` a free one of
 // x0-x15, `w` a free SIMD register and `x` one of v0-v15; a digit ties an
 // input to that output's register. `X`, `i`, `n`, and `N` inputs are
-// substituted as symbols or immediates. Callee-saved registers the
-// template names or the operands get are saved around it.
+// substituted as symbols or immediates. The function saves callee-saved
+// registers the template or the clobbers name (`allocateRegs`).
 //
 // A named label (`loop:`, `.Lloop:`) belongs to the asm that defines it
 // and is a branch target there only; LLVM's are the module's. `.p2align`,
@@ -5171,12 +5175,13 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         used |= 1 << 15;
     }
     // Callee-saved registers the template mentions or the clobbers name,
-    // saved to slots first. A context switch (zio's) names them only as
-    // clobbers, and its caller's values live in them. A naked function
-    // has no frame to save them in, and saves nothing, as upstream.
-    const naked = cg.fn_ty.cc == .naked;
+    // which the prologue saves (`allocateRegs`) in a function whose values
+    // get registers, saved to slots first in another. A context switch
+    // (zio's) names them only as clobbers, and its caller's values live in
+    // them. A naked function has no frame to save them in, and saves
+    // nothing, as upstream.
     var saved: [10]?Mem = @splat(null);
-    if (!naked) for (19..29) |r| {
+    if (cg.fn_ty.cc != .naked and cg.emit.ssa.no_regs) for (19..29) |r| {
         if (mentionsReg(source, @intCast(r)) or used & (@as(u64, 1) << @intCast(r)) != 0) {
             const m = try cg.allocSlot(8, 8);
             try cg.storeReg(m, @fromBackingInt(@intCast(r)), 8);
