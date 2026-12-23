@@ -1,7 +1,6 @@
-# x86_64 Linux is first class: tests, lint, and ziglint block. The tests run
-# as parallel jobs, one or more of build.zig's test-* steps each, which
-# together are `zig build test`, plus the build and C checks and the release
-# modes, which `just ci` runs too. The macOS job runs every test step and both
+# x86_64 Linux is first class: tests, lint, and ziglint block. The tests are
+# one job, since most of their time is building bs in Debug, and the release
+# modes another. The macOS job runs the tests a Mac can run and both
 # conformance measures on a real Apple Silicon Mac in one job, and does not
 # block until it passes: it is one job because GitHub-hosted macOS runners are
 # scarce and each job is another chance to wait out the queue. The conformance
@@ -10,14 +9,7 @@
 # tests than upstream's baseline (tools/conformance/run.py). It blocks on
 # Linux and shows on the Mac, as the tests do.
 jobs:
-  - recipe: test-steps test-link-1
-  - recipe: test-steps test-link-2
-  - recipe: test-steps test-run-1
-  - recipe: test-steps test-run-2
-  - recipe: test-steps test-edit
-  - recipe: test-steps test-cache
-  - recipe: test-steps test-diag test-unit
-  - recipe: test-steps test-build test-cc test-maker
+  - recipe: test
   - recipe: release-modes
   - recipe: lint
   - recipe: ziglint

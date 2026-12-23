@@ -1,6 +1,6 @@
 // A shared library of C++ only (`bs build-lib -dynamic -lc++ --version`):
 // libc++ is built into it, as upstream builds it, and its soname is
-// libsxx.so.1 (build.zig, `addLinkInputTests`); so_cxx_main.zig loads it.
+// libsxx.so.1 (build.zig, `addPrograms`); so_cxx_main.zig loads it.
 #include <stdexcept>
 #include <string>
 

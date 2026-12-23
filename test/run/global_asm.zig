@@ -47,10 +47,10 @@ comptime {
 // Upstream's test/behavior/asm.zig does this too, but skips the call.
 comptime {
     asm (".globl " ++ prefix ++ "twice_alias");
-    asm (".set " ++ prefix ++ "twice_alias, " ++ prefix ++ "zig_twice\n.set " ++ prefix ++ "clamp_alias, " ++ prefix ++ "clamp10\n.globl " ++ prefix ++ "clamp_alias");
+    asm (".set " ++ prefix ++ "twice_alias, " ++ prefix ++ "doubled\n.set " ++ prefix ++ "clamp_alias, " ++ prefix ++ "clamp10\n.globl " ++ prefix ++ "clamp_alias");
 }
 
-export fn zig_twice(x: i32) i32 {
+export fn doubled(x: i32) i32 {
     return 2 * x;
 }
 

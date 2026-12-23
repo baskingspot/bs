@@ -1,5 +1,5 @@
 /* A shared library that bs's executables import from (build.zig,
- * `addLinkInputTests`): versioned functions, and a data object with an
+ * `addPrograms`): versioned functions, and a data object with an
  * alias that the library's own code uses. */
 int shared_counter = 41;
 extern int shared_counter_alias __attribute__((alias("shared_counter")));

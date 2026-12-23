@@ -1,4 +1,4 @@
-// A C++ source of a -lc++ executable (build.zig, `addLinkInputTests`):
+// A C++ source of a -lc++ executable (build.zig, `addPrograms`):
 // exceptions thrown through frames with cleanups and caught by type, RTTI,
 // a static constructor, thread_local with a dynamic initializer, and the
 // standard library. Upstream prints the same.

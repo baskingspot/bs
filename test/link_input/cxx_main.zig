@@ -1,5 +1,5 @@
 //! Calls a C++ source of a -lc++ executable (build.zig,
-//! `addLinkInputTests`); upstream prints the same.
+//! `addPrograms`); upstream prints the same.
 const std = @import("std");
 const builtin = @import("builtin");
 extern fn cxx_run() c_int;

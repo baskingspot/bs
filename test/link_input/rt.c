@@ -1,6 +1,6 @@
 /* C calling compiler_rt's soft-float, 128-bit integer and atomic helpers,
  * which bs generates from upstream's compiler_rt (build.zig,
- * `addLinkInputTests`): f128 and f16 conversions, comparisons and
+ * `addPrograms`): f128 and f16 conversions, comparisons and
  * arithmetic, 128-bit division, a lock-based atomic, and function
  * multiversioning's CPU model. */
 typedef struct { long a[4]; } big;

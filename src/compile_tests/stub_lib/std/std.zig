@@ -2,6 +2,7 @@
 //! the start code and panic handlers are as small as they can be. The start
 //! code has std's call chain, so that errors keep their reference traces.
 
+const arch = @import("builtin").cpu.arch;
 const root = @import("root");
 
 pub const lang = @import("lang.zig");
@@ -28,6 +29,7 @@ pub const Target = struct {
             x86,
             x86_64,
             aarch64,
+            aarch64_be,
 
             pub fn endian(_: Arch) std.lang.Endian {
                 return .little;
@@ -223,23 +225,42 @@ pub const Thread = struct {
 };
 
 fn write(fd: usize, bytes: []const u8) void {
-    _ = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [number] "{rax}" (1),
-          [arg1] "{rdi}" (fd),
-          [arg2] "{rsi}" (@intFromPtr(bytes.ptr)),
-          [arg3] "{rdx}" (bytes.len),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+    switch (arch) {
+        .aarch64 => _ = asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (64),
+              [arg1] "{x0}" (fd),
+              [arg2] "{x1}" (@intFromPtr(bytes.ptr)),
+              [arg3] "{x2}" (bytes.len),
+            : .{ .memory = true }),
+        else => _ = asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [number] "{rax}" (1),
+              [arg1] "{rdi}" (fd),
+              [arg2] "{rsi}" (@intFromPtr(bytes.ptr)),
+              [arg3] "{rdx}" (bytes.len),
+            : .{ .rcx = true, .r11 = true, .memory = true }),
+    }
 }
 
 const start = struct {
     // ziglint-ignore: Z031 -- the entry point's name
     fn _start() callconv(.naked) noreturn {
-        asm volatile (
-            \\ xorl %%ebp, %%ebp
-            \\ movq %%rsp, %%rdi
-            \\ andq $-16, %%rsp
-            \\ callq %[posixCallMainAndExit:P]
+        asm volatile (switch (arch) {
+                .aarch64 =>
+                \\ mov fp, #0
+                \\ mov lr, #0
+                \\ mov x0, sp
+                \\ and sp, x0, #-16
+                \\ b %[posixCallMainAndExit]
+                ,
+                else =>
+                \\ xorl %%ebp, %%ebp
+                \\ movq %%rsp, %%rdi
+                \\ andq $-16, %%rsp
+                \\ callq %[posixCallMainAndExit:P]
+                ,
+            }
             :
             : [posixCallMainAndExit] "X" (&posixCallMainAndExit),
         );
@@ -268,11 +289,18 @@ const start = struct {
     }
 
     fn exit(code: u8) noreturn {
-        asm volatile ("syscall"
-            :
-            : [number] "{rax}" (231),
-              [arg1] "{rdi}" (code),
-            : .{ .rcx = true, .r11 = true, .memory = true });
+        switch (arch) {
+            .aarch64 => asm volatile ("svc #0"
+                :
+                : [number] "{x8}" (94),
+                  [arg1] "{x0}" (code),
+                : .{ .memory = true }),
+            else => asm volatile ("syscall"
+                :
+                : [number] "{rax}" (231),
+                  [arg1] "{rdi}" (code),
+                : .{ .rcx = true, .r11 = true, .memory = true }),
+        }
         unreachable;
     }
 };

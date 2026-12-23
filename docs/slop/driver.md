@@ -57,19 +57,22 @@ The former core's tests were 300,000 lines, and moving them one by one would hav
 
 `zig build test-fast` (`just fast`) is that suite. From an empty cache `just fast` takes 41 to 44 s on a 4-core orb, and plain `zig build test-fast` 50 to 56 s, because its job limit keeps ready steps waiting (2026-12-23). To add a test, take the first of these that can show the defect:
 
-1. A unit test beside the code, or a case in `src/compile_tests.zig`, which compiles in memory: no file, no child. Every `test/diag` program is one, except those for aarch64 and those that import std, and so are the links whose result is an error or a symbol in the image. The programs compile against `src/compile_tests/stub_lib`, a std of a few hundred lines, in about 10 ms each; the real std takes a Debug bs 4 s.
+1. A unit test beside the code, or a case in `src/compile_tests.zig`, which compiles in memory: no file, no child. Every `test/diag` program is one, for its own target, except those that import std (`test-fast` compiles those together, once), and so are the links whose result is an error or a symbol in the image. The programs compile against `src/compile_tests/stub_lib`, a std of a few hundred lines, in about 10 ms each; the real std takes a Debug bs 4 s.
 2. A `case_N` in `test/programs/corpus`: 5,679 small programs from the former core's tests, compiled as one executable that reports each wrong result by its case's name. One more case costs under a millisecond.
 3. A program in `test/run`, when the result is a panic, a signal, a stack trace, or output. `test/programs/programs.zig` compiles them all into one executable, which forks a child for each and compares it with the program's `//!` headers. A `//! link:` header names the C, assembly and Zig objects it links, and `//! frames:` the frames of its trace. A program that exports its own `memcpy` cannot join them: bs then compiles everything twice. Programs with `//! libc: true` are a second executable, linked against glibc and seven shared libraries, one of them bs's own; build.zig (`addPrograms`) compiles it for a CPU with AVX2, for the programs that ask for one.
 4. An edit in `src/compile_tests/edits.zig`, when the cache on disk is the subject. The driver runs in the test's process; only what it links runs as a child. `compile_tests/driver.zig` checks what the driver answers a build step.
 
-Only the checks of the driver itself start `bs` as a process.
+Start a process, or read and write files, only when nothing in memory can catch the bug (owner, 2026-12-23). What is left is what another program judges:
+
+- `zig build test-link` takes about 20 s: programs for aarch64-linux under qemu, compiled as one executable, and links that upstream's linker, glibc's loader, musl or an unwinder must accept.
+- `zig build test-build` takes about 10 s: one `bs build` project, because upstream's build runner is at the other end of the protocol.
+
+`just test` runs these two, the unit tests and the default suite.
 
 These run on their own:
 
-- `zig build test-release` (`just release-modes`) runs the corpus and upstream's `test/behavior` in ReleaseSafe and ReleaseFast, and the corpus once more with every fact and step that is optional left out. It also checks an error return trace and a stack overflow.
-- `test-run`, `test-edit`, `test-diag`, `test-link`, `test-cache` and `test-build` hold what needs a process of its own: aarch64-linux, objects and libraries that upstream links, musl, C++, translate-c, C sources through the cache, and `bs build`. 
+- `zig build test-release` (`just release-modes`) runs the corpus and upstream's `test/behavior` in ReleaseSafe and ReleaseFast. It also checks an error return trace and a stack overflow.
 - `zig build test-generated` (`just generated`) checks 15,232 generated programs, first with upstream, then with bs, each as one test executable. It takes about 55 s.
-- `zig build test-cc` checks C and C++ inputs with the real toolchain.
-- `zig build test-maker` checks a project through upstream's Maker.
+- `zig build test-macos` runs `test/run`'s programs, C, Objective-C and the cache on a Mac.
 - `tools/conformance/whole.py zig-out/bin/bs` compares upstream's `test/behavior.zig`, or std's tests with `--std`, test by test.
 - `tools/conformance/run.py --bs zig-out/bin/bs` runs the other conformance measures, compile errors among them.

@@ -1,3 +1,5 @@
+//! exit: 42
+//! link: c_args.c
 //! The Zig half of c_args.c. The result is 42, or which call went wrong.
 const A16 = extern struct { a: c_long align(16) };
 const A32 = extern struct { a: c_long align(32) };

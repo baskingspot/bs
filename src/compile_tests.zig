@@ -29,13 +29,14 @@ const Program = struct {
     deps: []const []const u8 = &.{},
     modules: []const core.Frontend.ModuleArg = &.{},
     inputs: []const core.Input = &.{},
+    target: std.Target.Query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline },
     format: core.diag.Format = .text,
 };
 
 fn build(arena: Allocator, program: Program) !Built {
     var s: Session = .init(std.heap.smp_allocator);
     defer s.deinit();
-    s.target = try std.zig.system.resolveTargetQuery(testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline });
+    s.target = try std.zig.system.resolveTargetQuery(testing.io, program.target);
     const image = compile(&s, program) catch |err| switch (err) {
         error.AnalysisFailed, error.LinkFailed => {
             var out: Io.Writer.Allocating = .init(arena);
@@ -66,6 +67,13 @@ fn compile(s: *Session, program: Program) ![]u8 {
     return s.finish();
 }
 
+fn run(arena: Allocator, image: []const u8) !std.process.Child.Term {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
+    return (try std.process.run(arena, testing.io, .{ .argv = &.{try tmp.dir.realPathFileAlloc(testing.io, "app", arena)} })).term;
+}
+
 /// test/diag's programs, by the names they have there.
 const diag_files = files: {
     var files: [cases.diag.len]stub.File = undefined;
@@ -73,8 +81,7 @@ const diag_files = files: {
     break :files files;
 };
 
-// Each test/diag program ends with the errors bs prints for it (build.zig,
-// `addDiagTests`).
+// Each test/diag program ends with the errors bs prints for it.
 test "compile errors" {
     var pool: std.heap.ArenaAllocator = .init(testing.allocator);
     defer pool.deinit();
@@ -93,7 +100,9 @@ test "compile errors" {
             if (want.items.len == 0) {
                 if (std.mem.startsWith(u8, text, "bs-only: ") or std.mem.startsWith(u8, text, "edit-from: ")) continue;
                 if (std.mem.cutPrefix(u8, text, "args: ")) |args| {
-                    if (std.mem.eql(u8, args, "--error-format=json")) program.format = .json else if (std.mem.eql(u8, args, "--dep foo -Mroot=module_overlap.zig -Mfoo=module_overlap/foo.zig")) {
+                    if (std.mem.eql(u8, args, "--error-format=json")) program.format = .json else if (std.mem.cutPrefix(u8, args, "-target ")) |triple| {
+                        program.target = try .parse(.{ .arch_os_abi = triple, .cpu_features = "baseline" });
+                    } else if (std.mem.eql(u8, args, "--dep foo -Mroot=module_overlap.zig -Mfoo=module_overlap/foo.zig")) {
                         program.deps = &.{"foo"};
                         program.modules = &.{.{ .name = "foo", .path = "module_overlap/foo.zig", .deps = &.{} }};
                     } else if (!std.mem.eql(u8, args, "-mcpu=baseline") and !std.mem.startsWith(u8, args, "-femit-bin=")) return error.UnknownArgs;
@@ -122,11 +131,7 @@ test "a program compiled from memory runs, and a file nobody supplies is an erro
     };
     const built = try build(arena, .{ .root = files[0].path, .files = &files });
     try testing.expectEqualStrings("", built.errors);
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = built.image.?, .flags = .{ .permissions = .executable_file } });
-    const ran = try std.process.run(arena, testing.io, .{ .argv = &.{try tmp.dir.realPathFileAlloc(testing.io, "app", arena)} });
-    try testing.expectEqual(std.process.Child.Term{ .exited = 7 + 'A' }, ran.term);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 7 + 'A' }, try run(arena, built.image.?));
 
     const missing = try build(arena, .{ .root = files[0].path, .files = files[0..2] });
     try testing.expectStringStartsWith(missing.errors, "none/app.zig:1:63: error[bad-import]: failed opening \"data\": FileNotFound\n");
@@ -187,6 +192,30 @@ test "a weak reference pulls no archive member" {
     try testing.expectEqualStrings("", built.errors);
     try testing.expect(findSymbol(built.image.?, "c_has_member") != null);
     try testing.expectEqual(null, findSymbol(built.image.?, "unused_member_fn"));
+}
+
+// Who defines what an archive's weak and strong members both do, as GNU ld
+// and upstream choose.
+test "weak and strong definitions, by the order of the inputs" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const optional = object("optional.o", cases.optional);
+    const required = object("required.o", cases.required);
+    const weak = object("weak.o", cases.weak_def);
+    const strong = object("strong.o", cases.strong_def);
+    const hooks: core.Input = .{ .name = "libhooks.a", .bytes = cases.hooks, .archive = true };
+    for ([_]struct { []const core.Input, u8 }{
+        // A weak reference takes no member, and a strong one the first.
+        .{ &.{ optional, hooks }, 7 },
+        .{ &.{ required, hooks }, 11 },
+        .{ &.{ optional, weak, strong }, 31 },
+        .{ &.{ optional, strong, weak }, 31 },
+        .{ &.{ optional, weak }, 11 },
+    }) |case| {
+        const built = try link(pool.allocator(), "extern fn probe() u8;\npub fn main() u8 {\n    return probe();\n}\n", case[0]);
+        try testing.expectEqualStrings("", built.errors);
+        try testing.expectEqual(std.process.Child.Term{ .exited = case[1] }, try run(pool.allocator(), built.image.?));
+    }
 }
 
 test "link errors" {

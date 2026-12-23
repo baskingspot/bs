@@ -1,7 +1,7 @@
 #!/bin/sh
 # shellcheck disable=SC2086 # $args is an argument list, split on purpose
 # `zig build test` on an aarch64-macos host: executables with object,
-# archive and C source inputs through the cache, as cache.sh checks them
+# archive and C source inputs through the cache, as src/compile_tests/edits.zig checks them
 # on ELF. Each build, edited in a scratch copy, must give the bytes of a
 # build without the cache at the same file name (the code signature's
 # identifier is the output's name), with its dSYM, must verify its

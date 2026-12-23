@@ -2,7 +2,7 @@
 //! link: rt.c
 //! stderr: "2.25 1 0 -6 0.375 1024 25 2.5 56\n"
 //! Calls test/link_input/rt.c, whose compiler_rt references bs resolves
-//! as upstream does (build.zig, `addLinkInputTests`).
+//! as upstream does (build.zig, `addPrograms`).
 const std = @import("std");
 extern fn rt_widen(d: f64) f128;
 extern fn rt_narrow(q: f128) f64;

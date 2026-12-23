@@ -4976,10 +4976,10 @@ thread's abilists imports. No bytes come from it.
   binds the externs again; a loaded unit's import that the new library
   no longer defines is an error ("undefined symbol: X (no shared library
   or glibc defines it)"), and a relink that meets one builds instead.
-  test/link_input/cache.sh checks a `-lc -lshared` program without and
-  with a `-fPIE` C object: cold, unchanged, a deleted output, a Zig edit
-  (lazy), a relink from a lazy build's log, a rebuilt library with the
-  same symbols (eager), and a library that drops an imported name.
+  "edits of a linked shared library" in `src/compile_tests/edits.zig`
+  checks a `-lc` program: cold, a deleted output, a Zig edit (lazy), a
+  rebuilt library with the same symbols (eager), a library that drops an
+  imported name, and one large enough to be recorded by its stat.
 - Test: `run bs link of a shared library` builds `libshared.so` with
   upstream `zig cc -shared` and a version script, and links a Zig main
   and a `-fPIE` C object against it with `-lc -lshared -L`; it checks
@@ -5084,12 +5084,11 @@ differs from the design above:
   (`Emit.externDataTarget`) builds again eagerly. A relink pulls members once with every extern, where a build
   pulls as externs arrive; the two agree while every extern reaches the
   first sync, which only a compiler_rt function that references an
-  extern could break. test/link_input/cache.sh checks it: cold,
-  unchanged, a deleted output, an edited object (eager), an edited
-  archive member, a Zig edit (lazy), a relink from a lazy build's log,
-  and a `-lc` program with a C object calling glibc and a Zig export,
-  and copying glibc data: each byte-identical to a build without the
-  cache, with `BS_CACHE_VERIFY` and `BS_CACHE_CHECK`.
+  extern could break. "edits of a linked object" in
+  `src/compile_tests/edits.zig` checks it: cold, unchanged, a deleted
+  output, an edited object (eager), and a Zig edit (lazy), each
+  byte-identical to a build without the cache, with `BS_CACHE_VERIFY` and
+  `BS_CACHE_CHECK`.
 - A C GOT slot is content-addressed by its target, not shared with the
   Zig extern slot of the same name.
 - With `-lc`, names nothing else defines are glibc's imports
@@ -5193,8 +5192,8 @@ and `blr` `movz x0, #g1, lsl #16; movk x0, #g0_nc`
 same pair into their register. `.eh_frame`'s FDEs are PREL32, and the
 debug sections' ABS32/ABS64 map onto the input-section kinds. Objects
 with other relocations are reported by name. Checked by
-`addLinkInputTests` under qemu: upstream `zig cc` objects, non-PIC and
--fPIC, and the same files as sources print what the x86_64 link prints.
+`zig build test-link` under qemu: programs with upstream `zig cc` objects
+print what the x86_64 ones print.
 
 **aarch64-linux-gnu** (built 2026-11-05): `-lc` with `-target
 aarch64-linux-gnu[.version]` links executables and tests against glibc
@@ -5280,7 +5279,7 @@ value model:
   undefined `Io.Threaded`, is 880 bytes without libc and 1136 with it
   (`posix.Sigaction`), and a `-lc` test reused a libc-less test's entry,
   so its relink, and a donor build from its manifest, gave the variable
-  880 bytes (test/run/store_layout.sh). A
+  880 bytes ("builds whose builtin differs" in `src/compile_tests/edits.zig`). A
   lazy build keeps the data it does not lower, as the last build bound
   it (its inputs are unchanged, else it is eager, and it falls back when
   the exports change). It does not load link inputs, so one that lowers
@@ -5350,7 +5349,7 @@ value model:
 - Checks: test/run/extern_data.zig (exports as the definitions, two
   chained edits, upstream the same), test/link_input/main.zig (C
   objects' definitions, in code, declarations' data and functions'
-  constants), and cache.sh's edits: one that moves the definitions in
+  constants), and `src/compile_tests/edits.zig`'s edits: one that moves the definitions in
   their section, a lazy edit of a function's constant, one that adds a
   new symbol to it (eager), and -lc alone, relinked by number.
 
@@ -6699,7 +6698,7 @@ needs besides the atoms is in the manifest (ZAPMAN12):
   executable's atoms are not an object's.
 - `-fPIC`, `-fPIE` and `-dynamic` builds skip the cache for now (see
   "Position-independent code and shared libraries").
-- Checked by test/obj/cache.sh: cold, relink, lazy edit, an import that
+- Checked by "objects and archives built again after edits" in `src/compile_tests/edits.zig`: cold, relink, lazy edit, an import that
   goes (eager fallback), an export that comes back, and an import that
   becomes weak (fallback, then a relink), for build-obj and build-lib, each byte-identical to a build without the cache and checked
   with `BS_CACHE_VERIFY` and `BS_CACHE_CHECK`.
@@ -8350,7 +8349,7 @@ state. Built for step 1:
   bs, at another path or copied over this one, changes the file, so the
   runner configures and compiles again; programs still see upstream's
   version. The no-change cost is a read of the file and a stat per
-  manifest (test/build/check.sh, `compiler`).
+  manifest (test/build/check.sh).
 - **`bs doc <symbol>`** (`src/Doc.zig`, owner's request 2026-11-24) is
   rockorager's zigdoc in bs: the location, alias chain, category,
   signature, doc comments and members of a public declaration, in
@@ -9202,7 +9201,7 @@ libraries as inputs. To be agreed with that thread.
   the same program (test/link_input/merge*: upstream's linker, LLD with
   C++ COMDATs and exceptions, and bs's) and keeps C and Zig lines in
   traces. The cache relinks the Zig object and merges again
-  (`Incremental.linkFrom`; test/obj/cache.sh).
+  (`Incremental.linkFrom`; `src/compile_tests/edits.zig`).
 - **Mach-O relocatable links** (2026-11-05, for zine's 400+ C-only
   tree-sitter `build-obj` steps; `link/MachOMerge.zig`), as upstream's
   `MachO/relocatable.zig`: a single input (one C source, no Zig code) is
@@ -9234,7 +9233,7 @@ libraries as inputs. To be agreed with that thread.
   executable, C sources compiled `-fPIC` (`CSource.Options.pic`), and
   ubsan_rt linked in for them. Shared library inputs, given as paths or
   `-l` names, are linked as an executable links them (pcre2's
-  libpcre2-posix.so links libpcre2-8.so; test/link_input/so_chain.c):
+  libpcre2-posix.so links libpcre2-8.so):
   DT_NEEDED by soname and their definitions imported; a library given
   one without `-static` or `-dynamic` is shared, as upstream's. The objects' default and protected
   globals and commons are exported next to the Zig code's
@@ -9309,7 +9308,7 @@ libraries as inputs. To be agreed with that thread.
   C API library, 2026-11-04), make the same kind of library or object:
   the archive holds them, or the object merges them, named after the
   first object, and every build writes it again from them, so there is
-  no cache entry to relink (test/obj/cache.sh). Libraries do not root ubsan_rt or ssp; an executable
+  no cache entry to relink. Libraries do not root ubsan_rt or ssp; an executable
   that links them does. The member headers' mode is `0` and odd sizes are
   padded with a zero byte, as upstream's (bs wrote `644` and `\n`
   before), so an archive of C is upstream's byte for
@@ -9462,10 +9461,9 @@ libraries as inputs. To be agreed with that thread.
   the objects. SDL3's lib step went from 47 ms to 13 ms, and its
   unchanged `bs build example` from 0.09 s to 0.023 s (upstream
   0.042 s). The summary keeps the records' paths that must not exist.
-  test/link_input/cache.sh checks a `-lc` program with a C
-  source: cold, unchanged, a C edit, a touched source and a Zig edit;
-  and a library of C only: unchanged (from the summary), a header edit,
-  a deleted archive.
+  "edits of C, assembly and LLVM IR sources" in `src/compile_tests/edits.zig`
+  checks a program with a C and a `.S` source: cold, a source written
+  again unchanged, edits of each and of their headers, and a Zig edit.
 - **Runtime**: Debug C calls `__ubsan_handle_*` and, with `-lc`,
   glibc; C sources root ubsan_rt and ssp (`Frontend.Options.c_runtimes`)
   as object inputs do, and their glibc references resolve as an object's
@@ -9479,11 +9477,9 @@ libraries as inputs. To be agreed with that thread.
   A build with empty caches pays the recording, 0.33 s against 0.29 s
   without it. std's compile time does not change (5.93 s against main's
   5.83 s, within noise).
-- **Checks**: build.zig's `addLinkInputTests` builds test/link_input's
-  `lib.c`, `tls.c` and `tlsie.c` as C sources (`-cflags`, `-fPIC`) with
-  the archives of the `zig cc` variant, and `libc.c` as the C source of
-  a `-lc` program, with ubsan on, and expects the output of upstream's
-  link of the same inputs.
+- **Checks**: `src/compile_tests/edits.zig` builds C and assembly sources
+  through the cache, and `zig build test-link` a C-only program with ubsan
+  on.
 
 ### Step 4: C++, as built (2026-11-04; approved in AGENTS.md aba67e5)
 
@@ -9648,7 +9644,7 @@ change.
   `Graph.addOwnNav`), and std's `Syscall.fail` instances kept the
   donor's offset into `Thread` from their inlined `finish` (an inline
   result now covers the layouts the body read, `Emit.layoutsHash`), so
-  every write to stderr panicked (test/run/donor_musl_libc.sh).
+  every write to stderr panicked ("builds whose builtin differs" in `src/compile_tests/edits.zig` has both shapes).
 - **C and C++ sources** target `<arch>-linux-musl` without `-fPIC`.
   libc++ adds `-D_LIBCPP_HAS_MUSL_LIBC=1` and, as upstream, no
   `HAVE___CXA_THREAD_ATEXIT_IMPL`, which glibc gets only from 2.18.
@@ -10527,10 +10523,10 @@ user modules (non-generic functions only) was proposed and not adopted.
 - **Corpus**: `test/diag/<case>.zig`, one mistake per file, with bs's
   exact stderr in a trailing comment block (`// error`, an optional
   `// args: --error-format=json`, then the expected lines; see
-  `addDiagTests` in build.zig). `zig build test-compile` compiles
+  "compile errors" in `src/compile_tests.zig`). `zig build test-compile` compiles
   them in memory, in one process, and compares the errors exactly.
-  `test-diag` runs `bs build-exe -fno-emit-bin <case>` for the few whose
-  errors need the real std or that compile for aarch64. `zig build
+  Those whose errors need the real std are compiled together by
+  `test-fast`. `zig build
   test-upstream` checks that upstream rejects every case too.
 - **Fixes round-trip**: applying every `exact` fix must give a program
   that compiles, or that fails with the case's next expected error.

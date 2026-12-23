@@ -2,7 +2,7 @@
 //! link: lib.c tls.c tlsie.c a1.c a2.c
 //! stderr: "44 108 12 gamma hello from C 0 4 9 copied\nthread 712\n712 4 23\nextern data data 30 30\nextern data data 23 111 1\n"
 //! Calls into C objects and archives that bs links (build.zig,
-//! `addLinkInputTests`), and is called back from them; upstream's link of
+//! `addPrograms`), and is called back from them; upstream's link of
 //! the same inputs prints the same.
 const std = @import("std");
 extern fn c_sum_pairs() c_int;

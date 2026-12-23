@@ -8,6 +8,7 @@ const linux = std.os.linux;
 const testing = std.testing;
 
 const cases = @import("cases");
+const core = @import("core");
 const stub = @import("stub_lib");
 
 const Project = @import("Project.zig");
@@ -310,7 +311,7 @@ test "tests of a file no longer imported" {
                 try p.write("root.zig", try p.arena.print("const on = @import(\"flag.zig\").flag;\n{s} {{\n    if (on) _ = @import(\"other.zig\");\n}}\ntest \"root\" {{}}\n", .{place}));
                 for ([_]bool{ true, false, true }) |on| {
                     try p.write("flag.zig", try p.arena.print("pub const flag = {};\n", .{on}));
-                    try expect(p, .{ .tests = true, .eager = true, .local = place }, on);
+                    try expect(p, .{ .command = .@"test", .eager = true, .local = place }, on);
                 }
             }
             // The flag in a module whose root moves: a lazy build, the first
@@ -319,7 +320,7 @@ test "tests of a file no longer imported" {
             try p.write("a.zig", "pub const flag = true;\n");
             for ([_]struct { []const u8, bool }{ .{ "a.zig", true }, .{ "b.zig", false }, .{ "b.zig", true } }) |step| {
                 if (step[0][0] == 'b') try p.write("b.zig", try p.arena.print("pub const flag = {};\n", .{step[1]}));
-                try expect(p, .{ .tests = true, .deps = &.{"opts"}, .modules = &.{.{ .name = "opts", .path = step[0], .deps = &.{} }} }, step[1]);
+                try expect(p, .{ .command = .@"test", .deps = &.{"opts"}, .modules = &.{.{ .name = "opts", .path = step[0], .deps = &.{} }} }, step[1]);
             }
         }
     }.check);
@@ -343,9 +344,9 @@ test "edit of a test that adds an error name" {
                 \\
             ;
             try p.write("t.zig", source);
-            try p.expectExit("t.zig", .{ .tests = true }, 0);
+            try p.expectExit("t.zig", .{ .command = .@"test" }, 0);
             try p.write("t.zig", try std.mem.replaceOwned(u8, p.arena, source, "Bad, Empty }", "Bad, Empty, Zz }"));
-            try p.expectExit("t.zig", .{ .tests = true }, 0);
+            try p.expectExit("t.zig", .{ .command = .@"test" }, 0);
         }
     }.check);
 }
@@ -486,7 +487,7 @@ test "tests in a module that imports itself by name" {
         fn check(p: *Project) !void {
             try p.write("a.zig", "pub const answer: u8 = 42;\ntest \"self\" {\n    if (@import(\"self\").answer != 42 or @import(\"main\").seven != 7) return error.Wrong;\n}\n");
             try p.write("seven.zig", "pub const seven: u8 = 7;\n");
-            const options: Project.Options = .{ .tests = true, .deps = &.{ "self=root", "main" }, .modules = &.{.{ .name = "main", .path = "seven.zig", .deps = &.{} }} };
+            const options: Project.Options = .{ .command = .@"test", .deps = &.{ "self=root", "main" }, .modules = &.{.{ .name = "main", .path = "seven.zig", .deps = &.{} }} };
             const passed = try p.result("a.zig", options);
             try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, passed.term);
             try p.write("seven.zig", "pub const seven: u8 = 8;\n");
@@ -672,6 +673,37 @@ test "an edit reuses nothing that earlier edits made out of date while no code r
     }.check);
 }
 
+// Emit resolves the entry once, so another's donor must not decide it.
+test "a build with another entry point" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig",
+                \\pub const _start = {};
+                \\export fn foo() callconv(.naked) noreturn {
+                \\    asm volatile ("syscall" : : [n] "{rax}" (60), [c] "{rdi}" (7));
+                \\}
+                \\export fn bar() callconv(.naked) noreturn {
+                \\    asm volatile ("syscall" : : [n] "{rax}" (60), [c] "{rdi}" (9));
+                \\}
+                \\
+            );
+            try p.expectExit("m.zig", .{ .local = "a", .flags = &.{"-fentry=foo"} }, 7);
+            try p.expectExit("m.zig", .{ .local = "b", .flags = &.{"-fentry=bar"} }, 9);
+        }
+    }.check);
+}
+
+test "a custom test runner imports the tested module's modules" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig", "pub const n = 7;\n");
+            try p.write("t.zig", "test {}\n");
+            try p.write("r.zig", "const m = @import(\"m\");\npub fn main() u8 {\n    return m.n;\n}\n");
+            try p.expectExit("t.zig", .{ .command = .@"test", .deps = &.{"m"}, .modules = &.{.{ .name = "m", .path = "m.zig", .deps = &.{} }}, .flags = &.{ "--test-runner", try p.at("r.zig") } }, 7);
+        }
+    }.check);
+}
+
 test "a program's own memcpy is called for a copy, and makes the compiler start again" {
     try with(struct {
         fn check(p: *Project) !void {
@@ -724,6 +756,164 @@ test "one thread and four build the same" {
                 try p.full("m.zig", .{ .threads = "4", .output = "parallel" });
                 if (!std.mem.eql(u8, try p.read("serial"), try p.read("parallel"))) return error.OutputDiffers;
             }
+        }
+    }.check);
+}
+
+// A relink parses the library again for the dynamic tables, and another
+// version of it replays the last build eagerly.
+test "edits of a linked shared library" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.addLibc();
+            const source = "extern fn shared_get() c_int;\nextern fn shared_twice(c_int) c_int;\npub fn main() u8 {\n    return @intCast(shared_get() + shared_twice(21));\n}\n";
+            var options: Project.Options = .{ .target = "x86_64-linux-gnu", .flags = &.{"-lc"}, .library = cases.shared };
+            try p.write("m.zig", source);
+            try p.expectFull("m.zig", options, "no manifest");
+            try p.delete("out");
+            try p.expectFull("m.zig", options, "no input changed; relinked");
+            try p.write("m.zig", try std.mem.replaceOwned(u8, p.arena, source, "21", "22"));
+            try p.expectFull("m.zig", options, "inputs changed");
+            try p.expectLazy(true);
+            options.library = cases.shared_code;
+            try p.expectFull("m.zig", options, "inputs changed");
+            try p.expectLazy(false);
+            options.library = cases.shared_gone;
+            try p.expectErrors("m.zig", options, "shared_twice");
+            // From 1 MiB on, a stat stands for the bytes: a touch is a change,
+            // and `compile` writes the library for each build.
+            options.library = try std.mem.concat(p.arena, u8, &.{ cases.shared, try p.arena.alloc(u8, 1 << 20) });
+            options.settled = true;
+            options.verify = false;
+            try p.expectFull("m.zig", options, "inputs changed");
+            try p.expectFull("m.zig", options, "inputs changed");
+        }
+    }.check);
+}
+
+test "objects and archives built again after edits" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const source = cases.obj_lib;
+            try p.write("c.c", "int c_two(void) { return 2; }\n");
+            const edited = try std.mem.replaceOwned(u8, p.arena, source, "return counter + calls;", "return counter + calls + 1;");
+            const unlinked = try std.mem.replaceOwned(u8, p.arena, source, "return viaTable(x) + 1;", "return x + 1;");
+            const weak = try std.mem.replaceOwned(u8, p.arena, source, "return viaTable(x) + 1;", "return @extern(?*const fn (u32) callconv(.c) u32, .{ .name = \"c_twice\", .linkage = .weak }).?(x) + 1;");
+            for ([_]core.options.Command{ .build_obj, .build_lib }) |command| for ([_]bool{ false, true }) |merges| {
+                // With other objects, an object merges them, and an archive has them as members.
+                const name = try p.arena.print("{t}-{}", .{ command, merges });
+                const options: Project.Options = .{ .command = command, .local = name, .donors = false, .output = "lib.a", .object = if (merges) cases.edit else null, .sources = if (merges) &.{"c.c"} else &.{} };
+                const Step = struct { []const u8, []const u8 };
+                for ([_]Step{
+                    .{ source, "no manifest" },
+                    .{ source, "relinked" },
+                    .{ edited, "from the manifest" },
+                    .{ unlinked, "external symbols changed" },
+                    .{ source, "replayed" },
+                    .{ weak, "external symbols changed" },
+                    .{ weak, "relinked" },
+                }) |step| {
+                    try p.write("lib.zig", step[0]);
+                    if (std.mem.eql(u8, step[1], "relinked")) try p.delete("lib.a");
+                    try p.expectFull("lib.zig", options, step[1]);
+                }
+                if (!merges) continue;
+                for ([_][]const u8{ "bs_add", "c_two", "c_fn" }) |symbol| try expectContains(try p.read("lib.a"), symbol);
+            };
+        }
+    }.check);
+}
+
+// Clang compiles again only what changed, and the build must take the new
+// object, at the old one's path, for a changed link input.
+test "edits of C, assembly and LLVM IR sources and their headers" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const zig = "extern fn c_fn(c_int) c_int;\nextern fn s_fn() c_int;\nextern fn i_fn() c_int;\npub fn main() u8 {\n    return @intCast(c_fn(2) + s_fn() + i_fn());\n}\n";
+            const c = "#include \"add.h\"\nint c_fn(int x) { return x + ADD; }\n";
+            const relinked = "1 link inputs changed and nothing else; relinked";
+            const options: Project.Options = .{ .sources = &.{ "c.c", "s.S", "i.ll" } };
+            for ([_]struct { []const u8, []const u8, []const u8, u8 }{
+                .{ "add.h", "#define ADD 1\n", "", 0 },
+                .{ "s.h", "#define S 10\n", "", 0 },
+                .{ "s.S", "#include \"s.h\"\n.globl s_fn\ns_fn:\n mov $S, %eax\n ret\n", "", 0 },
+                .{ "i.ll", "define i32 @i_fn() {\n  ret i32 5\n}\n", "", 0 },
+                .{ "m.zig", zig, "", 0 },
+                .{ "c.c", c, "no manifest", 18 },
+                // Written again as it was.
+                .{ "c.c", c, "not relinking", 18 },
+                .{ "c.c", "#include \"add.h\"\nint c_fn(int x) { return 2 * x + ADD; }\n", relinked, 20 },
+                .{ "add.h", "#define ADD 2\n", relinked, 21 },
+                .{ "s.h", "#define S 20\n", relinked, 31 },
+                .{ "m.zig", "extern fn c_fn(c_int) c_int;\nextern fn s_fn() c_int;\nextern fn i_fn() c_int;\npub fn main() u8 {\n    return @intCast(c_fn(3) + s_fn() + i_fn());\n}\n", "replaying eagerly", 33 },
+            }) |step| {
+                try p.write(step[0], step[1]);
+                if (step[2].len == 0) continue;
+                try p.expectFull("m.zig", options, step[2]);
+                const ran = try std.process.run(p.arena, p.threaded.io(), .{ .argv = &.{try p.at("out")} });
+                try testing.expectEqual(std.process.Child.Term{ .exited = step[3] }, ran.term);
+            }
+        }
+    }.check);
+}
+
+// Builds that differ only in what `builtin` says share donors and stored
+// code, but types that ask it lay out differently: with musl's libc, std's
+// `iovec` lengths and signal state do. -fstrip stands in for -lc here.
+test "builds whose builtin differs reuse only what is the same in both" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig",
+                \\const libc = @import("builtin").strip_debug_info;
+                \\const Vec = struct { len: if (libc) u32 else usize, ptr: [*]const u8 };
+                \\const State = struct { action: [if (libc) 19 else 4]u64, value: u8 };
+                \\var state: State = undefined;
+                \\noinline fn addVec(vecs: []Vec, bytes: []const u8) void {
+                \\    vecs[0] = .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) };
+                \\}
+                \\inline fn finish(s: *const State) u8 {
+                \\    return s.value;
+                \\}
+                \\fn Call(comptime T: type) type {
+                \\    return struct {
+                \\        noinline fn fail(x: T) T {
+                \\            return x + finish(&state);
+                \\        }
+                \\    };
+                \\}
+                \\pub fn main() u8 {
+                \\    var vecs: [2]Vec = undefined;
+                \\    addVec(&vecs, "four");
+                \\    state.value = 3;
+                \\    return Call(u8).fail(@intCast(vecs[0].len));
+                \\}
+                \\
+            );
+            for ([_]struct { []const u8, bool, bool }{ .{ "a", false, true }, .{ "b", true, true }, .{ "c", false, true }, .{ "d", true, false }, .{ "e", false, false } }, 0..) |build, i| {
+                const options: Project.Options = .{ .local = build[0], .flags = if (build[1]) &.{"-fstrip"} else &.{}, .donors = build[2] };
+                try p.expectFull("m.zig", options, if (i != 0 and build[2]) "replaying donor" else "");
+                const ran = try std.process.run(p.arena, p.threaded.io(), .{ .argv = &.{try p.at("out")} });
+                try testing.expectEqual(std.process.Child.Term{ .exited = 7 }, ran.term);
+                try p.delete("out");
+                try p.expectFull("m.zig", options, "no input changed; relinked");
+            }
+        }
+    }.check);
+}
+
+// No aarch64 CPU runs these: `verify` compares each edit's code with a full
+// build's, and test/programs runs the same programs built once.
+test "edit builds of programs for aarch64-linux" {
+    try eachCase(&.{ "//! rebuild-without: ", "//! rebuild-replace: " }, struct {
+        fn check(p: *Project, name: []const u8, source: []const u8, before: []const u8) !void {
+            if (std.mem.find(u8, source[0 .. std.mem.find(u8, source, "\n\n") orelse source.len], "aarch64-linux") == null) return;
+            const options: Project.Options = .{ .target = "aarch64-linux" };
+            for ([_][]const u8{ before, source }) |text| {
+                try p.write(name, text);
+                try p.expectFull(name, options, "");
+            }
+            try p.delete("out");
+            try p.expectFull(name, options, "relinked");
         }
     }.check);
 }

@@ -1,5 +1,5 @@
 /* Reads glibc's data PC-relative, as GCC's -fPIE does, which needs copy
- * relocations (build.zig, `addLinkInputTests`). */
+ * relocations (build.zig, `addPrograms`). */
 #include <stdio.h>
 extern char **environ;
 void *c_stdout_addr(void) { return (void *)&stdout; }

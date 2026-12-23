@@ -7,7 +7,6 @@ const Dir = Io.Dir;
 const testing = std.testing;
 
 const core = @import("core");
-const stub = @import("stub_lib");
 
 const Project = @import("Project.zig");
 const with = Project.with;
@@ -34,8 +33,10 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
         fn check(p: *Project) !void {
             const arena = p.arena;
             const io = p.threaded.io();
-            for ([_][]const u8{ "libc", "include" }) |dir| try p.tmp.dir.symLink(io, try p.arena.print("{s}/{s}", .{ stub.real_dir, dir }), try p.arena.print("lib/{s}", .{dir}), .{ .is_directory = true });
+            try p.addLibc();
             const root = try p.at("app.zig");
+            // `bs build` names the bs that runs it here.
+            try p.write("local/bs/compiler", "this one");
             // glibc sets `environ` by another name, which a copy of it in the
             // executable would miss.
             try p.write("app.zig",
@@ -67,7 +68,7 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
                 }) |step| {
                     if (step.lib) |text| try p.write("lib.zig", text) else try p.delete("lib.zig");
                     const reply = try listener.update(.none);
-                    for ([_][]const u8{ "app.zig", "lib.zig" }) |name| {
+                    for ([_][]const u8{ "app.zig", "lib.zig", "bs/compiler" }) |name| {
                         var watched = std.mem.splitScalar(u8, reply.inputs, 0);
                         while (watched.next()) |input| {
                             if (std.mem.endsWith(u8, input, name)) break;
@@ -183,7 +184,7 @@ test "the target decides the code, and a cache keeps each target's apart" {
 test "a macOS image names only symbols that something in its link defines" {
     try with(struct {
         fn check(p: *Project) !void {
-            try p.tmp.dir.symLink(p.threaded.io(), try p.arena.print("{s}/libc", .{stub.real_dir}), "lib/libc", .{ .is_directory = true });
+            try p.addLibc();
             const root = try p.at("a.zig");
             for ([_]struct { command: core.options.Command, extra: []const []const u8 = &.{}, name: []const u8, missing: bool = false }{
                 .{ .command = .build_exe, .name = "getpid" },

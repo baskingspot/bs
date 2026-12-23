@@ -15,6 +15,7 @@ Maximize the production behavior we can verify independently, deterministically 
 - Derive expectations independently. For example, check incremental reachability against a fresh traversal of the logical program. Sharing the production edge filter can hide the same missing edge in both results. Check reuse separately so rebuilding everything cannot pass.
 - Use property tests for input spaces, simple reference models for stateful behavior and deterministic simulation for timing, failures and event order. Record the seed and reduce failures to a small input or event sequence.
 - Show that a regression test fails on the original defect or a deliberate mutation. Retire an expensive fixture only when the replacement catches that defect and preserves its distinct observations. Keep real execution for contracts such as ABI and OS loading.
+- Tests are fast. Start a process or touch the disk only when nothing in memory can catch the bug, and then put many programs in one build. When a check moves into memory, delete the slow one.
 - Build tests and their tools in Debug only, locally and in CI. No nightly CI.
 
 ## Performance

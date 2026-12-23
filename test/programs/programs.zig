@@ -121,6 +121,8 @@ fn check(arena: std.mem.Allocator, name: []const u8, source: []const u8, wait_st
             if (std.mem.eql(u8, stderr, try std.zig.string_literal.parseAlloc(arena, text))) continue;
         } else if (std.mem.eql(u8, key, "stderr-contains")) {
             var want: []const u8 = try std.zig.string_literal.parseAlloc(arena, text);
+            // glibc calls std's start code at another line.
+            if (builtin.link_libc and std.mem.startsWith(u8, want, "start.zig:")) continue;
             // A frame names its compile unit's root file: here this one, also
             // for the start code's `callMain`.
             for ([_][]const u8{ try arena.print("({s}.zig)", .{name}), "callMain (std.zig)" }, [_][]const u8{ "(programs.zig)", "callMain (programs.zig)" }) |alone, here| {

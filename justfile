@@ -40,12 +40,12 @@ release-modes:
 generated case="":
     zig build test-generated {{ if case == "" { "" } else { quote("-Dcase=" + case) } }} --summary failures
 
-[doc("Unit tests, run tests, and the end-to-end checks in build.zig")]
+[doc("The unit tests, the default suite, and what another linker, loader, CPU or build runner must judge")]
 [group("test")]
 test *ARGS:
     zig build test --summary failures {{ ARGS }}
 
-[doc("Some of the parts of `just test`, as CI's test jobs run them: test-unit, test-run (or test-run-1 and -2), test-edit, test-cache, test-link (or test-link-1 and -2), test-diag (`zig build --help` describes each)")]
+[doc("Some of build.zig's test steps, such as test-link (`zig build --help` describes each)")]
 [group("test")]
 test-steps +STEPS:
     zig build {{ STEPS }} --summary failures
@@ -114,8 +114,8 @@ fmt:
 
 [doc("What CI blocks on: the tests, lint, ziglint, and conformance (behavior and std)")]
 [group("ci")]
-ci: test (test-steps "test-build" "test-cc" "test-maker") release-modes lint ziglint conformance (conformance "--std")
+ci: test release-modes lint ziglint conformance (conformance "--std")
 
-[doc("What the macOS CI job runs: every test step and both conformance measures, in one job")]
+[doc("What the macOS CI job runs: the tests that a Mac can run and both conformance measures, in one job")]
 [group("ci")]
-macos: (test-steps "test-link" "test-run-1" "test-run-2" "test-edit" "test-unit" "test-cache" "test-diag") conformance (conformance "--std")
+macos: (test-steps "test-unit" "test-programs" "test-macos") conformance (conformance "--std")

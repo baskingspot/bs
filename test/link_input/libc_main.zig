@@ -4,7 +4,7 @@
 //! stdout: "x=21 twice=42 len=3\nbye from atexit\nbye\n"
 //! stderr: "1 123\n"
 //! Calls a C object that calls glibc, linked with -lc (build.zig,
-//! `addLinkInputTests`); upstream prints the same.
+//! `addPrograms`); upstream prints the same.
 const std = @import("std");
 extern fn c_fmt(x: c_int) [*:0]const u8;
 extern fn c_errno() c_int;

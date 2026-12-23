@@ -102,7 +102,12 @@ pub fn parse(start: *const std.process.Init, command: core.options.Command, args
 pub const Options = struct {
     verify: bool = true,
     eager: bool = false,
-    tests: bool = false,
+    /// Whether a first build may replay another program's.
+    donors: bool = true,
+    /// Files are taken to be older than what the cache trusts a stat of.
+    settled: bool = false,
+    command: core.options.Command = .build_exe,
+    target: []const u8 = "x86_64-linux",
     modules: []const core.Frontend.ModuleArg = &.{},
     deps: []const []const u8 = &.{},
     /// The root module's `-M` name.
@@ -112,7 +117,7 @@ pub const Options = struct {
     output: []const u8 = "out",
     /// Built from this directory, by a path relative to it.
     cwd: ?[]const u8 = null,
-    cpu: []const u8 = "x86_64",
+    cpu: []const u8 = "baseline",
     /// The root module's flags, and the others'.
     flags: []const []const u8 = &.{},
     module_flags: []const []const u8 = &.{},
@@ -120,7 +125,15 @@ pub const Options = struct {
     threads: ?[]const u8 = null,
     /// Linked as the file of the same name.
     object: ?[]const u8 = null,
+    library: ?[]const u8 = null,
+    /// C and assembly.
+    sources: []const []const u8 = &.{},
 };
+
+/// For programs that link libc, whose C and headers the stub lib lacks.
+pub fn addLibc(p: *Project) !void {
+    for ([_][]const u8{ "libc", "include" }) |dir| try p.tmp.dir.symLink(p.threaded.io(), try p.arena.print("{s}/{s}", .{ stub.real_dir, dir }), try p.arena.print("lib/{s}", .{dir}), .{ .is_directory = true });
+}
 
 /// Builds without the cache.
 pub fn full(p: *Project, program: []const u8, options: Options) !void {
@@ -166,9 +179,10 @@ fn compile(p: *Project, program: []const u8, options: Options, mode: Mode, outpu
     defer std.process.setCurrentPath(io, cwd) catch @panic("unable to restore the working directory");
 
     var args: std.ArrayList([]const u8) = .empty;
-    try args.appendSlice(p.arena, &.{ "-target", "x86_64-linux", "-mcpu", options.cpu, "-fno-sanitize-c", try p.arena.print("-femit-bin={s}", .{try p.at(output)}) });
-    if (options.tests) try args.append(p.arena, "--test-no-exec");
+    try args.appendSlice(p.arena, &.{ "-target", options.target, "-mcpu", options.cpu, "-fno-sanitize-c", try p.arena.print("-femit-bin={s}", .{try p.at(output)}) });
+    if (options.command == .@"test") try args.append(p.arena, "--test-no-exec");
     try args.appendSlice(p.arena, options.flags);
+    for (options.sources) |path| try args.append(p.arena, try p.at(path));
     for (options.deps) |dep| try args.appendSlice(p.arena, &.{ "--dep", dep });
     try args.append(p.arena, try p.arena.print("-M{s}={s}", .{ options.name, if (options.cwd == null) try p.at(program) else program }));
     for (options.modules) |m| {
@@ -176,28 +190,29 @@ fn compile(p: *Project, program: []const u8, options: Options, mode: Mode, outpu
         for (m.deps) |dep| try args.appendSlice(p.arena, &.{ "--dep", dep });
         try args.append(p.arena, try p.arena.print("-M{s}={s}", .{ m.name, try p.at(m.path) }));
     }
-    if (options.object) |bytes| {
-        try p.write("object.o", bytes);
-        try args.append(p.arena, try p.at("object.o"));
-    }
+    for ([_]?[]const u8{ options.object, options.library }, [_][]const u8{ "object.o", "libshared.so" }) |input, name| if (input) |bytes| {
+        try p.write(name, bytes);
+        try args.append(p.arena, try p.at(name));
+    };
 
     const env = start.environ_map;
     try env.put("BS_CACHE_TIMING", "1");
     try env.put("BS_CACHE_CHECK", "1");
     if (options.eager) try env.put("BS_CACHE_REPLAY", "eager");
     if (mode == .off) try env.put("BS_CACHE", "off");
+    if (!options.donors) try env.put("BS_CACHE_DONOR", "off");
     if (options.threads) |n| try env.put("BS_THREADS", n);
 
-    const command: core.options.Command = if (options.tests) .@"test" else .build_exe;
-    const line = try p.commandLine(command, options.local, args.items);
+    const line = try p.commandLine(options.command, options.local, args.items);
     const captured: Captured = .begin();
     defer p.log = captured.end(p.arena) catch @panic("unable to read the log");
-    const job: core.compilation.Job = try .init(start, line, try parse(&start, command, line));
+    const job: core.compilation.Job = try .init(start, line, try parse(&start, options.command, line));
     const out_path = job.opts.emit_bin.path;
     var cache = job.openCache(out_path);
     defer if (cache) |*c| c.close();
     if (cache) |*c| {
         c.exits = false;
+        if (options.settled) c.build_start.nanoseconds += 10 * std.time.ns_per_s;
         if (mode == .full) c.verify = .full;
     }
     switch (try core.compilation.compile(start, &job, if (cache) |*c| c else null, out_path, null, .none, null)) {
@@ -223,6 +238,8 @@ pub fn expectFull(p: *Project, program: []const u8, options: Options, log: []con
         return error.CompileErrors;
     }
     try p.expectLog(log);
+    const said = p.log;
+    defer p.log = said;
     var other = options;
     other.output = "full";
     try p.full(program, other);
@@ -255,6 +272,14 @@ pub fn expectErrors(p: *Project, program: []const u8, options: Options, text: []
 
 pub fn expectLog(p: *const Project, text: []const u8) !void {
     try expectContains(p.log, text);
+}
+
+/// An edit build that analyzed what the edit reaches linked the rest from
+/// the last build's record.
+pub fn expectLazy(p: *const Project, lazy: bool) !void {
+    if (lazy == (std.mem.find(u8, p.log, "from the manifest") != null)) return;
+    print("expected {s} build:\n{s}\n", .{ if (lazy) "a lazy" else "an eager", p.log });
+    return error.TestUnexpectedReplay;
 }
 
 pub fn expectContains(text: []const u8, part: []const u8) !void {

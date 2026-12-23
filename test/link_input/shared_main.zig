@@ -3,7 +3,7 @@
 //! link: libshared.so shared_user.c
 //! stderr: "42 143 42 143\n"
 //! Imports from a shared library bs links against (build.zig,
-//! `addLinkInputTests`); upstream's link prints the same.
+//! `addPrograms`); upstream's link prints the same.
 const std = @import("std");
 extern fn shared_get() c_int;
 extern fn shared_twice(x: c_int) c_int;
