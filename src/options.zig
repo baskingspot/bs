@@ -956,8 +956,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     opts.shared_names = shared_names.items;
     if (shared.items.len != 0 and !opts.link_libc and opts.bs_target != .aarch64_macos)
         setUnsupported(&opts, "bs links shared libraries only into executables and shared libraries that link libc ('{s}'); add -lc or build this step with upstream zig", arena, .{shared.items[0]});
-    // A static library takes nothing from one, as upstream's.
-    if (shared.items.len != 0 and opts.musl and command != .build_lib)
+    if (shared.items.len != 0 and opts.musl)
         setUnsupported(&opts, "bs links musl only statically, without shared libraries ('{s}'); build this step with upstream zig", arena, .{shared.items[0]});
     // DT_RUNPATH: as upstream's `rpath_list`, deduplicated.
     if (native) try rpaths.appendSlice(arena, search_dirs.items[0..n_explicit_dirs]);
@@ -1446,10 +1445,11 @@ test "a shared library is refused where the link is static" {
     defer arena.deinit();
     const a = arena.allocator();
     const env: std.process.Environ.Map = .init(a);
+    const refused = "bs links musl only statically, without shared libraries ('libf.so'); build this step with upstream zig";
     for ([_]struct { Command, []const u8, ?[]const u8 }{
-        .{ .build_exe, "aarch64-linux-musl", "bs links musl only statically, without shared libraries ('libf.so'); build this step with upstream zig" },
-        .{ .run, "x86_64-linux-musl", "bs links musl only statically, without shared libraries ('libf.so'); build this step with upstream zig" },
-        .{ .build_lib, "x86_64-linux-musl", null },
+        .{ .build_exe, "aarch64-linux-musl", refused },
+        // Shared, as nothing says `-static`.
+        .{ .build_lib, "x86_64-linux-musl", refused },
         .{ .build_exe, "aarch64-linux-gnu", null },
         .{ .build_exe, "aarch64-macos", null },
     }) |case| {
