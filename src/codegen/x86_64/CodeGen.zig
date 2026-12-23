@@ -6350,9 +6350,10 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             try cg.e.alu(.add, .qword, .{ .reg = .rcx }, .{ .reg = .rax });
             try cg.copyMem(dst, Mem.at(.rcx, 0), 16);
         },
-        .int_from_bool, .int_from_ptr => {
+        .int_from_bool, .int_from_ptr => |t| {
             const d = cg.destReg(inst);
             try cg.load(d, data.un_op);
+            if (t == .int_from_bool and !Ssa.isBit(ir, data.un_op)) try cg.e.alu(.@"and", .dword, .{ .reg = d }, .{ .imm = 1 });
             try cg.setResult(inst, ir.typeOfIndex(inst, ip), d);
         },
 

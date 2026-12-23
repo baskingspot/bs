@@ -5807,3 +5807,17 @@ pub const case_5678 = .{ struct {
         return u.data[1];
     }
 }.start, 42 };
+/// An undefined bool is any byte in memory, but its integer is 0 or 1, so
+/// the index is in range and its check may go.
+pub const case_undefined_bool = .{ struct {
+    const O = struct { flag: bool };
+    var table: [2]u8 = .{ 42, 42 };
+    noinline fn get(o: *const O) u8 {
+        return table[@intFromBool(o.flag)];
+    }
+    pub fn start() u8 {
+        var o: O = undefined;
+        _ = &o;
+        return get(&o);
+    }
+}.start, 42 };

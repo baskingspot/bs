@@ -2148,6 +2148,18 @@ fn rawRec(f: *const Ssa, ir: *const Ir, ip: *const InternPool, inst: Inst.Index,
     };
 }
 
+/// Whether the register holding bool `r` is surely 0 or 1. Any other bool
+/// may come from memory, where an undefined one is any byte (0xaa): its
+/// integer must be masked, since `prove` drops the check of an index that
+/// is one.
+pub fn isBit(ir: *const Ir, r: Inst.Ref) bool {
+    const inst = r.toIndex() orelse return true;
+    return switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
+        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_null, .is_non_null, .is_err, .is_non_err, .cmp_lt_errors_len => true,
+        else => false,
+    };
+}
+
 /// The amount of a shift by a constant.
 fn constShift(ip: *const InternPool, r: Inst.Ref) ?u8 {
     const v = r.toInterned() orelse return null;

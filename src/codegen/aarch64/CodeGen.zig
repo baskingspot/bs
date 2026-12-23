@@ -3365,8 +3365,9 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             try cg.e.addSub(.add, .x, .x12, .x12, .{ .reg = .{ .reg = .x9, .amount = 4 } });
             try cg.copyMem(dst, .at(.x12, 0), 16);
         },
-        .int_from_bool, .int_from_ptr => {
+        .int_from_bool, .int_from_ptr => |t| {
             try cg.load(.x9, data.un_op);
+            if (t == .int_from_bool and !Ssa.isBit(ir, data.un_op)) try cg.e.logic(.@"and", .x, .x9, .x9, .{ .imm = 1 });
             try cg.setResult(inst, ir.typeOfIndex(inst, ip), .x9);
         },
 
