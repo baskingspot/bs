@@ -1014,6 +1014,7 @@ fn frontendOptions(arena: Allocator, io: Io, job: *const Job, plain: bool) !Fron
         .error_tracing = opts.error_tracing,
         .optimize = opts.optimize,
         .no_builtin = opts.no_builtin,
+        .code = opts.code,
         .fuzzer_builtin_dir = job.fuzzer_builtin_dir,
         // Only executables link the C runtimes; a library's C objects
         // reach them when an executable links the library, as upstream's.

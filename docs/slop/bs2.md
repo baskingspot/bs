@@ -38,16 +38,14 @@ LLVM also gets facts, each kind behind a field of `Facts` so that it can be meas
 
 In a labeled switch, `continue :label x` branches straight to its case. When two or more places continue with a value, each jumps through one shared table, as in upstream's code. Through one dispatch block instead, `ziggy fmt` executed 16% more instructions.
 
-ReleaseSafe also touches each page of a large frame, so that a stack overflow hits the guard page, and with libc checks for overrun buffers on return. As in Zig, release modes have error return traces only with `-ferror-tracing`.
+ReleaseSafe also touches each page of a large frame, so that a stack overflow hits the guard page, and with libc checks for overrun buffers on return. `-f[no-]stack-check`, `-f[no-]stack-protector`, `-m[no-]red-zone` and `-f[no-]omit-frame-pointer` change that per module, with Zig's defaults (`Frontend.CodeFlags`). As in Zig, release modes have error return traces only with `-ferror-tracing`.
 
 `BS_LLVM_WITHOUT` names facts and steps to leave out (`all`, `merge`, `forward`, `prune`, `thread`, or a field of `Facts`).
 
 ### What Zig's release modes have and these lack
 
 - `-fsanitize-thread`, `-ffuzz` and link-time optimization are refused.
-- `-fno-stack-check`, `-fno-stack-protector`, `-fno-omit-frame-pointer` and `-mno-red-zone` are accepted and change nothing.
 - Debug info has functions, inlined calls and lines, but no variables or types: a debugger cannot print locals.
-- ReleaseFast drops frame pointers, which Zig keeps. Stack traces do not need them, but a profiler that walks frames does.
 - `@cVaArg` of an aggregate, address spaces other than the generic one, and `@byteSwap` of a vector fail the build.
 
 ## Unproven checks

@@ -153,8 +153,9 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
     try f.signature(&head.writer, func, ty);
     try f.lowerBody(ir.mainBody());
     const out = &m.functions.writer;
-    try out.print("{s} unnamed_addr #0{s}{s}{s}{s}{s} {{\nentry:\n{s}  br label %start{s}\nstart:\n", .{
+    try out.print("{s} unnamed_addr #{d}{s}{s}{s}{s}{s} {{\nentry:\n{s}  br label %start{s}\nstart:\n", .{
         head.written(),
+        try m.attributeGroup(m.zcu.file(m.ip.getNav(func.owner_nav).file).module, ty.cc == .naked),
         if (ir.disable_intrinsics) " \"no-builtins\"" else "",
         if (f.null_is_valid) " null_pointer_is_valid" else "",
         if (ir.cold and m.options.facts.hints) " cold" else "",

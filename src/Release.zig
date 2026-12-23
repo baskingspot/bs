@@ -55,13 +55,9 @@ pub fn compile(init: std.process.Init, job: *const compilation.Job, frontend: Fr
             .safe = opts.optimize == .safe,
             .facts = .{},
             .comp_dir = try std.process.currentPathAlloc(io, arena),
-            .no_builtin = opts.no_builtin,
             .executable = static,
             .debug_info = !opts.strip,
             .unwind_tables = opts.unwind_tables != .none,
-            .stack_check = opts.optimize == .safe,
-            // Without libc, start code runs before it could be checked.
-            .stack_protector = opts.optimize == .safe and opts.link_libc,
             .merge = true,
             .thread = true,
             .prune = true,
@@ -111,9 +107,10 @@ pub fn compilerRt(init: std.process.Init, job: *const compilation.Job) !File {
     const root = try Io.Dir.path.join(arena, &.{ lib, "compiler_rt.zig" });
     const static = !opts.link_libc and !opts.dynamic;
     var key: std.ArrayList([]const u8) = .empty;
+    const code = opts.code.runtime();
     // The seed names this bs.
     const seed, _ = try Incremental.compilationKey(arena, io, &.{}, lib, opts.bs_target.name());
-    try key.appendSlice(arena, &.{ "compiler_rt", std.mem.asBytes(&seed), opts.cpu.model.name, std.mem.sliceAsBytes(&opts.cpu.features.ints), if (static) "static" else "pic" });
+    try key.appendSlice(arena, &.{ "compiler_rt", std.mem.asBytes(&seed), opts.cpu.model.name, std.mem.sliceAsBytes(&opts.cpu.features.ints), if (static) "static" else "pic", try arena.print("{any}", .{code}) });
     try key.append(arena, try cwd.readFileAlloc(io, root, arena, .limited(1 << 24)));
     var names: std.ArrayList([]const u8) = .empty;
     var dir = try cwd.openDir(io, try Io.Dir.path.join(arena, &.{ lib, "compiler_rt" }), .{ .iterate = true });
@@ -152,6 +149,7 @@ pub fn compilerRt(init: std.process.Init, job: *const compilation.Job) !File {
             .optimize = .fast,
             .error_tracing = false,
             .no_builtin = true,
+            .code = code,
         },
         .zir_cache = job.cache_dirs,
         .target = undefined,
@@ -169,12 +167,9 @@ pub fn compilerRt(init: std.process.Init, job: *const compilation.Job) !File {
             .safe = false,
             .facts = .{},
             .comp_dir = lib,
-            .no_builtin = true,
             .executable = false,
             .debug_info = false,
             .unwind_tables = false,
-            .stack_check = false,
-            .stack_protector = false,
             .merge = true,
             .thread = true,
             .prune = true,

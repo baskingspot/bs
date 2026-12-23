@@ -16,6 +16,7 @@ const Allocator = std.mem.Allocator;
 
 const forward = @import("../codegen/forward.zig");
 const prove = @import("../codegen/prove.zig");
+const Frontend = @import("../Frontend.zig");
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const NavIndex = InternPool.NavIndex;
@@ -54,6 +55,8 @@ uses_error_count: bool,
 defined: std.AutoHashMapUnmanaged(Index, void),
 subprograms: std.AutoHashMapUnmanaged(Index, u32),
 files: std.AutoHashMapUnmanaged(u32, u32),
+/// The attribute groups that functions name, by number.
+attributes: std.array_hash_map.Auto(Attributes, void),
 scratch: prove.Scratch,
 forward_scratch: std.ArrayList(u32),
 /// Why the function being lowered cannot be.
@@ -66,19 +69,12 @@ pub const Options = struct {
     facts: Facts,
     /// The paths in debug info are relative to it.
     comp_dir: []const u8,
-    /// The compilation defines the memory and math functions that LLVM
-    /// would otherwise recognize in them (compiler_rt).
-    no_builtin: bool,
     /// The code is for a static executable, whose thread-locals are at a
     /// fixed offset.
     executable: bool,
     /// Line tables.
     debug_info: bool,
     unwind_tables: bool,
-    /// A stack overflow hits the guard page, whatever a frame's size.
-    stack_check: bool,
-    /// Functions check on return that no buffer overran (needs libc).
-    stack_protector: bool,
     /// Equal functions become one.
     merge: bool,
     /// Copies and loads whose value is at hand go (`codegen/forward.zig`),
@@ -89,6 +85,24 @@ pub const Options = struct {
     /// `continue :label x` branches straight to its case.
     thread: bool,
 };
+
+/// What a function's module says about its code.
+const Attributes = packed struct(u5) { no_builtin: bool, stack_check: bool, stack_protector: bool, red_zone: bool, frame_pointer: bool };
+
+/// The number of the attribute group for the functions of a module.
+pub fn attributeGroup(m: *Module, module: Frontend.Module.Index, naked: bool) Error!usize {
+    const mod = m.zcu.fe.module(module);
+    const code = mod.code;
+    const entry = try m.attributes.getOrPut(m.gpa, .{
+        .no_builtin = mod.no_builtin,
+        .stack_check = code.stack_check == true,
+        .stack_protector = code.stack_protector == true,
+        .red_zone = code.red_zone != false,
+        // LLVM would address a naked function's locals through it.
+        .frame_pointer = code.omit_frame_pointer != true and !naked,
+    });
+    return entry.index;
+}
 
 /// What LLVM is told about the program beyond its instructions. Each kind
 /// can be left out, so that a test can compare the program with and without.
@@ -148,6 +162,7 @@ pub fn init(gpa: Allocator, zcu: *Zcu, options: Options) Module {
         .defined = .empty,
         .subprograms = .empty,
         .files = .empty,
+        .attributes = .empty,
         .scratch = .{},
         .forward_scratch = .empty,
         .reason = "",
@@ -169,6 +184,7 @@ pub fn deinit(m: *Module) void {
     m.defined.deinit(gpa);
     m.subprograms.deinit(gpa);
     m.files.deinit(gpa);
+    m.attributes.deinit(gpa);
     m.scratch.deinit(gpa);
     m.forward_scratch.deinit(gpa);
     m.* = undefined;
@@ -322,23 +338,7 @@ fn write(m: *Module, w: *Writer) Error!void {
     try w.writeAll(m.tables.written());
     try w.writeAll(m.functions.written());
 
-    try w.print("attributes #0 = {{ nounwind{s}{s}{s} \"frame-pointer\"=\"all\" \"target-cpu\"=\"{s}\"{s} \"target-features\"=\"", .{
-        if (m.options.unwind_tables) " uwtable(async)" else "",
-        if (m.options.stack_check) " \"probe-stack\"=\"inline-asm\"" else "",
-        // Upstream's `default_stack_protector_buffer_size`.
-        if (m.options.stack_protector) " sspstrong \"stack-protector-buffer-size\"=\"4\"" else "",
-        zcu.cpu.model.llvm_name orelse "x86-64-v2",
-        if (m.options.no_builtin) " \"no-builtins\"" else "",
-    });
-    // `-mcpu` can add features to the model's and take them away. Those go
-    // last: a feature that is on turns on what it needs.
-    var first = true;
-    for ([_]bool{ true, false }) |on| for (zcu.cpu.arch.allFeaturesList(), 0..) |feature, i| {
-        if (zcu.cpu.features.isEnabled(@intCast(i)) != on) continue;
-        try w.print("{s}{c}{s}", .{ if (first) "" else ",", @as(u8, if (on) '+' else '-'), feature.llvm_name orelse continue });
-        first = false;
-    };
-    try w.writeAll("\" }\n");
+    for (m.attributes.keys(), 0..) |a, i| try m.attributeText(w, i, a);
     // `@branchHint`: FuncGen's `!prof` and `!unpredictable`.
     try w.writeAll(
         \\!6 = !{!"branch_weights", i32 2000, i32 1}
@@ -361,6 +361,30 @@ fn write(m: *Module, w: *Writer) Error!void {
         \\
     );
     try w.writeAll(m.metadata.written());
+}
+
+fn attributeText(m: *Module, w: *Writer, number: usize, a: Attributes) Error!void {
+    const zcu = m.zcu;
+    try w.print("attributes #{d} = {{ nounwind{s}{s}{s}{s} \"frame-pointer\"=\"{s}\" \"target-cpu\"=\"{s}\"{s} \"target-features\"=\"", .{
+        number,
+        if (m.options.unwind_tables) " uwtable(async)" else "",
+        if (!a.red_zone) " noredzone" else "",
+        if (a.stack_check) " \"probe-stack\"=\"inline-asm\"" else "",
+        // Upstream's `default_stack_protector_buffer_size`.
+        if (a.stack_protector) " sspstrong \"stack-protector-buffer-size\"=\"4\"" else "",
+        if (a.frame_pointer) "all" else "none",
+        zcu.cpu.model.llvm_name orelse "x86-64-v2",
+        if (a.no_builtin) " \"no-builtins\"" else "",
+    });
+    // `-mcpu` can add features to the model's and take them away. Those go
+    // last: a feature that is on turns on what it needs.
+    var first = true;
+    for ([_]bool{ true, false }) |on| for (zcu.cpu.arch.allFeaturesList(), 0..) |feature, i| {
+        if (zcu.cpu.features.isEnabled(@intCast(i)) != on) continue;
+        try w.print("{s}{c}{s}", .{ if (first) "" else ",", @as(u8, if (on) '+' else '-'), feature.llvm_name orelse continue });
+        first = false;
+    };
+    try w.writeAll("\" }\n");
 }
 
 /// `@` too, so that nothing in a string reads as a symbol (`merge`).
@@ -1003,7 +1027,7 @@ fn tagNameFunction(m: *Module, w: *Writer, ty: Index) Error!void {
         try m.nameBytes(w, ip.stringSlice(name));
     }
     const int = try m.typeText(ty);
-    try w.print("define internal fastcc {{ ptr, i64 }} @.tag_name.{d}({s} %tag) #0 {{\n  switch {s} %tag, label %other [\n", .{ id, int, int });
+    try w.print("define internal fastcc {{ ptr, i64 }} @.tag_name.{d}({s} %tag) #{d} {{\n  switch {s} %tag, label %other [\n", .{ id, int, try m.attributeGroup(.root, false), int });
     for (info.field_defaults, 0..) |tag, i| try w.print("    {s} {s}, label %name{d}\n", .{ int, try m.constant(tag), i });
     try w.writeAll("  ]\n");
     for (info.field_names, 0..) |name, i| try w.print("name{d}:\n  ret {{ ptr, i64 }} {{ ptr @.tag_name.{d}.{d}, i64 {d} }}\n", .{ i, id, i, ip.stringSlice(name).len });

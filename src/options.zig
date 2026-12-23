@@ -107,6 +107,8 @@ pub const Options = struct {
     optimize: std.lang.Optimize = .debug,
     error_tracing: bool = true,
     valgrind: bool = true,
+    /// The root module's, resolved and inherited as `optimize`.
+    code: Frontend.CodeFlags = .{},
     /// `-funwind-tables`, `-fasync-unwind-tables`, `-fno-unwind-tables`:
     /// only what `builtin.unwind_tables` says (Builtin.Options).
     unwind_tables: std.lang.UnwindTables = .async,
@@ -339,13 +341,9 @@ const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
     .{"-fnew-linker"},                   .{"-fno-new-linker"},
     .{"-fallow-so-scripts"},             .{"-fno-allow-so-scripts"},
     .{"-fentry"},                        .{"-fno-emit-asm"},
-    .{"-fstack-check"},                  .{"-fno-stack-check"},
-    .{"-fstack-protector"},              .{"-fno-stack-protector"},
-    .{"-fomit-frame-pointer"},           .{"-fno-omit-frame-pointer"},
     .{"-fcompiler-rt"},                  .{"-fno-compiler-rt"},
     .{"-fno-PIC"},                       .{"-fno-PIE"},
     .{"-fbuiltin"},                      .{"-fno-builtin"},
-    .{"-mred-zone"},                     .{"-mno-red-zone"},
     .{"-fno-sanitize-c"},                .{"-fsanitize-c=trap"},
     .{"-fsanitize-c=full"},              .{"-fsanitize-c"},
     .{"-gdwarf32"},                      .{"-gdwarf64"},
@@ -648,6 +646,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
                     .path = spec[eq.? + 1 ..],
                     .deps = try deps.toOwnedSlice(arena),
                     .no_builtin = c_flags.no_builtin,
+                    .code = c_flags.code,
                     .sanitize_c = c_flags.sanitize_c,
                     .fuzz = fuzz,
                     .optimize = mode.optimize,
@@ -1010,9 +1009,14 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     opts.error_tracing = root_mode.error_tracing orelse (opts.optimize == .debug);
     opts.valgrind = root_mode.valgrind orelse (opts.optimize == .debug);
     opts.strip = root_mode.strip orelse false;
+    const checked = opts.optimize == .debug or opts.optimize == .safe;
+    // Without libc, start code runs before the stack protector's canary is
+    // there.
+    const root_code = (root_c_flags orelse CSource.Flags{}).code;
+    opts.code = root_code.inherit(.{ .stack_check = checked, .stack_protector = checked and opts.link_libc, .red_zone = true, .omit_frame_pointer = false });
     const seen = try arena.alloc(bool, modules.items.len);
     @memset(seen, false);
-    const root_flags: Inherited = .{ .fuzz = opts.root_fuzz, .optimize = opts.optimize, .error_tracing = opts.error_tracing, .valgrind = opts.valgrind };
+    const root_flags: Inherited = .{ .fuzz = opts.root_fuzz, .optimize = opts.optimize, .error_tracing = opts.error_tracing, .valgrind = opts.valgrind, .code = opts.code };
     inheritFlags(modules.items, seen, opts.root_deps, root_flags);
     for (modules.items) |*m| inherit(m, root_flags); // no module depends on it
     opts.fuzz = opts.root_fuzz or for (modules.items) |m| {
@@ -1025,6 +1029,11 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             setUnsupported(&opts, "{s} compiles for {s} only in Debug ('{s}'); its release modes are for x86_64-linux", arena, .{ front.name, opts.bs_target.name(), Options.releaseFlag(opts.optimize).? });
         if (opts.fuzz)
             setUnsupported(&opts, "{s} instruments only Debug code for fuzzing ('-ffuzz' with '{s}')", arena, .{ front.name, Options.releaseFlag(opts.optimize).? });
+        const protects = opts.code.stack_protector.? or for (modules.items) |m| {
+            if (m.code.stack_protector.?) break true;
+        } else false;
+        if (protects and !opts.link_libc)
+            setUnsupported(&opts, "the stack protector needs libc ('-fstack-protector' without '-lc')", arena, .{});
         if (opts.unproven)
             setUnsupported(&opts, "--unproven lists the checks of a Debug build ('{s}')", arena, .{Options.releaseFlag(opts.optimize).?});
     } else if (opts.emit_llvm_ir != null)
@@ -1070,13 +1079,14 @@ const Mode = struct {
 };
 
 /// The per-module flags a module passes to those that depend on it.
-const Inherited = struct { fuzz: bool, optimize: std.lang.Optimize, error_tracing: bool, valgrind: bool };
+const Inherited = struct { fuzz: bool, optimize: std.lang.Optimize, error_tracing: bool, valgrind: bool, code: Frontend.CodeFlags };
 
 fn inherit(m: *Frontend.ModuleArg, parent: Inherited) void {
     m.fuzz = m.fuzz orelse parent.fuzz;
     m.optimize = m.optimize orelse parent.optimize;
     m.error_tracing = m.error_tracing orelse parent.error_tracing;
     m.valgrind = m.valgrind orelse parent.valgrind;
+    m.code = m.code.inherit(parent.code);
 }
 
 /// Per-module flags (`-ffuzz`, `-O`, ...), as upstream's `Module.create`:
@@ -1091,7 +1101,7 @@ fn inheritFlags(modules: []Frontend.ModuleArg, seen: []bool, deps: []const []con
             if (s.*) break;
             s.* = true;
             inherit(m, parent);
-            inheritFlags(modules, seen, m.deps, .{ .fuzz = m.fuzz.?, .optimize = m.optimize.?, .error_tracing = m.error_tracing.?, .valgrind = m.valgrind.? });
+            inheritFlags(modules, seen, m.deps, .{ .fuzz = m.fuzz.?, .optimize = m.optimize.?, .error_tracing = m.error_tracing.?, .valgrind = m.valgrind.?, .code = m.code });
             break;
         }
     }
@@ -1366,6 +1376,32 @@ test "a front with LLVM hands nothing off, and its root module's mode decides wh
         try testing.expectEqual(case.llvm, opts.throughLlvm());
         try testing.expectEqual(case.backend, opts.zigBackend());
         if (case.refused) |msg| try testing.expectEqualStrings(msg, opts.unsupported.?) else try testing.expectEqual(null, opts.unsupported);
+    }
+}
+
+test "stack options resolve as upstream's, each module's from the one that depends on it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    const Code = struct { check: bool = false, protector: bool = false, red_zone: bool = true, omit: bool = false };
+    const Case = struct { root: []const []const u8 = &.{}, dep: []const []const u8 = &.{}, want: [2]Code, refused: bool = false };
+    const gnu = [_][]const u8{ "-lc", "-target", "x86_64-linux-gnu" };
+    for ([_]Case{
+        .{ .want = .{ .{ .check = true }, .{ .check = true } } },
+        .{ .root = &.{"-Osafe"}, .want = .{ .{ .check = true }, .{ .check = true } } },
+        .{ .root = &.{"-Ofast"}, .dep = &.{"-Osafe"}, .want = .{ .{}, .{} } },
+        .{ .root = &(.{"-Osafe"} ++ gnu), .want = .{ .{ .check = true, .protector = true }, .{ .check = true, .protector = true } } },
+        .{ .root = &(.{"-Ofast"} ++ gnu), .dep = &.{"-fstack-protector"}, .want = .{ .{}, .{ .protector = true } } },
+        .{ .root = &.{ "-Osafe", "-fno-stack-check", "-mno-red-zone", "-fomit-frame-pointer" }, .dep = &.{"-mred-zone"}, .want = .{ .{ .red_zone = false, .omit = true }, .{ .omit = true } } },
+        .{ .root = &.{ "-Ofast", "-fomit-frame-pointer", "-fno-omit-frame-pointer" }, .dep = &.{ "-fstack-check", "-mno-red-zone" }, .want = .{ .{}, .{ .check = true, .red_zone = false } } },
+        .{ .root = &.{"-Ofast"}, .dep = &.{"-fstack-protector"}, .want = .{ .{}, .{ .protector = true } }, .refused = true },
+    }) |case| {
+        const args = try std.mem.concat(a, []const u8, &.{ &.{ "--dep", "dep" }, case.root, &.{"-Mroot=main.zig"}, case.dep, &.{"-Mdep=dep.zig"} });
+        const opts = try parseOptions(a, testing.io, &env, .bs2, .build_exe, args);
+        try testing.expectEqual(case.refused, opts.unsupported != null);
+        for (case.want, [_]Frontend.CodeFlags{ opts.code, opts.modules[0].code }) |want, got|
+            try testing.expectEqual(want, Code{ .check = got.stack_check.?, .protector = got.stack_protector.?, .red_zone = got.red_zone.?, .omit = got.omit_frame_pointer.? });
     }
 }
 

@@ -135,6 +135,8 @@ pub const Module = struct {
     /// LLVM backend does for it. compiler_rt and the C runtimes have it,
     /// as upstream builds them.
     no_builtin: bool = false,
+    /// How LLVM compiles the module's functions.
+    code: CodeFlags = .{},
     /// `name` is `gpa`'s (an extra builtin's, `ModuleArg.builtin_dir`).
     owned_name: bool = false,
 
@@ -150,6 +152,35 @@ pub const Module = struct {
 fn safeMode(o: std.lang.Optimize) bool {
     return o == .debug or o == .safe;
 }
+
+/// Module options that say how functions use the stack. Null is a module
+/// that has not said, until `options.parseOptions` resolves it. Only LLVM's
+/// code depends on them: bs's own backends never keep data in the red zone,
+/// always keep the frame pointer, and have neither check.
+// ast-grep-ignore: public-struct-field-default -- options bag: most callers leave it alone
+pub const CodeFlags = struct {
+    /// Large frames touch each page, so that an overflow hits the guard.
+    stack_check: ?bool = null,
+    /// Functions check on return that no buffer overran.
+    stack_protector: ?bool = null,
+    red_zone: ?bool = null,
+    omit_frame_pointer: ?bool = null,
+
+    /// `f`, with what it does not say from `parent`.
+    pub fn inherit(f: CodeFlags, parent: CodeFlags) CodeFlags {
+        var r = f;
+        inline for (@typeInfo(CodeFlags).@"struct".field_names) |name| {
+            if (@field(r, name) == null) @field(r, name) = @field(parent, name);
+        }
+        return r;
+    }
+
+    /// The runtime libraries' flags where the root module has `root`'s, as
+    /// upstream builds them.
+    pub fn runtime(root: CodeFlags) CodeFlags {
+        return .{ .red_zone = root.red_zone, .omit_frame_pointer = root.omit_frame_pointer };
+    }
+};
 
 pub const CacheKind = enum(u1) { local, global };
 
@@ -173,6 +204,7 @@ pub const ModuleArg = struct {
     /// Its `-fno-builtin` (or `-fbuiltin`); after `options.parseOptions`, the
     /// root module's otherwise.
     no_builtin: ?bool = null,
+    code: CodeFlags = .{},
     /// Its `-fsanitize-c` mode, if given (`options.Options.sanitize_c_full`).
     sanitize_c: ?std.zig.SanitizeC = null,
     /// The directory of its own generated `builtin.zig`, when those
@@ -267,6 +299,8 @@ pub const Options = struct {
     optimize: std.lang.Optimize = .debug,
     /// `-fno-builtin` on the main module, inherited as `fuzz`.
     no_builtin: bool = false,
+    /// The main module's, inherited as `fuzz`.
+    code: CodeFlags = .{},
     /// With `-ffuzz` on an executable: the directory of the fuzzer's
     /// generated `builtin.zig`. The fuzzer (`<lib>/fuzzer.zig`) then joins
     /// the compilation as a module family of its own (docs/slop/architecture.md,
@@ -375,6 +409,9 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
     for ([_]Module.Index{ .root, .std, .builtin, fe.main_module }) |m| fe.modules.items[@backingInt(m)].no_builtin = options.no_builtin;
     for (options.modules, first_extra..) |m, k| fe.modules.items[k].no_builtin = m.no_builtin orelse options.no_builtin;
     fe.modules.items[@backingInt(Module.Index.compiler_rt)].no_builtin = true;
+    for ([_]Module.Index{ .root, .std, .builtin, fe.main_module }) |m| fe.modules.items[@backingInt(m)].code = options.code;
+    for (options.modules, first_extra..) |m, k| fe.modules.items[k].code = m.code.inherit(options.code);
+    fe.modules.items[@backingInt(Module.Index.compiler_rt)].code = options.code.runtime();
     for (options.modules, first_extra..) |m, k| {
         const et = m.error_tracing orelse options.error_tracing;
         fe.modules.items[k].error_tracing = et;
@@ -421,11 +458,11 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
     fe.ssp_root = options.c_runtimes;
     if (options.c_runtimes and options.ubsan_rt) {
         fe.ubsan_rt = @fromBackingInt(@intCast(fe.modules.items.len));
-        try fe.modules.append(gpa, .{ .name = "=ubsan_rt", .root_dir = try gpa.dupe(u8, zig_lib_dir), .root_file = try gpa.dupe(u8, "ubsan_rt.zig"), .cache = .global, .error_tracing = options.error_tracing, .no_builtin = true });
+        try fe.modules.append(gpa, .{ .name = "=ubsan_rt", .root_dir = try gpa.dupe(u8, zig_lib_dir), .root_file = try gpa.dupe(u8, "ubsan_rt.zig"), .cache = .global, .error_tracing = options.error_tracing, .no_builtin = true, .code = options.code.runtime() });
     }
     if (options.zigc) {
         fe.zigc = @fromBackingInt(@intCast(fe.modules.items.len));
-        try fe.modules.append(gpa, .{ .name = "=zigc", .root_dir = try gpa.dupe(u8, zig_lib_dir), .root_file = try gpa.dupe(u8, "c.zig"), .cache = .global, .error_tracing = options.error_tracing, .no_builtin = true });
+        try fe.modules.append(gpa, .{ .name = "=zigc", .root_dir = try gpa.dupe(u8, zig_lib_dir), .root_file = try gpa.dupe(u8, "c.zig"), .cache = .global, .error_tracing = options.error_tracing, .no_builtin = true, .code = options.code.runtime() });
     }
     return fe;
 }
