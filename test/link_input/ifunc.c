@@ -1,7 +1,11 @@
 // GNU indirect functions: target_clones makes one whose resolver reads
 // compiler_rt's CPU model, and an explicit ifunc whose resolver picks
-// an implementation. C calls them and takes their addresses.
-__attribute__((target_clones("avx2", "default"))) int c_triple(int x) { return x * 3; }
+// an implementation. C calls them and takes their addresses. NO_CLONES
+// leaves out the first, and with it the CPU model.
+#ifndef NO_CLONES
+__attribute__((target_clones("avx2", "default")))
+#endif
+int c_triple(int x) { return x * 3; }
 
 static int add_one(int x) { return x + 1; }
 static int add_two(int x) { return x + 2; }

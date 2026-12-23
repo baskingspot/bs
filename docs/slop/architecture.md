@@ -10560,6 +10560,8 @@ user modules (non-generic functions only) was proposed and not adopted.
   `bs build-exe -fno-emit-bin <case>` from `test/diag` and compares
   stderr exactly. `zig build test-upstream` checks that upstream rejects
   every case too.
+  `zig build test-bs2-compile` compiles the cases that do not need the
+  real std in memory, in one process.
 - **Fixes round-trip**: applying every `exact` fix must give a program
   that compiles, or that fails with the case's next expected error.
   `python3 tools/diag/roundtrip.py [--all] test/diag/*.zig` checks it

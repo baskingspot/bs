@@ -1,3 +1,6 @@
+//! exit: 0
+//! link: ctor.c
+//! stderr: "{ 101, 150, 200, 1, 2 }\n"
 //! Prints the order the constructors in ctor.c ran in (build.zig,
 //! `addLinkInputTests`); upstream's link prints the same.
 const std = @import("std");

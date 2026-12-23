@@ -14,7 +14,7 @@ void c_iv(long a, long b, long c, V v, long d) { printf("c_iv %ld %ld %ld %ld ",
 void c_v7(long a, long b, long c, long d, long e, long f, V v, long g) { printf("c_v7 %ld %ld %ld %ld %ld %ld %ld ", a, b, c, d, e, f, g); show("", v); }
 void zig_v(V v);
 void zig_iv(long a, long b, long c, V v, long d);
-void c_calls_zig(void) {
+void c_v_calls_zig(void) {
     V v = {0};
     for (int i = 0; i < 128; i++) v[i] = (i * 7 + 3) % 5 < 2;
     zig_v(v);

@@ -1,13 +1,14 @@
 //! signal: ABRT
 //! stderr-contains: "panic: index out of bounds: index 14, len 12\n"
-//! stderr-contains: "panic_prong_inlined.zig:21:46: 0x"
+//! stderr-contains: "panic_prong_inlined.zig:22:46: 0x"
 //! stderr-contains: " in regBytes (panic_prong_inlined.zig)\n        0...16 => return std.mem.asBytes(&r.v[n]),\n                                             ^\n"
-//! stderr-contains: "panic_prong_inlined.zig:41:31: 0x"
+//! stderr-contains: "panic_prong_inlined.zig:42:31: 0x"
 //! stderr-contains: " in reg (panic_prong_inlined.zig)\n    const bytes = try regBytes(r, n);\n                              ^\n"
-//! stderr-contains: "panic_prong_inlined.zig:48:31: 0x"
+//! stderr-contains: "panic_prong_inlined.zig:49:31: 0x"
 //! stderr-contains: " in sum (panic_prong_inlined.zig)\n    for (ns) |n| t += (try reg(r, n)).*;\n                              ^\n"
-//! stderr-contains: "panic_prong_inlined.zig:57:43: 0x"
+//! stderr-contains: "panic_prong_inlined.zig:58:43: 0x"
 //! stderr-contains: " in main (panic_prong_inlined.zig)\n    std.debug.print(\"sum {d}\\n\", .{try sum(&r, &ns)});\n                                          ^\n"
+//! frames: regBytes:22:46 reg:42:31 sum:49:31 main:58:43
 // A panic in the hot prong of callees that inline only because their
 // error-returning branches do not count toward the budget
 // (docs/slop/architecture.md, "Inlining within a budget"): the stack trace

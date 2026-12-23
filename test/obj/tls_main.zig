@@ -1,3 +1,6 @@
+//! exit: 0
+//! link: both.zig
+//! stdout: "5 6 5 6\n"
 const std = @import("std");
 
 extern fn bs_tls_bump() u32;

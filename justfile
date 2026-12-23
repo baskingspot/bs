@@ -23,10 +23,12 @@ release-build TARGET DIR:
 unit *ARGS:
     zig build test-unit --summary failures {{ ARGS }}
 
+# At its default limit Maker runs a step that is ready on the thread of the
+# step it waited for, whose other dependants then wait too.
 [doc("bs2's default suite: at most 60 s once the compiler is built")]
 [group("test")]
 bs2-test:
-    zig build test-bs2 --summary failures
+    zig build test-bs2 -j{{ num_cpus() * 2 }} --summary failures
 
 [doc("bs2's release modes, through LLVM: test/bs2/corpus and upstream's test/behavior in ReleaseSafe and ReleaseFast")]
 [group("test")]

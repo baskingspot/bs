@@ -1,3 +1,6 @@
+//! exit: 0
+//! link: both.zig
+//! stdout: "20 7 41\n"
 const std = @import("std");
 
 extern fn bs_add(a: u32, b: u32) u32;

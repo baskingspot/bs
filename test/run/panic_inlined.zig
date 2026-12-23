@@ -1,14 +1,15 @@
 //! signal: ABRT
 //! stderr-contains: "panic: index out of bounds: index 6, len 3\n"
-//! stderr-contains: "panic_inlined.zig:21:13: 0x"
+//! stderr-contains: "panic_inlined.zig:22:13: 0x"
 //! stderr-contains: " in leaf ("
-//! stderr-contains: "panic_inlined.zig:24:16: 0x"
+//! stderr-contains: "panic_inlined.zig:25:16: 0x"
 //! stderr-contains: " in middle ("
-//! stderr-contains: "panic_inlined.zig:30:17: 0x"
+//! stderr-contains: "panic_inlined.zig:31:17: 0x"
 //! stderr-contains: " in top ("
-//! stderr-contains: "panic_inlined.zig:35:35: 0x"
+//! stderr-contains: "panic_inlined.zig:36:35: 0x"
 //! stderr-contains: " in main ("
 //! stderr-contains: " in _start ("
+//! frames: leaf:22:13 middle:25:16 top:31:17 main:36:35
 
 // A panic in functions the backend inlines into `main` (`leaf`, `upper`,
 // `top`), through Sema's inline call of `middle`: the stack trace has the

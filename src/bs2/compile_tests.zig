@@ -1,0 +1,209 @@
+//! Tests of the compiler (src/Core.zig) that compile whole programs in
+//! memory: no files, no child processes, and src/bs2/stub_lib in place of
+//! the real std.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const cases = @import("cases");
+const core = @import("core");
+const stub = @import("stub_lib");
+
+const Session = @import("Session.zig");
+
+/// Where the stub std is. No such directory exists.
+const lib_dir = "/bs-stub-lib/";
+
+/// What a build in memory gave: an image, or diagnostics as bs prints them.
+const Built = struct {
+    image: ?[]const u8,
+    errors: []const u8,
+};
+
+const Program = struct {
+    root: []const u8,
+    files: []const stub.File,
+    deps: []const []const u8 = &.{},
+    modules: []const core.Frontend.ModuleArg = &.{},
+    inputs: []const core.Input = &.{},
+    format: core.diag.Format = .text,
+};
+
+fn build(arena: Allocator, program: Program) !Built {
+    var s: Session = .init(std.heap.smp_allocator);
+    defer s.deinit();
+    s.target = try std.zig.system.resolveTargetQuery(testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline });
+    const image = compile(&s, program) catch |err| switch (err) {
+        error.AnalysisFailed, error.LinkFailed => {
+            var out: Io.Writer.Allocating = .init(arena);
+            try core.diag.render(&out.writer, s.diagnostics, program.format);
+            return .{ .image = null, .errors = out.written() };
+        },
+        else => return err,
+    };
+    defer s.gpa.free(image);
+    return .{ .image = try arena.dupe(u8, image), .errors = "" };
+}
+
+fn compile(s: *Session, program: Program) ![]u8 {
+    var wanted = try s.start(.{
+        .zig_lib_dir = lib_dir[0 .. lib_dir.len - 1],
+        .root = program.root,
+        .output = .Exe,
+        .root_deps = program.deps,
+        .modules = program.modules,
+        .inputs = program.inputs,
+    });
+    while (wanted) |path| {
+        const files, const name = if (std.mem.cutPrefix(u8, path, lib_dir)) |name| .{ &stub.files, name } else .{ program.files, std.mem.cutPrefix(u8, path, "./") orelse path };
+        wanted = for (files) |f| {
+            if (std.mem.eql(u8, f.path, name)) break try s.supply(f.bytes);
+        } else try s.fail(error.FileNotFound);
+    }
+    return s.finish();
+}
+
+/// test/diag's programs, by the names they have there.
+const diag_files = files: {
+    var files: [cases.diag.len]stub.File = undefined;
+    for (&files, cases.diag) |*f, case| f.* = .{ .path = case[0], .bytes = case[1] };
+    break :files files;
+};
+
+// Each test/diag program ends with the errors bs prints for it (build.zig,
+// `addDiagTests`).
+test "compile errors" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    var failed: usize = 0;
+    for (cases.diag) |case| {
+        _ = pool.reset(.retain_capacity);
+        const arena = pool.allocator();
+        const name, const source = case;
+        // A file that programs import.
+        const block = std.mem.findLast(u8, source, "\n// error\n") orelse continue;
+        var want: std.ArrayList(u8) = .empty;
+        var program: Program = .{ .root = name, .files = &diag_files };
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, source[block + "\n// error\n".len ..], "\n"), '\n');
+        while (lines.next()) |line| {
+            const text = if (line.len > 2) line[3..] else "";
+            if (want.items.len == 0) {
+                if (std.mem.startsWith(u8, text, "bs-only: ") or std.mem.startsWith(u8, text, "edit-from: ")) continue;
+                if (std.mem.cutPrefix(u8, text, "args: ")) |args| {
+                    if (std.mem.eql(u8, args, "--error-format=json")) program.format = .json else if (std.mem.eql(u8, args, "--dep foo -Mroot=module_overlap.zig -Mfoo=module_overlap/foo.zig")) {
+                        program.deps = &.{"foo"};
+                        program.modules = &.{.{ .name = "foo", .path = "module_overlap/foo.zig", .deps = &.{} }};
+                    } else if (!std.mem.eql(u8, args, "-mcpu=baseline") and !std.mem.startsWith(u8, args, "-femit-bin=")) return error.UnknownArgs;
+                    continue;
+                }
+            }
+            try want.print(arena, "{s}\n", .{text});
+        }
+        const got = try build(arena, program);
+        testing.expectEqualStrings(want.items, got.errors) catch {
+            std.debug.print("in {s}\n", .{name});
+            failed += 1;
+        };
+    }
+    try testing.expectEqual(0, failed);
+}
+
+test "a program compiled from memory runs, and a file nobody supplies is an error at its import" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const files = [_]stub.File{
+        .{ .path = "none/app.zig", .bytes = "pub fn main() u8 { return @import(\"lib.zig\").f() + @embedFile(\"data\")[0]; }" },
+        .{ .path = "none/lib.zig", .bytes = "pub fn f() u8 { return 7; }" },
+        .{ .path = "none/data", .bytes = "A" },
+    };
+    const built = try build(arena, .{ .root = files[0].path, .files = &files });
+    try testing.expectEqualStrings("", built.errors);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = built.image.?, .flags = .{ .permissions = .executable_file } });
+    const ran = try std.process.run(arena, testing.io, .{ .argv = &.{try tmp.dir.realPathFileAlloc(testing.io, "app", arena)} });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 7 + 'A' }, ran.term);
+
+    const missing = try build(arena, .{ .root = files[0].path, .files = files[0..2] });
+    try testing.expect(std.mem.startsWith(u8, missing.errors, "none/app.zig:1:63: error[bad-import]: failed opening \"data\": FileNotFound\n"));
+}
+
+const main_file = "main.zig";
+
+fn link(arena: Allocator, source: []const u8, inputs: []const core.Input) !Built {
+    return build(arena, .{ .root = main_file, .files = &.{.{ .path = main_file, .bytes = source }}, .inputs = inputs });
+}
+
+fn object(name: []const u8, bytes: []const u8) core.Input {
+    return .{ .name = name, .bytes = bytes, .archive = false };
+}
+
+/// An image's symbol, and its bytes in the image.
+fn findSymbol(image: []const u8, wanted: []const u8) ?[]const u8 {
+    const elf = std.elf;
+    const header: *align(1) const elf.Elf64_Ehdr = @ptrCast(image.ptr);
+    const sections: []align(1) const elf.Elf64_Shdr = @ptrCast(image[@intCast(header.e_shoff)..][0 .. header.e_shnum * @sizeOf(elf.Elf64_Shdr)]);
+    for (sections) |s| if (s.sh_type == elf.SHT_SYMTAB) {
+        const symbols: []align(1) const elf.Elf64_Sym = @ptrCast(image[@intCast(s.sh_offset)..][0..@intCast(s.sh_size)]);
+        const names = image[@intCast(sections[s.sh_link].sh_offset)..];
+        for (symbols) |sym| if (std.mem.eql(u8, std.mem.sliceTo(names[sym.st_name..], 0), wanted)) {
+            const in = sections[sym.st_shndx];
+            return image[@intCast(sym.st_value - in.sh_addr + in.sh_offset)..][0..@intCast(sym.st_size)];
+        };
+    };
+    return null;
+}
+
+// What two objects define in one COMDAT group is the first one's.
+test "COMDAT groups" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const objects = [_]core.Input{ object("1.o", cases.comdat1), object("2.o", cases.comdat2) };
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+        const built = try link(pool.allocator(),
+            \\extern fn comdat_call1() c_int;
+            \\extern fn comdat_call2() c_int;
+            \\pub fn main() u8 {
+            \\    return @intCast(comdat_call1() + comdat_call2());
+            \\}
+            \\
+        , &.{ objects[order[0]], objects[order[1]] });
+        try testing.expectEqualStrings("", built.errors);
+        // The image's symbol for `movl $1, %eax` or `movl $2, %eax`.
+        const code = findSymbol(built.image.?, "comdat_value") orelse return error.NoSymbol;
+        try testing.expectEqual(@as(u8, @intCast(order[0] + 1)), code.ptr[1]);
+    }
+}
+
+// A weak reference to what only an archive's member defines is 0.
+test "a weak reference pulls no archive member" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const built = try link(pool.allocator(), "extern fn c_has_member() c_int;\npub fn main() u8 {\n    return @intCast(c_has_member());\n}\n", &.{ object("weak_ref.o", cases.weak_ref), .{ .name = "liba2.a", .bytes = cases.a2, .archive = true } });
+    try testing.expectEqualStrings("", built.errors);
+    try testing.expect(findSymbol(built.image.?, "c_has_member") != null);
+    try testing.expectEqual(null, findSymbol(built.image.?, "unused_member_fn"));
+}
+
+test "link errors" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    // One error names every object that refers to a symbol.
+    const undefined_in_objects = try link(arena, "extern fn undef1(c_int) c_int;\nextern fn undef2(c_int) c_int;\npub fn main() u8 {\n    return @intCast(undef1(1) + undef2(2));\n}\n", &.{ object("undef1.o", cases.undef1), object("undef2.o", cases.undef2) });
+    try testing.expect(std.mem.startsWith(u8, undefined_in_objects.errors, "main.zig:1:1: error[compile-error]: undefined symbol: nope (referenced by undef1.o, undef2.o)\n"));
+    // A static image has no loader to call the resolver.
+    const ifunc = try link(arena, "extern fn c_add(c_int) c_int;\npub fn main() u8 {\n    return @intCast(c_add(1));\n}\n", &.{object("ifunc.o", cases.ifunc)});
+    try testing.expect(std.mem.startsWith(u8, ifunc.errors, "main.zig:1:1: error[compile-error]: ifunc.o: bs links GNU indirect functions "));
+    // A discarded load still links what it reads, as upstream's Debug code.
+    const dead_load = try link(arena, "extern var nope: u8;\nvar p: *u8 = &nope;\npub fn main() void {\n    _ = p.*;\n}\n", &.{});
+    try testing.expect(std.mem.find(u8, dead_load.errors, "undefined symbol: nope") != null);
+}
+
+test {
+    _ = @import("compile_tests/driver.zig");
+    _ = @import("compile_tests/edits.zig");
+}

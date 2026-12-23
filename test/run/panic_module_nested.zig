@@ -2,12 +2,13 @@
 //! stderr-contains: "panic: reached unreachable code\n"
 //! stderr-contains: "std/debug.zig:442:14: 0x"
 //! stderr-contains: " in assert (std.zig)\n"
-//! stderr-contains: "panic_module_nested.zig:23:21: 0x"
+//! stderr-contains: "panic_module_nested.zig:24:21: 0x"
 //! stderr-contains: " in lessThan (panic_module_nested.zig)\n"
 //! stderr-contains: "std/sort.zig:958:21: 0x"
 //! stderr-contains: " (std.zig)\n"
-//! stderr-contains: "panic_module_nested.zig:30:48: 0x"
+//! stderr-contains: "panic_module_nested.zig:31:48: 0x"
 //! stderr-contains: " in main (panic_module_nested.zig)\n"
+//! frames: lessThan:24:21 main:31:48
 
 // The modules of frames inlined across modules and back: the backend
 // inlines this module's `lessThan` into std's `isSorted`, and std's

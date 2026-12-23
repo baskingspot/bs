@@ -1,12 +1,13 @@
 //! signal: ABRT
 //! stderr-contains: "panic: boom\n"
-//! stderr-contains: "panic_main_inlined.zig:20:17: 0x"
+//! stderr-contains: "panic_main_inlined.zig:21:17: 0x"
 //! stderr-contains: " in leaf (panic_main_inlined.zig)\n"
-//! stderr-contains: "panic_main_inlined.zig:23:6: 0x"
+//! stderr-contains: "panic_main_inlined.zig:24:6: 0x"
 //! stderr-contains: " in apply (panic_main_inlined.zig)\n"
-//! stderr-contains: "panic_main_inlined.zig:31:10: 0x"
+//! stderr-contains: "panic_main_inlined.zig:32:10: 0x"
 //! stderr-contains: " in main (panic_main_inlined.zig)\n"
 //! stderr-contains: " in callMain (std.zig)\n"
+//! frames: leaf:21:17 apply:24:6 main:32:10
 
 // The modules of the frames of `main` when the backend inlines it into
 // std's `callMain`, with `twice` and `leaf` inlined into it and Sema's

@@ -1,13 +1,14 @@
 //! exit: 1
 //! stderr-contains: "sum 190\ncaught Unsupported at trace index 3\nerror: Invalid\n"
-//! stderr-contains: "error_prong_inlined.zig:38:17: 0x"
+//! stderr-contains: "error_prong_inlined.zig:39:17: 0x"
 //! stderr-contains: " in regBytes (error_prong_inlined.zig)\n        else => return error.Invalid,\n                ^\n"
-//! stderr-contains: "error_prong_inlined.zig:43:19: 0x"
+//! stderr-contains: "error_prong_inlined.zig:44:19: 0x"
 //! stderr-contains: " in reg (error_prong_inlined.zig)\n    const bytes = try regBytes(r, n);\n                  ^\n"
-//! stderr-contains: "error_prong_inlined.zig:50:24: 0x"
+//! stderr-contains: "error_prong_inlined.zig:51:24: 0x"
 //! stderr-contains: " in sum (error_prong_inlined.zig)\n    for (ns) |n| t += (try reg(r, n)).*;\n                       ^\n"
-//! stderr-contains: "error_prong_inlined.zig:63:9: 0x"
+//! stderr-contains: "error_prong_inlined.zig:64:9: 0x"
 //! stderr-contains: " in main (error_prong_inlined.zig)\n    _ = try sum(&r, &worse);\n        ^\n"
+//! frames: regBytes:39:17 reg:44:19 sum:51:24 main:64:9
 // Callees whose only size over the budget is in branches that return an
 // error (docs/slop/architecture.md, "Inlining within a budget"), shaped
 // like std.debug's `dwarfRegisterBytes` and `regNative`, inline into

@@ -210,6 +210,9 @@ lint_changed: bool,
 /// any file: a donor is usable only if recorded with the same, and a
 /// donor this build publishes is marked with it (`lint_sig_name`).
 lint_sig: ?[16]u8 = null,
+/// Whether `check` and `verify` end the process when they are done, as bs's
+/// do. Otherwise the caller reads `check_failed`.
+exits: bool = true,
 /// For `verify`: the command line and environment to build again with.
 verify_argv: []const []const u8,
 verify_environ: ?*std.process.Environ.Map = null,
@@ -2679,6 +2682,7 @@ fn finishRecordFallible(inc: *Incremental, linked: bool) !void {
         if (inc.verify == .full) {
             print("error: BS_CACHE_VERIFY: the edit build's nodes differ from a full build's\n", .{});
         } else print("error: BS_CACHE_CHECK found gaps in the recorded dependencies or references\n", .{});
+        if (!inc.exits) return;
         std.process.exit(1);
     }
     const waited = ms(t0, now(inc.io));
@@ -2700,7 +2704,7 @@ fn finishRecordFallible(inc: *Incremental, linked: bool) !void {
         .off => {},
         .replay => if (inc.replay != null) try inc.verifyReplay(),
         // Verified; the edit build that started this one runs the result.
-        .full => std.process.exit(0),
+        .full => if (inc.exits) std.process.exit(0),
     }
 }
 
@@ -2778,6 +2782,7 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
         inc.dropLog(old_log);
         inc.dropDonorBase();
         print("error: BS_CACHE_CHECK found gaps in the recorded dependencies or references\n", .{});
+        if (!inc.exits) return error.CacheGaps;
         std.process.exit(1);
     }
     const t1 = now(io);

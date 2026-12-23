@@ -1,3 +1,6 @@
+//! exit: 0
+//! link: weak_export.c
+//! stderr: "2 20\n"
 //! A C object's strong `wfn` replaces the Zig code's weak export of it,
 //! as in ld (build.zig); upstream prints the same.
 const std = @import("std");

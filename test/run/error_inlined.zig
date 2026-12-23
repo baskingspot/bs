@@ -1,10 +1,11 @@
 //! exit: 1
 //! stderr-contains: "error: Overflow\n"
-//! stderr-contains: "error_inlined.zig:17:17: 0x"
+//! stderr-contains: "error_inlined.zig:18:17: 0x"
 //! stderr-contains: " in add (error_inlined.zig)\n    if (o != 0) return error.Overflow;\n                ^\n"
-//! stderr-contains: "error_inlined.zig:22:15: 0x"
+//! stderr-contains: "error_inlined.zig:23:15: 0x"
 //! stderr-contains: " in grow (error_inlined.zig)\n    const m = try add(len, extra);\n              ^\n"
 //! stderr-contains: " in main (error_inlined.zig)\n    _ = try grow(std.math.maxInt(u64), len);\n        ^\n"
+//! frames: add:18:17 grow:23:15 main:32:9
 
 // Error-returning helpers with explicit error sets inline (their only kept
 // call is the error return trace's push), and the trace still names them:

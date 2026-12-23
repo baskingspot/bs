@@ -2,9 +2,10 @@
 //! stderr-contains: "panic: reached unreachable code\n"
 //! stderr-contains: "std/debug.zig:442:14: 0x"
 //! stderr-contains: " in assert (std.zig)\n"
-//! stderr-contains: "panic_module_inlined.zig:23:21: 0x"
+//! stderr-contains: "panic_module_inlined.zig:24:21: 0x"
 //! stderr-contains: " in main (panic_module_inlined.zig)\n"
 //! stderr-contains: " in callMain (std.zig)\n"
+//! frames: main:24:21
 
 // A panic in std code the backend inlines into the root module's `main`,
 // which stays a function of its own:

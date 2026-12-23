@@ -1,10 +1,11 @@
 //! signal: ABRT
 //! stderr-contains: "panic: index out of bounds: index 14, len 12\n"
-//! stderr-contains: "panic_switch_inlined.zig:21:46: 0x"
+//! stderr-contains: "panic_switch_inlined.zig:22:46: 0x"
 //! stderr-contains: " in regBytes (panic_switch_inlined.zig)\n        0...16 => return std.mem.asBytes(&r.v[n]),\n                                             ^\n"
-//! stderr-contains: "panic_switch_inlined.zig:28:36: 0x"
+//! stderr-contains: "panic_switch_inlined.zig:29:36: 0x"
 //! stderr-contains: " in sum (panic_switch_inlined.zig)\n"
 //! stderr-contains: " in main (panic_switch_inlined.zig)\n"
+//! frames: regBytes:22:46 sum:29:36 main:38:43
 
 // A panic in a case of the switch that ends the body of a function the
 // backend inlines (`regBytes` into `sum`): the inlined call ends after the

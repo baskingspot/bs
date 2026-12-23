@@ -1,0 +1,691 @@
+//! Tests of the cache (src/Incremental.zig): programs built again after an
+//! edit, in this process (`Project`). What a build linked runs as a child.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const linux = std.os.linux;
+const testing = std.testing;
+
+const cases = @import("cases");
+const stub = @import("stub_lib");
+
+const Project = @import("Project.zig");
+const expectContains = Project.expectContains;
+const with = Project.with;
+
+fn fileOf(comptime path: []const u8) []const u8 {
+    for (stub.files) |f| if (std.mem.eql(u8, f.path, path)) return f.bytes;
+    unreachable;
+}
+
+/// What a test/run program's header lines say of its result.
+fn checkResult(arena: Allocator, source: []const u8, result: std.process.RunResult) !void {
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "//! ")) return;
+        const key, const rest = std.mem.cutScalar(u8, line[4..], ':') orelse continue;
+        const value = std.mem.trim(u8, rest, " ");
+        if (std.mem.eql(u8, key, "exit")) try testing.expectEqual(std.process.Child.Term{ .exited = try std.fmt.parseInt(u8, value, 10) }, result.term);
+        if (std.mem.eql(u8, key, "stdout")) try testing.expectEqualStrings(try std.zig.string_literal.parseAlloc(arena, value), result.stdout);
+        if (std.mem.eql(u8, key, "stderr")) try testing.expectEqualStrings(try std.zig.string_literal.parseAlloc(arena, value), result.stderr);
+    }
+}
+
+/// Runs `check` on each of the cases that `wanted` picks, dealt to a child
+/// process per core: a build of so small a program keeps one core busy, and
+/// takes the process's stderr and working directory.
+fn eachCase(wanted: []const []const u8, comptime check: fn (*Project, []const u8, []const u8, []const u8) anyerror!void) !void {
+    var children: [4]i32 = undefined;
+    for (&children, 0..) |*child, n| {
+        child.* = @intCast(linux.fork());
+        if (child.* == 0) {
+            var failed: u8 = 0;
+            for (cases.edits, 0..) |case, i| {
+                if (i % children.len != n) continue;
+                checkCase(case[0], case[1], wanted, check) catch |err| {
+                    std.debug.print("in {s}: {t}\n", .{ case[0], err });
+                    failed = 1;
+                };
+            }
+            linux.exit_group(failed);
+        }
+    }
+    var failed: u32 = 0;
+    for (children) |child| {
+        var status: i32 = undefined;
+        while (linux.errno(linux.wait4(child, &status, 0, null)) == .INTR) {}
+        if (status != 0) failed += 1;
+    }
+    try testing.expectEqual(0, failed);
+}
+
+fn checkCase(name: []const u8, source: []const u8, wanted: []const []const u8, comptime check: fn (*Project, []const u8, []const u8, []const u8) anyerror!void) !void {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const before = try earlierVersion(arena, source, wanted) orelse return;
+    var project: Project = undefined;
+    try project.init(arena);
+    defer project.deinit();
+    try project.write("rt.zig", cases.rt);
+    try check(&project, name, source, before);
+}
+
+/// A program without, or with an earlier form of, the texts its header lines
+/// named `keys` give, or null if it has none.
+fn earlierVersion(arena: Allocator, source: []const u8, keys: []const []const u8) !?[]const u8 {
+    var body: usize = 0;
+    while (std.mem.startsWith(u8, source[body..], "//! ")) body = std.mem.findScalarPos(u8, source, body, '\n').? + 1;
+    var earlier: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, source[0..body], '\n');
+    while (lines.next()) |line| for (keys) |key| {
+        const texts = std.mem.cutPrefix(u8, line, key) orelse continue;
+        const end = if (std.mem.findPos(u8, texts, 1, "\" \"")) |quote| quote + 1 else texts.len;
+        const code = earlier orelse source;
+        const now = try std.zig.string_literal.parseAlloc(arena, texts[0..end]);
+        const then = if (end == texts.len) "" else try std.zig.string_literal.parseAlloc(arena, texts[end + 1 ..]);
+        const start = std.mem.findPos(u8, code, body, now) orelse return error.EditTextNotFound;
+        earlier = try std.mem.concat(arena, u8, &.{ code[0..start], then, code[start + now.len ..] });
+    };
+    return earlier;
+}
+
+// The builds build.zig's `rebuild-without` names.
+test "edit builds of programs with an earlier version" {
+    try eachCase(&.{ "//! rebuild-without: ", "//! rebuild-replace: " }, struct {
+        fn check(p: *Project, name: []const u8, source: []const u8, before: []const u8) !void {
+            for ([_]struct { []const u8, bool }{
+                .{ before, false }, .{ source, true }, .{ before, true }, .{ source, false }, .{ before, false }, .{ source, true }, .{ source, false },
+            }, 0..) |step, n| {
+                try p.write(name, step[0]);
+                const result = try p.result(name, .{ .verify = step[1] });
+                if (n >= 5) try checkResult(p.arena, source, result);
+            }
+        }
+    }.check);
+}
+
+// A program's first build replays a donor: the last build of another
+// version of it at the same path, lazily.
+test "first builds that replay a donor built at the same path" {
+    try eachCase(&.{"//! donor-here-without: "}, struct {
+        fn check(p: *Project, name: []const u8, source: []const u8, before: []const u8) !void {
+            try p.write(name, before);
+            _ = try p.result(name, .{ .local = "a" });
+            try p.write(name, source);
+            try checkResult(p.arena, source, try p.result(name, .{ .local = "b" }));
+            try p.expectLog("replaying donor");
+            try p.expectLog("the walk reached");
+        }
+    }.check);
+}
+
+// A donor in another directory is replayed eagerly if it was built by
+// absolute paths and lazily if by relative ones, after which the next build
+// must find this build's paths in the log, and nothing changed.
+test "first builds that replay a donor built at another path" {
+    try eachCase(&.{"//! donor-without: "}, struct {
+        fn check(p: *Project, name: []const u8, source: []const u8, before: []const u8) !void {
+            for ([_][]const u8{ "a", "b", "c" }) |dir| {
+                try p.write(try p.arena.print("{s}/rt.zig", .{dir}), cases.rt);
+                try p.write(try p.arena.print("{s}/{s}", .{ dir, name }), if (dir[0] == 'a') before else source);
+            }
+            _ = try p.result(try p.arena.print("a/{s}", .{name}), .{ .local = "la" });
+            try checkResult(p.arena, source, try p.result(try p.arena.print("b/{s}", .{name}), .{ .local = "lb" }));
+            try p.expectLog("replaying the donor eagerly");
+            _ = try p.result(name, .{ .cwd = "a", .local = "la2" });
+            const moved: Project.Options = .{ .cwd = "c", .local = "lc" };
+            try checkResult(p.arena, source, try p.result(name, moved));
+            try p.expectLog("the walk reached");
+            _ = try p.result(name, moved);
+            try p.expectLog("no input changed");
+        }
+    }.check);
+}
+
+// Every build took the embedded file of a module with `--dep`s for another
+// program's: its input key lacked them (`Incremental.inputKey`).
+test "edit of a module with --deps that embeds a file" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const options: Project.Options = .{ .deps = &.{"lib"}, .modules = &.{.{ .name = "lib", .path = "lib.zig", .deps = &.{} }} };
+            try p.write("m.zig",
+                \\const lib = @import("lib");
+                \\const data = @embedFile("data.txt");
+                \\pub fn main() u8 {
+                \\    return data.len + lib.v;
+                \\}
+                \\
+            );
+            try p.write("data.txt", "hello");
+            try p.write("lib.zig", "pub const v = 3;\n");
+            try p.expectExit("m.zig", options, 8);
+            try p.write("lib.zig", "pub const v = 4;\n");
+            try p.expectExit("m.zig", options, 9);
+            try p.expectLog("; 1 inputs changed, ");
+            try p.write("data.txt", "hello!");
+            try p.expectExit("m.zig", options, 10);
+        }
+    }.check);
+}
+
+// Upstream's test/incremental change_embed_file: after the build that
+// removes the last reference to a deleted file, the manifest still lists it.
+test "edits around a deleted embedded file" {
+    try with(struct {
+        fn main(p: *Project, len: []const u8) !void {
+            try p.write("m.zig", try p.arena.print("const string = @embedFile(\"string.txt\");\npub fn main() u8 {{\n    return {s};\n}}\n", .{len}));
+        }
+
+        fn check(p: *Project) !void {
+            const gone = "failed opening \"string.txt\": FileNotFound";
+            try main(p, "string.len");
+            try p.write("string.txt", "Hello");
+            try p.expectExit("m.zig", .{}, 5);
+            try p.delete("string.txt");
+            try p.expectErrors("m.zig", .{}, gone);
+            try main(p, "3");
+            try p.expectExit("m.zig", .{}, 3);
+            try main(p, "string.len");
+            try p.expectErrors("m.zig", .{}, gone);
+            try p.write("string.txt", "We're back");
+            try p.expectExit("m.zig", .{}, 10);
+        }
+    }.check);
+}
+
+// The import of a deleted ZON file fails though nothing analyzes it, so
+// the cache must have the file as an input (`Frontend.zon_imports`).
+test "edits to a ZON file that nothing analyzes" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig", "const message: []const u8 = @import(\"message.zon\");\npub fn main() u8 {\n    return 3;\n}\n");
+            try p.write("message.zon", "\"hello\"\n");
+            try p.expectExit("m.zig", .{}, 3);
+            try p.delete("message.zon");
+            try p.expectErrors("m.zig", .{}, "message.zon");
+            for ([_][]const u8{ "\"hello\"\n", "\"bye\"\n" }) |text| {
+                try p.write("message.zon", text);
+                try p.expectExit("m.zig", .{}, 3);
+            }
+            try p.delete("message.zon");
+            try p.expectErrors("m.zig", .{}, "message.zon");
+        }
+    }.check);
+}
+
+// `f`'s inline decision keeps its node and result when its type changes. A
+// lazy build that left the node's subject naming the old function made the
+// next build crash.
+test "edits after a function's type changed" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const main =
+                \\fn callF() u32 {
+                \\    if (@typeInfo(@TypeOf(f)).@"fn".param_types.len == 0) return f();
+                \\    return f(3);
+                \\}
+                \\pub fn main() u8 {
+                \\    return @intCast(callF());
+                \\}
+                \\
+            ;
+            for ([_]struct { []const u8, u8, bool }{
+                .{ "noinline fn f() u32 {\n    return 7;\n}\n", 7, false },
+                .{ "noinline fn f(a: u32) u32 {\n    return a + 4;\n}\n", 7, false },
+                .{ "noinline fn f(a: u32) u32 {\n    return a + 5;\n}\n", 8, true },
+            }) |step| {
+                try p.write("m.zig", try std.mem.concat(p.arena, u8, &.{ step[0], main }));
+                try p.expectExit("m.zig", .{ .verify = step[2] }, step[1]);
+            }
+        }
+    }.check);
+}
+
+// `useAir` takes `thing`'s address, so an edit that breaks `thing` leaves
+// `useAir` as it was, and a lazy build enters `thing` from it. But `create`,
+// its only referrer, now fails first, so a full build never reaches `thing`
+// and reports no error in it (`Replay.errorsReached`).
+test "edit with an error in a function no longer reached" {
+    try with(struct {
+        fn leaf(p: *Project, sentinel: u8) !void {
+            try p.write("leaf.zig", try p.arena.print("pub const sentinel: u8 = {d};\n", .{sentinel}));
+        }
+
+        fn main(p: *Project, first: []const u8) !void {
+            try p.write("m.zig", try p.arena.print("const mid = @import(\"mid.zig\");\npub fn main() u8 {{\n    return create(1);\n}}\nfn create(n: u8) u8 {{\n    {s}\n    return mid.useAir(k);\n}}\n", .{first}));
+        }
+
+        fn check(p: *Project) !void {
+            try p.write("air.zig",
+                \\const leaf = @import("leaf.zig");
+                \\pub fn thing(k: u8) u8 {
+                \\    const s: [:leaf.sentinel]const u8 = "hi";
+                \\    return s[k] - 'a';
+                \\}
+                \\
+            );
+            try p.write("mid.zig",
+                \\const air = @import("air.zig");
+                \\pub fn useAir(k: u8) u8 {
+                \\    var f: *const fn (u8) u8 = &air.thing;
+                \\    _ = &f;
+                \\    return f(k);
+                \\}
+                \\
+            );
+            try leaf(p, 0);
+            try main(p, "const k: u8 = n;");
+            try p.expectExit("m.zig", .{}, 8);
+            try leaf(p, 1);
+            try main(p, "const k: u8 = \"x\"; _ = n;");
+            const errors = try p.build("m.zig", .{}) orelse return error.Compiled;
+            try expectContains(errors, "m.zig:6:19: error[type-mismatch]");
+            try testing.expectEqual(null, std.mem.find(u8, errors, "air.zig"));
+            try main(p, "const k: u8 = n;");
+            try p.expectErrors("m.zig", .{}, "air.zig:3:41: error[type-mismatch]");
+            try leaf(p, 0);
+            try p.expectExit("m.zig", .{}, 8);
+        }
+    }.check);
+}
+
+const other_test = "test \"other\" {\n    return error.OtherRan;\n}\n";
+
+// After an edit that stops a file from being imported, its tests must not
+// run. Eager builds loaded the last build's `builtin.test_functions`, whose
+// pointers to the old tests queued them; lazy ones linked the old list.
+test "tests of a file no longer imported" {
+    try with(struct {
+        fn expect(p: *Project, options: Project.Options, other: bool) !void {
+            const result = try p.result("root.zig", options);
+            try testing.expectEqualStrings(if (other) "other.test.other: OtherRan\n" else "", result.stderr);
+            try testing.expectEqual(std.process.Child.Term{ .exited = @intFromBool(other) }, result.term);
+        }
+
+        fn check(p: *Project) !void {
+            try p.write("other.zig", other_test);
+            for ([_][]const u8{ "comptime", "test" }) |place| {
+                try p.write("root.zig", try p.arena.print("const on = @import(\"flag.zig\").flag;\n{s} {{\n    if (on) _ = @import(\"other.zig\");\n}}\ntest \"root\" {{}}\n", .{place}));
+                for ([_]bool{ true, false, true }) |on| {
+                    try p.write("flag.zig", try p.arena.print("pub const flag = {};\n", .{on}));
+                    try expect(p, .{ .tests = true, .eager = true, .local = place }, on);
+                }
+            }
+            // The flag in a module whose root moves: a lazy build, the first
+            // from the other compilation's donor.
+            try p.write("root.zig", "const on = @import(\"opts\").flag;\ncomptime {\n    if (on) _ = @import(\"other.zig\");\n}\ntest \"root\" {}\n");
+            try p.write("a.zig", "pub const flag = true;\n");
+            for ([_]struct { []const u8, bool }{ .{ "a.zig", true }, .{ "b.zig", false }, .{ "b.zig", true } }) |step| {
+                if (step[0][0] == 'b') try p.write("b.zig", try p.arena.print("pub const flag = {};\n", .{step[1]}));
+                try expect(p, .{ .tests = true, .deps = &.{"opts"}, .modules = &.{.{ .name = "opts", .path = step[0], .deps = &.{} }} }, step[1]);
+            }
+        }
+    }.check);
+}
+
+// The test runner links the error name table through `@errorName`, but no
+// node of the edit refers to it: a lazy build linked the old table.
+test "edit of a test that adds an error name" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const source =
+                \\pub const Error = error{ Bad, Empty };
+                \\pub fn check(n: u32) Error!u32 {
+                \\    if (n == 0) return error.Empty;
+                \\    if (n > 1000) return error.Bad;
+                \\    return n + 1;
+                \\}
+                \\test "check" {
+                \\    if (try check(4) != 5) return error.Bad;
+                \\}
+                \\
+            ;
+            try p.write("t.zig", source);
+            try p.expectExit("t.zig", .{ .tests = true }, 0);
+            try p.write("t.zig", try std.mem.replaceOwned(u8, p.arena, source, "Bad, Empty }", "Bad, Empty, Zz }"));
+            try p.expectExit("t.zig", .{ .tests = true }, 0);
+        }
+    }.check);
+}
+
+const remainder =
+    \\pub fn main() u8 {
+    \\    var a: f64 = 7.5;
+    \\    var b: f64 = 2.0;
+    \\    _ = .{ &a, &b };
+    \\    return if (@rem(a, b) < 1.6) 1 else 2;
+    \\}
+    \\
+;
+const fmod = "lib/compiler_rt/fmod.zig";
+
+// compiler_rt's files load only when analysis requests a helper, after a
+// lazy build mapped the other inputs.
+test "edits of compiler_rt and of a function that calls it" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig", remainder);
+            try p.expectExit("m.zig", .{}, 1);
+            try p.write("m.zig", try std.mem.replaceOwned(u8, p.arena, remainder, "1.6", "1.2"));
+            try p.expectExit("m.zig", .{}, 2);
+            try p.expectLog("recorded the edits");
+            const source = comptime fileOf("compiler_rt/fmod.zig");
+            for ([_][]const u8{ "// moved\n" ++ source, source }) |text| {
+                try p.write(fmod, text);
+                try p.expectExit("m.zig", .{}, 2);
+            }
+            // The global cache's maintenance evicts superseded ZIR first:
+            // the build cannot map a late file's old instructions.
+            try p.delete("global/bs/zir");
+            try p.write(fmod, "// moved\n" ++ source);
+            try p.expectExit("m.zig", .{}, 2);
+            try p.expectLog("no old ZIR to map");
+        }
+    }.check);
+}
+
+test "edits of std" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const path = "lib/std/std.zig";
+            const source = comptime fileOf("std/std.zig");
+            const at = comptime std.mem.find(u8, source, "pub const debug = struct {\n").? + "pub const debug = struct {\n".len;
+            try p.write("m.zig", "const std = @import(\"std\");\npub fn main() void {\n    std.debug.print(\"{d}\", .{42});\n}\n");
+            // One moves the declarations below it, one adds a declaration
+            // that nothing uses to a namespace that must still list it.
+            for ([_][]const u8{ "", "    // Moved.\n\n", "    pub const Coverage = @import(\"debug/no_panic.zig\");\n", "" }) |text| {
+                try p.write(path, try std.mem.concat(p.arena, u8, &.{ source[0..at], text, source[at..] }));
+                const result = try p.result("m.zig", .{});
+                try testing.expectEqualStrings("42", result.stderr);
+            }
+        }
+    }.check);
+}
+
+// Six programs build in turn into one global cache, more than one donor key
+// used to keep. The first one's next first build must replay its own donor,
+// and a new program another program's.
+test "a program's donor outlives other programs' donors" {
+    try with(struct {
+        fn build(p: *Project, n: u8) !void {
+            const file = try p.arena.print("p{d}/main.zig", .{n});
+            const local = try p.arena.print("p{d}/local", .{n});
+            try p.write(file, try p.arena.print("pub fn main() u8 {{\n    return {d};\n}}\n", .{n}));
+            try p.delete(local);
+            try p.expectExit(file, .{ .verify = false, .local = local, .output = try p.arena.print("p{d}/out", .{n}) }, n);
+        }
+
+        fn check(p: *Project) !void {
+            for ([_]u8{ 0, 1, 2, 3, 4, 5, 0 }) |n| try build(p, n);
+            try p.expectLog(", the program's own (");
+            try p.expectLog("the walk reached");
+            try build(p, 6);
+            try p.expectLog(", another program's (");
+        }
+    }.check);
+}
+
+// Two programs swap their modules: `capi`'s `@import("revo")` is the first
+// program's root, and in the second, whose donor is the first's, a.zig.
+test "a donor whose --deps give an import name another module" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("a.zig", "const capi = @import(\"capi\");\npub const baselib: u8 = 3;\npub fn main() u8 {\n    return capi.get();\n}\n");
+            try p.write("b.zig", "const capi = @import(\"capi\");\npub fn main() u8 {\n    return capi.get() + 1;\n}\n");
+            try p.write("capi.zig", "const revo = @import(\"revo\");\npub fn get() u8 {\n    return revo.baselib;\n}\n");
+            try p.expectExit("a.zig", .{ .local = "la", .deps = &.{"capi"}, .modules = &.{.{ .name = "capi", .path = "capi.zig", .deps = &.{"revo=root"} }} }, 3);
+            try p.expectExit("b.zig", .{ .local = "lb", .deps = &.{"capi"}, .modules = &.{
+                .{ .name = "capi", .path = "capi.zig", .deps = &.{"revo"} },
+                .{ .name = "revo", .path = "a.zig", .deps = &.{"capi"} },
+            } }, 4);
+            try p.expectLog(", another program's (");
+        }
+    }.check);
+}
+
+test "modules rooted at ZON and plain files, and one that imports the root by its name" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("app.zig",
+                \\const config = @import("config");
+                \\pub const base: u8 = 30;
+                \\pub fn main() u8 {
+                \\    const c: struct { level: u8 } = @import("config");
+                \\    return config.level + c.level + @embedFile("version")[0] + @import("back").level();
+                \\}
+                \\
+            );
+            try p.write("config.zon", ".{ .level = 3 }\n");
+            try p.write("version", "0.17");
+            try p.write("back.zig", "pub fn level() u8 {\n    return @import(\"app\").base + 1;\n}\n");
+            try p.expectExit("app.zig", .{ .name = "app", .deps = &.{ "config", "version", "back" }, .modules = &.{
+                .{ .name = "config", .path = "config.zon", .deps = &.{} },
+                .{ .name = "version", .path = "version", .deps = &.{} },
+                .{ .name = "back", .path = "back.zig", .deps = &.{"app"} },
+            } }, 3 + 3 + '0' + 31);
+        }
+    }.check);
+}
+
+test "@src names the root module, also after a donor whose root has another name" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("a.zig", "pub fn main() u8 {\n    return @src().module.len;\n}\n");
+            try p.expectExit("a.zig", .{ .local = "la", .name = "app" }, 3);
+            try p.expectExit("a.zig", .{ .local = "lb", .name = "other" }, 5);
+        }
+    }.check);
+}
+
+// `--dep self=root` names the module under test, not the test runner that
+// `@import("root")` is, and "main", its role, may name another module.
+test "tests in a module that imports itself by name" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("a.zig", "pub const answer: u8 = 42;\ntest \"self\" {\n    if (@import(\"self\").answer != 42 or @import(\"main\").seven != 7) return error.Wrong;\n}\n");
+            try p.write("seven.zig", "pub const seven: u8 = 7;\n");
+            const options: Project.Options = .{ .tests = true, .deps = &.{ "self=root", "main" }, .modules = &.{.{ .name = "main", .path = "seven.zig", .deps = &.{} }} };
+            const passed = try p.result("a.zig", options);
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, passed.term);
+            try p.write("seven.zig", "pub const seven: u8 = 8;\n");
+            const failed = try p.result("a.zig", options);
+            try testing.expect(!std.meta.eql(failed.term, std.process.Child.Term{ .exited = 0 }));
+        }
+    }.check);
+}
+
+// `get` takes `&vtable`, whose value the donor resolved: the new code must
+// still depend on `VTable`'s layout, as in a full build.
+test "a donor that resolved a value whose type's layout new code needs" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const source =
+                \\const VTable = struct { get: *const fn (u8) u8, extra: u32 = 0 };
+                \\const Writer = struct { vtable: *const VTable, n: u8 };
+                \\const vtable: VTable = .{ .get = twice };
+                \\fn twice(n: u8) u8 {
+                \\    return n * 2;
+                \\}
+                \\fn init() Writer {
+                \\    return .{ .vtable = &vtable, .n = 4 };
+                \\}
+                \\fn initCapacity(n: u8) Writer {
+                \\    return .{ .vtable = &vtable, .n = n };
+                \\}
+                \\pub fn main() u8 {
+                \\    const w = init();
+                \\    return w.vtable.get(w.n);
+                \\}
+                \\
+            ;
+            try p.write("a/m.zig", source);
+            try p.write("b/m.zig", try std.mem.replaceOwned(u8, p.arena, source, "w = init()", "w = initCapacity(5)"));
+            try p.expectExit("a/m.zig", .{ .local = "la" }, 8);
+            try p.expectExit("b/m.zig", .{ .local = "lb" }, 10);
+            try p.expectLog("replaying the donor eagerly");
+        }
+    }.check);
+}
+
+// struct_defaults.zig: errors an edit build must find from layouts it keeps.
+test "errors in an edit of a program that compiled" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const name = "struct_defaults.zig";
+            const source = for (cases.diag) |case| {
+                if (std.mem.eql(u8, case[0], name)) break case[1];
+            } else unreachable;
+            const block = std.mem.findLast(u8, source, "\n// error\n").?;
+            var code = source[0..block];
+            var want: std.ArrayList([]const u8) = .empty;
+            var lines = std.mem.splitScalar(u8, source[block + "\n// error\n".len ..], '\n');
+            while (lines.next()) |line| if (std.mem.cutPrefix(u8, line, "// edit-from: ")) |texts| {
+                const end = std.mem.findPos(u8, texts, 1, "\" \"").? + 1;
+                const now = try std.zig.string_literal.parseAlloc(p.arena, texts[0..end]);
+                const at = std.mem.find(u8, code, now).?;
+                code = try std.mem.concat(p.arena, u8, &.{ code[0..at], try std.zig.string_literal.parseAlloc(p.arena, texts[end + 1 ..]), code[at + now.len ..] });
+            } else if (line.len > 3 and !std.mem.startsWith(u8, line, "//   ref: ")) {
+                try want.append(p.arena, if (std.mem.startsWith(u8, line, "// " ++ name)) line["// ".len + name.len ..] else line[3..]);
+            };
+            try p.write(name, code);
+            if (try p.build(name, .{})) |errors| {
+                std.debug.print("{s}\n", .{errors});
+                return error.CompileErrors;
+            }
+            try p.write(name, source);
+            const errors = try p.build(name, .{}) orelse return error.Compiled;
+            for (want.items) |line| try expectContains(errors, line);
+        }
+    }.check);
+}
+
+// An object changed or moved its symbols: the build binds the last one's
+// extern slots to it again and relinks, unless that needs code or data that
+// the last build did not generate.
+test "edits of a linked object" {
+    try with(struct {
+        const source =
+            \\extern var c_y: c_int;
+            \\extern threadlocal var c_tls: c_int;
+            \\extern fn c_fn(c_long) c_long;
+            \\pub fn main() u8 {
+            \\    return @intCast(c_y + c_tls + c_fn(2));
+            \\}
+            \\
+        ;
+
+        fn check(p: *Project) !void {
+            const relinked = "1 link inputs changed and nothing else; relinked";
+            const other = "not relinking: the changed objects need other";
+            try p.write("m.zig", source);
+            for ([_]struct { []const u8, []const u8 }{
+                .{ cases.edit, "no manifest" },
+                .{ cases.edit, "not relinking" },
+                .{ cases.edit_code, relinked },
+                .{ cases.edit_moved, relinked },
+                .{ cases.edit_helper, other },
+                .{ cases.edit_moved, other },
+                .{ cases.edit_code, relinked },
+            }) |step| try p.expectFull("m.zig", .{ .object = step[0] }, step[1]);
+            try p.delete("out");
+            try p.expectFull("m.zig", .{ .object = cases.edit_code }, "no input changed; relinked");
+            // The relink did not record the slots it bound: the next edit
+            // records them eagerly, and the one after it is lazy.
+            const edited = try std.mem.replaceOwned(u8, p.arena, source, "c_fn(2)", "c_fn(3)");
+            try p.write("m.zig", edited);
+            try p.expectFull("m.zig", .{ .object = cases.edit_code }, "replaying eagerly: the last relink bound the extern slots");
+            try p.write("m.zig", source);
+            try p.expectFull("m.zig", .{ .object = cases.edit_code }, "from the manifest");
+        }
+    }.check);
+}
+
+// Addresses in an object that a declaration's data or a function's constant
+// holds: only the constant's are slots that a relink binds.
+test "edits of a program whose data names an object's" {
+    try with(struct {
+        const source =
+            \\extern var c_y: c_int;
+            \\extern fn c_fn(c_long) c_long;
+            \\const c_msg: [*c]const u8 = @extern([*c]const u8, .{ .name = "c_msg" });
+            \\var refs: struct { y: *c_int, msg: [*c]const u8 } = .{ .y = &c_y, .msg = c_msg + 7 };
+            \\pub fn main() u8 {
+            \\    var i: usize = 0;
+            \\    _ = &i;
+            \\    const strs = [_][*c]const u8{ c_msg, c_msg + 7 };
+            \\    const fns = [_]*const fn (c_long) callconv(.c) c_long{ &c_fn, &c_fn };
+            \\    return strs[i + 1][0] +% refs.msg[0] +% @as(u8, @intCast(refs.y.* + fns[i](1)));
+            \\}
+            \\
+        ;
+
+        fn check(p: *Project) !void {
+            try p.write("m.zig", source);
+            try p.expectFull("m.zig", .{ .object = cases.edit }, "no manifest");
+            try p.expectFull("m.zig", .{ .object = cases.edit_moved }, "not relinking: UndefinedSymbol");
+            var now: []const u8 = source;
+            for ([_][3][]const u8{
+                .{ "fns[i](1)", "fns[i](2)", "from the manifest" },
+                .{ "{ c_msg, c_msg + 7 }", "{ c_msg, c_msg + 8 }", "from the manifest" },
+                .{ ".msg = c_msg + 7", ".msg = c_msg + 6", "a declaration's data takes the address of a link input's symbol" },
+                .{ "{ &c_fn, &c_fn }", "{ &c_fn, @extern(*const fn (c_long) callconv(.c) c_long, .{ .name = \"c_other\" }) }", "external symbols changed" },
+            }) |edit| {
+                now = try std.mem.replaceOwned(u8, p.arena, now, edit[0], edit[1]);
+                try p.write("m.zig", now);
+                try p.expectFull("m.zig", .{ .object = cases.edit_moved }, edit[2]);
+            }
+        }
+    }.check);
+}
+
+// `mid.f` calls `leaf.f`. Each edit has its own way to leave the old `mid.f`
+// in the cache: made inline, or no longer called.
+test "an edit reuses nothing that earlier edits made out of date while no code reached it" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const plain = "";
+            const assembly = "comptime { asm (\"\"); }\n";
+            for ([_]struct { head: []const u8, call: bool, mid: []const u8, leaf: []const u8, k: u8, exit: u8 }{
+                .{ .head = plain, .call = true, .mid = "", .leaf = "", .k = 1, .exit = 28 },
+                .{ .head = plain, .call = true, .mid = "inline", .leaf = "inline", .k = 2, .exit = 29 },
+                .{ .head = plain, .call = true, .mid = "", .leaf = "inline", .k = 2, .exit = 29 },
+                .{ .head = plain, .call = false, .mid = "", .leaf = "inline", .k = 3, .exit = 5 },
+                // The new assembly makes this build give up on the quick replay.
+                .{ .head = assembly, .call = true, .mid = "", .leaf = "inline", .k = 3, .exit = 30 },
+            }) |step| {
+                try p.write("a.zig", try p.arena.print(
+                    \\{s}pub fn main() u8 {{
+                    \\    var x: u8 = 5;
+                    \\    _ = &x;
+                    \\    return if ({}) @import("top.zig").f(x) +% @import("leaf.zig").f(x) else x;
+                    \\}}
+                    \\
+                , .{ step.head, step.call }));
+                try p.write("top.zig", "const mid = @import(\"mid.zig\");\npub fn f(x: u8) u8 {\n    return mid.f(x +% mid.k);\n}\n");
+                try p.write("mid.zig", try p.arena.print("const leaf = @import(\"leaf.zig\");\npub const k: u8 = 7;\nconst n: u8 = leaf.k;\npub {s} fn f(x: u8) u8 {{\n    return leaf.f(x +% n);\n}}\n", .{step.mid}));
+                try p.write("leaf.zig", try p.arena.print("pub const k: u8 = {d};\npub {s} fn f(x: u8) u8 {{\n    return x +% 5;\n}}\n", .{ step.k, step.leaf }));
+                try p.expectExit("a.zig", .{ .verify = false }, step.exit);
+            }
+        }
+    }.check);
+}
+
+test "a program's own memcpy is called for a copy, and makes the compiler start again" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig", cases.memcpy_own);
+            try checkResult(p.arena, cases.memcpy_own, try p.result("m.zig", .{}));
+        }
+    }.check);
+}
+
+// The other CPU bs2 compiles for, whose code uses SSSE3 and SSE4.
+test "a program for x86_64_v2" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig", cases.shuffle_same_operand);
+            try checkResult(p.arena, cases.shuffle_same_operand, try p.result("m.zig", .{ .cpu = "x86_64_v2" }));
+        }
+    }.check);
+}

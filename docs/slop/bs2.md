@@ -62,7 +62,14 @@ A `check` step (`-fno-emit-bin`) is kept in the cache as an object that nobody l
 
 The former core's tests were 300,000 lines, and moving them one by one would have brought back the slow suite that bs2 was started to escape (owner, 2026-12-23). The default suite must take at most 60 s once the compiler is built.
 
-`zig build test-bs2` (`just bs2-test`) is that suite. It holds a test that compiles from memory, the driver's cached rebuilds, a few command lines, and `test/bs2/corpus`: 5,679 small programs from the former core's tests, compiled as one executable that reports each wrong result by its case's name. To add a program, add a `case_N` to one of the corpus files. Do not add a compile per program: a Debug bs2 takes 4 s for an executable with std's panic handler, and under a millisecond for one more case.
+`zig build test-bs2` (`just bs2-test`) is that suite. From an empty cache it takes 52 s on a 4-core orb, and 56 s as plain `zig build test-bs2`, whose job limit keeps ready steps waiting (2026-12-23). To add a test, take the first of these that can show the defect:
+
+1. A unit test beside the code, or a case in `src/bs2/compile_tests.zig`, which compiles in memory: no file, no child. Every `test/diag` program is one, except those for aarch64 and those that import std, and so are the links whose result is an error or a symbol in the image. The programs compile against `src/bs2/stub_lib`, a std of a few hundred lines, in about 10 ms each; the real std takes a Debug bs2 4 s.
+2. A `case_N` in `test/bs2/corpus`: 5,679 small programs from the former core's tests, compiled as one executable that reports each wrong result by its case's name. One more case costs under a millisecond.
+3. A program in `test/run`, when the result is a panic, a signal, a stack trace, or output. `test/bs2/programs.zig` compiles them all into one executable, which forks a child for each and compares it with the program's `//!` headers. A `//! link:` header names the C, assembly and Zig objects it links, and `//! frames:` the frames of its trace. A program that exports its own `memcpy` cannot join them: bs2 then compiles everything twice.
+4. An edit in `src/bs2/compile_tests/edits.zig`, when the cache on disk is the subject. The driver runs in the test's process; only what it links runs as a child. `compile_tests/driver.zig` checks what the driver answers a build step.
+
+Only the checks of the driver itself start `bs2` as a process.
 
 These run on their own:
 

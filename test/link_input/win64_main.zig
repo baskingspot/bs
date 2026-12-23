@@ -1,3 +1,7 @@
+//! exit: 0
+//! link: win64.c
+//! stdout: "c_win_mix 1 2.5 3 4 5.5 6 7 8 9.5 10.5 11 12.5\nva u64 1\nva f64 2.5\nva u64 3\nva f64 4.5\nzig via ptr 32.5\nzig byref 15 77\nzig va 109.75 42\n"
+//! stderr: "byref 42 9 mix 32.5 s8 2 1 u128 80000000000000000\nzig_win_mix 1 2.5 3 4 5.5 6 7 8 9.5 10.5 11 12.5\nsum 42\n"
 //! Win64 calls between Zig and C (win64.c); upstream prints the same.
 const std = @import("std");
 const win: std.lang.CallingConvention = .{ .x86_64_win = .{} };

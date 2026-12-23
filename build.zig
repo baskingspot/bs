@@ -83,13 +83,6 @@ pub fn build(b: *std.Build) void {
     core.addOptions("build_options", options);
     core.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
     core.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
-    const session = b.createModule(.{ .root_source_file = b.path("src/bs2/Session.zig"), .target = target, .optimize = optimize, .imports = &.{
-        .{ .name = "core", .module = core },
-    } });
-    const session_options = b.addOptions();
-    session_options.addOption([]const u8, "zig_lib_dir", zig_lib_dir);
-    session.addOptions("test_options", session_options);
-    const session_tests = b.addRunArtifact(b.addTest(.{ .root_module = session }));
     const driver = b.createModule(.{
         .root_source_file = b.path("src/bs2/main.zig"),
         .target = target,
@@ -99,22 +92,38 @@ pub fn build(b: *std.Build) void {
     const driver_exe = b.addExecutable(.{ .name = "bs2", .root_module = driver });
     driver_exe.stack_size = exe.stack_size;
     b.step("bs2", "Install the experimental Debug compiler").dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
-    const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver }));
-    const driver_step = b.step("test-bs2-driver", "Test bs2's driver and its cached rebuilds");
-    driver_step.dependOn(&driver_tests.step);
-    if (target.result.os.tag == .linux) {
+    const stub_lib = stubLib(b, zig_lib_dir);
+    // Whole programs compiled by the test itself: from memory, and through
+    // the driver and its cache.
+    const compile_tests = b.createModule(.{
+        .root_source_file = b.path("src/bs2/compile_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core", .module = core },
+            .{ .name = "cases", .module = compileCases(b) },
+            .{ .name = "stub_lib", .module = stub_lib },
+        },
+    });
+    const compile_step = b.step("test-bs2-compile", "Compile programs in this process and check their errors, links and edits, and what the driver replies");
+    compile_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = compile_tests })).step);
+    // They build and run x86_64-linux programs.
+    if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) {
         const verify_listen = b.addSystemCommand(&.{"sh"});
         verify_listen.addFileArg(b.path("test/bs2/verify_listen.sh"));
         verify_listen.addArtifactArg(driver_exe);
         _ = verify_listen.addOutputDirectoryArg("verify_listen");
-        driver_step.dependOn(&verify_listen.step);
+        compile_step.dependOn(&verify_listen.step);
+        bs2_step.dependOn(compile_step);
     }
-    bs2_step.dependOn(driver_step);
-    b.step("test-bs2-session", "Test compiling from memory").dependOn(&session_tests.step);
-    bs2_step.dependOn(&session_tests.step);
     // Thousands of small programs in one executable: one compile, one run.
     const corpus_step = b.step("test-bs2-corpus", "Compile test/bs2/corpus with bs2 and check every program's result");
+    // The first compilation lowers all of std to ZIR in the global cache,
+    // which each that starts before it ends would do again.
+    const first = b.addRunArtifact(driver_exe);
+    bs2_step.dependOn(&first.step);
     const corpus = b.addRunArtifact(driver_exe);
+    corpus.step.dependOn(&first.step);
     corpus.addArgs(&.{ "build-exe", "-mcpu", "baseline" });
     corpus.addFileArg(b.path("test/bs2/corpus/run.zig"));
     corpus.addFileInput(b.path("test/bs2/corpus/debug.zig"));
@@ -168,6 +177,10 @@ pub fn build(b: *std.Build) void {
     deep.expectStdErrMatch("Segmentation fault at address ");
     deep.expectStdErrMatch(" in deep (");
     release_step.dependOn(&deep.step);
+    // Programs whose panics, traces and output are checked, one child each.
+    const run_programs_step = b.step("test-bs2-run", "Compile test/run's programs into executables with bs2 and run each in a child of them");
+    addPrograms(b, driver_exe, run_programs_step, &first.step);
+    bs2_step.dependOn(run_programs_step);
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
         const inputs = b.addWriteFiles();
         _ = inputs.add("lib.zig", "pub fn leaf() u8 { return 40; }");
@@ -316,20 +329,19 @@ pub fn build(b: *std.Build) void {
             \\    }
             \\}
         );
-        const smoke = b.addRunArtifact(driver_exe);
-        smoke.addArgs(&.{ "run", "--zig-lib-dir", zig_lib_dir, "-mcpu", "x86_64_v2" });
-        smoke.addFileArg(root);
-        smoke.addArgs(&.{ "--", "b" });
-        smoke.addFileArg(inputs.add("needle", "b"));
-        smoke.addArgs(&.{ "", "dir/aZ7/" });
-        smoke.setStdIn(.{ .bytes = "b\x00ab\n" });
-        smoke.expectStdOutEqual("B\x00aB\n");
-        smoke.expectExitCode(42);
-        bs2_step.dependOn(&smoke.step);
+        first.addArgs(&.{ "run", "--zig-lib-dir", zig_lib_dir, "-mcpu", "x86_64_v2" });
+        first.addFileArg(root);
+        first.addArgs(&.{ "--", "b" });
+        first.addFileArg(inputs.add("needle", "b"));
+        first.addArgs(&.{ "", "dir/aZ7/" });
+        first.setStdIn(.{ .bytes = "b\x00ab\n" });
+        first.expectStdOutEqual("B\x00aB\n");
+        first.expectExitCode(42);
 
         _ = inputs.add("dep.zig", "// header\n  pub fn wide(x: [2]u128) void { _ = x; }");
         const blocked = b.addRunArtifact(driver_exe);
-        blocked.addArg("test");
+        blocked.addArgs(&.{ "test", "--zig-lib-dir" });
+        blocked.addDirectoryArg(stub_lib.root_source_file.?.dirname());
         blocked.addFileArg(inputs.add("blocked.zig", "test { @import(\"dep.zig\").wide(1); }"));
         blocked.expectExitCode(1);
         blocked.expectStdErrMatch("/blocked.zig:1:32: error[type-mismatch]: expected type '[2]u128', found 'comptime_int'\n");
@@ -794,13 +806,19 @@ pub fn build(b: *std.Build) void {
             \\    if (next(255) == 0) return error.SkipZigTest;
             \\}
             \\test { return error.SkipZigTest; }
+            \\test "selected streams" {
+            \\    _ = @import("linux.zig").write(1, "\x01\x00\x02hello", 8);
+            \\    _ = @import("linux.zig").write(2, "detail\n", 7);
+            \\}
         );
         const check = b.addRunArtifact(driver_exe);
+        check.step.dependOn(&first.step);
         check.addArgs(&.{ "test", "--test-filter", "selected", "--zig-lib-dir", zig_lib_dir });
         check.addFileArg(suite);
         check.expectExitCode(1);
-        check.expectStdErrMatch("1/3 suite.test.selected pass...OK\n2/3 suite.test.selected fail...FAIL (TestUnexpectedResult)\n");
-        check.expectStdErrMatch("3/3 suite.test_0...SKIP\n1 passed; 1 skipped; 1 failed.\n");
+        check.expectStdOutEqual("\x01\x00\x02hello");
+        check.expectStdErrMatch("1/4 suite.test.selected pass...OK\n2/4 suite.test.selected fail...FAIL (TestUnexpectedResult)\n");
+        check.expectStdErrMatch("3/4 suite.test_0...SKIP\n4/4 suite.test.selected streams...detail\nOK\n2 passed; 1 skipped; 1 failed.\n");
         bs2_step.dependOn(&check.step);
 
         // The run smoke test already compiles std.os.linux. Keep the syscall
@@ -817,22 +835,8 @@ pub fn build(b: *std.Build) void {
             \\        : .{ .rcx = true, .r11 = true, .memory = true });
             \\}
         );
-        const streams = b.addRunArtifact(driver_exe);
-        streams.addArg("test");
-        streams.addFileArg(inputs.add("streams.zig",
-            \\const linux = @import("linux.zig");
-            \\test "streams" {
-            \\    _ = linux.write(1, "\x01\x00\x02hello", 8);
-            \\    _ = linux.write(2, "detail\n", 7);
-            \\}
-            \\test "skip" { return error.SkipZigTest; }
-        ));
-        streams.expectExitCode(0);
-        streams.expectStdOutEqual("\x01\x00\x02hello");
-        streams.expectStdErrEqual("1/2 streams.test.streams...detail\nOK\n2/2 streams.test.skip...SKIP\n1 passed; 1 skipped; 0 failed.\n");
-        bs2_step.dependOn(&streams.step);
-
         const emit = b.addRunArtifact(driver_exe);
+        emit.step.dependOn(&check.step);
         emit.addArgs(&.{ "test", "--test-no-exec", "--test-filter", "selected pass", "--zig-lib-dir", zig_lib_dir });
         emit.addFileArg(suite);
         const listen = std.Build.Step.Run.create(b, "run bs2 tests through Zig's test protocol");
@@ -1062,6 +1066,239 @@ pub fn build(b: *std.Build) void {
             top.step.dependOn(&fail.step);
         }
     }
+}
+
+/// Runs test/run's programs for bs2's target, and those of test/link_input
+/// and test/obj with a `link` header, which names their C, assembly and Zig
+/// objects, from one executable per CPU model (test/bs2/programs.zig).
+fn addPrograms(b: *std.Build, bs2: *std.Build.Step.Compile, step: *std.Build.Step, first: *std.Build.Step) void {
+    const io = b.graph.io;
+    const files = b.addWriteFiles();
+    for ([_][]const u8{ "bs2/programs.zig", "bs2/stdio.zig", "run/rt.zig", "run/zon/data.zon", "run/zon/fl.zon", "run/zon/list.zon" }) |file| _ = files.addCopyFile(b.path(b.fmt("test/{s}", .{file})), b.fmt("run/{s}", .{std.mem.cutPrefix(u8, file, "bs2/") orelse file["run/".len..]}));
+    const compile = b.addRunArtifact(bs2);
+    compile.setName("bs2 build-exe programs");
+    compile.step.dependOn(first);
+    compile.addArgs(&.{ "build-exe", "-mcpu", "baseline" });
+    var paths: std.ArrayList([]const u8) = .empty;
+    var linked: std.StringHashMapUnmanaged(void) = .empty;
+    for ([_][]const u8{ "run", "link_input", "obj" }) |dir_name| {
+        const dir_path = b.fmt("test/{s}", .{dir_name});
+        b.dependOnDirectoryContents(b.path(dir_path));
+        var dir = b.root.openDir(io, dir_path, .{ .iterate = true }) catch |err| std.debug.panic("unable to open {s}: {t}", .{ dir_path, err });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch |err| std.debug.panic("unable to list {s}: {t}", .{ dir_path, err })) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+            // test/run's are at the root, where their types' names expect them.
+            const path = if (std.mem.eql(u8, dir_name, "run")) b.graph.dupeString(entry.name) else b.fmt("{s}/{s}", .{ dir_name, entry.name });
+            const test_path = b.fmt("{s}/{s}", .{ dir_path, entry.name });
+            b.dependOnFileContents(b.path(test_path));
+            const source = dir.readFileAlloc(io, entry.name, b.allocator, .limited(1 << 20)) catch |err| std.debug.panic("unable to read {s}: {t}", .{ test_path, err });
+            if (!inPrograms(source)) continue;
+            // Its own memcpy would make bs2 build every program here again.
+            if (std.mem.eql(u8, entry.name, "memcpy_own.zig")) continue;
+            if (headerLine(source, "link")) |inputs| {
+                var input_it = std.mem.splitScalar(u8, inputs, ' ');
+                while (input_it.next()) |input| {
+                    const input_path = b.fmt("{s}/{s}", .{ dir_path, input });
+                    const new = linked.fetchPut(b.allocator, input_path, {}) catch @panic("OOM") == null;
+                    if (new) addLinked(b, bs2, compile, input_path, first);
+                }
+            }
+            // A program's own `_start` is called, and is not the image's.
+            var text = source;
+            for ([_][2][]const u8{ .{ "pub export fn _start", "pub fn _start" }, .{ ".name = \"_start\"", ".name = \"start\"" } }) |edit| {
+                text = std.mem.replaceOwned(u8, b.allocator, text, edit[0], edit[1]) catch @panic("OOM");
+            }
+            _ = files.add(b.fmt("run/{s}", .{path}), text);
+            paths.append(b.allocator, path) catch @panic("OOM");
+        }
+    }
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    var list: std.Io.Writer.Allocating = .init(b.allocator);
+    list.writer.writeAll("pub const programs = .{\n") catch @panic("OOM");
+    for (paths.items) |path| list.writer.print("    .{{ \"{0s}\", @embedFile(\"{0s}\"), @import(\"{0s}\") }},\n", .{path}) catch @panic("OOM");
+    list.writer.writeAll("};\n") catch @panic("OOM");
+    _ = files.add("run/list.zig", list.written());
+    compile.addFileArg(files.getDirectory().path(b, "run/programs.zig"));
+    const run = std.Build.Step.Run.create(b, "run programs");
+    run.addFileArg(compile.addOutputFileArg2("programs", .{ .prefix = "-femit-bin=" }));
+    run.expectExitCode(0);
+    step.dependOn(&run.step);
+}
+
+/// Whether `addPrograms` runs a program: src/bs2/compile_tests checks edits,
+/// bs2 has no flags but another CPU, it links libc through `zig cc`, and
+/// one program is only for aarch64.
+fn inPrograms(source: []const u8) bool {
+    if (headerLine(source, "exit") == null and headerLine(source, "signal") == null) return false;
+    for ([_][]const u8{ "rebuild-without", "rebuild-replace", "rebuild-lib-without", "donor-without", "donor-here-without", "libc", "flags" }) |key| if (headerLine(source, key) != null) return false;
+    return !std.mem.eql(u8, headerLine(source, "targets") orelse "", "aarch64-linux");
+}
+
+/// The value of a program's `//! key: value` header line.
+fn headerLine(source: []const u8, key: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        const text = std.mem.cutPrefix(u8, line, "//! ") orelse return null;
+        const rest = std.mem.cutPrefix(u8, text, key) orelse continue;
+        if (std.mem.startsWith(u8, rest, ": ")) return rest[2..];
+    }
+    return null;
+}
+
+/// Links an object of the source at `path`: Zig's compiled by bs2, the others
+/// by upstream's Clang (a1.c and a2.c, whose functions call each other, into
+/// archives).
+fn addLinked(b: *std.Build, bs2: *std.Build.Step.Compile, compile: *std.Build.Step.Run, path: []const u8, first: *std.Build.Step) void {
+    const name = std.Io.Dir.path.basename(path);
+    if (std.mem.endsWith(u8, name, ".zig")) {
+        const object = b.addRunArtifact(bs2);
+        object.step.dependOn(first);
+        object.addArg("build-obj");
+        object.addFileArg(b.path(path));
+        addProgramInputs(b, object, path);
+        compile.addFileArg(object.addOutputFileArg2(b.fmt("{s}.o", .{name}), .{ .prefix = "-femit-bin=" }));
+        return;
+    }
+    const object = ccObject(b, name, "", if (std.mem.eql(u8, name, "lib.c"))
+        &.{"-fcommon"}
+    else if (std.mem.eql(u8, name, "tlsdesc.c"))
+        &.{ "-fPIC", "-mtls-dialect=gnu2" }
+    else if (std.mem.startsWith(u8, name, "tls"))
+        &.{"-fPIC"}
+    else if (std.mem.eql(u8, name, "asm_cpp.S"))
+        &.{"-DASM_EXTRA=100"}
+    else if (std.mem.eql(u8, name, "trace.c"))
+        &.{"-fstack-protector-all"}
+    else if (std.mem.eql(u8, name, "rt.c"))
+        &.{"-Wno-atomic-alignment"}
+    else
+        &.{});
+    if (std.mem.eql(u8, name, "a1.c") or std.mem.eql(u8, name, "a2.c")) {
+        compile.addFileArg(ccArchive(b, object, b.fmt("lib{s}.a", .{name[0..2]})));
+    } else compile.addFileArg(object);
+    // Constructors of two objects, which the link orders by priority.
+    if (std.mem.eql(u8, name, "ctor.c")) compile.addFileArg(ccObject(b, name, "2", &.{"-DSECOND"}));
+}
+
+fn ccArchive(b: *std.Build, object: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
+    const ar = b.addSystemCommand(&.{ upstreamZig(b), "ar", "rcs" });
+    const archive = ar.addOutputFileArg2(name, .{});
+    ar.addFileArg(object);
+    return archive;
+}
+
+/// test/link_input's `source` compiled by upstream's Clang, without UBSan,
+/// whose runtime bs2 does not link. `suffix` tells apart the objects of one
+/// source.
+fn ccObject(b: *std.Build, source: []const u8, suffix: []const u8, flags: []const []const u8) std.Build.LazyPath {
+    const cc = b.addSystemCommand(&.{ upstreamZig(b), "cc", "-target", "x86_64-linux-gnu", "-fno-sanitize=undefined", "-c" });
+    cc.addArgs(flags);
+    cc.addFileArg(b.path(b.fmt("test/link_input/{s}", .{source})));
+    if (std.mem.eql(u8, source, "asm_cpp.S")) cc.addFileInput(b.path("test/link_input/asm.h"));
+    return cc.addOutputFileArg2(b.fmt("{s}{s}.o", .{ source, suffix }), .{ .prefix = "-o" });
+}
+
+/// The files of the lib directory that bs2's tests compile small programs
+/// with (src/bs2/stub_lib/root.zig), and those it takes from the real one.
+fn stubLib(b: *std.Build, zig_lib_dir: []const u8) *std.Build.Module {
+    const files = b.addWriteFiles();
+    for ([_][]const u8{ "root.zig", "std/std.zig", "compiler/test_runner.zig", "compiler_rt.zig", "compiler_rt/fmod.zig", "compiler_rt/memcpy.zig", "compiler_rt/memmove.zig", "compiler_rt/ssp.zig" }) |path| _ = files.addCopyFile(b.path(b.fmt("src/bs2/stub_lib/{s}", .{path})), path);
+    for ([_][]const u8{ "std/lang.zig", "std/debug/no_panic.zig" }) |path| _ = files.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, path }) }, path);
+    _ = files.add("real_dir", zig_lib_dir);
+    // std/lang/assembly.zig has every architecture's clobbers, which would
+    // take longer to parse than a program to compile.
+    const clobbers = std.Io.Dir.cwd().readFileAlloc(b.graph.io, b.pathJoin(&.{ zig_lib_dir, "std", "lang", "assembly.zig" }), b.allocator, .limited(1 << 20)) catch |err| std.debug.panic("unable to read std/lang/assembly.zig: {t}", .{err});
+    const others = std.mem.find(u8, clobbers, "    .aarch64, .aarch64_be => ").?;
+    _ = files.add("std/lang/assembly.zig", b.fmt("{s}    else => unreachable,\n}};\n", .{clobbers[0..others]}));
+    return b.createModule(.{ .root_source_file = files.getDirectory().path(b, "root.zig") });
+}
+
+/// What src/bs2/compile_tests compiles: test/diag's programs, but those for
+/// aarch64 and those whose errors come from the real std.
+fn compileCases(b: *std.Build) *std.Build.Module {
+    const io = b.graph.io;
+    const files = b.addWriteFiles();
+    var root: std.Io.Writer.Allocating = .init(b.allocator);
+    const w = &root.writer;
+    b.dependOnDirectoryContents(b.path("test/diag"));
+    var dir = b.root.openDir(io, "test/diag", .{ .iterate = true }) catch |err| std.debug.panic("unable to open test/diag: {t}", .{err});
+    defer dir.close(io);
+    w.writeAll("pub const diag = [_][2][]const u8{\n") catch @panic("OOM");
+    var it = dir.iterate();
+    while (it.next(io) catch |err| std.debug.panic("unable to list test/diag: {t}", .{err})) |entry| {
+        if (entry.kind != .file) continue;
+        const path = b.fmt("test/diag/{s}", .{entry.name});
+        b.dependOnFileContents(b.path(path));
+        const source = dir.readFileAlloc(io, entry.name, b.allocator, .limited(1 << 20)) catch |err| std.debug.panic("unable to read {s}: {t}", .{ path, err });
+        if (std.mem.endsWith(u8, entry.name, ".zig") and !diagInMemory(source)) continue;
+        _ = files.addCopyFile(b.path(path), b.fmt("diag/{s}", .{entry.name}));
+        w.print("    .{{ \"{s}\", @embedFile(\"diag/{s}\") }},\n", .{ entry.name, entry.name }) catch @panic("OOM");
+    }
+    for ([_][]const u8{ "module_overlap/foo.zig", "module_overlap/other.zig" }) |path| {
+        _ = files.addCopyFile(b.path(b.fmt("test/diag/{s}", .{path})), b.fmt("diag/{s}", .{path}));
+        w.print("    .{{ \"{s}\", @embedFile(\"diag/{s}\") }},\n", .{ path, path }) catch @panic("OOM");
+    }
+    w.writeAll("};\n") catch @panic("OOM");
+    // test/run's programs with an earlier version (`addRunTests`), but those
+    // that edit std or link libc.
+    b.dependOnDirectoryContents(b.path("test/run"));
+    var run_dir = b.root.openDir(io, "test/run", .{ .iterate = true }) catch |err| std.debug.panic("unable to open test/run: {t}", .{err});
+    defer run_dir.close(io);
+    w.writeAll("pub const edits = [_][2][]const u8{\n") catch @panic("OOM");
+    it = run_dir.iterate();
+    while (it.next(io) catch |err| std.debug.panic("unable to list test/run: {t}", .{err})) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        const path = b.fmt("test/run/{s}", .{entry.name});
+        b.dependOnFileContents(b.path(path));
+        const source = run_dir.readFileAlloc(io, entry.name, b.allocator, .limited(1 << 20)) catch |err| std.debug.panic("unable to read {s}: {t}", .{ path, err });
+        if (!editInMemory(source)) continue;
+        _ = files.addCopyFile(b.path(path), b.fmt("run/{s}", .{entry.name}));
+        w.print("    .{{ \"{s}\", @embedFile(\"run/{s}\") }},\n", .{ entry.name, entry.name }) catch @panic("OOM");
+    }
+    for ([_][]const u8{ "shuffle_same_operand", "memcpy_own" }) |name| _ = files.addCopyFile(b.path(b.fmt("test/run/{s}.zig", .{name})), b.fmt("run/{s}.zig", .{name}));
+    w.writeAll("};\npub const shuffle_same_operand = @embedFile(\"run/shuffle_same_operand.zig\");\npub const memcpy_own = @embedFile(\"run/memcpy_own.zig\");\npub const rt = @embedFile(\"run/rt.zig\");\n") catch @panic("OOM");
+    const objects = [_]struct { []const u8, std.Build.LazyPath }{
+        .{ "comdat1", ccObject(b, "comdat1.s", "", &.{}) },
+        .{ "comdat2", ccObject(b, "comdat2.s", "", &.{}) },
+        .{ "undef1", ccObject(b, "undef.c", "1", &.{"-DUNDEF=undef1"}) },
+        .{ "undef2", ccObject(b, "undef.c", "2", &.{"-DUNDEF=undef2"}) },
+        .{ "ifunc", ccObject(b, "ifunc.c", "", &.{"-DNO_CLONES"}) },
+        .{ "weak_ref", ccObject(b, "weak_ref.c", "", &.{}) },
+        .{ "a2", ccArchive(b, ccObject(b, "a2.c", "", &.{}), "liba2.a") },
+        .{ "edit", ccObject(b, "edit.c", "", &.{}) },
+        .{ "edit_code", ccObject(b, "edit.c", "_code", &.{"-DCODE"}) },
+        .{ "edit_moved", ccObject(b, "edit.c", "_moved", &.{ "-DCODE", "-DMOVED" }) },
+        .{ "edit_helper", ccObject(b, "edit.c", "_helper", &.{ "-DCODE", "-DMOVED", "-DHELPER" }) },
+    };
+    for (objects) |object| {
+        const path = b.fmt("objects/{s}", .{object[0]});
+        _ = files.addCopyFile(object[1], path);
+        w.print("pub const {s} = @embedFile(\"{s}\");\n", .{ object[0], path }) catch @panic("OOM");
+    }
+    _ = files.addCopyFile(b.path("test/run/rt.zig"), "run/rt.zig");
+    return b.createModule(.{ .root_source_file = files.add("cases.zig", root.written()) });
+}
+
+/// Whether src/bs2/compile_tests checks a test/diag program: bs2 compiles
+/// for its target, and its errors need nothing of std but the start code.
+fn diagInMemory(source: []const u8) bool {
+    return std.mem.endsWith(u8, source, "\n") and
+        std.mem.find(u8, source, "\n// args: -target aarch64") == null and
+        std.mem.find(u8, source, "@import(\"std\")") == null;
+}
+
+/// Whether src/bs2/compile_tests checks a test/run program's edits.
+fn editInMemory(source: []const u8) bool {
+    return (std.mem.find(u8, source, "//! rebuild-") != null or std.mem.find(u8, source, "//! donor-") != null) and
+        std.mem.find(u8, source, "//! rebuild-lib-") == null and
+        std.mem.find(u8, source, "//! libc: true") == null and
+        std.mem.find(u8, source, "std.Io") == null;
 }
 
 /// Each `test/run/*.zig` program (other than the shared `rt.zig`) starts
@@ -2052,7 +2289,7 @@ fn addObjAndRunTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
     panic.addCheck(.{ .expect_stderr_match = "panic: integer overflow\n" });
     panic.addCheck(.{ .expect_stderr_match = "lib.zig:25:14: 0x" });
     panic.addCheck(.{ .expect_stderr_match = " in bs_overflow (lib.zig)\n    return x + 250;\n" });
-    panic.addCheck(.{ .expect_stderr_match = "main.zig:14:38: 0x" });
+    panic.addCheck(.{ .expect_stderr_match = "main.zig:17:38: 0x" });
     panic.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
     test_step.dependOn(&panic.step);
 
