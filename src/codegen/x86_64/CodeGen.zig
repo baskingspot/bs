@@ -9173,6 +9173,11 @@ fn loadBoolElem(cg: *CodeGen, reg: Reg, m: Mem, i: u32) Error!void {
     try cg.e.alu(.@"and", .dword, .{ .reg = reg }, .{ .imm = 1 });
 }
 
+/// The alignment of a C argument of type `ty` in the outgoing area.
+fn cStackAlignment(ip: *const InternPool, ty: Index) u32 {
+    return @intCast(@max(8, Type.abiAlignment(ip, ty)));
+}
+
 /// Places the arguments of a call to a C function: memory arguments in the
 /// outgoing area first (copies use rax, rsi, rdi, rcx), then SSE registers
 /// (rax), then GPRs (r11). A result returned in memory goes to `dst`,
@@ -9185,6 +9190,7 @@ fn cCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem) Error!u8
     var gp: u8 = @intFromBool(sret);
     var sse: u8 = 0;
     var stack: u32 = 0;
+    var area_alignment: u32 = 16;
     for (args, locs) |a, *l| {
         const class = cg.cClass(a.ty);
         if (class == .none) {
@@ -9208,11 +9214,16 @@ fn cCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem) Error!u8
             sse += n.sse;
             continue;
         }
-        stack = std.mem.alignForward(u32, stack, if (Type.abiAlignment(ip, a.ty) >= 16) 16 else 8);
+        const alignment = cStackAlignment(ip, a.ty);
+        area_alignment = @max(area_alignment, alignment);
+        stack = std.mem.alignForward(u32, stack, alignment);
         l.* = .{ .stack = stack };
         stack += @intCast(std.mem.alignForward(u64, Type.abiSize(ip, a.ty), 8));
     }
     cg.out_args_size = @max(cg.out_args_size, stack);
+    // The frame aligns rsp to 16. It can move down for more: everything else
+    // in the frame is addressed from rbp, and the epilogue restores it.
+    if (area_alignment > 16) try cg.e.alu(.@"and", .qword, .{ .reg = .rsp }, .{ .imm = -@as(i64, area_alignment) });
     for (args, locs) |a, l| switch (l) {
         .stack => |off| try cg.copyMem(Mem.at(.rsp, @intCast(off)), try cg.valMem(a), Type.abiSize(ip, a.ty)),
         .elems => |e| {
@@ -9385,7 +9396,7 @@ fn setupCParams(cg: *CodeGen) Error!void {
         }
         const n = cRegCount(class);
         if ((n.gp == 0 and n.sse == 0) or gp + n.gp > 6 or sse + n.sse > 8) {
-            stack = std.mem.alignForward(u32, stack, if (Type.abiAlignment(ip, ty) >= 16) 16 else 8);
+            stack = std.mem.alignForward(u32, stack, cStackAlignment(ip, ty));
             cg.homes[@backingInt(inst)] = .{ .slot = @intCast(16 + stack) };
             stack += @intCast(std.mem.alignForward(u64, size, 8));
             continue;
@@ -9502,9 +9513,10 @@ fn cVaArg(cg: *CodeGen, inst: Inst.Index, ty: Index, list: Ref) Error!void {
     }
     cg.e.bind(on_stack);
     try cg.e.mov(.qword, .{ .reg = .rdx }, .{ .mem = Mem.at(.rcx, 8) });
-    if (Type.abiAlignment(ip, ty) >= 16) {
-        try cg.e.alu(.add, .qword, .{ .reg = .rdx }, .{ .imm = 15 });
-        try cg.e.alu(.@"and", .qword, .{ .reg = .rdx }, .{ .imm = -16 });
+    const alignment = cStackAlignment(ip, ty);
+    if (alignment > 8) {
+        try cg.e.alu(.add, .qword, .{ .reg = .rdx }, .{ .imm = alignment - 1 });
+        try cg.e.alu(.@"and", .qword, .{ .reg = .rdx }, .{ .imm = -@as(i64, alignment) });
     }
     try cg.e.lea(.qword, .rax, Mem.at(.rdx, @intCast(std.mem.alignForward(u64, size, 8))));
     try cg.e.mov(.qword, .{ .mem = Mem.at(.rcx, 8) }, .{ .reg = .rax });

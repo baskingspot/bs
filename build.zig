@@ -146,6 +146,11 @@ pub fn build(b: *std.Build) void {
         trace.expectExitCode(1);
         for ([_][]const u8{ "error: Low\n", "trace.zig:7:16: ", "trace.zig:12:16: ", "trace.zig:18:16: " }) |line| trace.expectStdErrMatch(line);
         release_step.dependOn(&trace.step);
+        const c_args = b.addRunArtifact(driver_exe);
+        c_args.addArgs(&.{ "run", mode });
+        for ([_][]const u8{ "c_args.zig", "c_args.c" }) |path| c_args.addFileArg(b.path(b.fmt("test/bs2/{s}", .{path})));
+        c_args.expectExitCode(42);
+        release_step.dependOn(&c_args.step);
         const c_abi = b.addRunArtifact(driver_exe);
         c_abi.addArgs(&.{ "test", mode, "-lc", "-target", "x86_64-linux-musl" });
         for ([_][]const u8{ "main.zig", "cfuncs.c" }) |path| c_abi.addFileArg(b.path(b.fmt("upstream/test/c_abi/{s}", .{path})));
@@ -595,6 +600,11 @@ pub fn build(b: *std.Build) void {
         ));
         variadic.expectExitCode(42);
         cc_step.dependOn(&variadic.step);
+        const c_args = b.addRunArtifact(driver_exe);
+        c_args.addArg("run");
+        for ([_][]const u8{ "c_args.zig", "c_args.c" }) |path| c_args.addFileArg(b.path(b.fmt("test/bs2/{s}", .{path})));
+        c_args.expectExitCode(42);
+        cc_step.dependOn(&c_args.step);
         const borrow = b.addRunArtifact(driver_exe);
         borrow.addArg("run");
         borrow.addFileArg(inputs.add("borrow.zig",
