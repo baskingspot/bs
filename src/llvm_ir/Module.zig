@@ -322,12 +322,11 @@ fn write(m: *Module, w: *Writer) Error!void {
     try w.writeAll(m.tables.written());
     try w.writeAll(m.functions.written());
 
-    try w.print("attributes #0 = {{ nounwind{s}{s}{s} \"frame-pointer\"=\"{s}\" \"target-cpu\"=\"{s}\"{s} \"target-features\"=\"", .{
+    try w.print("attributes #0 = {{ nounwind{s}{s}{s} \"frame-pointer\"=\"all\" \"target-cpu\"=\"{s}\"{s} \"target-features\"=\"", .{
         if (m.options.unwind_tables) " uwtable(async)" else "",
         if (m.options.stack_check) " \"probe-stack\"=\"inline-asm\"" else "",
         // Upstream's `default_stack_protector_buffer_size`.
         if (m.options.stack_protector) " sspstrong \"stack-protector-buffer-size\"=\"4\"" else "",
-        if (m.options.safe) "all" else "none",
         zcu.cpu.model.llvm_name orelse "x86-64-v2",
         if (m.options.no_builtin) " \"no-builtins\"" else "",
     });
