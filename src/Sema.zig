@@ -12067,6 +12067,12 @@ fn foldFloat(sema: *Sema, op: Ir.Inst.Tag, ty: Index, lv: Index, rv: Index) !Ind
 
 /// Folds a unary float operation in the precision of `ty`.
 fn foldFloatUnary(sema: *Sema, op: Ir.Inst.Tag, ty: Index, v: Index) !Index {
+    switch (op) {
+        // Rounding keeps a NaN's bits, as upstream, where the instruction the
+        // host may round with quiets a signaling one.
+        .floor, .ceil, .round, .trunc_float => if (sema.isNan(v)) return v,
+        else => {},
+    }
     return switch (sema.ip.keyPayload(.float, v).storage) {
         inline else => |a| sema.floatValue(ty, switch (op) {
             .neg_float => -a,

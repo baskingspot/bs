@@ -6124,3 +6124,23 @@ pub const case_5689 = .{
     }.start,
     42,
 };
+
+pub const case_5690 = .{ struct {
+    fn check(ok: bool) void {
+        if (!ok) unreachable;
+    }
+    pub fn start() u8 {
+        comptime {
+            const single: u32 = 0x7f800123;
+            const a: f32 = @bitCast(single);
+            check(@as(u32, @bitCast(@floor(a))) == single);
+            check(@as(u32, @bitCast(@ceil(a))) == single);
+            check(@as(u32, @bitCast(@trunc(a))) == single);
+            check(@as(u32, @bitCast(@round(a))) == single);
+            const double: u64 = 0xfff0000000000123;
+            const b: f64 = @bitCast(double);
+            check(@as(u64, @bitCast(@floor(b))) == double);
+        }
+        return 42;
+    }
+}.start, 42 };
