@@ -14,7 +14,10 @@
 //! in the loop reaches the loop's start), and after each merge of paths
 //! that stored it. A `*const` alloc is the value stored to it, a load of
 //! one of its fields that field of the value, and
-//! `slice_len` of equal slices are equal. `BS_PROVE=off` turns the pass
+//! `slice_len` of equal slices are equal. A field reached through a
+//! pointer is a variable too, until a write that may be to its memory
+//! (`Walker.state`); nothing is taken from its type, which promises a
+//! valid value and proves none. `BS_PROVE=off` turns the pass
 //! off. Each rule says next to it why it holds.
 //!
 //! Proven: compares (bounds checks `i < len`, `start <= end`) from facts on
@@ -129,8 +132,18 @@ pub const Scratch = struct {
     /// per value merged from several exits, what held at all of them.
     joins: std.ArrayList(Join) = .empty,
     phis: std.AutoHashMapUnmanaged(Term, Phi) = .empty,
+    /// Per pointer instruction: where it points (`Walker.locOf`), its
+    /// `place` `unresolved` before; and the field pointer that stands for
+    /// each place (`Loc.place`).
+    locs: std.ArrayList(Loc) = .empty,
+    places: std.AutoHashMapUnmanaged(Step, u32) = .empty,
+    /// Per alloc stored once: the instruction that stores to it.
+    init_store: std.ArrayList(u32) = .empty,
 
     pub fn deinit(s: *Scratch, gpa: Allocator) void {
+        s.locs.deinit(gpa);
+        s.places.deinit(gpa);
+        s.init_store.deinit(gpa);
         s.paths.deinit(gpa);
         s.place.deinit(gpa);
         s.order.deinit(gpa);
@@ -169,8 +182,84 @@ pub const Scratch = struct {
 };
 
 /// `constant`: a `*const` alloc stored at most once (`stored_once` while
-/// `classify` counts).
-const Kind = enum(u8) { other, variable, constant, stored_once };
+/// `classify` counts). `field`: a field pointer that stands for a place
+/// that holds one value (`Loc`); `fields`, for a struct's. `local`: an
+/// alloc used only through its own loads and stores and those of its
+/// fields, which no other pointer reaches.
+const Kind = enum(u8) { other, variable, constant, stored_once, local, field, fields };
+
+const none = std.math.maxInt(u32);
+
+/// What a pointer points to: field `place`, at any depth, of what `root`
+/// points to, both instructions; or `root` itself; and all of it when
+/// `exact`, else some part (a packed field, or a payload). A root is any
+/// pointer not known to be into what another points to: two may point to
+/// one memory, or into it.
+const Loc = struct {
+    root: u32,
+    place: u32,
+    exact: bool,
+
+    const unresolved: Loc = .{ .root = none, .place = none, .exact = false };
+};
+
+/// Field `field` of the struct at place `of`.
+const Step = struct { of: u32, field: u32 };
+
+/// What a pointer that is a root may point to: a local, memory that was
+/// there before any local (a parameter's or a global), or any.
+const Reach = enum {
+    local,
+    outer,
+    any,
+
+    fn meets(a: Reach, b: Reach) bool {
+        return a == .any or b == .any or (a == .outer and b == .outer);
+    }
+};
+
+/// When memory that a root of each `Reach` may point to was last written
+/// through another root: per reach, by `root` at `last`, and by any other
+/// at `other`.
+const Writes = struct {
+    by: [3]By = @splat(.{}),
+
+    const By = struct { last: u32 = 0, root: u32 = none, other: u32 = 0 };
+
+    /// After a write at clock `at` through `root` of reach `reach`, or
+    /// (`none`) through a pointer that is no root.
+    fn add(x: *Writes, reach: Reach, root: u32, at: u32) void {
+        for (&x.by, 0..) |*b, i| {
+            // Two locals are never one, but a local is itself.
+            if (!reach.meets(@fromBackingInt(@intCast(i)))) continue;
+            if (root == none or b.root != root) {
+                b.other = if (root == none) at else b.last;
+                b.root = root;
+            }
+            b.last = at;
+        }
+    }
+
+    /// When a write not through `root`, of reach `reach`, last ran that
+    /// may reach what it points to.
+    fn outside(x: *const Writes, reach: Reach, root: u32) u32 {
+        const b = x.by[@backingInt(reach)];
+        return if (b.root == root) b.other else b.last;
+    }
+
+    /// The writes in `y` since clock `from`, as at `at`.
+    fn again(x: *Writes, y: *const Writes, from: u32, at: u32) void {
+        for (&x.by, y.by) |*b, o| {
+            if (o.last <= from) continue;
+            const root = if (o.other > from) none else o.root;
+            if (root == none or b.root != root) {
+                b.other = if (root == none) at else b.last;
+                b.root = root;
+            }
+            b.last = at;
+        }
+    }
+};
 
 /// A value, compared exactly. Every term stands for one mathematical
 /// integer at the point it is used: a constant for its value (`konst` a
@@ -243,6 +332,9 @@ const Exit = struct {
     from: u32 = 0,
     snap: Span = .{},
     snap_mem: u32 = 0,
+    snap_writes: Writes = .{},
+    /// `Walker.writes` at the block's start.
+    writes: Writes = .{},
     /// `nlog`'s length at the block's start, and for its first `br`, when
     /// `numbers` added at most 64 values since: those values
     /// (`nsnaps[nsnap.start..][0..nsnap.len]`, with `nsnap.count` 1).
@@ -316,7 +408,18 @@ const IntBlock = struct { last: u32, n: u32 };
 
 const NumberSnap = struct { key: Key, value: Term };
 
-const VarState = struct { v: u32, version: u32, value: Term };
+const VarState = struct {
+    v: u32,
+    version: u32,
+    value: Term,
+
+    /// A write at `at` of memory `v` is in, if newer.
+    fn newer(st: *VarState, at: u32) void {
+        if (at < st.version) return;
+        st.version = at;
+        st.value = .none;
+    }
+};
 
 /// What variable or `*const` alloc `v` held at a block's first `br`
 /// (`Exit.snap`).
@@ -373,6 +476,11 @@ const LoopStored = struct {
     /// `start`, up to `end`.
     start: u32 = 0,
     end: u32 = 0,
+    /// The fields loaded in it (`Kind.field`), the first few.
+    loaded: [16]u32 = undefined,
+    n_loaded: u8 = 0,
+    /// Its writes through pointers, at clocks from 1.
+    writes: Writes = .{},
 
     fn contains(ls: *const LoopStored, place: u32) bool {
         return place > ls.start and place <= ls.end;
@@ -471,10 +579,14 @@ pub fn run(gpa: Allocator, ip: *const InternPool, ir: *Ir, scratch: *Scratch, fu
     scratch.saved_exits.clearRetainingCapacity();
     scratch.joins.clearRetainingCapacity();
     scratch.phis.clearRetainingCapacity();
+    scratch.places.clearRetainingCapacity();
+    try scratch.locs.resize(gpa, n);
+    @memset(scratch.locs.items, .unresolved);
+    try scratch.init_store.resize(gpa, n);
     try scratch.order.resize(gpa, n);
     try scratch.place.resize(gpa, n);
     @memset(scratch.place.items, 0);
-    classify(ip, ir, scratch.kind.items);
+    classify(ip, ir, scratch.kind.items, scratch.init_store.items);
     var w: Walker = .{ .gpa = gpa, .ip = ip, .ir = ir, .s = scratch, .fuzz = fuzz };
     try w.body(ir.mainBody());
     return w.stats;
@@ -486,9 +598,10 @@ pub fn run(gpa: Allocator, ip: *const InternPool, ir: *Ir, scratch: *Scratch, fu
 /// of an alloc (an address taken, passed, cast, or stored) makes it `other`,
 /// so nothing but its own loads and stores can read or write a variable:
 /// no call, store through a pointer, or other thread reaches it.
-fn classify(ip: *const InternPool, ir: *const Ir, kind: []Kind) void {
+fn classify(ip: *const InternPool, ir: *const Ir, kind: []Kind, init_store: []u32) void {
     const tags = ir.instructions.items(.tag);
     const datas = ir.instructions.items(.data);
+    @memset(init_store, none);
     for (tags, datas, kind) |tag, data, *k| {
         k.* = .other;
         if (tag != .alloc or data.ty == .none) continue;
@@ -505,6 +618,13 @@ fn classify(ip: *const InternPool, ir: *const Ir, kind: []Kind) void {
             const a = allocOf(e.ir, e.ip, r, true) orelse return;
             e.kind[a] = .other;
         }
+
+        /// A use of a field pointer, or a field pointer made: the alloc it
+        /// is of is no variable.
+        fn part(e: Self, r: Inst.Ref) void {
+            const a = allocOf(e.ir, e.ip, r, true) orelse return;
+            if (e.kind[a] != .other) e.kind[a] = .local;
+        }
     };
     const e: Escape = .{ .ir = ir, .ip = ip, .kind = kind };
     for (tags, datas, 0..) |tag, data, i| switch (tag) {
@@ -520,11 +640,12 @@ fn classify(ip: *const InternPool, ir: *const Ir, kind: []Kind) void {
             // A store into a field of a `*const` alloc (an initialization
             // field by field) makes it `other`.
             if (tags[@backingInt(p)] != .alloc) {
-                e.use(data.bin_op.lhs);
+                e.part(data.bin_op.lhs);
                 continue;
             }
             // A `*const` alloc stored twice (on two paths) is a variable.
             const k = &kind[@backingInt(p)];
+            init_store[@backingInt(p)] = @intCast(i);
             k.* = switch (k.*) {
                 .constant => .stored_once,
                 .stored_once => .variable,
@@ -534,8 +655,11 @@ fn classify(ip: *const InternPool, ir: *const Ir, kind: []Kind) void {
         // A field pointer into a `*const` alloc, or the alloc cast to its
         // own type (a copy `forward.run` forwarded), reads it only through
         // its own loads; any other use of it is a use of the alloc.
-        .struct_field_ptr, .bitcast => if (allocOf(ir, ip, @as(Inst.Index, @fromBackingInt(@intCast(i))).toRef(), false) == null)
-            Ssa.forEachOperand(ir, @fromBackingInt(@intCast(i)), e),
+        .struct_field_ptr, .bitcast => {
+            const r = @as(Inst.Index, @fromBackingInt(@intCast(i))).toRef();
+            if (allocOf(ir, ip, r, false) != null) continue;
+            if (allocOf(ir, ip, r, true) != null) e.part(r) else Ssa.forEachOperand(ir, @fromBackingInt(@intCast(i)), e);
+        },
         else => Ssa.forEachOperand(ir, @fromBackingInt(@intCast(i)), e),
     };
     for (kind) |*k| if (k.* == .stored_once) {
@@ -644,13 +768,40 @@ const Walker = struct {
     mem: u32 = 1,
     /// When `mem` last changed, on any path walked.
     mem_changed: u32 = 0,
+    /// The writes on the path walked that may reach a field through
+    /// another pointer than its root, and those on any path walked.
+    writes: Writes = .{},
+    writes_any: Writes = .{},
 
     fn tick(w: *Walker) u32 {
         w.clock += 1;
         return w.clock;
     }
 
+    /// A write through a pointer that may point anywhere.
     fn changeMem(w: *Walker) void {
+        w.changeAt(.any, none);
+    }
+
+    /// A write through a pointer of reach `reach`, `root` unless `none`,
+    /// whose own fields the caller sees to.
+    fn changeAt(w: *Walker, reach: Reach, root: u32) void {
+        w.newMem();
+        w.writes.add(reach, root, w.mem);
+        w.writes_any.add(reach, root, w.mem);
+    }
+
+    /// What root `i` may point to.
+    fn reachOf(w: *const Walker, i: u32) Reach {
+        return switch (w.ir.instructions.items(.tag)[i]) {
+            .alloc => .local,
+            .arg => .outer,
+            else => .any,
+        };
+    }
+
+    /// Loads after this are numbered anew.
+    fn newMem(w: *Walker) void {
         w.mem = w.tick();
         w.mem_changed = w.mem;
     }
@@ -658,22 +809,26 @@ const Walker = struct {
     /// After paths that started at clock `from` merge: if one changed
     /// memory, what a load reads here is a new version.
     fn mergeMem(w: *Walker, from: u32) void {
-        if (w.mem_changed > from) w.changeMem();
+        if (w.mem_changed <= from) return;
+        // Through one pointer alone on every path, or several.
+        w.newMem();
+        w.writes.again(&w.writes_any, from, w.mem);
     }
 
     /// Walks a check's failing side, which only calls a `noreturn`
     /// handler (nothing in it reaches past it), without its memory
     /// changes.
     fn coldBody(w: *Walker, insts: []const Inst.Index) Allocator.Error!void {
-        for (insts) |inst| switch (w.ir.instructions.items(.tag)[@backingInt(inst)]) {
-            .block, .loop, .cond_br, .switch_br, .br, .repeat => return w.body(insts),
-            else => {},
-        };
+        if (!isPanic(w.ir, insts)) return w.body(insts);
         const mem = w.mem;
         const changed = w.mem_changed;
+        const writes = w.writes;
+        const writes_any = w.writes_any;
         try w.body(insts);
         w.mem = mem;
         w.mem_changed = changed;
+        w.writes = writes;
+        w.writes_any = writes_any;
     }
 
     fn body(w: *Walker, insts: []const Inst.Index) Allocator.Error!void {
@@ -726,7 +881,7 @@ const Walker = struct {
                     s.value.items[ii] = .none;
                 },
                 .constant => s.value.items[ii] = .none,
-                .other, .stored_once => {},
+                .other, .stored_once, .local, .field, .fields => {},
             },
             // A store changes only its own alloc: a variable's address
             // goes nowhere else (`classify`), so no other store, call, or
@@ -735,7 +890,7 @@ const Walker = struct {
             // unknown, since two undefined values need not be equal.
             .store => {
                 const p = data.bin_op.lhs.toIndex() orelse {
-                    w.changeMem();
+                    w.changeAt(.outer, none);
                     return w.forwardStore(data.bin_op.lhs, data.bin_op.rhs);
                 };
                 const pi = @backingInt(p);
@@ -751,8 +906,8 @@ const Walker = struct {
                         try w.setVar(pi, s.version.items[pi], v);
                         try s.stored.append(w.gpa, pi);
                     },
-                    .other, .stored_once => {
-                        w.changeMem();
+                    .other, .stored_once, .local, .field, .fields => {
+                        try w.write(data.bin_op.lhs, v);
                         try w.forwardStore(data.bin_op.lhs, data.bin_op.rhs);
                     },
                 }
@@ -788,6 +943,7 @@ const Walker = struct {
                     .stamp = w.stamp,
                     .clock = w.clock,
                     .seq = w.seq,
+                    .writes = w.writes,
                 });
                 try w.body(insts);
                 const exit = s.exits.pop().?;
@@ -819,13 +975,14 @@ const Walker = struct {
                     // the variable at the loop's entry, which a value
                     // names, not its version).
                     // Stores after it in the walk were on other paths.
+                    w.mem = exit.snap_mem;
+                    w.writes = exit.snap_writes;
                     try w.merge(from);
                     const v = w.tick();
                     for (s.snaps.items[exit.snap.start..][0..exit.snap.len]) |sn| try w.setVar(sn.v, v, sn.value);
-                    w.mem = exit.snap_mem;
                 } else if (!straight) {
-                    try w.merge(from);
                     w.mergeMem(clock);
+                    try w.merge(from);
                 }
                 // Values numbered in the body: a straight body ran its own
                 // (those of the bodies nested in it are forgotten there);
@@ -867,16 +1024,17 @@ const Walker = struct {
                 const from = s.stored.items.len;
                 const outer = w.stamp;
                 const nlen = s.nlog.items.len;
-                // A write later in the loop reaches its start.
-                w.changeMem();
                 const ls = try w.loopInfo(inst, insts);
+                // A write later in the loop reaches its start.
+                w.newMem();
+                w.writes.again(&ls.writes, 0, w.mem);
                 // In a loop walked with candidates, only while the walk took
                 // few steps: each level of nesting may walk it again.
                 if ((w.spec == null or w.seq < max_walks * ir.instructions.len) and try w.speculate(inst, insts, &ls)) {
                     s.facts.shrinkRetainingCapacity(depth);
                     w.dropNumbers(nlen);
+                    w.newMem();
                     try w.merge(from);
-                    w.changeMem();
                     return;
                 }
                 w.stamp = w.tick();
@@ -885,8 +1043,8 @@ const Walker = struct {
                 w.stamp = outer;
                 s.facts.shrinkRetainingCapacity(depth);
                 w.dropNumbers(nlen);
+                w.newMem();
                 try w.merge(from);
-                w.changeMem();
             },
             // A back edge of the loop walked with candidates: each must
             // hold for the variable's value here, the next iteration's
@@ -946,6 +1104,7 @@ const Walker = struct {
                 const depth = s.facts.items.len;
                 const from = s.stored.items.len;
                 const mem = w.mem;
+                const writes = w.writes;
                 const clock = w.clock;
                 const log = s.vlog.items.len;
                 const nlen = s.nlog.items.len;
@@ -956,12 +1115,13 @@ const Walker = struct {
                 // The other side does not see the stores of this one.
                 w.rollback(log);
                 w.mem = mem;
+                w.writes = writes;
                 try w.assume(cond, false);
                 try w.side(else_body);
                 s.facts.shrinkRetainingCapacity(depth);
                 w.dropNumbers(nlen);
-                try w.merge(from);
                 w.mergeMem(clock);
+                try w.merge(from);
             },
             // Each case, like each side of a `cond_br`, sees neither the
             // facts nor the stores of the others. A case of one item or one
@@ -972,6 +1132,7 @@ const Walker = struct {
                 const from = s.stored.items.len;
                 const depth = s.facts.items.len;
                 const mem = w.mem;
+                const writes = w.writes;
                 const clock = w.clock;
                 const log = s.vlog.items.len;
                 const nlen = s.nlog.items.len;
@@ -994,6 +1155,7 @@ const Walker = struct {
                     w.dropNumbers(nlen);
                     w.rollback(log);
                     w.mem = mem;
+                    w.writes = writes;
                 }
                 if (info) |i| {
                     const signed = i.signedness == .signed;
@@ -1016,9 +1178,11 @@ const Walker = struct {
                 try w.side(it.elseBody());
                 s.facts.shrinkRetainingCapacity(depth);
                 w.dropNumbers(nlen);
-                try w.merge(from);
                 w.mergeMem(clock);
+                try w.merge(from);
             },
+            // Writes through a pointer: into one place, or anywhere.
+            .set_union_tag, .optional_payload_ptr_set, .errunion_payload_ptr_set => |tag| try w.write(if (tag == .set_union_tag) data.bin_op.lhs else data.ty_op.operand, .none),
             else => |tag| if (writesMemory(tag)) w.changeMem() else try w.number(inst, tag, data),
         }
     }
@@ -1253,12 +1417,13 @@ const Walker = struct {
             e.operand = operand;
             if (e.facts.count == 0 and s.stored.items.len - e.from <= 32) {
                 e.snap = .{ .count = 1, .start = @intCast(s.snaps.items.len) };
-                for (s.stored.items[e.from..]) |v| try s.snaps.append(w.gpa, .{
+                for (s.stored.items[e.from..]) |v| if (w.isVar(v) or s.kind.items[v] == .constant) try s.snaps.append(w.gpa, .{
                     .v = v,
-                    .value = if (s.kind.items[v] == .variable) w.varTerm(v) else s.value.items[v],
+                    .value = if (w.isVar(v)) w.varTerm(v) else s.value.items[v],
                 });
                 e.snap.len = @intCast(s.snaps.items.len - e.snap.start);
                 e.snap_mem = w.mem;
+                e.snap_writes = w.writes;
             }
             if (e.facts.count == 0 and s.nlog.items.len - e.nfrom <= 64) {
                 e.nsnap = .{ .count = 1, .start = @intCast(s.nsnaps.items.len) };
@@ -1316,7 +1481,7 @@ const Walker = struct {
             const stored = s.stored.items[e.from..];
             next: for (0..@min(stored.len, 32)) |i| {
                 const v = stored[stored.len - 1 - i];
-                if (s.kind.items[v] != .variable or s.joins.items.len - start >= 8) continue;
+                if (!w.isVar(v) or s.joins.items.len - start >= 8) continue;
                 for (s.joins.items[start..]) |j| if (j.v == v) continue :next;
                 const info = w.varInfo(v) orelse continue;
                 if (first) {
@@ -1324,6 +1489,7 @@ const Walker = struct {
                 } else {
                     // The facts found in the block since hold on the path
                     // here, not at the earlier `br`s.
+                    if (!w.heldBefore(&e, v)) continue;
                     const n = s.facts.items.len;
                     s.facts.items.len = e.depth;
                     var j = w.newJoin(&e, v, info, w.startTerm(&e, v));
@@ -1341,11 +1507,40 @@ const Walker = struct {
     /// holds here.
     fn startTerm(w: *const Walker, e: *const Exit, v: u32) Term {
         const s = w.s;
-        const st: VarState = for (s.vlog.items[e.vfrom..]) |x| {
-            if (x.v == v) break x;
-        } else .{ .v = v, .version = s.version.items[v], .value = s.value.items[v] };
+        var st = w.stateAt(e, v);
+        if (s.kind.items[v] == .field) {
+            var p = v;
+            while (w.placeOf(p)) |of| {
+                p = of;
+                st.newer(w.stateAt(e, p).version);
+            }
+            if (s.kind.items[p] != .local) st.newer(e.writes.outside(w.reachOf(p), p));
+        }
         if (st.version <= e.stamp) return .{ .tag = .variable, .a = v, .b = e.stamp };
         return if (st.value.tag != .none) st.value else .{ .tag = .variable, .a = v, .b = st.version };
+    }
+
+    /// What `setVar` had set of `v` at the start of block `e`.
+    fn stateAt(w: *const Walker, e: *const Exit, v: u32) VarState {
+        const s = w.s;
+        for (s.vlog.items[e.vfrom..]) |x| if (x.v == v) return x;
+        return .{ .v = v, .version = s.version.items[v], .value = s.value.items[v] };
+    }
+
+    /// Whether variable `v`, first stored on this path to an exit of block
+    /// `e`, held at the exits before what it held at the block's start: a
+    /// variable does (or it would be in `joins`), and a field when no path
+    /// walked since wrote what may be it, through another pointer or as
+    /// part of a struct.
+    fn heldBefore(w: *const Walker, e: *const Exit, v: u32) bool {
+        const s = w.s;
+        if (s.kind.items[v] != .field) return true;
+        var p = v;
+        while (w.placeOf(p)) |of| {
+            p = of;
+            if (std.mem.findScalar(u32, s.stored.items[e.from..], p) != null) return false;
+        }
+        return s.kind.items[p] == .local or w.writes_any.outside(w.reachOf(p), p) <= e.clock;
     }
 
     /// What is known of value `t` (of variable `v`, or `Join.own_value`) at
@@ -1931,7 +2126,7 @@ const Walker = struct {
                     const v = s.value.items[pi];
                     return if (v.tag != .none) v else own;
                 },
-                .other, .stored_once => {},
+                .other, .stored_once, .local, .field, .fields => {},
             }
             if (w.ir.instructions.items(.tag)[pi] == .struct_field_ptr) {
                 if (try w.constField(p, own)) |t| return t;
@@ -1943,8 +2138,162 @@ const Walker = struct {
         // A load of a slice's `len` field reads the length a load of the
         // whole slice has: the same bytes of one version of memory
         // (`self.items.len += 1` after `assert(self.items.len < n)`).
-        if (w.slicePtr(data.ty_op.operand)) |p| return w.numberOf(w.lenKey(p), own);
-        return w.numberOf(.{ .tag = .load, .ty = data.ty_op.ty, .x = w.mem, .a = w.term(data.ty_op.operand), .b = .none }, own);
+        const l = w.locOf(data.ty_op.operand);
+        const field: ?u32 = if (l.place != none and s.kind.items[l.place] == .field) l.place else null;
+        if (w.slicePtr(data.ty_op.operand)) |p| {
+            const len = if (field) |v| w.lenOf(w.varTerm(v)) orelse own else own;
+            return w.numberOf(w.lenKey(p), len);
+        }
+        const key: Key = .{ .tag = .load, .ty = data.ty_op.ty, .x = w.mem, .a = w.term(data.ty_op.operand), .b = .none };
+        if (field) |v| if (l.exact) {
+            const t = w.varTerm(v);
+            // A slice whose length alone was stored has that length, which
+            // `instruction` gives a load's own term.
+            if (!t.eql(.{ .tag = .variable, .a = v, .b = t.b }) or !s.numbers.contains(w.lenKey(key.a))) return w.numberOf(key, t);
+        };
+        return w.numberOf(key, own);
+    }
+
+    /// Whether `v` holds one value `setVar` tracks.
+    fn isVar(w: *const Walker, v: u32) bool {
+        return switch (w.s.kind.items[v]) {
+            .variable, .field => true,
+            else => false,
+        };
+    }
+
+    /// The place `p` is a field of, unless `p` is a root.
+    fn placeOf(w: *const Walker, p: u32) ?u32 {
+        const s = w.s;
+        switch (s.kind.items[p]) {
+            .field, .fields => {},
+            else => return null,
+        }
+        const sf = w.ir.extraData(Ir.StructField, w.ir.instructions.items(.data)[p].ty_pl.payload).data;
+        return s.locs.items[@backingInt(sf.operand.toIndex().?)].place;
+    }
+
+    /// What is known of variable or field `v`: its version, or that of the
+    /// last write that may have changed it.
+    fn state(w: *const Walker, v: u32) VarState {
+        const s = w.s;
+        var st: VarState = .{ .v = v, .version = s.version.items[v], .value = s.value.items[v] };
+        if (s.kind.items[v] != .field) return st;
+        var p = v;
+        while (w.placeOf(p)) |of| {
+            p = of;
+            st.newer(s.version.items[p]);
+        }
+        if (s.kind.items[p] != .local) st.newer(w.writes.outside(w.reachOf(p), p));
+        return st;
+    }
+
+    /// Where pointer `ref` points.
+    fn locOf(w: *Walker, ref: Inst.Ref) Loc {
+        const s = w.s;
+        const ir = w.ir;
+        const i = @backingInt(ref.toIndex() orelse return .unresolved);
+        if (i >= s.locs.items.len) return .unresolved;
+        if (s.locs.items[i].place != none) return s.locs.items[i];
+        const data = ir.instructions.items(.data)[i];
+        // Any other pointer is a root.
+        const l: Loc = switch (ir.instructions.items(.tag)[i]) {
+            // A pointer stored once and loaded back (`self`).
+            .load => blk: {
+                const a = @backingInt(data.ty_op.operand.toIndex() orelse break :blk null);
+                if (s.kind.items[a] != .constant) break :blk null;
+                if (s.init_store.items[a] == none) break :blk null;
+                const l = w.locOf(ir.instructions.items(.data)[s.init_store.items[a]].bin_op.rhs);
+                break :blk if (l.place == none) null else l;
+            },
+            .bitcast => blk: {
+                const op = data.ty_op.operand;
+                if (data.ty_op.ty != ir.typeOf(op, w.ip) and !w.constBitcast(data.ty_op.ty, op)) break :blk null;
+                const l = w.locOf(op);
+                break :blk if (l.place == none) null else l;
+            },
+            .optional_payload_ptr, .unwrap_errunion_payload_ptr => blk: {
+                var l = w.locOf(data.ty_op.operand);
+                l.exact = false;
+                break :blk if (l.place == none) null else l;
+            },
+            .struct_field_ptr => w.fieldLoc(i, ir.extraData(Ir.StructField, data.ty_pl.payload).data),
+            else => null,
+        } orelse .{ .root = i, .place = i, .exact = true };
+        s.locs.items[i] = l;
+        // A root's version is that of the last write of all of it.
+        if (l.root == i) switch (s.kind.items[i]) {
+            .other, .local => s.version.items[i] = 0,
+            else => {},
+        };
+        return l;
+    }
+
+    fn fieldLoc(w: *Walker, i: u32, sf: Ir.StructField) ?Loc {
+        const s = w.s;
+        const ip = w.ip;
+        const l = w.locOf(sf.operand);
+        if (l.place == none) return null;
+        // Only its own loads read a `*const` alloc (`constField`).
+        switch (s.kind.items[l.root]) {
+            .other, .local => {},
+            else => return null,
+        }
+        const p = Type.ptrInfo(ip, w.ir.typeOf(sf.operand, ip));
+        const plain = p.flags.size == .one and !p.flags.is_volatile and p.flags.address_space == .generic and p.packed_offset.host_size == 0;
+        const disjoint = switch (ip.keyTag(p.child)) {
+            .struct_type => !Type.isPackedStruct(ip, p.child),
+            .tuple_type => true,
+            else => false,
+        };
+        const part: Loc = .{ .root = l.root, .place = l.place, .exact = false };
+        if (!l.exact or !plain or !disjoint) return part;
+        const gop = s.places.getOrPut(w.gpa, .{ .of = l.place, .field = sf.index }) catch return part;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = i;
+            const child = Type.ptrInfo(ip, w.ir.instructions.items(.data)[i].ty_pl.ty).child;
+            s.kind.items[i] = switch (ip.keyTag(child)) {
+                .struct_type, .tuple_type => .fields,
+                else => .field,
+            };
+            s.version.items[i] = 0;
+            s.value.items[i] = .none;
+        }
+        return .{ .root = l.root, .place = gop.value_ptr.*, .exact = true };
+    }
+
+    /// A write through `ptr` of value `v`, `Term.none` when not known.
+    fn write(w: *Walker, ptr: Inst.Ref, v: Term) Allocator.Error!void {
+        const s = w.s;
+        const l = w.locOf(ptr);
+        if (l.place == none) return if (ptr.toIndex() == null) w.changeAt(.outer, none) else w.changeMem();
+        if (s.kind.items[l.root] == .local) w.newMem() else w.changeAt(w.reachOf(l.root), l.root);
+        try w.setVar(l.place, w.tick(), if (l.exact and s.kind.items[l.place] == .field) v else .none);
+        try s.stored.append(w.gpa, l.place);
+    }
+
+    /// Whether the loop may write what `v` holds.
+    fn loopStores(w: *const Walker, ls: *const LoopStored, v: u32) bool {
+        return ls.has(v) or w.loopWrites(ls, v);
+    }
+
+    /// Whether the loop may write `v` other than by the stores to it that
+    /// `ls` holds: a field, as part of a struct or through another root.
+    fn loopWrites(w: *const Walker, ls: *const LoopStored, v: u32) bool {
+        const s = w.s;
+        if (s.kind.items[v] != .field) return false;
+        var p = v;
+        while (w.placeOf(p)) |of| {
+            p = of;
+            if (ls.has(p)) return true;
+        }
+        return s.kind.items[p] != .local and ls.writes.outside(w.reachOf(p), p) != 0;
+    }
+
+    /// Whether `v` is a variable or field that the loop stores, and every
+    /// store to it is in `ls`, which candidates are guessed from.
+    fn loopSteps(w: *const Walker, ls: *const LoopStored, v: u32) bool {
+        return w.isVar(v) and ls.has(v) and !w.loopWrites(ls, v);
     }
 
     /// Whether a `bitcast` of pointer `op` to `ty` only adds `const`: the
@@ -1986,12 +2335,8 @@ const Walker = struct {
 
     /// What variable `pi` holds here (`loadTerm`).
     fn varTerm(w: *const Walker, pi: u32) Term {
-        const s = w.s;
-        const ver = s.version.items[pi];
-        if (ver > w.stamp) {
-            const v = s.value.items[pi];
-            return if (v.tag != .none) v else .{ .tag = .variable, .a = pi, .b = ver };
-        }
+        const st = w.state(pi);
+        if (st.version > w.stamp) return if (st.value.tag != .none) st.value else .{ .tag = .variable, .a = pi, .b = st.version };
         return .{ .tag = .variable, .a = pi, .b = w.stamp };
     }
 
@@ -2157,6 +2502,18 @@ const Walker = struct {
             for (w.partOf(l.t, &buf)) |p| links.add(p.of, l.k + @intFromBool(p.less));
             if (w.sumOperands(l.t)) |p| for ([2][2]Term{ p, .{ p[1], p[0] } }) |q| if (w.room(q[0], q[1])) |r|
                 links.add(r.of, l.k + @intFromBool(r.less));
+            // `z - t` did not wrap and is at least `c`, so `t + c <= z`
+            // (`end < len` after `len - end != 0`).
+            for (w.recent()) |g| for ([2]Term{ g.a, g.b }) |f| {
+                const p = w.exactOperands(f, .sub_with_overflow) orelse continue;
+                if (!p[1].eql(l.t)) continue;
+                const info = w.intInfo(@as(Inst.Index, @fromBackingInt(f.a)).toRef()) orelse continue;
+                const least = w.rangeIn(f, info, 0);
+                if (least.lo > least.hi) continue;
+                const k = l.k + least.lo;
+                if (y == null and k >= d and (bits == 0 or info.bits <= bits)) return if (k > d) .lt else .le;
+                links.add(p[0], k);
+            };
             // `t` is `z - c`, exact, so `t + c <= z` (`for (1..n) |j|`
             // counts to `n - 1`, and `j` is that count plus one); or `z +
             // c`, or less when that wrapped.
@@ -2280,7 +2637,7 @@ const Walker = struct {
             if (g.signed or (g.op != .lt and g.op != .le)) continue;
             const o = w.offset(g.a, true);
             const v = w.variableOf(o.x) orelse continue;
-            if (!ls.has(v)) continue;
+            if (!w.loopSteps(ls, v)) continue;
             try s.cands.append(gpa, .{ .v = v, .base = .{ .tag = .variable, .a = v, .b = stamp }, .c = o.c, .op = g.op, .bits = g.bits, .y = g.b });
             if (s.cands.items.len - first == 8) break;
         }
@@ -2291,7 +2648,7 @@ const Walker = struct {
         for (0..@min(st.len, 16)) |j| {
             if (s.cands.items.len - first >= 12) break;
             const v = st[st.len - 1 - j];
-            if (s.kind.items[v] != .variable or !ls.has(v)) continue;
+            if (!w.loopSteps(ls, v)) continue;
             if (for (s.cands.items[first..]) |g| (if (g.v == v) break true) else false) continue;
             const info = w.varInfo(v) orelse continue;
             if (info.signedness == .signed) continue;
@@ -2312,7 +2669,7 @@ const Walker = struct {
             if (s.cands.items.len - first >= 12) break;
             if (g.signed or (g.op != .lt and g.op != .le) or !g.a.isConst()) continue;
             const v = w.variableOf(g.b) orelse continue;
-            if (!g.b.eql(w.varTerm(v)) or !ls.has(v)) continue;
+            if (!g.b.eql(w.varTerm(v)) or !w.loopSteps(ls, v)) continue;
             if (for (s.cands.items[first..]) |c| (if (c.v == v and c.kind == .lower) break true) else false) continue;
             if (!ls.all) if (ls.find(v)) |lv| if (!lv.grows) continue;
             if (ls.all) continue;
@@ -2321,7 +2678,7 @@ const Walker = struct {
         for (0..@min(st.len, 16)) |j| {
             if (s.cands.items.len - first >= 12) break;
             const v = st[st.len - 1 - j];
-            if (s.kind.items[v] != .variable or !ls.has(v)) continue;
+            if (!w.loopSteps(ls, v)) continue;
             const t = w.varTerm(v);
             if (t.tag != .konst) continue;
             const info = w.varInfo(v) orelse continue;
@@ -2337,7 +2694,7 @@ const Walker = struct {
         if (!ls.all) for (ls.vars[0..ls.n]) |*lv| {
             if (s.cands.items.len - first >= 12) break;
             // Not one that only adds to it.
-            if (lv.inner or (lv.copy == null and lv.total != std.math.maxInt(u64))) continue;
+            if (lv.inner or (lv.copy == null and lv.total != std.math.maxInt(u64)) or !w.loopSteps(ls, lv.v)) continue;
             if (std.mem.findScalar(u32, st[st.len -| 16..], lv.v) == null) continue;
             const info = w.varInfo(lv.v) orelse continue;
             const t = w.varTerm(lv.v);
@@ -2400,6 +2757,7 @@ const Walker = struct {
                     const bin = datas[ii].bin_op;
                     const v = w.loadedVar(bin.lhs) orelse return null;
                     const lv = ls.find(v) orelse return null;
+                    if (!w.loopSteps(ls, v)) return null;
                     const info = w.varInfo(v) orelse return null;
                     if (!lv.steps or info.signedness == .signed) return null;
                     return .{ .v = v, .y = w.before(bin.rhs, ls) orelse return null, .bits = info.bits };
@@ -2423,11 +2781,11 @@ const Walker = struct {
         const data = w.ir.instructions.items(.data)[@backingInt(i)];
         switch (w.ir.instructions.items(.tag)[@backingInt(i)]) {
             .load => {
-                const p = @backingInt(data.ty_op.operand.toIndex() orelse return null);
+                const p = w.varAt(data.ty_op.operand) orelse return null;
                 switch (s.kind.items[p]) {
-                    .variable => return if (ls.has(p)) null else w.varTerm(p),
+                    .variable, .field => return if (w.loopStores(ls, p)) null else w.varTerm(p),
                     .constant => return if (ls.contains(s.place.items[p]) or s.value.items[p].tag == .none) null else s.value.items[p],
-                    .other, .stored_once => return null,
+                    .other, .stored_once, .local, .fields => return null,
                 }
             },
             .slice_len => return w.lenOf(w.before(data.ty_op.operand, ls) orelse return null),
@@ -2454,7 +2812,7 @@ const Walker = struct {
         if (ls.all or ls.n < 2) return;
         const most = std.math.maxInt(u64);
         for (ls.vars[0..ls.n]) |*c| {
-            if (c.inner or c.total == most) continue;
+            if (c.inner or c.total == most or !w.loopSteps(ls, c.v)) continue;
             const ci = w.varInfo(c.v) orelse continue;
             if (ci.signedness == .signed) continue;
             const st = s.stored.items;
@@ -2467,9 +2825,9 @@ const Walker = struct {
             var found: usize = 0;
             for (0..last.len) |j| {
                 const v = st[st.len - 1 - j];
-                if (v == c.v or found == 2 or s.kind.items[v] != .variable) continue;
+                if (v == c.v or found == 2 or !w.isVar(v)) continue;
                 const i = ls.find(v) orelse continue;
-                if (!i.steps or i.inner or i.step == 0 or (c.copy != null and c.copy != v)) continue;
+                if (!w.loopSteps(ls, v) or !i.steps or i.inner or i.step == 0 or (c.copy != null and c.copy != v)) continue;
                 const ii = w.varInfo(v) orelse continue;
                 if (ii.signedness == .signed) continue;
                 // Tried already.
@@ -2506,6 +2864,7 @@ const Walker = struct {
         try s.saved_exits.appendSlice(gpa, s.exits.items);
         const log = s.vlog.items.len;
         const nlen = s.nlog.items.len;
+        const writes = w.writes;
         // A candidate with no offset is a fact, which every rule reads.
         for (s.cands.items[first..]) |g| switch (g.kind) {
             .upper => if (g.c == 0) try s.facts.append(gpa, .{ .op = g.op, .signed = false, .bits = g.bits, .a = g.base, .b = g.y }),
@@ -2543,6 +2902,7 @@ const Walker = struct {
         // The variables hold again what they held before the loop (the
         // exits' snapshots the walk took stay unused in `snaps`).
         w.rollback(log);
+        w.writes = writes;
         w.dropNumbers(nlen);
         s.stored.shrinkRetainingCapacity(from);
         return spec.failed;
@@ -2581,8 +2941,28 @@ const Walker = struct {
             w.places += 1;
             s.place.items[ii] = w.places;
             switch (ir.instructions.items(.tag)[ii]) {
-                .store => if (data.bin_op.lhs.toIndex()) |p| if (s.kind.items[@backingInt(p)] == .variable) {
-                    const a = @backingInt(p);
+                .load => {
+                    const l = w.locOf(data.ty_op.operand);
+                    if (l.place != none and s.kind.items[l.place] == .field) for (s.loop_stack.items) |k| {
+                        const ls = &s.loop_stored.items[k];
+                        if (ls.n_loaded == ls.loaded.len or std.mem.findScalar(u32, ls.loaded[0..ls.n_loaded], l.place) != null) continue;
+                        ls.loaded[ls.n_loaded] = l.place;
+                        ls.n_loaded += 1;
+                    };
+                },
+                .store => {
+                    const direct = if (data.bin_op.lhs.toIndex()) |p| s.kind.items[@backingInt(p)] else .other;
+                    if (direct == .constant) continue;
+                    const loc = if (direct == .variable) Loc.unresolved else w.locOf(data.bin_op.lhs);
+                    if (direct != .variable) {
+                        if (loc.root == none or s.kind.items[loc.root] != .local) for (s.loop_stack.items) |k| {
+                            const reach: Reach = if (loc.root != none) w.reachOf(loc.root) else if (data.bin_op.lhs.toIndex() == null) .outer else .any;
+                            const ls = &s.loop_stored.items[k];
+                            ls.writes.add(reach, loc.root, w.places);
+                        };
+                        if (loc.place == none) continue;
+                    }
+                    const a = if (direct == .variable) @backingInt(data.bin_op.lhs.toIndex().?) else loc.place;
                     // What the store is: a constant, a sum with a constant
                     // step (0 when not), another growing value, or not.
                     const t = w.term(data.bin_op.rhs);
@@ -2670,7 +3050,10 @@ const Walker = struct {
                     try w.scanBranch(it.elseBody());
                     w.endBranches(from);
                 },
-                else => {},
+                .br, .repeat => {},
+                else => |tag| if (writesMemory(tag)) {
+                    for (s.loop_stack.items) |k| s.loop_stored.items[k].writes.add(.any, none, w.places);
+                },
             }
         }
     }
@@ -2680,6 +3063,13 @@ const Walker = struct {
     fn scanBranch(w: *Walker, insts: []const Inst.Index) Allocator.Error!void {
         const s = w.s;
         const from = s.paths.items.len;
+        // A check's failing side writes nothing that runs after it.
+        if (isPanic(w.ir, insts)) {
+            const n = s.loop_stack.items.len;
+            s.loop_stack.items.len = 0;
+            defer s.loop_stack.items.len = n;
+            return w.scanLoops(insts);
+        }
         try w.scanLoops(insts);
         const paths = s.paths.items[from..];
         for (paths) |*p| p.new = s.loop_stored.items[p.loop].vars[p.v].total;
@@ -2736,8 +3126,20 @@ const Walker = struct {
     fn loadedVar(w: *const Walker, r: Inst.Ref) ?u32 {
         const i = r.toIndex() orelse return null;
         if (w.ir.instructions.items(.tag)[@backingInt(i)] != .load) return null;
-        const p = w.ir.instructions.items(.data)[@backingInt(i)].ty_op.operand.toIndex() orelse return null;
-        return if (w.s.kind.items[@backingInt(p)] == .variable) @backingInt(p) else null;
+        const v = w.varAt(w.ir.instructions.items(.data)[@backingInt(i)].ty_op.operand) orelse return null;
+        return if (w.isVar(v)) v else null;
+    }
+
+    /// The variable, `*const` alloc, or field that a load through `ptr`
+    /// reads whole.
+    fn varAt(w: *const Walker, ptr: Inst.Ref) ?u32 {
+        const p = @backingInt(ptr.toIndex() orelse return null);
+        switch (w.s.kind.items[p]) {
+            .variable, .constant => return p,
+            else => {},
+        }
+        const l = w.s.locs.items[p];
+        return if (l.exact and l.place != none and w.s.kind.items[l.place] == .field) l.place else null;
     }
 
     /// At a loop's start (`stamp` set, `outer` the enclosing one's): the
@@ -2751,11 +3153,13 @@ const Walker = struct {
         const s = w.s;
         const st = s.stored.items;
         const ver = w.tick();
-        for (0..@min(st.len, 32)) |j| {
-            const v = st[st.len - 1 - j];
-            if (s.kind.items[v] != .variable or ls.has(v) or s.version.items[v] == ver) continue;
-            const old = s.version.items[v];
-            const t: Term = if (old > outer) (if (s.value.items[v].tag != .none) s.value.items[v] else .{ .tag = .variable, .a = v, .b = old }) else .{ .tag = .variable, .a = v, .b = outer };
+        const last = @min(st.len, 32);
+        for (0..last + ls.n_loaded) |j| {
+            const v = if (j < last) st[st.len - 1 - j] else ls.loaded[j - last];
+            if (!w.isVar(v) or w.loopStores(ls, v)) continue;
+            const old = w.state(v);
+            if (old.version == ver) continue;
+            const t: Term = if (old.version > outer) (if (old.value.tag != .none) old.value else .{ .tag = .variable, .a = v, .b = old.version }) else .{ .tag = .variable, .a = v, .b = outer };
             try w.setVar(v, ver, t);
         }
     }
@@ -2769,7 +3173,7 @@ const Walker = struct {
         const st = s.stored.items;
         for (0..@min(st.len, 32)) |j| {
             const v = st[st.len - 1 - j];
-            if (s.kind.items[v] == .variable and w.varTerm(v).eql(x)) return v;
+            if (w.isVar(v) and w.varTerm(v).eql(x)) return v;
         }
         return null;
     }
@@ -2826,7 +3230,7 @@ const Walker = struct {
 
     /// The integer type variable `v` (an alloc) holds, if at most 64 bits.
     fn varInfo(w: *const Walker, v: u32) ?Type.IntInfo {
-        const child = Type.ptrInfo(w.ip, w.ir.instructions.items(.data)[v].ty).child;
+        const child = Type.ptrInfo(w.ip, w.ir.typeOfIndex(@fromBackingInt(v), w.ip)).child;
         if (Type.class(w.ip, child) != .int) return null;
         const info = Type.intInfo(w.ip, child);
         return if (info.bits <= 64 and info.bits > 0) info else null;
@@ -2843,7 +3247,7 @@ const Walker = struct {
             const ii = @backingInt(inst);
             const data = ir.instructions.items(.data)[ii];
             switch (ir.instructions.items(.tag)[ii]) {
-                .store => if (data.bin_op.lhs.toIndex()) |p| if (@backingInt(p) == v) {
+                .store => if (w.varAt(data.bin_op.lhs) == v) {
                     const t = w.term(data.bin_op.rhs);
                     if (t.isConst()) {
                         if (t.value() > hi) return false;
@@ -3239,6 +3643,10 @@ const Walker = struct {
         }
         const signed = info.signedness == .signed;
         var r = limits(info);
+        if (t.tag == .variable) if (w.varInfo(t.a)) |own| {
+            const lim = limits(own);
+            r = .{ .lo = @max(r.lo, lim.lo), .hi = @min(r.hi, lim.hi) };
+        };
         if (t.tag == .inst) {
             const ir = w.ir;
             const data = ir.instructions.items(.data)[t.a];
@@ -3662,6 +4070,16 @@ fn isCold(ir: *const Ir, body: []const Inst.Index) bool {
         .unreach, .trap => true,
         else => false,
     };
+}
+
+/// Whether a body is a check's failure and nothing in it leads past it.
+fn isPanic(ir: *const Ir, body: []const Inst.Index) bool {
+    if (!isCold(ir, body)) return false;
+    for (body) |inst| switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
+        .block, .loop, .cond_br, .switch_br, .br, .repeat => return false,
+        else => {},
+    };
+    return true;
 }
 
 /// `a tag b` as a fact, for operands of type `info`. `>` and `>=` swap

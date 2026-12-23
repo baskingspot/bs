@@ -2992,6 +2992,50 @@ user branches are coverage points and are only learned from.
   iterations. A slice's length is not bounded by the size of its
   elements: `ptr[0..maxInt(usize)]` is legal to make, and upstream panics
   on its `len + 1`.
+- **Fields.** A field reached through a pointer is a variable like an
+  alloc's: `if (t.i < t.n) t.i += 1` needs no overflow check. A place is
+  a root pointer and the struct fields followed from it; a root is a
+  parameter, an alloc, a global, or any pointer computed or loaded, and
+  a pointer loaded twice from one `*const` alloc (`self`) is one root.
+  What ends a fact about a field:
+  - a store to it, or to a struct it is in (a store records the value it
+    stored, so the field then has that value);
+  - a write through another root that may point to the same memory.
+    Zig lets two pointers of any types overlap, so only two cases are
+    ruled out: two allocs, and an alloc of this function against a
+    parameter or a global, which existed before it;
+  - a call, an atomic, inline assembly, `@memcpy`, or `@memset`, unless
+    the root is an alloc whose address goes nowhere but to its own loads
+    and stores. A check's failing side does not count, since nothing
+    runs after it;
+  - for a loop's start, any of these anywhere in the loop, and at a
+    merge, on any path to it.
+
+  A write to one field through a root keeps facts about the other fields
+  of that root. Fields of packed structs and unions, and payloads of
+  optionals and error unions, are parts of the place they are in: a
+  write to one ends the facts of the whole, and none has a value of its
+  own.
+
+  Facts are never taken from a type, such as "`end <= buffer.len` in
+  every `Writer`, since every function that writes `end` keeps it". That
+  is unsound: undefined memory, bytes from an allocator, `@ptrCast`,
+  `@fieldParentPtr` and a write through `&w.end` all make a `*Writer`
+  that no such function checked, and Debug has to catch those. It would
+  also make each reader depend on every function in the program that may
+  write the field, so one new writer would regenerate them all. A field
+  fact is found in one function's IR after inlining and dies with it, so
+  the cache has nothing to invalidate: generated code already depends on
+  all that IR.
+
+  This is why the gain is small: a check on a field that no branch of
+  the same function tested stays. In ziggy's `Tokenizer.next` it removes
+  none of the 106 checks. Even asserting `t.idx <= src.len` on entry
+  removes none: `t.idx` is a `u32` and `src.len` may be more, and
+  `src[t.idx]` is in bounds in the next iteration only because
+  `src[idx] != 0` rules out the sentinel's index. In `std.Io.Writer`,
+  `buffer[end] = byte; end += 1` loads `end` again after the store,
+  since `buffer` may overlap the `Writer`.
 - **Merges.** Where paths merge, a variable or a block's value keeps
   what held of it at every `br` to the block: its bounds, up to three
   relations to values from before the block, up to two values it is at
@@ -3003,16 +3047,18 @@ user branches are coverage points and are only learned from.
   contradict another path's facts. A variable first stored after an
   earlier `br` had its value from the block's start there, unless that
   `br` left a loop in the block.
-- **Chains.** From a value `x`, `bound` follows facts `t + c < z`, `t + c
-  <= z` and `t == z`, candidates, and what is known of merges, keeping
+- **Chains.** From a value `x`, `bound` follows facts `t + c < z`, `t +
+  c <= z` and `t == z`, candidates, and what is known of merges, keeping
   the largest `k` with `x + k <= z`, through at most six values, each
-  compared once with the 64 recent facts. `a < b`, `b <= c`, `c < d` give
-  `a + 2 <= d`. `t + c` must be exact: after a `+%` that wrapped it says
-  nothing. Two more links: `a / k`, `a >> k`, `a % k`, `a & b` and
-  `@min(a, b)` are at most `a`, and the first two below it when `1 <= a`
-  and the divisor is at least 2 (`partOf`); and `a + b <= z` when `b` is
-  at most `z - a` (`room`), as in `lo + (hi - lo) / 2` and `i + n` after
-  `n <= s.len - i`. A binary search keeps no check.
+  compared once with the 64 recent facts. `a < b`, `b <= c`, `c < d`
+  give `a + 2 <= d`. `t + c` must be exact: after a `+%` that wrapped it
+  says nothing. Three more links: `x + k <= z` when `z - x` did not wrap
+  and is at least `k` (`buffer[end]` after `buffer.len - end != 0`); `a
+  / k`, `a >> k`, `a % k`, `a & b` and `@min(a, b)` are at most `a`, and
+  the first two below it when `1 <= a` and the divisor is at least 2
+  (`partOf`); and `a + b <= z` when `b` is at most `z - a` (`room`), as
+  in `lo + (hi - lo) / 2` and `i + n` after `n <= s.len - i`. A binary
+  search keeps no check.
 - **Dead blocks after it** (`src/codegen/deadblock.zig`, after
   `prove.run`, in functions where it proved a check whose condition is
   not a compare). A decided check
@@ -3055,10 +3101,13 @@ user branches are coverage points and are only learned from.
   programs over 2- to 4-bit integers with an interpreter that runs each
   on all inputs, so whether a check can fail is known without `prove`.
   `named` has a program per rule, and beside it those the rule nearly
-  applies to, whose check must stay and does fail for some input. The
-  random programs next to them are half variations of the same shapes. A
-  new rule needs both kinds: removing any one condition of a rule must
-  make a test fail, or the condition is untested or not needed.
+  applies to, whose check must stay and does fail for some input. Each
+  also runs with its variables as fields behind a pointer, and
+  `fieldsOf` has programs that write a field through an alias, a cast, a
+  call, or the struct it is in. The random programs next to them are
+  half variations of the same shapes. A new rule needs both kinds:
+  removing any one condition of a rule must make a test fail, or the
+  condition is untested or not needed.
 
 #### Compile-time budget and how it is measured
 

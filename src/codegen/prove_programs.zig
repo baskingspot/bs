@@ -86,10 +86,28 @@ pub const Stmt = union(enum) {
     loop: struct { cond: Cond, v: u8, k: i64, wrap: bool = false, want: Want = .any, body: []const Stmt },
     /// `for (s, 0..) |_, i|`.
     each: []const Stmt,
+    /// Stores to a field, not through its own pointer: through another one
+    /// to the same struct (`q.a = e`), in a call that has the field's
+    /// address, of the whole struct, or the one in it, with the field
+    /// changed (`t.* = n`), or through its address as an integer's of the
+    /// other signedness.
+    poke: struct { enum { alias, call, whole, cast }, u8, Expr },
+    /// `t.s.len = @min(t.s.len, k)`.
+    cut: i64,
+    /// With `Place.node`: the struct to use from the next `via` on is the
+    /// other one.
+    turn,
+    /// Uses the struct picked by the `turn`s so far.
+    via: []const Stmt,
     @"continue",
     @"break",
     @"return",
 };
+
+/// Where a variable is: a local, a field of a struct (`t.a`), of a struct
+/// in it (`t.in.a`), or of an optional one's payload (`t.opt.?.a`), or of
+/// either of two structs (`Stmt.via`).
+pub const Place = enum { local, field, inner, payload, node };
 
 pub const Case = struct { lo: i64, hi: i64, k: i64 };
 
@@ -98,8 +116,19 @@ pub const Program = struct {
     /// The variables' types. The first `inputs` start as the inputs, the
     /// others as 0.
     types: [4]Int,
+    places: [4]Place = @splat(.local),
+    /// Whether the slice is a field too.
+    slice: bool = false,
+    /// What `prove` can see of the struct's pointer: a call's result, a
+    /// parameter, or the address of a local that other pointers have too.
+    root: enum { any, param, own } = .any,
     inputs: u8 = 2,
     body: []const Stmt,
+
+    fn fields(p: *const Program) bool {
+        for (p.places) |x| if (x != .local) return true;
+        return p.slice;
+    }
 };
 
 /// A check: its line, counted from the function's, and what it should be.
@@ -110,15 +139,36 @@ pub const max_sites = 48;
 /// Writes `p` as function `name`; returns its checks' sites in order.
 pub fn render(p: *const Program, name: []const u8, w: *Io.Writer, sites: *[max_sites]Site) Io.Writer.Error![]const Site {
     var r: Render = .{ .p = p, .w = w, .sites = sites };
-    try w.print("export fn {s}(in: [*]const u8, ptr: [*]const u8, n: u8, coins: u8) u64 {{\n", .{name});
-    try r.line("const s = ptr[0..n];", .{});
-    try r.line("var coin = coins; _ = &coin; _ = &s;", .{});
-    for (p.types, 0..) |t, i| {
-        const c = "abcd"[i];
-        if (i < p.inputs) {
-            // The input's low bits, in the variable's type.
-            if (t.bits == 64) try r.line("var {c}: u64 = in[{d}]; _ = &{c};", .{ c, i, c }) else try r.line("var {c}: {f} = @bitCast(@as(u{d}, @truncate(in[{d}]))); _ = &{c};", .{ c, fmt(t), t.bits, i, c });
-        } else try r.line("var {c}: {f} = 0; _ = &{c};", .{ c, fmt(t), c });
+    if (p.fields()) {
+        // `t` and `q` point to one struct, `u` to another, which only
+        // `cur` ever is instead of `t`.
+        var each: [64]u8 = undefined;
+        const all = std.fmt.bufPrint(&each, "a: {f}, b: {f}, c: {f}, d: {f}", .{ fmt(p.types[0]), fmt(p.types[1]), fmt(p.types[2]), fmt(p.types[3]) }) catch unreachable;
+        try w.print("const T{s} = struct {{ {s}, s: []const u8, in: struct {{ {s} }}, opt: ?struct {{ {s} }} }};\n", .{ name, all, all, all });
+        try w.print("export fn drive{s}(in: [*]const u8, ptr: [*]const u8, n: u8, coins: u8) u64 {{ var x: T{s} = undefined; var y: T{s} = undefined; return {s}(in, ptr, n, coins, &x, &x, &y); }}\n", .{ name, name, name, name });
+        try w.print("noinline fn {s}(in: [*]const u8, ptr: [*]const u8, n: u8, coins: u8, t0: *T{s}, q0: *T{s}, u: *T{s}) u64 {{\n", .{ name, name, name, name });
+        switch (p.root) {
+            .any => try r.line("const t = same(t0); const q = q0;", .{}),
+            .param => try r.line("const t = t0; const q = q0;", .{}),
+            .own => try r.line("var t: T{s} = undefined; const q = same(&t); _ = .{{ t0, q0 }};", .{name}),
+        }
+        try r.line("const tp = {s}; t.opt = .{{ .a = 0, .b = 0, .c = 0, .d = 0 }}; const pp = &t.opt.?;", .{if (p.root == .own) "&t" else "t"});
+        try r.line("var cur = tp; _ = &cur; _ = .{{ q, u, pp }};", .{});
+    } else try w.print("export fn {s}(in: [*]const u8, ptr: [*]const u8, n: u8, coins: u8) u64 {{\n", .{name});
+    if (p.slice) try r.line("t.s = ptr[0..n];", .{}) else try r.line("const s = ptr[0..n]; _ = &s;", .{});
+    try r.line("var coin = coins; _ = &coin; var sink: u8 = 0; _ = &sink;", .{});
+    for (p.types, p.places, 0..) |t, place, i| {
+        const v: u8 = @intCast(i);
+        // The other struct starts with 1s, which every type holds.
+        if (place == .node) try r.line("u.{c} = 1;", .{"abcd"[i]});
+        const to = switch (place) {
+            .local => ([4][]const u8{ "var a", "var b", "var c", "var d" })[i],
+            .node => ([4][]const u8{ "t.a", "t.b", "t.c", "t.d" })[i],
+            .field, .inner, .payload => r.name(v),
+        };
+        // The input's low bits, in the variable's type.
+        if (i >= p.inputs) try r.line("{s} = @as({f}, 0);", .{ to, fmt(t) }) else if (t.bits == 64) try r.line("{s} = @as(u64, in[{d}]);", .{ to, i }) else try r.line("{s} = @as({f}, @bitCast(@as(u{d}, @truncate(in[{d}]))));", .{ to, fmt(t), t.bits, i });
+        if (place == .local) try r.line("_ = &{s};", .{r.name(v)});
     }
     try r.body(p.body);
     try r.line("return 0;", .{});
@@ -142,6 +192,7 @@ const Render = struct {
     /// The lines written after the function's first.
     lines: u32 = 0,
     depth: u32 = 0,
+    vias: u32 = 0,
 
     fn line(r: *Render, comptime f: []const u8, args: anytype) Io.Writer.Error!void {
         r.lines += 1;
@@ -155,17 +206,17 @@ const Render = struct {
 
     fn body(r: *Render, stmts: []const Stmt) Io.Writer.Error!void {
         for (stmts) |st| switch (st) {
-            .set => |x| try r.line("{c} = {f};", .{ name(x[0]), r.expr(x[1]) }),
-            .add_wrap => |x| try r.line("{c} +%= {f};", .{ name(x[0]), r.expr(x[1]) }),
-            .sub_wrap => |x| try r.line("{c} -%= {f};", .{ name(x[0]), r.expr(x[1]) }),
+            .set => |x| try r.line("{s} = {f};", .{ r.name(x[0]), r.expr(x[1]) }),
+            .add_wrap => |x| try r.line("{s} +%= {f};", .{ r.name(x[0]), r.expr(x[1]) }),
+            .sub_wrap => |x| try r.line("{s} -%= {f};", .{ r.name(x[0]), r.expr(x[1]) }),
             .pick => |x| {
-                try r.line("{c} = switch ({c}) {{", .{ name(x.v), name(x.x) });
+                try r.line("{s} = switch ({s}) {{", .{ r.name(x.v), r.name(x.x) });
                 for (x.cases) |c| try r.line("{d}...{d} => {d},", .{ c.lo, c.hi, c.k });
                 try r.line("else => return 1,", .{});
                 try r.line("}};", .{});
             },
             inline .add, .sub, .mul => |x, tag| {
-                try r.line("{c} {c}= {f};", .{ name(x[0]), @as(u8, switch (tag) {
+                try r.line("{s} {c}= {f};", .{ r.name(x[0]), @as(u8, switch (tag) {
                     .add => '+',
                     .sub => '-',
                     else => '*',
@@ -173,7 +224,7 @@ const Render = struct {
                 r.site(x[2]);
             },
             .at => |x| {
-                try r.line("sink = s[{f}];", .{r.expr(x[0])});
+                try r.line("sink = {s}[{f}];", .{ r.slice(), r.expr(x[0]) });
                 r.site(x[1]);
             },
             .assert => |x| {
@@ -192,7 +243,7 @@ const Render = struct {
                 // after the loop's.
                 if (x.k == 0) try r.line("while ({f}) {{", .{r.cond(x.cond)}) else {
                     try r.line("while ({f}) : ({{", .{r.cond(x.cond)});
-                    try r.line("{c} {s}= {d};", .{ name(x.v), if (x.wrap) "+%" else "+", x.k });
+                    try r.line("{s} {s}= {d};", .{ r.name(x.v), if (x.wrap) "+%" else "+", x.k });
                     if (!x.wrap) r.site(x.want);
                     try r.line("}}) {{", .{});
                 }
@@ -201,10 +252,37 @@ const Render = struct {
             },
             .each => |b| {
                 r.depth += 1;
-                try r.line("for (s, 0..) |_, x{d}| {{ _ = &x{d};", .{ r.depth, r.depth });
+                try r.line("for ({s}, 0..) |_, x{d}| {{ _ = &x{d};", .{ r.slice(), r.depth, r.depth });
                 try r.body(b);
                 try r.line("}}", .{});
                 r.depth -= 1;
+            },
+            .poke => |x| {
+                const at = r.name(x[1]);
+                const of = switch (r.p.places[x[1]]) {
+                    .inner => "(&t.in)",
+                    .payload => "pp",
+                    else => "tp",
+                };
+                switch (x[0]) {
+                    .alias => try r.line("q{s}{s} = {f};", .{ if (r.p.places[x[1]] == .payload) ".opt.?" else "", at[std.mem.findScalar(u8, at, '.').?..], r.expr(x[2]) }),
+                    .call => try r.line("put({f}, &{s}, {f});", .{ fmt(r.p.types[x[1]]), at, r.expr(x[2]) }),
+                    .cast => {
+                        const t = r.p.types[x[1]];
+                        const o = fmt(.{ .bits = t.bits, .signed = !t.signed });
+                        try r.line("@as(*{f}, @ptrCast(&{s})).* = @bitCast(@as({f}, {f}));", .{ o, at, fmt(t), r.expr(x[2]) });
+                    },
+                    .whole => try r.line("{{ var x = {s}.*; x.{c} = {f}; {s}.* = x; }}", .{ of, at[at.len - 1], r.expr(x[2]), of }),
+                }
+            },
+            .cut => |k| try r.line("t.s.len = @min(t.s.len, {d});", .{k}),
+            .turn => try r.line("cur = if (cur == tp) u else tp;", .{}),
+            .via => |b| {
+                r.vias += 1;
+                try r.line("{{ const n{d} = cur; _ = &n{d};", .{ r.vias, r.vias });
+                try r.body(b);
+                try r.line("}}", .{});
+                r.vias -= 1;
             },
             .@"continue" => try r.line("continue;", .{}),
             .@"break" => try r.line("break;", .{}),
@@ -212,8 +290,27 @@ const Render = struct {
         };
     }
 
-    fn name(v: u8) u8 {
-        return "abcd"[v];
+    fn name(r: *const Render, v: u8) []const u8 {
+        const names = comptime blk: {
+            var all: [7][4][]const u8 = undefined;
+            for (&all, [_][]const u8{ "", "t.", "t.in.", "pp.", "n1.", "n2.", "n3." }) |*of, prefix| for (of, "abcd") |*x, c| {
+                x.* = prefix ++ .{c};
+            };
+            break :blk all;
+        };
+        return names[
+            switch (r.p.places[v]) {
+                .local => 0,
+                .field => 1,
+                .inner => 2,
+                .payload => 3,
+                .node => 3 + r.vias,
+            }
+        ][v];
+    }
+
+    fn slice(r: *const Render) []const u8 {
+        return if (r.p.slice) "t.s" else "s";
     }
 
     const Of = struct { r: *const Render, e: Expr };
@@ -225,19 +322,19 @@ const Render = struct {
     fn writeExpr(o: Of, w: *Io.Writer) Io.Writer.Error!void {
         switch (o.e) {
             .k => |k| try w.print("{d}", .{k}),
-            .v => |v| try w.print("{c}", .{name(v)}),
-            .len => try w.writeAll("s.len"),
+            .v => |v| try w.print("{s}", .{o.r.name(v)}),
+            .len => try w.writeAll(if (o.r.p.slice) "t.s.len" else "s.len"),
             .index => try w.print("x{d}", .{o.r.depth}),
-            .plus => |x| try w.print("({c} +% {d})", .{ name(x[0]), x[1] }),
-            .mask => |x| try w.print("({c} & {d})", .{ name(x[0]), x[1] }),
-            .div => |x| try w.print("@divTrunc({c}, {d})", .{ name(x[0]), x[1] }),
-            .rem => |x| try w.print("@rem({c}, {d})", .{ name(x[0]), x[1] }),
-            .min => |x| try w.print("@min({c}, {c})", .{ name(x[0]), name(x[1]) }),
+            .plus => |x| try w.print("({s} +% {d})", .{ o.r.name(x[0]), x[1] }),
+            .mask => |x| try w.print("({s} & {d})", .{ o.r.name(x[0]), x[1] }),
+            .div => |x| try w.print("@divTrunc({s}, {d})", .{ o.r.name(x[0]), x[1] }),
+            .rem => |x| try w.print("@rem({s}, {d})", .{ o.r.name(x[0]), x[1] }),
+            .min => |x| try w.print("@min({s}, {s})", .{ o.r.name(x[0]), o.r.name(x[1]) }),
             .cast => |v| {
                 const t = o.r.p.types[v];
-                try w.print("@as({f}, @bitCast({c}))", .{ fmt(.{ .bits = t.bits, .signed = !t.signed }), name(v) });
+                try w.print("@as({f}, @bitCast({s}))", .{ fmt(.{ .bits = t.bits, .signed = !t.signed }), o.r.name(v) });
             },
-            .bits => |x| try w.print("@{t}({c})", .{ x[0], name(x[1]) }),
+            .bits => |x| try w.print("@{t}({s})", .{ x[0], o.r.name(x[1]) }),
         }
     }
 
@@ -248,7 +345,8 @@ const Render = struct {
     }
 
     fn writeCond(o: OfCond, w: *Io.Writer) Io.Writer.Error!void {
-        if (o.c.op == .coin) return w.writeAll("flip(&coin)");
+        // A call may write any field, so where there are fields, not one.
+        if (o.c.op == .coin) return w.writeAll(if (o.r.p.fields()) "x: { coin = (coin >> 1) | (coin << 7); break :x coin & 1 == 1; }" else "flip(&coin)");
         try writeExpr(.{ .r = o.r, .e = o.c.a }, w);
         try w.writeAll(switch (o.c.op) {
             .lt => " < ",
@@ -262,7 +360,12 @@ const Render = struct {
 
 /// Rendered before the programs. A call, so that a condition is unknown.
 pub const prelude =
-    \\var sink: u8 = 0;
+    \\noinline fn same(p: anytype) @TypeOf(p) {
+    \\    return p;
+    \\}
+    \\noinline fn put(comptime V: type, p: *V, x: V) void {
+    \\    p.* = x;
+    \\}
     \\noinline fn flip(coin: *u8) bool {
     \\    coin.* = (coin.* >> 1) | (coin.* << 7);
     \\    return coin.* & 1 == 1;
@@ -288,6 +391,7 @@ pub fn run(p: *const Program, failed: *[max_sites]bool) void {
                 v.* = t.wrap(@intCast(rest % of));
                 rest /= of;
             }
+            r.other = @splat(1);
             var at: usize = 0;
             _ = r.body(p.body, &at);
             read_len = read_len or r.read_len;
@@ -305,6 +409,12 @@ const Run = struct {
     len: i64,
     coins: u8,
     index: i64 = 0,
+    /// The variables of `Place.node` in the struct not used: `vars` holds
+    /// the one the innermost `via` uses, struct `at`. `cur` is the one the
+    /// next uses.
+    other: [4]i64 = undefined,
+    at: u1 = 0,
+    cur: u1 = 0,
     /// Whether the run read the length, or a coin.
     read_len: bool = false,
     flipped: bool = false,
@@ -371,7 +481,8 @@ const Run = struct {
                 const outer = r.index;
                 defer r.index = outer;
                 r.index = 0;
-                while (r.index < r.length()) : (r.index += 1) {
+                const len = r.length();
+                while (r.index < len) : (r.index += 1) {
                     var first = site;
                     switch (r.body(b, &first)) {
                         .next, .@"continue" => {},
@@ -380,11 +491,27 @@ const Run = struct {
                     }
                 }
             },
+            .poke => |x| r.vars[x[1]] = r.eval(x[2]),
+            .cut => |k| r.len = @min(r.length(), k),
+            .turn => r.cur ^= 1,
+            .via => |b| {
+                const outer = r.at;
+                r.use(r.cur);
+                defer r.use(outer);
+                var first = site;
+                return r.body(b, &first);
+            },
             .@"continue" => return .@"continue",
             .@"break" => return .@"break",
             .@"return" => return .stop,
         }
         return .next;
+    }
+
+    fn use(r: *Run, at: u1) void {
+        if (r.at == at) return;
+        r.at = at;
+        for (r.p.places, &r.vars, &r.other) |place, *v, *o| if (place == .node) std.mem.swap(i64, v, o);
     }
 
     fn arith(r: *Run, v: u8, to: i64, site: usize) Exit {
@@ -471,7 +598,7 @@ fn count(st: Stmt) usize {
             n = @intFromBool(!x.wrap and x.k != 0);
             for (x.body) |s| n += count(s);
         },
-        .each => |b| for (b) |s| {
+        .each, .via => |b| for (b) |s| {
             n += count(s);
         },
         else => {},
@@ -661,6 +788,12 @@ pub const named = [_]Program{
     // `x + d <= y` for `d <= y - x`.
     .{ .name = "x + d for d < y - x", .types = u3s, .inputs = 2, .body = &.{ set(vc, val(vb)), sub(vc, val(va), .kept), set(vd, .{ .mask = .{ vb, 3 } }), when(lt(val(vd), val(vc)), &.{ add(va, val(vd), .gone), holds(lt(val(va), val(vb)), .gone) }) } },
     .{ .name = "x + d for d <= y - x", .types = u3s, .inputs = 2, .body = &.{ set(vc, val(vb)), sub(vc, val(va), .kept), set(vd, .{ .mask = .{ vb, 3 } }), when(le(val(vd), val(vc)), &.{ add(va, val(vd), .gone), holds(le(val(va), val(vb)), .gone), holds(lt(val(va), val(vb)), .kept) }) } },
+    .{ .name = "x < y for y - x != 0", .types = u3s, .body = &.{ set(vc, val(vb)), sub(vc, val(va), .kept), when(.{ .op = .ne, .a = val(vc), .b = num(0) }, &.{ holds(lt(val(va), val(vb)), .gone), add(va, num(1), .gone), holds(lt(val(va), val(vb)), .kept) }) } },
+    .{ .name = "x + 2 <= y for y - x >= 2", .types = u3s, .body = &.{ set(vc, val(vb)), sub(vc, val(va), .kept), when(le(num(2), val(vc)), &.{ add(va, num(2), .gone), holds(le(val(va), val(vb)), .gone), holds(lt(val(va), val(vb)), .kept) }) } },
+    .{ .name = "x < y for y - x != 0, in a wider type", .types = .{ .u2_, .u3_, .u3_, .u2_ }, .body = &.{ set(vc, val(vb)), sub(vc, val(va), .kept), when(.{ .op = .ne, .a = val(vc), .b = num(0) }, &.{add(va, num(1), .kept)}) } },
+    .{ .name = "x <= y for y - x", .types = u3s, .body = &.{ set(vc, val(vb)), sub(vc, val(va), .kept), when(lt(val(vc), num(7)), &.{ holds(le(val(va), val(vb)), .gone), holds(lt(val(va), val(vb)), .kept) }) } },
+    .{ .name = "x < y for y -% x != 0", .types = u3s, .body = &.{ set(vc, val(vb)), .{ .sub_wrap = .{ vc, val(va) } }, when(.{ .op = .ne, .a = val(vc), .b = num(0) }, &.{holds(lt(val(va), val(vb)), .kept)}) } },
+    .{ .name = "x < y for y - x != 0, signed", .types = i3s, .body = &.{ set(vc, val(vb)), sub(vc, val(va), .kept), when(.{ .op = .ne, .a = val(vc), .b = num(0) }, &.{holds(lt(val(va), val(vb)), .kept)}) } },
     .{ .name = "x + d for d < y -% x", .types = u3s, .inputs = 4, .body = &.{ set(vc, val(vb)), .{ .sub_wrap = .{ vc, val(va) } }, when(lt(val(vd), val(vc)), &.{add(va, val(vd), .kept)}) } },
     .{ .name = "x + d for d < y -% x, x <= y", .types = u3s, .inputs = 4, .body = &.{when(le(val(va), val(vb)), &.{ set(vc, val(vb)), .{ .sub_wrap = .{ vc, val(va) } }, when(lt(val(vd), val(vc)), &.{add(va, val(vd), .gone)}) })} },
     .{ .name = "x + d for another x", .types = u3s, .inputs = 4, .body = &.{ sub(vb, val(va), .kept), when(lt(val(vd), val(vb)), &.{add(vc, val(vd), .kept)}) } },
@@ -756,6 +889,101 @@ pub const named = [_]Program{
     } },
 };
 
+/// `named`, with every variable, and the slice, a field of one struct or of
+/// a struct in it: each is proven, or kept, as it is of locals.
+pub fn inFields(buf: *[2 * named.len]Program) []const Program {
+    for (named, 0..) |p, i| for ([2]Place{ .field, .inner }, 0..) |place, k| {
+        buf[2 * i + k] = p;
+        buf[2 * i + k].places = @splat(place);
+        buf[2 * i + k].slice = true;
+        buf[2 * i + k].root = if (i % 2 == k) .param else .own;
+    };
+    return buf;
+}
+
+/// `fields`, through each kind of pointer.
+pub fn fieldsOf(comptime root: @FieldType(Program, "root")) [fields.len]Program {
+    var all = fields;
+    for (&all) |*p| p.root = root;
+    return all;
+}
+
+const in_t: [4]Place = @splat(.field);
+const in_in: [4]Place = @splat(.inner);
+const in_opt: [4]Place = @splat(.payload);
+
+fn poke(how: @FieldType(@FieldType(Stmt, "poke"), "0"), v: u8, e: Expr) Stmt {
+    return .{ .poke = .{ how, v, e } };
+}
+
+/// What ends what is known of a field, and what does not.
+pub const fields = [_]Program{
+    .{ .name = "another field stored", .types = u3s, .places = in_t, .inputs = 3, .body = &.{when(lt(val(va), val(vb)), &.{ set(vc, num(0)), add(va, num(1), .gone), holds(le(val(va), val(vb)), .gone) })} },
+    .{ .name = "the field stored", .types = u3s, .places = in_t, .inputs = 3, .body = &.{when(lt(val(va), val(vb)), &.{ set(vb, val(vc)), holds(lt(val(va), val(vb)), .kept) })} },
+    .{ .name = "stored through another pointer", .types = u3s, .places = in_t, .inputs = 3, .body = &.{when(lt(val(va), val(vb)), &.{ poke(.alias, va, val(vc)), add(va, num(1), .kept) })} },
+    .{ .name = "stored by a call", .types = u3s, .places = in_t, .inputs = 3, .body = &.{when(lt(val(va), val(vb)), &.{ poke(.call, va, val(vc)), add(va, num(1), .kept) })} },
+    .{ .name = "stored with the struct", .types = u3s, .places = in_t, .inputs = 3, .body = &.{when(lt(val(va), val(vb)), &.{ poke(.whole, va, val(vc)), add(va, num(1), .kept) })} },
+    .{ .name = "stored with the struct it is in", .types = u3s, .places = in_in, .inputs = 3, .body = &.{when(lt(val(va), val(vb)), &.{ poke(.whole, va, val(vc)), add(va, num(1), .kept) })} },
+    .{ .name = "stored with the struct around it", .types = u3s, .places = .{ .inner, .inner, .inner, .field }, .inputs = 3, .body = &.{.{ .when = .{ lt(val(va), val(vb)), &.{ poke(.whole, vd, num(1)), poke(.whole, va, val(vc)), add(va, num(1), .kept) }, &.{} } }} },
+    .{ .name = "a field of a payload next to it stored", .types = u3s, .places = in_opt, .inputs = 3, .body = &.{ set(va, num(1)), set(vb, num(2)), holds(lt(val(va), num(2)), .any), set(vc, num(1)), holds(lt(val(vb), num(2)), .kept) } },
+    .{ .name = "another field of the payload checked", .types = u3s, .places = in_opt, .inputs = 3, .body = &.{when(lt(val(va), num(2)), &.{holds(lt(val(vb), num(2)), .kept)})} },
+    .{ .name = "stored with the payload it is in", .types = u3s, .places = in_opt, .inputs = 3, .body = &.{when(lt(val(va), val(vb)), &.{ poke(.whole, va, val(vc)), add(va, num(1), .kept) })} },
+    .{ .name = "a struct next to it stored", .types = u3s, .places = .{ .field, .field, .inner, .inner }, .inputs = 3, .body = &.{when(lt(val(va), val(vb)), &.{ poke(.whole, vc, num(0)), add(va, num(1), .gone) })} },
+    .{ .name = "stored back by the other pointer", .types = u3s, .places = in_t, .inputs = 3, .body = &.{ set(va, num(0)), poke(.alias, va, val(vc)), set(vb, num(0)), add(va, num(1), .kept) } },
+    .{ .name = "stored through another pointer on one path", .types = u3s, .places = in_t, .body = &.{when(lt(val(va), val(vb)), &.{ when(coin, &.{poke(.alias, va, num(7))}), add(va, num(1), .kept) })} },
+    .{ .name = "stored through another pointer on a path that returns", .types = u3s, .places = in_t, .body = &.{when(lt(val(va), val(vb)), &.{ when(coin, &.{ poke(.alias, va, num(7)), .@"return" }), add(va, num(1), .gone) })} },
+    .{ .name = "a value stored through another pointer on a path that returns", .types = u3s, .places = in_t, .body = &.{ set(va, num(2)), when(coin, &.{ poke(.alias, va, num(7)), .@"return" }), add(va, num(1), .gone) } },
+    .{ .name = "a value changed before another field stored on one path", .types = u3s, .places = in_t, .inputs = 3, .body = &.{ set(va, num(0)), poke(.alias, va, val(vc)), when(coin, &.{set(vb, num(0))}), add(va, num(1), .kept) } },
+    .{ .name = "an end a loop moves through another pointer", .types = u3s, .places = in_t, .body = &.{
+        .{ .loop = .{ .cond = lt(val(vd), val(vb)), .v = vd, .k = 1, .body = &.{when(coin, &.{poke(.alias, vb, .{ .div = .{ vb, 2 } })})} } },
+        holds(le(val(vd), val(vb)), .kept),
+    } },
+    .{ .name = "a local's end a loop moves through another pointer", .types = u3s, .places = .{ .field, .field, .field, .local }, .body = &.{
+        .{ .loop = .{ .cond = lt(val(vd), val(vb)), .v = vd, .k = 1, .body = &.{when(coin, &.{poke(.alias, vb, .{ .div = .{ vb, 2 } })})} } },
+        holds(le(val(vd), val(vb)), .kept),
+    } },
+    .{ .name = "a bound left behind by a loop that then stores another field", .types = u3s, .places = .{ .field, .field, .field, .local }, .body = &.{when(lt(val(va), val(vb)), &.{
+        .{ .loop = .{ .cond = lt(num(0), num(1)), .v = vd, .k = 0, .body = &.{ when(coin, &.{.@"break"}), poke(.alias, va, num(7)), set(vc, num(0)) } } },
+        add(va, num(1), .kept),
+    })} },
+    .{ .name = "a bound changed on the way out of a loop past a failure", .types = u3s, .places = .{ .field, .field, .field, .local }, .body = &.{when(lt(val(va), val(vb)), &.{
+        .{ .loop = .{ .cond = lt(num(0), num(1)), .v = vd, .k = 0, .body = &.{ when(coin, &.{ poke(.alias, va, num(7)), when(coin, &.{.@"break"}), holds(lt(num(1), num(0)), .any) }), when(coin, &.{.@"break"}) } } },
+        add(va, num(1), .kept),
+    })} },
+    .{ .name = "a field in a wider type", .types = .{ .u3_, .u3_, .u4_, .u3_ }, .places = in_t, .body = &.{ poke(.alias, va, val(vb)), set(vc, val(va)), add(vc, num(8), .gone), add(vc, num(1), .kept) } },
+    .{ .name = "stored as another type", .types = u3s, .places = in_t, .inputs = 3, .body = &.{ poke(.cast, va, val(vc)), holds(lt(val(va), num(4)), .kept) } },
+    .{ .name = "a field changed before the block that stores it", .types = u3s, .places = in_t, .body = &.{ set(vc, num(2)), poke(.alias, vc, val(va)), .{ .when = .{ coin, &.{}, &.{set(vc, num(3))} } }, add(vc, num(4), .kept) } },
+    .{ .name = "a field changed with the struct before the block that stores it", .types = u3s, .places = in_t, .body = &.{ set(vc, num(2)), poke(.whole, vc, val(va)), .{ .when = .{ coin, &.{}, &.{set(vc, num(3))} } }, add(vc, num(4), .kept) } },
+    .{ .name = "a bound a call in a loop changes", .types = u3s, .places = .{ .field, .field, .field, .local }, .body = &.{when(lt(val(va), val(vb)), &.{upTo(&.{ holds(lt(val(va), num(7)), .kept), poke(.call, va, num(7)) })})} },
+    .{ .name = "a bound changed on the way past a failure", .types = u3s, .places = .{ .field, .field, .field, .local }, .body = &.{when(lt(val(va), val(vb)), &.{upTo(&.{
+        holds(lt(val(va), num(7)), .kept),
+        when(coin, &.{ poke(.alias, va, num(7)), when(coin, &.{.@"continue"}), holds(lt(num(1), num(0)), .any) }),
+    })})} },
+    .{ .name = "either value of a field", .types = u3s, .places = in_t, .body = &.{ .{ .when = .{ coin, &.{set(vc, num(2))}, &.{set(vc, num(3))} } }, add(vc, num(4), .gone), add(vc, num(1), .kept) } },
+    .{ .name = "a field stored on both paths, on one through another pointer", .types = u3s, .places = in_t, .body = &.{ .{ .when = .{ coin, &.{ set(vc, num(2)), poke(.alias, vc, val(va)) }, &.{set(vc, num(3))} } }, add(vc, num(4), .kept) } },
+    .{ .name = "a field stored after a path that changed it another way", .types = u3s, .places = in_t, .body = &.{ set(vc, num(2)), .{ .when = .{ coin, &.{poke(.alias, vc, val(va))}, &.{set(vc, num(3))} } }, add(vc, num(4), .kept) } },
+    .{ .name = "a field stored after a path that stored the struct", .types = u3s, .places = in_t, .body = &.{ set(vc, num(2)), .{ .when = .{ coin, &.{poke(.whole, vc, val(va))}, &.{set(vc, num(3))} } }, add(vc, num(4), .kept) } },
+    .{ .name = "a count in a loop that stores the other pointer's", .types = u3s, .places = in_t, .body = &.{.{ .loop = .{ .cond = lt(val(vd), val(vb)), .v = vd, .k = 1, .want = .kept, .body = &.{ add(vc, num(1), .kept), poke(.alias, vd, val(va)) } } }} },
+    .{ .name = "a bound a loop changes at its end", .types = u3s, .places = in_t, .body = &.{when(lt(val(va), val(vb)), &.{.{ .loop = .{ .cond = lt(val(vd), num(3)), .v = vd, .k = 1, .body = &.{ holds(lt(val(va), val(vb)), .kept), poke(.alias, va, num(7)), set(vd, num(1)) } } }})} },
+    .{ .name = "a bound a loop changes with the struct", .types = u3s, .places = .{ .field, .field, .field, .local }, .body = &.{when(lt(val(va), val(vb)), &.{upTo(&.{ holds(lt(val(va), num(7)), .kept), poke(.whole, va, num(7)) })})} },
+    .{ .name = "a bound a loop keeps", .types = u3s, .places = in_t, .body = &.{when(lt(val(va), val(vb)), &.{upTo(&.{ holds(lt(val(va), val(vb)), .gone), set(vc, num(1)) })})} },
+    .{ .name = "a bound left behind by a loop", .types = u3s, .places = .{ .field, .field, .field, .local }, .body = &.{when(lt(val(va), val(vb)), &.{
+        .{ .loop = .{ .cond = lt(num(0), num(1)), .v = vd, .k = 0, .body = &.{ when(coin, &.{.@"break"}), poke(.alias, va, num(7)) } } },
+        add(va, num(1), .kept),
+    })} },
+    .{ .name = "a slice cut", .types = @splat(.word), .slice = true, .places = in_t, .inputs = 1, .body = &.{when(lt(val(va), .len), &.{ .{ .at = .{ val(va), .gone } }, .{ .cut = 2 }, .{ .at = .{ val(va), .kept } }, .{ .at = .{ val(va), .gone } } })} },
+    .{ .name = "an index below the length stored", .types = @splat(.word), .slice = true, .places = in_t, .inputs = 1, .body = &.{ .{ .cut = 2 }, when(lt(val(va), .len), &.{.{ .at = .{ val(va), .gone } }}) } },
+    .{ .name = "a tokenizer", .types = @splat(.word), .slice = true, .places = in_t, .inputs = 1, .body = &.{
+        .{ .loop = .{ .cond = lt(val(vc), .len), .v = vc, .k = 1, .want = .gone, .body = &.{ .{ .at = .{ val(vc), .gone } }, when(coin, &.{add(vb, num(1), .gone)}), when(coin, &.{ add(vc, num(1), .gone), .@"return" }) } } },
+        holds(le(val(vc), .len), .any),
+    } },
+    // Another struct each time: what holds of one says nothing of the next.
+    .{ .name = "another struct", .types = u3s, .places = @splat(.node), .body = &.{ .{ .via = &.{ set(va, num(7)), holds(lt(num(6), val(va)), .gone) } }, .turn, .{ .via = &.{holds(lt(num(6), val(va)), .kept)} } } },
+    .{ .name = "another struct each iteration", .types = u3s, .places = .{ .node, .node, .node, .local }, .body = &.{
+        .{ .loop = .{ .cond = lt(val(vd), num(5)), .v = vd, .k = 1, .want = .gone, .body = &.{ .{ .via = &.{ holds(lt(val(va), num(2)), .kept), set(va, num(0)), add(va, num(1), .gone), holds(lt(val(va), num(2)), .gone) } }, .turn } } },
+    } },
+};
+
 /// Makes programs shaped like what the rules reason about: variables that
 /// start at an input or a constant, conditions between them, and loops
 /// whose bodies step some of them on some paths.
@@ -767,6 +995,9 @@ pub const Random = struct {
     /// Open `for` loops, and loops.
     fors: u32 = 0,
     loops: u32 = 0,
+    places: [4]Place = @splat(.local),
+    slice: bool = false,
+    root: @FieldType(Program, "root") = .any,
 
     pub fn program(g: *Random) Allocator.Error!Program {
         const ints = [_]Int{ .u3_, .u3_, .u3_, .u2_, .u4_, .i3_, .i4_, .word };
@@ -775,9 +1006,35 @@ pub const Random = struct {
         g.sites = 0;
         g.fors = 0;
         g.loops = 0;
+        g.places = @splat(.local);
+        g.slice = false;
+        g.root = g.r.enumValue(@FieldType(Program, "root"));
+        switch (g.r.uintLessThan(u8, 4)) {
+            0, 1 => {},
+            2 => {
+                g.slice = g.r.boolean();
+                for (&g.places) |*x| x.* = ([_]Place{ .field, .field, .field, .inner, .payload, .local })[g.r.uintLessThan(usize, 6)];
+            },
+            else => {
+                // One of two structs, picked anew here and in a loop.
+                g.places = .{ .node, .node, .node, .local };
+                const first = try g.via();
+                g.loops += 1;
+                const each = try g.via();
+                g.loops -= 1;
+                return .{ .types = g.types, .places = g.places, .root = g.root, .body = try g.list(&.{
+                    first, .turn, .{ .loop = .{ .cond = coin, .v = 3, .k = 0, .body = try g.list(&.{ each, .turn }) } }, try g.via(),
+                }) };
+            },
+        }
         // An idiom picks other types.
         const body = if (g.r.boolean()) try g.idiom() else try g.stmts(3 + g.r.uintLessThan(usize, 5), 0);
-        return .{ .types = g.types, .body = body };
+        return .{ .types = g.types, .places = g.places, .slice = g.slice, .root = g.root, .body = body };
+    }
+
+    fn via(g: *Random) Allocator.Error!Stmt {
+        const body = try g.stmts(2 + g.r.uintLessThan(usize, 3), 1);
+        return .{ .via = if (jumps(body)) body[0 .. body.len - 1] else body };
     }
 
     /// Whether nothing may follow `body`.
@@ -928,7 +1185,13 @@ pub const Random = struct {
         const v = g.r.uintLessThan(u8, 4);
         const t = g.types[v];
         const site = g.sites < max_sites - 2;
-        while (true) switch (g.r.uintLessThan(u8, 17)) {
+        while (true) switch (g.r.uintLessThan(u8, if (std.meta.eql(g.places, @splat(.local)) and !g.slice) 17 else 20)) {
+            17, 18 => switch (g.places[v]) {
+                .field, .inner, .payload => return .{ .poke = .{ g.r.enumValue(@FieldType(@FieldType(Stmt, "poke"), "0")), v, g.expr(t) } },
+                .node => return .turn,
+                .local => {},
+            },
+            19 => if (g.slice) return .{ .cut = g.r.intRangeAtMost(i64, 0, 4) },
             0, 1 => return .{ .set = .{ v, g.expr(t) } },
             2, 3, 4 => if (site) {
                 g.sites += 1;

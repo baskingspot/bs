@@ -24755,6 +24755,12 @@ test "prove: each rule removes its checks and keeps those it nearly applies to" 
     _ = try ProvePrograms.check(&prove_programs.named);
 }
 
+test "prove: what holds of locals holds of fields until a write that may be to them" {
+    inline for (.{ .any, .param, .own }) |root| _ = try ProvePrograms.check(&prove_programs.fieldsOf(root));
+    var buf: [2 * prove_programs.named.len]prove_programs.Program = undefined;
+    _ = try ProvePrograms.check(prove_programs.inFields(&buf));
+}
+
 test "prove: random programs' checks agree with running them" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
