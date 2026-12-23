@@ -350,8 +350,10 @@ pub fn create(gpa: Allocator, io: Io, m: *const Manifest, dir: Io.Dir, arch: Ato
     var stack = seed_list;
     seed_list = .empty;
     defer stack.deinit(gpa);
-    // Nodes an earlier lazy build left unchecked, as if edited again.
-    if (lazy) try m.staleNodes(gpa, &stack);
+    // Nodes an earlier lazy build left unchecked, as if edited again. An
+    // eager build needs them too: it takes a node that no edit reached
+    // without comparing what the node depends on.
+    try m.staleNodes(gpa, &stack);
     for (stack.items) |i| r.outdated.set(i);
     while (stack.pop()) |i| for (m.rdeps(i)) |part| for (part) |d| if (!r.outdated.isSet(d)) {
         r.outdated.set(d);
@@ -1237,7 +1239,10 @@ fn ensure(r: *Replay, dep: Zcu.Dependee) bool {
             zcu.ensureStructLayout(ty) catch return false;
             zcu.ensureStructDefaults(ty) catch return false;
         },
-        .func_ies => |func| _ = zcu.ensureFuncIes(func) catch return false,
+        .func_ies => |func| {
+            if (r.isGone(func)) return false;
+            _ = zcu.ensureFuncIes(func) catch return false;
+        },
         // Decided now, analyzing the function out of order if needed; when
         // that cannot happen now, the reader is analyzed again. Out of
         // order, speculatively: the reader is in progress, which analysis
@@ -1247,11 +1252,22 @@ fn ensure(r: *Replay, dep: Zcu.Dependee) bool {
         .func_inline => |func| {
             zcu.speculating += 1;
             defer zcu.speculating -= 1;
+            if (r.isGone(func)) return false;
             if ((r.emit.inlineFate(func) catch return false) != .fate) return false;
         },
         .func_body, .namespace_name, .namespace, .embed_file, .deprecation, .c_import => {},
     }
     return true;
+}
+
+/// Whether this build does not have `func`, a function a node of the last
+/// build read (`Zcu.isStaleFunc`), once its declaration is resolved. The
+/// reader is analyzed again then. Analyzing `func` instead would report an
+/// error for it (`Sema.refuseStaleFunc`), also in an eager build.
+fn isGone(r: *Replay, func: Index) bool {
+    const owner = r.zcu.ip.keyPayload(.func, func).owner_nav;
+    if (r.zcu.ip.getNav(owner).status == .unresolved) r.zcu.ensureNavVal(owner) catch return true;
+    return r.zcu.isStaleFunc(func);
 }
 
 // ---------------------------------------------------------------------------

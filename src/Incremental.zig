@@ -5057,6 +5057,8 @@ fn checkPredictionFallible(inc: *Incremental, r: *const Recorder, fe: *const Fro
     try m.nodesOfInputs(gpa, &changed_set, &changed_nodes);
     const stats = try seeds.compute(gpa, m, fe, changed.items, changed_nodes.items, &seed_list, null);
     const seeds_ms = ms(t0, now(io));
+    // Changed in an earlier build, which did not decide them.
+    try m.staleNodes(gpa, &seed_list);
 
     var seen = try std.bit_set.Dynamic.initEmpty(gpa, n_prev);
     defer seen.deinit(gpa);

@@ -733,3 +733,55 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
         try testing.expectEqual('p', (try child.wait(io)).exited);
     }
 }
+
+test "an edit reuses nothing that earlier edits made out of date while no code reached it" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try Dir.path.join(arena, &.{ dir, "a.zig" });
+    var process: std.process.Init = undefined;
+    process.io = io;
+    process.gpa = std.heap.smp_allocator;
+    process.environ_map = try arena.create(std.process.Environ.Map);
+    process.environ_map.* = try testing.environ.createMap(arena);
+    const args = &[_][]const u8{ "build-exe", root, "--cache-dir", dir };
+    const command = try cli.parse(arena, args);
+    const host: Host = .{ .process = process, .args = args, .dirs = .{ .local = dir, .global = dir } };
+    const plain = "";
+    const assembly = "comptime { asm (\"\"); }\n";
+    // `mid.f` calls `leaf.f`. Each edit has its own way to leave the old
+    // `mid.f` in the cache: made inline, or no longer called.
+    for ([_]struct { head: []const u8, call: bool, mid: []const u8, leaf: []const u8, k: u8, exit: u8 }{
+        .{ .head = plain, .call = true, .mid = "", .leaf = "", .k = 1, .exit = 28 },
+        .{ .head = plain, .call = true, .mid = "inline", .leaf = "inline", .k = 2, .exit = 29 },
+        .{ .head = plain, .call = true, .mid = "", .leaf = "inline", .k = 2, .exit = 29 },
+        .{ .head = plain, .call = false, .mid = "", .leaf = "inline", .k = 3, .exit = 5 },
+        // The new assembly makes this build give up on the quick replay.
+        .{ .head = assembly, .call = true, .mid = "", .leaf = "inline", .k = 3, .exit = 30 },
+    }) |step| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = try arena.print(
+            \\pub const panic = @import("std").debug.no_panic;
+            \\{s}pub fn main() u8 {{
+            \\    var x: u8 = 5;
+            \\    _ = &x;
+            \\    return if ({}) @import("top.zig").f(x) +% @import("leaf.zig").f(x) else x;
+            \\}}
+        , .{ step.head, step.call }) });
+        try tmp.dir.writeFile(io, .{ .sub_path = "top.zig", .data = "const mid = @import(\"mid.zig\"); pub fn f(x: u8) u8 { return mid.f(x +% mid.k); }" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "mid.zig", .data = try arena.print("const leaf = @import(\"leaf.zig\"); pub const k: u8 = 7; const n: u8 = leaf.k; pub {s} fn f(x: u8) u8 {{ return leaf.f(x +% n); }}", .{step.mid}) });
+        try tmp.dir.writeFile(io, .{ .sub_path = "leaf.zig", .data = try arena.print("pub const k: u8 = {d}; pub {s} fn f(x: u8) u8 {{ return x +% 5; }}", .{ step.k, step.leaf }) });
+        var session = Session.init(std.heap.smp_allocator);
+        defer session.deinit();
+        session.target = try target.resolve("x86_64-linux", &builtin.target);
+        session.cpu = session.target.cpu.model;
+        var revision: Revision = .init(arena, &host, root);
+        const artifact = (try revision.update(&session, command)).artifact orelse return error.TestMissingArtifact;
+        var child = try std.process.spawn(io, .{ .argv = &.{try revision.cacheOutput(artifact.digest, "a")} });
+        try testing.expectEqual(step.exit, (try child.wait(io)).exited);
+    }
+}
