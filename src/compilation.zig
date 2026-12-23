@@ -24,6 +24,7 @@ const options = @import("options.zig");
 const Release = @import("Release.zig");
 const Sema = @import("Sema.zig");
 const toolchain = @import("toolchain.zig");
+const ToolRecord = @import("ToolRecord.zig");
 const Unproven = @import("Unproven.zig");
 const Zcu = @import("Zcu.zig");
 const Checks = @import("codegen/Checks.zig");
@@ -519,7 +520,7 @@ const InputsRecord = struct {
     const Source = Release.Source;
 
     const file_name = "inputs";
-    const magic = "bsinp2\n";
+    const magic = "bsinp3\n";
     /// One input, followed by its path. `reported`: the build reports it
     /// as an input (`file_system_inputs`); link inputs are not.
     const Entry = extern struct { inode: u64, size: u64, ctime: i64, hash: Frontend.Hash, path_len: u32, reported: u32 };
@@ -529,6 +530,9 @@ const InputsRecord = struct {
     /// close to the build's start that an edit in the same timestamp tick
     /// could follow the read. The next check hashes it.
     const racy_ctime = std.math.minInt(i64);
+    /// The ctime of a file that must not exist (`ToolRecord.missing_mark`,
+    /// which its path keeps).
+    const missing_ctime = racy_ctime + 1;
 
     fn racy(r: *const InputsRecord, stat: Io.File.Stat) bool {
         return stat.ctime.toNanoseconds() >= r.start.toNanoseconds() - 2 * std.time.ns_per_s;
@@ -605,6 +609,12 @@ const InputsRecord = struct {
             if (e.path_len == 0) break;
             if (bytes.len - pos - @sizeOf(Entry) < e.path_len) return false;
             const path = bytes[pos + @sizeOf(Entry) ..][0..e.path_len];
+            if (e.ctime == missing_ctime) {
+                if (cwd.statFile(io, path[1..], .{})) |_| return false else |_| {}
+                if (inputs) |list| try appendInput(arena, list, path);
+                pos += @sizeOf(Entry) + e.path_len;
+                continue;
+            }
             const stat = cwd.statFile(io, path, .{}) catch return false;
             if (e.ctime == racy_ctime or stat.inode != e.inode or stat.size != e.size or stat.ctime.toNanoseconds() != e.ctime) {
                 const src = cwd.readFileAlloc(io, path, arena, .unlimited) catch return false;
@@ -665,7 +675,11 @@ const InputsRecord = struct {
         // cache hashes a depfile's files after the compile.
         var it = std.mem.splitScalar(u8, c_inputs, 0);
         while (it.next()) |path| if (path.len != 0) {
-            if (!try r.addHashed(arena, io, &buf, path, true)) return;
+            if (path[0] == ToolRecord.missing_mark) {
+                const e: Entry = .{ .inode = 0, .size = 0, .ctime = missing_ctime, .hash = @splat(0), .path_len = @intCast(path.len), .reported = 1 };
+                try buf.appendSlice(arena, std.mem.asBytes(&e));
+                try buf.appendSlice(arena, path);
+            } else if (!try r.addHashed(arena, io, &buf, path, true)) return;
         };
         const link_hashes = r.link_hashes orelse return;
         const link_inputs = try linkInputs(arena, job);

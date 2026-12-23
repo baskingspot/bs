@@ -361,6 +361,7 @@ pub const Batch = struct {
             .out_path = j.out_path,
             .tmp_out = tmp_out,
             .dep_path = if (j.depfile) dep_path else "",
+            .argv = j.argv,
             .source = j.abs_source,
             .old_output = j.old_output,
             .start_ns = j.start_ns,
@@ -535,10 +536,12 @@ pub fn hitInputs(b: *const Batch, arena: Allocator) ![]const u8 {
 /// A summary older than `renew_ns` is not used, so that a build checks
 /// the records again and renews their mtimes, by which the cache trims.
 const Summary = struct {
-    const magic = "ZAPCB002".*;
+    const magic = "ZAPCB003".*;
     const renew_ns = std.time.ns_per_hour;
     const Header = extern struct { magic: [8]u8 = magic, objects: u32, files: u32, paths_len: u32, _pad: u32 = 0 };
     const Entry = extern struct { inode: u64, size: u64, ctime: i64, path_len: u32, _pad: u32 = 0 };
+    /// Of a file that must not exist, whose path keeps its `missing_mark`.
+    const missing_ctime = std.math.minInt(i64);
 
     fn path(arena: Allocator, io: Io, cwd: []const u8, local: []const u8, lib: []const u8, zig_id: []const u8, common: Common, sources: []const CSource, o: Options) ![]const u8 {
         _, const bs_key = try Incremental.compilationKey(arena, io, &.{}, lib, "c batch");
@@ -557,6 +560,10 @@ const Summary = struct {
     /// Appends file `p` with its stat, unless its ctime is too new to
     /// trust (ToolRecord's racy window).
     fn add(arena: Allocator, io: Io, start_ns: ?i96, entries: *std.ArrayList(Entry), paths: *std.ArrayList(u8), p: []const u8) !void {
+        if (p[0] == ToolRecord.missing_mark) {
+            try entries.append(arena, .{ .inode = 0, .size = 0, .ctime = missing_ctime, .path_len = @intCast(p.len) });
+            return paths.appendSlice(arena, p);
+        }
         const st = try Io.Dir.cwd().statFile(io, p, .{});
         if (start_ns) |ns| if (st.ctime.toNanoseconds() >= ns - 2 * std.time.ns_per_s) return error.RacyCtime;
         try entries.append(arena, .{ .inode = @intCast(st.inode), .size = st.size, .ctime = @intCast(st.ctime.toNanoseconds()), .path_len = @intCast(p.len) });
@@ -582,8 +589,12 @@ const Summary = struct {
         var at: usize = 0;
         for (entries) |e| {
             if (e.path_len > paths.len - at) return false;
-            const fst = cwd.statFile(io, paths[at..][0..e.path_len], .{}) catch return false;
+            const p = paths[at..][0..e.path_len];
             at += e.path_len;
+            if (e.ctime == missing_ctime) {
+                if (cwd.statFile(io, p[1..], .{})) |_| return false else |_| continue;
+            }
+            const fst = cwd.statFile(io, p, .{}) catch return false;
             if (e.inode != fst.inode or e.size != fst.size or e.ctime != fst.ctime.toNanoseconds()) return false;
         }
         at = 0;

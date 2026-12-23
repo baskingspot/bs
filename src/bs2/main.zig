@@ -129,6 +129,62 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
         }
     }
 }
+
+test "a new header that hides an included one is used by the next build" {
+    var p: Project = undefined;
+    try p.open();
+    defer p.close();
+    const arena = p.pool.allocator();
+    try p.write("app.zig",
+        \\pub const panic = @import("std").debug.no_panic;
+        \\extern fn sum() u8;
+        \\pub fn main() u8 { return sum(); }
+    );
+    // One line for each way to look for a header.
+    try p.write("app.c",
+        \\#include <angled.h>
+        \\#include "quoted.h"
+        \\#if __has_include(<asked.h>)
+        \\#define ASKED 100
+        \\#else
+        \\#define ASKED 0
+        \\#endif
+        \\unsigned char sum(void) { return ANGLED + QUOTED + ASKED; }
+    );
+    for ([_][]const u8{ "first", "second" }) |dir| try p.tmp.dir.createDirPath(testing.io, dir);
+    // Debug's cache, the record of an output the cache cannot take, and
+    // LLVM's each decide by themselves that nothing changed.
+    for ([_][]const []const u8{ &.{}, &.{"-fPIE"}, &.{"-Ofast"} }) |flags| {
+        try p.write("second/angled.h", "#define ANGLED 1");
+        try p.write("second/quoted.h", "#define QUOTED 10");
+        var listener = try p.listen(.build_exe, try std.mem.concat(arena, []const u8, &.{ flags, &.{
+            "-I",                 try p.path("first"), "-I",
+            try p.path("second"), try p.path("app.c"), try arena.print("-Mroot={s}", .{try p.path("app.zig")}),
+        } }));
+        const Step = struct { add: ?[]const u8, text: []const u8 = "", exit: u8 };
+        const steps = [_]Step{
+            .{ .add = null, .exit = 11 },
+            .{ .add = "first/angled.h", .text = "#define ANGLED 2", .exit = 12 },
+            // Beside the source.
+            .{ .add = "quoted.h", .text = "#define QUOTED 20", .exit = 22 },
+            .{ .add = "first/asked.h", .exit = 122 },
+        };
+        for (steps) |step| {
+            if (step.add) |name| try p.write(name, step.text);
+            for ([_]bool{ false, true }) |again| {
+                const reply = try listener.update(.none);
+                if (reply.outcome != .ok) {
+                    try core.diag.printDiagnostics(testing.io, reply.outcome.errors, .text);
+                    return error.TestUnexpectedResult;
+                }
+                if (again) try testing.expect(reply.outcome.ok.cache_hit);
+                try testing.expectEqual(step.exit, try p.run(reply.output.?.bin.?));
+            }
+        }
+        for (steps[1..]) |step| try p.tmp.dir.deleteFile(testing.io, step.add.?);
+    }
+}
+
 test "the target decides the code, and a cache keeps each target's apart" {
     var p: Project = undefined;
     try p.open();

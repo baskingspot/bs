@@ -602,6 +602,13 @@ pub fn build(b: *std.Build) void {
         translate.addFileArg(inputs.add("api.h", "#include <leaf.h>\n"));
         translate.expectStdOutMatch("pub extern fn leaf(c_long) c_int;");
         cc_step.dependOn(&translate.step);
+        const shadowed = b.addSystemCommand(&.{"sh"});
+        shadowed.setName("bs2 translate-c uses a new header that hides an included one");
+        shadowed.addFileArg(b.path("test/bs2/translate_new_header.sh"));
+        shadowed.addArtifactArg2(driver_exe, .{});
+        _ = shadowed.addOutputDirectoryArg2("work", .{});
+        shadowed.expectExitCode(0);
+        cc_step.dependOn(&shadowed.step);
         const invalid = b.addRunArtifact(driver_exe);
         invalid.addArg("translate-c");
         invalid.addFileArg(inputs.add("bad.h", "#error broken_header\n"));

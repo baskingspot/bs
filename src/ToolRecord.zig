@@ -1,7 +1,9 @@
 //! The records of outputs bs makes with upstream's tools (translate-c's
 //! Zig files, Clang's objects): `<local cache>/bs/tc/<key>` lists every
 //! file the tool read (from its `-MD` depfile) with its stat and content
-//! hash, and the output's hash; the output is `<local cache>/o/<key>/`.
+//! hash, the files that must not exist because the tool would have read
+//! them instead (`CInclude.zig`), and the output's hash; the output is
+//! `<local cache>/o/<key>/`.
 //! The key covers the tool, its arguments and the source path, not the
 //! files' contents, so the output keeps its path across header edits, and
 //! a build whose files all stat as recorded runs nothing (docs/
@@ -14,9 +16,10 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const cache = @import("cache.zig");
+const CInclude = @import("CInclude.zig");
 
 /// A record: `Header`, `n` `Entry`s, then the paths.
-const record_magic = "ZAPTC003".*;
+const record_magic = "ZAPTC004".*;
 const Header = extern struct {
     magic: [8]u8 = record_magic,
     output_hash: cache.Hash,
@@ -36,6 +39,8 @@ const Entry = extern struct {
     /// could change again without changing its ctime, so it is recorded
     /// with this ctime and rehashed by the next build (Frontend's rule).
     const racy_ctime = std.math.minInt(i64);
+    /// The ctime of a file that must not exist.
+    const missing_ctime = racy_ctime + 1;
     const racy_window_ns = 2 * std.time.ns_per_s;
 
     fn matches(e: Entry, st: Io.File.Stat) bool {
@@ -78,17 +83,22 @@ pub fn key(gpa: Allocator, io: Io, kind: []const u8, tool_id: []const u8, lib: [
     return cache.hash(4, id.items);
 }
 
+/// Goes before the path of a file that must not exist, in the lists of
+/// files that records and builds hand on. Such a file is an input: `build
+/// --watch` waits for it to appear.
+pub const missing_mark = 1;
+
 pub const Check = union(enum) {
-    /// The recorded files, zero-separated.
+    /// The recorded files, zero-separated, some with `missing_mark`.
     hit: []const u8,
     /// The output's recorded hash.
     miss: cache.Hash,
 };
 
 /// The stats of files that `check` already read in this build, by path,
-/// for records that share headers: SDL3's 473 sources read 190k headers,
-/// a few thousand distinct.
-pub const Stats = std.StringHashMapUnmanaged(Io.File.Stat);
+/// null for one that does not exist, for records that share headers:
+/// SDL3's 473 sources read 190k headers, a few thousand distinct.
+pub const Stats = std.StringHashMapUnmanaged(?Io.File.Stat);
 
 /// Compares the record's files with the file system: a hit when every
 /// file stats as recorded or, rehashed, has the recorded contents (the
@@ -111,18 +121,21 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
     for (entries) |*e| {
         const p = paths[at..][0..e.path_len];
         at += e.path_len;
+        const must_miss = e.ctime == Entry.missing_ctime;
         if (inputs.items.len != 0) try inputs.append(arena, 0);
+        if (must_miss) try inputs.append(arena, missing_mark);
         try inputs.appendSlice(arena, p);
-        if (stats) |m| {
-            const gop = try m.getOrPut(stats_gpa, p);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try stats_gpa.dupe(u8, p);
-                gop.value_ptr.* = cwd.statFile(io, p, .{}) catch {
-                    m.removeByPtr(gop.key_ptr);
-                    return .{ .miss = header.output_hash };
-                };
-            }
-            if (e.matches(gop.value_ptr.*)) continue;
+        if (stats != null or must_miss) {
+            const st = if (stats) |m| known: {
+                const gop = try m.getOrPut(stats_gpa, p);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try stats_gpa.dupe(u8, p);
+                    gop.value_ptr.* = cwd.statFile(io, p, .{}) catch null;
+                }
+                break :known gop.value_ptr.*;
+            } else cwd.statFile(io, p, .{}) catch null;
+            if ((st == null) != must_miss) return .{ .miss = header.output_hash };
+            if (must_miss or e.matches(st.?)) continue;
         }
         const f = cwd.openFile(io, p, .{}) catch return .{ .miss = header.output_hash };
         defer f.close(io);
@@ -171,6 +184,8 @@ pub const Commit = struct {
     /// Where the tool wrote the output and its depfile (empty if none).
     tmp_out: []const u8,
     dep_path: []const u8,
+    /// The tool's arguments, which name its include directories.
+    argv: []const []const u8,
     /// The source's absolute path, recorded first.
     source: []const u8,
     /// The output's hash in the record `check` found, if any.
@@ -179,8 +194,8 @@ pub const Commit = struct {
 };
 
 /// Records a run of the tool: moves its output into place unless the bytes
-/// did not change, then writes the record. Returns the files the tool read,
-/// zero-separated.
+/// did not change, then writes the record. Returns the record's files as `check`
+/// does.
 pub fn commit(arena: Allocator, io: Io, c: Commit) ![]const u8 {
     const cwd = Io.Dir.cwd();
     const cwd_path = try std.process.currentPathAlloc(io, arena);
@@ -204,15 +219,23 @@ pub fn commit(arena: Allocator, io: Io, c: Commit) ![]const u8 {
 
     var entries: std.ArrayList(Entry) = .empty;
     var path_bytes: std.ArrayList(u8) = .empty;
-    for (paths.items) |p| {
+    const files = try arena.alloc(CInclude.File, paths.items.len);
+    for (paths.items, files) |p, *file| {
         const f = try cwd.openFile(io, p, .{});
         defer f.close(io);
         const st = try f.stat(io);
         const bytes = try arena.alloc(u8, st.size);
         _ = try f.readPositionalAll(io, bytes, 0);
+        file.* = .{ .path = p, .bytes = bytes };
         try entries.append(arena, entry(st, cache.hash(0, bytes), p.len, c.start_ns));
         try path_bytes.appendSlice(arena, p);
     }
+    // Without a depfile the source includes nothing.
+    if (c.dep_path.len != 0) for (try CInclude.missing(arena, io, cwd_path, c.argv, files, c.start_ns - Entry.racy_window_ns)) |p| {
+        try entries.append(arena, .{ .inode = 0, .size = 0, .ctime = Entry.missing_ctime, .path_len = @intCast(p.len), .hash = 0 });
+        try path_bytes.appendSlice(arena, p);
+        try paths.append(arena, try std.mem.concat(arena, u8, &.{ &.{missing_mark}, p }));
+    };
 
     // The output: left alone when its bytes did not change, so that its
     // stat stays as the step that reads it recorded.

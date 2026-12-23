@@ -8864,8 +8864,9 @@ so static links compile as before.
   include directories, defines, flags, in order); file contents are not
   in it. The record holds every file Aro read (the source and each header
   from its `-MD` depfile) with its stat (inode, size, ctime, under the
-  frontend index's racy-ctime rule) and content hash, and the output's
-  content hash.
+  frontend index's racy-ctime rule) and content hash, the paths Aro
+  would have read had they existed (see "Files that must not exist"),
+  and the output's content hash.
 - **The output** is `<local cache>/o/<key>/<name>.zig` and the digest
   bs reports is the key, so it does not move when a header changes. The
   compile step that imports it keeps its command line, hence its
@@ -9105,9 +9106,10 @@ libraries as inputs. To be agreed with that thread.
   Debug, compiled by bs from `<global cache>/bs/o/<hash>/` like the
   build runner (`BuildRunner.compileTool`, `toolUnchanged`).
 - **Records** (`<local cache>/bs/tc/<key>`): a header (magic
-  `ZAPTC003`, the output's hash, counts), one 48-byte entry per file
+  `ZAPTC004`, the output's hash, counts), one 48-byte entry per file
   (inode, size, ctime or racy, path length, content hash), then the
-  absolute paths. The key (`ToolRecord.key` over the binary's content
+  absolute paths. A path that must not exist starts with byte 1
+  (`ToolRecord.missing_mark`) and has no stat. The key (`ToolRecord.key` over the binary's content
   hash, kept in `translate-c.hash` beside it and recomputed when the
   binary's stat stamp changes, Aro's arguments and the source's absolute
   path, the working directory and the zig lib directory; not bs's
@@ -9394,6 +9396,17 @@ libraries as inputs. To be agreed with that thread.
   dominated. The records' checks share one stat per file
   (`ToolRecord.Stats`; SDL3's 473 records list 190k headers), and a
   build reports each file the C read once.
+- **Files that must not exist** (`CInclude.missing`): Clang's and Aro's
+  depfiles name the headers they read, not the earlier places they
+  looked, so a new header that hides an included one would leave a stale
+  object. After a compile, bs reads the text of every file it read for
+  `#include`, `#include_next`, `#import`, `#embed`, `__has_include` and
+  macros that name a header, and records each path the search would have
+  taken first. A search directory that does not exist is one entry. The
+  records, the batch summary and the driver's own input record hold these
+  paths, any of which appearing is a miss; the build runner gets them as
+  inputs too. Not seen: a `__has_include` that found nothing and whose
+  name macros paste together.
 - **Batch summary** (`CSource.Summary`, `<local>/bs/cb/<key>`): when
   every source's object is done, the build writes the objects' paths
   and the distinct files all records list, each with its stat. The key
@@ -9409,7 +9422,8 @@ libraries as inputs. To be agreed with that thread.
   whose link is unchanged reports the records' inputs without reading
   the objects. SDL3's lib step went from 47 ms to 13 ms, and its
   unchanged `bs build example` from 0.09 s to 0.023 s (upstream
-  0.042 s). test/link_input/cache.sh checks a `-lc` program with a C
+  0.042 s). The summary keeps the records' paths that must not exist.
+  test/link_input/cache.sh checks a `-lc` program with a C
   source: cold, unchanged, a C edit, a touched source and a Zig edit;
   and a library of C only: unchanged (from the summary), a header edit,
   a deleted archive.

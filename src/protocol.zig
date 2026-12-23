@@ -13,6 +13,7 @@ const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
 const options = @import("options.zig");
 const toolchain = @import("toolchain.zig");
+const ToolRecord = @import("ToolRecord.zig");
 
 /// All four servers accept a sequence of updates terminated by exit or
 /// EOF. Consume the whole frame before handing control to the compiler.
@@ -267,7 +268,8 @@ pub fn prefixInputs(arena: Allocator, io: Io, inputs: []const u8, job: struct { 
     const trusted_lib = job.trusted_lib;
     var out: std.ArrayList(u8) = .empty;
     var it = std.mem.splitScalar(u8, inputs, 0);
-    while (it.next()) |raw| {
+    while (it.next()) |marked| {
+        const raw = std.mem.cutPrefix(u8, marked, &.{ToolRecord.missing_mark}) orelse marked;
         // Most inputs are the lib directory's, as the build read them:
         // absolute already, so left out before resolving each.
         if (trusted_lib and raw.len > roots.items[0].path.len and std.mem.startsWith(u8, raw, roots.items[0].path) and raw[roots.items[0].path.len] == '/') continue;
@@ -301,6 +303,8 @@ test prefixInputs {
     try testing.expectEqualStrings("\x05build.zig\x00\x04p/dep/build.zig", try prefixInputs(arena, io, inputs, .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
     // Nothing else to report: nothing to send.
     try testing.expectEqualStrings("", try prefixInputs(arena, io, inputs[0..std.mem.findScalar(u8, inputs, 0).?], .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
+    // A file that must not exist is watched like any other.
+    try testing.expectEqualStrings("\x05new.h", try prefixInputs(arena, io, &(.{ToolRecord.missing_mark} ++ "/p/new.h".*), .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
     // Another lib directory: every file.
     try testing.expectEqualStrings("\x02std/std.zig\x00\x05build.zig", try prefixInputs(arena, io, "/l/std/std.zig\x00/p/build.zig", .{ .zig_lib_dir = "/l", .trusted_lib = false, .cache_dirs = dirs, .build_root = "/p" }));
 }

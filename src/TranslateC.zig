@@ -362,6 +362,7 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
         .out_path = out_path,
         .tmp_out = tmp_out,
         .dep_path = dep_path,
+        .argv = argv.items,
         .source = source,
         .old_output = old_output,
         .start_ns = start_ns,

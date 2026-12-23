@@ -29,6 +29,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Fixed
 
+- A build after adding a C header that hides one it included (in an earlier `-I` directory, beside the source of a quoted include, or where `__has_include` found none) uses the new header, in C and C++ sources and in `b.addTranslateC`. bs kept the old object or translation until something else changed.
 - `bs build -Dcpu=baseline` (or any `-Dcpu=`) for the native target works in a project that translates C: the build passes `-target aarch64-native`, which `bs translate-c` refused on a Mac with `bs does not support the target 'aarch64-native'`. On Linux it took `x86_64-native` for a named target and gave the translation the bundled glibc headers where upstream gives it the system's. `build-exe` already read these names as the native target.
 - `-iframework` and `-iframeworkwithsysroot` (a `build.zig`'s `addSystemFrameworkPath`) reach the C compiler and are framework search directories for the link, as upstream's are. bs ignored them, so C sources that include framework headers, such as Ghostty's macOS dependencies with the SDK paths its `apple-sdk` package adds, failed with `'CoreFoundation/CoreFoundation.h' file not found`.
 - An object or a static library no longer fails on a `-framework` it cannot find, as upstream's does not: neither links frameworks. A `-l` or `-framework` bs cannot find no longer stops a compilation that goes to upstream zig before it is handed off.
