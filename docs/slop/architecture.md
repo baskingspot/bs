@@ -9144,10 +9144,11 @@ libraries as inputs. To be agreed with that thread.
   Debug, compiled by bs from `<global cache>/bs/o/<hash>/` like the
   build runner (`BuildRunner.compileTool`, `toolUnchanged`).
 - **Records** (`<local cache>/bs/tc/<key>`): a header (magic
-  `ZAPTC004`, the output's hash, counts), one 48-byte entry per file
+  `ZAPTC005`, the output's hash, counts), one 48-byte entry per file
   (inode, size, ctime or racy, path length, content hash), then the
-  absolute paths. A path that must not exist starts with byte 1
-  (`ToolRecord.missing_mark`) and has no stat. The key (`ToolRecord.key` over the binary's content
+  absolute paths, then the files that must not exist
+  (`CInclude.Missing`), which bs's lists of inputs mark with byte 1
+  (`ToolRecord.missing_mark`). The key (`ToolRecord.key` over the binary's content
   hash, kept in `translate-c.hash` beside it and recomputed when the
   binary's stat stamp changes, Aro's arguments and the source's absolute
   path, the working directory and the zig lib directory; not bs's
@@ -9440,8 +9441,11 @@ libraries as inputs. To be agreed with that thread.
   object. After a compile, bs reads the text of every file it read for
   `#include`, `#include_next`, `#import`, `#embed`, `__has_include` and
   macros that name a header, and records each path the search would have
-  taken first. A search directory that does not exist is one entry. The
-  records, the batch summary and the driver's own input record hold these
+  taken first. A search directory that does not exist is one entry. A
+  record (`Missing`) holds each name once with a bit for each search
+  directory it is not in, and a batch expands rows that several records
+  share once: fizzy's SDL3 has 47 `-I` directories, and a list of paths
+  took 5 MB for each of its 473 sources. The records, the batch summary and the driver's own input record hold these
   paths, any of which appearing is a miss; the build runner gets them as
   inputs too. Not seen: a `__has_include` that found nothing and whose
   name macros paste together.

@@ -18,13 +18,17 @@ const testing = std.testing;
 const cache = @import("cache.zig");
 const CInclude = @import("CInclude.zig");
 
-/// A record: `Header`, `n` `Entry`s, then the paths.
-const record_magic = "ZAPTC004".*;
+/// A record: `Header`, `n` `Entry`s, their paths, then `Missing`'s fields.
+const record_magic = "ZAPTC005".*;
 const Header = extern struct {
     magic: [8]u8 = record_magic,
     output_hash: cache.Hash,
     n: u32,
     paths_len: u32,
+    n_dirs: u32,
+    dirs_len: u32,
+    rows_len: u32,
+    missing_len: u32,
 };
 const Entry = extern struct {
     inode: u64,
@@ -39,8 +43,6 @@ const Entry = extern struct {
     /// could change again without changing its ctime, so it is recorded
     /// with this ctime and rehashed by the next build (Frontend's rule).
     const racy_ctime = std.math.minInt(i64);
-    /// The ctime of a file that must not exist.
-    const missing_ctime = racy_ctime + 1;
     const racy_window_ns = 2 * std.time.ns_per_s;
 
     fn matches(e: Entry, st: Io.File.Stat) bool {
@@ -88,17 +90,41 @@ pub fn key(gpa: Allocator, io: Io, kind: []const u8, tool_id: []const u8, lib: [
 /// --watch` waits for it to appear.
 pub const missing_mark = 1;
 
+/// The files a record lists.
+pub const Inputs = struct {
+    /// Those the tool read, zero-separated.
+    files: []const u8,
+    missing: CInclude.Missing,
+
+    pub const empty: Inputs = .{ .files = "", .missing = .empty };
+
+    /// Appends the paths to `list`, those that must not exist with
+    /// `missing_mark`, without the ones that `seen` says another record's
+    /// inputs had.
+    pub fn append(inputs: *const Inputs, arena: Allocator, list: *std.ArrayList(u8), seen: *CInclude.Missing.Seen) !void {
+        if (inputs.files.len == 0) return;
+        if (list.items.len != 0) try list.append(arena, 0);
+        try list.appendSlice(arena, inputs.files);
+        var it = try inputs.missing.iterate(arena, seen);
+        while (try it.next()) |p| try list.print(arena, "\x00{c}{s}", .{ missing_mark, p });
+    }
+};
+
 pub const Check = union(enum) {
-    /// The recorded files, zero-separated, some with `missing_mark`.
-    hit: []const u8,
+    hit: Inputs,
     /// The output's recorded hash.
     miss: cache.Hash,
 };
 
-/// The stats of files that `check` already read in this build, by path,
-/// null for one that does not exist, for records that share headers:
+/// What `check` already saw in this build, for records that share headers:
 /// SDL3's 473 sources read 190k headers, a few thousand distinct.
-pub const Stats = std.StringHashMapUnmanaged(?Io.File.Stat);
+pub const Stats = struct {
+    /// By path.
+    files: std.StringHashMapUnmanaged(Io.File.Stat),
+    missing: CInclude.Missing.Seen,
+
+    pub const empty: Stats = .{ .files = .empty, .missing = .empty };
+};
 
 /// Compares the record's files with the file system: a hit when every
 /// file stats as recorded or, rehashed, has the recorded contents (the
@@ -110,10 +136,14 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
     if (rec.len < @sizeOf(Header)) return null;
     const header = std.mem.bytesToValue(Header, rec[0..@sizeOf(Header)]);
     const entries_end = @sizeOf(Header) + @as(usize, header.n) * @sizeOf(Entry);
-    if (!std.mem.eql(u8, &header.magic, &record_magic) or rec.len != entries_end + header.paths_len) return null;
+    const dirs_at = entries_end + header.paths_len;
+    const rows_at = dirs_at + header.dirs_len;
+    const missing_at = rows_at + header.rows_len;
+    if (!std.mem.eql(u8, &header.magic, &record_magic) or rec.len != missing_at + header.missing_len) return null;
+    const missing: CInclude.Missing = .{ .n_dirs = header.n_dirs, .dirs = rec[dirs_at..rows_at], .rows = rec[rows_at..missing_at], .paths = rec[missing_at..] };
     const entries = try arena.alloc(Entry, header.n);
     @memcpy(std.mem.sliceAsBytes(entries), rec[@sizeOf(Header)..entries_end]);
-    const paths = rec[entries_end..];
+    const paths = rec[entries_end..dirs_at];
     _ = cwd.statFile(io, out_path, .{}) catch return .{ .miss = header.output_hash };
     var inputs: std.ArrayList(u8) = .empty;
     var changed = false;
@@ -121,21 +151,18 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
     for (entries) |*e| {
         const p = paths[at..][0..e.path_len];
         at += e.path_len;
-        const must_miss = e.ctime == Entry.missing_ctime;
         if (inputs.items.len != 0) try inputs.append(arena, 0);
-        if (must_miss) try inputs.append(arena, missing_mark);
         try inputs.appendSlice(arena, p);
-        if (stats != null or must_miss) {
-            const st = if (stats) |m| known: {
-                const gop = try m.getOrPut(stats_gpa, p);
-                if (!gop.found_existing) {
-                    gop.key_ptr.* = try stats_gpa.dupe(u8, p);
-                    gop.value_ptr.* = cwd.statFile(io, p, .{}) catch null;
-                }
-                break :known gop.value_ptr.*;
-            } else cwd.statFile(io, p, .{}) catch null;
-            if ((st == null) != must_miss) return .{ .miss = header.output_hash };
-            if (must_miss or e.matches(st.?)) continue;
+        if (stats) |known| {
+            const gop = try known.files.getOrPut(stats_gpa, p);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try stats_gpa.dupe(u8, p);
+                gop.value_ptr.* = cwd.statFile(io, p, .{}) catch {
+                    known.files.removeByPtr(gop.key_ptr);
+                    return .{ .miss = header.output_hash };
+                };
+            }
+            if (e.matches(gop.value_ptr.*)) continue;
         }
         const f = cwd.openFile(io, p, .{}) catch return .{ .miss = header.output_hash };
         defer f.close(io);
@@ -146,13 +173,20 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
         if (!e.refresh(st, bytes[0..n], start_ns)) return .{ .miss = header.output_hash };
         changed = true;
     }
+    var seen: CInclude.Missing.Seen = .empty;
+    var it = try missing.iterate(stats_gpa, if (stats) |known| &known.missing else &seen);
+    while (it.next() catch return null) |p| if (cwd.statFile(io, p, .{})) |_| {
+        // Other records with this path must see it too.
+        if (stats) |known| known.missing.clearRetainingCapacity();
+        return .{ .miss = header.output_hash };
+    } else |_| {};
     if (changed) {
-        cache.writeReplace(io, cwd, record_path, &.{ rec[0..@sizeOf(Header)], std.mem.sliceAsBytes(entries), paths }) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+        cache.writeReplace(io, cwd, record_path, &.{ rec[0..@sizeOf(Header)], std.mem.sliceAsBytes(entries), rec[entries_end..] }) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     } else {
         // The record's mtime is its last use, for trimming the cache.
         cache.setTimestamps(io, cwd, record_path, .{ .access_timestamp = .now, .modify_timestamp = .now }) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     }
-    return .{ .hit = inputs.items };
+    return .{ .hit = .{ .files = inputs.items, .missing = missing } };
 }
 
 test "header edits: a racy stat needs content verification until a later build" {
@@ -194,9 +228,12 @@ pub const Commit = struct {
 };
 
 /// Records a run of the tool: moves its output into place unless the bytes
-/// did not change, then writes the record. Returns the record's files as `check`
-/// does.
-pub fn commit(arena: Allocator, io: Io, c: Commit) ![]const u8 {
+/// did not change, then writes the record. Returns the record's files, in
+/// `result_arena`, as `check` does.
+pub fn commit(gpa: Allocator, result_arena: Allocator, io: Io, known: *CInclude.Known, c: Commit) !Inputs {
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
     const cwd = Io.Dir.cwd();
     const cwd_path = try std.process.currentPathAlloc(io, arena);
     // Every file the tool read, from the depfile: the source, then
@@ -231,11 +268,7 @@ pub fn commit(arena: Allocator, io: Io, c: Commit) ![]const u8 {
         try path_bytes.appendSlice(arena, p);
     }
     // Without a depfile the source includes nothing.
-    if (c.dep_path.len != 0) for (try CInclude.missing(arena, io, cwd_path, c.argv, files, c.start_ns - Entry.racy_window_ns)) |p| {
-        try entries.append(arena, .{ .inode = 0, .size = 0, .ctime = Entry.missing_ctime, .path_len = @intCast(p.len), .hash = 0 });
-        try path_bytes.appendSlice(arena, p);
-        try paths.append(arena, try std.mem.concat(arena, u8, &.{ &.{missing_mark}, p }));
-    };
+    const missing: CInclude.Missing = if (c.dep_path.len == 0) .empty else try CInclude.missing(arena, io, known, cwd_path, c.argv, files, c.start_ns - Entry.racy_window_ns);
 
     // The output: left alone when its bytes did not change, so that its
     // stat stays as the step that reads it recorded.
@@ -252,7 +285,10 @@ pub fn commit(arena: Allocator, io: Io, c: Commit) ![]const u8 {
     // Then the record, so that a record never names an output that is not
     // there.
     try cwd.createDirPath(io, Io.Dir.path.dirname(c.record_path).?);
-    const header: Header = .{ .output_hash = output_hash, .n = @intCast(entries.items.len), .paths_len = @intCast(path_bytes.items.len) };
-    try cache.writeReplace(io, cwd, c.record_path, &.{ std.mem.asBytes(&header), std.mem.sliceAsBytes(entries.items), path_bytes.items });
-    return std.mem.join(arena, "\x00", paths.items);
+    const header: Header = .{ .output_hash = output_hash, .n = @intCast(entries.items.len), .paths_len = @intCast(path_bytes.items.len), .n_dirs = missing.n_dirs, .dirs_len = @intCast(missing.dirs.len), .rows_len = @intCast(missing.rows.len), .missing_len = @intCast(missing.paths.len) };
+    try cache.writeReplace(io, cwd, c.record_path, &.{ std.mem.asBytes(&header), std.mem.sliceAsBytes(entries.items), path_bytes.items, missing.dirs, missing.rows, missing.paths });
+    return .{
+        .files = try std.mem.join(result_arena, "\x00", paths.items),
+        .missing = .{ .n_dirs = missing.n_dirs, .dirs = try result_arena.dupe(u8, missing.dirs), .rows = try result_arena.dupe(u8, missing.rows), .paths = try result_arena.dupe(u8, missing.paths) },
+    };
 }

@@ -22,6 +22,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const cache = @import("cache.zig");
+const CInclude = @import("CInclude.zig");
 const cpu_mod = @import("cpu.zig");
 const diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
@@ -274,8 +275,8 @@ pub const Batch = struct {
             /// bs could not run it.
             err: []const u8,
         } = .pending,
-        /// The files Clang read, zero-separated.
-        inputs: []const u8 = "",
+        /// The files Clang read, or would have.
+        inputs: ToolRecord.Inputs = .empty,
     };
 
     /// A C++ runtime library: in the global cache already, or built by
@@ -305,21 +306,23 @@ pub const Batch = struct {
     };
 
     fn worker(b: *Batch) void {
+        var known: CInclude.Known = .init(b.gpa);
+        defer known.deinit();
         while (true) {
             const i = b.next.fetchAdd(1, .monotonic);
             if (i >= b.jobs.len) return;
             const j = &b.jobs[i];
-            if (j.state == .pending) run(b, j);
+            if (j.state == .pending) run(b, j, &known);
         }
     }
 
-    fn run(b: *Batch, j: *Job) void {
-        runFallible(b, j) catch |err| {
+    fn run(b: *Batch, j: *Job, known: *CInclude.Known) void {
+        runFallible(b, j, known) catch |err| {
             j.state = .{ .err = j.arena.allocator().print("unable to compile '{s}': {t}", .{ j.source, err }) catch "out of memory" };
         };
     }
 
-    fn runFallible(b: *Batch, j: *Job) !void {
+    fn runFallible(b: *Batch, j: *Job, known: *CInclude.Known) !void {
         const arena = j.arena.allocator();
         const io = b.io;
         const zig = switch (b.zig) {
@@ -367,7 +370,7 @@ pub const Batch = struct {
         }
         // Warnings print as upstream's `zig cc` would; upstream's build
         // drops them, so only `BS_CC_WARNINGS` shows them.
-        j.inputs = try ToolRecord.commit(arena, io, .{
+        j.inputs = try ToolRecord.commit(b.gpa, arena, io, known, .{
             .record_path = j.record_path,
             .out_path = j.out_path,
             .tmp_out = tmp_out,
@@ -390,13 +393,7 @@ pub const Batch = struct {
         const paths = b.paths;
         var objects: std.ArrayList(Object) = .empty;
         var errors: std.ArrayList(diag.Diagnostic) = .empty;
-        var inputs: std.ArrayList(u8) = .empty;
-        try inputs.appendSlice(arena, b.summary_inputs);
         for (b.jobs) |*j| {
-            if (j.inputs.len != 0) {
-                if (inputs.items.len != 0) try inputs.append(arena, 0);
-                try inputs.appendSlice(arena, j.inputs);
-            }
             switch (j.state) {
                 .pending => unreachable,
                 .done => {
@@ -426,7 +423,7 @@ pub const Batch = struct {
             };
             try (if (a.object) &runtime_objects else &archives).append(arena, .{ .path = a.path, .bytes = bytes, .member = Io.Dir.path.basename(a.path) });
         }
-        b.result = .{ .objects = objects.items, .archives = archives.items, .runtime_objects = runtime_objects.items, .errors = errors.items, .inputs = inputs.items };
+        b.result = .{ .objects = objects.items, .archives = archives.items, .runtime_objects = runtime_objects.items, .errors = errors.items, .inputs = try readInputs(b, arena) };
         if (errors.items.len == 0) b.writeSummary();
         return &b.result.?;
     }
@@ -455,11 +452,10 @@ pub const Batch = struct {
             try Summary.add(arena, io, null, &entries, &paths, j.out_path);
             objects += 1;
         };
-        for (b.jobs) |j| if (j.archive == null) {
-            var it = std.mem.splitScalar(u8, j.inputs, 0);
-            while (it.next()) |p| if (p.len != 0 and !(try seen.getOrPut(arena, p)).found_existing)
-                try Summary.add(arena, io, b.start_ns, &entries, &paths, p);
-        };
+        const inputs = if (b.result) |r| r.inputs else try readInputs(b, arena);
+        var it = std.mem.tokenizeScalar(u8, inputs, 0);
+        while (it.next()) |p| if (!(try seen.getOrPut(arena, p)).found_existing)
+            try Summary.add(arena, io, b.start_ns, &entries, &paths, p);
         const header: Summary.Header = .{ .objects = objects, .files = @intCast(entries.items.len), .paths_len = @intCast(paths.items.len) };
         try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(b.summary_path).?);
         try cache.writeReplace(io, Io.Dir.cwd(), b.summary_path, &.{ std.mem.asBytes(&header), std.mem.sliceAsBytes(entries.items), paths.items });
@@ -524,14 +520,12 @@ pub fn archiveStamp(b: *const Batch, arena: Allocator, archive_path: []const u8)
 }
 
 /// The files the sources read, zero-separated, as `wait` reports them,
-/// for a batch that compiled nothing.
-pub fn hitInputs(b: *const Batch, arena: Allocator) ![]const u8 {
+/// once every compile is done.
+pub fn readInputs(b: *const Batch, arena: Allocator) ![]const u8 {
     if (b.summary_hit) return b.summary_inputs;
     var inputs: std.ArrayList(u8) = .empty;
-    for (b.jobs) |j| if (j.inputs.len != 0) {
-        if (inputs.items.len != 0) try inputs.append(arena, 0);
-        try inputs.appendSlice(arena, j.inputs);
-    };
+    var seen: CInclude.Missing.Seen = .empty;
+    for (b.jobs) |*j| try j.inputs.append(arena, &inputs, &seen);
     return inputs.items;
 }
 

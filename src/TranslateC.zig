@@ -25,6 +25,7 @@ const builtin = @import("builtin");
 
 const BuildRunner = @import("BuildRunner.zig");
 const cache = @import("cache.zig");
+const CInclude = @import("CInclude.zig");
 const CSource = @import("CSource.zig");
 const diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
@@ -314,7 +315,7 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
 
     var old_output: ?cache.Hash = null;
     if (try ToolRecord.check(arena, arena, io, record_path, out_path, start_ns, null)) |c| switch (c) {
-        .hit => |inputs| return .{ .digest = digest, .cache_hit = true, .out_path = out_path, .inputs = inputs },
+        .hit => |inputs| return .{ .digest = digest, .cache_hit = true, .out_path = out_path, .inputs = try listed(arena, inputs) },
         .miss => |h| old_output = h,
     };
 
@@ -350,7 +351,8 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
         return .{ .digest = digest, .cache_hit = false, .out_path = out_path, .inputs = source, .errors = body };
     }
 
-    const inputs = ToolRecord.commit(arena, io, .{
+    var known: CInclude.Known = .init(arena);
+    const inputs = ToolRecord.commit(arena, arena, io, &known, .{
         .record_path = record_path,
         .out_path = out_path,
         .tmp_out = tmp_out,
@@ -360,7 +362,14 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
         .old_output = old_output,
         .start_ns = start_ns,
     }) catch |err| diag.fatal("unable to record the translation of '{s}': {t}", .{ source, err });
-    return .{ .digest = digest, .cache_hit = false, .out_path = out_path, .inputs = inputs };
+    return .{ .digest = digest, .cache_hit = false, .out_path = out_path, .inputs = try listed(arena, inputs) };
+}
+
+fn listed(arena: Allocator, inputs: ToolRecord.Inputs) ![]const u8 {
+    var list: std.ArrayList(u8) = .empty;
+    var seen: CInclude.Missing.Seen = .empty;
+    try inputs.append(arena, &list, &seen);
+    return list.items;
 }
 
 /// Upstream's `-mcpu`: the model and every feature, each `+` or `-`.

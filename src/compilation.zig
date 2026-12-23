@@ -735,7 +735,7 @@ fn compileCOnly(init: std.process.Init, job: *const Job, batch: ?*CSource.Batch,
         var buf: [16]u8 = undefined;
         const old = Io.Dir.cwd().readFile(io, sp, &buf) catch "";
         if (old.len == 16 and std.mem.readInt(u128, buf[0..16], .little) == stamp) {
-            if (inputs) |list| try appendCInputs(arena, list, try CSource.hitInputs(b, arena));
+            if (inputs) |list| try appendCInputs(arena, list, try CSource.readInputs(b, arena));
             b.writeSummary();
             return .{ .ok = .{ .cache_hit = true } };
         }
@@ -1056,7 +1056,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
         };
         // The records' inputs, without reading the objects.
         if (c_batch) |b| {
-            if (inputs) |list| try appendCInputs(arena, list, try CSource.hitInputs(b, arena));
+            if (inputs) |list| try appendCInputs(arena, list, try CSource.readInputs(b, arena));
             b.writeSummary();
         }
         return .{ .ok = .{ .cache_hit = true } };
