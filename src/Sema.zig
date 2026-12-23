@@ -24796,9 +24796,10 @@ test "prove: random programs' checks agree with running them" {
     try testing.expect(r.proven * 3 > r.safe);
 }
 
-test "prove: empty ranges cannot supply a shift count or a widened multiplication bound" {
+test "prove: an empty range or a field compared with a tag does not crash it" {
     // An unsigned value under x < 0 has upper bound -1. Casting that
     // bound to a shift count or to u64 crashed while visiting dead code.
+    // A struct's second field was read as an operation's overflow bit.
     const source =
         \\var arr = [4]u8{ 1, 2, 3, 4 };
         \\export fn shift(g: u64, k: u8) u8 {
@@ -24813,6 +24814,15 @@ test "prove: empty ranges cannot supply a shift count or a widened multiplicatio
         \\    _ = &n;
         \\    if (x < n) return @as(u128, @as(u32, @truncate(x))) * h;
         \\    return x;
+        \\}
+        \\const Tag = enum { name, end };
+        \\noinline fn next(x: u32, tags: struct { Tag, Tag }) u32 {
+        \\    inline for (tags, 0..) |t, i| if (i == 1) if (t == .end) unreachable;
+        \\    return x;
+        \\}
+        \\export fn tag(x: u32) u32 {
+        \\    const t: Tag = if (x == 0) .end else .name;
+        \\    return next(x, .{ .name, t });
         \\}
     ;
     const Sink = struct {
@@ -24835,7 +24845,7 @@ test "prove: empty ranges cannot supply a shift count or a widened multiplicatio
     defer errors.deinit();
     try testAnalyzeWithSink(source, &sink, &errors.writer);
     try testing.expectEqualStrings("", errors.written());
-    try testing.expectEqual(2, sink.seen);
+    try testing.expectEqual(3, sink.seen);
 }
 
 fn expectAnalysis(source: []const u8, expected: []const u8) !void {

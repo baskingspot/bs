@@ -1039,6 +1039,7 @@ const Walker = struct {
                 }
                 w.stamp = w.tick();
                 try w.pinInvariant(&ls, outer);
+                try w.storesAhead(&ls);
                 try w.body(insts);
                 w.stamp = outer;
                 s.facts.shrinkRetainingCapacity(depth);
@@ -1124,8 +1125,8 @@ const Walker = struct {
                 try w.merge(from);
             },
             // Each case, like each side of a `cond_br`, sees neither the
-            // facts nor the stores of the others. A case of one item or one
-            // range knows the operand is it or in it; the else body, that
+            // facts nor the stores of the others. A case knows the operand is
+            // from its least item to its largest; the else body, that
             // it is none of the items and outside the ranges that reach an
             // end of its type.
             .switch_br => {
@@ -1142,12 +1143,12 @@ const Walker = struct {
                 const t = w.term(op);
                 var it = ir.switchCases(data.pl_op.payload);
                 while (it.next()) |c| {
-                    if (info != null) if (c.items.len + c.ranges.len / 2 == 1) {
-                        if (c.items.len == 1) {
-                            try s.facts.append(w.gpa, fact(.cmp_eq, t, w.term(c.items[0]), info.?));
+                    if (info) |i| if (w.caseBounds(c.items, c.ranges)) |r| {
+                        if (r[0].eql(r[1])) {
+                            try s.facts.append(w.gpa, fact(.cmp_eq, t, r[0], i));
                         } else {
-                            try s.facts.append(w.gpa, fact(.cmp_gte, t, w.term(c.ranges[0]), info.?));
-                            try s.facts.append(w.gpa, fact(.cmp_lte, t, w.term(c.ranges[1]), info.?));
+                            try s.facts.append(w.gpa, fact(.cmp_gte, t, r[0], i));
+                            try s.facts.append(w.gpa, fact(.cmp_lte, t, r[1], i));
                         }
                     };
                     try w.side(c.body);
@@ -1185,6 +1186,21 @@ const Walker = struct {
             .set_union_tag, .optional_payload_ptr_set, .errunion_payload_ptr_set => |tag| try w.write(if (tag == .set_union_tag) data.bin_op.lhs else data.ty_op.operand, .none),
             else => |tag| if (writesMemory(tag)) w.changeMem() else try w.number(inst, tag, data),
         }
+    }
+
+    /// The least and the largest value of a switch's case, if all are
+    /// constants.
+    fn caseBounds(w: *const Walker, items: []const Inst.Ref, ranges: []const Inst.Ref) ?[2]Term {
+        var r: ?[2]Term = null;
+        for ([2][]const Inst.Ref{ items, ranges }) |list| for (list) |item| {
+            const t = w.term(item);
+            if (!t.isConst()) return null;
+            if (r) |*x| {
+                if (t.value() < x[0].value()) x[0] = t;
+                if (t.value() > x[1].value()) x[1] = t;
+            } else r = .{ t, t };
+        };
+        return r;
     }
 
     /// One side of a branch: a check's failing side without its memory
@@ -1272,7 +1288,7 @@ const Walker = struct {
                 if (tag == .intcast and w.widens(inst.toRef(), data.ty_op.operand)) return;
                 // A `bitcast` to the operand's own type is the operand (a
                 // copy `forward.run` turned into the memory it copies).
-                if (tag == .bitcast and (data.ty_op.ty == ir.typeOf(data.ty_op.operand, w.ip) or w.constBitcast(data.ty_op.ty, data.ty_op.operand))) {
+                if (tag == .bitcast and (data.ty_op.ty == ir.typeOf(data.ty_op.operand, w.ip) or w.constBitcast(data.ty_op.ty, data.ty_op.operand) or w.tagBitcast(data.ty_op.ty, data.ty_op.operand))) {
                     w.s.canon.items[ii] = w.term(data.ty_op.operand);
                     return;
                 }
@@ -1986,9 +2002,10 @@ const Walker = struct {
     fn term(w: *const Walker, r: Inst.Ref) Term {
         const ip = w.ip;
         if (r.toInterned()) |v| {
-            if (ip.keyTag(v) == .int) {
-                if (ip.intValue(u64, v)) |k| return .konst(k);
-                if (ip.intValue(i64, v)) |k| return .neg(k);
+            const int = if (ip.keyTag(v) == .enum_tag) ip.keyPayload(.enum_tag, v).int else v;
+            if (ip.keyTag(int) == .int) {
+                if (ip.intValue(u64, int)) |k| return .konst(k);
+                if (ip.intValue(i64, int)) |k| return .neg(k);
             }
             return .{ .tag = .interned, .a = @backingInt(v) };
         }
@@ -2305,6 +2322,13 @@ const Walker = struct {
         return b.flags.is_const and std.meta.eql(a, b);
     }
 
+    /// Whether a `bitcast` of `op` to `ty` is between an enum and its tag's
+    /// type, which hold the same integers.
+    fn tagBitcast(w: *const Walker, ty: Index, op: Inst.Ref) bool {
+        const from = valueInfo(w.ip, w.ir.typeOf(op, w.ip)) orelse return false;
+        return std.meta.eql(from, valueInfo(w.ip, ty) orelse return false);
+    }
+
     /// What the field `sfp` points to holds, as `own` when first seen:
     /// in a `*const` alloc stored once, at any depth of fields, that field
     /// of the value stored to it, as `struct_field_val` numbers it, since
@@ -2423,8 +2447,21 @@ const Walker = struct {
     /// So `x + d <= y` is `d <= k` where `t` is `y`, and `<` is `d < k`.
     /// The chain's facts compare values of one signedness, and steps other
     /// than facts and equalities are of unsigned values only.
+    ///
+    /// Where `y` is `z - c` and did not wrap, `x + d <= y` is also `x + (d +
+    /// c) <= z` (`j <= s.len - 1` from `j < s.len`), and where it is `z +
+    /// c`, `x + (d - c) <= z` (`start <= end + 1` from `start <= end`).
     fn bound(w: *const Walker, x: Term, d: u64, y: ?Term, bits: u16) ?Op {
-        return w.chain(x, d, y, bits, false);
+        if (w.chain(x, d, y, bits, false)) |op| return op;
+        const b = y orelse return null;
+        if (w.exactOperands(b, .sub_with_overflow)) |p| {
+            if (p[1].tag != .konst) return null;
+            return w.chain(x, std.math.add(u64, d, @intCast(p[1].value())) catch return null, p[0], bits, false);
+        }
+        const o = w.offset(b, true);
+        if (o.c == 0) return null;
+        if (d >= o.c) return w.chain(x, d - o.c, o.x, bits, false);
+        return if (w.chain(x, 0, o.x, bits, false) != null) .lt else null;
     }
 
     /// The values a chain goes through, `x` included: each is compared
@@ -2576,6 +2613,24 @@ const Walker = struct {
         return null;
     }
 
+    /// Whether a fact puts signed `a` at most (`most`), or at least, a signed
+    /// difference `z - b` (`widens` keeps signedness) of at most `bits` bits
+    /// that did not wrap: `a + b` is then at most, or at least, `z`.
+    fn signedRoom(w: *const Walker, a: Term, b: Term, bits: u16, most: bool) bool {
+        for (w.recent()) |g| {
+            if (!g.signed or g.op == .ne) continue;
+            for ([2][2]Term{ .{ g.a, g.b }, .{ g.b, g.a } }, 0..) |q, i| {
+                // `q[0] <= q[1]` as written, `q[1] <= q[0]` swapped.
+                if (!q[0].eql(a) or (g.op != .eq and (i == 0) != most)) continue;
+                const p = w.exactOperands(q[1], .sub_with_overflow) orelse continue;
+                if (!p[1].eql(b)) continue;
+                const info = w.intInfo(@as(Inst.Index, @fromBackingInt(q[1].a)).toRef()) orelse continue;
+                if (info.bits <= bits) return true;
+            }
+        }
+        return false;
+    }
+
     /// For unsigned `d` as `z - a` that did not wrap, `z`, of `bits`.
     fn lessThis(w: *const Walker, d: Term, a: Term) ?Part {
         if (d.tag != .inst) return null;
@@ -2701,6 +2756,18 @@ const Walker = struct {
             if (info.signedness == .signed or t.isConst() or t.tag == .none) continue;
             try s.cands.append(gpa, .{ .v = lv.v, .base = .{ .tag = .variable, .a = lv.v, .b = stamp }, .c = 0, .op = .le, .bits = @intCast(info.bits), .y = t });
         };
+        // What a variable the loop only makes greater, or may, held before
+        // (`s[start..end]` after `end = start; while (f(end)) end += 1`).
+        if (!ls.all) for (ls.vars[0..ls.n]) |*lv| {
+            if (s.cands.items.len - first >= 12) break;
+            if (lv.inner or !lv.grows or !w.loopSteps(ls, lv.v)) continue;
+            if (std.mem.findScalar(u32, st[st.len -| 16..], lv.v) == null) continue;
+            const info = w.varInfo(lv.v) orelse continue;
+            const t = w.varTerm(lv.v);
+            if (info.signedness == .signed or t.tag == .none or (t.isConst() and t.value() == 0)) continue;
+            if (for (s.cands.items[first..]) |c| (if (c.v == lv.v and c.kind == .lower) break true) else false) continue;
+            try s.cands.append(gpa, .{ .kind = .lower, .v = lv.v, .base = .{ .tag = .variable, .a = lv.v, .b = stamp }, .c = 0, .op = .le, .bits = @intCast(info.bits), .y = t });
+        };
         // `i <= n` where the loop runs while `i < n` (or `i != n`), which
         // holds where it ends too: with `count <= i`, `out[0..count]` after
         // it is in bounds.
@@ -2708,7 +2775,7 @@ const Walker = struct {
             const info = w.varInfo(l.v).?;
             const bits: u8 = @intCast(@max(info.bits, l.bits));
             const known = for (s.cands.items[first..]) |g| {
-                if (g.v == l.v and g.kind == .upper and g.y.eql(l.y)) break true;
+                if (g.v == l.v and g.kind == .upper and g.op == .le and g.y.eql(l.y)) break true;
             } else false;
             if (!known and w.provesDirect(.{ .op = .le, .signed = false, .bits = bits, .a = w.varTerm(l.v), .b = l.y }, .{ .signedness = .unsigned, .bits = bits }) == true)
                 try s.cands.append(gpa, .{ .v = l.v, .base = .{ .tag = .variable, .a = l.v, .b = stamp }, .c = 0, .op = .le, .bits = bits, .y = l.y });
@@ -2734,9 +2801,9 @@ const Walker = struct {
 
     const Limit = struct { v: u32, y: Term, bits: u16 };
 
-    /// For a loop whose body starts by comparing `v < y` or `v != y`, with
-    /// `v` an unsigned variable it only adds constants to, and `y` a value
-    /// from before the loop: both.
+    /// For a loop whose body starts by comparing `v < y`, `v != y` or `v <=
+    /// y - c`, with `v` an unsigned variable it only adds constants to, and
+    /// `y` a value from before the loop: both.
     fn loopLimit(w: *const Walker, insts: []const Inst.Index, ls: *const LoopStored) ?Limit {
         if (ls.all) return null;
         const ir = w.ir;
@@ -2753,14 +2820,21 @@ const Walker = struct {
                     rest = ir.bodySlice(x.end, x.data.body_len);
                     i = 0;
                 },
-                .cmp_lt, .cmp_neq => {
+                .cmp_lt, .cmp_lte, .cmp_neq => |tag| {
                     const bin = datas[ii].bin_op;
                     const v = w.loadedVar(bin.lhs) orelse return null;
                     const lv = ls.find(v) orelse return null;
                     if (!w.loopSteps(ls, v)) return null;
                     const info = w.varInfo(v) orelse return null;
                     if (!lv.steps or info.signedness == .signed) return null;
-                    return .{ .v = v, .y = w.before(bin.rhs, ls) orelse return null, .bits = info.bits };
+                    var y = w.before(bin.rhs, ls) orelse return null;
+                    // `v <= z - c` for a `c` of at least 1 is `v < z` or less.
+                    if (tag == .cmp_lte) {
+                        const p = w.exactOperands(y, .sub_with_overflow) orelse return null;
+                        if (p[1].tag != .konst or p[1].value() == 0) return null;
+                        y = p[0];
+                    }
+                    return .{ .v = v, .y = y, .bits = info.bits };
                 },
                 .cond_br, .switch_br, .loop => return null,
                 else => {},
@@ -2875,6 +2949,7 @@ const Walker = struct {
         const outer = w.stamp;
         w.stamp = stamp;
         try w.pinInvariant(ls, outer);
+        try w.storesAhead(ls);
         var spec: Spec = .{ .loop = loop, .first = first, .n = s.cands.items.len - first, .outer = w.spec };
         w.spec = &spec;
         try w.body(insts);
@@ -3164,6 +3239,26 @@ const Walker = struct {
         }
     }
 
+    /// At a loop's start: the variables from before it that it stores count
+    /// as stored, which only forgets them sooner. A `break` walked before
+    /// the first store (`while (i < n) { if (f(i)) break; i += 1; }`) then
+    /// joins what they hold there with what they hold at the other exits
+    /// (`joinExit`, `Exit.snap`).
+    fn storesAhead(w: *Walker, ls: *const LoopStored) Allocator.Error!void {
+        const s = w.s;
+        for (ls.vars[0..ls.n]) |lv| {
+            // Not one the loop declares, or a field of what it points to
+            // anew.
+            const of = switch (s.kind.items[lv.v]) {
+                .variable => lv.v,
+                .field => s.locs.items[lv.v].root,
+                else => continue,
+            };
+            if (ls.contains(s.place.items[of])) continue;
+            try s.stored.append(w.gpa, lv.v);
+        }
+    }
+
     /// The variable that holds `x` here: `x` itself, or a known value of
     /// one of the last 32 variables stored.
     fn variableOf(w: *const Walker, x: Term) ?u32 {
@@ -3189,7 +3284,9 @@ const Walker = struct {
             // At least the constant by the value's own bounds (`i + 1`
             // exact, with `i` at least it).
             .lower => {
-                if (now.eql(g.base)) return true;
+                // Or at least the value at the start.
+                if (w.over(now, g.base, 3) != null) return true;
+                if (!g.y.isConst()) return w.provesDirect(.{ .op = g.op, .signed = false, .bits = g.bits, .a = g.y, .b = now }, .{ .signedness = .unsigned, .bits = g.bits }) == true;
                 const lo = w.range(now, .{ .signedness = .unsigned, .bits = g.bits }).lo;
                 return lo > g.y.value() or (g.op == .le and lo == g.y.value());
             },
@@ -3230,10 +3327,7 @@ const Walker = struct {
 
     /// The integer type variable `v` (an alloc) holds, if at most 64 bits.
     fn varInfo(w: *const Walker, v: u32) ?Type.IntInfo {
-        const child = Type.ptrInfo(w.ip, w.ir.typeOfIndex(@fromBackingInt(v), w.ip)).child;
-        if (Type.class(w.ip, child) != .int) return null;
-        const info = Type.intInfo(w.ip, child);
-        return if (info.bits <= 64 and info.bits > 0) info else null;
+        return valueInfo(w.ip, Type.ptrInfo(w.ip, w.ir.typeOfIndex(@fromBackingInt(v), w.ip)).child);
     }
 
     /// Whether every store in `insts` (and the bodies in them) to variable
@@ -3303,12 +3397,9 @@ const Walker = struct {
         try w.s.undo.append(w.gpa, .{ .i = i, .tag = ir.instructions.items(.tag)[i], .data = ir.instructions.items(.data)[i], .exact = w.s.exact.isSet(i) });
     }
 
-    /// The integer type of `r`, if at most 64 bits.
+    /// The integer type of `r`, if at most 64 bits (`valueInfo`).
     fn intInfo(w: *const Walker, r: Inst.Ref) ?Type.IntInfo {
-        const ty = w.ir.typeOf(r, w.ip);
-        if (Type.class(w.ip, ty) != .int) return null;
-        const info = Type.intInfo(w.ip, ty);
-        return if (info.bits <= 64 and info.bits > 0) info else null;
+        return valueInfo(w.ip, w.ir.typeOf(r, w.ip));
     }
 
     /// Records what holds where `cond` is `truth`: `!a` is `a` false, `a
@@ -3535,6 +3626,12 @@ const Walker = struct {
                 // At most a value `z` that `z - a` was computed from, in
                 // this type or a narrower one.
                 if (!signed) for ([2][2]Term{ .{ a, b }, .{ b, a } }) |q| if (w.room(q[0], q[1])) |r| if (r.bits <= info.bits) return true;
+                // Signed: at most `z` after `a <= z - b`, or at least `z`
+                // after `z - b <= a`, and within the other limit by bounds.
+                if (signed) for ([2][2]Term{ .{ a, b }, .{ b, a } }) |q| {
+                    if (ra.lo + rb.lo >= lim.lo and w.signedRoom(q[0], q[1], info.bits, true)) return true;
+                    if (ra.hi + rb.hi <= lim.hi and w.signedRoom(q[0], q[1], info.bits, false)) return true;
+                };
                 // `t + k`, `t` as `x + c` (`offset`), when `bound` gives `x +
                 // c + k <= y` from a fact of a type no wider than this one
                 // (or the chain's), so the sum is at most its maximum.
@@ -4052,6 +4149,19 @@ const Walker = struct {
         };
     }
 };
+
+/// The integer type of a value of type `ty`, if of at most 64 bits: an
+/// enum's is its tag's. A backend reads either as its width's low bits
+/// (docs/slop/architecture.md, "Narrow integers"), so an undefined one is
+/// within the type too. That an enum has a name for it is not assumed.
+fn valueInfo(ip: *const InternPool, ty: Index) ?Type.IntInfo {
+    switch (Type.class(ip, ty)) {
+        .int, .@"enum" => {},
+        else => return null,
+    }
+    const info = Type.intInfo(ip, ty);
+    return if (info.bits <= 64 and info.bits > 0) info else null;
+}
 
 /// Whether an instruction (other than those `Walker.instruction` handles
 /// itself) may write memory, or let writes of another thread be seen

@@ -2197,7 +2197,10 @@ pub fn ovfBitCmp(ir: *const Ir, ip: *const InternPool, cmp: Inst.Index, bit: u32
     const bin = ir.instructions.items(.data)[@backingInt(cmp)].bin_op;
     const lhs = bin.lhs.toIndex() orelse return null;
     if (@backingInt(lhs) != bit) return null;
-    const v = ip.intValue(u64, bin.rhs.toInterned() orelse return null) orelse return null;
+    const rhs = bin.rhs.toInterned() orelse return null;
+    // An enum in a struct's second field is compared with a tag.
+    if (ip.keyTag(rhs) != .int) return null;
+    const v = ip.intValue(u64, rhs) orelse return null;
     return (tag == .cmp_eq) == (v == 1);
 }
 

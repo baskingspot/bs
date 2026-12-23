@@ -2810,6 +2810,10 @@ user branches are coverage points and are only learned from.
   signedness is its operand. Terms are mathematical integers: a constant
   is its value whatever type it was written in, and each fact records
   its compare's type, which bounds an operand only the fact bounds. An
+  enum is its tag's integer, so `assert(t.kind == .name)` after the same
+  test, or in the switch prong for it, keeps no check. That the enum has
+  a name for the integer is not assumed: memory of any origin may hold
+  another. An
   undefined value is no term: a store of one forgets the variable, and a
   compare with one gives no fact.
 - **Value numbering.** An instruction that writes no memory and computes
@@ -2845,7 +2849,9 @@ user branches are coverage points and are only learned from.
   one) so never reaches a path where it did not.
 - **Facts.** A branch's condition (a compare, `not`, the `and` of two
   in its true side, the `or` of two in its false side) holds in the
-  side it leads to, negated in the other. What held at every `br` that
+  side it leads to, negated in the other. A `switch` case whose items are
+  constants bounds the operand by the least and the largest of them, and
+  the else prong knows it is none. What held at every `br` that
   leaves a block holds after it, so a check passed holds for the rest of
   its block (`s[i]` twice checks once) and an early return's negation
   holds after it (`if (n < 2) return n;`). The facts of a block's exits
@@ -2975,9 +2981,14 @@ user branches are coverage points and are only learned from.
   also restores them between a `cond_br`'s or `switch_br`'s sides. What an
   unsigned variable held before the loop is a candidate too, `v <= v0`,
   when the loop may make it less (`hi = mid` in a binary search of
-  `s[0..hi]`), and `i <= n` when the loop runs while `i < n` or `i != n`,
-  with `n` from before it: that holds after the loop too, so
-  `out[0..count]` there is in bounds.
+  `s[0..hi]`), and `v0 <= v` when the loop only adds to it (`end = start;
+  while (...) end += 1;`, then `s[start..end]`); and `i <= n` when the
+  loop runs while `i < n`, `i != n`, or `i <= n - k` with `k >= 1` and the
+  difference exact, with `n` from before it: that holds after the loop
+  too, so `out[0..count]` there is in bounds. The variables a loop stores
+  count as stored from its start, so a `break` before the first store
+  joins what they hold there with what they hold at the loop's other
+  exits (`while (i < n) { if (f(i)) break; i += 1; }` leaves `i <= n`).
 - **Counters and sums.** For a variable `c` whose stores in the loop add
   at most `S` along any path of one iteration, and a variable `i` that
   each iteration steps by at least `I`, two candidates join the others.
@@ -3059,7 +3070,12 @@ user branches are coverage points and are only learned from.
   the first two below it when `1 <= a` and the divisor is at least 2
   (`partOf`); and `a + b <= z` when `b` is at most `z - a` (`room`), as
   in `lo + (hi - lo) / 2` and `i + n` after `n <= s.len - i`. A binary
-  search keeps no check.
+  search keeps no check. A bound that is itself exact arithmetic is
+  followed to its operand: `x + d <= z - c` is `x + d + c <= z` (`j <=
+  s.len - 1` from `j < s.len`), and `x + d <= z + c` is `x + d - c <= z`.
+  A signed `a + b` cannot pass its type's end after `a <= z - b` (or `a
+  >= z - b`) with the difference exact, when the operands' bounds keep it
+  from the other end (`signedRoom`; `ldexp`'s exponent).
 - **Dead blocks after it** (`src/codegen/deadblock.zig`, after
   `prove.run`, in functions where it proved a check whose condition is
   not a compare). A decided check

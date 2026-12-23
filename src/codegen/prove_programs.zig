@@ -61,7 +61,13 @@ pub const Expr = union(enum) {
 };
 
 // ast-grep-ignore: public-struct-field-default -- record: a coin has no operands
-pub const Cond = struct { op: enum { lt, le, eq, ne, coin }, a: Expr = .{ .k = 0 }, b: Expr = .{ .k = 0 } };
+pub const Cond = struct {
+    op: enum { lt, le, eq, ne, coin },
+    a: Expr = .{ .k = 0 },
+    b: Expr = .{ .k = 0 },
+    /// `eq` and `ne` of variable `a` and constant `b` as an enum's tags.
+    tags: bool = false,
+};
 
 /// What `prove` should do with a check: `any` for a random program's.
 pub const Want = enum { any, gone, kept };
@@ -75,7 +81,8 @@ pub const Stmt = union(enum) {
     /// `v +%= e` and `v -%= e`.
     add_wrap: struct { u8, Expr },
     sub_wrap: struct { u8, Expr },
-    /// `v = switch (x) { case.lo...case.hi => case.k, else => return 1 }`.
+    /// `v = switch (x) { case.lo...case.hi => case.k, else => return 1 }`,
+    /// or `case.lo, case.hi =>` for a `pair`.
     pick: struct { v: u8, x: u8, cases: []const Case },
     /// `s[e]`: one check.
     at: struct { Expr, Want },
@@ -111,7 +118,8 @@ pub const Stmt = union(enum) {
 /// either of two structs (`Stmt.via`).
 pub const Place = enum { local, field, inner, payload, node };
 
-pub const Case = struct { lo: i64, hi: i64, k: i64 };
+// ast-grep-ignore: public-struct-field-default -- record: a range unless it says
+pub const Case = struct { lo: i64, hi: i64, k: i64, pair: bool = false };
 
 // ast-grep-ignore: public-struct-field-default -- record: each case says what it is about
 pub const Program = struct {
@@ -214,7 +222,7 @@ const Render = struct {
             .sub_wrap => |x| try r.line("{s} -%= {f};", .{ r.name(x[0]), r.expr(x[1]) }),
             .pick => |x| {
                 try r.line("{s} = switch ({s}) {{", .{ r.name(x.v), r.name(x.x) });
-                for (x.cases) |c| try r.line("{d}...{d} => {d},", .{ c.lo, c.hi, c.k });
+                for (x.cases) |c| if (c.pair) try r.line("{d}, {d} => {d},", .{ c.lo, c.hi, c.k }) else try r.line("{d}...{d} => {d},", .{ c.lo, c.hi, c.k });
                 try r.line("else => return 1,", .{});
                 try r.line("}};", .{});
             },
@@ -350,6 +358,10 @@ const Render = struct {
     fn writeCond(o: OfCond, w: *Io.Writer) Io.Writer.Error!void {
         // A call may write any field, so where there are fields, not one.
         if (o.c.op == .coin) return w.writeAll(if (o.r.p.fields()) "x: { coin = (coin >> 1) | (coin << 7); break :x coin & 1 == 1; }" else "flip(&coin)");
+        if (o.c.tags) {
+            const t = o.r.p.types[o.c.a.v];
+            return w.print("@as(Tag({f}), @fromBackingInt({s})) {s} @as(Tag({f}), @fromBackingInt({d}))", .{ fmt(t), o.r.name(o.c.a.v), if (o.c.op == .eq) "==" else "!=", fmt(t), o.c.b.k });
+        }
         try writeExpr(.{ .r = o.r, .e = o.c.a }, w);
         try w.writeAll(switch (o.c.op) {
             .lt => " < ",
@@ -363,6 +375,9 @@ const Render = struct {
 
 /// Rendered before the programs. A call, so that a condition is unknown.
 pub const prelude =
+    \\fn Tag(comptime T: type) type {
+    \\    return enum(T) { _ };
+    \\}
     \\noinline fn same(p: anytype) @TypeOf(p) {
     \\    return p;
     \\}
@@ -454,7 +469,8 @@ const Run = struct {
                 r.vars[x[0]] = r.p.types[x[0]].wrap(v);
             },
             .pick => |x| r.vars[x.v] = for (x.cases) |c| {
-                if (r.vars[x.x] >= c.lo and r.vars[x.x] <= c.hi) break c.k;
+                const at_end = r.vars[x.x] == c.lo or r.vars[x.x] == c.hi;
+                if (if (c.pair) at_end else r.vars[x.x] >= c.lo and r.vars[x.x] <= c.hi) break c.k;
             } else return .stop,
             .add => |x| return r.arith(x[0], r.vars[x[0]] +| r.eval(x[1]), site),
             .sub => |x| return r.arith(x[0], r.vars[x[0]] -| r.eval(x[1]), site),
@@ -621,6 +637,15 @@ fn lt(x: Expr, y: Expr) Cond {
     return .{ .op = .lt, .a = x, .b = y };
 }
 
+/// Variable `x`, as an enum, is the one of tag `k`.
+fn isTag(x: u8, k: i64) Cond {
+    return .{ .op = .eq, .a = val(x), .b = num(k), .tags = true };
+}
+
+fn notTag(x: u8, k: i64) Cond {
+    return .{ .op = .ne, .a = val(x), .b = num(k), .tags = true };
+}
+
 fn le(x: Expr, y: Expr) Cond {
     return .{ .op = .le, .a = x, .b = y };
 }
@@ -688,7 +713,7 @@ fn sumBy2(comptime name: []const u8, comptime most: i64, comptime want: Want) Pr
 
 /// The program of each rule, and those it nearly applies to, whose check
 /// must stay (`Want.kept` is also tested to be a check that can fail).
-pub const named = [_]Program{
+pub const named = cases_ends_and_tags ++ [_]Program{
     // Counters: `c <= d` at the loop's start.
     .{ .name = "a count below the index", .types = u3s, .body = &.{upTo(&.{count1(.gone)})} },
     .{ .name = "a count on either side of an if", .types = u3s, .body = &.{upTo(&.{
@@ -890,6 +915,116 @@ pub const named = [_]Program{
             .{ .when = .{ coin, &.{ add(vc, num(1), .any), set(va, val(vc)) }, &.{set(vb, val(vc))} } },
         } } },
     } },
+};
+
+/// Those of `named` about switch cases, what holds after a loop, bounds
+/// that are sums or differences, and enums.
+const cases_ends_and_tags = [_]Program{
+    // A case of two values: at least the one, at most the other.
+    .{ .name = "a case of two values", .types = u3s, .body = &.{
+        .{ .pick = .{ .v = vc, .x = va, .cases = &.{.{ .lo = 2, .hi = 5, .k = 1, .pair = true }} } },
+        holds(le(num(2), val(va)), .gone),
+        add(va, num(2), .gone),
+        sub(va, num(4), .gone),
+        sub(va, num(1), .kept),
+    } },
+    .{ .name = "a case of two values, the larger first", .types = u3s, .body = &.{
+        .{ .pick = .{ .v = vc, .x = va, .cases = &.{.{ .lo = 5, .hi = 2, .k = 1, .pair = true }} } },
+        add(va, num(2), .gone),
+        sub(va, num(5), .kept),
+    } },
+    .{ .name = "a case of two signed values", .types = i3s, .body = &.{
+        .{ .pick = .{ .v = vc, .x = va, .cases = &.{.{ .lo = 1, .hi = -2, .k = 1, .pair = true }} } },
+        add(va, num(2), .gone),
+        sub(va, num(3), .gone),
+        sub(va, num(2), .kept),
+    } },
+
+    // Loops left by a `break`, and what their variables are at least.
+    .{ .name = "an index below the end after a break", .types = u3s, .body = &.{
+        .{ .loop = .{ .cond = lt(val(vd), val(vb)), .v = vd, .k = 1, .want = .gone, .body = &.{when(coin, &.{.@"break"})} } },
+        holds(le(val(vd), val(vb)), .gone),
+        holds(lt(val(vd), val(vb)), .kept),
+    } },
+    .{ .name = "an index after a break past a store", .types = u3s, .body = &.{
+        .{ .loop = .{ .cond = lt(val(vd), val(vb)), .v = vd, .k = 1, .body = &.{ when(coin, &.{.@"break"}), when(coin, &.{ set(vd, num(7)), .@"break" }) } } },
+        holds(le(val(vd), val(vb)), .kept),
+    } },
+    .{ .name = "an end that starts at the start", .types = u3s, .body = &.{
+        set(vd, val(va)),
+        .{ .loop = .{ .cond = lt(val(vd), val(vb)), .v = vd, .k = 1, .want = .gone, .body = &.{when(coin, &.{.@"break"})} } },
+        holds(le(val(va), val(vd)), .gone),
+        holds(lt(val(va), val(vd)), .kept),
+    } },
+    .{ .name = "an end that wraps past the start", .types = u3s, .body = &.{
+        set(vd, val(va)),
+        .{ .loop = .{ .cond = coin, .v = vd, .k = 1, .wrap = true, .body = &.{when(coin, &.{.@"break"})} } },
+        holds(le(val(va), val(vd)), .kept),
+    } },
+    .{ .name = "an end set back before the start", .types = u3s, .body = &.{
+        set(vd, val(va)),
+        .{ .loop = .{ .cond = lt(val(vd), val(vb)), .v = vd, .k = 1, .want = .gone, .body = &.{when(coin, &.{ set(vd, num(1)), .@"break" })} } },
+        holds(le(val(va), val(vd)), .kept),
+    } },
+    .{ .name = "an end set back in the loop", .types = u3s, .body = &.{
+        set(vd, val(va)),
+        .{ .loop = .{ .cond = lt(val(vd), val(vb)), .v = vd, .k = 1, .want = .gone, .body = &.{ when(coin, &.{set(vd, num(1))}), when(coin, &.{.@"break"}) } } },
+        holds(le(val(va), val(vd)), .kept),
+    } },
+    .{ .name = "an index from 2", .types = u3s, .body = &.{
+        set(vd, num(2)),
+        .{ .loop = .{ .cond = lt(val(vd), val(vb)), .v = vd, .k = 1, .want = .gone, .body = &.{ set(vc, val(vd)), sub(vc, num(2), .gone), sub(vc, num(1), .kept) } } },
+    } },
+    .{ .name = "trimming both ends", .types = u3s, .body = &.{when(lt(num(0), val(vb)), &.{
+        set(vc, val(vb)),
+        sub(vc, num(1), .gone),
+        .{ .loop = .{ .cond = le(val(vd), val(vc)), .v = vd, .k = 1, .want = .gone, .body = &.{when(coin, &.{.@"break"})} } },
+        holds(le(val(vd), val(vb)), .gone),
+        .{ .loop = .{ .cond = le(val(vd), val(vc)), .v = va, .k = 0, .body = &.{ when(coin, &.{.@"break"}), sub(vc, num(1), .kept) } } },
+        when(le(val(vd), val(vc)), &.{ add(vc, num(1), .gone), holds(lt(val(vd), val(vc)), .gone), holds(le(val(vc), val(vb)), .gone), holds(lt(val(vc), val(vb)), .kept) }),
+    })} },
+    .{ .name = "an index at most the end, past it by one", .types = u3s, .body = &.{
+        .{ .loop = .{ .cond = le(val(vd), val(vb)), .v = vd, .k = 1, .want = .kept, .body = &.{} } },
+        holds(le(val(vd), val(vb)), .kept),
+    } },
+    // `x <= y - c` from `x + c <= y`.
+    .{ .name = "x <= y - 1 for x < y", .types = u3s, .body = &.{when(lt(val(va), val(vb)), &.{ set(vc, val(vb)), sub(vc, num(1), .gone), holds(le(val(va), val(vc)), .gone), holds(lt(val(va), val(vc)), .kept) })} },
+    .{ .name = "x <= y - 2 for x < y", .types = u3s, .body = &.{when(lt(val(va), val(vb)), &.{ set(vc, val(vb)), sub(vc, num(2), .kept), holds(le(val(va), val(vc)), .kept) })} },
+    .{ .name = "x <= y -% 1 for x <= y", .types = u3s, .body = &.{when(le(val(va), val(vb)), &.{ set(vc, val(vb)), .{ .sub_wrap = .{ vc, num(1) } }, holds(le(val(va), val(vc)), .kept) })} },
+    .{ .name = "x < y + 1 for x <= y", .types = u3s, .body = &.{when(le(val(va), val(vb)), &.{ set(vc, val(vb)), add(vc, num(1), .kept), holds(lt(val(va), val(vc)), .gone) })} },
+    .{ .name = "x + 1 <= y + 2 for x <= y", .types = u4s, .body = &.{when(le(val(va), val(vb)), &.{ set(vc, val(vb)), add(vc, num(2), .kept), add(va, num(1), .any), holds(lt(val(va), val(vc)), .gone), add(va, num(1), .any), holds(lt(val(va), val(vc)), .kept) })} },
+    .{ .name = "x + 3 <= y + 1 for x + 2 <= y", .types = u4s, .body = &.{ set(vd, val(va)), add(vd, num(2), .kept), when(le(val(vd), val(vb)), &.{ set(vc, val(vb)), add(vc, num(1), .kept), add(vd, num(1), .any), holds(le(val(vd), val(vc)), .gone) }) } },
+    .{ .name = "x + 3 <= y + 1 for x + 1 <= y", .types = u4s, .body = &.{ set(vd, val(va)), add(vd, num(1), .kept), when(le(val(vd), val(vb)), &.{ set(vc, val(vb)), add(vc, num(1), .kept), add(vd, num(2), .kept), holds(le(val(vd), val(vc)), .kept) }) } },
+    .{ .name = "x < y +% 1 for x <= y", .types = u3s, .body = &.{when(le(val(va), val(vb)), &.{ set(vc, val(vb)), .{ .add_wrap = .{ vc, num(1) } }, holds(lt(val(va), val(vc)), .kept) })} },
+    .{ .name = "the index before, or the last", .types = u3s, .body = &.{when(lt(num(1), val(vb)), &.{
+        set(vc, val(vb)),
+        sub(vc, num(1), .gone),
+        upTo(&.{ holds(lt(val(vc), val(vb)), .gone), set(vc, val(vd)) }),
+    })} },
+    .{ .name = "the index after, or the last", .types = u3s, .body = &.{when(lt(num(1), val(vb)), &.{
+        set(vc, val(vb)),
+        sub(vc, num(1), .gone),
+        upTo(&.{ set(vc, val(vd)), add(vc, num(1), .gone) }),
+        holds(lt(val(vc), val(vb)), .kept),
+    })} },
+    // Signed `x + d` for `x <= y - d`.
+    .{ .name = "signed x + d for x <= 3 - d", .types = i3s, .body = &.{whenAll(&.{ le(num(0), val(va)), le(num(0), val(vb)) }, &.{ set(vc, num(3)), sub(vc, val(vb), .gone), when(le(val(va), val(vc)), &.{ add(va, val(vb), .gone), add(va, num(1), .kept) }) })} },
+    .{ .name = "signed x + d for x <= y - d, any sign", .types = i3s, .body = &.{ set(vc, num(3)), sub(vc, val(vb), .kept), when(le(val(va), val(vc)), &.{add(va, val(vb), .any)}) } },
+    .{ .name = "signed x + d for x >= y - d", .types = i3s, .body = &.{ set(vc, num(3)), sub(vc, val(vb), .kept), when(le(val(vc), val(va)), &.{add(va, val(vb), .kept)}) } },
+    .{ .name = "signed x + d for x >= -4 - d", .types = i3s, .body = &.{ set(vc, num(-4)), sub(vc, val(vb), .kept), whenAll(&.{ le(val(vc), val(va)), lt(val(va), num(1)) }, &.{add(va, val(vb), .gone)}) } },
+    .{ .name = "signed x + d for x <= y - d, too low", .types = i3s, .body = &.{ set(vc, num(-1)), sub(vc, val(vb), .any), when(le(val(va), val(vc)), &.{add(va, val(vb), .kept)}) } },
+    .{ .name = "signed x + d for x != y - d", .types = i3s, .body = &.{whenAll(&.{ le(num(0), val(va)), le(num(0), val(vb)) }, &.{ set(vc, num(3)), sub(vc, val(vb), .gone), when(.{ .op = .ne, .a = val(va), .b = val(vc) }, &.{add(va, val(vb), .kept)}) })} },
+    .{ .name = "signed x + e for x <= y - d", .types = i3s, .inputs = 4, .body = &.{ set(vc, num(3)), sub(vc, val(vb), .kept), whenAll(&.{ le(val(va), val(vc)), le(num(0), val(vd)), le(num(0), val(va)) }, &.{add(va, val(vd), .kept)}) } },
+
+    // Enums, by their tags.
+    .{ .name = "an enum compared twice", .types = u3s, .body = &.{when(isTag(va, 5), &.{ holds(isTag(va, 5), .gone), add(va, num(2), .gone), add(va, num(1), .kept) })} },
+    .{ .name = "an enum that is another", .types = u3s, .body = &.{when(isTag(va, 5), &.{holds(notTag(va, 4), .gone)})} },
+    .{ .name = "an enum that is not one", .types = u3s, .body = &.{when(notTag(va, 5), &.{ holds(notTag(va, 5), .gone), holds(notTag(va, 4), .kept) })} },
+    .{ .name = "an enum that is no other of its tag type", .types = .{ .u2_, .u2_, .u2_, .u2_ }, .body = &.{whenAll(&.{ notTag(va, 0), notTag(va, 1), notTag(va, 3) }, &.{holds(isTag(va, 2), .gone)})} },
+    .{ .name = "an enum that is not all others of its tag type", .types = .{ .u2_, .u2_, .u2_, .u2_ }, .body = &.{whenAll(&.{ notTag(va, 0), notTag(va, 3) }, &.{holds(isTag(va, 2), .kept)})} },
+    .{ .name = "an enum compared before it changes", .types = u3s, .body = &.{when(isTag(va, 5), &.{ set(va, val(vb)), holds(isTag(va, 5), .kept) })} },
+    .{ .name = "another enum", .types = u3s, .body = &.{when(isTag(va, 5), &.{holds(isTag(vb, 5), .kept)})} },
+    .{ .name = "a signed enum", .types = i3s, .body = &.{when(isTag(va, -4), &.{ holds(isTag(va, -4), .gone), add(va, num(3), .gone), sub(va, num(3), .gone), sub(va, num(1), .kept) })} },
 };
 
 /// `named`, with every variable, and the slice, a field of one struct or of
@@ -1163,7 +1298,7 @@ pub const Random = struct {
                 const k0 = g.few();
                 const k1 = g.few();
                 return g.list(&.{
-                    .{ .pick = .{ .v = 2, .x = 0, .cases = try g.arena.dupe(Case, &.{ .{ .lo = 1, .hi = 3, .k = k0 }, .{ .lo = 4, .hi = 4 + k1, .k = 3 + g.few() } }) } },
+                    .{ .pick = .{ .v = 2, .x = 0, .cases = try g.arena.dupe(Case, &.{ .{ .lo = 1, .hi = 3, .k = k0, .pair = g.r.boolean() }, .{ .lo = 4, .hi = 4 + k1, .k = 3 + g.few() } }) } },
                     .{ .sub = .{ 0, .{ .v = 2 }, .any } },
                     .{ .assert = .{ .{ .op = .le, .a = .{ .v = 0 }, .b = .{ .k = g.few() } }, .any } },
                     .{ .add = .{ 0, .{ .k = 4 }, .any } },
@@ -1294,6 +1429,8 @@ pub const Random = struct {
 
     fn cond(g: *Random) Cond {
         const v = g.r.uintLessThan(u8, 4);
+        const t = g.types[v];
+        if (t.bits != 64 and g.r.uintLessThan(u8, 6) == 0) return .{ .op = if (g.r.boolean()) .eq else .ne, .a = val(v), .b = num(g.r.intRangeAtMost(i64, t.min(), t.max())), .tags = true };
         const c: Cond = .{ .op = switch (g.r.uintLessThan(u8, 7)) {
             0, 1, 2 => .lt,
             3, 4 => .le,
