@@ -6802,12 +6802,12 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
   build links in manifest order with its new nodes last. A difference
   fails the build. Under `--listen=-` (a build step) the child listens too,
   on a pipe with one update of its own. `zig build test-bs2-compile` runs it on test/run's edits
-  (`rebuild-without`, `rebuild-replace`, `rebuild-lib-without` headers:
-  each edit is built forward and back, verified, then relinked):
+  (`rebuild-without`, `rebuild-replace` headers: each edit is built
+  forward and back, verified, then relinked), such as
   test/run/edit.zig (a body, a signature, a field type, a defaulted and a
-  comptime-only field, a new declaration, an `@embedFile` of itself),
-  test/run/edit_std.zig (lines moved in a copy of std's debug.zig), and
-  test/run/panic_inline.zig (an inlined callee moves).
+  comptime-only field, a new declaration, an `@embedFile` of itself) and
+  test/run/panic_inline.zig (an inlined callee moves), and on edits of
+  std and compiler_rt (src/bs2/compile_tests/edits.zig).
   `tools/conformance/run.py --edit-verify` does it for every behavior
   unit: after the unit's build it prepends a line to its file, adds a
   statement to its first test, and appends a declaration, builds,
@@ -6839,7 +6839,7 @@ records only what changed, and links from the manifest.
   it nothing would list the namespace, and an edit that only adds or
   removes a public declaration in an imported file left the node
   undecided with its old names (`BS_CACHE_VERIFY` on zls's Server.zig;
-  test/run/edit_ns_decl.zig).
+  "edits of std" in src/bs2/compile_tests/edits.zig).
   A function an edit reached that turns out green decides its inferred
   error set and inline result as recorded (`Replay.commitLazy`): a
   non-empty set has a node whether or not a unit reads it, so the walk
