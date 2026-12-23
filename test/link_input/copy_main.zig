@@ -1,3 +1,8 @@
+//! exit: 0
+//! libc: true
+//! link: copy.c
+//! stdout: "via stdout\n"
+//! stderr: "1 true\n"
 //! Links copy.c with -lc; glibc, the C code and the Zig code all use the
 //! executable's copy of `stdout`. Upstream prints the same.
 const std = @import("std");

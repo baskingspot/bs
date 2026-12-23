@@ -9,9 +9,9 @@ int c_triple(int x) { return x * 3; }
 
 static int add_one(int x) { return x + 1; }
 static int add_two(int x) { return x + 2; }
-static int (*resolve_add(void))(int) { return sizeof(void *) == 8 ? add_two : add_one; }
-int c_add(int x) __attribute__((ifunc("resolve_add")));
+static int (*resolve_pick(void))(int) { return sizeof(void *) == 8 ? add_two : add_one; }
+int c_pick(int x) __attribute__((ifunc("resolve_pick")));
 
-int c_call(int x) { return c_triple(x) + c_add(x); }
+int c_call(int x) { return c_triple(x) + c_pick(x); }
 int (*c_triple_ptr(void))(int) { return c_triple; }
-int (*const c_add_ptr)(int) = c_add;
+int (*const c_pick_ptr)(int) = c_pick;

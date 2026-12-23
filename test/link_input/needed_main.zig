@@ -1,3 +1,8 @@
+//! exit: 0
+//! libc: true
+//! link: libneeded_a.so libneeded_b.so libneeded_c.so libneeded_d.so needed_ref.c
+//! stdout: ""
+//! stderr: "42 0\n"
 //! Links shared libraries a, b, c and d (needed_*.c): only a, which it
 //! calls, and b, which a calls, are needed; c, which defines only the
 //! program's own needed_host, and d, which needed_ref.c references

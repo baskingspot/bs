@@ -110,9 +110,22 @@ pub const Options = struct {
     /// Built from this directory, by a path relative to it.
     cwd: ?[]const u8 = null,
     cpu: []const u8 = "x86_64",
+    /// The root module's flags, and the others'.
+    flags: []const []const u8 = &.{},
+    module_flags: []const []const u8 = &.{},
+    /// `BS_THREADS`, or one per core.
+    threads: ?[]const u8 = null,
     /// Linked as the file of the same name.
     object: ?[]const u8 = null,
 };
+
+/// Builds without the cache.
+pub fn full(p: *Project, program: []const u8, options: Options) !void {
+    _ = p.compile(program, options, .off, options.output) catch |err| {
+        std.debug.print("{s}{s}\n", .{ p.log, p.errors });
+        return err;
+    };
+}
 
 /// How a build uses the cache. `full` compares its nodes with the last
 /// build's, which replayed the one before.
@@ -146,9 +159,11 @@ fn compile(p: *Project, program: []const u8, options: Options, mode: Mode, outpu
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(p.arena, &.{ "-target", "x86_64-linux", "-mcpu", options.cpu, "-fno-sanitize-c", try p.arena.print("-femit-bin={s}", .{try p.at(output)}) });
     if (options.tests) try args.append(p.arena, "--test-no-exec");
+    try args.appendSlice(p.arena, options.flags);
     for (options.deps) |dep| try args.appendSlice(p.arena, &.{ "--dep", dep });
     try args.append(p.arena, try p.arena.print("-M{s}={s}", .{ options.name, if (options.cwd == null) try p.at(program) else program }));
     for (options.modules) |m| {
+        try args.appendSlice(p.arena, options.module_flags);
         for (m.deps) |dep| try args.appendSlice(p.arena, &.{ "--dep", dep });
         try args.append(p.arena, try p.arena.print("-M{s}={s}", .{ m.name, try p.at(m.path) }));
     }
@@ -162,6 +177,7 @@ fn compile(p: *Project, program: []const u8, options: Options, mode: Mode, outpu
     try env.put("BS_CACHE_CHECK", "1");
     if (options.eager) try env.put("BS_CACHE_REPLAY", "eager");
     if (mode == .off) try env.put("BS_CACHE", "off");
+    if (options.threads) |n| try env.put("BS_THREADS", n);
 
     const command: core.options.Command = if (options.tests) .@"test" else .build_exe;
     const line = try p.commandLine(command, options.local, args.items);
@@ -198,10 +214,9 @@ pub fn expectFull(p: *Project, program: []const u8, options: Options, log: []con
         return error.CompileErrors;
     }
     try p.expectLog(log);
-    _ = p.compile(program, options, .off, "full") catch |err| {
-        std.debug.print("{s}{s}\n", .{ p.log, p.errors });
-        return err;
-    };
+    var other = options;
+    other.output = "full";
+    try p.full(program, other);
     if (!std.mem.eql(u8, try p.read("full"), try p.read(options.output))) return error.OutputDiffers;
 }
 

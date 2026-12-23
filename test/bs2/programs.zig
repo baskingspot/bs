@@ -1,17 +1,19 @@
 //! Runs test/run's programs from one executable, each in a forked child, so
 //! that one compile checks them all and a panic or a signal ends only its
 //! own program. test/link_input's programs that link C and assembly without
-//! libc and test/obj's are among them, all linked at once. A program's `//!` header lines
+//! libc and test/obj's are among them, all linked at once. The programs that
+//! link glibc have an executable of their own, with its shared libraries. A program's `//!` header lines
 //! give its expected result (build.zig, `addRunTests` and `addPrograms`).
 //! build.zig writes `list.zig`, whose `programs` are `.{ name, source, file }`
 //! tuples.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 
 const programs = @import("list.zig").programs;
 
 comptime {
-    _ = @import("stdio.zig");
+    if (!builtin.link_libc) _ = @import("stdio.zig");
 }
 
 /// Seconds a program may take.
@@ -48,7 +50,8 @@ pub fn main(init: std.process.Init) !u8 {
             defer for (out) |fd| {
                 _ = linux.close(fd);
             };
-            const pid = linux.fork();
+            // glibc's keeps its record of the thread's id right.
+            const pid: usize = if (builtin.link_libc) @intCast(std.c.fork()) else linux.fork();
             if (pid == 0) {
                 current = i;
                 for (out, 1..) |fd, n| _ = linux.dup2(fd, @intCast(n));
@@ -80,18 +83,15 @@ inline fn callMain(comptime file: type, init: std.process.Init) u8 {
 }
 
 inline fn status(result: anytype) u8 {
-    return switch (@TypeOf(result)) {
+    const value = if (@typeInfo(@TypeOf(result)) == .error_union) result catch |err| {
+        std.log.err("{t}", .{err});
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+        return 1;
+    } else result;
+    return switch (@TypeOf(value)) {
         noreturn => unreachable,
         void => 0,
-        u8 => result,
-        else => {
-            result catch |err| {
-                std.log.err("{t}", .{err});
-                if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
-                return 1;
-            };
-            return 0;
-        },
+        else => value,
     };
 }
 

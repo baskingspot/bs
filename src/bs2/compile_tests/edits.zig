@@ -674,8 +674,9 @@ test "an edit reuses nothing that earlier edits made out of date while no code r
 test "a program's own memcpy is called for a copy, and makes the compiler start again" {
     try with(struct {
         fn check(p: *Project) !void {
-            try p.write("m.zig", cases.memcpy_own);
-            try checkResult(p.arena, cases.memcpy_own, try p.result("m.zig", .{}));
+            const source = cases.runs.memcpy_own;
+            try p.write("m.zig", source);
+            try checkResult(p.arena, source, try p.result("m.zig", .{}));
         }
     }.check);
 }
@@ -684,8 +685,44 @@ test "a program's own memcpy is called for a copy, and makes the compiler start 
 test "a program for x86_64_v2" {
     try with(struct {
         fn check(p: *Project) !void {
-            try p.write("m.zig", cases.shuffle_same_operand);
-            try checkResult(p.arena, cases.shuffle_same_operand, try p.result("m.zig", .{ .cpu = "x86_64_v2" }));
+            const source = cases.runs.shuffle_same_operand;
+            try p.write("m.zig", source);
+            try checkResult(p.arena, source, try p.result("m.zig", .{ .cpu = "x86_64_v2" }));
+        }
+    }.check);
+}
+
+// test/run's programs whose header lines have flags. `inline_trace` imports a
+// module that does not trace errors, which the other half of its flags says.
+test "programs with flags" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("rt.zig", cases.rt);
+            try p.write("dep.zig", cases.runs.inline_trace_dep);
+            for ([_]struct { []const u8, Project.Options }{
+                .{ cases.runs.strip, .{ .flags = &.{"-fstrip"} } },
+                .{ cases.runs.no_error_trace, .{ .flags = &.{ "-fno-error-tracing", "-fno-valgrind" } } },
+                .{ cases.runs.inline_trace, .{ .deps = &.{"dep"}, .modules = &.{.{ .name = "dep", .path = "dep.zig", .deps = &.{} }}, .module_flags = &.{"-fno-error-tracing"} } },
+            }) |case| {
+                try p.write("m.zig", case[0]);
+                try checkResult(p.arena, case[0], try p.result("m.zig", case[1]));
+            }
+        }
+    }.check);
+}
+
+// CodeGen on worker threads writes what the Sema thread alone does, for
+// programs with compiler_rt's helpers, error names and generics.
+test "one thread and four build the same" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("rt.zig", cases.rt);
+            for ([_][]const u8{ remainder, cases.runs.errors, cases.runs.std_patterns }) |source| {
+                try p.write("m.zig", source);
+                try p.full("m.zig", .{ .threads = "1", .output = "serial" });
+                try p.full("m.zig", .{ .threads = "4", .output = "parallel" });
+                if (!std.mem.eql(u8, try p.read("serial"), try p.read("parallel"))) return error.OutputDiffers;
+            }
         }
     }.check);
 }

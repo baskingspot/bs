@@ -1,3 +1,7 @@
+//! exit: 0
+//! libc: true
+//! link: libbsinputs.so
+//! stderr: "c3:1\nc4:2\nc bye\n"
 //! Loads the shared library of C only that `bs build-lib -dynamic -lc`
 //! links from so_libc.c.
 const std = @import("std");

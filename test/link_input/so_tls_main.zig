@@ -1,3 +1,7 @@
+//! exit: 0
+//! libc: true
+//! link: libsotls.so so_tls_user.c
+//! stderr: "main: 3 3 3 3 103\nset: 1114 1114 1114 1114 1214\nthread: 3 3 3 3 103\nafter: 1114 1114 1114 1114 1214\n"
 //! A shared library's thread-local (test/link_input/so_tls.c), read and
 //! written from Zig and from C objects of three TLS models
 //! (so_tls_user.c), on two threads.

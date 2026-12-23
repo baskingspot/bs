@@ -1,3 +1,7 @@
+//! exit: 0
+//! libc: true
+//! link: libbsinputs.so
+//! stderr: "44 bee 6 712 810\nthread: 712 810\n"
 //! Loads the shared library `bs build-lib -dynamic` links from
 //! so_lib.zig, merge.c, tls.c and so_desc.c: its exports, its C globals,
 //! and its thread-locals on two threads.

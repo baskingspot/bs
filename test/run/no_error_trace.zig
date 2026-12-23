@@ -1,11 +1,11 @@
 //! exit: 1
 //! flags: -fno-error-tracing -fno-valgrind
-//! stdout: "mode debug, error tracing false, valgrind false, safety true\ncatch: no trace\ncfn: no trace\n"
-//! stderr: "error: TooBig\n"
+//! stdout: "mode debug\n0\n0\ncatch: no trace\ncfn: no trace\n"
+//! stderr: ""
 
-// Disabling tracing leaves safety checks on. Neither main nor a
+// Disabling tracing leaves the mode. Neither main nor a
 // `callconv(.c)` function calling `.auto` ones sets up a trace.
-const std = @import("std");
+const rt = @import("rt.zig");
 const builtin = @import("builtin");
 
 fn fail(x: u32) !u32 {
@@ -15,23 +15,21 @@ fn fail(x: u32) !u32 {
 fn twice(x: u32) !u32 {
     return try fail(x) * 2;
 }
-fn print(comptime fmt: []const u8, args: anytype) void {
-    var buf: [128]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch unreachable;
-    std.Io.File.stdout().writeStreamingAll(std.Options.debug_io, s) catch {};
-}
 fn trace() []const u8 {
-    return if (@errorReturnTrace()) |_| "trace" else "no trace";
+    return if (@errorReturnTrace()) |_| "trace\n" else "no trace\n";
 }
 fn cfn() callconv(.c) void {
     _ = twice(9) catch 0;
-    print("cfn: {s}", .{trace()});
+    rt.print("cfn: ");
+    rt.print(trace());
 }
 
-pub fn main() !void {
-    print("mode {t}, error tracing {}, valgrind {}, safety {}", .{ builtin.mode, builtin.have_error_return_tracing, builtin.valgrind_support, std.debug.runtime_safety });
+pub fn main() u8 {
+    rt.print("mode " ++ @tagName(builtin.mode) ++ "\n");
+    for ([_]bool{ builtin.have_error_return_tracing, builtin.valgrind_support }) |on| rt.printInt(@intFromBool(on));
     _ = twice(9) catch 0;
-    print("catch: {s}", .{trace()});
+    rt.print("catch: ");
+    rt.print(trace());
     cfn();
-    _ = try twice(10);
+    return if (twice(10)) |_| 0 else |_| 1;
 }

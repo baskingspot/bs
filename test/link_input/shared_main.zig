@@ -1,3 +1,7 @@
+//! exit: 0
+//! libc: true
+//! link: libshared.so shared_user.c
+//! stderr: "42 143 42 143\n"
 //! Imports from a shared library bs links against (build.zig,
 //! `addLinkInputTests`); upstream's link prints the same.
 const std = @import("std");

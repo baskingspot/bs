@@ -2,7 +2,7 @@
  * relocations (build.zig, `addLinkInputTests`). */
 #include <stdio.h>
 extern char **environ;
-void *c_stdout_addr(void) { return &stdout; }
+void *c_stdout_addr(void) { return (void *)&stdout; }
 int c_copy_test(void) {
     fputs("via stdout\n", stdout);
     fflush(stdout);

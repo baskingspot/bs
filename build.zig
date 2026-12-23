@@ -179,7 +179,7 @@ pub fn build(b: *std.Build) void {
     release_step.dependOn(&deep.step);
     // Programs whose panics, traces and output are checked, one child each.
     const run_programs_step = b.step("test-bs2-run", "Compile test/run's programs into executables with bs2 and run each in a child of them");
-    addPrograms(b, driver_exe, run_programs_step, &first.step);
+    for ([_]bool{ false, true }) |libc| addPrograms(b, driver_exe, run_programs_step, &first.step, libc);
     bs2_step.dependOn(run_programs_step);
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
         const inputs = b.addWriteFiles();
@@ -1073,14 +1073,18 @@ pub fn build(b: *std.Build) void {
 /// Runs test/run's programs for bs2's target, and those of test/link_input
 /// and test/obj with a `link` header, which names their C, assembly and Zig
 /// objects, from one executable per CPU model (test/bs2/programs.zig).
-fn addPrograms(b: *std.Build, bs2: *std.Build.Step.Compile, step: *std.Build.Step, first: *std.Build.Step) void {
+fn addPrograms(b: *std.Build, bs2: *std.Build.Step.Compile, step: *std.Build.Step, first: *std.Build.Step, libc: bool) void {
     const io = b.graph.io;
     const files = b.addWriteFiles();
     for ([_][]const u8{ "bs2/programs.zig", "bs2/stdio.zig", "run/rt.zig", "run/zon/data.zon", "run/zon/fl.zon", "run/zon/list.zon" }) |file| _ = files.addCopyFile(b.path(b.fmt("test/{s}", .{file})), b.fmt("run/{s}", .{std.mem.cutPrefix(u8, file, "bs2/") orelse file["run/".len..]}));
     const compile = b.addRunArtifact(bs2);
-    compile.setName("bs2 build-exe programs");
+    compile.setName(if (libc) "bs2 build-exe glibc programs" else "bs2 build-exe programs");
     compile.step.dependOn(first);
-    compile.addArgs(&.{ "build-exe", "-mcpu", "baseline" });
+    // It compiles glibc's crt1.o and libc_nonshared.a.
+    if (libc) compile.setEnvironmentVariable("BS_ZIG", upstreamZig(b));
+    compile.addArg("build-exe");
+    // The features that `needs_cpu`'s programs name.
+    compile.addArgs(if (libc) &.{ "-lc", "-target", "x86_64-linux-gnu", "-mcpu=x86_64_v3+pclmul+lzcnt+movbe+prfchw+rdrnd+rdseed+clflushopt+rdpid+sha" } else &.{ "-mcpu", "baseline" });
     var paths: std.ArrayList([]const u8) = .empty;
     var linked: std.StringHashMapUnmanaged(void) = .empty;
     for ([_][]const u8{ "run", "link_input", "obj" }) |dir_name| {
@@ -1096,7 +1100,7 @@ fn addPrograms(b: *std.Build, bs2: *std.Build.Step.Compile, step: *std.Build.Ste
             const test_path = b.fmt("{s}/{s}", .{ dir_path, entry.name });
             b.dependOnFileContents(b.path(test_path));
             const source = dir.readFileAlloc(io, entry.name, b.allocator, .limited(1 << 20)) catch |err| std.debug.panic("unable to read {s}: {t}", .{ test_path, err });
-            if (!inPrograms(source)) continue;
+            if (!inPrograms(entry.name, source, libc)) continue;
             // Its own memcpy would make bs2 build every program here again.
             if (std.mem.eql(u8, entry.name, "memcpy_own.zig")) continue;
             if (headerLine(source, "link")) |inputs| {
@@ -1127,30 +1131,39 @@ fn addPrograms(b: *std.Build, bs2: *std.Build.Step.Compile, step: *std.Build.Ste
     list.writer.writeAll("};\n") catch @panic("OOM");
     _ = files.add("run/list.zig", list.written());
     compile.addFileArg(files.getDirectory().path(b, "run/programs.zig"));
-    const run = std.Build.Step.Run.create(b, "run programs");
+    const run = std.Build.Step.Run.create(b, if (libc) "run glibc programs" else "run programs");
     run.addFileArg(compile.addOutputFileArg2("programs", .{ .prefix = "-femit-bin=" }));
     run.expectExitCode(0);
     step.dependOn(&run.step);
 }
 
-/// Whether `addPrograms` runs a program: src/bs2/compile_tests checks edits,
-/// bs2 has no flags but another CPU, it links libc through `zig cc`, and
-/// one program is only for aarch64.
-fn inPrograms(source: []const u8) bool {
+/// Programs for a CPU past x86-64-v2, which `addPrograms` compiles with the
+/// glibc programs.
+const needs_cpu = [_][]const u8{ "asm_x86_insns.zig", "mcpu_avx.zig" };
+
+/// Whether `addPrograms` runs a program, with glibc's or with the others:
+/// src/bs2/compile_tests checks edits and programs with flags, and some
+/// programs are only for aarch64.
+fn inPrograms(file: []const u8, source: []const u8, libc: bool) bool {
     if (headerLine(source, "exit") == null and headerLine(source, "signal") == null) return false;
-    for ([_][]const u8{ "rebuild-without", "rebuild-replace", "rebuild-lib-without", "donor-without", "donor-here-without", "libc", "flags" }) |key| if (headerLine(source, key) != null) return false;
+    for (needs_cpu) |f| if (std.mem.eql(u8, file, f)) return libc;
+    if ((headerLine(source, "libc") != null) != libc) return false;
+    for ([_][]const u8{ "rebuild-without", "rebuild-replace", "rebuild-lib-without", "donor-without", "donor-here-without", "donor-libc", "flags" }) |key| if (headerLine(source, key) != null) return false;
     return !std.mem.eql(u8, headerLine(source, "targets") orelse "", "aarch64-linux");
 }
+
+/// The programs that src/bs2/compile_tests compiles each on its own, for
+/// their flags or their own memcpy, and those it compiles on one thread and
+/// on four.
+const compiled_alone = [_][]const u8{ "inline_trace.zig", "memcpy_own.zig", "no_error_trace.zig", "shuffle_same_operand.zig", "strip.zig" };
+const thread_checked = [_][]const u8{ "errors.zig", "std_patterns.zig" };
 
 /// Whether bs2's default suite checks a test/run program for x86_64-linux,
 /// so that `test-run` and `test-edit` build it only for other targets.
 fn inBs2Suite(file: []const u8, source: []const u8) bool {
-    // Built on one thread and on four, which only `test-run` compares.
-    if (isThreadChecked(file)) return false;
     if (headerLine(source, "donor-libc") != null) return false;
-    // compileCases' programs.
-    for ([_][]const u8{ "memcpy_own.zig", "shuffle_same_operand.zig" }) |f| if (std.mem.eql(u8, file, f)) return true;
-    return inPrograms(source) or editInMemory(source);
+    for (compiled_alone) |f| if (std.mem.eql(u8, file, f)) return true;
+    return inPrograms(file, source, false) or inPrograms(file, source, true) or editInMemory(source);
 }
 
 /// The value of a program's `//! key: value` header line.
@@ -1178,12 +1191,26 @@ fn addLinked(b: *std.Build, bs2: *std.Build.Step.Compile, compile: *std.Build.St
         compile.addFileArg(object.addOutputFileArg2(b.fmt("{s}.o", .{name}), .{ .prefix = "-femit-bin=" }));
         return;
     }
+    if (std.mem.endsWith(u8, name, ".so")) return addSharedLibrary(b, bs2, compile, name["lib".len .. name.len - ".so".len], first);
+    if (std.mem.eql(u8, name, "so_tls_user.c")) {
+        // One object for each TLS model.
+        for ([_][]const []const u8{ &.{"-DSUFFIX=_gd"}, &.{ "-mtls-dialect=gnu2", "-DSUFFIX=_desc" }, &.{ "-ftls-model=initial-exec", "-DSUFFIX=_ie" } }, [_][]const u8{ "gd", "desc", "ie" }) |flags, suffix| {
+            compile.addFileArg(ccObject(b, name, suffix, std.mem.concat(b.allocator, []const u8, &.{ &.{"-fPIC"}, flags }) catch @panic("OOM")));
+        }
+        return;
+    }
     const object = ccObject(b, name, "", if (std.mem.eql(u8, name, "lib.c"))
         &.{"-fcommon"}
     else if (std.mem.eql(u8, name, "tlsdesc.c"))
         &.{ "-fPIC", "-mtls-dialect=gnu2" }
     else if (std.mem.startsWith(u8, name, "tls"))
         &.{"-fPIC"}
+    else if (std.mem.eql(u8, name, "libc.c") or std.mem.eql(u8, name, "ifunc.c") or std.mem.eql(u8, name, "needed_ref.c"))
+        &.{"-fPIC"}
+    else if (std.mem.eql(u8, name, "copy.c") or std.mem.eql(u8, name, "shared_user.c"))
+        // Another module's data without the GOT, which the executable must
+        // copy. Clang compiles so only for musl.
+        &.{ "-target", "x86_64-linux-musl", "-fno-PIC" }
     else if (std.mem.eql(u8, name, "asm_cpp.S"))
         &.{"-DASM_EXTRA=100"}
     else if (std.mem.eql(u8, name, "trace.c"))
@@ -1199,6 +1226,37 @@ fn addLinked(b: *std.Build, bs2: *std.Build.Step.Compile, compile: *std.Build.St
     if (std.mem.eql(u8, name, "ctor.c")) compile.addFileArg(ccObject(b, name, "2", &.{"-DSECOND"}));
 }
 
+/// Links the shared library `lib<name>.so`, which the program finds through
+/// its DT_RUNPATH. bs2 links bsinputs, of Zig and C sources, an object and
+/// an archive, whose thread-locals have the general-dynamic,
+/// local-dynamic and descriptor models; upstream's Clang links the others,
+/// without libc, whose stubs it would take 20 s to build.
+fn addSharedLibrary(b: *std.Build, bs2: *std.Build.Step.Compile, compile: *std.Build.Step.Run, name: []const u8, first: *std.Build.Step) void {
+    const lib = if (std.mem.eql(u8, name, "bsinputs")) lib: {
+        const lib = b.addRunArtifact(bs2);
+        lib.setName("bs2 build-lib -dynamic");
+        lib.step.dependOn(first);
+        lib.setEnvironmentVariable("BS_ZIG", upstreamZig(b));
+        lib.addArgs(&.{ "build-lib", "-dynamic", "-lc", "-target", "x86_64-linux-gnu", "--name", name });
+        for ([_][]const u8{ "so_lib.zig", "merge.c", "so_interpose.c", "so_hidref.c", "so_libc.c" }) |source| lib.addFileArg(b.path(b.fmt("test/link_input/{s}", .{source})));
+        lib.addFileArg(ccObject(b, "tls.c", "so", &.{"-fPIC"}));
+        lib.addFileArg(ccArchive(b, ccObject(b, "so_desc_gcc.s", "", &.{}), "libdesc.a"));
+        break :lib lib;
+    } else lib: {
+        const lib = b.addSystemCommand(&.{ upstreamZig(b), "cc", "-target", "x86_64-linux-gnu", "-shared", "-fPIC", "-nostdlib", "-fno-sanitize=undefined", b.fmt("-Wl,-soname,lib{s}.so", .{name}) });
+        const d = std.mem.eql(u8, name, "needed_d");
+        if (d) lib.addArg("-DNEEDED_D");
+        const source = if (d) "needed_c" else if (std.mem.eql(u8, name, "sotls")) "so_tls" else name;
+        if (std.mem.eql(u8, name, "shared")) lib.addPrefixedFileArg("-Wl,--version-script=", b.path("test/link_input/shared.map"));
+        lib.addFileArg(b.path(b.fmt("test/link_input/{s}.c", .{source})));
+        break :lib lib;
+    };
+    const file = lib.addOutputFileArg2(b.fmt("lib{s}.so", .{name}), .{ .prefix = if (std.mem.eql(u8, name, "bsinputs")) "-femit-bin=" else "-o" });
+    compile.addFileArg(file);
+    compile.addArg("-rpath");
+    compile.addDirectoryArg(file.dirname());
+}
+
 fn ccArchive(b: *std.Build, object: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
     const ar = b.addSystemCommand(&.{ upstreamZig(b), "ar", "rcs" });
     const archive = ar.addOutputFileArg2(name, .{});
@@ -1207,8 +1265,8 @@ fn ccArchive(b: *std.Build, object: std.Build.LazyPath, name: []const u8) std.Bu
 }
 
 /// test/link_input's `source` compiled by upstream's Clang, without UBSan,
-/// whose runtime bs2 does not link. `suffix` tells apart the objects of one
-/// source.
+/// whose runtime takes longer to compile than a program. `suffix` tells apart
+/// the objects of one source.
 fn ccObject(b: *std.Build, source: []const u8, suffix: []const u8, flags: []const []const u8) std.Build.LazyPath {
     const cc = b.addSystemCommand(&.{ upstreamZig(b), "cc", "-target", "x86_64-linux-gnu", "-fno-sanitize=undefined", "-c" });
     cc.addArgs(flags);
@@ -1274,8 +1332,13 @@ fn compileCases(b: *std.Build) *std.Build.Module {
         _ = files.addCopyFile(b.path(path), b.fmt("run/{s}", .{entry.name}));
         w.print("    .{{ \"{s}\", @embedFile(\"run/{s}\") }},\n", .{ entry.name, entry.name }) catch @panic("OOM");
     }
-    for ([_][]const u8{ "shuffle_same_operand", "memcpy_own" }) |name| _ = files.addCopyFile(b.path(b.fmt("test/run/{s}.zig", .{name})), b.fmt("run/{s}.zig", .{name}));
-    w.writeAll("};\npub const shuffle_same_operand = @embedFile(\"run/shuffle_same_operand.zig\");\npub const memcpy_own = @embedFile(\"run/memcpy_own.zig\");\npub const rt = @embedFile(\"run/rt.zig\");\n") catch @panic("OOM");
+    w.writeAll("};\npub const runs = struct {\n") catch @panic("OOM");
+    for (compiled_alone ++ thread_checked) |name| {
+        _ = files.addCopyFile(b.path(b.fmt("test/run/{s}", .{name})), b.fmt("run/{s}", .{name}));
+        w.print("    pub const {s} = @embedFile(\"run/{s}\");\n", .{ name[0 .. name.len - ".zig".len], name }) catch @panic("OOM");
+    }
+    _ = files.addCopyFile(b.path("test/run/inline_trace/dep.zig"), "run/inline_trace/dep.zig");
+    w.writeAll("    pub const inline_trace_dep = @embedFile(\"run/inline_trace/dep.zig\");\n};\npub const rt = @embedFile(\"run/rt.zig\");\n") catch @panic("OOM");
     const objects = [_]struct { []const u8, std.Build.LazyPath }{
         .{ "comdat1", ccObject(b, "comdat1.s", "", &.{}) },
         .{ "comdat2", ccObject(b, "comdat2.s", "", &.{}) },

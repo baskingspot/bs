@@ -1,3 +1,8 @@
+//! exit: 0
+//! libc: true
+//! link: libc.c
+//! stdout: "x=21 twice=42 len=3\nbye from atexit\nbye\n"
+//! stderr: "1 123\n"
 //! Calls a C object that calls glibc, linked with -lc (build.zig,
 //! `addLinkInputTests`); upstream prints the same.
 const std = @import("std");
