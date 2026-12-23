@@ -27,7 +27,7 @@ The root module's mode decides. A Debug program with a release-mode dependency u
 
 Values up to a register's size are LLVM values, slices and other pairs are two of them, and the rest are memory. An aggregate is read where it is when nothing can write that memory before its last use, and a `const` local with one initializer is that value's memory. Otherwise it is copied when loaded.
 
-The value or local of a function's last `return` is built in the memory for the result, also inside an optional or error union. LLVM does that alone only for the result of another call. zwasm pops a 2.6 KB frame per call and drops it: in ReleaseSafe the two copies took 40% of `fib(30)`, and with one left LLVM inlines the function and drops that one too.
+The value or local of a function's last `return` is built in the memory for the result, also inside an optional or error union. LLVM does that alone only for the result of another call. A local of at most 128 bytes keeps memory of its own, because LLVM moves fields to registers only there: in place, the line and column that `superhtml` counts made its formatter 1.6 times slower. zwasm pops a 2.6 KB frame per call and drops it: in ReleaseSafe the two copies took 40% of `fib(30)`, and with one left LLVM inlines the function and drops that one too.
 
 LLVM also gets facts, each kind behind a field of `Facts` so that it can be measured and tested alone. The unproven ones stay out: `dereferenceable` on `*T`, `noundef`, enum ranges in ReleaseSafe, and `readonly` on every `*const T`. The arms Zig marks unlikely, errors among them, are unlikely here too. Without that LLVM left zwasm's interpreter calls in place, and `fib(30)` took 1.44 times as long as Zig's.
 

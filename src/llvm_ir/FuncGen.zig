@@ -377,6 +377,9 @@ fn findReturned(f: *FuncGen) void {
     if (f.returned) |source| _ = f.const_stores.remove(source);
 }
 
+/// Bytes that LLVM copies in a few vector registers.
+const small_result = 128;
+
 /// What a `ret` of `whole` after `before` returns: a local, or a value when
 /// the local may change between loading and returning it, since that takes a
 /// copy.
@@ -392,6 +395,9 @@ fn returnedBy(f: *const FuncGen, before: []const Inst.Index, whole: Inst.Index) 
     const local = datas[@backingInt(value)].ty_op.operand.toIndex() orelse return value;
     if (tags[@backingInt(local)] != .alloc or datas[@backingInt(local)].ty == .none) return value;
     const p = Type.ptrInfo(f.ip, datas[@backingInt(local)].ty);
+    // LLVM keeps a local's fields in registers only while the local is this
+    // function's own memory, which gains more than one small copy costs.
+    if (Type.abiSize(f.ip, p.child) <= small_result) return value;
     if (p.flags.is_volatile or p.child != datas[@backingInt(value)].ty_op.ty or f.m.pointeeAlign(p) > f.m.alignOf(p.child)) return value;
     var it = std.mem.reverseIterator(before);
     while (it.next()) |i| {
