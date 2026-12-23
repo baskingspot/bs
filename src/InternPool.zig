@@ -491,6 +491,8 @@ pub const CallingConvention = enum(u8) {
     /// arguments in x20-x28, then x0-x7, and no callee-saved registers
     /// but fp and lr.
     aarch64_preserve_none,
+    /// x86_64's, which only LLVM compiles.
+    x86_64_preserve_none,
 };
 
 // ast-grep-ignore: public-struct-field-default -- record: built once for the pointer kind

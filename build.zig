@@ -120,7 +120,7 @@ pub fn build(b: *std.Build) void {
     // LLVM takes a minute per mode, so this is not in the default suite. What
     // LLVM is told must not change what a program does: the corpus also runs
     // without it.
-    const release_step = b.step("test-bs2-release", "Check test/bs2/corpus and upstream's test/behavior in bs2's release modes");
+    const release_step = b.step("test-bs2-release", "Check test/bs2/corpus and upstream's test/behavior and test/c_abi in bs2's release modes");
     for ([_][]const u8{ "-OReleaseSafe", "-OReleaseFast", "-OReleaseFast" }, [_][]const u8{ "", "", "all,merge,forward,prune,thread" }) |mode, without| {
         const compile = b.addRunArtifact(driver_exe);
         compile.setEnvironmentVariable("BS_LLVM_WITHOUT", without);
@@ -138,6 +138,11 @@ pub fn build(b: *std.Build) void {
         trace.expectExitCode(1);
         for ([_][]const u8{ "error: Low\n", "trace.zig:7:16: ", "trace.zig:12:16: ", "trace.zig:18:16: " }) |line| trace.expectStdErrMatch(line);
         release_step.dependOn(&trace.step);
+        const c_abi = b.addRunArtifact(driver_exe);
+        c_abi.addArgs(&.{ "test", mode, "-lc", "-target", "x86_64-linux-musl" });
+        for ([_][]const u8{ "main.zig", "cfuncs.c" }) |path| c_abi.addFileArg(b.path(b.fmt("upstream/test/c_abi/{s}", .{path})));
+        c_abi.expectExitCode(0);
+        release_step.dependOn(&c_abi.step);
         const behavior = b.addRunArtifact(driver_exe);
         behavior.addArgs(&.{ "test", mode, "-target", "x86_64-linux" });
         behavior.addFileArg(b.path("upstream/test/behavior.zig"));

@@ -40,8 +40,6 @@ cc: InternPool.CallingConvention,
 return_type: Index,
 /// Where a result returned in memory goes; empty if there is none.
 return_pointer: []const u8,
-/// How a C function returns.
-c_return: c_abi.Class,
 /// The error return trace that this function passes on: its first
 /// parameter, or what `set_err_return_trace` set.
 trace: []const u8,
@@ -129,7 +127,6 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
         .return_type = ty.return_type,
         .return_pointer = "",
         .trace = "null",
-        .c_return = if (ty.cc == .c) c_abi.classify(m.ip, ty.return_type, true) else .none,
         .null_is_valid = false,
         .scopes = .empty,
         .line = 0,
@@ -751,7 +748,14 @@ fn elements(f: *FuncGen, ref: Ref) Error!Pointee {
 
 /// The registers left for the arguments of a C function: a value that takes
 /// two goes to the stack whole if one is missing.
-const Registers = struct { general: u8, vector: u8 };
+const Registers = struct {
+    general: u8,
+    vector: u8,
+
+    fn of(cc: InternPool.CallingConvention) Registers {
+        return .{ .general = if (cc == .x86_64_preserve_none) 12 else 6, .vector = 8 };
+    }
+};
 
 const Passing = union(enum) {
     none,
@@ -779,8 +783,9 @@ fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Regi
                 else => .reference,
             };
         },
-        .c => {
+        .c, .x86_64_preserve_none => {
             const class = c_abi.classify(f.ip, ty, false);
+            const is_vector = Type.class(f.ip, ty) == .vector;
             switch (class) {
                 .none => return .none,
                 .int, .sse, .int_pair, .x87, .elems => {
@@ -791,7 +796,8 @@ fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Regi
                     };
                     regs.general -|= general;
                     if (class == .sse) regs.vector -|= 1;
-                    if (how == .value) return .value;
+                    // LLVM would pass a vector in a vector register.
+                    if (how == .value and !(class == .int and is_vector)) return .value;
                     return switch (class) {
                         .int => .{ .pieces = .{ try f.arena.print("i{d}", .{size * 8}), "" } },
                         .sse => .{ .pieces = .{ if (size == 16) "<2 x double>" else if (size == 8) "double" else "float", "" } },
@@ -808,7 +814,6 @@ fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Regi
                     if (need.general > regs.general or need.vector > regs.vector) return .stack;
                     regs.general -= need.general;
                     regs.vector -= need.vector;
-                    if (how == .value and Type.class(f.ip, ty) == .vector) return .value;
                     return .{ .pieces = try f.pieces(parts, size) };
                 },
                 .memory, .xwords, .qwords3 => return .stack,
@@ -821,7 +826,7 @@ fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Regi
 fn pieces(f: *FuncGen, parts: [2]c_abi.Eb, size: u64) Error![2][]const u8 {
     var out: [2][]const u8 = .{ "", "" };
     for (parts, &out, 0..) |p, *o, i| if (p != .none) {
-        const bytes = @min(8, size - 8 * i);
+        const bytes: u64 = @min(8, size - 8 * i);
         o.* = if (p == .int) try f.arena.print("i{d}", .{bytes * 8}) else if (bytes == 8) "double" else if (bytes == 4) "float" else return f.unsupported("a C value with {d} bytes in a vector register", .{bytes});
     };
     return out;
@@ -843,11 +848,11 @@ fn result(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index) Error!Result
             1, 2, 4, 8 => .{ try f.arena.print("i{d}", .{size * 8}), "" },
             else => if (how == .value and size == 16) .{ "<2 x i64>", "" } else return in_memory,
         },
-        .c => switch (c_abi.classify(f.ip, ty, true)) {
+        .c, .x86_64_preserve_none => switch (c_abi.classify(f.ip, ty, true)) {
             .none => unreachable, // it has runtime bits
             .memory => return in_memory,
-            .agg => |p| if (how == .value and Type.class(f.ip, ty) == .vector) return .{ .text = try f.text(ty), .in_memory = false, .coerced = null } else try f.pieces(p, size),
-            else => |class| if (how == .value) return .{ .text = try f.text(ty), .in_memory = false, .coerced = null } else .{ switch (class) {
+            .agg => |p| try f.pieces(p, size),
+            else => |class| if (how == .value and !(class == .int and Type.class(f.ip, ty) == .vector)) return .{ .text = try f.text(ty), .in_memory = false, .coerced = null } else .{ switch (class) {
                 .int => try f.arena.print("i{d}", .{size * 8}),
                 .int_pair => "i128",
                 .sse => if (size == 16) "<2 x double>" else if (size == 8) "double" else "float",
@@ -869,6 +874,7 @@ fn conventionText(cc: InternPool.CallingConvention) []const u8 {
     return switch (cc) {
         .auto => "fastcc ",
         .x86_64_win => "win64cc ",
+        .x86_64_preserve_none => "preserve_nonecc ",
         else => "",
     };
 }
@@ -918,7 +924,7 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
     const res = try f.result(cc, ty.return_type);
     try w.print("define internal {s}{s}{s} @.f{d}(", .{ conventionText(cc), extensionPrefix(f.extension(cc, ty.return_type)), res.text, @backingInt(f.ir.func) });
     var first = true;
-    var regs: Registers = .{ .general = 6, .vector = 8 };
+    var regs: Registers = .of(cc);
     if (cc == .auto and f.m.zcu.fe.any_error_tracing) {
         f.trace = "%trace";
         try separate(w, &first);
@@ -952,7 +958,7 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
                 break :slice .{ .value = try f.pair("{ ptr, i64 }", "ptr", p, "i64", try f.arena.print("{s}.len", .{p})) };
             },
             .reference => reference: {
-                try w.print("ptr{s} {s}", .{ try f.referenceAttributes(arg.ty), p });
+                try w.print("ptr{s} {s}", .{ if (cc == .auto) try f.referenceAttributes(arg.ty) else "", p });
                 break :reference if (f.m.repr(arg.ty) == .memory) .{ .memory = p } else try f.load(arg.ty, p, .{ .alignment = f.m.alignOf(arg.ty) });
             },
             .stack => stack: {
@@ -1003,7 +1009,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
     var out: Writer.Allocating = .init(f.arena);
     const w = &out.writer;
     var first = true;
-    var regs: Registers = .{ .general = 6, .vector = 8 };
+    var regs: Registers = .of(cc);
     var slot_ptr: []const u8 = "";
     if (cc == .auto and f.m.zcu.fe.any_error_tracing) {
         try separate(w, &first);
@@ -1030,7 +1036,12 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
                 const len = try f.extract("{ ptr, i64 }", v, 1);
                 try w.print("ptr{s} {s}, i64{s} {s}", .{ try f.pointerAttributes(arg_ty, no_alias), p, try f.lengthRange(arg_ty), len });
             },
-            .reference => try w.print("ptr{s} {s}", .{ try f.referenceAttributes(arg_ty), if (f.m.repr(arg_ty) == .memory) try f.memory(arg) else try f.spill(arg_ty, try f.get(arg)) }),
+            // A Win64 callee may write to what it gets.
+            .reference => if (cc != .auto) {
+                const s = try f.slotFor(arg_ty);
+                try f.store(arg_ty, if (f.m.repr(arg_ty) == .memory) .{ .memory = try f.memory(arg) } else try f.get(arg), s, .{ .alignment = f.m.alignOf(arg_ty) });
+                try w.print("ptr {s}", .{s});
+            } else try w.print("ptr{s} {s}", .{ try f.referenceAttributes(arg_ty), if (f.m.repr(arg_ty) == .memory) try f.memory(arg) else try f.spill(arg_ty, try f.get(arg)) }),
             .stack => {
                 const alignment = @max(8, f.m.alignOf(arg_ty));
                 const s = try f.slot(Type.abiSize(ip, arg_ty), alignment);

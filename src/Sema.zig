@@ -6815,6 +6815,7 @@ fn ccName(target: InternPool.Target, cc: InternPool.CallingConvention) []const u
         .@"inline" => "inline",
         .x86_64_win => "x86_64_win",
         .aarch64_preserve_none => "aarch64_preserve_none",
+        .x86_64_preserve_none => "x86_64_preserve_none",
     };
 }
 
@@ -8973,10 +8974,12 @@ fn internCallconv(sema: *Sema, block: *Block, src: Src, cc: Callconv) CompileErr
             .x86_64_win
         else if (cc.tag == .aarch64_preserve_none and target != .x86_64_linux)
             .aarch64_preserve_none
+        else if (cc.tag == .x86_64_preserve_none and sema.ip.llvm)
+            .x86_64_preserve_none
         else {
             // As upstream, a convention of another architecture is an
             // error, and so is one that upstream's own x86_64 backend does
-            // not support: bs supports the same ones.
+            // not support: bs's supports the same ones.
             if (cc.tag != .async) {
                 const archs = std.Target.Cpu.Arch.fromCallingConvention(cc.tag);
                 if (std.mem.findScalar(std.Target.Cpu.Arch, archs, target.arch()) == null) {
@@ -8986,7 +8989,8 @@ fn internCallconv(sema: *Sema, block: *Block, src: Src, cc: Callconv) CompileErr
                 }
             }
             return switch (target) {
-                .x86_64_linux => sema.fail(block, src, "calling convention '{s}' not supported by compiler backend 'stage2_x86_64'", .{@tagName(cc.tag)}),
+                // Upstream's LLVM backend has the other x86_64 conventions.
+                .x86_64_linux => if (sema.ip.llvm) sema.fail(block, src, "bs does not support calling convention '{s}' in release modes yet", .{@tagName(cc.tag)}) else sema.fail(block, src, "calling convention '{s}' not supported by compiler backend 'stage2_x86_64'", .{@tagName(cc.tag)}),
                 // Upstream's LLVM backend has the other aarch64 conventions.
                 .aarch64_macos, .aarch64_linux => sema.fail(block, src, "bs does not support calling convention '{s}' on {s} yet", .{ @tagName(cc.tag), target.name() }),
             };
