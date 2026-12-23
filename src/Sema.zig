@@ -17532,13 +17532,17 @@ fn optionalPayloadPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, safe: bool
     // Memory known only at run time (a global `var`) is set and checked
     // at run time, through its comptime-known address, as upstream.
     if (sema.resolveValue(ptr)) |pv| if (try sema.comptimePtrRoot(pv) != .int) {
-        if (set) {
-            if (try sema.comptimePtrRoot(pv) == .comptime_alloc) {
-                try sema.comptimeStore(block, src, pv, try sema.intern(.{ .opt = .{ .ty = p.child, .val = try sema.undefValue(child) } }));
-                return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = result_ty, .base = .{ .field = .{ .base = pv, .index = 0 } } } }));
-            }
-        } else if (try sema.comptimeLoadOrNull(block, src, pv)) |v| {
+        const known = if (set) blk: {
+            if (try sema.comptimePtrRoot(pv) != .comptime_alloc) break :blk false;
+            try sema.comptimeStore(block, src, pv, try sema.intern(.{ .opt = .{ .ty = p.child, .val = try sema.undefValue(child) } }));
+            break :blk true;
+        } else if (try sema.comptimeLoadOrNull(block, src, pv)) |v| blk: {
             if (safe and !sema.isUndef(v) and ip.keyPayload(.opt, v).val == .none) return sema.fail(block, src, "unable to unwrap null", .{});
+            break :blk true;
+        } else false;
+        if (known) {
+            // A pointer-like optional is its pointer, also when null.
+            if (Type.optionalReprIsPtr(ip, child)) return .fromInterned(try sema.retypePtrValue(pv, result_ty));
             return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = result_ty, .base = .{ .field = .{ .base = pv, .index = 0 } } } }));
         }
     };

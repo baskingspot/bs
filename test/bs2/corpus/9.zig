@@ -5959,3 +5959,27 @@ pub const case_5683 = .{
     }.start,
     42,
 };
+
+pub const case_5684 = .{ struct {
+    fn check(ok: bool) void {
+        if (!ok) unreachable;
+    }
+    pub fn start() u8 {
+        comptime {
+            var x: u8 = 1;
+            var addr: ?*const u8 = &x;
+            const p = &addr.?;
+            addr = null;
+            check(@intFromPtr(@as(*allowzero const u8, @ptrCast(@as(*const ?*const u8, @ptrCast(p)).*))) == 0);
+            addr = &x;
+            check(p.* == &x);
+            var e: anyerror!?*const u8 = &x;
+            const q = &(e catch unreachable).?;
+            e = error.A;
+            const y: u8 = 8;
+            e = &y;
+            check(q.*.* == 8);
+        }
+        return 42;
+    }
+}.start, 42 };
