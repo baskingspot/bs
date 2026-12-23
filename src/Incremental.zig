@@ -597,6 +597,27 @@ fn linkInputsChanged(inc: *const Incremental, m: *const Manifest) !bool {
     return false;
 }
 
+/// Drops the names of atoms that this link leaves out. The manifest lists
+/// the names of the last full build's compiler_rt functions, and an edit may
+/// have removed the only use of one, such as a 128-bit division.
+fn keepLinkedNames(gpa: Allocator, m: *const Manifest, atoms: []const Manifest.NumberedAtom, names: *std.ArrayList(Emit.RtName)) !void {
+    if (names.items.len == 0) return;
+    var linked: std.AutoHashMapUnmanaged(u32, bool) = .empty;
+    defer linked.deinit(gpa);
+    for (names.items) |n| if (m.symbol(@backingInt(n.key))) |number| try linked.put(gpa, number, false);
+    for (atoms) |a| if (linked.getPtr(a.symbol)) |l| {
+        l.* = true;
+    };
+    var kept: usize = 0;
+    for (names.items) |n| {
+        const number = m.symbol(@backingInt(n.key)) orelse continue;
+        if (!linked.get(number).?) continue;
+        names.items[kept] = n;
+        kept += 1;
+    }
+    names.shrinkRetainingCapacity(kept);
+}
+
 /// Whether a donor's build may replay lazily as far as its link inputs go:
 /// they are only runtime libraries (`link_archives_from`), the very ones
 /// donor manifest `m` links, unchanged. Every `-lc` executable links
@@ -790,6 +811,7 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
             _ => return inc.noLink("unknown link symbol kind", .{}),
         }
     }
+    try keepLinkedNames(gpa, m, in.numbered, &rt_aliases);
     const cwd = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(cwd);
     const gathered = now(io);

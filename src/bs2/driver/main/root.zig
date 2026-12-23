@@ -652,7 +652,9 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
     process.gpa = std.heap.smp_allocator;
     process.environ_map = try arena.create(std.process.Environ.Map);
     process.environ_map.* = try testing.environ.createMap(arena);
-    try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = "pub fn main() u8 { return @import(\"lib.zig\").value(); }" });
+    // Compiling std's panic handler takes a Debug bs2 seven seconds.
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = "pub const panic = @import(\"std\").debug.no_panic; pub fn main() u8 { return @import(\"lib.zig\").value(); }" });
+    const divide = "pub fn value() u8 { var n: u128 = 84; _ = &n; var d: u128 = 2; _ = &d; return @intCast(n / d); }";
     const Step = struct { lib: ?[]const u8, exit: u8 = 0, hit: bool = false, undefined: bool = false, message: ?[]const u8 = null };
     for ([_][]const []const u8{ &.{"-fno-emit-bin"}, &.{}, &.{"-lc"} }) |flags| {
         const args = try std.mem.concat(arena, []const u8, &.{ &.{ "build-exe", root, "--listen=-", "--cache-dir", dir }, flags });
@@ -668,8 +670,9 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
             // Only a check may leave a symbol undefined, and the build after
             // it must not take the check's word for it.
             .{ .lib = "extern fn missing() u8; pub fn value() u8 { return missing(); }", .undefined = true },
-            .{ .lib = "pub fn value() u8 { return 42; }", .exit = 42 },
-            .{ .lib = "pub fn value() u8 { return 42; }", .exit = 42, .hit = true },
+            // The next edit removes the only use of compiler_rt's __udivti3.
+            .{ .lib = divide, .exit = 42 },
+            .{ .lib = divide, .exit = 42, .hit = true },
             .{ .lib = "pub fn value() u8 { return 7; }", .exit = 7 },
             .{ .lib = "pub fn value() u8 { return 256; }", .message = "type 'u8' cannot represent integer value '256'" },
             .{ .lib = "pub fn value() u8 { return (; }", .message = "expected expression, found ';'" },
