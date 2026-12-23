@@ -939,9 +939,11 @@ test "the session's target decides the code, and a cache keeps each target's apa
         .{ .triple = "aarch64-linux", .no_llvm = true, .magic = "\x7fELF", .machine = .AARCH64, .seen = "<aarch64-linux generic stage2_aarch64>" },
         .{ .triple = "aarch64-macos", .magic = "\xcf\xfa\xed\xfe", .seen = "<aarch64-macos apple_m1 stage2_llvm>" },
     };
-    for ([_][]const u8{ "off", "on" }) |mode| {
+    // An image in memory costs a full compile: only Mach-O's, which no other
+    // test asks for.
+    for ([_][]const u8{ "off", "on", "on" }, [_]bool{ false, false, true }, [_][]const Case{ cases[cases.len - 1 ..], &cases, &cases }) |mode, again, some| {
         try process.environ_map.put("BS_CACHE", mode);
-        for ([_]bool{ false, true }) |again| for (cases) |case| {
+        for (some) |case| {
             var session = Session.init(std.heap.smp_allocator);
             defer session.deinit();
             session.target = try target.resolve(case.triple, &builtin.target);
@@ -950,12 +952,12 @@ test "the session's target decides the code, and a cache keeps each target's apa
             if (case.cpu) |name| session.target.cpu = try resolveCpu(arena, io, &session.target, name, &errors.writer);
             var revision: Revision = .init(arena, &host, root);
             const artifact = (try revision.update(&session, command)).artifact orelse return error.TestMissingArtifact;
-            try testing.expectEqual(again and std.mem.eql(u8, mode, "on"), artifact.cache_hit);
+            try testing.expectEqual(again, artifact.cache_hit);
             const image = try Dir.cwd().readFileAlloc(io, try revision.cacheOutput(artifact.digest, "a.o"), arena, .limited(1 << 24));
             try testing.expectStringStartsWith(image, case.magic);
             if (case.machine) |machine| try testing.expectEqual(@backingInt(machine), std.mem.readInt(u16, image[18..20], .little));
             try testing.expect(std.mem.find(u8, image, case.seen) != null);
-        };
+        }
     }
 
     // No release code for a target whose IR bs does not write.
