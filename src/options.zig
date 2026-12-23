@@ -1412,7 +1412,7 @@ test "an option bs has no code for is refused where it would change the output" 
     const env: std.process.Environ.Map = .init(a);
     const gnu = [_][]const u8{ "-lc", "-target", "x86_64-linux-gnu" };
     const macos = [_][]const u8{ "-target", "aarch64-macos" };
-    const Case = struct { command: Command = .build_exe, args: []const []const u8, target: []const []const u8 = &.{}, refused: bool = true };
+    const Case = struct { command: Command = .build_exe, args: []const []const u8, target: []const []const u8 = &.{ "-target", "x86_64-linux" }, refused: bool = true };
     for ([_]Front{ .bs, .bs2 }) |front| for ([_]Case{
         .{ .args = &.{ "-iquote", "dir" } },
         .{ .args = &.{ "--libc", "libc.txt" }, .refused = false },

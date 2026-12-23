@@ -18,6 +18,8 @@ pub fn main(init: std.process.Init) !void {
     return core.cli.run(init, .bs2);
 }
 
+const x86_64_linux_host = @import("builtin").target.os.tag == .linux and @import("builtin").target.cpu.arch == .x86_64;
+
 /// Builds as `bs2 <command> <args> --listen=-` in a directory of its own.
 const Project = struct {
     tmp: testing.TmpDir,
@@ -125,7 +127,7 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
             const output = reply.output.?;
             if (last) |digest| try testing.expectEqual(step.hit, std.mem.eql(u8, &digest, &output.digest));
             last = output.digest;
-            const runs = flags.len < 3 or @import("builtin").target.os.tag == .linux and @import("builtin").target.cpu.arch == .x86_64;
+            const runs = flags.len < 3 or x86_64_linux_host;
             if (!check and runs) try testing.expectEqual(step.exit, try p.run(output.bin.?));
         }
     }
@@ -156,6 +158,8 @@ test "a new header that hides an included one is used by the next build" {
     // Debug's cache, the record of an output the cache cannot take, and
     // LLVM's each decide by themselves that nothing changed.
     for ([_][]const []const u8{ &.{}, &.{"-fPIE"}, &.{"-Ofast"} }) |flags| {
+        // The release modes are for x86_64-linux.
+        if (!x86_64_linux_host and flags.len != 0 and std.mem.eql(u8, flags[0], "-Ofast")) continue;
         try p.write("second/angled.h", "#define ANGLED 1");
         try p.write("second/quoted.h", "#define QUOTED 10");
         var listener = try p.listen(.build_exe, try std.mem.concat(arena, []const u8, &.{ flags, &.{
