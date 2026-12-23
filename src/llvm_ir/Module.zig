@@ -36,6 +36,8 @@ options: Options,
 /// Owns names, type texts and declarations.
 arena: std.heap.ArenaAllocator,
 functions: Writer.Allocating,
+/// The jump tables of labeled switches.
+tables: Writer.Allocating,
 metadata: Writer.Allocating,
 metadata_len: u32,
 types: std.AutoHashMapUnmanaged(Index, []const u8),
@@ -78,6 +80,10 @@ pub const Options = struct {
     /// Copies and loads whose value is at hand go (`codegen/forward.zig`),
     /// and aggregates are read in place where nothing can write them.
     forward: bool,
+    /// Neither branches that `prove` decided nor what only they used.
+    prune: bool,
+    /// `continue :label x` branches straight to its case.
+    thread: bool,
 };
 
 /// What LLVM is told about the program beyond its instructions. Each kind
@@ -122,6 +128,7 @@ pub fn init(gpa: Allocator, zcu: *Zcu, options: Options) Module {
         .options = options,
         .arena = .init(gpa),
         .functions = .init(gpa),
+        .tables = .init(gpa),
         .metadata = .init(gpa),
         // 0 is the compile unit, 1 its file, 2 every function's type, 3 to
         // 5 the module flags.
@@ -147,6 +154,7 @@ pub fn deinit(m: *Module) void {
     const gpa = m.gpa;
     m.arena.deinit();
     m.functions.deinit();
+    m.tables.deinit();
     m.metadata.deinit();
     m.types.deinit(gpa);
     m.used_functions.deinit(gpa);
@@ -195,6 +203,7 @@ pub fn unsupported(m: *Module, comptime fmt: []const u8, args: anytype) Error {
 /// The module's text, after analysis, or null if it reported an error. The
 /// caller owns it.
 pub fn finish(m: *Module) !?[]u8 {
+    if (m.zcu.failed()) return null;
     var out: Writer.Allocating = .init(m.gpa);
     defer out.deinit();
     m.write(&out.writer) catch |err| switch (err) {
@@ -306,6 +315,7 @@ fn write(m: *Module, w: *Writer) Error!void {
         const nav = ip.getNav(ip.keyPayload(.func, f).owner_nav);
         return m.unsupported("'{s}' is referenced but has no body", .{ip.stringSlice(nav.name)});
     };
+    try w.writeAll(m.tables.written());
     try w.writeAll(m.functions.written());
 
     try w.print("attributes #0 = {{ nounwind{s} \"frame-pointer\"=\"{s}\" \"target-cpu\"=\"{s}\"{s} }}\n", .{

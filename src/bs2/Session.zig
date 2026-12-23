@@ -259,6 +259,8 @@ const Run = struct {
                 .debug_info = !s.strip,
                 .unwind_tables = true,
                 .merge = true,
+                .thread = true,
+                .prune = true,
                 .forward = true,
             } else null,
         };

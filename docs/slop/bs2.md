@@ -56,7 +56,9 @@ Values up to a register's size are LLVM values, slices and other pairs are two o
 
 LLVM also gets facts, each kind behind a field of `Facts` so that it can be measured and tested alone. The unproven ones stay out: `dereferenceable` on `*T`, `noundef`, enum ranges in ReleaseSafe, and `readonly` on every `*const T`. The arms Zig marks unlikely, errors among them, are unlikely here too. Without that LLVM left zwasm's interpreter calls in place, and `fib(30)` took 1.44 times as long as Zig's.
 
-`BS_LLVM_WITHOUT` names facts and steps to leave out (`all`, `merge`, `forward`, or a field of `Facts`), and `-femit-llvm-ir=<path>` writes what LLVM gets.
+In a labeled switch, `continue :label x` branches straight to its case. When two or more places continue with a value, each jumps through one shared table, as in upstream's code. Through one dispatch block instead, `ziggy fmt` executed 16% more instructions.
+
+`BS_LLVM_WITHOUT` names facts and steps to leave out (`all`, `merge`, `forward`, `prune`, `thread`, or a field of `Facts`), and `-femit-llvm-ir=<path>` writes what LLVM gets.
 
 These fail with an error: targets other than x86_64-linux, `@cVaArg` of an aggregate, address spaces other than the generic one, and `@byteSwap` of a vector.
 

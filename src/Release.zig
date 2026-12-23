@@ -60,6 +60,8 @@ pub fn compile(init: std.process.Init, job: *const compilation.Job, frontend: Fr
             .debug_info = !opts.strip,
             .unwind_tables = opts.unwind_tables != .none,
             .merge = true,
+            .thread = true,
+            .prune = true,
             .forward = true,
         }, init.environ_map.get("BS_LLVM_WITHOUT") orelse ""),
     }) orelse return .{ .errors = host.errors, .sources = host.sources.items };
@@ -85,7 +87,7 @@ fn without(options: Core.llvm.Options, names: []const u8) Core.llvm.Options {
         inline for (@typeInfo(Core.llvm.Facts).@"struct".field_names) |field| {
             if (std.mem.eql(u8, name, field)) @field(o.facts, field) = false;
         }
-        inline for (.{ "merge", "forward" }) |step| {
+        inline for (.{ "merge", "forward", "prune", "thread" }) |step| {
             if (std.mem.eql(u8, name, step)) @field(o, step) = false;
         }
     }
@@ -169,6 +171,8 @@ pub fn compilerRt(init: std.process.Init, job: *const compilation.Job) !File {
             .debug_info = false,
             .unwind_tables = false,
             .merge = true,
+            .thread = true,
+            .prune = true,
             .forward = true,
         },
     }) orelse return .{ .errors = host.errors };

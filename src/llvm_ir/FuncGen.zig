@@ -52,8 +52,11 @@ location: []const u8,
 /// The current instruction's: ` fast` in float operations under
 /// `@setFloatMode(.optimized)`, else empty.
 fast: []const u8,
-/// How often each instruction is an operand.
-uses: []const u32,
+/// How often each instruction is an operand of one that is `written`.
+uses: []u32,
+/// What gets lowered: neither sides of branches that `prove` decided, nor
+/// what only they or the decided conditions used.
+written: std.bit_set.Dynamic,
 /// Whole stores to each `const` local.
 const_stores: std.AutoHashMapUnmanaged(Inst.Index, u32),
 /// The body being written, by a number of its own, and what follows the
@@ -69,6 +72,10 @@ unplaced: std.AutoHashMapUnmanaged(Inst.Index, u32),
 in_place: std.AutoHashMapUnmanaged(Inst.Index, void),
 /// The basic block being written has ended: nothing runs until `start`.
 ended: bool,
+/// The labeled switches being lowered, by their loop.
+dispatches: std.AutoHashMapUnmanaged(Inst.Index, Dispatch),
+/// The store just lowered.
+stored: ?@FieldType(Inst.Data, "bin_op"),
 
 const Value = union(enum) {
     none,
@@ -126,6 +133,7 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
         .location = "",
         .fast = "",
         .uses = &.{},
+        .written = try .initEmpty(a, ir.instructions.len),
         .const_stores = .empty,
         .body = 0,
         .bodies = 0,
@@ -133,6 +141,8 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
         .unplaced = .empty,
         .in_place = .empty,
         .ended = false,
+        .dispatches = .empty,
+        .stored = null,
     };
     try f.countUses();
     const subprogram = if (m.options.debug_info) try m.subprogram(ir.func) else 0;
@@ -267,16 +277,56 @@ fn countUses(f: *FuncGen) Error!void {
     const datas = f.ir.instructions.items(.data);
     const uses = try f.arena.alloc(u32, tags.len);
     @memset(uses, 0);
-    const Count = struct {
+    f.uses = uses;
+    const Walk = struct {
         const Self = @This();
-        uses: []u32,
-        pub fn use(c: Self, ref: Ref) void {
-            if (ref.toIndex()) |i| c.uses[@backingInt(i)] += 1;
+        f: *FuncGen,
+        pub fn visit(w: Self, ir: *const Ir, body: []const Inst.Index) void {
+            for (body) |i| {
+                w.f.written.set(@backingInt(i));
+                Ssa.forEachOperand(ir, i, w);
+                if (ir.instructions.items(.tag)[@backingInt(i)] == .cond_br) {
+                    if (w.f.decided(ir.instructions.items(.data)[@backingInt(i)].pl_op)) |taken| {
+                        w.visit(ir, taken);
+                        continue;
+                    }
+                }
+                Ssa.forEachBody(ir, i, w);
+            }
+        }
+        pub fn use(w: Self, ref: Ref) void {
+            if (ref.toIndex()) |i| w.f.uses[@backingInt(i)] += 1;
         }
     };
+    Walk.visit(.{ .f = f }, f.ir, f.ir.mainBody());
+    if (f.m.options.prune) {
+        // Dropping one value may leave its operands without a use.
+        var unused: std.ArrayList(Inst.Index) = .empty;
+        const Drop = struct {
+            const Self = @This();
+            f: *FuncGen,
+            unused: *std.ArrayList(Inst.Index),
+            failed: *bool,
+            pub fn use(d: Self, ref: Ref) void {
+                const i = ref.toIndex() orelse return;
+                d.f.uses[@backingInt(i)] -= 1;
+                if (d.f.uses[@backingInt(i)] == 0) d.unused.append(d.f.arena, i) catch {
+                    d.failed.* = true;
+                };
+            }
+        };
+        var failed = false;
+        var it = f.written.iterator(.{});
+        while (it.next()) |i| if (uses[i] == 0) try unused.append(f.arena, @fromBackingInt(@intCast(i)));
+        while (unused.pop()) |i| {
+            if (!f.written.isSet(@backingInt(i)) or !f.droppable(i)) continue;
+            f.written.unset(@backingInt(i));
+            Ssa.forEachOperand(f.ir, i, Drop{ .f = f, .unused = &unused, .failed = &failed });
+            if (failed) return error.OutOfMemory;
+        }
+    }
     for (tags, datas, 0..) |tag, data, i| {
-        Ssa.forEachOperand(f.ir, @fromBackingInt(@intCast(i)), Count{ .uses = uses });
-        if (tag != .store) continue;
+        if (tag != .store or !f.written.isSet(i)) continue;
         const local = data.bin_op.lhs.toIndex() orelse continue;
         if (tags[@backingInt(local)] != .alloc) continue;
         const p = Type.ptrInfo(f.ip, datas[@backingInt(local)].ty);
@@ -285,7 +335,34 @@ fn countUses(f: *FuncGen) Error!void {
         // Undefined memory is not another value's.
         gop.value_ptr.* += if (data.bin_op.rhs.toInterned()) |v| if (f.ip.keyTag(v) == .undef) 2 else 1 else 1;
     }
-    f.uses = uses;
+}
+
+/// The side of a branch that always runs, when `prove` decided it.
+fn decided(f: *const FuncGen, data: @FieldType(Inst.Data, "pl_op")) ?[]const Inst.Index {
+    if (!f.m.options.prune) return null;
+    const cond = data.operand.toInterned() orelse return null;
+    if (cond != .bool_true and cond != .bool_false) return null;
+    const x = f.ir.extraData(Ir.CondBr, data.payload);
+    const then = f.ir.bodySlice(x.end, x.data.then_body_len);
+    return if (cond == .bool_true) then else f.ir.bodySlice(x.end + then.len, x.data.else_body_len);
+}
+
+/// Whether `inst` only makes a value, so that without a use it needs no
+/// code.
+fn droppable(f: *const FuncGen, inst: Inst.Index) bool {
+    const data = f.ir.instructions.items(.data)[@backingInt(inst)];
+    const tag = f.ir.instructions.items(.tag)[@backingInt(inst)];
+    return onlyValue(tag) or switch (tag) {
+        .load => !Type.ptrInfo(f.ip, f.typeOf(data.ty_op.operand)).flags.is_volatile,
+        .add_with_overflow, .sub_with_overflow, .mul_with_overflow => true,
+        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .cmp_vector => true,
+        .int_from_bool, .int_from_ptr, .ptr_from_int => true,
+        .struct_field_ptr, .ptr_elem_ptr, .slice_elem_ptr, .slice_ptr, .slice_len, .slice, .ptr_add => true,
+        .is_null, .is_non_null, .is_err, .is_non_err, .optional_payload_ptr => true,
+        .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr => true,
+        .wrap_optional, .wrap_errunion_payload, .wrap_errunion_err => true,
+        else => false,
+    };
 }
 
 /// Whether nothing writes the memory `ptr` points to after the first load
@@ -326,6 +403,7 @@ fn readInPlace(f: *FuncGen, load_inst: Inst.Index) Error!bool {
     const near = 64;
     for (f.rest[0..@min(f.rest.len, near)]) |i| {
         if (pending == 0) break;
+        if (!f.written.isSet(@backingInt(i))) continue;
         var hits: u32 = 0;
         Ssa.forEachOperand(f.ir, i, Hits{ .parts = parts[0..len], .n = &hits });
         const tag = tags[@backingInt(i)];
@@ -1041,6 +1119,7 @@ fn lowerBody(f: *FuncGen, insts: []const Inst.Index) Error!void {
     f.body = f.bodies;
     for (insts, 1..) |i, next| {
         if (f.ended) return;
+        if (!f.written.isSet(@backingInt(i))) continue;
         f.rest = insts[next..];
         try f.lower(i);
     }
@@ -1100,6 +1179,7 @@ fn br(f: *FuncGen, target: Inst.Index, ref: Ref) Error!void {
 }
 
 fn condBr(f: *FuncGen, data: @FieldType(Inst.Data, "pl_op")) Error!void {
+    if (f.decided(data)) |body| return f.lowerBody(body);
     const x = f.ir.extraData(Ir.CondBr, data.payload);
     const then = f.ir.bodySlice(x.end, x.data.then_body_len);
     const other = f.ir.bodySlice(x.end + then.len, x.data.else_body_len);
@@ -1139,26 +1219,36 @@ fn switchBr(f: *FuncGen, data: @FieldType(Inst.Data, "pl_op")) Error!void {
         while (cases.next()) |case| if (case.items.len != 0 or case.ranges.len != 0) return f.lowerBody(case.body);
         return f.lowerBody(cases.elseBody());
     }
+    const labels = try f.caseLabels(data.payload);
+    try f.branchToCase(data.payload, ty, try f.operand(data.operand), labels);
+    try f.caseBodies(data.payload, labels, null);
+}
+
+/// A label for each case, and the else body's last.
+fn caseLabels(f: *FuncGen, payload: u32) Error![]const []const u8 {
+    const labels = try f.arena.alloc([]const u8, f.ir.switchCases(payload).left + 1);
+    for (labels) |*label| label.* = try f.newName("l");
+    return labels;
+}
+
+/// Ends the basic block with a branch to the case that `v` selects.
+fn branchToCase(f: *FuncGen, payload: u32, ty: Index, v: []const u8, labels: []const []const u8) Error!void {
     const int = try f.text(ty);
-    const v = try f.operand(data.operand);
-    const other = try f.newName("l");
-    var labels: std.ArrayList([]const u8) = .empty;
+    const other = labels[labels.len - 1];
     var out: Writer.Allocating = .init(f.arena);
-    var it = f.ir.switchCases(data.payload);
+    var it = f.ir.switchCases(payload);
     var ranges = false;
-    while (it.next()) |case| {
-        const label = try f.newName("l");
-        try labels.append(f.arena, label);
+    for (labels[0 .. labels.len - 1]) |label| {
+        const case = it.next().?;
         for (case.items) |item| try out.writer.print("{s} {s}, label {s} ", .{ int, try f.operand(item), label });
         ranges = ranges or case.ranges.len != 0;
     }
-    const else_body = it.elseBody();
     const default = if (ranges) try f.newName("l") else other;
     try f.terminate("switch {s} {s}, label {s} [ {s}]", .{ int, v, default, out.written() });
     if (ranges) {
         try f.start(default);
         const signed: u8 = if (f.m.isSigned(ty)) 's' else 'u';
-        it = f.ir.switchCases(data.payload);
+        it = f.ir.switchCases(payload);
         var i: usize = 0;
         while (it.next()) |case| : (i += 1) {
             var r: usize = 0;
@@ -1166,22 +1256,190 @@ fn switchBr(f: *FuncGen, data: @FieldType(Inst.Data, "pl_op")) Error!void {
                 const low = try f.def("icmp {c}ge {s} {s}, {s}", .{ signed, int, v, try f.operand(case.ranges[r]) });
                 const high = try f.def("icmp {c}le {s} {s}, {s}", .{ signed, int, v, try f.operand(case.ranges[r + 1]) });
                 const next = try f.newName("l");
-                try f.terminate("br i1 {s}, label {s}, label {s}", .{ try f.def("and i1 {s}, {s}", .{ low, high }), labels.items[i], next });
+                try f.terminate("br i1 {s}, label {s}, label {s}", .{ try f.def("and i1 {s}, {s}", .{ low, high }), labels[i], next });
                 try f.start(next);
             }
         }
         try f.terminate("br label {s}", .{other});
     }
+}
+
+/// `reload` is the load of a labeled switch's operand that the bodies use.
+fn caseBodies(f: *FuncGen, payload: u32, labels: []const []const u8, reload: ?Inst.Index) Error!void {
     const at = f.position();
-    it = f.ir.switchCases(data.payload);
-    for (labels.items) |label| {
+    var it = f.ir.switchCases(payload);
+    for (labels, 1..) |label, n| {
         try f.restore(at);
         try f.start(label);
-        try f.lowerBody(it.next().?.body);
+        if (reload) |i| try f.lower(i);
+        try f.lowerBody(if (n == labels.len) it.elseBody() else it.next().?.body);
     }
-    try f.restore(at);
-    try f.start(other);
-    try f.lowerBody(else_body);
+}
+
+/// A labeled switch: a loop that loads `state` and switches on it.
+/// `continue :label x`, which stores `x` there and repeats the loop,
+/// branches straight to the case, as in upstream's code, so that LLVM sees
+/// which case follows which.
+const Dispatch = struct {
+    state: Inst.Index,
+    payload: u32,
+    ty: Index,
+    labels: []const []const u8,
+    /// The address of each case from `min` on, when several places branch to
+    /// a case by a value: LLVM would give each a table of its own.
+    table: []const u8,
+    min: u64,
+    len: u64,
+
+    /// The constant that `stored`, the instruction before, left in the
+    /// state.
+    fn known(d: Dispatch, stored: ?@FieldType(Inst.Data, "bin_op")) ?Index {
+        const s = stored orelse return null;
+        return if (s.lhs == d.state.toRef()) s.rhs.toInterned() else null;
+    }
+};
+
+/// Lowers `loop` if it is a labeled switch.
+fn labeledSwitch(f: *FuncGen, loop: Inst.Index, body: []const Inst.Index, stored: ?@FieldType(Inst.Data, "bin_op")) Error!bool {
+    if (!f.m.options.thread) return false;
+    const tags = f.ir.instructions.items(.tag);
+    const datas = f.ir.instructions.items(.data);
+    var load_inst: ?Inst.Index = null;
+    const end = for (body) |i| switch (tags[@backingInt(i)]) {
+        .dbg_stmt => {},
+        .load => if (load_inst == null) {
+            load_inst = i;
+        } else return false,
+        .switch_br => break datas[@backingInt(i)].pl_op,
+        else => return false,
+    } else return false;
+    const read = load_inst orelse return false;
+    if (end.operand != read.toRef()) return false;
+    const state = datas[@backingInt(read)].ty_op.operand.toIndex() orelse return false;
+    const ty = f.typeOf(end.operand);
+    if (tags[@backingInt(state)] != .alloc or f.m.repr(ty) != .value) return false;
+
+    const labels = try f.caseLabels(end.payload);
+    var d: Dispatch = .{ .state = state, .payload = end.payload, .ty = ty, .labels = labels, .table = "", .min = 0, .len = 0 };
+    var by_value: u32 = @intFromBool(d.known(stored) == null);
+    f.countByValue(d, loop, body, &by_value);
+    if (by_value > 1) try f.caseTable(&d);
+    try f.dispatches.put(f.arena, loop, d);
+    try f.dispatch(d, stored);
+    try f.caseBodies(end.payload, labels, if (f.uses[@backingInt(read)] > 1) read else null);
+    return true;
+}
+
+fn countByValue(f: *const FuncGen, d: Dispatch, loop: Inst.Index, body: []const Inst.Index, n: *u32) void {
+    const Count = struct {
+        const Self = @This();
+        f: *const FuncGen,
+        d: Dispatch,
+        loop: Inst.Index,
+        n: *u32,
+        pub fn visit(c: Self, _: *const Ir, insts: []const Inst.Index) void {
+            c.f.countByValue(c.d, c.loop, insts, c.n);
+        }
+    };
+    var stored: ?@FieldType(Inst.Data, "bin_op") = null;
+    for (body) |i| {
+        const data = f.ir.instructions.items(.data)[@backingInt(i)];
+        switch (f.ir.instructions.items(.tag)[@backingInt(i)]) {
+            .dbg_stmt => {},
+            .store => stored = data.bin_op,
+            .repeat => if (data.repeat.loop_inst == loop) {
+                n.* += @intFromBool(d.known(stored) == null);
+            },
+            else => {
+                stored = null;
+                Ssa.forEachBody(f.ir, i, Count{ .f = f, .d = d, .loop = loop, .n = n });
+            },
+        }
+    }
+}
+
+/// Gives `d` a table if its cases are close together, as upstream does.
+fn caseTable(f: *FuncGen, d: *Dispatch) Error!void {
+    const max_len = 1024;
+    const ip = f.ip;
+    if (Type.class(ip, d.ty) != .int and Type.class(ip, d.ty) != .@"enum" or f.m.isSigned(d.ty)) return;
+    var min: u64 = std.math.maxInt(u64);
+    var max: u64 = 0;
+    var it = f.ir.switchCases(d.payload);
+    while (it.next()) |case| for ([_][]const Ref{ case.items, case.ranges }) |values| for (values) |value| {
+        const v = f.unsignedValue(value) orelse return;
+        min = @min(min, v);
+        max = @max(max, v);
+    };
+    if (min > max or max - min >= max_len) return;
+    const targets = try f.arena.alloc(u32, @intCast(max - min + 1));
+    @memset(targets, @intCast(d.labels.len - 1));
+    it = f.ir.switchCases(d.payload);
+    var i: u32 = 0;
+    while (it.next()) |case| : (i += 1) {
+        for (case.items) |item| targets[@intCast(f.unsignedValue(item).? - min)] = i;
+        var r: usize = 0;
+        while (r < case.ranges.len) : (r += 2)
+            @memset(targets[@intCast(f.unsignedValue(case.ranges[r]).? - min)..@intCast(f.unsignedValue(case.ranges[r + 1]).? - min + 1)], i);
+    }
+    const table = try f.m.arena.allocator().print("@.j{d}.{d}", .{ @backingInt(f.ir.func), f.dispatches.count() });
+    const w = &f.m.tables.writer;
+    try w.print("{s} = private unnamed_addr constant [{d} x ptr] [", .{ table, targets.len });
+    for (targets, 0..) |t, k| try w.print("{s}ptr blockaddress(@.f{d}, {s})", .{ if (k == 0) "" else ", ", @backingInt(f.ir.func), d.labels[t] });
+    try w.writeAll("]\n");
+    d.table = table;
+    d.min = min;
+    d.len = targets.len;
+}
+
+fn unsignedValue(f: *const FuncGen, ref: Ref) ?u64 {
+    const v = ref.toInterned() orelse return null;
+    return switch (f.ip.keyTag(v)) {
+        .int => f.ip.intValue(u64, v),
+        .enum_tag => f.ip.intValue(u64, f.ip.keyPayload(.enum_tag, v).int),
+        else => null,
+    };
+}
+
+/// Ends the basic block with a branch to the case for `d`'s state.
+fn dispatch(f: *FuncGen, d: Dispatch, stored: ?@FieldType(Inst.Data, "bin_op")) Error!void {
+    if (d.known(stored)) |value| if (f.ip.keyTag(value) != .undef) if (f.caseOf(d, value)) |i| return f.terminate("br label {s}", .{d.labels[i]});
+    const int = try f.text(d.ty);
+    const v = if (stored != null and stored.?.lhs == d.state.toRef() and stored.?.rhs.toIndex() != null)
+        try f.operand(stored.?.rhs)
+    else
+        (try f.load(d.ty, try f.operand(d.state.toRef()), .{ .alignment = f.m.alignOf(d.ty) })).value;
+    if (d.table.len == 0) return f.branchToCase(d.payload, d.ty, v, d.labels);
+    const from = try f.def("sub {s} {s}, {d}", .{ int, v, d.min });
+    const other = d.labels[d.labels.len - 1];
+    const inside = try f.newName("l");
+    // A narrow type may not hold `len`; its largest index does.
+    try f.terminate("br i1 {s}, label {s}, label {s}", .{ try f.def("icmp ule {s} {s}, {d}", .{ int, from, d.len - 1 }), inside, other });
+    try f.start(inside);
+    const bits = f.m.intBits(d.ty).?;
+    const index = if (bits == 64) from else if (bits < 64) try f.def("zext {s} {s} to i64", .{ int, from }) else try f.def("trunc {s} {s} to i64", .{ int, from });
+    const target = try f.def("load ptr, ptr {s}, align 8", .{try f.def("getelementptr inbounds [8 x i8], ptr {s}, i64 {s}", .{ d.table, index })});
+    var out: Writer.Allocating = .init(f.arena);
+    for (d.labels, 0..) |label, i| try out.writer.print("{s}label {s}", .{ if (i == 0) "" else ", ", label });
+    try f.terminate("indirectbr ptr {s}, [{s}]", .{ target, out.written() });
+}
+
+/// Which label `value` selects, or null if only a comparison can tell.
+fn caseOf(f: *const FuncGen, d: Dispatch, value: Index) ?usize {
+    const v = f.unsignedValue(.fromInterned(value));
+    var it = f.ir.switchCases(d.payload);
+    var i: usize = 0;
+    while (it.next()) |case| : (i += 1) {
+        for (case.items) |item| if (item.toInterned() == value) return i;
+        if (case.ranges.len != 0 and v == null) return null;
+        var r: usize = 0;
+        while (r < case.ranges.len) : (r += 2) {
+            const low = f.unsignedValue(case.ranges[r]) orelse return null;
+            const high = f.unsignedValue(case.ranges[r + 1]) orelse return null;
+            if (v.? >= low and v.? <= high) return i;
+        }
+    }
+    return i;
 }
 
 const Position = struct { scopes: usize, line: u32, column: u32, location: []const u8 };
@@ -1222,6 +1480,8 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
     const tag = ir.instructions.items(.tag)[@backingInt(inst)];
     const promised = ir.instructions.items(.facts)[@backingInt(inst)];
     f.fast = if (promised.optimized) " fast" else "";
+    const stored = f.stored;
+    if (tag != .dbg_stmt) f.stored = null;
     if (onlyValue(tag) and f.m.repr(ir.typeOfIndex(inst, ip)) == .none) return;
     switch (tag) {
         .arg => {},
@@ -1239,6 +1499,7 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
             try f.set(inst, try f.load(data.ty_op.ty, try f.operand(data.ty_op.operand), a));
         },
         .store => {
+            f.stored = data.bin_op;
             const ty = f.typeOf(data.bin_op.rhs);
             if (data.bin_op.lhs.toIndex()) |local| if (f.unplaced.get(local) == f.body) {
                 _ = f.unplaced.remove(local);
@@ -1506,11 +1767,15 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
         },
         .loop => {
             const x = ir.extraData(Ir.Block, data.ty_pl.payload);
+            if (try f.labeledSwitch(inst, ir.bodySlice(x.end, x.data.body_len), stored)) return;
             try f.terminate("br label %x{d}", .{@backingInt(inst)});
             try f.start(try f.arena.print("%x{d}", .{@backingInt(inst)}));
             try f.lowerBody(ir.bodySlice(x.end, x.data.body_len));
         },
-        .repeat => try f.terminate("br label %x{d}", .{@backingInt(data.repeat.loop_inst)}),
+        .repeat => if (f.dispatches.get(data.repeat.loop_inst)) |d|
+            try f.dispatch(d, stored)
+        else
+            try f.terminate("br label %x{d}", .{@backingInt(data.repeat.loop_inst)}),
         .br => try f.br(data.br.block_inst, data.br.operand),
         .cond_br => try f.condBr(data.pl_op),
         .switch_br => try f.switchBr(data.pl_op),

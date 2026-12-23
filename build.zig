@@ -120,7 +120,7 @@ pub fn build(b: *std.Build) void {
     // LLVM is told must not change what a program does: the corpus also runs
     // without it.
     const release_step = b.step("test-bs2-release", "Check test/bs2/corpus and upstream's test/behavior in bs2's release modes");
-    for ([_][]const u8{ "-OReleaseSafe", "-OReleaseFast", "-OReleaseFast" }, [_][]const u8{ "", "", "all,merge,forward" }) |mode, without| {
+    for ([_][]const u8{ "-OReleaseSafe", "-OReleaseFast", "-OReleaseFast" }, [_][]const u8{ "", "", "all,merge,forward,prune,thread" }) |mode, without| {
         const compile = b.addRunArtifact(driver_exe);
         compile.setEnvironmentVariable("BS_LLVM_WITHOUT", without);
         compile.addArgs(&.{ "build-exe", "-mcpu", "baseline", mode });

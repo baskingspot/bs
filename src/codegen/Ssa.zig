@@ -1734,7 +1734,7 @@ fn brsTo(ir: *const Ir, body: []const Inst.Index, x: Inst.Index) bool {
 }
 
 /// Calls `ctx.visit(ir, body)` for each body instruction `inst` holds.
-fn forEachBody(ir: *const Ir, inst: Inst.Index, ctx: anytype) void {
+pub fn forEachBody(ir: *const Ir, inst: Inst.Index, ctx: anytype) void {
     const data = ir.instructions.items(.data)[@backingInt(inst)];
     switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
         .block, .loop => {

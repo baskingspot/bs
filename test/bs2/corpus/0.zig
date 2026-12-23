@@ -12523,3 +12523,106 @@ pub const case_599 = .{ struct {
         return @intCast(x.value);
     }
 }.start, 42 };
+
+pub const case_5720 = .{
+    struct {
+        // Each `continue` knows its next case, or picks it from a byte.
+        const State = enum { start, number, word, end, bad };
+        fn count(text: [:0]const u8) u32 {
+            var i: usize = 0;
+            var n: u32 = 0;
+            state: switch (State.start) {
+                .start => switch (text[i]) {
+                    0 => continue :state .end,
+                    '0'...'9' => continue :state .number,
+                    'a'...'z' => continue :state .word,
+                    else => continue :state .bad,
+                },
+                .number => {
+                    i += 1;
+                    if (text[i] >= '0' and text[i] <= '9') continue :state .number;
+                    n += 1;
+                    continue :state .start;
+                },
+                .word => {
+                    i += 1;
+                    if (text[i] >= 'a' and text[i] <= 'z') continue :state .word;
+                    n += 100;
+                    continue :state .start;
+                },
+                .end => {},
+                .bad => return 7,
+            }
+            return n;
+        }
+        pub fn start() u32 {
+            return count("12ab3c") + 1000 * count("1 a");
+        }
+    }.start,
+    7202,
+};
+
+pub const case_5721 = .{ struct {
+    fn run(code: []const u8) u32 {
+        var pc: usize = 0;
+        var acc: u32 = 1;
+        return vm: switch (code[0]) {
+            0 => {
+                pc += 1;
+                acc += 1;
+                continue :vm code[pc];
+            },
+            1 => {
+                pc += 1;
+                acc *%= 3;
+                continue :vm code[pc];
+            },
+            2...9 => |x| {
+                pc += 1;
+                acc +%= x;
+                continue :vm code[pc];
+            },
+            200 => acc,
+            else => |x| if (x == 77) continue :vm 5 else x,
+        };
+    }
+    pub fn start() u32 {
+        return run(&.{ 0, 1, 7, 2, 0, 200 }) + 100 * run(&.{ 1, 1, 77, 200 }) + 10_000 * run(&.{ 1, 31 });
+    }
+}.start, 311416 };
+
+pub const case_5722 = .{ struct {
+    fn halve(x: i8) i32 {
+        var n: i32 = 0;
+        return s: switch (x) {
+            -128...-2 => |v| {
+                n += v;
+                continue :s @divTrunc(v, 2);
+            },
+            -1, 0, 1 => n,
+            else => |v| {
+                n += 1;
+                continue :s -v;
+            },
+        };
+    }
+    const Item = union(enum) { a: u32, b: u8, c };
+    fn follow(x: Item) i32 {
+        var n: u32 = 0;
+        return s: switch (x) {
+            .a => |v| {
+                n += v;
+                if (v > 100) continue :s .c;
+                continue :s .{ .b = @intCast(v + 1) };
+            },
+            .b => |v| {
+                n += v;
+                continue :s .{ .a = @as(u32, v) * 3 };
+            },
+            .c => @intCast(n),
+        };
+    }
+    pub fn start() i32 {
+        return halve(-128) * 1000 + halve(5) * 10 + follow(.{ .a = 1 });
+    }
+}.start, -253667 };
