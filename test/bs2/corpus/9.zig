@@ -6544,3 +6544,11 @@ pub const case_5707 = .{ struct {
         return check(&x);
     }
 }.start, 42 };
+
+pub const case_5708 = .{ struct {
+    pub fn start() u8 {
+        const builtin = @import("builtin");
+        if (@hasDecl(builtin, "test_functions") or @hasDecl(builtin, "std")) return 1;
+        return if (@hasDecl(builtin, "is_test") and !builtin.is_test) 42 else 2;
+    }
+}.start, 42 };

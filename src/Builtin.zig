@@ -230,18 +230,14 @@ pub fn writeCMain(gpa: Allocator, io: Io, cache_dir: []const u8, no_panic: bool)
 }
 
 pub fn generate(gpa: Allocator, opts: Options) Allocator.Error![]u8 {
-    return generateFor(gpa, opts, true);
-}
-
-/// bs uses the test table even outside tests. Zig 0.17.1 emits it only
-/// for test compilations in the source observable through @embedFile.
-pub fn generateFor(gpa: Allocator, opts: Options, test_functions: bool) Allocator.Error![]u8 {
     // As upstream: every enabled feature, in the feature list's order.
     var features: std.ArrayList(u8) = .empty;
     defer features.deinit(gpa);
     for (opts.cpu.arch.allFeaturesList(), 0..) |feature, i| {
         if (opts.cpu.features.isEnabled(@intCast(i))) try features.print(gpa, "        .{f},\n", .{std.zig.fmtIdPU(feature.name)});
     }
+    // As upstream: only a test build has the table.
+    const test_functions = if (opts.is_test) "pub var test_functions: []const std.lang.TestFn = &.{}; // overwritten later\n" else "";
     const model = opts.cpu.model.name;
     if (opts.target == .aarch64_macos) return gpa.print(
         \\const std = @import("std");
@@ -302,8 +298,7 @@ pub fn generateFor(gpa: Allocator, opts: Options, test_functions: bool) Allocato
         \\pub const strip_debug_info = {s};
         \\pub const code_model: std.lang.CodeModel = .default;
         \\pub const omit_frame_pointer = false;
-        \\pub var test_functions: []const std.lang.TestFn = &.{{}}; // overwritten later
-        \\
+        \\{s}
     , .{
         toolchain.version,
         opts.zig_backend,
@@ -324,6 +319,7 @@ pub fn generateFor(gpa: Allocator, opts: Options, test_functions: bool) Allocato
         if (opts.error_tracing) "true" else "false",
         if (opts.fuzz) "true" else "false",
         if (opts.strip) "true" else "false",
+        test_functions,
     });
     const libc = opts.glibc != null or opts.musl;
     // Objects and static libraries with -lc stay static and take no start
@@ -454,7 +450,7 @@ pub fn generateFor(gpa: Allocator, opts: Options, test_functions: bool) Allocato
         if (opts.pic or opts.glibc != null) "true" else "false",
         if (opts.pie) "true" else "false",
         if (opts.strip) "true" else "false",
-        if (test_functions) "pub var test_functions: []const std.lang.TestFn = &.{}; // overwritten later\n" else "",
+        test_functions,
         if (exe_libc and opts.start_code) "comptime {\n    _ = @import(\"glibc_start.zig\");\n}\n" else "",
     });
     return out.toOwnedSlice(gpa);
