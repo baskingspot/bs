@@ -1666,7 +1666,10 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
     // A lazy build does not run the exports it keeps, so it cannot tell
     // whether the program still defines the memory functions its code
     // calls (`Emit.ownMemDefined`); an eager one runs them all.
-    const lazy = !rebound and mode == .lazy and @as(u3, @bitCast(inc.own_mem)) == 0 and
+    // Nor does it follow a donor of another kind of output: its log would
+    // keep that kind, and an object may leave symbols undefined that an
+    // executable's link must report.
+    const lazy = !rebound and mode == .lazy and inc.prev.?.output == inc.output and @as(u3, @bitCast(inc.own_mem)) == 0 and
         (!has_inputs or (!inc.link_objects_pending and if (inc.donor == null) !try inc.linkInputsChanged(m) else try inc.donorSharesLinkInputs(m)));
     const r = Replay.create(inc.gpa, inc.io, m, inc.dir, inc.arch, fe, zcu, emit, lazy, inc.donor != null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1874,7 +1877,7 @@ pub fn useDonor(inc: *Incremental, fe: *const Frontend) !void {
             .name = name.*,
             .m = m,
             .builtin = false,
-            .lazy = true,
+            .lazy = m.output == inc.output,
             .own = own,
             .shared = 0,
             .mtime = stat.mtime,
