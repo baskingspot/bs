@@ -938,10 +938,16 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     fe_node.end();
     if (env.get("BS_FRONTEND_TIMING") != null) fe.printStats();
     var path_buf: std.ArrayList(u8) = .empty;
-    if (inputs) |list| for (fe.files.items) |*f| {
-        try Incremental.inputPath(arena, &path_buf, &fe, f.module, f.sub_path);
-        try appendInput(arena, list, path_buf.items);
-    };
+    if (inputs) |list| {
+        for (fe.files.items) |*f| {
+            try Incremental.inputPath(arena, &path_buf, &fe, f.module, f.sub_path);
+            try appendInput(arena, list, path_buf.items);
+        }
+        for (fe.unloaded.items) |f| {
+            try Incremental.inputPath(arena, &path_buf, &fe, f.module, f.sub_path);
+            try appendInput(arena, list, path_buf.items);
+        }
+    }
     var bundle = try errors.toOwnedBundle("");
     defer bundle.deinit(init.gpa);
     const paths: diag.Paths = try .init(arena, init.io, job.zig_lib_dir);

@@ -53,6 +53,9 @@ modules: std.ArrayList(Module),
 /// once: Sema reads only those it analyzes, but each must exist, so the
 /// cache records them all as inputs (`Incremental`).
 zon_imports: std.ArrayList(ZonImport),
+/// After a load that failed, which keeps none of its files in `files`: those
+/// it read or wanted. An edit of one may let the next load succeed.
+unloaded: std.ArrayList(ZonImport),
 /// The module whose tests `bs test` runs; `root` outside of tests.
 main_module: Module.Index,
 /// The project's lint config, unless lint is off: the files it covers
@@ -294,7 +297,7 @@ pub fn testsStd(gpa: Allocator, zig_lib_dir: []const u8, main_src_path: []const 
 }
 
 pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !Frontend {
-    var fe: Frontend = .{ .gpa = gpa, .io = io, .zig_lib_dir = zig_lib_dir, .load_std = options.load_std, .root_name = options.root_name, .caches = .{ null, null }, .zir_save_failed = .init(false), .files = .empty, .file_map = .empty, .modules = .empty, .zon_imports = .empty, .main_module = .root, .any_error_tracing = true, .ssp_root = false, .stats = .{}, .late_errors = .empty };
+    var fe: Frontend = .{ .gpa = gpa, .io = io, .zig_lib_dir = zig_lib_dir, .load_std = options.load_std, .root_name = options.root_name, .caches = .{ null, null }, .zir_save_failed = .init(false), .files = .empty, .file_map = .empty, .modules = .empty, .zon_imports = .empty, .unloaded = .empty, .main_module = .root, .any_error_tracing = true, .ssp_root = false, .stats = .{}, .late_errors = .empty };
     errdefer fe.deinit();
     // The root module and the module under test are named by their roles,
     // not their `-M` name (`root_name`): cache keys name modules
@@ -456,6 +459,8 @@ pub fn deinit(fe: *Frontend) void {
     fe.modules.deinit(gpa);
     for (fe.zon_imports.items) |z| gpa.free(z.sub_path);
     fe.zon_imports.deinit(gpa);
+    for (fe.unloaded.items) |z| gpa.free(z.sub_path);
+    fe.unloaded.deinit(gpa);
     for (&fe.caches) |*c| if (c.*) |*cd| cd.deinit(gpa, fe.io);
     for (fe.late_errors.items) |*b| b.deinit(gpa);
     fe.late_errors.deinit(gpa);
@@ -1710,8 +1715,13 @@ fn load(fe: *Frontend, roots: []const Root, indices: []?File.Index, errors: *std
             order.appendAssumeCapacity(imp);
         }
     }
-    if (try fe.checkModuleOverlap(errors, root_jobs[0..roots.len], order.items)) return false;
-    if (any_missing) return false;
+    if (try fe.checkModuleOverlap(errors, root_jobs[0..roots.len], order.items) or any_missing) {
+        for (order.items) |job| {
+            try fe.noteUnloaded(job.file.module, job.file.sub_path);
+            for (job.zon_imports) |sub_path| try fe.noteUnloaded(job.file.module, sub_path);
+        }
+        return false;
+    }
     var existing: u32 = 0;
     var jit = l.jobs.valueIterator();
     while (jit.next()) |job| existing += @intFromBool(job.*.existing);
@@ -2094,6 +2104,11 @@ fn addUnreadable(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip, importer: *con
     // Not one statement: adding the message can move `extra`.
     const note = try errors.addErrorMessage(.{ .msg = try errors.addString("file imported here"), .src_loc = note_loc });
     errors.extra.items[notes_start] = @backingInt(note);
+}
+
+fn noteUnloaded(fe: *Frontend, mod: Module.Index, sub_path: []const u8) !void {
+    try fe.unloaded.ensureUnusedCapacity(fe.gpa, 1);
+    fe.unloaded.appendAssumeCapacity(.{ .module = mod, .sub_path = try fe.gpa.dupe(u8, sub_path) });
 }
 
 /// The token of the `@import` in `importer` that names `sub_path` of
