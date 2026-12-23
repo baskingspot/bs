@@ -24,6 +24,7 @@ const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");
 
 const FuncGen = @import("FuncGen.zig");
+const merge = @import("merge.zig").merge;
 
 const Module = @This();
 
@@ -72,6 +73,8 @@ pub const Options = struct {
     /// Line tables.
     debug_info: bool,
     unwind_tables: bool,
+    /// Equal functions become one.
+    merge: bool,
 };
 
 /// What LLVM is told about the program beyond its instructions. Each kind
@@ -196,7 +199,9 @@ pub fn finish(m: *Module) !?[]u8 {
         },
     };
     if (m.zcu.failed()) return null;
-    return try out.toOwnedSlice();
+    // Debug info tells equal functions apart.
+    if (m.options.debug_info or !m.options.merge) return try out.toOwnedSlice();
+    return try merge(m.gpa, out.written());
 }
 
 fn write(m: *Module, w: *Writer) Error!void {
@@ -327,8 +332,9 @@ fn write(m: *Module, w: *Writer) Error!void {
     try w.writeAll(m.metadata.written());
 }
 
+/// `@` too, so that nothing in a string reads as a symbol (`merge`).
 pub fn escape(w: *Writer, bytes: []const u8) Writer.Error!void {
-    for (bytes) |b| if (b >= ' ' and b < 0x7f and b != '"' and b != '\\') try w.writeByte(b) else try w.print("\\{X:0>2}", .{b});
+    for (bytes) |b| if (b >= ' ' and b < 0x7f and b != '"' and b != '\\' and b != '@') try w.writeByte(b) else try w.print("\\{X:0>2}", .{b});
 }
 
 pub fn threadLocal(m: *const Module) []const u8 {

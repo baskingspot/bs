@@ -258,6 +258,7 @@ const Run = struct {
                 .executable = exe and !libc,
                 .debug_info = !s.strip,
                 .unwind_tables = true,
+                .merge = true,
             } else null,
         };
     }

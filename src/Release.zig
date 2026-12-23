@@ -51,7 +51,7 @@ pub fn compile(init: std.process.Init, job: *const compilation.Job, frontend: Fr
         .test_filters = opts.test_filters,
         .entry = null,
         .inputs = &.{},
-        .release = .{
+        .release = without(.{
             .safe = opts.optimize == .safe,
             .facts = .{},
             .comp_dir = try std.process.currentPathAlloc(io, arena),
@@ -59,7 +59,8 @@ pub fn compile(init: std.process.Init, job: *const compilation.Job, frontend: Fr
             .executable = static,
             .debug_info = !opts.strip,
             .unwind_tables = opts.unwind_tables != .none,
-        },
+            .merge = true,
+        }, init.environ_map.get("BS_LLVM_WITHOUT") orelse ""),
     }) orelse return .{ .errors = host.errors, .sources = host.sources.items };
     defer init.gpa.free(ir);
     if (opts.emit_llvm_ir) |path| Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = ir }) catch |err|
@@ -71,6 +72,23 @@ pub fn compile(init: std.process.Init, job: *const compilation.Job, frontend: Fr
         .path => |p| .{ .object = p, .sources = host.sources.items },
         .errors => |e| .{ .errors = e, .sources = host.sources.items },
     };
+}
+
+/// `options` without what `names` lists, separated by commas: `Facts` fields,
+/// `all` of them, or steps. For measuring and testing.
+fn without(options: Core.llvm.Options, names: []const u8) Core.llvm.Options {
+    var o = options;
+    var it = std.mem.tokenizeScalar(u8, names, ',');
+    while (it.next()) |name| {
+        if (std.mem.eql(u8, name, "all")) o.facts = .none;
+        inline for (@typeInfo(Core.llvm.Facts).@"struct".field_names) |field| {
+            if (std.mem.eql(u8, name, field)) @field(o.facts, field) = false;
+        }
+        inline for (.{"merge"}) |step| {
+            if (std.mem.eql(u8, name, step)) @field(o, step) = false;
+        }
+    }
+    return o;
 }
 
 pub const File = union(enum) { path: []const u8, errors: []const diag.Diagnostic };
@@ -149,6 +167,7 @@ pub fn compilerRt(init: std.process.Init, job: *const compilation.Job) !File {
             .executable = false,
             .debug_info = false,
             .unwind_tables = false,
+            .merge = true,
         },
     }) orelse return .{ .errors = host.errors };
     defer init.gpa.free(ir);

@@ -119,7 +119,7 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
     try f.signature(&head.writer, func, ty);
     try f.lowerBody(ir.mainBody());
     const out = &m.functions.writer;
-    try out.print("{s} #0{s}{s}{s}{s}{s} {{\nentry:\n{s}  br label %start{s}\nstart:\n", .{
+    try out.print("{s} unnamed_addr #0{s}{s}{s}{s}{s} {{\nentry:\n{s}  br label %start{s}\nstart:\n", .{
         head.written(),
         if (ir.disable_intrinsics) " \"no-builtins\"" else "",
         if (f.null_is_valid) " null_pointer_is_valid" else "",
