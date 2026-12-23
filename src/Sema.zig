@@ -5906,10 +5906,15 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
                         for (t.names) |n| if (std.mem.eql(u8, ip.stringSlice(n), name)) break :has true;
                         break :has false;
                     }
-                    const i = std.fmt.parseInt(u32, name, 10) catch break :has false;
+                    const i = tupleNameIndex(name) orelse break :has false;
                     break :has i < t.types.len;
                 },
-                else => return sema.fail(block, sema.callArgSrc(src, false, 0), "type '{f}' does not support '@hasField'", .{sema.fmtType(ty)}),
+                .ptr_type => |p| if (p.flags.size == .slice)
+                    std.mem.eql(u8, name, "ptr") or std.mem.eql(u8, name, "len")
+                else
+                    return sema.failHasField(block, ty_src, ty),
+                .array_type => std.mem.eql(u8, name, "len"),
+                else => return sema.failHasField(block, ty_src, ty),
             }));
         },
         else => sema.failUnsupported(block, block.nodeSrc(.zero), @tagName(tag)),
@@ -9891,6 +9896,18 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
         else => {},
     }
     return null;
+}
+
+fn failHasField(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError {
+    return sema.fail(block, src, "type '{f}' does not support '@hasField'", .{sema.fmtType(ty)});
+}
+
+/// The index that `name` gives a tuple field, or null if it names none:
+/// a canonical decimal number, so not "01" or "1_0", as upstream.
+fn tupleNameIndex(name: []const u8) ?u32 {
+    if (name.len > 1 and name[0] == '0') return null;
+    if (std.mem.findScalar(u8, name, '_') != null) return null;
+    return std.fmt.parseUnsigned(u32, name, 10) catch null;
 }
 
 /// The index of field `name` of enum `ty`, or null.
@@ -15441,7 +15458,7 @@ fn fieldTypeByName(sema: *Sema, block: *Block, src: Src, ty: Index, name: []cons
         .union_type => return ip.structInfo(ty).field_types[try sema.unionFieldIndex(block, src, ty, name)],
         .tuple_type => |t| {
             if (t.names.len != 0) return t.types[try sema.structFieldIndex(block, src, ty, name)];
-            const i = std.fmt.parseInt(u32, name, 10) catch return sema.fail(block, src, "no field named '{s}' in tuple '{f}'", .{ name, sema.fmtType(ty) });
+            const i = tupleNameIndex(name) orelse return sema.fail(block, src, "no field named '{s}' in tuple '{f}'", .{ name, sema.fmtType(ty) });
             if (i >= t.types.len) return sema.fail(block, src, "index {d} outside tuple of length {d}", .{ i, t.types.len });
             return t.types[i];
         },
@@ -15559,7 +15576,7 @@ fn structFieldIndex(sema: *Sema, block: *Block, src: Src, ty: Index, name: []con
                 for (t.names, 0..) |n, i| if (std.mem.eql(u8, ip.stringSlice(n), name)) return @intCast(i);
                 return sema.withCandidates(sema.fail(block, src.fieldName(), "no field named '{s}' in struct '{f}'", .{ name, sema.fmtType(ty) }), ty, name, .fields);
             }
-            const i = std.fmt.parseInt(u32, name, 10) catch return sema.fail(block, src.fieldName(), "no field named '{s}' in tuple '{f}'", .{ name, sema.fmtType(ty) });
+            const i = tupleNameIndex(name) orelse return sema.fail(block, src.fieldName(), "no field named '{s}' in tuple '{f}'", .{ name, sema.fmtType(ty) });
             if (i >= t.types.len) return sema.fail(block, src, "index '{d}' out of bounds of tuple '{f}'", .{ i, sema.fmtType(ty) });
             return i;
         },
@@ -20914,7 +20931,7 @@ fn fieldCall(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
         const t = ip.keyPayload(.tuple_type, container);
         const has_field = for (t.names) |n| {
             if (std.mem.eql(u8, ip.stringSlice(n), name)) break true;
-        } else if (std.fmt.parseInt(u32, name, 10)) |i| t.names.len == 0 and i < t.types.len else |_| false;
+        } else if (tupleNameIndex(name)) |i| t.names.len == 0 and i < t.types.len else false;
         if (has_field) {
             const callee = try sema.fieldVal(block, src, obj, name);
             return sema.analyzeCall(block, src, callee, .none, args, modifier);

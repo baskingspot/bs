@@ -6144,3 +6144,23 @@ pub const case_5690 = .{ struct {
         return 42;
     }
 }.start, 42 };
+
+pub const case_5691 = .{ struct {
+    const T = struct { u8, u16 };
+    const N = @Tuple(&@as([11]type, @splat(u8)));
+    pub fn start() u8 {
+        if (!@hasField(T, "0") or !@hasField(T, "1") or @hasField(T, "2")) return 1;
+        if (@hasField(T, "01") or @hasField(T, "00") or @hasField(T, "+1") or @hasField(T, "")) return 2;
+        if (!@hasField(N, "10") or @hasField(N, "1_0") or @hasField(N, "0xa")) return 3;
+        if (@hasField(T, "4294967296")) return 4;
+        return 42;
+    }
+}.start, 42 };
+
+pub const case_5692 = .{ struct {
+    pub fn start() u8 {
+        if (!@hasField([]const u8, "len") or !@hasField([:0]u8, "ptr") or @hasField([]u8, "x")) return 1;
+        if (!@hasField([3]u8, "len") or @hasField([3]u8, "ptr")) return 2;
+        return 42;
+    }
+}.start, 42 };
