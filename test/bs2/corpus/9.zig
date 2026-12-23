@@ -6252,3 +6252,22 @@ pub const case_5697 = .{ struct {
         return a[0] + b[0] + c[0] + p[0] + d[0] - 14 + @as(i16, @intCast(a[2].len)) - 2;
     }
 }.start, 42 };
+
+pub const case_5698 = .{ struct {
+    fn at(n: i32) usize {
+        const p: [*c]u8 = n;
+        return @intFromPtr(p);
+    }
+    fn wide(n: i64) usize {
+        const p: [*c]align(1) const u32 = n;
+        return @intFromPtr(p);
+    }
+    pub fn start() u8 {
+        if (at(-1) != ~@as(usize, 0) or at(16) != 16 or wide(-7) != ~@as(usize, 6)) return 1;
+        const known: [*c]u8 = @as(i8, -2);
+        if (@intFromPtr(known) != ~@as(usize, 1)) return 2;
+        if (@as([*c]u8, 0) != null) return 3;
+        if (!@typeInfo([*c]u8).pointer.attrs.@"allowzero") return 4;
+        return 42;
+    }
+}.start, 42 };

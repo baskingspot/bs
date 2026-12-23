@@ -3878,7 +3878,10 @@ fn boolValue(b: bool) Index {
 }
 
 fn ptrType(sema: *Sema, info: InternPool.PtrType) !Index {
-    return sema.intern(.{ .ptr_type = info });
+    var p = info;
+    // A C pointer allows zero by its size, so the flag says nothing more.
+    if (p.flags.size == .c) p.flags.is_allowzero = false;
+    return sema.intern(.{ .ptr_type = p });
 }
 
 fn optType(sema: *Sema, child: Index) !Index {
@@ -6569,7 +6572,7 @@ fn typeInfo(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!Index 
             const attrs = try sema.structValue(block, src, try sema.stdLangType(block, src, "Type.Pointer.Attributes"), &[_]S{
                 .{ "const", boolValue(p.flags.is_const) },
                 .{ "volatile", boolValue(p.flags.is_volatile) },
-                .{ "allowzero", boolValue(p.flags.is_allowzero) },
+                .{ "allowzero", boolValue(p.flags.is_allowzero or p.flags.size == .c) },
                 .{ "addrspace", try sema.optValue(as_ty, try sema.enumValueByName(block, src, as_ty, @tagName(p.flags.address_space))) },
                 .{ "align", try sema.optValue(.usize_type, if (p.flags.alignment == 0) .none else try sema.intValue(.usize_type, @as(u64, 1) << @intCast(p.flags.alignment - 1))) },
             });
@@ -9674,14 +9677,17 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
             .null => if (Type.ptrInfo(ip, dest_ty).flags.size == .c)
                 return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = dest_ty, .base = .int, .byte_offset = 0 } })),
             .int, .comptime_int => if (Type.ptrInfo(ip, dest_ty).flags.size == .c) {
+                // A signed integer goes through isize, as upstream.
+                const signed = sc == .int and Type.intInfo(ip, src_ty).signedness == .signed;
+                const word_ty: Index = if (signed) .isize_type else .usize_type;
                 if (val) |v| {
-                    const addr = ip.intValue(u64, v) orelse return null;
+                    if (sema.isUndef(v)) return .fromInterned(try sema.undefValue(dest_ty));
+                    if (!sema.intFits(v, word_ty)) return null;
+                    const addr: u64 = if (signed) @bitCast(ip.intValue(i64, v).?) else ip.intValue(u64, v).?;
                     return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = dest_ty, .base = .int, .byte_offset = addr } }));
                 }
                 if (sc == .comptime_int) return null;
-                // A signed integer goes through isize, as upstream.
-                const signed = Type.intInfo(ip, src_ty).signedness == .signed;
-                var addr = try sema.coerce(block, if (signed) .isize_type else .usize_type, inst, src);
+                var addr = (try sema.coerceInner(block, word_ty, inst, src)) orelse return null;
                 if (signed) addr = try sema.addTyOp(block, .bitcast, .usize_type, addr);
                 return try sema.addTyOp(block, .ptr_from_int, dest_ty, addr);
             },
