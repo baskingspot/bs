@@ -91,9 +91,9 @@ pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Opt
         _, const key = try Incremental.compilationKey(arena, io, j.compile_args, j.zig_lib_dir, j.cache_target);
         const name = try compilation.outputName(arena, opts.command, opts.dynamic, opts.version, j.stem, opts.bs_target == .aarch64_macos);
         // A step without a binary (`-fno-emit-bin`, such as a `check`
-        // step) still links one there when the cache can take the build:
+        // step) still writes one there when the cache can take the build:
         // the cache answers a build whose inputs did not change only from
-        // a linked output, and the runner sends such steps an update on
+        // an output, and the runner sends such steps an update on
         // every build. The runner does not look at the binary.
         const hidden = opts.emit_bin == .none and j.cacheable();
         for (&outs, Incremental.outputDigests(key)) |*o, digest| {

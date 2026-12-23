@@ -152,6 +152,10 @@ pub const Job = struct {
     link_shared: []const []const u8,
     stem: []const u8,
     run_test: bool,
+    /// A `check` step (`-fno-emit-bin` under `--listen=-`) of a program:
+    /// only its errors matter. The cache keeps it as an object, which may
+    /// leave symbols undefined, and nothing links it.
+    check: bool,
     environ_map: *std.process.Environ.Map,
     full_args: []const []const u8,
     io: Io,
@@ -274,6 +278,7 @@ pub const Job = struct {
             .link_objects = link_objects,
             .link_shared = link_shared,
             .stem = opts.name orelse if (is_test) "test" else if (opts.c_only or opts.c_root) Io.Dir.path.stem(if (opts.c_sources.len != 0) opts.c_sources[0].path else if (opts.link_inputs.len != 0) opts.link_inputs[0] else opts.root_name) else Io.Dir.path.stem(opts.root_src_path),
+            .check = opts.listen and opts.emit_bin == .none and !command.isObj() and command != .build_lib,
             .run_test = command == .@"test" and !opts.test_no_exec and !opts.listen and opts.emit_bin != .none,
             .environ_map = init_.environ_map,
             .full_args = args,
@@ -320,13 +325,17 @@ pub const Job = struct {
         i.donors = !std.mem.eql(u8, env.get("BS_CACHE_DONOR") orelse "", "off");
         i.stack_size = job.opts.stack_size;
         i.strip = job.opts.strip;
+        i.entry_name = job.opts.entry;
+        if (job.check) {
+            i.output = .obj;
+            return i;
+        }
         i.link_objects = job.link_objects;
         i.link_shared = job.link_shared;
         i.link_shared_names = job.opts.shared_names;
         i.lld = job.opts.c_root;
         i.rdynamic = job.opts.rdynamic;
         i.force_undefined = job.opts.force_undefined;
-        i.entry_name = job.opts.entry;
         i.libc_first = job.opts.c_root and job.opts.link_inputs.len == 0;
         if (job.opts.link_libc and !job.opts.pic) {
             i.glibc_version = job.opts.glibc_version;
@@ -444,7 +453,7 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
     if (job.opts.c_only) return compileCOnly(init, job, c_batch, out_path, alt_path, inputs);
     // The C objects are link-only inputs of the cache, after the object
     // and archive arguments, as `ElfInput` takes them.
-    if (c_batch) |b| if (inc_opt) |i| {
+    if (c_batch) |b| if (inc_opt) |i| if (!job.check) {
         i.link_objects = try std.mem.concat(init.arena.allocator(), []const u8, &.{ job.link_objects, try CSource.objectPaths(b, init.arena.allocator()) });
         i.link_runtime_from = job.link_objects.len;
         i.link_archives_from = i.link_objects.len - b.archives.len;
@@ -1019,7 +1028,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     }
     var emit: Emit = .init(init.gpa, &zcu);
     defer emit.deinit();
-    emit.obj = opts.command.isObj() or opts.command == .build_lib;
+    emit.obj = opts.command.isObj() or opts.command == .build_lib or job.check;
     emit.own_mem = own_mem_now;
     emit.pic = if (opts.pie) .pie else if (opts.pic) .pic else .none;
     emit.shared = opts.dynamic;
@@ -1040,7 +1049,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     emit.forward_on = forwarding(job.environ_map);
     // Executables and shared libraries link glibc: an object or a static
     // library with -lc is an ordinary one, as upstream's.
-    const links_glibc = opts.link_libc and !opts.musl and !opts.command.isObj() and (opts.command != .build_lib or opts.dynamic);
+    const links_glibc = opts.link_libc and !opts.musl and (!emit.obj or emit.shared);
     var glibc: ?Glibc = if (links_glibc) try loadGlibc(init, job) else null;
     defer if (glibc) |*g| g.deinit();
     if (glibc) |*g| emit.glibc = g;
