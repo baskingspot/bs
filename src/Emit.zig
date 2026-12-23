@@ -181,12 +181,13 @@ force_undefined: []const []const u8,
 /// defines resolve to it before compiler_rt, as upstream's compiler_rt
 /// archive after libc leaves them (`memset`, `memcpy`, libm's functions).
 libc_first: bool,
-/// With `libc_first` on aarch64-macos: the names libSystem's stub exports
-/// to arm64, without the leading underscore (link/Tbd.zig).
+/// On aarch64-macos: the names libSystem's stub exports to arm64, without
+/// the leading underscore (link/Tbd.zig). Null when no stub was read, and
+/// then every name counts as libSystem's.
 libsystem: ?*const std.StringHashMapUnmanaged(void) = null,
-/// The same names for `force_undefined` on aarch64-macos, where they
-/// define forced names as the libraries' exports do.
-force_libsystem: ?*const std.StringHashMapUnmanaged(void) = null,
+/// `-fallow-shlib-undefined` on aarch64-macos: a name nothing in the link
+/// defines is looked up in every loaded image at run time.
+allow_undefined: bool = false,
 /// An executable's object and archive inputs, which `sync` pulls archive
 /// members for and `finish` converts into atoms.
 inputs: ?Inputs = null,
@@ -1271,10 +1272,11 @@ const InputResolver = struct {
 
     /// With `-lc`, the shared libraries' and glibc's symbols, imported. A
     /// shared object imports every name nothing in it defines, as its
-    /// Zig code does (`exportTarget`). On aarch64-macos, every name is
-    /// libSystem's, as the Zig code's are.
+    /// Zig code does (`exportTarget`). On aarch64-macos, the libraries'
+    /// and libSystem's.
     pub fn importSym(r: InputResolver, name: []const u8, weak: bool) !?SymbolKey {
         if (r.emit.zcu.ip.target == .aarch64_macos) {
+            if (!r.emit.libraryDefines(name) and !r.emit.allow_undefined) return null;
             const result = try r.emit.useImport(name, .{ .weak = weak });
             return result;
         }
@@ -1845,7 +1847,7 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
         const imports = try emit.gpa.alloc(MachO.Import, emit.imports.count());
         defer emit.gpa.free(imports);
         for (imports, emit.imports.keys()) |*imp, name| imp.* = .{ .key = importKey(name), .name = name };
-        const libs = try bindMachOImports(emit.gpa, emit.macho_libs, imports);
+        const libs = try bindMachOImports(emit.gpa, emit.macho_libs, if (emit.allow_undefined) emit.libsystem else null, imports);
         defer emit.gpa.free(libs);
         var rpaths: std.ArrayList([]const u8) = .empty;
         defer rpaths.deinit(emit.gpa);
@@ -2096,9 +2098,7 @@ fn forcedName(emit: *const Emit, arg: []const u8) ?[]const u8 {
 fn machoDefines(emit: *Emit, name: []const u8) !bool {
     if (try emit.userExport(name) != null) return true;
     if (emit.inputs) |in| if (in == .macho and (in.macho.defs.contains(name) or in.macho.commons.contains(name))) return true;
-    for (emit.macho_libs) |l| if (l.exports.contains(name)) return true;
-    if (emit.force_libsystem) |set| return set.contains(name);
-    return false;
+    return emit.libraryDefines(name);
 }
 
 /// Reports link error `err`: one a program can fix as `link_diagnostic`,
@@ -2241,10 +2241,11 @@ fn parseExternSlot(slot: []const u8) struct { []const u8, i64 } {
 /// Binds each of `imports` (`lib` 0) to the first of `libs` that exports
 /// its name, the linked ones before the implicit ones
 /// (`MachODylib.implicit`), which get load commands only if an import
-/// binds to them; an import no library exports stays libSystem's. Returns
+/// binds to them; an import no library exports stays libSystem's, or is
+/// looked up in every image when `libsystem` is given and lacks it. Returns
 /// the libraries the load commands name, in order (`MachO.Options.libs`),
 /// owned by the caller. A relink binds the same way (`Incremental`).
-pub fn bindMachOImports(gpa: Allocator, libs: []const MachODylib, imports: []MachO.Import) ![]MachO.Lib {
+pub fn bindMachOImports(gpa: Allocator, libs: []const MachODylib, libsystem: ?*const std.StringHashMapUnmanaged(void), imports: []MachO.Import) ![]MachO.Lib {
     const ordinals = try gpa.alloc(u16, libs.len);
     defer gpa.free(ordinals);
     @memset(ordinals, 0);
@@ -2261,7 +2262,7 @@ pub fn bindMachOImports(gpa: Allocator, libs: []const MachODylib, imports: []Mac
             n_libs += 1;
             ordinals[k] = n_libs;
         };
-        imp.lib = if (i) |k| ordinals[k] else 0;
+        imp.lib = if (i) |k| ordinals[k] else if (libsystem != null and !libsystem.?.contains(imp.name)) MachO.Import.any_image else 0;
     }
     const out = try gpa.alloc(MachO.Lib, n_libs);
     for (libs, ordinals) |lib, o| if (o != 0) {
@@ -2456,7 +2457,9 @@ fn externTarget(emit: *Emit, name: []const u8, weak: bool) !?ExternTarget {
     if (emit.inputs) |in| if (try emit.userExport(name) == null) switch (in) {
         inline else => |p| if (try p.lookup(name)) |t| return .{ .key = t.key, .addend = @intCast(t.offset) },
     };
-    const key = if (emit.shared)
+    const key = if (emit.shared and emit.zcu.ip.target == .aarch64_macos)
+        try emit.exportTarget(name)
+    else if (emit.shared)
         try emit.userExport(name) orelse try emit.rtExport(name) orelse
             if (std.mem.eql(u8, name, "_DYNAMIC")) ElfDynamic.dynamic_key else try emit.useImport(name, .{ .weak = weak })
     else if (emit.inputs != null)
@@ -2538,16 +2541,12 @@ pub fn exportTarget(emit: *Emit, name: []const u8) !?SymbolKey {
     // in the executable, and only names it lacks are imported; plain C's
     // come from libc first (`libc_first`).
     if (!emit.libcFirst(name)) if (try emit.rtExport(name)) |key| return key;
-    // On aarch64-macos, then libSystem's.
-    if (emit.zcu.ip.target == .aarch64_macos) {
+    if (emit.libraryDefines(name) or emit.allow_undefined) {
         const result = try emit.useImport(name, .{});
         return result;
     }
-    if (emit.libraryDefines(name)) {
-        const result = try emit.useImport(name, .{});
-        return result;
-    }
-    if (emit.shared) {
+    // An ELF shared object leaves the name to the loader; a dylib may not.
+    if (emit.shared and emit.zcu.ip.target != .aarch64_macos) {
         const result = try emit.useImport(name, .{});
         return result;
     }
@@ -2561,10 +2560,14 @@ fn sharedTls(emit: *const Emit, name: []const u8) bool {
 }
 
 /// Whether an executable that links glibc imports `name`: one of its
-/// shared libraries or glibc defines it. On aarch64-macos, whether
-/// `libsystem` has it.
+/// shared libraries or glibc defines it. On aarch64-macos, whether an image
+/// does: one of `macho_libs` or libSystem defines it.
 fn libraryDefines(emit: *const Emit, name: []const u8) bool {
-    if (emit.libsystem) |set| return set.contains(name);
+    if (emit.zcu.ip.target == .aarch64_macos) {
+        for (emit.macho_libs) |l| if (l.exports.contains(name)) return true;
+        const set = emit.libsystem orelse return true;
+        return set.contains(name);
+    }
     const g = emit.glibc orelse return false;
     return Glibc.sharedSymbol(emit.shared_libs, name) != null or g.get(name) != null;
 }

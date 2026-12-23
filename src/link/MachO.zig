@@ -204,8 +204,13 @@ pub const Import = struct {
     /// linker adds, as it does to atoms' names: `write`.
     name: []const u8,
     /// The library it binds to: 0 for libSystem, else 1 + its index in
-    /// `Options.libs`.
+    /// `Options.libs`, or `any_image`.
     lib: u16 = 0,
+
+    /// Every loaded image is searched for the name at run time (flat
+    /// lookup): ordinal -2 in the 8 bits the file has for it, less the one
+    /// that is added to each `lib`.
+    pub const any_image = 0xfd;
 };
 
 /// A library an LC_LOAD_DYLIB loads, as its LC_ID_DYLIB names it.
@@ -1092,13 +1097,16 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
 
     // Header and load commands.
     var w: CmdWriter = .{ .buf = buf, .at = @sizeOf(macho.mach_header_64) };
+    const undefs = for (bind_imports) |imp| {
+        if (imp.lib == Import.any_image) break true;
+    } else false;
     writeStruct(buf, macho.mach_header_64{
         .cputype = macho.CPU_TYPE_ARM64,
         .cpusubtype = macho.CPU_SUBTYPE_ARM_ALL,
         .filetype = if (dylib == null) macho.MH_EXECUTE else macho.MH_DYLIB,
         .ncmds = ncmds,
         .sizeofcmds = sizeofcmds,
-        .flags = macho.MH_NOUNDEFS | macho.MH_DYLDLINK | macho.MH_TWOLEVEL | @as(u32, if (dylib == null) macho.MH_PIE else macho.MH_NO_REEXPORTED_DYLIBS) | @as(u32, if (has_tlv) macho.MH_HAS_TLV_DESCRIPTORS else 0),
+        .flags = @as(u32, if (undefs) 0 else macho.MH_NOUNDEFS) | macho.MH_DYLDLINK | macho.MH_TWOLEVEL | @as(u32, if (dylib == null) macho.MH_PIE else macho.MH_NO_REEXPORTED_DYLIBS) | @as(u32, if (has_tlv) macho.MH_HAS_TLV_DESCRIPTORS else 0),
     });
     if (dylib == null) w.put(macho.segment_command_64{ .cmdsize = @sizeOf(macho.segment_command_64), .segname = name16("__PAGEZERO"), .vmsize = base });
     for (seg_present, 0..) |p, seg| if (p) {

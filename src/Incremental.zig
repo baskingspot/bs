@@ -173,7 +173,7 @@ runpath: ?[]const u8 = null,
 /// key), whose imports bind to the libraries as `Emit.link` binds them
 /// (`Emit.bindMachOImports`). The library files the command names are
 /// `link_shared`, so a build after one changed replays eagerly.
-macos: ?struct { min: std.SemanticVersion, sdk: ?std.SemanticVersion } = null,
+macos: ?struct { min: std.SemanticVersion, sdk: ?std.SemanticVersion, allow_undefined: bool } = null,
 /// The libraries an aarch64-macos executable links against, if the build
 /// parsed them (compilation.zig does in every build that compiles), else how to
 /// parse them (`loadMachOLibs`).
@@ -987,13 +987,18 @@ fn linkMachO(
 /// `Emit.link` binds it, and the libraries they bind to; null after
 /// saying why if the libraries cannot be loaded.
 fn machoImports(inc: *const Incremental, arena: Allocator, elf_imports: []const ElfObject.Import) !?struct { []MachO.Import, []const MachO.Lib } {
+    // Which names are looked up at run time takes libSystem's stub.
+    if (inc.macos.?.allow_undefined) {
+        _ = inc.noRelink("-fallow-shlib-undefined", .{});
+        return null;
+    }
     const libs_in = inc.macho_libs orelse if (inc.macho_libs_loader) |l| l.load(l.ctx, arena) catch |err| {
         _ = inc.noRelink("the libraries: {t}", .{err});
         return null;
     } else &.{};
     const imports = try arena.alloc(MachO.Import, elf_imports.len);
     for (imports, elf_imports) |*imp, e| imp.* = .{ .key = e.key, .name = e.name };
-    return .{ imports, try Emit.bindMachOImports(arena, libs_in, imports) };
+    return .{ imports, try Emit.bindMachOImports(arena, libs_in, null, imports) };
 }
 
 /// The LC_RPATHs of an aarch64-macos link (`runpath`, as `Emit.link`

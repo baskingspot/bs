@@ -351,7 +351,7 @@ pub const Job = struct {
             i.runpath = job.opts.runpath;
         }
         if (job.opts.bs_target == .aarch64_macos) {
-            i.macos = .{ .min = job.opts.macos_version.min, .sdk = job.opts.macos_sdk };
+            i.macos = .{ .min = job.opts.macos_version.min, .sdk = job.opts.macos_sdk, .allow_undefined = job.opts.allow_shlib_undefined };
             i.runpath = job.opts.runpath;
             i.macho_libs_loader = .{ .ctx = job, .load = loadJobMachoLibs };
         }
@@ -1220,16 +1220,16 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     // aarch64-macos links against Mach-O dylibs, with LC_RPATHs.
     const macos = opts.bs_target == .aarch64_macos;
     emit.libc_first = plain and (glibc != null or macos);
-    // Plain C binds the names libSystem exports to it before compiler_rt,
-    // from the stub upstream links against.
+    // The names libSystem exports, from the stub upstream links against: an
+    // image that names another is an error.
     var libsystem: std.StringHashMapUnmanaged(void) = .empty;
-    if ((plain or opts.force_undefined.len != 0) and macos) {
+    if (macos and (!emit.obj or emit.shared)) {
         const tbd_path = try Io.Dir.path.join(arena, &.{ job.zig_lib_dir, "libc", "darwin", "libSystem.tbd" });
         const text = Io.Dir.cwd().readFileAlloc(init.io, tbd_path, arena, .unlimited) catch |err|
             diag.fatal("unable to read '{s}': {t}", .{ tbd_path, err });
         try Tbd.exports(arena, text, &libsystem);
-        if (plain) emit.libsystem = &libsystem;
-        emit.force_libsystem = &libsystem;
+        emit.libsystem = &libsystem;
+        emit.allow_undefined = opts.allow_shlib_undefined;
     }
     if (macos) {
         emit.runpath = opts.runpath;

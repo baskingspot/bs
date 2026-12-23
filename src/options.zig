@@ -152,6 +152,9 @@ pub const Options = struct {
     /// definitions, Zig's and the objects', for the shared objects it
     /// loads (a Lua interpreter's C modules), as upstream's.
     rdynamic: bool = false,
+    /// `-fallow-shlib-undefined`, which only aarch64-macos links read
+    /// (`Emit.allow_undefined`).
+    allow_shlib_undefined: bool = false,
     /// ELF objects (`.o`) and archives (`.a`) to link into the executable,
     /// in command-line order (docs/slop/architecture.md, "Object, archive and
     /// shared-library inputs").
@@ -353,8 +356,7 @@ const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
     .{"-fformatted-panics"},             .{"-fno-formatted-panics"},
     .{"--eh-frame-hdr"},                 .{"--emit-relocs"},
     .{"--gc-sections"},                  .{"--no-gc-sections"},
-    .{"--no-dynamicbase"},               .{"-fallow-shlib-undefined"},
-    .{"-fno-allow-shlib-undefined"},     .{"-headerpad_max_install_names"},
+    .{"--no-dynamicbase"},               .{"-headerpad_max_install_names"},
     .{"-dead_strip_dylibs"},             .{"-ObjC"},
     .{"--discard-all"},                  .{"-fubsan-rt"},
     .{"-fno-ubsan-rt"},                  .{"-fdll-export-fns"},
@@ -528,6 +530,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             }
         } else if (std.mem.eql(u8, arg, "-rdynamic")) {
             opts.rdynamic = true;
+        } else if (std.mem.eql(u8, arg, "-fallow-shlib-undefined") or std.mem.eql(u8, arg, "-fno-allow-shlib-undefined")) {
+            opts.allow_shlib_undefined = !std.mem.startsWith(u8, arg, "-fno-");
         } else if (std.mem.eql(u8, arg, "-dynamic")) {
             lib_search = .{ .strategy = .mode_first, .static = false };
             link_mode = .dynamic;

@@ -219,6 +219,27 @@ test "the target decides the code, and a cache keeps each target's apart" {
     };
 }
 
+test "a macOS image names only symbols that something in its link defines" {
+    var p: Project = undefined;
+    try p.open();
+    defer p.close();
+    const root = try p.path("a.zig");
+    for ([_]struct { command: core.options.Command, extra: []const []const u8 = &.{}, name: []const u8, missing: bool = false }{
+        .{ .command = .build_exe, .name = "getpid" },
+        .{ .command = .build_exe, .name = "nobody_has_this", .missing = true },
+        .{ .command = .build_lib, .extra = &.{"-dynamic"}, .name = "nobody_has_this", .missing = true },
+        .{ .command = .build_lib, .extra = &.{ "-dynamic", "-fallow-shlib-undefined" }, .name = "nobody_has_this" },
+        .{ .command = .build_obj, .name = "nobody_has_this" },
+    }) |case| {
+        const arena = p.pool.allocator();
+        try p.write("a.zig", try arena.print("extern fn {s}() c_int; pub const panic = @import(\"std\").debug.no_panic; export fn f() c_int {{ return {s}(); }} pub fn main() void {{ _ = f(); }}", .{ case.name, case.name }));
+        var listener = try p.listen(case.command, try std.mem.concat(arena, []const u8, &.{ &.{ root, "-target", "aarch64-macos" }, case.extra }));
+        const reply = try listener.update(.none);
+        try testing.expectEqual(case.missing, reply.outcome != .ok);
+        if (case.missing) try testing.expectEqualStrings("undefined symbol: nobody_has_this", reply.outcome.errors[0].msg);
+    }
+}
+
 test "an edit reuses nothing that earlier edits made out of date while no code reached it" {
     var p: Project = undefined;
     try p.open();
