@@ -6235,3 +6235,20 @@ pub const case_5696 = .{ struct {
         return get(&s);
     }
 }.start, 42 };
+
+pub const case_5697 = .{ struct {
+    const T = struct { i16, comptime i16 = -10, comptime []const u8 = "ab" };
+    fn number() i16 {
+        return 7;
+    }
+    pub fn start() i16 {
+        const a = T{number()};
+        const b = &T{ number(), -10 };
+        const c: T = .{number()};
+        const p: *const T = &.{number()};
+        var d: T = undefined;
+        d = .{number() * 4};
+        if (a[1] != -10 or b[2][1] != 'b' or p[1] != -10) return 1;
+        return a[0] + b[0] + c[0] + p[0] + d[0] - 14 + @as(i16, @intCast(a[2].len)) - 2;
+    }
+}.start, 42 };

@@ -2110,7 +2110,7 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "union initializer must initialize one field", .@"bad-init" },
     .{ "expected {d} array elements; found 0", .@"bad-init" },
     .{ "expected {d} array elements; found {d}", .@"bad-init" },
-    .{ "expected {d} tuple elements; found {d}", .@"bad-init" },
+    .{ "expected at most {d} tuple fields; found {d}", .@"bad-init" },
     .{ "expected {d} vector elements; found 0", .@"bad-init" },
     .{ "expected {d} vector elements; found {d}", .@"bad-init" },
     .{ "missing field '{s}'", .@"bad-init" },

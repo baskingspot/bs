@@ -30,6 +30,16 @@ comptime {
     _ = &capture;
 }
 
+fn missing(n: u8) u8 {
+    var t: struct { u8, comptime u8 = 3, u8, u16 } = .{n};
+    t[0] = 1;
+    return t[0];
+}
+
+comptime {
+    _ = &missing;
+}
+
 // error
 // type_mismatch.zig:2:12: error[type-mismatch]: expected type 'u32', found 'usize'
 //   | return n;
@@ -45,4 +55,8 @@ comptime {
 // type_mismatch.zig:24:30: error[assign-to-const]: cannot assign to constant
 //   | inline 1, 2 => |*p| p.* = 3,
 //   ref: comptime type_mismatch.zig:30:10
-// 3 errors
+// type_mismatch.zig:34:55: error[bad-init]: missing tuple field with index 2
+//   | var t: struct { u8, comptime u8 = 3, u8, u16 } = .{n};
+//   note type_mismatch.zig:34:55: missing tuple field with index 3
+//   ref: comptime type_mismatch.zig:40:10
+// 4 errors

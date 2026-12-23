@@ -19243,6 +19243,10 @@ fn zirValidatePtrArrayInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Com
                 try sema.analyzeStore(block, src, arr_ptr, try sema.coerce(block, ty, arr, src));
             }
         },
+        .tuple_type => |t| {
+            if (elem_ptrs.len > t.types.len) return sema.fail(block, src, "expected at most {d} tuple fields; found {d}", .{ t.types.len, elem_ptrs.len });
+            try sema.checkTupleRest(block, src, t, elem_ptrs.len);
+        },
         else => {},
     }
 }
@@ -19303,14 +19307,18 @@ fn arrayInitTyped(sema: *Sema, block: *Block, src: Src, result_ty: Index, inits:
             return sema.initAggregate(block, src, ty, elems);
         },
         .tuple_type => |t| {
-            if (t.types.len != inits.len) return sema.fail(block, src, "expected {d} tuple elements; found {d}", .{ t.types.len, inits.len });
-            const elems = try sema.arena.alloc(Ref, inits.len);
-            for (inits, 0..) |e, k| {
-                elems[k] = try sema.coerce(block, t.types[k], sema.resolveInst(e), arrayElemSrc(src, off, k));
+            if (inits.len > t.types.len) return sema.fail(block, src, "expected at most {d} tuple fields; found {d}", .{ t.types.len, inits.len });
+            const elems = try sema.arena.alloc(Ref, t.types.len);
+            for (inits, elems[0..inits.len], 0..) |e, *r, k| {
+                const elem_src = arrayElemSrc(src, off, k);
+                r.* = try sema.coerce(block, t.types[k], sema.resolveInst(e), elem_src);
                 // A comptime field takes only its value, as upstream.
-                if (t.values[k] != .none and sema.resolveValue(elems[k]) != t.values[k])
-                    return sema.fail(block, arrayElemSrc(src, off, k), "value stored in comptime field does not match the default value of the field", .{});
+                if (t.values[k] != .none and try sema.resolveConstValue(block, elem_src, r.*, "value stored to a comptime field must be comptime-known") != t.values[k])
+                    return sema.fail(block, elem_src, "value stored in comptime field does not match the default value of the field", .{});
             }
+            try sema.checkTupleRest(block, src, t, inits.len);
+            // Comptime fields left out have their values.
+            for (elems[inits.len..], t.values[inits.len..]) |*r, v| r.* = .fromInterned(v);
             return sema.initAggregate(block, src, ty, elems);
         },
         else => {
@@ -19318,6 +19326,20 @@ fn arrayInitTyped(sema: *Sema, block: *Block, src: Src, result_ty: Index, inits:
             return sema.fail(block, src, "type '{f}' does not support array initialization syntax", .{sema.fmtType(ty)});
         },
     }
+}
+
+/// Fails if a field of tuple type `t` from `start` on, which an
+/// initializer leaves out, is not a comptime field.
+fn checkTupleRest(sema: *Sema, block: *Block, src: Src, t: InternPool.TupleType, start: usize) CompileError!void {
+    var err: ?CompileError = null;
+    for (t.values[start..], start..) |v, k| {
+        if (v != .none) continue;
+        if (err == null)
+            err = sema.fail(block, src, "missing tuple field with index {d}", .{k})
+        else
+            try sema.zcu.addNote(sema.file, src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "missing tuple field with index {d}", .{k});
+    }
+    if (err) |e| return e;
 }
 
 /// `lhs ++ rhs`: arrays, pointers to arrays, comptime-known slices, and
