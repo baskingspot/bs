@@ -7798,7 +7798,7 @@ fn fieldParentPtr(sema: *Sema, block: *Block, src: Src, extra: Zir.Inst.FieldPar
             return sema.fail(block, src, "field '{s}' has index '{d}' but pointer value is index '{d}' of struct '{f}'", .{ name, field_index, k.base.field.index, sema.fmtType(parent_ty) });
         }
         if (layout == .@"extern" and ip.keyTag(parent_ty) == .struct_type)
-            try sema.checkPtrSubtract(block, ptr_src, k, Type.fieldOffset(ip, parent_ty, field_index));
+            return .fromInterned(try sema.ptrSubtract(block, ptr_src, k, Type.fieldOffset(ip, parent_ty, field_index), dest_ty));
     };
     try sema.requireRuntime(block, src);
     // A packed struct field's pointer has the struct's address (a bit
@@ -11493,10 +11493,8 @@ fn analyzePtrArithmetic(sema: *Sema, block: *Block, src: Src, is_add: bool, ptr:
             // Step the element index when the pointer still has the
             // element size of the array it indexes (it may have been cast).
             const step_index = k.base == .elem and Type.abiSize(ip, sema.memElemType(ip.typeOf(k.base.elem.base))) == elem_size;
-            if (!is_add) {
-                if (!step_index) try sema.checkPtrSubtract(block, src, k, delta) else if (k.base.elem.index < count)
-                    try sema.checkPtrSubtract(block, src, ip.keyPayload(.ptr, k.base.elem.base), (count - k.base.elem.index) * elem_size);
-            }
+            if (!is_add and !(step_index and k.base.elem.index >= count))
+                return .fromInterned(try sema.ptrSubtract(block, src, k, delta, ptr_ty));
             return .fromInterned(try sema.intern(.{ .ptr = .{
                 .ty = ptr_ty,
                 .base = if (step_index)
@@ -11512,10 +11510,13 @@ fn analyzePtrArithmetic(sema: *Sema, block: *Block, src: Src, is_add: bool, ptr:
     return sema.addTyPlBin(block, .ptr_add, ptr_ty, ptr, offset);
 }
 
-/// As upstream's `ptrSubtract`: stepping comptime-known pointer `k` back
-/// `bytes` must stay inside the value it points into.
-fn checkPtrSubtract(sema: *Sema, block: *Block, src: Src, k: InternPool.Ptr, bytes: u64) CompileError!void {
-    if (k.byte_offset >= bytes) return;
+/// Comptime-known pointer `k` moved back `bytes`, as pointer type `ty`. As
+/// upstream's `ptrSubtract`, it must stay inside the value it points into.
+fn ptrSubtract(sema: *Sema, block: *Block, src: Src, k: InternPool.Ptr, bytes: u64, ty: Index) CompileError!Index {
+    var ptr = k;
+    while (ptr.byte_offset < bytes) ptr = (try sema.ptrOutward(block, src, ptr)) orelse break;
+    if (ptr.byte_offset >= bytes)
+        return sema.intern(.{ .ptr = .{ .ty = ty, .base = ptr.base, .byte_offset = ptr.byte_offset - bytes } });
     const err = sema.fail(block, src, "pointer computation here causes illegal behavior", .{});
     try sema.zcu.addNote(sema.file, src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "resulting pointer exceeds bounds of containing value which may trigger overflow", .{});
     return err;
@@ -14225,6 +14226,36 @@ fn comptimePtrOffset(sema: *Sema, block: *Block, src: Src, ptr: Index) CompileEr
         else => 0,
     };
     return base +% k.byte_offset;
+}
+
+/// The address of comptime pointer `ptr` as an offset from the pointer its
+/// last step starts at, or null where upstream's pointers do not count
+/// bytes either: at an allocation, at a field of a type without a defined
+/// layout, and at an element of a comptime-only type other than the first.
+fn ptrOutward(sema: *Sema, block: *Block, src: Src, ptr: InternPool.Ptr) CompileError!?InternPool.Ptr {
+    const ip = sema.ip;
+    const base: Index, const offset: u64 = switch (ptr.base) {
+        .elem => |e| blk: {
+            if (e.index == 0) break :blk .{ e.base, 0 };
+            const elem_ty = sema.memElemType(ip.typeOf(e.base));
+            if (try sema.isComptimeOnlyResolved(block, src, elem_ty)) return null;
+            try sema.resolveLayout(block, src, elem_ty);
+            break :blk .{ e.base, e.index *% Type.abiSize(ip, elem_ty) };
+        },
+        .field => |f| blk: {
+            const container = Type.ptrInfo(ip, ip.typeOf(f.base)).child;
+            switch (ip.keyTag(container)) {
+                .struct_type, .union_type => if (ip.structInfo(container).layout == .auto) return null,
+                else => return null,
+            }
+            if (Type.isPacked(ip, container)) break :blk .{ f.base, 0 };
+            try sema.resolveLayout(block, src, container);
+            break :blk .{ f.base, Type.fieldOffset(ip, container, @intCast(f.index)) };
+        },
+        else => return null,
+    };
+    const outer = ip.keyPayload(.ptr, base);
+    return .{ .ty = ptr.ty, .base = outer.base, .byte_offset = outer.byte_offset +% offset +% ptr.byte_offset };
 }
 
 /// The allocation a comptime pointer points into.

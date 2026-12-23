@@ -5837,3 +5837,27 @@ pub const case_5679 = .{ struct {
         return if (at(index) == 4 and at(0) == 2) 42 else 3;
     }
 }.start, 42 };
+
+pub const case_5680 = .{ struct {
+    fn check(ok: bool) void {
+        if (!ok) unreachable;
+    }
+    pub fn start() u8 {
+        comptime {
+            var words: [3]u32 = .{ 1, 2, 3 };
+            var p: [*]u16 = @ptrCast(&words[2]);
+            p -= 3;
+            check(p == @as([*]u16, @ptrCast(&words)) + 1);
+            const S = extern struct { a: u32, b: [2]u16, c: u32 };
+            var s: S = .{ .a = 1, .b = .{ 2, 3 }, .c = 4 };
+            var q: [*]u32 = @ptrCast(&s.c);
+            q -= 2;
+            q[0] = 77;
+            check(s.a == 77 and s.c == 4);
+            const cp: *u32 = &s.c;
+            const parent: *S = @fieldParentPtr("c", @as(*u32, @ptrCast(@alignCast(@as([*]u8, @ptrCast(cp))))));
+            check(parent == &s);
+        }
+        return 42;
+    }
+}.start, 42 };
