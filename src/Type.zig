@@ -395,7 +395,7 @@ pub fn abiSize(ip: *const InternPool, ty: Index) u64 {
             assert(info.status == .have_layout);
             break :blk info.size;
         },
-        .tuple => tupleLayout(ip, ty, null).size,
+        .tuple => tupleOffset(ip, ty, null),
     };
 }
 
@@ -450,7 +450,7 @@ pub fn abiAlignment(ip: *const InternPool, ty: Index) u64 {
             assert(info.status == .have_layout);
             break :blk info.alignment;
         },
-        .tuple => tupleLayout(ip, ty, null).alignment,
+        .tuple => tupleAlignment(ip, ty),
     };
 }
 
@@ -535,26 +535,48 @@ pub fn unionFieldTag(ip: *const InternPool, ty: Index, field: u32) u64 {
     return ip.intValue(u64, v) orelse @bitCast(ip.intValue(i64, v).?);
 }
 
-pub const TupleLayout = struct { size: u64, alignment: u64, field_offset: u64 };
-
-/// Layout of a tuple; also returns the offset of field `field` if given.
-pub fn tupleLayout(ip: *const InternPool, ty: Index, field: ?usize) TupleLayout {
+pub fn tupleAlignment(ip: *const InternPool, ty: Index) u64 {
     const t = ip.keyPayload(.tuple_type, ty);
-    var offset: u64 = 0;
     var alignment: u64 = 1;
-    var field_offset: u64 = 0;
-    for (t.types, t.values, 0..) |ft, fv, i| {
-        if (fv != .none or !hasRuntimeBits(ip, ft)) {
-            if (field == i) field_offset = offset;
-            continue;
-        }
-        const a = abiAlignment(ip, ft);
-        offset = std.mem.alignForward(u64, offset, a);
-        if (field == i) field_offset = offset;
-        offset += abiSize(ip, ft);
-        alignment = @max(alignment, a);
+    for (t.types, t.values) |ft, fv| if (fv == .none) {
+        alignment = @max(alignment, abiAlignment(ip, ft));
+    };
+    return alignment;
+}
+
+/// The offset of field `field` of a tuple (0 for one that takes no space),
+/// or the tuple's size for null. Fields are in order, but an anonymous
+/// struct's are in descending alignment, as those of upstream's, an auto
+/// layout struct (`Sema.structLayout`). Upstream's sort may put fields of
+/// the same alignment in another order beyond 24 fields.
+pub fn tupleOffset(ip: *const InternPool, ty: Index, field: ?usize) u64 {
+    const t = ip.keyPayload(.tuple_type, ty);
+    // The alignments fields have, each a power of two and so its own bit.
+    // A field without bits counts for the alignment, but not here.
+    var aligns: u64 = 0;
+    for (t.types, t.values) |ft, fv| {
+        if (fv == .none and hasRuntimeBits(ip, ft)) aligns |= abiAlignment(ip, ft);
     }
-    return .{ .size = std.mem.alignForward(u64, offset, alignment), .alignment = alignment, .field_offset = field_offset };
+    if (aligns == 0) return 0;
+    const max_align = std.math.floorPowerOfTwo(u64, aligns);
+    if (t.names.len == 0) aligns = max_align;
+    var offset: u64 = 0;
+    while (aligns != 0) {
+        const pass = std.math.floorPowerOfTwo(u64, aligns);
+        aligns ^= pass;
+        for (t.types, t.values, 0..) |ft, fv, i| {
+            if (fv != .none or !hasRuntimeBits(ip, ft)) {
+                if (field == i) return 0;
+                continue;
+            }
+            const a = abiAlignment(ip, ft);
+            if (t.names.len != 0 and a != pass) continue;
+            offset = std.mem.alignForward(u64, offset, a);
+            if (field == i) return offset;
+            offset += abiSize(ip, ft);
+        }
+    }
+    return std.mem.alignForward(u64, offset, max_align);
 }
 
 /// The value of field `i` of struct or tuple `ty` if it is a `comptime`
@@ -591,7 +613,7 @@ pub fn fieldOffset(ip: *const InternPool, ty: Index, i: usize) u64 {
     return switch (ip.keyTag(ty)) {
         .struct_type => if (isPackedStruct(ip, ty)) 0 else ip.structInfo(ty).field_offsets[i],
         .union_type => unionLayout(ip, ty).payload_offset,
-        .tuple_type => tupleLayout(ip, ty, i).field_offset,
+        .tuple_type => tupleOffset(ip, ty, i),
         .array_type => i * abiSize(ip, ip.keyPayload(.array_type, ty).child),
         // A slice's `ptr` and `len`.
         .ptr_type => i * 8,

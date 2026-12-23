@@ -6552,3 +6552,55 @@ pub const case_5708 = .{ struct {
         return if (@hasDecl(builtin, "is_test") and !builtin.is_test) 42 else 2;
     }
 }.start, 42 };
+
+pub const case_5709 = .{ struct {
+    pub fn start() u32 {
+        var x: u32 = 15;
+        var y: u8 = 7;
+        _ = .{ &x, &y };
+        const T = @TypeOf(.{ .foo = @as(i32, -1234), .len = y, .bar = x });
+        var a: T = .{ .bar = x + 1, .len = y };
+        a.bar += 1;
+        if (a.foo != -1234 or @sizeOf(T) != 8) return 1;
+        if (@offsetOf(T, "len") != 4 or @offsetOf(T, "bar") != 0) return 2;
+        const b: T = .{ .bar = a.bar, .len = y };
+        return b.bar + b.len;
+    }
+}.start, 24 };
+
+pub const case_5710 = .{ struct {
+    pub fn start() u32 {
+        var x: u32 = 19;
+        _ = &x;
+        const t = .{ x, x };
+        const a = .{ .small = @as(u8, @intCast(x)), .wide = x };
+        const p: @TypeOf(&t) = @fieldParentPtr("1", &t[1]);
+        const q: @TypeOf(&a) = @alignCast(@fieldParentPtr("small", &a.small));
+        if (p != &t or q != &a) return 0;
+        if (@intFromPtr(&a.small) - @intFromPtr(&a) != 4) return 1;
+        return p[1] + q.wide;
+    }
+}.start, 38 };
+
+pub const case_5711 = .{ struct {
+    const Zero = struct { [0]u64, u8 };
+    pub fn start() u8 {
+        if (@sizeOf(Zero) != 1 or @alignOf(Zero) != 8) return 1;
+        const Mixed = struct { u8, [0]u8, u16, void, u8 };
+        if (@offsetOf(Mixed, "1") != 0 or @offsetOf(Mixed, "2") != 2 or @offsetOf(Mixed, "3") != 0) return 2;
+        var a: u8 = 9;
+        var b: u64 = 10;
+        var c: u16 = 11;
+        _ = .{ &a, &b, &c };
+        const T = @TypeOf(.{ .a = a, .b = b, .in = .{ .c = c, .b = b, .a = a }, .c = c });
+        if (@offsetOf(T, "b") != 0 or @offsetOf(T, "in") != 8 or @offsetOf(T, "c") != 24 or @offsetOf(T, "a") != 26) return 3;
+        var list: [2]T = undefined;
+        list[1] = .{ .a = 1, .b = 2, .in = .{ .c = 3, .b = 4, .a = 5 }, .c = 6 };
+        const known: T = .{ .a = 1, .b = 2, .in = .{ .c = 3, .b = 4, .a = 5 }, .c = 6 };
+        list[0] = known;
+        for (&list) |*v| {
+            if (v.a != 1 or v.b != 2 or v.in.c != 3 or v.in.b != 4 or v.in.a != 5 or v.c != 6) return 4;
+        }
+        return 42;
+    }
+}.start, 42 };

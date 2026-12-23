@@ -1414,7 +1414,7 @@ const FillAlloc = struct {
                 const t = ip.keyPayload(.tuple_type, ty);
                 for (t.types, t.values, 0..) |ft, fv, i| {
                     if (fv != .none or !Type.hasRuntimeBits(ip, ft)) continue;
-                    m |= a.typeMask(ip, ft, off + Type.tupleLayout(ip, ty, i).field_offset, write, budget);
+                    m |= a.typeMask(ip, ft, off + Type.tupleOffset(ip, ty, i), write, budget);
                 }
                 return m;
             },
