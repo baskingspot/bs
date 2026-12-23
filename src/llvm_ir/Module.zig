@@ -227,6 +227,8 @@ fn write(m: *Module, w: *Writer) Error!void {
             .uav => |v| .{ try m.constantSymbol(v, 0), false },
         };
         try w.writeAll("@\"");
+        // LLVM keeps the prefix for its intrinsics; \01 makes a plain name.
+        if (std.mem.startsWith(u8, ip.stringSlice(x.name), "llvm.")) try w.writeAll("\\01");
         try escape(w, ip.stringSlice(x.name));
         try w.print("\" = {s}{s}{s}alias i8, ptr {s}\n", .{
             if (x.linkage == .strong) "" else "weak ",
@@ -265,8 +267,8 @@ fn write(m: *Module, w: *Writer) Error!void {
             try bodies.append(m.gpa, .{ .val = val, .text = try m.initializer(val) });
         } else break;
     }
-    for (bodies.items) |b| try w.print("@c{d} = private unnamed_addr constant {s}, align {d}\n", .{ @backingInt(b.val), b.text, m.used_constants.get(b.val).? });
-    if (m.uses_error_count) try w.print("@error_count = private unnamed_addr constant i32 {d}\n", .{ip.error_names.items.len});
+    for (bodies.items) |b| try w.print("@.c{d} = private unnamed_addr constant {s}, align {d}\n", .{ @backingInt(b.val), b.text, m.used_constants.get(b.val).? });
+    if (m.uses_error_count) try w.print("@.error_count = private unnamed_addr constant i32 {d}\n", .{ip.error_names.items.len});
     try w.writeAll(data.written());
     for (m.externs.keys(), m.externs.values()) |name, x| {
         if (exported.contains(name)) continue;
@@ -341,16 +343,18 @@ fn isThreadLocal(m: *const Module, nav: NavIndex) bool {
 
 pub fn functionSymbol(m: *Module, func: Index) Error![]const u8 {
     try m.used_functions.put(m.gpa, func, {});
-    return m.arena.allocator().print("@f{d}", .{@backingInt(func)});
+    return m.arena.allocator().print("@.f{d}", .{@backingInt(func)});
 }
 
+/// Symbols made here start with a dot, which keeps them apart from the
+/// program's exports.
 pub fn navSymbol(m: *Module, index: NavIndex) Error![]const u8 {
     const nav = m.ip.getNav(index);
     // A function's value is resolved when code takes its address; a data
     // declaration's may not be until analysis ends.
     if (Type.class(m.ip, nav.ty) == .@"fn" and m.ip.keyTag(nav.val) == .func) return m.functionSymbol(nav.val);
     try m.used_navs.put(m.gpa, index, {});
-    return m.arena.allocator().print("@n{d}", .{@backingInt(index)});
+    return m.arena.allocator().print("@.n{d}", .{@backingInt(index)});
 }
 
 /// `alignment` is at least that of `val`'s type if 0.
@@ -359,7 +363,7 @@ pub fn constantSymbol(m: *Module, val: Index, alignment: u64) Error![]const u8 {
     const gop = try m.used_constants.getOrPut(m.gpa, val);
     if (!gop.found_existing) gop.value_ptr.* = Type.abiAlignment(m.ip, m.ip.typeOf(val));
     gop.value_ptr.* = @max(gop.value_ptr.*, alignment);
-    return m.arena.allocator().print("@c{d}", .{@backingInt(val)});
+    return m.arena.allocator().print("@.c{d}", .{@backingInt(val)});
 }
 
 pub fn externSymbol(m: *Module, name: []const u8, x: Extern) Error![]const u8 {
@@ -919,7 +923,7 @@ fn defineNav(m: *Module, w: *Writer, index: NavIndex) Error!void {
         try m.arena.allocator().print("[{d} x i8] zeroinitializer", .{Type.abiSize(m.ip, ty)})
     else
         try m.initializer(nav.val);
-    try w.print("@n{d} = internal {s}{s} {s}, align {d}\n", .{
+    try w.print("@.n{d} = internal {s}{s} {s}, align {d}\n", .{
         @backingInt(index),
         if (m.isThreadLocal(index)) m.threadLocal() else "",
         if (nav.is_const) "constant" else "global",
@@ -928,15 +932,15 @@ fn defineNav(m: *Module, w: *Writer, index: NavIndex) Error!void {
     });
 }
 
-/// `@error_names`: a slice per error code.
+/// `@.error_names`: a slice per error code.
 fn errorNames(m: *Module, w: *Writer) Error!void {
     const names = m.ip.error_names.items;
     for (names[1..], 1..) |name, code| {
-        try w.print("@error_name.{d} = private unnamed_addr constant ", .{code});
+        try w.print("@.error_name.{d} = private unnamed_addr constant ", .{code});
         try m.nameBytes(w, m.ip.stringSlice(name));
     }
-    try w.print("@error_names = private unnamed_addr constant [{d} x {{ ptr, i64 }}] [{{ ptr, i64 }} zeroinitializer", .{names.len});
-    for (names[1..], 1..) |name, code| try w.print(", {{ ptr, i64 }} {{ ptr @error_name.{d}, i64 {d} }}", .{ code, m.ip.stringSlice(name).len });
+    try w.print("@.error_names = private unnamed_addr constant [{d} x {{ ptr, i64 }}] [{{ ptr, i64 }} zeroinitializer", .{names.len});
+    for (names[1..], 1..) |name, code| try w.print(", {{ ptr, i64 }} {{ ptr @.error_name.{d}, i64 {d} }}", .{ code, m.ip.stringSlice(name).len });
     try w.writeAll("]\n");
 }
 
@@ -946,20 +950,20 @@ fn nameBytes(_: *Module, w: *Writer, name: []const u8) Error!void {
     try w.writeAll("\\00\"\n");
 }
 
-/// `@tag_name.N`: the name of a value of enum type N.
+/// `@.tag_name.N`: the name of a value of enum type N.
 fn tagNameFunction(m: *Module, w: *Writer, ty: Index) Error!void {
     const ip = m.ip;
     const info = ip.structInfo(ty);
     const id = @backingInt(ty);
     for (info.field_names, 0..) |name, i| {
-        try w.print("@tag_name.{d}.{d} = private unnamed_addr constant ", .{ id, i });
+        try w.print("@.tag_name.{d}.{d} = private unnamed_addr constant ", .{ id, i });
         try m.nameBytes(w, ip.stringSlice(name));
     }
     const int = try m.typeText(ty);
-    try w.print("define internal fastcc {{ ptr, i64 }} @tag_name.{d}({s} %tag) #0 {{\n  switch {s} %tag, label %other [\n", .{ id, int, int });
+    try w.print("define internal fastcc {{ ptr, i64 }} @.tag_name.{d}({s} %tag) #0 {{\n  switch {s} %tag, label %other [\n", .{ id, int, int });
     for (info.field_defaults, 0..) |tag, i| try w.print("    {s} {s}, label %name{d}\n", .{ int, try m.constant(tag), i });
     try w.writeAll("  ]\n");
-    for (info.field_names, 0..) |name, i| try w.print("name{d}:\n  ret {{ ptr, i64 }} {{ ptr @tag_name.{d}.{d}, i64 {d} }}\n", .{ i, id, i, ip.stringSlice(name).len });
+    for (info.field_names, 0..) |name, i| try w.print("name{d}:\n  ret {{ ptr, i64 }} {{ ptr @.tag_name.{d}.{d}, i64 {d} }}\n", .{ i, id, i, ip.stringSlice(name).len });
     try w.writeAll("other:\n  unreachable\n}\n");
 }
 

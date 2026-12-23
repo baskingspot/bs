@@ -31,6 +31,8 @@ w: *Writer,
 allocas: *Writer,
 values: std.AutoHashMapUnmanaged(Inst.Index, Value),
 blocks: std.AutoHashMapUnmanaged(Inst.Index, Block),
+/// The two-part values made here, by name, in the order of the body.
+pairs: std.StringArrayHashMapUnmanaged(Pair),
 next: u32,
 /// The label of the basic block being written.
 current: []const u8,
@@ -69,6 +71,9 @@ const Block = struct {
     incoming: std.ArrayList(struct { text: []const u8, from: []const u8 }),
 };
 
+/// The parts of a value, and the bytes of the body that put it together.
+const Pair = struct { parts: [2][]const u8, begin: usize, end: usize, unused: bool = false };
+
 /// A function whose code is inlined here, and where; the function itself is
 /// the first.
 const Scope = struct { subprogram: u32, base_line: u32, call: ?u32, line: u32, column: u32 };
@@ -92,6 +97,7 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
         .allocas = &allocas.writer,
         .values = .empty,
         .blocks = .empty,
+        .pairs = .empty,
         .next = 0,
         .current = "start",
         .cc = convention(ty.cc),
@@ -113,7 +119,7 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
     try f.signature(&head.writer, func, ty);
     try f.lowerBody(ir.mainBody());
     const out = &m.functions.writer;
-    try out.print("{s} #0{s}{s}{s}{s}{s} {{\nentry:\n{s}  br label %start{s}\nstart:\n{s}}}\n", .{
+    try out.print("{s} #0{s}{s}{s}{s}{s} {{\nentry:\n{s}  br label %start{s}\nstart:\n", .{
         head.written(),
         if (ir.disable_intrinsics) " \"no-builtins\"" else "",
         if (f.null_is_valid) " null_pointer_is_valid" else "",
@@ -122,8 +128,9 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
         if (m.options.debug_info) try a.print(" !dbg !{d}", .{subprogram}) else "",
         allocas.written(),
         f.location,
-        body.written(),
     });
+    try f.dropUnusedPairs(body.written(), out);
+    try out.writeAll("}\n");
 }
 
 fn functionAttributes(f: *FuncGen, ty: InternPool.FuncType, func: InternPool.Func) Error![]const u8 {
@@ -382,8 +389,8 @@ fn store(f: *FuncGen, ty: Index, v: Value, ptr: []const u8, a: Access) Error!voi
     };
     const whole = try f.text(ty);
     if (f.m.isSlice(ty)) {
-        const p = try f.def("extractvalue {{ ptr, i64 }} {s}, 0", .{value});
-        const len = try f.def("extractvalue {{ ptr, i64 }} {s}, 1", .{value});
+        const p = try f.extract("{ ptr, i64 }", value, 0);
+        const len = try f.extract("{ ptr, i64 }", value, 1);
         try f.put("store {s}ptr {s}, ptr {s}, align {d}", .{ vol, p, ptr, a.alignment });
         return f.put("store {s}i64 {s}, ptr {s}, align {d}", .{ vol, len, try f.offset(ptr, 8), part(a, 8).alignment });
     }
@@ -393,8 +400,8 @@ fn store(f: *FuncGen, ty: Index, v: Value, ptr: []const u8, a: Access) Error!voi
         const at = Type.abiSize(ip, child);
         const flag_at = try f.offset(ptr, at);
         if (f.m.repr(child) == .none) return f.store(.bool_type, v, flag_at, part(a, at));
-        try f.store(child, .{ .value = try f.def("extractvalue {s} {s}, 0", .{ whole, value }) }, ptr, a);
-        return f.store(.bool_type, .{ .value = try f.def("extractvalue {s} {s}, 1", .{ whole, value }) }, flag_at, part(a, at));
+        try f.store(child, .{ .value = try f.extract(whole, value, 0) }, ptr, a);
+        return f.store(.bool_type, .{ .value = try f.extract(whole, value, 1) }, flag_at, part(a, at));
     }
     if (class == .error_union) {
         const layout = Type.errorUnionLayout(ip, ty);
@@ -402,9 +409,9 @@ fn store(f: *FuncGen, ty: Index, v: Value, ptr: []const u8, a: Access) Error!voi
         const code_at = try f.offset(ptr, layout.err_offset);
         const code_align = part(a, layout.err_offset).alignment;
         if (f.m.repr(payload) == .none) return f.put("store {s}i16 {s}, ptr {s}, align {d}", .{ vol, value, code_at, code_align });
-        const code = try f.def("extractvalue {s} {s}, 1", .{ whole, value });
+        const code = try f.extract(whole, value, 1);
         try f.put("store {s}i16 {s}, ptr {s}, align {d}", .{ vol, code, code_at, code_align });
-        return f.store(payload, .{ .value = try f.def("extractvalue {s} {s}, 0", .{ whole, value }) }, try f.offset(ptr, layout.payload_offset), part(a, layout.payload_offset));
+        return f.store(payload, .{ .value = try f.extract(whole, value, 0) }, try f.offset(ptr, layout.payload_offset), part(a, layout.payload_offset));
     }
     if (class == .vector) {
         const x = ip.keyPayload(.vector_type, ty);
@@ -432,8 +439,76 @@ fn store(f: *FuncGen, ty: Index, v: Value, ptr: []const u8, a: Access) Error!voi
 }
 
 fn pair(f: *FuncGen, whole: []const u8, first_type: []const u8, first: []const u8, second_type: []const u8, second: []const u8) Error![]const u8 {
+    const begin = f.w.end;
     const one = try f.def("insertvalue {s} poison, {s} {s}, 0", .{ whole, first_type, first });
-    return f.def("insertvalue {s} {s}, {s} {s}, 1", .{ whole, one, second_type, second });
+    const both = try f.def("insertvalue {s} {s}, {s} {s}, 1", .{ whole, one, second_type, second });
+    try f.pairs.put(f.arena, both, .{ .parts = .{ first, second }, .begin = begin, .end = f.w.end });
+    return both;
+}
+
+/// Part `i` of `v`, a value of the two-part type `whole`. A pair made here
+/// is not taken apart again, so most need no code (`dropUnusedPairs`).
+fn extract(f: *FuncGen, whole: []const u8, v: []const u8, i: usize) Error![]const u8 {
+    if (f.partsOf(whole, v)) |parts| return parts[i];
+    return f.def("extractvalue {s} {s}, {d}", .{ whole, v, i });
+}
+
+/// The types of the parts of `whole`; the second is an `i64`, `i1` or `i16`.
+fn partTypes(whole: []const u8) [2][]const u8 {
+    const comma = std.mem.findScalarLast(u8, whole, ',').?;
+    return .{ whole[2..comma], whole[comma + 2 .. whole.len - 2] };
+}
+
+fn partsOf(f: *const FuncGen, whole: []const u8, v: []const u8) ?[2][]const u8 {
+    if (v[0] == '%') return if (f.pairs.get(v)) |p| p.parts else null;
+    if (std.mem.eql(u8, v, "poison") or std.mem.eql(u8, v, "undef") or std.mem.eql(u8, v, "zeroinitializer")) return .{ v, v };
+    // A constant, such as `{ ptr @.c1, i64 3 }`.
+    const comma = std.mem.findScalarLast(u8, v, ',') orelse return null;
+    if (!std.mem.startsWith(u8, v, "{ ") or !std.mem.endsWith(u8, v, " }")) return null;
+    const texts: [2][]const u8 = .{ v[2..comma], v[comma + 2 .. v.len - 2] };
+    var parts: [2][]const u8 = undefined;
+    for (&parts, texts, partTypes(whole)) |*p, piece, t| {
+        if (piece.len <= t.len or !std.mem.startsWith(u8, piece, t) or piece[t.len] != ' ') return null;
+        p.* = piece[t.len + 1 ..];
+    }
+    return parts;
+}
+
+/// Writes `body` without the pairs that only `extract` read.
+fn dropUnusedPairs(f: *FuncGen, body: []const u8, out: *Writer) Error!void {
+    if (f.pairs.count() == 0) return out.writeAll(body);
+    var uses: std.StringHashMapUnmanaged(u32) = .empty;
+    const count = struct {
+        fn of(g: *FuncGen, map: *std.StringHashMapUnmanaged(u32), text_: []const u8, by: i32) !void {
+            var rest = text_;
+            while (std.mem.findScalar(u8, rest, '%')) |at| {
+                rest = rest[at..];
+                const end = std.mem.findAnyPos(u8, rest, 1, " ,)}]:\n") orelse rest.len;
+                if (g.pairs.contains(rest[0..end])) {
+                    const n = try map.getOrPutValue(g.arena, rest[0..end], 0);
+                    n.value_ptr.* = @intCast(@as(i32, @intCast(n.value_ptr.*)) + by);
+                }
+                rest = rest[end..];
+            }
+        }
+    }.of;
+    try count(f, &uses, body, 1);
+    const names = f.pairs.keys();
+    const all = f.pairs.values();
+    var i = names.len;
+    // A pair can hold an earlier one.
+    while (i > 0) {
+        i -= 1;
+        // Its definition is one.
+        all[i].unused = uses.get(names[i]).? == 1;
+        if (all[i].unused) try count(f, &uses, body[all[i].begin..all[i].end], -1);
+    }
+    var at: usize = 0;
+    for (all) |p| if (p.unused) {
+        try out.writeAll(body[at..p.begin]);
+        at = p.end;
+    };
+    try out.writeAll(body[at..]);
 }
 
 /// The address of element `index`, a `usize`, of `child`s at `base`.
@@ -451,7 +526,7 @@ fn elements(f: *FuncGen, ref: Ref) Error!Pointee {
     const ty = f.typeOf(ref);
     const p = Type.ptrInfo(f.ip, ty);
     var base = try f.operand(ref);
-    if (p.flags.size == .slice) base = try f.def("extractvalue {{ ptr, i64 }} {s}, 0", .{base});
+    if (p.flags.size == .slice) base = try f.extract("{ ptr, i64 }", base, 0);
     const child = if (p.flags.size == .one) Type.childType(f.ip, p.child) else p.child;
     var a = try f.access(ty);
     const size = Type.abiSize(f.ip, child);
@@ -628,7 +703,7 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
     _ = func;
     const cc = f.cc;
     const res = try f.result(cc, ty.return_type);
-    try w.print("define internal {s}{s}{s} @f{d}(", .{ conventionText(cc), extensionPrefix(f.extension(cc, ty.return_type)), res.text, @backingInt(f.ir.func) });
+    try w.print("define internal {s}{s}{s} @.f{d}(", .{ conventionText(cc), extensionPrefix(f.extension(cc, ty.return_type)), res.text, @backingInt(f.ir.func) });
     var first = true;
     var regs: Registers = .{ .general = 6, .vector = 8 };
     if (res.in_memory) {
@@ -729,8 +804,8 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
             .value => try w.print("{s}{s}{s} {s}", .{ try f.text(arg_ty), f.extension(cc, arg_ty), try f.pointerAttributes(arg_ty, no_alias), try f.operand(arg) }),
             .slice => {
                 const v = try f.operand(arg);
-                const p = try f.def("extractvalue {{ ptr, i64 }} {s}, 0", .{v});
-                const len = try f.def("extractvalue {{ ptr, i64 }} {s}, 1", .{v});
+                const p = try f.extract("{ ptr, i64 }", v, 0);
+                const len = try f.extract("{ ptr, i64 }", v, 1);
                 try w.print("ptr{s} {s}, i64{s} {s}", .{ try f.pointerAttributes(arg_ty, no_alias), p, try f.lengthRange(arg_ty), len });
             },
             .reference => try w.print("ptr{s} {s}", .{ try f.referenceAttributes(arg_ty), if (f.m.repr(arg_ty) == .memory) try f.memory(arg) else try f.spill(arg_ty, try f.get(arg)) }),
@@ -790,7 +865,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
     const types = res.coerced orelse return f.set(inst, .{ .value = v });
     const s = try f.slot(@max(16, Type.abiSize(ip, ret_ty)), 16);
     for (types, 0..) |t, i| if (t.len != 0) {
-        const piece = if (types[1].len == 0) v else try f.def("extractvalue {s} {s}, {d}", .{ res.text, v, i });
+        const piece = if (types[1].len == 0) v else try f.extract(res.text, v, i);
         try f.put("store {s} {s}, ptr {s}, align 8", .{ t, piece, try f.offset(s, 8 * i) });
     };
     try f.setLoaded(inst, ret_ty, s, .{ .alignment = 16 });
@@ -856,6 +931,18 @@ fn block(f: *FuncGen, inst: Inst.Index, ty: Index, insts: []const Inst.Index) Er
 }
 
 fn phi(f: *FuncGen, type_text: []const u8, b: *const Block) Error![]const u8 {
+    if (type_text[0] == '{') parts: {
+        const incoming = try f.arena.alloc([2][]const u8, b.incoming.items.len);
+        for (b.incoming.items, incoming) |in, *parts| parts.* = f.partsOf(type_text, in.text) orelse break :parts;
+        const types = partTypes(type_text);
+        var phis: [2][]const u8 = undefined;
+        for (&phis, types, 0..) |*p, t, k| {
+            var out: Writer.Allocating = .init(f.arena);
+            for (b.incoming.items, incoming, 0..) |in, parts, i| try out.writer.print("{s}[ {s}, %{s} ]", .{ if (i == 0) "" else ", ", parts[k], in.from });
+            p.* = try f.def("phi {s} {s}", .{ t, out.written() });
+        }
+        return f.pair(type_text, types[0], phis[0], types[1], phis[1]);
+    }
     var out: Writer.Allocating = .init(f.arena);
     for (b.incoming.items, 0..) |in, i| try out.writer.print("{s}[ {s}, %{s} ]", .{ if (i == 0) "" else ", ", in.text, in.from });
     return f.def("phi {s} {s}", .{ type_text, out.written() });
@@ -1181,19 +1268,19 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
         .int_from_bool => try f.set(inst, try f.get(data.un_op)),
         .int_from_ptr => {
             var v = try f.operand(data.un_op);
-            if (f.m.isSlice(f.typeOf(data.un_op))) v = try f.def("extractvalue {{ ptr, i64 }} {s}, 0", .{v});
+            if (f.m.isSlice(f.typeOf(data.un_op))) v = try f.extract("{ ptr, i64 }", v, 0);
             try f.set(inst, .{ .value = try f.def("ptrtoint ptr {s} to i64", .{v}) });
         },
         .ptr_from_int => try f.set(inst, .{ .value = try f.def("inttoptr i64 {s} to ptr", .{try f.operand(data.ty_op.operand)}) }),
         .error_name => {
             f.m.uses_error_names = true;
             const code = try f.def("zext i16 {s} to i64", .{try f.operand(data.un_op)});
-            const at = try f.def("getelementptr inbounds [16 x i8], ptr @error_names, i64 {s}", .{code});
+            const at = try f.def("getelementptr inbounds [16 x i8], ptr @.error_names, i64 {s}", .{code});
             try f.set(inst, .{ .value = try f.loadValue(.slice_const_u8_sentinel_0_type, at, .{ .alignment = 8 }) });
         },
         .cmp_lt_errors_len => {
             f.m.uses_error_count = true;
-            const count = try f.def("load i32, ptr @error_count, align 4", .{});
+            const count = try f.def("load i32, ptr @.error_count, align 4", .{});
             const code = try f.def("zext i16 {s} to i32", .{try f.operand(data.un_op)});
             try f.set(inst, .{ .value = try f.def("icmp ult i32 {s}, {s}", .{ code, count }) });
         },
@@ -1317,7 +1404,7 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
             const p = Type.ptrInfo(ip, f.typeOf(x.lhs));
             const child = if (p.flags.size == .one) Type.childType(ip, p.child) else p.child;
             var base = try f.operand(x.lhs);
-            if (p.flags.size == .slice) base = try f.def("extractvalue {{ ptr, i64 }} {s}, 0", .{base});
+            if (p.flags.size == .slice) base = try f.extract("{ ptr, i64 }", base, 0);
             // The addend of a subtraction is negative.
             try f.set(inst, .{ .value = try f.def("getelementptr inbounds [{d} x i8], ptr {s}, i64 {s}", .{ Type.abiSize(ip, child), base, try f.operand(x.rhs) }) });
         },
@@ -1354,7 +1441,7 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
         },
         .slice_ptr, .slice_len => {
             const v = try f.operand(data.ty_op.operand);
-            try f.set(inst, .{ .value = try f.def("extractvalue {{ ptr, i64 }} {s}, {d}", .{ v, @intFromBool(tag == .slice_len) }) });
+            try f.set(inst, .{ .value = try f.extract("{ ptr, i64 }", v, @intFromBool(tag == .slice_len)) });
         },
         .slice => {
             const x = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
@@ -1366,7 +1453,7 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
             const child = Type.childType(ip, ty);
             const flag = if (Type.class(ip, ty) == .pointer or Type.optionalReprIsPayload(ip, child)) flag: {
                 var v = try f.operand(data.un_op);
-                if (f.m.isSlice(ty)) v = try f.def("extractvalue {{ ptr, i64 }} {s}, 0", .{v});
+                if (f.m.isSlice(ty)) v = try f.extract("{ ptr, i64 }", v, 0);
                 const t = if (f.m.isSlice(ty)) "ptr" else try f.text(ty);
                 break :flag try f.def("icmp ne {s} {s}, {s}", .{ t, v, if (std.mem.eql(u8, t, "ptr")) "null" else "0" });
             } else if (f.m.repr(ty) == .none) "false" else if (f.m.repr(ty) == .memory)
@@ -1374,7 +1461,7 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
             else if (f.m.repr(child) == .none)
                 try f.operand(data.un_op)
             else
-                try f.def("extractvalue {s} {s}, 1", .{ try f.text(ty), try f.operand(data.un_op) });
+                try f.extract(try f.text(ty), try f.operand(data.un_op), 1);
             try f.set(inst, .{ .value = if (tag == .is_non_null) flag else try f.def("xor i1 {s}, true", .{flag}) });
         },
         .optional_payload => {
@@ -1383,7 +1470,7 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
             if (f.m.repr(child) == .none) return;
             // Also `[*c]T` as an optional.
             if (Type.class(ip, ty) == .pointer or Type.optionalReprIsPayload(ip, child) or f.m.repr(ty) == .memory) return f.set(inst, try f.get(data.ty_op.operand));
-            try f.set(inst, .{ .value = try f.def("extractvalue {s} {s}, 0", .{ try f.text(ty), try f.operand(data.ty_op.operand) }) });
+            try f.set(inst, .{ .value = try f.extract(try f.text(ty), try f.operand(data.ty_op.operand), 0) });
         },
         .optional_payload_ptr => try f.set(inst, try f.get(data.ty_op.operand)),
         .optional_payload_ptr_set => {
@@ -1417,7 +1504,7 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
             const payload = ip.keyPayload(.error_union_type, ty).payload_type;
             switch (f.m.repr(payload)) {
                 .none => {},
-                .value => try f.set(inst, .{ .value = try f.def("extractvalue {s} {s}, 0", .{ try f.text(ty), try f.operand(data.ty_op.operand) }) }),
+                .value => try f.set(inst, .{ .value = try f.extract(try f.text(ty), try f.operand(data.ty_op.operand), 0) }),
                 .memory => try f.set(inst, .{ .memory = try f.offset(try f.memory(data.ty_op.operand), Type.errorUnionLayout(ip, ty).payload_offset) }),
             }
         },
@@ -1498,7 +1585,7 @@ fn lower(f: *FuncGen, inst: Inst.Index) Error!void {
             const ty = f.typeOf(data.ty_op.operand);
             if (f.m.repr(ty) == .none) return f.unsupported("@tagName of an enum with one value", .{});
             try f.m.tag_names.put(f.m.gpa, ty, {});
-            try f.set(inst, .{ .value = try f.def("call fastcc {{ ptr, i64 }} @tag_name.{d}({s} {s})", .{ @backingInt(ty), try f.text(ty), try f.operand(data.ty_op.operand) }) });
+            try f.set(inst, .{ .value = try f.def("call fastcc {{ ptr, i64 }} @.tag_name.{d}({s} {s})", .{ @backingInt(ty), try f.text(ty), try f.operand(data.ty_op.operand) }) });
         },
         .assembly => try f.assembly(inst, data.ty_pl.ty, ir.extraData(Ir.Asm, data.ty_pl.payload)),
         .dbg_stmt, .dbg_inline_begin, .dbg_inline_end => if (f.m.options.debug_info) try f.debug(tag, data),
@@ -1790,7 +1877,7 @@ fn fieldValue(f: *FuncGen, inst: Inst.Index, x: Ir.StructField, ty: Index) Error
         .overflow => |v| try f.set(inst, .{ .value = try f.def("extractvalue {{ {s}, i1 }} {s}, {d}", .{ try f.text(Type.fieldType(f.ip, container, 0)), v, x.index }) }),
         .memory => |p| try f.setLoaded(inst, ty, try f.offset(p, Type.fieldOffset(f.ip, container, x.index)), .{ .alignment = f.m.alignOf(ty) }),
         .value => |v| {
-            if (f.m.isSlice(container)) return f.set(inst, .{ .value = try f.def("extractvalue {{ ptr, i64 }} {s}, {d}", .{ v, x.index }) });
+            if (f.m.isSlice(container)) return f.set(inst, .{ .value = try f.extract("{ ptr, i64 }", v, x.index) });
             return f.unsupported("a field of a packed value", .{});
         },
     }
@@ -1803,7 +1890,7 @@ fn errorOf(f: *FuncGen, ref: Ref) Error![]const u8 {
     if (f.m.repr(ty) == .memory) return f.def("load i16, ptr {s}, align {d}", .{ try f.offset(try f.memory(ref), layout.err_offset), f.m.alignOf(ty) });
     const v = try f.operand(ref);
     if (f.m.repr(f.ip.keyPayload(.error_union_type, ty).payload_type) == .none) return v;
-    return f.def("extractvalue {s} {s}, 1", .{ try f.text(ty), v });
+    return f.extract(try f.text(ty), v, 1);
 }
 
 fn aggregate(f: *FuncGen, inst: Inst.Index, ty: Index, x: anytype) Error!void {
@@ -1863,7 +1950,7 @@ fn aggregate(f: *FuncGen, inst: Inst.Index, ty: Index, x: anytype) Error!void {
 fn lengthOf(f: *FuncGen, ref: Ref, _: bool) Error![]const u8 {
     const ty = f.typeOf(ref);
     const p = Type.ptrInfo(f.ip, ty);
-    if (p.flags.size == .slice) return f.def("extractvalue {{ ptr, i64 }} {s}, 1", .{try f.operand(ref)});
+    if (p.flags.size == .slice) return f.extract("{ ptr, i64 }", try f.operand(ref), 1);
     const len = switch (f.ip.indexToKey(p.child)) {
         .vector_type => |v| v.len,
         else => |k| k.array_type.len,
@@ -2003,7 +2090,7 @@ fn assembly(f: *FuncGen, inst: Inst.Index, ty: Index, x: anytype) Error!void {
     const v = try f.def("call {s} asm {s}\"{s}\", \"{s}\"({s})", .{ result_type, effect, template.written(), constraints.written(), args.written() });
     var k: usize = 0;
     for (outputs.items) |o| if (!o.indirect) {
-        const piece = if (count == 1) v else try f.def("extractvalue {s} {s}, {d}", .{ result_type, v, k });
+        const piece = if (count == 1) v else try f.extract(result_type, v, k);
         k += 1;
         const t = try f.asmType(o.ty);
         if (o.ref == .none) {
