@@ -74,12 +74,41 @@ if [ "$ZIG_HOST" = x86_64-linux ]; then
 fi
 ln -sfn "$cache/zig-$ZIG_VERSION-src" "$repo_root/upstream"
 
+# The LLVM tools that bs2's release modes run (src/llvm/). The release
+# tarball holds all of LLVM, so it is streamed: only the two tools reach
+# the disk, and they are kept only if the whole stream's sha256 matches.
+LLVM_VERSION=23.1.8
+LLVM_SHA=d14d3b1a4aa77813d489e79ea27c9dd8f9d560f6be416ece307dffaf8e3a4c0b
+fetch_llvm() {
+  local dest="$cache/llvm-$LLVM_VERSION" name="LLVM-$LLVM_VERSION-Linux-X64" got
+  if [ -d "$dest" ]; then echo "have $dest"; return; fi
+  echo "fetching $name"
+  rm -rf "$dest.tmp"
+  mkdir -p "$dest.tmp"
+  mkfifo "$dest.tmp/pipe"
+  tar -x -I 'zstd -d --long=31' -C "$dest.tmp" --strip-components=1 \
+    -f "$dest.tmp/pipe" "$name/bin/opt" "$name/bin/llc" &
+  got="$(curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$name.tar.zst" |
+    tee "$dest.tmp/pipe" | sha256sum | cut -d' ' -f1)"
+  wait $!
+  rm "$dest.tmp/pipe"
+  if [ "$got" != "$LLVM_SHA" ]; then
+    echo "sha256 mismatch for $name: got $got, want $LLVM_SHA" >&2
+    exit 1
+  fi
+  mv "$dest.tmp" "$dest"
+}
+
 "$bin_dir/zig" version
 
 # Warm the same Debug Maker that the test recipes use. The build graph's
 # optimize option cannot select the mode of Maker itself.
 if [ "$ZIG_HOST" = x86_64-linux ]; then
   (cd "$repo_root" && time ZIG_DEBUG_CMD=1 "$bin_dir/zig" build --help >/dev/null)
+fi
+
+if [ "$ZIG_HOST" = x86_64-linux ]; then
+  time fetch_llvm
 fi
 
 # monstar, a C acceptance target in tools/corpus, links the system's
