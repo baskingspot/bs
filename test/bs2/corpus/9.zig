@@ -6055,3 +6055,28 @@ pub const case_5686 = .{ struct {
         return x + y;
     }
 }.start, 42 };
+
+pub const case_5687 = .{
+    struct {
+        var byte: u8 = 200;
+        fn check(ok: bool) void {
+            if (!ok) unreachable;
+        }
+        pub fn start() u8 {
+            const n: u8 = undefined;
+            comptime {
+                check(@addWithOverflow(n, 0)[1] == 0 and @addWithOverflow(0, n)[1] == 0);
+                check(@subWithOverflow(n, 0)[1] == 0);
+                const zero = @mulWithOverflow(0, n);
+                check(zero[0] == 0 and zero[1] == 0 and @mulWithOverflow(n, 1)[1] == 0);
+            }
+            // Also when the other operand is only known at runtime.
+            if (comptime @TypeOf(n) != u8) return 0;
+            const sum = @addWithOverflow(byte, 0);
+            const difference = @subWithOverflow(0, byte);
+            if (sum[0] != 200 or sum[1] != 0 or difference[0] != 56 or difference[1] != 1) return 1;
+            return 42;
+        }
+    }.start,
+    42,
+};

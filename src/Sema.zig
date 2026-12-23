@@ -11887,6 +11887,21 @@ fn analyzeOverflowBuiltin(sema: *Sema, block: *Block, src: Src, op: Zir.Inst.Ext
     const lhs = try sema.coerce(block, ty, uncasted_lhs, src);
     const rhs = try sema.coerce(block, ty, uncasted_rhs, src);
     const tuple_ty = try sema.overflowTupleType(ty);
+    // As upstream: with a known 0 (or, multiplying, 1), one operand is the
+    // result, whatever it is, and nothing overflows.
+    for ([_]Ref{ rhs, lhs }, [_]Ref{ lhs, rhs }, 0..) |known, other, i| {
+        // `0 - x` is not `x`.
+        if (i == 1 and op == .sub_with_overflow) break;
+        const v = sema.resolveValue(known) orelse continue;
+        if (sema.isUndef(v)) continue;
+        const result = switch (sema.ip.intValue(u64, v) orelse continue) {
+            0 => if (op == .mul_with_overflow) known else other,
+            1 => if (op == .mul_with_overflow) other else continue,
+            else => continue,
+        };
+        return sema.aggregate(block, src, tuple_ty, &.{ result, .fromInterned(.zero_u1) });
+    }
+    if (op == .sub_with_overflow and sema.isUndefRef(rhs)) return .fromInterned(try sema.undefValue(tuple_ty));
     if (sema.resolveValue(lhs)) |lv| if (sema.resolveValue(rhs)) |rv| {
         // As upstream's arith.addWithOverflow and friends: an `undefined`
         // operand makes both results `undefined`.
