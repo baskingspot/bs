@@ -43,10 +43,6 @@ ReleaseSafe also touches each page of a large frame, so that a stack overflow hi
 - Debug info has functions, inlined calls and lines, but no variables or types: a debugger cannot print locals.
 - Address spaces other than the generic one, and the calling conventions `x86_64_vectorcall`, `x86_64_regcall_v3_sysv` and `x86_64_interrupt`, fail the build.
 
-## Unproven checks
-
-`--unproven` lists the safety checks in the program's own files that the compiler could not prove away (`src/Unproven.zig`). It needs a Debug build that generates code, and leaves the cache alone, because only functions a build generates are seen.
-
 ## `bs build` needs an installed Zig for its files, not to compile
 
 bs compiles Zig's build runner (`Maker.zig`) and each project's `build.zig` itself. It reads std and the runner's sources from an installed Zig 0.17.1's lib directory, and runs that Zig's Clang for C and C++.

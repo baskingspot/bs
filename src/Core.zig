@@ -26,7 +26,6 @@ pub const Target = InternPool.Target;
 pub const llvm = @import("llvm_ir/Module.zig");
 pub const options = @import("options.zig");
 pub const protocol = @import("protocol.zig");
-pub const Unproven = @import("Unproven.zig");
 
 pub const Input = struct { name: []const u8, bytes: []const u8, archive: bool };
 

@@ -1,5 +1,4 @@
-//! Tests of the driver: what a build step that listens gets, targets, and
-//! `--unproven`.
+//! Tests of the driver: what a build step that listens gets, and targets.
 
 const std = @import("std");
 const Io = std.Io;
@@ -203,55 +202,6 @@ test "a macOS image names only symbols that something in its link defines" {
                     try testing.expectEqualStrings("undefined symbol: nobody_has_this", reply.outcome.errors[0].msg);
                 } else try expectNoErrors(reply);
             }
-        }
-    }.check);
-}
-
-test "--unproven names each check that remains, and what a program says removes its check" {
-    try with(struct {
-        fn check(p: *Project) !void {
-            const arena = p.arena;
-            const path = try p.at("a.zig");
-            // `get` is inlined twice, once where its index is known.
-            try p.write("a.zig",
-                \\const std = @import("std");
-                \\pub const panic = std.debug.no_panic;
-                \\var table: [8]u8 = @splat(0);
-                \\inline fn get(i: u8) u8 {
-                \\    return table[i];
-                \\}
-                \\export fn plain(s: [*]const u8, n: usize, i: usize) u8 {
-                \\    return s[0..n][i];
-                \\}
-                \\export fn asserted(s: [*]const u8, n: usize, i: usize) u8 {
-                \\    std.debug.assert(i < n);
-                \\    return s[0..n][i];
-                \\}
-                \\export fn guarded(s: [*]const u8, n: usize, i: usize) u8 {
-                \\    return if (i < n) s[0..n][i] else get(@truncate(i & 7));
-                \\}
-                \\export fn unknown(i: u8) u8 {
-                \\    return get(i);
-                \\}
-                \\pub fn main() void {}
-                \\
-            );
-            const start = try p.process();
-            const line = try p.commandLine(.build_exe, "local", &.{ path, "--unproven" });
-            const job: core.compilation.Job = try .init(start, line, try Project.parse(&start, .build_exe, line));
-            const outcome = try core.compilation.compile(start, &job, null, try p.at("a"), null, .none, null);
-            var out: Io.Writer.Allocating = .init(arena);
-            try core.Unproven.write(arena, start.io, outcome.ok.unproven, &out.writer);
-            const cwd = try std.process.currentPathAlloc(start.io, arena);
-            const shown = std.mem.cutPrefix(u8, path, try arena.print("{s}/", .{cwd})) orelse path;
-            try testing.expectEqualStrings(try arena.print(
-                \\{s}:5:17: unproven: the index may be out of bounds, index u8, length 8, in 1 of 2 copies
-                \\    return table[i];
-                \\{s}:8:19: unproven: the index may be out of bounds
-                \\    return s[0..n][i];
-                \\3 of 5 checks proven. 2 remain, at 2 places.
-                \\
-            , .{ shown, shown }), out.written());
         }
     }.check);
 }

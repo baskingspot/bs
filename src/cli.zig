@@ -22,7 +22,6 @@ const options = @import("options.zig");
 const protocol = @import("protocol.zig");
 const toolchain = @import("toolchain.zig");
 const TranslateC = @import("TranslateC.zig");
-const Unproven = @import("Unproven.zig");
 
 /// Upstream's (src/main.zig).
 const thread_stack_size = 60 << 20;
@@ -154,7 +153,7 @@ pub fn run(init_std: std.process.Init) !void {
     var inc = job.openCache(out_path);
     defer if (inc) |*i| i.close();
     switch (try compilation.compile(init, &job, if (inc) |*i| i else null, out_path, null, .none, null)) {
-        .ok => |r| if (opts.unproven) try Unproven.print(arena, init.io, r.unproven),
+        .ok => {},
         .errors => |diags| {
             diag.printDiagnostics(init.io, diags, opts.error_format) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
             std.process.exit(1);

@@ -3091,12 +3091,6 @@ user branches are coverage points and are only learned from.
   values and the compares only it read are dropped, and `dbg_stmt`s go
   only with that code. sort −3.2% Ir; with the `not` rule in "Rewrite
   rules", −5.4%.
-- **What remains.** `bs build-exe --unproven` lists the checks left in
-  the program's own files after the pass (`src/codegen/Checks.zig`), each
-  where the source makes it, with how many of its inlined and generic
-  copies keep it. It changes no code. The build uses no cache, since only
-  generated functions are seen. A panic the program calls itself is not a
-  check.
 - **Turning it off.** `BS_PROVE=off` keeps every check (its own cache
   target, `+noprove`). A program whose output or panic differs between
   on and off has found a bug in a proof, with no oracle needed. (A mode

@@ -80,9 +80,6 @@ pub const Options = struct {
     test_no_exec: bool = false,
     /// `--error-format`: how compile errors print to stderr.
     error_format: diag.Format = .text,
-    /// `--unproven`: list the safety checks in the program's own files that
-    /// the compiler could not prove away (`Unproven.zig`).
-    unproven: bool = false,
     /// `-femit-llvm-ir=<path>`: the text a release mode hands to LLVM
     /// (`Release.zig`).
     emit_llvm_ir: ?[]const u8 = null,
@@ -287,8 +284,8 @@ pub const Options = struct {
     /// its coverage points do not do yet.
     /// `llvm` is whether LLVM's tools are there (`LlvmTools.installed`).
     pub fn handOff(opts: *const Options, llvm: bool) ?[]const u8 {
-        // Only bs has these two.
-        if (opts.codegen != .modes or opts.unproven or opts.emit_llvm_ir != null) return null;
+        // Only bs has `-femit-llvm-ir`.
+        if (opts.codegen != .modes or opts.emit_llvm_ir != null) return null;
         if (releaseFlag(opts.optimize)) |flag| return if (opts.unsupported != null or (opts.throughLlvm() and !llvm)) flag else null;
         if (opts.use_llvm == true) return "-fllvm";
         // Only bs's x86_64-linux code has coverage points; upstream fuzzes
@@ -671,8 +668,6 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             opts.error_format = std.meta.stringToEnum(diag.Format, v) orelse diag.fatal("invalid --error-format '{s}': expected 'text' or 'json'", .{v});
         } else if (std.mem.eql(u8, arg, "--bs-root-dir")) {
             opts.root_dir = nextArg(args, &i, arg);
-        } else if (std.mem.eql(u8, arg, "--unproven")) {
-            opts.unproven = true;
         } else if (std.mem.startsWith(u8, arg, "-femit-llvm-ir=")) {
             opts.emit_llvm_ir = arg["-femit-llvm-ir=".len..];
         } else if (std.mem.eql(u8, arg, "--debug-dump-ir")) {
@@ -1039,12 +1034,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         } else false;
         if (protects and !opts.link_libc)
             setUnsupported(&opts, "the stack protector needs libc ('-fstack-protector' without '-lc')", arena, .{});
-        if (opts.unproven)
-            setUnsupported(&opts, "--unproven lists the checks of a Debug build ('{s}')", arena, .{Options.releaseFlag(opts.optimize).?});
     } else if (opts.emit_llvm_ir != null)
         setUnsupported(&opts, "'-femit-llvm-ir' needs a release mode: only those go through LLVM", arena, .{});
-    if (opts.unproven and (opts.listen or opts.emit_bin == .none))
-        setUnsupported(&opts, "--unproven needs a build that generates code, from the command line", arena, .{});
     // Only the x86_64 backend places coverage points, and only the ELF
     // linker bounds their sections: without this an aarch64 build had
     // none, and the fuzzer found no points (Linux) or did not load (a
@@ -1360,14 +1351,12 @@ test "the root module's mode decides what goes through LLVM, and what bs cannot 
         .{ .args = &.{ "-ffuzz", "-target", "aarch64-linux", "main.zig" }, .backend = .stage2_llvm, .refused = "bs does not instrument code for fuzzing on aarch64-linux yet ('-ffuzz'); build this step with upstream zig", .handed = "-ffuzz" },
         .{ .args = &.{ "-ffuzz", "main.zig" } },
         .{ .args = &.{ "-femit-llvm-ir=a.ll", "main.zig" }, .refused = "'-femit-llvm-ir' needs a release mode: only those go through LLVM" },
-        .{ .args = &.{ "--unproven", "-Osafe", "main.zig" }, .llvm = true, .backend = .stage2_llvm, .refused = "--unproven lists the checks of a Debug build ('-OReleaseSafe')" },
     }) |case| {
         // A case's own target comes later, and wins.
         const args = try std.mem.concat(a, []const u8, &.{ &.{ "-target", "x86_64-linux" }, case.args });
         const opts = try parseOptions(a, testing.io, &env, .modes, .build_exe, args);
         try testing.expectEqualDeep(case.handed, opts.handOff(true));
-        const only_bs = opts.unproven or opts.emit_llvm_ir != null;
-        try testing.expectEqual(case.handed != null or (case.llvm and !only_bs), opts.handOff(false) != null);
+        try testing.expectEqual(case.handed != null or case.llvm, opts.handOff(false) != null);
         try testing.expectEqual(case.llvm, opts.throughLlvm());
         try testing.expectEqual(case.backend, opts.zigBackend());
         if (case.refused) |msg| try testing.expectEqualStrings(msg, opts.unsupported.?) else try testing.expectEqual(null, opts.unsupported);

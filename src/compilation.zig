@@ -10,7 +10,6 @@ const build_options = @import("build_options");
 
 const Builtin = @import("Builtin.zig");
 const cache = @import("cache.zig");
-const Checks = @import("codegen/Checks.zig");
 const inline_ir = @import("codegen/inline.zig");
 const cpu_mod = @import("cpu.zig");
 const CSource = @import("CSource.zig");
@@ -40,7 +39,6 @@ const Release = @import("Release.zig");
 const Sema = @import("Sema.zig");
 const toolchain = @import("toolchain.zig");
 const ToolRecord = @import("ToolRecord.zig");
-const Unproven = @import("Unproven.zig");
 const Zcu = @import("Zcu.zig");
 
 /// The target as the cache keys it, salting the store seed and so the
@@ -308,7 +306,7 @@ pub const Job = struct {
             .macos => !job.opts.command.isObj() and job.opts.command != .build_lib,
             else => false,
         };
-        return !job.opts.dump_ir and !job.opts.unproven and !job.opts.throughLlvm() and !job.opts.pic and !job.opts.c_only and os_ok and
+        return !job.opts.dump_ir and !job.opts.throughLlvm() and !job.opts.pic and !job.opts.c_only and os_ok and
             !std.mem.eql(u8, job.environ_map.get("BS_CACHE") orelse "", "off");
     }
 
@@ -377,8 +375,7 @@ pub const Job = struct {
 pub const Outcome = union(enum) {
     /// `cache_hit`: the inputs had not changed and the output was relinked
     /// from the cache. `at_alt`: the build wrote `alt_path`, not `out_path`.
-    /// `unproven`: with `--unproven`, the program's own checks.
-    ok: struct { cache_hit: bool, at_alt: bool = false, unproven: []const Unproven.Check = &.{} },
+    ok: struct { cache_hit: bool, at_alt: bool = false },
     errors: []const diag.Diagnostic,
     /// Reported on stderr already (a failed link).
     failed,
@@ -414,7 +411,7 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
     // every aarch64-macos build) answers a build of the same compilation
     // that changed nothing from its inputs record, unless asked to check
     // itself (`BS_CACHE_VERIFY`), which takes a build.
-    var rec: ?InputsRecord = if (inc_opt == null and out_path != null and !job.cacheable() and !job.opts.c_only and !job.opts.dump_ir and !job.opts.unproven and job.opts.emit_llvm_ir == null and
+    var rec: ?InputsRecord = if (inc_opt == null and out_path != null and !job.cacheable() and !job.opts.c_only and !job.opts.dump_ir and job.opts.emit_llvm_ir == null and
         !std.mem.eql(u8, job.environ_map.get("BS_CACHE") orelse "", "off")) InputsRecord.open(init.arena.allocator(), job) else null;
     defer if (rec) |*r| r.close(init.io);
     // ziglint's rules are compile errors in the files the project's lint
@@ -1175,9 +1172,6 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     emit.strip = opts.strip;
     emit.entry_name = opts.entry;
     emit.fuzz = opts.fuzz;
-    var checks: Checks = .init(init.gpa, init.io);
-    defer checks.deinit();
-    if (opts.unproven) emit.checks = &checks;
     emit.prove_on = proving(job.environ_map);
     emit.forward_on = forwarding(job.environ_map);
     // Executables and shared libraries link glibc: an object or a static
@@ -1413,7 +1407,6 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     return .{ .ok = .{
         .cache_hit = false,
         .at_alt = alt_path != null,
-        .unproven = if (opts.unproven) try Unproven.own(arena, paths, &fe, &zcu, &checks) else &.{},
     } };
 }
 
