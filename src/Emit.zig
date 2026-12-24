@@ -2857,18 +2857,26 @@ pub fn groupByOwner(gpa: Allocator, atoms: *std.ArrayList(Atom), owners: *std.Ar
     atoms.shrinkRetainingCapacity(kept);
     @memcpy(owners.items[0..kept], new_owners);
     owners.shrinkRetainingCapacity(kept);
+    // The debug info in its atoms' order, at most one entry each.
+    const debug_of = try gpa.alloc(u32, kept);
+    defer gpa.free(debug_of);
+    @memset(debug_of, dropped);
     var d_kept: usize = 0;
-    for (debug.items) |d| if (new_index[d.atom] != dropped) {
-        debug.items[d_kept] = d;
-        debug.items[d_kept].atom = new_index[d.atom];
+    for (debug.items, 0..) |d, i| if (new_index[d.atom] != dropped) {
+        assert(debug_of[new_index[d.atom]] == dropped);
+        debug_of[new_index[d.atom]] = @intCast(i);
         d_kept += 1;
     };
+    const new_debug = try gpa.alloc(Atom.Debug, d_kept);
+    defer gpa.free(new_debug);
+    var k: usize = 0;
+    for (debug_of, 0..) |i, ni| if (i != dropped) {
+        new_debug[k] = debug.items[i];
+        new_debug[k].atom = @intCast(ni);
+        k += 1;
+    };
+    @memcpy(debug.items[0..d_kept], new_debug);
     debug.shrinkRetainingCapacity(d_kept);
-    std.mem.sortUnstable(Atom.Debug, debug.items, {}, struct {
-        fn lt(_: void, a: Atom.Debug, b: Atom.Debug) bool {
-            return a.atom < b.atom;
-        }
-    }.lt);
 }
 
 /// The `Atom.Debug.Inline.unit` of a call of a function in file `callee`
