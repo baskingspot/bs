@@ -3,8 +3,8 @@
 //! Blocks whose value nothing reads (docs/slop/architecture.md, "Proving
 //! checks"): one whose body calls something keeps the call, and one whose
 //! body's value is read after it keeps that value, also when only an
-//! unused value reads it. A `not` of a compare
-//! becomes the inverted compare only off floats: `!(nan < 1)` is true.
+//! unused value reads it. A block that only an unused value reads goes, but
+//! still tells that value its type. A `not` of a compare becomes the inverted compare only off floats: `!(nan < 1)` is true.
 const rt = @import("rt.zig");
 pub const panic = rt.panic;
 
@@ -72,6 +72,16 @@ noinline fn unusedReader(p: *u32) u32 {
     return v + 1;
 }
 
+const Two = struct { a: Three, b: u64, c: u64 };
+var pair: [2]Two = @splat(.{ .a = .{ .a = 1, .b = 2, .c = 3 }, .b = 4, .c = 5 });
+
+noinline fn unusedPart() void {
+    const x = pair[0];
+    const y = pair[1];
+    _ = (if (flag) x.a else y.a).b;
+    _ = lessThan(bumps_low, bumps_low);
+}
+
 fn main() callconv(.c) noreturn {
     nan = (one - one) / (one - one);
     const a: u64 = @intFromBool(!lessF(nan, one));
@@ -90,5 +100,6 @@ fn main() callconv(.c) noreturn {
     rt.printInt(v);
     rt.printInt(v * v);
     rt.printInt(unusedReader(&two));
+    unusedPart();
     rt.exit(0);
 }

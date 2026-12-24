@@ -2,7 +2,7 @@
 //! "Proving checks"): a `block` whose value nothing reads and whose body
 //! only computes values and branches within itself, such as the `lt and
 //! gt` of a check prove decided (`assert(!(lt and gt))` in std's sort
-//! wrapper), becomes a block with a single void `br`. Its operands then
+//! wrapper), becomes a block with a single `br` of nothing. Its operands then
 //! lose those uses, so the compares only the dropped body read die with
 //! it, and a compare left with one reader fuses into its branch. A body
 //! with a call, a store, a safety check's failing side or a loop stays:
@@ -74,15 +74,19 @@ pub fn run(gpa: Allocator, ip: *const InternPool, ir: *Ir, s: *Scratch) Allocato
             const x = ir.extraData(Ir.Block, datas[ii].ty_pl.payload);
             const insts = ir.bodySlice(x.end, x.data.body_len);
             if (insts.len == 0 or !w.pure(inst, ip)) continue;
+            // A dead reader is still in its body, and its operand's type
+            // still says what it is: only a bool has a value to give it.
+            const named = s.last_use.items[ii] != 0;
+            if (named and datas[ii].ty_pl.ty != .bool_type) continue;
             for (s.order.items[i + 1 .. s.end.items[ii]]) |b| w.drop(b);
             // The body's last instruction becomes its only one.
             const last = insts[insts.len - 1];
             tags[@backingInt(last)] = .br;
-            datas[@backingInt(last)] = .{ .br = .{ .block_inst = inst, .operand = .void_value } };
+            datas[@backingInt(last)] = .{ .br = .{ .block_inst = inst, .operand = if (named) .fromInterned(.bool_false) else .void_value } };
             const extra = @constCast(ir.extra);
             extra[datas[ii].ty_pl.payload] = 1;
             extra[x.end] = @backingInt(last);
-            datas[ii].ty_pl.ty = .void_type;
+            if (!named) datas[ii].ty_pl.ty = .void_type;
             dropped += 1;
         } else if (Ssa.removable(ir, ip, inst)) {
             w.drop(inst);
