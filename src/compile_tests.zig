@@ -186,7 +186,7 @@ test "the release modes pass C vectors of over 16 bytes as Clang does, or refuse
                 const text = line: {
                     var lines = std.mem.splitScalar(u8, built.image.?, '\n');
                     while (lines.next()) |line| if (std.mem.cut(u8, line, start)) |parts| if (std.mem.startsWith(u8, parts[1], case.result)) break :line parts[1];
-                    std.debug.print("{s} on {s}: no '{s}{s}'\n", .{ case.type, model.name, start, case.result });
+                    print("{s} on {s}: no '{s}{s}'\n", .{ case.type, model.name, start, case.result });
                     return error.TestUnexpectedResult;
                 };
                 try testing.expectEqual(8, std.mem.count(u8, std.mem.cutScalar(u8, text, '(').?[1], param));
@@ -211,7 +211,7 @@ test "the release modes pass C vectors of over 16 bytes as Clang does, or refuse
                 .optimize = .fast,
             });
             testing.expect(std.mem.find(u8, built.errors, case[1]) != null) catch |err| {
-                std.debug.print("want '{s}' in '{s}'\n", .{ case[1], built.errors });
+                print("want '{s}' in '{s}'\n", .{ case[1], built.errors });
                 return err;
             };
         }
