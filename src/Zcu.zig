@@ -1164,7 +1164,12 @@ pub fn createContainerType(
         .@"opaque" => .{ .opaque_type = container },
     }, name);
     const si = ip.structInfo(ty);
-    if (si.namespace != Namespace.none) return ty;
+    if (si.namespace != Namespace.none) {
+        // One made from the cache under another key would lend the new
+        // type's declarations the nodes and symbols of the old one's.
+        if (std.debug.runtime_safety) assert(ip.containerType(ty).?.key == container.key);
+        return ty;
+    }
 
     const ns_index: u32 = @intCast(zcu.namespaces.items.len);
     si.namespace = ns_index;

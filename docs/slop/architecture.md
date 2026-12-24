@@ -204,6 +204,17 @@ them leaves the layout green, so numbering from the container's own
 instruction kept the old key of a field's anonymous type
 (`f: std.ArrayList(struct {...})`) in an edit build where a full build
 gave a new one, and with it the keys of every instance the type reaches.
+An edit that moves a type within its declaration or member body gives it
+another key, so the map from the old ZIR to the new leaves such a type
+out, with all it declares (`seeds.KeyBases`): its old nodes are seeds, and
+a result that names it does not decode until analysis has made it. Until
+2026-12-24 the type stayed mapped. Then a type moved onto the old offset
+of the next one took over that one's recorded methods, which no edit had
+reached, or the next one, decoded before analysis made it, kept the key
+that the first now has. Either linked one type's method for the other's:
+a wrong program (found by the edit hunter on zf, seed 9500).
+`Zcu.createContainerType` asserts in Debug that a type found again has the
+key it is made under.
 
 #### Type names
 
@@ -6460,7 +6471,8 @@ recorded content hash (the global cache keeps ZIR used within 5 days), so upstre
 tests by order, the containers inside a declaration by order) maps each
 recorded instruction to the new ZIR. A node is a seed if its instruction
 no longer maps, if its `src_hash` changed (for `func_body`, its result,
-which is that hash), if its container's declaration names changed, in
+which is that hash; a type whose key moved does not map either, see
+"Analysis units"), if its container's declaration names changed, in
 order (`namespace`), or if the name it looks up appeared, disappeared,
 or changed `pub` (`namespace_name`); a changed embedded file's node is a
 seed, and without the old ZIR every node of the input is. A container's

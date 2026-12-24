@@ -32,6 +32,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Fixed
 
+- A build after an edit no longer calls the wrong method. When a function made two types and the edit put code before them or took some away, the first type could land where the second had been in the function's code, and bs then linked the second's unchanged method for the first's, or the other way around. The same went for two types in one field's type.
 - On aarch64, a `struct` with an array of floats, such as `extern struct { v: [4]f32 }`, goes to and from C in vector registers, as C has it. bs passed it in general registers or by its address.
 - On aarch64-macos, C functions with an `i128` or a 16-byte aligned `struct` after an odd number of integers, with `bool`s, enums or float `struct`s among their stack arguments, or with variadic arguments passed by address after a smaller one, get their arguments where Clang puts them.
 - On aarch64, C functions get vectors of up to 4 bytes and return ones of up to 16 `bool`s, and other small ones, where Clang does.

@@ -279,8 +279,90 @@ const NameIndex = struct {
     }
 };
 
+/// What `Sema.anonTypeKey` numbers the types of a declaration, or of a
+/// container's fields, from.
+const KeyBases = struct {
+    /// In ZIR order.
+    bases: []const Base,
+    /// Whether a type with the declaration's name is keyed by it alone
+    /// (`Sema.typeName`).
+    named: bool,
+
+    const Base = struct { inst: Zir.Inst.Index, ordinal: u32 };
+    const Site = struct { ordinal: u32, offset: i64 };
+
+    fn ofDecl(arena: Allocator, zir: *const Zir, decl: Zir.Inst.Index) !KeyBases {
+        return .{
+            .bases = try arena.dupe(Base, &.{.{ .inst = decl, .ordinal = 0 }}),
+            .named = switch (zir.getDeclaration(decl).kind) {
+                .@"const", .@"var" => true,
+                else => false,
+            },
+        };
+    }
+
+    /// The bodies of `container`'s fields, with `Sema.MemberBase`'s ordinals.
+    fn ofFields(arena: Allocator, zir: *const Zir, container: Zir.Inst.Index) !KeyBases {
+        var bases: std.ArrayList(Base) = .empty;
+        const Bodies = [3]?[]const Zir.Inst.Index;
+        const add = struct {
+            fn add(a: Allocator, out: *std.ArrayList(Base), field: u32, bodies: Bodies) !void {
+                for (bodies, 0..) |body, k| if (body) |b| if (b.len != 0)
+                    try out.append(a, .{ .inst = b[0], .ordinal = 3 * field + @as(u32, @intCast(k)) });
+            }
+        }.add;
+        var i: u32 = 0;
+        switch (zir.instructions.items(.data)[@backingInt(container)].extended.opcode) {
+            .struct_decl => {
+                var it = zir.getStructDecl(container).iterateFields();
+                while (it.next()) |f| : (i += 1) try add(arena, &bases, i, .{ f.type_body, f.align_body, f.default_body });
+            },
+            .union_decl => {
+                var it = zir.getUnionDecl(container).iterateFields();
+                while (it.next()) |f| : (i += 1) try add(arena, &bases, i, .{ f.type_body, f.align_body, f.value_body });
+            },
+            .enum_decl => {
+                var it = zir.getEnumDecl(container).iterateFields();
+                while (it.next()) |f| : (i += 1) try add(arena, &bases, i, .{ null, null, f.value_body });
+            },
+            .opaque_decl => {},
+            else => unreachable,
+        }
+        return .{ .bases = bases.items, .named = false };
+    }
+
+    /// What tells the key of the type that `inst` makes from those of its
+    /// neighbours, or null if its place does not.
+    fn site(kb: KeyBases, zir: *const Zir, inst: Zir.Inst.Index) ?Site {
+        if (kb.named and nameStrategy(zir, inst) == .parent) return null;
+        const after = std.sort.partitionPoint(Base, kb.bases, inst, struct {
+            fn before(at: Zir.Inst.Index, b: Base) bool {
+                return @backingInt(b.inst) <= @backingInt(at);
+            }
+        }.before);
+        const base = kb.bases[after -| 1];
+        return .{ .ordinal = base.ordinal, .offset = @as(i64, @backingInt(inst)) - @backingInt(base.inst) };
+    }
+
+    fn nameStrategy(zir: *const Zir, inst: Zir.Inst.Index) ?Zir.Inst.NameStrategy {
+        if (zir.instructions.items(.tag)[@backingInt(inst)] != .extended) return null;
+        const ext = zir.instructions.items(.data)[@backingInt(inst)].extended;
+        return switch (ext.opcode) {
+            .struct_decl => zir.getStructDecl(inst).name_strategy,
+            .union_decl => zir.getUnionDecl(inst).name_strategy,
+            .enum_decl => zir.getEnumDecl(inst).name_strategy,
+            .opaque_decl => zir.getOpaqueDecl(inst).name_strategy,
+            .reify_struct, .reify_enum, .reify_union => @fromBackingInt(@intCast(ext.small)),
+            else => null,
+        };
+    }
+};
+
 // Copied from upstream `src/Zcu.zig` (Copyright (c) Zig contributors, MIT;
-// see LICENSE-ZIG), unchanged but for this file's names.
+// see LICENSE-ZIG), but for this file's names and `KeyBases`: a type that
+// `Sema.anonTypeKey` would give another key now is not mapped, nor is what
+// it declares. Its cached results are another type's, and decoding one
+// would make the type under its old key, which analysis would then find.
 pub fn mapOldZirToNew(
     gpa: Allocator,
     old_zir: *const Zir,
@@ -301,6 +383,10 @@ pub fn mapOldZirToNew(
     defer old_contents.deinit(gpa);
     var new_contents: Zir.DeclContents = .init;
     defer new_contents.deinit(gpa);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
     // Map the main struct inst to start off with.
     try pending_matched_type_decls.append(gpa, .{
@@ -379,12 +465,16 @@ pub fn mapOldZirToNew(
             // We don't have any smart way of matching up these instructions, so we correlate them based on source order
             // in their respective arrays.
 
+            const old_bases: KeyBases = try .ofFields(arena, old_zir, match_item.old_inst);
+            const new_bases: KeyBases = try .ofFields(arena, new_zir, match_item.new_inst);
+
             const num_type_decls = @min(old_contents.type_decls.items.len, new_contents.type_decls.items.len);
             try pending_matched_type_decls.ensureUnusedCapacity(gpa, @intCast(num_type_decls));
             for (
                 old_contents.type_decls.items[0..num_type_decls],
                 new_contents.type_decls.items[0..num_type_decls],
             ) |old_inst, new_inst| {
+                if (!std.meta.eql(old_bases.site(old_zir, old_inst), new_bases.site(new_zir, new_inst))) continue;
                 pending_matched_type_decls.appendAssumeCapacity(.{ .old_inst = old_inst, .new_inst = new_inst });
             }
 
@@ -408,6 +498,7 @@ pub fn mapOldZirToNew(
                 {
                     continue;
                 }
+                if (!std.meta.eql(old_bases.site(old_zir, old_inst_index), new_bases.site(new_zir, new_inst_index))) continue;
 
                 inst_map.putAssumeCapacity(old_inst_index, new_inst_index);
             }
@@ -486,12 +577,16 @@ pub fn mapOldZirToNew(
             // We don't have any smart way of matching up these instructions, so we correlate them based on source order
             // in their respective arrays.
 
+            const old_bases: KeyBases = try .ofDecl(arena, old_zir, old_decl_inst);
+            const new_bases: KeyBases = try .ofDecl(arena, new_zir, new_decl_inst);
+
             const num_type_decls = @min(old_contents.type_decls.items.len, new_contents.type_decls.items.len);
             try pending_matched_type_decls.ensureUnusedCapacity(gpa, @intCast(num_type_decls));
             for (
                 old_contents.type_decls.items[0..num_type_decls],
                 new_contents.type_decls.items[0..num_type_decls],
             ) |old_inst, new_inst| {
+                if (!std.meta.eql(old_bases.site(old_zir, old_inst), new_bases.site(new_zir, new_inst))) continue;
                 pending_matched_type_decls.appendAssumeCapacity(.{ .old_inst = old_inst, .new_inst = new_inst });
             }
 
@@ -515,6 +610,7 @@ pub fn mapOldZirToNew(
                 {
                     continue;
                 }
+                if (!std.meta.eql(old_bases.site(old_zir, old_inst_index), new_bases.site(new_zir, new_inst_index))) continue;
 
                 inst_map.putAssumeCapacity(old_inst_index, new_inst_index);
             }

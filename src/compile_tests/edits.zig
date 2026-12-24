@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const print = std.debug.print;
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
 const testing = std.testing;
@@ -1091,6 +1092,69 @@ test "edit that states a declaration's type" {
                 try p.write("m.zig", try p.arena.print("{s}\npub fn main() u8 {{\n    return get(&x);\n}}\nnoinline fn get(p: *const u8) u8 {{\n    return p.*;\n}}\n", .{decl}));
                 try p.expectExit("m.zig", .{}, code);
             }
+        }
+    }.check);
+}
+
+// An anonymous type's key numbers its instruction from the start of its
+// declaration, or of its field's type. Code put before two such types moves
+// the first onto the second's old key for one of these amounts. Neither the
+// second's recorded method nor the type under its old key may then stand for
+// the first. Only the padding's line changes: a method that moves within its
+// line is analyzed again anyway.
+test "edit that moves a type to where another one was" {
+    try with(struct {
+        const amounts = 24;
+
+        fn program(p: *Project, padded: bool, add: u8) !void {
+            var text: Io.Writer.Allocating = .init(p.arena);
+            const w = &text.writer;
+            try w.writeAll("fn Pair(comptime n: anytype, comptime A: type, comptime B: type) type {\n    _ = n;\n    return struct { pub const First = A; pub const Second = B; };\n}\n");
+            const first = try p.arena.print("struct {{ a: T, noinline fn get(s: *const @This()) u8 {{ return s.a + {d}; }} }}", .{add});
+            const second = "struct { a: T, noinline fn get(s: *const @This()) u8 { return s.a + 2; } }";
+            for (0..amounts) |n| {
+                var padding: []const u8 = "";
+                for (0..if (padded) n else 0) |i| padding = try p.arena.print("{s}{d},", .{ padding, 300 + i });
+                try w.print(
+                    \\fn Local{0d}(comptime T: type) type {{
+                    \\    _ = .{{{1s}}};
+                    \\    const A = {2s};
+                    \\    const B = {3s};
+                    \\    return struct {{ pub const First = A; pub const Second = B; }};
+                    \\}}
+                    \\fn Field{0d}(comptime T: type) type {{
+                    \\    return struct {{ pair: Pair(.{{{1s}}},
+                    \\        {2s},
+                    \\        {3s},
+                    \\    ) }};
+                    \\}}
+                    \\
+                , .{ n, padding, first, second });
+                const types = [_][]const u8{ try p.arena.print("Local{d}(u8)", .{n}), try p.arena.print("@FieldType(Field{d}(u8), \"pair\")", .{n}) };
+                for (types, [_][]const u8{ "Local", "Field" }) |ty, name| try w.print(
+                    \\noinline fn use{s}{d}() u8 {{
+                    \\    const P = {s};
+                    \\    const a: P.First = .{{ .a = 10 }};
+                    \\    const b: P.Second = .{{ .a = 20 }};
+                    \\    return a.get() * 5 + b.get();
+                    \\}}
+                    \\
+                , .{ name, n, ty });
+            }
+            try w.writeAll("pub fn main() u8 {\n    var wrong: u8 = 0;\n");
+            for ([_][]const u8{ "Local", "Field" }) |name| for (0..amounts) |n|
+                try w.print("    if (use{s}{d}() != {d}) wrong += 1;\n", .{ name, n, (10 + add) * 5 + 22 });
+            try w.writeAll("    return wrong;\n}\n");
+            try p.write("m.zig", text.written());
+        }
+
+        fn check(p: *Project) !void {
+            for ([_]bool{ false, true, false }, [_]u8{ 1, 4, 1 }) |padded, add| {
+                try program(p, padded, add);
+                try p.expectExit("m.zig", .{ .verify = false }, 0);
+            }
+            try program(p, true, 5);
+            try p.expectExit("m.zig", .{}, 0);
         }
     }.check);
 }
