@@ -1744,12 +1744,22 @@ fn cArgs(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var
             const slot = std.mem.alignForward(u32, stack, if (class == .indirect) 8 else @max(8, @min(alignment, 16)));
             switch (class) {
                 .none, .unsupported => {},
-                .int, .indirect => if (gp < n_gpr) {
-                    l = if (class == .int) .{ .gpr = cGprs(cc)[gp] } else .{ .gpr_indirect = cGprs(cc)[gp] };
+                .int => if (gp < n_gpr) {
+                    l = .{ .gpr = cGprs(cc)[gp] };
                     gp += 1;
                 } else {
-                    l = if (class == .int) .{ .stack = slot } else .{ .stack_indirect = slot };
-                    stack = slot + if (class == .int) std.mem.alignForward(u32, size, 8) else 8;
+                    l = .{ .stack = slot };
+                    stack = slot + std.mem.alignForward(u32, size, 8);
+                },
+                // The slot holds the address, aligned as a pointer whatever
+                // the value's own alignment.
+                .indirect => if (gp < n_gpr) {
+                    l = .{ .gpr_indirect = cGprs(cc)[gp] };
+                    gp += 1;
+                } else {
+                    stack = std.mem.alignForward(u32, stack, 8);
+                    l = .{ .stack_indirect = stack };
+                    stack += 8;
                 },
                 .int_pair => {
                     if (alignment == 16 and Type.class(ip, ty) != .float) gp = std.mem.alignForward(u8, gp, 2);

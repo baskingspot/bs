@@ -7,6 +7,7 @@ const A64 = extern struct { a: c_long align(64) };
 
 extern fn c_aligned(A32, c_long) A64;
 extern fn c_check() c_long;
+extern fn c_last(c_long, c_long, c_long, c_long, c_long, c_long, c_long, c_long, c_long, A32) c_long;
 
 export fn zig_aligned(a: A32, b: c_long) A64 {
     return .{ .a = a.a + a.b[3] + b };
@@ -25,5 +26,6 @@ fn calls(comptime extra: usize) bool {
 
 pub fn main() u8 {
     inline for (.{ 16, 32, 48, 64 }) |extra| if (!@call(.never_inline, calls, .{extra})) return 1;
-    return 0;
+    // On the stack, a value passed by its address takes a pointer's slot.
+    return if (c_last(1, 1, 1, 1, 1, 1, 1, 1, 1, .{ .a = 1, .b = @splat(2) }) == 12) 0 else 2;
 }

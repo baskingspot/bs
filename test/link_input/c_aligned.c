@@ -15,3 +15,7 @@ long c_check(void) {
     A32 a = { 1, { 0, 0, 0, 2 } };
     return zig_aligned(a, 3).a;
 }
+
+long c_last(long a, long b, long c, long d, long e, long f, long g, long h, long i, A32 last) {
+    return a + b + c + d + e + f + g + h + i + last.a + last.b[3];
+}
