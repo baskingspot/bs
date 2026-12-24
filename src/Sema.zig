@@ -24894,6 +24894,15 @@ fn testRoot(parts: []const []const u8) !Frontend {
     return fe;
 }
 
+test "a machine with more CPUs than thread ids" {
+    var fe = try testRoot(&.{ "", test_panic });
+    defer fe.deinit();
+    var zcu: Zcu = try .init(testing.allocator, testing.io, &fe, 1000);
+    defer zcu.deinit();
+    try testing.expectEqual(128, zcu.threads);
+    try testing.expectEqual(128, zcu.ip.locals.len);
+}
+
 fn testAnalyzeWithSink(source: []const u8, sink: anytype, out: *Io.Writer) !void {
     const gpa = testing.allocator;
     const io = testing.io;

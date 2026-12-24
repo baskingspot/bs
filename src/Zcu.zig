@@ -34,6 +34,8 @@ const Zcu = @This();
 gpa: Allocator,
 io: Io,
 fe: *Frontend,
+/// The Sema thread and the CodeGen workers (`Emit.startPool`).
+threads: usize,
 ip: InternPool,
 /// Root struct type of each file, `.none` until imported.
 file_root_types: std.ArrayList(InternPool.Index),
@@ -561,12 +563,15 @@ pub const ErrorMsg = struct {
     pub const Note = struct { file: u32, span: Ast.Span, msg: []const u8, count: u32 = 1, call: ?diag.CallKind = null, decl: bool = false, embed: bool = false, no_loc: bool = false };
 };
 
-/// `threads` counts the Sema thread and the CodeGen workers.
-pub fn init(gpa: Allocator, io: Io, fe: *Frontend, threads: usize) !Zcu {
+/// `wanted_threads` sets `threads`, of which there are at most 128: an
+/// `InternPool.Tid` is a byte, and more threads leave fewer indices to each.
+pub fn init(gpa: Allocator, io: Io, fe: *Frontend, wanted_threads: usize) !Zcu {
+    const threads = std.math.clamp(wanted_threads, 1, 128);
     var zcu: Zcu = .{
         .gpa = gpa,
         .io = io,
         .fe = fe,
+        .threads = threads,
         .ip = try .init(gpa, io, @intCast(threads)),
         .arena = .init(gpa),
         .deprecations_arena = .init(gpa),

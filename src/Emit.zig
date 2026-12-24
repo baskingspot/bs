@@ -781,10 +781,11 @@ fn stopWorkers(pool: *Pool) void {
     pool.group.await(io) catch {}; // ziglint-ignore: Z026 -- bs never cancels this group
 }
 
-/// Starts CodeGen workers on `threads` threads besides the Sema thread; 0
-/// generates each function on the Sema thread, with the same output. The
-/// InternPool has a local for each thread (`Zcu.init`).
-pub fn startPool(emit: *Emit, threads: usize, fuzz: ?u64, late: bool) !void {
+/// Starts the CodeGen workers, on `Zcu.threads` less the Sema thread's.
+/// Without any, each function is generated on the Sema thread, with the same
+/// output. The InternPool has a local for each thread (`Zcu.init`).
+pub fn startPool(emit: *Emit, fuzz: ?u64, late: bool) !void {
+    const threads = emit.zcu.threads - 1;
     const gpa = emit.gpa;
     const io = emit.zcu.io;
     // One per thread, the Sema thread's, and the loads'.

@@ -1122,8 +1122,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*RtCode, 
     // `BS_THREADS=n`: analysis and CodeGen on n threads, Sema on one and
     // CodeGen on the others; 1 generates on the Sema thread. The output
     // is the same for every n.
-    const n_threads: usize = if (env.get("BS_THREADS")) |v| std.fmt.parseInt(usize, v, 10) catch 1 else std.Thread.getCpuCount() catch 1;
-    const threads = std.math.clamp(n_threads, 1, 128);
+    const threads: usize = if (env.get("BS_THREADS")) |v| std.fmt.parseInt(usize, v, 10) catch 1 else std.Thread.getCpuCount() catch 1;
     var zcu: Zcu = try .init(init.gpa, init.io, &fe, threads);
     defer zcu.deinit();
     zcu.ip.target = opts.bs_target;
@@ -1299,7 +1298,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*RtCode, 
     if (sema_fuzz) zcu.sched_rng = .init(std.fmt.parseInt(u64, fuzz_env.?["sema:".len..], 10) catch 1);
     const fuzz: ?u64 = if (late or sema_fuzz) null else if (fuzz_env) |v| std.fmt.parseInt(u64, v, 10) catch 1 else null;
     emit.has_inputs = !emit.obj and !emit.shared and (opts.link_inputs.len != 0 or c_batch != null);
-    try emit.startPool(threads - 1, fuzz, late);
+    try emit.startPool(fuzz, late);
     const sema_node = prog.start("Analyze and Generate Code", 0);
     if (inc_opt) |i| try i.beginReplay(&fe, &zcu, &emit, replay_mode);
     // A lazy edit build relinks from the manifest, which reads the
