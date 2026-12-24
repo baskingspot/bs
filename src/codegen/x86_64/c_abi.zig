@@ -152,13 +152,13 @@ pub fn stackLayout(ip: *const InternPool, ty: Index) struct { size: u32, alignme
 /// has the elements of a bool vector in general registers where Clang
 /// counts one vector register, and its own pointer to a vector result.
 pub const Free = struct {
-    int: u8 = 6,
-    sse: u8 = 8,
+    int: u8,
+    sse: u8,
 
     /// Before the arguments of a function that returns `ret_ty`.
     pub fn init(ip: *const InternPool, ret_ty: Index) Free {
         const pointer = classify(ip, ret_ty, true) == .memory and Type.class(ip, ret_ty) != .vector;
-        return .{ .int = if (pointer) 5 else 6 };
+        return .{ .int = if (pointer) 5 else 6, .sse = 8 };
     }
 
     /// Whether the next argument, of type `ty` and class `class`, goes as
@@ -216,11 +216,11 @@ pub const Location = union(enum) { none, regs: struct { gp: u8, sse: u8 }, stack
 pub const Places = struct {
     free: Free,
     gp: u8,
-    sse: u8 = 0,
-    stack: u32 = 0,
+    sse: u8,
+    stack: u32,
 
     pub fn init(ip: *const InternPool, ret_ty: Index) Places {
-        return .{ .free = .init(ip, ret_ty), .gp = @intFromBool(classify(ip, ret_ty, true) == .memory) };
+        return .{ .free = .init(ip, ret_ty), .gp = @intFromBool(classify(ip, ret_ty, true) == .memory), .sse = 0, .stack = 0 };
     }
 
     pub fn next(p: *Places, ip: *const InternPool, ty: Index) Location {
