@@ -78,3 +78,5 @@ expect "note: did you mean 'greet.pick'?"
 "$bs" env | grep -q '\.lib_dir = ' || fail "bs env prints .lib_dir"
 if echo 'fn f() void { const y = 1; }' | "$bs" ast-check --color off >"$work/log" 2>&1; then fail "bs ast-check accepts an unused constant"; fi
 expect "<stdin>:1:21: error: unused local constant"
+if "$bs" build-exe src/main.zig -femit-bin=nowhere/hello >"$work/log" 2>&1; then fail "bs build-exe writes to a directory that does not exist"; fi
+expect 'error: unable to open output directory "nowhere": FileNotFound'

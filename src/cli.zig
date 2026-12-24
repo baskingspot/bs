@@ -155,6 +155,9 @@ pub fn run(init_std: std.process.Init) !void {
             try compilation.outputName(arena, command, opts.dynamic, opts.version, job.stem, opts.bs_target == .aarch64_macos),
     };
     if (opts.emit_bin == .default and (command == .run or command == .@"test")) try Io.Dir.cwd().createDirPath(init.io, Io.Dir.path.dirname(out_path.?).?);
+    if (opts.emit_bin == .path) if (Io.Dir.path.dirname(out_path.?)) |dir| {
+        Io.Dir.cwd().access(init.io, dir, .{}) catch |err| diag.fatal("unable to open output directory \"{s}\": {t}", .{ dir, err });
+    };
     var inc = job.openCache(out_path);
     defer if (inc) |*i| i.close();
     switch (try compilation.compile(init, &job, if (inc) |*i| i else null, out_path, null, .none, null)) {
