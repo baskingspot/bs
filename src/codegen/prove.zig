@@ -3790,7 +3790,7 @@ const Walker = struct {
                     else if (sub != null)
                         w.lessRange(p[0], p[1], a, b)
                     else if (a.lo >= 0 and b.lo >= 0)
-                        .{ .lo = a.lo * b.lo, .hi = std.math.mul(i128, a.hi, b.hi) catch break :blk_none }
+                        .{ .lo = std.math.mul(i128, a.lo, b.lo) catch break :blk_none, .hi = std.math.mul(i128, a.hi, b.hi) catch break :blk_none }
                     else
                         break :blk_none;
                     if (add == null and sub == null and exact.lo == 0 and own.signedness == .unsigned) exact.lo = w.leastProduct(p[0], p[1]);

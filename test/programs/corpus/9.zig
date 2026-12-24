@@ -6884,3 +6884,15 @@ pub const case_5728 = .{ struct {
         return o.inner.word;
     }
 }.start, 42 };
+
+/// The least product of two values near the end of `u64` is past an `i128`,
+/// which the proof of the addition's check computes with.
+pub const case_5729 = .{ struct {
+    noinline fn product(a: u64, b: u64) u64 {
+        if (a < ~@as(u64, 1) or b < ~@as(u64, 1)) return 42;
+        return a * b + 1;
+    }
+    pub fn start() u64 {
+        return product(3, 4);
+    }
+}.start, 42 };
