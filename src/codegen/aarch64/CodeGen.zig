@@ -3066,14 +3066,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 cg.homes[@backingInt(inst)] = .{ .frame_addr = try cg.allocSlot(size, alignment) };
                 return;
             }
-            // sp is only 16-byte aligned: align the address at run time
-            // within a buffer large enough for any sp, and keep it in a slot.
-            const buf = try cg.allocSlot(size + alignment - 16, 16);
-            const home = try cg.allocSlot(8, 8);
-            try cg.addrTo(.x9, buf.plus(alignment - 16));
-            try cg.e.logic(.@"and", .x, .x9, .x9, .{ .imm = -%alignment });
-            try cg.storeReg(home, .x9, 8);
-            cg.homes[@backingInt(inst)] = .{ .slot = home };
+            cg.homes[@backingInt(inst)] = .{ .slot = try cg.alignedBuffer(.x9, size, alignment) };
         },
         .load => {
             const ty = data.ty_op.ty;
@@ -4869,6 +4862,9 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     };
     const dst = if (tail or in_reg or to_result != null or in_pair != null) null else try cg.resultMem(inst, ret_ty);
     var pn_save: ?Mem = null;
+    // Where the address of a C result is that a slot is not aligned enough
+    // for.
+    var aligned_result: ?Mem = null;
     var stack_args = false;
 
     const vals = try cg.gpa.alloc(Val, args.len);
@@ -4885,7 +4881,12 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             for (0..10) |k| try cg.storeReg(pn_save.?.plus(@intCast(8 * k)), @fromBackingInt(@intCast(19 + k)), 8);
         }
         try cg.cCallArgs(callee_ty.cc, vals, if (callee_ty.is_var_args) callee_ty.param_types.len else null, tail);
-        if (cg.cRetClass(ret_ty) == .indirect) try cg.resultPtrTo(dst, tail);
+        if (cg.cRetClass(ret_ty) == .indirect) {
+            const alignment = Type.abiAlignment(ip, ret_ty);
+            if (dst != null and alignment > 16) {
+                aligned_result = try cg.alignedBuffer(.x8, Type.abiSize(ip, ret_ty), alignment);
+            } else try cg.resultPtrTo(dst, tail);
+        }
         if (ret_ty != .noreturn_type) try cg.saveTrace();
     } else {
         const tys = try cg.gpa.alloc(Index, args.len);
@@ -4943,6 +4944,10 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         return cg.e.mov(.x, d.hi, .x1);
     }
     const m = dst orelse return;
+    if (aligned_result) |ptr| {
+        try cg.loadMem(.x11, ptr, .usize_type);
+        return cg.copyMem(m, .at(.x11, 0), Type.abiSize(ip, ret_ty));
+    }
     if (is_c) return cg.cCallResult(ret_ty, m);
     const size = Type.abiSize(ip, ret_ty);
     switch (cg.autoClass(ret_ty)) {
@@ -4954,6 +4959,19 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         .fpr => try cg.storeFp(m, .v0, size),
         .none, .memory => {},
     }
+}
+
+/// Makes `size` bytes aligned to `alignment`, above 16, in the frame, and
+/// returns the slot that holds their address, which is also in `reg`. sp is
+/// only 16-byte aligned, so the address is aligned at run time within a
+/// buffer large enough for any sp.
+fn alignedBuffer(cg: *CodeGen, reg: Reg, size: u64, alignment: u64) Error!Mem {
+    const buf = try cg.allocSlot(size + alignment - 16, 16);
+    const home = try cg.allocSlot(8, 8);
+    try cg.addrTo(reg, buf.plus(alignment - 16));
+    try cg.e.logic(.@"and", .x, reg, reg, .{ .imm = -%alignment });
+    try cg.storeReg(home, reg, 8);
+    return home;
 }
 
 /// Puts x8, the address a call's result returned in memory goes to: `dst`,
@@ -4991,7 +5009,19 @@ fn placeArgs(cg: *CodeGen, vals: []const Val, locs: []const ArgLoc, tail: bool) 
             if (tail) return cg.fail("tail call passing '{f}' by reference", .{cg.fmtType(v.ty)});
             // A copy the callee may modify.
             const size = Type.abiSize(ip, v.ty);
-            const copy = try cg.allocSlot(size, @min(Type.abiAlignment(ip, v.ty), 16));
+            const alignment = Type.abiAlignment(ip, v.ty);
+            if (alignment > 16) {
+                const ptr = try cg.alignedBuffer(.x11, size, alignment);
+                try cg.copyVal(.at(.x11, 0), v);
+                if (l == .stack_indirect) {
+                    try cg.loadMem(.x9, ptr, .usize_type);
+                    try cg.storeReg(.at(.sp, @intCast(l.stack_indirect)), .x9, 8);
+                } else {
+                    try cg.loadMem(argReg(l.gpr_indirect), ptr, .usize_type);
+                }
+                continue;
+            }
+            const copy = try cg.allocSlot(size, alignment);
             try cg.copyVal(copy, v);
             if (l == .stack_indirect) {
                 try cg.addrTo(.x9, copy);

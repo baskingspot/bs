@@ -5282,14 +5282,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
                 cg.homes[@backingInt(inst)] = .{ .frame_addr = try cg.allocSlot(size, alignment) };
                 return;
             }
-            // rbp is only 16-byte aligned: align the address at run time
-            // within a buffer large enough for any rbp, and keep it in a slot.
-            const buf = try cg.allocSlot(size + alignment - 16, 16);
-            const home = try cg.allocSlot(8, 8);
-            try cg.e.lea(.qword, .rax, Mem.at(.rbp, buf + @as(i32, @intCast(alignment - 16))));
-            try cg.e.alu(.@"and", .qword, .{ .reg = .rax }, .{ .imm = -@as(i64, @intCast(alignment)) });
-            try cg.e.mov(.qword, .{ .mem = Mem.at(.rbp, home) }, .{ .reg = .rax });
-            cg.homes[@backingInt(inst)] = .{ .slot = home };
+            cg.homes[@backingInt(inst)] = .{ .slot = try cg.alignedBuffer(size, alignment) };
         },
         .load => {
             const ty = data.ty_op.ty;
@@ -8451,6 +8444,37 @@ fn loadBoolElem(cg: *CodeGen, reg: Reg, m: Mem, i: u32) Error!void {
     try cg.e.alu(.@"and", .dword, .{ .reg = reg }, .{ .imm = 1 });
 }
 
+/// Makes `size` bytes aligned to `alignment`, above 16, in the frame, and
+/// returns the slot that holds their address, which is also in rax. rbp is
+/// only 16-byte aligned, so the address is aligned at run time within a
+/// buffer large enough for any rbp.
+fn alignedBuffer(cg: *CodeGen, size: u64, alignment: u64) Error!i32 {
+    const buf = try cg.allocSlot(size + alignment - 16, 16);
+    const home = try cg.allocSlot(8, 8);
+    try cg.e.lea(.qword, .rax, Mem.at(.rbp, buf + @as(i32, @intCast(alignment - 16))));
+    try cg.e.alu(.@"and", .qword, .{ .reg = .rax }, .{ .imm = -@as(i64, @intCast(alignment)) });
+    try cg.e.mov(.qword, .{ .mem = Mem.at(.rbp, home) }, .{ .reg = .rax });
+    return home;
+}
+
+/// Puts in `reg` the address a callee writes its result of type `ret_ty`
+/// to: `dst`, or where a slot is not aligned enough for the type, memory
+/// that `memoryResult` copies to `dst`. Writes rax.
+fn memoryResultPtr(cg: *CodeGen, reg: Reg, ret_ty: Index, dst: Mem) Error!void {
+    const alignment = Type.abiAlignment(cg.ip, ret_ty);
+    if (alignment <= 16) return cg.e.lea(.qword, reg, dst);
+    _ = try cg.alignedBuffer(Type.abiSize(cg.ip, ret_ty), alignment);
+    try cg.e.mov(.qword, .{ .reg = reg }, .{ .reg = .rax });
+}
+
+/// Copies a result written to `memoryResultPtr`'s memory, whose address the
+/// callee returns in rax, to `dst` if it is not that memory.
+fn memoryResult(cg: *CodeGen, ret_ty: Index, dst: Mem) Error!void {
+    if (Type.abiAlignment(cg.ip, ret_ty) <= 16) return;
+    try cg.e.mov(.qword, .{ .reg = .r10 }, .{ .reg = .rax });
+    try cg.copyMem(dst, .at(.r10, 0), Type.abiSize(cg.ip, ret_ty));
+}
+
 /// Places the arguments of a call to a C function: memory arguments in the
 /// outgoing area first (copies use rax, rsi, rdi, rcx), then SSE registers
 /// (rax), then GPRs (r11). A result returned in memory goes to `dst`,
@@ -8523,7 +8547,7 @@ fn cCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem) Error!u8
         const len = cg.cClass(a.ty).elems;
         for (l.elems.gp..@min(6, l.elems.gp + len), 0..) |r, i| try cg.loadBoolElem(c_arg_regs[r], m, @intCast(i));
     };
-    if (sret) try cg.e.lea(.qword, .rdi, dst.?);
+    if (sret) try cg.memoryResultPtr(.rdi, ret_ty, dst.?);
     return places.sse;
 }
 
@@ -8591,7 +8615,8 @@ const c_ret_regs = [_]Reg{ .rax, .rdx };
 fn cCallResult(cg: *CodeGen, ret_ty: Index, dst: ?Mem) Error!void {
     const m = dst orelse return;
     switch (cg.cRetClass(ret_ty)) {
-        .none, .memory => {},
+        .none => {},
+        .memory => try cg.memoryResult(ret_ty, m),
         .elems => unreachable,
         .xwords => |n| for (0..n) |i| try cg.e.movups(.{ .mem = offsetMem(m, 16 * i) }, .{ .reg = xmm_args[i] }),
         .qwords3 => |eb| if (eb == .int) {
@@ -8907,14 +8932,15 @@ fn winCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem, var_ar
         .sse => if (var_args) try cg.e.movFromXmm(.qword, .{ .reg = win_arg_regs[p] }, xmm_args[p]),
         .ref => try cg.e.lea(.qword, win_arg_regs[p], m),
     };
-    if (sret) try cg.e.lea(.qword, .rcx, dst.?);
+    if (sret) try cg.memoryResultPtr(.rcx, ret_ty, dst.?);
 }
 
 /// Stores the result of a Win64 call, of type `ret_ty`, to `dst`.
 fn winCallResult(cg: *CodeGen, ret_ty: Index, dst: ?Mem) Error!void {
     const m = dst orelse return;
     switch (cg.winClass(ret_ty, true)) {
-        .none, .ref => {},
+        .none => {},
+        .ref => try cg.memoryResult(ret_ty, m),
         .int => try cg.storeReg(m, .rax, Type.abiSize(cg.ip, ret_ty)),
         .sse => try cg.storeXmm(m, .xmm0, Type.abiSize(cg.ip, ret_ty)),
     }
