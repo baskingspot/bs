@@ -19310,7 +19310,8 @@ fn catCopied(sema: *Sema, block: *Block, src: Src, operands: [2]Ref, lens: [2]u6
         const dest = try sema.elemPtr(block, src, alloc, .fromInterned(try sema.intValue(.usize_type, at)), false);
         _ = try sema.addBinOp(block, .store, dest, .fromInterned(result.sentinel));
     }
-    return try sema.coercePtrTo(block, alloc, try sema.refPtrType(result_ty));
+    const ref = try sema.coercePtrTo(block, alloc, try sema.refPtrType(result_ty));
+    return ref;
 }
 
 /// `++` operand `side`, comptime-known as `known` if at all, as one value of
