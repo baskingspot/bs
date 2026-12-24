@@ -21,6 +21,8 @@ pub fn find(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, e
     const dir = environ.get("BS_LLVM") orelse try defaultDir(arena, environ);
     const opt = try Dir.path.join(arena, &.{ dir, "opt" });
     const run = std.process.run(arena, io, .{ .argv = &.{ opt, "--version" } }) catch |err| {
+        // A build that failed meanwhile, not the tools.
+        if (err == error.Canceled) return error.Canceled;
         try errors.print("the release modes need LLVM " ++ version ++ "'s opt and llc: cannot run '{s}': {t}; set BS_LLVM to their directory\n", .{ opt, err });
         return error.NoLlvm;
     };
@@ -110,4 +112,26 @@ fn exec(_: LlvmTools, arena: Allocator, io: Io, argv: []const []const u8, errors
     if (result.term.success()) return;
     try errors.print("LLVM rejected bs's IR, a bug in bs ({s}):\n{s}", .{ try std.mem.join(arena, " ", argv), result.stderr[0..@min(result.stderr.len, 4096)] });
     return error.LlvmFailed;
+}
+
+test "a canceled build does not say that LLVM is missing" {
+    const S = struct {
+        fn run(io: Io, said: *Io.Writer.Allocating) anyerror!void {
+            io.sleep(.fromSeconds(60), .awake) catch |err| switch (err) {
+                error.Canceled => io.recancel(),
+            };
+            var environ: std.process.Environ.Map = .init(std.testing.allocator);
+            defer environ.deinit();
+            try environ.put("BS_LLVM", "no-such-directory");
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            _ = try find(arena.allocator(), io, &environ, &said.writer);
+        }
+    };
+    const io = std.testing.io;
+    var said: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer said.deinit();
+    var future = try io.concurrent(S.run, .{ io, &said });
+    try std.testing.expectError(error.Canceled, future.cancel(io));
+    try std.testing.expectEqualStrings("", said.written());
 }
