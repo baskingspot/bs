@@ -1630,13 +1630,16 @@ fn autoArgs(cg: *CodeGen, tys: []const Index, locs: ?[]ArgLoc) u32 {
 /// double`, in a q register there; on Apple's, where C does not have it,
 /// it goes as 16 bytes in two general registers, and so does f80 on both.
 /// A homogeneous floating-point aggregate (`cHfa`) goes in consecutive
-/// vector registers, one member each (`fpr_run`), and a vector of at most
-/// 16 bytes in one, as upstream's `aarch64/abi.zig` classifies them; a
-/// larger vector by the address of a copy.
+/// vector registers, one member each (`fpr_run`). As Clang, not upstream,
+/// has it, a vector of at most 4 bytes goes in a general register, one of
+/// at most 16 in a vector register, and a larger one by the address of a
+/// copy.
 /// A vector of 64 or 128 bools is passed as that many bools, each as an
 /// argument of its own (`bool_split`), as LLVM lowers `<N x i1>`. Clang
 /// makes an integer or a vector of the bits of others.
-const CClass = enum { none, int, int_pair, fpr, fpr_run, bool_split, indirect, unsupported };
+/// Results only, some small vectors: each element in a lane of v0 that is
+/// wider than it (`lanes`), or in a general register of its own (`gpr_run`).
+const CClass = enum { none, int, int_pair, fpr, fpr_run, bool_split, lanes, gpr_run, indirect, unsupported };
 
 fn cClass(cg: *CodeGen, ty: Index) CClass {
     const ip = cg.ip;
@@ -1651,15 +1654,12 @@ fn cClass(cg: *CodeGen, ty: Index) CClass {
             // (`compilerRtFloatAbi`).
             else => .int_pair,
         },
-        // A vector register holds 2 to 16 bytes; a 1-byte vector (of up
-        // to 8 bools) goes as an integer.
         .vector => {
             const v = ip.keyPayload(.vector_type, ty);
             if (v.child == .bool_type) {
                 if (v.len == 64 or v.len == 128) return .bool_split;
-                if (v.len <= 32) return .int;
             }
-            return if (size > 16) .indirect else if (size >= 2) .fpr else .int;
+            return if (size > 16) .indirect else if (size > 4) .fpr else .int;
         },
         .@"struct", .@"union" => if (cg.cHfa(ty) != null) return .fpr_run,
         else => {},
@@ -1668,15 +1668,69 @@ fn cClass(cg: *CodeGen, ty: Index) CClass {
 }
 
 /// `cClass` for a result. Clang leaves a vector of up to 16 bytes to LLVM,
-/// which returns a 128-bit integer as one outside a vector, and the bools
-/// of `<N x i1>` in memory. It returns a few bools (up to 8, or 16) in a
-/// register or a lane each, which bs does not do yet: it returns the bits.
+/// which returns a 128-bit integer as one outside a vector, and widens the
+/// elements of a small one to fill v0, or splits it.
 fn cRetClass(cg: *CodeGen, ty: Index) CClass {
-    if (cg.ip.keyAs(.vector_type, ty)) |v| {
-        if (v.child == .bool_type and v.len > 8 and v.len != 16) return .indirect;
-        if (v.len == 1 and Type.isInt(cg.ip, v.child) and Type.abiSize(cg.ip, v.child) == 16) return .int_pair;
+    const v = cg.ip.keyAs(.vector_type, ty) orelse return cg.cClass(ty);
+    if (v.child == .bool_type) return switch (v.len) {
+        1 => .int,
+        2, 4, 8, 16 => .lanes,
+        3, 5, 6, 7 => .gpr_run,
+        else => .indirect,
+    };
+    const elem = Type.abiSize(cg.ip, v.child);
+    if (elem * v.len > 16) return .indirect;
+    if (Type.isInt(cg.ip, v.child)) {
+        if (elem == 16) return .int_pair;
+        if (elem * v.len == 3) return .gpr_run;
+        if (elem * v.len <= 4 and v.len > 1) return .lanes;
     }
-    return cg.cClass(ty);
+    return .fpr;
+}
+
+/// The bytes of each lane of a `.lanes` result: of v0's 16 for 16 elements,
+/// of its low 8 for fewer.
+fn cLaneBytes(cg: *CodeGen, ty: Index) u8 {
+    return @intCast(@max(1, 8 / cg.ip.keyPayload(.vector_type, ty).len));
+}
+
+/// Returns the elements of the vector of type `ty` at `m` as `cRetClass`
+/// says, `.lanes` or `.gpr_run`.
+fn loadElems(cg: *CodeGen, m: Mem, ty: Index) Error!void {
+    const v = cg.ip.keyPayload(.vector_type, ty);
+    const lanes = cg.cRetClass(ty) == .lanes;
+    const temp = if (lanes) try cg.allocSlot(16, 16) else undefined;
+    for (0..v.len) |i| {
+        const reg: Reg = if (lanes) .x9 else argReg(@intCast(i));
+        if (v.child == .bool_type) {
+            try cg.extractBool(reg, m, @intCast(i));
+        } else {
+            const size = Type.abiSize(cg.ip, v.child);
+            try cg.loadBytes(reg, m.plus(size * i), size);
+        }
+        if (lanes) try cg.storeReg(temp.plus(cg.cLaneBytes(ty) * i), .x9, cg.cLaneBytes(ty));
+    }
+    if (lanes) try cg.e.ldrQ(.v0, try cg.access(temp, 16, .x16));
+}
+
+/// Stores the elements of a result that `loadElems` returned to `dst`.
+fn storeElems(cg: *CodeGen, dst: Mem, ty: Index) Error!void {
+    const v = cg.ip.keyPayload(.vector_type, ty);
+    const lanes = cg.cRetClass(ty) == .lanes;
+    const temp = if (lanes) try cg.allocSlot(16, 16) else undefined;
+    if (lanes) try cg.e.strQ(.v0, try cg.access(temp, 16, .x16));
+    const is_bool = v.child == .bool_type;
+    if (is_bool) try cg.e.movImm(.x, .x9, 0);
+    for (0..v.len) |i| {
+        const reg: Reg = if (lanes) .x10 else argReg(@intCast(i));
+        const size = if (is_bool) 1 else Type.abiSize(cg.ip, v.child);
+        if (lanes) try cg.loadBytes(reg, temp.plus(cg.cLaneBytes(ty) * i), size);
+        if (is_bool) {
+            try cg.e.logic(.@"and", .w, .x10, reg, .{ .imm = 1 });
+            try cg.e.logic(.orr, .w, .x9, .x9, .{ .reg = .{ .reg = .x10, .amount = @intCast(i) } });
+        } else try cg.storeReg(dst.plus(size * i), reg, size);
+    }
+    if (is_bool) try cg.storeReg(dst, .x9, Type.abiSize(cg.ip, ty));
 }
 
 /// A homogeneous floating-point aggregate: `n` (1 to 4) floats of `size`
@@ -1685,9 +1739,9 @@ const Hfa = struct { n: u8, size: u8 };
 
 /// `ty` as a homogeneous floating-point aggregate, or null: a non-packed
 /// struct or union of floats of one width (f16, f32, f64, f128), nested
-/// structs and unions of them included, as upstream's `countFloats`:
-/// each struct field at the offset the members before it fill, at most 4
-/// members, and no padding. Arrays are not members, as upstream's.
+/// structs, unions, and arrays of them included, each struct field at the
+/// offset the members before it fill, at most 4 members, and no padding.
+/// Upstream has no arrays here; Clang and AAPCS64 do.
 fn cHfa(cg: *CodeGen, ty: Index) ?Hfa {
     const ip = cg.ip;
     if (!Type.hasRuntimeBits(ip, ty)) return .{ .n = 0, .size = 0 };
@@ -1695,6 +1749,11 @@ fn cHfa(cg: *CodeGen, ty: Index) ?Hfa {
         .float => return switch (Type.floatBits(ip, ty)) {
             16, 32, 64, 128 => |bits| .{ .n = 1, .size = @intCast(bits / 8) },
             else => null,
+        },
+        .array => {
+            const h = cg.cHfa(Type.childType(ip, ty)) orelse return null;
+            const n = Type.abiSize(ip, ty) / Type.abiSize(ip, Type.childType(ip, ty)) * h.n;
+            return if (n <= 4) .{ .n = @intCast(n), .size = h.size } else null;
         },
         .@"struct", .@"union" => {},
         else => return null,
@@ -1723,9 +1782,11 @@ fn cHfa(cg: *CodeGen, ty: Index) ?Hfa {
 /// Where the C convention passes each argument; returns the stack bytes
 /// used. Arguments from index `var_from` on are variadic, which Apple
 /// passes on the stack in 8-byte slots. Apple packs other stack arguments
-/// at their natural alignment (aggregates at 8). Linux passes variadic
-/// arguments as named ones, and each stack argument in its own slot of a
-/// multiple of 8 bytes, aligned to 8 or to 16 for 16-byte aligned values.
+/// at their natural alignment (aggregates at 8, but those of floats at one
+/// float's), and starts a 16-byte aligned integer at any register. Linux
+/// passes variadic arguments as named ones, and each stack argument in its
+/// own slot of a multiple of 8 bytes, aligned to 8 or to 16 for 16-byte
+/// aligned values.
 /// `locs` may be null.
 fn cArgs(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var_from: ?usize, locs: ?[]ArgLoc) u32 {
     const ip = cg.ip;
@@ -1744,6 +1805,7 @@ fn cArgs(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var
             const slot = std.mem.alignForward(u32, stack, if (class == .indirect) 8 else @max(8, @min(alignment, 16)));
             switch (class) {
                 .none, .unsupported => {},
+                .lanes, .gpr_run => unreachable, // results only
                 .int, .indirect => if (gp < n_gpr) {
                     l = if (class == .int) .{ .gpr = cGprs(cc)[gp] } else .{ .gpr_indirect = cGprs(cc)[gp] };
                     gp += 1;
@@ -1790,33 +1852,36 @@ fn cArgs(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var
         } else if (var_from != null and i >= var_from.?) {
             if (class != .none) {
                 const slot_size: u32 = if (class == .indirect) 8 else size;
-                stack = std.mem.alignForward(u32, stack, @max(8, @min(alignment, 16)));
+                stack = std.mem.alignForward(u32, stack, if (class == .indirect) 8 else @max(8, @min(alignment, 16)));
                 l = if (class == .indirect) .{ .stack_indirect = stack } else .{ .stack = stack };
                 stack += std.mem.alignForward(u32, slot_size, 8);
             }
         } else switch (class) {
             .none, .unsupported => {},
+            .lanes, .gpr_run => unreachable, // results only
             .int => if (gp < n_gpr) {
                 l = .{ .gpr = cGprs(cc)[gp] };
                 gp += 1;
             } else {
-                // Clang makes a u32 of a vector of bools here.
-                const a = if (Type.class(ip, ty) == .vector) 4 else if (Type.isInt(ip, ty) or Type.class(ip, ty) == .pointer) alignment else 8;
+                // Clang makes a u32 of a small vector here.
+                const a = switch (Type.class(ip, ty)) {
+                    .vector => 4,
+                    .@"struct", .@"union", .array, .tuple => if (Type.isPacked(ip, ty)) alignment else 8,
+                    else => alignment,
+                };
                 stack = std.mem.alignForward(u32, stack, a);
                 l = .{ .stack = stack };
                 stack += if (Type.class(ip, ty) == .vector) 4 else if (a == 8) std.mem.alignForward(u32, size, 8) else size;
             },
             .int_pair => {
-                // A 16-byte aligned integer starts at an even register; a
-                // float's struct (`cClass`) is 8-byte aligned.
-                const even = alignment == 16 and Type.class(ip, ty) != .float;
-                if (even) gp = std.mem.alignForward(u8, gp, 2);
+                // A float's struct (`cClass`) is 8-byte aligned.
+                const aligned = alignment == 16 and Type.class(ip, ty) != .float;
                 if (gp + 2 <= 8) {
                     l = .{ .gpr_pair = gp };
                     gp += 2;
                 } else {
                     gp = 8;
-                    stack = std.mem.alignForward(u32, stack, if (even) 16 else 8);
+                    stack = std.mem.alignForward(u32, stack, if (aligned) 16 else 8);
                     l = .{ .stack = stack };
                     stack += 16;
                 }
@@ -1836,7 +1901,6 @@ fn cArgs(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var
                 gp += b.inRegs();
                 stack = b.stack + 4 * @as(u32, b.n - b.inRegs());
             },
-            // An aggregate, at 8 on the stack, as `.int`'s.
             .fpr_run => {
                 const h = cg.cHfa(ty).?;
                 if (fp + h.n <= 8) {
@@ -1844,9 +1908,9 @@ fn cArgs(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var
                     fp += h.n;
                 } else {
                     fp = 8;
-                    stack = std.mem.alignForward(u32, stack, @max(8, @min(alignment, 16)));
+                    stack = std.mem.alignForward(u32, stack, h.size);
                     l = .{ .stack = stack };
-                    stack += std.mem.alignForward(u32, size, 8);
+                    stack += size;
                 }
             },
             .indirect => if (gp < n_gpr) {
@@ -4600,11 +4664,15 @@ fn cRet(cg: *CodeGen, operand: Ref) Error!void {
         .none => {},
         .int => try cg.loadGpr(.x0, operand),
         .int_pair => try cg.loadPair(.x0, .x1, try cg.valOf(operand)),
-        .fpr => try cg.loadFp(.v0, try cg.valOf(operand)),
+        .fpr => {
+            const v = try cg.valOf(operand);
+            if (v.loc == .mem and cg.inVec(ty)) try vector.loadMem(cg, .v0, v.loc.mem, @intCast(Type.abiSize(cg.ip, ty))) else try cg.loadFp(.v0, v);
+        },
         .fpr_run => {
             const h = cg.cHfa(ty).?;
             try cg.loadFpRun(try cg.valMem(try cg.valOf(operand)), 0, h.n, h.size);
         },
+        .lanes, .gpr_run => try cg.loadElems(try cg.valMem(try cg.valOf(operand)), ty),
         .indirect => {
             try cg.loadMem(.x11, cg.ret_ptr_slot.?, .usize_type);
             try cg.copyTo(.at(.x11, 0), operand);
@@ -5052,8 +5120,9 @@ fn cCallArgs(cg: *CodeGen, cc: InternPool.CallingConvention, vals: []const Val, 
     defer cg.gpa.free(tys);
     const locs = try cg.gpa.alloc(ArgLoc, vals.len);
     defer cg.gpa.free(locs);
-    for (vals, tys) |v, *t| {
+    for (vals, tys, 0..) |v, *t, i| {
         t.* = v.ty;
+        if (var_from != null and i >= var_from.?) try cg.checkVariadic(v.ty);
         if (cg.cClass(v.ty) == .unsupported) return cg.fail("C argument of type '{f}'", .{cg.fmtType(v.ty)});
     }
     try cg.cArgsSupported(cc, tys, var_from != null);
@@ -5071,12 +5140,19 @@ fn cCallResult(cg: *CodeGen, ret_ty: Index, dst: Mem) Error!void {
             try cg.storeReg(dst, .x0, 8);
             try cg.storeBytes(dst.plus(8), .x1, size - 8);
         },
-        .fpr => try cg.storeFp(dst, .v0, size),
+        .fpr => if (cg.inVec(ret_ty)) try vector.storeMem(cg, dst, .v0, @intCast(size)) else try cg.storeFp(dst, .v0, size),
         .fpr_run => {
             const h = cg.cHfa(ret_ty).?;
             try cg.storeFpRun(dst, 0, h.n, h.size);
         },
+        .lanes, .gpr_run => try cg.storeElems(dst, ret_ty),
     }
+}
+
+/// Fails for a variadic argument that Clang's own `va_arg` reads from where
+/// its calls do not put it.
+fn checkVariadic(cg: *CodeGen, ty: Index) Error!void {
+    if (cg.cClass(ty) == .bool_split) return cg.fail("bs cannot pass or return a vector as a variadic argument as C does ('{f}'); use a pointer to it", .{cg.fmtType(ty)});
 }
 
 /// `@cVaArg(list, T)`: the value at Apple's `va_list` pointer, which
@@ -5084,13 +5160,14 @@ fn cCallResult(cg: *CodeGen, ret_ty: Index, dst: Mem) Error!void {
 fn cVaArg(cg: *CodeGen, inst: Inst.Index, ty: Index, list: Ref) Error!void {
     const ip = cg.ip;
     const size = Type.abiSize(ip, ty);
+    try cg.checkVariadic(ty);
+    const indirect = cg.cClass(ty) == .indirect;
     try cg.load(.x12, list);
     try cg.e.ldr(.dword, .x13, .at(.x12, 0));
-    if (Type.abiAlignment(ip, ty) >= 16) {
+    if (Type.abiAlignment(ip, ty) >= 16 and !indirect) {
         try cg.e.addSub(.add, .x, .x13, .x13, .{ .imm = 15 });
         try cg.e.logic(.@"and", .x, .x13, .x13, .{ .imm = ~@as(u64, 15) });
     }
-    const indirect = cg.cClass(ty) == .indirect;
     try cg.e.addSub(.add, .x, .x14, .x13, .{ .imm = if (indirect) 8 else @intCast(std.mem.alignForward(u64, size, 8)) });
     try cg.e.str(.dword, .x14, .at(.x12, 0));
     if (indirect) try cg.e.ldr(.dword, .x13, .at(.x13, 0));
