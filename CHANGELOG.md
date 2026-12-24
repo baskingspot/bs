@@ -15,6 +15,7 @@ Changes a user of bs notices, newest first, in the
 - A C source or header saved while Clang compiles it is compiled again by the next build. bs recorded the new contents beside the object of the old ones and kept that object until another edit; `bs translate-c` did the same.
 - aarch64 converts between floats and integers wider than 128 bits, such as `@as(f64, @floatFromInt(x))` of a `u256`, where bs refused the function with `@floatFromInt of integers wider than 128 bits`. x86_64 did already.
 - On aarch64-macos, `extern threadlocal var` and `@extern` with `.is_thread_local` work, in the program, a C object or a dylib, where bs refused them with `thread-local externs on aarch64-macos`.
+- On aarch64-macos, C++ objects with the type information of a virtual class link, where bs stopped at `relocation addend -9223372036854775622 out of range`. Clang marks such a type's name pointer in its top bit.
 
 ## [0.2.0] - 2026-12-24
 

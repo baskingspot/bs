@@ -2399,14 +2399,18 @@ fn LinkOf(comptime Input: type) type {
                     },
                     .aarch64_abs64 => {
                         if (!takesFixups(sect) or p & 3 != 0) return invalid;
+                        // A pointer's top byte, a rebase's `high8`: a tag in
+                        // the field (`MachOInput`), which an import has no
+                        // room for.
+                        const tag: u64 = field[7];
                         const v = switch (t.kind) {
                             .addr => rebase: {
                                 const target = @as(i128, t.v) + addend - base_address;
                                 if (target < 0 or target >= 1 << 36) return error.RelocationOverflow;
-                                break :rebase @as(u64, @intCast(target));
+                                break :rebase @as(u64, @intCast(target)) | tag << 36;
                             },
                             .import => bind: {
-                                if (addend < 0 or addend > 255) return error.RelocationOverflow;
+                                if (addend < 0 or addend > 255 or tag != 0) return error.RelocationOverflow;
                                 break :bind bindPointer(@intCast(t.v), @intCast(addend));
                             },
                             // An absolute symbol's value, which the
@@ -2415,7 +2419,7 @@ fn LinkOf(comptime Input: type) type {
                             .value => absolute: {
                                 l.fixups[fixups.*] = no_fixup;
                                 fixups.* += 1;
-                                std.mem.writeInt(u64, field[0..8], t.v +% @as(u64, @bitCast(addend)), .little);
+                                std.mem.writeInt(u64, field[0..8], (t.v +% @as(u64, @bitCast(addend))) | tag << 56, .little);
                                 break :absolute null;
                             },
                         } orelse continue;
@@ -3266,7 +3270,7 @@ test "chained fixups list no zero-fill page of __DATA" {
     try testing.expectEqual(try std.math.divCeil(u64, data_seg.?.filesize, page_size), @as(u64, std.mem.readInt(u16, starts[20..22], .little)));
 }
 
-test "a pointer to an absolute value is written as is, with no fixup" {
+test "a pointer to an absolute value is written as is, with no fixup, and a rebase keeps its top byte" {
     const gpa = testing.allocator;
     const io = testing.io;
     // A rebase, a pointer to the absolute 0x1234 (`.quad sym` for
@@ -3278,7 +3282,7 @@ test "a pointer to an absolute value is written as is, with no fixup" {
     const ret = [_]u8{ 0xc0, 0x03, 0x5f, 0xd6 };
     const atoms = [_]Atom{
         .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = &ret, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
-        .{ .key = .fromName("table"), .name = "table", .section = .data, .alignment = .@"8", .bytes = &@as([24]u8, @splat(0)), .targets = &.{ zeros, abs }, .relocs = &.{ .init(0, .aarch64_abs64, 0, 0), .init(8, .aarch64_abs64, 1, 0), .init(16, .aarch64_abs64, 0, 8) }, .zero_fill = 0, .unwind = .none },
+        .{ .key = .fromName("table"), .name = "table", .section = .data, .alignment = .@"8", .bytes = &(@as([23]u8, @splat(0)) ++ .{0x80}), .targets = &.{ zeros, abs }, .relocs = &.{ .init(0, .aarch64_abs64, 0, 0), .init(8, .aarch64_abs64, 1, 0), .init(16, .aarch64_abs64, 0, 8) }, .zero_fill = 0, .unwind = .none },
         .{ .key = zeros, .name = "zeros", .section = .bss, .alignment = .@"8", .zero_fill = 16, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const out = try emit(gpa, io, &atoms, .{ .entry = main, .values = &.{.{ .key = abs, .value = 0x1234 }} });
@@ -3293,6 +3297,9 @@ test "a pointer to an absolute value is written as is, with no fixup" {
     try testing.expectEqual(16 / 4, (first >> 51) & 0xfff);
     try testing.expectEqual(0, (third >> 51) & 0xfff);
     try testing.expectEqual(first & 0xf_ffff_ffff, (third & 0xf_ffff_ffff) - 8);
+    // The third's top byte, a tag, is its `high8` (bits 36..43).
+    try testing.expectEqual(0, (first >> 36) & 0xff);
+    try testing.expectEqual(0x80, (third >> 36) & 0xff);
 }
 
 test "links many chunks of atoms and pages of fixups the same way on any number of threads" {

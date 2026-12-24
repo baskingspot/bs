@@ -1018,7 +1018,17 @@ fn Converter(comptime Ctx: type) type {
                             // The field holds the target's address.
                             break :sect localTarget(o, r.symbolnum, @bitCast(field)) orelse return c.fail("{s}: pointer in '{s}' to an address in no atom", .{ o.path, c.sectName(index) });
                         };
-                        const a: i64 = if (r.external) field else 0;
+                        var a: i64 = if (r.external) field else 0;
+                        // Clang sets bit 63 of a type_info's name pointer
+                        // when the type may have several: the top byte is a
+                        // tag, not part of the offset. The writer takes it
+                        // from the field.
+                        var tag: u8 = 0;
+                        if (std.math.cast(i32, a) == null) {
+                            tag = @truncate(@as(u64, @bitCast(a)) >> 56);
+                            a &= (1 << 56) - 1;
+                        }
+                        if (bytes[@intCast(off + 7)] != tag) (try c.writable(bytes, copy))[@intCast(off + 7)] = tag;
                         try rels.append(c.in.arena, .{ .offset = off, .kind = .aarch64_abs64, .target = t, .addend = a });
                     },
                     .ARM64_RELOC_SUBTRACTOR => {
@@ -1155,12 +1165,14 @@ test "objects and a Darwin archive from upstream's Clang and llvm-ar" {
     var text: ?Atom = null;
     var init_array: ?Atom = null;
     var data: ?Atom = null;
+    var tagged: ?Atom = null;
     for (c.atoms) |a| switch (a.section) {
         .text => if (a.bytes.len > 0) {
             try testing.expect(text == null);
             text = a;
         },
         .init_array => init_array = a,
+        .rodata => tagged = a,
         .data => data = a,
         else => return error.TestUnexpectedResult,
     };
@@ -1186,6 +1198,13 @@ test "objects and a Darwin archive from upstream's Clang and llvm-ar" {
     try testing.expectEqual(.aarch64_abs64, entry.info.kind);
     try testing.expectEqual(text.?.key, init_array.?.targets[entry.info.target]);
     try testing.expectEqual(0, entry.addend);
+    // A pointer's top byte stays in the field for the writer; the rest of
+    // its addend, negative ones included, is the relocation's.
+    const at: i64 = @intCast(read_second.?);
+    try testing.expectEqual(at + 4, tagged.?.relocs[0].addend);
+    try testing.expectEqual(at - 8, tagged.?.relocs[1].addend);
+    try testing.expectEqual(0x80, tagged.?.bytes[7]);
+    try testing.expectEqual(0, tagged.?.bytes[15]);
     // Both functions load `second` through the GOT, and the loads target
     // the member's data atom 4 bytes in; `read_second` calls `helper`.
     var got_loads: usize = 0;
