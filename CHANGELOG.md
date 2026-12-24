@@ -7,10 +7,23 @@ Changes a user of bs notices, newest first, in the
 
 ### Changed
 
+- Builds that find nothing in the project's cache take 3 to 10% less time and 7 to 9% less memory (zls 1.62 s instead of 1.75, zwasm 1.83 instead of 2.04), and the store holds about a quarter less.
+- `linksection` puts variables, thread-locals and functions in the section it names on Linux, together with C's of the same name, so that `__start_<name>` and `__stop_<name>` find them and pointers in `.init_array` run. bs ignored it. One section cannot hold both functions and data. On aarch64-macos `__DATA,__mod_init_func` and the standard sections work for variables, and another name is an error.
+- Link options that would change the output, and that bs does not act on, are errors: `-static` with glibc, which gave a dynamic executable, and `--disable-new-dtags` with library paths. `-fformatted-panics`, `-fno-formatted-panics` and `--verbose-cimport`, which Zig 0.17.1 does not have, are unknown options.
+- Two builds that write one output, such as two programs with the same `-femit-bin`, take turns to link it.
 - Artifacts of one `bs build` that share a C source compile it once. Those that were built at the same time each ran Clang on it.
 
 ### Fixed
 
+- A build that is killed, or that runs out of disk space, no longer makes a later one keep a program that does not match its sources. That took an edit, a build that failed while it wrote its cache, and an undo of the edit; or a changed object file that was put back. Two programs built at once to one `-femit-bin` could also be taken for each other later.
+- `bs build --watch` goes on after an edit that lands while bs compiles, after a warning about a step without a binary, and when another build deletes old cache entries. The step was never built again, or failed with `link failed: FileNotFound`. A session no longer uses more memory with every update.
+- What killed builds leave in the caches is deleted, and an incomplete `builtin.zig` in the global cache is written again. It failed every build with that target and options.
+- Types nested in many optionals, error unions or anonymous structs compile at once. The time doubled with each level: 22 optionals took 2.8 s.
+- `for (x) |_| {} else null` and other loops whose `else` alone gives the value, a null `[*c]T` where a `?*T` is expected, `@atomicLoad` through a volatile pointer, `@prefetch` of an optional pointer, and the address of a field of a register block from `@ptrFromInt` compile, where bs refused them.
+- bs no longer crashes on a switch on or a comparison with an extern union, arithmetic on `undefined`, `@export` of an undefined pointer, `@round` to an integer vector of another length, `@Struct` with an undefined default value, a vector of no elements as an argument of a C function, or a struct's field of which nothing uses the value beside a check that is proven. The ones that Zig refuses are compile errors.
+- More of what Zig refuses is an error: `undefined` as an operand of `and`, `or`, `.?` and `orelse`; an array initializer of the wrong length whose value is discarded; a switch on a function's own inferred error set; and arguments of `@Struct`, `@Union`, `@Enum`, `@Fn`, `@Int` and `@Tuple` that a declared type could not have. A run-time argument to a comptime parameter is reported at the argument.
+- C objects link as `ld` links them in more cases: thread-locals of the initial-exec model in shared objects, compressed debug sections (`-gz`), versions from `.symver`, a common symbol beside a weak one, section groups without COMDAT, unique symbols, and one address for a shared library's function. `-lgcc_s` and `-lunwind` link Zig's libunwind. Objects alone get the UBSan runtime they ask for.
+- Link options that ask for what bs does anyway are accepted, such as `-z notext`, `-mcmodel small`, `-needed-l<name>` and `-weak-l<name>`, which `zig build` passes for `link_z_notext`, `code_model` and system libraries. C sources compile when the cache's path has a colon.
 - After an edit, an unchanged function sees that a declaration whose address it takes became `const`, `threadlocal`, `extern` or differently aligned. bs built a program that wrote to a variable that had become a constant and crashed there.
 - After an edit that takes an `@export` or `export` declaration away, executables link again and objects drop the symbol. A `.relocation = .pcrel` or thread-local `@extern` of that name is an undefined symbol again, or binds to its new definition.
 - After an edit to `std.lang.returnError` alone, functions that return errors keep the values they hold in registers. bs built it as an ordinary function, while its unchanged callers relied on it to leave their registers alone.
