@@ -343,8 +343,6 @@ pub const Inst = struct {
         /// bits and have no pointers; Sema's vector loops use this for all
         /// vectors (as upstream's `legalize_vec_store_elem`).
         vector_store_elem,
-        /// `bin_op`: load element `rhs` through `*[N]T` or `[*]T` `lhs`.
-        ptr_elem_val,
         /// `ty_pl` with `Bin`: pointer to element `rhs` of slice `lhs`.
         slice_elem_ptr,
         /// `bin_op`: element `rhs` of slice `lhs`.
@@ -360,8 +358,7 @@ pub const Inst = struct {
         /// `ty_pl` with `Bin`: advance pointer `lhs` by `rhs` elements.
         ptr_add,
 
-        /// `un_op`: whether an optional is null / non-null.
-        is_null,
+        /// `un_op`: whether an optional is non-null.
         is_non_null,
         /// `ty_op`: the payload of a non-null optional.
         optional_payload,
@@ -371,16 +368,14 @@ pub const Inst = struct {
         optional_payload_ptr_set,
         /// `ty_op`: wrap a payload into a non-null optional.
         wrap_optional,
-        /// `un_op`: whether an error union holds an error / a payload.
-        is_err,
+        /// `un_op`: whether an error union holds a payload.
         is_non_err,
         /// `ty_op`: the payload of an error union holding a payload.
         unwrap_errunion_payload,
         /// `ty_op`: the error of an error union.
         unwrap_errunion_err,
-        /// `ty_op`: pointer to the payload / error of what `operand` points to.
+        /// `ty_op`: pointer to the payload of what `operand` points to.
         unwrap_errunion_payload_ptr,
-        unwrap_errunion_err_ptr,
         /// `ty_op`: like `unwrap_errunion_payload_ptr`, also clearing the error.
         errunion_payload_ptr_set,
         /// `ty_op`: build an error union from a payload / an error.
@@ -767,7 +762,6 @@ pub fn typeOfIndex(ir: *const Ir, inst: Inst.Index, ip: *const InternPool) Inter
         .unwrap_errunion_payload,
         .unwrap_errunion_err,
         .unwrap_errunion_payload_ptr,
-        .unwrap_errunion_err_ptr,
         .errunion_payload_ptr_set,
         .wrap_errunion_payload,
         .wrap_errunion_err,
@@ -811,22 +805,12 @@ pub fn typeOfIndex(ir: *const Ir, inst: Inst.Index, ip: *const InternPool) Inter
         .add_float, .sub_float, .mul_float, .div_float, .min_float, .max_float, .min_int, .max_int => ir.typeOf(data.bin_op.lhs, ip),
         .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float => ir.typeOf(data.un_op, ip),
         .mul_add => ir.typeOf(data.pl_op.operand, ip),
-        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_null, .is_non_null, .is_err, .is_non_err, .cmp_lt_errors_len => .bool_type,
+        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_non_null, .is_non_err, .cmp_lt_errors_len => .bool_type,
         .int_from_bool => .u1_type,
         .int_from_ptr, .ret_addr, .frame_addr, .save_err_return_trace_index => .usize_type,
         .error_name => .slice_const_u8_sentinel_0_type,
         .repeat, .br, .cond_br, .switch_br, .ret, .unreach, .trap => .noreturn_type,
         .call => ir.extraData(Call, data.pl_op.payload).data.ret_ty,
-        .ptr_elem_val => blk: {
-            const ptr = ip.keyPayload(.ptr_type, ir.typeOf(data.bin_op.lhs, ip));
-            break :blk switch (ptr.flags.size) {
-                .one => switch (ip.indexToKey(ptr.child)) {
-                    .vector_type => |v| v.child,
-                    else => |k| k.array_type.child,
-                },
-                else => ptr.child,
-            };
-        },
         .slice_elem_val => ip.keyPayload(.ptr_type, ir.typeOf(data.bin_op.lhs, ip)).child,
         .array_elem_val => switch (ip.indexToKey(ir.typeOf(data.bin_op.lhs, ip))) {
             .vector_type => |v| v.child,

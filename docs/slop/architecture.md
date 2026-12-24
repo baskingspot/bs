@@ -1734,7 +1734,7 @@ leaves the loop (after the last `repeat`). In the same walk:
   (now possible after promotion), with the IR's exact semantics: wrapping
   arithmetic, shifts, compares, casts. A folded overflow check folds its
   branch, which leaves the panic block unreachable.
-- **Conditions stay virtual.** A compare, `is_null`, `is_err`, or an
+- **Conditions stay virtual.** A compare, `is_non_null`, `is_non_err`, or an
   overflow bit is a value of class *flags* when its only user is the
   terminator of its block, or a select in it; lowering then fuses it.
   Any other use materializes it as a bool (`setcc`), as today.
@@ -2670,8 +2670,8 @@ scalar replacement still leaves the copies whole.
 
 On the SSA, after `Ssa.plan` and before allocation, for both backends
 (`src/codegen/view.zig`): a load of an aggregate in memory whose every
-user reads only a part of it (`is_null`, `is_non_null`, `is_err`,
-`is_non_err`, `get_union_tag`, `struct_field_val`, `optional_payload`,
+user reads only a part of it (`is_non_null`, `is_non_err`,
+`get_union_tag`, `struct_field_val`, `optional_payload`,
 `unwrap_errunion_payload`, `unwrap_errunion_err`) is not copied, and its
 users read their parts where the load points. Sema emits such loads for
 `x.opt == null`, `x.opt.?`, `if (x.eu) |*p|` and `switch (ptr.*)`; each
@@ -2876,7 +2876,7 @@ user branches are coverage points and are only learned from.
   for a compare the operands' type) is that one's term, so a fact on
   `s.len - i` or on `(a + b) & mask` holds where the same expression is
   computed again. `(a + b) - a` is `b` and `(x - c) + c` is `x` in one
-  type, wrapping or not. Loads of other memory (`load`, `ptr_elem_val`,
+  type, wrapping or not. Loads of other memory (`load`,
   `slice_elem_val`, never volatile) are numbered by address term, type,
   and memory version: it changes at every instruction that may write
   memory or publish another thread's writes (all but a list of pure
@@ -3325,7 +3325,7 @@ Each step keeps conformance at 2170/2170 and `BS_CACHE_CHECK` clean:
    lowering may relax later. A result may take its first operand's
    register when that operand dies there. Three pieces of later passes
    came along because they fall out of the intervals: a compare,
-   `is_err`, or `is_null` used only by its block's branch is computed by
+   `is_non_err`, or `is_non_null` used only by its block's branch is computed by
    the branch, an overflow operation whose tuple only its two field reads
    use writes the fields' registers directly, and values kept in memory
    share slots by interval (size classes rounded to 8 bytes up to 512).

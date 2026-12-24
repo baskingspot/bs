@@ -507,15 +507,15 @@ pub const Copier = struct {
                 data.br = .{ .block_inst = c.index(data.br.block_inst), .operand = operand };
             },
             .repeat => data.repeat.loop_inst = c.index(data.repeat.loop_inst),
-            .error_name, .cmp_lt_errors_len, .int_from_bool, .int_from_ptr, .is_null, .is_non_null, .is_err, .is_non_err => data.un_op = c.ref(data.un_op),
+            .error_name, .cmp_lt_errors_len, .int_from_bool, .int_from_ptr, .is_non_null, .is_non_err => data.un_op = c.ref(data.un_op),
             .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float => data.un_op = c.ref(data.un_op),
             .load, .not, .intcast, .trunc, .float_cast, .float_from_int, .int_from_float, .bitcast, .clz, .ctz, .popcount, .byte_swap, .bit_reverse => data.ty_op.operand = c.ref(data.ty_op.operand),
             .ptr_from_int, .atomic_load, .slice_ptr, .slice_len, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional => data.ty_op.operand = c.ref(data.ty_op.operand),
-            .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set => data.ty_op.operand = c.ref(data.ty_op.operand),
+            .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => data.ty_op.operand = c.ref(data.ty_op.operand),
             .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag, .tag_name => data.ty_op.operand = c.ref(data.ty_op.operand),
             .store, .add_wrap, .sub_wrap, .mul_wrap, .add_float, .sub_float, .mul_float, .div_float, .div_trunc, .div_floor, .div_ceil, .rem, .mod => data.bin_op = .{ .lhs = c.ref(data.bin_op.lhs), .rhs = c.ref(data.bin_op.rhs) },
             .min_float, .max_float, .min_int, .max_int, .bit_and, .bit_or, .xor, .shl, .shr, .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => data.bin_op = .{ .lhs = c.ref(data.bin_op.lhs), .rhs = c.ref(data.bin_op.rhs) },
-            .atomic_store, .ptr_elem_val, .slice_elem_val, .array_elem_val, .set_union_tag, .memcpy, .memmove, .memset => data.bin_op = .{ .lhs = c.ref(data.bin_op.lhs), .rhs = c.ref(data.bin_op.rhs) },
+            .atomic_store, .slice_elem_val, .array_elem_val, .set_union_tag, .memcpy, .memmove, .memset => data.bin_op = .{ .lhs = c.ref(data.bin_op.lhs), .rhs = c.ref(data.bin_op.rhs) },
             .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .ptr_elem_ptr, .slice_elem_ptr, .slice, .ptr_add => data.ty_pl.payload = try c.payload(Ir.Bin, data.ty_pl.payload),
             .mul_add, .vector_store_elem => data.pl_op = .{ .operand = c.ref(data.pl_op.operand), .payload = try c.payload(Ir.Bin, data.pl_op.payload) },
             .struct_field_ptr, .struct_field_val, .union_init => data.ty_pl.payload = try c.payload(Ir.StructField, data.ty_pl.payload),
@@ -792,13 +792,13 @@ const Hasher = struct {
                 try h.ref(data.br.operand);
             },
             .repeat => try h.word(h.number(data.repeat.loop_inst)),
-            .ret, .error_name, .cmp_lt_errors_len, .int_from_bool, .int_from_ptr, .is_null, .is_non_null, .is_err, .is_non_err, .set_err_return_trace => try h.ref(data.un_op),
+            .ret, .error_name, .cmp_lt_errors_len, .int_from_bool, .int_from_ptr, .is_non_null, .is_non_err, .set_err_return_trace => try h.ref(data.un_op),
             .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float => try h.ref(data.un_op),
-            .load, .not, .intcast, .trunc, .float_cast, .float_from_int, .int_from_float, .bitcast, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .ptr_from_int, .atomic_load, .slice_ptr, .slice_len, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set, .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag, .tag_name, .c_va_arg, .c_va_copy => {
+            .load, .not, .intcast, .trunc, .float_cast, .float_from_int, .int_from_float, .bitcast, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .ptr_from_int, .atomic_load, .slice_ptr, .slice_len, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag, .tag_name, .c_va_arg, .c_va_copy => {
                 try h.index(data.ty_op.ty);
                 try h.ref(data.ty_op.operand);
             },
-            .store, .add_wrap, .sub_wrap, .mul_wrap, .add_float, .sub_float, .mul_float, .div_float, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .min_float, .max_float, .min_int, .max_int, .bit_and, .bit_or, .xor, .shl, .shr, .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .atomic_store, .ptr_elem_val, .slice_elem_val, .array_elem_val, .set_union_tag, .memcpy, .memmove, .memset => {
+            .store, .add_wrap, .sub_wrap, .mul_wrap, .add_float, .sub_float, .mul_float, .div_float, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .min_float, .max_float, .min_int, .max_int, .bit_and, .bit_or, .xor, .shl, .shr, .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .atomic_store, .slice_elem_val, .array_elem_val, .set_union_tag, .memcpy, .memmove, .memset => {
                 try h.ref(data.bin_op.lhs);
                 try h.ref(data.bin_op.rhs);
             },

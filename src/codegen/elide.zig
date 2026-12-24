@@ -267,7 +267,7 @@ fn planPayloadRegions(cg: anytype) Error!void {
                 const i = @backingInt(r.toIndex() orelse return);
                 if (i == c.x and c.at != c.st and !(c.pos[c.at] != std.math.maxInt(u32) and c.pos[c.at] > c.pos[c.st])) c.bad.* = true;
                 if (i == c.w and c.at != c.v) switch (c.tags[c.at]) {
-                    .is_err, .is_non_err, .unwrap_errunion_err => {},
+                    .is_non_err, .unwrap_errunion_err => {},
                     else => c.bad.* = true,
                 };
             }
@@ -340,7 +340,7 @@ fn rvoEarlyLoad(cg: anytype, l: Inst.Index, a: Inst.Index) bool {
             var u: Uses = .{ .target = l };
             Ssa.forEachOperand(ir, v, &u);
             if (u.found) switch (tags[vi]) {
-                .is_err, .is_non_err => {},
+                .is_non_err => {},
                 else => return false,
             };
             for (derived[0..n]) |d| {

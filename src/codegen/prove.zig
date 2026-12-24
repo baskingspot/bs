@@ -1236,12 +1236,12 @@ const Walker = struct {
                 key.a = w.term(data.bin_op.lhs);
                 key.b = w.term(data.bin_op.rhs);
             },
-            .is_null, .is_non_null, .is_err, .is_non_err, .int_from_ptr, .int_from_bool => {
+            .is_non_null, .is_non_err, .int_from_ptr, .int_from_bool => {
                 key.ty = ir.typeOf(data.un_op, w.ip);
                 key.a = w.term(data.un_op);
             },
             // Loads of memory: of the same version.
-            .ptr_elem_val, .slice_elem_val => {
+            .slice_elem_val => {
                 if (Type.ptrInfo(w.ip, ir.typeOf(data.bin_op.lhs, w.ip)).flags.is_volatile) return;
                 key.ty = ir.typeOfIndex(inst, w.ip);
                 key.a = w.term(data.bin_op.lhs);
@@ -4171,7 +4171,7 @@ fn valueInfo(ip: *const InternPool, ty: Index) ?Type.IntInfo {
 /// (atomics). Any tag not known to do neither may.
 fn writesMemory(tag: Inst.Tag) bool {
     return switch (tag) {
-        .arg, .alloc, .load, .add_wrap, .sub_wrap, .mul_wrap, .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .add_float, .sub_float, .mul_float, .div_float, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .min_float, .max_float, .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float, .mul_add, .bit_and, .bit_or, .xor, .shl, .shr, .not, .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .cmp_vector, .reduce, .min_int, .max_int, .select, .shuffle, .intcast, .trunc, .float_cast, .float_from_int, .int_from_float, .bitcast, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .int_from_bool, .int_from_ptr, .ptr_from_int, .ret_addr, .frame_addr, .extern_ptr, .extern_pcrel, .extern_tls, .tls_ptr, .save_err_return_trace_index, .ret, .unreach, .trap, .struct_field_ptr, .struct_field_val, .ptr_elem_ptr, .ptr_elem_val, .slice_elem_ptr, .slice_elem_val, .array_elem_val, .slice_ptr, .slice_len, .slice, .ptr_add, .is_null, .is_non_null, .optional_payload, .optional_payload_ptr, .wrap_optional, .is_err, .is_non_err, .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .wrap_errunion_payload, .wrap_errunion_err, .aggregate_init, .union_init, .get_union_tag, .dbg_stmt, .dbg_inline_begin, .dbg_inline_end => false,
+        .arg, .alloc, .load, .add_wrap, .sub_wrap, .mul_wrap, .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .add_float, .sub_float, .mul_float, .div_float, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .min_float, .max_float, .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float, .mul_add, .bit_and, .bit_or, .xor, .shl, .shr, .not, .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .cmp_vector, .reduce, .min_int, .max_int, .select, .shuffle, .intcast, .trunc, .float_cast, .float_from_int, .int_from_float, .bitcast, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .int_from_bool, .int_from_ptr, .ptr_from_int, .ret_addr, .frame_addr, .extern_ptr, .extern_pcrel, .extern_tls, .tls_ptr, .save_err_return_trace_index, .ret, .unreach, .trap, .struct_field_ptr, .struct_field_val, .ptr_elem_ptr, .slice_elem_ptr, .slice_elem_val, .array_elem_val, .slice_ptr, .slice_len, .slice, .ptr_add, .is_non_null, .optional_payload, .optional_payload_ptr, .wrap_optional, .is_non_err, .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .wrap_errunion_payload, .wrap_errunion_err, .aggregate_init, .union_init, .get_union_tag, .dbg_stmt, .dbg_inline_begin, .dbg_inline_end => false,
         else => true,
     };
 }

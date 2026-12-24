@@ -192,7 +192,7 @@ fn termUses(ir: *const Ir, cands: []Cand, term: Ssa.Term) void {
 fn partOperand(ir: *const Ir, v: Inst.Index) ?Inst.Ref {
     const data = ir.instructions.items(.data)[@backingInt(v)];
     return switch (ir.instructions.items(.tag)[@backingInt(v)]) {
-        .is_null, .is_non_null, .is_err, .is_non_err => data.un_op,
+        .is_non_null, .is_non_err => data.un_op,
         .get_union_tag, .optional_payload, .unwrap_errunion_payload, .unwrap_errunion_err => data.ty_op.operand,
         .struct_field_val => ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand,
         else => null,

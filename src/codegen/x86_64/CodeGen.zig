@@ -2409,7 +2409,7 @@ fn scalarScratch(cg: *CodeGen, inst: Inst.Index) u16 {
         .struct_field_val => return if (cg.scalar(data.ty_pl.ty) and int128.lowers(cg, inst) == null) 0 else all,
         .slice_ptr, .slice_len => return 0,
         .ptr_elem_ptr, .slice_elem_ptr, .ptr_add => return 0,
-        .ptr_elem_val, .slice_elem_val => return if (cg.scalar(ir.typeOfIndex(inst, ip))) 0 else all,
+        .slice_elem_val => return if (cg.scalar(ir.typeOfIndex(inst, ip))) 0 else all,
         .int_from_bool, .int_from_ptr => return 0,
         // Halving or adjusting a u64 takes rcx.
         .int_from_float => return if (cg.truncatesInline(data)) rcx else all,
@@ -2425,7 +2425,7 @@ fn scalarScratch(cg: *CodeGen, inst: Inst.Index) u16 {
             if (!cg.scalar(cg.typeOf(data.bin_op.lhs))) return all;
             return if (data.bin_op.rhs.toInterned() == null) rcx else 0;
         },
-        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_null, .is_non_null, .is_err, .is_non_err => return cg.condScratch(inst),
+        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_non_null, .is_non_err => return cg.condScratch(inst),
         .add_with_overflow, .sub_with_overflow => {
             const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
             const ty = cg.typeOf(bin.lhs);
@@ -2494,7 +2494,7 @@ fn condScratch(cg: *CodeGen, inst: Inst.Index) u16 {
     const data = ir.instructions.items(.data)[@backingInt(inst)];
     const fate = cg.ssa.live.items(.fate);
     switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
-        .is_null, .is_non_null, .is_err, .is_non_err => return 0,
+        .is_non_null, .is_non_err => return 0,
         // An overflow bit in the flags (`overflowOp`).
         .struct_field_val => return if (fate[@backingInt(inst)] == .fused) 0 else all,
         .not => {
@@ -2751,7 +2751,7 @@ fn movesInline(cg: *CodeGen, inst: Inst.Index) bool {
         }
     }.f;
     return switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
-        .struct_field_val, .ptr_elem_val, .slice_elem_val, .array_elem_val, .optional_payload, .unwrap_errunion_payload => cg.plainBytes(ir.typeOfIndex(inst, ip), copy_inline_max),
+        .struct_field_val, .slice_elem_val, .array_elem_val, .optional_payload, .unwrap_errunion_payload => cg.plainBytes(ir.typeOfIndex(inst, ip), copy_inline_max),
         .wrap_optional, .wrap_errunion_payload => small(cg, data.ty_op.operand),
         .union_init => small(cg, ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand),
         .bitcast => cg.plainBytes(data.ty_op.ty, 128) and small(cg, data.ty_op.operand),
@@ -4172,7 +4172,7 @@ pub fn fusable(cg: *CodeGen, inst: Inst.Index) bool {
     return switch (cg.ir.instructions.items(.tag)[@backingInt(inst)]) {
         .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => cg.scalarOperand(data.bin_op.lhs) or int128.is128(cg.ip, cg.typeOf(data.bin_op.lhs)) or
             (cg.inFloat(cg.typeOf(data.bin_op.lhs)) and floatCc(cg.ir.instructions.items(.tag)[@backingInt(inst)]) != null),
-        .is_err, .is_non_err, .is_null, .is_non_null, .cmp_lt_errors_len => true,
+        .is_non_err, .is_non_null, .cmp_lt_errors_len => true,
         .reduce => vector.fusable(cg, inst),
         .not => cg.typeOf(data.ty_op.operand) == .bool_type,
         else => false,
@@ -4232,7 +4232,7 @@ fn wantsReg(cg: *CodeGen, inst: Inst.Index) RegClass {
         .float_cast => return if (cg.inFloat(data.ty_op.ty) and cg.inFloat(cg.typeOf(data.ty_op.operand))) .float else .none,
         .float_from_int => return if (cg.inFloat(data.ty_op.ty) and Type.intInfo(cg.ip, cg.typeOf(data.ty_op.operand)).bits <= 64) .float else .none,
         .int_from_float => return if (cg.truncatesInline(data)) .gpr else .none,
-        .load, .struct_field_val, .ptr_elem_val, .slice_elem_val, .arg, .call => if (cg.inFloat(ir.typeOfIndex(inst, cg.ip))) {
+        .load, .struct_field_val, .slice_elem_val, .arg, .call => if (cg.inFloat(ir.typeOfIndex(inst, cg.ip))) {
             if (tag == .arg and cg.fn_ty.cc != .auto) return .none;
             // Vectors: loads, and `.auto` arguments and results.
             if (Type.class(cg.ip, ir.typeOfIndex(inst, cg.ip)) == .vector) return switch (tag) {
@@ -4258,14 +4258,14 @@ fn wantsReg(cg: *CodeGen, inst: Inst.Index) RegClass {
         .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => cg.inGpr(cg.typeOf(data.bin_op.lhs)) or cg.inFloat(cg.typeOf(data.bin_op.lhs)),
         .not, .clz, .ctz, .popcount, .byte_swap, .bit_reverse => !cg.isWideInt(cg.typeOf(data.ty_op.operand)),
         .intcast, .trunc, .bitcast, .ptr_from_int => cg.passInRegs(cg.typeOf(data.ty_op.operand)) and !cg.isWideInt(cg.typeOf(data.ty_op.operand)),
-        .load, .int_from_bool, .int_from_ptr, .is_null, .is_non_null, .is_err, .is_non_err, .cmp_lt_errors_len => true,
+        .load, .int_from_bool, .int_from_ptr, .is_non_null, .is_non_err, .cmp_lt_errors_len => true,
         // `setupParams` moves it from where `.auto` passes it.
         .arg => cg.fn_ty.cc == .auto,
-        .struct_field_ptr, .struct_field_val, .ptr_elem_ptr, .slice_elem_ptr, .ptr_add, .ptr_elem_val, .slice_elem_val => true,
+        .struct_field_ptr, .struct_field_val, .ptr_elem_ptr, .slice_elem_ptr, .ptr_add, .slice_elem_val => true,
         .slice_ptr, .slice_len, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set => true,
         .wrap_errunion_err => true,
         .wrap_errunion_payload => !Type.hasRuntimeBits(cg.ip, cg.typeOf(data.ty_op.operand)) or cg.passInRegs(cg.typeOf(data.ty_op.operand)),
-        .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set => true,
+        .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => true,
         .call, .atomic_load, .atomic_rmw, .ret_addr, .frame_addr, .extern_ptr, .extern_pcrel, .err_return_trace, .save_err_return_trace_index, .tls_ptr, .extern_tls, .get_union_tag => true,
         .slice, .wrap_optional => true,
         else => false,
@@ -4277,7 +4277,7 @@ fn wantsReg(cg: *CodeGen, inst: Inst.Index) RegClass {
     // (`Home.ind`).
     if (tag == .arg and cg.autoClass(ty) == .memory) return .gpr;
     const pair = switch (tag) {
-        .load, .slice, .slice_elem_val, .ptr_elem_val, .optional_payload, .wrap_optional, .wrap_errunion_payload, .wrap_errunion_err, .arg => true,
+        .load, .slice, .slice_elem_val, .optional_payload, .wrap_optional, .wrap_errunion_payload, .wrap_errunion_err, .arg => true,
         // `.auto` returns a pair in rax and rdx.
         .call => blk: {
             const callee_fn_ty = cg.typeOf(data.pl_op.operand);
@@ -4630,8 +4630,8 @@ fn elemAddrTo(cg: *CodeGen, inst: Inst.Index, d: Reg, is_slice: bool, base: Ref,
     if (borrowed) |b| try cg.giveBack(b);
 }
 
-/// Sets the flags for condition `inst` (a compare, `is_err`, or `is_null`
-/// and their negations) and returns the condition code that holds when it
+/// Sets the flags for condition `inst` (a compare, `is_non_err`, or
+/// `is_non_null`) and returns the condition code that holds when it
 /// is true.
 fn condFlags(cg: *CodeGen, inst: Inst.Index) Error!Encoder.Cond {
     const ip = cg.ip;
@@ -4681,20 +4681,20 @@ fn condFlags(cg: *CodeGen, inst: Inst.Index) Error!Encoder.Cond {
             try cg.e.alu(.cmp, .qword, .{ .reg = code }, .{ .reg = .rcx });
             return .be;
         },
-        .is_err, .is_non_err => {
+        .is_non_err => {
             const lo: ?Reg = if (cg.pairOf(data.un_op)) |p| p.lo else switch (try cg.locOf(data.un_op)) {
                 .reg => |r| r,
                 else => null,
             };
             if (lo) |r| {
                 try cg.e.@"test"(.word, .{ .reg = r }, .{ .reg = r });
-                return if (tag == .is_err) .ne else .e;
+                return .e;
             }
             const src = try cg.memOf(data.un_op);
             try cg.e.alu(.cmp, .word, .{ .mem = src }, .{ .imm = 0 });
-            return if (tag == .is_err) .ne else .e;
+            return .e;
         },
-        .is_null, .is_non_null => {
+        .is_non_null => {
             const opt_ty = cg.typeOf(data.un_op);
             const child = Type.childType(ip, opt_ty);
             if (Type.optionalReprIsPtr(ip, child)) {
@@ -4727,7 +4727,7 @@ fn condFlags(cg: *CodeGen, inst: Inst.Index) Error!Encoder.Cond {
                 const src = try cg.memOf(data.un_op);
                 try cg.e.alu(.cmp, .byte, .{ .mem = offsetMem(src, Type.optionalFlagOffset(ip, opt_ty)) }, .{ .imm = 0 });
             }
-            return if (tag == .is_null) .e else .ne;
+            return .ne;
         },
         else => unreachable,
     }
@@ -5067,9 +5067,9 @@ fn keepsSlot(cg: *CodeGen, inst: Inst.Index, off: i32) bool {
         .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => true,
         .add_with_overflow, .sub_with_overflow, .mul_with_overflow => true,
         .intcast, .trunc, .bitcast, .int_from_bool, .int_from_ptr => true,
-        .struct_field_ptr, .struct_field_val, .ptr_elem_ptr, .slice_elem_ptr, .ptr_elem_val, .slice_elem_val, .ptr_add => true,
-        .slice_ptr, .slice_len, .is_null, .is_non_null, .optional_payload, .wrap_optional => true,
-        .is_err, .is_non_err, .unwrap_errunion_payload, .unwrap_errunion_err => true,
+        .struct_field_ptr, .struct_field_val, .ptr_elem_ptr, .slice_elem_ptr, .slice_elem_val, .ptr_add => true,
+        .slice_ptr, .slice_len, .is_non_null, .optional_payload, .wrap_optional => true,
+        .is_non_err, .unwrap_errunion_payload, .unwrap_errunion_err => true,
         .store => {
             const a = @backingInt(cg.ir.instructions.items(.data)[i].bin_op.lhs.toIndex() orelse return false);
             if (cg.ir.instructions.items(.tag)[a] != .alloc or cg.homes[a] != .frame_addr) return false;
@@ -5693,22 +5693,22 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             try cg.scaleAdd(.r10, .rcx, Type.abiSize(ip, elem_ty));
             try cg.copyTo(Mem.at(.r10, 0), bin.rhs);
         },
-        .ptr_elem_val, .slice_elem_val => {
+        .slice_elem_val => {
             const ty = ir.typeOfIndex(inst, ip);
             const size = Type.abiSize(ip, ty);
             if (cg.pairOf(inst.toRef())) |d| {
-                try cg.elemAddrTo(inst, .r10, tag == .slice_elem_val, data.bin_op.lhs, data.bin_op.rhs, size);
+                try cg.elemAddrTo(inst, .r10, true, data.bin_op.lhs, data.bin_op.rhs, size);
                 try cg.e.mov(.qword, .{ .reg = d.lo }, .{ .mem = Mem.at(.r10, 0) });
                 return cg.e.mov(.qword, .{ .reg = d.hi }, .{ .mem = Mem.at(.r10, 8) });
             }
             if (cg.passInRegs(ty)) {
                 // The address in the result's register.
                 const a = if (cg.xmmOf(inst.toRef()) != null) .rax else cg.destReg(inst);
-                try cg.elemAddrTo(inst, a, tag == .slice_elem_val, data.bin_op.lhs, data.bin_op.rhs, size);
+                try cg.elemAddrTo(inst, a, true, data.bin_op.lhs, data.bin_op.rhs, size);
                 return cg.loadResult(inst, ty, Mem.at(a, 0));
             }
             const dst = try cg.resultMem(inst, ty) orelse return;
-            try cg.elemAddr(.r10, tag == .slice_elem_val, data.bin_op.lhs, data.bin_op.rhs, size);
+            try cg.elemAddr(.r10, true, data.bin_op.lhs, data.bin_op.rhs, size);
             try cg.copyLoaded(dst, Mem.at(.r10, 0), ty);
         },
         .array_elem_val => {
@@ -5783,7 +5783,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             try cg.storeVal(offsetMem(dst, 8), bin.rhs, 8);
         },
 
-        .is_null, .is_non_null, .is_err, .is_non_err, .cmp_lt_errors_len => try cg.genCond(inst),
+        .is_non_null, .is_non_err, .cmp_lt_errors_len => try cg.genCond(inst),
         .optional_payload => {
             const child = data.ty_op.ty;
             if (cg.pairOf(inst.toRef())) |d| return cg.loadRegs(d, data.ty_op.operand);
@@ -5900,10 +5900,10 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             const src = try cg.memOf(data.ty_op.operand);
             try cg.copyLoaded(dst, offsetMem(src, off), ty);
         },
-        .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set => {
+        .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => {
             const eu_ty = Type.ptrInfo(ip, cg.typeOf(data.ty_op.operand)).child;
             const layout = Type.errorUnionLayout(ip, eu_ty);
-            const off = if (tag == .unwrap_errunion_err_ptr) layout.err_offset else layout.payload_offset;
+            const off = layout.payload_offset;
             const d = cg.destReg(inst);
             if (tag == .errunion_payload_ptr_set) {
                 try cg.load(d, data.ty_op.operand);

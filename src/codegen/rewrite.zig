@@ -317,7 +317,7 @@ const Walker = struct {
             .struct_field_val => return try w.overflowField(data) orelse w.constField(data) orelse w.initField(data),
             .slice_ptr, .slice_len, .optional_payload, .unwrap_errunion_payload => return w.constPart(tag, data.ty_op.operand) orelse w.wrapPart(tag, data.ty_op.operand),
             .unwrap_errunion_err => return w.wrapPart(tag, data.ty_op.operand),
-            .is_null, .is_non_null, .is_err, .is_non_err => return w.constPart(tag, data.un_op) orelse w.wrapPart(tag, data.un_op),
+            .is_non_null, .is_non_err => return w.constPart(tag, data.un_op) orelse w.wrapPart(tag, data.un_op),
             .bitcast => return w.constAlias(data.ty_op),
             .array_elem_val => return w.constElem(data.bin_op.lhs, data.bin_op.rhs),
             .load => return w.loadConst(data.ty_op.operand),
@@ -534,7 +534,6 @@ const Walker = struct {
             .opt => {
                 const o = ip.keyPayload(.opt, v);
                 return switch (tag) {
-                    .is_null => b(o.val == .none),
                     .is_non_null => b(o.val != .none),
                     .optional_payload => if (o.val != .none) .fromInterned(o.val) else null,
                     else => null,
@@ -544,7 +543,6 @@ const Walker = struct {
                 const eu = ip.keyPayload(.error_union, v);
                 const is_err = eu.val == .err_name;
                 return switch (tag) {
-                    .is_err => b(is_err),
                     .is_non_err => b(!is_err),
                     .unwrap_errunion_payload => if (is_err) null else .fromInterned(eu.val.payload),
                     else => null,
@@ -572,19 +570,16 @@ const Walker = struct {
         const inner = w.ir.instructions.items(.data)[i].ty_op.operand;
         return switch (wrap) {
             .wrap_optional => switch (tag) {
-                .is_null => b(false),
                 .is_non_null => b(true),
                 .optional_payload => inner,
                 else => null,
             },
             .wrap_errunion_payload => switch (tag) {
-                .is_err => b(false),
                 .is_non_err => b(true),
                 .unwrap_errunion_payload => inner,
                 else => null,
             },
             .wrap_errunion_err => switch (tag) {
-                .is_err => b(true),
                 .is_non_err => b(false),
                 .unwrap_errunion_err => inner,
                 else => null,

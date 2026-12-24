@@ -487,8 +487,8 @@ fn thread(f: *Ssa, gpa: Allocator, ir: *const Ir, ip: *const InternPool) Allocat
     var headers: std.AutoHashMapUnmanaged(u32, bool) = .empty;
     defer headers.deinit(gpa);
     // Blocks after an error union's body that only test it: whether every
-    // `br` to them is threaded, and whether the test is `is_non_err`.
-    var tests: std.AutoHashMapUnmanaged(u32, struct { all: bool, non_err: bool }) = .empty;
+    // `br` to them is threaded.
+    var tests: std.AutoHashMapUnmanaged(u32, bool) = .empty;
     defer tests.deinit(gpa);
     // Their tests' reads, which must be only their branches'.
     var reads: std.AutoHashMapUnmanaged(Inst.Ref, u32) = .empty;
@@ -499,10 +499,10 @@ fn thread(f: *Ssa, gpa: Allocator, ir: *const Ir, ip: *const InternPool) Allocat
         const br = datas[@backingInt(b.term.inst)].br;
         const x = @backingInt(f.targets.items[@backingInt(br.block_inst)]);
         const known = errKnown(ir, ip, br.operand) != null;
-        if (tests.getPtr(x)) |t| {
-            t.all = t.all and known;
-        } else if (f.testsResult(ir, x, br.block_inst)) |non_err| {
-            try tests.put(gpa, x, .{ .all = known, .non_err = non_err });
+        if (tests.getPtr(x)) |all| {
+            all.* = all.* and known;
+        } else if (f.testsResult(ir, x, br.block_inst)) {
+            try tests.put(gpa, x, known);
             try reads.put(gpa, branchCond(ir, f.blocks.items[x].term), 0);
         }
     }
@@ -536,12 +536,12 @@ fn thread(f: *Ssa, gpa: Allocator, ir: *const Ir, ip: *const InternPool) Allocat
                 const br = datas[ti].br;
                 const blk = @backingInt(br.block_inst);
                 const tested = @backingInt(f.targets.items[blk]);
-                if (tests.get(tested)) |t| {
+                if (tests.get(tested)) |all| {
                     const is_err = errKnown(ir, ip, br.operand) orelse continue;
                     const tb = f.blocks.items[tested];
                     if (reads.get(branchCond(ir, tb.term)).? != 1) continue;
-                    b.term.succ[0] = if (is_err == t.non_err) tb.term.succ[1] else tb.term.succ[0];
-                    if (t.all) f.unreached.items[tested] = true;
+                    b.term.succ[0] = tb.term.succ[@intFromBool(is_err)];
+                    if (all) f.unreached.items[tested] = true;
                     continue;
                 }
                 if (tags[blk] != .block or datas[blk].ty_pl.ty != .bool_type) continue;
@@ -607,27 +607,23 @@ fn errKnown(ir: *const Ir, ip: *const InternPool, ref: Inst.Ref) ?bool {
     };
 }
 
-/// If block `x` only tests error union `result` and branches on the test
-/// (`thread`), whether the test is `is_non_err`.
-fn testsResult(f: *const Ssa, ir: *const Ir, x: u32, result: Inst.Index) ?bool {
+/// Whether block `x` only tests error union `result` (`is_non_err`) and
+/// branches on the test (`thread`).
+fn testsResult(f: *const Ssa, ir: *const Ir, x: u32, result: Inst.Index) bool {
     const tags = ir.instructions.items(.tag);
     const xb = f.blocks.items[x];
-    if (xb.term.tag != .branch or tags[@backingInt(xb.term.inst)] != .cond_br) return null;
-    const cond = branchCond(ir, xb.term).toIndex() orelse return null;
-    const non_err = switch (tags[@backingInt(cond)]) {
-        .is_non_err => true,
-        .is_err => false,
-        else => return null,
-    };
-    if (ir.instructions.items(.data)[@backingInt(cond)].un_op != result.toRef()) return null;
+    if (xb.term.tag != .branch or tags[@backingInt(xb.term.inst)] != .cond_br) return false;
+    const cond = branchCond(ir, xb.term).toIndex() orelse return false;
+    if (tags[@backingInt(cond)] != .is_non_err) return false;
+    if (ir.instructions.items(.data)[@backingInt(cond)].un_op != result.toRef()) return false;
     // Besides the test, only the start of the block the `try` branches
     // in, which emits nothing; no statement, whose line a `br` that skips
     // it would skip.
     for (f.values.items(.inst)[xb.start..][0..xb.len]) |v| {
         if (v == cond) continue;
-        if (tags[@backingInt(v)] != .block or ir.instructions.items(.data)[@backingInt(v)].ty_pl.ty != .void_type) return null;
+        if (tags[@backingInt(v)] != .block or ir.instructions.items(.data)[@backingInt(v)].ty_pl.ty != .void_type) return false;
     }
-    return non_err;
+    return true;
 }
 
 /// Whether loop header `h` (one load and a switch on it, `thread`) loads
@@ -1878,14 +1874,9 @@ fn deadFills(f: *Ssa, gpa: Allocator, ir: *const Ir, ip: *const InternPool) Allo
                     const p = s.ptrOf(data.ty_op.operand) orelse continue;
                     try s.derive(gpa, i, p);
                 },
-                .load, .ptr_elem_val => {
-                    const ptr = if (tags[i] == .load) data.ty_op.operand else data.bin_op.lhs;
-                    var p = s.ptrOf(ptr) orelse continue;
-                    if (tags[i] == .ptr_elem_val) {
-                        const es = Type.abiSize(ip, ir.typeOfIndex(inst, ip));
-                        const idx = if (data.bin_op.rhs.toInterned()) |k| ip.intValue(u64, k) else null;
-                        p = p.plus(if (idx) |n| std.math.mul(u64, n, es) catch null else null);
-                    }
+                .load => {
+                    const ptr = data.ty_op.operand;
+                    const p = s.ptrOf(ptr) orelse continue;
                     const a = s.allocs.items[p.cand];
                     const info = Type.ptrInfo(ip, ir.typeOf(ptr, ip));
                     var budget: u32 = 256;
@@ -2153,7 +2144,7 @@ fn rawRec(f: *const Ssa, ir: *const Ir, ip: *const InternPool, inst: Inst.Index,
 pub fn isBit(ir: *const Ir, r: Inst.Ref) bool {
     const inst = r.toIndex() orelse return true;
     return switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
-        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_null, .is_non_null, .is_err, .is_non_err, .cmp_lt_errors_len => true,
+        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_non_null, .is_non_err, .cmp_lt_errors_len => true,
         else => false,
     };
 }
@@ -2181,7 +2172,7 @@ pub fn removable(ir: *const Ir, ip: *const InternPool, inst: Inst.Index) bool {
         .intcast, .trunc, .float_cast, .bitcast, .clz, .ctz, .popcount, .byte_swap, .bit_reverse => true,
         .int_from_bool, .int_from_ptr, .ptr_from_int, .ret_addr, .frame_addr, .save_err_return_trace_index => true,
         .struct_field_ptr, .struct_field_val, .ptr_elem_ptr, .slice_elem_ptr, .ptr_add, .slice_ptr, .slice_len, .slice => true,
-        .is_null, .is_non_null, .is_err, .is_non_err, .cmp_lt_errors_len, .optional_payload, .wrap_optional => true,
+        .is_non_null, .is_non_err, .cmp_lt_errors_len, .optional_payload, .wrap_optional => true,
         .unwrap_errunion_payload, .unwrap_errunion_err, .wrap_errunion_payload, .wrap_errunion_err => true,
         .aggregate_init, .union_init, .get_union_tag, .array_elem_val => true,
         .cmp_vector, .reduce, .select, .shuffle => true,
@@ -2537,11 +2528,11 @@ pub fn forEachOperandPtr(ir: *const Ir, inst: Inst.Index, ctx: anytype) void {
         .err_return_trace, .save_err_return_trace_index, .breakpoint, .c_va_start, .block, .loop => {},
         .repeat, .unreach, .trap, .comptime_tick, .comptime_quota, .comptime_dep, .comptime_effect => {},
         .br => ctx.use(&data.br.operand),
-        .ret, .error_name, .cmp_lt_errors_len, .int_from_bool, .int_from_ptr, .is_null, .is_non_null, .is_err, .is_non_err, .set_err_return_trace => ctx.use(&data.un_op),
+        .ret, .error_name, .cmp_lt_errors_len, .int_from_bool, .int_from_ptr, .is_non_null, .is_non_err, .set_err_return_trace => ctx.use(&data.un_op),
         .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float => ctx.use(&data.un_op),
         .load, .not, .intcast, .trunc, .float_cast, .float_from_int, .int_from_float, .bitcast, .clz, .ctz, .popcount, .byte_swap, .bit_reverse => ctx.use(&data.ty_op.operand),
         .ptr_from_int, .atomic_load, .slice_ptr, .slice_len, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional => ctx.use(&data.ty_op.operand),
-        .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set => ctx.use(&data.ty_op.operand),
+        .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => ctx.use(&data.ty_op.operand),
         .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag, .tag_name, .c_va_arg, .c_va_copy, .comptime_ref => ctx.use(&data.ty_op.operand),
         .store, .add_wrap, .sub_wrap, .mul_wrap, .add_float, .sub_float, .mul_float, .div_float, .div_trunc, .div_floor, .div_ceil, .rem, .mod => {
             ctx.use(&data.bin_op.lhs);
@@ -2551,7 +2542,7 @@ pub fn forEachOperandPtr(ir: *const Ir, inst: Inst.Index, ctx: anytype) void {
             ctx.use(&data.bin_op.lhs);
             ctx.use(&data.bin_op.rhs);
         },
-        .atomic_store, .ptr_elem_val, .slice_elem_val, .array_elem_val, .set_union_tag, .memcpy, .memmove, .memset => {
+        .atomic_store, .slice_elem_val, .array_elem_val, .set_union_tag, .memcpy, .memmove, .memset => {
             ctx.use(&data.bin_op.lhs);
             ctx.use(&data.bin_op.rhs);
         },

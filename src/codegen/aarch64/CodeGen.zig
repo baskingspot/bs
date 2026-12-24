@@ -904,14 +904,14 @@ fn scratchUse(cg: *CodeGen, inst: Inst.Index) u32 {
         .alloc, .block, .loop, .dbg_stmt, .dbg_inline_begin, .dbg_inline_end => 0,
         .struct_field_ptr, .struct_field_val, .slice_ptr, .slice_len, .slice, .ptr_add, .ptr_elem_ptr, .slice_elem_ptr => 0,
         .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor, .shl, .shr, .not => 0,
-        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_null, .is_non_null, .is_err, .is_non_err => 0,
+        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_non_null, .is_non_err => 0,
         .intcast, .trunc, .bitcast, .int_from_bool, .int_from_ptr, .ptr_from_int => 0,
         .optional_payload, .optional_payload_ptr, .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err, .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag => 0,
         // A pointer in memory is loaded into x11 (`ptrMem`); copies go
         // through x9, x10, x16 and x17 (`copyMem`).
         .load, .store => 0,
         // The element's address is computed into x12 (`elemAddrTo`).
-        .ptr_elem_val, .slice_elem_val => x12,
+        .slice_elem_val => x12,
         // Functions without the trace in x15 load it there for it
         // (`call`).
         .call => if (ir.instructions.items(.data)[@backingInt(inst)].pl_op.operand.toInterned() == cg.emit.zcu.returnError())
@@ -1165,7 +1165,7 @@ pub fn clobbers(cg: *CodeGen, inst: Inst.Index) bool {
 fn pairResult(cg: *CodeGen, inst: Inst.Index) bool {
     const data = cg.ir.instructions.items(.data)[@backingInt(inst)];
     return switch (cg.ir.instructions.items(.tag)[@backingInt(inst)]) {
-        .load, .slice, .slice_elem_val, .ptr_elem_val, .struct_field_val, .bitcast => true,
+        .load, .slice, .slice_elem_val, .struct_field_val, .bitcast => true,
         .optional_payload, .wrap_optional, .unwrap_errunion_payload, .wrap_errunion_payload, .wrap_errunion_err => true,
         .arg => !isC(cg.fn_ty.cc),
         .call => !isC(cg.calleeType(data.pl_op.operand).cc),
@@ -1184,9 +1184,9 @@ fn callFree(cg: *CodeGen, inst: Inst.Index) bool {
     return switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
         .arg, .alloc, .block, .loop, .repeat, .br, .cond_br, .switch_br, .dbg_stmt, .dbg_inline_begin, .dbg_inline_end => true,
         .load, .store, .struct_field_ptr, .struct_field_val, .ptr_elem_ptr, .slice_elem_ptr, .ptr_add => true,
-        .ptr_elem_val, .slice_elem_val, .array_elem_val, .slice_ptr, .slice_len, .slice, .vector_store_elem => true,
-        .is_null, .is_non_null, .is_err, .is_non_err, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional => true,
-        .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set => true,
+        .slice_elem_val, .array_elem_val, .slice_ptr, .slice_len, .slice, .vector_store_elem => true,
+        .is_non_null, .is_non_err, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional => true,
+        .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => true,
         .wrap_errunion_payload, .wrap_errunion_err, .aggregate_init, .union_init, .get_union_tag, .set_union_tag => true,
         .memcpy, .memmove, .memset => !cg.memCall(inst),
         .int_from_bool, .int_from_ptr, .ret_addr, .frame_addr => true,
@@ -1369,7 +1369,7 @@ pub fn fusable(cg: *CodeGen, inst: Inst.Index) bool {
             const ty = cg.typeOf(data.bin_op.lhs);
             break :blk !cg.isFloat(ty) and ((!cg.isWideInt(ty) and cg.passInRegs(ty)) or int128.is128(cg.ip, ty));
         },
-        .is_err, .is_non_err, .is_null, .is_non_null, .cmp_lt_errors_len => true,
+        .is_non_err, .is_non_null, .cmp_lt_errors_len => true,
         .reduce => vector.fusable(cg, inst),
         else => false,
     };
@@ -3493,10 +3493,10 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             try cg.scaleAdd(.x12, .x10, Type.abiSize(ip, elem_ty));
             try cg.copyTo(.at(.x12, 0), bin.rhs);
         },
-        .ptr_elem_val, .slice_elem_val => {
+        .slice_elem_val => {
             const ty = ir.typeOfIndex(inst, ip);
             const size = Type.abiSize(ip, ty);
-            try cg.elemAddrTo(.x12, tag == .slice_elem_val, data.bin_op.lhs, data.bin_op.rhs, size);
+            try cg.elemAddrTo(.x12, true, data.bin_op.lhs, data.bin_op.rhs, size);
             if (cg.pairOf(inst.toRef())) |d| return cg.loadRegsMem(d, .at(.x12, 0));
             if (cg.passInRegs(ty)) {
                 const d = cg.resultReg(inst, .x9);
@@ -3553,7 +3553,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             try cg.storeReg(dst.plus(8), .x9, 8);
         },
 
-        .is_null, .is_non_null, .is_err, .is_non_err, .cmp_lt_errors_len => try cg.genCond(inst),
+        .is_non_null, .is_non_err, .cmp_lt_errors_len => try cg.genCond(inst),
         .optional_payload => {
             const child = data.ty_op.ty;
             if (cg.pairOf(inst.toRef())) |d| return cg.loadRegs(d, data.ty_op.operand);
@@ -3613,10 +3613,10 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             const dst = try cg.resultMem(inst, ty) orelse return;
             try cg.copyLoaded(dst, src.plus(off), ty);
         },
-        .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set => {
+        .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => {
             const eu_ty = Type.ptrInfo(ip, cg.typeOf(data.ty_op.operand)).child;
             const layout = Type.errorUnionLayout(ip, eu_ty);
-            const off = if (tag == .unwrap_errunion_err_ptr) layout.err_offset else layout.payload_offset;
+            const off = layout.payload_offset;
             if (tag == .errunion_payload_ptr_set) {
                 try cg.load(.x9, data.ty_op.operand);
                 try cg.storeReg(.at(.x9, @intCast(layout.err_offset)), .zr, 2);
@@ -4009,8 +4009,8 @@ pub fn genCond(cg: *CodeGen, inst: Inst.Index) Error!void {
     try cg.setResult(inst, .bool_type, d);
 }
 
-/// Sets the flags for condition `inst` (a compare, `is_err`, or `is_null`
-/// and their negations) and returns the condition code that holds when it
+/// Sets the flags for condition `inst` (a compare, `is_non_err`, or
+/// `is_non_null`) and returns the condition code that holds when it
 /// is true.
 fn condFlags(cg: *CodeGen, inst: Inst.Index) Error!Cond {
     const ip = cg.ip;
@@ -4044,18 +4044,18 @@ fn condFlags(cg: *CodeGen, inst: Inst.Index) Error!Cond {
             try cg.e.cmp(.x, .x9, .{ .reg = .{ .reg = .x10 } });
             return .ls;
         },
-        .is_err, .is_non_err => {
+        .is_non_err => {
             if (cg.pairOf(data.un_op)) |p| {
                 // The error code is the low 16 bits.
                 try cg.e.tst(.w, p.lo, .{ .imm = 0xffff });
-                return if (tag == .is_err) .ne else .eq;
+                return .eq;
             }
             const layout = Type.errorUnionLayout(ip, cg.typeOf(data.un_op));
             try cg.loadMem(.x9, (try cg.memOf(data.un_op)).plus(layout.err_offset), .u16_type);
             try cg.e.cmp(.x, .x9, .{ .imm = 0 });
-            return if (tag == .is_err) .ne else .eq;
+            return .eq;
         },
-        .is_null, .is_non_null => {
+        .is_non_null => {
             const opt_ty = cg.typeOf(data.un_op);
             const child = Type.childType(ip, opt_ty);
             if (Type.optionalReprIsPtr(ip, child)) {
@@ -4063,7 +4063,7 @@ fn condFlags(cg: *CodeGen, inst: Inst.Index) Error!Cond {
             } else if (cg.pairOf(data.un_op)) |p| {
                 // An optional slice: a null `ptr`.
                 try cg.e.cmp(.x, p.lo, .{ .imm = 0 });
-                return if (tag == .is_null) .eq else .ne;
+                return .ne;
             } else if (Type.optionalReprIsPayload(ip, child)) {
                 // A slice's `ptr` or an error code; zero is null.
                 try cg.loadMem(.x9, try cg.memOf(data.un_op), if (Type.isSlice(ip, child)) .usize_type else .u16_type);
@@ -4071,7 +4071,7 @@ fn condFlags(cg: *CodeGen, inst: Inst.Index) Error!Cond {
                 try cg.loadMem(.x9, (try cg.memOf(data.un_op)).plus(Type.optionalFlagOffset(ip, opt_ty)), .u8_type);
             }
             try cg.e.cmp(.x, .x9, .{ .imm = 0 });
-            return if (tag == .is_null) .eq else .ne;
+            return .ne;
         },
         else => unreachable,
     }

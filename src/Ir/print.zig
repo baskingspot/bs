@@ -101,13 +101,13 @@ const Printer = struct {
                 try p.ref(data.pl_op.operand);
                 try w.print(", zir %{d}", .{data.pl_op.payload});
             },
-            .ret, .set_err_return_trace, .int_from_bool, .int_from_ptr, .error_name, .cmp_lt_errors_len, .is_null, .is_non_null, .is_err, .is_non_err, .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float => try p.ref(data.un_op),
-            .store, .atomic_store, .set_union_tag, .memcpy, .memmove, .memset, .add_wrap, .sub_wrap, .mul_wrap, .add_float, .sub_float, .mul_float, .div_float, .min_float, .max_float, .min_int, .max_int, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .bit_and, .bit_or, .xor, .shl, .shr, .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .ptr_elem_val, .slice_elem_val, .array_elem_val => {
+            .ret, .set_err_return_trace, .int_from_bool, .int_from_ptr, .error_name, .cmp_lt_errors_len, .is_non_null, .is_non_err, .neg_float, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .abs_float, .floor, .ceil, .round, .trunc_float => try p.ref(data.un_op),
+            .store, .atomic_store, .set_union_tag, .memcpy, .memmove, .memset, .add_wrap, .sub_wrap, .mul_wrap, .add_float, .sub_float, .mul_float, .div_float, .min_float, .max_float, .min_int, .max_int, .div_trunc, .div_floor, .div_ceil, .rem, .mod, .bit_and, .bit_or, .xor, .shl, .shr, .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .slice_elem_val, .array_elem_val => {
                 try p.ref(data.bin_op.lhs);
                 try w.writeAll(", ");
                 try p.ref(data.bin_op.rhs);
             },
-            .c_va_arg, .c_va_copy, .comptime_ref, .load, .atomic_load, .not, .intcast, .trunc, .float_cast, .float_from_int, .int_from_float, .bitcast, .ptr_from_int, .slice_ptr, .slice_len, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set, .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag, .tag_name, .clz, .ctz, .popcount, .byte_swap, .bit_reverse => {
+            .c_va_arg, .c_va_copy, .comptime_ref, .load, .atomic_load, .not, .intcast, .trunc, .float_cast, .float_from_int, .int_from_float, .bitcast, .ptr_from_int, .slice_ptr, .slice_len, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag, .tag_name, .clz, .ctz, .popcount, .byte_swap, .bit_reverse => {
                 try p.ty(data.ty_op.ty);
                 try w.writeAll(", ");
                 try p.ref(data.ty_op.operand);

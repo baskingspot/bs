@@ -3389,7 +3389,7 @@ fn addInst(sema: *Sema, block: *Block, inst: Ir.Inst) !Ref {
     // CodeGen addresses memory in the generic address space only.
     const mem_ptrs: [2]Ref = if (block.discards_runtime) .{ .none, .none } else switch (inst.tag) {
         .load, .atomic_load => .{ inst.data.ty_op.operand, .none },
-        .store, .atomic_store, .ptr_elem_val, .slice_elem_val, .memset, .set_union_tag => .{ inst.data.bin_op.lhs, .none },
+        .store, .atomic_store, .slice_elem_val, .memset, .set_union_tag => .{ inst.data.bin_op.lhs, .none },
         .memcpy, .memmove => .{ inst.data.bin_op.lhs, inst.data.bin_op.rhs },
         .atomic_rmw, .cmpxchg => .{ @fromBackingInt(sema.ir_extra.items[inst.data.ty_pl.payload]), .none },
         .vector_store_elem => .{ inst.data.pl_op.operand, .none },
@@ -12996,7 +12996,7 @@ fn constAllocRoot(sema: *Sema, ptr: Ref) ?struct { alloc: Ir.Inst.Index, replaya
                 r = @fromBackingInt(sema.ir_extra.items[data.ty_pl.payload]);
                 replayable = false;
             },
-            .bitcast, .optional_payload_ptr, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr => {
+            .bitcast, .optional_payload_ptr, .unwrap_errunion_payload_ptr => {
                 r = data.ty_op.operand;
                 if (!sema.packed_field_ptrs.contains(i)) replayable = false;
             },
@@ -22720,7 +22720,7 @@ fn bcInFrame(gpa: Allocator, ir: *const Ir) Allocator.Error!std.bit_set.Dynamic 
         .wrap_errunion_payload,
         .wrap_errunion_err,
         => s.escape(data.ty_op.operand),
-        .int_from_bool, .ret, .is_null, .is_non_null, .is_err, .is_non_err => s.escape(data.un_op),
+        .int_from_bool, .ret, .is_non_null, .is_non_err => s.escape(data.un_op),
         .add_wrap,
         .sub_wrap,
         .mul_wrap,
@@ -22740,7 +22740,6 @@ fn bcInFrame(gpa: Allocator, ir: *const Ir) Allocator.Error!std.bit_set.Dynamic 
         .cmp_gte,
         .cmp_gt,
         .cmp_neq,
-        .ptr_elem_val,
         .slice_elem_val,
         .array_elem_val,
         => {
@@ -22923,18 +22922,15 @@ fn bcSupported(tag: Ir.Inst.Tag) bool {
         .struct_field_ptr,
         .struct_field_val,
         .ptr_elem_ptr,
-        .ptr_elem_val,
         .array_elem_val,
         .slice_ptr,
         .slice_len,
         .slice_elem_val,
         .slice_elem_ptr,
         .aggregate_init,
-        .is_null,
         .is_non_null,
         .optional_payload,
         .wrap_optional,
-        .is_err,
         .is_non_err,
         .unwrap_errunion_payload,
         .unwrap_errunion_err,
@@ -23860,8 +23856,8 @@ fn bcValue(sema: *Sema, f: *BcFrame, i: u32) CompileError!Index {
             const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
             return f.derive(i, try sema.bcElemBase(tag == .slice_elem_ptr, try f.get(bin.lhs)), try f.indexOf(bin.rhs));
         },
-        .ptr_elem_val, .slice_elem_val => {
-            const ptr = try sema.bcElemBase(tag == .slice_elem_val, try f.get(data.bin_op.lhs));
+        .slice_elem_val => {
+            const ptr = try sema.bcElemBase(true, try f.get(data.bin_op.lhs));
             const index = try f.indexOf(data.bin_op.rhs);
             const e = try sema.ptrElemPtrKey(ptr, index, false);
             return (try sema.comptimeLoadKey(f.block, f.src, e.key, e.elem_ty, .none)) orelse
@@ -23890,10 +23886,10 @@ fn bcValue(sema: *Sema, f: *BcFrame, i: u32) CompileError!Index {
             for (refs, elems) |r, *e| e.* = try f.get(r);
             return sema.intern(.{ .aggregate = .{ .ty = data.ty_pl.ty, .storage = .{ .elems = elems } } });
         },
-        .is_null, .is_non_null => {
+        .is_non_null => {
             const v = try f.get(data.un_op);
             if (ip.keyTag(v) != .opt) return abort;
-            return boolValue((ip.keyPayload(.opt, v).val == .none) == (tag == .is_null));
+            return boolValue(ip.keyPayload(.opt, v).val != .none);
         },
         .optional_payload => {
             const v = try f.get(data.ty_op.operand);
@@ -23901,10 +23897,10 @@ fn bcValue(sema: *Sema, f: *BcFrame, i: u32) CompileError!Index {
             return ip.keyPayload(.opt, v).val; // `.none` for null: garbage.
         },
         .wrap_optional => return sema.intern(.{ .opt = .{ .ty = data.ty_op.ty, .val = try f.get(data.ty_op.operand) } }),
-        .is_err, .is_non_err => {
+        .is_non_err => {
             const v = try f.get(data.un_op);
             if (ip.keyTag(v) != .error_union) return abort;
-            return boolValue((ip.keyPayload(.error_union, v).val == .err_name) == (tag == .is_err));
+            return boolValue(ip.keyPayload(.error_union, v).val != .err_name);
         },
         .unwrap_errunion_payload, .unwrap_errunion_err => {
             const v = try f.get(data.ty_op.operand);
