@@ -56,6 +56,7 @@
             ];
             packages = [
               toolchain.zig
+              (import ./nix/bs.nix { inherit pkgs system; })
               orgPkgs.zig-bin."0.17".ziglint
               pkgs.python3
               pkgs.ruff

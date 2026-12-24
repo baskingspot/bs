@@ -18,34 +18,51 @@ build *ARGS:
 release-build TARGET DIR:
     zig build install -Doptimize=fast -Dstrip -Dtarget={{ TARGET }} --prefix {{ DIR }}
 
-[doc("Debug edit loop: unit tests and the default suite")]
+[doc("Debug edit loop: unit tests and compile tests, about 5 s with an installed bs")]
 [group("test")]
-unit *ARGS:
-    zig build test-unit --summary failures {{ ARGS }}
+unit *ARGS: (_steps "test-unit test-compile" ARGS)
 
-# At its default limit Maker runs a step that is ready on the thread of the
-# step it waited for, whose other dependants then wait too.
-[doc("The default suite: at most 60 s once the compiler is built")]
+[doc("The default suite: everything but the unit tests, other linkers, loaders and CPUs, and the build runner")]
 [group("test")]
-fast:
-    zig build test-fast -j$(({{ num_cpus() }} * 2)) --summary failures
+fast *ARGS: (_steps "test-fast" ARGS)
+
+[doc("The unit tests, the default suite, and what another linker, loader, CPU or build runner must judge")]
+[group("test")]
+test *ARGS: (_steps "test" ARGS)
+
+# The installed bs, a pinned release (.agents/setup, flake.nix), builds bs in
+# under a second after an edit, and zig in ten. CI has zig build it, so that a
+# bs that miscompiles bs hides nothing. A bs of this checkout is the one under
+# test, never the builder. Maker's default job limit runs a step that is ready
+# on the thread of the step it waited for, whose other dependants then wait
+# too.
+[private]
+_steps STEPS *ARGS:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    builder=zig
+    bs=$(command -v bs || true)
+    if [ -z "${CI:-}" ] && [ -n "$bs" ] && [[ $(realpath "$bs") != {{ quote(justfile_directory()) }}/* ]]; then builder=$bs; fi
+    log=$(mktemp)
+    trap 'rm -f "$log"' EXIT
+    if "$builder" build {{ STEPS }} -j$(({{ num_cpus() }} * 2)) --summary all {{ ARGS }} >"$log" 2>&1; then
+        grep -E '^Build Summary' "$log"
+        # Where the time went.
+        sed -nE 's/^[ |]*\+- (.*) ([0-9]+)s( MaxRSS.*)?$/\2 s  \1/p' "$log" | sort -rnu | head -8
+        exit 0
+    fi
+    grep -vE '^[ |]*\+- .* (cached|success|\(reused\))' "$log" >&2
+    # Annotations are what GitHub's API shows of a job without its log.
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        tail -c 21000 "$log" | tr -d '\r' | split -C 3500 --filter='printf "::error::%s\n" "$(sed "s/%/%25/g" | sed ":a;N;\$!ba;s/\n/%0A/g")"'
+    fi
+    [ "$builder" = zig ] || echo "$("$bs" --version) built this. If zig's build passes, that bs is at fault: zig build {{ STEPS }} {{ ARGS }}" >&2
+    exit 1
 
 [doc("Check generated programs with upstream, then with bs. Pass part of a case's name to run only those")]
 [group("test")]
 generated case="":
     zig build test-generated {{ if case == "" { "" } else { quote("-Dcase=" + case) } }} --summary failures
-
-[doc("The unit tests, the default suite, and what another linker, loader, CPU or build runner must judge")]
-[group("test")]
-test *ARGS:
-    #!/usr/bin/env bash
-    set -uo pipefail
-    if [ -z "${GITHUB_ACTIONS:-}" ]; then exec zig build test --summary failures {{ ARGS }}; fi
-    # Annotations are what GitHub's API shows of a job without its log.
-    log=$(mktemp)
-    zig build test --summary failures {{ ARGS }} 2>&1 | tee "$log" && exit
-    tail -c 21000 "$log" | tr -d '\r' | split -C 3500 --filter='printf "::error::%s\n" "$(sed "s/%/%25/g" | sed ":a;N;\$!ba;s/\n/%0A/g")"'
-    exit 1
 
 [doc("Some of build.zig's test steps, such as test-link (`zig build --help` describes each)")]
 [group("test")]

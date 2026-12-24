@@ -1,14 +1,11 @@
 # Fast Debug tests
 
-Use `just unit` while editing. It runs the native suites without building bs,
-the web tools or a directory of programs. `just test` still runs the integration
-checks. A cached Zig test step runs no assertions. To time execution, take the
-test executable from `zig build test-unit --verbose` after an edit and run it
-directly with `--seed=1`.
-
-`test-unit` includes bs's default suite, `zig build test-fast`, which compiles
-`test/run`, `test/diag` and `test/programs/corpus` in a few compilations.
-[driver.md](driver.md) says where a new test goes.
+Use `just unit` while editing: the unit tests and `src/compile_tests`, which
+start no compiler. `just test` adds the default suite and the integration
+checks. With an installed bs both build bs in under a second after an edit
+([driver.md](driver.md), which also says where a new test goes). A cached test
+step runs no assertions. To time execution, take the test executable from
+`zig build test-unit --verbose` after an edit and run it directly.
 
 ## Model decisions where the compiler makes them
 

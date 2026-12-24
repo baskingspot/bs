@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the pinned upstream Zig toolchain (0.17.1 builds bs and is
-# its reference and oracle) and the matching upstream
-# source tree (for test/behavior and reading Sema/InternPool).
+# its reference and oracle), the bs release that builds bs in the edit loop,
+# and the matching upstream source tree (for test/behavior and reading Sema/InternPool).
 # Idempotent. Runs on x86_64-linux (orbs) and aarch64-macos (Mac
 # satellites).
 set -euo pipefail
@@ -51,7 +51,7 @@ fetch() { # url sha dest_dir
   fi
   rm -rf "$dest.tmp"
   mkdir -p "$dest.tmp"
-  tar -xJf "$tmp" -C "$dest.tmp" --strip-components=1
+  tar -xf "$tmp" -C "$dest.tmp" --strip-components=1
   mv "$dest.tmp" "$dest"
   rm -f "$tmp"
 }
@@ -73,6 +73,20 @@ if [ "$ZIG_HOST" = x86_64-linux ]; then
   ln -sfn "$bin_dir/zig" "$HOME/.local/bin/zig"
 fi
 ln -sfn "$cache/zig-$ZIG_VERSION-src" "$repo_root/upstream"
+
+# The bs that builds bs in the edit loop (justfile): a release, never the one
+# under test. nix/bs.nix pins the same one for the dev shell; keep the two in
+# step.
+BS_VERSION=0.2.0
+case "$ZIG_HOST" in
+  x86_64-linux) BS_ASSET=linux-x64 BS_SHA=0c9ec94eb7ee26f2a8f889d7d8f81cc888d1e2df8152a3f3532ec009854eba23 ;;
+  aarch64-macos) BS_ASSET=macos-arm64 BS_SHA=b95e2a708f508f97efc2a2262325c75c93dadf52dc937f26a504625901f65f6b ;;
+esac
+fetch "https://github.com/baskingspot/bs/releases/download/v$BS_VERSION/bs-v$BS_VERSION-$BS_ASSET.tar.gz" \
+  "$BS_SHA" "$cache/bs-$BS_VERSION"
+if [ "$ZIG_HOST" = x86_64-linux ]; then
+  ln -sfn "$cache/bs-$BS_VERSION/bs" "$HOME/.local/bin/bs"
+fi
 
 "$bin_dir/zig" version
 

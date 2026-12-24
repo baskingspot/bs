@@ -63,7 +63,7 @@ zig build -Doptimize=fast   # a release build
 
 ## Work on it
 
-Run `just fast` (or `zig build test-fast`) while editing. It compiles and checks most test programs in under a minute. `just unit` adds the unit tests, and `just test` the integration suites. All of them build bs in Debug.
+Run `just unit` while editing: the unit tests and small programs compiled in the test's own process. `just fast` compiles and checks most test programs, and `just test` runs everything. All of them build bs in Debug, with the pinned bs release that the dev shell installs, which takes under a second after an edit; without one, or in CI, with `zig`.
 
 Direnv loads the dev shell, and `just ci` runs what CI runs. `just` lists the recipes, including `just conformance`, which measures the share of upstream's `test/behavior` that bs passes. In an Amp orb, `.agents/setup` installs the same toolchain without Nix. [`AGENTS.md`](AGENTS.md) has the scope, the architecture decisions, and the working conventions.
 

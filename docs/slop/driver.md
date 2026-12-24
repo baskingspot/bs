@@ -47,10 +47,12 @@ The former core's tests were 300,000 lines, and moving them one by one would hav
 
 Start a process, or read and write files, only when nothing in memory can catch the bug (owner, 2026-12-23). What is left is what another program judges:
 
-- `zig build test-link` takes about 20 s: `test/run`'s programs for aarch64-linux under qemu, compiled as one executable (`//! targets: x86_64-linux` keeps one out: x86 assembly, or a result that differs), and links that upstream's linker, glibc's loader, musl or an unwinder must accept.
-- `zig build test-build` takes about 10 s: one `bs build` project, because upstream's build runner is at the other end of the protocol.
+- `zig build test-link`: `test/run`'s programs for aarch64-linux under qemu, compiled as one executable (`//! targets: x86_64-linux` keeps one out: x86 assembly, or a result that differs), and links that upstream's linker, glibc's loader, musl or an unwinder must accept.
+- `zig build test-build`: one `bs build` project, because upstream's build runner is at the other end of the protocol. Its fuzz test panics after a few runs, so it shows that the fuzzer runs and reports, and `compile_tests/driver.zig` that the counters count.
 
-`just test` runs these two, the unit tests and the default suite.
+`just test` runs these two, the unit tests and the default suite, and prints its slowest steps.
+
+An installed bs builds all of it when there is one (owner, 2026-12-24): after an edit, bs v0.2.0 compiles a Debug bs in 0.1 s and zig in 10 s, and the code runs two to three times as fast. `.agents/setup` and the dev shell (`nix/bs.nix`) install the same pinned release. CI builds with zig, so a bs that miscompiles bs hides nothing there, and a run that fails under bs names the zig command to compare with. The bs in this checkout is the one under test and never the builder.
 
 These run on their own:
 

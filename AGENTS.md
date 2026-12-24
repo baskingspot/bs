@@ -164,7 +164,10 @@ until then).
 
 ## Development
 
-- bs is written in Zig 0.17.1. Build with `zig build`; test with `zig build test`.
+- bs is written in Zig 0.17.1. Build with `zig build`; test with `just unit`
+  while editing and `just test` before a commit. Those build bs with the
+  installed bs release, not the one under test (owner, 2026-12-24); CI builds
+  it with zig. When a test fails only there or only here, compare the two.
 - A change to the compiler's Sema, frontend or caches runs the check chain and
   reports compile-time
   numbers.
