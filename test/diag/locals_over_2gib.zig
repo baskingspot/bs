@@ -27,6 +27,7 @@ pub fn main() void {
 // bs-only: upstream reserves the frame, which no stack holds
 // locals_over_2gib.zig:7:1: error[unsupported]: bs codegen: a function with more than 2 GiB of locals
 //   | fn three() void {
-// locals_over_2gib.zig:16:1: error[unsupported]: bs codegen: a function with more than 2 GiB of locals
-//   | fn one() void {
+// locals_over_2gib.zig:17:5: error[bad-type]: type '[3221225472]u8' too big to fit into stack frame
+//   | var a: [3 << 30]u8 = undefined;
+//   ref: main locals_over_2gib.zig:23:8 (+3 std frames)
 // 2 errors

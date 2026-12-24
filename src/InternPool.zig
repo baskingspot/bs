@@ -532,7 +532,7 @@ pub const ArrayType = struct {
     sentinel: Index = .none,
 
     pub fn lenIncludingSentinel(a: ArrayType) u64 {
-        return a.len + @intFromBool(a.sentinel != .none);
+        return a.len +| @intFromBool(a.sentinel != .none);
     }
 };
 

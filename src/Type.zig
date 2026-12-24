@@ -366,7 +366,7 @@ fn runtimeSize(ip: *const InternPool, ty: Index) ?u64 {
         .array => {
             const len = ip.keyPayload(.array_type, ty).lenIncludingSentinel();
             if (len == 0) return null;
-            return len * (runtimeSize(ip, childType(ip, ty)) orelse return null);
+            return len *| (runtimeSize(ip, childType(ip, ty)) orelse return null);
         },
         .optional, .@"struct", .@"union", .tuple => |c| {
             if (c == .optional and isComptimeOnly(ip, ty)) return null;
@@ -377,10 +377,17 @@ fn runtimeSize(ip: *const InternPool, ty: Index) ?u64 {
     }
 }
 
+/// `size` rounded up to `alignment`. A type may be larger than the address
+/// space (`[1 << 63]u32`, behind a pointer): sizes stop at the largest
+/// multiple.
+pub fn alignSize(size: u64, alignment: u64) u64 {
+    return std.mem.alignBackward(u64, size +| (alignment - 1), alignment);
+}
+
 pub fn intAbiSize(bits: u16) u64 {
     if (bits == 0) return 0;
     const bytes: u64 = (@as(u64, bits) + 7) / 8;
-    return std.mem.alignForward(u64, bytes, intAbiAlignment(bits));
+    return alignSize(bytes, intAbiAlignment(bits));
 }
 
 pub fn intAbiAlignment(bits: u16) u64 {
@@ -414,12 +421,12 @@ pub fn abiSize(ip: *const InternPool, ty: Index) u64 {
             // Upstream's stage2_x86_64 layout: bools are bits, other
             // elements are laid out like an array.
             const v = ip.keyPayload(.vector_type, ty);
-            var bytes = if (v.child == .bool_type) (v.len + 7) / 8 else v.len * abiSize(ip, v.child);
+            var bytes = if (v.child == .bool_type) (v.len + 7) / 8 else v.len *| abiSize(ip, v.child);
             // As LLVM on aarch64, a vector rounds up to a power of two
             // bytes, except one of soft floats (`softFloat`).
             if (ip.target.arch() == .aarch64 and bytes != 0 and !softFloat(ip, v.child))
                 bytes = std.math.ceilPowerOfTwoAssert(u64, bytes);
-            break :blk std.mem.alignForward(u64, bytes, abiAlignment(ip, ty));
+            break :blk alignSize(bytes, abiAlignment(ip, ty));
         },
         .optional => blk: {
             const child = childType(ip, ty);
@@ -428,7 +435,7 @@ pub fn abiSize(ip: *const InternPool, ty: Index) u64 {
             // null: it has one possible value.
             if (hasNoPossibleValue(ip, child)) break :blk 0;
             const size = runtimeSize(ip, child) orelse break :blk 1;
-            break :blk std.mem.alignForward(u64, size + 1, abiAlignment(ip, child));
+            break :blk alignSize(size +| 1, abiAlignment(ip, child));
         },
         .error_union => blk: {
             const layout = errorUnionLayout(ip, ty);
@@ -527,7 +534,7 @@ pub fn errorUnionLayout(ip: *const InternPool, ty: Index) ErrorUnionLayout {
     return .{
         .err_offset = 0,
         .payload_offset = payload_offset,
-        .size = std.mem.alignForward(u64, payload_offset + payload_size, alignment),
+        .size = alignSize(payload_offset +| payload_size, alignment),
         .alignment = alignment,
     };
 }
@@ -610,17 +617,17 @@ pub fn tupleOffset(ip: *const InternPool, ty: Index, field: ?usize) u64 {
         const a = abiAlignment(ip, ft);
         max_align = @max(max_align, a);
         if (t.names.len == 0) {
-            offset = std.mem.alignForward(u64, offset, a);
+            offset = alignSize(offset, a);
             if (field == i) return offset;
         } else if (field) |f| {
             if (a < field_align or a == field_align and i >= f) continue;
         }
         // Sizes are multiples of alignments, so in descending alignment
         // no field needs padding before it.
-        offset += size;
+        offset +|= size;
     }
     if (field != null) return offset;
-    return std.mem.alignForward(u64, offset, max_align);
+    return alignSize(offset, max_align);
 }
 
 /// Whether `ty` is a tuple, not the anonymous struct (a tuple type with
@@ -664,7 +671,7 @@ pub fn fieldOffset(ip: *const InternPool, ty: Index, i: usize) u64 {
         .struct_type => if (isPackedStruct(ip, ty)) 0 else ip.structInfo(ty).field_offsets[i],
         .union_type => unionLayout(ip, ty).payload_offset,
         .tuple_type => tupleOffset(ip, ty, i),
-        .array_type => i * abiSize(ip, ip.keyPayload(.array_type, ty).child),
+        .array_type => i *| abiSize(ip, ip.keyPayload(.array_type, ty).child),
         // A slice's `ptr` and `len`.
         .ptr_type => i * 8,
         else => unreachable,

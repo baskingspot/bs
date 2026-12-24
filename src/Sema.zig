@@ -1745,9 +1745,9 @@ fn structLayout(sema: *Sema, block: *Block, cont_src: Src, info: *InternPool.Con
         var offset: u64 = 0;
         for (order) |i| {
             if (i == omitted) continue;
-            offset = std.mem.alignForward(u64, offset, field_aligns[i]);
+            offset = Type.alignSize(offset, field_aligns[i]);
             offsets[i] = offset;
-            offset += Type.abiSize(ip, types[i]);
+            offset +|= Type.abiSize(ip, types[i]);
         }
         info.field_offsets = offsets;
         // As upstream, a struct with a runtime field of a type with no
@@ -1755,7 +1755,7 @@ fn structLayout(sema: *Sema, block: *Block, cont_src: Src, info: *InternPool.Con
         const npv = for (types, 0..) |ft, i| {
             if (!info.fieldIsComptime(i) and Type.hasNoPossibleValue(ip, ft)) break true;
         } else false;
-        info.size = if (npv) 0 else std.mem.alignForward(u64, offset, alignment);
+        info.size = if (npv) 0 else Type.alignSize(offset, alignment);
         // Upstream's limit, which its InternPool's 32-bit sizes set.
         if (info.size > std.math.maxInt(u32)) return sema.fail(block, cont_src, "struct layout requires size {d}, this compiler implementation supports up to {d}", .{ info.size, std.math.maxInt(u32) });
         info.alignment = alignment;
@@ -2074,10 +2074,10 @@ fn analyzeUnionLayout(sema: *Sema, key: InternPool.ContainerType, info: *InternP
         const offsets = try ip.arena(Zcu.tid).alloc(u64, 2);
         offsets[0..2].* = Type.unionTagPayloadOffsets(ip, info);
         info.field_offsets = offsets;
-        size += Type.abiSize(ip, info.tag_type);
+        size +|= Type.abiSize(ip, info.tag_type);
         alignment = @max(alignment, Type.abiAlignment(ip, info.tag_type));
     }
-    info.size = std.mem.alignForward(u64, size, alignment);
+    info.size = Type.alignSize(size, alignment);
     if (info.size > std.math.maxInt(u32)) return sema.fail(&block, cont_src, "union layout requires size {d}, this compiler implementation supports up to {d}", .{ info.size, std.math.maxInt(u32) });
     info.alignment = alignment;
     info.status = .have_layout;
@@ -13225,10 +13225,18 @@ fn analyzeAlloc(sema: *Sema, block: *Block, src: Src, ty: Index, is_const: bool,
         return sema.failComptimeVar(block, src.varTy(), ty);
     }
     if (sema.func_is_naked and Type.hasRuntimeBits(sema.ip, ty)) return sema.fail(block, src, "local variable in naked function", .{});
+    try sema.checkFrameSize(block, src, ty);
     const ptr_ty = try sema.ptrType(.{ .child = ty });
     const ref = try sema.addInst(block, .{ .tag = .alloc, .data = .{ .ty = ptr_ty } });
     if (is_const) try sema.const_allocs.put(sema.gpa, ref.toIndex().?, .{ .block = block });
     return ref;
+}
+
+/// A local of type `ty` must leave room in a stack frame, whose offsets are
+/// 32-bit.
+fn checkFrameSize(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!void {
+    const limit = std.math.maxInt(i32) - 64 * 1024;
+    if (sema.bc == null and Type.abiSize(sema.ip, ty) > limit) return sema.fail(block, src, "type '{f}' too big to fit into stack frame", .{sema.fmtType(ty)});
 }
 
 /// Whether lowering for the evaluator addresses a local of the body, or a
@@ -13458,6 +13466,7 @@ fn zirResolveInferredAlloc(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Com
     // The walker reads an aligned comptime variable's layout too.
     _ = try sema.localLayout(block, src, ty, .resolve, ia.alignment == 0);
     if (sema.func_is_naked and Type.hasRuntimeBits(sema.ip, ty)) return sema.fail(block, src, "local variable in naked function", .{});
+    try sema.checkFrameSize(block, src, ty);
     const ptr_ty = try sema.allocPtrType(ty, ia.alignment);
     sema.ir_insts.items(.data)[@backingInt(alloc_inst)] = .{ .ty = ptr_ty };
     for (ia.stores.items, operands) |store, op| try sema.coerceBrOperand(block, store, ty, op, src);
@@ -13858,6 +13867,7 @@ fn analyzeRef(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileError!R
     // A runtime temporary has a stack slot, but at comptime its address
     // must outlive the call and must not identify a mutable allocation.
     if (sema.bc != null) return sema.addTyOp(block, .comptime_ref, ptr_ty, operand);
+    try sema.checkFrameSize(block, src, ty);
     const alloc = try sema.addInst(block, .{ .tag = .alloc, .data = .{ .ty = ptr_ty } });
     _ = try sema.addBinOp(block, .store, alloc, operand);
     return alloc;
@@ -16609,12 +16619,12 @@ fn elemValueType(sema: *Sema, slice_ty: Index) !Index {
 /// elements times their bits; other types' ABI size in bits.
 fn bitSize(ip: *InternPool, ty: Index) u64 {
     switch (ip.indexToKey(ty)) {
-        .array_type => |a| return a.lenIncludingSentinel() * bitSize(ip, a.child),
-        .vector_type => |v| return v.len * bitSize(ip, v.child),
+        .array_type => |a| return a.lenIncludingSentinel() *| bitSize(ip, a.child),
+        .vector_type => |v| return v.len *| bitSize(ip, v.child),
         else => {},
     }
     if (Type.packedBits(ip, ty)) |bits| return bits;
-    return if (Type.hasRuntimeBits(ip, ty)) Type.abiSize(ip, ty) * 8 else 0;
+    return if (Type.hasRuntimeBits(ip, ty)) Type.abiSize(ip, ty) *| 8 else 0;
 }
 
 /// The alignment flag of a pointer to field `i` of `aggregate_ty`
@@ -19655,6 +19665,7 @@ fn catCopied(sema: *Sema, block: *Block, src: Src, operands: [2]Ref, lens: [2]u6
     if (known[0] != null and known[1] != null) return null;
     for (known) |k| if (k) |v| if (sema.refersToComptimeAlloc(v)) return null;
 
+    try sema.checkFrameSize(block, src, result_ty);
     const ptr_ty = try sema.ptrType(.{ .child = result_ty });
     const alloc = try sema.addInst(block, .{ .tag = .alloc, .data = .{ .ty = ptr_ty } });
     var at: u64 = 0;
