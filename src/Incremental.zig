@@ -3184,14 +3184,15 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
         };
     }
     // Which nodes are live now: those the walk reached, and those written
-    // with what they depend on.
+    // with what they depend on, but not one only analyzed to compare what
+    // a unit depended on before (`Replay.greenNode`).
     var live: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev + n_new);
     defer live.deinit(gpa);
     {
         var it = rp.visited.iterator(.{});
         while (it.next()) |i| live.set(i);
     }
-    for (nodes, final, write) |n, f, w| if (w) {
+    for (nodes, final, write) |n, f, w| if (w and reached.isSet(f)) {
         live.set(f);
         for (n.deps) |e| live.set(final[Manifest.Edge.nodeOf(e)]);
     };
