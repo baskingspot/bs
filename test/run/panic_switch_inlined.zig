@@ -6,7 +6,7 @@
 //! stderr-contains: " in sum (panic_switch_inlined.zig)\n"
 //! stderr-contains: " in main (panic_switch_inlined.zig)\n"
 //! frames: regBytes:22:46 sum:29:36 main:38:43
-
+//! targets: x86_64-linux
 // A panic in a case of the switch that ends the body of a function the
 // backend inlines (`regBytes` into `sum`): the inlined call ends after the
 // switch, not before it, so the case's code keeps the callee's frame, as

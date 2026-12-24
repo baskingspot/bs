@@ -265,6 +265,18 @@ test "-ffuzz counts the arms that run, in the modules that fuzz" {
     }.check);
 }
 
+test "a failed build of a project for a newer Zig names the version" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("build.zig", "");
+            try p.write("build.zig.zon", ".{\n    .name = .newer,\n    .minimum_zig_version = \"0.18.0\",\n}\n");
+            try p.write("app.zig", "pub fn main() void { @compileError(\"no\"); }");
+            try p.expectErrors("app.zig", .{}, "app.zig:1:22: error[compile-error]: no\n");
+            try Project.expectContains(p.errors, "build.zig.zon:3:28: bs compiles only Zig 0.17.1, and this project's minimum_zig_version is '0.18.0'");
+        }
+    }.check);
+}
+
 test "a macOS image names only symbols that something in its link defines" {
     try with(struct {
         fn check(p: *Project) !void {

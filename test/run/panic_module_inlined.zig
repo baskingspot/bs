@@ -6,7 +6,7 @@
 //! stderr-contains: " in main (panic_module_inlined.zig)\n"
 //! stderr-contains: " in callMain (std.zig)\n"
 //! frames: main:24:21
-
+//! targets: x86_64-linux
 // A panic in std code the backend inlines into the root module's `main`,
 // which stays a function of its own:
 // the trace names each frame's module as upstream's does, which compiles

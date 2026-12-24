@@ -26,9 +26,9 @@ unit *ARGS: (_steps "test-unit test-compile" ARGS)
 [group("test")]
 fast *ARGS: (_steps "test-fast" ARGS)
 
-[doc("The unit tests, the default suite, and what another linker, loader, CPU or build runner must judge")]
+[doc("The unit tests, the default suite, and what another linker, loader, CPU or build runner must judge. In CI, also upstream's tools compiled by bs")]
 [group("test")]
-test *ARGS: (_steps "test" ARGS)
+test *ARGS: (_steps if env("CI", "") == "" { "test" } else { "test test-tools" } ARGS)
 
 # The installed bs, a pinned release (.agents/setup, flake.nix), builds bs in
 # under a second after an edit, and zig in ten. CI has zig build it, so that a
@@ -51,7 +51,7 @@ _steps STEPS *ARGS:
         sed -nE 's/^[ |]*\+- (.*) ([0-9]+)s( MaxRSS.*)?$/\2 s  \1/p' "$log" | sort -rnu | head -8
         exit 0
     fi
-    grep -vE '^[ |]*\+- .* (cached|success|\(reused\))' "$log" >&2
+    grep -vE '^[ |]*\+- .* (cached|success|\(reused\)|\(+[0-9]+ more reused dependencies\))' "$log" >&2
     # Annotations are what GitHub's API shows of a job without its log.
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
         tail -c 21000 "$log" | tr -d '\r' | split -C 3500 --filter='printf "::error::%s\n" "$(sed "s/%/%25/g" | sed ":a;N;\$!ba;s/\n/%0A/g")"'
@@ -133,7 +133,7 @@ fmt:
 
 [doc("What CI blocks on: the tests, lint, ziglint, and conformance (behavior and std)")]
 [group("ci")]
-ci: test lint ziglint conformance (conformance "--std")
+ci: test (_steps "test-tools") lint ziglint conformance (conformance "--std")
 
 [doc("What the macOS CI job runs: the tests that a Mac can run and both conformance measures, in one job")]
 [group("ci")]

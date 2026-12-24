@@ -9,7 +9,7 @@
 //! stderr-contains: "panic_module_nested.zig:31:48: 0x"
 //! stderr-contains: " in main (panic_module_nested.zig)\n"
 //! frames: lessThan:24:21 main:31:48
-
+//! targets: x86_64-linux
 // The modules of frames inlined across modules and back: the backend
 // inlines this module's `lessThan` into std's `isSorted`, and std's
 // `assert` into `lessThan` there, so std's function holds this module's

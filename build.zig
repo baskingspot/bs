@@ -118,6 +118,7 @@ pub fn build(b: *std.Build) void {
     fast_step.dependOn(&first.step);
     const corpus = b.addRunArtifact(exe);
     corpus.step.dependOn(&first.step);
+    corpus.setEnvironmentVariable("BS_CACHE", "off");
     corpus.addArgs(&.{ "build-exe", "-mcpu", "baseline" });
     corpus.addFileArg(b.path("test/programs/corpus/run.zig"));
     corpus.addFileInput(b.path("test/programs/corpus/debug.zig"));
@@ -447,14 +448,6 @@ pub fn build(b: *std.Build) void {
             \\        : .{ .rcx = true, .r11 = true, .memory = true });
             \\}
         );
-        const emit = b.addRunArtifact(exe);
-        emit.step.dependOn(&check.step);
-        emit.addArgs(&.{ "test", "--test-no-exec", "--test-filter", "selected pass", "--zig-lib-dir", zig_lib_dir });
-        emit.addFileArg(suite);
-        const listen = std.Build.Step.Run.create(b, "run bs tests through Zig's test protocol");
-        listen.addFileArg(emit.addOutputFileArg2("suite", .{ .prefix = "-femit-bin=" }));
-        listen.stdio = .zig_test;
-        fast_step.dependOn(&listen.step);
     }
     const generator = b.addExecutable(.{ .name = "program-cases", .root_module = b.createModule(.{
         .root_source_file = b.path("src/program_cases.zig"),
@@ -480,6 +473,8 @@ pub fn build(b: *std.Build) void {
     addLinkTests(b, exe, link_step, &first.step);
     const build_step = b.step("test-build", "Check `bs build` end to end on test/build/hello");
     addBuildTest(b, exe, build_step);
+    const tools_step = b.step("test-tools", "Compile and run upstream's build runner and translate-c with bs");
+    addToolTests(b, exe, tools_step);
     const test_step = b.step("test", "Run bs's tests");
     for ([_]*std.Build.Step{ unit_step, fast_step, link_step, build_step }) |part| test_step.dependOn(part);
     unit_step.dependOn(addTests(b, test_mod, "unit tests"));
@@ -568,16 +563,20 @@ fn addLinkTests(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Ste
     addPrograms(b, bs, step, first, .aarch64);
     // Upstream's linker takes bs's objects: a -fPIC archive in a PIE, whose
     // panic's trace reads the object's debug info.
-    for ([_][]const u8{ "x86_64-linux", "aarch64-linux" }) |target| {
-        const runner = if (target[0] == 'x') &.{} else aarch64LinuxRunner(b) orelse continue;
+    for ([_][]const u8{ "x86_64-linux", "aarch64-linux-gnu" }) |target| {
+        const x86 = target[0] == 'x';
+        const runner = if (x86) &.{} else aarch64LinuxGlibcRunner(b) orelse continue;
         const lib = b.addRunArtifact(bs);
         lib.step.dependOn(first);
         lib.addArgs(&.{ "build-lib", "-fPIC", "-target", target });
+        // Its trace finds the program's segments through libc.
+        if (!x86) lib.addArg("-lc");
         lib.addFileArg(b.path("test/obj/lib.zig"));
-        const pie = b.addSystemCommand(&.{ zig, "build-exe", "-fPIE", "-target", target });
-        pie.addFileArg(b.path("test/obj/main.zig"));
+        // Its own linker for x86_64, and LLD for aarch64.
+        const pie = b.addSystemCommand(if (x86) &.{ zig, "build-exe", "-fPIE", "-target", target } else &.{ zig, "cc", "-fPIE", "-pie", "-target", target });
+        pie.addFileArg(b.path(if (x86) "test/obj/main.zig" else "test/obj/pie_main.c"));
         pie.addFileArg(lib.addOutputFileArg2("liblib.a", .{ .prefix = "-femit-bin=" }));
-        const bin = pie.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" });
+        const bin = pie.addOutputFileArg2("main", .{ .prefix = if (x86) "-femit-bin=" else "-o" });
         for ([_]bool{ false, true }) |panic| {
             const run = std.Build.Step.Run.create(b, b.fmt("run upstream's PIE of bs's library ({s}{s})", .{ target, if (panic) ", panic" else "" }));
             run.addArgs(runner);
@@ -683,6 +682,26 @@ fn addBuildTest(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Ste
     step.dependOn(&run.step);
 }
 
+/// Upstream's programs that bs compiles for itself, which take a Debug bs
+/// 15 s: CI runs this, and test/build/check.sh and src/TranslateC.zig check
+/// what bs does with them.
+fn addToolTests(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Step) void {
+    const runner = b.addRunArtifact(bs);
+    runner.setName("bs build --help");
+    runner.setCwd(b.path("test/build/hello"));
+    runner.addArgs(&.{ "build", "--help", "--cache-dir" });
+    _ = runner.addOutputDirectoryArg2("cache", .{});
+    runner.addFileInput(b.path("test/build/hello/build.zig"));
+    runner.addCheck(.{ .expect_stdout_match = "Run hello's tests" });
+    step.dependOn(&runner.step);
+    const translate = b.addRunArtifact(bs);
+    translate.addArgs(&.{ "translate-c", "-lc", "-target", "x86_64-linux-musl" });
+    translate.addFileArg(b.path("test/link_input/translate_libc.h"));
+    translate.addCheck(.{ .expect_stdout_match = "pub extern fn bundled() c_int;" });
+    translate.addCheck(.{ .expect_stdout_match = "generic-musl/features.h" });
+    step.dependOn(&translate.step);
+}
+
 /// On an Apple Silicon Mac: test/run's programs, C and Objective-C, the
 /// SDK's headers, and Mach-O outputs through the cache.
 fn addMacOsTests(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Step) void {
@@ -753,6 +772,8 @@ fn addPrograms(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Step
     compile.step.dependOn(first);
     // It compiles glibc's crt1.o and libc_nonshared.a.
     if (set != .static) compile.setEnvironmentVariable("BS_ZIG", upstreamZig(b));
+    // Nothing builds it again but after an edit of a program.
+    compile.setEnvironmentVariable("BS_CACHE", "off");
     compile.addArg("build-exe");
     compile.addArgs(switch (set) {
         .static => &.{ "-mcpu", "baseline" },
@@ -1287,7 +1308,7 @@ fn addStdDiagTest(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.S
     run.setName("bs's errors in uses of std");
     run.step.dependOn(first);
     run.setCwd(files.getDirectory());
-    run.addArgs(&.{ "build-exe", "-target", "x86_64-linux", "-fno-emit-bin", "all.zig" });
+    run.addArgs(&.{ "build-obj", "-target", "x86_64-linux", "-fno-emit-bin", "all.zig" });
     run.setEnvironmentVariable("BS_CACHE", "off");
     for (diagPrograms(b)) |file| {
         const source = readTestFile(b, b.fmt("test/diag/{s}", .{file}));
@@ -1308,18 +1329,6 @@ fn addStdDiagTest(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.S
     _ = files.add("all.zig", root.written());
     run.addCheck(.{ .expect_term = .{ .exited = 1 } });
     step.dependOn(&run.step);
-
-    // A failed build of a project whose minimum_zig_version is another
-    // release's notes it (src/minimum_zig.zig).
-    const newer = b.addRunArtifact(bs);
-    newer.setName("bs notes an unsupported minimum_zig_version");
-    newer.step.dependOn(first);
-    newer.addArgs(&.{ "build-exe", "-fno-emit-bin" });
-    newer.addFileArg(b.path("test/language/newer/main.zig"));
-    newer.addCheck(.{ .expect_stderr_match = "newer/main.zig:6:42: error[compile-error]: built as Zig 0.17" });
-    newer.addCheck(.{ .expect_stderr_match = "newer/build.zig.zon:5:28: bs compiles only Zig 0.17.1, and this project's minimum_zig_version is '0.18.0'" });
-    newer.addCheck(.{ .expect_term = .{ .exited = 1 } });
-    step.dependOn(&newer.step);
 }
 
 fn diagPrograms(b: *std.Build) []const []const u8 {

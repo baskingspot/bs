@@ -6,6 +6,7 @@
 //! null flag follows the slice, so its values do not fit a register pair.
 //! An `allowzero` pointer coerces to `*const anyopaque` unless it is null.
 const std = @import("std");
+pub const panic = @import("rt.zig").panic;
 noinline fn get(b: bool) ?[]allowzero const u8 {
     if (b) return @as([]allowzero const u8, "abc");
     return null;

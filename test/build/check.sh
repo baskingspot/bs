@@ -11,6 +11,11 @@ mkdir -p "$work"
 cp -r "$2" "$work/hello"
 work=$(realpath "$work")
 cd "$work/hello"
+# The build runner that runs this is the same program as the one bs would
+# compile (`zig build test-tools` has it do so).
+case $(readlink "/proc/$PPID/exe") in
+*/maker) BS_BUILD_RUNNER=$(readlink "/proc/$PPID/exe") && export BS_BUILD_RUNNER ;;
+esac
 sed -i 's/^pub fn build(.*/&\n    std.debug.print("configured\\n", .{});/' build.zig
 
 fail() {

@@ -1,5 +1,7 @@
 // A shared library linked with a version script (so_version.map): its
 // nodes version these exports and so_version.c's, and hide the rest.
+pub const panic = @import("std").debug.no_panic;
+
 export fn ver_old() c_int {
     return 1;
 }

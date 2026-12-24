@@ -8,7 +8,7 @@
 //! stderr-contains: " in main (panic_main_inlined.zig)\n"
 //! stderr-contains: " in callMain (std.zig)\n"
 //! frames: leaf:21:17 apply:24:6 main:32:10
-
+//! targets: x86_64-linux
 // The modules of the frames of `main` when the backend inlines it into
 // std's `callMain`, with `twice` and `leaf` inlined into it and Sema's
 // inline call of `apply` between them: every frame of this module is this

@@ -36,9 +36,9 @@ A `check` step (`-fno-emit-bin`) is kept in the cache as an object that nobody l
 
 ## Tests stay cheap
 
-The former core's tests were 300,000 lines, and moving them one by one would have brought back the slow suite that bs2 was started to escape (owner, 2026-12-23). The default suite must take at most 60 s once the compiler is built.
+The former core's tests were 300,000 lines, and moving them one by one would have brought back the slow suite that bs2 was started to escape (owner, 2026-12-23). All of `just test` should take well under a minute after an edit to bs (owner, 2026-12-24).
 
-`zig build test-fast` (`just fast`) is that suite. From an empty cache `just fast` takes 41 to 44 s on a 4-core orb, and plain `zig build test-fast` 50 to 56 s, because its job limit keeps ready steps waiting (2026-12-23). To add a test, take the first of these that can show the defect:
+`zig build test-fast` (`just fast`) is that suite. To add a test, take the first of these that can show the defect:
 
 1. A unit test beside the code, or a case in `src/compile_tests.zig`, which compiles in memory: no file, no child. Every `test/diag` program is one, for its own target, except those that import std (`test-fast` compiles those together, once), and so are the links whose result is an error or a symbol in the image. The programs compile against `src/compile_tests/stub_lib`, a std of a few hundred lines, in about 10 ms each; the real std takes a Debug bs 4 s.
 2. A `case_N` in `test/programs/corpus`: 5,679 small programs from the former core's tests, compiled as one executable that reports each wrong result by its case's name. One more case costs under a millisecond.
@@ -48,9 +48,11 @@ The former core's tests were 300,000 lines, and moving them one by one would hav
 Start a process, or read and write files, only when nothing in memory can catch the bug (owner, 2026-12-23). What is left is what another program judges:
 
 - `zig build test-link`: `test/run`'s programs for aarch64-linux under qemu, compiled as one executable (`//! targets: x86_64-linux` keeps one out: x86 assembly, or a result that differs), and links that upstream's linker, glibc's loader, musl or an unwinder must accept.
-- `zig build test-build`: one `bs build` project, because upstream's build runner is at the other end of the protocol. Its fuzz test panics after a few runs, so it shows that the fuzzer runs and reports, and `compile_tests/driver.zig` that the counters count.
+- `zig build test-build`: one `bs build` project, because upstream's build runner is at the other end of the protocol. `BS_BUILD_RUNNER` has bs start the build runner that runs the test instead of compiling one, which takes a Debug bs 5 s on two cores. Its fuzz test panics after a few runs, so it shows that the fuzzer runs and reports, and `compile_tests/driver.zig` that the counters count.
 
-`just test` runs these two, the unit tests and the default suite, and prints its slowest steps.
+`just test` runs these two, the unit tests and the default suite, and prints its slowest steps. In CI it also runs `zig build test-tools`, as `just ci` does: bs compiles upstream's build runner and translate-c, and they run.
+
+`test/runner.zig` runs the unit and compile tests, a process per CPU, and prints only failures and what those tests wrote. A test that crashes fails alone. `BS_TEST_TIMES=1` lists the slowest tests. After an edit to bs, an installed bs v0.2.0 builds and runs `just test` in 22 s on a 4-core orb and `just unit` in 7 s (2026-12-24).
 
 An installed bs builds all of it when there is one (owner, 2026-12-24): after an edit, bs v0.2.0 compiles a Debug bs in 0.1 s and zig in 10 s, and the code runs two to three times as fast. `.agents/setup` and the dev shell (`nix/bs.nix`) install the same pinned release. CI builds with zig, so a bs that miscompiles bs hides nothing there, and a run that fails under bs names the zig command to compare with. The bs in this checkout is the one under test and never the builder.
 

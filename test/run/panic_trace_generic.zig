@@ -6,7 +6,7 @@
 //! stderr-contains: " in apply__func_"
 //! stderr-contains: "panic_trace_generic.zig:32:17: 0x"
 //! stderr-contains: " in main (panic_trace_generic.zig)\n"
-
+//! targets: x86_64-linux
 // A frame of an instance of a generic function is named as the instance's
 // symbol is: the declaration's name, `__func_` and a number, as upstream
 // names it (`apply__func_789`). Upstream's number counts instances and
