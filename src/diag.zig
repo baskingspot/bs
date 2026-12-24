@@ -2264,6 +2264,7 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "runtime value contains reference to comptime var", .@"comptime-var-escape" },
     .{ "dependency loop detected", .@"dependency-loop" },
     .{ "unable to resolve inferred error set", .@"dependency-loop" },
+    .{ "function '{s}' uses its own inferred error set here", .@"dependency-loop" },
     .{ "cannot resolve inferred error set of generic function type '{f}'", .@"bad-type" },
     .{ "division by zero here causes illegal behavior", .@"division-by-zero" },
     .{ "evaluation exceeded {d} backwards branches", .@"eval-limit" },

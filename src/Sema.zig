@@ -6605,6 +6605,7 @@ fn typeInfo(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!Index 
             });
         },
         .error_set => blk: {
+            if (sema.isOwnIes(ty)) return sema.failOwnIes(block, src);
             const names = try sema.errorSetNames(block, src, ty);
             const names_ty = try sema.ptrType(.{ .child = .slice_const_u8_sentinel_0_type, .flags = .{ .size = .slice, .is_const = true } });
             break :blk try sema.structValue(block, src, try sema.stdLangType(block, src, "Type.ErrorSet"), &[_]S{
@@ -8906,6 +8907,15 @@ fn isOwnIes(sema: *Sema, ty: Index) bool {
     return key == .inferred_error_set_type and key.inferred_error_set_type == sema.func;
 }
 
+/// The current function needs the names in its own inferred error set at
+/// `src`, before its body is analyzed: upstream's dependency loop.
+fn failOwnIes(sema: *Sema, block: *Block, src: Src) CompileError {
+    const func = sema.ip.keyPayload(.func, sema.func);
+    var name: Io.Writer.Allocating = .init(sema.arena);
+    IrPrint.writeNavName(sema.ip, func.owner_nav, &name.writer, .read) catch return error.OutOfMemory;
+    return sema.fail(block, src, "function '{s}' uses its own inferred error set here", .{name.written()});
+}
+
 /// Adds the errors of `set` to the current function's inferred error set;
 /// `anyerror` makes it `anyerror`.
 fn addInferredErrors(sema: *Sema, block: *Block, src: Src, set: Index) CompileError!void {
@@ -9456,6 +9466,13 @@ fn fnTypeExprSrc(sema: *Sema, func: Index, param: ?usize) !?struct { file: u32, 
         return null;
     } else proto.ast.return_type.unwrap() orelse return null;
     return .{ .file = nav.file, .span = tree.nodeToSpan(node) };
+}
+
+/// Fails if argument `i`, `arg`, of a call at `src` is runtime-known but its
+/// parameter is comptime: before the types that depend on it are evaluated.
+fn checkComptimeArg(sema: *Sema, block: *Block, src: Src, has_receiver: bool, func: Index, fn_ty: InternPool.FuncType, i: usize, arg: Ref) CompileError!void {
+    if (i >= 32 or (fn_ty.comptime_bits >> @intCast(i)) & 1 == 0 or sema.bc != null) return;
+    if (sema.resolveValue(arg) == null) return sema.failComptimeArg(block, src, has_receiver, func, i);
 }
 
 /// Argument `i` of a call at `src` to `func` is runtime-known but its
@@ -17848,7 +17865,9 @@ fn analyzeSwitch(sema: *Sema, parent: *Block, src: Src, inst: Zir.Inst.Index, op
     const cond = try sema.switchCond(parent, src, operand);
     const operand_ty = sema.typeOf(cond);
     switch (Type.class(ip, operand_ty)) {
-        .int, .comptime_int, .bool, .error_set, .enum_literal, .type, .@"enum", .void, .@"fn" => {},
+        .int, .comptime_int, .bool, .enum_literal, .type, .@"enum", .void, .@"fn" => {},
+        // Which errors the prongs must handle is not known yet.
+        .error_set => if (sema.isOwnIes(operand_ty)) return sema.failOwnIes(parent, src),
         .pointer => if (Type.isSlice(ip, operand_ty)) return sema.fail(parent, src.operandSrc(0), "switch on type '{f}'", .{sema.fmtType(operand_ty)}),
         .@"struct" => {
             const err = sema.fail(parent, src.operandSrc(0), "switch on non-packed struct", .{});
@@ -21539,6 +21558,7 @@ fn analyzeCall(
                 if (sema.isErrorType(sema.typeOf(arg))) sema.any_arg_is_error = true;
                 if (param_ty != .generic_poison_type and sema.zcu.lintCovers(sema.file)) try sema.lintArg(block, src, k, param_ty, arg);
                 args[arg_i] = if (param_ty == .generic_poison_type) arg else try sema.coerceCtx(block, param_ty, arg, sema.callArgSrc(src, first_arg != .none, arg_i), .{ .param = .{ .func = func, .index = arg_i } });
+                try sema.checkComptimeArg(block, src, first_arg != .none, func, fn_ty, arg_i, args[arg_i]);
                 arg_i += 1;
             }
         },
@@ -21554,6 +21574,7 @@ fn analyzeCall(
                 fn_ty.param_types[arg_i];
             const arg_src: Src = if (src.nodeOffset()) |off| .{ .base = src.base, .loc = .{ .call_tuple_elem = .{ .node = off, .index = @intCast(arg_i) } } } else src;
             args[arg_i] = if (param_ty == .generic_poison_type) arg else try sema.coerceCtx(block, param_ty, arg, arg_src, .{ .param = .{ .func = func, .index = arg_i } });
+            try sema.checkComptimeArg(block, src, first_arg != .none, func, fn_ty, arg_i, args[arg_i]);
             arg_i += 1;
         },
     }
