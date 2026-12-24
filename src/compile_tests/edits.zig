@@ -1153,6 +1153,25 @@ test "edits of an export that code reaches without a slot" {
     }.check);
 }
 
+// Functions that state one `linksection` are placed in source order, which an
+// edit that analyzes none of them again can change.
+test "edits that move functions of a section" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const a = "noinline fn a() linksection(\".text.k\") u8 {\n    return 1;\n}\n";
+            const b = "noinline fn b() linksection(\".text.k\") u8 {\n    return a() + 1;\n}\n";
+            const main = "pub fn main() u8 {\n    return a() + b();\n}\n";
+            for ([_]bool{ false, true }) |eager| {
+                const options: Project.Options = .{ .eager = eager, .donors = false, .local = if (eager) "eager" else "lazy" };
+                for ([_][]const u8{ a ++ b ++ main, "\n" ++ a ++ b ++ main, b ++ a ++ main }, 0..) |program, n| {
+                    try p.write("m.zig", program);
+                    try p.expectFull("m.zig", options, if (n == 0) "no manifest" else "replayed");
+                }
+            }
+        }
+    }.check);
+}
+
 // Clang compiles again only what changed, and the build must take the new
 // object, at the old one's path, for a changed link input.
 test "edits of C, assembly and LLVM IR sources and their headers" {

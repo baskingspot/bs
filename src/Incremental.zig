@@ -1140,15 +1140,16 @@ fn externAliases(arena: Allocator, m: *const Manifest, pack_atoms: WithInputs, n
 fn sectionPlaces(arena: Allocator, m: *const Manifest) !Sections.Places {
     var places: Sections.Places = .empty;
     for (0..m.refNameCount()) |i| {
-        _, const p = parseLinkSectionRef(m.refName(@intCast(i))) orelse continue;
-        if (!Sections.isStandard(p.name)) break;
+        _, const name = parseLinkSectionRef(m.refName(@intCast(i))) orelse continue;
+        if (!Sections.isStandard(name)) break;
     } else return places;
     for (0..m.nodeCount()) |i_usize| {
         const i: u32 = @intCast(i_usize);
         if (m.atoms(i).len == 0 or m.flags(i).unlinked) continue;
         for (m.nodeRefs(i)) |ref| if (ref.kind == .link_section) {
-            const key, const p = parseLinkSectionRef(m.refName(ref.value)) orelse continue;
-            try places.put(arena, key, p);
+            const key, const name = parseLinkSectionRef(m.refName(ref.value)) orelse continue;
+            // In the order of the last record's atoms.
+            try places.put(arena, key, .{ .name = name, .path = "", .line = 0 });
         };
     }
     return places;
@@ -3565,14 +3566,27 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     // The others' flags, and the sources and lines in changed inputs.
     var check_it = check.iterator(.{});
     while (check_it.next()) |i| if (!written.isSet(i)) try setFlags(rp, &d, @intCast(i), &live, &reached, &in_graph);
+    // The declarations with a `linksection`: input, old and new instruction.
+    var in_sections: std.ArrayList([3]u32) = .empty;
+    defer in_sections.deinit(gpa);
     for (rp.changed_nodes.items) |i| {
-        if (i >= n_prev or written.isSet(i)) continue;
+        if (i >= n_prev) continue;
         const src = m.source(i);
         if (src.inst == Manifest.Source.no_inst) continue;
         const inst = rp.mapInst(src.input, @fromBackingInt(src.inst));
         const new_inst: u32 = if (inst) |x| @backingInt(x) else Manifest.Source.no_inst;
-        if (new_inst != src.inst) try d.setSource(i, .{ .input = src.input, .inst = new_inst });
+        if (hasRef(m, i, .link_section)) try in_sections.append(gpa, .{ src.input, src.inst, new_inst });
+        if (new_inst != src.inst and !written.isSet(i)) try d.setSource(i, .{ .input = src.input, .inst = new_inst });
     }
+    std.mem.sortUnstable([3]u32, in_sections.items, {}, struct {
+        fn lessThan(_: void, x: [3]u32, y: [3]u32) bool {
+            return if (x[0] != y[0]) x[0] < y[0] else x[1] < y[1];
+        }
+    }.lessThan);
+    for (in_sections.items, 0..) |x, k| if (k != 0) {
+        const before = in_sections.items[k - 1];
+        if (before[0] == x[0] and before[2] > x[2]) return inc.lazyFallback("declarations of a section changed places", .{});
+    };
     // Green nodes whose lines moved; and nodes, linked or not, whose
     // atoms are named after a type whose name changed or whose recorded
     // winning offers changed, so that a node that comes back to life
@@ -3688,20 +3702,19 @@ fn asmLabelRefName(gpa: Allocator, namer: anytype, name: []const u8, label: Emit
     return namer.addRefName(ref_name);
 }
 
-/// The `refName` of a function's `linksection`.
-fn linkSectionRefName(gpa: Allocator, namer: anytype, key: Atom.SymbolKey, section: Sections.Place) !u32 {
-    const ref_name = try gpa.print("{s}\x00{d}\x00{x}\x00{s}", .{ section.name, section.line, @backingInt(key), section.path });
+/// The `refName` of a declaration's `linksection`, and of which atom, so
+/// that a declaration that comes or goes changes the section's order. Where
+/// it is in the source is not here: it moves without the atom.
+fn linkSectionRefName(gpa: Allocator, namer: anytype, key: Atom.SymbolKey, name: []const u8) !u32 {
+    const ref_name = try gpa.print("{s}\x00{x}", .{ name, @backingInt(key) });
     defer gpa.free(ref_name);
     return namer.addRefName(ref_name);
 }
 
 /// The parts of a `linkSectionRefName`.
-pub fn parseLinkSectionRef(ref_name: []const u8) ?struct { Atom.SymbolKey, Sections.Place } {
-    var it = std.mem.splitScalar(u8, ref_name, 0);
-    const name = it.next().?;
-    const line = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
-    const key = std.fmt.parseInt(u128, it.next() orelse return null, 16) catch return null;
-    return .{ @fromBackingInt(key), .{ .name = name, .line = line, .path = it.rest() } };
+pub fn parseLinkSectionRef(ref_name: []const u8) ?struct { Atom.SymbolKey, []const u8 } {
+    const name, const key = std.mem.cutScalar(u8, ref_name, 0) orelse return null;
+    return .{ @fromBackingInt(std.fmt.parseInt(u128, key, 16) catch return null), name };
 }
 
 /// The parts of an `asmLabelRefName`.
@@ -4489,7 +4502,7 @@ const Graph = struct {
             .rt => |key| .{ .kind = .rt, .value = try namer.addRefName(key) },
             .error_names => .{ .kind = .error_names, .value = 0 },
             .asm_label => |l| .{ .kind = .asm_label, .value = try asmLabelRefName(gpa, namer, l.name, l.label) },
-            .link_section => |l| .{ .kind = .link_section, .value = try linkSectionRefName(gpa, namer, l.key, l.section) },
+            .link_section => |l| .{ .kind = .link_section, .value = try linkSectionRefName(gpa, namer, l.key, l.section.name) },
             .exports => .{ .kind = .exports, .value = 0 },
         } });
         for (g.reach_items.items, g.reach_nodes) |it, rn| if (rn[0] != rn[1]) try node_refs.append(gpa, .{ .node = rn[0], .ref = .{ .kind = it.kind, .value = rn[1] } });

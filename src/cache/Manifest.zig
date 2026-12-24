@@ -390,8 +390,7 @@ pub const Ref = extern struct {
         asm_label,
         /// The unit's function atom states a `linksection`
         /// (`Emit.placeInSection`): an index for `refName` of the section,
-        /// NUL, the line, the atom key and the path
-        /// (`Incremental.linkSectionRefName`).
+        /// NUL and the atom key (`Incremental.linkSectionRefName`).
         link_section,
         /// The unit's code depends on what the build exports
         /// (`Emit.pcrelTarget`, `Emit.tlsTarget`), which no dependency
@@ -553,7 +552,7 @@ pub const Input = extern struct {
 const Section = enum { nodes, table, edges, redges, rref_starts, rref_nodes, reached_bits, stale_nodes, atom_refs, inputs, error_names, bases, symbols, numbered, targets, error_symbols, debug_files, debug_atoms, files, ref_starts, refs, ref_names, sources, source_names, items, item_starts, results, result_starts, subjects, subject_starts, link_symbols, type_names, type_name_starts, type_name_index, atom_names, atom_name_bytes, strings };
 const SectionRange = extern struct { offset: u64, len: u64 };
 
-const magic = "ZAPMAN23".*;
+const magic = "ZAPMAN24".*;
 const log_magic = "ZAPMLG09".*;
 const record_magic: u32 = 0x5a524543;
 const log_name = "manifest.log";

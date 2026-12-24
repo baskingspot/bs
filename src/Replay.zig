@@ -1104,9 +1104,13 @@ fn commit(r: *Replay, unit: Zcu.AnalUnit, g: Green, refs: []const Ref) !void {
                 try emit.defineAsmLabel(try emit.allocator().dupe(u8, name), key, offset, flags);
             },
             .link_section => {
-                const key, const section = Incremental.parseLinkSectionRef(m.refName(o.value)) orelse return error.InvalidImportRef;
-                const a = emit.allocator();
-                try emit.placeInSection(key, .{ .name = try a.dupe(u8, section.name), .path = try a.dupe(u8, section.path), .line = section.line });
+                const nav = switch (unit) {
+                    .func => |func| zcu.ip.keyPayload(.func, func).owner_nav,
+                    .nav_val => |nav| nav,
+                    else => return error.InvalidImportRef,
+                };
+                const key, _ = Incremental.parseLinkSectionRef(m.refName(o.value)) orelse return error.InvalidImportRef;
+                try emit.placeInSection(key, emit.linkSection(nav) orelse return error.InvalidImportRef);
             },
             .func, .nav, .analyze, .exports, .quota, .effects, .root, .defaults => unreachable,
         },
