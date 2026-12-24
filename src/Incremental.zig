@@ -115,6 +115,8 @@ check_failed: std.atomic.Value(bool),
 /// `--stack`, for a relink; part of the command line that keys the
 /// compilation.
 stack_size: u64,
+/// `-headerpad` and `-headerpad_max_install_names`, as `stack_size`.
+header_pad: MachO.HeaderPad,
 /// `-fstrip`: relinks link no debug info.
 strip: bool,
 /// What the build links, from the command (part of the compilation's key),
@@ -267,6 +269,7 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .check = false,
         .check_failed = .init(false),
         .stack_size = 16 * 1024 * 1024,
+        .header_pad = .default,
         .strip = false,
         .output = .exe,
         .archive_stem = "",
@@ -1015,6 +1018,7 @@ fn linkMachO(
         .min_os = macos.min,
         .sdk = macos.sdk,
         .stack_size = inc.stack_size,
+        .header_pad = inc.header_pad,
         .comp_dir = cwd,
         .diag = &diag,
         .symbols = .{
@@ -1427,6 +1431,7 @@ fn linkWithObjects(
             .min_os = macos.min,
             .sdk = macos.sdk,
             .stack_size = inc.stack_size,
+            .header_pad = inc.header_pad,
             .comp_dir = cwd,
             .diag = &diag,
             .local_symbols = converted.symbols,

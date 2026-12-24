@@ -13,6 +13,7 @@ const diag = @import("diag.zig");
 const Frontend = @import("Frontend.zig");
 const InternPool = @import("InternPool.zig");
 const Glibc = @import("link/Glibc.zig");
+const MachO = @import("link/MachO.zig");
 
 pub const Command = enum {
     build_exe,
@@ -82,6 +83,8 @@ pub const Options = struct {
     /// `--stack`: the main thread's stack size in bytes, which std's start
     /// code sets from PT_GNU_STACK; upstream's default is 16 MiB.
     stack_size: u64 = 16 * 1024 * 1024,
+    /// `-headerpad <hex>` and `-headerpad_max_install_names`.
+    header_pad: MachO.HeaderPad = .default,
     /// `-fsingle-threaded`.
     single_threaded: bool = false,
     /// `-fstrip` on the root module: no debug info in the output, as
@@ -340,7 +343,7 @@ const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
     .{"--verbose-llvm-cpu-features"},    .{"--time-report"},
     .{"--eh-frame-hdr"},                 .{"--emit-relocs"},
     .{"--gc-sections"},                  .{"--no-gc-sections"},
-    .{"--no-dynamicbase"},               .{"-headerpad_max_install_names"},
+    .{"--no-dynamicbase"},               .{"-dead_strip"},
     .{"-dead_strip_dylibs"},             .{"-ObjC"},
     .{"--discard-all"},                  .{"-fubsan-rt"},
     .{"-fno-ubsan-rt"},                  .{"-fdll-export-fns"},
@@ -696,6 +699,12 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             try rpaths.append(arena, nextArg(args, &i, arg));
         } else if (std.mem.eql(u8, arg, "--enable-new-dtags") or std.mem.eql(u8, arg, "--disable-new-dtags")) {
             old_dtags = arg[2] == 'd';
+        } else if (std.mem.eql(u8, arg, "-headerpad")) {
+            // Always hexadecimal, as upstream reads it.
+            const v = nextArg(args, &i, arg);
+            opts.header_pad.size = std.fmt.parseUnsigned(u32, if (std.mem.startsWith(u8, v, "0x")) v[2..] else v, 16) catch |err| diag.fatal("unable to parse headerpad size '{s}': {t}", .{ v, err });
+        } else if (std.mem.eql(u8, arg, "-headerpad_max_install_names")) {
+            opts.header_pad.max_install_names = true;
         } else if (std.mem.eql(u8, arg, "-install_name")) {
             // A parameter, not a response file, though it starts with `@`.
             opts.install_name = nextArg(args, &i, arg);

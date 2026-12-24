@@ -38,6 +38,7 @@ Changes a user of bs notices, newest first, in the
 - On aarch64-macos, C++ objects with the type information of a virtual class link, where bs stopped at `relocation addend -9223372036854775622 out of range`. Clang marks such a type's name pointer in its top bit.
 - `@atomicRmw` with `.Max` or `.Min` on a float keeps the number when the operand is NaN on x86_64 too, as LLVM and bs on aarch64 do; bs stored the NaN. `.Add`, `.Sub`, `.Max` and `.Min` also take f16, and f128 and x86_64's f80 where the target has 16-byte atomics (`-mcpu x86_64_v2` on x86_64), which bs refused.
 - `@call(.always_tail, …)` on aarch64 passes the right arguments when a register argument, or a function pointer to call, is one of the calling function's own stack arguments, as when `f` calls itself with an early and a late parameter swapped. bs wrote the new stack arguments first and then read the others from there.
+- On aarch64-macos, `-headerpad <hex>` and `-headerpad_max_install_names` (build.zig's `headerpad_size` and `headerpad_max_install_names`) leave that much room after the load commands, and without them bs leaves upstream's 4096 bytes. bs left 32, so `install_name_tool` had no room for a longer path; it refused `-headerpad` and ignored the other. `-dead_strip` is accepted: bs always leaves out unreachable code.
 
 ## [0.2.0] - 2026-12-24
 

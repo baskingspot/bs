@@ -92,6 +92,22 @@ comptime {
     assert(builtin.cpu.arch.endian() == .little);
 }
 
+/// Room after the load commands, so that install_name_tool and the like can
+/// add commands or lengthen the paths in them.
+pub const HeaderPad = struct {
+    /// `-headerpad`, in bytes.
+    size: u32,
+    /// `-headerpad_max_install_names`: at least enough for every install
+    /// name and rpath to become `darwin_path_max` long.
+    max_install_names: bool,
+
+    /// Upstream's.
+    pub const default: HeaderPad = .{ .size = 0x1000, .max_install_names = false };
+};
+
+/// Darwin's PATH_MAX.
+const darwin_path_max = 1024;
+
 // ast-grep-ignore: public-struct-field-default -- options bag: the link's knobs
 pub const Options = struct {
     /// Called as `main(argc, argv, envp, apple)` by dyld (LC_MAIN); returning
@@ -125,6 +141,7 @@ pub const Options = struct {
     /// LC_MAIN's stack size, which the kernel gives the main thread instead
     /// of RLIMIT_STACK's 8 MiB. Upstream's default, as `Elf.Options.stack_size`.
     stack_size: u64 = 16 * 1024 * 1024,
+    header_pad: HeaderPad = .default,
     /// Threads to link with, the calling thread included; null means one
     /// per CPU. The output is the same for any number.
     threads: ?usize = null,
@@ -817,6 +834,12 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
         dylib_cmd_size + 2 * @sizeOf(macho.linkedit_data_command); // function starts, code signature
     var ncmds: u32 = 10 + @as(u32, @intCast(options.libs.len + options.rpaths.len));
     sizeofcmds += extra_cmds_size;
+    // What the commands with a path would grow by with the longest ones.
+    const n_dylibs = options.libs.len + 1 + @intFromBool(dylib != null);
+    const longest_names = n_dylibs * std.mem.alignForward(u32, @sizeOf(macho.dylib_command) + darwin_path_max, 8) +
+        options.rpaths.len * std.mem.alignForward(u32, @sizeOf(macho.rpath_command) + darwin_path_max, 8);
+    const max_names_pad = longest_names -| (id_cmd_size + dylib_cmd_size + extra_cmds_size);
+    const header_pad = @max(options.header_pad.size, if (options.header_pad.max_install_names) max_names_pad else 0);
     if (dylib == null) {
         sizeofcmds += @sizeOf(macho.segment_command_64) + dylinker_cmd_size + @sizeOf(macho.entry_point_command);
         ncmds += 3;
@@ -837,8 +860,6 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
     var seg_file_end: [3]u64 = undefined;
     var seg_mem_end: [3]u64 = undefined;
     {
-        // Room for post-link tools to add load commands, as ld64's default
-        // -headerpad leaves.
         var at: u64 = cmds_end + header_pad;
         for (sect_info, 0..) |info, s| {
             const seg = @backingInt(info.seg);
@@ -2620,9 +2641,6 @@ fn buildExportsTrie(gpa: Allocator, entries: []const TrieEntry) Allocator.Error!
     return out;
 }
 
-/// Bytes left free after the load commands.
-const header_pad = 32;
-
 fn ulebLen(v: u64) u32 {
     return (64 - @clz(v | 1) + 6) / 7;
 }
@@ -3921,6 +3939,26 @@ fn trieLookup(t: []const u8, symbol: []const u8) ?[2]u64 {
             }
         }
         node = next orelse return null;
+    }
+}
+
+test "room for longer load commands is what -headerpad and -headerpad_max_install_names ask for" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const main: SymbolKey = .fromName("main");
+    const atoms = [_]Atom{
+        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+    };
+    // Paths of 1024 bytes for libSystem, whose own is 26 bytes, and seven
+    // rpaths of one byte, each with its terminator and padding to 8 bytes.
+    const longest = (24 + 1024 - 56) + 7 * (12 + 1024 + 4 - 16);
+    for ([_]HeaderPad{ .default, .{ .size = 0, .max_install_names = false }, .{ .size = 0x5004, .max_install_names = false }, .{ .size = 0, .max_install_names = true }, .{ .size = 0x5004, .max_install_names = true } }, [_]u64{ 0x1000, 0, 0x5004, longest, 0x5004 }) |pad, want| {
+        const out = try emit(gpa, io, &atoms, .{ .entry = main, .rpaths = &@as([7][]const u8, @splat("x")), .header_pad = pad });
+        defer gpa.free(out);
+        const mh = std.mem.bytesToValue(macho.mach_header_64, out[0..@sizeOf(macho.mach_header_64)]);
+        const free = testMachOSymbol(out, "main").? - base_address - @sizeOf(macho.mach_header_64) - mh.sizeofcmds;
+        // Up to the section's alignment more.
+        try testing.expect(free >= want and free < want + 64);
     }
 }
 
