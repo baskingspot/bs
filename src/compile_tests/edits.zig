@@ -1359,6 +1359,57 @@ test "edits after a union's fields or its tag's values changed" {
     }.check);
 }
 
+// A lazy build loads `Map(T)`'s functions, which no edit reached, and with
+// them the tag type, before the union, which one did. The union was then
+// analyzed with the old values.
+test "edit of a tag's values from another file, with the tag type loaded first" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("u.zig", "const k = @import(\"k.zig\");\npub const U = union(enum(u8)) { b: u8 = 0, a: u8 = k.n };\npub const T = @typeInfo(U).@\"union\".tag_type.?;\n");
+            try p.write("map.zig",
+                \\pub fn has(T: type, s: []const u8) bool {
+                \\    return Map(T).get(&.{}, s) != null;
+                \\}
+                \\fn Map(V: type) type {
+                \\    return struct {
+                \\        values: *const Values = &empty,
+                \\        const empty: Values = .{ .v = &.{} };
+                \\        const Values = struct { v: []const V };
+                \\        fn get(m: *const @This(), s: []const u8) ?V {
+                \\            if (m.index(s)) |i| return m.values.v[i];
+                \\            return null;
+                \\        }
+                \\        fn index(m: *const @This(), s: []const u8) ?usize {
+                \\            _ = m;
+                \\            return if (s.len == 5) 1 else null;
+                \\        }
+                \\    };
+                \\}
+                \\
+            );
+            try p.write("m.zig",
+                \\const u = @import("u.zig");
+                \\const map = @import("map.zig");
+                \\var x: u.U = .{ .a = 7 };
+                \\noinline fn d(v: u.U) u8 {
+                \\    switch (v) {
+                \\        inline else => |_, t| return @backingInt(t),
+                \\    }
+                \\}
+                \\pub fn main() u8 {
+                \\    if (map.has(u.T, "b")) return 1;
+                \\    return d(x);
+                \\}
+                \\
+            );
+            for ([_]u8{ 6, 7, 9, 6 }) |n| {
+                try p.write("k.zig", try p.arena.print("pub const n = {d};\n", .{n}));
+                try p.expectExit("m.zig", .{}, n);
+            }
+        }
+    }.check);
+}
+
 // The type of `.{w}` holds `w`'s value, so `spawn`'s recorded instance names a
 // `Worker` with the fields it had. The walk reaches the instance before `main`,
 // the only one that names it, is analyzed again, and must not make that value

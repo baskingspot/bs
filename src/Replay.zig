@@ -2132,6 +2132,8 @@ const Resolver = struct {
         const opcode = zir.instructions.items(.data)[@backingInt(inst)].extended.opcode;
         if (c.generated_tag) |t| {
             if (kind != .enum_type or opcode != .union_decl or zcu.ip.indexToKey(t.union_type) != .union_type) return null;
+            // An edit may have changed its names or values with the union.
+            if (!r.layoutHolds(t.union_type)) return null;
             const info = try zcu.ip.createContainerInfo(Zcu.tid, .{
                 .namespace = zcu.ip.structInfo(t.union_type).namespace,
                 .layout = .auto,
