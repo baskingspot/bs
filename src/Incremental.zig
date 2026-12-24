@@ -2423,7 +2423,7 @@ pub const Recorder = struct {
     fn addDependee(r: *Recorder, d: Zcu.Dependee) !Ref {
         switch (d) {
             .nav_val => |nav| return .{ .unit = try r.addUnit(.{ .nav_val = nav }) },
-            .type_layout => |ty| return .{ .unit = try r.addUnit(.{ .type_layout = ty }) },
+            .type_layout => |ty| return .{ .unit = try r.addUnit(.{ .type_layout = layoutOwner(r.zcu, ty) }) },
             .struct_defaults => |ty| return .{ .unit = try r.addUnit(.{ .struct_defaults = ty }) },
             .nav_ty, .func_ies, .func_inline, .func_body, .namespace_name, .namespace, .embed_file, .deprecation => {},
         }
@@ -2889,6 +2889,9 @@ pub fn layoutResultHash(ip: *const InternPool, ty: InternPool.Index) Hash {
     h.update(std.mem.sliceAsBytes(info.field_is_comptime));
     h.update(std.mem.sliceAsBytes(info.field_aligns));
     Helper.index(&h, ip, info.tag_type);
+    // A generated tag enum's is part of its union's (`layoutOwner`).
+    if (kind == .union_type and info.tag_type != .none and ip.keyTag(info.tag_type) == .enum_type and ip.structInfo(info.tag_type).namespace == info.namespace)
+        h.update(std.mem.asBytes(&layoutResultHash(ip, info.tag_type)));
     h.update(std.mem.asBytes(&info.size));
     h.update(std.mem.asBytes(&info.alignment));
     // Sema sets it when a struct's or union's layout resolves; enums and
@@ -3278,17 +3281,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     defer gpa.free(write);
     @memset(write, false);
     for (r.unit_list.items, r.unit_info) |u, info| {
-        if (zcu.deps.contains(u)) {
-            write[info.node] = true;
-            continue;
-        }
-        // A layout no unit analyzes: a union's generated tag type, which
-        // the union's layout makes whole (`Graph.collect`). Its source is
-        // the union's, so an edit there changes its source hash, and a
-        // field its result, without it being analyzed again.
-        if (u != .type_layout or info.node == Recorder.no_node or final[info.node] >= n_prev or !isGeneratedTag(zcu, u.type_layout)) continue;
-        const old = m.node(final[info.node]);
-        if (old.src_hash != info.src_hash or old.result_hash != info.result_hash) write[info.node] = true;
+        if (zcu.deps.contains(u)) write[info.node] = true;
     }
     for (nodes, final, write, 0..) |n, f, *w, ni| {
         if (n.tag == .link) {
@@ -3424,6 +3417,21 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     @memset(result_of, .{});
     for (r.unit_info, item_results[0..r.unit_info.len]) |info, res| result_of[info.node] = res;
     for (r.dependee_info, item_results[r.unit_info.len..]) |info, res| result_of[info.node] = res;
+    // A union's generated tag enum has the same item whatever its fields,
+    // so the manifest's says those of the union as this build has it.
+    {
+        var out: std.ArrayList(u32) = .empty;
+        defer out.deinit(gpa);
+        const items = m.resultItems();
+        for (0..items.count()) |id| {
+            const words, const at = items.at(@intCast(id));
+            if (!results.isGeneratedTag(words, at)) continue;
+            const tag = try ip.indexOfHash(@bitCast(words[at..][0..4].*)) orelse continue;
+            out.clearRetainingCapacity();
+            if (!try enc.again(tag, &out)) return inc.lazyFallback("a union's tag cannot be recorded", .{});
+            if (!std.mem.startsWith(u32, words[at..], out.items)) try d.overrideItem(@intCast(id), out.items);
+        }
+    }
     try d.addItems(enc.words.items, enc.starts.items);
     // A dependee whose subject is another item now, under the same key (a
     // function whose type changed): written, or the manifest would go on
@@ -3997,15 +4005,11 @@ fn rewriteKept(inc: *Incremental, rp: *Replay, d: *Manifest.Delta, i: u32, final
     });
 }
 
-/// Whether `ty` is the enum a `union(enum)` declares for its tag
-/// (`Sema`'s union layout), which shares the union's instruction.
-fn isGeneratedTag(zcu: *const Zcu, ty: InternPool.Index) bool {
-    const ip = &zcu.ip;
-    if (ip.indexToKey(ty) != .enum_type) return false;
-    const c = ip.containerType(ty).?;
-    const zir = &zcu.file(c.file).zir;
-    return zir.instructions.items(.tag)[@backingInt(c.zir_inst)] == .extended and
-        zir.instructions.items(.data)[@backingInt(c.zir_inst)].extended.opcode == .union_decl;
+/// The type whose layout unit makes `ty`'s layout: the union, for a union's
+/// generated tag enum, which has the union's namespace, else `ty` itself.
+pub fn layoutOwner(zcu: *const Zcu, ty: InternPool.Index) InternPool.Index {
+    if (zcu.ip.keyTag(ty) != .enum_type) return ty;
+    return zcu.namespaces.items[zcu.ip.structInfo(ty).namespace].owner_type;
 }
 
 /// Whether subject words `old` (the manifest's) and `new` (encoded by
@@ -4041,7 +4045,7 @@ fn sameSubject(m: *const Manifest, enc: *const results.Encoder, old: []const u32
 /// build has anew under the same hash, though the edit left its old
 /// instruction without a counterpart (a struct with a field more, and the
 /// functions in it), is at its new one: nodes this build writes name the
-/// manifest's item for it.
+/// manifest's item for it. An item written already stays as it is.
 fn remapItems(inc: *Incremental, rp: *Replay, d: *Manifest.Delta, changed: *const std.bit_set.Dynamic) !void {
     if (changed.count() == 0) return;
     const gpa = inc.gpa;
@@ -4066,9 +4070,15 @@ fn remapItems(inc: *Incremental, rp: *Replay, d: *Manifest.Delta, changed: *cons
             return @backingInt(ip.keyPayload(.func, v).zir_inst);
         }
     };
+    const n_written = d.overrides.items.len;
+    var k: usize = 0;
     for (0..n) |id_usize| {
         const id: u32 = @intCast(id_usize);
         const words, const at = items.at(id);
+        if (k < n_written and d.overrides.items[k].id == id) {
+            k += 1;
+            continue;
+        }
         out.clearRetainingCapacity();
         if (try results.remapSource(words, at, id, file_of, &out, gpa, Ctx{ .rp = rp, .changed = changed })) try d.overrideItem(id, out.items);
     }
@@ -4233,14 +4243,6 @@ const Graph = struct {
             }
             if (unit == .func) try g.addOwnNav(zcu, u.*, unit.func, dependees);
         }
-        // A union's generated tag type, which the union's layout makes
-        // whole, so that no unit analyzes its own: a node whether or not
-        // anything reads it, so that an edit build that analyzes the union
-        // again compares it with the manifest's (`recordDelta`).
-        for (zcu.deps.keys()) |unit| if (unit == .type_layout and ip.indexToKey(unit.type_layout) == .union_type) {
-            const tag = ip.structInfo(unit.type_layout).tag_type;
-            if (tag != .none and isGeneratedTag(zcu, tag)) _ = try r.addDependee(.{ .type_layout = tag });
-        };
         // A function depends on its declaration's value, which is the
         // function: a new type makes it another item under the same key,
         // and its body may read the type (a return value coerced to a

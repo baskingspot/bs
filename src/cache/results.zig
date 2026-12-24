@@ -106,6 +106,16 @@ pub const Encoder = struct {
         return if (ok) InternPool.static_len + id else null;
     }
 
+    /// Appends to `out` the words of `index`, which has an id already, as it
+    /// is now; false if it cannot be encoded.
+    pub fn again(e: *Encoder, index: Index, out: *std.ArrayList(u32)) !bool {
+        if (!try e.item(index)) return false;
+        const start = e.starts.pop().?;
+        try out.appendSlice(e.gpa, e.words.items[start..]);
+        e.words.shrinkRetainingCapacity(start);
+        return true;
+    }
+
     fn push(e: *Encoder, w: u32) !void {
         try e.scratch.append(e.gpa, w);
     }
@@ -435,6 +445,12 @@ pub const Lookup = struct {
         return l.zcu.ip.find(key);
     }
 };
+
+/// Whether item `at` of `words` is a union's generated tag enum, whose
+/// fields it carries.
+pub fn isGeneratedTag(words: []const u32, at: u32) bool {
+    return words[at + 4] & 0xff == @backingInt(KeyTag.enum_type) and words[at + 7] & 1 << 31 != 0;
+}
 
 /// Item `at` of `words` with the source instruction it names (a
 /// container type's, or a function's) replaced by `map(file, inst, hash)`,

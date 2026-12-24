@@ -1563,7 +1563,7 @@ fn addRefer(
     const gpa = r.gpa;
     const target: Zcu.AnalUnit = switch (d) {
         .nav_val, .nav_ty, .deprecation => |nav| .{ .nav_val = nav },
-        .type_layout => |ty| .{ .type_layout = ty },
+        .type_layout => |ty| .{ .type_layout = Incremental.layoutOwner(r.zcu, ty) },
         .struct_defaults => |ty| .{ .struct_defaults = ty },
         .func_ies, .func_inline => |func| .{ .func = func },
         .func_body => return,
@@ -2078,10 +2078,11 @@ fn lateMap(r: *Replay, input: u32) ?seeds.InstMap {
     return map;
 }
 
-/// Whether container type `ty`'s layout is known to be the recorded one: no
+/// Whether container type `of`'s layout is known to be the recorded one: no
 /// edit reached it, or this build found that it did not change.
-fn layoutHolds(r: *Replay, ty: Index) bool {
+fn layoutHolds(r: *Replay, of: Index) bool {
     if (r.edited_layouts.count() == 0) return true;
+    const ty = Incremental.layoutOwner(r.zcu, of);
     const ip = &r.zcu.ip;
     const e = r.edited_layouts.getEntry(ip.stableHash(ty)) orelse return true;
     const node = e.value_ptr.* orelse return false;

@@ -1324,6 +1324,36 @@ test "edit that adds a field to a type a generic function captured" {
     }.check);
 }
 
+// A union's generated tag enum is the same item whatever its fields. The build
+// after the one that changed them reads them from the cache.
+test "edits after a union's fields or its tag's values changed" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const main = "const U = @import(\"u.zig\").U;\nconst k = @import(\"k.zig\");\nvar u: U = .{{ .a = 3 }};\n" ++
+                "noinline fn get(x: U) u8 {{\n    return switch (x) {{\n        .a => |n| n,\n        else => 9,\n    }};\n}}\n" ++
+                "fn is(x: U) bool {{\n    return x == .{s};\n}}\n" ++
+                "pub fn main() u8 {{\n    return get(u) + @intFromBool(is(u)) + @backingInt(@as(@typeInfo(U).@\"union\".tag_type.?, u)) + {d};\n}}\n";
+            const no_c = "const k = @import(\"k.zig\");\npub const U = union(enum(u8)) { a: u8 = k.a, b: u16 = 90 };\n";
+            const with_c = "const k = @import(\"k.zig\");\npub const U = union(enum(u8)) { c, a: u8 = k.a, b: u16 = 90 };\n";
+            for ([_]bool{ false, true }) |eager| {
+                const options: Project.Options = .{ .eager = eager, .donors = false, .local = if (eager) "eager" else "lazy" };
+                for ([_]struct { []const u8, []const u8, []const u8, u8, u8 }{
+                    .{ no_c, "pub const a = 10;\n", "b", 0, 13 },
+                    .{ with_c, "pub const a = 10;\n", "b", 0, 13 },
+                    .{ with_c, "pub const a = 10;\n", "c", 1, 14 },
+                    .{ with_c, "pub const a = 20;\n", "c", 1, 24 },
+                    .{ with_c, "pub const a = 20;\n", "a", 2, 26 },
+                }) |step| {
+                    try p.write("u.zig", step[0]);
+                    try p.write("k.zig", step[1]);
+                    try p.write("m.zig", try p.arena.print(main, .{ step[2], step[3] }));
+                    try p.expectExit("m.zig", options, step[4]);
+                }
+            }
+        }
+    }.check);
+}
+
 // The type of `.{w}` holds `w`'s value, so `spawn`'s recorded instance names a
 // `Worker` with the fields it had. The walk reaches the instance before `main`,
 // the only one that names it, is analyzed again, and must not make that value
