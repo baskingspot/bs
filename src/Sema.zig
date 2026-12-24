@@ -24884,7 +24884,7 @@ fn testAnalyzeWithSink(source: []const u8, sink: anytype, out: *Io.Writer) !void
     const io = testing.io;
     var fe = try testRoot(&.{ source, test_panic });
     defer fe.deinit();
-    var zcu: Zcu = try .init(gpa, io, &fe);
+    var zcu: Zcu = try .init(gpa, io, &fe, 1);
     defer zcu.deinit();
     try zcu.analyzeAll(sink);
     for (zcu.errors.items) |e| {
@@ -24949,7 +24949,7 @@ test "analysis queues emit exactly the reachable functions under shuffled schedu
         }
         var fe = try testRoot(&.{source.written()});
         defer fe.deinit();
-        var zcu: Zcu = try .init(gpa, testing.io, &fe);
+        var zcu: Zcu = try .init(gpa, testing.io, &fe, 1);
         defer zcu.deinit();
         zcu.sched_rng = rng;
         var sink: Sink = .{};
@@ -25621,7 +25621,7 @@ fn testTypeHashes(source: []const u8, out: []InternPool.Hash) !void {
     const io = testing.io;
     var fe = try testRoot(&.{source});
     defer fe.deinit();
-    var zcu: Zcu = try .init(gpa, io, &fe);
+    var zcu: Zcu = try .init(gpa, io, &fe, 1);
     defer zcu.deinit();
     const NoSink = struct {
         const Self = @This();

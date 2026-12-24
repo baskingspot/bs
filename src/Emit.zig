@@ -304,6 +304,8 @@ export_snap_unresolved: u32,
 /// main Emit. A worker changes nothing shared: what would (compiler_rt
 /// requests, imports, compile errors) is logged for the merge.
 is_worker: bool,
+/// The InternPool thread that `rewriteIr` interns as.
+tid: InternPool.Tid,
 /// On a worker: requests that change state shared beyond this Emit, in
 /// order.
 side: std.ArrayList(Side),
@@ -531,7 +533,7 @@ pub const ExportsView = struct {
 
 // ast-grep-ignore: public-struct-field-default -- counters: the pass adds to zero
 pub const CodeGenStats = struct {
-    /// The rewrite rules (`rewrite.run`, on the Sema thread), and the
+    /// The rewrite rules (`rewrite.run`, on the workers), and the
     /// instructions and branches they folded.
     rewrite_ns: u64 = 0,
     folds: u64 = 0,
@@ -544,7 +546,7 @@ pub const CodeGenStats = struct {
     prove_ns: u64 = 0,
     checks: u64 = 0,
     proven: u64 = 0,
-    /// Scalar replacement (`sroa.run`, on the Sema thread), and the
+    /// Scalar replacement (`sroa.run`, on the workers), and the
     /// structs it split into their fields.
     sroa_ns: u64 = 0,
     splits: u64 = 0,
@@ -708,7 +710,7 @@ fn putAsmLabel(emit: *Emit, name: []const u8, label: AsmLabel) !void {
 }
 
 pub fn init(gpa: Allocator, zcu: *Zcu) Emit {
-    return .{ .gpa = gpa, .arena = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .link_sections = .empty, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .inputs_deferred = false, .needs_inputs = false, .has_inputs = false, .imports = .empty, .copies = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
+    return .{ .gpa = gpa, .arena = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .link_sections = .empty, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .inputs_deferred = false, .needs_inputs = false, .has_inputs = false, .imports = .empty, .copies = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
 }
 
 pub fn deinit(emit: *Emit) void {
@@ -780,16 +782,18 @@ fn stopWorkers(pool: *Pool) void {
 }
 
 /// Starts CodeGen workers on `threads` threads besides the Sema thread; 0
-/// generates each function on the Sema thread, with the same output.
+/// generates each function on the Sema thread, with the same output. The
+/// InternPool has a local for each thread (`Zcu.init`).
 pub fn startPool(emit: *Emit, threads: usize, fuzz: ?u64, late: bool) !void {
     const gpa = emit.gpa;
     const io = emit.zcu.io;
     // One per thread, the Sema thread's, and the loads'.
     const workers = try gpa.alloc(Emit, threads + 2);
     errdefer gpa.free(workers);
-    for (workers) |*w| {
+    for (workers, 0..) |*w, i| {
         w.* = .init(gpa, emit.zcu);
         w.is_worker = true;
+        if (i < threads) w.tid = @fromBackingInt(@as(u8, @intCast(i + 1)));
         w.obj = emit.obj;
         w.own_mem = emit.own_mem;
         w.fuzz = emit.fuzz;
@@ -861,6 +865,21 @@ fn marks(w: *const Emit) Marks {
     };
 }
 
+/// The passes that rewrite a function's IR before CodeGen reads it. They
+/// intern what they make (constants, pointer types) as `emit.tid`.
+fn rewriteIr(emit: *Emit, ir: *Ir) Allocator.Error!void {
+    const io = emit.zcu.io;
+    const ip = &emit.zcu.ip;
+    const t0 = Io.Timestamp.now(io, .awake);
+    _ = try unroll.run(emit.gpa, ip, emit.tid, ir);
+    emit.codegen_stats.splits += try sroa.run(emit.gpa, ip, emit.tid, ir, &emit.sroa_scratch);
+    const t1 = Io.Timestamp.now(io, .awake);
+    emit.codegen_stats.sroa_ns += @intCast(t0.durationTo(t1).nanoseconds);
+    const st = try rewrite.run(emit.gpa, ip, emit.tid, ir, &emit.rewrite_scratch, emit.sroa_scratch.seeds.items);
+    emit.codegen_stats.rewrite_ns += @intCast(t1.durationTo(.now(io, .awake)).nanoseconds);
+    emit.codegen_stats.folds += st.folds + st.branches;
+}
+
 /// Generates a job's function into worker Emit `w`, and frees its IR.
 fn runJob(w: *Emit, ir: Ir, exports: ExportsView) Allocator.Error!Out {
     var owned = ir;
@@ -868,6 +887,7 @@ fn runJob(w: *Emit, ir: Ir, exports: ExportsView) Allocator.Error!Out {
     w.exports_view = exports;
     w.failed = false;
     const start = w.marks();
+    try w.rewriteIr(&owned);
     try w.generateFunction(&owned);
     return .{ .start = start, .end = w.marks(), .failed = w.failed };
 }
@@ -1111,19 +1131,8 @@ fn inlineBody(emit: *Emit, func: Index) error{ OutOfMemory, Busy }!?u32 {
 }
 
 /// Generates a function whose inlining is done.
-fn submit(emit: *Emit, ir_in: Ir, exports: ExportsView) !void {
+fn submit(emit: *Emit, ir: Ir, exports: ExportsView) !void {
     const zcu = emit.zcu;
-    var ir = ir_in;
-    {
-        const t0 = Io.Timestamp.now(zcu.io, .awake);
-        _ = try unroll.run(emit.gpa, &zcu.ip, Zcu.tid, &ir);
-        emit.codegen_stats.splits += try sroa.run(emit.gpa, &zcu.ip, Zcu.tid, &ir, &emit.sroa_scratch);
-        const t1 = Io.Timestamp.now(zcu.io, .awake);
-        emit.codegen_stats.sroa_ns += @intCast(t0.durationTo(t1).nanoseconds);
-        const st = try rewrite.run(emit.gpa, &zcu.ip, Zcu.tid, &ir, &emit.rewrite_scratch, emit.sroa_scratch.seeds.items);
-        emit.codegen_stats.rewrite_ns += @intCast(t1.durationTo(.now(zcu.io, .awake)).nanoseconds);
-        emit.codegen_stats.folds += st.folds + st.branches;
-    }
     if (emit.bench_irs) |*irs| {
         var list = ir.instructions.toMultiArrayList();
         try irs.append(emit.gpa, .{
@@ -1142,6 +1151,7 @@ fn submit(emit: *Emit, ir_in: Ir, exports: ExportsView) !void {
     const pool = emit.pool orelse {
         var owned = ir;
         defer owned.deinit(emit.gpa);
+        try emit.rewriteIr(&owned);
         return emit.generateFunction(&owned);
     };
     if (pool.threads == 0 and !pool.late) {
@@ -1624,6 +1634,7 @@ pub fn addError(emit: *Emit, file_index: u32, span: std.zig.Ast.Span, comptime f
 /// what a later build of the same functions produces.
 pub fn benchCodegen(emit: *Emit, runs: u32) !void {
     const irs = emit.bench_irs orelse return;
+    for (irs.items) |*ir| try emit.rewriteIr(ir);
     var best: ?CodeGenStats = null;
     for (0..runs) |_| {
         var e: Emit = .init(emit.gpa, emit.zcu);

@@ -105,7 +105,8 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
         return stop(host, diags.items);
     }
 
-    var zcu: Zcu = try .init(gpa, io, &fe);
+    const threads = std.Thread.getCpuCount() catch 1;
+    var zcu: Zcu = try .init(gpa, io, &fe, threads);
     defer zcu.deinit();
     zcu.ip.target = target;
     zcu.ip.llvm = opts.release != null;
@@ -174,7 +175,7 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
     var macho_inputs: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
     const target_inputs: Emit.Inputs = if (target == .aarch64_macos) .{ .macho = &macho_inputs } else .{ .elf = &link_inputs };
     emit.has_inputs = opts.inputs.len != 0;
-    try emit.startPool((std.Thread.getCpuCount() catch 1) - 1, null, false);
+    try emit.startPool(threads - 1, null, false);
     if (opts.inputs.len != 0) {
         for (opts.inputs) |in| if (in.archive) try target_inputs.addArchive(in.name, in.bytes, false) else try target_inputs.addObject(in.name, in.bytes);
         emit.inputs = target_inputs;

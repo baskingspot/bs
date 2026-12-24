@@ -10,8 +10,9 @@
 //! in its top bits. Deduplication maps are sharded by hash and guarded by a
 //! mutex per shard. Published items are immutable and readable without locks:
 //! when a shard's arrays grow, the old arrays stay alive until `deinit`, so a
-//! slice returned by `indexToKey` stays valid. The skeleton runs one thread,
-//! but the API is already shaped for many.
+//! slice returned by `indexToKey` stays valid. The Sema thread is
+//! `Tid.main`; each CodeGen worker has its own `Tid`, for what its IR passes
+//! make (`Emit.rewriteIr`).
 //!
 //! The first `static_len` items mirror `Zir.Inst.Ref`, so a ZIR ref below
 //! `static_len` is also an InternPool index.

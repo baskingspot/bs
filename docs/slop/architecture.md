@@ -2698,8 +2698,9 @@ still copies the inner part.
 
 Built on the IR, after inlining (`src/codegen/rewrite.zig`): a table of
 peephole rules, pattern → replacement, as Go's generic `.rules`, applied
-in one forward walk on the Sema thread as Emit hands a function to
-CodeGen (`Emit.submit`). Each instruction's operands are rewritten
+in one forward walk on the CodeGen worker that takes the function
+(`Emit.rewriteIr`, which runs loop unrolling and scalar replacement
+before it). Each instruction's operands are rewritten
 before it is matched, so chains fold in the same walk; a matched
 instruction is replaced in every later use by an operand or a constant
 (interned under the worker's own `Tid`) and left for dead
@@ -7637,9 +7638,13 @@ byte-identical for every n.
   and `loads` then never holds more than one window's atoms.
 - *What a worker must not change.* A worker reads the InternPool (items
   are published before the job is queued, and arrays retire rather than
-  free), resolved declarations and layouts, ZIR and file paths. What would
-  change shared state is logged in its Emit and applied at the merge:
-  compiler_rt requests and object imports (`Emit.side`), compile errors
+  free) and interns there what the IR passes make (constants, pointer
+  types), each under its own `Tid`, so which index such an item gets
+  depends on timing, as it already did on analysis order; nothing written
+  out may follow index order. It also reads resolved declarations and
+  layouts, ZIR and file paths. What would change shared state is logged
+  in its Emit and applied at the merge: compiler_rt requests and object
+  imports (`Emit.side`), compile errors
   (`Emit.addError`). compiler_rt requests reach the Zcu only at
   `sink.sync`, so the Sema thread learns of them at the same point
   whatever the timing, and loading a helper's files (which grows
@@ -8084,7 +8089,7 @@ Zcu.zig, InternPool.zig or Type.zig apart from `Type.codegen_worker`.
 
 | State | Today | Step 2 |
 |---|---|---|
-| Item and string storage (`Local` lists) | One writer per tid, lock-free readers (release/acquire `ptr`/`len`); old buffers retired, not freed. Only `.main` writes (`Zcu.tid`, `init(…, 1)`), and two OS threads have never written | Ready. `init` with workers + 1 locals, `Tid` per worker. Add `assert(tid < locals.len)` |
+| Item and string storage (`Local` lists) | One writer per tid, lock-free readers (release/acquire `ptr`/`len`); old buffers retired, not freed. The Sema thread writes as `.main` (`Zcu.tid`), and each CodeGen worker, for its IR passes, under its own `Tid` | Ready |
 | Dedup maps (`Shard`) | A mutex per shard, taken on every lookup that misses `Local.recent`; inserts encode the item under the lock | Correct now. Contention on hot keys (pointer and integer types) is measured in stage E |
 | `Local.int_cache`, `Local.recent` (the direct-mapped intern caches) | A 512-entry and a 1024-entry array per tid, plain reads and writes | Ready: per worker |
 | `Local.arena` | Per tid | Ready |

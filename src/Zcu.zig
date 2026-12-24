@@ -561,12 +561,13 @@ pub const ErrorMsg = struct {
     pub const Note = struct { file: u32, span: Ast.Span, msg: []const u8, count: u32 = 1, call: ?diag.CallKind = null, decl: bool = false, embed: bool = false, no_loc: bool = false };
 };
 
-pub fn init(gpa: Allocator, io: Io, fe: *Frontend) !Zcu {
+/// `threads` counts the Sema thread and the CodeGen workers.
+pub fn init(gpa: Allocator, io: Io, fe: *Frontend, threads: usize) !Zcu {
     var zcu: Zcu = .{
         .gpa = gpa,
         .io = io,
         .fe = fe,
-        .ip = try .init(gpa, io, 1),
+        .ip = try .init(gpa, io, @intCast(threads)),
         .arena = .init(gpa),
         .deprecations_arena = .init(gpa),
         .file_root_types = .empty,
