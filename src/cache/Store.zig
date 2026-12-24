@@ -554,7 +554,7 @@ pub const MaintainResult = struct { deleted: u32 = 0, evicted: u32 = 0, merged: 
 /// used down to three quarters of it; then, while there are more than
 /// `max_packs`, merges the smallest into one.
 pub fn maintain(gpa: Allocator, io: Io, dir: Io.Dir, options: MaintainOptions) !MaintainResult {
-    const lock_file = try dir.createFile(io, "lock", .{ .truncate = false });
+    const lock_file = try cache.openOrCreate(io, dir, "lock", .none);
     defer lock_file.close(io);
     if (!try lock_file.tryLock(io, .exclusive)) return .{};
     try dir.writeFile(io, .{ .sub_path = "scan", .data = "" });

@@ -192,11 +192,55 @@ fn deleteLocked(io: Io, parent: Io.Dir, name: []const u8, lock_name: []const u8)
     parent.deleteDir(io, name) catch |err| if (err != error.DirNotEmpty) return err;
 }
 
+/// `dir`'s file `name`, made if there is none. When several threads or
+/// processes make one file at once, macOS fails all but one of them with
+/// ENOENT, though the file is there by then. If `dir` is deleted, so is
+/// the file, and this fails with FileNotFound.
+pub fn openOrCreate(io: Io, dir: Io.Dir, name: []const u8, mode: Io.File.Lock) !Io.File {
+    return dir.createFile(io, name, .{ .truncate = false, .lock = mode }) catch |err| switch (err) {
+        error.FileNotFound => try dir.openFile(io, name, .{ .mode = .read_write, .lock = mode }),
+        else => |e| return e,
+    };
+}
+
+test "files that several threads make at once are opened by all of them" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Opener = struct {
+        fn run(dir: Io.Dir, turn: *std.atomic.Value(u32), done: *std.atomic.Value(u32), failed: *std.atomic.Value(u32)) void {
+            var buf: [8]u8 = undefined;
+            for (1..101) |i| {
+                while (turn.load(.acquire) < i) std.Thread.yield() catch {}; // ziglint-ignore: Z026 -- a spin
+                const name = std.mem.print(&buf, "{d}", .{i}) catch unreachable;
+                if (openOrCreate(io, dir, name, .shared)) |f| f.close(io) else |_| _ = failed.fetchAdd(1, .monotonic);
+                _ = done.fetchAdd(1, .release);
+            }
+        }
+    };
+    var turn: std.atomic.Value(u32) = .init(0);
+    var done: std.atomic.Value(u32) = .init(0);
+    var failed: std.atomic.Value(u32) = .init(0);
+    var threads: [3]std.Thread = undefined;
+    for (&threads) |*t| t.* = try .spawn(.{}, Opener.run, .{ tmp.dir, &turn, &done, &failed });
+    for (1..101) |i| {
+        turn.store(@intCast(i), .release);
+        while (done.load(.acquire) < i * threads.len) std.Thread.yield() catch {}; // ziglint-ignore: Z026 -- a spin
+    }
+    for (threads) |t| t.join();
+    try testing.expectEqual(0, failed.load(.monotonic));
+    // A deleted directory stays an error.
+    var dir = try tmp.dir.createDirPathOpen(io, "gone", .{});
+    defer dir.close(io);
+    try tmp.dir.deleteDir(io, "gone");
+    try testing.expectError(error.FileNotFound, openOrCreate(io, dir, "lock", .exclusive));
+}
+
 /// Takes the compilation's lock, held until the returned file is closed.
 /// Builds of one compilation take turns; the manifest and pack are only
 /// changed under it. The global store needs no lock.
 pub fn lock(io: Io, dir: Io.Dir) !Io.File {
-    const f = try dir.createFile(io, "lock", .{ .truncate = false, .lock = .exclusive });
+    const f = try openOrCreate(io, dir, "lock", .exclusive);
     // Records use for `maintainCompilations`.
     f.setTimestampsNow(io) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     return f;
@@ -233,7 +277,7 @@ pub const tool_use_name = "used";
 pub fn useTool(io: Io, dir_path: []const u8) !Io.File {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
-    const f = try dir.createFile(io, tool_use_name, .{ .truncate = false, .lock = .shared });
+    const f = try openOrCreate(io, dir, tool_use_name, .shared);
     errdefer f.close(io);
     // Maintenance held it, and has deleted the directory.
     if ((try f.stat(io)).nlink == 0) return error.FileNotFound;
