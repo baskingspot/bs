@@ -203,7 +203,10 @@ test "the release modes pass C vectors of over 16 bytes as Clang does, or refuse
             .{ "export fn z(_: @Vector(257, bool)) void {}", "of this many bools as C does ('@Vector(257, bool)')" },
             .{ "extern fn c() @Vector(384, bool); export fn z() void { _ = c(); }", "of this many bools as C does ('@Vector(384, bool)')" },
             .{ "export fn z(_: @Vector(65, bool)) callconv(.{ .x86_64_preserve_none = .{} }) void {}", "of over 64 bools with preserve_none as C does ('@Vector(65, bool)')" },
-            .{ "export fn z(_: @Vector(8, i32)) callconv(.{ .x86_64_win = .{} }) void {}", "in the Windows calling convention as C does ('@Vector(8, i32)')" },
+            .{ "export fn z(_: i128, _: i128, _: i128, _: i128, _: i128, _: i64, _: i128) callconv(.{ .x86_64_preserve_none = .{} }) void {}", "a 128-bit integer after 11 others with preserve_none" },
+            .{ "export fn z(_: i128, _: i128, _: i128, _: i128, _: i128, _: i64, _: extern struct { a: [3]i64 }) callconv(.{ .x86_64_preserve_none = .{} }) @Vector(2, u128) { return undefined; }", "a value in memory as C does after 11 integers with preserve_none" },
+            .{ "export fn z(_: @Vector(2, f80)) callconv(.{ .x86_64_win = .{} }) void {}", "of f80 as C does ('@Vector(2, f80)')" },
+            .{ "extern fn c() callconv(.{ .x86_64_win = .{} }) @Vector(2, f128); export fn z() void { _ = c(); }", "of f128 in the Windows calling convention as C does ('@Vector(2, f128)')" },
             .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(2, f128)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(2, f128)')" },
             .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(129, bool)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(129, bool)')" },
         }) |case| {
@@ -228,8 +231,8 @@ test "the release modes pass C vectors of over 16 bytes as Clang does, or refuse
 // The signatures are those that Zig 0.17.1's Clang gives the same C functions,
 // with `double` for its `<1 x double>` and `<2 x double>` for its `<2 x i64>`.
 // A preserve_none argument in memory is `ptr`, which its LLVM 22 makes of
-// `byval` and LLVM 23 does not.
-test "the release modes give C functions of small vectors Clang's signatures" {
+// `byval` while a register is left and LLVM 23 does not.
+test "the release modes give C functions Clang's signatures" {
     var pool: std.heap.ArenaAllocator = .init(testing.allocator);
     defer pool.deinit();
     const arena = pool.allocator();
@@ -246,6 +249,22 @@ test "the release modes give C functions of small vectors Clang's signatures" {
         .{ "(_: L, _: L, _: L, _: V(1, f64), _: L) void", "void (i64, i64, i64, i64, i64, i64, i64, ptr byval([16 x i8]) align 8)" },
         .{ "(_: L, _: L, _: L, _: L, _: V(1, f64), _: i64) callconv(.{ .x86_64_preserve_none = .{} }) void", "void (i64, i64, i64, i64, i64, i64, ptr, i64, i64)" },
         .{ "(_: B) callconv(.{ .x86_64_preserve_none = .{} }) void", "void (ptr)" },
+        // That LLVM has twelve registers for it, but six for narrow integers.
+        .{ "(_: L, _: i128, _: i64, _: i64, _: i64, _: i64, _: i64, _: i32, _: B, _: B) callconv(.{ .x86_64_preserve_none = .{} }) B", "void (ptr sret([24 x i8]) align 8, i64, i64, i128, i64, i64, i64, i64, i64, i32, ptr, ptr byval([24 x i8]) align 8)" },
+        .{ "(_: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: bool, _: i64, _: i64, _: i64, _: i64, _: i64, _: B, _: B) callconv(.{ .x86_64_preserve_none = .{} }) void", "void (i8 zeroext, i8 zeroext, i8 zeroext, i8 zeroext, i8 zeroext, i8 zeroext, i1 zeroext, i64, i64, i64, i64, i64, ptr, ptr byval([24 x i8]) align 8)" },
+        // As a `__fp16` field.
+        .{ "(_: extern struct { a: f32, b: f32, c: f16 }) void", "void (ptr byval([12 x i8]) align 8)" },
+        // An unaligned field puts a struct in memory.
+        .{ "(_: extern struct { a: u8, b: f64 align(1) }) void", "void (ptr byval([9 x i8]) align 8)" },
+        // An i128 is never half on the stack.
+        .{ "(_: extern struct { a: [1]i128 }, _: extern union { a: i64, b: i128 }, _: extern union { a: f128, b: i128 }) void", "void (i128, i128, i64, i64)" },
+        // Clang leaves out the padding, and preserve_none has other
+        // registers for an i32 than for an i64.
+        .{ "(_: extern struct { a: i64, b: i32 }, _: extern struct { a: i64, b: u8, c: u8 }, _: extern union { a: u8 align(8), b: u16 }) callconv(.{ .x86_64_preserve_none = .{} }) void", "void (i64, i32, i64, i64, i16)" },
+        // With AVX, Clang overlooks a union's arrays of over 16 bytes.
+        .{ "(_: extern union { a: f128, b: [3]f64 }, _: extern union { a: f64, b: [3]f64 }) void", "void (<4 x double>, ptr byval([24 x i8]) align 8)" },
+        .{ "(_: V(2, f32), _: V(1, u128), _: V(8, bool), _: V(1, f128)) callconv(.{ .x86_64_win = .{} }) f80", "x86_fp80 (<2 x float>, <1 x i128>, <8 x i1>, <1 x fp128>)" },
+        .{ "() callconv(.{ .x86_64_win = .{} }) V(1, f128)", "<2 x i64> ()" },
     }) |case| {
         const built = try build(arena, .{
             .root = main_file,
@@ -258,6 +277,7 @@ test "the release modes give C functions of small vectors Clang's signatures" {
                 \\export fn z{s} {{ return undefined; }}
                 \\pub fn main() void {{}}
             , .{case[0]}) }},
+            .target = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 } },
             .optimize = .fast,
         });
         try testing.expectEqualStrings("", built.errors);
@@ -269,7 +289,7 @@ test "the release modes give C functions of small vectors Clang's signatures" {
         const start = std.mem.cutLast(u8, image[0 .. @intFromPtr(line.ptr) - @intFromPtr(image.ptr)], "define internal ").?[1];
         var got: std.ArrayList(u8) = .empty;
         const result = start[0 .. start.len - name.len - 1];
-        try got.print(arena, "{s}(", .{std.mem.cutPrefix(u8, result, "preserve_nonecc ") orelse result});
+        try got.print(arena, "{s}(", .{std.mem.cutPrefix(u8, result, "preserve_nonecc ") orelse std.mem.cutPrefix(u8, result, "win64cc ") orelse result});
         var words = std.mem.splitScalar(u8, line, ' ');
         while (words.next()) |word| {
             for ([_][]const u8{ "dead_on_unwind", "noalias", "nonnull", "writable" }) |attribute| {
@@ -292,7 +312,7 @@ fn repeat(comptime text: []const u8, comptime n: usize) [text.len * n]u8 {
 // with a parameter per register or 8 bytes of stack, and one of that type
 // through the C signature. A caller and a callee that agree on another place
 // for an argument fail.
-test "Debug puts the arguments of C functions of small vectors where Clang does" {
+test "Debug puts the arguments of C functions where Clang does" {
     var pool: std.heap.ArenaAllocator = .init(testing.allocator);
     defer pool.deinit();
     const arena = pool.allocator();
@@ -304,6 +324,11 @@ test "Debug puts the arguments of C functions of small vectors where Clang does"
         \\const F1 = @Vector(1, f64);
         \\const F2 = @Vector(2, f32);
         \\const Q2 = @Vector(2, u128);
+        \\const Q4 = @Vector(4, f128);
+        \\const B4 = @Vector(4, bool);
+        \\const I = extern struct {{ a: i128 }};
+        \\const U = extern struct {{ a: u8, b: f64 align(1) }};
+        \\const win: @import("std").lang.CallingConvention = .{{ .x86_64_win = .{{}} }};
         \\pub const panic = @import("std").debug.no_panic;
         \\fn check(ok: bool) void {{ if (!ok) @trap(); }}
         \\
@@ -347,6 +372,44 @@ test "Debug puts the arguments of C functions of small vectors where Clang does"
         \\    r.* = .{{ @intCast(a), 9 }};
         \\    return r;
         \\}}
+        \\fn same(a: f16, comptime b: f16) bool {{
+        \\    return @as(u16, @bitCast(a)) == @as(u16, @bitCast(b));
+        \\}}
+        \\fn wideFloats(a: i64) callconv(.c) Q4 {{
+        \\    return .{{ 0, 0, 0, @bitCast(@as(i128, a)) }};
+        \\}}
+        \\fn wideFloatsLowered(r: *[4]f128, a: i64) callconv(.c) *[4]f128 {{
+        \\    r[3] = @bitCast(@as(i128, a));
+        \\    return r;
+        \\}}
+        \\// An unaligned field puts a struct in memory.
+        \\fn unaligned(u: U, c: i64) callconv(.c) void {{
+        \\    check(u.a == 4 and u.b == 5 and c == 6);
+        \\}}
+        \\fn unalignedLowered(c: i64, _: i64, _: i64, _: i64, _: i64, _: i64, lo: u64, hi: u64) callconv(.c) void {{
+        \\    check(c == 6 and lo & 0xff == 4 and lo >> 8 | hi << 56 == @as(u64, @bitCast(@as(f64, 5))));
+        \\}}
+        \\// The struct finds one register, which LLVM leaves to the bools, the
+        \\// first of what follows it that Clang counts no register for.
+        \\fn whole(a: i64, b: i64, c: i64, d: i64, i: I, v: B4, last: i64) callconv(.c) B65 {{
+        \\    check(a == 1 and b == 2 and c == 3 and d == 4 and i.a == 6 << 64 | 5 and !v[0] and v[3] and last == 7);
+        \\    return @splat(true);
+        \\}}
+        \\fn wholeLowered(r: *[2]u64, a: i64, b: i64, c: i64, d: i64, v: i64, lo: i64, hi: i64, last: i64) callconv(.c) *[2]u64 {{
+        \\    check(a == 1 and b == 2 and c == 3 and d == 4 and v & 15 == 8 and lo == 5 and hi == 6 and last == 7);
+        \\    r.* = .{{ 0, 1 }};
+        \\    return r;
+        \\}}
+        \\// Clang leaves vectors to LLVM: a u128 has two positions, and others
+        \\// but those of one element go by reference.
+        \\fn windows(a: @Vector(1, i32), b: F2, q: @Vector(1, u128), d: @Vector(1, f32), h: @Vector(1, f16)) callconv(win) @Vector(1, u8) {{
+        \\    check(a[0] == 1 and b[1] == 2 and q[0] == 4 << 64 | 3 and d[0] == 5 and same(h[0], 6));
+        \\    return .{{7}};
+        \\}}
+        \\fn windowsLowered(a: i32, b: *const [4]f32, lo: i64, hi: i64, d: f32, h: *const [8]f16) callconv(win) u8 {{
+        \\    check(a == 1 and b[1] == 2 and lo == 3 and hi == 4 and d == 5 and same(h[0], 6));
+        \\    return 7;
+        \\}}
         \\
         \\fn as(T: type, f: anytype) *const T {{
         \\    var p: *const anyopaque = @ptrCast(f);
@@ -374,6 +437,16 @@ test "Debug puts the arguments of C functions of small vectors where Clang does"
         \\    check(as(@TypeOf(wideLowered), &wide)(&q, 8) == &q and q[0] == 8 and q[1] == 9);
         \\    const w = as(@TypeOf(wide), &wideLowered)(8);
         \\    check(w[0] == 8 and w[1] == 9);
+        \\    var o: [4]f128 = undefined;
+        \\    check(as(@TypeOf(wideFloatsLowered), &wideFloats)(&o, 8) == &o and @as(i128, @bitCast(o[3])) == 8);
+        \\    check(@as(i128, @bitCast(as(@TypeOf(wideFloats), &wideFloatsLowered)(8)[3])) == 8);
+        \\    const five: [2]u64 = .{{ @as(u64, @bitCast(@as(f64, 5))) << 8 | 4, @as(u64, @bitCast(@as(f64, 5))) >> 56 }};
+        \\    as(@TypeOf(unalignedLowered), &unaligned)(6, 0, 0, 0, 0, 0, five[0], five[1]);
+        \\    as(@TypeOf(unaligned), &unalignedLowered)(.{{ .a = 4, .b = 5 }}, 6);
+        \\    check(as(@TypeOf(wholeLowered), &whole)(&r, 1, 2, 3, 4, 8, 5, 6, 7) == &r);
+        \\    _ = as(@TypeOf(whole), &wholeLowered)(1, 2, 3, 4, .{{ .a = 6 << 64 | 5 }}, .{{ false, false, false, true }}, 7);
+        \\    check(as(@TypeOf(windowsLowered), &windows)(1, &.{{ 0, 2, 0, 0 }}, 3, 4, 5, &@splat(6)) == 7);
+        \\    check(as(@TypeOf(windows), &windowsLowered)(.{{1}}, .{{ 0, 2 }}, .{{4 << 64 | 3}}, .{{5}}, .{{6}})[0] == 7);
         \\}}
         \\fn boolsLowered(first: i64, second: i64, {2s} last: i64, a: i64, b: i64, c: i64, d: f64, e: i64) callconv(.c) i64 {{
         \\    check(first & 1 == 1 and second & 1 == 0 and last & 1 == 1 and a == 1 and b == 2 and c == 3 and d == 4 and e == 5);

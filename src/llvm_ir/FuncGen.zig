@@ -849,10 +849,18 @@ const Passing = union(enum) {
 /// `variadic`: an argument without a parameter.
 fn checkVector(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, variadic: bool) Error!void {
     if (cc == .auto or cc == .naked) return;
-    const is_bool = if (f.ip.keyAs(.vector_type, ty)) |v| v.child == .bool_type and v.len > 64 else false;
+    const v = f.ip.keyAs(.vector_type, ty) orelse return;
     const why = if (cc == .x86_64_win)
-        if (c_abi.isWideVector(f.ip, ty)) "of over 16 bytes in the Windows calling convention" else return
-    else if (cc == .x86_64_preserve_none and is_bool)
+        if (variadic)
+            "as a variadic argument"
+        else if (v.len > 1 and c_abi.isX87(f.ip, v.child))
+            "of f80"
+        else if (v.len > 1 and c_abi.isF128Vector(f.ip, ty))
+            // LLVM 23 returns them in memory, and Clang 22 in registers.
+            "of f128 in the Windows calling convention"
+        else
+            return
+    else if (cc == .x86_64_preserve_none and v.child == .bool_type and v.len > 64)
         // LLVM crashes on some functions of several, in Clang too.
         "of over 64 bools with preserve_none"
     else
@@ -871,40 +879,73 @@ fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *c_ab
     switch (cc) {
         .auto => return if (how == .memory) .reference else if (f.m.isSlice(ty)) .slice else .value,
         .x86_64_win => {
-            if (how == .value and size <= 8) return .value;
+            // Clang leaves a vector to LLVM.
+            if (how == .value and (size <= 8 or Type.class(f.ip, ty) == .vector)) return .value;
             return switch (size) {
                 1, 2, 4, 8 => .{ .pieces = .{ try f.arena.print("i{d}", .{size * 8}), "" } },
                 else => .reference,
             };
         },
-        .c, .x86_64_preserve_none => {
-            // The Clang 22 of Zig 0.17.1, which compiles a build's C, passes
-            // the address of a preserve_none argument in memory. LLVM 23
-            // passes the argument itself, given `byval`.
-            const in_memory: Passing = if (cc == .c) .stack else .reference;
+        .x86_64_preserve_none => {
+            const passed = try f.passing(.c, ty, regs, variadic);
+            switch (passed) {
+                .none, .slice, .reference => {},
+                .value => try f.takeRegisters(regs, try f.text(ty)),
+                .pieces => |types| for (types) |t| try f.takeRegisters(regs, t),
+                // The Clang 22 of Zig 0.17.1, which compiles a build's C,
+                // passes the address of an argument in memory while it has a
+                // register for that. LLVM 23 always passes the argument
+                // itself, given `byval`.
+                .stack => {
+                    const left = @popCount(regs.none);
+                    if (regs.none_unsure and left == 1) return f.unsupported("bs cannot pass a value in memory as C does after 11 integers with preserve_none and this result; pass a pointer to it", .{});
+                    if (left == 0) return .stack;
+                    regs.takeNone(64);
+                    return .reference;
+                },
+            }
+            return passed;
+        },
+        .c => {
             if (c_abi.isWideVector(f.ip, ty)) {
-                if (variadic or !c_abi.inWideRegister(f.ip, &f.m.zcu.cpu, ty)) return in_memory;
+                if (variadic or !c_abi.inWideRegister(f.ip, &f.m.zcu.cpu, ty)) return .stack;
                 regs.sse -|= 1;
                 return .value;
+            }
+            if (c_abi.isWideUnion(f.ip, &f.m.zcu.cpu, ty)) {
+                if (variadic) return f.unsupported("a union in a vector register as a variadic argument", .{});
+                if (regs.sse == 0) return .stack;
+                regs.sse -= 1;
+                return .{ .pieces = .{ try f.arena.print("<{d} x double>", .{size / 8}), "" } };
             }
             const class = c_abi.classify(f.ip, ty, false);
             switch (regs.next(f.ip, ty, class)) {
                 .as_class => {},
-                .memory => return in_memory,
+                .memory => return .stack,
                 .integer => return .{ .pieces = .{ try f.arena.print("i{d}", .{size * 8}), "" } },
             }
             return switch (class) {
                 .none => .none,
-                .agg => |parts| .{ .pieces = try f.pieces(parts, size) },
+                .agg => |parts| .{ .pieces = try f.pieces(ty, parts) },
                 else => if (how == .value and f.inItsClass(ty, class)) .value else switch (class) {
-                    .int => .{ .pieces = .{ try f.arena.print("i{d}", .{size * 8}), "" } },
+                    .int => .{ .pieces = try f.pieces(ty, .{ .int, .none }) },
+                    .int_pair => .{ .pieces = .{ "i128", "" } },
                     .sse => .{ .pieces = .{ if (size == 16) "<2 x double>" else if (size == 8) "double" else "float", "" } },
-                    else => in_memory,
+                    else => .stack,
                 },
             };
         },
         else => return f.unsupported("calling convention '{t}'", .{cc}),
     }
+}
+
+/// Takes the preserve_none registers of an argument of LLVM type `name`.
+fn takeRegisters(f: *FuncGen, regs: *c_abi.Free, name: []const u8) Error!void {
+    const bits = if (std.mem.eql(u8, name, "ptr")) 64 else if (std.mem.startsWith(u8, name, "i")) std.fmt.parseInt(u16, name[1..], 10) catch unreachable else return;
+    // LLVM 23 crashes on some of these functions, and Clang 22 too.
+    const left = @popCount(regs.none);
+    if (bits > 64 and (left == 1 or regs.none_unsure and left == 2)) return f.unsupported("bs cannot pass a 128-bit integer after 11 others with preserve_none; pass a pointer to it", .{});
+    regs.takeNone(bits);
 }
 
 /// Whether LLVM passes `ty`, as it is held, as its class says. It has a
@@ -915,11 +956,12 @@ fn inItsClass(f: *FuncGen, ty: Index, class: c_abi.Class) bool {
     return class != .int and !(class == .sse and v.len == 1 and Type.isInt(f.ip, v.child));
 }
 
-fn pieces(f: *FuncGen, parts: [2]c_abi.Eb, size: u64) Error![2][]const u8 {
+/// The types of a value's words.
+fn pieces(f: *FuncGen, ty: Index, parts: [2]c_abi.Eb) Error![2][]const u8 {
     var out: [2][]const u8 = .{ "", "" };
     for (parts, &out, 0..) |p, *o, i| if (p != .none) {
-        const bytes: u64 = @min(8, size - 8 * i);
-        o.* = if (p == .int) try f.arena.print("i{d}", .{bytes * 8}) else if (bytes == 8) "double" else if (bytes == 4) "float" else return f.unsupported("a C value with {d} bytes in a vector register", .{bytes});
+        const is_float = Type.abiSize(f.ip, ty) - 8 * i == 4;
+        o.* = if (p == .int) try f.arena.print("i{d}", .{8 * c_abi.intWordBytes(f.ip, ty, 8 * i)}) else if (is_float) "float" else "double";
     };
     return out;
 }
@@ -937,19 +979,22 @@ fn result(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index) Error!Result
     const parts: [2][]const u8 = switch (cc) {
         .auto => return if (how == .memory) in_memory else .{ .text = try f.text(ty), .in_memory = false, .coerced = null },
         .naked => return .{ .text = "void", .in_memory = false, .coerced = null },
-        .x86_64_win => if (how == .value and size <= 8) return .{ .text = try f.text(ty), .in_memory = false, .coerced = null } else switch (size) {
+        .x86_64_win => if (how == .value and (size <= 8 or c_abi.isX87(f.ip, ty) or Type.class(f.ip, ty) == .vector and !c_abi.isF128Vector(f.ip, ty))) return .{ .text = try f.text(ty), .in_memory = false, .coerced = null } else switch (size) {
             1, 2, 4, 8 => .{ try f.arena.print("i{d}", .{size * 8}), "" },
+            // LLVM 23 returns an f128 in memory, where Clang 22 has xmm0.
             else => if (how == .value and size == 16) .{ "<2 x i64>", "" } else return in_memory,
         },
         .c, .x86_64_preserve_none => if (c_abi.isWideVector(f.ip, ty))
             // LLVM chooses the registers, or a pointer that Clang does not
             // count as an argument.
             return .{ .text = try f.text(ty), .in_memory = false, .coerced = null }
+        else if (c_abi.isWideUnion(f.ip, &f.m.zcu.cpu, ty))
+            .{ try f.arena.print("<{d} x double>", .{size / 8}), "" }
         else switch (c_abi.classify(f.ip, ty, true)) {
             .none => unreachable, // it has runtime bits
             // Of vectors, only those of 65 to 128 bools: as the wide ones.
             .memory => return if (Type.class(f.ip, ty) == .vector) .{ .text = try f.text(ty), .in_memory = false, .coerced = null } else in_memory,
-            .agg => |p| try f.pieces(p, size),
+            .agg => |p| try f.pieces(ty, p),
             else => |class| if (how == .value and f.inItsClass(ty, class)) return .{ .text = try f.text(ty), .in_memory = false, .coerced = null } else .{ switch (class) {
                 .int => try f.arena.print("i{d}", .{size * 8}),
                 .int_pair => "i128",
@@ -1223,6 +1268,7 @@ fn vaArg(f: *FuncGen, ty: Index, list: []const u8) Error![]const u8 {
         try f.put("store ptr {s}, ptr {s}, align 8", .{ try f.offset(at, 8), list });
         return if (size <= 8 and std.math.isPowerOfTwo(size)) at else f.def("load ptr, ptr {s}, align 8", .{at});
     }
+    if (c_abi.isWideUnion(f.ip, &f.m.zcu.cpu, ty)) return f.unsupported("a union in a vector register as a variadic argument", .{});
     // The registers for each eightbyte.
     const words: [2]c_abi.Eb = switch (c_abi.classify(f.ip, ty, false)) {
         .int => .{ .int, .none },

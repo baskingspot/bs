@@ -48,7 +48,13 @@ ReleaseSafe also touches each page of a large frame, so that a stack overflow hi
 
 `FuncGen.passing` and `result` give C functions of vectors the LLVM signatures Clang gives them, and LLVM assigns the registers. `c_abi.Free` counts the registers as Clang does to decide what goes in memory, shared with bs's own backend. With AVX a vector of up to 32 bytes is an argument in a register, with AVX-512 one of up to 64, and others are in memory. Clang is the reference, because upstream Zig passes vectors of 128-bit integers in registers where Clang has them in memory. Clang returns every vector as an LLVM value and does not count the pointer that LLVM may add among the arguments, so bs does the same. bs's own backend refuses all of these with AVX (architecture.md, "Where upstream supports more").
 
-With `preserve_none`, Clang 22, which Zig 0.17.1 bundles and a build's C is compiled with, passes the address of an argument in memory, and LLVM 23 the argument itself. bs passes the address. An object that a newer Clang compiled expects the other.
+A C struct with a `_Float16` field does not match an `extern struct` with an `f16` field on x86_64, in stock Zig either: Clang passes the C one in a vector register, and Zig's as one with a `__fp16` field, in memory. A pointer to the struct avoids it. bs follows stock Zig, whose objects it can be linked with and whose test/c_abi checks this.
+
+Clang disagrees with itself about some variadic calls, and bs then does what its caller or its callee does. With AVX, its `va_arg` can misread a `@Vector(1, u128)` that its own call passed. On any x86_64 CPU it can misread the variadic arguments of a function that has a parameter of over 64 bools. Both fail with Clang on the two sides (`tools/abihunt/hunt.py --bs clang --cc var`).
+
+`preserve_none` has other registers for a 4-byte integer than for an 8-byte one, so the integer that a word of a struct becomes matters: it is as wide as the word's first field if the rest is padding (`c_abi.intWordBytes`).
+
+With `preserve_none`, Clang 22, which Zig 0.17.1 bundles and a build's C is compiled with, passes the address of an argument in memory while it has a general register for it, and LLVM 23 always the argument itself. bs does as Clang 22, and counts the twelve registers for that (`c_abi.Free.none`). It refuses an `i128` with one of them left, on which LLVM 23 and Clang 22 can crash, and an argument in memory with one left if LLVM may have taken that for a vector result. An object that a newer Clang compiled expects the other.
 
 ## `bs build` needs an installed Zig for its files, not to compile
 

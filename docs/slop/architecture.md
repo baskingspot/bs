@@ -857,16 +857,21 @@ comptime arguments are run-time values in the lowered code (uucode's
   register pairs), f16, f32, f64, and f128 in XMM registers, f80 in
   memory and returned in st0. Structs, unions, arrays, and vectors of up
   to 16 bytes are classified per eightbyte (INTEGER or SSE, merged over
-  their fields; a packed container is its backing integer; an f16 field
-  or an x87 one puts the value in memory) and travel in the
+  their fields; a packed container is its backing integer; an f16
+  field, an unaligned one or an x87 one puts the value in memory) and travel in the
   next GPR or XMM register of each class, rax:rdx, xmm0:xmm1, or mixed as
   results; a value that does not fit the registers Clang counts as left
-  goes on the stack whole. Vectors are classified by their elements' bytes, not
+  goes on the stack whole, and so does an aggregate of one 16-byte
+  integer, which Clang hands LLVM as an `i128`, even where another would
+  be split. A union with an f128 whose larger members are arrays goes in
+  one YMM or ZMM register with AVX (`isWideUnion`, refused by this
+  backend), because Clang's classification leaves those arrays out.
+  Vectors are classified by their elements' bytes, not
   their 16-byte aligned size (up to 4 bytes INTEGER, up to 8 SSE, up to
   16 one XMM register, `<1 x double>` arguments in memory); without AVX,
   larger vector results come back as Clang returns them (32 and 64 bytes
-  in xmm0 and on, three 8-byte elements in rax, rdx, rcx or xmm0, xmm1,
-  st0), larger vector arguments in memory. Everything else is MEMORY: on
+  in xmm0 and on, but four f128 in memory, three 8-byte elements in rax, rdx, rcx or
+  xmm0, xmm1, st0), larger vector arguments in memory. Everything else is MEMORY: on
   the stack as an argument, through a result pointer in rdi (returned in
   rax). `va_arg` gathers a register-class aggregate from the register
   save area, which keeps all 16 bytes of each XMM register. A bool
@@ -886,8 +891,12 @@ comptime arguments are run-time values in the lowered code (uucode's
   the caller's 32-byte shadow space; values not of size 1, 2, 4, or 8
   (and f80, f128, 16-byte integers) go by reference to a caller-owned
   copy; results of those sizes come back in rax or xmm0 (f128, 16-byte
-  integers and vectors in xmm0), others through a result pointer in rcx,
-  returned in rax. A variadic callee also gets each float argument in
+  integers and vectors in xmm0, f80 in st0), others through a result
+  pointer in rcx, returned in rax. Clang leaves vectors to LLVM, and so
+  does the LLVM emitter: one element goes as it would alone (a u128 in two
+  positions or rax:rdx), others by reference. Here vectors of bools, of
+  over 16 bytes, and of numbers of elements that LLVM splits are refused
+  (`unsupportedWinVector`). A variadic callee also gets each float argument in
   its position's GPR. Functions bs defines with it save rsi, rdi, and
   xmm6-15 in frame slots with plain moves (they are not in the unwind
   info, which only records pushed GPRs). A variadic one stores rcx,

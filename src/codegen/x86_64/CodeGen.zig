@@ -8338,7 +8338,7 @@ fn loadVal(cg: *CodeGen, reg: Reg, v: Val) Error!void {
         .addr => |m| try cg.e.lea(.qword, reg, m),
         .err => |name| try cg.loadError(reg, name),
         .mem => |m| try cg.loadKnown(reg, m, v.ty),
-        .xmm => |x| try cg.e.movFromXmm(sizeOf(Type.abiSize(cg.ip, v.ty)), .{ .reg = reg }, x),
+        .xmm => |x| try cg.e.movFromXmm(sizeOf(@max(4, Type.abiSize(cg.ip, v.ty))), .{ .reg = reg }, x),
     }
 }
 
@@ -8411,14 +8411,15 @@ fn checkCVectors(cg: *CodeGen, fn_ty: InternPool.FuncType, args: []const Ref) Er
 
 /// `variadic`: an argument without a parameter. The C conventions put a
 /// vector of over 16 bytes (a bool vector of over 128 elements; extern
-/// aggregates cannot hold vectors) in YMM or ZMM registers on a CPU with
-/// AVX, as upstream and Clang do. bs's code is SSE only, so it would pass
-/// them as it does without AVX, which a C or upstream caller or callee does
-/// not expect.
+/// aggregates cannot hold vectors), and a few unions, in YMM or ZMM
+/// registers on a CPU with AVX, as Clang does. bs's code is SSE only, so it
+/// would pass them as it does without AVX, which a C or upstream caller or
+/// callee does not expect.
 fn checkCVector(cg: *CodeGen, cc: InternPool.CallingConvention, ty: Index, variadic: bool) Error!void {
-    if (cc == .c) if (c_abi.unsupportedVector(cg.ip, ty, variadic)) |why|
+    const unsupported = if (cc == .x86_64_win) c_abi.unsupportedWinVector(cg.ip, ty, variadic) else c_abi.unsupportedVector(cg.ip, ty, variadic);
+    if (unsupported) |why|
         return cg.fail("bs cannot pass or return a vector {s} as C does ('{f}'); use a pointer to it", .{ why, cg.fmtType(ty) });
-    if (cg.emit.zcu.cpu.has(.x86, .avx) and c_abi.isWideVector(cg.ip, ty))
+    if (cg.emit.zcu.cpu.has(.x86, .avx) and c_abi.isWideVector(cg.ip, ty) or cc == .c and c_abi.isWideUnion(cg.ip, &cg.emit.zcu.cpu, ty))
         return cg.fail("a C-convention function passes '{f}' by value, which the target CPU's AVX puts in YMM or ZMM registers ('-mcpu'); bs generates SSE code only; pass it by pointer, or build this step with upstream zig", .{cg.fmtType(ty)});
 }
 
@@ -8496,7 +8497,9 @@ fn cCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem) Error!u8
     defer cg.gpa.free(mems);
     for (args, locs, mems) |a, l, *m| if (l != .none and l != .stack) switch (cg.cClass(a.ty)) {
         .agg, .int_pair, .elems => m.* = try cg.valMem(a),
-        else => {},
+        else => if (l == .split) {
+            m.* = try cg.valMem(a);
+        },
     };
     for (args, locs, mems) |a, l, m| if (l == .split) for (l.split, 0..) |part, i| if (part == .sse)
         try cg.loadXmmBytes(xmm_args[part.sse], offsetMem(m, 8 * i), ebBytes(Type.abiSize(ip, a.ty), i));
@@ -8643,10 +8646,10 @@ fn setupCParams(cg: *CodeGen) Error!void {
                 try cg.loadBytes(.rax, Mem.at(.rbp, @intCast(16 + off)), layout.size);
                 try cg.storeBytes(m, .rax, layout.size);
             },
-            .split => |parts| for (parts, 0..) |part, i| {
+            .split => |parts| for (parts, 0..) |part, i| if (part != .none) {
                 const n = ebBytes(size, i);
                 switch (part) {
-                    .none => {},
+                    .none => unreachable,
                     .gp => |r| try cg.storeBytes(offsetMem(m, 8 * i), c_arg_regs[r], n),
                     .sse => |x| try cg.storeXmm(offsetMem(m, 8 * i), xmm_args[x], n),
                     .stack => |off| {
@@ -8836,8 +8839,10 @@ fn cRet(cg: *CodeGen, operand: Ref) Error!void {
 /// containers, f128, and vectors of up to 16 bytes, in xmm0), or by
 /// reference (`ref`: as an argument, a pointer to a copy the caller makes;
 /// as a result, memory the caller passes a pointer to in the first
-/// position and the callee returns in rax).
-const WinClass = enum { none, int, sse, ref };
+/// position and the callee returns in rax). An `f80` is a result in st0
+/// (`x87`), and a vector of one 128-bit integer has two positions, or rax
+/// and rdx (`int_pair`), as Clang has them.
+const WinClass = enum { none, int, int_pair, sse, x87, ref };
 
 fn winClass(cg: *CodeGen, ty: Index, is_ret: bool) WinClass {
     const ip = cg.ip;
@@ -8846,13 +8851,12 @@ fn winClass(cg: *CodeGen, ty: Index, is_ret: bool) WinClass {
         .float => return switch (Type.floatBits(ip, ty)) {
             16, 32, 64 => .sse,
             128 => if (is_ret) .sse else .ref,
-            else => .ref,
+            else => if (is_ret) .x87 else .ref,
         },
         .vector => {
-            const v = ip.keyPayload(.vector_type, ty);
-            if (v.len == 1) return cg.winClass(v.child, is_ret);
-            const bytes = Type.abiSize(ip, v.child) * v.len;
-            return if (is_ret and v.child != .bool_type and bytes <= 16) .sse else .ref;
+            const elem = cg.winRegType(ty);
+            if (elem != ty) return if (Type.isInt(ip, elem) and Type.abiSize(ip, elem) == 16) .int_pair else cg.winClass(elem, is_ret);
+            return if (is_ret) .sse else .ref;
         },
         else => {},
     }
@@ -8860,6 +8864,14 @@ fn winClass(cg: *CodeGen, ty: Index, is_ret: bool) WinClass {
     if (cg.passInRegs(ty)) return .int;
     if (size == 16 and is_ret and (Type.isInt(ip, ty) or Type.isPacked(ip, ty))) return .sse;
     return .ref;
+}
+
+/// The type that a value of type `ty` has in a register: of a vector of one
+/// element, which Zig pads to 16 bytes, the element's. LLVM widens one of an
+/// f16, as it does longer vectors.
+fn winRegType(cg: *CodeGen, ty: Index) Index {
+    const v = cg.ip.keyAs(.vector_type, ty) orelse return ty;
+    return if (v.len == 1 and v.child != .f16_type) v.child else ty;
 }
 
 const win_arg_regs = [_]Reg{ .rcx, .rdx, .r8, .r9 };
@@ -8881,7 +8893,11 @@ fn winCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem, var_ar
     var n: u32 = @intFromBool(sret);
     for (args, pos) |a, *p| {
         p.* = n;
-        if (cg.winClass(a.ty, false) != .none) n += 1;
+        n += switch (cg.winClass(a.ty, false)) {
+            .none => 0,
+            .int_pair => 2,
+            else => 1,
+        };
     }
     cg.out_args_size = @max(cg.out_args_size, 32 + 8 * (@max(n, 4) - 4));
     for (args, mems) |a, *m| if (cg.winClass(a.ty, false) == .ref) {
@@ -8893,17 +8909,24 @@ fn winCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem, var_ar
         const at: Mem = .at(.rsp, @intCast(32 + 8 * (p - 4)));
         switch (cg.winClass(a.ty, false)) {
             .none => {},
-            .int, .sse => try cg.copyMem(at, try cg.valMem(a), Type.abiSize(ip, a.ty)),
+            .x87 => unreachable,
+            .int, .int_pair, .sse => try cg.copyMem(at, try cg.valMem(a), Type.abiSize(ip, cg.winRegType(a.ty))),
             .ref => {
                 try cg.e.lea(.qword, .rax, m);
                 try cg.e.mov(.qword, .{ .mem = at }, .{ .reg = .rax });
             },
         }
     };
+    for (args, pos, mems) |a, p, *m| if (p < 4 and cg.winClass(a.ty, false) == .int_pair) {
+        m.* = try cg.valMem(a);
+        if (p == 3) try cg.copyMem(.at(.rsp, 32), offsetMem(m.*, 8), 8);
+    };
     for (args, pos) |a, p| if (p < 4 and cg.winClass(a.ty, false) == .sse) try cg.loadXmm(xmm_args[p], a);
     for (args, pos, mems) |a, p, m| if (p < 4) switch (cg.winClass(a.ty, false)) {
         .none => {},
-        .int => try cg.loadVal(win_arg_regs[p], a),
+        .x87 => unreachable,
+        .int => try cg.loadVal(win_arg_regs[p], .{ .loc = a.loc, .ty = cg.winRegType(a.ty) }),
+        .int_pair => if (p == 3) try cg.e.mov(.qword, .{ .reg = .r9 }, .{ .mem = m }) else try cg.loadQwords(win_arg_regs[p], win_arg_regs[p + 1], m),
         .sse => if (var_args) try cg.e.movFromXmm(.qword, .{ .reg = win_arg_regs[p] }, xmm_args[p]),
         .ref => try cg.e.lea(.qword, win_arg_regs[p], m),
     };
@@ -8915,8 +8938,13 @@ fn winCallResult(cg: *CodeGen, ret_ty: Index, dst: ?Mem) Error!void {
     const m = dst orelse return;
     switch (cg.winClass(ret_ty, true)) {
         .none, .ref => {},
-        .int => try cg.storeReg(m, .rax, Type.abiSize(cg.ip, ret_ty)),
+        .int => try cg.storeReg(m, .rax, Type.abiSize(cg.ip, cg.winRegType(ret_ty))),
+        .int_pair => {
+            try cg.e.mov(.qword, .{ .mem = m }, .{ .reg = .rax });
+            try cg.e.mov(.qword, .{ .mem = offsetMem(m, 8) }, .{ .reg = .rdx });
+        },
         .sse => try cg.storeXmm(m, .xmm0, Type.abiSize(cg.ip, ret_ty)),
+        .x87 => try cg.e.fstp(.m80, m),
     }
 }
 
@@ -8955,7 +8983,17 @@ fn setupWinParams(cg: *CodeGen) Error!void {
         defer p += 1;
         if (p >= 4) {
             const off: i32 = @intCast(16 + 32 + 8 * (p - 4));
-            if (class == .ref) try refs.append(cg.gpa, .{ .inst = inst, .ptr = off }) else cg.homes[@backingInt(inst)] = .{ .slot = off };
+            if (class == .ref) {
+                try refs.append(cg.gpa, .{ .inst = inst, .ptr = off });
+            } else if (cg.winRegType(ty) == ty) {
+                cg.homes[@backingInt(inst)] = .{ .slot = off };
+            } else {
+                // Zig's vector is larger, and more aligned.
+                const m: Mem = .at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
+                try cg.copyMem(m, Mem.at(.rbp, off), Type.abiSize(ip, cg.winRegType(ty)));
+                cg.homes[@backingInt(inst)] = .{ .slot = m.disp };
+                if (class == .int_pair) p += 1;
+            }
             continue;
         }
         if (class == .ref) {
@@ -8966,7 +9004,17 @@ fn setupWinParams(cg: *CodeGen) Error!void {
         }
         const m: Mem = .at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
         cg.homes[@backingInt(inst)] = .{ .slot = m.disp };
-        if (class == .int) try cg.storeReg(m, win_arg_regs[p], size) else try cg.storeXmm(m, xmm_args[p], size);
+        switch (class) {
+            .none, .x87, .ref => unreachable,
+            .int => try cg.storeReg(m, win_arg_regs[p], Type.abiSize(ip, cg.winRegType(ty))),
+            .int_pair => {
+                try cg.e.mov(.qword, .{ .mem = m }, .{ .reg = win_arg_regs[p] });
+                p += 1;
+                if (p == 4) try cg.e.mov(.qword, .{ .reg = .rax }, .{ .mem = Mem.at(.rbp, 16 + 32) });
+                try cg.e.mov(.qword, .{ .mem = offsetMem(m, 8) }, .{ .reg = if (p == 4) .rax else win_arg_regs[p] });
+            },
+            .sse => try cg.storeXmm(m, xmm_args[p], size),
+        }
     }
     for (refs.items) |ref| {
         const ty = cg.ir.instructions.items(.data)[@backingInt(ref.inst)].arg.ty;
@@ -8983,8 +9031,10 @@ fn setupWinParams(cg: *CodeGen) Error!void {
 fn winRet(cg: *CodeGen, operand: Ref) Error!void {
     switch (cg.winClass(cg.fn_ty.return_type, true)) {
         .none => {},
-        .int => try cg.load(.rax, operand),
+        .int => try cg.loadVal(.rax, .{ .loc = (try cg.valOf(operand)).loc, .ty = cg.winRegType(cg.fn_ty.return_type) }),
+        .int_pair => try cg.loadQwords(.rax, .rdx, try cg.memOf(operand)),
         .sse => try cg.loadXmm(.xmm0, try cg.valOf(operand)),
+        .x87 => try cg.e.fld(.m80, try cg.memOf(operand)),
         .ref => {
             try cg.e.mov(.qword, .{ .reg = .r10 }, .{ .mem = Mem.at(.rbp, cg.ret_ptr_slot.?) });
             try cg.copyTo(Mem.at(.r10, 0), operand);
