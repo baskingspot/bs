@@ -282,6 +282,40 @@ test "edits after a function's result length was known" {
     }.check);
 }
 
+// `get` has the code of `next`, which the backend inlines, and with it that
+// of `last`, which Sema does. `verify` compares the lines the build kept.
+test "edit that only moves the lines of a function inlined two levels down" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig",
+                \\const a = @import("a.zig");
+                \\pub fn main() u8 {
+                \\    return get(5);
+                \\}
+                \\noinline fn get(x: u8) u8 {
+                \\    return next(x) *% 3;
+                \\}
+                \\fn next(x: u8) u8 {
+                \\    return a.last(x) +% 1;
+                \\}
+                \\
+            );
+            const last =
+                \\pub inline fn last(x: u8) u8 {
+                \\    var r = x;
+                \\    r = r *% 3 +% 6;
+                \\    return r;
+                \\}
+                \\
+            ;
+            try p.write("a.zig", last);
+            try p.expectExit("m.zig", .{}, 66);
+            try p.write("a.zig", "\n" ++ last);
+            try p.expectExit("m.zig", .{}, 66);
+        }
+    }.check);
+}
+
 // `useAir` takes `thing`'s address, so an edit that breaks `thing` leaves
 // `useAir` as it was, and a lazy build enters `thing` from it. But `create`,
 // its only referrer, now fails first, so a full build never reaches `thing`

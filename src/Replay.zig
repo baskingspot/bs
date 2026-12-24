@@ -1415,9 +1415,16 @@ fn inlineMoved(r: *Replay, d: u32, depth: u32) !bool {
         var moved = false;
         for (m.deps(p)) |e| {
             const dd = Manifest.Edge.nodeOf(e);
-            if (m.node(dd).tag != @backingInt(Tag.func_inline) or !try r.inlineMoved(dd, depth - 1)) continue;
+            const dtag = std.enums.fromInt(Tag, m.node(dd).tag) orelse continue;
+            // As in `walkNode`: Sema's inline calls, and the backend's.
+            const in_changed = switch (dtag) {
+                .func_body => r.inChangedInput(dd),
+                .func_inline => try r.inlineMoved(dd, depth - 1),
+                else => continue,
+            };
+            if (!in_changed) continue;
             moved = true;
-            _ = try r.dependee(dd, .func_inline);
+            _ = try r.dependee(dd, dtag);
         }
         if (moved) return true;
     }
