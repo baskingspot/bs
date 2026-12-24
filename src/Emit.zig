@@ -1714,6 +1714,13 @@ pub fn finish(emit: *Emit) !bool {
         const nav = ip.getNav(nav_index);
         if (nav.status == .resolved and ip.keyTag(nav.val) != .func) try emit.navs.put(emit.gpa, nav_index, {});
     }
+    // Each refers to itself, so that the cache links it as long as the
+    // program names it.
+    for (zcu.placed_navs.items) |nav| {
+        emit.owner = .{ .unit = .{ .nav_val = nav } };
+        defer emit.owner = .link;
+        _ = try emit.navKey(nav);
+    }
     // The threads go back to the Io for the cache's recording and the
     // link, which run concurrently.
     if (emit.pool) |pool| stopWorkers(pool);

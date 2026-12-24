@@ -1497,6 +1497,33 @@ test "edit that moves a type to where another one was" {
     }.check);
 }
 
+// As upstream, whether or not code reads or writes it.
+test "a variable in a section is linked while the program names it" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            for ([_]struct { []const u8, u8 }{
+                .{ "", 0 },
+                .{ "comptime { _ = &entry; }", 1 },
+                .{ "comptime { _ = @TypeOf(&entry); }", 1 },
+                .{ "", 0 },
+                .{ "export fn f() u8 { return entry; }", 1 },
+                .{ "comptime { _ = &entry; }\nexport fn f() u8 { return entry; }", 1 },
+                .{ "comptime { _ = &entry; }", 1 },
+            }) |step| {
+                try p.write("m.zig", try p.arena.print(
+                    \\var entry: u8 linksection("entries") = 1;
+                    \\pub fn main() u8 {{
+                    \\    return if (@extern(?*const u8, .{{ .name = "__start_entries", .linkage = .weak }})) |e| e.* else 0;
+                    \\}}
+                    \\{s}
+                    \\
+                , .{step[0]}));
+                try p.expectExit("m.zig", .{}, step[1]);
+            }
+        }
+    }.check);
+}
+
 // The section of a variable or a function is a result of its declaration,
 // whatever file its name comes from.
 test "edits to the name of a linksection" {

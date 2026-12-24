@@ -107,14 +107,15 @@ pub const Order = struct {
 };
 
 /// Orders the atoms of `input`, whose keys are distinct: those in no named
-/// section, then the init and fini arrays by priority, then each named
-/// section's, by its name. Atoms otherwise keep their order. `relocated`
+/// section, then the init and fini arrays by priority, an object's before
+/// Zig's as lld's command line has them, then each named section's, by its
+/// name. Atoms otherwise keep their order. `relocated`
 /// says that the loader may write absolute addresses, which read-only
 /// sections then cannot hold. A section starts aligned for all of its
 /// atoms: its first one is. Fails if a section holds both code and data,
 /// or thread-local and other data, after setting `mixed` to its name.
 pub fn order(arena: Allocator, input: anytype, places: *const Places, relocated: bool, mixed: *[]const u8) error{ OutOfMemory, MixedSection }!Order {
-    const Entry = struct { atom: u32, priority: u32 };
+    const Entry = struct { atom: u32, priority: u32, zig: bool };
     var rest: std.ArrayList(u32) = try .initCapacity(arena, input.len());
     var arrays: std.ArrayList(Entry) = .empty;
     var named: std.array_hash_map.String(std.ArrayList(u32)) = .empty;
@@ -124,7 +125,7 @@ pub fn order(arena: Allocator, input: anytype, places: *const Places, relocated:
         const place = places.get(a.key);
         switch (a.section) {
             .preinit_array, .init_array, .fini_array => {
-                try arrays.append(arena, .{ .atom = i, .priority = if (place) |p| priority(p.name) orelse 1 << 16 else 1 << 16 });
+                try arrays.append(arena, .{ .atom = i, .priority = if (place) |p| priority(p.name) orelse 1 << 16 else 1 << 16, .zig = place != null and place.?.path.len != 0 });
                 continue;
             },
             else => {},
@@ -139,7 +140,8 @@ pub fn order(arena: Allocator, input: anytype, places: *const Places, relocated:
     }
     std.sort.pdq(Entry, arrays.items, {}, struct {
         fn lt(_: void, a: Entry, b: Entry) bool {
-            return if (a.priority != b.priority) a.priority < b.priority else a.atom < b.atom;
+            if (a.priority != b.priority) return a.priority < b.priority;
+            return if (a.zig != b.zig) b.zig else a.atom < b.atom;
         }
     }.lt);
     for (arrays.items) |e| rest.appendAssumeCapacity(e.atom);

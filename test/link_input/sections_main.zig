@@ -4,9 +4,9 @@
 //! `linksection` places variables, thread-locals and functions in output
 //! sections of their names, together with C's of the same name, whose
 //! bounds both languages read; the entries of .init_array run in the order
-//! of their priorities. Upstream's LLVM build prints the same but for its
-//! order of the two entries without a priority and for .bss.zeros, which
-//! lld merges into .bss.
+//! of their priorities, C's before Zig's of the same one. Nothing but a
+//! reference in a comptime block puts the first in the program. Upstream's
+//! LLVM build prints the same but for .bss.zeros, which lld merges into .bss.
 const std = @import("std");
 const elf = std.elf;
 
@@ -14,11 +14,14 @@ extern var order: c_int;
 fn first() callconv(.c) void {
     order = order * 10 + 1;
 }
-fn third() callconv(.c) void {
-    order = order * 10 + 3;
+fn fourth() callconv(.c) void {
+    order = order * 10 + 4;
 }
-export const at_first: *const fn () callconv(.c) void linksection(".init_array.150") = &first;
-export const at_third: *const fn () callconv(.c) void linksection(".init_array") = &third;
+const at_first: *const fn () callconv(.c) void linksection(".init_array.150") = &first;
+export const at_fourth: *const fn () callconv(.c) void linksection(".init_array") = &fourth;
+comptime {
+    _ = &at_first;
+}
 
 export const e1: c_int linksection("entries") = 100;
 export const e2: c_int linksection("entries") = 200;

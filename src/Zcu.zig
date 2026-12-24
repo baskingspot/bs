@@ -198,6 +198,10 @@ link_libunwind: bool,
 test_filters: []const []const u8,
 /// Test declarations to run, in discovery order.
 test_functions: std.ArrayList(InternPool.NavIndex),
+/// The variables with a `linksection` that this build analyzed or loaded, which are
+/// linked whether or not code reads them (`Emit.finish`): `_ = &hook`
+/// registers a function in .init_array.
+placed_navs: std.ArrayList(InternPool.NavIndex),
 errors: std.ArrayList(ErrorMsg),
 /// `@compileLog` lines in analysis order (`Sema.zirCompileLog`). Like an
 /// error, any fails the build.
@@ -648,6 +652,7 @@ pub fn init(gpa: Allocator, io: Io, fe: *Frontend, wanted_threads: usize) !Zcu {
         .link_libunwind = false,
         .test_filters = &.{},
         .test_functions = .empty,
+        .placed_navs = .empty,
         .errors = .empty,
         .compile_logs = .empty,
         .lint_covered = .{},
@@ -715,6 +720,7 @@ pub fn deinit(zcu: *Zcu) void {
     zcu.embed_files.deinit(gpa);
     zcu.rt_helpers.deinit(gpa);
     zcu.test_functions.deinit(gpa);
+    zcu.placed_navs.deinit(gpa);
     zcu.errors.deinit(gpa);
     zcu.dep_stack.deinit(gpa);
     zcu.compile_logs.deinit(gpa);
@@ -1605,17 +1611,14 @@ pub fn ensureNavVal(zcu: *Zcu, nav_index: InternPool.NavIndex) Sema.CompileError
         .unresolved => {},
     }
     nav.status = .resolving;
-    if (zcu.replay) |r| if (try r.loadNav(nav_index)) {
-        nav.status = .resolved;
-        if (nav.linkage == .@"export" and zcu.ip.indexToKey(nav.val) == .func) _ = try zcu.queueFunc(nav.val);
-        return;
-    };
-    Sema.analyzeNavVal(zcu, nav_index) catch |err| {
+    if (!(if (zcu.replay) |r| try r.loadNav(nav_index) else false)) Sema.analyzeNavVal(zcu, nav_index) catch |err| {
         nav.status = if (err == error.Speculation) .unresolved else .failed;
         return err;
     };
     nav.status = .resolved;
-    if (nav.linkage == .@"export" and zcu.ip.keyTag(nav.val) == .func) _ = try zcu.queueFunc(nav.val);
+    if (zcu.ip.keyTag(nav.val) == .func) {
+        if (nav.linkage == .@"export") _ = try zcu.queueFunc(nav.val);
+    } else if (nav.section != .empty and nav.linkage != .@"extern") try zcu.placed_navs.append(zcu.gpa, nav_index);
 }
 
 /// Resolves the fields and layout of a struct type (its `type_layout` unit).
