@@ -7139,3 +7139,29 @@ pub const case_5740 = .{ struct {
         return same(true, 6);
     }
 }.start, 7 };
+/// Pointer casts into optional slices, and order between a C pointer and
+/// its peers, null among them. A pointer to an empty tuple is any slice.
+pub const case_5741 = .{ struct {
+    noinline fn bytes(p: ?*const [2]u32) ?[]const u8 {
+        return @ptrCast(p);
+    }
+    noinline fn words(p: ?[]align(4) const u8) []const u32 {
+        return @ptrCast(p);
+    }
+    noinline fn below(p: [*c]const u8, q: *const u8) bool {
+        return p < q and q > p and null < p and p >= null;
+    }
+    const known: ?[]const u8 = @ptrCast(@as(?*const [2]u32, &.{ 1, 2 }));
+    pub fn start() u32 {
+        const x: [2]u32 = .{ 0x04030201, 2 };
+        const b = bytes(&x).?;
+        if (b.len != 8 or b[2] != 3) return 1;
+        if (comptime known.?.len != 8) return 2;
+        const w = words(@as([]align(4) const u8, @ptrCast(&x)));
+        if (w.len != 2 or w[1] != 2) return 3;
+        if (!below(&b[0], &b[1]) or below(&b[1], &b[0]) or below(null, &b[0])) return 4;
+        const none = &.{};
+        const text: [:0]u8 = none;
+        return 7 + text[text.len];
+    }
+}.start, 7 };
