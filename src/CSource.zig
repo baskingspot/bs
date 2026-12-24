@@ -375,8 +375,8 @@ pub const Batch = struct {
             j.state = .done;
             return;
         }
-        // Warnings print as upstream's `zig cc` would; upstream's build
-        // drops them, so only `BS_CC_WARNINGS` shows them.
+        // A compile that succeeds drops its warnings, as upstream's build
+        // does.
         j.inputs = try ToolRecord.commit(b.gpa, arena, io, known, .{
             .record_path = j.record_path,
             .out_path = j.out_path,

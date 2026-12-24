@@ -45,9 +45,8 @@ pub const Options = struct {
     codegen: Codegen = .modes,
     command: Command,
     root_src_path: []const u8,
-    /// The root module's directory if not `root_src_path`'s (only for
-    /// tools bs builds, `Frontend.Options.root_dir`): `--bs-root-dir`, for
-    /// translate-c built in a child bs (`TranslateC.ensureBinary`).
+    /// The root module's directory if not `root_src_path`'s: only for a
+    /// tool bs builds, which no flag sets (`BuildRunner.compileTool`).
     root_dir: ?[]const u8 = null,
     name: ?[]const u8 = null,
     emit_bin: union(enum) { default, path: []const u8, none } = .default,
@@ -669,8 +668,6 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         } else if (std.mem.startsWith(u8, arg, "--error-format=")) {
             const v = arg["--error-format=".len..];
             opts.error_format = std.meta.stringToEnum(diag.Format, v) orelse diag.fatal("invalid --error-format '{s}': expected 'text' or 'json'", .{v});
-        } else if (std.mem.eql(u8, arg, "--bs-root-dir")) {
-            opts.root_dir = nextArg(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--debug-dump-ir")) {
             opts.dump_ir = true;
         } else if (std.mem.eql(u8, arg, "--stack")) {
