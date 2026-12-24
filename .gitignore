@@ -11,3 +11,4 @@ __pycache__/
 .envrc.local
 /tools/edithunt/.work/
 /test/diag/arith_operand
+/tools/abihunt/.work/
