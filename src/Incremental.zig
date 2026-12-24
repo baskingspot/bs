@@ -3313,20 +3313,21 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     var reached = try inc.reachedNow(rp, nodes, final, write, node_refs.items, ref_starts, n_new);
     defer reached.deinit(gpa);
     try inc.checkGone(rp, final, write, &reached);
-    // A namespace with tests that is no longer reached: the test list
-    // changed, which a lazy build does not set (`builtin.test_functions`'s
-    // data from the manifest would still list them). A root that is not a
-    // `comptime` block is a test or an export; exports alone need no
-    // fallback, so only a test build checks.
-    if (zcu.is_test) {
-        var before = try m.reachedSet(gpa);
-        defer before.deinit(gpa);
+    // The exports and tests are as the last full record has them, so what
+    // made one must do so still: a namespace with a root that is not a
+    // `comptime` block, and a unit with an `@export` (its `analyze`
+    // reference). One that ran again would be in `zcu.exports`.
+    {
+        var gone = try m.reachedSet(gpa);
+        defer gone.deinit(gpa);
         const word_bits = @bitSizeOf(std.bit_set.Dynamic.MaskInt);
-        for (before.masks[0 .. (n_prev + word_bits - 1) / word_bits], 0..) |*w, k| w.* &= ~reached.masks[k];
-        var it = before.iterator(.{});
-        while (it.next()) |x| if (m.node(@intCast(x)).tag == @backingInt(Tag.namespace)) {
-            for (m.nodeRefs(@intCast(x))) |ref| if (ref.kind == .root and m.node(ref.value).tag != @backingInt(Tag.comptime_decl))
-                return inc.lazyFallback("tests no longer reached", .{});
+        for (gone.masks[0 .. (n_prev + word_bits - 1) / word_bits], 0..) |*w, k| w.* &= ~reached.masks[k];
+        for (nodes, final, write) |n, f, w| if (w and f < n_prev and n.tag != .namespace) gone.set(f);
+        var it = gone.iterator(.{});
+        while (it.next()) |x| for (m.nodeRefs(@intCast(x))) |ref| {
+            // A `root` of another node is a compiler_rt function's.
+            if (ref.kind == .analyze or (ref.kind == .root and m.node(@intCast(x)).tag == @backingInt(Tag.namespace) and m.node(ref.value).tag != @backingInt(Tag.comptime_decl)))
+                return inc.lazyFallback("exports or tests no longer reached", .{});
         };
     }
     // Which nodes are live now: those the walk reached, and those written

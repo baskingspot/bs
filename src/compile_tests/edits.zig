@@ -1085,6 +1085,39 @@ test "objects and archives built again after edits" {
     }.check);
 }
 
+// The edit is not in what exports: a constant it reads, or an import of its
+// file. Until this was checked, the last build's export stayed, as a symbol of
+// the function if something still linked it and as an undefined one if not.
+test "edits that take an export away" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("a.zig", "pub noinline fn f() callconv(.c) u8 { return 7; }\n");
+            try p.write("b.zig", "export fn direct() void {}\n");
+            for ([_]core.options.Command{ .build_exe, .build_obj }) |command| for ([_][]const u8{ "return 0;", "return @import(\"a.zig\").f();" }) |body| {
+                const program =
+                    \\export fn kept() void {{}}
+                    \\const c = @import("c.zig");
+                    \\comptime {{ if (c.on) @export(&@import("a.zig").f, .{{ .name = "exported" }}); }}
+                    \\comptime {{ if (c.file) _ = @import("b.zig"); }}
+                    \\pub fn main() u8 {{ {s} }}
+                    \\
+                ;
+                try p.write("m.zig", try p.arena.print(program, .{body}));
+                const options: Project.Options = .{ .command = command, .local = try p.arena.print("{t}-{d}", .{ command, body.len }), .donors = false };
+                for ([_][3][]const u8{
+                    .{ "true", "true", "no manifest" },
+                    .{ "false", "true", "building again eagerly" },
+                    .{ "false", "false", "building again eagerly" },
+                    .{ "true", "false", "building again eagerly" },
+                }) |step| {
+                    try p.write("c.zig", try p.arena.print("pub const on = {s};\npub const file = {s};\n", .{ step[0], step[1] }));
+                    try p.expectFull("m.zig", options, step[2]);
+                }
+            };
+        }
+    }.check);
+}
+
 // Clang compiles again only what changed, and the build must take the new
 // object, at the old one's path, for a changed link input.
 test "edits of C, assembly and LLVM IR sources and their headers" {
