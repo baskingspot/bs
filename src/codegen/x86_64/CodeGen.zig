@@ -699,8 +699,11 @@ fn fail(cg: *CodeGen, comptime fmt: []const u8, args: anytype) Error {
 
 pub fn allocSlot(cg: *CodeGen, size: u64, alignment: u64) Error!i32 {
     if (alignment > 16) return cg.fail("stack values aligned to more than 16 bytes", .{});
-    cg.slots_size = std.mem.alignForward(u32, cg.slots_size + @as(u32, @intCast(size)), @intCast(@max(alignment, 1)));
-    return -@as(i32, @intCast(cg.slots_size));
+    // Offsets from rbp are 32 bits, and the outgoing arguments come after.
+    const end = std.mem.alignForward(u64, cg.slots_size +| size, @max(alignment, 1));
+    if (end > std.math.maxInt(i32)) return cg.fail("a function with more than 2 GiB of locals", .{});
+    cg.slots_size = @intCast(end);
+    return -@as(i32, @intCast(end));
 }
 
 fn slotFor(cg: *CodeGen, inst: Inst.Index, ty: Index) Error!Home {
@@ -3851,12 +3854,14 @@ pub fn allocAlignment(cg: *CodeGen, ty: Index) u64 {
     return @max(Type.abiAlignment(cg.ip, info.child), if (info.flags.alignment == 0) 1 else @as(u64, 1) << @intCast(info.flags.alignment - 1));
 }
 
-/// The value of an integer constant operand that fits in 32 bits.
-fn constIndex(cg: *CodeGen, ref: Ref) ?u64 {
-    const v = ref.toInterned() orelse return null;
+/// The offset of element `index` of pointer type `ty`, if constant and one
+/// that a 32-bit displacement holds.
+fn constOffset(cg: *CodeGen, ty: Index, index: Ref) ?u64 {
+    const v = index.toInterned() orelse return null;
     if (cg.ip.keyTag(v) != .int) return null;
     const k = cg.ip.intValue(u64, v) orelse return null;
-    return if (k <= std.math.maxInt(i32)) k else null;
+    const off = std.math.mul(u64, k, Type.abiSize(cg.ip, Type.ptrInfo(cg.ip, ty).child)) catch return null;
+    return if (off <= std.math.maxInt(i32)) off else null;
 }
 
 /// Whether pointer `ref` will be a frame address (`Home.frame_addr`): an
@@ -3865,6 +3870,8 @@ fn constIndex(cg: *CodeGen, ref: Ref) ?u64 {
 fn frameFoldable(cg: *CodeGen, ref: Ref) bool {
     const ip = cg.ip;
     var cur = ref;
+    // The offsets so far, which `foldFrame` adds up in 32 bits.
+    var sum: u64 = 0;
     // Bounded: a chain of fields of fields is short.
     for (0..8) |_| {
         const i = cur.toIndex() orelse return false;
@@ -3876,17 +3883,17 @@ fn frameFoldable(cg: *CodeGen, ref: Ref) bool {
             .struct_field_ptr => {
                 const sf = cg.ir.extraData(Ir.StructField, data.ty_pl.payload).data;
                 const container = Type.ptrInfo(ip, cg.typeOf(sf.operand)).child;
-                if (Type.fieldOffset(ip, container, sf.index) > std.math.maxInt(i32)) return false;
+                sum += Type.fieldOffset(ip, container, sf.index);
                 cur = sf.operand;
             },
             .ptr_elem_ptr, .ptr_add => {
                 const bin = cg.ir.extraData(Ir.Bin, data.ty_pl.payload).data;
-                const k = cg.constIndex(bin.rhs) orelse return false;
-                if (k * Type.abiSize(ip, Type.ptrInfo(ip, data.ty_pl.ty).child) > std.math.maxInt(i32)) return false;
+                sum += cg.constOffset(data.ty_pl.ty, bin.rhs) orelse return false;
                 cur = bin.lhs;
             },
             else => return false,
         }
+        if (sum > std.math.maxInt(i32)) return false;
     }
     return false;
 }
@@ -3894,19 +3901,20 @@ fn frameFoldable(cg: *CodeGen, ref: Ref) bool {
 /// Gives pointer `inst`, `base + off`, the frame address it is if `base`
 /// is one, or the register address it is if `addrFoldable` chose it and
 /// `base` got a register; returns whether it did.
-fn foldFrame(cg: *CodeGen, inst: Inst.Index, base: Ref, off: u64) bool {
+fn foldFrame(cg: *CodeGen, inst: Inst.Index, base: Ref, off_in: u64) bool {
     const b = base.toIndex() orelse return false;
+    const off = std.math.cast(i32, off_in) orelse return false;
     switch (cg.homes[@backingInt(b)]) {
         .frame_addr => |o| {
-            cg.homes[@backingInt(inst)] = .{ .frame_addr = o + @as(i32, @intCast(off)) };
+            cg.homes[@backingInt(inst)] = .{ .frame_addr = std.math.add(i32, o, off) catch return false };
             return true;
         },
         .reg => |r| if (cg.addr_base[@backingInt(inst)] != no_base and cg.homes[@backingInt(inst)] == .none) {
-            cg.homes[@backingInt(inst)] = .{ .reg_addr = .{ .base = r, .off = @intCast(off) } };
+            cg.homes[@backingInt(inst)] = .{ .reg_addr = .{ .base = r, .off = off } };
             return true;
         },
         .reg_addr => |a| if (cg.addr_base[@backingInt(inst)] != no_base and cg.homes[@backingInt(inst)] == .none) {
-            cg.homes[@backingInt(inst)] = .{ .reg_addr = .{ .base = a.base, .off = a.off + @as(i32, @intCast(off)) } };
+            cg.homes[@backingInt(inst)] = .{ .reg_addr = .{ .base = a.base, .off = std.math.add(i32, a.off, off) catch return false } };
             return true;
         },
         else => {},
@@ -4035,8 +4043,7 @@ fn addrFoldable(cg: *CodeGen, inst: Inst.Index) bool {
         },
         else => blk: {
             const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
-            const k = cg.constIndex(bin.rhs) orelse return false;
-            break :blk .{ bin.lhs, k *% Type.abiSize(ip, Type.ptrInfo(ip, data.ty_pl.ty).child) };
+            break :blk .{ bin.lhs, cg.constOffset(data.ty_pl.ty, bin.rhs) orelse return false };
         },
     };
     if (off > 1 << 30) return false;
@@ -4527,16 +4534,24 @@ pub fn giveBack(cg: *CodeGen, b: struct { Reg, u16 }) Error!void {
 
 /// `d = ptr + off`.
 fn addrPlus(cg: *CodeGen, d: Reg, ptr: Ref, off: u64) Error!void {
+    var rest = off;
     switch (try cg.locOf(ptr)) {
-        .addr => |m| try cg.e.lea(.qword, d, offsetMem(m, off)),
-        .reg => |r| if (off != 0)
-            try cg.e.lea(.qword, d, Mem.at(r, @intCast(off)))
-        else if (r != d)
-            try cg.e.mov(.qword, .{ .reg = d }, .{ .reg = r }),
-        else => {
-            try cg.load(d, ptr);
-            if (off != 0) try cg.e.alu(.add, .qword, .{ .reg = d }, .{ .imm = @intCast(off) });
+        .addr => |m| {
+            const fits = m.disp + @as(i64, @intCast(off)) <= std.math.maxInt(i32);
+            if (fits) rest = 0;
+            try cg.e.lea(.qword, d, if (fits) offsetMem(m, off) else m);
         },
+        .reg => |r| if (off != 0 and off <= std.math.maxInt(i32)) {
+            rest = 0;
+            try cg.e.lea(.qword, d, Mem.at(r, @intCast(off)));
+        } else if (r != d) try cg.e.mov(.qword, .{ .reg = d }, .{ .reg = r }),
+        else => try cg.load(d, ptr),
+    }
+    // Under 4 GiB, the largest struct, but over what one immediate holds.
+    while (rest != 0) {
+        const part = @min(rest, std.math.maxInt(i32));
+        try cg.e.alu(.add, .qword, .{ .reg = d }, .{ .imm = @intCast(part) });
+        rest -= part;
     }
 }
 
@@ -4584,7 +4599,7 @@ fn elemAddrTo(cg: *CodeGen, inst: Inst.Index, d: Reg, is_slice: bool, base: Ref,
         break :blk d;
     } else try cg.regOf(base, d);
     if (index.toInterned() != null) switch (try cg.locOf(index)) {
-        .imm => |v| if (std.math.cast(i32, @as(i64, @bitCast(v)) *% @as(i64, @intCast(size)))) |off| {
+        .imm => |v| if (std.math.cast(i32, @as(i64, @bitCast(v *% size)))) |off| {
             if (off != 0) return cg.e.lea(.qword, d, Mem.at(base_reg, off));
             if (base_reg != d) try cg.e.mov(.qword, .{ .reg = d }, .{ .reg = base_reg });
             return;
@@ -4624,7 +4639,7 @@ fn elemAddrTo(cg: *CodeGen, inst: Inst.Index, d: Reg, is_slice: bool, base: Ref,
             borrowed = try cg.borrowReg(inst, d.bit());
             break :t borrowed.?[0];
         };
-        try cg.e.imul(.qword, t, .{ .reg = idx }, @intCast(size));
+        try cg.mulConst(t, idx, size);
         try cg.e.lea(.qword, d, .{ .base = .{ .reg = base_reg }, .index = .{ .reg = t } });
     }
     if (borrowed) |b| try cg.giveBack(b);
@@ -5663,8 +5678,8 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
         .ptr_elem_ptr, .slice_elem_ptr, .ptr_add => {
             const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
             const elem_ty = Type.ptrInfo(ip, data.ty_pl.ty).child;
-            if (tag != .slice_elem_ptr) if (cg.constIndex(bin.rhs)) |k| {
-                if (cg.foldFrame(inst, bin.lhs, k *% Type.abiSize(ip, elem_ty))) return;
+            if (tag != .slice_elem_ptr) if (cg.constOffset(data.ty_pl.ty, bin.rhs)) |off| {
+                if (cg.foldFrame(inst, bin.lhs, off)) return;
             };
             const d = cg.destReg(inst);
             try cg.elemAddrTo(inst, d, tag == .slice_elem_ptr, bin.lhs, bin.rhs, Type.abiSize(ip, elem_ty));
@@ -6303,9 +6318,20 @@ fn elemAddr(cg: *CodeGen, reg: Reg, is_slice: bool, base: Ref, index: Ref, size:
     try cg.scaleAdd(reg, .rcx, size);
 }
 
+/// `d = r * k`.
+fn mulConst(cg: *CodeGen, d: Reg, r: Reg, k: u64) Error!void {
+    if (std.math.cast(i32, k)) |imm| return cg.e.imul(.qword, d, .{ .reg = r }, imm);
+    // No immediate holds it: from memory, since no register is free.
+    const m: Mem = .at(.rbp, try cg.allocSlot(8, 8));
+    try cg.e.mov(.dword, .{ .mem = m }, .{ .imm = @as(i32, @bitCast(@as(u32, @truncate(k)))) });
+    try cg.e.mov(.dword, .{ .mem = offsetMem(m, 4) }, .{ .imm = @as(i32, @bitCast(@as(u32, @intCast(k >> 32)))) });
+    if (d != r) try cg.e.mov(.qword, .{ .reg = d }, .{ .reg = r });
+    try cg.e.imul(.qword, d, .{ .mem = m }, null);
+}
+
 fn scaleAdd(cg: *CodeGen, reg: Reg, index: Reg, size: u64) Error!void {
     if (size == 0) return;
-    if (size != 1) try cg.e.imul(.qword, index, .{ .reg = index }, @intCast(size));
+    if (size != 1) try cg.mulConst(index, index, size);
     try cg.e.alu(.add, .qword, .{ .reg = reg }, .{ .reg = index });
 }
 

@@ -407,7 +407,8 @@ pub fn abiSize(ip: *const InternPool, ty: Index) u64 {
         .@"anyframe" => 8,
         .array => blk: {
             const a = ip.keyPayload(.array_type, ty);
-            break :blk a.lenIncludingSentinel() * abiSize(ip, a.child);
+            // A pointer may point to one larger than the address space.
+            break :blk a.lenIncludingSentinel() *| abiSize(ip, a.child);
         },
         .vector => blk: {
             // Upstream's stage2_x86_64 layout: bools are bits, other
