@@ -2431,6 +2431,10 @@ pub const TlsTarget = struct {
 /// writes (TPOFF64 or TLS_TPREL64; ElfInput's `slot` is the same atom). bs's shared
 /// objects import no thread-locals.
 pub fn tlsTarget(emit: *Emit, name: []const u8) !TlsTarget {
+    if (emit.has_inputs and !emit.sharedTls(name)) {
+        _ = try emit.useExtern(name, false);
+        return .{ .key = externAddrKey(name), .local = true };
+    }
     try emit.addRef(.exports);
     if (try emit.userExport(name)) |key| return .{ .key = key, .local = true };
     if (emit.obj and !emit.shared) return .{ .key = try emit.useImport(name, .{ .tls = true }), .local = false };
@@ -2439,10 +2443,6 @@ pub fn tlsTarget(emit: *Emit, name: []const u8) !TlsTarget {
         const zeros: [8]u8 = @splat(0);
         const kind: Atom.Reloc.Kind = if (emit.zcu.ip.target == .aarch64_linux) .aarch64_tprel64 else .x86_64_tpoff64;
         return .{ .key = try emit.contentAtom(8, &zeros, &.{imp}, &.{.init(0, kind, 0, 0)}), .local = false, .slot = true };
-    }
-    if (emit.has_inputs) {
-        _ = try emit.useExtern(name, false);
-        return .{ .key = externAddrKey(name), .local = true };
     }
     if (emit.shared)
         try emit.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "bs does not import thread-local symbols into shared objects yet: {s}", .{name})

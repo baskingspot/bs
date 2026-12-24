@@ -3172,11 +3172,18 @@ fn fallBack(inc: *Incremental) error{LazyFallback} {
 
 /// For a lazy build that failed: builds again eagerly if a unit with an
 /// error may be one a full build does not reach (`Replay.errorsReached`).
-pub fn checkLazyErrors(inc: *Incremental) !void {
+pub fn checkLazyErrors(inc: *Incremental, emit: *const Emit) !void {
     const r = inc.replay orelse return;
-    if (!r.lazy or try r.errorsReached()) return;
-    if (inc.timing) print("cache: building again eagerly: an error may be in a unit a full build does not reach\n", .{});
+    if (!r.lazy or !bindsExports(emit) and try r.errorsReached()) return;
+    if (inc.timing) print("cache: building again eagerly: an error may be in a unit a full build does not reach, or of an export this build does not know\n", .{});
     return inc.fallBack();
+}
+
+/// Whether code of this build depends on the exports (`Emit.pcrelTarget`),
+/// of which a lazy build knows only those of what it analyzed or loaded.
+fn bindsExports(emit: *const Emit) bool {
+    for (emit.unit_refs.items) |ur| if (ur.ref == .exports) return true;
+    return false;
 }
 
 /// Ends the replay of a build that the caller builds again
@@ -3211,6 +3218,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     // lowered without analyzing them (green, but never lowered before).
     for (zcu.exports.items) |e| if (e.unit != null) return inc.lazyFallback("an @export ran again", .{});
     if (zcu.global_asm.items.len != 0) return inc.lazyFallback("container-level assembly ran again", .{});
+    if (bindsExports(emit)) return inc.lazyFallback("code that holds an export was generated again", .{});
     for (emit.atom_owners.items) |owner| switch (owner) {
         .unit => |u| if (!zcu.deps.contains(u)) return inc.lazyFallback("a declaration's data is new", .{}),
         .content, .link, .input => {},

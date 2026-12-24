@@ -1260,7 +1260,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     if (lint_cfg) |cfg| if (zcu.lint_findings.items.len != 0) {
         astgen_errors = try std.mem.concat(arena, diag.Diagnostic, &.{ astgen_errors, try semaLintDiagnostics(arena, &fe, &zcu, cfg, paths) });
     };
-    if (zcu.failed()) if (inc_opt) |i| try i.checkLazyErrors();
+    if (zcu.failed()) if (inc_opt) |i| try i.checkLazyErrors(&emit);
     // A lazy edit build leaves the test list as the last build linked it.
     if (is_test and !(if (zcu.replay) |r| r.lazy else false)) Sema.populateTestFunctions(&zcu) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

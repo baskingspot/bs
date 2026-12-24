@@ -1149,6 +1149,13 @@ test "edits of an export that code reaches without a slot" {
                 try p.write("m.zig", try p.arena.print(program, .{ "", kind[0], "comptime { @export(&y, .{ .name = \"x\" }); }", kind[1] }));
                 try p.expectExit("m.zig", options, 28);
             }
+            // The first such code, in a build that has no other use of the
+            // file with the export.
+            try p.write("x.zig", "export var x: u8 = 5;\n");
+            for ([_][]const u8{ "3", "@extern(*u8, .{ .name = \"x\", .relocation = .pcrel, .visibility = .hidden }).*" }, [_]u8{ 3, 5 }) |value, code| {
+                try p.write("m.zig", try p.arena.print("comptime {{\n    _ = @import(\"x.zig\");\n}}\nnoinline fn get() u8 {{\n    return {s};\n}}\npub fn main() u8 {{\n    return get();\n}}\n", .{value}));
+                try p.expectExit("m.zig", .{ .donors = false, .verify = false }, code);
+            }
         }
     }.check);
 }
