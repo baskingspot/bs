@@ -385,7 +385,7 @@ upstream's, holds only the parameters declared `comptime`
 parameter type, or a generic return type) and whether it has runtime
 bits (`Sema.fnHasRuntimeBits`, which a comptime-only return type also
 denies) are derived where they are used. Those read the parameter and
-return types' layouts: a declaration resolves them (`Sema.funcCommon`),
+return types' layouts: a declaration resolves them (`Sema.zirFunc`),
 and a call through a pointer or a coercion between function types
 resolves them first, as upstream's `ensureLayoutResolved`.
 
@@ -483,7 +483,7 @@ the callee's body first. Early cutoff on the set keeps such callers green.
   `pub` take them from the namespace and the ZIR without making it
   (`Zcu.declKey`, `Zcu.declIsPub`): `@typeInfo`'s `decl_names`, the
   `namespace` and `namespace_name` dependees' result hashes, and
-  `Replay.navByKey`.
+  `Replay.navs_by_key`.
 
 ### Typed IR (`Ir`)
 
@@ -1551,9 +1551,9 @@ into the module's code, on all three targets.
   before, it linked the assembly still (test/run/edit_global_asm_gone.zig,
   found by tools/edithunt's assembly edits).
 
-### Optimizing backend (designed 2026-11-03, accepted by the owner; being built)
+### Optimizing backend (designed 2026-11-03, accepted by the owner)
 
-Step 1 is built (see "Landing it"). AGENTS.md fixes the goal: one optimization level, Debug
+What is built, and in which form, is in "Landing it". AGENTS.md fixes the goal: one optimization level, Debug
 semantics, debuggable output, and optimization sized to compile fast. This
 section fixes how: one shared SSA layer per function, a short fixed list of
 passes, linear-scan register allocation, and a lowering per architecture.
@@ -1561,7 +1561,7 @@ It replaces CodeGen's internals, not its boundaries: the input is still
 one function's typed IR, and the output is still one Atom and one
 `Atom.Debug`, per function, cached as today.
 
-**What the current backend costs.** Measured on libvaxis's text_input
+**What the backend before it cost.** Measured on libvaxis's text_input
 (main 8fe40fe, ReleaseFast bs): 2,432 functions, 295k IR instructions,
 3.09 MB of code, and 48–51 ms in `CodeGen.generate` with ZIR warm (the
 lead measured about 92 ms of backend in a full build). That is about
@@ -1605,9 +1605,9 @@ upstream ReleaseSafe's (`bench/runtime.py`, below).
   not of the SSA form or the allocator: nothing below assumes memory
   operations stay put, so a later mode can relax it.
 - **A pass list per mode.** The driver runs the pass list of the build's
-  mode. There is one pass list today, which ReleaseSafe builds
-  (`builtin.mode == .safe`) share; ReleaseSafe may get its own after
-  milestone 7, with more passes, including ones that move code. Passes read and write only
+  mode. There is one, which the release-mode modules of a Debug program and
+  bs's own build runner share: bs compiles Debug only (owner,
+  2026-12-24). Passes read and write only
   the SSA, so a mode adds or drops passes without changing the others.
 - **Room for facts.** The default mode's longer-term target is Go-level
   code, about 1.2–2× behind GCC and Clang, after inlining and a few more
@@ -1700,7 +1700,7 @@ operation that may set bits above its type, with one 32-bit `and` below
 result within the type: a shift right (never above its operand), a
 shift left, sum or product of values with few enough bits, a narrowing
 cast of such a value or past its safety check (only where Sema emitted
-the check: not under `@setRuntimeSafety(false)`). `Ssa.heldBits` bounds
+the check: not under `@setRuntimeSafety(false)`). `Ssa.heldRec` bounds
 what a register holds: a load by the bytes it reads, an overflow bit by
 1, a constant by its value. Signed values are always normalized.
 hash_map's fingerprint (`@truncate(hash >> 57)`) and `used` bit, and
@@ -1817,9 +1817,8 @@ In this order, each with the measured reason it is there:
    alignment: aarch64 q-register spills need 16 for the scaled form).
    Allocs that were not promoted keep
    their own slot for the whole function, because the IR does not mark
-   where a variable's lifetime ends and its address may escape. Today
-   every IR temporary has its own slot, which is how render's frame
-   reaches 34 KB. The frame shape is fixed: the frame record at the top
+   where a variable's lifetime ends and its address may escape. (With a
+   slot for every IR temporary, render's frame reached 34 KB.) The frame shape is fixed: the frame record at the top
    (x86_64 `push rbp`; aarch64 `stp x29, x30` first, fp = CFA − 16), the
    saved callee-saved registers right below it, then spills and slots,
    and the outgoing argument area at the bottom, at sp. x86_64 addresses
@@ -1971,10 +1970,6 @@ identity is in every cache key):
   deviations: callers extend arguments narrower than 32 bits, stack
   arguments packed at natural alignment, variadic arguments on the stack
   in 8-byte slots), and is the architecture's ABI module's job.
-
-Today's `.auto` passes every argument in memory and returns most values
-through memory; fib, which is almost only calls, runs 1.22× as long as
-upstream Debug's.
 
 #### Vectors (built 2026-11-04, x86_64 SSE2 to SSE4.2)
 
@@ -2182,11 +2177,10 @@ the Atom. Per architecture (`src/codegen/<arch>/`):
 - **Lowering**: the machine op set, as a table giving each op's operand
   constraints (defined and used registers, fixed registers, tied operands
   for x86 two-address forms, clobbers), so the allocator is shared; and
-  the folding hooks: `immFits(op, value)`, `foldAddress(load or store,
-  address value)`, and how a flags value lowers (x86 flags and `jcc`;
+  the folding rules: which immediates an instruction takes, which
+  addresses fold into a load or store, and how a flags value lowers (x86 flags and `jcc`;
   aarch64 NZCV, `b.cond`, `cbz`/`cbnz`, `tbnz w, #0` for bools, `csel`,
-  `cset`). `immFits(op, width, value)` returns the form that encodes
-  the value, or none: aarch64 `add` against `sub` of the negation, `cmp`
+  `cset`). An immediate depends on the operation and its width: aarch64 `add` against `sub` of the negation, `cmp`
   against `cmn`, the `lsl 12` form, bitmask immediates (which differ
   between 32 and 64 bits); `csel` takes no immediate (`csinc`, `csinv`,
   `csneg` cover 0 and ±1). The rematerialization cost of a constant.
@@ -3158,7 +3152,7 @@ user branches are coverage points and are only learned from.
   that keeps every check and traps where a proven one fails would find no
   more: with `off` that check is there and fails.) The
   soundness argument for each rule is next to it in `prove.zig`; the run
-  tests `prove_wrap`, `prove_load`, `prove_width`, and `prove_exit`
+  tests `prove_wrap`, `prove_load`, and `prove_exit`
   each hold a program whose check a rule once removed unproven, and
   `prove_offset_wrap`, `prove_offset_store`, `prove_offset_loop`,
   `prove_offset_retry`, `prove_mem`, `prove_mem_merge`,
@@ -4687,7 +4681,7 @@ thread-locals change in code (`CodeGen.linuxThreadLocal`):
   code is refused ("recompile with -fPIC"), as x86_64's; absolute addresses,
   calls and GOT loads of exports with default visibility go through the
   loader (`aarch64_abs64_sym`, as `preemptReloc`).
-- Checked under qemu (`addAarch64LinuxSharedTests` in build.zig): the
+- Checked under qemu (`addSharedLibrary` in build.zig): the
   x86_64 tests' programs, linked by upstream for aarch64-linux-gnu,
   load bs's shared objects (Zig; -lc; C sources, objects and an archive
   with TLS descriptors, preempted by an executable; libc++, versioned)
@@ -5973,9 +5967,9 @@ granularity.
 - **Unit cache key** = hash(bs version, target and options, the unit's
   stable key, its declaration's `src_hash`, and for instantiations the stable
   hashes of its comptime arguments).
-- **Entry** = the unit's result (serialized canonically, referencing other
-  items by stable hash) plus the list of dependencies with the result hash
-  each had when the entry was made.
+- **Entry** = the Atoms made from the unit and the hash of its result. The
+  results themselves and the dependencies are in the manifests
+  ("Integration"), which a first build shares too (donors, below).
 - **Change detection.** AstGen already computes a 128-bit hash per
   declaration from its source bytes and starting column, independent of its
   line (`Zir.Inst.Declaration.src_hash`; `fields_hash` for container fields).
@@ -6022,8 +6016,7 @@ granularity.
 ### Storage layer (`src/cache.zig`, `src/cache/`; built 2026-11-02)
 
 The storage layer knows keys, hashes, dependency edges, and Atoms, not
-Sema: nodes carry an opaque `tag`, and a store entry's result is an opaque
-payload until Sema serializes one. `src/Incremental.zig` connects it to a
+Sema: nodes carry an opaque `tag`. `src/Incremental.zig` connects it to a
 compilation (see "Integration" below).
 
 ```
@@ -6146,12 +6139,10 @@ compilation (see "Integration" below).
   record in its pack and runs `atoms.check`, once per atom in the linker's
   first pass over it (a failure is `error.InvalidInput`, and the build
   starts over without the cache), and `atom(i)` and `debug(j)` return
-  values built by `atoms.view`. `compact`
-  moves the live records, from every pack, into a new own pack in link
-  order (`bench_cache` only: copying a big build's store records into the
-  own pack would store them twice). `compactOwn` rewrites only the own
+  values built by `atoms.view`. `compactOwn` rewrites the own
   pack's live records, in manifest order, and leaves refs into base packs
-  alone; `finishLazy` runs it when it folds the log and the own pack's
+  alone, since copying a big build's store records into the own pack
+  would store them twice; `finishLazy` runs it when it folds the log and the own pack's
   dead bytes exceed its live ones, then writes the base with the new id.
   A full or eager build records every atom in store packs, so `record`
   names a fresh id and `finishRecord` writes the empty pack with it once
@@ -6602,7 +6593,7 @@ once, where store payloads would repeat `[]const u8` in every entry.
   a Zcu function that creates the type and scans its namespace as
   analysis does (Sema thread); a reified type's fields come from its
   captures, which hold all of `@Struct`'s arguments, through
-  `Sema.fillReifiedInfo`, the function `zirReify` also uses, so the two
+  `Sema.fillReifiedInfo`, which shares `fillReified` with `zirReifyContainer`, so the two
   cannot drift. `func` as (owner
   declaration, instruction, generic owner, comptime arguments);
   `inferred_error_set_type` as its function. A declaration, in `ptr`'s
@@ -8462,8 +8453,8 @@ state. Built for step 1:
   diagnostic naming the option and the way out; and unknown, also
   `[unsupported]`. Response files (`@file`, which the runner writes for
   long command lines) are expanded where an option is expected.
-- **ReleaseSafe.** A root module in a release mode goes to upstream
-  zig. What follows is how bs's own backend
+- **ReleaseSafe.** A root module in a release mode is an error ("Hand-off
+  to upstream zig"). What follows is how bs's own backend
   compiles a release-mode module of a Debug program, and bs's own build
   runner. `-O` (`-ODebug`, `-OReleaseSafe`, `-Osafe`, `-O safe`,
   ...), `-ferror-tracing` and `-fvalgrind` with their `-fno-` forms are
@@ -8490,8 +8481,9 @@ state. Built for step 1:
   no safety checks in the module's functions (`Frontend.Module.safety`;
   `@setRuntimeSafety(true)` still adds them) and no hidden safety tag in
   the untagged unions it declares, as upstream's. That changes
-  IR with no dependency recording it, so a root module without them
-  salts the store seed with `=nosafety`. Their C sources get `-DNDEBUG`,
+  IR with no dependency recording it, so a root module without them,
+  which only `BS_FALLBACK=off` compiles, salts the store seed with
+  `=nosafety`. Their C sources get `-DNDEBUG`,
   `-O2` or `-Os`, and no UBSan, as upstream's.
 - **Backend flags.** A compilation with `-fllvm` (what `.use_llvm =
   true` in a `build.zig` becomes) in Debug is compiled by
@@ -9352,10 +9344,10 @@ libraries as inputs. To be agreed with that thread.
   `c.h` without `-lc`) and for `-target x86_64-linux-gnu.2.36 -lc`
   (stdio.h).
 - **The binary**: `<zig lib>/compiler/translate-c/main.zig` with `aro`,
-  Debug, compiled by bs from `<global cache>/bs/o/<hash>/` like the
-  build runner (`BuildRunner.compileTool`, `toolUnchanged`).
+  compiled by bs into `<global cache>/bs/o/<hash>/` in the build runner's
+  mode (`BuildRunner.tool_mode`: ReleaseSafe, or Debug by a Debug bs) (`BuildRunner.compileTool`, `toolUnchanged`).
 - **Records** (`<local cache>/bs/tc/<key>`): a header (magic
-  `ZAPTC005`, the output's hash, counts), one 48-byte entry per file
+  `ZAPTC006`, the output's hash, counts), one 48-byte entry per file
   (inode, size, ctime or racy, path length, content hash), then the
   absolute paths, then the files that must not exist
   (`CInclude.Missing`), which bs's lists of inputs mark with byte 1
@@ -9862,7 +9854,7 @@ change.
   (a function's body now depends on its declaration's value,
   `Graph.addOwnNav`), and std's `Syscall.fail` instances kept the
   donor's offset into `Thread` from their inlined `finish` (an inline
-  result now covers the layouts the body read, `Emit.layoutsHash`), so
+  result now covers the layouts the body read, `inline.hashBody`), so
   every write to stderr panicked ("builds whose builtin differs" in `src/compile_tests/edits.zig` has both shapes).
 - **C and C++ sources** target `<arch>-linux-musl` without `-fPIC`.
   libc++ adds `-D_LIBCPP_HAS_MUSL_LIBC=1` and, as upstream, no
@@ -9892,28 +9884,6 @@ change.
   (161 s), unchanged 1.6 s (2.2 s), a Zig edit 1.8 s (11.8 s), a `.cpp`
   edit in thespian 3.0 s (13.6 s). Builds without musl do not change:
   std without libc took 6.12 s against main's 6.05 s, within the noise.
-
-### Steps and checks
-
-1. `-lc`: builtin, start file, abilists imports, dynamic executable link,
-   `run.py --std --libc` (std's tests built with `-lc -target
-   x86_64-linux-gnu`, upstream's test-matrix entry, against a new baseline
-   `baseline/std-x86_64-linux-gnu-libc.json`). Tests: a `-lc` program
-   calling libc functions and reading `environ` and `stdout`, under
-   `test/run`, compared with upstream.
-2. `bs translate-c` (CLI and `--listen=-`), the translate-c binary, the
-   translation records; a `b.addTranslateC` project under `bs build`,
-   including a header edit (one rebuild, no rebuild when unchanged).
-3. C sources through upstream `zig clang`, ubsan_rt, `.o`/`.a` inputs
-   (with the link thread), system libraries, C-only libraries,
-   forwarded `cc`/`ar`; the excluded corpus projects (http.zig, libxev,
-   zzz, zio, tokamak, zig-json, zigmod, Avalanche, zedis, supermd, buzz,
-   Ghostty's app) move into the corpus as they build.
-
-Each step's branch passes `zig build test test-upstream test-build`,
-conformance with `BS_CACHE_CHECK=1` (behavior `--edit-verify`, std, and
-from step 1 std with `-lc`), the std compile-time comparison with main,
-and `zig build -Dtarget=aarch64-macos`.
 
 ## Hand-off to upstream zig
 
@@ -9956,8 +9926,8 @@ steps: a (-fllvm), b (-ffuzz), c (-fllvm)`. upstream's
 (fastmem's two-packages) shows the note as its stderr, which does not
 fail it. With
 `BS_FALLBACK=off` bs compiles the step itself if it can, and otherwise
-fails and says why: bs's own tests set it on every step (build.zig's
-`spreadBsUsers`) but test/build's check of the hand-off.
+fails and says why. test/build/check.sh sets it to have bs report the
+error of a step that would go to zig.
 No zig of the release is an `[unsupported]` error naming where bs looked. A `-l` or `-framework` that bs does not
 find is reported after the decision (`Options.link_error`), so a
 handed-off step's libraries are zig's to find (Ghostty's ReleaseFast
@@ -10140,9 +10110,7 @@ global cache; "edit" appends a comment to the root file):
   and first panic line. `run.py --upstream --langref` records upstream's
   outcomes in `baseline/langref-<target>.json`; the measure is the share
   that matches, with the examples bs refuses counted apart (since
-  2026-11-14 bs compiles `-OReleaseFast` and `-OReleaseSmall` on the
-  command line too, with its one code generation and upstream's builtin
-  and defaults for the mode).
+  2026-12-24 those that ask for a release mode are among them).
 - `run.py --incremental` runs upstream's `test/incremental` cases (49):
   each is a sequence of updates (files written or deleted) with the
   stdout or compile errors expected after each. bs builds the updates in
@@ -10554,18 +10522,15 @@ notes; `anyerror` needs `else`). The enum case gained upstream's
   full analysis.
 - **Sema** errors go through `sema.fail`/`addNote` into `zcu.errors`,
   which are sorted by unit key and position at the end (see "Parallel
-  function bodies"). `Zcu.renderErrors` and `main.renderErrors` turn them
-  into an ErrorBundle. They become `Diagnostic`s, and
-  `src/diag/render.zig` renders text or JSON. `noteCallSite`'s "called
-  inline here" notes become `ref` frames, so the collapsing rules apply to
+  function bodies"). `Zcu.diagnostics` turns them into `Diagnostic`s, and
+  `diag.render` writes those as text or JSON. `noteCallSite`'s "called
+  inline here" notes are `ref` frames, so the collapsing rules apply to
   them.
 - **ErrorBundle is not enough** as the record: it has no code, no fixes,
   and only strings for facts, and it bakes absolute line and column in at
-  creation. It stays as the input format for AstGen's errors, and it
-  becomes the output for `--listen` (`std.zig.Server`, which `zig build`
-  uses) when bs gets that mode with `zig build` integration. In that
-  output the code becomes a message prefix (`[no-member] ...`), and facts
-  and fixes become notes.
+  creation. It is the input format for AstGen's errors (`diag.fromBundle`)
+  and the output for `--listen=-` (`diag.toBundle`; see "The command line
+  and `bs build`").
 - **No recovery.** A failed function fails its dependents silently, as
   upstream (owner decision). A proposed poison error set for failed
   callees, which would have shown independent errors in one build, is not
@@ -10573,8 +10538,8 @@ notes; `anyerror` needs `else`). The enum case gained upstream's
 
 ### Errors and the cache
 
-Today a failing build records nothing: `exitOnErrors` exits before
-`Incremental` records the manifest, so the build after a compile error is
+Today a failing build records nothing: `compilation.zig` returns the
+errors before `Incremental` records the manifest, so the build after a compile error is
 cold. An agent's loop is edit, compile, read errors, so this is the build
 an agent waits for most. The change:
 
