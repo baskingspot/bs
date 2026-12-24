@@ -6913,3 +6913,25 @@ pub const case_5730 = .{ struct {
         return @as(u32, u_byte.*) << 16 | @as(u32, s_byte.*) << 8 | w_bytes[3];
     }
 }.start, 0x1fff00 };
+
+/// A comptime loop that runs long enough to be lowered while it runs, with
+/// `defer`s in it and in what it calls.
+pub const case_5731 = .{ struct {
+    inline fn swap(p: *u32, v: u32) u32 {
+        defer p.* = v;
+        return p.*;
+    }
+    pub fn start() u32 {
+        return comptime blk: {
+            @setEvalBranchQuota(10_000);
+            var n: u32 = 0;
+            var last: u32 = 0;
+            for (0..2_000) |i| {
+                defer n += 1;
+                if (i % 4 == 0) continue;
+                n += i - swap(&last, i);
+            }
+            break :blk n;
+        };
+    }
+}.start, 3999 };

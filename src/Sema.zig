@@ -22216,6 +22216,9 @@ noinline fn bcOsrSee(sema: *Sema, body: []const Zir.Inst.Index) void {
 noinline fn bcOsrExit(sema: *Sema, block: *Block, inst: Zir.Inst.Index, target: Zir.Inst.Index) CompileError!bool {
     const bc = sema.bc orelse return false;
     const seen = bc.osr orelse return false;
+    // The body of a `defer`, as those of a function's types, ends in a
+    // break to instruction 0, which is no loop to leave.
+    if (@backingInt(target) == 0) return false;
     if (bc.osr_code != sema.code or seen.isSet(@backingInt(target))) return false;
     const brk = sema.code.instructions.items(.data)[@backingInt(inst)].@"break";
     _ = try sema.addInst(block, .{ .tag = .comptime_exit, .data = .{ .pl_op = .{ .operand = sema.resolveInst(brk.operand), .payload = @backingInt(inst) } } });
