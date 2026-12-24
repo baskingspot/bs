@@ -67,20 +67,8 @@ const Zcu = @import("Zcu.zig");
 /// `-fno-builtin` as `=nobuiltin` (the root) and `=<name>:[no]builtin`.
 fn cacheTarget(arena: Allocator, opts: *const options.Options, env: *const std.process.Environ.Map) ![]const u8 {
     const inl = inlining(env);
-    const default_inl = inl.budget == inline_ir.budget and !inl.safe;
-    const same_modes = for (opts.modules) |m| {
-        if (m.optimize.? != opts.optimize or m.error_tracing.? != opts.error_tracing or m.valgrind.? != opts.valgrind) break false;
-    } else true;
-    const unsafe = opts.optimize == .fast or opts.optimize == .small;
-    const prove_on = proving(env);
-    const forward_on = forwarding(env);
     const cpu_name = try cpu_mod.cacheName(arena, opts.cpu, cpu_mod.targetDefault(opts.bs_target.arch(), opts.bs_target == .aarch64_macos));
     const backend = opts.zigBackend();
-    const default_backend = opts.bs_target.backend(false);
-    const builtins = !opts.no_builtin and for (opts.modules) |m| {
-        if (m.no_builtin.?) break false;
-    } else true;
-    if (!opts.fuzz and default_inl and opts.error_tracing and !unsafe and same_modes and prove_on and forward_on and cpu_name.len == 0 and backend == default_backend and builtins) return opts.bs_target.name();
     var s: std.ArrayList(u8) = .empty;
     try s.appendSlice(arena, opts.bs_target.name());
     try s.appendSlice(arena, cpu_name);
@@ -92,18 +80,24 @@ fn cacheTarget(arena: Allocator, opts: *const options.Options, env: *const std.p
         }
     }
     if (!opts.error_tracing) try s.appendSlice(arena, "=notrace");
-    if (unsafe) try s.appendSlice(arena, "=nosafety");
-    if (backend != default_backend) try s.print(arena, "={t}", .{backend});
+    if (opts.optimize == .fast or opts.optimize == .small) try s.appendSlice(arena, "=nosafety");
+    if (backend != opts.bs_target.backend(false)) try s.print(arena, "={t}", .{backend});
     for (opts.modules) |m| {
-        if (m.optimize.? == opts.optimize and m.error_tracing.? == opts.error_tracing and m.valgrind.? == opts.valgrind) continue;
+        if (sharesBuiltin(opts, m)) continue;
         try s.print(arena, "={s}:{t}{c}{c}", .{ m.name, m.optimize.?, "nt"[@intFromBool(m.error_tracing.?)], "nv"[@intFromBool(m.valgrind.?)] });
     }
     if (opts.no_builtin) try s.appendSlice(arena, "=nobuiltin");
     for (opts.modules) |m| if (m.no_builtin.? != opts.no_builtin) try s.print(arena, "={s}:{s}", .{ m.name, if (m.no_builtin.?) "nobuiltin" else "builtin" });
-    if (!default_inl) try s.print(arena, "+inline{d}{s}", .{ inl.budget, if (inl.safe) "s" else "" });
-    if (!prove_on) try s.appendSlice(arena, "+noprove");
-    if (!forward_on) try s.appendSlice(arena, "+noforward");
+    if (inl.budget != inline_ir.budget or inl.safe) try s.print(arena, "+inline{d}{s}", .{ inl.budget, if (inl.safe) "s" else "" });
+    if (!proving(env)) try s.appendSlice(arena, "+noprove");
+    if (!forwarding(env)) try s.appendSlice(arena, "+noforward");
     return s.items;
+}
+
+/// Whether module `m` has the root module's builtin: its `-O`,
+/// `-ferror-tracing` and `-fvalgrind` are the root module's.
+fn sharesBuiltin(opts: *const options.Options, m: Frontend.ModuleArg) bool {
+    return m.optimize.? == opts.optimize and m.error_tracing.? == opts.error_tracing and m.valgrind.? == opts.valgrind;
 }
 
 /// Whether checks that facts prove are removed (docs/slop/architecture.md,
@@ -204,7 +198,7 @@ pub const Job = struct {
         // from the root module's gets a builtin of its own, as upstream's.
         const modules = try arena.dupe(Frontend.ModuleArg, opts.modules);
         for (modules) |*m| {
-            if (m.optimize.? == opts.optimize and m.error_tracing.? == opts.error_tracing and m.valgrind.? == opts.valgrind) continue;
+            if (sharesBuiltin(&opts, m.*)) continue;
             var o = builtin_opts;
             o.optimize, o.error_tracing, o.valgrind = .{ m.optimize.?, m.error_tracing.?, m.valgrind.? };
             o.start_code = false;
