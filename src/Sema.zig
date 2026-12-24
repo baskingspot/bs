@@ -66,6 +66,9 @@ func_is_naked: bool,
 fn_ret_ty: Index,
 /// See `panicNamespace`; `.none` until resolved.
 panic_ns: Index,
+/// Per `PanicId`, the handler of `ns` this unit called last: calling it
+/// again makes the same call (`addPanic`).
+panic_calls: std.EnumArray(PanicId, struct { ns: Index, handler: Index }),
 /// The error an `unreachable` reports, in a body that runs for it and
 /// only ends in `unreachable` (`errorUnwrapBody`).
 unwrap_err: Ref,
@@ -1096,6 +1099,7 @@ fn create(zcu: *Zcu, arena: Allocator, file: u32, owner: Zcu.AnalUnit) Sema {
         .func_is_naked = false,
         .fn_ret_ty = .none,
         .panic_ns = .none,
+        .panic_calls = .initFill(.{ .ns = .none, .handler = .none }),
         .unwrap_err = .none,
         .disable_instrumentation = false,
         .disable_intrinsics = false,
@@ -3510,6 +3514,23 @@ fn addPanic(sema: *Sema, block: *Block, id: PanicId, lhs: Ref, rhs: Ref) Compile
         return err;
     }
     const ns = try sema.panicNamespace(block);
+    // A failed check without arguments or with two lengths, by far the most
+    // common, calls what the unit's last one did: `analyzeCall` recorded
+    // the dependencies and queued the handler then.
+    const repeats = !block.is_comptime and sema.memo_start == null and switch (id) {
+        .inactive_union_field, .unwrap_error, .unexpected_error_code, .slice_cast_len_remainder, .sentinel_mismatch, .explicit => false,
+        .out_of_bounds, .start_greater_than_end => sema.typeOf(lhs) == .usize_type and sema.typeOf(rhs) == .usize_type,
+        else => true,
+    };
+    const last = sema.panic_calls.getPtr(id);
+    if (repeats and last.ns == ns) {
+        const lens: []const Ref = if (id == .out_of_bounds or id == .start_greater_than_end) &.{ lhs, rhs } else &.{};
+        const payload = try sema.addExtra(Ir.Call{ .ret_ty = .noreturn_type, .args_len = @intCast(lens.len) });
+        try sema.ir_extra.appendSlice(sema.gpa, @ptrCast(lens));
+        _ = try sema.addInst(block, .{ .tag = .call, .data = .{ .pl_op = .{ .operand = .fromInterned(last.handler), .payload = payload } } });
+        _ = try sema.addInst(block, .{ .tag = .unreach, .data = .{ .no_op = {} } });
+        return;
+    }
     const name: []const u8, const args: []const Ref = switch (id) {
         .explicit => .{ "call", &.{ lhs, .fromInterned(try sema.intern(.{ .opt = .{ .ty = try sema.optType(.usize_type), .val = .none } })) } },
         .out_of_bounds => .{ "outOfBounds", &.{ lhs, rhs } },
@@ -3528,7 +3549,17 @@ fn addPanic(sema: *Sema, block: *Block, id: PanicId, lhs: Ref, rhs: Ref) Compile
         inline else => |tag| .{ comptime panicFnName(tag), &.{} },
     };
     const callee = try sema.namespaceLookupVal(block, src, ns, name, src);
+    const first = sema.ir_insts.len;
     _ = try sema.analyzeCall(block, src, callee, .none, .{ .resolved = try sema.arena.dupe(Ref, args) }, .auto);
+    // Not a handler that takes other types or is inline.
+    if (repeats and sema.ir_insts.len == first + 1) {
+        const call = sema.ir_insts.get(first);
+        if (call.tag == .call) if (call.data.pl_op.operand.toInterned()) |handler| {
+            const extra: []const u32 = sema.ir_extra.items[call.data.pl_op.payload..];
+            const len = @typeInfo(Ir.Call).@"struct".field_names.len;
+            if (extra[0] == @backingInt(Index.noreturn_type) and std.mem.eql(u32, extra[len..], @ptrCast(args))) last.* = .{ .ns = ns, .handler = handler };
+        };
+    }
     _ = try sema.addInst(block, .{ .tag = .unreach, .data = .{ .no_op = {} } });
 }
 
