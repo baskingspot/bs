@@ -3062,8 +3062,10 @@ fn addDep(sema: *Sema, dependee: Zcu.Dependee, conditional: bool) !u32 {
         if (!conditional) sema.deps_conditional.items[i] = false;
         return i;
     }
+    // Both or neither: a unit that runs out of memory records what it has.
+    try sema.deps_conditional.ensureUnusedCapacity(sema.gpa, 1);
     try sema.deps.append(sema.gpa, dependee);
-    try sema.deps_conditional.append(sema.gpa, conditional);
+    sema.deps_conditional.appendAssumeCapacity(conditional);
     return len;
 }
 
