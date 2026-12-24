@@ -9891,22 +9891,22 @@ and `zig build -Dtarget=aarch64-macos`.
 
 `Options.handOff` decides, and upstream zig compiles these:
 
-- **A release mode** of the root module, also for a program of C only (owner,
-  2026-12-24). A release-mode dependency of a Debug program stays with bs's
-  backend.
 - **A Debug build with `-fllvm`,** which `.use_llvm = true` becomes, after
   the last of `-fllvm` and `-fno-llvm`. Owner, 2026-11-14: "The rule is
   simple: any step with -fllvm or use_llvm goes to zig".
 - **`-ffuzz`** for a target other than x86_64-linux, where bs places no
   coverage points.
 
-`bs build` refuses the arguments that ask for a release build, `--release`
+A release mode of the root module is an error, also for a program of C only,
+and names the `zig` command to use (`Options.releaseMode`; owner,
+2026-12-24). A release-mode dependency of a Debug program stays with bs's
+backend. `bs build` refuses the arguments that ask for a release build, `--release`
 and `-Doptimize=` or `-Drelease` with a release mode, and names the
 `zig build` command to use (`BuildRunner.releaseRequest`; owner, 2026-12-24).
 A step that build.zig itself makes in a release mode fails when it compiles,
-with an error that says to run `zig build` (`Options.releaseStep`: a release
-mode under `--listen=-`; owner, 2026-12-24). Steps that nothing asks for do
-not run, so they do not fail a build. `BS_FALLBACK=off` turns this off too.
+with an error that says to run `zig build`. Steps that nothing asks for do
+not run, so they do not fail a build. `BS_FALLBACK=off` has bs's backend
+compile a release mode.
 
 `cli.handToZig` execs zig of the release (`toolchain.findZig`,
 version-checked by `CSource.checkZig`, as for C) with the same arguments
@@ -9917,8 +9917,7 @@ itself never goes: the build runner and translate-c
 compiles in ReleaseSafe.
 
 A user sees it: on the command line zig's compilation follows `note:
-upstream zig compiles '<name>' (-fllvm): <zig>` (or `(-OReleaseSafe)`
-and so on) on stderr. A build step
+upstream zig compiles '<name>' (-fllvm): <zig>` on stderr. A build step
 cannot print (a compiler's stderr fails the step), so it leaves its name,
 with the flag in the file, in the directory `BS_HANDOFF_DIR` names, which `bs build` makes under
 the global cache for its runner (`BuildRunner.startHandoffs`; the runner

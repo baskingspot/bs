@@ -106,7 +106,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
 /// The argument of `bs build` that asks for a release build, if any (owner,
 /// 2026-12-24): the options that `std.Build.standardOptimizeOption` reads. A
 /// step that the build script itself makes in a release mode fails when it
-/// compiles (`Options.releaseStep`).
+/// compiles (`Options.releaseMode`).
 fn releaseRequest(user_args: []const []const u8) ?[]const u8 {
     for (user_args) |arg| {
         if (std.mem.eql(u8, arg, "--")) return null;

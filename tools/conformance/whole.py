@@ -3,7 +3,6 @@
     zig build
     python3 tools/conformance/whole.py zig-out/bin/bs > comparison.jsonl
     python3 tools/conformance/whole.py --std zig-out/bin/bs > std.jsonl
-    python3 tools/conformance/whole.py -O ReleaseSafe zig-out/bin/bs > safe.jsonl
     python3 tools/conformance/whole.py --target aarch64-linux zig-out/bin/bs > aarch64.jsonl
 
 aarch64-linux runs on an x86_64-linux host under qemu, as in run.py.
@@ -134,13 +133,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("bs", type=Path)
     parser.add_argument("--std", action="store_true", help="compare std.zig instead of behavior.zig")
-    parser.add_argument(
-        "-O",
-        dest="optimize",
-        default="Debug",
-        choices=["Debug", "ReleaseSafe", "ReleaseFast"],
-        help="the mode of both compilers",
-    )
     parser.add_argument("--target", default="x86_64-linux", choices=["x86_64-linux", "aarch64-linux"])
     parser.add_argument("--run-timeout", type=float, default=5, help="seconds per test")
     args = parser.parse_args()
@@ -149,7 +141,7 @@ def main():
     root = STD if args.std else BEHAVIOR
     tree = root.parent if args.std else root.with_suffix("")
     files = {str(p.relative_to(tree)) for p in tree.rglob("*.zig")}
-    test = ["test", root, "-target", f"{args.target}-musl", "-O", args.optimize]
+    test = ["test", root, "-target", f"{args.target}-musl"]
     if args.std:
         test.extend(["--zig-lib-dir", tree.parent])
     command = []

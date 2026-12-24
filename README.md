@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-bs compiles Zig 0.17.1, with the std library that ships with it, for x86_64 and aarch64 Linux and Apple Silicon macOS. It takes the same commands and flags as `zig build-exe`, `zig build-obj`, `zig run`, `zig test`, and `zig build`, so a project's own `build.zig` builds with it unchanged. Debug builds keep safety checks, line tables and frame pointers. bs compiles Debug only: it hands a release build to upstream `zig` and says so.
+bs compiles Zig 0.17.1, with the std library that ships with it, for x86_64 and aarch64 Linux and Apple Silicon macOS. It takes the same commands and flags as `zig build-exe`, `zig build-obj`, `zig run`, `zig test`, and `zig build`, so a project's own `build.zig` builds with it unchanged. Debug builds keep safety checks, line tables and frame pointers. bs compiles Debug only, and refuses a release build with the `zig` command to run instead.
 
 Its compile errors are written for coding agents: an exact location, the facts needed to fix the error, and the fix when bs knows it, in a form a program can parse.
 
@@ -59,7 +59,7 @@ bs build            # in a project with a build.zig
 zig build -Doptimize=fast   # a release build
 ```
 
-`bs help` lists every command. `bs --version` prints bs's own version; `bs version` prints the Zig version it compiles, as `zig version` does. `bs build` refuses `--release`, `-Doptimize=fast`, and steps that `build.zig` itself makes in a release mode; use `zig build` for those. A step with `-fllvm`, which `.use_llvm = true` becomes, goes to upstream `zig`. A flag that upstream accepts and bs cannot honor yet fails with a message that says so.
+`bs help` lists every command. `bs --version` prints bs's own version; `bs version` prints the Zig version it compiles, as `zig version` does. bs refuses a release mode such as `-OReleaseFast`, and `bs build` refuses `--release`, `-Doptimize=fast`, and steps that `build.zig` itself makes in a release mode; use `zig build` for those. A step with `-fllvm`, which `.use_llvm = true` becomes, goes to upstream `zig`. A flag that upstream accepts and bs cannot honor yet fails with a message that says so.
 
 ## Work on it
 

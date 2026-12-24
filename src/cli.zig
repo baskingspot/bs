@@ -124,8 +124,10 @@ pub fn run(init_std: std.process.Init) !void {
     // Answer the build runner's request with the embedded web client.
     if (opts.listen and BuildWeb.matches(&opts)) return BuildWeb.serve(init, &opts);
     if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) {
-        if (opts.releaseStep()) |flag|
-            try refuse(init, &opts, try arena.print("bs builds only Debug, and build.zig asks for a release build of this step ('{s}'); run it with upstream zig {s}: zig build", .{ flag, toolchain.version }));
+        if (opts.releaseMode()) |flag| try refuse(init, &opts, if (opts.listen)
+            try arena.print("bs builds only Debug, and build.zig asks for a release build of this step ('{s}'); run it with upstream zig {s}: zig build", .{ flag, toolchain.version })
+        else
+            try arena.print("bs builds only Debug, and '{s}' asks for a release build; run it with upstream zig {s}: zig {s}", .{ flag, toolchain.version, try std.mem.join(arena, " ", args[1..]) }));
         if (opts.handOff()) |why| try handToZig(init, args[1..], &opts, why);
     }
     if (opts.link_error) |msg| diag.fatal("{s}", .{msg});
