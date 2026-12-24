@@ -2480,6 +2480,8 @@ fn scalarScratch(cg: *CodeGen, inst: Inst.Index) u16 {
         .ptr_elem_ptr, .slice_elem_ptr, .ptr_add => return 0,
         .ptr_elem_val, .slice_elem_val => return if (cg.scalar(ir.typeOfIndex(inst, ip))) 0 else all,
         .int_from_bool, .int_from_ptr => return 0,
+        // Halving or adjusting a u64 takes rcx.
+        .int_from_float => return if (cg.truncatesInline(data)) rcx else all,
         .intcast, .trunc, .bitcast => return if (cg.scalar(data.ty_op.ty) and cg.scalar(cg.typeOf(data.ty_op.operand))) 0 else all,
         .not => return if (cg.scalar(data.ty_op.ty)) 0 else all,
         .add_wrap, .sub_wrap, .bit_and, .bit_or, .xor, .mul_wrap => {
@@ -2796,10 +2798,55 @@ pub fn clobbers(cg: *CodeGen, inst: Inst.Index) bool {
         // Its fields are copied through rax.
         .aggregate_init => switch (cg.ip.keyTag(data.ty_pl.ty)) {
             .struct_type, .tuple_type => Type.abiSize(cg.ip, data.ty_pl.ty) > 128,
-            else => !want and !vector.lowers(cg, inst),
+            else => !want and !vector.lowers(cg, inst) and !cg.movesInline(inst),
         },
-        else => !want and !vector.lowers(cg, inst),
+        else => !want and !vector.lowers(cg, inst) and !cg.movesInline(inst),
     };
+}
+
+/// Whether the lowering of value `inst`, whose result is in memory or
+/// which has none, only moves bytes through rax, xmm0 and `scratch_regs`:
+/// a copy of up to `copy_inline_max` bytes, or a fill of up to 128. Wide
+/// integers and vectors are left to their own lowerings.
+fn movesInline(cg: *CodeGen, inst: Inst.Index) bool {
+    const ir = cg.ir;
+    const ip = cg.ip;
+    const data = ir.instructions.items(.data)[@backingInt(inst)];
+    const small = struct {
+        fn f(c: *CodeGen, ref: Ref) bool {
+            const ty = c.typeOf(ref);
+            const undef = if (ref.toInterned()) |v| c.ip.keyTag(v) == .undef else false;
+            return c.plainBytes(ty, if (undef) 128 else copy_inline_max);
+        }
+    }.f;
+    return switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
+        .struct_field_val, .ptr_elem_val, .slice_elem_val, .array_elem_val, .optional_payload, .unwrap_errunion_payload => cg.plainBytes(ir.typeOfIndex(inst, ip), copy_inline_max),
+        .wrap_optional, .wrap_errunion_payload => small(cg, data.ty_op.operand),
+        .union_init => small(cg, ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand),
+        .bitcast => cg.plainBytes(data.ty_op.ty, 128) and small(cg, data.ty_op.operand),
+        .aggregate_init => cg.plainBytes(data.ty_pl.ty, 128),
+        .memcpy => cg.arrayCopySize(inst) <= copy_inline_max,
+        .slice, .wrap_errunion_err, .set_union_tag, .error_name => true,
+        .get_union_tag => cg.passInRegs(data.ty_op.ty),
+        .atomic_store => cg.passInRegs(cg.typeOf(data.bin_op.rhs)),
+        .cmpxchg => cg.passInRegs(cg.typeOf(ir.extraData(Ir.Cmpxchg, data.ty_pl.payload).data.expected)),
+        else => false,
+    };
+}
+
+/// Whether `ty`'s values are moved as up to `max` bytes, whatever they
+/// mean: not a wide integer, which a move may normalize, nor a vector.
+fn plainBytes(cg: *CodeGen, ty: Index, max: u64) bool {
+    return !cg.isWideInt(ty) and Type.class(cg.ip, ty) != .vector and Type.abiSize(cg.ip, ty) <= max;
+}
+
+/// The bytes a `memcpy` to an array copies, without its sentinel; the
+/// largest `u64` for one to a slice.
+fn arrayCopySize(cg: *CodeGen, inst: Inst.Index) u64 {
+    const dest = Type.ptrInfo(cg.ip, cg.typeOf(cg.ir.instructions.items(.data)[@backingInt(inst)].bin_op.lhs));
+    if (dest.flags.size == .slice) return std.math.maxInt(u64);
+    const a = cg.ip.keyPayload(.array_type, dest.child);
+    return a.len * Type.abiSize(cg.ip, a.child);
 }
 
 /// Whether block `block`'s terminator may write rsi, rdi, r8, or r9: a
@@ -4260,6 +4307,7 @@ fn wantsReg(cg: *CodeGen, inst: Inst.Index) RegClass {
         .add_float, .sub_float, .mul_float, .div_float, .min_float, .max_float, .neg_float, .abs_float, .sqrt => return if (cg.inFloat(ir.typeOfIndex(inst, cg.ip))) .float else .none,
         .float_cast => return if (cg.inFloat(data.ty_op.ty) and cg.inFloat(cg.typeOf(data.ty_op.operand))) .float else .none,
         .float_from_int => return if (cg.inFloat(data.ty_op.ty) and Type.intInfo(cg.ip, cg.typeOf(data.ty_op.operand)).bits <= 64) .float else .none,
+        .int_from_float => return if (cg.truncatesInline(data)) .gpr else .none,
         .load, .struct_field_val, .ptr_elem_val, .slice_elem_val, .arg, .call => if (cg.inFloat(ir.typeOfIndex(inst, cg.ip))) {
             if (tag == .arg and cg.fn_ty.cc != .auto) return .none;
             // Vectors: loads, and `.auto` arguments and results.
@@ -5495,9 +5543,9 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             const dst = try cg.resultMem(inst, data.ty_pl.ty) orelse return;
             if (Type.optionalReprIsPtr(ip, elem_ty)) {
                 // Null (0) on success, else the pointer found.
-                try cg.e.mov(.dword, .{ .reg = .r8 }, .{ .imm = 0 });
-                try cg.e.cmov(.ne, .qword, .r8, .{ .reg = .rax });
-                try cg.storeReg(dst, .r8, 8);
+                try cg.e.mov(.dword, .{ .reg = .rdx }, .{ .imm = 0 });
+                try cg.e.cmov(.ne, .qword, .rdx, .{ .reg = .rax });
+                try cg.storeReg(dst, .rdx, 8);
             } else {
                 try cg.e.setcc(.ne, .{ .mem = offsetMem(dst, Type.optionalFlagOffset(ip, data.ty_pl.ty)) });
                 try cg.storeReg(dst, .rax, Type.abiSize(ip, elem_ty));
@@ -6068,13 +6116,13 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
             try cg.copyMem(dst, offsetMem(src, layout.tag_offset), layout.tag_size);
         },
         .memcpy, .memmove => {
-            const dest = Type.ptrInfo(cg.ip, cg.typeOf(data.bin_op.lhs));
-            if (tag == .memcpy and dest.flags.size != .slice) {
-                // An array: a copy of known size, without its sentinel.
-                const a = cg.ip.keyPayload(.array_type, dest.child);
-                try cg.load(.rdi, data.bin_op.lhs);
-                try cg.load(.rsi, data.bin_op.rhs);
-                return cg.copyMem(Mem.at(.rdi, 0), Mem.at(.rsi, 0), a.len * Type.abiSize(cg.ip, a.child));
+            const array_size = cg.arrayCopySize(inst);
+            if (tag == .memcpy and array_size != std.math.maxInt(u64)) {
+                // Not a clobber point when it is small (`movesInline`).
+                const dst: Reg, const src: Reg = if (array_size <= copy_inline_max) .{ .r10, .rcx } else .{ .rdi, .rsi };
+                try cg.load(dst, data.bin_op.lhs);
+                try cg.load(src, data.bin_op.rhs);
+                return cg.copyMem(Mem.at(dst, 0), Mem.at(src, 0), array_size);
             }
             if (cg.memCall(inst)) {
                 // As upstream's self-hosted backend: the C function, with
@@ -9551,39 +9599,47 @@ fn floatFromInt(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     try cg.rtCall("float_from_int.zig", name, &.{operand}, ty, dst);
 }
 
+/// Whether `int_from_float` with `data` is `cvtts*2si` rather than a call
+/// of compiler_rt.
+fn truncatesInline(cg: *CodeGen, data: Inst.Data) bool {
+    return cg.inGpr(data.ty_op.ty) and cg.sseType(cg.typeOf(data.ty_op.operand)) != null;
+}
+
 fn intFromFloat(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const ip = cg.ip;
     const ty = data.ty_op.ty;
-    const dst = try cg.resultMem(inst, ty) orelse return;
     const float_ty = cg.typeOf(data.ty_op.operand);
     const info = Type.intInfo(ip, ty);
     const operand = try cg.valOf(data.ty_op.operand);
     const size = Type.abiSize(ip, ty);
-    if (cg.sseType(float_ty)) |ft| if (info.bits <= 64) {
+    if (cg.truncatesInline(data)) {
         const e = &cg.e;
-        try cg.loadXmm(.xmm0, operand);
+        const ft = cg.sseType(float_ty).?;
+        const d = cg.destReg(inst);
         if (info.bits == 64 and info.signedness == .unsigned) {
             // Values from 2^63 convert after subtracting 2^63.
             const big = try e.newLabel();
             const done = try e.newLabel();
+            try cg.loadXmm(.xmm0, operand);
             const two63: u64 = if (ft == .f32) @as(u32, @bitCast(@as(f32, 0x1p63))) else @bitCast(@as(f64, 0x1p63));
             try e.mov(.qword, .{ .reg = .rax }, .{ .imm = @bitCast(two63) });
             try e.movToXmm(if (ft == .f32) .dword else .qword, .xmm1, .{ .reg = .rax });
             try e.ucomis(ft, .xmm0, .{ .reg = .xmm1 });
             try e.jcc(.ae, .{ .label = big });
-            try e.cvtts2si(ft, .qword, .rax, .{ .reg = .xmm0 });
+            try e.cvtts2si(ft, .qword, d, .{ .reg = .xmm0 });
             try e.jmp(.{ .label = done });
             e.bind(big);
             try e.sse(.sub, ft, .xmm0, .{ .reg = .xmm1 });
-            try e.cvtts2si(ft, .qword, .rax, .{ .reg = .xmm0 });
+            try e.cvtts2si(ft, .qword, d, .{ .reg = .xmm0 });
             try e.mov(.qword, .{ .reg = .rcx }, .{ .imm = std.math.minInt(i64) });
-            try e.alu(.xor, .qword, .{ .reg = .rax }, .{ .reg = .rcx });
+            try e.alu(.xor, .qword, .{ .reg = d }, .{ .reg = .rcx });
             e.bind(done);
         } else {
-            try e.cvtts2si(ft, .qword, .rax, .{ .reg = .xmm0 });
+            try e.cvtts2si(ft, .qword, d, try cg.xmmOperand(operand, .xmm0));
         }
-        return cg.storeReg(dst, .rax, size);
-    };
+        return cg.setResult(inst, ty, d);
+    }
+    const dst = try cg.resultMem(inst, ty) orelse return;
     const abbrev = rtIntAbbrev(info.bits) orelse {
         // `__fixsfei(r, bits, a)` and friends write the integer, of its
         // ABI size, to memory.

@@ -1212,6 +1212,10 @@ fn callFree(cg: *CodeGen, inst: Inst.Index) bool {
         .float_cast => cvtType(Type.floatBits(cg.ip, data.ty_op.ty)) != null and cvtType(Type.floatBits(cg.ip, cg.typeOf(data.ty_op.operand))) != null,
         .float_from_int => cg.fpType(data.ty_op.ty) != null and Type.intInfo(cg.ip, cg.typeOf(data.ty_op.operand)).bits <= 64,
         .int_from_float => cg.fpType(cg.typeOf(data.ty_op.operand)) != null and Type.intInfo(cg.ip, data.ty_op.ty).bits <= 64,
+        .clz, .ctz, .popcount, .byte_swap, .bit_reverse => cg.nativeScalar(cg.typeOf(data.ty_op.operand)),
+        // Instructions or loops of them, without LSE too.
+        .atomic_load, .atomic_store, .atomic_rmw, .cmpxchg => true,
+        .ptr_from_int, .error_name, .cmp_lt_errors_len => true,
         else => false,
     };
 }

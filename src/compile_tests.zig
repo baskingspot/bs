@@ -583,6 +583,77 @@ test "aarch64 passes C vectors where Clang does" {
     } else return error.TestUnexpectedResult;
 }
 
+/// How many times x86_64 function `code` moves an f32 between memory and
+/// xmm8-xmm15 (`movss`), where values live.
+fn floatSpills(code: []const u8) u32 {
+    var n: u32 = 0;
+    for (0..code.len -| 4) |i| {
+        // f3 REX.R 0f 10/11 with a memory operand.
+        if (code[i] == 0xf3 and code[i + 1] & 0xf4 == 0x44 and code[i + 2] == 0x0f and code[i + 3] & 0xfe == 0x10 and code[i + 4] < 0xc0) n += 1;
+    }
+    return n;
+}
+
+// Every register that holds a float is saved around a call.
+test "x86_64 floats stay in registers across instructions that call nothing" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const source =
+        \\const Three = struct { a: u32, b: u32, c: u32 };
+        \\var three: Three = .{ .a = 1, .b = 2, .c = 3 };
+        \\var threes: [4]Three = undefined;
+        \\var word: u32 = 1;
+        \\noinline fn convert(x: f32, n: u32) f32 {
+        \\    var y = x * x;
+        \\    for (0..n) |_| y += @floatFromInt(@as(i32, @trunc(y)));
+        \\    return y;
+        \\}
+        \\noinline fn element(x: f32, n: u32) f32 {
+        \\    var y = x * x;
+        \\    for (0..n) |i| {
+        \\        three = threes[i];
+        \\        y += x;
+        \\    }
+        \\    return y;
+        \\}
+        \\noinline fn copy(x: f32, n: u32, to: *[40]u8, from: *const [40]u8) f32 {
+        \\    var y = x * x;
+        \\    for (0..n) |_| {
+        \\        @memcpy(to, from);
+        \\        y += x;
+        \\    }
+        \\    return y;
+        \\}
+        \\noinline fn exchange(x: f32, n: u32) f32 {
+        \\    var y = x * x;
+        \\    for (0..n) |_| {
+        \\        if (@cmpxchgStrong(u32, &word, 1, 2, .seq_cst, .seq_cst) != null) y += x;
+        \\        @atomicStore(u32, &word, 1, .seq_cst);
+        \\    }
+        \\    return y;
+        \\}
+        \\noinline fn call(x: f32, n: u32) f32 {
+        \\    var y = x * x;
+        \\    for (0..n) |_| y += convert(y, 1);
+        \\    return y;
+        \\}
+        \\pub fn main() u8 {
+        \\    var a: [40]u8 = @splat(1);
+        \\    const b: [40]u8 = @splat(2);
+        \\    const sum = convert(1, 2) + element(1, 3) + copy(1, 1, &a, &b) + exchange(1, 2) + call(1, 1);
+        \\    return @trunc(sum);
+        \\}
+    ;
+    const built = try build(pool.allocator(), .{ .root = main_file, .files = &.{.{ .path = main_file, .bytes = source }} });
+    try testing.expectEqualStrings("", built.errors);
+    inline for (.{ "convert", "element", "copy", "exchange" }) |name| {
+        errdefer print("in {s}\n", .{name});
+        try testing.expectEqual(0, floatSpills(findSymbol(built.image.?, "main." ++ name).?));
+    }
+    // What the count is of.
+    try testing.expect(floatSpills(findSymbol(built.image.?, "main.call").?) != 0);
+}
+
 // What two objects define in one COMDAT group is the first one's.
 test "COMDAT groups" {
     var pool: std.heap.ArenaAllocator = .init(testing.allocator);

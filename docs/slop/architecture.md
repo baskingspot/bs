@@ -3461,7 +3461,14 @@ Each step keeps conformance at 2170/2170 and `BS_CACHE_CHECK` clean:
    callee-saved XMM registers yet). In registers: arithmetic, min/max,
    negation and `@abs` (a sign mask), `@sqrt`, f32↔f64 casts,
    integer-to-float conversions, loads, field and element reads, `.auto`
-   arguments, call results, block results, and promoted variables. The
+   arguments, call results, block results, and promoted variables. An
+   inline float-to-integer conversion computes in its result's general
+   register, and one that calls compiler_rt is a clobber point. An
+   instruction that only moves bytes in memory (an element or field too
+   large for a register, an optional or union built in place, a `@memcpy`
+   of an array of up to 256 bytes) is none either
+   (`CodeGen.movesInline`), nor are atomic stores and `cmpxchg` of up to
+   8 bytes. The
    ordered comparisons (`<`, `<=`, `>`, `>=`) fuse into their branch
    (`ucomis` and `a`/`ae`, with the operands swapped for `<` and `<=`,
    so NaN is false); `==` and `!=` need two flags and give a bool in a
