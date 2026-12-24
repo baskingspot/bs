@@ -653,9 +653,9 @@ fn loadValue(f: *FuncGen, ty: Index, ptr: []const u8, a: Access) Error![]const u
     const held = try f.heldType(ty);
     const raw = try f.def("load {s}{s}, ptr {s}, align {d}{s}", .{ vol, held, ptr, a.alignment, if (elem == .bool_type and !f.m.options.safe and f.m.options.facts.ranges) ", !range !{i8 0, i8 2}" else "" });
     if (bytes * 8 == bits) return raw;
-    // Memory extends the value to whole bytes, unless it is undefined.
-    const flag = if (f.m.options.safe or !f.m.options.facts.no_wrap) "" else if (f.m.isSigned(elem)) "nsw " else "nuw ";
-    return f.def("trunc {s}{s} {s} to {s}", .{ flag, held, raw, try f.text(ty) });
+    // Not `nuw` or `nsw`: a packed union's field of the other sign may have
+    // written the bits above, extended by its own.
+    return f.def("trunc {s} {s} to {s}", .{ held, raw, try f.text(ty) });
 }
 
 /// f80 and a `c_longdouble` like it: 10 bytes in 16, which LLVM packs in a

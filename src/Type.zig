@@ -654,6 +654,19 @@ pub fn isPacked(ip: *const InternPool, ty: Index) bool {
     };
 }
 
+/// Extends the static bytes `out` of a value of packed type `ty` past its
+/// bits as those of its backing integer are, whatever the sign of its fields.
+pub fn extendPacked(ip: *const InternPool, ty: Index, out: []u8) void {
+    const int = intInfo(ip, ip.structInfo(ty).tag_type);
+    if (int.bits == 0) return;
+    const last = (int.bits - 1) / 8;
+    const unused: u3 = @intCast(7 - (int.bits - 1) % 8);
+    const negative = int.signedness == .signed and (out[last] << unused) & 0x80 != 0;
+    const above = @as(u8, 0xff) << (7 - unused) << 1;
+    if (negative) out[last] |= above else out[last] &= ~above;
+    @memset(out[last + 1 ..], if (negative) 0xff else 0);
+}
+
 /// The bit offset of field `i` of packed struct `ty` in its backing
 /// integer.
 pub fn packedFieldBitOffset(ip: *const InternPool, ty: Index, i: usize) u16 {

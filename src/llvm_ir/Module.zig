@@ -863,7 +863,10 @@ fn bytesOf(m: *Module, val: Index, out: []u8, base: u64, relocs: *std.ArrayList(
         .err => |e| std.mem.writeInt(u16, out[0..2], @intCast(try m.errorCode(e.name)), .little),
         .un => |u| {
             @memset(out, 0);
-            if (Type.isPacked(ip, ty)) return m.bytesOfPacked(u.val, out);
+            if (Type.isPacked(ip, ty)) {
+                try m.bytesOfPacked(u.val, out);
+                return Type.extendPacked(ip, ty, out);
+            }
             const layout = Type.unionLayout(ip, ty);
             if (layout.tag_size != 0) {
                 const tag = if (ip.keyTag(u.tag) == .enum_tag) ip.keyPayload(.enum_tag, u.tag).int else u.tag;
@@ -928,7 +931,10 @@ fn bytesOf(m: *Module, val: Index, out: []u8, base: u64, relocs: *std.ArrayList(
                     }
                 },
                 else => {
-                    if (Type.isPacked(ip, ty)) return m.bytesOfPacked(val, out);
+                    if (Type.isPacked(ip, ty)) {
+                        try m.bytesOfPacked(val, out);
+                        return Type.extendPacked(ip, ty, out);
+                    }
                     // A tuple's offsets add up; asking for each is quadratic. An
                     // anonymous struct has its fields sorted by alignment.
                     const is_tuple = ip.keyTag(ty) == .tuple_type and ip.keyPayload(.tuple_type, ty).names.len == 0;

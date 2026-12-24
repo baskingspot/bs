@@ -8184,7 +8184,7 @@ pub fn lowerValue(emit: *Emit, val: Index, out: []u8, relocs: *Atom.RelocList, b
                 const off: u32 = @intCast(layout.payload_offset);
                 try lowerValue(emit, u.val, out[off..][0..@intCast(Type.abiSize(ip, pt))], relocs, base_off + off);
             }
-            if (Type.isPacked(ip, ty)) extendPacked(ip, ty, out);
+            if (Type.isPacked(ip, ty)) Type.extendPacked(ip, ty, out);
         },
         .err => |e| {
             @memset(out, 0);
@@ -8309,7 +8309,7 @@ pub fn lowerValue(emit: *Emit, val: Index, out: []u8, relocs: *Atom.RelocList, b
                             out[ob / 8] |= @as(u8, bit) << @intCast(ob % 8);
                         }
                     }
-                    extendPacked(ip, ty, out);
+                    Type.extendPacked(ip, ty, out);
                 } else {
                     const n = Type.fieldCount(ip, ty);
                     // A tuple's offsets, accumulated as `Type.tupleOffset`
@@ -8336,19 +8336,6 @@ pub fn lowerValue(emit: *Emit, val: Index, out: []u8, relocs: *Atom.RelocList, b
         },
         else => @memset(out, 0),
     }
-}
-
-/// Extends the static bytes of a value of packed type `ty` past its bits as
-/// those of its backing integer are, whatever the sign of its fields.
-fn extendPacked(ip: *const InternPool, ty: Index, out: []u8) void {
-    const int = Type.intInfo(ip, ip.structInfo(ty).tag_type);
-    if (int.bits == 0) return;
-    const last = (int.bits - 1) / 8;
-    const unused: u3 = @intCast(7 - (int.bits - 1) % 8);
-    const negative = int.signedness == .signed and (out[last] << unused) & 0x80 != 0;
-    const above = @as(u8, 0xff) << (7 - unused) << 1;
-    if (negative) out[last] |= above else out[last] &= ~above;
-    @memset(out[last + 1 ..], if (negative) 0xff else 0);
 }
 
 // ---------------------------------------------------------------------------

@@ -6935,3 +6935,20 @@ pub const case_5731 = .{ struct {
         };
     }
 }.start, 3999 };
+
+/// A field of a packed union, written through a pointer, extends by its own
+/// sign and is read as the other.
+pub const case_5732 = .{ struct {
+    const U = packed union(u5) { a: u5, b: i5 };
+    noinline fn write(p: *U, v: i5) void {
+        p.b = v;
+    }
+    noinline fn full(p: *const U) bool {
+        return p.a == 31;
+    }
+    pub fn start() u32 {
+        var u: U = .{ .a = 0 };
+        write(&u, -1);
+        return @intFromBool(full(&u));
+    }
+}.start, 1 };
