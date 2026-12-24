@@ -6868,3 +6868,19 @@ pub const case_5727 = .{ struct {
         return calls * 10 + u.only;
     }
 }.start, 13 };
+
+/// A pointer to a field that is all of its packed struct is no bit pointer.
+pub const case_5728 = .{ struct {
+    const Inner = packed struct { word: u32 };
+    const Outer = packed struct { inner: Inner };
+    noinline fn bump(p: *u32) void {
+        p.* += 1;
+    }
+    pub fn start() u32 {
+        var o: Outer = .{ .inner = .{ .word = 40 } };
+        bump(&o.inner.word);
+        const p: *Inner = &o.inner;
+        p.word += 1;
+        return o.inner.word;
+    }
+}.start, 42 };

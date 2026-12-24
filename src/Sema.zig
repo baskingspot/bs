@@ -3881,6 +3881,11 @@ fn ptrType(sema: *Sema, info: InternPool.PtrType) !Index {
     var p = info;
     // A C pointer allows zero by its size, so the flag says nothing more.
     if (p.flags.size == .c) p.flags.is_allowzero = false;
+    // As upstream, a pointer to all the bits of its host integer is no bit
+    // pointer (`&s.x` of `packed struct { x: u32 }`).
+    if (p.packed_offset.host_size != 0 and p.flags.vector_index == 0) {
+        if (Type.packedBits(sema.ip, p.child) == p.packed_offset.host_size * 8) p.packed_offset.host_size = 0;
+    }
     return sema.intern(.{ .ptr_type = p });
 }
 
