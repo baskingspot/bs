@@ -70,6 +70,23 @@ pub fn entry(st: Io.File.Stat, hash: cache.Hash, path_len: usize, start_ns: i96)
     };
 }
 
+/// How far a file's ctime can lag the clock: the kernel stamps files with
+/// the time of its last tick, 10 ms apart at most.
+const ctime_lag_ns = 10 * std.time.ns_per_ms;
+
+/// Whether a file may have changed since `start_ns`, when a tool started
+/// that has read it: what bs reads now may not be what the tool read.
+pub fn changedSince(st: Io.File.Stat, start_ns: i96) bool {
+    return st.ctime.toNanoseconds() >= start_ns - ctime_lag_ns;
+}
+
+/// The entry of a file that the tool read before bs did. One that may have
+/// changed in between matches no contents, so that the next build runs the
+/// tool again.
+fn toolEntry(st: Io.File.Stat, hash: cache.Hash, path_len: usize, start_ns: i96) Entry {
+    return entry(st, if (changedSince(st, start_ns)) ~hash else hash, path_len, start_ns);
+}
+
 /// A record's key: the tool that makes the output (`tool_id`: upstream
 /// zig's identity for Clang, the binary's content hash for translate-c),
 /// the working directory, the zig lib directory and the arguments, which
@@ -213,6 +230,23 @@ test "header edits: a racy stat needs content verification until a later build" 
     }
 }
 
+test "a header edited while the tool runs makes the next build run it again" {
+    var st: Io.File.Stat = undefined;
+    st.inode = 12;
+    st.size = 3;
+    st.ctime = .fromNanoseconds(5 * std.time.ns_per_s);
+    const edit = st.ctime.toNanoseconds();
+    const later = edit + 2 * Entry.racy_window_ns;
+    // The tool started before the edit, or within the clock's lag after it.
+    for ([_]i96{ edit - std.time.ns_per_s, edit, edit + ctime_lag_ns }) |start| {
+        var e = toolEntry(st, cache.hash(0, "new"), 7, start);
+        try testing.expect(!e.matches(st) and !e.refresh(st, "new", later));
+    }
+    // It started after the edit, so it read what bs hashed.
+    var e = toolEntry(st, cache.hash(0, "new"), 7, edit + ctime_lag_ns + 1);
+    try testing.expect(!e.matches(st) and e.refresh(st, "new", later) and e.matches(st));
+}
+
 pub const Commit = struct {
     record_path: []const u8,
     out_path: []const u8,
@@ -265,7 +299,7 @@ pub fn commit(gpa: Allocator, result_arena: Allocator, io: Io, known: *CInclude.
         const bytes = try arena.alloc(u8, st.size);
         _ = try f.readPositionalAll(io, bytes, 0);
         file.* = .{ .path = p, .bytes = bytes };
-        try entries.append(arena, entry(st, cache.hash(0, bytes), p.len, c.start_ns));
+        try entries.append(arena, toolEntry(st, cache.hash(0, bytes), p.len, c.start_ns));
         try path_bytes.appendSlice(arena, p);
     }
     // Without a depfile the source includes nothing.

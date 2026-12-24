@@ -710,8 +710,12 @@ const InputsRecord = struct {
     /// `add` with the hash of `path`'s contents now. A file too new to
     /// trust, such as a header another step of `zig build` generated
     /// moments before, is recorded as racy and rehashed by the next check,
-    /// as upstream's cache does, rather than costing the whole record.
+    /// as upstream's cache does, rather than costing the whole record. One
+    /// that may have changed since the build started does cost it: Clang
+    /// may have read other contents.
     fn addHashed(r: *const InputsRecord, arena: Allocator, io: Io, buf: *std.ArrayList(u8), path: []const u8, reported: bool) !bool {
+        const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+        if (ToolRecord.changedSince(stat, r.start.toNanoseconds())) return false;
         const src = Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch return false;
         return r.add(arena, io, buf, path, Frontend.hashSource(src), reported);
     }

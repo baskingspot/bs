@@ -5,6 +5,10 @@ Changes a user of bs notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- A C source or header saved while Clang compiles it is compiled again by the next build. bs recorded the new contents beside the object of the old ones and kept that object until another edit; `bs translate-c` did the same.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added
