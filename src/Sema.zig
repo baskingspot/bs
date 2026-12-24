@@ -11873,7 +11873,11 @@ fn foldFloat(sema: *Sema, op: Ir.Inst.Tag, ty: Index, lv: Index, rv: Index) !Ind
                 .div_floor => @divFloor(a, b),
                 .div_ceil => @divCeil(a, b),
                 .rem => @rem(a, b),
-                .mod => @mod(a, b),
+                // As a `@mod` that LLVM compiled computes it, which upstream's
+                // releases fold with. A `@mod` here would depend on what
+                // compiled bs: Zig's backends differ where the operands'
+                // signs do.
+                .mod => if (a < 0) @rem(@rem(a, b) + b, b) else @rem(a, b),
                 else => unreachable,
             });
         },

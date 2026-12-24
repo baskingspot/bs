@@ -6984,3 +6984,30 @@ pub const case_5733 = .{ struct {
         return 0;
     }
 }.start, 0 };
+
+/// `@mod` of floats whose signs differ, at comptime: the values Zig's releases
+/// fold to, whichever compiler built bs.
+pub const case_5734 = .{ struct {
+    fn all(comptime T: type, ab: [7][2]T) [7]T {
+        var r: [7]T = undefined;
+        for (&r, ab) |*x, y| x.* = @mod(y[0], y[1]);
+        return r;
+    }
+    /// Which elements differ, zeros by their signs too.
+    fn differ(comptime T: type, a: [7]T, b: [7]T) u32 {
+        var bits: u32 = 0;
+        for (a, b, 0..) |x, y, i| {
+            if (x != y or (x == 0 and 1 / x != 1 / y)) bits |= @as(u32, 1) << @intCast(i);
+        }
+        return bits;
+    }
+    pub fn start() u32 {
+        inline for (.{ f16, f32, f64, f80, f128 }, 1..) |T, i| {
+            // The last dividend is too small to move the divisor.
+            const ab = [7][2]T{ .{ -6, 3 }, .{ -5, 3 }, .{ 5, 3 }, .{ 5, -3 }, .{ -5, -3 }, .{ -0.0, 3 }, .{ -@as(T, @floatCast(@as(f128, if (T == f16) 0x1p-24 else 0x1p-126))), 3 } };
+            const folded = comptime all(T, ab);
+            if (differ(T, folded, .{ 0, 1, 2, 2, -2, -0.0, 0 }) != 0) return i;
+        }
+        return 0;
+    }
+}.start, 0 };
