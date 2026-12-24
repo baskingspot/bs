@@ -40,6 +40,8 @@ fn killed(p: *Project, options: Project.Options, at: u32) !bool {
 fn buildWith(p: *Project, options: Project.Options, with_faults: Faults) !i32 {
     const child: i32 = @intCast(linux.fork());
     if (child == 0) {
+        // One that hangs dies of it.
+        _ = linux.syscall1(.alarm, 10);
         // The parent's threads are not in this process.
         p.threaded = .init(std.heap.smp_allocator, .{ .stack_size = Project.stack_size });
         var faults = with_faults;
@@ -244,6 +246,46 @@ test "an update whose compilation is evicted while it waits for the lock has its
                     if (command == .build_exe) try testing.expectEqual(value, try driver.exitCode(p, bin)) else _ = try Io.Dir.cwd().statFile(io, bin, .{});
                 }
                 try testing.expect(faults.count.raw > 1);
+            }
+        }
+    }.check);
+}
+
+test "an edit build that runs out of memory ends, and the next build is right" {
+    try with(struct {
+        fn source(p: *Project, value: u8) !void {
+            // Most of the build's memory is for `f`, which it analyzes to
+            // decide whether `main`, unchanged, still inlines it.
+            var text: std.ArrayList(u8) = .empty;
+            try text.print(p.arena, "fn f(a: *u8) void {{\n    a.* += {d};\n", .{value});
+            for (0..60) |i| try text.print(p.arena, "    if (a.* == {d}) a.* += 1;\n", .{i + 100});
+            try text.appendSlice(p.arena, "}\npub fn main() u8 { var a: u8 = 0; f(&a); return a; }\n");
+            try p.write("m.zig", text.items);
+        }
+        fn check(p: *Project) !void {
+            const options: Project.Options = .{ .verify = false };
+            p.quiet = true;
+            try source(p, 1);
+            try expectRuns(p, options, 1);
+            var memory: Faults.Memory = .init(std.math.maxInt(u32));
+            p.gpa = memory.allocator();
+            try source(p, 2);
+            try expectRuns(p, options, 2);
+            const total = memory.count.raw;
+            const points = 16;
+            for (1..points) |i| {
+                const at: u32 = @intCast(total * i / points);
+                errdefer print("allocation {d} of {d}\n", .{ at, total });
+                p.gpa = std.heap.smp_allocator;
+                try source(p, 1);
+                try expectRuns(p, options, 1);
+                try source(p, 2);
+                memory = .init(at);
+                p.gpa = memory.allocator();
+                const status = try buildWith(p, options, .init(.fail, std.math.maxInt(u32)));
+                try testing.expect(status != @backingInt(linux.SIG.ALRM));
+                p.gpa = std.heap.smp_allocator;
+                try expectRuns(p, options, 2);
             }
         }
     }.check);

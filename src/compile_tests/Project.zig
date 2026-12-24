@@ -34,9 +34,11 @@ redone: ?[]const []const u8,
 quiet: bool,
 /// What builds use in place of the disk, if not it (`Faults`).
 io: ?Io,
+/// What builds allocate from.
+gpa: Allocator,
 
 pub fn init(p: *Project, arena: Allocator) !void {
-    p.* = .{ .arena = arena, .threaded = .init(std.heap.smp_allocator, .{ .stack_size = stack_size }), .tmp = testing.tmpDir(.{}), .path = undefined, .log = "", .errors = "", .redone = null, .quiet = false, .io = null };
+    p.* = .{ .arena = arena, .threaded = .init(std.heap.smp_allocator, .{ .stack_size = stack_size }), .tmp = testing.tmpDir(.{}), .path = undefined, .log = "", .errors = "", .redone = null, .quiet = false, .io = null, .gpa = std.heap.smp_allocator };
     p.path = try p.tmp.dir.realPathFileAlloc(p.threaded.io(), ".", arena);
     for (stub.files) |f| try p.write(try arena.print("lib/{s}", .{f.path}), f.bytes);
 }
@@ -80,7 +82,7 @@ pub fn process(p: *Project) !std.process.Init {
     environ.* = try testing.environ.createMap(p.arena);
     var start: std.process.Init = undefined;
     start.io = p.io orelse p.threaded.io();
-    start.gpa = std.heap.smp_allocator;
+    start.gpa = p.gpa;
     start.arena = arena;
     start.environ_map = environ;
     return start;

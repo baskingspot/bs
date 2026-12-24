@@ -1605,7 +1605,7 @@ pub fn ensureNavVal(zcu: *Zcu, nav_index: InternPool.NavIndex) Sema.CompileError
         .unresolved => {},
     }
     nav.status = .resolving;
-    if (zcu.replay) |r| if (r.loadNav(nav_index)) {
+    if (zcu.replay) |r| if (try r.loadNav(nav_index)) {
         nav.status = .resolved;
         if (nav.linkage == .@"export" and zcu.ip.indexToKey(nav.val) == .func) _ = try zcu.queueFunc(nav.val);
         return;
@@ -1630,7 +1630,7 @@ pub fn ensureStructLayout(zcu: *Zcu, ty: InternPool.Index) Sema.CompileError!voi
     const status = info.status;
     if (zcu.replay) |r| {
         info.status = .layout_wip;
-        if (r.loadLayout(ty)) return zcu.queueDefaults(ty);
+        if (try r.loadLayout(ty)) return zcu.queueDefaults(ty);
         info.status = status;
     }
     Sema.analyzeStructLayout(zcu, ty) catch |err| {
@@ -1677,7 +1677,7 @@ pub fn ensureStructDefaults(zcu: *Zcu, ty: InternPool.Index) Sema.CompileError!v
     }
     const prev = info.defaults_status;
     info.defaults_status = .wip;
-    if (zcu.replay) |r| if (r.loadDefaults(ty)) {
+    if (zcu.replay) |r| if (try r.loadDefaults(ty)) {
         info.defaults_status = .resolved;
         return;
     };
@@ -1700,7 +1700,7 @@ pub fn ensureFuncIes(zcu: *Zcu, func: InternPool.Index) Sema.CompileError!?[]con
         .in_progress => return zcu.loop(),
         .queued => {
             gop.value_ptr.* = .in_progress;
-            if (zcu.replay) |r| if (r.loadFunc(func)) {
+            if (zcu.replay) |r| if (try r.loadFunc(func)) {
                 zcu.funcs.getPtr(func).?.* = .done;
                 return if (zcu.anyerror_ies.contains(func)) null else zcu.inferred_errors.get(func) orelse &.{};
             };
@@ -1858,7 +1858,7 @@ pub fn takeFuncBody(zcu: *Zcu, func: InternPool.Index) !FuncBody {
         },
         .queued => {
             gop.value_ptr.* = .in_progress;
-            if (zcu.replay) |r| if (r.loadFunc(func)) {
+            if (zcu.replay) |r| if (try r.loadFunc(func)) {
                 zcu.funcs.getPtr(func).?.* = .done;
                 return .done;
             };
@@ -2112,7 +2112,7 @@ const Queues = struct {
                 if (q.comptime_decls == zcu.comptime_decls.count()) return false;
                 const c = zcu.comptime_decls.keys()[q.comptime_decls];
                 q.comptime_decls += 1;
-                if (zcu.replay) |r| if (r.loadComptime(c)) return true;
+                if (zcu.replay) |r| if (try r.loadComptime(c)) return true;
                 Sema.analyzeComptimeDecl(zcu, c) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {},
@@ -2180,7 +2180,7 @@ const Queues = struct {
                 const state = zcu.funcs.getPtr(func).?;
                 if (state.* != .queued) return true;
                 state.* = .in_progress;
-                if (zcu.replay) |r| if (r.loadFunc(func)) {
+                if (zcu.replay) |r| if (try r.loadFunc(func)) {
                     zcu.funcs.getPtr(func).?.* = .done;
                     return true;
                 };

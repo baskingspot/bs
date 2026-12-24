@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const Io = std.Io;
+const Alignment = std.mem.Alignment;
+const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
 const testing = std.testing;
 
@@ -181,3 +183,36 @@ fn createFile(u: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.Cre
     f.lock(io, options.lock) catch return error.Unexpected;
     return f;
 }
+
+/// An allocator of which allocation `at`, counted from zero, fails.
+pub const Memory = struct {
+    at: u32,
+    count: std.atomic.Value(u32),
+
+    const real_gpa = std.heap.smp_allocator;
+
+    pub fn init(at: u32) Memory {
+        return .{ .at = at, .count = .init(0) };
+    }
+
+    pub fn allocator(m: *Memory) Allocator {
+        return .{ .ptr = m, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+        const m: *Memory = @ptrCast(@alignCast(ctx));
+        return if (m.count.fetchAdd(1, .monotonic) == m.at) null else real_gpa.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(_: *anyopaque, memory: []u8, alignment: Alignment, len: usize, ra: usize) bool {
+        return real_gpa.rawResize(memory, alignment, len, ra);
+    }
+
+    fn remap(_: *anyopaque, memory: []u8, alignment: Alignment, len: usize, ra: usize) ?[*]u8 {
+        return real_gpa.rawRemap(memory, alignment, len, ra);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: Alignment, ra: usize) void {
+        real_gpa.rawFree(memory, alignment, ra);
+    }
+};

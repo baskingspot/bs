@@ -569,10 +569,17 @@ pub fn printStats(r: *const Replay) void {
 // ---------------------------------------------------------------------------
 // The hook
 
+/// Whether a result was loaded, when loading it ended with `err`: no, so
+/// analysis makes it. Without memory, analysis stopped halfway and marked
+/// what it was at as in progress, so the build ends.
+fn notLoaded(err: anyerror) Allocator.Error!bool {
+    return if (err == error.OutOfMemory) error.OutOfMemory else false;
+}
+
 /// `Zcu.ensureNavVal`, with the declaration marked in progress: whether
 /// its value was loaded.
-pub fn loadNav(r: *Replay, nav_index: InternPool.NavIndex) bool {
-    return r.loadNavFallible(nav_index) catch false;
+pub fn loadNav(r: *Replay, nav_index: InternPool.NavIndex) Allocator.Error!bool {
+    return r.loadNavFallible(nav_index) catch |err| notLoaded(err);
 }
 
 fn loadNavFallible(r: *Replay, nav_index: InternPool.NavIndex) !bool {
@@ -596,8 +603,8 @@ fn loadNavFallible(r: *Replay, nav_index: InternPool.NavIndex) !bool {
 
 /// `Zcu.ensureStructLayout`, with the layout marked in progress: whether
 /// it was loaded.
-pub fn loadLayout(r: *Replay, ty: Index) bool {
-    return r.loadLayoutFallible(ty) catch false;
+pub fn loadLayout(r: *Replay, ty: Index) Allocator.Error!bool {
+    return r.loadLayoutFallible(ty) catch |err| notLoaded(err);
 }
 
 fn loadLayoutFallible(r: *Replay, ty: Index) !bool {
@@ -627,8 +634,8 @@ fn loadLayoutFallible(r: *Replay, ty: Index) !bool {
 
 /// `Zcu.ensureStructDefaults`, with the defaults marked in progress:
 /// whether they were loaded.
-pub fn loadDefaults(r: *Replay, ty: Index) bool {
-    return r.loadDefaultsFallible(ty) catch false;
+pub fn loadDefaults(r: *Replay, ty: Index) Allocator.Error!bool {
+    return r.loadDefaultsFallible(ty) catch |err| notLoaded(err);
 }
 
 fn loadDefaultsFallible(r: *Replay, ty: Index) !bool {
@@ -652,8 +659,8 @@ fn loadDefaultsFallible(r: *Replay, ty: Index) !bool {
 
 /// `Zcu.analyzeAll`'s `comptime` declaration: whether it was loaded (it
 /// has no result; its dependencies and references are this build's).
-pub fn loadComptime(r: *Replay, c: Zcu.ComptimeDecl) bool {
-    return r.loadComptimeFallible(c) catch false;
+pub fn loadComptime(r: *Replay, c: Zcu.ComptimeDecl) Allocator.Error!bool {
+    return r.loadComptimeFallible(c) catch |err| notLoaded(err);
 }
 
 fn loadComptimeFallible(r: *Replay, c: Zcu.ComptimeDecl) !bool {
@@ -673,8 +680,8 @@ fn loadComptimeFallible(r: *Replay, c: Zcu.ComptimeDecl) !bool {
 /// A queued function's body, from `Zcu.analyzeAll` or
 /// `Zcu.ensureFuncIes`, marked in progress: whether it was loaded (its
 /// atoms are in Emit, its inferred errors set, its references requested).
-pub fn loadFunc(r: *Replay, func: Index) bool {
-    return r.loadFuncFallible(func) catch false;
+pub fn loadFunc(r: *Replay, func: Index) Allocator.Error!bool {
+    return r.loadFuncFallible(func) catch |err| notLoaded(err);
 }
 
 fn loadFuncFallible(r: *Replay, func: Index) !bool {
@@ -989,7 +996,7 @@ fn greenNode(r: *Replay, unit: Zcu.AnalUnit) !?Green {
             r.noteMiss(unit, @tagName(dtag));
             return r.redAt(g);
         };
-        if (!r.ensure(dep)) return r.redAt(g);
+        if (!try r.ensure(dep)) return r.redAt(g);
         // The subject decoded to an item with the recorded stable hash, so
         // only an outdated unit needs its dependencies' results compared.
         if (is_outdated) {
@@ -1037,7 +1044,7 @@ fn resolveRefs(r: *Replay, g: Green, is_func: bool) !?[]Ref {
         },
         .nav => if (is_func) {
             const dep = try r.dependee(ref.value, .nav_val) orelse return null;
-            r.zcu.ensureNavVal(dep.nav_val) catch return null;
+            if (!try r.ensure(dep)) return null;
             try out.append(r.gpa, .{ .nav = dep.nav_val });
         },
         .effects => {
@@ -1209,22 +1216,22 @@ fn decodeDependee(r: *Replay, d: u32, tag: Tag) !?Zcu.Dependee {
 }
 
 /// Brings `dep` up to date as analysis would before reading it.
-fn ensure(r: *Replay, dep: Zcu.Dependee) bool {
+fn ensure(r: *Replay, dep: Zcu.Dependee) Allocator.Error!bool {
     const zcu = r.zcu;
     switch (dep) {
-        .nav_val => |nav| zcu.ensureNavVal(nav) catch return false,
-        .nav_ty => |nav| zcu.ensureNavTy(nav) catch return false,
-        .type_layout => |ty| zcu.ensureStructLayout(ty) catch return false,
+        .nav_val => |nav| zcu.ensureNavVal(nav) catch |err| return notLoaded(err),
+        .nav_ty => |nav| zcu.ensureNavTy(nav) catch |err| return notLoaded(err),
+        .type_layout => |ty| zcu.ensureStructLayout(ty) catch |err| return notLoaded(err),
         // The layout first, as `Sema.resolveStructDefaults` resolves it: a
         // lazy build skips a reader's dependencies that no edit reached,
         // so an outdated `struct_defaults` can come before its layout.
         .struct_defaults => |ty| {
-            zcu.ensureStructLayout(ty) catch return false;
-            zcu.ensureStructDefaults(ty) catch return false;
+            zcu.ensureStructLayout(ty) catch |err| return notLoaded(err);
+            zcu.ensureStructDefaults(ty) catch |err| return notLoaded(err);
         },
         .func_ies => |func| {
-            if (r.isGone(func)) return false;
-            _ = zcu.ensureFuncIes(func) catch return false;
+            if (try r.isGone(func)) return false;
+            _ = zcu.ensureFuncIes(func) catch |err| return notLoaded(err);
         },
         // Decided now, analyzing the function out of order if needed; when
         // that cannot happen now, the reader is analyzed again. Out of
@@ -1235,8 +1242,8 @@ fn ensure(r: *Replay, dep: Zcu.Dependee) bool {
         .func_inline => |func| {
             zcu.speculating += 1;
             defer zcu.speculating -= 1;
-            if (r.isGone(func)) return false;
-            if ((r.emit.inlineFate(func) catch return false) != .fate) return false;
+            if (try r.isGone(func)) return false;
+            if (try r.emit.inlineFate(func) != .fate) return false;
         },
         .func_body, .namespace_name, .namespace, .embed_file, .deprecation => {},
     }
@@ -1247,9 +1254,9 @@ fn ensure(r: *Replay, dep: Zcu.Dependee) bool {
 /// build read (`Zcu.isStaleFunc`), once its declaration is resolved. The
 /// reader is analyzed again then. Analyzing `func` instead would report an
 /// error for it (`Sema.refuseStaleFunc`), also in an eager build.
-fn isGone(r: *Replay, func: Index) bool {
+fn isGone(r: *Replay, func: Index) Allocator.Error!bool {
     const owner = r.zcu.ip.keyPayload(.func, func).owner_nav;
-    if (r.zcu.ip.getNav(owner).status == .unresolved) r.zcu.ensureNavVal(owner) catch return true;
+    if (r.zcu.ip.getNav(owner).status == .unresolved) r.zcu.ensureNavVal(owner) catch |err| return !try notLoaded(err);
     return r.zcu.isStaleFunc(func);
 }
 
@@ -1336,7 +1343,7 @@ fn walkNode(r: *Replay, n: u32, next: *std.ArrayList(u32)) !void {
             r.visited.unset(n);
             try r.unvisited.append(r.gpa, n);
             const dep = try r.dependee(n, tag) orelse return r.undecoded.append(r.gpa, n);
-            _ = r.ensure(dep);
+            _ = try r.ensure(dep);
             return;
         },
         .func => {
@@ -1692,8 +1699,7 @@ pub fn keepsNavData(r: *Replay, nav: InternPool.NavIndex) !bool {
         try r.visit(n);
         return true;
     };
-    r.zcu.ensureNavVal(nav) catch return true;
-    return false;
+    return !try r.ensure(.{ .nav_val = nav });
 }
 
 // ---------------------------------------------------------------------------
@@ -2159,7 +2165,7 @@ const Resolver = struct {
         // type's layout holds: a lazy build may not have loaded it yet.
         if (c.reified_layout != null and kind == .enum_type) {
             if (c.captures.len < 2) return null;
-            zcu.ensureStructLayout(zcu.ip.typeOf(c.captures[1])) catch return null;
+            if (!try r.ensure(.{ .type_layout = zcu.ip.typeOf(c.captures[1]) })) return null;
         }
         const ty = try zcu.createContainerType(ck, file, inst, c.captures, recordedName(c.name), c.key, parent_ns, c.reified_layout);
         // A reified type's fields come from its captures, as `@Struct` and
