@@ -295,7 +295,7 @@ inputs_requested: usize,
 /// ran.
 rt_pending: std.array_hash_map.String(void),
 /// LLVM's code for them, which `link` swaps in.
-rt_code: ?*RtCode = null,
+rt_code: ?*const RtCode = null,
 /// The exports snapshot last handed to a worker (`exportsSnapshot`), and
 /// how many of its declarations were not resolved yet.
 export_snap: ExportsView,
@@ -1215,7 +1215,6 @@ pub fn sync(emit: *Emit, zcu: *Zcu) !void {
         inline else => |p| try emit.pullInputs(p),
     };
     for (emit.rt_pending.keys()) |key| _ = try zcu.requestCompilerRtKey(key);
-    if (emit.rt_code) |rt| if (!zcu.failed()) try rt.ask(emit.rt_pending.keys());
     emit.rt_pending.clearRetainingCapacity();
 }
 
@@ -1819,11 +1818,10 @@ pub fn funcDebugName(emit: *Emit, func: Index) ![]const u8 {
 /// alone: the cache is recording the atoms themselves.
 fn swaps(emit: *Emit, arena: Allocator) !?*const Atom.Swaps {
     const rt = emit.rt_code orelse return null;
-    const known = try rt.known();
     var indexes: std.ArrayList(usize) = .empty;
     var atoms: std.ArrayList(Atom) = .empty;
     for (emit.atoms.items, 0..) |a, i| {
-        if (a.section != .text or !std.mem.startsWith(u8, a.name, "compiler_rt.") or !known.contains(a.key)) continue;
+        if (a.section != .text or !std.mem.startsWith(u8, a.name, "compiler_rt.") or !rt.by_symbol.contains(a.key)) continue;
         try indexes.append(arena, i);
         try atoms.append(arena, a);
     }

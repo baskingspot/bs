@@ -48,6 +48,8 @@ pub fn build(b: *std.Build) void {
     // (src/BuildWeb.zig).
     const build_web_wasm = buildWebWasm(b, zig_lib_dir, optimize);
     exe_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
+    const rt_code = rtCode(b, zig_lib_dir);
+    exe_mod.addImport("rt_code", rt_code);
 
     const exe = b.addExecutable(.{ .name = "bs", .root_module = exe_mod });
     // Comptime evaluation recurses on the native stack: a 1000-deep
@@ -74,6 +76,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = if (sanitize_thread) true else null,
     });
     test_mod.addOptions("build_options", options);
+    test_mod.addImport("rt_code", rt_code);
     addMachOInputs(b, test_mod);
     const unit_tests = b.addTest(.{ .root_module = test_mod });
     const unit_step = b.step("test-unit", "Run bs's unit tests");
@@ -83,6 +86,7 @@ pub fn build(b: *std.Build) void {
     core.addOptions("build_options", options);
     core.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
     core.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
+    core.addImport("rt_code", rt_code);
     const stub_lib = stubLib(b, zig_lib_dir);
     // Whole programs compiled by the test itself: from memory, and through
     // the driver and its cache.
@@ -562,6 +566,7 @@ pub fn build(b: *std.Build) void {
     bench_bs_mod.addOptions("build_options", options);
     bench_bs_mod.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
     bench_bs_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
+    bench_bs_mod.addImport("rt_code", rt_code);
     const bench_bs = b.addExecutable(.{ .name = "bs", .root_module = bench_bs_mod });
     bench_bs.stack_size = exe.stack_size;
     const bench_codegen_run = b.addRunArtifact(bench_bs);
@@ -1618,6 +1623,55 @@ fn buildWebWasm(b: *std.Build, zig_lib_dir: []const u8, optimize: std.lang.Optim
     cmd.addArgs(&.{ "--dep", "Walk" });
     cmd.addPrefixedFileArg("-Mhtml_render=", .{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "docs", "wasm", "html_render.zig" }) });
     return cmd.addOutputFileArg2("build-web.wasm", .{ .prefix = "-femit-bin=" });
+}
+
+/// compiler_rt as upstream builds it for a program of any mode, and the names
+/// and hashes of its sources (src/RtCode.zig). For any x86_64 CPU and
+/// place in a program: no red zone, and nothing but relative addresses.
+fn rtCode(b: *std.Build, zig_lib_dir: []const u8) *std.Build.Module {
+    const cmd = b.addSystemCommand(&.{
+        upstreamZig(b),        "build-obj",
+        "-target",             "x86_64-linux",
+        "-mcpu",               "x86_64",
+        "-OReleaseFast",       "-fstrip",
+        "-ffunction-sections", "-fdata-sections",
+        "-fPIC",               "-fno-builtin",
+        "-mno-red-zone",       "-fno-omit-frame-pointer",
+        "-fno-stack-check",    "-fno-stack-protector",
+        "-fno-unwind-tables",  "--name",
+        "compiler_rt",
+    });
+    cmd.addFileArg(.{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "compiler_rt.zig" }) });
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(cmd.addOutputFileArg2("compiler_rt.o", .{ .prefix = "-femit-bin=" }), "compiler_rt.o");
+
+    const io = b.graph.io;
+    var root: std.Io.Writer.Allocating = .init(b.allocator);
+    const w = &root.writer;
+    w.writeAll("pub const object = @embedFile(\"compiler_rt.o\");\npub const sources = [_]struct { []const u8, [16]u8 }{\n") catch @panic("OOM");
+    var paths: std.ArrayList([]const u8) = .empty;
+    paths.appendSlice(b.allocator, &.{ "compiler_rt.zig", "std/math.zig", "std/mem.zig", "std/simd.zig" }) catch @panic("OOM");
+    for ([_][]const u8{ "compiler_rt", "std/math" }) |name| {
+        var dir = std.Io.Dir.cwd().openDir(io, b.pathJoin(&.{ zig_lib_dir, name }), .{ .iterate = true }) catch |err| std.debug.panic("unable to open {s}: {t}", .{ name, err });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch |err| std.debug.panic("unable to read {s}: {t}", .{ name, err })) |entry| {
+            if (std.mem.endsWith(u8, entry.name, ".zig")) paths.append(b.allocator, b.pathJoin(&.{ name, entry.name })) catch @panic("OOM");
+        }
+    }
+    std.mem.sortUnstable([]const u8, paths.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (paths.items) |path| {
+        const text = std.Io.Dir.cwd().readFileAlloc(io, b.pathJoin(&.{ zig_lib_dir, path }), b.allocator, .limited(1 << 28)) catch |err| std.debug.panic("unable to read {s}: {t}", .{ path, err });
+        var digest: [16]u8 = undefined;
+        std.crypto.hash.Blake3.hash(text, &digest, .{});
+        w.print("    .{{ \"{s}\", .{any} }},\n", .{ path, digest }) catch @panic("OOM");
+    }
+    w.writeAll("};\n") catch @panic("OOM");
+    return b.createModule(.{ .root_source_file = files.add("rt_code.zig", root.written()) });
 }
 
 fn upstreamZig(b: *std.Build) []const u8 {

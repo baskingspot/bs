@@ -126,7 +126,7 @@ glibc_version: ?std.SemanticVersion = null,
 glibc_lib_dir: []const u8,
 glibc: ?*const Glibc = null,
 /// LLVM's code for compiler_rt's functions, which the links swap in.
-rt_code: ?*RtCode = null,
+rt_code: ?*const RtCode = null,
 /// An executable's object and archive inputs, absolute, in command-line
 /// order: link-only inputs of the manifest (`link_input_prefix`), which
 /// no node depends on. Their atoms are not recorded: a relink converts
@@ -898,7 +898,7 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
 fn rtSwaps(inc: *const Incremental, arena: Allocator, m: *const Manifest, input: *const Pack.LinkAtoms, numbered: []const Elf.NumberedAtom) !?*const Atom.Swaps {
     const rt = inc.rt_code orelse return null;
     var known: std.bit_set.Dynamic = try .initEmpty(arena, m.symbolLen());
-    var keys = (try rt.known()).keyIterator();
+    var keys = rt.by_symbol.keyIterator();
     while (keys.next()) |key| if (m.symbol(@backingInt(key.*))) |n| known.set(n);
     var indexes: std.ArrayList(usize) = .empty;
     var atoms: std.ArrayList(Atom) = .empty;
