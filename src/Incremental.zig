@@ -2233,7 +2233,7 @@ fn mix(a: u64, b: u64) u64 {
     return @truncate(m ^ (m >> 64));
 }
 
-const UnitContext = struct {
+pub const UnitContext = struct {
     pub fn hash(_: UnitContext, u: Zcu.AnalUnit) u64 {
         return switch (u) {
             .nav_val => |n| mix(0, @backingInt(n)),

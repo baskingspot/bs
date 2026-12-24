@@ -42,16 +42,16 @@ file_root_types: std.ArrayList(InternPool.Index),
 namespaces: std.ArrayList(Namespace),
 /// Dependencies recorded per unit by `Sema.declareDependency`. Nothing
 /// persists them yet; the on-disk cache (milestone 6) will.
-deps: std.array_hash_map.Auto(AnalUnit, []const Dependee),
+deps: std.array_hash_map.Custom(AnalUnit, []const Dependee, AnalUnit.ArrayContext, true),
 /// For units some of whose `deps` only the comptime evaluator's lowering
 /// read (see "Comptime evaluator" in docs/slop/architecture.md): the indices of
 /// those, ascending. Such an edge counts for invalidation, but the unit
 /// does not resolve its dependee itself. Arena-allocated.
-conditional_deps: std.AutoHashMapUnmanaged(AnalUnit, []const u32),
+conditional_deps: AnalUnit.Map([]const u32),
 /// What each unit whose analysis failed had read before it did, without
 /// conditional dependencies (`recordFailedDeps`): the units a failing
 /// build reaches through it, for `Replay.errorsReached`. Arena-allocated.
-failed_deps: std.AutoHashMapUnmanaged(AnalUnit, []const Dependee),
+failed_deps: AnalUnit.Map([]const Dependee),
 /// Empty dependee maps with their capacity kept, for Sema's per-unit sets
 /// (`Sema.takeDepMap`), so that each of the many units does not grow a
 /// fresh one. Per analysis thread once Sema runs in parallel.
@@ -103,9 +103,13 @@ phase_deps: std.AutoHashMapUnmanaged(AnalUnit, PhaseDeps),
 /// Which unit queued which function (`queueFuncFrom`), for the on-disk
 /// cache: a unit loaded from it queues them again.
 func_refs: std.array_hash_map.Auto(FuncRef, void),
+/// The last references `queueFuncFrom` recorded, by hash: a call of a
+/// function the unit called before, a failed check's handler above all,
+/// changes nothing.
+recent_func_refs: [256]FuncRef,
 /// For each analyzed unit, the first unit that referred to it and where:
 /// the reference trace of its errors.
-referenced_by: std.AutoHashMapUnmanaged(AnalUnit, Reference),
+referenced_by: AnalUnit.Map(Reference),
 next_func: usize,
 /// `BS_SCHED_FUZZ=sema:<seed>`: `analyzeAll` takes its roots and queues
 /// in a random order, and a random item of the declarations, defaults and
@@ -292,7 +296,12 @@ pub const FuncState = enum { queued, in_progress, done, failed };
 
 pub const EffectUse = struct { unit: AnalUnit, ty: InternPool.Index };
 
-pub const FuncRef = struct { from: AnalUnit, func: InternPool.Index };
+pub const FuncRef = struct {
+    from: AnalUnit,
+    func: InternPool.Index,
+
+    const none: FuncRef = .{ .from = .{ .func = .none }, .func = .none };
+};
 pub const Reference = struct { from: AnalUnit, file: u32, src: Sema.Src };
 
 /// A function body lowered to IR for the comptime evaluator, with the
@@ -441,6 +450,19 @@ pub const AnalUnit = union(enum) {
     /// The default values of a declared struct's non-`comptime` fields,
     /// evaluated after its layout, which they may read.
     struct_defaults: InternPool.Index,
+
+    pub fn Map(comptime V: type) type {
+        return std.HashMapUnmanaged(AnalUnit, V, Incremental.UnitContext, std.hash_map.default_max_load_percentage);
+    }
+
+    pub const ArrayContext = struct {
+        pub fn hash(_: ArrayContext, u: AnalUnit) u32 {
+            return @truncate(Incremental.UnitContext.hash(.{}, u));
+        }
+        pub fn eql(_: ArrayContext, a: AnalUnit, b: AnalUnit, _: usize) bool {
+            return std.meta.eql(a, b);
+        }
+    };
 };
 
 /// What a unit read from another unit. Recorded only through
@@ -596,6 +618,7 @@ pub fn init(gpa: Allocator, io: Io, fe: *Frontend, wanted_threads: usize) !Zcu {
         .dep_stack = .empty,
         .phase_deps = .empty,
         .func_refs = .empty,
+        .recent_func_refs = @splat(.none),
         .referenced_by = .empty,
         .next_func = 0,
         .inline_results = .empty,
@@ -1684,7 +1707,7 @@ pub fn ensureFuncIes(zcu: *Zcu, func: InternPool.Index) Sema.CompileError!?[]con
             var ir = Sema.analyzeFuncBody(zcu, func) catch |err| {
                 // Unqueued again if this call added it.
                 if (err == error.Speculation) {
-                    if (gop_existed) zcu.funcs.getPtr(func).?.* = .queued else _ = zcu.funcs.orderedRemove(func);
+                    if (gop_existed) zcu.funcs.getPtr(func).?.* = .queued else zcu.unqueueFunc(func);
                 } else zcu.funcs.getPtr(func).?.* = .failed;
                 return err;
             };
@@ -1702,7 +1725,11 @@ pub fn ensureFuncIes(zcu: *Zcu, func: InternPool.Index) Sema.CompileError!?[]con
 /// export), and records the reference.
 /// Returns whether `func` was queued now, for the first time.
 pub fn queueFuncFrom(zcu: *Zcu, from: AnalUnit, func: InternPool.Index) !bool {
-    try zcu.func_refs.put(zcu.gpa, .{ .from = from, .func = func }, {});
+    const ref: FuncRef = .{ .from = from, .func = func };
+    const recent = &zcu.recent_func_refs[(Incremental.UnitContext.hash(.{}, from) ^ @backingInt(func)) % zcu.recent_func_refs.len];
+    if (std.meta.eql(recent.*, ref)) return false;
+    try zcu.func_refs.put(zcu.gpa, ref, {});
+    recent.* = ref;
     return zcu.queueFunc(func);
 }
 
@@ -1713,6 +1740,12 @@ pub fn queueFunc(zcu: *Zcu, func: InternPool.Index) !bool {
     gop.value_ptr.* = .queued;
     try zcu.func_queue.append(zcu.gpa, func);
     return true;
+}
+
+/// Forgets `func`, whose analysis was given up: the next reference queues it.
+fn unqueueFunc(zcu: *Zcu, func: InternPool.Index) void {
+    _ = zcu.funcs.orderedRemove(func);
+    zcu.recent_func_refs = @splat(.none);
 }
 
 /// Whether `func` is a function of the last build that this one does not
@@ -1832,7 +1865,7 @@ pub fn takeFuncBody(zcu: *Zcu, func: InternPool.Index) !FuncBody {
             const ir = Sema.analyzeFuncBody(zcu, func) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Speculation => {
-                    if (gop_existed) zcu.funcs.getPtr(func).?.* = .queued else _ = zcu.funcs.orderedRemove(func);
+                    if (gop_existed) zcu.funcs.getPtr(func).?.* = .queued else zcu.unqueueFunc(func);
                     return .busy;
                 },
                 else => {
@@ -1850,8 +1883,20 @@ pub fn takeFuncBody(zcu: *Zcu, func: InternPool.Index) !FuncBody {
 /// `unit` (`recordDeps`).
 pub fn addDeps(zcu: *Zcu, unit: AnalUnit, more: []const Dependee) !void {
     if (more.len == 0) return;
-    const old = zcu.deps.get(unit) orelse &.{};
-    try zcu.deps.put(zcu.gpa, unit, try std.mem.concat(zcu.arena.allocator(), Dependee, &.{ old, more }));
+    const gop = try zcu.deps.getOrPut(zcu.gpa, unit);
+    if (!gop.found_existing) gop.value_ptr.* = &.{};
+    const old = gop.value_ptr.*;
+    // In place while they are the arena's last allocation, as they mostly
+    // are: this runs right after the unit's analysis. Else a copy, and the
+    // old ones stay: `Emit.inlineBody` puts them back.
+    const arena = zcu.arena.allocator();
+    const all = if (arena.resize(@constCast(old), old.len + more.len)) @constCast(old.ptr)[0 .. old.len + more.len] else all: {
+        const all = try arena.alloc(Dependee, old.len + more.len);
+        @memcpy(all[0..old.len], old);
+        break :all all;
+    };
+    @memcpy(all[old.len..], more);
+    gop.value_ptr.* = all;
 }
 
 /// The stable key of compiler_rt function `name`, declared in
