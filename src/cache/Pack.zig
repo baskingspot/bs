@@ -14,8 +14,7 @@
 //! the store, and links the pack it wrote; the link keeps the file alive
 //! when the store merges or trims it. `AtomRef.pack` says which pack a
 //! record is in. Base packs also hold entry headers, dependencies, and
-//! other builds' entries; those count as dead bytes for `shouldCompact`,
-//! and `compact` moves every live record into the pack itself.
+//! other builds' entries.
 //!
 //! The caller holds the compilation's lock (`cache.lock`).
 //!
@@ -177,13 +176,6 @@ pub fn addBase(p: *Pack, gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) 
     return @intCast(p.bases.items.len);
 }
 
-/// The bytes of every pack, for `shouldCompact`.
-pub fn totalBytes(p: *const Pack) u64 {
-    var n: u64 = p.len - @sizeOf(Header);
-    for (p.bases.items) |m| n += m.memory.len;
-    return n;
-}
-
 pub fn record(p: *const Pack, ref: AtomRef) DecodeError![]align(16) const u8 {
     const off = ref.offset();
     const mem: []align(16) const u8, const start: u64 = if (ref.pack == 0)
@@ -213,7 +205,7 @@ pub const DebugFiles = struct {
 
 /// The atoms at `refs` as the linker's input (`Elf.linkInput`), read in
 /// place from the mapped records: nothing is decoded up front. Valid until
-/// `close`, as mappings replaced by `append` or `compact` stay mapped until
+/// `close`, as mappings replaced by `append` or `compactOwn` stay mapped until
 /// then. `arch` is the architecture whose unwind records `check` accepts.
 /// Free with `LinkAtoms.deinit`.
 pub fn linkAtoms(p: *const Pack, gpa: Allocator, arch: Atom.Unwind.Arch, refs: []const AtomRef, debug_atoms: []const u32, files: ?DebugFiles) !LinkAtoms {
@@ -319,19 +311,6 @@ pub const LinkAtoms = struct {
     }
 };
 
-/// Whether dead bytes (records no longer referenced, and the base packs'
-/// other contents) outweigh live ones, given the bytes of the records
-/// still referenced.
-pub fn shouldCompact(p: *const Pack, live_bytes: u64) bool {
-    return p.totalBytes() > 2 * live_bytes;
-}
-
-pub fn liveBytes(refs: []const AtomRef) u64 {
-    var n: u64 = 0;
-    for (refs) |r| n += r.len;
-    return n;
-}
-
 /// Whether the pack's own dead records outgrow its live ones among `refs`,
 /// so that `compactOwn` pays off. Base packs are not counted: they are
 /// shared with the store, and rewriting their records here would store
@@ -346,31 +325,21 @@ fn ownBytes(refs: []const AtomRef) u64 {
     return n;
 }
 
-/// Rewrites the pack with only the records at `refs`, in that order, under
-/// a new id, moving records out of base packs, and updates `refs`. Atoms
-/// decoded before stay valid until `close`. The caller writes a manifest
-/// with the new refs and id, and no base packs, next, then deletes the
-/// base packs' links; a manifest left with the old id is ignored, which
-/// costs a rebuild from the global store but never a wrong link.
-pub fn compact(p: *Pack, gpa: Allocator, io: Io, dir: Io.Dir, refs: []AtomRef) !void {
-    return p.rewrite(gpa, io, dir, refs, .all);
-}
-
-/// `compact` for the pack's own records only: refs into base packs and
-/// the base packs stay as they are.
+/// Rewrites the pack with only its own records at `refs`, in that order,
+/// under a new id, and updates `refs`; those into base packs, and the base
+/// packs, stay as they are. Atoms decoded before stay valid until `close`.
+/// The caller writes a manifest with the new refs and id next; a manifest
+/// left with the old id is ignored, which costs a rebuild from the global
+/// store but never a wrong link.
 pub fn compactOwn(p: *Pack, gpa: Allocator, io: Io, dir: Io.Dir, refs: []AtomRef) !void {
-    return p.rewrite(gpa, io, dir, refs, .own);
-}
-
-fn rewrite(p: *Pack, gpa: Allocator, io: Io, dir: Io.Dir, refs: []AtomRef, scope: enum { all, own }) !void {
     var header: Header = .{ .id = undefined };
     io.random(std.mem.asBytes(&header.id));
-    const buf = try gpa.alignedAlloc(u8, .@"16", @sizeOf(Header) + if (scope == .all) liveBytes(refs) else ownBytes(refs));
+    const buf = try gpa.alignedAlloc(u8, .@"16", @sizeOf(Header) + ownBytes(refs));
     defer gpa.free(buf);
     @memcpy(buf[0..@sizeOf(Header)], std.mem.asBytes(&header));
     var off: u64 = @sizeOf(Header);
     for (refs) |*r| {
-        if (scope == .own and r.pack != 0) continue;
+        if (r.pack != 0) continue;
         @memcpy(buf[off..][0..r.len], try p.record(r.*));
         r.* = .init(off, r.len);
         off += r.len;
@@ -378,13 +347,9 @@ fn rewrite(p: *Pack, gpa: Allocator, io: Io, dir: Io.Dir, refs: []AtomRef, scope
     try cache.writeReplace(io, dir, sub_path, &.{buf});
     const file = try dir.openFile(io, sub_path, .{ .mode = .read_write });
     errdefer file.close(io);
-    try p.retired.ensureUnusedCapacity(gpa, 1 + p.bases.items.len);
+    try p.retired.ensureUnusedCapacity(gpa, 1);
     const map = try cache.mapOpenFile(io, file, buf.len, false);
     p.retired.appendAssumeCapacity(p.map);
-    if (scope == .all) {
-        p.retired.appendSliceAssumeCapacity(p.bases.items);
-        p.bases.clearRetainingCapacity();
-    }
     p.file.close(io);
     p.* = .{ .file = file, .id = header.id, .len = buf.len, .map = map, .retired = p.retired, .bases = p.bases };
 }
@@ -452,11 +417,11 @@ test "append, reopen, decode, and compact" {
 
     // Only b and a are live, in that order.
     var live = [_]AtomRef{ refs[1], refs[0] };
-    try testing.expect(!p.shouldCompact(liveBytes(&live)));
-    try testing.expect(p.shouldCompact(liveBytes(live[0..1])));
-    try p.compact(gpa, io, tmp.dir, &live);
+    try testing.expect(!p.shouldCompactOwn(&live));
+    try testing.expect(p.shouldCompactOwn(live[0..1]));
+    try p.compactOwn(gpa, io, tmp.dir, &live);
     try testing.expect(p.id != id);
-    try testing.expectEqual(32 + liveBytes(&live), p.len);
+    try testing.expectEqual(32 + ownBytes(&live), p.len);
     try atoms_codec.expectEqualAtoms(atoms[1], (try p.decode(live[0], .x86_64)).atom);
     const a = try p.decode(live[1], .x86_64);
     try atoms_codec.expectEqualAtoms(atoms[0], a.atom);
@@ -465,7 +430,7 @@ test "append, reopen, decode, and compact" {
     try atoms_codec.expectEqualAtoms(atoms[2], input.atom(2));
 }
 
-test "base packs are linked, decoded, and compacted away" {
+test "base packs are linked, decoded, and left alone by a compaction" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -490,8 +455,8 @@ test "base packs are linked, decoded, and compacted away" {
     try testing.expectEqual(1, try p.linkBase(gpa, io, store_dir, "p1.zsp", dir));
     // The link outlives the store's name.
     try store_dir.deleteFile(io, "p1.zsp");
-    var refs = [_]AtomRef{.initIn(1, 48, @intCast(len))};
-    const d = try p.decode(refs[0], .x86_64);
+    const linked: AtomRef = .initIn(1, 48, @intCast(len));
+    const d = try p.decode(linked, .x86_64);
     try atoms_codec.expectEqualAtoms(atom, d.atom);
     try atoms_codec.expectEqualDebug(&debug, &d.debug.?);
     try testing.expectError(error.CorruptAtom, p.decode(.initIn(2, 0, 64), .x86_64));
@@ -500,21 +465,14 @@ test "base packs are linked, decoded, and compacted away" {
     // the two dead own records.
     var own: [1]AtomRef = undefined;
     for (0..3) |_| try p.append(gpa, io, &.{atom}, &.{}, &own);
-    var both = [_]AtomRef{ refs[0], own[0] };
+    var both = [_]AtomRef{ linked, own[0] };
     try testing.expect(p.shouldCompactOwn(&both));
     try p.compactOwn(gpa, io, dir, &both);
-    try testing.expectEqual(refs[0], both[0]);
+    try testing.expectEqual(linked, both[0]);
     try testing.expectEqual(AtomRef.init(@sizeOf(Header), own[0].len), both[1]);
     try testing.expectEqual(@sizeOf(Header) + own[0].len, p.len);
     try testing.expectEqual(1, p.bases.items.len);
     try testing.expect(!p.shouldCompactOwn(&both));
     try atoms_codec.expectEqualAtoms(atom, (try p.decode(both[0], .x86_64)).atom);
     try atoms_codec.expectEqualAtoms(atom, (try p.decode(both[1], .x86_64)).atom);
-
-    // 48 foreign bytes against `len` live ones: not yet worth compacting.
-    try testing.expect(!p.shouldCompact(liveBytes(&refs)));
-    try p.compact(gpa, io, dir, &refs);
-    try testing.expectEqual(0, refs[0].pack);
-    try testing.expectEqual(0, p.bases.items.len);
-    try atoms_codec.expectEqualAtoms(atom, (try p.decode(refs[0], .x86_64)).atom);
 }

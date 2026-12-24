@@ -4386,9 +4386,8 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     @memset(store_bases, 0);
     // A linked store pack stays on disk, whole, for as long as the
     // compilation's directory does, even after the store drops it. Where
-    // this build uses less of a large pack than the rest of it (the rule
-    // `Pack.compact` applies to dead bytes), its entries are written again
-    // into the new pack instead: a small program whose std entries landed
+    // this build uses less of a large pack than the rest of it, its
+    // entries are written again into the new pack instead: a small program whose std entries landed
     // in a big unit's 555 MB pack must not pin it.
     {
         const used = try gpa.alloc(u64, store.packs.len);

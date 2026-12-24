@@ -267,9 +267,9 @@ pub fn main(init: std.process.Init) !void {
         try p.append(gpa, io, atoms, debug, new_refs);
         try p.append(gpa, io, atoms, debug, new_refs);
         uncompacted_size = p.len;
-        if (!p.shouldCompact(Pack.liveBytes(new_refs))) @panic("expected to compact");
+        if (!p.shouldCompactOwn(new_refs)) @panic("expected to compact");
         const t0 = now(io);
-        try p.compact(gpa, io, dir, new_refs);
+        try p.compactOwn(gpa, io, dir, new_refs);
         compaction_ns = since(io, t0);
         compacted_size = p.len;
         const t1 = now(io);

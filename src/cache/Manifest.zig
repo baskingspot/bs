@@ -1391,11 +1391,6 @@ fn debugAtoms(gpa: Allocator, debug_files: []const u32) ![]u32 {
     return out;
 }
 
-/// Every live atom reference, in node order.
-pub fn allAtomRefs(m: *Manifest, gpa: Allocator) ![]const Pack.AtomRef {
-    return (try m.linkInput(gpa)).refs;
-}
-
 /// How many symbol numbers the manifest uses: those it links take numbers
 /// below this.
 pub fn symbolLen(m: *const Manifest) u32 {
@@ -2187,8 +2182,7 @@ pub const Builder = struct {
 
     /// Replaces every live atom reference, given in node order as
     /// `Manifest.linkInput` lists them, and drops the base packs if no
-    /// reference names one: for a manifest written after `Pack.compact` or
-    /// `Pack.compactOwn`.
+    /// reference names one: for a manifest written after `Pack.compactOwn`.
     pub fn setAtomRefs(b: *Builder, refs: []const Pack.AtomRef) !void {
         var i: usize = 0;
         for (b.nodes.items) |n| {
@@ -2197,7 +2191,6 @@ pub const Builder = struct {
             i += n.atoms_len;
         }
         if (i != refs.len) return error.InvalidAtomRefs;
-        // After `Pack.compact`; `Pack.compactOwn` keeps refs into the bases.
         for (refs) |r| {
             if (r.pack != 0) break;
         } else b.bases.clearRetainingCapacity();
@@ -2941,7 +2934,7 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
             try t.expectEqualStrings("memcpy", m3.refName(m3.nodeRefs(4)[0].value));
             var refs: std.ArrayList(u64) = .empty;
             defer refs.deinit(gpa);
-            for (try m3.allAtomRefs(gpa)) |r| try refs.append(gpa, r.offset());
+            for ((try m3.linkInput(gpa)).refs) |r| try refs.append(gpa, r.offset());
             try t.expectEqualSlices(u64, &.{ 32, 96, 160, 208 }, refs.items);
             // The numbers can change when a base is written; what they
             // stand for cannot.
