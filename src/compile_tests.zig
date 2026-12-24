@@ -746,5 +746,6 @@ test "link errors" {
 
 test {
     _ = @import("compile_tests/driver.zig");
+    _ = @import("compile_tests/edit_model.zig");
     _ = @import("compile_tests/edits.zig");
 }

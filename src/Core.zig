@@ -10,7 +10,6 @@ const Allocator = std.mem.Allocator;
 
 const inline_ir = @import("codegen/inline.zig");
 const Emit = @import("Emit.zig");
-const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
 const ElfInput = @import("link/ElfInput.zig");
 const MachOInput = @import("link/MachOInput.zig");
@@ -22,6 +21,7 @@ pub const cli = @import("cli.zig");
 pub const compilation = @import("compilation.zig");
 pub const diag = @import("diag.zig");
 pub const Frontend = @import("Frontend.zig");
+pub const Incremental = @import("Incremental.zig");
 pub const Target = InternPool.Target;
 pub const llvm = @import("llvm_ir/Module.zig");
 pub const options = @import("options.zig");

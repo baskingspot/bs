@@ -27,9 +27,14 @@ path: []const u8,
 log: []const u8,
 /// The last build's compile errors.
 errors: []const u8,
+/// The functions with code that the last build analyzed again, by the names
+/// of their symbols, or null if it did not replay the one before.
+redone: ?[]const []const u8,
+/// Whether to leave printing the log of a build that failed to the test.
+quiet: bool,
 
 pub fn init(p: *Project, arena: Allocator) !void {
-    p.* = .{ .arena = arena, .threaded = .init(std.heap.smp_allocator, .{ .stack_size = stack_size }), .tmp = testing.tmpDir(.{}), .path = undefined, .log = "", .errors = "" };
+    p.* = .{ .arena = arena, .threaded = .init(std.heap.smp_allocator, .{ .stack_size = stack_size }), .tmp = testing.tmpDir(.{}), .path = undefined, .log = "", .errors = "", .redone = null, .quiet = false };
     p.path = try p.tmp.dir.realPathFileAlloc(p.threaded.io(), ".", arena);
     for (stub.files) |f| try p.write(try arena.print("lib/{s}", .{f.path}), f.bytes);
 }
@@ -166,7 +171,7 @@ pub fn build(p: *Project, program: []const u8, options: Options) !?[]const u8 {
 
 fn failure(p: *Project, err: anyerror) ![]const u8 {
     if (err == error.CompileErrors) return p.errors;
-    print("{s}\n", .{p.log});
+    if (!p.quiet) print("{s}\n", .{p.log});
     return err;
 }
 
@@ -227,7 +232,20 @@ fn compile(p: *Project, program: []const u8, options: Options, mode: Mode, outpu
     }
     const c = if (cache) |*c| c else return false;
     if (c.check_failed.load(.monotonic)) return error.CacheGaps;
+    p.redone = try p.functionsRedone(c);
     return c.replay != null;
+}
+
+fn functionsRedone(p: *Project, c: *const core.Incremental) !?[]const []const u8 {
+    const r = c.replay orelse return null;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (r.state, 0..) |state, i| {
+        const n: u32 = @intCast(i);
+        if (state != .red or r.dead.isSet(n) or r.m.node(n).tag != @backingInt(core.Incremental.Tag.func)) continue;
+        const atoms = r.m.atomNames(n);
+        if (atoms.names.len != 0) try names.append(p.arena, try p.arena.dupe(u8, atoms.name(0)));
+    }
+    return names.items;
 }
 
 /// Builds through the cache, which must say `log`, and expects the bytes of
