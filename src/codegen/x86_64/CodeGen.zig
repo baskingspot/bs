@@ -8401,29 +8401,25 @@ fn cRetClass(cg: *CodeGen, ty: Index) CClass {
 }
 
 /// Fails if a function of type `fn_ty`, called with `args` (variadic
-/// ones included), passes or returns a value that the C conventions put
-/// in YMM or ZMM registers on a CPU with AVX, as upstream and Clang do:
-/// a vector of over 16 bytes (a bool vector of over 128 elements; extern
-/// aggregates cannot hold vectors). bs's code is SSE only, so it would
-/// pass them as it does without AVX, which a C or upstream caller or
-/// callee does not expect.
+/// ones included), passes or returns a vector that bs cannot pass as C
+/// does.
 fn checkCVectors(cg: *CodeGen, fn_ty: InternPool.FuncType, args: []const Ref) Error!void {
-    if (!cg.emit.zcu.cpu.has(.x86, .avx)) return;
-    for (fn_ty.param_types) |ty| if (cg.wideVector(ty)) return cg.failCVector(ty);
-    for (args) |a| if (cg.wideVector(cg.typeOf(a))) return cg.failCVector(cg.typeOf(a));
-    if (cg.wideVector(fn_ty.return_type)) return cg.failCVector(fn_ty.return_type);
+    for (fn_ty.param_types) |ty| try cg.checkCVector(fn_ty.cc, ty, false);
+    if (fn_ty.is_var_args) for (args[@min(args.len, fn_ty.param_types.len)..]) |a| try cg.checkCVector(fn_ty.cc, cg.typeOf(a), true);
+    try cg.checkCVector(fn_ty.cc, fn_ty.return_type, false);
 }
 
-fn failCVector(cg: *CodeGen, ty: Index) Error {
-    return cg.fail("a C-convention function passes '{f}' by value, which the target CPU's AVX puts in YMM or ZMM registers ('-mcpu'); bs generates SSE code only; pass it by pointer, or build this step with upstream zig", .{cg.fmtType(ty)});
-}
-
-fn wideVector(cg: *CodeGen, ty: Index) bool {
-    const ip = cg.ip;
-    if (Type.class(ip, ty) != .vector) return false;
-    const v = ip.keyPayload(.vector_type, ty);
-    if (v.child == .bool_type) return v.len > 128;
-    return Type.abiSize(ip, v.child) * v.len > 16;
+/// `variadic`: an argument without a parameter. The C conventions put a
+/// vector of over 16 bytes (a bool vector of over 128 elements; extern
+/// aggregates cannot hold vectors) in YMM or ZMM registers on a CPU with
+/// AVX, as upstream and Clang do. bs's code is SSE only, so it would pass
+/// them as it does without AVX, which a C or upstream caller or callee does
+/// not expect.
+fn checkCVector(cg: *CodeGen, cc: InternPool.CallingConvention, ty: Index, variadic: bool) Error!void {
+    if (cc == .c) if (c_abi.unsupportedVector(cg.ip, ty, variadic)) |why|
+        return cg.fail("bs cannot pass or return a vector {s} as C does ('{f}'); use a pointer to it", .{ why, cg.fmtType(ty) });
+    if (cg.emit.zcu.cpu.has(.x86, .avx) and c_abi.isWideVector(cg.ip, ty))
+        return cg.fail("a C-convention function passes '{f}' by value, which the target CPU's AVX puts in YMM or ZMM registers ('-mcpu'); bs generates SSE code only; pass it by pointer, or build this step with upstream zig", .{cg.fmtType(ty)});
 }
 
 /// The registers a C value of class `c` takes: GPRs and XMM registers.
@@ -8447,12 +8443,6 @@ fn ebBytes(size: u64, i: usize) u64 {
 
 const xmm_args = [_]Encoder.Xmm{ .xmm0, .xmm1, .xmm2, .xmm3, .xmm4, .xmm5, .xmm6, .xmm7 };
 
-/// Where a C argument goes: its first GPR and XMM register (an `agg` takes
-/// them in eightbyte order), or its offset in the outgoing area; for an
-/// `elems` vector, its first GPR and the offset of its elements that do
-/// not fit the GPRs.
-const CArgLoc = union(enum) { none, regs: struct { gp: u8, sse: u8 }, stack: u32, elems: struct { gp: u8, stack: u32 } };
-
 /// Loads element `i` of the bool vector at `m`, a bit mask, into `reg`
 /// as 0 or 1.
 fn loadBoolElem(cg: *CodeGen, reg: Reg, m: Mem, i: u32) Error!void {
@@ -8461,59 +8451,35 @@ fn loadBoolElem(cg: *CodeGen, reg: Reg, m: Mem, i: u32) Error!void {
     try cg.e.alu(.@"and", .dword, .{ .reg = reg }, .{ .imm = 1 });
 }
 
-/// The alignment of a C argument of type `ty` in the outgoing area.
-fn cStackAlignment(ip: *const InternPool, ty: Index) u32 {
-    return @intCast(@max(8, Type.abiAlignment(ip, ty)));
-}
-
 /// Places the arguments of a call to a C function: memory arguments in the
 /// outgoing area first (copies use rax, rsi, rdi, rcx), then SSE registers
 /// (rax), then GPRs (r11). A result returned in memory goes to `dst`,
 /// passed in rdi. Returns how many XMM registers hold arguments.
 fn cCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem) Error!u8 {
     const ip = cg.ip;
-    const locs = try cg.gpa.alloc(CArgLoc, args.len);
+    const locs = try cg.gpa.alloc(c_abi.Location, args.len);
     defer cg.gpa.free(locs);
     const sret = dst != null and cg.cRetClass(ret_ty) == .memory;
-    var gp: u8 = @intFromBool(sret);
-    var sse: u8 = 0;
-    var stack: u32 = 0;
+    var places: c_abi.Places = .init(ip, ret_ty);
     var area_alignment: u32 = 16;
     for (args, locs) |a, *l| {
-        const class = cg.cClass(a.ty);
-        if (class == .none) {
-            l.* = .none;
-            continue;
-        }
-        if (class == .elems) {
-            const regs = @min(class.elems, 6 - gp);
-            stack = std.mem.alignForward(u32, stack, 8);
-            l.* = .{ .elems = .{ .gp = gp, .stack = stack } };
-            gp += regs;
-            stack += 8 * @as(u32, class.elems - regs);
-            continue;
-        }
-        const n = cRegCount(class);
-        // A value that does not fit the registers left goes in memory
-        // whole, and the registers stay for later arguments.
-        if ((n.gp != 0 or n.sse != 0) and gp + n.gp <= 6 and sse + n.sse <= 8) {
-            l.* = .{ .regs = .{ .gp = gp, .sse = sse } };
-            gp += n.gp;
-            sse += n.sse;
-            continue;
-        }
-        const alignment = cStackAlignment(ip, a.ty);
-        area_alignment = @max(area_alignment, alignment);
-        stack = std.mem.alignForward(u32, stack, alignment);
-        l.* = .{ .stack = stack };
-        stack += @intCast(std.mem.alignForward(u64, Type.abiSize(ip, a.ty), 8));
+        l.* = places.next(ip, a.ty);
+        if (l.* == .stack) area_alignment = @max(area_alignment, c_abi.stackLayout(ip, a.ty).alignment);
     }
-    cg.out_args_size = @max(cg.out_args_size, stack);
+    cg.out_args_size = @max(cg.out_args_size, places.stack);
     // The frame aligns rsp to 16. It can move down for more: everything else
     // in the frame is addressed from rbp, and the epilogue restores it.
     if (area_alignment > 16) try cg.e.alu(.@"and", .qword, .{ .reg = .rsp }, .{ .imm = -@as(i64, area_alignment) });
     for (args, locs) |a, l| switch (l) {
-        .stack => |off| try cg.copyMem(Mem.at(.rsp, @intCast(off)), try cg.valMem(a), Type.abiSize(ip, a.ty)),
+        .stack => |off| try cg.copyMem(Mem.at(.rsp, @intCast(off)), try cg.valMem(a), @min(c_abi.stackLayout(ip, a.ty).size, Type.abiSize(ip, a.ty))),
+        .split => |parts| {
+            const m = try cg.valMem(a);
+            for (parts, 0..) |part, i| if (part == .stack) {
+                const n = ebBytes(Type.abiSize(ip, a.ty), i);
+                try cg.loadBytes(.rax, offsetMem(m, 8 * i), n);
+                try cg.e.mov(.qword, .{ .mem = Mem.at(.rsp, @intCast(part.stack)) }, .{ .reg = .rax });
+            };
+        },
         .elems => |e| {
             const m = try cg.valMem(a);
             const len = cg.cClass(a.ty).elems;
@@ -8532,6 +8498,8 @@ fn cCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem) Error!u8
         .agg, .int_pair, .elems => m.* = try cg.valMem(a),
         else => {},
     };
+    for (args, locs, mems) |a, l, m| if (l == .split) for (l.split, 0..) |part, i| if (part == .sse)
+        try cg.loadXmmBytes(xmm_args[part.sse], offsetMem(m, 8 * i), ebBytes(Type.abiSize(ip, a.ty), i));
     for (args, locs, mems) |a, l, m| if (l == .regs) switch (cg.cClass(a.ty)) {
         .sse => try cg.loadXmm(xmm_args[l.regs.sse], a),
         .agg => |ebs| {
@@ -8549,12 +8517,14 @@ fn cCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem) Error!u8
         .agg => |ebs| try cg.loadIntEbs(c_arg_regs[l.regs.gp..], m, ebs, Type.abiSize(ip, a.ty)),
         else => {},
     };
+    for (args, locs, mems) |a, l, m| if (l == .split) for (l.split, 0..) |part, i| if (part == .gp)
+        try cg.loadBytes(c_arg_regs[part.gp], offsetMem(m, 8 * i), ebBytes(Type.abiSize(ip, a.ty), i));
     for (args, locs, mems) |a, l, m| if (l == .elems) {
         const len = cg.cClass(a.ty).elems;
         for (l.elems.gp..@min(6, l.elems.gp + len), 0..) |r, i| try cg.loadBoolElem(c_arg_regs[r], m, @intCast(i));
     };
     if (sret) try cg.e.lea(.qword, .rdi, dst.?);
-    return sse;
+    return places.sse;
 }
 
 /// Loads the `n` bytes at `m` (4 or 8 directly, others through rax) into
@@ -8646,63 +8616,67 @@ fn cCallResult(cg: *CodeGen, ret_ty: Index, dst: ?Mem) Error!void {
 /// register arguments to slots.
 fn setupCParams(cg: *CodeGen) Error!void {
     const ip = cg.ip;
-    var gp: u8 = 0;
     if (cg.cRetClass(cg.fn_ty.return_type) == .memory) {
         const off = try cg.allocSlot(8, 8);
         try cg.e.mov(.qword, .{ .mem = Mem.at(.rbp, off) }, .{ .reg = .rdi });
         cg.ret_ptr_slot = off;
-        gp = 1;
     }
-    var sse: u8 = 0;
-    var stack: u32 = 0;
+    var places: c_abi.Places = .init(ip, cg.fn_ty.return_type);
     for (cg.ir.mainBody()) |inst| {
         if (cg.ir.instructions.items(.tag)[@backingInt(inst)] != .arg) break;
         const ty = cg.ir.instructions.items(.data)[@backingInt(inst)].arg.ty;
         const size = Type.abiSize(ip, ty);
-        const class = cg.cClass(ty);
-        if (class == .none) continue;
-        if (class == .elems) {
-            // Gather the elements into the vector's bit mask.
-            const m: Mem = .at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
-            cg.homes[@backingInt(inst)] = .{ .slot = m.disp };
-            for (0..size / 8) |i| try cg.e.mov(.qword, .{ .mem = offsetMem(m, 8 * i) }, .{ .imm = 0 });
-            const regs = @min(class.elems, 6 - gp);
-            stack = std.mem.alignForward(u32, stack, 8);
-            for (0..class.elems) |i| {
-                if (i < regs) {
-                    try cg.e.mov(.dword, .{ .reg = .rax }, .{ .reg = c_arg_regs[gp + i] });
-                } else {
-                    try cg.e.mov(.dword, .{ .reg = .rax }, .{ .mem = Mem.at(.rbp, @intCast(16 + stack)) });
-                    stack += 8;
-                }
-                try cg.e.alu(.@"and", .dword, .{ .reg = .rax }, .{ .imm = 1 });
-                if (i % 8 != 0) try cg.e.shift(.shl, .dword, .{ .reg = .rax }, @intCast(i % 8));
-                try cg.e.alu(.@"or", .byte, .{ .mem = offsetMem(m, i / 8) }, .{ .reg = .rax });
-            }
-            gp += regs;
+        const alignment = Type.abiAlignment(ip, ty);
+        const loc = places.next(ip, ty);
+        if (loc == .none) continue;
+        const layout = c_abi.stackLayout(ip, ty);
+        if (loc == .stack and layout.size >= size and layout.alignment >= alignment) {
+            cg.homes[@backingInt(inst)] = .{ .slot = @intCast(16 + loc.stack) };
             continue;
         }
-        const n = cRegCount(class);
-        if ((n.gp == 0 and n.sse == 0) or gp + n.gp > 6 or sse + n.sse > 8) {
-            stack = std.mem.alignForward(u32, stack, cStackAlignment(ip, ty));
-            cg.homes[@backingInt(inst)] = .{ .slot = @intCast(16 + stack) };
-            stack += @intCast(std.mem.alignForward(u64, size, 8));
-            continue;
-        }
-        const m: Mem = .at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
+        const m: Mem = .at(.rbp, try cg.allocSlot(size, alignment));
         cg.homes[@backingInt(inst)] = .{ .slot = m.disp };
-        switch (class) {
-            .int => try cg.storeReg(m, c_arg_regs[gp], size),
-            .int_pair => {
-                try cg.e.mov(.qword, .{ .mem = m }, .{ .reg = c_arg_regs[gp] });
-                try cg.e.mov(.qword, .{ .mem = offsetMem(m, 8) }, .{ .reg = c_arg_regs[gp + 1] });
+        switch (loc) {
+            .none => unreachable,
+            // C has a small vector smaller, or less aligned, than Zig.
+            .stack => |off| {
+                try cg.loadBytes(.rax, Mem.at(.rbp, @intCast(16 + off)), layout.size);
+                try cg.storeBytes(m, .rax, layout.size);
             },
-            .sse => try cg.storeXmm(m, xmm_args[sse], size),
-            .agg => |ebs| try cg.storeEbs(m, ebs, size, &c_arg_regs, gp, sse),
-            else => unreachable,
+            .split => |parts| for (parts, 0..) |part, i| {
+                const n = ebBytes(size, i);
+                switch (part) {
+                    .none => {},
+                    .gp => |r| try cg.storeBytes(offsetMem(m, 8 * i), c_arg_regs[r], n),
+                    .sse => |x| try cg.storeXmm(offsetMem(m, 8 * i), xmm_args[x], n),
+                    .stack => |off| {
+                        try cg.loadBytes(.rax, Mem.at(.rbp, @intCast(16 + off)), n);
+                        try cg.storeBytes(offsetMem(m, 8 * i), .rax, n);
+                    },
+                }
+            },
+            .elems => |e| {
+                // Gather the elements into the vector's bit mask.
+                for (0..size / 8) |i| try cg.e.mov(.qword, .{ .mem = offsetMem(m, 8 * i) }, .{ .imm = 0 });
+                const regs = 6 - e.gp;
+                for (0..cg.cClass(ty).elems) |i| {
+                    try cg.e.mov(.dword, .{ .reg = .rax }, if (i < regs) .{ .reg = c_arg_regs[e.gp + i] } else .{ .mem = Mem.at(.rbp, @intCast(16 + e.stack + 8 * (i - regs))) });
+                    try cg.e.alu(.@"and", .dword, .{ .reg = .rax }, .{ .imm = 1 });
+                    if (i % 8 != 0) try cg.e.shift(.shl, .dword, .{ .reg = .rax }, @intCast(i % 8));
+                    try cg.e.alu(.@"or", .byte, .{ .mem = offsetMem(m, i / 8) }, .{ .reg = .rax });
+                }
+            },
+            .regs => |first| switch (cg.cClass(ty)) {
+                .int => try cg.storeReg(m, c_arg_regs[first.gp], size),
+                .int_pair => {
+                    try cg.e.mov(.qword, .{ .mem = m }, .{ .reg = c_arg_regs[first.gp] });
+                    try cg.e.mov(.qword, .{ .mem = offsetMem(m, 8) }, .{ .reg = c_arg_regs[first.gp + 1] });
+                },
+                .sse => try cg.storeXmm(m, xmm_args[first.sse], size),
+                .agg => |ebs| try cg.storeEbs(m, ebs, size, &c_arg_regs, first.gp, first.sse),
+                else => unreachable,
+            },
         }
-        gp += n.gp;
-        sse += n.sse;
     }
     if (cg.fn_ty.is_var_args) {
         // The SysV register save area: the six argument GPRs, then the
@@ -8710,7 +8684,7 @@ fn setupCParams(cg: *CodeGen) Error!void {
         const save = try cg.allocSlot(176, 16);
         for (c_arg_regs, 0..) |r, i| try cg.e.mov(.qword, .{ .mem = Mem.at(.rbp, save + @as(i32, @intCast(i * 8))) }, .{ .reg = r });
         for (xmm_args, 0..) |x, i| try cg.storeXmm(Mem.at(.rbp, save + 48 + @as(i32, @intCast(i * 16))), x, 16);
-        cg.va = .{ .save = save, .gp = gp, .sse = sse, .stack = stack };
+        cg.va = .{ .save = save, .gp = places.gp, .sse = places.sse, .stack = places.stack };
     }
 }
 
@@ -8752,6 +8726,7 @@ fn cVaArg(cg: *CodeGen, inst: Inst.Index, ty: Index, list: Ref) Error!void {
         }
         return cg.copyMem(dst, Mem.at(.rdx, 0), size);
     }
+    try cg.checkCVector(.c, ty, true);
     const class = cg.cClass(ty);
     const on_stack = try cg.e.newLabel();
     const done = try cg.e.newLabel();
@@ -8801,12 +8776,13 @@ fn cVaArg(cg: *CodeGen, inst: Inst.Index, ty: Index, list: Ref) Error!void {
     }
     cg.e.bind(on_stack);
     try cg.e.mov(.qword, .{ .reg = .rdx }, .{ .mem = Mem.at(.rcx, 8) });
-    const alignment = cStackAlignment(ip, ty);
+    const layout = c_abi.stackLayout(ip, ty);
+    const alignment = layout.alignment;
     if (alignment > 8) {
         try cg.e.alu(.add, .qword, .{ .reg = .rdx }, .{ .imm = alignment - 1 });
         try cg.e.alu(.@"and", .qword, .{ .reg = .rdx }, .{ .imm = -@as(i64, alignment) });
     }
-    try cg.e.lea(.qword, .rax, Mem.at(.rdx, @intCast(std.mem.alignForward(u64, size, 8))));
+    try cg.e.lea(.qword, .rax, Mem.at(.rdx, @intCast(std.mem.alignForward(u64, layout.size, 8))));
     try cg.e.mov(.qword, .{ .mem = Mem.at(.rcx, 8) }, .{ .reg = .rax });
     cg.e.bind(done);
     const dst = try cg.resultMem(inst, ty) orelse return;

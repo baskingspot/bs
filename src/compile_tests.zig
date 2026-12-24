@@ -196,26 +196,193 @@ test "the release modes pass C vectors of over 16 bytes as Clang does, or refuse
         }
 
         for ([_]struct { []const u8, []const u8 }{
+            .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(65, bool)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(65, bool)')" },
+            .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(1, f80)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(1, f80)')" },
             .{ "extern fn c(@Vector(2, f80)) void; export fn z(p: *@Vector(2, f80)) void { c(p.*); }", "of f80 as C does ('@Vector(2, f80)')" },
             .{ "export fn z(p: *@Vector(3, f80)) @Vector(3, f80) { return p.*; }", "of f80 as C does ('@Vector(3, f80)')" },
             .{ "export fn z(_: @Vector(257, bool)) void {}", "of this many bools as C does ('@Vector(257, bool)')" },
             .{ "extern fn c() @Vector(384, bool); export fn z() void { _ = c(); }", "of this many bools as C does ('@Vector(384, bool)')" },
+            .{ "export fn z(_: @Vector(65, bool)) callconv(.{ .x86_64_preserve_none = .{} }) void {}", "of over 64 bools with preserve_none as C does ('@Vector(65, bool)')" },
             .{ "export fn z(_: @Vector(8, i32)) callconv(.{ .x86_64_win = .{} }) void {}", "in the Windows calling convention as C does ('@Vector(8, i32)')" },
             .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(2, f128)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(2, f128)')" },
             .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(129, bool)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(129, bool)')" },
         }) |case| {
-            const built = try build(arena, .{
-                .root = main_file,
-                .files = &.{.{ .path = main_file, .bytes = try arena.print("{s} pub fn main() void {{}} pub const panic = @import(\"std\").debug.no_panic;", .{case[0]}) }},
-                .target = target,
-                .optimize = .fast,
-            });
-            testing.expect(std.mem.find(u8, built.errors, case[1]) != null) catch |err| {
-                print("want '{s}' in '{s}'\n", .{ case[1], built.errors });
-                return err;
-            };
+            // Debug refuses preserve_none, and has its own rule for Win64.
+            const modes: []const std.lang.Optimize = if (std.mem.find(u8, case[0], "callconv") != null) &.{.fast} else &.{ .fast, .debug };
+            for (modes) |mode| {
+                const built = try build(arena, .{
+                    .root = main_file,
+                    .files = &.{.{ .path = main_file, .bytes = try arena.print("{s} pub fn main() void {{}} pub const panic = @import(\"std\").debug.no_panic;", .{case[0]}) }},
+                    .target = target,
+                    .optimize = mode,
+                });
+                testing.expect(std.mem.find(u8, built.errors, case[1]) != null) catch |err| {
+                    print("want '{s}' in '{s}' ({t})\n", .{ case[1], built.errors, mode });
+                    return err;
+                };
+            }
         }
     }
+}
+
+// The signatures are those that Zig 0.17.1's Clang gives the same C functions,
+// with `double` for its `<1 x double>` and `<2 x double>` for its `<2 x i64>`.
+// A preserve_none argument in memory is `ptr`, which its LLVM 22 makes of
+// `byval` and LLVM 23 does not.
+test "the release modes give C functions of small vectors Clang's signatures" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    for ([_][2][]const u8{
+        .{ "(_: V(65, bool), _: L) V(65, bool)", "<65 x i1> (<65 x i1>, i64, i64)" },
+        // Clang counts a register for a vector of bools or an f80, and none
+        // for the pointer to a vector result.
+        .{ "(_: V(65, bool), _: V(1, f80), _: f64, _: f64, _: f64, _: f64, _: f64, _: D) void", "void (<65 x i1>, <1 x x86_fp80>, double, double, double, double, double, ptr byval([16 x i8]) align 8)" },
+        .{ "(_: i64, _: i64, _: i64, _: i64, _: L) V(128, bool)", "<128 x i1> (i64, i64, i64, i64, i64, i64)" },
+        .{ "(_: i64, _: i64, _: i64, _: L) B", "void (ptr sret([24 x i8]) align 8, i64, i64, i64, i64, i64)" },
+        .{ "(_: i64, _: i64, _: i64, _: i64, _: L) B", "void (ptr sret([24 x i8]) align 8, i64, i64, i64, i64, ptr byval([16 x i8]) align 8)" },
+        .{ "(_: V(1, u128)) V(1, u128)", "<2 x double> (<2 x double>)" },
+        .{ "(_: V(1, f64)) V(1, f64)", "double (ptr byval([8 x i8]) align 8)" },
+        .{ "(_: L, _: L, _: L, _: V(1, f64), _: L) void", "void (i64, i64, i64, i64, i64, i64, i64, ptr byval([16 x i8]) align 8)" },
+        .{ "(_: L, _: L, _: L, _: L, _: V(1, f64), _: i64) callconv(.{ .x86_64_preserve_none = .{} }) void", "void (i64, i64, i64, i64, i64, i64, ptr, i64, i64)" },
+        .{ "(_: B) callconv(.{ .x86_64_preserve_none = .{} }) void", "void (ptr)" },
+    }) |case| {
+        const built = try build(arena, .{
+            .root = main_file,
+            .files = &.{.{ .path = main_file, .bytes = try arena.print(
+                \\fn V(n: comptime_int, T: type) type {{ return @Vector(n, T); }}
+                \\const L = extern struct {{ a: i64, b: i64 }};
+                \\const D = extern struct {{ a: f64, b: f64 }};
+                \\const B = extern struct {{ a: i64, b: i64, c: i64 }};
+                \\pub const panic = @import("std").debug.no_panic;
+                \\export fn z{s} {{ return undefined; }}
+                \\pub fn main() void {{}}
+            , .{case[0]}) }},
+            .optimize = .fast,
+        });
+        try testing.expectEqualStrings("", built.errors);
+        // The line that defines what `z` is an alias of, without names and
+        // attributes that say nothing of registers.
+        const image = built.image.?;
+        const name = std.mem.cutScalar(u8, std.mem.cut(u8, image, "@\"z\" = alias i8, ptr ").?[1], '\n').?[0];
+        const line = std.mem.cut(u8, std.mem.cut(u8, image, try arena.print("{s}(", .{name})).?[1], ") unnamed_addr").?[0];
+        const start = std.mem.cutLast(u8, image[0 .. @intFromPtr(line.ptr) - @intFromPtr(image.ptr)], "define internal ").?[1];
+        var got: std.ArrayList(u8) = .empty;
+        const result = start[0 .. start.len - name.len - 1];
+        try got.print(arena, "{s}(", .{std.mem.cutPrefix(u8, result, "preserve_nonecc ") orelse result});
+        var words = std.mem.splitScalar(u8, line, ' ');
+        while (words.next()) |word| {
+            for ([_][]const u8{ "dead_on_unwind", "noalias", "nonnull", "writable" }) |attribute| {
+                if (std.mem.eql(u8, word, attribute)) break;
+            } else if (word.len != 0 and word[0] == '%') {
+                if (std.mem.endsWith(u8, word, ",")) try got.append(arena, ',');
+            } else try got.print(arena, "{s}{s}", .{ if (got.items[got.items.len - 1] == '(') "" else " ", word });
+        }
+        try got.append(arena, ')');
+        try testing.expectEqualStrings(case[1], got.items);
+    }
+}
+
+fn repeat(comptime text: []const u8, comptime n: usize) [text.len * n]u8 {
+    const all: [n][text.len]u8 = @splat(text[0..text.len].*);
+    return @bitCast(all);
+}
+
+// Each function is called through the type LLVM makes of its C signature,
+// with a parameter per register or 8 bytes of stack, and one of that type
+// through the C signature. A caller and a callee that agree on another place
+// for an argument fail.
+test "Debug puts the arguments of C functions of small vectors where Clang does" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const source = try arena.print(
+        \\const Bools = fn ({0s} i64, i64, i64, f64, i64) callconv(.c) i64;
+        \\const L = extern struct {{ a: i64, b: i64 }};
+        \\const M = extern struct {{ a: i64, b: f64 }};
+        \\const B65 = @Vector(65, bool);
+        \\const F1 = @Vector(1, f64);
+        \\const F2 = @Vector(2, f32);
+        \\const Q2 = @Vector(2, u128);
+        \\pub const panic = @import("std").debug.no_panic;
+        \\fn check(ok: bool) void {{ if (!ok) @trap(); }}
+        \\
+        \\// Clang counts no general register for the bools, so it splits L and
+        \\// M, and LLVM has only vector registers left.
+        \\fn afterBools(v: B65, l: L, m: M, last: i64) callconv(.c) i64 {{
+        \\    check(v[0] and !v[1] and !v[63] and v[64] and @reduce(.And, @as(B65, @splat(true)) == v) == false);
+        \\    check(l.a == 1 and l.b == 2 and m.a == 3 and m.b == 4 and last == 5);
+        \\    return 6;
+        \\}}
+        \\// Clang does not count the pointer to a vector result, so l.b is
+        \\// alone on the stack.
+        \\fn splitStruct(a: i64, b: i64, c: i64, d: i64, l: L, last: i64) callconv(.c) B65 {{
+        \\    check(a == 1 and b == 2 and c == 3 and d == 4 and l.a == 5 and l.b == 6 and last == 7);
+        \\    var r: B65 = @splat(false);
+        \\    r[64] = true;
+        \\    return r;
+        \\}}
+        \\fn splitLowered(r: *[2]u64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) callconv(.c) *[2]u64 {{
+        \\    check(a == 1 and b == 2 and c == 3 and d == 4 and e == 5 and f == 6 and g == 7);
+        \\    r.* = .{{ 0, 1 }};
+        \\    return r;
+        \\}}
+        \\// 8 bytes each on the stack, where Zig has 16.
+        \\fn small(_: L, _: L, _: L, a: F1, b: F1, c: i64) callconv(.c) void {{
+        \\    check(a[0] == 1 and b[0] == 2 and c == 3);
+        \\}}
+        \\fn smallLowered(_: i64, _: i64, _: i64, _: i64, _: i64, _: i64, a: i64, b: i64, c: i64) callconv(.c) void {{
+        \\    check(a == @as(i64, @bitCast(@as(f64, 1))) and b == @as(i64, @bitCast(@as(f64, 2))) and c == 3);
+        \\}}
+        \\fn pairs(_: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, a: F2, b: F2, c: f64) callconv(.c) void {{
+        \\    check(a[0] == 1 and a[1] == 2 and b[0] == 3 and b[1] == 4 and c == 5);
+        \\}}
+        \\fn pairsLowered(_: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, a: f64, b: f64, c: f64) callconv(.c) void {{
+        \\    check(@as([2]f32, @bitCast(a))[1] == 2 and @as([2]f32, @bitCast(b))[0] == 3 and c == 5);
+        \\}}
+        \\fn wide(a: i64) callconv(.c) Q2 {{
+        \\    return .{{ @intCast(a), 9 }};
+        \\}}
+        \\fn wideLowered(r: *[2]u128, a: i64) callconv(.c) *[2]u128 {{
+        \\    r.* = .{{ @intCast(a), 9 }};
+        \\    return r;
+        \\}}
+        \\
+        \\fn as(T: type, f: anytype) *const T {{
+        \\    var p: *const anyopaque = @ptrCast(f);
+        \\    _ = &p;
+        \\    return @ptrCast(@alignCast(p));
+        \\}}
+        \\
+        \\pub fn main() void {{
+        \\    var v: B65 = @splat(false);
+        \\    v[0] = true;
+        \\    v[64] = true;
+        \\    check(as(Bools, &afterBools)(1, {1s} 1, 1, 2, 3, 4, 5) == 6);
+        \\    check(as(@TypeOf(afterBools), &boolsLowered)(v, .{{ .a = 1, .b = 2 }}, .{{ .a = 3, .b = 4 }}, 5) == 6);
+        \\    var r: [2]u64 align(16) = undefined;
+        \\    check(as(@TypeOf(splitLowered), &splitStruct)(&r, 1, 2, 3, 4, 5, 6, 7) == &r);
+        \\    check(r[0] == 0 and r[1] & 1 == 1);
+        \\    const b = as(@TypeOf(splitStruct), &splitLowered)(1, 2, 3, 4, .{{ .a = 5, .b = 6 }}, 7);
+        \\    check(!b[0] and b[64]);
+        \\    as(@TypeOf(smallLowered), &small)(0, 0, 0, 0, 0, 0, @bitCast(@as(f64, 1)), @bitCast(@as(f64, 2)), 3);
+        \\    const l: L = .{{ .a = 0, .b = 0 }};
+        \\    as(@TypeOf(small), &smallLowered)(l, l, l, .{{1}}, .{{2}}, 3);
+        \\    as(@TypeOf(pairsLowered), &pairs)(0, 0, 0, 0, 0, 0, 0, 0, @bitCast([2]f32{{ 1, 2 }}), @bitCast([2]f32{{ 3, 4 }}), 5);
+        \\    as(@TypeOf(pairs), &pairsLowered)(0, 0, 0, 0, 0, 0, 0, 0, .{{ 1, 2 }}, .{{ 3, 4 }}, 5);
+        \\    var q: [2]u128 align(32) = undefined;
+        \\    check(as(@TypeOf(wideLowered), &wide)(&q, 8) == &q and q[0] == 8 and q[1] == 9);
+        \\    const w = as(@TypeOf(wide), &wideLowered)(8);
+        \\    check(w[0] == 8 and w[1] == 9);
+        \\}}
+        \\fn boolsLowered(first: i64, second: i64, {2s} last: i64, a: i64, b: i64, c: i64, d: f64, e: i64) callconv(.c) i64 {{
+        \\    check(first & 1 == 1 and second & 1 == 0 and last & 1 == 1 and a == 1 and b == 2 and c == 3 and d == 4 and e == 5);
+        \\    return 6;
+        \\}}
+    , .{ &comptime repeat("i64, ", 65), &comptime repeat("0, ", 63), &comptime repeat("_: i64, ", 62) });
+    const built = try build(arena, .{ .root = main_file, .files = &.{.{ .path = main_file, .bytes = source }} });
+    try testing.expectEqualStrings("", built.errors);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try run(arena, built.image.?));
 }
 
 const main_file = "main.zig";

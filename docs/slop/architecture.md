@@ -860,8 +860,8 @@ comptime arguments are run-time values in the lowered code (uucode's
   their fields; a packed container is its backing integer; an f16 field
   or an x87 one puts the value in memory) and travel in the
   next GPR or XMM register of each class, rax:rdx, xmm0:xmm1, or mixed as
-  results; a value that does not fit the registers left goes on the
-  stack whole. Vectors are classified by their elements' bytes, not
+  results; a value that does not fit the registers Clang counts as left
+  goes on the stack whole. Vectors are classified by their elements' bytes, not
   their 16-byte aligned size (up to 4 bytes INTEGER, up to 8 SSE, up to
   16 one XMM register, `<1 x double>` arguments in memory); without AVX,
   larger vector results come back as Clang returns them (32 and 64 bytes
@@ -872,7 +872,15 @@ comptime arguments are run-time values in the lowered code (uucode's
   save area, which keeps all 16 bytes of each XMM register. A bool
   vector of 65 to 128 elements as an argument goes as Clang passes it:
   each element, 0 or 1, in the next GPR while any are left, the rest in
-  8-byte slots on the stack (as a result it is MEMORY). `.x86_64_win` (C's ms_abi,
+  8-byte slots on the stack (as a result it is MEMORY). Clang counts one
+  XMM register for it, and none for the pointer to a vector result, and
+  LLVM then assigns what is left, so a later struct may be half in a
+  register and half on the stack. `c_abi.Free` counts as Clang and
+  `c_abi.Places` assigns as LLVM, for the caller and the callee; the LLVM
+  emitter uses the first. On the stack a vector has C's size and
+  alignment (`stackLayout`: 8 for `<1 x double>`), not Zig's. Vectors
+  that Clang does not pass consistently are refused in every mode
+  (`unsupportedVector`, driver.md, "C vectors"). `.x86_64_win` (C's ms_abi,
   `winClass`, after upstream's `classifyWindows`) passes each argument by
   position in rcx, rdx, r8, r9 or xmm0-3, the rest on the stack above
   the caller's 32-byte shadow space; values not of size 1, 2, 4, or 8

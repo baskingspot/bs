@@ -87,7 +87,9 @@ fn vectorClass(ip: *const InternPool, ty: Index, is_ret: bool) Class {
     if (bytes == 8 and v.len == 1 and float and !is_ret) return .memory;
     if (bytes <= 8) return .{ .agg = .{ .sse, .none } };
     if (bytes <= 16) return .sse;
-    if (is_ret) {
+    // LLVM returns integers of 128 bits in general registers, and those of
+    // two do not fit.
+    if (is_ret and (float or Type.abiSize(ip, v.child) != 16)) {
         if (bytes == 24 and v.len == 3) return .{ .qwords3 = if (float) .sse else .int };
         if (bytes == 32 or bytes == 64) return .{ .xwords = @intCast(bytes / 16) };
     }
@@ -115,6 +117,168 @@ pub fn inWideRegister(ip: *const InternPool, cpu: *const std.Target.Cpu, ty: Ind
     if (size == 16 and Type.isInt(ip, v.child)) return false;
     return size * v.len <= register;
 }
+
+/// Why bs cannot pass or return vector `ty` as Clang does, or null.
+/// `variadic`: an argument without a parameter.
+pub fn unsupportedVector(ip: *const InternPool, ty: Index, variadic: bool) ?[]const u8 {
+    if (Type.class(ip, ty) != .vector) return null;
+    const v = ip.keyPayload(.vector_type, ty);
+    const float_bits: u16 = if (Type.class(ip, v.child) == .float) Type.floatBits(ip, v.child) else 0;
+    // In C, an array of 10-byte elements.
+    if (float_bits == 80 and v.len > 1) return "of f80";
+    if (v.child == .bool_type and v.len > 64) {
+        // Clang's `sizeof` is a power of two, and its arrays and stack
+        // arguments have fewer bytes.
+        const bytes = std.mem.alignForward(u64, (v.len + 7) / 8, 16);
+        if (!std.math.isPowerOfTwo(bytes)) return "of this many bools";
+    }
+    // Clang's `va_arg` reads them from where its calls do not put them.
+    if (variadic and (v.child == .bool_type and v.len > 64 or float_bits == 80 or float_bits == 128 and v.len > 1)) return "as a variadic argument";
+    return null;
+}
+
+/// The bytes and alignment of a `ty` in the argument area. Zig gives a
+/// vector its own; C has it as large, and as aligned, as its elements
+/// rounded up to a power of two.
+pub fn stackLayout(ip: *const InternPool, ty: Index) struct { size: u32, alignment: u32 } {
+    const v = ip.keyAs(.vector_type, ty) orelse return .{ .size = @intCast(Type.abiSize(ip, ty)), .alignment = @intCast(@max(8, Type.abiAlignment(ip, ty))) };
+    const bytes = if (v.child == .bool_type) (v.len + 7) / 8 else Type.abiSize(ip, v.child) * v.len;
+    const size: u32 = @intCast(std.math.ceilPowerOfTwoAssert(u64, bytes));
+    return .{ .size = size, .alignment = @max(8, size) };
+}
+
+/// The registers Clang counts as left when it decides how to hand LLVM an
+/// argument. LLVM then assigns the registers, and may have used others: it
+/// has the elements of a bool vector in general registers where Clang
+/// counts one vector register, and its own pointer to a vector result.
+pub const Free = struct {
+    int: u8 = 6,
+    sse: u8 = 8,
+
+    /// Before the arguments of a function that returns `ret_ty`.
+    pub fn init(ip: *const InternPool, ret_ty: Index) Free {
+        const pointer = classify(ip, ret_ty, true) == .memory and Type.class(ip, ret_ty) != .vector;
+        return .{ .int = if (pointer) 5 else 6 };
+    }
+
+    /// Whether the next argument, of type `ty` and class `class`, goes as
+    /// its class says, in memory, or as one integer of its size, which
+    /// Clang makes of a small one in memory once it counts no registers.
+    pub fn next(free: *Free, ip: *const InternPool, ty: Index, class: Class) enum { as_class, memory, integer } {
+        const is_vector = Type.class(ip, ty) == .vector;
+        const aggregate = switch (Type.class(ip, ty)) {
+            .@"struct", .@"union", .array, .tuple => true,
+            // LLVM gets other vectors as they are.
+            .vector => stackLayout(ip, ty).size <= 8 or isInt128Vector(ip, ty),
+            else => false,
+        };
+        const int: u8, const sse: u8 = switch (class) {
+            .none => return .as_class,
+            .int => .{ 1, 0 },
+            .int_pair => .{ 2, 0 },
+            .sse => .{ 0, 1 },
+            .elems => .{ 0, 1 },
+            .x87 => .{ 0, @intFromBool(is_vector) },
+            .agg => |ebs| .{
+                @as(u8, @intFromBool(ebs[0] == .int)) + @intFromBool(ebs[1] == .int),
+                @as(u8, @intFromBool(ebs[0] == .sse)) + @intFromBool(ebs[1] == .sse),
+            },
+            .memory, .xwords, .qwords3 => .{ 0, 0 },
+        };
+        if (int <= free.int and sse <= free.sse) {
+            free.int -= int;
+            free.sse -= sse;
+            if (class != .memory) return .as_class;
+        } else if (!aggregate) return .as_class;
+        const layout = stackLayout(ip, ty);
+        return if (free.int == 0 and layout.size <= 8 and layout.alignment == 8) .integer else .memory;
+    }
+};
+
+fn isInt128Vector(ip: *const InternPool, ty: Index) bool {
+    const v = ip.keyAs(.vector_type, ty) orelse return false;
+    return Type.isInt(ip, v.child) and Type.abiSize(ip, v.child) == 16;
+}
+
+/// Where an eightbyte is: a register, by its number among those that pass
+/// arguments, or an offset in the argument area.
+pub const Place = union(enum) { none, gp: u8, sse: u8, stack: u32 };
+
+/// Where an argument is: in registers from these on (an `agg` takes them in
+/// eightbyte order), at an offset in the argument area, or an eightbyte in
+/// each. An `elems` vector is in the general registers from `gp` on, and
+/// what does not fit them is in the argument area.
+pub const Location = union(enum) { none, regs: struct { gp: u8, sse: u8 }, stack: u32, split: [2]Place, elems: struct { gp: u8, stack: u32 } };
+
+/// Places the arguments of a function, in order, as LLVM does what Clang
+/// hands it. `gp` and `sse` are the registers used, `stack` the size of the
+/// argument area.
+pub const Places = struct {
+    free: Free,
+    gp: u8,
+    sse: u8 = 0,
+    stack: u32 = 0,
+
+    pub fn init(ip: *const InternPool, ret_ty: Index) Places {
+        return .{ .free = .init(ip, ret_ty), .gp = @intFromBool(classify(ip, ret_ty, true) == .memory) };
+    }
+
+    pub fn next(p: *Places, ip: *const InternPool, ty: Index) Location {
+        const class = classify(ip, ty, false);
+        if (class == .none) return .none;
+        if (p.free.next(ip, ty, class) == .as_class) switch (class) {
+            .none => unreachable,
+            .elems => |len| {
+                p.stack = std.mem.alignForward(u32, p.stack, 8);
+                defer {
+                    const regs = @min(len, 6 - p.gp);
+                    p.gp += regs;
+                    p.stack += 8 * @as(u32, len - regs);
+                }
+                return .{ .elems = .{ .gp = p.gp, .stack = p.stack } };
+            },
+            .int, .int_pair, .sse => {
+                const gp: u8, const sse: u8 = switch (class) {
+                    .int => .{ 1, 0 },
+                    .int_pair => .{ 2, 0 },
+                    else => .{ 0, 1 },
+                };
+                if (p.gp + gp <= 6 and p.sse + sse <= 8) {
+                    defer {
+                        p.gp += gp;
+                        p.sse += sse;
+                    }
+                    return .{ .regs = .{ .gp = p.gp, .sse = p.sse } };
+                }
+            },
+            .agg => |ebs| {
+                const first = p.*;
+                var places: [2]Place = .{ .none, .none };
+                for (ebs, &places) |eb, *place| if (eb == .int and p.gp < 6) {
+                    place.* = .{ .gp = p.gp };
+                    p.gp += 1;
+                } else if (eb == .sse and p.sse < 8) {
+                    place.* = .{ .sse = p.sse };
+                    p.sse += 1;
+                } else if (eb != .none) {
+                    p.stack = std.mem.alignForward(u32, p.stack, 8);
+                    place.* = .{ .stack = p.stack };
+                    p.stack += 8;
+                };
+                const low = places[0] == .stack;
+                const high = places[1] == .stack;
+                if (low and (high or places[1] == .none)) return .{ .stack = places[0].stack };
+                if (low or high) return .{ .split = places };
+                return .{ .regs = .{ .gp = first.gp, .sse = first.sse } };
+            },
+            .x87, .memory, .xwords, .qwords3 => {},
+        };
+        const layout = stackLayout(ip, ty);
+        const at = std.mem.alignForward(u32, p.stack, layout.alignment);
+        p.stack = at + std.mem.alignForward(u32, layout.size, 8);
+        return .{ .stack = at };
+    }
+};
 
 /// Merges the classes of the bytes `ty` covers at offset `off` into
 /// `ebs`; false if they reach past the second eightbyte or take MEMORY.

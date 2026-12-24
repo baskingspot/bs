@@ -831,23 +831,13 @@ fn elements(f: *FuncGen, ref: Ref) Error!Pointee {
 
 // -- Calls -------------------------------------------------------------------------
 
-/// The registers left for the arguments of a C function: a value that takes
-/// two goes to the stack whole if one is missing.
-const Registers = struct {
-    general: u8,
-    vector: u8,
-
-    fn of(cc: InternPool.CallingConvention) Registers {
-        return .{ .general = if (cc == .x86_64_preserve_none) 12 else 6, .vector = 8 };
-    }
-};
-
 const Passing = union(enum) {
     none,
     /// As it is held.
     value,
     slice,
-    /// `.auto`: a pointer to memory nothing writes during the call.
+    /// `.auto`: a pointer to memory nothing writes during the call. Win64
+    /// and preserve_none: a pointer to a copy.
     reference,
     /// C: a copy in the argument area.
     stack,
@@ -855,32 +845,25 @@ const Passing = union(enum) {
     pieces: [2][]const u8,
 };
 
-/// Refuses a vector of over 16 bytes that C passes or returns otherwise than
-/// bs would. `variadic`: an argument without a parameter.
+/// Refuses a vector that C passes or returns otherwise than bs would.
+/// `variadic`: an argument without a parameter.
 fn checkVector(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, variadic: bool) Error!void {
-    if (cc == .auto or cc == .naked or !c_abi.isWideVector(f.ip, ty)) return;
-    const child = Type.childType(f.ip, ty);
+    if (cc == .auto or cc == .naked) return;
+    const is_bool = if (f.ip.keyAs(.vector_type, ty)) |v| v.child == .bool_type and v.len > 64 else false;
     const why = if (cc == .x86_64_win)
-        "in the Windows calling convention"
-    else if (Type.class(f.ip, child) == .float and Type.floatBits(f.ip, child) == 80)
-        // Its size and alignment in C are of 10-byte elements.
-        "of f80"
-    else if (child == .bool_type and std.mem.alignForward(u64, (f.ip.keyPayload(.vector_type, ty).len + 7) / 8, 16) != Type.abiSize(f.ip, ty))
-        // Clang's `sizeof` has the size bs has, and its arrays and stack
-        // arguments have fewer bytes.
-        "of this many bools"
-    else if (variadic and (child == .bool_type or Type.class(f.ip, child) == .float and Type.floatBits(f.ip, child) == 128))
-        // Clang puts it in registers, and its `va_arg` reads memory.
-        "as a variadic argument"
+        if (c_abi.isWideVector(f.ip, ty)) "of over 16 bytes in the Windows calling convention" else return
+    else if (cc == .x86_64_preserve_none and is_bool)
+        // LLVM crashes on some functions of several, in Clang too.
+        "of over 64 bools with preserve_none"
     else
-        return;
+        c_abi.unsupportedVector(f.ip, ty, variadic) orelse return;
     var name: Writer.Allocating = .init(f.arena);
     try IrPrint.printType(f.ip, ty, &name.writer);
-    return f.unsupported("bs cannot pass or return a vector of over 16 bytes {s} as C does ('{s}'); use a pointer to it", .{ why, name.written() });
+    return f.unsupported("bs cannot pass or return a vector {s} as C does ('{s}'); use a pointer to it", .{ why, name.written() });
 }
 
 /// `variadic`: the argument has no parameter.
-fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Registers, variadic: bool) Error!Passing {
+fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *c_abi.Free, variadic: bool) Error!Passing {
     const how = f.m.repr(ty);
     if (how == .none) return .none;
     const size = Type.abiSize(f.ip, ty);
@@ -895,50 +878,41 @@ fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Regi
             };
         },
         .c, .x86_64_preserve_none => {
+            // The Clang 22 of Zig 0.17.1, which compiles a build's C, passes
+            // the address of a preserve_none argument in memory. LLVM 23
+            // passes the argument itself, given `byval`.
+            const in_memory: Passing = if (cc == .c) .stack else .reference;
             if (c_abi.isWideVector(f.ip, ty)) {
-                if (variadic or !c_abi.inWideRegister(f.ip, &f.m.zcu.cpu, ty)) return .stack;
-                regs.vector -|= 1;
+                if (variadic or !c_abi.inWideRegister(f.ip, &f.m.zcu.cpu, ty)) return in_memory;
+                regs.sse -|= 1;
                 return .value;
             }
             const class = c_abi.classify(f.ip, ty, false);
-            const is_vector = Type.class(f.ip, ty) == .vector;
-            switch (class) {
-                .none => return .none,
-                .int, .sse, .int_pair, .x87, .elems => {
-                    const general: u8 = switch (class) {
-                        .int => 1,
-                        .int_pair => 2,
-                        else => 0,
-                    };
-                    // A register left over by a value that needs two is still
-                    // free for a later argument.
-                    if (general <= regs.general) regs.general -= general;
-                    if (class == .sse) regs.vector -|= 1;
-                    // LLVM would pass a vector in a vector register.
-                    if (how == .value and !(class == .int and is_vector)) return .value;
-                    return switch (class) {
-                        .int => .{ .pieces = .{ try f.arena.print("i{d}", .{size * 8}), "" } },
-                        .sse => .{ .pieces = .{ if (size == 16) "<2 x double>" else if (size == 8) "double" else "float", "" } },
-                        else => .stack,
-                    };
-                },
-                .agg => |parts| {
-                    var need: Registers = .{ .general = 0, .vector = 0 };
-                    for (parts) |p| switch (p) {
-                        .int => need.general += 1,
-                        .sse => need.vector += 1,
-                        else => {},
-                    };
-                    if (need.general > regs.general or need.vector > regs.vector) return .stack;
-                    regs.general -= need.general;
-                    regs.vector -= need.vector;
-                    return .{ .pieces = try f.pieces(parts, size) };
-                },
-                .memory, .xwords, .qwords3 => return .stack,
+            switch (regs.next(f.ip, ty, class)) {
+                .as_class => {},
+                .memory => return in_memory,
+                .integer => return .{ .pieces = .{ try f.arena.print("i{d}", .{size * 8}), "" } },
             }
+            return switch (class) {
+                .none => .none,
+                .agg => |parts| .{ .pieces = try f.pieces(parts, size) },
+                else => if (how == .value and f.inItsClass(ty, class)) .value else switch (class) {
+                    .int => .{ .pieces = .{ try f.arena.print("i{d}", .{size * 8}), "" } },
+                    .sse => .{ .pieces = .{ if (size == 16) "<2 x double>" else if (size == 8) "double" else "float", "" } },
+                    else => in_memory,
+                },
+            };
         },
         else => return f.unsupported("calling convention '{t}'", .{cc}),
     }
+}
+
+/// Whether LLVM passes `ty`, as it is held, as its class says. It has a
+/// vector in vector registers, and one 128-bit integer of a vector in
+/// general registers.
+fn inItsClass(f: *FuncGen, ty: Index, class: c_abi.Class) bool {
+    const v = f.ip.keyAs(.vector_type, ty) orelse return true;
+    return class != .int and !(class == .sse and v.len == 1 and Type.isInt(f.ip, v.child));
 }
 
 fn pieces(f: *FuncGen, parts: [2]c_abi.Eb, size: u64) Error![2][]const u8 {
@@ -973,9 +947,10 @@ fn result(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index) Error!Result
             return .{ .text = try f.text(ty), .in_memory = false, .coerced = null }
         else switch (c_abi.classify(f.ip, ty, true)) {
             .none => unreachable, // it has runtime bits
-            .memory => return in_memory,
+            // Of vectors, only those of 65 to 128 bools: as the wide ones.
+            .memory => return if (Type.class(f.ip, ty) == .vector) .{ .text = try f.text(ty), .in_memory = false, .coerced = null } else in_memory,
             .agg => |p| try f.pieces(p, size),
-            else => |class| if (how == .value and !(class == .int and Type.class(f.ip, ty) == .vector)) return .{ .text = try f.text(ty), .in_memory = false, .coerced = null } else .{ switch (class) {
+            else => |class| if (how == .value and f.inItsClass(ty, class)) return .{ .text = try f.text(ty), .in_memory = false, .coerced = null } else .{ switch (class) {
                 .int => try f.arena.print("i{d}", .{size * 8}),
                 .int_pair => "i128",
                 .sse => if (size == 16) "<2 x double>" else if (size == 8) "double" else "float",
@@ -1047,7 +1022,7 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
     const res = try f.result(cc, ty.return_type);
     try w.print("define internal {s}{s}{s} @.f{d}(", .{ conventionText(cc), extensionPrefix(f.extension(cc, ty.return_type)), res.text, @backingInt(f.ir.func) });
     var first = true;
-    var regs: Registers = .of(cc);
+    var regs: c_abi.Free = .init(f.ip, ty.return_type);
     if (cc == .auto and f.m.zcu.fe.any_error_tracing) {
         f.trace = "%trace";
         try separate(w, &first);
@@ -1055,7 +1030,6 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
     }
     if (res.in_memory) {
         f.return_pointer = "%result";
-        regs.general -= 1;
         try separate(w, &first);
         try w.print("ptr dead_on_unwind noalias nonnull{s} sret([{d} x i8]) align {d} %result", .{ if (f.m.options.facts.results) " writable" else "", Type.abiSize(f.ip, ty.return_type), f.m.alignOf(ty.return_type) });
     }
@@ -1081,6 +1055,12 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
             },
             .reference => reference: {
                 try w.print("ptr{s} {s}", .{ if (cc == .auto) try f.referenceAttributes(arg.ty) else "", p });
+                if (cc == .x86_64_preserve_none and f.m.repr(arg.ty) == .memory) {
+                    // Clang 22 passes the address of the caller's own value.
+                    const s = try f.slotFor(arg.ty);
+                    try f.store(arg.ty, .{ .memory = p }, s, .{ .alignment = f.m.alignOf(arg.ty) });
+                    break :reference .{ .memory = s };
+                }
                 break :reference if (f.m.repr(arg.ty) == .memory) .{ .memory = p } else try f.load(arg.ty, p, .{ .alignment = f.m.alignOf(arg.ty) });
             },
             .stack => stack: {
@@ -1131,7 +1111,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
     var out: Writer.Allocating = .init(f.arena);
     const w = &out.writer;
     var first = true;
-    var regs: Registers = .of(cc);
+    var regs: c_abi.Free = .init(f.ip, ret_ty);
     var slot_ptr: []const u8 = "";
     if (cc == .auto and f.m.zcu.fe.any_error_tracing) {
         try separate(w, &first);
@@ -1139,7 +1119,6 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
     }
     if (res.in_memory) {
         slot_ptr = try f.slotOf(inst, ret_ty);
-        regs.general -= 1;
         try separate(w, &first);
         try w.print("ptr dead_on_unwind noalias nonnull{s} sret([{d} x i8]) align {d} {s}", .{ if (f.m.options.facts.results) " writable" else "", Type.abiSize(ip, ret_ty), f.m.alignOf(ret_ty), slot_ptr });
     }
@@ -1158,7 +1137,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
                 const len = try f.extract("{ ptr, i64 }", v, 1);
                 try w.print("ptr{s} {s}, i64{s} {s}", .{ try f.pointerAttributes(arg_ty, no_alias), p, try f.lengthRange(arg_ty), len });
             },
-            // A Win64 callee may write to what it gets.
+            // A C callee may write to what it gets.
             .reference => if (cc != .auto) {
                 const s = try f.slotFor(arg_ty);
                 try f.store(arg_ty, if (f.m.repr(arg_ty) == .memory) .{ .memory = try f.memory(arg) } else try f.get(arg), s, .{ .alignment = f.m.alignOf(arg_ty) });
@@ -1183,7 +1162,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
     const type_text = if (ty.is_var_args) variadic: {
         var params: Writer.Allocating = .init(f.arena);
         var first_param = true;
-        var fixed: Registers = .of(cc);
+        var fixed: c_abi.Free = .init(f.ip, ret_ty);
         if (res.in_memory) {
             try separate(&params.writer, &first_param);
             try params.writer.writeAll("ptr");
