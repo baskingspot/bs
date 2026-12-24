@@ -1,12 +1,13 @@
 //! exit: 0
-//! stderr: "fed6e40b03d0930a\ndbffb73024f621ef\n21cf68a7c9c42dd\n6fca40eda49dc75d\n755793acaa71e674 1ffd\n4f956e01d8bc9f97\n"
+//! stderr: "fed6e40b03d0930a\ndbffb73024f621ef\n21cf68a7c9c42dd\n6fca40eda49dc75d\n755793acaa71e674 1ffd\n4f956e01d8bc9f97\n{ 12, 26, 42, 60 } 5\n"
 //! targets: aarch64-macos aarch64-linux
 //! aarch64 inline assembly's Advanced SIMD instructions, a group of
 //! operand shapes at a time: three vectors of one arrangement, two, the
 //! widening and narrowing forms, shifts by an immediate, reductions
 //! across a vector, multiplies by an element, copies between elements,
 //! scalars and general registers, immediates, table lookups, and the
-//! structure loads and stores. Each group stores its vectors, and the
+//! structure loads and stores; then operands with a modifier in LLVM's
+//! form or an element. Each group stores its vectors, and the
 //! test prints a checksum of each, which is what upstream prints. Other
 //! targets print the same text without running the assembly.
 const std = @import("std");
@@ -279,13 +280,29 @@ noinline fn structures(in: In, out: *[24][16]u8) void {
         : .{ .x9 = true, .x10 = true, .v0 = true, .v1 = true, .v2 = true, .v3 = true, .v4 = true, .v5 = true, .v6 = true, .v7 = true, .v16 = true, .v17 = true, .v18 = true, .v19 = true, .memory = true });
 }
 
+noinline fn operands(a: @Vector(4, f32), b: @Vector(4, f32), s: f32, n: u32) struct { @Vector(4, f32), f64 } {
+    var d: f64 = undefined;
+    const r = asm (
+        \\    fmul %[r].4s, %[a].4s, %[b].4s
+        \\    fmla %[r].4s, %[a].4s, %[s].s[0]
+        \\    ucvtf %[d:d], %[n:w]
+        : [r] "=&w" (-> @Vector(4, f32)),
+          [d] "=&w" (d),
+        : [a] "w" (a),
+          [b] "w" (b),
+          [s] "w" (s),
+          [n] "r" (n),
+    );
+    return .{ r, d };
+}
+
 fn sum(rows: []const [16]u8) u64 {
     return std.hash.Fnv1a_64.hash(@ptrCast(rows));
 }
 
 pub fn main() void {
     if (builtin.cpu.arch != .aarch64) {
-        std.debug.print("fed6e40b03d0930a\ndbffb73024f621ef\n21cf68a7c9c42dd\n6fca40eda49dc75d\n755793acaa71e674 1ffd\n4f956e01d8bc9f97\n", .{});
+        std.debug.print("fed6e40b03d0930a\ndbffb73024f621ef\n21cf68a7c9c42dd\n6fca40eda49dc75d\n755793acaa71e674 1ffd\n4f956e01d8bc9f97\n{{ 12, 26, 42, 60 }} 5\n", .{});
         return;
     }
     var bytes: [64]u8 = undefined;
@@ -303,4 +320,6 @@ pub fn main() void {
     std.debug.print("{x} {x}\n", .{ sum(rows[0..16]), s });
     structures(&bytes, &rows);
     std.debug.print("{x}\n", .{sum(&rows)});
+    const v, const d = operands(.{ 1, 2, 3, 4 }, .{ 2, 3, 4, 5 }, 10, 5);
+    std.debug.print("{any} {d}\n", .{ v, d });
 }

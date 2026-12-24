@@ -6051,40 +6051,35 @@ fn asmOperand(cg: *CodeGen, tok: []const u8, names: *const std.StringHashMapUnma
     }
     if (tok[0] == '{') return cg.asmRegList(tok, names, locals, line);
     if (tok[0] == '%') {
-        // `%[name]`, `%x[name]`, `%w[name]`, `%q[name]`, and a SIMD
-        // operand's arrangement after it (`%[name].16b`).
-        var t = tok[1..];
-        var width: ?Encoder.Width = null;
-        var kind: VKind = .v;
-        if (t.len > 0 and (t[0] == 'x' or t[0] == 'w')) {
-            width = if (t[0] == 'x') .x else .w;
-            t = t[1..];
-        } else if (t.len > 0 and std.mem.findScalar(u8, "qdshb", t[0]) != null) {
-            kind = VKind.of(t[0]).?;
-            t = t[1..];
-        }
-        var arr: ?Arrangement = null;
-        if (std.mem.findScalarLast(u8, t, ']')) |close| if (close + 1 < t.len) {
-            if (t[close + 1] != '.') return cg.fail("bad asm operand '{s}'", .{tok});
-            arr = Arrangement.parse(t[close + 2 ..]) orelse return cg.fail("bad asm operand '{s}'", .{tok});
-            t = t[0 .. close + 1];
-        };
-        if (t.len < 3 or t[0] != '[' or t[t.len - 1] != ']') return cg.fail("bad asm operand '{s}'", .{tok});
-        var name = t[1 .. t.len - 1];
-        // LLVM's `%[name:w]` form of the modifier.
+        // `%[name]`, `%w[name]` or LLVM's `%[name:w]`: the modifier picks
+        // the width, x or w of a general register and q to b of a SIMD
+        // one. A SIMD operand's arrangement or element may follow
+        // (`%[name].16b`, `%[name].s[0]`), read as a register's is.
+        const open = std.mem.findScalar(u8, tok, '[') orelse return cg.fail("bad asm operand '{s}'", .{tok});
+        const close = std.mem.findScalar(u8, tok, ']') orelse return cg.fail("bad asm operand '{s}'", .{tok});
+        if (open > 2 or close < open) return cg.fail("bad asm operand '{s}'", .{tok});
+        var name = tok[open + 1 .. close];
+        var modifier = tok[1..open];
         if (std.mem.findScalar(u8, name, ':')) |colon| {
-            const m = name[colon + 1 ..];
-            if (m.len != 1 or (m[0] != 'x' and m[0] != 'w')) return cg.fail("asm operand modifier '{s}'", .{tok});
-            width = if (m[0] == 'x') .x else .w;
+            modifier = name[colon + 1 ..];
             name = name[0..colon];
         }
+        if (modifier.len > 1 or (modifier.len == 1 and std.mem.findScalar(u8, "xwqdshb", modifier[0]) == null)) return cg.fail("asm operand modifier '{s}'", .{tok});
+        const general = modifier.len == 0 or modifier[0] == 'x' or modifier[0] == 'w';
         const arg = names.get(name) orelse return cg.fail("unknown asm operand '{s}'", .{tok});
-        if (arg != .vreg and arr != null) return cg.fail("bad asm operand '{s}'", .{tok});
+        const suffix = tok[close + 1 ..];
+        if (arg == .vreg) {
+            if (modifier.len == 1 and general) return cg.fail("asm operand modifier '{s}' on a SIMD register", .{tok});
+            var buf: [32]u8 = undefined;
+            const text = std.mem.print(&buf, "{s}{d}{s}", .{ if (modifier.len == 0) "v" else modifier, @backingInt(arg.vreg), suffix }) catch return cg.fail("bad asm operand '{s}'", .{tok});
+            return parseVReg(text) orelse cg.fail("bad asm operand '{s}'", .{tok});
+        }
+        if (suffix.len != 0) return cg.fail("bad asm operand '{s}'", .{tok});
         return switch (arg) {
-            .reg => |r| .{ .reg = .{ .reg = r, .width = width orelse .x } },
+            .reg => |r| if (general) .{ .reg = .{ .reg = r, .width = if (modifier.len == 1 and modifier[0] == 'w') .w else .x } } else cg.fail("asm operand modifier '{s}' on a general register", .{tok}),
             .imm => |v| .{ .imm = v },
-            .sym => |s| .{ .sym = .{ .key = s.key, .off = s.off } },
-            .vreg => |v| if (width != null) cg.fail("asm operand modifier '{s}' on a SIMD register", .{tok}) else .{ .vreg = .{ .reg = v, .kind = kind, .arr = arr } },
+            .sym => |x| .{ .sym = .{ .key = x.key, .off = x.off } },
+            .vreg => unreachable,
         };
     }
     if (std.mem.eql(u8, tok, ".")) {
