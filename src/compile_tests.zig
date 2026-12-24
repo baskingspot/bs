@@ -736,5 +736,5 @@ test {
     _ = @import("compile_tests/edit_model.zig");
     _ = @import("compile_tests/edit_shapes.zig");
     _ = @import("compile_tests/edits.zig");
-    _ = @import("compile_tests/faults.zig");
+    _ = @import("compile_tests/failed_builds.zig");
 }

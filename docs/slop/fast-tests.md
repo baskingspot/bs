@@ -50,7 +50,7 @@ duplicate the compiler in a test harness.
    Keep one real invocation per distinct protocol and toolchain contract.
 4. **Pack publication and reuse.** Interrupt append, compact, publish and
    unlink. Reopening must see the old commit, the new commit or a miss, never
-   a mixture. `compile_tests/faults.zig` does so for whole builds: a hooked
+   a mixture. `compile_tests/failed_builds.zig` does so for whole builds: a hooked
    `std.Io` kills a forked build at each operation, fails one, or evicts the
    compilation while a build waits for its lock. Exercise block and batch reuse under a denied allocation budget.
 5. **Backends and linkers.** Generate instruction fields, relocations, archive
