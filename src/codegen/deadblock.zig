@@ -144,8 +144,8 @@ const Walk = struct {
         }
     }
 
-    /// Whether `block`'s body only computes values read inside it and
-    /// branches within it.
+    /// Whether `block`'s body only computes values that nothing after it
+    /// names and branches within it.
     fn pure(w: *const Walk, block: Inst.Index, ip: *const InternPool) bool {
         const s = w.s;
         const start = s.pos.items[@backingInt(block)];
@@ -155,8 +155,10 @@ const Walk = struct {
         const datas = w.ir.instructions.items(.data);
         for (s.order.items[start + 1 .. end]) |inst| {
             const ii = @backingInt(inst);
+            // Also one that nothing needs any more: it is still in its body,
+            // and names the values it read.
+            if (s.last_use.items[ii] >= end) return false;
             if (s.gone.isSet(ii)) continue;
-            if (s.uses.items[ii] != 0 and s.last_use.items[ii] >= end) return false;
             switch (tags[ii]) {
                 .dbg_stmt, .cond_br, .switch_br, .block => {},
                 // Within the body: to the block or one nested in it.

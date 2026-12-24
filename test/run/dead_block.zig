@@ -1,8 +1,9 @@
 //! exit: 0
-//! stdout: "1\n1\n0\n1\n1\n2\n3\n9\n"
+//! stdout: "1\n1\n0\n1\n1\n2\n3\n9\n4\n"
 //! Blocks whose value nothing reads (docs/slop/architecture.md, "Proving
 //! checks"): one whose body calls something keeps the call, and one whose
-//! body's value is read after it keeps that value. A `not` of a compare
+//! body's value is read after it keeps that value, also when only an
+//! unused value reads it. A `not` of a compare
 //! becomes the inverted compare only off floats: `!(nan < 1)` is true.
 const rt = @import("rt.zig");
 pub const panic = rt.panic;
@@ -20,6 +21,7 @@ var two: u32 = 2;
 var three: u32 = 3;
 var flag = true;
 var bumps: u64 = 0;
+var bumps_low: u32 = 0;
 
 fn lessF(a: f64, b: f64) bool {
     return a < b;
@@ -43,6 +45,33 @@ fn bump() bool {
     return true;
 }
 
+const Three = struct { a: u8, b: u32, c: i8 };
+var three_parts: Three = .{ .a = 3, .b = 4, .c = 5 };
+
+noinline fn clobber() void {
+    bumps += 1;
+}
+
+/// The unrolled loop computes `old.a`, which only `unused` reads after.
+inline fn keep(p: *u32) Three {
+    const old: Three = three_parts;
+    clobber();
+    p.* += 1;
+    for (0..2) |_| {
+        if (old.a < 0) return Three{ .a = 0, .b = p.*, .c = 0 };
+    }
+    const unused = Three{ .a = old.a, .b = 7, .c = three_parts.c };
+    _ = unused;
+    return old;
+}
+
+noinline fn unusedReader(p: *u32) u32 {
+    _ = lessThan(bumps_low, bumps_low);
+    var v = p.*;
+    _ = keep(&v);
+    return v + 1;
+}
+
 fn main() callconv(.c) noreturn {
     nan = (one - one) / (one - one);
     const a: u64 = @intFromBool(!lessF(nan, one));
@@ -60,5 +89,6 @@ fn main() callconv(.c) noreturn {
     rt.printInt(bumps);
     rt.printInt(v);
     rt.printInt(v * v);
+    rt.printInt(unusedReader(&two));
     rt.exit(0);
 }
