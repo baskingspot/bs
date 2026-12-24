@@ -659,7 +659,10 @@ fn fail(cg: *CodeGen, comptime fmt: []const u8, args: anytype) Error {
 fn allocSlot(cg: *CodeGen, size: u64, alignment: u64) Error!Mem {
     if (alignment > 16) return cg.fail("stack values aligned to more than 16 bytes", .{});
     const off = std.mem.alignForward(u32, cg.slots_size, @intCast(@max(alignment, 1)));
-    cg.slots_size = off + @as(u32, @intCast(size));
+    // Offsets from sp are 32 bits.
+    const end = cg.out_args_size + off +| size;
+    if (end > std.math.maxInt(i32)) return cg.fail("a function with more than 2 GiB of locals", .{});
+    cg.slots_size = @intCast(end - cg.out_args_size);
     return .at(.sp, @intCast(cg.out_args_size + off));
 }
 
@@ -2684,7 +2687,7 @@ fn elemAddrTo(cg: *CodeGen, d: Reg, is_slice: bool, base: Ref, index: Ref, size:
         return;
     }
     switch (try cg.locOf(index)) {
-        .imm => |v| if (std.math.cast(i32, @as(i64, @bitCast(v)) *% @as(i64, @intCast(size)))) |off| return cg.addImm(d, b, off),
+        .imm => |v| if (std.math.cast(i32, @as(i64, @bitCast(v *% size)))) |off| return cg.addImm(d, b, off),
         else => {},
     }
     const i = try cg.use(index, .x10);
