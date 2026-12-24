@@ -1,72 +1,81 @@
-fn typeOf(x: []const u8, y: [*:0]const u8) void {
-    _ = @TypeOf(x, y);
+//! Peers that upstream refuses though one coerces to the other, next to
+//! accepted neighbours.
+fn anyopaquePeer(b: bool, p: *anyopaque, q: *u8) void {
+    const y = if (b) p else q;
+    _ = y;
 }
-fn tupleField() void {
-    var x = .{ @as(u8, 0), @as(u32, 1) };
-    var y = .{ @as(u8, 1), "hello" };
-    _ = .{ &x, &y };
-    _ = @TypeOf(x, y);
+fn anyopaqueCompare(p: ?*anyopaque, q: [*]u8) bool {
+    return p == q;
 }
-fn branches(c: bool) u32 {
-    const v = if (c) @as(u32, 1) else "one";
-    return v;
+fn onePeer(b: bool, p: *[1]u8, q: *u8) void {
+    const y = if (b) p else q;
+    _ = y;
 }
-fn vectorLength(a: @Vector(2, i32), b: @Vector(3, i32)) void {
-    _ = a + b;
+fn optionalWidth(x: u64, y: ?u8) bool {
+    return x == y;
 }
-fn mixed(a: @Vector(2, i32)) void {
-    _ = a * 2;
+fn optionalKnown(x: u64) bool {
+    return x == @as(?u8, 64);
 }
-fn boolOr() bool {
-    return true || false;
+fn optionalLiteral(x: ?u8) bool {
+    return x == 300;
 }
-fn sliceMember(s: []i32) void {
-    _ = @TypeOf(s).len;
+fn arrayAndCPtr(b: bool, p: *[2]u8, q: [*c]u8) void {
+    const y = if (b) p else q;
+    _ = y;
 }
-pub fn main() void {
-    typeOf("a", "b");
-    tupleField();
-    _ = branches(true);
-    vectorLength(@splat(0), @splat(0));
-    mixed(@splat(0));
-    _ = boolOr();
-    sliceMember(&.{});
+fn accepted(b: bool, p: *anyopaque, q: *const anyopaque, a: *[2]u8, m: [*]const u8, c: [*c]u8, x: u8, y: ?u64) bool {
+    const u = if (b) p else q;
+    _ = u;
+    const v = if (b) a else m;
+    _ = v;
+    const w = if (b) m else c;
+    _ = w;
+    return x == y or y == 300 or y == @as(?u64, 3) or y == null;
 }
+comptime {
+    _ = &anyopaquePeer;
+    _ = &anyopaqueCompare;
+    _ = &onePeer;
+    _ = &optionalWidth;
+    _ = &optionalKnown;
+    _ = &optionalLiteral;
+    _ = &arrayAndCPtr;
+    _ = &accepted;
+}
+pub fn main() void {}
 
 // error
-// peer_types.zig:2:9: error[type-mismatch]: incompatible types: '[]const u8' and '[*:0]const u8'
-//   | _ = @TypeOf(x, y);
-//   note peer_types.zig:2:17: type '[]const u8' here
-//   note peer_types.zig:2:20: type '[*:0]const u8' here
-//   ref: main peer_types.zig:27:11 (+3 std frames)
-// peer_types.zig:8:9: error[type-mismatch]: struct field '1' has conflicting types
-//   | _ = @TypeOf(x, y);
-//   note peer_types.zig:8:9: incompatible types: 'u32' and '*const [5:0]u8'
-//   note peer_types.zig:8:17: type 'u32' here
-//   note peer_types.zig:8:20: type '*const [5:0]u8' here
-//   ref: main peer_types.zig:28:15 (+3 std frames)
-// peer_types.zig:11:15: error[type-mismatch]: incompatible types: 'u32' and '*const [3:0]u8'
-//   | const v = if (c) @as(u32, 1) else "one";
-//   note peer_types.zig:11:22: type 'u32' here
-//   note peer_types.zig:11:39: type '*const [3:0]u8' here
-//   ref: main peer_types.zig:29:17 (+3 std frames)
-// peer_types.zig:15:11: error[length-mismatch]: vector length mismatch
-//   | _ = a + b;
-//   note peer_types.zig:15:9: length 2 here
-//   note peer_types.zig:15:13: length 3 here
-//   ref: main peer_types.zig:30:17 (+3 std frames)
-// peer_types.zig:18:11: error[bad-operands]: mixed scalar and vector operands: '@Vector(2, i32)' and 'comptime_int'
-//   | _ = a * 2;
-//   note peer_types.zig:18:9: vector here
-//   note peer_types.zig:18:13: scalar here
-//   ref: main peer_types.zig:31:10 (+3 std frames)
-// peer_types.zig:21:12: error[operand-type]: expected error set type, found 'bool'
-//   | return true || false;
-//   note peer_types.zig:21:17: '||' merges error sets; 'or' performs boolean OR
-//   fix peer_types.zig:21:17-21:19: "or"
-//   ref: main peer_types.zig:32:15 (+3 std frames)
-// peer_types.zig:24:19: error[no-member]: type '[]i32' has no members
-//   | _ = @TypeOf(s).len;
-//   note peer_types.zig:24:19: slice values have 'len' and 'ptr' members
-//   ref: main peer_types.zig:33:16 (+3 std frames)
+// peer_types.zig:4:15: error[type-mismatch]: incompatible types: '*anyopaque' and '*u8'
+//   | const y = if (b) p else q;
+//   note peer_types.zig:4:22: type '*anyopaque' here
+//   note peer_types.zig:4:29: type '*u8' here
+//   ref: comptime peer_types.zig:37:10
+// peer_types.zig:8:14: error[type-mismatch]: incompatible types: '?*anyopaque' and '[*]u8'
+//   | return p == q;
+//   note peer_types.zig:8:12: type '?*anyopaque' here
+//   note peer_types.zig:8:17: type '[*]u8' here
+//   ref: comptime peer_types.zig:38:10
+// peer_types.zig:11:15: error[type-mismatch]: incompatible types: '*[1]u8' and '*u8'
+//   | const y = if (b) p else q;
+//   note peer_types.zig:11:22: type '*[1]u8' here
+//   note peer_types.zig:11:29: type '*u8' here
+//   ref: comptime peer_types.zig:39:10
+// peer_types.zig:15:17: error[type-mismatch]: expected type '?u64', found '?u8'
+//   | return x == y;
+//   note peer_types.zig:15:17: optional type child 'u8' cannot cast into optional type child 'u64'
+//   ref: comptime peer_types.zig:40:10
+// peer_types.zig:18:17: error[type-mismatch]: expected type '?u64', found '?u8'
+//   | return x == @as(?u8, 64);
+//   note peer_types.zig:18:17: optional type child 'u8' cannot cast into optional type child 'u64'
+//   ref: comptime peer_types.zig:41:10
+// peer_types.zig:21:17: error[type-mismatch]: expected type '?u8', found 'comptime_int'
+//   | return x == 300;
+//   note peer_types.zig:21:17: type 'u8' cannot represent value '300'
+//   ref: comptime peer_types.zig:42:10
+// peer_types.zig:24:15: error[type-mismatch]: incompatible types: '*[2]u8' and '[*c]u8'
+//   | const y = if (b) p else q;
+//   note peer_types.zig:24:22: type '*[2]u8' here
+//   note peer_types.zig:24:29: type '[*c]u8' here
+//   ref: comptime peer_types.zig:43:10
 // 7 errors

@@ -7108,3 +7108,34 @@ pub const case_5739 = .{ struct {
         return if (@as(*volatile Registers, @alignCast(@fieldParentPtr("bits", &registers.bits))) == registers) 0 else 5;
     }
 }.start, 0 };
+/// Peers resolve from all of them at once, as upstream: qualifiers,
+/// sentinels, alignments and element types merge, whatever the order. A
+/// field that is comptime in every tuple stays so.
+pub const case_5740 = .{ struct {
+    fn peer(comptime types: anytype, comptime T: type) bool {
+        return comptime switch (types.len) {
+            2 => @TypeOf(v(types[0]), v(types[1])) == T,
+            3 => @TypeOf(v(types[0]), v(types[1]), v(types[2])) == T,
+            else => unreachable,
+        };
+    }
+    fn v(comptime T: type) T {
+        unreachable;
+    }
+    fn same(b: bool, x: u8) u8 {
+        const t = if (b) .{ 1, x } else .{ 1, @as(u16, 2) };
+        return t[0] + @as(u8, @intCast(t[1]));
+    }
+    pub fn start() u32 {
+        if (!peer(.{ *[2]u8, *const [2:0]u8 }, *const [2]u8)) return 1;
+        if (!peer(.{ *[2]u8, *[3]u8, [*]const u8 }, [*]const u8)) return 2;
+        if (!peer(.{ u8, [*c]u16 }, [*c]u16)) return 3;
+        if (!peer(.{ anyerror!u8, [*c]u16, *const u16 }, anyerror![*c]const u16)) return 4;
+        if (!peer(.{ *c_uint, *align(1) u32 }, *align(1) c_uint)) return 5;
+        if (!peer(.{ [2:0]u8, struct { u8, u8 } }, [2]u8)) return 6;
+        if (!peer(.{ ?u8, u16, ?u32 }, ?u32)) return 7;
+        if (!peer(.{ *const struct { u8, u8 }, @TypeOf(&.{}) }, []const u8)) return 8;
+        if (!peer(.{ error{A}, ?*u8, *allowzero const u8 }, error{A}!?*allowzero const u8)) return 9;
+        return same(true, 6);
+    }
+}.start, 7 };

@@ -164,11 +164,6 @@ ies_anyerror: bool,
 /// the `[N]bool` local its elements are stored to first: bit-packed
 /// elements have no addresses. Arena-allocated.
 bool_vector_inits: std.AutoHashMapUnmanaged(Ref, Ref),
-/// Whether a peer of the current `resolvePeerTypes` is comptime-known.
-peers_comptime_known: bool,
-/// The field types of the last tuple peers that failed to resolve with
-/// "struct field has conflicting types", for its "type here" notes.
-peer_field_tys: ?[2]Index = null,
 branch_quota: u32,
 branch_count: u32,
 /// The largest `@setEvalBranchQuota` of the comptime call in progress,
@@ -1135,7 +1130,6 @@ fn create(zcu: *Zcu, arena: Allocator, file: u32, owner: Zcu.AnalUnit) Sema {
         .runtime_dummies = .empty,
         .ies_anyerror = false,
         .bool_vector_inits = .empty,
-        .peers_comptime_known = false,
         .branch_quota = 1000,
         .branch_count = 0,
         .quota_request = 0,
@@ -10559,430 +10553,574 @@ fn dropErrors(sema: *Sema, n: usize) void {
 /// conflict names the two peers that conflict in source order, with a
 /// "type here" note at each.
 fn resolvePeerTypesAt(sema: *Sema, block: *Block, src: Src, refs: []const Ref, srcs: []const Src) CompileError!Index {
-    const n = sema.zcu.errors.items.len;
-    return sema.resolvePeerTypesInner(block, src, refs, srcs) catch |err| {
-        if (err != error.AnalysisFail or sema.zcu.errors.items.len != n + 1 or !sema.ownError(sema.zcu.errors.items[n])) return err;
-        const old = sema.zcu.errors.pop().?;
-        // The peer the candidate type came from and the peer that does not
-        // resolve with it, probed in source order.
-        sema.peer_field_tys = null;
-        var chosen: Index = .noreturn_type;
-        var ci: usize = 0;
-        const pair: [2]usize = for (refs, 0..) |r, k| {
-            const t = sema.typeOf(r);
-            if (t == .noreturn_type) continue;
-            if (chosen == .noreturn_type) {
-                chosen = t;
-                ci = k;
-                continue;
-            }
-            if (sema.peerPair(block, src, chosen, t)) |p| {
-                if (p == t) ci = k;
-                chosen = p;
-            } else |e| {
-                if (e != error.AnalysisFail or sema.zcu.errors.items.len != n + 1 or !sema.ownError(sema.zcu.errors.items[n])) {
-                    sema.dropErrors(n);
-                    try sema.zcu.errors.append(sema.gpa, old);
-                    return e;
-                }
-                break .{ ci, k };
-            }
-        } else {
-            sema.zcu.errors.shrinkRetainingCapacity(n);
-            try sema.zcu.errors.append(sema.gpa, old);
-            return err;
-        };
-        const probe = sema.zcu.errors.items[n].msg;
-        var tys: [2]Index = .{ sema.typeOf(refs[pair[0]]), sema.typeOf(refs[pair[1]]) };
-        if (std.mem.startsWith(u8, probe, "struct field '")) {
-            tys = sema.peer_field_tys orelse return err;
-        } else if (std.mem.startsWith(u8, probe, "incompatible types: ") or std.mem.eql(u8, probe, "vector length mismatch")) {
-            sema.zcu.errors.shrinkRetainingCapacity(n);
-            const e = sema.fail(block, src, "incompatible types: '{f}' and '{f}'", .{ FmtType{ .ip = sema.ip, .ty = tys[0], .decl_note = false }, FmtType{ .ip = sema.ip, .ty = tys[1], .decl_note = false } });
-            if (e != error.AnalysisFail) return e;
-        } else {
-            sema.zcu.errors.shrinkRetainingCapacity(n);
-            try sema.zcu.errors.append(sema.gpa, old);
-            return err;
-        }
-        if (srcs.len == refs.len) {
-            const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
-            // No note for a peer without a source (an `if`'s missing
-            // `else`), as upstream.
-            for (pair, tys) |k, t| if (!isNoSrc(srcs[k]))
-                try sema.zcu.addNote(sema.file, srcs[k].span(tree), "type '{f}' here", .{sema.fmtType(t)});
-        }
-        return err;
+    if (refs.len == 0) return .noreturn_type;
+    return switch (try sema.peerTypes(block, src, refs)) {
+        .ok => |ty| ty,
+        .conflict => |c| sema.failPeers(block, src, c, srcs),
     };
 }
 
-fn resolvePeerTypesInner(sema: *Sema, block: *Block, src: Src, refs: []const Ref, srcs: []const Src) CompileError!Index {
-    var chosen: Index = .noreturn_type;
-    sema.peers_comptime_known = false;
-    for (refs) |r| sema.peers_comptime_known = sema.peers_comptime_known or sema.resolveValue(r) != null;
-    // Upstream resolves all peers at once: array pointers next to a
-    // many-pointer become many-pointers, not slices, and an integer next
-    // to a comptime_float becomes a float when a float peer is there
-    // (`fixed_float`; `comptime_float`, `i1`, `f16` gives `f16`), whatever
-    // their order. So many-pointer peers go first, then floats.
-    var many_first = refs;
-    for (refs) |r| {
-        if (sema.peerRank(sema.typeOf(r)) == 2) continue;
-        const sorted = try sema.arena.dupe(Ref, refs);
-        std.mem.sort(Ref, sorted, sema, struct {
-            fn lt(s: *Sema, x: Ref, y: Ref) bool {
-                return s.peerRank(s.typeOf(x)) < s.peerRank(s.typeOf(y));
-            }
-        }.lt);
-        many_first = sorted;
-        break;
-    }
-    for (many_first) |r| {
-        const ty = sema.typeOf(r);
-        if (ty == .noreturn_type) continue;
-        if (chosen == .noreturn_type) {
-            chosen = ty;
-            continue;
-        }
-        chosen = try sema.peerPair(block, src, chosen, ty);
-    }
-    // Upstream's `fixed_float` strategy: a runtime-known integer peer of a
-    // float must fit its significand.
-    if (Type.class(sema.ip, chosen) == .float) for (refs, 0..) |r, i| {
-        if (Type.class(sema.ip, sema.typeOf(r)) != .int or sema.resolveValue(r) != null) continue;
-        const info = Type.intInfo(sema.ip, sema.typeOf(r));
-        const significand_bits: u16 = switch (Type.floatBits(sema.ip, chosen)) {
-            16 => 11,
-            32 => 24,
-            64 => 53,
-            80 => 64,
-            else => 113,
-        };
-        if (info.bits - @intFromBool(info.signedness == .signed) <= significand_bits) continue;
-        // The peers in source order, as upstream.
-        const f = for (refs, 0..) |fr, fi| {
-            if (Type.class(sema.ip, sema.typeOf(fr)) == .float) break fi;
-        } else continue;
-        const a, const b = if (i < f) .{ i, f } else .{ f, i };
-        const e = sema.fail(block, src, "incompatible types: '{f}' and '{f}'", .{ sema.fmtType(sema.typeOf(refs[a])), sema.fmtType(sema.typeOf(refs[b])) });
-        if (srcs.len == refs.len) {
-            const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
-            for ([_]usize{ a, b }) |k| try sema.zcu.addNote(sema.file, srcs[k].span(tree), "type '{f}' here", .{sema.fmtType(sema.typeOf(refs[k]))});
-        }
-        return e;
-    };
-    return chosen;
-}
-
-/// The order `resolvePeerTypesInner` resolves peers in: many-pointers,
-/// then fixed-width floats (also as an optional's or error union's
-/// payload), then the rest in source order.
-fn peerRank(sema: *Sema, ty: Index) u2 {
-    const ip = sema.ip;
-    if (sema.isManyPtr(ty)) return 0;
-    const t = switch (Type.class(ip, ty)) {
-        .optional => Type.childType(ip, ty),
-        .error_union => ip.keyPayload(.error_union_type, ty).payload_type,
-        else => ty,
-    };
-    return if (Type.class(ip, t) == .float) 1 else 2;
-}
-
-fn isManyPtr(sema: *Sema, ty: Index) bool {
-    const t = if (Type.class(sema.ip, ty) == .optional) Type.childType(sema.ip, ty) else ty;
-    return Type.class(sema.ip, t) == .pointer and Type.ptrInfo(sema.ip, t).flags.size == .many;
-}
-
-fn peerPair(sema: *Sema, block: *Block, src: Src, a: Index, b: Index) CompileError!Index {
-    const ip = sema.ip;
-    if (a == b) return a;
-    if (a == .undefined_type) return b;
-    if (b == .undefined_type) return a;
-    const ca = Type.class(ip, a);
-    const cb = Type.class(ip, b);
-    // As upstream, error sets come off first, so that an error set and an
-    // optional give `E!?T`.
-    if (ca == .error_set and cb == .error_set) return sema.mergeErrorSets(block, src, a, b);
-    if (ca == .error_union or cb == .error_union or ca == .error_set or cb == .error_set) {
-        const Split = struct { set: Index, payload: Index };
-        const split = struct {
-            fn f(p: *InternPool, ty: Index, c: Type.Class) Split {
-                return switch (c) {
-                    .error_union => .{ .set = p.keyPayload(.error_union_type, ty).error_set_type, .payload = p.keyPayload(.error_union_type, ty).payload_type },
-                    .error_set => .{ .set = ty, .payload = .none },
-                    else => .{ .set = .none, .payload = ty },
-                };
-            }
-        }.f;
-        const sa = split(ip, a, ca);
-        const sb = split(ip, b, cb);
-        const set = if (sa.set == .none) sb.set else if (sb.set == .none or sa.set == sb.set) sa.set else try sema.mergeErrorSets(block, src, sa.set, sb.set);
-        const payload = if (sa.payload == .none) sb.payload else if (sb.payload == .none) sa.payload else try sema.peerPair(block, src, sa.payload, sb.payload);
-        return sema.intern(.{ .error_union_type = .{ .error_set_type = set, .payload_type = payload } });
-    }
-    // A C pointer absorbs null.
-    if (ca == .null and cb == .pointer and Type.ptrInfo(ip, b).flags.size == .c) return b;
-    if (cb == .null and ca == .pointer and Type.ptrInfo(ip, a).flags.size == .c) return a;
-    if (ca == .null) return if (cb == .optional) b else sema.optType(b);
-    if (cb == .null) return if (ca == .optional) a else sema.optType(a);
-    if (ca == .optional and cb == .optional) return sema.optType(try sema.peerPair(block, src, Type.childType(ip, a), Type.childType(ip, b)));
-    // A C pointer peer gives a C pointer, which holds null itself, as
-    // upstream's `c_ptr` strategy.
-    if (ca == .optional and cb != .optional or cb == .optional and ca != .optional) {
-        const r = if (ca == .optional) try sema.peerPair(block, src, Type.childType(ip, a), b) else try sema.peerPair(block, src, a, Type.childType(ip, b));
-        if (Type.class(ip, r) == .pointer and Type.ptrInfo(ip, r).flags.size == .c) return r;
-        return sema.optType(r);
-    }
-    if (ca == .vector or cb == .vector) {
-        const elems = struct {
-            fn f(p: *InternPool, ty: Index) ?struct { u64, Index } {
-                return switch (p.indexToKey(ty)) {
-                    .vector_type => |v| .{ v.len, v.child },
-                    .array_type => |r| .{ r.len, r.child },
-                    else => null,
-                };
-            }
-        }.f;
-        // A tuple peer (`v == .{ 1, 2 }`) contributes each field's type.
-        const tuple = ip.indexToKey(if (ca == .vector) b else a);
-        if (tuple == .tuple_type) {
-            const vec = elems(ip, if (ca == .vector) a else b).?;
-            if (tuple.tuple_type.types.len != vec[0]) return sema.fail(block, src, "vector length mismatch", .{});
-            var child = vec[1];
-            for (tuple.tuple_type.types) |t| child = try sema.peerPair(block, src, child, t);
-            return sema.vectorType(@intCast(vec[0]), child);
-        }
-        const ea = elems(ip, a) orelse return sema.fail(block, src, "mixed scalar and vector operands: '{f}' and '{f}'", .{ sema.fmtType(a), sema.fmtType(b) });
-        const eb = elems(ip, b) orelse return sema.fail(block, src, "mixed scalar and vector operands: '{f}' and '{f}'", .{ sema.fmtType(a), sema.fmtType(b) });
-        if (ea[0] != eb[0]) return sema.fail(block, src, "vector length mismatch", .{});
-        return sema.vectorType(@intCast(ea[0]), try sema.peerPair(block, src, ea[1], eb[1]));
-    }
-    // Upstream's `comptime_float` and `fixed_float` strategies. An integer
-    // peer of a float that it cannot coerce to fails later, in the
-    // coercion.
-    if (ca == .float and cb == .float) return Type.floatOfBits(@max(Type.floatBits(ip, a), Type.floatBits(ip, b)));
-    if (ca == .float and (cb == .comptime_float or cb == .comptime_int or cb == .int)) return a;
-    if (cb == .float and (ca == .comptime_float or ca == .comptime_int or ca == .int)) return b;
-    if ((ca == .comptime_float and cb == .comptime_int) or (ca == .comptime_int and cb == .comptime_float)) return .comptime_float_type;
-    if (ca == .comptime_int and cb == .int) return b;
-    if (cb == .comptime_int and ca == .int) return a;
-    if (ca == .int and cb == .int) {
-        const ia = Type.intInfo(ip, a);
-        const ib = Type.intInfo(ip, b);
-        if (ia.signedness == ib.signedness) return if (ia.bits >= ib.bits) a else b;
-        if (ia.signedness == .unsigned and ib.bits > ia.bits) return b;
-        if (ib.signedness == .unsigned and ia.bits > ib.bits) return a;
-        // Upstream's legacy rule: with a comptime-known peer, the wider
-        // unsigned type or else the first; the coercion checks the values.
-        if (sema.peers_comptime_known) return if (ia.signedness == .unsigned and ia.bits > ib.bits) a else if (ib.signedness == .unsigned and ib.bits > ia.bits) b else a;
-    }
-    // Upstream's `enum_or_union` strategy: an enum literal takes the enum's
-    // or tagged union's type.
-    if (ca == .enum_literal and (cb == .@"enum" or cb == .@"union")) return b;
-    if (cb == .enum_literal and (ca == .@"enum" or ca == .@"union")) return a;
-    // A tagged union and its tag type resolve to the union, as upstream.
-    if ((ca == .@"enum" and cb == .@"union") or (ca == .@"union" and cb == .@"enum")) {
-        const u = if (ca == .@"union") a else b;
-        const e = if (ca == .@"union") b else a;
-        try sema.resolveLayout(block, src, u);
-        if (sema.ip.structInfo(u).tag_type == e) return u;
-    }
-    // Upstream's `array` and `tuple` strategies: arrays of one length with
-    // in-memory compatible elements, a tuple of an array's length, and
-    // tuples of one length field by field.
-    if (ca == .array and cb == .array) {
-        const xa = ip.keyPayload(.array_type, a);
-        const xb = ip.keyPayload(.array_type, b);
-        if (xa.len == xb.len) {
-            const child = if (try sema.coercibleInMemory(block, src, xb.child, xa.child, false)) xb.child else if (try sema.coercibleInMemory(block, src, xa.child, xb.child, false)) xa.child else .none;
-            if (child != .none) return sema.intern(.{ .array_type = .{ .len = xa.len, .child = child, .sentinel = if (xa.sentinel == xb.sentinel) xa.sentinel else .none } });
-        }
-    }
-    if (ca == .array and cb == .tuple and ip.keyPayload(.tuple_type, b).types.len == ip.keyPayload(.array_type, a).len) return a;
-    if (cb == .array and ca == .tuple and ip.keyPayload(.tuple_type, a).types.len == ip.keyPayload(.array_type, b).len) return b;
-    if (ca == .tuple and cb == .tuple) {
-        const ta = ip.keyPayload(.tuple_type, a);
-        const tb = ip.keyPayload(.tuple_type, b);
-        if (ta.types.len == tb.types.len) {
-            const types = try sema.arena.alloc(Index, ta.types.len);
-            const values = try sema.arena.alloc(Index, ta.types.len);
-            for (types, values, ta.types, tb.types, 0..) |*t, *v, x, y, i| {
-                const n = sema.zcu.errors.items.len;
-                t.* = sema.peerPair(block, src, x, y) catch |e| {
-                    // As upstream, the field is named, with the conflict
-                    // of its types as a note.
-                    if (e != error.AnalysisFail or sema.zcu.errors.items.len != n + 1 or
-                        !std.mem.startsWith(u8, sema.zcu.errors.items[n].msg, "incompatible types: ")) return e;
-                    const inner = sema.zcu.errors.pop().?;
-                    const err = sema.fail(block, src, "struct field '{d}' has conflicting types", .{i});
-                    try sema.zcu.appendNote(.{ .file = inner.file, .span = inner.span, .msg = inner.msg });
-                    sema.peer_field_tys = .{ x, y };
-                    return err;
-                };
-                v.* = .none;
-            }
-            return sema.intern(.{ .tuple_type = .{ .types = types, .values = values } });
-        }
-    }
-    // A function body peered with a pointer acts as a pointer to it.
-    if (ca == .@"fn" and cb == .pointer) return sema.peerPair(block, src, try sema.ptrType(.{ .child = a, .flags = .{ .is_const = true } }), b);
-    if (cb == .@"fn" and ca == .pointer) return sema.peerPair(block, src, a, try sema.ptrType(.{ .child = b, .flags = .{ .is_const = true } }));
-    if (ca == .pointer and cb == .pointer) {
-        // A C pointer wins over other pointers to its element type.
-        if (try sema.peerCPtr(a, b)) |t| return t;
-        // The earlier peer first, when each reads as the other (`*u32`
-        // and `*c_uint` give `*u32`), as upstream.
-        if (try sema.peerPtrCoerces(block, src, a, b)) return sema.withPeerAlignment(a, a, b);
-        if (try sema.peerPtrCoerces(block, src, b, a)) return sema.withPeerAlignment(b, a, b);
-        if (try sema.peerPtrs(block, src, a, b)) |t| return t;
-        // A pointer to a tuple (`&.{ 'x', 'y' }`) is a pointer to an array
-        // of the other peer's elements.
-        if (try sema.tuplePtrAsArrayPtr(a, b)) |t| return sema.peerPair(block, src, t, b);
-        if (try sema.tuplePtrAsArrayPtr(b, a)) |t| return sema.peerPair(block, src, a, t);
-    }
-    return sema.fail(block, src, "incompatible types: '{f}' and '{f}'", .{ sema.fmtType(a), sema.fmtType(b) });
-}
-
-/// Whether pointer type `from` coerces to `to` by a pointer cast that
-/// needs no check for null.
-fn peerPtrCoerces(sema: *Sema, block: *Block, src: Src, to: Index, from: Index) CompileError!bool {
-    if (try sema.coercibleInMemory(block, src, to, from, false)) return true;
-    if (Type.ptrInfo(sema.ip, from).flags.is_allowzero and !Type.ptrInfo(sema.ip, to).flags.is_allowzero) return false;
-    return sema.ptrCastCoercible(block, src, to, from);
-}
-
-/// The peer type of pointers to arrays, slices, and many-pointers with the
-/// same element type but different lengths or qualifiers, as upstream's
-/// pointer strategy: a slice (`*const [5:0]u8` and `*const [4:0]u8` give
-/// `[:0]const u8`), or a many-pointer when one peer is one. The sentinel
-/// survives only if both peers have it. Qualifiers (const, volatile,
-/// allowzero) combine, also for single pointers to one type.
-fn peerPtrs(sema: *Sema, block: *Block, src: Src, a: Index, b: Index) CompileError!?Index {
-    const ip = sema.ip;
-    const Seq = struct { elem: Index, sentinel: Index, size: InternPool.PtrType.Size, p: InternPool.PtrType, array: bool = false };
-    const seq = struct {
-        fn f(p_ip: *InternPool, ty: Index) ?Seq {
-            const p = p_ip.keyPayload(.ptr_type, ty);
-            if (p.packed_offset.host_size != 0) return null;
-            return switch (p.flags.size) {
-                .one => if (p_ip.keyTag(p.child) == .array_type) blk: {
-                    const arr = p_ip.keyPayload(.array_type, p.child);
-                    break :blk .{ .elem = arr.child, .sentinel = arr.sentinel, .size = .one, .p = p, .array = true };
-                } else if (p_ip.keyTag(p.child) == .tuple_type and p_ip.keyPayload(.tuple_type, p.child).types.len == 0)
-                    // `*const struct {}` (from `&.{}`) acts as a pointer
-                    // to an empty array of any element type.
-                    .{ .elem = .noreturn_type, .sentinel = .none, .size = .one, .p = p, .array = true }
-                else
-                    .{ .elem = p.child, .sentinel = .none, .size = .one, .p = p },
-                .slice, .many => .{ .elem = p.child, .sentinel = p.sentinel, .size = p.flags.size, .p = p },
-                .c => null,
-            };
-        }
-    }.f;
-    var sa = seq(ip, a) orelse return null;
-    var sb = seq(ip, b) orelse return null;
-    if (sa.elem == .noreturn_type) sa.elem = sb.elem;
-    if (sb.elem == .noreturn_type) sb.elem = sa.elem;
-    if (sa.elem == .noreturn_type) return null;
-    // Element types that differ merge when one coerces to the other in
-    // memory (`[:0]u8` to `[:0]const u8`), as upstream's
-    // resolvePairInMemoryCoercible.
-    if (sa.elem != sb.elem) {
-        if (try sema.coercibleInMemory(block, src, sa.elem, sb.elem, false)) {
-            sb.elem = sa.elem;
-        } else if (try sema.coercibleInMemory(block, src, sb.elem, sa.elem, false)) {
-            sa.elem = sb.elem;
-        } else return null;
-    }
-    if (sa.p.flags.address_space != sb.p.flags.address_space) return null;
-    // Single pointers to one non-array type merge only their qualifiers.
-    const single = sa.size == .one and !sa.array;
-    if (single != (sb.size == .one and !sb.array)) return null;
-    const size: InternPool.PtrType.Size = if (single) .one else if (sa.size == .many or sb.size == .many) blk: {
-        if (sa.size == .slice or sb.size == .slice) return null;
-        break :blk .many;
-    } else .slice;
-    const result = try sema.ptrType(.{
-        .child = sa.elem,
-        .sentinel = if (sa.sentinel == sb.sentinel) sa.sentinel else .none,
-        .flags = .{
-            .size = size,
-            .is_const = sa.p.flags.is_const or sb.p.flags.is_const,
-            .is_volatile = sa.p.flags.is_volatile or sb.p.flags.is_volatile,
-            .is_allowzero = sa.p.flags.is_allowzero or sb.p.flags.is_allowzero,
-            .alignment = sema.peerAlignment(sa.p, sb.p) orelse return null,
-            .address_space = sa.p.flags.address_space,
+/// `resolvePeerTypesAt` of peers known only by their types.
+fn resolvePeerTypesOf(sema: *Sema, block: *Block, src: Src, types: []const Index, srcs: []const Src) CompileError!Index {
+    const vals = try sema.arena.alloc(?Index, types.len);
+    for (types, vals) |t, *v| v.* = try sema.onePossibleValue(t);
+    var result = try sema.peerTypesInner(block, src, try sema.arena.dupe(Index, types), vals);
+    switch (result) {
+        .ok => |ty| return ty,
+        .conflict => |*c| {
+            if (c.fields.len == 0) c.types = .{ types[c.peers[0]], types[c.peers[1]] };
+            return sema.failPeers(block, src, c.*, srcs);
         },
-    });
-    return result;
+    }
 }
 
-/// The alignment flag of the peer of pointers `a` and `b`: the smaller
-/// alignment, explicit if either is; null if one is unknown.
-fn peerAlignment(sema: *Sema, a: InternPool.PtrType, b: InternPool.PtrType) ?u6 {
-    if (a.flags.alignment == 0 and b.flags.alignment == 0) return 0;
-    const x = sema.ptrAlignment(a) orelse return null;
-    const y = sema.ptrAlignment(b) orelse return null;
-    return @intCast(std.math.log2_int(u64, @min(x, y)) + 1);
-}
+/// The outcome of peer type resolution.
+const PeerResult = union(enum) {
+    ok: Index,
+    conflict: Conflict,
 
-/// Pointer type `chosen`, which peers `a` and `b` coerce to, with their
-/// merged alignment, as upstream's pointer strategies merge it: explicit
-/// if either peer's is, even when it equals the natural alignment.
-fn withPeerAlignment(sema: *Sema, chosen: Index, a: Index, b: Index) !Index {
-    const ip = sema.ip;
-    const alignment = sema.peerAlignment(Type.ptrInfo(ip, a), Type.ptrInfo(ip, b)) orelse return chosen;
-    var info = Type.ptrInfo(ip, chosen);
-    if (info.flags.alignment == alignment) return chosen;
-    info.flags.alignment = alignment;
-    return sema.ptrType(info);
-}
-
-/// The peer of a C pointer and another pointer to its element type (or
-/// to an array of it): the C pointer with both peers' qualifiers.
-fn peerCPtr(sema: *Sema, a: Index, b: Index) !?Index {
-    const ip = sema.ip;
-    const pa = Type.ptrInfo(ip, a);
-    const pb = Type.ptrInfo(ip, b);
-    if (pa.flags.size != .c and pb.flags.size != .c) return null;
-    if (pa.flags.size == .slice or pb.flags.size == .slice) return null;
-    const elem = struct {
-        fn f(p_ip: *InternPool, p: InternPool.PtrType) Index {
-            if (p.flags.size == .one and p_ip.keyTag(p.child) == .array_type) return p_ip.keyPayload(.array_type, p.child).child;
-            return p.child;
-        }
-    }.f;
-    const child = if (pa.flags.size == .c) pa.child else pb.child;
-    if (elem(ip, pa) != child or elem(ip, pb) != child) return null;
-    if (pa.flags.address_space != pb.flags.address_space) return null;
-    const result = try sema.ptrType(.{ .child = child, .flags = .{
-        .size = .c,
-        .is_const = pa.flags.is_const or pb.flags.is_const,
-        .is_volatile = pa.flags.is_volatile or pb.flags.is_volatile,
-        .is_allowzero = if (pa.flags.size == .c) pa.flags.is_allowzero else pb.flags.is_allowzero,
-        .alignment = sema.peerAlignment(pa, pb) orelse return null,
-        .address_space = pa.flags.address_space,
-    } });
-    return result;
-}
-
-/// Pointer-to-tuple `ptr_ty` as a pointer to an array of `other`'s element
-/// type, or null if either is not such a pointer.
-fn tuplePtrAsArrayPtr(sema: *Sema, ptr_ty: Index, other: Index) !?Index {
-    const ip = sema.ip;
-    const p = Type.ptrInfo(ip, ptr_ty);
-    if (p.flags.size != .one or ip.keyTag(p.child) != .tuple_type) return null;
-    const o = Type.ptrInfo(ip, other);
-    const elem = switch (o.flags.size) {
-        .slice, .many => o.child,
-        .one => if (ip.keyTag(o.child) == .array_type) ip.keyPayload(.array_type, o.child).child else return null,
-        .c => return null,
+    /// Peers `peers[0]` and `peers[1]`, of `types`, do not resolve. With
+    /// `fields`, the indices of nested tuple fields, `types` are those of
+    /// that field.
+    const Conflict = struct {
+        peers: [2]usize,
+        types: [2]Index = .{ .none, .none },
+        fields: []const u32 = &.{},
     };
-    const arr = try sema.intern(.{ .array_type = .{ .len = ip.keyPayload(.tuple_type, p.child).types.len, .child = elem } });
-    var info = p;
-    info.child = arr;
-    const result = try sema.ptrType(info);
+
+    fn fail(a: usize, b: usize) PeerResult {
+        return .{ .conflict = .{ .peers = .{ @min(a, b), @max(a, b) } } };
+    }
+};
+
+fn failPeers(sema: *Sema, block: *Block, src: Src, c: PeerResult.Conflict, srcs: []const Src) CompileError {
+    const a: FmtType = .{ .ip = sema.ip, .ty = c.types[0], .decl_note = false };
+    const b: FmtType = .{ .ip = sema.ip, .ty = c.types[1], .decl_note = false };
+    const field_msg = "struct field '{d}' has conflicting types";
+    const types_msg = "incompatible types: '{f}' and '{f}'";
+    const err = if (c.fields.len != 0) sema.fail(block, src, field_msg, .{c.fields[0]}) else sema.fail(block, src, types_msg, .{ a, b });
+    const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
+    if (c.fields.len != 0) {
+        for (c.fields[1..]) |f| try sema.zcu.addNote(sema.file, src.span(tree), field_msg, .{f});
+        try sema.zcu.addNote(sema.file, src.span(tree), types_msg, .{ a, b });
+    }
+    // No note for a peer without a source (an `if`'s missing `else`), as
+    // upstream.
+    if (srcs.len != 0) for (c.peers, c.types) |k, t| if (!isNoSrc(srcs[k]))
+        try sema.zcu.addNote(sema.file, srcs[k].span(tree), "type '{f}' here", .{sema.fmtType(t)});
+    return err;
+}
+
+/// The peer type of `refs`, or the peers that have none.
+fn peerTypes(sema: *Sema, block: *Block, src: Src, refs: []const Ref) CompileError!PeerResult {
+    const first = sema.typeOf(refs[0]);
+    for (refs[1..]) |r| {
+        if (sema.typeOf(r) != first) break;
+    } else return .{ .ok = first };
+    const types = try sema.arena.alloc(Index, refs.len);
+    const vals = try sema.arena.alloc(?Index, refs.len);
+    for (refs, types, vals) |r, *t, *v| {
+        t.* = sema.typeOf(r);
+        v.* = sema.resolveValue(r);
+    }
+    var result = try sema.peerTypesInner(block, src, types, vals);
+    switch (result) {
+        .ok => {},
+        .conflict => |*c| if (c.fields.len == 0) {
+            c.types = .{ sema.typeOf(refs[c.peers[0]]), sema.typeOf(refs[c.peers[1]]) };
+        },
+    }
     return result;
+}
+
+/// What kind of type peers resolve to, as upstream's `PeerResolveStrategy`.
+const PeerStrategy = enum {
+    unknown,
+    error_set,
+    error_union,
+    nullable,
+    optional,
+    array,
+    vector,
+    c_ptr,
+    ptr,
+    func,
+    enum_or_union,
+    comptime_int,
+    comptime_float,
+    fixed_int,
+    fixed_float,
+    tuple,
+    exact,
+
+    fn select(ip: *InternPool, ty: Index) PeerStrategy {
+        return switch (Type.class(ip, ty)) {
+            .noreturn, .undefined => .unknown,
+            .null => .nullable,
+            .comptime_int => .comptime_int,
+            .int => .fixed_int,
+            .comptime_float => .comptime_float,
+            .float => .fixed_float,
+            .pointer => if (Type.ptrInfo(ip, ty).flags.size == .c) .c_ptr else .ptr,
+            .array => .array,
+            .vector => .vector,
+            .optional => .optional,
+            .error_set => .error_set,
+            .error_union => .error_union,
+            .enum_literal, .@"enum", .@"union" => .enum_or_union,
+            .tuple => .tuple,
+            .@"fn" => .func,
+            else => .exact,
+        };
+    }
+
+    /// The strategy for peers of both kinds, and whose reason it is: the
+    /// first's, the second's or either's.
+    fn merge(a: PeerStrategy, b: PeerStrategy) struct { PeerStrategy, enum { a, b, either } } {
+        if (a == b) return .{ a, .either };
+        const swap = @backingInt(a) > @backingInt(b);
+        const s0 = if (swap) b else a;
+        const s1 = if (swap) a else b;
+        const strategy: PeerStrategy, const from_s1 = switch (s0) {
+            .unknown, .func, .comptime_int, .comptime_float, .fixed_int, .fixed_float => .{ s1, true },
+            .error_set, .error_union => .{ .error_union, false },
+            .nullable, .optional => if (s1 == .c_ptr) .{ .c_ptr, true } else .{ .optional, false },
+            .array => if (s1 == .vector) .{ .vector, true } else .{ .array, false },
+            .tuple => if (s1 == .exact) .{ .exact, true } else .{ .tuple, false },
+            else => .{ s0, false },
+        };
+        return .{ strategy, if (from_s1 != swap) .b else .a };
+    }
+};
+
+/// Upstream's `resolvePeerTypesInner`: the type that peers of `types` with
+/// comptime-known values `vals` resolve to. It is chosen from all peers at
+/// once, so that their order matters only where it does upstream. Overwrites
+/// both slices, where `.none` is a peer that no longer takes part. A
+/// conflict has types only if it is one of tuple fields.
+///
+/// Copyright (c) Zig contributors. MIT licensed (see LICENSE-ZIG).
+fn peerTypesInner(sema: *Sema, block: *Block, src: Src, types: []Index, vals: []?Index) CompileError!PeerResult {
+    const ip = sema.ip;
+    var strategy: PeerStrategy = .unknown;
+    // The peer that decided the strategy.
+    var reason: usize = 0;
+    for (types, 0..) |ty, i| {
+        if (ty == .none) continue;
+        strategy, const from = strategy.merge(.select(ip, ty));
+        if (from == .b) reason = i;
+    }
+    if (strategy == .unknown) strategy = .exact else for (types) |*ty| {
+        if (ty.* != .none and PeerStrategy.select(ip, ty.*) == .unknown) ty.* = .none;
+    }
+    switch (strategy) {
+        .unknown => unreachable,
+        .error_set, .error_union => {
+            var set: Index = .none;
+            for (types, vals) |*ty, *val| {
+                if (ty.* == .none) continue;
+                const s = switch (Type.class(ip, ty.*)) {
+                    .error_set => blk: {
+                        defer ty.* = .none;
+                        break :blk ty.*;
+                    },
+                    .error_union => blk: {
+                        const eu = ip.keyPayload(.error_union_type, ty.*);
+                        ty.* = eu.payload_type;
+                        if (val.*) |v| val.* = if (sema.isUndef(v)) try sema.undefValue(eu.payload_type) else switch (ip.keyPayload(.error_union, v).val) {
+                            .payload => |p| p,
+                            .err_name => null,
+                        };
+                        break :blk eu.error_set_type;
+                    },
+                    else => continue,
+                };
+                set = if (set == .none or set == s) s else try sema.mergeErrorSets(block, src, set, s);
+            }
+            if (strategy == .error_set) return .{ .ok = set };
+            return switch (try sema.peerTypesInner(block, src, types, vals)) {
+                .ok => |payload| .{ .ok = try sema.intern(.{ .error_union_type = .{ .error_set_type = set, .payload_type = payload } }) },
+                else => |r| r,
+            };
+        },
+        .nullable => return .{ .ok = .null_type },
+        .optional => {
+            for (types, vals) |*ty, *val| if (ty.* != .none) switch (Type.class(ip, ty.*)) {
+                .null => ty.* = .none,
+                .optional => {
+                    ty.* = Type.childType(ip, ty.*);
+                    if (val.*) |v| val.* = if (sema.isUndef(v)) null else switch (ip.keyPayload(.opt, v).val) {
+                        .none => null,
+                        else => |p| p,
+                    };
+                },
+                else => {},
+            };
+            return switch (try sema.peerTypesInner(block, src, types, vals)) {
+                .ok => |child| .{ .ok = try sema.optType(child) },
+                else => |r| r,
+            };
+        },
+        .array => {
+            var first: ?usize = null;
+            var first_array: ?usize = null;
+            var len: u64 = undefined;
+            var sentinel: Index = .none;
+            var elem: Index = .none;
+            for (types, 0..) |ty, i| {
+                if (ty == .none) continue;
+                const arr = sema.arrayLike(ty) orelse return .fail(reason, i);
+                if (Type.class(ip, ty) == .tuple) {
+                    // Its elements are only coerced later.
+                    if (first) |f| {
+                        if (arr.len != len) return .fail(f, i);
+                    } else {
+                        first = i;
+                        len = arr.len;
+                    }
+                    sentinel = .none;
+                    continue;
+                }
+                const f = first_array orelse {
+                    if (first == null) {
+                        first = i;
+                        len = arr.len;
+                        sentinel = arr.sentinel;
+                    }
+                    first_array = i;
+                    elem = arr.elem;
+                    continue;
+                };
+                if (arr.len != len) return .fail(f, i);
+                elem = try sema.pairInMemory(block, src, elem, arr.elem) orelse return .fail(f, i);
+                sentinel = try sema.commonSentinel(elem, sentinel, arr.sentinel);
+            }
+            return .{ .ok = try sema.intern(.{ .array_type = .{ .len = len, .child = elem, .sentinel = sentinel } }) };
+        },
+        .vector => {
+            var len: u64 = undefined;
+            var first: ?usize = null;
+            for (types, vals, 0..) |*ty, *val, i| {
+                if (ty.* == .none) continue;
+                const arr = sema.arrayLike(ty.*) orelse return .fail(reason, i);
+                if (first) |f| {
+                    if (arr.len != len) return .fail(f, i);
+                } else {
+                    first = i;
+                    len = arr.len;
+                }
+                // As with arrays, a tuple's elements do not take part.
+                ty.* = if (Type.class(ip, ty.*) == .tuple) .none else arr.elem;
+                val.* = null;
+            }
+            return switch (try sema.peerTypesInner(block, src, types, vals)) {
+                .ok => |child| .{ .ok = try sema.vectorType(@intCast(len), child) },
+                else => |r| r,
+            };
+        },
+        .c_ptr => {
+            var cur: ?InternPool.PtrType = null;
+            var first: usize = undefined;
+            for (types, vals, 0..) |ty, val, i| {
+                if (ty == .none) continue;
+                switch (Type.class(ip, ty)) {
+                    .comptime_int, .null => continue,
+                    // A runtime-known integer must fit an address.
+                    .int => if (val != null or Type.intInfo(ip, ty).bits <= 64) continue,
+                    else => {},
+                }
+                const peer = (AddressType.of(ip, ty) orelse return .fail(reason, i)).ptr;
+                if (cur) |*c| {
+                    c.child = try sema.pairInMemory(block, src, c.child, peer.child) orelse return .fail(first, i);
+                    c.sentinel = try sema.commonSentinel(c.child, c.sentinel, peer.sentinel);
+                    if (!try sema.mergePtrFlags(block, src, c, peer)) return .fail(first, i);
+                } else {
+                    cur = peer;
+                    cur.?.flags.size = .c;
+                    first = i;
+                }
+            }
+            return .{ .ok = try sema.ptrType(cur.?) };
+        },
+        .ptr => {
+            var cur: ?InternPool.PtrType = null;
+            var first: usize = undefined;
+            var other: usize = undefined;
+            // A slice conflicts with a later many-pointer.
+            var slice: ?usize = null;
+            for (types, 0..) |ty, i| {
+                if (ty == .none) continue;
+                const peer: InternPool.PtrType = switch (Type.class(ip, ty)) {
+                    .pointer => Type.ptrInfo(ip, ty),
+                    .@"fn" => .{ .child = ty },
+                    else => return .fail(reason, i),
+                };
+                if (peer.flags.size == .c) return .fail(reason, i);
+                if (peer.flags.size == .slice) slice = i;
+                if (cur == null) {
+                    cur = peer;
+                    first = i;
+                    continue;
+                }
+                other = i;
+                const c = &cur.?;
+                const before = c.*;
+                if (!try sema.mergePtrFlags(block, src, c, peer)) return .fail(first, i);
+                const c_one = c.flags.size == .one;
+                const p_one = peer.flags.size == .one;
+                if (!c_one and !p_one and c.flags.size != peer.flags.size) {
+                    if (peer.flags.size == .slice) return .fail(first, i);
+                    if (slice) |s| return .fail(s, i);
+                }
+                const whole = if (c_one == p_one) try sema.pairInMemory(block, src, c.child, peer.child) else null;
+                if (whole) |child| {
+                    c.child = child;
+                    if (peer.flags.size == .many) c.flags.size = .many;
+                } else {
+                    // Pointers to arrays of different lengths give a slice,
+                    // and one next to a slice or many-pointer gives that.
+                    const ca: ArrayLike = if (c_one) sema.arrayLike(c.child) orelse return .fail(first, i) else .{ .len = 0, .elem = c.child, .sentinel = c.sentinel };
+                    const pa: ArrayLike = if (p_one) sema.arrayLike(peer.child) orelse return .fail(first, i) else .{ .len = 0, .elem = peer.child, .sentinel = peer.sentinel };
+                    if (!c_one and !p_one) return .fail(first, i);
+                    const pair = try sema.pairInMemory(block, src, ca.elem, pa.elem);
+                    const elem = pair orelse
+                        if (p_one and pa.elem == .noreturn_type) ca.elem else if (c_one and ca.elem == .noreturn_type) pa.elem else return .fail(first, i);
+                    if (c_one and p_one and ca.len == pa.len and pair != null) {
+                        c.child = try sema.intern(.{ .array_type = .{ .len = ca.len, .child = elem, .sentinel = .none } });
+                    } else {
+                        c.flags.size = if (!c_one) c.flags.size else if (!p_one) peer.flags.size else .slice;
+                        c.child = elem;
+                    }
+                }
+                // Only a sentinel that both have stays.
+                const cs = sema.ptrSentinel(before);
+                const ps = sema.ptrSentinel(peer);
+                c.sentinel = .none;
+                if (c.flags.size == .one) {
+                    if (ip.keyAs(.array_type, c.child)) |a| c.child = try sema.intern(.{ .array_type = .{ .len = a.len, .child = a.child, .sentinel = try sema.commonSentinel(a.child, cs, ps) } });
+                } else c.sentinel = try sema.commonSentinel(c.child, cs, ps);
+            }
+            // Pointers to empty tuples alone name no element type.
+            const child = cur.?.child;
+            if (child == .noreturn_type or (if (ip.keyAs(.array_type, child)) |a| a.child == .noreturn_type else false)) return .fail(first, other);
+            return .{ .ok = try sema.ptrType(cur.?) };
+        },
+        .func => {
+            var cur: Index = .none;
+            var first: usize = undefined;
+            for (types, 0..) |ty, i| {
+                if (ty == .none) continue;
+                if (cur == .none) {
+                    cur = ty;
+                    first = i;
+                } else cur = try sema.pairInMemory(block, src, cur, ty) orelse return .fail(first, i);
+            }
+            return .{ .ok = cur };
+        },
+        .enum_or_union => {
+            var cur: Index = .none;
+            var at: usize = undefined;
+            for (types, 0..) |ty, i| {
+                if (ty == .none) continue;
+                const class = Type.class(ip, ty);
+                if (class != .enum_literal and class != .@"enum" and class != .@"union") return .fail(reason, i);
+                if (cur == .none or Type.class(ip, cur) == .enum_literal) {
+                    cur = ty;
+                    at = i;
+                    continue;
+                }
+                if (ty == cur or class == .enum_literal) continue;
+                // A tagged union and its tag type give the union.
+                const is_union = Type.class(ip, cur) == .@"union";
+                if ((class == .@"union") == is_union) return .fail(at, i);
+                const u = if (is_union) cur else ty;
+                try sema.resolveLayout(block, src, u);
+                if (ip.structInfo(u).tag_type != (if (is_union) ty else cur)) return .fail(at, i);
+                if (!is_union) at = i;
+                cur = u;
+            }
+            return .{ .ok = cur };
+        },
+        .comptime_int => {
+            for (types, 0..) |ty, i| if (ty != .none and ty != .comptime_int_type) return .fail(reason, i);
+            return .{ .ok = .comptime_int_type };
+        },
+        .comptime_float => {
+            for (types, 0..) |ty, i| if (ty != .none and ty != .comptime_int_type and ty != .comptime_float_type) return .fail(reason, i);
+            return .{ .ok = .comptime_float_type };
+        },
+        .fixed_int => {
+            // The widest unsigned and signed peers.
+            var widest: [2]?usize = .{ null, null };
+            var any_known = false;
+            for (types, vals, 0..) |ty, val, i| {
+                if (ty == .none) continue;
+                if (val != null) any_known = true;
+                if (ty == .comptime_int_type) {
+                    if (val == null or sema.isUndef(val.?)) return .fail(reason, i);
+                    continue;
+                }
+                if (Type.class(ip, ty) != .int) return .fail(reason, i);
+                const info = Type.intInfo(ip, ty);
+                const w = &widest[@intFromBool(info.signedness == .signed)];
+                if (w.* == null or info.bits > Type.intInfo(ip, types[w.*.?]).bits) w.* = i;
+            }
+            const u = widest[0] orelse return .{ .ok = types[widest[1].?] };
+            const s = widest[1] orelse return .{ .ok = types[u] };
+            const u_bits = Type.intInfo(ip, types[u]).bits;
+            const s_bits = Type.intInfo(ip, types[s]).bits;
+            if (s_bits > u_bits) return .{ .ok = types[s] };
+            // Upstream's legacy rule: with a comptime-known peer, the wider
+            // unsigned type or else the first; the coercion checks the values.
+            if (any_known) return .{ .ok = types[if (u_bits > s_bits) u else @min(u, s)] };
+            return .fail(u, s);
+        },
+        .fixed_float => {
+            var cur: Index = .none;
+            for (types, 0..) |ty, i| if (ty != .none) switch (Type.class(ip, ty)) {
+                .comptime_float, .comptime_int, .int => {},
+                .float => cur = if (cur == .none or cur == ty) ty else Type.floatOfBits(@max(Type.floatBits(ip, cur), Type.floatBits(ip, ty))),
+                else => return .fail(reason, i),
+            };
+            // A runtime-known integer must fit the significand.
+            const significand_bits: u16 = switch (Type.floatBits(ip, cur)) {
+                16 => 11,
+                32 => 24,
+                64 => 53,
+                80 => 64,
+                else => 113,
+            };
+            for (types, vals, 0..) |ty, val, i| {
+                if (ty == .none or val != null or Type.class(ip, ty) != .int) continue;
+                const info = Type.intInfo(ip, ty);
+                if (info.bits - @intFromBool(info.signedness == .signed) > significand_bits) return .fail(reason, i);
+            }
+            return .{ .ok = cur };
+        },
+        .tuple => {
+            var first: ?usize = null;
+            for (types, 0..) |ty, i| {
+                if (ty == .none) continue;
+                if (Type.class(ip, ty) != .tuple) return .fail(reason, i);
+                const f = first orelse {
+                    first = i;
+                    continue;
+                };
+                if (ip.keyPayload(.tuple_type, ty).types.len != ip.keyPayload(.tuple_type, types[f]).types.len) return .fail(f, i);
+            }
+            const n = ip.keyPayload(.tuple_type, types[first.?]).types.len;
+            const field_types = try sema.arena.alloc(Index, n);
+            const field_values = try sema.arena.alloc(Index, n);
+            const sub_types = try sema.arena.alloc(Index, types.len);
+            const sub_vals = try sema.arena.alloc(?Index, types.len);
+            for (field_types, field_values, 0..) |*field_ty, *field_val, k| {
+                for (types, vals, sub_types, sub_vals) |ty, val, *t, *v| {
+                    t.* = if (ty == .none) .none else ip.keyPayload(.tuple_type, ty).types[k];
+                    v.* = if (ty == .none) null else if (val) |x| try sema.fieldValue(x, @intCast(k)) else null;
+                }
+                field_ty.* = switch (try sema.peerTypesInner(block, src, sub_types, sub_vals)) {
+                    .ok => |t| t,
+                    .conflict => |c| {
+                        var outer = c;
+                        if (c.fields.len == 0) for (&outer.types, c.peers) |*t, p| {
+                            t.* = ip.keyPayload(.tuple_type, types[p]).types[k];
+                        };
+                        outer.fields = try std.mem.concat(sema.arena, u32, &.{ &.{@intCast(k)}, c.fields });
+                        return .{ .conflict = outer };
+                    },
+                };
+                field_val.* = try sema.peerComptimeField(block, src, types, k, field_ty.*);
+            }
+            return .{ .ok = try sema.intern(.{ .tuple_type = .{ .types = field_types, .values = field_values } }) };
+        },
+        .exact => {
+            var first: ?usize = null;
+            for (types, 0..) |ty, i| {
+                if (ty == .none) continue;
+                const f = first orelse {
+                    first = i;
+                    continue;
+                };
+                if (ty != types[f]) return .fail(f, i);
+            }
+            return .{ .ok = types[first.?] };
+        },
+    }
+}
+
+/// The value of comptime field `k`, of type `ty`, of the peer of tuples
+/// `types`: they all have it and it is the same in all; otherwise `.none`.
+fn peerComptimeField(sema: *Sema, block: *Block, src: Src, types: []const Index, k: usize, ty: Index) CompileError!Index {
+    var common: Index = .none;
+    for (types) |tuple| {
+        if (tuple == .none) continue;
+        const field_val = sema.ip.keyPayload(.tuple_type, tuple).values[k];
+        if (field_val == .none) return .none;
+        const n = sema.zcu.errors.items.len;
+        // One that does not coerce is an error where the peers coerce.
+        const coerced = (sema.coerceInner(block, ty, .fromInterned(field_val), src) catch |e| {
+            if (e != error.AnalysisFail) return e;
+            sema.dropErrors(n);
+            return .none;
+        }) orelse return .none;
+        const val = sema.resolveValue(coerced) orelse return .none;
+        if (common != .none and common != val) return .none;
+        common = val;
+    }
+    return common;
+}
+
+/// The one of `a` and `b` that the other coerces to in memory, `a` first,
+/// as upstream's `resolvePairInMemoryCoercible`.
+fn pairInMemory(sema: *Sema, block: *Block, src: Src, a: Index, b: Index) CompileError!?Index {
+    if (try sema.coercibleInMemory(block, src, a, b, false)) return a;
+    if (try sema.coercibleInMemory(block, src, b, a, false)) return b;
+    return null;
+}
+
+/// Sentinels `a` and `b` as a sentinel of `elem`s, or `.none` if they
+/// differ.
+fn commonSentinel(sema: *Sema, elem: Index, a: Index, b: Index) !Index {
+    if (a == .none or b == .none) return .none;
+    const v = try sema.retypeInMemory(a, elem);
+    return if (v == try sema.retypeInMemory(b, elem)) v else .none;
+}
+
+fn ptrSentinel(sema: *Sema, p: InternPool.PtrType) Index {
+    if (p.flags.size != .one) return p.sentinel;
+    return if (sema.ip.keyAs(.array_type, p.child)) |a| a.sentinel else .none;
+}
+
+/// Merges the qualifiers and alignment of peer pointer `p` into `cur`:
+/// the smaller alignment, explicit if either is. False if the pointers
+/// address different kinds of memory.
+fn mergePtrFlags(sema: *Sema, block: *Block, src: Src, cur: *InternPool.PtrType, p: InternPool.PtrType) CompileError!bool {
+    if (cur.flags.address_space != p.flags.address_space or @as(u32, @bitCast(cur.packed_offset)) != @as(u32, @bitCast(p.packed_offset))) return false;
+    if (cur.flags.alignment != 0 or p.flags.alignment != 0) {
+        const x = try sema.pointeeAlignment(block, src, cur.*) orelse return false;
+        const y = try sema.pointeeAlignment(block, src, p) orelse return false;
+        cur.flags.alignment = @intCast(std.math.log2_int(u64, @min(x, y)) + 1);
+    }
+    cur.flags.is_const = cur.flags.is_const or p.flags.is_const;
+    cur.flags.is_volatile = cur.flags.is_volatile or p.flags.is_volatile;
+    cur.flags.is_allowzero = cur.flags.is_allowzero or p.flags.is_allowzero;
+    return true;
+}
+
+const ArrayLike = struct { len: u64, elem: Index, sentinel: Index = .none };
+
+/// `ty` as an array: an array, a vector, or a tuple with fields of one
+/// type. The empty tuple has elements of any type, `noreturn_type` here.
+fn arrayLike(sema: *Sema, ty: Index) ?ArrayLike {
+    switch (sema.ip.indexToKey(ty)) {
+        .array_type => |a| return .{ .len = a.len, .elem = a.child, .sentinel = a.sentinel },
+        .vector_type => |v| return .{ .len = v.len, .elem = v.child },
+        .tuple_type => |t| {
+            for (t.types) |f| if (f != t.types[0]) return null;
+            return .{ .len = t.types.len, .elem = if (t.types.len == 0) .noreturn_type else t.types[0] };
+        },
+        else => return null,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -12632,13 +12770,19 @@ fn cmpFloat(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator, 
 
 /// `==` and `!=` where an operand is optional: null equals only null, and
 /// payloads compare like their type.
-fn cmpOptional(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator, lhs: Ref, rhs: Ref) CompileError!Ref {
+fn cmpOptional(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator, l_operand: Ref, r_operand: Ref) CompileError!Ref {
     const ip = sema.ip;
-    // As upstream, the peer type must compare with `==` (`?[3]i32` does not).
-    {
-        const peer = try sema.resolvePeerTypesAt(block, src, &.{ lhs, rhs }, &.{ src.operandSrc(0), src.operandSrc(1) });
-        if (!selfComparable(ip, peer)) return sema.fail(block, src, "operator {s} not allowed for type '{f}'", .{ compareOperatorName(op), sema.fmtType(peer) });
-    }
+    var lhs = l_operand;
+    var rhs = r_operand;
+    // As upstream, both operands coerce to the peer type (`?u8` does not to
+    // the `?u64` it has with a `u64`), which must compare with `==`
+    // (`?[3]i32` does not). One that is not optional stays a payload.
+    const peer = try sema.resolvePeerTypesAt(block, src, &.{ lhs, rhs }, &.{ src.operandSrc(0), src.operandSrc(1) });
+    if (!selfComparable(ip, peer)) return sema.fail(block, src, "operator {s} not allowed for type '{f}'", .{ compareOperatorName(op), sema.fmtType(peer) });
+    if (Type.class(ip, peer) == .optional) for ([_]*Ref{ &lhs, &rhs }, 0..) |operand, i| {
+        const is_opt = Type.class(ip, sema.typeOf(operand.*)) == .optional;
+        operand.* = try sema.coerce(block, if (is_opt or sema.resolveValue(operand.*) != null) peer else Type.childType(ip, peer), operand.*, src.operandSrc(@intCast(i)));
+    };
     const l_opt = Type.class(ip, sema.typeOf(lhs)) == .optional;
     const r_opt = Type.class(ip, sema.typeOf(rhs)) == .optional;
     const Side = struct { nn: ?Ref, payload: Ref };
@@ -18874,41 +19018,23 @@ fn unionCapturePeer(sema: *Sema, block: *Block, src: Src, ty: Index, c: SwitchCa
 /// conflict.
 fn capturePeer(sema: *Sema, block: *Block, src: Src, c: SwitchCase, samples: []const Ref, by_ref: bool) CompileError!Index {
     const cap_src = src.switchCapture(c.index, false);
-    const n = sema.zcu.errors.items.len;
-    return sema.resolvePeerTypes(block, cap_src, samples) catch |err| {
-        if (err != error.AnalysisFail or sema.zcu.errors.items.len != n + 1 or !sema.ownError(sema.zcu.errors.items[n])) return err;
-        const old = sema.zcu.errors.pop().?;
-        // The first pair of peers that does not resolve, probed one at a
-        // time as upstream's peer type resolution reports it.
-        var chosen = sema.typeOf(samples[0]);
-        var ci: usize = 0;
-        var pair: ?[2]usize = null;
-        for (samples[1..], 1..) |r, k| {
-            const t = sema.typeOf(r);
-            if (sema.peerPair(block, cap_src, chosen, t)) |p| {
-                if (p != chosen) ci = k;
-                chosen = p;
-            } else |e| {
-                if (e != error.AnalysisFail) return e;
-                sema.dropErrors(n);
-                pair = .{ ci, k };
-                break;
-            }
-        }
-        const e = sema.fail(block, cap_src, "capture group with incompatible types", .{});
-        const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
-        try sema.zcu.addNote(sema.file, cap_src.span(tree), "{s}", .{old.msg});
-        if (old.notes.len != 0) {
-            const last = &sema.zcu.errors.items[sema.zcu.errors.items.len - 1];
-            last.notes = try std.mem.concat(sema.zcu.arena.allocator(), Zcu.ErrorMsg.Note, &.{ last.notes, old.notes });
-        }
-        if (pair) |p| for (p) |k| {
-            const item_src = if (c.index) |ci_| src.switchItem(ci_, k, .item) else src;
-            try sema.zcu.addNote(sema.file, item_src.span(tree), "type '{f}' here", .{sema.fmtType(sema.typeOf(samples[k]))});
-        };
-        if (by_ref) try sema.zcu.addNote(sema.file, cap_src.span(tree), "this coercion is only possible when capturing by value", .{});
-        return e;
+    const conflict = switch (try sema.peerTypes(block, cap_src, samples)) {
+        .ok => |ty| return ty,
+        .conflict => |conflict| conflict,
     };
+    const item_srcs = try sema.arena.alloc(Src, samples.len);
+    for (item_srcs, 0..) |*s, k| s.* = if (c.index) |i| src.switchItem(i, @intCast(k), .item) else src;
+    const n = sema.zcu.errors.items.len;
+    const err = sema.failPeers(block, cap_src, conflict, item_srcs);
+    if (err != error.AnalysisFail or sema.zcu.errors.items.len != n + 1) return err;
+    const peers_error = sema.zcu.errors.pop().?;
+    const e = sema.fail(block, cap_src, "capture group with incompatible types", .{});
+    const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
+    try sema.zcu.addNote(sema.file, cap_src.span(tree), "{s}", .{peers_error.msg});
+    const last = &sema.zcu.errors.items[sema.zcu.errors.items.len - 1];
+    last.notes = try std.mem.concat(sema.zcu.arena.allocator(), Zcu.ErrorMsg.Note, &.{ last.notes, peers_error.notes });
+    if (by_ref) try sema.zcu.addNote(sema.file, cap_src.span(tree), "this coercion is only possible when capturing by value", .{});
+    return e;
 }
 
 fn bindSwitchCaptures(sema: *Sema, block: *Block, src: Src, c: SwitchCase, operand: Ref, capture_inst: Zir.Inst.Index) CompileError!void {
@@ -19464,7 +19590,7 @@ fn zirArrayCat(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
         return sema.fail(block, lhs_src, "expected indexable; found '{f}'", .{sema.fmtType(lhs_ty)});
     const r = try sema.arrayCatInfo(block, rhs_src, rhs, lhs_ty) orelse
         return sema.fail(block, rhs_src, "expected indexable; found '{f}'", .{sema.fmtType(rhs_ty)});
-    const elem_ty = try sema.peerPair(block, src, l.elem, r.elem);
+    const elem_ty = try sema.resolvePeerTypesOf(block, src, &.{ l.elem, r.elem }, &.{ lhs_src, rhs_src });
     // Both sentinels must agree; a lone sentinel is kept.
     var sentinel: Index = .none;
     if (l.sentinel != .none or r.sentinel != .none) {
