@@ -1045,19 +1045,16 @@ fn asmRegs(cg: *CodeGen) u32 {
         for (alloc_regs, 0..) |r, k| {
             if (mentionsReg(source, @backingInt(r)) or extra.data.gpr_clobbers >> @intCast(@backingInt(r)) & 1 != 0) mask |= @as(u32, 1) << @intCast(k);
         }
-        var named_v: u32 = 0;
-        for (0..32) |r| if (mentionsVReg(source, @intCast(r)) or extra.data.vec_clobbers >> @intCast(r) & 1 != 0) {
-            named_v += 1;
-        };
+        const named_v = cg.asmNamedVRegs(extra.data, extra.end);
         for (float_regs, 0..) |v, k| {
-            if (mentionsVReg(source, @backingInt(v)) or extra.data.vec_clobbers >> @intCast(@backingInt(v)) & 1 != 0) mask |= @as(u32, 1) << @intCast(alloc_regs.len + k);
+            if (named_v >> @intCast(@backingInt(v)) & 1 != 0) mask |= @as(u32, 1) << @intCast(alloc_regs.len + k);
         }
         const vreg_bits: u32 = ((@as(u32, 1) << vreg_count) - 1) << (alloc_regs.len + float_regs.len);
         var scratch_free: u32 = 0;
-        for (asm_scratch_vregs) |r| scratch_free += @intFromBool(!mentionsVReg(source, r) and extra.data.vec_clobbers >> r & 1 == 0);
+        for (asm_scratch_vregs) |r| scratch_free += @intFromBool(named_v >> r & 1 == 0);
         for (0..vreg_count) |k| {
             const r: u5 = @intCast(vreg_first + k);
-            if (mentionsVReg(source, r) or extra.data.vec_clobbers >> r & 1 != 0) mask |= @as(u32, 1) << @intCast(alloc_regs.len + float_regs.len + k);
+            if (named_v >> r & 1 != 0) mask |= @as(u32, 1) << @intCast(alloc_regs.len + float_regs.len + k);
         }
         var vec_ops: u32 = 0;
         var i = extra.end;
@@ -1071,9 +1068,26 @@ fn asmRegs(cg: *CodeGen) u32 {
         }
         // `asmVReg` gives out the scratch registers first, then v20-v29.
         if (vec_ops > scratch_free) mask |= vreg_bits;
-        if (vec_ops + named_v > 24) mask |= ((@as(u32, 1) << float_regs.len) - 1) << alloc_regs.len;
+        if (vec_ops + @popCount(named_v) > 24) mask |= ((@as(u32, 1) << float_regs.len) - 1) << alloc_regs.len;
     }
     return mask;
+}
+
+/// The SIMD registers an inline assembly statement names, a bit each: in
+/// its template, as a clobber, or as the `{v3}` of an operand, which start
+/// at `ops`. `w` and `x` operands get others.
+fn asmNamedVRegs(cg: *CodeGen, extra: Ir.Asm, ops: usize) u32 {
+    const source = cg.ip.stringSlice(extra.source);
+    var named: u32 = extra.vec_clobbers;
+    for (0..32) |r| {
+        if (mentionsVReg(source, @intCast(r))) named |= @as(u32, 1) << @intCast(r);
+    }
+    for (0..extra.outputs_len + extra.inputs_len) |k| {
+        const op = cg.ir.extraData(Ir.Asm.Operand, @intCast(ops + 3 * k)).data;
+        const c = asmAlternative(std.mem.trimStart(u8, cg.ip.stringSlice(op.constraint), "=+&"));
+        if (vecRegConstraint(c)) |v| named |= @as(u32, 1) << @intCast(@backingInt(v));
+    }
+    return named;
 }
 
 // `Ssa.liveness` and `Ssa.plan` hooks.
@@ -5089,12 +5103,7 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             used |= @as(u64, 1) << @backingInt(r.reg);
         };
     }
-    // SIMD registers the template or the clobbers name; `w` and `x`
-    // operands get others.
-    var vused: u32 = extra.data.vec_clobbers;
-    for (0..32) |r| {
-        if (mentionsVReg(source, @intCast(r))) vused |= @as(u32, 1) << @intCast(r);
-    }
+    var vused = cg.asmNamedVRegs(extra.data, extra.end);
     const free_regs = [_]Reg{ .x9, .x10, .x11, .x12, .x13, .x14, .x15, .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7, .x8 };
     // The trace pointer in x15 (`trace_x15`) is saved around a statement
     // that names x15 or may call; otherwise no operand takes x15.
@@ -5125,6 +5134,11 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     }
     const out_regs = try cg.gpa.alloc(AsmOut, outputs.len);
     defer cg.gpa.free(out_regs);
+    // The general registers to load, once every SIMD operand is: with an
+    // operand's value, or with what it points to, of type `pointee`.
+    const Load = struct { reg: Reg, operand: Ref, pointee: ?Index };
+    var loads: std.ArrayList(Load) = try .initCapacity(cg.gpa, n_ops);
+    defer loads.deinit(cg.gpa);
     for (outputs, out_regs) |out, *out_reg| {
         const full = ip.stringSlice(out.constraint);
         if (full.len == 0 or (full[0] != '=' and full[0] != '+')) return cg.fail("asm output constraint '{s}'", .{full});
@@ -5140,8 +5154,7 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             used |= @as(u64, 1) << @backingInt(reg);
             out_reg.* = .{ .gpr = reg };
             try names.put(cg.gpa, ip.stringSlice(out.name), .{ .reg = reg });
-        } else if (vecConstraint(constraint)) |low| {
-            const v = try cg.asmVReg(&vused, &vsaved, low);
+        } else if (try cg.asmVecOperand(constraint, &vused, &vsaved)) |v| {
             out_reg.* = .{ .fpr = v };
             try names.put(cg.gpa, ip.stringSlice(out.name), .{ .vreg = v });
         } else {
@@ -5149,26 +5162,21 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             out_reg.* = .{ .gpr = (parseReg(reg_name) orelse return cg.fail("unknown register in asm constraint '{s}'", .{full})).reg };
             try names.put(cg.gpa, ip.stringSlice(out.name), .{ .reg = out_reg.gpr });
         }
-        if (read) {
-            if (out.operand == .none) return cg.fail("asm output constraint '{s}'", .{full});
-            switch (out_reg.*) {
-                .gpr => |r| {
-                    try cg.load(r, out.operand);
-                    try cg.loadMem(r, .at(r, 0), ty);
-                },
-                .fpr => |v| {
-                    try cg.load(.x17, out.operand);
-                    try cg.loadFp(v, .{ .ty = ty, .loc = .{ .mem = .at(.x17, 0) } });
-                },
-            }
+        if (!read) continue;
+        if (out.operand == .none) return cg.fail("asm output constraint '{s}'", .{full});
+        switch (out_reg.*) {
+            .gpr => |reg| loads.appendAssumeCapacity(.{ .reg = reg, .operand = out.operand, .pointee = ty }),
+            .fpr => |v| {
+                try cg.load(.x17, out.operand);
+                try cg.loadFp(v, .{ .ty = ty, .loc = .{ .mem = .at(.x17, 0) } });
+            },
         }
     }
-    // SIMD inputs first: loading one uses x9 and x16, which may be `r`
-    // operands.
+    // SIMD operands first: loading one uses x9, x16 and x17, which may be
+    // general operands.
     for (inputs) |in| {
         const constraint = asmAlternative(ip.stringSlice(in.constraint));
-        if (vecConstraint(constraint)) |low| {
-            const v = try cg.asmVReg(&vused, &vsaved, low);
+        if (try cg.asmVecOperand(constraint, &vused, &vsaved)) |v| {
             try cg.loadFp(v, try cg.valOf(in.operand));
             try names.put(cg.gpa, ip.stringSlice(in.name), .{ .vreg = v });
         } else if (tiedOutput(constraint, outputs.len)) |k| switch (out_regs[k]) {
@@ -5179,21 +5187,21 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     for (inputs) |in| {
         const constraint = asmAlternative(ip.stringSlice(in.constraint));
         const is_r = std.mem.eql(u8, constraint, "r") or (std.mem.eql(u8, constraint, "rm") and cg.passInRegs(cg.typeOf(in.operand)));
-        if (vecConstraint(constraint) != null) {
+        if (vecConstraint(constraint) != null or vecRegConstraint(constraint) != null) {
             // Loaded above.
         } else if (tiedOutput(constraint, outputs.len)) |k| switch (out_regs[k]) {
-            .gpr => |r| try cg.load(r, in.operand),
+            .gpr => |r| loads.appendAssumeCapacity(.{ .reg = r, .operand = in.operand, .pointee = null }),
             .fpr => {},
         } else if (is_r) {
             const reg = for (free_regs) |r| {
                 if (used & (@as(u64, 1) << @backingInt(r)) == 0) break r;
             } else return cg.fail("asm with too many register operands", .{});
             used |= @as(u64, 1) << @backingInt(reg);
-            try cg.load(reg, in.operand);
+            loads.appendAssumeCapacity(.{ .reg = reg, .operand = in.operand, .pointee = null });
             try names.put(cg.gpa, ip.stringSlice(in.name), .{ .reg = reg });
         } else if (regConstraint(constraint)) |reg_name| {
             const reg = parseReg(reg_name) orelse return cg.fail("unknown register '{s}' in asm constraint", .{reg_name});
-            try cg.load(reg.reg, in.operand);
+            loads.appendAssumeCapacity(.{ .reg = reg.reg, .operand = in.operand, .pointee = null });
             try names.put(cg.gpa, ip.stringSlice(in.name), .{ .reg = reg.reg });
         } else if (std.mem.eql(u8, constraint, "X") or std.mem.eql(u8, constraint, "i") or std.mem.eql(u8, constraint, "n") or std.mem.eql(u8, constraint, "N")) {
             const arg: AsmArg = switch (try cg.locOf(in.operand)) {
@@ -5206,8 +5214,25 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             // Only for templates that do not name the operand.
         } else return cg.fail("asm input constraint '{s}'", .{constraint});
     }
+    // x16 and x17 last, which reach a far slot for the others.
+    for ([_]?Reg{ null, .x17, .x16 }) |last| for (loads.items) |l| {
+        if (last != if (l.reg == .x16 or l.reg == .x17) l.reg else null) continue;
+        try cg.load(l.reg, l.operand);
+        if (l.pointee) |ty| try cg.loadMem(l.reg, .at(l.reg, 0), ty);
+    };
     try cg.assemble(source, &names);
 
+    // The stores use x16 and x17, so outputs there move to registers no
+    // other output has.
+    for (0..out_regs.len) |k| if (out_regs[k] == .gpr and (out_regs[k].gpr == .x16 or out_regs[k].gpr == .x17)) {
+        const to = for (free_regs) |to| {
+            if (to != .x15 and for (out_regs) |o| {
+                if (o == .gpr and o.gpr == to) break false;
+            } else true) break to;
+        } else return cg.fail("asm with too many register operands", .{});
+        try cg.e.mov(.x, to, out_regs[k].gpr);
+        out_regs[k] = .{ .gpr = to };
+    };
     for (outputs, out_regs) |out, reg| {
         const ty = if (out.operand == .none) data.ty_pl.ty else Type.ptrInfo(ip, cg.typeOf(out.operand)).child;
         // Into the result's register, unless the statement restores it.
@@ -5230,6 +5255,22 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     for (saved, 19..) |m, r| if (m) |slot| try cg.loadMem(@fromBackingInt(@intCast(r)), slot, .usize_type);
     for (vsaved, 8..) |m, r| if (m) |slot| try cg.e.ldrQ(@fromBackingInt(@intCast(r)), try cg.access(slot, 16, .x16));
     if (keeps_trace) try cg.restoreTrace();
+}
+
+/// The SIMD register `{v3}` names, by any of its names, in either case, as
+/// LLVM: `{q3}`, `{d3}`, `{s3}`, `{h3}`, SVE's `{z3}`.
+fn vecRegConstraint(c: []const u8) ?VReg {
+    const name = regConstraint(c) orelse return null;
+    if (name.len < 2 or std.mem.findScalar(u8, "vqdshz", std.ascii.toLower(name[0])) == null) return null;
+    return @fromBackingInt(std.fmt.parseInt(u5, name[1..], 10) catch return null);
+}
+
+/// The register of an asm operand if its constraint wants a SIMD one: the
+/// one it names, or one from `asmVReg`.
+fn asmVecOperand(cg: *CodeGen, c: []const u8, used: *u32, vsaved: *[8]?Mem) Error!?VReg {
+    if (vecRegConstraint(c)) |v| return v;
+    const v = try cg.asmVReg(used, vsaved, vecConstraint(c) orelse return null);
+    return v;
 }
 
 /// The SIMD register constraints: `w`, any of v0-v31, and `x`, one of
@@ -5391,9 +5432,9 @@ const LocalLabels = struct {
     fwd: [10]?Encoder.Label = @splat(null),
     back: [10]?Encoder.Label = @splat(null),
     named: std.StringHashMapUnmanaged(Named) = .empty,
-    /// What the block's last `.arch` or `.arch_extension` said of SVE:
-    /// null before one, when the CPU's features decide.
-    sve: ?bool = null,
+    /// The target's CPU with what the block's `.arch` and
+    /// `.arch_extension` lines changed; null before the first.
+    cpu: ?std.Target.Cpu = null,
     /// `.globl` and `.hidden` names, which a named label defines.
     globals: std.StringHashMapUnmanaged(Emit.AsmLabelFlags) = .empty,
 
@@ -5727,11 +5768,15 @@ fn assembleStatement(cg: *CodeGen, line_in: []const u8, names: *const std.String
             return;
         }
         if (try cg.asmAlign(line)) return;
-        // `.arch armv8-a+sve` and `.arch_extension sve`, as fastmem's SVE
-        // kernels and Arm's optimized-routines begin: SVE for the rest of
-        // the block, whatever the CPU. bs keeps no other feature by them.
+        // `.arch armv8-a+sve` and `.arch_extension aes`: features for the
+        // rest of the block, whatever the CPU. `.arch` also takes SVE away
+        // unless it names it; the other features that upstream then takes
+        // from the architecture alone stay the CPU's.
         if (std.mem.startsWith(u8, line, ".arch ") or std.mem.startsWith(u8, line, ".arch\t")) {
-            locals.sve = std.mem.find(u8, line, "+sve") != null;
+            try cg.asmExtension(locals, "nosve", line);
+            var it = std.mem.splitScalar(u8, line, '+');
+            _ = it.first();
+            while (it.next()) |ext| try cg.asmExtension(locals, ext, line);
             return;
         }
         inline for (.{ ".globl", ".global", ".hidden" }) |d| if (std.mem.startsWith(u8, line, d) and line.len > d.len and (line[d.len] == ' ' or line[d.len] == '\t')) {
@@ -5744,19 +5789,18 @@ fn assembleStatement(cg: *CodeGen, line_in: []const u8, names: *const std.String
             return;
         };
         if (std.mem.startsWith(u8, line, ".arch_extension")) {
-            const ext = std.mem.trim(u8, line[".arch_extension".len..], " \t");
-            if (std.mem.startsWith(u8, ext, "sve")) locals.sve = true;
-            if (std.mem.startsWith(u8, ext, "nosve")) locals.sve = false;
-            return;
+            return cg.asmExtension(locals, std.mem.trim(u8, line[".arch_extension".len..], " \t"), line);
         }
         return cg.fail("bs does not support the assembler directive '{s}' yet", .{line});
     }
     const sp = std.mem.findAny(u8, line, " \t") orelse line.len;
     const mnemonic = line[0..sp];
+    const cpu = if (locals.cpu) |*c| c else &cg.emit.zcu.cpu;
     {
         var msg: []const u8 = "";
-        const sve = locals.sve orelse cg.emit.zcu.cpu.has(.aarch64, .sve);
-        const word = asm_sve.encode(mnemonic, line[sp..], sve, &msg) catch |err| switch (err) {
+        var buf: [128]u8 = undefined;
+        const text = if (asm_sve.Kind.of(mnemonic) != null) try cg.asmNamedRegs(line[sp..], names, locals, &buf) else line[sp..];
+        const word = asm_sve.encode(mnemonic, text, cpu.has(.aarch64, .sve), &msg) catch |err| switch (err) {
             error.AsmUnsupported => return cg.asmUnsupported(line),
             error.AsmInvalid => return cg.fail("inline assembly: {s}: '{s}'", .{ msg, line }),
         };
@@ -5797,7 +5841,65 @@ fn assembleStatement(cg: *CodeGen, line_in: []const u8, names: *const std.String
         const label = try cg.asmNamedLabel(locals, operands[n - 1].name);
         operands[n - 1] = .{ .label = label };
     }
-    try cg.asmInst(mnemonic, operands[0..n], line);
+    try cg.asmInst(cpu, mnemonic, operands[0..n], line);
+}
+
+/// Adds LLVM's extension `ext` and what it implies to the block's CPU, or
+/// for `no<name>` removes it and what needs it.
+fn asmExtension(cg: *CodeGen, locals: *LocalLabels, ext: []const u8, line: []const u8) Error!void {
+    const Feature = std.Target.aarch64.Feature;
+    // Those whose name is not std's.
+    const renamed: std.StaticStringMap(Feature) = .initComptime(.{
+        .{ "fp", .fp_armv8 },       .{ "simd", .neon },         .{ "fp16", .fullfp16 },
+        .{ "rdma", .rdm },          .{ "jscvt", .jsconv },      .{ "fcma", .complxnum },
+        .{ "compnum", .complxnum }, .{ "predres2", .specres2 }, .{ "memtag", .mte },
+        .{ "rng", .rand },          .{ "profile", .spe },
+    });
+    const remove = std.ascii.startsWithIgnoreCase(ext, "no");
+    const name = if (remove) ext[2..] else ext;
+    var buf: [32]u8 = undefined;
+    const feature = renamed.get(name) orelse feature: {
+        if (name.len > buf.len) break :feature null;
+        _ = std.mem.replace(u8, name, "-", "_", &buf);
+        break :feature std.meta.stringToEnum(Feature, buf[0..name.len]);
+    } orelse return cg.fail("inline assembly: unsupported architectural extension '{s}': '{s}'", .{ name, line });
+
+    if (locals.cpu == null) locals.cpu = cg.emit.zcu.cpu;
+    const set = &locals.cpu.?.features;
+    const all = &std.Target.aarch64.all_features;
+    if (!remove) {
+        set.addFeature(@backingInt(feature));
+        return set.populateDependencies(all);
+    }
+    set.removeFeature(@backingInt(feature));
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (all, 0..) |f, k| if (set.isEnabled(@intCast(k)) and !set.isSuperSetOf(f.dependencies)) {
+            set.removeFeature(@intCast(k));
+            changed = true;
+        };
+    }
+}
+
+/// `text` with each `%[name]` that is a general register or an immediate
+/// written out, for `asm_sve`, which reads text. Others stay as they are.
+fn asmNamedRegs(cg: *CodeGen, text: []const u8, names: *const std.StringHashMapUnmanaged(AsmArg), locals: *LocalLabels, buf: []u8) Error![]const u8 {
+    var w: Io.Writer = .fixed(buf);
+    var rest = text;
+    while (std.mem.findScalar(u8, rest, '%')) |at| {
+        const end = (std.mem.findScalarPos(u8, rest, at, ']') orelse break) + 1;
+        const op = try cg.asmOperand(rest[at..end], names, locals, text);
+        w.writeAll(rest[0..at]) catch return cg.asmUnsupported(text);
+        (switch (op) {
+            .reg => |r| w.print("{t}{d}", .{ r.width, @backingInt(r.reg) }),
+            .imm => |v| w.print("{d}", .{v}),
+            else => w.writeAll(rest[at..end]),
+        }) catch return cg.asmUnsupported(text);
+        rest = rest[end..];
+    }
+    w.writeAll(rest) catch return cg.asmUnsupported(text);
+    return w.buffered();
 }
 
 fn asmOperand(cg: *CodeGen, tok: []const u8, names: *const std.StringHashMapUnmanaged(AsmArg), locals: *LocalLabels, line: []const u8) Error!AsmOperand {
@@ -6067,11 +6169,11 @@ fn asmLogic(cg: *CodeGen, op: Encoder.LogicOp, width: Encoder.Width, d: Reg, n: 
     }
 }
 
-fn asmInst(cg: *CodeGen, mnemonic: []const u8, ops: []const AsmOperand, line: []const u8) Error!void {
+fn asmInst(cg: *CodeGen, cpu: *const std.Target.Cpu, mnemonic: []const u8, ops: []const AsmOperand, line: []const u8) Error!void {
     const e = &cg.e;
     const eql = std.mem.eql;
     const System = Encoder.System;
-    var assembler: asm_insn.Asm = .{ .cpu = &cg.emit.zcu.cpu, .line = line };
+    var assembler: asm_insn.Asm = .{ .cpu = cpu, .line = line };
     const encoded = assembler.encode(mnemonic, ops) catch |err| switch (err) {
         error.AsmUnsupported => return cg.asmUnsupported(line),
         error.AsmInvalid => return cg.fail("{s}", .{assembler.msg}),
@@ -6204,7 +6306,7 @@ fn asmInst(cg: *CodeGen, mnemonic: []const u8, ops: []const AsmOperand, line: []
     }
     if (std.mem.startsWith(u8, mnemonic, "crc32")) crc: {
         // crc32{,c}{b,h,w,x} wd, wn, (wm or xm for x)
-        if (!cg.emit.zcu.cpu.has(.aarch64, .crc)) return cg.fail("inline assembly instruction '{s}' needs the target CPU feature 'crc', as upstream's assembler does", .{line});
+        if (!cpu.has(.aarch64, .crc)) return cg.fail("inline assembly instruction '{s}' needs the target CPU feature 'crc', as upstream's assembler does", .{line});
         const rest = mnemonic[5..];
         const c = rest.len == 2 and rest[0] == 'c';
         if (rest.len != @as(usize, 1) + @intFromBool(c)) break :crc;

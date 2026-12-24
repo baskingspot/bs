@@ -57,6 +57,8 @@ Changes a user of bs notices, newest first, in the
 - `@call(.always_tail, …)` on aarch64 passes the right arguments when a register argument, or a function pointer to call, is one of the calling function's own stack arguments, as when `f` calls itself with an early and a late parameter swapped. bs wrote the new stack arguments first and then read the others from there.
 - On aarch64-macos, `-headerpad <hex>` and `-headerpad_max_install_names` (build.zig's `headerpad_size` and `headerpad_max_install_names`) leave that much room after the load commands, and without them bs leaves upstream's 4096 bytes. bs left 32, so `install_name_tool` had no room for a longer path; it refused `-headerpad` and ignored the other. `-dead_strip` is accepted: bs always leaves out unreachable code.
 - On aarch64, a C-convention function that takes or returns a vector of no elements (`@Vector(0, u16)`) compiles, as upstream; it crashed bs.
+- aarch64 inline assembly takes SIMD registers named in constraints (`={v0}`, `{q1}`, `{d9}`), which bs refused: stdx's base64 and what uses it compile. `.arch_extension` turns on or off any feature LLVM names for the rest of the statement, with what it implies, so `aese` and `pmull` assemble on a baseline CPU, and SVE instructions take operands (`cntb %[ret]`).
+- aarch64 inline assembly with outputs in `x16` or `x17`, or with `+r` operands next to SIMD ones, gives the right values. bs overwrote them on the way.
 - aarch64 inline assembly takes the register width of a SIMD operand in LLVM's form (`%[x:d]`, as `%d[x]`) and an operand's element (`%[x].s[0]`), where bs refused both.
 
 ## [0.2.0] - 2026-12-24

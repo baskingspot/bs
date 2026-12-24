@@ -106,13 +106,13 @@ pub fn encode(mnemonic: []const u8, text: []const u8, sve: bool, msg: *[]const u
     }
 }
 
-const Kind = union(enum) {
+pub const Kind = union(enum) {
     cnt: u2,
     @"while": u32,
     ptrue,
     ldst: struct { load: bool, size: u2 },
 
-    fn of(m: []const u8) ?Kind {
+    pub fn of(m: []const u8) ?Kind {
         const map: std.StaticStringMap(Kind) = .initComptime(.{
             .{ "cntb", Kind{ .cnt = 0 } },                              .{ "cnth", Kind{ .cnt = 1 } },
             .{ "cntw", Kind{ .cnt = 2 } },                              .{ "cntd", Kind{ .cnt = 3 } },

@@ -1,5 +1,5 @@
 //! exit: 0
-//! stderr: "fed6e40b03d0930a\ndbffb73024f621ef\n21cf68a7c9c42dd\n6fca40eda49dc75d\n755793acaa71e674 1ffd\n4f956e01d8bc9f97\n{ 12, 26, 42, 60 } 5\n"
+//! stderr: "fed6e40b03d0930a\ndbffb73024f621ef\n21cf68a7c9c42dd\n6fca40eda49dc75d\n755793acaa71e674 1ffd\n4f956e01d8bc9f97\n{ 12, 26, 42, 60 } 5\n{ 0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45 }\n{ 49, 52, 55, 58, 61, 64, 67, 70, 73, 76, 79, 82, 85, 88, 91, 94 }\n28 11.1875 7 8 0\n062b450571843c6180df90dbee2a9800\n"
 //! targets: aarch64-macos aarch64-linux
 //! aarch64 inline assembly's Advanced SIMD instructions, a group of
 //! operand shapes at a time: three vectors of one arrangement, two, the
@@ -7,7 +7,8 @@
 //! across a vector, multiplies by an element, copies between elements,
 //! scalars and general registers, immediates, table lookups, and the
 //! structure loads and stores; then operands with a modifier in LLVM's
-//! form or an element. Each group stores its vectors, and the
+//! form or an element, and operands in SIMD registers their constraints
+//! name. Each group stores its vectors, and the
 //! test prints a checksum of each, which is what upstream prints. Other
 //! targets print the same text without running the assembly.
 const std = @import("std");
@@ -296,13 +297,103 @@ noinline fn operands(a: @Vector(4, f32), b: @Vector(4, f32), s: f32, n: u32) str
     return .{ r, d };
 }
 
+const Bytes = @Vector(16, u8);
+
+/// `ld3` into named registers, and `tbl` from a table in four that hold
+/// values elsewhere, next to operands of any register.
+noinline fn named(p: *const [48]u8, t: [4]Bytes, index: Bytes) [2]Bytes {
+    var a: Bytes = undefined;
+    var b: Bytes = undefined;
+    var c: Bytes = undefined;
+    asm volatile ("ld3 {%[a].16b, %[b].16b, %[c].16b}, [%[p]]"
+        : [a] "={v0}" (a),
+          [b] "={q1}" (b),
+          [c] "={v2}" (c),
+        : [p] "r" (p),
+        : .{ .memory = true });
+    var looked: Bytes = @splat(0);
+    var kept = index;
+    for (0..3) |_| {
+        const got = asm volatile ("tbl %[out].16b, {%[t0].16b, %[t1].16b, %[t2].16b, %[t3].16b}, %[index].16b"
+            : [out] "=w" (-> Bytes),
+            : [index] "w" (kept),
+              [t0] "{v20}" (t[0]),
+              [t3] "{v23}" (t[3]),
+              [t1] "{v21}" (t[1]),
+              [t2] "{v22}" (t[2]),
+        );
+        looked +%= got;
+        kept +%= @splat(16);
+    }
+    return .{ a, looked +% (b -% c) +% (kept -% index -% @as(Bytes, @splat(46))) };
+}
+
+/// Values held in v8 to v15 across a statement that names two of them.
+noinline fn saved(x: f64, y: f64) f64 {
+    var sum_: f64 = x;
+    var other = y;
+    for (0..3) |k| {
+        const r = asm volatile ("fsub %[r:d], %[b:d], %[a:d]"
+            : [r] "={d9}" (-> f64),
+            : [a] "{v8}" (sum_),
+              [b] "{v9}" (other),
+        );
+        sum_ += r * 0.5;
+        other += @floatFromInt(k);
+    }
+    return sum_ + other;
+}
+
+/// General operands loaded with, and stored through, the registers that
+/// SIMD operands and far addresses take.
+noinline fn general(a: u64, x: f64) [3]u64 {
+    var r = a;
+    var low: u64 = undefined;
+    var high: u64 = undefined;
+    var t: u64 = undefined;
+    asm volatile (
+        \\    fcvtzu %[t], %[x:d]
+        \\    add %[r], %[r], %[t]
+        \\    mov x16, #7
+        \\    mov x17, #8
+        : [r] "+&r" (r),
+          [t] "=&r" (t),
+          [low] "={x16}" (low),
+          [high] "={x17}" (high),
+        : [x] "w" (x),
+    );
+    return .{ r, low, high };
+}
+
+/// An AES round for a CPU without the feature.
+noinline fn aesRound(state: Bytes, key: Bytes) Bytes {
+    var s = state;
+    asm volatile (
+        \\.arch_extension aes
+        \\ aese %[s].16b, %[key].16b
+        \\ aesmc %[s].16b, %[s].16b
+        : [s] "+w" (s),
+        : [key] "w" (key),
+    );
+    return s;
+}
+
+/// SVE for a block that asks for it, whatever the CPU. Not run.
+noinline fn sveBytes() u64 {
+    return asm volatile (
+        \\.arch_extension sve
+        \\ cntb %[ret]
+        : [ret] "=r" (-> u64),
+    );
+}
+
 fn sum(rows: []const [16]u8) u64 {
     return std.hash.Fnv1a_64.hash(@ptrCast(rows));
 }
 
 pub fn main() void {
     if (builtin.cpu.arch != .aarch64) {
-        std.debug.print("fed6e40b03d0930a\ndbffb73024f621ef\n21cf68a7c9c42dd\n6fca40eda49dc75d\n755793acaa71e674 1ffd\n4f956e01d8bc9f97\n{{ 12, 26, 42, 60 }} 5\n", .{});
+        std.debug.print("fed6e40b03d0930a\ndbffb73024f621ef\n21cf68a7c9c42dd\n6fca40eda49dc75d\n755793acaa71e674 1ffd\n4f956e01d8bc9f97\n{{ 12, 26, 42, 60 }} 5\n{{ 0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45 }}\n{{ 49, 52, 55, 58, 61, 64, 67, 70, 73, 76, 79, 82, 85, 88, 91, 94 }}\n28 11.1875 7 8 0\n062b450571843c6180df90dbee2a9800\n", .{});
         return;
     }
     var bytes: [64]u8 = undefined;
@@ -322,4 +413,15 @@ pub fn main() void {
     std.debug.print("{x}\n", .{sum(&rows)});
     const v, const d = operands(.{ 1, 2, 3, 4 }, .{ 2, 3, 4, 5 }, 10, 5);
     std.debug.print("{any} {d}\n", .{ v, d });
+    var table: [4]Bytes = undefined;
+    for (&table, 0..) |*row, k| row.* = std.simd.iota(u8, 16) +% @as(Bytes, @splat(@intCast(16 * k)));
+    var triples: [48]u8 = undefined;
+    for (&triples, 0..) |*b, n| b.* = @intCast(n);
+    const got = named(&triples, table, std.simd.iota(u8, 16));
+    std.debug.print("{any}\n{any}\n", .{ got[0], got[1] });
+    const g = general(24, 4);
+    var no = false;
+    _ = &no;
+    std.debug.print("{d} {d} {d} {d} {d}\n", .{ g[0], saved(1.5, 4), g[1], g[2], if (no) sveBytes() else 0 });
+    std.debug.print("{x}\n", .{&@as([16]u8, aesRound(table[0], got[0]))});
 }
