@@ -1,5 +1,5 @@
 //! exit: 0
-//! stdout: "476\n6\n6765\n55\n258\n55\n18\n28739\n1228\n606\n179668\n88\n582\n708\n710\n11200\n0\n"
+//! stdout: "476\n6\n6765\n55\n258\n55\n18\n28739\n1228\n606\n179668\n88\n582\n708\n710\n11200\n0\n0\n0\n1478\n70\n"
 // Comptime calls repeated often enough for bs's comptime evaluator to run
 // them from lowered IR instead of the ZIR walker; the results must be the
 // walker's (and upstream's).
@@ -237,6 +237,113 @@ const min_wrap = blk: {
     break :blk s;
 };
 
+/// Integers past 64 bits, which the evaluator computes on without interning
+/// them: `wide_table`'s comptime results are those of the same calls at run
+/// time.
+fn wide(comptime T: type, comptime U: type, a: T, b: T) u128 {
+    const bits = @bitSizeOf(T);
+    var h: u128 = 0;
+    const add, const add_o = @addWithOverflow(a, b);
+    const sub, const sub_o = @subWithOverflow(a, b);
+    const mul, const mul_o = @mulWithOverflow(a, b);
+    const sh: u7 = @truncate(@as(U, @bitCast(b)));
+    const amount: u7 = if (sh < bits) sh else 1;
+    const d: T = if (b <= 0) 1 else b;
+    const parts = [_]T{ add, sub, mul, a & b, a | b, a ^ b, ~a, a << amount, a >> amount, @divTrunc(if (a < 0) ~a else a, d), @rem(if (a < 0) ~a else a, d) };
+    for (parts) |p| h = h *% 0x10000000000000000000000000000159 +% @as(U, @bitCast(p));
+    const flags: u32 = @as(u32, add_o) | @as(u32, sub_o) << 1 | @as(u32, mul_o) << 2 |
+        @as(u32, @intFromBool(a < b)) << 3 | @as(u32, @intFromBool(a == b)) << 4 | @as(u32, @intFromBool(a >= b)) << 5;
+    h = h *% 31 +% flags;
+    const low: i65 = @truncate(@as(i130, a));
+    if (low >= 0) h +%= @intCast(low) else h -%= @intCast(-%(low +% 1));
+    return h;
+}
+const edges = [_]u128{ 0, 1, 5, 0xffffffffffffffff, 1 << 64, (1 << 100) + 12345, (1 << 127) - 1, 1 << 127, (1 << 128) - 2, (1 << 128) - 1 };
+fn wideTable() [edges.len * edges.len * 4]u128 {
+    @setEvalBranchQuota(100000);
+    var t: [edges.len * edges.len * 4]u128 = undefined;
+    var n: usize = 0;
+    for (edges) |a| for (edges) |b| {
+        t[n] = wide(u128, u128, a, b);
+        t[n + 1] = wide(i128, u128, @bitCast(a), @bitCast(b));
+        t[n + 2] = wide(u101, u101, @truncate(a), @truncate(b));
+        t[n + 3] = wide(i77, u77, @bitCast(@as(u77, @truncate(a))), @bitCast(@as(u77, @truncate(b))));
+        n += 4;
+    };
+    return t;
+}
+const wide_table = wideTable();
+
+/// Locals passed by address to a callee that only loads and stores them stay
+/// in the caller's frame, through another call too.
+fn addCarry(lo: *u64, hi: *u8, by: u64) void {
+    const sum, const carry = @addWithOverflow(lo.*, by);
+    lo.* = sum;
+    hi.* += carry;
+}
+fn bumpTwice(lo: *u64, hi: *u8, by: u64) void {
+    addCarry(lo, hi, by);
+    addCarry(lo, hi, by);
+}
+/// This one keeps the address, so the local needs one.
+fn keep(slot: *[2]*u64, p: *u64) void {
+    p.* += 1;
+    slot[p.* % 2] = p;
+}
+fn passLocals(n: u64) u64 {
+    var lo: u64 = n *% 0x5555555555555555;
+    var hi: u8 = 0;
+    bumpTwice(&lo, &hi, 0x6000000000000000 + n);
+    var slot: [2]*u64 = .{ &lo, &lo };
+    keep(&slot, &lo);
+    slot[0].* +%= 7;
+    addCarry(&lo, &hi, 0xf000000000000000);
+    return lo *% 31 +% hi;
+}
+fn passTable() [40]u64 {
+    var t: [40]u64 = undefined;
+    for (&t, 0..) |*e, i| e.* = passLocals(i);
+    return t;
+}
+const pass_table = passTable();
+
+/// Comparing pointers aborts the evaluator's run after the callee stored to
+/// its caller's local, which the walker's run of the call must then find as
+/// it was.
+const marks = [2]u32{ 5, 1 };
+fn addMark(total: *u32, k: u32) void {
+    total.* += k;
+    const mark = &marks[@intFromBool(k % 32 != 31)];
+    total.* += if (k % 32 != 31) mark.* else if (mark == &marks[0]) 4 else 9;
+}
+fn addTwice(k: u32) u32 {
+    var total: u32 = 0;
+    addMark(&total, k);
+    addMark(&total, 3);
+    return total;
+}
+const undone = blk: {
+    var all: u32 = 0;
+    for (0..50) |k| all += addTwice(@intCast(k));
+    break :blk all;
+};
+
+/// A function that calls generic ones, whose results' types their arguments
+/// give.
+fn firstOr(items: anytype, comptime n: usize, default: @TypeOf(items[0])) @TypeOf(items[0]) {
+    return if (n < items.len) items[n] else default;
+}
+fn callsGeneric(x: u8) u32 {
+    const three = [_]u8{ x, x + 1, x + 2 };
+    const one = [_]u16{x};
+    return firstOr(three, 1, 0) + @as(u32, firstOr(one, 1, 3)) - firstOr(&three, 0, 9);
+}
+const called_generic = blk: {
+    var sum: u32 = 3;
+    for (0..16) |x| sum += callsGeneric(@intCast(x));
+    break :blk sum + 3;
+};
+
 fn main() callconv(.c) noreturn {
     var s: u32 = 0;
     for (table) |w| s += w;
@@ -261,6 +368,14 @@ fn main() callconv(.c) noreturn {
     rt.printInt(osr_abort);
     rt.printInt(osr_untaken);
     rt.printInt(min_wrap);
+    var differ: u32 = 0;
+    for (wide_table, wideTable()) |a, b| differ += @intFromBool(a != b);
+    rt.printInt(differ);
+    differ = 0;
+    for (pass_table, passTable()) |a, b| differ += @intFromBool(a != b);
+    rt.printInt(differ);
+    rt.printInt(undone);
+    rt.printInt(called_generic);
     rt.exit(0);
 }
 

@@ -567,8 +567,16 @@ analysis does, and its branches replay as ticks (below). Not lowered,
 for now: instances called by value, inferred error sets, `noreturn`,
 naked, and comptime-only parameters (other than a specialization's
 comptime ones) and results, and bodies whose lowering creates a container
-type, instantiates a generic, embeds a file, exports, takes a function's
-address, or makes a non-memoizable comptime call.
+type, embeds a file, exports, takes a function's address, or makes a
+non-memoizable comptime call.
+
+A body that calls a generic function calls the generic function itself,
+with all its arguments (`bcGenericCall`): the evaluator then calls it as
+the walker does, where it may have a specialization of its own, and no
+instance is made. Lowering reads the result's type from the signature with
+the run-time arguments unknown, and the run aborts if the call returned
+another type. A generic with an inferred error set, or with a comptime
+parameter whose argument only a run knows, is refused.
 
 **Lowering is runtime analysis with a few switches**, as the "Typed IR"
 section requires (no second semantic lowering): `bcLower` runs
@@ -654,9 +662,11 @@ around it.
 **The bytecode is the lowered IR.** `Zcu.Bytecode` holds the function's
 `Ir` (main body as for CodeGen), the dependencies its lowering declared,
 and `in_frame`, a bitset of the instructions whose values live in the
-frame: an `alloc` used only by `load`/`store` (a local `var`, which then
-never enters comptime memory) and an `*_with_overflow` used only by
-`struct_field_val` (never interned as a tuple). The interpreter
+frame: an `alloc` used only by `load`/`store` and as a call's argument (a
+local `var`), an `*_with_overflow` used only by `struct_field_val` (never
+interned as a tuple), and an element or field pointer that is only loaded
+and stored through (`bc_derived`: its base and index, from which the load
+or store builds the pointer's key without interning it). The interpreter
 (`bcExec`) walks the IR's structured bodies: `block`/`loop` recurse,
 `br`/`repeat`/`ret` unwind as exits, and each instruction's value goes in
 a per-run frame array indexed by instruction. Values are InternPool
@@ -668,15 +678,16 @@ side), which runtime IR computes and masks (`opt == x` is
 otherwise.
 
 **Unboxed integers.** `Bytecode.ints` records, per instruction, the
-integer type of 1 to 64 bits its value has (for a frame-kept `alloc`, the
+integer type of 1 to 128 bits its value has (for a frame-kept `alloc`, the
 value it holds; for a frame-kept `*_with_overflow`, the wrapped result).
-Such a value lives in the frame as `bc_unboxed` plus the low 64 bits of
-its two's complement in `BcFrame.ints`: wrapping and overflow-checked
-arithmetic, casts, bitwise operations, shifts, non-negative division,
-and comparisons compute on `i128`s without interning, and frame-kept
-loads and stores copy the representation. A value is boxed (interned)
-only where it leaves those operations: into comptime memory, a call, an
-aggregate, a result, or an instruction without a fast path. Every fast
+Such a value lives in the frame as `bc_unboxed` plus its two's
+complement, extended to 128 bits, in `BcFrame.ints`: wrapping and
+overflow-checked arithmetic, casts, bitwise operations, shifts,
+non-negative division, comparisons, and switches compute on it without
+interning, and frame-kept loads and stores, block results, and direct
+calls (below) copy the representation. A value is boxed (interned)
+only where it leaves those operations: into comptime memory, another
+call, an aggregate, or an instruction without a fast path. Every fast
 path covers only the cases whose result the walker's folding routines
 also give without an error (no division by zero, no negative remainder,
 no shift past the width); anything else takes the general path, which
@@ -698,6 +709,22 @@ instead. Adding `const` to a pointer to a variable keeps its allocation.
 Calls from bytecode go
 back through `callComptime` (memo, then evaluator, then walker), so
 lowered and walked functions call each other freely.
+
+**Direct calls.** Two kinds of call from bytecode to bytecode skip the memo
+and the interned arguments (`bcCallDirect`). One passes the address of a
+local that the callee only loads and stores (`Bytecode.place_args`): the
+callee gets the local's place in the caller's frame (`BcPlace`), and the
+local stays out of comptime memory. Such a call was never memoizable. The
+other calls a `leaf`, a short body without loops and calls, which runs
+faster than its arguments are hashed. When any other callee takes a
+frame-kept local's address, the local first moves to comptime memory
+(`BcPlace.materialize`), where the frame then reaches it too. A direct call
+that aborts puts back the locals it had, and the walker runs the call.
+std's fiat-crypto field arithmetic is written as such calls
+(`mulxU64(&x7, &x8, a, b)`, on `u128`s inside), and P-384's and P-256's
+base point tables, which every program with TLS evaluates, took 293 and
+120 ms of Sema before unboxed 128-bit integers and direct calls, and take
+47 and 21 ms with them.
 
 **Falling back.** A run aborts (`error.BcAbort`) wherever the evaluator is
 not sure to match the walker: a failed safety check, `unreachable`, an
@@ -2675,7 +2702,7 @@ in one forward walk on the Sema thread as Emit hands a function to
 CodeGen (`Emit.submit`). Each instruction's operands are rewritten
 before it is matched, so chains fold in the same walk; a matched
 instruction is replaced in every later use by an operand or a constant
-(interned there, which only the Sema thread may do) and left for dead
+(interned under the worker's own `Tid`) and left for dead
 code. Rules are matched per tag (a comptime index of the table):
 
 - operations on constants, with the IR's exact semantics (wrapping

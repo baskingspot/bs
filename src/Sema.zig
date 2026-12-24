@@ -13773,13 +13773,6 @@ fn mutType(sema: *Sema, m: *const MutValue) Index {
 /// One step of a pointer from a comptime variable to a part of it.
 const MutStep = struct { index: u64, base_ptr_ty: Index, is_elem: bool };
 
-/// The steps of comptime pointer `ptr` from the comptime variable it points
-/// into, root first, if every step is a plain field or element (no byte
-/// offsets) and there are at most `max` of them.
-fn mutPath(sema: *Sema, ptr: Index, buf: []MutStep) ?MutPath {
-    return sema.mutPathKey(sema.ip.keyPayload(.ptr, ptr), buf);
-}
-
 const MutPath = struct { id: u32, steps: []MutStep };
 
 const ElemAddr = @FieldType(InternPool.Ptr.BaseAddr, "elem");
@@ -13806,8 +13799,10 @@ fn underlyingElem(sema: *Sema, elem: ElemAddr, load_ty: ?Index) ElemAddr {
     return e;
 }
 
-/// `mutPath` of pointer `key`, which need not be interned.
-fn mutPathKey(sema: *Sema, key: InternPool.Ptr, buf: []MutStep) ?MutPath {
+/// The steps of comptime pointer `key` (not necessarily interned) from the comptime variable it points
+/// into, root first, if every step is a plain field or element (no byte
+/// offsets) and there are at most `max` of them.
+fn mutPath(sema: *Sema, key: InternPool.Ptr, buf: []MutStep) ?MutPath {
     const ip = sema.ip;
     var n: usize = 0;
     var k = key;
@@ -13859,7 +13854,7 @@ fn mutStepOk(sema: *Sema, ty: Index, st: MutStep, store: bool) enum { no, leaf_o
 /// for the general path to handle.
 fn mutLoadKey(sema: *Sema, key: InternPool.Ptr, load_ty: Index) !?Index {
     var buf: [16]MutStep = undefined;
-    const path = sema.mutPathKey(key, &buf) orelse return null;
+    const path = sema.mutPath(key, &buf) orelse return null;
     const alloc = sema.comptime_allocs.getPtr(path.id) orelse return null;
     var node: ?*MutValue = alloc.mut orelse return null;
     var cur: Index = .none;
@@ -13897,10 +13892,10 @@ fn mutLoadKey(sema: *Sema, key: InternPool.Ptr, load_ty: Index) !?Index {
     return if (node) |n| try sema.mutIntern(n) else cur;
 }
 
-/// A store of `val` through `ptr` into a comptime variable, in place in
-/// the variable's tree (made on the first such store); false if `ptr`
-/// takes a step the tree does not model, for the general path to handle.
-fn mutStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) CompileError!bool {
+/// A store of `val` through pointer `ptr` (not necessarily interned) into a
+/// comptime variable, in place in the variable's tree (made on the first
+/// such store); false if `ptr` takes a step the tree does not model, for the general path to handle.
+fn mutStore(sema: *Sema, block: *Block, src: Src, ptr: InternPool.Ptr, val: Index) CompileError!bool {
     const ip = sema.ip;
     var buf: [16]MutStep = undefined;
     const path = sema.mutPath(ptr, &buf) orelse return false;
@@ -13927,7 +13922,7 @@ fn mutStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) Compil
         } else if (!last.is_elem or ip.keyTag(ip.typeOf(val)) != .array_type or ip.keyPayload(.array_type, ip.typeOf(val)).child != ty) {
             // Through a cast pointer, the bytes of that one value.
             if (!sema.fitsIn(ip.typeOf(val), ty)) return false;
-            var old = (try sema.mutLoadKey(ip.keyPayload(.ptr, ptr), ty)) orelse old: {
+            var old = (try sema.mutLoadKey(ptr, ty)) orelse old: {
                 if (alloc.mut != null) return false;
                 var v = alloc.val;
                 for (path.steps) |st| v = try sema.elemValue(v, st.index);
@@ -13940,8 +13935,7 @@ fn mutStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) Compil
             // path stores by interning the whole array again: the same
             // elements, in place. Only through a view of the array
             // itself, where its bounds are the ones that path checks.
-            const key = ip.keyPayload(.ptr, ptr);
-            if (key.base.elem.index != last.index or ip.typeOf(key.base.elem.base) != last.base_ptr_ty) return false;
+            if (ptr.base.elem.index != last.index or ip.typeOf(ptr.base.elem.base) != last.base_ptr_ty) return false;
             const val_ty = ip.typeOf(val);
             const arr_ty = Type.ptrInfo(ip, last.base_ptr_ty).child;
             if (ip.keyTag(val_ty) != .array_type or ip.keyTag(arr_ty) != .array_type or ip.keyTag(val) == .undef) return false;
@@ -14505,7 +14499,7 @@ fn comptimeStore(sema: *Sema, block: *Block, src: Src, ptr: Index, val: Index) C
         return sema.comptimeStore(block, src, try sema.vectorElemAccessPtrValue(ptr), val);
     const key = sema.ip.keyPayload(.ptr, ptr);
     switch (key.base) {
-        .field, .elem => if (try sema.mutStore(block, src, ptr, val)) return,
+        .field, .elem => if (try sema.mutStore(block, src, key, val)) return,
         else => {},
     }
     switch (key.base) {
@@ -15229,10 +15223,12 @@ fn ptrElemPtrVal(sema: *Sema, ptr: Index, i: u64) !Index {
     return sema.intern(.{ .ptr = (try sema.ptrElemPtrKey(ptr, i, true)).key });
 }
 
+const ElemPtrKey = struct { key: InternPool.Ptr, elem_ty: Index };
+
 /// The pointer `ptrElemPtrVal` interns, and the type of the element it
 /// points to. Without `want_ty`, its type is `.none`, for a load through
 /// it (`comptimeLoadKey`).
-fn ptrElemPtrKey(sema: *Sema, ptr: Index, i: u64, want_ty: bool) !struct { key: InternPool.Ptr, elem_ty: Index } {
+fn ptrElemPtrKey(sema: *Sema, ptr: Index, i: u64, want_ty: bool) !ElemPtrKey {
     const ip = sema.ip;
     const key = ip.keyPayload(.ptr, ptr);
     const p = Type.ptrInfo(ip, key.ty);
@@ -21579,10 +21575,16 @@ fn analyzeCall(
     var callee_func = func;
     var call_args = args;
     if (Type.fnIsGeneric(ip, fn_ty)) {
-        const inst = try sema.instantiate(block, src, func, args, first_arg != .none);
-        callee_func = inst.func;
-        call_args = inst.runtime_args;
-        if (try sema.isComptimeOnlyResolved(block, src, ip.keyPayload(.func_type, ip.typeOf(callee_func)).return_type)) {
+        const comptime_only = if (sema.bc != null) only: {
+            const call = try sema.bcGenericCall(block, src, func, args) orelse break :only true;
+            return if (coerced) sema.coerce(block, ret_ty, call, src) else call;
+        } else only: {
+            const inst = try sema.instantiate(block, src, func, args, first_arg != .none);
+            callee_func = inst.func;
+            call_args = inst.runtime_args;
+            break :only try sema.isComptimeOnlyResolved(block, src, ip.keyPayload(.func_type, ip.typeOf(callee_func)).return_type);
+        };
+        if (comptime_only) {
             const vals = try sema.arena.alloc(Index, args.len);
             for (args, vals, 0..) |a, *v, i| v.* = try sema.resolveConstValue(block, sema.callArgSrc(src, first_arg != .none, i), a, "argument to function being called at comptime must be comptime-known");
             try sema.emitBackwardBranch(block, src);
@@ -21634,6 +21636,40 @@ fn analyzeCall(
     if (modifier == .always_tail) return sema.tailRet(block, src, if (coerced) fn_ty_index else try sema.typeOfWithIes(.fromInterned(callee_func)), call);
     const result = try sema.callResult(block, call);
     return if (coerced) sema.coerce(block, ret_ty, result, src) else result;
+}
+
+/// While lowering, a call of generic `func` that runs at run time: a call
+/// of `func` itself with all its arguments, which the evaluator makes as
+/// the walker makes its comptime calls, without an instance. Null if the
+/// result's type is comptime-only, for the lowering to call it now.
+fn bcGenericCall(sema: *Sema, block: *Block, src: Src, func: Index, args: []Ref) CompileError!?Ref {
+    const ip = sema.ip;
+    const generic_ty = ip.keyPayload(.func_type, ip.keyPayload(.func, func).ty);
+    const ret_ty = blk: {
+        const saved: CalleeScope = .enter(sema, func);
+        defer saved.leave(sema);
+        var callee_block = sema.calleeBlock(block, func);
+        defer callee_block.deinitInsts();
+        try sema.mapCalleeParams(&callee_block, block, src, func, args, true);
+        break :blk try sema.calleeRetTy(&callee_block, func, null);
+    };
+    if (try sema.isComptimeOnlyResolved(block, src, ret_ty)) return null;
+    // The walker types the error set by the errors the call returned.
+    if (ip.keyTag(ret_ty) == .error_union_type and ip.keyPayload(.error_union_type, ret_ty).error_set_type == .adhoc_inferred_error_set_type) try sema.bcRefuse();
+    for (args, 0..) |a, k| {
+        const ty = sema.typeOf(a);
+        // The specialization is made for its value.
+        const by_value = (k < 32 and (generic_ty.comptime_bits >> @intCast(k)) & 1 != 0) or try sema.isComptimeOnlyResolved(block, src, ty);
+        if (by_value and sema.resolveValue(a) == null) try sema.bcRefuse();
+        try sema.resolveLayout(block, src, ty);
+    }
+    try sema.declareDep(.{ .nav_val = ip.keyPayload(.func, func).owner_nav }, true);
+    try sema.resolveLayout(block, src, ret_ty);
+    const payload = try sema.addExtra(Ir.Call{ .ret_ty = ret_ty, .args_len = @intCast(args.len), .flags = .{} });
+    try sema.ir_extra.appendSlice(sema.gpa, @ptrCast(args));
+    const call = try sema.addInst(block, .{ .tag = .call, .data = .{ .pl_op = .{ .operand = .fromInterned(func), .payload = payload } } });
+    const result = try sema.callResult(block, call);
+    return result;
 }
 
 /// The declared function that function value `func` is, which has another
@@ -22343,7 +22379,7 @@ noinline fn bcOsr(sema: *Sema, block: *Block, body: []const Zir.Inst.Index) Comp
     const n = b.ir.instructions.len;
     const vals = try gpa.alloc(Index, 2 * n);
     defer gpa.free(vals);
-    const ints = try gpa.alloc(u64, n);
+    const ints = try gpa.alloc(u128, n);
     defer gpa.free(ints);
     var f: BcFrame = .{
         .sema = sema,
@@ -22351,7 +22387,7 @@ noinline fn bcOsr(sema: *Sema, block: *Block, body: []const Zir.Inst.Index) Comp
         .int_types = b.ints,
         .ints = ints,
         .vals = vals[0..n],
-        .overflow = vals[n..],
+        .aux = vals[n..],
         .in_frame = &b.in_frame,
         .deps = b.deps,
         .effects = b.effects,
@@ -22378,7 +22414,7 @@ noinline fn bcOsr(sema: *Sema, block: *Block, body: []const Zir.Inst.Index) Comp
             return .brk;
         },
         .ret => |v| {
-            block.inlining.?.result = .fromInterned(v);
+            block.inlining.?.result = .fromInterned(try v.box(sema));
             return .ret;
         },
         // The lowered loop repeats and breaks only within itself.
@@ -22558,6 +22594,17 @@ fn bcFinish(sema: *Sema, ok: bool, n_errors: usize, params: []const Zcu.Bytecode
     errdefer ir.instructions.deinit(gpa);
     var in_frame = try bcInFrame(gpa, &ir);
     errdefer in_frame.deinit(gpa);
+    // The `arg`s that stayed in the set, apart.
+    var place_args: u32 = 0;
+    var leaf = ir.instructions.len <= 256;
+    for (ir.instructions.items(.tag), ir.instructions.items(.data), 0..) |tag, data, i| switch (tag) {
+        .arg => if (in_frame.isSet(i)) {
+            in_frame.unset(i);
+            if (data.arg.index < 32) place_args |= @as(u32, 1) << @intCast(data.arg.index);
+        },
+        .loop, .call => leaf = false,
+        else => {},
+    };
     // Plain reads no reachable `comptime_dep` marks.
     var marked: std.bit_set.Dynamic = try .initEmpty(sema.arena, deps.len);
     var marked_effects: std.bit_set.Dynamic = try .initEmpty(sema.arena, bc.effects.items.len);
@@ -22578,7 +22625,7 @@ fn bcFinish(sema: *Sema, ok: bool, n_errors: usize, params: []const Zcu.Bytecode
     errdefer gpa.free(body_params);
     const body = try gpa.create(Zcu.Bytecode);
     const ints = try bcInts(gpa, sema.ip, &ir, &in_frame);
-    body.* = .{ .ir = ir, .deps = deps, .entry_deps = entry, .effects = effects, .entry_effects = entry_eff, .params = body_params, .in_frame = in_frame, .ints = ints };
+    body.* = .{ .ir = ir, .deps = deps, .entry_deps = entry, .effects = effects, .entry_effects = entry_eff, .params = body_params, .in_frame = in_frame, .place_args = place_args, .leaf = leaf, .ints = ints };
     return .{ .ready = body };
 }
 
@@ -22592,26 +22639,35 @@ fn bcInts(gpa: Allocator, ip: *InternPool, ir: *const Ir, in_frame: *const std.b
         const ty: Index = switch (tag) {
             .alloc => if (in_frame.isSet(i)) Type.ptrInfo(ip, data.ty).child else continue,
             .add_with_overflow, .sub_with_overflow, .mul_with_overflow => if (in_frame.isSet(i)) ip.keyPayload(.tuple_type, data.ty_pl.ty).types[0] else continue,
-            .block, .loop, .cond_br, .switch_br, .br, .repeat, .ret, .unreach, .trap, .comptime_exit => continue,
+            .loop, .cond_br, .switch_br, .br, .repeat, .ret, .unreach, .trap, .comptime_exit => continue,
             else => ir.typeOfIndex(@fromBackingInt(@intCast(i)), ip),
         };
         if (ty == .none or Type.class(ip, ty) != .int) continue;
         const info = Type.intInfo(ip, ty);
-        if (info.bits == 0 or info.bits > 64) continue;
+        if (info.bits == 0 or info.bits > 128) continue;
         out.* = .{ .ty = ty, .bits = @intCast(info.bits), .signed = info.signedness == .signed };
     }
     return ints;
 }
 
-/// `x op y` for wrapping or overflow-checked integer `tag`, null if it
-/// overflows an `i128` (the general path handles it).
-fn bcIntOp(tag: Ir.Inst.Tag, x: i128, y: i128) ?i128 {
-    const r, const o = switch (tag) {
-        .add_wrap, .add_with_overflow => @addWithOverflow(x, y),
-        .sub_wrap, .sub_with_overflow => @subWithOverflow(x, y),
-        else => @mulWithOverflow(x, y),
+/// `x op y` for wrapping or overflow-checked integer `tag` on unboxed
+/// integers of type `t`, and whether it overflowed.
+fn bcIntOp(t: Zcu.BcInt, tag: Ir.Inst.Tag, x: u128, y: u128) struct { u128, bool } {
+    const S = struct {
+        fn op(comptime T: type, k: Ir.Inst.Tag, a: u128, b: u128) struct { u128, u1 } {
+            const l: T = @bitCast(a);
+            const r: T = @bitCast(b);
+            const v, const o = switch (k) {
+                .add_wrap, .add_with_overflow => @addWithOverflow(l, r),
+                .sub_wrap, .sub_with_overflow => @subWithOverflow(l, r),
+                else => @mulWithOverflow(l, r),
+            };
+            return .{ @bitCast(v), o };
+        }
     };
-    return if (o == 0) r else null;
+    const r, const o = if (t.signed) S.op(i128, tag, x, y) else S.op(u128, tag, x, y);
+    const w = t.wrap(r);
+    return .{ w, o != 0 or w != r };
 }
 
 /// Sets the dependencies and effects the `comptime_dep` and
@@ -22644,13 +22700,14 @@ fn bcMarkDeps(ir: *const Ir, body: []const Ir.Inst.Index, marked: *std.bit_set.D
 }
 
 /// The instructions of `ir` whose values the evaluator can keep in its
-/// frame (see `Zcu.Bytecode.in_frame`).
+/// frame (see `Zcu.Bytecode.in_frame` and, for the `arg`s, `place_args`).
 fn bcInFrame(gpa: Allocator, ir: *const Ir) Allocator.Error!std.bit_set.Dynamic {
     const tags = ir.instructions.items(.tag);
     const datas = ir.instructions.items(.data);
     var set: std.bit_set.Dynamic = try .initEmpty(gpa, tags.len);
     for (tags, datas, 0..) |tag, data, i| switch (tag) {
         .alloc => if (data.ty != .none) set.set(i),
+        .arg, .ptr_elem_ptr, .slice_elem_ptr, .struct_field_ptr => set.set(i),
         .add_with_overflow, .sub_with_overflow, .mul_with_overflow => set.set(i),
         else => {},
     };
@@ -22663,17 +22720,21 @@ fn bcInFrame(gpa: Allocator, ir: *const Ir) Allocator.Error!std.bit_set.Dynamic 
             if (ref.toIndex()) |j| s.set.unset(@backingInt(j));
         }
         /// A use that keeps `ref` in the frame if it is a `want`.
-        fn use(s: Self, ref: Ref, want: enum { alloc, overflow }) void {
+        fn use(s: Self, ref: Ref, want: enum { memory, param, overflow }) void {
             const j = @backingInt(ref.toIndex() orelse return);
-            const is_alloc = s.tags[j] == .alloc;
-            if (is_alloc != (want == .alloc)) s.set.unset(j);
+            const kept = switch (s.tags[j]) {
+                .alloc, .arg => want != .overflow,
+                .ptr_elem_ptr, .slice_elem_ptr, .struct_field_ptr => want == .memory,
+                else => want == .overflow,
+            };
+            if (!kept) s.set.unset(j);
         }
     };
     const s: S = .{ .set = &set, .tags = tags };
     for (tags, datas) |tag, data| switch (tag) {
-        .load => s.use(data.ty_op.operand, .alloc),
+        .load => s.use(data.ty_op.operand, .memory),
         .store => {
-            s.use(data.bin_op.lhs, .alloc);
+            s.use(data.bin_op.lhs, .memory);
             s.escape(data.bin_op.rhs);
         },
         .struct_field_val => s.use(ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand, .overflow),
@@ -22731,7 +22792,7 @@ fn bcInFrame(gpa: Allocator, ir: *const Ir) Allocator.Error!std.bit_set.Dynamic 
         .call => {
             const extra = ir.extraData(Ir.Call, data.pl_op.payload);
             s.escape(data.pl_op.operand);
-            for (ir.refSlice(extra.end, extra.data.args_len)) |r| s.escape(r);
+            for (ir.refSlice(extra.end, extra.data.args_len)) |r| s.use(r, .param);
         },
         .br => s.escape(data.br.operand),
         // Switch items are comptime-known.
@@ -22993,25 +23054,74 @@ fn bcCall(sema: *Sema, caller: *Block, src: Src, func: Index, args: []const Inde
         }
     };
 
+    var buf: [16]BcVal = undefined;
+    const vals = if (args.len <= buf.len) buf[0..args.len] else try sema.arena.alloc(BcVal, args.len);
+    for (args, vals) |a, *v| v.* = .{ .interned = a };
+    const result = (try sema.bcTryRun(caller, src, func, body, vals)) orelse return .{ .aborted = body_key };
+    return .{ .result = try result.box(sema) };
+}
+
+/// Runs `body`; null if the run aborted, with what it changed put back, for
+/// the walker to run the call from the same state.
+fn bcTryRun(sema: *Sema, caller: *Block, src: Src, func: Index, body: *const Zcu.Bytecode, args: []const BcVal) Allocator.Error!?BcVal {
     const saved_undo = sema.bc_undo.items.len;
     const saved_first = sema.bc_first_alloc;
     const saved_count = sema.branch_count;
     const saved_quota = sema.branch_quota;
-    const n_errors = zcu.errors.items.len;
+    const n_errors = sema.zcu.errors.items.len;
     sema.bc_first_alloc = sema.ip.next_comptime_alloc.load(.monotonic);
     defer sema.bc_first_alloc = saved_first;
     const result = sema.bcRun(caller, src, func, body, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BcAbort => {
-            // Put back what the run changed, for the walker to run the
-            // call from the same state.
             sema.bcRollback(saved_undo, saved_count, saved_quota, n_errors);
-            return .{ .aborted = body_key };
+            return null;
         },
     };
     // The outermost run's log is no longer needed.
     if (saved_first == 0) sema.bc_undo.clearRetainingCapacity();
-    return .{ .result = result };
+    return result;
+}
+
+/// The call `f` makes to `callee`, if it need not go through the memo and
+/// interned arguments: the callee is lowered, and either takes the address
+/// of a local of the frame, which it only loads and stores (`BcPlace`), or
+/// is a `leaf`. Null for the general path, which gives the locals an
+/// address.
+fn bcCallDirect(sema: *Sema, f: *BcFrame, callee: Index, refs: []const Ref) BcError!?BcVal {
+    const ip = sema.ip;
+    var args_buf: [16]BcVal = undefined;
+    var saved_buf: [16]BcPlace.Saved = undefined;
+    if (refs.len > args_buf.len) return null;
+    // Generic functions' keys are their specializations'.
+    const key = ip.stableHash(callee);
+    const state = sema.zcu.comptime_bodies.getPtr(key) orelse return null;
+    if (state.* != .ready) return null;
+    const body = state.ready;
+    const param_types = ip.keyPayload(.func_type, ip.keyPayload(.func, callee).ty).param_types;
+    if (body.params.len != 0 or param_types.len != refs.len) return null;
+    var places: std.bit_set.Integer(args_buf.len) = .empty;
+    for (refs, param_types, 0..) |r, ty, k| {
+        const p = f.place(r) orelse continue;
+        if (body.place_args >> @intCast(k) & 1 != 0 and p.ptrType() == ty and p.address() == .none) places.set(k);
+    }
+    if (!body.leaf and places.count() == 0) return null;
+    for (refs, args_buf[0..refs.len], 0..) |r, *a, k| {
+        a.* = if (places.isSet(k)) .{ .place = f.place(r).? } else f.take(r) catch |e| return bcErr(e);
+    }
+    var n_saved: usize = 0;
+    var it = places.iterator(.{});
+    while (it.next()) |k| : (n_saved += 1) saved_buf[n_saved] = .init(args_buf[k].place);
+    try sema.declareDependency(.{ .func_body = callee });
+    if (try sema.bcTryRun(f.block, f.src, callee, body, args_buf[0..refs.len])) |v| return v;
+    // As `callComptime`: the walker runs this function from now on.
+    for (saved_buf[0..n_saved]) |s| s.restore();
+    const now = sema.zcu.comptime_bodies.getPtr(key).?;
+    if (now.* == .ready) {
+        const b = now.ready;
+        now.* = .{ .off = b };
+    }
+    return null;
 }
 
 const BcError = error{ BcAbort, OutOfMemory };
@@ -23022,6 +23132,101 @@ fn bcErr(err: CompileError) BcError {
 
 /// A frame value held unboxed in `BcFrame.ints` (see `Zcu.BcInt`).
 const bc_unboxed: Index = @fromBackingInt(std.math.maxInt(u32) - 1);
+/// An `arg` that is the address of a caller's local (see `BcPlace`).
+const bc_place: Index = @fromBackingInt(std.math.maxInt(u32) - 2);
+/// The address of an element or field that is only loaded and stored
+/// through, not interned: `BcFrame.aux` holds the base pointer and `ints`
+/// the index.
+const bc_derived: Index = @fromBackingInt(std.math.maxInt(u32) - 3);
+
+/// A local the evaluator keeps in a frame: an `alloc` in `in_frame`. A
+/// callee that only loads and stores it takes the place itself; for any
+/// other the local moves to comptime memory, where the frame then
+/// reaches it too.
+const BcPlace = struct {
+    frame: *BcFrame,
+    slot: u32,
+
+    /// The local's address, or `.none` while its value is in the frame.
+    fn address(p: BcPlace) Index {
+        return p.frame.aux[p.slot];
+    }
+
+    fn ptrType(p: BcPlace) Index {
+        return p.frame.ir.instructions.items(.data)[p.slot].ty;
+    }
+
+    /// The local's address, moving it to comptime memory first.
+    fn materialize(p: BcPlace) Allocator.Error!Index {
+        const f = p.frame;
+        if (f.aux[p.slot] == .none) f.aux[p.slot] = try f.sema.bcNewAlloc(p.ptrType(), try f.box(p.slot));
+        return f.aux[p.slot];
+    }
+
+    /// A local's state, to put back when a callee's run aborts.
+    const Saved = struct {
+        place: BcPlace,
+        val: Index,
+        int: u128,
+
+        fn init(p: BcPlace) Saved {
+            return .{ .place = p, .val = p.frame.vals[p.slot], .int = p.frame.ints[p.slot] };
+        }
+
+        /// The local had no address, or the callee would not have got the
+        /// place.
+        fn restore(s: Saved) void {
+            s.place.frame.vals[s.place.slot] = s.val;
+            s.place.frame.ints[s.place.slot] = s.int;
+            s.place.frame.aux[s.place.slot] = .none;
+        }
+    };
+};
+
+/// A value passed between frames, or out of a block.
+const BcVal = union(enum) {
+    interned: Index,
+    int: struct { ty: Zcu.BcInt, raw: u128 },
+    place: BcPlace,
+
+    fn box(v: BcVal, sema: *Sema) Allocator.Error!Index {
+        return switch (v) {
+            .interned => |i| i,
+            .int => |i| sema.bcBoxInt(i.ty, i.raw),
+            .place => |p| p.materialize(),
+        };
+    }
+};
+
+fn bcBoxInt(sema: *Sema, t: Zcu.BcInt, raw: u128) Allocator.Error!Index {
+    if (t.isNegative(raw)) return sema.bcBoxWide(t.ty, @as(i128, @bitCast(raw)));
+    return sema.bcBoxWide(t.ty, raw);
+}
+
+fn bcBoxWide(sema: *Sema, ty: Index, x: anytype) Allocator.Error!Index {
+    if (std.math.cast(if (@TypeOf(x) == u128) u64 else i64, x)) |small| return sema.intValue(ty, small);
+    var limbs: [2]std.math.big.Limb = undefined;
+    return sema.bigToValue(ty, std.math.big.int.Mutable.init(&limbs, x).toConst());
+}
+
+/// An operand's unboxed value.
+const BcOperand = struct {
+    raw: u128,
+    negative: bool,
+
+    fn order(a: BcOperand, b: BcOperand) std.math.Order {
+        if (a.negative != b.negative) return if (a.negative) .lt else .gt;
+        return std.math.order(a.raw, b.raw);
+    }
+};
+
+/// A new comptime allocation holding `val`, and the pointer of type `ptr_ty`
+/// to it.
+fn bcNewAlloc(sema: *Sema, ptr_ty: Index, val: Index) Allocator.Error!Index {
+    const id = sema.ip.next_comptime_alloc.fetchAdd(1, .monotonic);
+    try sema.comptime_allocs.put(sema.gpa, id, .{ .ty = Type.ptrInfo(sema.ip, ptr_ty).child, .val = val, .is_const = false });
+    return sema.intern(.{ .ptr = .{ .ty = ptr_ty, .base = .{ .comptime_alloc = id } } });
+}
 
 const BcFrame = struct {
     sema: *Sema,
@@ -23029,21 +23234,21 @@ const BcFrame = struct {
     /// Per instruction, the integer type its value may be held unboxed
     /// as (`Bytecode.ints`).
     int_types: []const Zcu.BcInt,
-    /// For a value `vals` holds as `bc_unboxed`: the low 64 bits of its
-    /// two's complement.
-    ints: []u64,
+    /// For a value `vals` holds as `bc_unboxed`: its bits (`Zcu.BcInt`).
+    ints: []u128,
     /// Each instruction's value; for an `alloc` kept in the frame, the
     /// value it holds.
     vals: []Index,
     /// For an `*_with_overflow` kept in the frame, the overflow bit (`vals`
-    /// holds the wrapped result).
-    overflow: []Index,
+    /// holds the wrapped result); for an `alloc`, its `BcPlace.address`; for
+    /// a `bc_derived` pointer, its base.
+    aux: []Index,
     in_frame: *const std.bit_set.Dynamic,
     deps: []const Zcu.Dependee,
     effects: []const Index,
     /// See `Sema.bc_declared`.
     declared: []u32,
-    args: []const Index,
+    args: []const BcVal,
     /// A comptime block in the callee, for the Sema functions that fold.
     block: *Block,
     src: Src,
@@ -23054,46 +23259,114 @@ const BcFrame = struct {
     /// and payload == x`).
     fn val(f: *const BcFrame, ref: Ref) Allocator.Error!Index {
         if (ref.toInterned()) |i| return i;
-        const j = @backingInt(ref.toIndex().?);
-        const v = f.vals[j];
-        if (v != bc_unboxed) return v;
-        // Boxed where it escapes the frame's integer operations.
-        return f.sema.intValue(f.int_types[j].ty, f.int_types[j].value(f.ints[j]));
+        return f.box(@backingInt(ref.toIndex().?));
     }
 
-    /// An integer operand's value, if it is one that fits an `i128`
+    /// The value of slot `j`, boxed where it escapes the frame's integer
+    /// operations.
+    fn box(f: *const BcFrame, j: u32) Allocator.Error!Index {
+        const v = f.vals[j];
+        return if (v == bc_unboxed) f.sema.bcBoxInt(f.int_types[j], f.ints[j]) else v;
+    }
+
+    /// An integer operand's value, if it is one that fits 128 bits
     /// (unboxed, or an interned integer).
-    fn int(f: *const BcFrame, ref: Ref) ?i128 {
+    fn int(f: *const BcFrame, ref: Ref) ?BcOperand {
         const v = if (ref.toInterned()) |c| c else blk: {
             const j = @backingInt(ref.toIndex().?);
             const v = f.vals[j];
-            if (v == bc_unboxed) return f.int_types[j].value(f.ints[j]);
+            if (v == bc_unboxed) return .{ .raw = f.ints[j], .negative = f.int_types[j].isNegative(f.ints[j]) };
             if (v == .none) return null;
             break :blk v;
         };
-        const key = f.sema.ip.indexToKey(v);
-        if (key != .int) return null;
-        return switch (key.int.storage) {
-            .u64 => |x| x,
-            .i64 => |x| x,
-            .big => null,
+        const k = f.sema.ip.keyAs(.int, v) orelse return null;
+        return switch (k.storage) {
+            .u64 => |x| .{ .raw = x, .negative = false },
+            .i64 => |x| .{ .raw = @bitCast(@as(i128, x)), .negative = true },
+            .big => |b| if (b.toInt(u128)) |x|
+                .{ .raw = x, .negative = false }
+            else |_| if (b.toInt(i128)) |x|
+                .{ .raw = @bitCast(x), .negative = true }
+            else |_|
+                null,
         };
     }
 
-    /// Sets instruction `i`'s value to integer `x`, which fits its type.
-    fn setInt(f: *BcFrame, i: u32, x: i128) void {
+    fn setInt(f: *BcFrame, i: u32, raw: u128) void {
         f.vals[i] = bc_unboxed;
-        f.ints[i] = @truncate(@as(u128, @bitCast(x)));
+        f.ints[i] = raw;
     }
 
-    /// Copies the value of frame slot `from` to `to`, unboxed or not.
-    fn copy(f: *BcFrame, to: u32, from: u32) void {
-        f.vals[to] = f.vals[from];
-        f.ints[to] = f.ints[from];
+    /// Copies the value of slot `from` of `src` to `to`, unboxed or not.
+    fn copy(f: *BcFrame, to: u32, src: *const BcFrame, from: u32) void {
+        f.vals[to] = src.vals[from];
+        f.ints[to] = src.ints[from];
     }
 
-    /// The instruction `ref` names if the frame keeps its value.
-    fn slot(f: *const BcFrame, ref: Ref) ?u32 {
+    /// Sets slot `i` to a value of its type.
+    fn set(f: *BcFrame, i: u32, v: BcVal) Allocator.Error!void {
+        switch (v) {
+            .interned => |x| f.vals[i] = x,
+            .int => |x| if (f.int_types[i].ty == x.ty.ty) f.setInt(i, x.raw) else {
+                f.vals[i] = try v.box(f.sema);
+            },
+            .place => f.vals[i] = bc_place,
+        }
+    }
+
+    /// An operand that must not be garbage, to leave the frame.
+    fn take(f: *BcFrame, ref: Ref) error{ AnalysisFail, OutOfMemory }!BcVal {
+        if (ref.toIndex()) |j| if (f.vals[@backingInt(j)] == bc_unboxed and f.place(ref) == null) return .{ .int = .{ .ty = f.int_types[@backingInt(j)], .raw = f.ints[@backingInt(j)] } };
+        return .{ .interned = try f.pointer(ref) };
+    }
+
+    /// The local `ref` is the address of, if a frame may keep its value.
+    fn place(f: *BcFrame, ref: Ref) ?BcPlace {
+        const j = @backingInt(ref.toIndex() orelse return null);
+        if (f.vals[j] == bc_place) return f.args[f.ir.instructions.items(.data)[j].arg.index].place;
+        return if (f.in_frame.isSet(j) and f.ir.instructions.items(.tag)[j] == .alloc) .{ .frame = f, .slot = j } else null;
+    }
+
+    /// An operand that must not be garbage; the address of a local if it is
+    /// one.
+    fn pointer(f: *BcFrame, ref: Ref) error{ AnalysisFail, OutOfMemory }!Index {
+        if (f.place(ref)) |p| return p.materialize();
+        if (f.derived(ref)) |d| return f.sema.intern(.{ .ptr = (try f.derivedKey(d, true)).key });
+        return f.get(ref);
+    }
+
+    /// The `bc_derived` pointer `ref` names.
+    fn derived(f: *const BcFrame, ref: Ref) ?u32 {
+        const j = @backingInt(ref.toIndex() orelse return null);
+        return if (f.vals[j] == bc_derived) j else null;
+    }
+
+    /// The pointer `bc_derived` slot `j` stands for, and the type it loads.
+    /// Without `want_ty`, its own type may be `.none`.
+    fn derivedKey(f: *const BcFrame, j: u32, want_ty: bool) Allocator.Error!ElemPtrKey {
+        const index: u64 = @intCast(f.ints[j]);
+        if (f.ir.instructions.items(.tag)[j] != .struct_field_ptr) return f.sema.ptrElemPtrKey(f.aux[j], index, want_ty);
+        const ty = f.ir.instructions.items(.data)[j].ty_pl.ty;
+        return .{ .key = .{ .ty = ty, .base = .{ .field = .{ .base = f.aux[j], .index = @intCast(index) } } }, .elem_ty = Type.ptrInfo(f.sema.ip, ty).child };
+    }
+
+    /// Slot `i`'s value: a pointer to element or field `index` of what
+    /// `base` points to, whose interned form is `derivedKey`'s.
+    fn derive(f: *BcFrame, i: u32, base: Index, index: u64) CompileError!Index {
+        f.aux[i] = base;
+        f.ints[i] = index;
+        if (f.in_frame.isSet(i)) return bc_derived;
+        return f.sema.intern(.{ .ptr = (try f.derivedKey(i, true)).key });
+    }
+
+    /// An index operand.
+    fn indexOf(f: *const BcFrame, ref: Ref) error{AnalysisFail}!u64 {
+        const x = f.int(ref) orelse return error.AnalysisFail;
+        return if (x.negative) error.AnalysisFail else std.math.cast(u64, x.raw) orelse error.AnalysisFail;
+    }
+
+    /// The `*_with_overflow` `ref` names if the frame keeps its value.
+    fn overflowSlot(f: *const BcFrame, ref: Ref) ?u32 {
         const j = @backingInt(ref.toIndex() orelse return null);
         return if (f.in_frame.isSet(j)) j else null;
     }
@@ -23106,14 +23379,14 @@ const BcFrame = struct {
 };
 
 const BcExit = union(enum) {
-    br: struct { block: Ir.Inst.Index, val: Index },
+    br: struct { block: Ir.Inst.Index, val: BcVal },
     /// `comptime_exit`.
     exit: struct { zir: u32, val: Index },
     repeat: Ir.Inst.Index,
-    ret: Index,
+    ret: BcVal,
 };
 
-fn bcRun(sema: *Sema, caller: *Block, src: Src, func: Index, body: *const Zcu.Bytecode, args: []const Index) BcError!Index {
+fn bcRun(sema: *Sema, caller: *Block, src: Src, func: Index, body: *const Zcu.Bytecode, args: []const BcVal) BcError!BcVal {
     const gpa = sema.gpa;
     const declared = try sema.bcDeclareBody(body);
     const saved: CalleeScope = .enter(sema, func);
@@ -23123,25 +23396,29 @@ fn bcRun(sema: *Sema, caller: *Block, src: Src, func: Index, body: *const Zcu.By
     // A specialization's arguments, coerced as the walker coerces them;
     // the comptime ones are the specialization's.
     const run_args = if (body.params.len == 0) args else blk: {
-        var list: std.ArrayList(Index) = .empty;
-        for (body.params, args) |p, a| {
+        var list: std.ArrayList(BcVal) = .empty;
+        for (body.params, args) |p, arg| {
+            const a = arg.interned;
             const v = if (sema.ip.typeOf(a) == p.ty) a else (sema.coerce(&block, p.ty, .fromInterned(a), src) catch |e| return bcErr(e)).toInterned() orelse return error.BcAbort;
-            if (p.val == .none) try list.append(sema.arena, v) else if (v != p.val) return error.BcAbort;
+            if (p.val == .none) try list.append(sema.arena, .{ .interned = v }) else if (v != p.val) return error.BcAbort;
         }
         break :blk list.items;
     };
     const n = body.ir.instructions.len;
-    const vals = try gpa.alloc(Index, 2 * n);
-    defer gpa.free(vals);
-    const ints = try gpa.alloc(u64, n);
-    defer gpa.free(ints);
+    // Most calls run small bodies, whose frames need no allocation.
+    var small: [2048]u8 align(@alignOf(u128)) = undefined;
+    var stack: std.heap.BufferFirstAllocator = .init(&small, gpa);
+    const ints = try stack.allocator().alloc(u128, n);
+    defer stack.allocator().free(ints);
+    const vals = try stack.allocator().alloc(Index, 2 * n);
+    defer stack.allocator().free(vals);
     var f: BcFrame = .{
         .sema = sema,
         .ir = &body.ir,
         .int_types = body.ints,
         .ints = ints,
         .vals = vals[0..n],
-        .overflow = vals[n..],
+        .aux = vals[n..],
         .in_frame = &body.in_frame,
         .deps = body.deps,
         .effects = body.effects,
@@ -23187,7 +23464,7 @@ fn bcExec(sema: *Sema, f: *BcFrame, body: []const Ir.Inst.Index) BcError!BcExit 
         const i = @backingInt(inst);
         const data = datas[i];
         const tag = tags[i];
-        // Integers up to 64 bits stay unboxed in the frame; an operand
+        // Integers up to 128 bits stay unboxed in the frame; an operand
         // that is not such an integer takes the general path below.
         fast: {
             const it = f.int_types[i];
@@ -23196,25 +23473,23 @@ fn bcExec(sema: *Sema, f: *BcFrame, body: []const Ir.Inst.Index) BcError!BcExit 
                     if (it.ty == .none) break :fast;
                     const x = f.int(data.bin_op.lhs) orelse break :fast;
                     const y = f.int(data.bin_op.rhs) orelse break :fast;
-                    const r = bcIntOp(tag, x, y) orelse break :fast;
-                    f.setInt(i, it.wrap(r));
+                    f.setInt(i, bcIntOp(it, tag, x.raw, y.raw)[0]);
                 },
                 .add_with_overflow, .sub_with_overflow, .mul_with_overflow => {
                     if (it.ty == .none or !f.in_frame.isSet(i)) break :fast;
                     const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
                     const x = f.int(bin.lhs) orelse break :fast;
                     const y = f.int(bin.rhs) orelse break :fast;
-                    const r = bcIntOp(tag, x, y) orelse break :fast;
-                    const w = it.wrap(r);
-                    f.setInt(i, w);
-                    f.overflow[i] = if (w != r) .one_u1 else .zero_u1;
+                    const r, const overflow = bcIntOp(it, tag, x.raw, y.raw);
+                    f.setInt(i, r);
+                    f.aux[i] = if (overflow) .one_u1 else .zero_u1;
                 },
                 .intcast, .trunc => {
                     if (it.ty == .none) break :fast;
                     const x = f.int(data.ty_op.operand) orelse break :fast;
-                    const w = it.wrap(x);
+                    const w = it.wrap(x.raw);
                     // A value that does not fit fails a check the walker reports.
-                    if (tag == .intcast and w != x) return error.BcAbort;
+                    if (tag == .intcast and (w != x.raw or it.isNegative(w) != x.negative)) return error.BcAbort;
                     f.setInt(i, w);
                 },
                 .bit_and, .bit_or, .xor => {
@@ -23222,23 +23497,28 @@ fn bcExec(sema: *Sema, f: *BcFrame, body: []const Ir.Inst.Index) BcError!BcExit 
                     const x = f.int(data.bin_op.lhs) orelse break :fast;
                     const y = f.int(data.bin_op.rhs) orelse break :fast;
                     f.setInt(i, switch (tag) {
-                        .bit_and => x & y,
-                        .bit_or => x | y,
-                        else => x ^ y,
+                        .bit_and => x.raw & y.raw,
+                        .bit_or => x.raw | y.raw,
+                        else => x.raw ^ y.raw,
                     });
                 },
                 .not => {
                     if (it.ty == .none) break :fast;
                     const x = f.int(data.ty_op.operand) orelse break :fast;
-                    f.setInt(i, it.wrap(~x));
+                    f.setInt(i, it.wrap(~x.raw));
                 },
                 .shl, .shr => {
                     if (it.ty == .none) break :fast;
                     const x = f.int(data.bin_op.lhs) orelse break :fast;
                     const amount = f.int(data.bin_op.rhs) orelse break :fast;
-                    if (amount < 0 or amount >= it.bits) break :fast;
-                    const a: u7 = @intCast(amount);
-                    f.setInt(i, if (tag == .shl) it.wrap(x << a) else x >> a);
+                    if (amount.negative or amount.raw >= it.bits) break :fast;
+                    const a: u7 = @intCast(amount.raw);
+                    f.setInt(i, if (tag == .shl)
+                        it.wrap(x.raw << a)
+                    else if (x.negative)
+                        @bitCast(@as(i128, @bitCast(x.raw)) >> a)
+                    else
+                        x.raw >> a);
                 },
                 .div_trunc, .div_floor, .div_ceil, .rem, .mod => {
                     if (it.ty == .none) break :fast;
@@ -23246,63 +23526,61 @@ fn bcExec(sema: *Sema, f: *BcFrame, body: []const Ir.Inst.Index) BcError!BcExit 
                     const y = f.int(data.bin_op.rhs) orelse break :fast;
                     // Division by zero, the overflowing quotient, and
                     // negative remainders: as the walker folds them.
-                    if (y <= 0 or x < 0) break :fast;
+                    if (y.negative or y.raw == 0 or x.negative) break :fast;
                     f.setInt(i, switch (tag) {
-                        .div_trunc, .div_floor => @divTrunc(x, y),
-                        .div_ceil => @divTrunc(x + y - 1, y),
-                        else => @rem(x, y),
+                        .div_trunc, .div_floor => x.raw / y.raw,
+                        .div_ceil => x.raw / y.raw + @intFromBool(x.raw % y.raw != 0),
+                        else => x.raw % y.raw,
                     });
                 },
                 .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => {
                     const x = f.int(data.bin_op.lhs) orelse break :fast;
                     const y = f.int(data.bin_op.rhs) orelse break :fast;
-                    f.vals[i] = boolValue(switch (tag) {
-                        .cmp_lt => x < y,
-                        .cmp_lte => x <= y,
-                        .cmp_eq => x == y,
-                        .cmp_gte => x >= y,
-                        .cmp_gt => x > y,
-                        else => x != y,
-                    });
+                    f.vals[i] = boolValue(x.order(y).compare(switch (tag) {
+                        .cmp_lt => .lt,
+                        .cmp_lte => .lte,
+                        .cmp_eq => .eq,
+                        .cmp_gte => .gte,
+                        .cmp_gt => .gt,
+                        else => .neq,
+                    }));
                 },
-                .load => f.copy(i, f.slot(data.ty_op.operand) orelse break :fast),
+                .load => {
+                    const p = f.place(data.ty_op.operand) orelse break :fast;
+                    if (p.address() != .none) break :fast;
+                    f.copy(i, p.frame, p.slot);
+                },
                 .store => {
-                    const j = f.slot(data.bin_op.lhs) orelse break :fast;
-                    const k = @backingInt(data.bin_op.rhs.toIndex() orelse break :fast);
-                    if (f.vals[k] != bc_unboxed) break :fast;
-                    f.copy(j, k);
+                    const p = f.place(data.bin_op.lhs) orelse break :fast;
+                    if (p.address() != .none) break :fast;
+                    p.frame.set(p.slot, f.take(data.bin_op.rhs) catch |e| return bcErr(e)) catch |e| return bcErr(e);
                     f.vals[i] = .void_value;
                 },
                 .struct_field_val => {
                     const sf = ir.extraData(Ir.StructField, data.ty_pl.payload).data;
-                    if (sf.index != 0) break :fast;
-                    f.copy(i, f.slot(sf.operand) orelse break :fast);
+                    const j = f.overflowSlot(sf.operand) orelse break :fast;
+                    if (sf.index == 0) f.copy(i, f, j) else f.vals[i] = f.aux[j];
                 },
                 else => break :fast,
             }
             continue;
         }
         f.vals[i] = switch (tag) {
-            .arg => f.args[data.arg.index],
-            // Frame-kept allocs and overflow tuples.
-            .alloc => if (f.in_frame.isSet(i)) sema.undefValue(Type.ptrInfo(ip, data.ty).child) catch |e| return bcErr(e) else bcValue(sema, f, tag, data) catch |e| return bcErr(e),
-            .load => bcValue(sema, f, tag, data) catch |e| return bcErr(e),
-            .store => if (f.slot(data.bin_op.lhs)) |j| blk: {
-                f.vals[j] = f.get(data.bin_op.rhs) catch |e| return bcErr(e);
-                break :blk .void_value;
-            } else bcValue(sema, f, tag, data) catch |e| return bcErr(e),
+            .arg => {
+                try f.set(i, f.args[data.arg.index]);
+                continue;
+            },
+            .alloc => if (f.in_frame.isSet(i)) blk: {
+                f.aux[i] = .none;
+                break :blk sema.undefValue(Type.ptrInfo(ip, data.ty).child) catch |e| return bcErr(e);
+            } else sema.bcValue(f, i) catch |e| return bcErr(e),
             .add_with_overflow, .sub_with_overflow, .mul_with_overflow => if (f.in_frame.isSet(i)) blk: {
                 const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
                 const lv = f.get(bin.lhs) catch |e| return bcErr(e);
                 const r = sema.bcArith(tag, ip.typeOf(lv), lv, f.get(bin.rhs) catch |e| return bcErr(e)) catch |e| return bcErr(e);
-                f.overflow[i] = sema.intValue(.u1_type, @intFromBool(r.overflow)) catch |e| return bcErr(e);
+                f.aux[i] = sema.intValue(.u1_type, @intFromBool(r.overflow)) catch |e| return bcErr(e);
                 break :blk r.val;
-            } else bcValue(sema, f, tag, data) catch |e| return bcErr(e),
-            .struct_field_val => blk: {
-                const sf = ir.extraData(Ir.StructField, data.ty_pl.payload).data;
-                if (f.slot(sf.operand)) |j| break :blk if (sf.index == 0) try f.val(sf.operand) else f.overflow[j];
-                break :blk bcValue(sema, f, tag, data) catch |e| return bcErr(e);
-            },
+            } else sema.bcValue(f, i) catch |e| return bcErr(e),
             .dbg_stmt, .dbg_inline_begin, .dbg_inline_end => continue,
             .comptime_tick => {
                 sema.branch_count +|= data.ticks;
@@ -23326,11 +23604,12 @@ fn bcExec(sema: *Sema, f: *BcFrame, body: []const Ir.Inst.Index) BcError!BcExit 
                 try sema.noteEffects(f.effects[data.dep], true);
                 continue;
             },
-            .block => blk: {
+            .block => {
                 const extra = ir.extraData(Ir.Block, data.ty_pl.payload);
                 const exit = try sema.bcExec(f, ir.bodySlice(extra.end, extra.data.body_len));
-                if (exit == .br and exit.br.block == inst) break :blk exit.br.val;
-                return exit;
+                if (exit != .br or exit.br.block != inst) return exit;
+                try f.set(i, exit.br.val);
+                continue;
             },
             .loop => {
                 const extra = ir.extraData(Ir.Block, data.ty_pl.payload);
@@ -23346,8 +23625,15 @@ fn bcExec(sema: *Sema, f: *BcFrame, body: []const Ir.Inst.Index) BcError!BcExit 
             },
             .repeat => return .{ .repeat = data.repeat.loop_inst },
             .comptime_exit => return .{ .exit = .{ .zir = data.pl_op.payload, .val = f.get(data.pl_op.operand) catch |e| return bcErr(e) } },
-            .br => return .{ .br = .{ .block = data.br.block_inst, .val = try f.val(data.br.operand) } },
-            .ret => return .{ .ret = f.get(data.un_op) catch |e| return bcErr(e) },
+            .br => {
+                // May be garbage, unlike what `take` gives.
+                const v: BcVal = f.take(data.br.operand) catch |e| switch (e) {
+                    error.AnalysisFail => .{ .interned = .none },
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+                return .{ .br = .{ .block = data.br.block_inst, .val = v } };
+            },
+            .ret => return .{ .ret = f.take(data.un_op) catch |e| return bcErr(e) },
             // A failed safety check, or undefined behavior the walker
             // reports.
             .unreach, .trap => return error.BcAbort,
@@ -23360,6 +23646,19 @@ fn bcExec(sema: *Sema, f: *BcFrame, body: []const Ir.Inst.Index) BcError!BcExit 
                 return sema.bcExec(f, if (cond == .bool_true) then_body else else_body);
             },
             .switch_br => {
+                if (f.int(data.pl_op.operand)) |x| fast: {
+                    var it = ir.switchCases(data.pl_op.payload);
+                    while (it.next()) |c| {
+                        for (c.items) |item| if ((f.int(item) orelse break :fast).order(x) == .eq) return sema.bcExec(f, c.body);
+                        var k: usize = 0;
+                        while (k < c.ranges.len) : (k += 2) {
+                            const first = f.int(c.ranges[k]) orelse break :fast;
+                            const last = f.int(c.ranges[k + 1]) orelse break :fast;
+                            if (x.order(first) != .lt and x.order(last) != .gt) return sema.bcExec(f, c.body);
+                        }
+                    }
+                    return sema.bcExec(f, it.elseBody());
+                }
                 const operand = f.get(data.pl_op.operand) catch |e| return bcErr(e);
                 if (sema.isUndef(operand)) return error.BcAbort;
                 var it = ir.switchCases(data.pl_op.payload);
@@ -23380,12 +23679,20 @@ fn bcExec(sema: *Sema, f: *BcFrame, body: []const Ir.Inst.Index) BcError!BcExit 
                 // A panic handler: a failed safety check.
                 if (ip.keyTag(callee) != .func or extra.data.ret_ty == .noreturn_type) return error.BcAbort;
                 const refs = ir.refSlice(extra.end, extra.data.args_len);
-                const args = try sema.arena.alloc(Index, refs.len);
-                for (refs, args) |r, *a| a.* = f.get(r) catch |e| return bcErr(e);
                 try sema.bcTick();
-                break :blk sema.callComptime(f.block, f.src, callee, args) catch |e| return bcErr(e);
+                if (try sema.bcCallDirect(f, callee, refs)) |v| {
+                    try f.set(i, v);
+                    continue;
+                }
+                const args = try sema.arena.alloc(Index, refs.len);
+                for (refs, args) |r, *a| a.* = f.pointer(r) catch |e| return bcErr(e);
+                const result = sema.callComptime(f.block, f.src, callee, args) catch |e| return bcErr(e);
+                // The type lowering gave a generic call read its arguments
+                // as run-time values.
+                if (ip.typeOf(result) != extra.data.ret_ty and Type.fnIsGeneric(ip, ip.keyPayload(.func_type, ip.typeOf(callee)))) return error.BcAbort;
+                break :blk result;
             },
-            else => sema.bcValue(f, tag, data) catch |e| return bcErr(e),
+            else => sema.bcValue(f, i) catch |e| return bcErr(e),
         };
     }
     unreachable; // Every body ends in a `noreturn` instruction.
@@ -23394,10 +23701,12 @@ fn bcExec(sema: *Sema, f: *BcFrame, body: []const Ir.Inst.Index) BcError!BcExit 
 /// The value of a non-control-flow instruction, folded the way the walker
 /// folds it; `error.AnalysisFail` (without a reported error) where the
 /// evaluator does not reproduce the walker.
-fn bcValue(sema: *Sema, f: *BcFrame, tag: Ir.Inst.Tag, data: Ir.Inst.Data) CompileError!Index {
+fn bcValue(sema: *Sema, f: *BcFrame, i: u32) CompileError!Index {
     const ip = sema.ip;
     const ir = f.ir;
     const abort = error.AnalysisFail;
+    const data = ir.instructions.items(.data)[i];
+    const tag = ir.instructions.items(.tag)[i];
     switch (tag) {
         .comptime_ref => {
             const val = try f.get(data.ty_op.operand);
@@ -23407,19 +23716,24 @@ fn bcValue(sema: *Sema, f: *BcFrame, tag: Ir.Inst.Tag, data: Ir.Inst.Data) Compi
         .alloc => {
             if (data.ty == .none) return abort;
             const child = Type.ptrInfo(ip, data.ty).child;
-            const id = ip.next_comptime_alloc.fetchAdd(1, .monotonic);
-            try sema.comptime_allocs.put(sema.gpa, id, .{ .ty = child, .val = try sema.undefValue(child), .is_const = false });
-            return sema.intern(.{ .ptr = .{ .ty = data.ty, .base = .{ .comptime_alloc = id } } });
+            return sema.bcNewAlloc(data.ty, try sema.undefValue(child));
         },
         .store => {
-            const ptr = try f.get(data.bin_op.lhs);
+            const val = try f.get(data.bin_op.rhs);
+            // In place in a comptime variable, else as below.
+            if (f.derived(data.bin_op.lhs)) |j| if (try sema.mutStore(f.block, f.src, (try f.derivedKey(j, false)).key, val)) return .void_value;
+            const ptr = try f.pointer(data.bin_op.lhs);
             if (ip.keyTag(ptr) != .ptr or sema.intoComptimeField(ptr)) return abort;
             if (try sema.comptimePtrRoot(ptr) != .comptime_alloc) return abort;
-            try sema.comptimeStore(f.block, f.src, ptr, try f.get(data.bin_op.rhs));
+            try sema.comptimeStore(f.block, f.src, ptr, val);
             return .void_value;
         },
         .load => {
-            const ptr = try f.get(data.ty_op.operand);
+            if (f.derived(data.ty_op.operand)) |j| {
+                const e = try f.derivedKey(j, false);
+                if (try sema.comptimeLoadKey(f.block, f.src, e.key, e.elem_ty, .none)) |v| return v;
+            }
+            const ptr = try f.pointer(data.ty_op.operand);
             if (ip.keyTag(ptr) != .ptr) return abort;
             return (try sema.comptimeLoadOrNull(f.block, f.src, ptr)) orelse abort;
         },
@@ -23573,29 +23887,18 @@ fn bcValue(sema: *Sema, f: *BcFrame, tag: Ir.Inst.Tag, data: Ir.Inst.Data) Compi
                 .tuple_type => |t| if (t.values.len != 0 and t.values[sf.index] != .none) return abort,
                 else => return abort,
             }
-            return sema.intern(.{ .ptr = .{ .ty = data.ty_pl.ty, .base = .{ .field = .{ .base = ptr, .index = sf.index } } } });
+            return f.derive(i, ptr, sf.index);
         },
-        .ptr_elem_ptr, .ptr_elem_val => {
-            const ptr, const index = if (tag == .ptr_elem_ptr) blk: {
-                const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
-                break :blk .{ try f.get(bin.lhs), try f.get(bin.rhs) };
-            } else .{ try f.get(data.bin_op.lhs), try f.get(data.bin_op.rhs) };
-            if (ip.keyTag(ptr) != .ptr or try sema.comptimePtrRoot(ptr) == .int) return abort;
-            const elem_ptr = try sema.ptrElemPtrVal(ptr, ip.intValue(u64, index) orelse return abort);
-            if (tag == .ptr_elem_ptr) return elem_ptr;
-            return (try sema.comptimeLoadOrNull(f.block, f.src, elem_ptr)) orelse abort;
+        .ptr_elem_ptr, .slice_elem_ptr => {
+            const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
+            return f.derive(i, try sema.bcElemBase(tag == .slice_elem_ptr, try f.get(bin.lhs)), try f.indexOf(bin.rhs));
         },
-        .slice_elem_ptr, .slice_elem_val => {
-            const slice, const index = if (tag == .slice_elem_ptr) blk: {
-                const bin = ir.extraData(Ir.Bin, data.ty_pl.payload).data;
-                break :blk .{ try f.get(bin.lhs), try f.get(bin.rhs) };
-            } else .{ try f.get(data.bin_op.lhs), try f.get(data.bin_op.rhs) };
-            if (ip.keyTag(slice) != .slice) return abort;
-            const ptr = ip.keyPayload(.slice, slice).ptr;
-            if (ip.keyTag(ptr) != .ptr or try sema.comptimePtrRoot(ptr) == .int) return abort;
-            const elem_ptr = try sema.ptrElemPtrVal(ptr, ip.intValue(u64, index) orelse return abort);
-            if (tag == .slice_elem_ptr) return elem_ptr;
-            return (try sema.comptimeLoadOrNull(f.block, f.src, elem_ptr)) orelse abort;
+        .ptr_elem_val, .slice_elem_val => {
+            const ptr = try sema.bcElemBase(tag == .slice_elem_val, try f.get(data.bin_op.lhs));
+            const index = try f.indexOf(data.bin_op.rhs);
+            const e = try sema.ptrElemPtrKey(ptr, index, false);
+            return (try sema.comptimeLoadKey(f.block, f.src, e.key, e.elem_ty, .none)) orelse
+                (try sema.comptimeLoadOrNull(f.block, f.src, try sema.ptrElemPtrVal(ptr, index))) orelse abort;
         },
         .slice_ptr, .slice_len => {
             const v = try f.get(data.ty_op.operand);
@@ -23607,7 +23910,7 @@ fn bcValue(sema: *Sema, f: *BcFrame, tag: Ir.Inst.Tag, data: Ir.Inst.Data) Compi
         },
         .array_elem_val => {
             const v = try f.get(data.bin_op.lhs);
-            const index = ip.intValue(u64, try f.get(data.bin_op.rhs)) orelse return abort;
+            const index = try f.indexOf(data.bin_op.rhs);
             switch (ip.keyTag(v)) {
                 .aggregate, .undef => return sema.elemValue(v, index),
                 else => return abort,
@@ -23655,6 +23958,14 @@ fn bcValue(sema: *Sema, f: *BcFrame, tag: Ir.Inst.Tag, data: Ir.Inst.Data) Compi
     }
 }
 
+/// The pointer an index steps from, into memory: `base`, or a slice's.
+fn bcElemBase(sema: *Sema, is_slice: bool, base: Index) error{ AnalysisFail, OutOfMemory }!Index {
+    const ip = sema.ip;
+    const ptr = if (is_slice) (ip.keyAs(.slice, base) orelse return error.AnalysisFail).ptr else base;
+    if (ip.keyTag(ptr) != .ptr or try sema.comptimePtrRoot(ptr) == .int) return error.AnalysisFail;
+    return ptr;
+}
+
 /// Wrapping or overflow-checked integer arithmetic on comptime-known
 /// integers of type `ty`: the wrapped result, and whether it overflowed.
 fn bcArith(sema: *Sema, tag: Ir.Inst.Tag, ty: Index, lv: Index, rv: Index) CompileError!struct { val: Index, overflow: bool } {
@@ -23699,9 +24010,8 @@ const Instance = struct { func: Index, runtime_args: []Ref };
 
 /// Instantiates generic function `func` for `args`.
 fn instantiate(sema: *Sema, caller: *Block, src: Src, func: Index, args: []Ref, has_receiver: bool) CompileError!Instance {
-    // Instantiating (and the branch quota it records) is up to the walker.
-    try sema.bcRefuse();
     const ip = sema.ip;
+    assert(sema.bc == null); // `bcGenericCall`
     const generic = ip.keyPayload(.func, func);
     const generic_ty = ip.keyPayload(.func_type, generic.ty);
     const comptime_args = try sema.arena.alloc(Index, args.len);

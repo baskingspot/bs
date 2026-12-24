@@ -348,11 +348,19 @@ pub const Bytecode = struct {
     /// and its value if the body has it comptime-known. Empty otherwise.
     params: []const BytecodeParam,
     /// Instructions whose values the evaluator keeps in its frame: an
-    /// `alloc` used only by `load` and `store` to it, which stays out of
-    /// comptime memory, and an `*_with_overflow` read only by
+    /// `alloc` used only by `load` and `store` to it and as a call's
+    /// argument, which stays out of comptime memory (unless a call needs its
+    /// address, see `BcPlace`), and an `*_with_overflow` read only by
     /// `struct_field_val`, which is never interned as a tuple.
     in_frame: std.bit_set.Dynamic,
-    /// Per instruction: the integer type of up to 64 bits its value has
+    /// The parameters (of the first 32) whose `arg` is only used as a
+    /// frame-kept `alloc` is: a caller passes one of its own without giving
+    /// it an address.
+    place_args: u32,
+    /// Without loops and calls, and short: cheaper to run than to look up
+    /// in the memo.
+    leaf: bool,
+    /// Per instruction: the integer type of up to 128 bits its value has
     /// (for a frame-kept `alloc`, the value it holds; for a frame-kept
     /// `*_with_overflow`, the wrapped result), which the evaluator holds
     /// unboxed; `ty == .none` for other values.
@@ -373,23 +381,25 @@ pub const Bytecode = struct {
 
 pub const OsrLoop = struct { file: u32, inst: u32 };
 
-/// An integer type of 1 to 64 bits, for the evaluator's unboxed integers.
+/// An integer type of 1 to 128 bits, for the evaluator's unboxed integers,
+/// which are the value's two's complement, sign- or zero-extended to 128
+/// bits as the type says.
 // ast-grep-ignore: public-struct-field-default -- record: type and width set when made
 pub const BcInt = struct {
     ty: InternPool.Index = .none,
     bits: u8 = 0,
     signed: bool = false,
 
-    /// The value whose two's complement's low 64 bits are `raw`.
-    pub fn value(t: BcInt, raw: u64) i128 {
-        return if (t.signed) @as(i64, @bitCast(raw)) else raw;
+    /// Whether unboxed `raw` is a negative value.
+    pub fn isNegative(t: BcInt, raw: u128) bool {
+        return t.signed and raw >> 127 != 0;
     }
 
-    /// `x` wrapped to the type.
-    pub fn wrap(t: BcInt, x: i128) i128 {
+    /// The low bits of `raw` as a value of the type.
+    pub fn wrap(t: BcInt, raw: u128) u128 {
         const shift: u7 = @intCast(128 - @as(u8, t.bits));
-        const low = @as(u128, @bitCast(x)) << shift;
-        return if (t.signed) @as(i128, @bitCast(low)) >> shift else @intCast(low >> shift);
+        const high = raw << shift;
+        return if (t.signed) @bitCast(@as(i128, @bitCast(high)) >> shift) else high >> shift;
     }
 };
 
