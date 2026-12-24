@@ -395,6 +395,48 @@ test "a constant that the edit since the donor makes unused" {
     }.check);
 }
 
+// Each `get` has a pointer to `x`'s data in its code, from its comptime
+// argument, and depends on nothing of `x`: an edit of `x` takes it as it was
+// without walking it, and must still lower the data it names again
+// (`Replay.assumeReached`), here into a variable and into a constant.
+test "edit of data that an unchanged generic instance points to" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig",
+                \\const a = @import("a.zig");
+                \\const b = @import("b.zig");
+                \\pub fn main() u8 {
+                \\    return a.get(&b.x) +% a.at(b.s);
+                \\}
+                \\
+            );
+            try p.write("a.zig",
+                \\pub noinline fn get(comptime ptr: *u8) u8 {
+                \\    return load(ptr);
+                \\}
+                \\noinline fn load(ptr: *u8) u8 {
+                \\    return ptr.*;
+                \\}
+                \\pub noinline fn at(comptime s: []const u8) u8 {
+                \\    var i: usize = 1;
+                \\    _ = &i;
+                \\    return s[i];
+                \\}
+                \\
+            );
+            for ([_][2]u8{ .{ 2, 10 }, .{ 5, 10 }, .{ 5, 40 } }) |v| {
+                try p.write("b.zig", try p.arena.print(
+                    \\pub var x: u8 = {d};
+                    \\pub const s: []const u8 = &y;
+                    \\const y: [2]u8 = .{{ 1, {d} }};
+                    \\
+                , .{ v[0], v[1] }));
+                try p.expectExit("m.zig", .{}, v[0] + v[1]);
+            }
+        }
+    }.check);
+}
+
 // `useAir` takes `thing`'s address, so an edit that breaks `thing` leaves
 // `useAir` as it was, and a lazy build enters `thing` from it. But `create`,
 // its only referrer, now fails first, so a full build never reaches `thing`

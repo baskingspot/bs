@@ -82,5 +82,5 @@ which finds what the program does not show, such as lines. It does not find
 these deliberate bugs, which `edits.zig` covers where it says so: errors of a
 function that is no longer reached (covered), an inline result that went away
 (covered), nodes of deleted declarations that stay in the manifest (they cost
-space only, since an outdated node is analyzed again), and data that only a
-function the walk did not enter refers to.
+space only, since an outdated node is analyzed again), and changed data that
+only a function the walk did not enter points to (covered).
