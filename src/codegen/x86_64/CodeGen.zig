@@ -46,6 +46,18 @@ const Atom = @import("../../link/Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Type = @import("../../Type.zig");
 const asm_src = @import("../asm_src.zig");
+const common = @import("../common.zig");
+const asmAlternative = common.asmAlternative;
+const beginInline = common.beginInline;
+const ColdStart = common.ColdStart;
+const emitBlocks = common.emitBlocks;
+const endInline = common.endInline;
+const keepSymbols = common.keepSymbols;
+const libmName = common.libmName;
+const OpenInline = common.OpenInline;
+const ptrToZeroBit = common.ptrToZeroBit;
+const regConstraint = common.regConstraint;
+const rtFloatAbbrev = common.rtFloatAbbrev;
 const elide = @import("../elide.zig");
 const no_copy = elide.no_copy;
 const Ssa = @import("../Ssa.zig");
@@ -61,6 +73,9 @@ const Reg = Encoder.Reg;
 const Size = Encoder.Size;
 const int128 = @import("int128.zig");
 const vector = @import("vector.zig");
+
+pub const allocAlignment = common.allocAlignment;
+pub const intBits = common.intBits;
 
 const CodeGen = @This();
 
@@ -262,18 +277,12 @@ dbg_inline_units: std.ArrayList(Frontend.Module.Index),
 dbg_files: std.ArrayList(u32),
 dbg_open: std.ArrayList(OpenInline),
 
-/// An inlined call whose end is not reached yet, and the caller's row to
-/// resume after it.
-const OpenInline = struct { index: u32, line: u32, column: u32, backend: bool = false };
-
 /// A panic call through stubs: the stubs' first label, the handler, the
 /// inlined calls open at the call (`stub_open[open_start..][0..open_len]`),
 /// and the row of the check, relative to the innermost.
 const StubChain = struct { label: Encoder.Label, target: SymbolKey, open_start: u32, open_len: u32, line: u32, column: u32 };
 
-const ColdStart = struct { line: u32, column: u32, open_start: u32, open_len: u32 };
-
-pub const Error = Allocator.Error || error{CodegenFail};
+pub const Error = common.Error;
 
 /// Where an instruction's value lives.
 const Home = union(enum) {
@@ -508,6 +517,7 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
             if (cg.e.written & checked_mask & ~own != 0) return cg.fail("internal error: the prologue writes {t}, which may hold a value", .{@as(Reg, @fromBackingInt(@intCast(@ctz(cg.e.written & checked_mask & ~own))))});
         }
     }
+    cg.held_from = no_base;
     try cg.emitBlocks();
     if (cg.asm_failed) return error.CodegenFail;
     // Stubs need the epilogue's frame description even in a function
@@ -618,63 +628,6 @@ fn coverPoint(cg: *CodeGen, entry: bool) Error!void {
     const i: i32 = @intCast(cg.cover_pcs.items.len);
     try cg.cover_pcs.append(cg.gpa, if (entry) 0 else @intCast(cg.e.code.items.len));
     try cg.e.mov(.byte, .{ .mem = .sym(cg.cover_key, i) }, .{ .imm = 1 });
-}
-
-/// Starts the code of a call of `func` inlined at `site`, relative to the
-/// innermost open call (see `Atom.Debug.inlines`); its rows are relative
-/// to `func`'s declaration, in its file.
-fn beginInline(cg: *CodeGen, func: Index, site: Ir.DbgInline) Error!void {
-    const ip = cg.ip;
-    const zcu = cg.emit.zcu;
-    const nav = ip.getNav(ip.keyPayload(.func, func).owner_nav);
-    const own_file = ip.getNav(ip.keyPayload(.func, cg.ir.func).owner_nav).file;
-    const file: u32 = if (nav.file == own_file) 0 else for (cg.dbg_files.items, 1..) |f, i| {
-        if (f == nav.file) break @intCast(i);
-    } else blk: {
-        try cg.dbg_files.append(cg.gpa, nav.file);
-        break :blk @intCast(cg.dbg_files.items.len);
-    };
-    const index: u32 = @intCast(cg.dbg_inlines.items.len);
-    const name = try cg.emit.funcDebugName(func);
-    const callee: SymbolKey = .fromName(ip.stringSlice(nav.key));
-    // A callee inlined again in this function shares its name.
-    const name_off: u32 = for (cg.dbg_inline_callees.items, cg.dbg_inlines.items) |c, prev| {
-        if (c == callee) break prev.name_off;
-    } else off: {
-        const off: u32 = @intCast(cg.dbg_inline_names.items.len);
-        try cg.dbg_inline_names.appendSlice(cg.gpa, name);
-        break :off off;
-    };
-    try cg.dbg_inline_callees.append(cg.gpa, callee);
-    try cg.dbg_inlines.append(cg.gpa, .{
-        .name_off = name_off,
-        .name_len = @intCast(name.len),
-        .file = file,
-        .base_line = zcu.file(nav.file).zir.getDeclaration(nav.zir_inst).src_line,
-        .call_line = site.line,
-        .call_column = site.column,
-        .low = @intCast(cg.e.code.items.len),
-        .high = @intCast(cg.e.code.items.len),
-        .parent = if (cg.dbg_open.last()) |o| o.index else Atom.Debug.Inline.none,
-        .unit = try cg.emit.inlineUnit(cg.gpa, &cg.dbg_inline_units, own_file, nav.file, site.flags.backend),
-    });
-    try cg.dbg_open.append(cg.gpa, .{ .index = index, .line = cg.dbg_line, .column = cg.dbg_column, .backend = site.flags.backend });
-    try cg.e.switchLines(file, index + 1);
-}
-
-/// Ends the innermost inlined call: the code after it is the caller's,
-/// from the caller's last statement on.
-fn endInline(cg: *CodeGen) Error!void {
-    const open = cg.dbg_open.pop().?;
-    cg.dbg_inlines.items[open.index].high = @intCast(cg.e.code.items.len);
-    if (cg.dbg_open.last()) |parent| {
-        try cg.e.switchLines(cg.dbg_inlines.items[parent.index].file, parent.index + 1);
-    } else {
-        try cg.e.switchLines(0, 0);
-    }
-    cg.dbg_line = open.line;
-    cg.dbg_column = open.column;
-    try cg.e.line(open.line, open.column);
 }
 
 fn fail(cg: *CodeGen, comptime fmt: []const u8, args: anytype) Error {
@@ -1389,13 +1342,6 @@ fn constLoc(cg: *CodeGen, val: Index) Error!Loc {
         else => {},
     }
     return .{ .mem = .sym(try cg.emit.uavKey(val, 0), 0) };
-}
-
-/// The 64-bit extended bits of an integer value.
-pub fn intBits(ip: *const InternPool, val: Index) u64 {
-    if (ip.intValue(u64, val)) |v| return v;
-    if (ip.intValue(i64, val)) |v| return @bitCast(v);
-    unreachable; // wider than 64 bits; rejected before codegen
 }
 
 fn signed(cg: *CodeGen, ty: Index) bool {
@@ -3848,12 +3794,6 @@ fn varXmm(cg: *CodeGen, ptr: Ref) ?Encoder.Xmm {
     return cg.xmmOf(ptr);
 }
 
-/// The alignment of an `alloc` of pointer type `ty`'s memory.
-pub fn allocAlignment(cg: *CodeGen, ty: Index) u64 {
-    const info = Type.ptrInfo(cg.ip, ty);
-    return @max(Type.abiAlignment(cg.ip, info.child), if (info.flags.alignment == 0) 1 else @as(u64, 1) << @intCast(info.flags.alignment - 1));
-}
-
 /// The offset of element `index` of pointer type `ty`, if constant and one
 /// that a 32-bit displacement holds.
 fn constOffset(cg: *CodeGen, ty: Index, index: Ref) ?u64 {
@@ -4878,110 +4818,7 @@ fn epilogue(cg: *CodeGen) Error!void {
 // ---------------------------------------------------------------------------
 // Instructions
 
-/// Emits the SSA blocks in `Ssa.order`: the others in layout order, then
-/// the cold ones, each with the debug state it has in place.
-fn emitBlocks(cg: *CodeGen) Error!void {
-    const f = cg.ssa;
-    const order = f.order.items;
-    for (cg.labels) |*l| l.* = try cg.e.newLabel();
-    cg.held_from = no_base;
-    var k: usize = 0; // the next block in `order`
-    for (f.layout.items, 0..) |block, i| {
-        if (!f.emits(i, block)) continue;
-        if (f.cold.items[@backingInt(block)]) {
-            try cg.cold_starts.append(cg.gpa, .{ .line = cg.dbg_line, .column = cg.dbg_column, .open_start = @intCast(cg.cold_open.items.len), .open_len = @intCast(cg.dbg_open.items.len) });
-            try cg.cold_open.appendSlice(cg.gpa, cg.dbg_open.items);
-            continue;
-        }
-        k += 1;
-        try cg.genBlock(block, if (k < order.len) order[k] else .none);
-    }
-    if (k == order.len) return;
-    // Inlined calls left open by the code above stay as they are.
-    cg.in_cold = true;
-    cg.dbg_open.clearRetainingCapacity();
-    for (order[k..], cg.cold_starts.items, k..) |block, s, i| {
-        // The inlined calls open at the block get entries for its code,
-        // with the same call information.
-        const pc: u32 = @intCast(cg.e.code.items.len);
-        for (cg.cold_open.items[s.open_start..][0..s.open_len]) |o| {
-            var copy = cg.dbg_inlines.items[o.index];
-            copy.low = pc;
-            copy.high = pc;
-            copy.parent = if (cg.dbg_open.last()) |p| p.index else Atom.Debug.Inline.none;
-            // Copied first: `append` may take the element by reference and
-            // read it after growing (and freeing) the buffer.
-            const callee = cg.dbg_inline_callees.items[o.index];
-            try cg.dbg_inline_callees.append(cg.gpa, callee);
-            try cg.dbg_open.append(cg.gpa, .{ .index = @intCast(cg.dbg_inlines.items.len), .line = o.line, .column = o.column, .backend = o.backend });
-            try cg.dbg_inlines.append(cg.gpa, copy);
-        }
-        if (cg.dbg_open.last()) |o| {
-            try cg.e.switchLines(cg.dbg_inlines.items[o.index].file, o.index + 1);
-        } else {
-            try cg.e.switchLines(0, 0);
-        }
-        cg.dbg_line = s.line;
-        cg.dbg_column = s.column;
-        try cg.e.line(s.line, s.column);
-        try cg.genBlock(block, if (i + 1 < order.len) order[i + 1] else .none);
-        const end: u32 = @intCast(cg.e.code.items.len);
-        for (cg.dbg_open.items) |o| cg.dbg_inlines.items[o.index].high = end;
-        cg.dbg_open.clearRetainingCapacity();
-    }
-}
-
-/// Requests the declarations and external symbols that the constant
-/// operands of `inst`, which the SSA removed, point to, as if the code
-/// were generated: upstream's Debug code keeps such a load, so the
-/// declaration's data is linked, and an undefined symbol it names is an
-/// error (`_ = p.*` for `var p: *u8 = &undefined_extern`).
-fn keepSymbols(cg: *CodeGen, inst: Inst.Index) Error!void {
-    var refs: std.ArrayList(Ref) = .empty;
-    defer refs.deinit(cg.gpa);
-    const Collect = struct {
-        refs: *std.ArrayList(Ref),
-        gpa: Allocator,
-        failed: *bool,
-        const Self = @This();
-        pub fn use(c: Self, ref: Ref) void {
-            if (ref.toInterned() != null) c.refs.append(c.gpa, ref) catch {
-                c.failed.* = true;
-            };
-        }
-    };
-    var failed = false;
-    Ssa.forEachOperand(cg.ir, inst, Collect{ .refs = &refs, .gpa = cg.gpa, .failed = &failed });
-    if (failed) return error.OutOfMemory;
-    const ip = cg.ip;
-    for (refs.items) |ref| {
-        var v = ref.toInterned().?;
-        if (ip.keyTag(v) == .opt) v = ip.keyPayload(.opt, v).val;
-        if (v == .none or ip.keyTag(v) != .ptr or Type.isSlice(ip, ip.typeOf(v)) or ptrToZeroBit(ip, v)) continue;
-        var root = v;
-        while (true) switch (ip.keyPayload(.ptr, root).base) {
-            .field => |f| root = f.base,
-            .elem => |e| root = e.base,
-            else => break,
-        };
-        switch (ip.keyPayload(.ptr, root).base) {
-            .nav => |n| if (ip.getNav(n).linkage != .@"extern") {
-                _ = try ptrTarget(cg.emit, v);
-            },
-            .uav => |u| switch (ip.keyTag(u.val)) {
-                .extern_var => _ = try cg.emit.useExtern(ip.stringSlice(ip.keyPayload(.extern_var, u.val).name), false),
-                .extern_func => {
-                    const f = ip.keyPayload(.extern_func, u.val);
-                    _ = try cg.emit.useExtern(ip.stringSlice(f.name), f.is_weak);
-                },
-                else => {},
-            },
-            else => {},
-        }
-    }
-}
-
-fn genBlock(cg: *CodeGen, block: Ssa.Block.Index, next: Ssa.Block.Index) Error!void {
+pub fn genBlock(cg: *CodeGen, block: Ssa.Block.Index, next: Ssa.Block.Index) Error!void {
     cg.e.bind(cg.labels[@backingInt(block)]);
     cg.cur_block = @backingInt(block);
     // Entered only from the block just emitted, past a terminator that
@@ -7504,24 +7341,10 @@ fn asmXmmFits(cg: *CodeGen, ty: Index) Error!void {
     if (size > 16) return cg.fail("asm 'x' operand of {d} bytes: bs's inline assembly has XMM registers only, not YMM or ZMM", .{size});
 }
 
-/// Of comma-separated alternative constraints, the register one if there
-/// is one, else the first.
-fn asmAlternative(c: []const u8) []const u8 {
-    if (std.mem.findScalar(u8, c, ',') == null) return c;
-    var it = std.mem.splitScalar(u8, c, ',');
-    while (it.next()) |alt| if (std.mem.eql(u8, alt, "r")) return alt;
-    return c[0..std.mem.findScalar(u8, c, ',').?];
-}
-
 /// The output an input constraint of digits (`"0"`) ties the input to.
 fn tiedOutput(c: []const u8, outputs_len: usize) ?usize {
     const k = std.fmt.parseInt(usize, c, 10) catch return null;
     return if (k < outputs_len) k else null;
-}
-
-fn regConstraint(c: []const u8) ?[]const u8 {
-    if (c.len < 3 or c[0] != '{' or c[c.len - 1] != '}') return null;
-    return c[1 .. c.len - 1];
 }
 
 /// `named` for a `%[name]` operand's register, which a size suffix resizes
@@ -7996,34 +7819,6 @@ fn explicitAlignment(ip: *const InternPool, ptr_ty: Index) u64 {
 }
 
 /// The symbol and offset a comptime-known pointer refers to.
-/// Whether pointer value `ptr` points into a declaration or constant
-/// without runtime bits (not a function or extern), which has no symbol:
-/// as upstream's lowerNavRef and lowerUavRef, such a pointer is undefined
-/// bytes.
-fn ptrToZeroBit(ip: *const InternPool, ptr: Index) bool {
-    var v = ptr;
-    while (true) {
-        const p = ip.keyPayload(.ptr, v);
-        switch (p.base) {
-            .field => |f| v = f.base,
-            .elem => |e| v = e.base,
-            .nav => |n| {
-                const nav = ip.getNav(n);
-                if (nav.linkage == .@"extern") return false;
-                // By its type: a declaration whose address code took may
-                // have only its type resolved (`Zcu.ensureNavTy`) until
-                // `analyzeAll` resolves its value.
-                return Type.class(ip, nav.ty) != .@"fn" and !Type.hasRuntimeBits(ip, nav.ty);
-            },
-            .uav => |u| return switch (ip.keyTag(u.val)) {
-                .func, .extern_func, .extern_var => false,
-                else => !Type.hasRuntimeBits(ip, ip.typeOf(u.val)),
-            },
-            else => return false,
-        }
-    }
-}
-
 pub fn ptrTarget(emit: *Emit, ptr: Index) Error!PtrTarget {
     const ip = &emit.zcu.ip;
     const p = ip.keyPayload(.ptr, ptr);
@@ -9103,31 +8898,6 @@ fn sseType(cg: *CodeGen, ty: Index) ?Encoder.Float {
         32 => .f32,
         64 => .f64,
         else => null,
-    };
-}
-
-/// libm's name for operation `op` on floats of `bits` bits.
-fn libmName(cg: *CodeGen, op: []const u8, bits: u16) Error![]const u8 {
-    const arena = cg.emit.allocator();
-    return switch (bits) {
-        16 => arena.print("__{s}h", .{op}),
-        32 => arena.print("{s}f", .{op}),
-        64 => op,
-        80 => arena.print("__{s}x", .{op}),
-        128 => arena.print("{s}q", .{op}),
-        else => unreachable,
-    };
-}
-
-/// compiler_rt's abbreviation of a float type in helper names.
-fn rtFloatAbbrev(bits: u16) []const u8 {
-    return switch (bits) {
-        16 => "hf",
-        32 => "sf",
-        64 => "df",
-        80 => "xf",
-        128 => "tf",
-        else => unreachable,
     };
 }
 
