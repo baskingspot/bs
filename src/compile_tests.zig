@@ -12,6 +12,7 @@ const cases = @import("cases");
 const core = @import("core");
 const stub = @import("stub_lib");
 
+const pass_programs = @import("compile_tests/pass_programs.zig");
 const Session = @import("Session.zig");
 
 /// Where the stub std is. No such directory exists.
@@ -727,6 +728,65 @@ test "an aarch64 call of an undefined weak function goes to the next instruction
         calls += 1;
     };
     try testing.expectEqual(1, calls);
+}
+
+/// What each input's run of each of `list` observes, up to one that crashes.
+fn observe(arena: Allocator, list: []const pass_programs.Case, quiet: bool) ![]const [pass_programs.n_inputs]u64 {
+    var source: Io.Writer.Allocating = .init(arena);
+    try pass_programs.render(list, &source.writer);
+    const built = try link(arena, source.written(), &.{});
+    const image = built.image orelse {
+        if (!quiet) print("{s}\n", .{built.errors});
+        return error.CompileErrors;
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
+    const ran = try std.process.run(arena, testing.io, .{ .argv = &.{try tmp.dir.realPathFileAlloc(testing.io, "app", arena)} });
+    const seen = try arena.alloc([pass_programs.n_inputs]u64, ran.stdout.len / @sizeOf([pass_programs.n_inputs]u64));
+    @memcpy(std.mem.sliceAsBytes(seen), ran.stdout);
+    return seen;
+}
+
+/// For `pass_programs.reduce`.
+const StillWrong = struct {
+    pub fn fails(_: StillWrong, c: *const pass_programs.Case) !bool {
+        var pool: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+        defer pool.deinit();
+        const seen = observe(pool.allocator(), c[0..1], true) catch |err| return if (err == error.CompileErrors) false else err;
+        return seen.len == 0 or !std.mem.eql(u64, &seen[0], &c.want);
+    }
+};
+
+test "random programs do what their source says" {
+    const first_seed = 0;
+    const n_seeds = 600;
+    var pool: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const list = try arena.alloc(pass_programs.Case, n_seeds);
+    for (list, 0..) |*c, i| c.* = try pass_programs.generate(arena, first_seed + i);
+    const seen = try observe(arena, list, false);
+    var smallest: ?*pass_programs.Case = null;
+    var len: usize = std.math.maxInt(usize);
+    for (list, 0..) |*c, i| {
+        if (i < seen.len and std.mem.eql(u64, &seen[i], &c.want)) continue;
+        print("seed {d} {s}\n", .{ first_seed + i, if (i < seen.len) "differs" else "crashes" });
+        var source: Io.Writer.Allocating = .init(arena);
+        try pass_programs.renderCase(c, 0, &source.writer);
+        if (source.written().len < len) {
+            smallest = c;
+            len = source.written().len;
+        }
+        // The rest did not run.
+        if (i >= seen.len) break;
+    }
+    const c = smallest orelse return;
+    try pass_programs.reduce(arena, c, StillWrong{});
+    var source: Io.Writer.Allocating = .init(arena);
+    try pass_programs.renderCase(c, 0, &source.writer);
+    print("expected {any}, got {any}, of:\n{s}\n", .{ c.want, observe(arena, c[0..1], true) catch &.{}, source.written() });
+    return error.WrongProgram;
 }
 
 test "link errors" {

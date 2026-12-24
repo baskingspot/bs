@@ -26,6 +26,8 @@ duplicate the compiler in a test harness.
 | Zcu and Sema | Generate 32 eight-function graphs in memory. Shuffle analysis queues and compare emitted bodies with transitive closure from both exports, including duplicates and cycles. | Multi-file imports, std, error rendering and whole-program determinism. |
 | InternPool | Interrupt initialization at each allocation. Successful construction and every partial state must release all owned memory. | Concurrent readers of published buffers. |
 | Incremental | Drive retries through lazy, eager and disabled replay. Name and memory reruns preserve restrictions. | Compare edited, clean and cache-off builds for the same sources. |
+| Replay | `src/compile_tests/edit_model.zig` makes 48 sequences of 16 random edits of a program in three files. A model of the program says its exit code or errors, the functions and variables a fresh traversal finds, and which functions must and which may be analyzed again. | Options, targets, objects, compiler_rt, donors and files that come and go (`edits.zig`). |
+| IR passes | `src/compile_tests/pass_programs.zig` compiles 600 random cases into one program and compares what each observes, for six inputs, with an evaluator of its syntax tree. | Floats, vectors, unions, optionals, slices and aarch64 code (`test/run`, `test/programs`). |
 | Manifest and Store | Cut a log at each byte, replace damaged tails and corrupt checksums. Compare eviction and merge plans with simple selection and first-writer models. | Locking, atomic replacement, hard links, reopening and mapping packs. |
 | C and translation inputs | Feed header metadata and bytes around the timestamp threshold, including replacement and short reads. | Clang dependency output and actual include search. |
 | Emit | Enumerate two workers and up to four jobs across publication, claim, completion and shutdown. Compare counters and actions with a per-job ownership model. | Real one- and multi-thread binaries and failure propagation. |
@@ -35,10 +37,10 @@ duplicate the compiler in a test harness.
 
 ## Where to move more program tests
 
-1. **Replay and edit builds.** Model `Replay.walk`, `settle` and invalidation
-   together. Generate edits that add and remove a dependency, change a name,
-   or leave a result hash unchanged. Compare live nodes and effects with a
-   fresh graph traversal. Retry tests alone cannot establish graph correctness.
+1. **More of the language in random programs.** Both generators know
+   functions, structs, arrays and pointers. Errors, optionals, unions and
+   slices are where the passes and the cache have rules of their own. Add one
+   with its evaluation, then check that a deliberate bug in its rule fails.
 2. **Proof and lowering.** Move each remaining `test/run/prove*` case only
    after a direct test distinguishes the relevant mistake. All 50 original
    programs also passed with proving disabled. Keep execution for bad proofs
@@ -60,3 +62,25 @@ duplicate the compiler in a test harness.
    source spans in memory. Keep CLI snapshots for presentation, lint policy,
    version discovery and path selection. The vendored parser, pure lint rules,
    hashing and formatting need examples or round trips, not new statecharts.
+
+## Random programs and edits
+
+Both tests derive what they expect from their own syntax tree, so a mistake in
+the compiler cannot be in the expectation too. A failure prints its seed and a
+reduced case. Both run everything through the production path: an edit build
+takes 5 ms, so there is no model of the disk, and `elide` decides together with
+the backend, so an interpreter of the IR would miss it.
+
+To hunt, raise `n_seeds` and move `first_seed` in the test. After a change to a
+pass or to invalidation, put a likely mistake in it and see that the test fails.
+If it does not, the generator may lack the shape the mistake needs: a local
+struct whose address a call takes was one in 700 cases, and a bug in sroa's
+escape rule passed, until `Generator.lend` made more.
+
+`edit_model.zig` compares the last two builds of a sequence with full ones,
+which finds what the program does not show, such as lines. It does not find
+these deliberate bugs, which `edits.zig` covers where it says so: errors of a
+function that is no longer reached (covered), an inline result that went away
+(covered), nodes of deleted declarations that stay in the manifest (they cost
+space only, since an outdated node is analyzed again), and data that only a
+function the walk did not enter refers to.
