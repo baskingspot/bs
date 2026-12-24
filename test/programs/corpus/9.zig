@@ -6952,3 +6952,35 @@ pub const case_5732 = .{ struct {
         return @intFromBool(full(&u));
     }
 }.start, 1 };
+
+/// A long run-time `++`: the operands' sentinels, coercion, comptime-known
+/// operands, and a result stored over its operands. Upstream copies the bytes
+/// of `words ++ a` without widening them.
+pub const case_5733 = .{ struct {
+    noinline fn fill(first: u8) [20:9]u8 {
+        var r: [20:9]u8 = undefined;
+        for (&r, first..) |*p, i| p.* = @intCast(i);
+        return r;
+    }
+    noinline fn same(p: anytype) @TypeOf(p) {
+        return p;
+    }
+    pub fn start() u32 {
+        var a = fill(1);
+        const b: [20]u8 = fill(101);
+        const words: [20]u16 = @splat(1000);
+        // The left operand's sentinel gives way to the right's first element.
+        const joined = a ++ b;
+        if (joined[19] != 20 or joined[20] != 101 or joined[39] != 120 or joined[40] != 9) return 1;
+        const ended = same(&b) ++ "tail";
+        if (ended[19] != 120 or ended[20] != 't' or ended[24] != 0) return 2;
+        const wide = same(&words) ++ same(&a);
+        if (wide[19] != 1000 or wide[20] != 1 or wide[39] != 20 or wide[40] != 9) return 3;
+        a[0] = 77;
+        if (joined[0] != 1 or wide[20] != 1) return 4;
+        var both: [40]u8 = joined;
+        both = both[20..].* ++ both[0..20].*;
+        if (both[0] != 101 or both[19] != 120 or both[20] != 1 or both[39] != 20) return 5;
+        return 0;
+    }
+}.start, 0 };

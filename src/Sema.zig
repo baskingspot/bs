@@ -19264,12 +19264,81 @@ fn zirArrayCat(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
         const result: Ref = .fromInterned(try sema.intern(.{ .aggregate = .{ .ty = result_ty, .storage = .{ .bytes = try sema.getString(buf) } } }));
         return if (is_ptr) sema.analyzeRef(block, src, result) else result;
     }
+    if (len > cat_elems_max) if (try sema.catCopied(block, src, .{ lhs, rhs }, .{ l.len, r.len }, result_ty)) |ptr|
+        return if (is_ptr) ptr else sema.analyzeLoad(block, src, ptr);
     const elems = try sema.arena.alloc(Ref, @intCast(len + @intFromBool(sentinel != .none)));
     try sema.catElems(block, src, 0, lhs, elem_ty, elems[0..@intCast(l.len)]);
     try sema.catElems(block, src, 1, rhs, elem_ty, elems[@intCast(l.len)..@intCast(len)]);
     if (sentinel != .none) elems[@intCast(len)] = .fromInterned(sentinel);
     const result = try sema.aggregate(block, src, result_ty, elems);
     return if (is_ptr) sema.analyzeRef(block, src, result) else result;
+}
+
+/// The longest result of a run-time `++` that is built from its elements:
+/// one that fits in registers would go through memory for the copies.
+const cat_elems_max = 16;
+
+/// A run-time `++` in memory of its own, each operand copied whole: a
+/// pointer to the result. Null if both operands are comptime-known or one
+/// has to be read element by element for its errors, with nothing done.
+fn catCopied(sema: *Sema, block: *Block, src: Src, operands: [2]Ref, lens: [2]u64, result_ty: Index) CompileError!?Ref {
+    const ip = sema.ip;
+    const result = ip.keyPayload(.array_type, result_ty);
+    const elem_ty = result.child;
+    if (block.is_comptime or sema.bc != null) return null;
+    try sema.resolveLayout(block, src, elem_ty);
+    if (!Type.hasRuntimeBits(ip, elem_ty) or try sema.isComptimeOnlyResolved(block, src, elem_ty)) return null;
+
+    var known: [2]?Index = undefined;
+    for (operands, lens, &known, 0..) |operand, len, *k, side|
+        k.* = try sema.catValue(block, src.operandSrc(@intCast(side)), operand, len);
+    if (known[0] != null and known[1] != null) return null;
+    for (known) |k| if (k) |v| if (sema.refersToComptimeAlloc(v)) return null;
+
+    const ptr_ty = try sema.ptrType(.{ .child = result_ty });
+    const alloc = try sema.addInst(block, .{ .tag = .alloc, .data = .{ .ty = ptr_ty } });
+    var at: u64 = 0;
+    for (operands, lens, known, 0..) |operand, len, k, side| {
+        if (len == 0) continue;
+        const part_ty = try sema.intern(.{ .array_type = .{ .len = len, .child = elem_ty } });
+        const part = try sema.catPart(block, src, @intCast(side), operand, k, part_ty);
+        const dest = try sema.elemPtr(block, src, alloc, .fromInterned(try sema.intValue(.usize_type, at)), false);
+        _ = try sema.addBinOp(block, .store, try sema.coercePtrTo(block, dest, try sema.ptrType(.{ .child = part_ty, .flags = .{ .alignment = Type.ptrInfo(ip, sema.typeOf(dest)).flags.alignment } })), part);
+        at += len;
+    }
+    if (result.sentinel != .none) {
+        const dest = try sema.elemPtr(block, src, alloc, .fromInterned(try sema.intValue(.usize_type, at)), false);
+        _ = try sema.addBinOp(block, .store, dest, .fromInterned(result.sentinel));
+    }
+    return try sema.coercePtrTo(block, alloc, try sema.refPtrType(result_ty));
+}
+
+/// `++` operand `side`, comptime-known as `known` if at all, as one value of
+/// array type `ty`: read whole where its elements coerce in memory.
+fn catPart(sema: *Sema, block: *Block, src: Src, side: u1, operand: Ref, known: ?Index, ty: Index) CompileError!Ref {
+    const ip = sema.ip;
+    const array = ip.keyPayload(.array_type, ty);
+    const operand_src = src.operandSrc(side);
+    if (known) |v| if (ip.typeOf(v) == ty) return .fromInterned(v);
+    if (known == null) whole: {
+        const operand_ty = sema.typeOf(operand);
+        if (operand_ty == ty) return operand;
+        const child = switch (ip.indexToKey(operand_ty)) {
+            .array_type => |a| a.child,
+            .ptr_type => |p| if (p.flags.size == .one) ip.keyPayload(.array_type, p.child).child else p.child,
+            else => break :whole,
+        };
+        if (!try sema.coercibleInMemory(block, operand_src, array.child, child, false)) break :whole;
+        const from = if (Type.class(ip, operand_ty) == .pointer) operand else try sema.analyzeRef(block, operand_src, operand);
+        const info = Type.ptrInfo(ip, sema.typeOf(from));
+        const ptr_ty = try sema.ptrType(.{ .child = ty, .flags = .{ .is_const = true, .is_volatile = info.flags.is_volatile, .alignment = info.flags.alignment, .address_space = info.flags.address_space } });
+        // A comptime-known slice of run-time memory has a known length.
+        const ptr: Ref = if (info.flags.size == .slice) .fromInterned(try sema.retypePtrValue(ip.keyPayload(.slice, sema.resolveValue(from).?).ptr, ptr_ty)) else try sema.coercePtrTo(block, from, ptr_ty);
+        return sema.analyzeLoad(block, operand_src, ptr);
+    }
+    const elems = try sema.arena.alloc(Ref, @intCast(array.len));
+    try sema.catElems(block, src, side, operand, array.child, elems);
+    return sema.aggregate(block, src, ty, elems);
 }
 
 const ArrayCatInfo = struct { elem: Index, len: u64, sentinel: Index };
@@ -19338,7 +19407,6 @@ fn aggregateBytes(sema: *Sema, val: Index) !?[]const u8 {
     }
 }
 
-/// The elements of `++` operand `operand`, coerced to `elem_ty`.
 /// The elements of `++` operand `side` (0 for the left one) at `src`,
 /// coerced to `elem_ty`.
 fn catElems(sema: *Sema, block: *Block, src: Src, side: u1, operand: Ref, elem_ty: Index, out: []Ref) CompileError!void {
@@ -25174,6 +25242,27 @@ test "dump: inferred error sets resolve through the callee's body" {
         \\}
         \\
     );
+}
+
+test "a run-time ++ copies each operand whole" {
+    const gpa = testing.allocator;
+    var lines: [2]usize = undefined;
+    // As long for a thousand elements as for a hundred: a pointer, a value
+    // with a sentinel and a literal.
+    inline for (.{ 100, 1000 }, &lines) |n, *count| {
+        const text = try testAnalyze(std.fmt.comptimePrint(
+            \\fn g(p: *const [{0d}]u8, v: [{0d}:0]u8) u8 {{
+            \\    return (p ++ v ++ "end")[p[0]];
+            \\}}
+            \\export fn f(p: *const [{0d}]u8, q: *const [{0d}:0]u8) u8 {{
+            \\    return g(p, q.*);
+            \\}}
+        , .{n}));
+        defer gpa.free(text);
+        try testing.expect(std.mem.find(u8, text, "store(") != null);
+        count.* = std.mem.countScalar(u8, text, '\n');
+    }
+    try testing.expectEqual(lines[0], lines[1]);
 }
 
 test "facts for LLVM" {
