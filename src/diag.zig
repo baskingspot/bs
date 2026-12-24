@@ -2149,6 +2149,8 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "cannot specify linksection of {s}", .@"bad-var-decl" },
     .{ "linksection cannot contain null bytes", .@"bad-var-decl" },
     .{ "linksection cannot be empty", .@"bad-var-decl" },
+    .{ "bs does not place variables in Mach-O section '{s}' yet", .unsupported },
+    .{ "section '{s}' holds both functions and data, or thread-local and other data, which bs does not link", .unsupported },
     .{ "cannot specify addrspace of {s}", .@"bad-var-decl" },
     .{ "@atomicStore atomic ordering must not be acquire or acq_rel", .@"bad-operands" },
     .{ "@atomicRmw atomic ordering must not be unordered", .@"bad-operands" },

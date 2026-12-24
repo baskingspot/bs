@@ -1,6 +1,6 @@
 // Checks that depend on the target, as upstream makes them on
 // aarch64-macos: exported types, calling convention values, clobber
-// names, GPU-only builtins, and vector operations.
+// names, GPU-only builtins, vector operations, and sections.
 const s: []const u8 = "abc";
 export const bytes = s;
 
@@ -34,6 +34,9 @@ pub fn main() void {
     _ = &sysv;
 }
 
+export var hook: u32 linksection("__DATA,__mod_init_func") = 0;
+export var placed: u32 linksection("__DATA,__custom") = 0;
+
 // error
 // args: -target aarch64-macos
 // target_checks.zig:5:1: error[bad-export]: unable to export type '[]const u8'
@@ -61,4 +64,6 @@ pub fn main() void {
 // target_checks.zig:26:14: error[out-of-bounds]: index 4 outside vector of length 4
 //   | return v[4];
 //   ref: main target_checks.zig:33:10 (+2 std frames)
-// 7 errors
+// target_checks.zig:38:36: error[unsupported]: bs does not place variables in Mach-O section '__DATA,__custom' yet
+//   | export var placed: u32 linksection("__DATA,__custom") = 0;
+// 8 errors

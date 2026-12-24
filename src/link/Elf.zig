@@ -69,6 +69,7 @@ const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Dwarf = @import("Dwarf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
+const Sections = @import("Sections.zig");
 
 const Elf = @This();
 
@@ -137,6 +138,9 @@ pub const Options = struct {
     /// data that must not depend on what its target binds to (`Alias`).
     /// With `symbols`, `Symbols.aliases` numbers them, in this order.
     aliases: []const Alias = &.{},
+    /// The sections the program names, whose atoms the input holds last,
+    /// adjacent and in this order (`Sections.order`). Not with `symbols`.
+    sections: []const Sections.Output = &.{},
     /// `-fstrip`: no debug info, neither bs's (`debug`, or the input's
     /// entries) nor the input sections', and so none of bs's FDEs, which
     /// come with its debug entries. The input sections' .eh_frame stays.
@@ -765,7 +769,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     const numbered = options.symbols;
     if (numbered) |s| if (s.atoms.len != n_atoms or (options.entry != null and s.entry >= s.len) or options.local_symbols.len != s.local_symbols.len or options.input_sections.len != 0) return error.InvalidSymbols;
     if (numbered) |s| if (options.dynamic) |d| if (s.dynamic_imports.len != d.imports.len or s.dynamic_exports.len != d.exports.len) return error.InvalidSymbols;
-    if (numbered) |s| if (s.aliases.len != options.aliases.len) return error.InvalidSymbols;
+    if (numbered) |s| if (s.aliases.len != options.aliases.len or options.sections.len != 0) return error.InvalidSymbols;
     var symbols: SymbolTable = if (numbered == null) try .init(n_atoms, n_partitions) else .empty;
     defer symbols.deinit();
     const exe_dyn = if (options.dynamic) |d| d.executable() else false;
@@ -940,6 +944,10 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         n_globals += @intFromBool(ls.bind != .local);
         strtab_len += ls.name.len + 1;
     }
+    // The first and last atoms of each named section.
+    const named = try gpa.alloc(NamedSection, options.sections.len);
+    defer gpa.free(named);
+    for (named, options.sections) |*n, s| n.* = .{ .name = s.name, .first = symbols.get(s.first).?, .last = symbols.get(s.last).? };
     // A shared object's dynamic tables, and the atoms of its exports.
     var dyn_arena: std.heap.ArenaAllocator = .init(gpa);
     defer dyn_arena.deinit();
@@ -1013,7 +1021,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
             diag.* = .{ .target = e };
             return error.UndefinedSymbol;
         };
-        values = try .init(options.values.len + 2 * bound_sections.len + n_imports + 1 + options.aliases.len, 1);
+        values = try .init(options.values.len + 2 * (bound_sections.len + named.len) + n_imports + 1 + options.aliases.len, 1);
         for (options.values) |v| values.getOrPut(v.key).* = .{ .key = v.key, .value = v.value, .used = true };
     }
 
@@ -1193,6 +1201,19 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
             values.getOrPut(ElfDynamic.dynamic_key).* = .{ .key = ElfDynamic.dynamic_key, .value = base + dynamic_off, .used = true };
         }
     }
+    // Where each section's own atoms end: at its first named one.
+    var ends: [n_sections]u64 = undefined;
+    for (&ends, starts, sizes) |*end, start, size| end.* = start + size;
+    for (named) |*n| {
+        n.section = places[n.first].section;
+        n.start = l.atomAddr(n.first);
+        n.end = l.atomAddr(n.last) + input.atom(n.last).size();
+        ends[n.section] = @min(ends[n.section], n.start - base);
+        for ([_]SymbolKey{ Sections.boundKey(n.name, .start), Sections.boundKey(n.name, .stop) }, [_]u64{ n.start, n.end }) |key, at| {
+            values.getOrPut(key).* = .{ .key = key, .value = at, .used = true };
+        }
+    }
+    l.named = named;
     try parallel(&l, Link.resolveAddrsAndLayOutDebug, io, n_threads, l.n_resolve_tasks + n_debug_chunks);
     try l.check(diag);
     try l.resolveAliases(options.aliases, &values, diag);
@@ -1253,6 +1274,10 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         shstr_len += @tagName(k).len + 2;
         n_extra += 1;
     };
+    for (named) |*n| {
+        n.shstr = @intCast(shstr_len);
+        shstr_len += n.name.len + 1;
+    }
     const shstr = try gpa.alloc(u8, shstr_len);
     defer gpa.free(shstr);
     @memcpy(shstr[0..shstr_fixed.len], shstr_fixed);
@@ -1261,8 +1286,14 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         @memcpy(shstr[name + 1 ..][0..@tagName(k).len], @tagName(k));
         shstr[name + 1 + @tagName(k).len] = 0;
     };
+    for (named) |n| {
+        @memcpy(shstr[n.shstr..][0..n.name.len], n.name);
+        shstr[n.shstr + n.name.len] = 0;
+    }
     const shoff = std.mem.alignForward(u64, shstrtab_off + shstr.len, 8);
-    const shnum: u16 = 8 + 2 * @as(u16, @intFromBool(has_tls)) + @as(u16, @intFromBool(has_relro)) + 3 * @as(u16, @intFromBool(has_arrays)) + 2 * @as(u16, @intFromBool(has_sancov)) + 2 * @as(u16, @intFromBool(has_cfi)) + 5 * @as(u16, @intFromBool(has_debug)) + n_extra + 8 * @as(u16, @intFromBool(has_dyn)) + @as(u16, @intFromBool(exe_dyn)) + 2 * @as(u16, @intFromBool(has_versions)) + @as(u16, @intFromBool(has_verdef));
+    const n_dyn_shdrs = 8 * @as(u16, @intFromBool(has_dyn)) + @as(u16, @intFromBool(exe_dyn)) + 2 * @as(u16, @intFromBool(has_versions)) + @as(u16, @intFromBool(has_verdef));
+    const shnum: u16 = 8 + 2 * @as(u16, @intFromBool(has_tls)) + @as(u16, @intFromBool(has_relro)) + 3 * @as(u16, @intFromBool(has_arrays)) + 2 * @as(u16, @intFromBool(has_sancov)) + 2 * @as(u16, @intFromBool(has_cfi)) + 5 * @as(u16, @intFromBool(has_debug)) + n_extra + @as(u16, @intCast(named.len)) + n_dyn_shdrs;
+    for (named, 0..) |*n, i| n.shndx = @intCast(shnum - 3 - n_dyn_shdrs - named.len + i);
     l.target = try out.target(io, shoff + shnum * @sizeOf(elf.Elf64.Shdr));
     if (@hasField(@TypeOf(out.*), "old_len")) l.old_len = out.old_len;
     switch (l.target) {
@@ -1332,7 +1363,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
             def.* = .{
                 .value = l.atomAddr(atom) + x.offset - l.sym_bias[p.section],
                 .size = x.size orelse input.atom(atom).size(),
-                .shndx = if (x.copy != null and x.copy.?.stub) elf.SHN_UNDEF else l.shndx[p.section],
+                .shndx = if (x.copy != null and x.copy.?.stub) elf.SHN_UNDEF else l.shndxOfAtom(atom),
                 .type = sym_types[p.section],
             };
         }
@@ -1421,7 +1452,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
                     .weak => .WEAK,
                 } },
                 .other = .{ .visibility = ls.visibility },
-                .shndx = l.shndx[p.section],
+                .shndx = l.shndxOfAtom(atom),
                 .value = l.atomAddr(atom) + ls.offset - l.sym_bias[p.section],
                 .size = ls.size orelse input.atom(atom).size() - ls.offset,
             };
@@ -1561,8 +1592,8 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         p.* = .{ name != 0, 1 };
     }
     const tls_shdrs = [_]elf.Elf64.Shdr{
-        shdr(shName(".tdata"), .PROGBITS, .{ .ALLOC = true, .WRITE = true, .TLS = true }, base, starts[tdata], sizes[tdata], aligns[tdata]),
-        shdr(shName(".tbss"), .NOBITS, .{ .ALLOC = true, .WRITE = true, .TLS = true }, base, starts[tbss], sizes[tbss], aligns[tbss]),
+        shdr(shName(".tdata"), .PROGBITS, .{ .ALLOC = true, .WRITE = true, .TLS = true }, base, starts[tdata], ends[tdata] - starts[tdata], aligns[tdata]),
+        shdr(shName(".tbss"), .NOBITS, .{ .ALLOC = true, .WRITE = true, .TLS = true }, base, starts[tbss], ends[tbss] - starts[tbss], aligns[tbss]),
     };
     const array_shdrs = [_]elf.Elf64.Shdr{
         shdr(shName(".preinit_array"), .PREINIT_ARRAY, .{ .ALLOC = true, .WRITE = true }, base, starts[preinit], sizes[preinit], aligns[preinit]),
@@ -1576,7 +1607,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     const strtab_ndx = shnum - 2;
     // A shared object's sections go last among the allocated ones, so the
     // others keep their indices (`shndxOf`).
-    const dynsym_ndx: u32 = if (has_dyn) shnum - 3 - 8 - @as(u32, @intFromBool(exe_dyn)) - 2 * @as(u32, @intFromBool(has_versions)) - @as(u32, @intFromBool(has_verdef)) else 0;
+    const dynsym_ndx: u32 = if (has_dyn) shnum - 3 - n_dyn_shdrs else 0;
     const dyn_shdrs = blk: {
         const t = if (dyn) |*t| t else &ElfDynamic.Tables{ .exports = &.{}, .n_imports = 0, .dynstr = "", .names = &.{}, .soname = null, .hash = "", .gnu_hash = "" };
         var h = [_]elf.Elf64.Shdr{
@@ -1624,19 +1655,20 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     };
     const shdrs = [_]elf.Elf64.Shdr{
         std.mem.zeroes(elf.Elf64.Shdr),
-        shdr(shName(".rodata"), .PROGBITS, .{ .ALLOC = true }, base, starts[rodata], sizes[rodata], aligns[rodata]),
-        shdr(shName(".text"), .PROGBITS, .{ .ALLOC = true, .EXECINSTR = true }, base, starts[text], sizes[text], aligns[text]),
+        shdr(shName(".rodata"), .PROGBITS, .{ .ALLOC = true }, base, starts[rodata], ends[rodata] - starts[rodata], aligns[rodata]),
+        shdr(shName(".text"), .PROGBITS, .{ .ALLOC = true, .EXECINSTR = true }, base, starts[text], ends[text] - starts[text], aligns[text]),
     } ++ tls_shdrs ++ [_]elf.Elf64.Shdr{
         shdr(shName(".data.rel.ro"), .PROGBITS, .{ .ALLOC = true, .WRITE = true }, base, starts[data_rel_ro], sizes[data_rel_ro], aligns[data_rel_ro]),
     } ++ array_shdrs ++ [_]elf.Elf64.Shdr{
-        shdr(shName(".data"), .PROGBITS, .{ .ALLOC = true, .WRITE = true }, base, starts[data], sizes[data], aligns[data]),
-        shdr(shName(".bss"), .NOBITS, .{ .ALLOC = true, .WRITE = true }, base, starts[bss], sizes[bss], aligns[bss]),
+        shdr(shName(".data"), .PROGBITS, .{ .ALLOC = true, .WRITE = true }, base, starts[data], ends[data] - starts[data], aligns[data]),
+        shdr(shName(".bss"), .NOBITS, .{ .ALLOC = true, .WRITE = true }, base, starts[bss], ends[bss] - starts[bss], aligns[bss]),
     } ++ sancov_shdrs ++ cfi_shdrs ++ debug_shdrs ++ extra_shdrs ++ dyn_shdrs ++ interp_shdrs ++ version_shdrs ++ verdef_shdrs ++ [_]elf.Elf64.Shdr{
         .{ .name = shName(".symtab"), .type = .SYMTAB, .flags = .{ .shf = .{} }, .addr = 0, .offset = symtab_off, .size = n_syms * @sizeOf(elf.Elf64.Sym), .link = strtab_ndx, .info = n_syms - n_globals, .addralign = 8, .entsize = @sizeOf(elf.Elf64.Sym) },
         nonAlloc(shName(".strtab"), .STRTAB, strtab_off, strtab_len),
         nonAlloc(shName(".shstrtab"), .STRTAB, shstrtab_off, shstr.len),
     };
-    var sh_buf: [shdrs.len * @sizeOf(elf.Elf64.Shdr)]u8 = undefined;
+    const sh_buf = try gpa.alloc(u8, shnum * @sizeOf(elf.Elf64.Shdr));
+    defer gpa.free(sh_buf);
     var sh_at: usize = 0;
     const present = [_]Present{ .{ true, 3 }, .{ has_tls, tls_shdrs.len }, .{ has_relro, 1 }, .{ has_arrays, array_shdrs.len }, .{ true, 2 }, .{ has_sancov, sancov_shdrs.len }, .{ has_cfi, cfi_shdrs.len }, .{ has_debug, debug_shdrs.len } } ++ extra_present ++ [_]Present{ .{ has_dyn, dyn_shdrs.len }, .{ exe_dyn, interp_shdrs.len }, .{ has_versions, version_shdrs.len }, .{ has_verdef, verdef_shdrs.len }, .{ true, 3 } };
     var group: usize = 0;
@@ -1646,6 +1678,12 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
             group += 1;
             group_end += present[group][1];
         }
+        if (i == shdrs.len - dyn_shdrs.len - interp_shdrs.len - version_shdrs.len - verdef_shdrs.len - 3) for (named) |n| {
+            const kind: Atom.Section = @fromBackingInt(n.section);
+            const flags: elf.SHF = .{ .ALLOC = true, .WRITE = kind != .text and kind != .rodata, .EXECINSTR = kind == .text, .TLS = kind == .tdata or kind == .tbss };
+            writeStruct(sh_buf[sh_at..], shdr(n.shstr, if (zero_fill[n.section]) .NOBITS else .PROGBITS, flags, base, n.start - base, n.end - n.start, input.atom(n.first).alignment));
+            sh_at += @sizeOf(elf.Elf64.Shdr);
+        };
         if (!present[group][0]) continue;
         writeStruct(sh_buf[sh_at..], s);
         sh_at += @sizeOf(elf.Elf64.Shdr);
@@ -1683,6 +1721,19 @@ const Chunk = struct {
     rela: u32,
 };
 
+/// One of `Options.sections`: its atoms' indices, then what the layout
+/// gives it.
+const NamedSection = struct {
+    name: []const u8,
+    first: u64,
+    last: u64,
+    section: u4 = undefined,
+    start: u64 = undefined,
+    end: u64 = undefined,
+    shstr: u32 = undefined,
+    shndx: u16 = undefined,
+};
+
 const Failure = struct { atom: usize, err: Error, diag: Diagnostic };
 
 /// State shared by the threads of `build`, reading atoms from an `Input`
@@ -1714,6 +1765,8 @@ fn LinkOf(comptime Input: type) type {
         /// relocations to them get .rela.dyn records, and only .rodata
         /// atoms with such relocations go to .data.rel.ro.
         exe_imports: ?[]const SymbolKey = null,
+        /// `Options.sections`.
+        named: []const NamedSection = &.{},
         /// In a shared object: the PLT stubs' addresses, one per import in
         /// .dynsym order after the null symbol, which imports resolve to;
         /// and .rela.dyn's file offset.
@@ -1800,6 +1853,18 @@ fn LinkOf(comptime Input: type) type {
 
         pub fn fail(l: *Self, task: usize, atom: usize, err: Error, diag: Diagnostic) void {
             if (l.failures[task] == null) l.failures[task] = .{ .atom = atom, .err = err, .diag = diag };
+        }
+
+        /// Whether a named section starts after atom `prev`, up to `index`.
+        pub fn startsSection(l: *const Self, prev: u64, index: u64) bool {
+            for (l.named) |n| if (prev < n.first and index >= n.first) return true;
+            return false;
+        }
+
+        /// The section header index of atom `index`'s section.
+        fn shndxOfAtom(l: *const Self, index: u64) u16 {
+            for (l.named) |n| if (index >= n.first and index <= n.last) return n.shndx;
+            return l.shndx[l.places[index].section];
         }
 
         fn atomAddr(l: *const Self, index: u64) u64 {
@@ -2231,6 +2296,7 @@ fn LinkOf(comptime Input: type) type {
                 const debug = input.debug(j);
                 const d = ref(&debug);
                 const atom = input.debugAtom(j);
+                if (l.named.len != 0 and j > begin and l.startsSection(input.debugAtom(j - 1), atom)) w.finish();
                 const addr = l.atomAddr(atom);
                 const a = input.atom(atom);
                 const size = a.bytes.len;
@@ -2488,7 +2554,7 @@ fn LinkOf(comptime Input: type) type {
                     // executable's symbols.
                     .info = .{ .type = sym_types[place.section], .bind = .LOCAL },
                     .other = .{ .visibility = .DEFAULT },
-                    .shndx = l.shndx[place.section],
+                    .shndx = if (l.named.len == 0) l.shndx[place.section] else l.shndxOfAtom(i),
                     .value = addr - l.sym_bias[place.section],
                     .size = a.size(),
                 });

@@ -47,6 +47,7 @@ const Glibc = @import("link/Glibc.zig");
 const MachO = @import("link/MachO.zig");
 const MachODylib = @import("link/MachODylib.zig");
 const MachOInput = @import("link/MachOInput.zig");
+const Sections = @import("link/Sections.zig");
 const Replay = @import("Replay.zig");
 const RtCode = @import("RtCode.zig");
 const Zcu = @import("Zcu.zig");
@@ -776,7 +777,7 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
         if (inc.output == .exe and inc.link_objects.len != 0) {
             var maps: std.ArrayList(Io.File.MemoryMap) = .empty;
             defer for (maps.items) |*mm| mm.destroy(io);
-            return inc.linkWithInputs(arena, &maps, m, &input, in.numbered, exports.items, rt_aliases.items, imports.items, null, &.{}, out_dir, sub_path, cwd, gathered);
+            return inc.linkWithInputs(arena, &maps, m, &input, .empty, in.numbered, exports.items, rt_aliases.items, imports.items, null, &.{}, out_dir, sub_path, cwd, gathered);
         }
         return inc.linkMachO(arena, m, &input, in, values.items, exports.items, imports.items, out_dir, sub_path, cwd, gathered, checked);
     }
@@ -799,7 +800,9 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
     var maps: std.ArrayList(Io.File.MemoryMap) = .empty;
     defer for (maps.items) |*mm| mm.destroy(io);
     const shared: []const ElfShared = if (!exe_dyn) &.{} else inc.shared orelse (try inc.loadShared(arena, &maps)) orelse return null;
-    if (inc.link_objects.len != 0 and inc.output == .exe) return inc.linkWithInputs(arena, &maps, m, &input, in.numbered, exports.items, rt_aliases.items, imports.items, glibc, shared, out_dir, sub_path, cwd, gathered);
+    const places = try sectionPlaces(arena, m);
+    if (places.count() != 0 and inc.output != .exe) return inc.noLink("an object with named sections", .{});
+    if ((inc.link_objects.len != 0 or places.count() != 0) and inc.output == .exe) return inc.linkWithInputs(arena, &maps, m, &input, places, in.numbered, exports.items, rt_aliases.items, imports.items, glibc, shared, out_dir, sub_path, cwd, gathered);
     if (glibc) |g| {
         dynamic = g.dynamicOptions(arena, imports.items, &.{}, exports.items, shared, inc.lld, inc.rdynamic) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
@@ -1097,6 +1100,25 @@ fn externAliases(arena: Allocator, m: *const Manifest, pack_atoms: WithInputs, n
     return aliases.items;
 }
 
+/// The sections of the linked atoms that Zig declarations place in one the
+/// program names (`Emit.link_sections`), or nothing if none does.
+fn sectionPlaces(arena: Allocator, m: *const Manifest) !Sections.Places {
+    var places: Sections.Places = .empty;
+    for (0..m.refNameCount()) |i| {
+        _, const p = parseLinkSectionRef(m.refName(@intCast(i))) orelse continue;
+        if (!Sections.isStandard(p.name)) break;
+    } else return places;
+    for (0..m.nodeCount()) |i_usize| {
+        const i: u32 = @intCast(i_usize);
+        if (m.atoms(i).len == 0 or m.flags(i).unlinked) continue;
+        for (m.nodeRefs(i)) |ref| if (ref.kind == .link_section) {
+            const key, const p = parseLinkSectionRef(m.refName(ref.value)) orelse continue;
+            try places.put(arena, key, p);
+        };
+    }
+    return places;
+}
+
 /// `linkFrom` for an executable with object and archive inputs, whose
 /// atoms the manifest does not hold: it converts them again, as
 /// `Emit.finish` does, and appends them to the manifest's atoms, where a
@@ -1104,13 +1126,15 @@ fn externAliases(arena: Allocator, m: *const Manifest, pack_atoms: WithInputs, n
 /// are the last full build's (`linkInputsChanged`), so the manifest's
 /// extern slots, compiler_rt functions and imports are what they need.
 /// The link goes by key, which C objects' local symbols need; a keyed
-/// link of the same atoms gives the numbered one's bytes.
+/// link of the same atoms gives the numbered one's bytes. Also for an
+/// executable with named sections, whose atoms `places_in` lists.
 fn linkWithInputs(
     inc: *Incremental,
     arena: Allocator,
     maps: *std.ArrayList(Io.File.MemoryMap),
     m: *Manifest,
     pack_atoms: *const Pack.LinkAtoms,
+    places_in: Sections.Places,
     numbered: []const Elf.NumberedAtom,
     exports: []const ElfObject.Export,
     rt: []const Emit.RtName,
@@ -1124,14 +1148,14 @@ fn linkWithInputs(
 ) !?Linked {
     if (inc.macos != null) {
         var objects: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
-        return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
+        return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, places_in, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
     }
     var objects: ElfInput = .init(arena);
     objects.dynamic = glibc != null;
     objects.shared_libs = shared;
     objects.lld = inc.lld;
     objects.arch = inc.arch;
-    return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
+    return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, places_in, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
 }
 
 /// `linkWithInputs` with the objects in `objects`, an empty `ElfInput` or
@@ -1147,6 +1171,7 @@ fn linkWithObjects(
     maps: *std.ArrayList(Io.File.MemoryMap),
     m: *Manifest,
     pack_atoms: *const Pack.LinkAtoms,
+    places_in: Sections.Places,
     numbered: []const Elf.NumberedAtom,
     exports: []const ElfObject.Export,
     rt: []const Emit.RtName,
@@ -1160,7 +1185,9 @@ fn linkWithObjects(
 ) !?Linked {
     const gpa = inc.gpa;
     const io = inc.io;
-    const macho = @TypeOf(objects.*) == MachOInput;
+    const Objects = @TypeOf(objects.*);
+    const macho = Objects == MachOInput;
+    var places = places_in;
     // Plain C resolves libc's names before compiler_rt's from libSystem's
     // exports (`Emit.libc_first`), which the relink does not load.
     if (macho and inc.libc_first) return inc.noLink("plain C on aarch64-macos binds libSystem first", .{});
@@ -1183,6 +1210,8 @@ fn linkWithObjects(
         /// The imports the objects ask for, as a full build's link
         /// requests them (`Emit.InputResolver.importSym`).
         requested_imports: *std.array_hash_map.Auto(Atom.SymbolKey, void),
+        objects: *Objects,
+        places: *const Sections.Places,
         /// `Incremental.lld`, for `weakImport`.
         lld: bool,
         /// aarch64-macos, where every name is a library's (`importSym`).
@@ -1210,6 +1239,11 @@ fn linkWithObjects(
             if (Glibc.sharedSymbol(r.shared, name) == null and g.get(name) == null) return null;
             try r.requested_imports.put(r.arena, Emit.importKey(name), {});
             return Emit.importKey(name);
+        }
+
+        /// As `Emit.namedBound`.
+        pub fn sectionBound(r: Self, name: []const u8) !?Atom.SymbolKey {
+            return namedBound(r.objects, r.places, name);
         }
 
         pub fn weakImport(r: Self, name: []const u8) !?Atom.SymbolKey {
@@ -1242,6 +1276,8 @@ fn linkWithObjects(
         .copies = &copies,
         .arena = arena,
         .requested_imports = &requested_imports,
+        .objects = objects,
+        .places = &places,
         .lld = inc.lld,
         .macho = macho,
     };
@@ -1276,7 +1312,7 @@ fn linkWithObjects(
             else => |e| return e,
         };
         if (!same) return inc.noLink("the changed objects need other compiler_rt functions or imports than the last build's", .{});
-        const rebound = reboundSlots(arena, m, pack_atoms, numbered, &live, objects, &export_keys, imports, glibc, shared) catch |err| switch (err) {
+        const rebound = reboundSlots(arena, m, pack_atoms, numbered, &live, objects, &places, &export_keys, imports, glibc, shared) catch |err| switch (err) {
             error.InvalidInput => return inc.noLink("{t}", .{err}),
             else => |e| return e,
         };
@@ -1333,7 +1369,7 @@ fn linkWithObjects(
     var diag: Elf.Diagnostic = .{};
     var swapped = pack_atoms.*;
     swapped.swaps = try inc.rtSwaps(arena, m, pack_atoms, numbered);
-    const with_inputs: WithInputs = .{ .pack = &swapped, .extra = extra.items, .overrides = &overrides };
+    var with_inputs: WithInputs = .{ .pack = &swapped, .extra = extra.items, .overrides = &overrides };
     if (macho) {
         const macho_imports, const libs = try inc.machoImports(arena, imports) orelse return null;
         // An entry C defines inside its section's atom is at an alias
@@ -1364,9 +1400,27 @@ fn linkWithObjects(
         if (pack_atoms.trusted == null) inc.noteBaseChecked(.{ m.id, m.pack_id });
         return .{ .atoms = numbered.len + extra.items.len, .gathered = gathered };
     }
+    var outputs: []const Sections.Output = &.{};
+    if (places.count() != 0 or converted.named) {
+        for (converted.places) |p| try places.put(arena, p.key, .{ .name = p.name, .path = "", .line = 0 });
+        for (0..with_inputs.len()) |i| if (!with_inputs.check(i)) return inc.noLink("a damaged atom record", .{});
+        var mixed: []const u8 = "";
+        const o = Sections.order(arena, with_inputs, &places, glibc != null, &mixed) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.MixedSection => return inc.noLink("section '{s}' holds different kinds of data", .{mixed}),
+        };
+        var changed = o.changed.iterator();
+        while (changed.next()) |c| try overrides.put(arena, c.key_ptr.*, c.value_ptr.*);
+        const debug_of = try arena.alloc(u32, with_inputs.debugLen());
+        for (debug_of, 0..) |*of, j| of.* = with_inputs.debugAtom(j);
+        const d = try Sections.orderDebug(arena, o.atoms, debug_of);
+        with_inputs.ordered = .{ .atoms = o.atoms, .positions = d.positions, .debug = d.debug };
+        outputs = o.outputs;
+    }
     const options: Elf.Options = .{
         .entry = @fromBackingInt(m.entry),
         .arch = inc.arch,
+        .sections = outputs,
         .values = values.items,
         .diag = &diag,
         .comp_dir = cwd,
@@ -1467,6 +1521,7 @@ fn reboundSlots(
     numbered: []const Elf.NumberedAtom,
     live: *const std.bit_set.Dynamic,
     objects: anytype,
+    places: *const Sections.Places,
     export_keys: *const std.StringHashMapUnmanaged(Atom.SymbolKey),
     imports: []const ElfObject.Import,
     glibc: ?*const Glibc,
@@ -1502,7 +1557,7 @@ fn reboundSlots(
             // On aarch64-macos every other name is a library's.
             if (@TypeOf(objects.*) == MachOInput) break :t .{ .key = Emit.importKey(name) };
             if (glibc) |g| if (Glibc.sharedSymbol(shared, name) != null or g.get(name) != null) break :t .{ .key = Emit.importKey(name) };
-            break :t null;
+            break :t if (namedBound(objects, places, name)) |k| .{ .key = k } else null;
         };
         const recorded: ?Emit.ExternTarget = if (a.relocs.len == 0) null else .{ .key = a.targets[a.relocs[0].info.target], .addend = a.relocs[0].addend };
         const t = target orelse {
@@ -1531,22 +1586,44 @@ fn reboundSlots(
     return overrides;
 }
 
-/// The manifest's atoms, then the link inputs' (`linkWithInputs`).
+/// The bound that the link defines as `name` of a section `objects` have or
+/// `places` holds, or null.
+fn namedBound(objects: anytype, places: *const Sections.Places, name: []const u8) ?Atom.SymbolKey {
+    const bound = Sections.boundOf(name) orelse return null;
+    if (@TypeOf(objects) == *MachOInput) return null;
+    if (objects.hasSection(bound.name)) return bound.key;
+    var it = places.valueIterator();
+    while (it.next()) |p| if (std.mem.eql(u8, p.name, bound.name)) return bound.key;
+    return null;
+}
+
+/// The manifest's atoms, then the link inputs' (`linkWithInputs`), or
+/// those in the order that puts named sections last.
 const WithInputs = struct {
     pack: *const Pack.LinkAtoms,
     extra: []const Atom,
     /// The manifest's atoms a relink replaces, by index (`reboundSlots`).
     overrides: *const std.AutoHashMapUnmanaged(usize, Atom),
+    ordered: ?Ordered = null,
+
+    /// `Sections.order` and `orderDebug` of the input without it.
+    const Ordered = struct { atoms: []const u32, positions: []const u32, debug: []const u32 };
 
     pub inline fn len(s: WithInputs) usize {
         return s.pack.len() + s.extra.len;
     }
 
-    pub inline fn check(s: WithInputs, i: usize) bool {
+    inline fn index(s: WithInputs, i: usize) usize {
+        return if (s.ordered) |o| o.atoms[i] else i;
+    }
+
+    pub inline fn check(s: WithInputs, at: usize) bool {
+        const i = s.index(at);
         return i >= s.pack.len() or s.pack.check(i);
     }
 
-    pub inline fn atom(s: WithInputs, i: usize) Atom {
+    pub inline fn atom(s: WithInputs, at: usize) Atom {
+        const i = s.index(at);
         if (s.overrides.count() != 0) if (s.overrides.get(i)) |a| return a;
         return if (i < s.pack.len()) s.pack.atom(i) else s.extra[i - s.pack.len()];
     }
@@ -1556,19 +1633,21 @@ const WithInputs = struct {
     }
 
     pub inline fn debugAtom(s: WithInputs, j: usize) u32 {
+        if (s.ordered) |o| return o.positions[s.pack.debugAtom(o.debug[j])];
         return s.pack.debugAtom(j);
     }
 
     pub inline fn debug(s: WithInputs, j: usize) Atom.Debug {
-        return s.pack.debug(j);
+        return s.pack.debug(if (s.ordered) |o| o.debug[j] else j);
     }
 
-    pub inline fn prefetch(s: WithInputs, i: usize, comptime keys: bool) void {
+    pub inline fn prefetch(s: WithInputs, at: usize, comptime keys: bool) void {
+        const i = s.index(at);
         if (i < s.pack.len()) s.pack.prefetch(i, keys);
     }
 
     pub inline fn prefetchDebug(s: WithInputs, j: usize) void {
-        s.pack.prefetchDebug(j);
+        s.pack.prefetchDebug(if (s.ordered) |o| o.debug[j] else j);
     }
 };
 
@@ -2721,22 +2800,23 @@ pub const Keyer = struct {
 /// A resolved declaration's result: its value, and what else of it
 /// dependents read.
 fn navResultHash(ip: *const InternPool, nav: *const InternPool.Nav) Hash {
-    return declHash(nav, ip.stableHash(nav.val));
+    return declHash(ip, nav, ip.stableHash(nav.val));
 }
 
 /// What taking a declaration's address reads (`Sema.navRef`): its type, and
 /// what `navResultHash` adds. 0 before the type is known.
 fn navTyResultHash(ip: *const InternPool, nav: *const InternPool.Nav) Hash {
-    return declHash(nav, ip.stableHash(if (nav.status == .resolved) ip.typeOf(nav.val) else if (nav.ty_status == .resolved) nav.ty else return 0));
+    return declHash(ip, nav, ip.stableHash(if (nav.status == .resolved) ip.typeOf(nav.val) else if (nav.ty_status == .resolved) nav.ty else return 0));
 }
 
 /// `of` with the declaration's own properties. Whether it states its type is
 /// one: code that takes the address depends on the value too if not.
-fn declHash(nav: *const InternPool.Nav, of: Hash) Hash {
+fn declHash(ip: *const InternPool, nav: *const InternPool.Nav, of: Hash) Hash {
     var h: std.hash.Wyhash = .init(8);
     h.update(std.mem.asBytes(&of));
     h.update(&.{ @intFromBool(nav.is_const), @intFromBool(nav.is_threadlocal), @backingInt(nav.linkage), @intFromBool(nav.has_type) });
     h.update(std.mem.asBytes(&nav.alignment));
+    if (nav.section != .empty) h.update(ip.stringSlice(nav.section));
     const lo = h.final();
     return @as(Hash, of >> 64 ^ lo) << 64 | lo;
 }
@@ -3555,14 +3635,14 @@ fn asmLabelRefName(gpa: Allocator, namer: anytype, name: []const u8, label: Emit
 }
 
 /// The `refName` of a function's `linksection`.
-fn linkSectionRefName(gpa: Allocator, namer: anytype, key: Atom.SymbolKey, section: Emit.LinkSection) !u32 {
+fn linkSectionRefName(gpa: Allocator, namer: anytype, key: Atom.SymbolKey, section: Sections.Place) !u32 {
     const ref_name = try gpa.print("{s}\x00{d}\x00{x}\x00{s}", .{ section.name, section.line, @backingInt(key), section.path });
     defer gpa.free(ref_name);
     return namer.addRefName(ref_name);
 }
 
 /// The parts of a `linkSectionRefName`.
-pub fn parseLinkSectionRef(ref_name: []const u8) ?struct { Atom.SymbolKey, Emit.LinkSection } {
+pub fn parseLinkSectionRef(ref_name: []const u8) ?struct { Atom.SymbolKey, Sections.Place } {
     var it = std.mem.splitScalar(u8, ref_name, 0);
     const name = it.next().?;
     const line = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
@@ -5630,7 +5710,7 @@ fn checkResults(gpa: Allocator, zcu: *Zcu, r: *const Recorder, enc: *const resul
                 const nav = ip.getNav(nav_index);
                 const got = (results.decodeNav(&d, w) catch null) orelse break :blk .{ false, "unresolved" };
                 break :blk .{ got.ty == nav.ty and got.val == nav.val and got.is_const == nav.is_const and
-                    got.is_threadlocal == nav.is_threadlocal and got.linkage == nav.linkage and got.alignment == nav.alignment, "different" };
+                    got.is_threadlocal == nav.is_threadlocal and got.linkage == nav.linkage and got.alignment == nav.alignment and got.section == nav.section, "different" };
             },
             .type_layout => |ty| blk: {
                 const info_live = ip.structInfo(ty);

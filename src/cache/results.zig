@@ -863,7 +863,7 @@ fn appendBytes(gpa: Allocator, out: *std.ArrayList(u32), bytes: []const u8) !voi
 }
 
 /// `nav_val`: the declaration's type, value, `const`, `threadlocal`,
-/// linkage, and explicit alignment.
+/// linkage, explicit alignment, and `linksection`.
 pub const NavResult = struct {
     ty: Index,
     val: Index,
@@ -871,13 +871,15 @@ pub const NavResult = struct {
     is_threadlocal: bool,
     linkage: Zir.Inst.Declaration.Unwrapped.Linkage,
     alignment: u64,
+    section: InternPool.String,
 };
 
 pub fn encodeNav(e: *Encoder, out: *std.ArrayList(u32), nav: *const InternPool.Nav) !bool {
     const start = out.items.len;
     if (!try appendRef(e, out, nav.ty) or !try appendRef(e, out, nav.val)) return finish(out, start, false);
-    try out.append(e.gpa, @as(u32, @intFromBool(nav.is_const)) | @as(u32, @intFromBool(nav.is_threadlocal)) << 1 | @as(u32, @backingInt(nav.linkage)) << 2);
+    try out.append(e.gpa, @as(u32, @intFromBool(nav.is_const)) | @as(u32, @intFromBool(nav.is_threadlocal)) << 1 | @as(u32, @backingInt(nav.linkage)) << 2 | @as(u32, @intFromBool(nav.section != .empty)) << 16);
     try append64(e.gpa, out, nav.alignment);
+    if (nav.section != .empty) try appendBytes(e.gpa, out, e.zcu.ip.stringSlice(nav.section));
     return true;
 }
 
@@ -893,6 +895,7 @@ pub fn decodeNav(d: anytype, words: []const u32) !?NavResult {
         .is_threadlocal = flags & 2 != 0,
         .linkage = @fromBackingInt(@intCast(@as(u8, @truncate(flags >> 2)))),
         .alignment = c.next64(),
+        .section = if (flags >> 16 != 0) try d.string(&c) else .empty,
     };
 }
 

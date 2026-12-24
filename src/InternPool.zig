@@ -360,6 +360,8 @@ pub const Nav = struct {
     linkage: Zir.Inst.Declaration.Unwrapped.Linkage = .normal,
     /// An explicit `align(n)` in bytes, or 0 for the type's alignment.
     alignment: u64 = 0,
+    /// Its `linksection`, or empty.
+    section: String = .empty,
 };
 
 /// The fields and layout of a declared container type (struct, enum, union,
@@ -1142,6 +1144,14 @@ pub fn createNav(ip: *InternPool, tid: Tid, nav: Nav) !NavIndex {
     ptr.* = nav;
     const i = try local.navs.append(ip.gpa, ptr);
     return @fromBackingInt(ip.wrap(tid, i));
+}
+
+/// Whether a declaration this build resolved has `linksection` `name`.
+pub fn hasSection(ip: *const InternPool, name: []const u8) bool {
+    for (ip.locals) |*l| for (l.navs.view()[0..l.navs.len.raw]) |nav| {
+        if (nav.section != .empty and std.mem.eql(u8, ip.stringSlice(nav.section), name)) return true;
+    };
+    return false;
 }
 
 pub fn getNav(ip: *const InternPool, nav: NavIndex) *Nav {

@@ -589,6 +589,7 @@ fn loadNavFallible(r: *Replay, nav_index: InternPool.NavIndex) !bool {
     nav.is_threadlocal = got.is_threadlocal;
     nav.linkage = got.linkage;
     nav.alignment = got.alignment;
+    nav.section = got.section;
     try r.commit(unit, g, refs);
     return true;
 }

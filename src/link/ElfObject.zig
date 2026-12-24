@@ -292,11 +292,16 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Elf.Options, symbols: 
     }
 
     // Debug info's and call frame information's.
-    if (DebugCtx.init(&c, arena, options.arch)) |d| try Dwarf.relocatableFields(c.contents(d.info), c.contents(d.line), d, DebugCtx.add);
+    if (DebugCtx.init(&c, arena, options.arch)) |d| {
+        if (options.sections.len != 0) {
+            const h = c.sections.items[d.ranges - 1].shdr;
+            Dwarf.dropRangesPast(image[h.offset..][0..h.size], c.sections.items[d.text - 1].shdr.size);
+        }
+        try Dwarf.relocatableFields(c.contents(d.info), c.contents(d.line), d, DebugCtx.add);
+    }
     if (c.find(".eh_frame")) |eh_k| {
         const eh = c.sections.items[eh_k - 1].shdr;
         const text = c.find(".text").?;
-        const text_addr = c.image_addr.items[text - 1];
         const bytes = c.contents(eh_k);
         const relas = &c.sections.items[eh_k - 1].relas;
         // FDEs follow the CIE up to the 0 terminator.
@@ -304,7 +309,8 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Elf.Options, symbols: 
         while (off + 4 < eh.size) : (off += 4 + std.mem.readInt(u32, bytes[off..][0..4], .little)) {
             const field = off + 8;
             const target = c.image_addr.items[eh_k - 1] + field +% @as(u64, @bitCast(@as(i64, std.mem.readInt(i32, bytes[field..][0..4], .little))));
-            try relas.append(arena, .{ .offset = field, .info = .{ .type = if (a64) @backingInt(elf.R_AARCH64.PREL32) else @backingInt(elf.R_X86_64.PC32), .sym = @intCast(text) }, .addend = @intCast(target - text_addr) });
+            const code = c.codeAt(target, text);
+            try relas.append(arena, .{ .offset = field, .info = .{ .type = if (a64) @backingInt(elf.R_AARCH64.PREL32) else @backingInt(elf.R_X86_64.PC32), .sym = code }, .addend = @intCast(target - c.image_addr.items[code - 1]) });
         }
     }
 
@@ -484,6 +490,8 @@ const Converter = struct {
                 continue;
             }
             if (h.type == .STRTAB or std.mem.eql(u8, name, ".eh_frame_hdr")) continue;
+            // GNU ld warns of an empty one.
+            if (h.size == 0 and (h.type == .PREINIT_ARRAY or h.type == .INIT_ARRAY or h.type == .FINI_ARRAY)) continue;
             if (std.mem.eql(u8, name, ".tdata")) c.tls_start = h.addr;
             var o = h;
             o.addr = 0;
@@ -508,6 +516,15 @@ const Converter = struct {
     fn find(c: *const Converter, name: []const u8) ?u32 {
         for (c.sections.items, 1..) |s, k| if (std.mem.eql(u8, s.name, name)) return @intCast(k);
         return null;
+    }
+
+    /// The object's index of the section with the code at image address
+    /// `addr`: `text`, .text's, or a section the program names.
+    fn codeAt(c: *const Converter, addr: u64, text: u32) u32 {
+        for (c.sections.items[text..], c.image_addr.items[text..], text + 1..) |s, start, k| {
+            if (s.shdr.flags.shf.EXECINSTR and addr >= start and addr < start + s.shdr.size) return @intCast(k);
+        }
+        return text;
     }
 
     fn contents(c: *const Converter, k: u32) []const u8 {
@@ -563,10 +580,14 @@ const DebugCtx = struct {
         const k = if (section == .info) d.info else d.line;
         const bytes = c.contents(k);
         const rela: elf.Elf64.Rela = switch (field) {
-            .addr => .{
-                .offset = offset,
-                .info = .{ .type = if (d.arch == .aarch64) @backingInt(elf.R_AARCH64.ABS64) else @backingInt(elf.R_X86_64.@"64"), .sym = d.text },
-                .addend = @intCast(std.mem.readInt(u64, bytes[offset..][0..8], .little) - c.image_addr.items[d.text - 1]),
+            .addr => rela: {
+                const addr = std.mem.readInt(u64, bytes[offset..][0..8], .little);
+                const code = c.codeAt(addr, d.text);
+                break :rela .{
+                    .offset = offset,
+                    .info = .{ .type = if (d.arch == .aarch64) @backingInt(elf.R_AARCH64.ABS64) else @backingInt(elf.R_X86_64.@"64"), .sym = code },
+                    .addend = @intCast(addr - c.image_addr.items[code - 1]),
+                };
             },
             .abbrev, .str, .line, .ranges => |f| .{
                 .offset = offset,

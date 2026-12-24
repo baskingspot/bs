@@ -496,7 +496,7 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
     if (cg.asm_extern_labels) cg.e.refs.sort();
     const key = try emit.funcKey(ir.func);
     for (cg.asm_defs.items) |d| try emit.defineAsmLabel(d.name, key, cg.e.labels.items[@backingInt(d.label)], d.flags);
-    if (emit.literalLinkSection(func.owner_nav)) |section| try emit.placeInSection(key, section);
+    if (emit.linkSection(func.owner_nav)) |section| try emit.placeInSection(key, section);
 
     emit.codegen_stats.functions += 1;
     emit.codegen_stats.ir_insts += ir.instructions.len;

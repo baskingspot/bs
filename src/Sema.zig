@@ -38,6 +38,7 @@ const Index = InternPool.Index;
 const Ir = @import("Ir.zig");
 const Ref = Ir.Inst.Ref;
 const IrPrint = @import("Ir/print.zig");
+const Sections = @import("link/Sections.zig");
 const Linter = @import("lint/Linter.zig");
 const lint_rules = @import("lint/rules.zig");
 const Type = @import("Type.zig");
@@ -1328,6 +1329,9 @@ fn checkDeclPlacement(sema: *Sema, block: *Block, src: Src, nav: *InternPool.Nav
         const bytes = try sema.resolveConstString(block, section_src, try sema.resolveInlineBody(block, body, nav.zir_inst));
         if (std.mem.findScalar(u8, bytes, 0) != null) return sema.fail(block, section_src, "linksection cannot contain null bytes", .{});
         if (bytes.len == 0) return sema.fail(block, section_src, "linksection cannot be empty", .{});
+        if (sema.ip.target == .aarch64_macos and decl.linkage != .@"extern" and Type.class(sema.ip, ty) != .@"fn" and Sections.machoSection(bytes) == null)
+            return sema.fail(block, section_src, "bs does not place variables in Mach-O section '{s}' yet", .{bytes});
+        nav.section = try sema.ip.getString(Zcu.tid, bytes);
     }
     if (decl.addrspace_body) |body| {
         const as_src: Src = .{ .base = src.base, .loc = .{ .decl_addrspace = .zero } };

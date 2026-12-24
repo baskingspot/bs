@@ -1187,11 +1187,11 @@ comptime arguments are run-time values in the lowered code (uucode's
   relocation for a conditional branch, and the labels are a unit's cache
   reference (`Manifest.Ref.Kind.asm_label`, with its offset and atom), so
   a label that moves is an external change and an edit build falls back.
-  Functions that state one literal `linksection` are kept together in
+  Functions with one `linksection` are kept together in
   source order (`Emit.link_sections`, `groupByOwner`), as LLVM keeps a
   section's functions, so a `tbz` reaches and the distances between them,
-  which such branches encode, are LLVM's; every function is still in
-  `.text`;
+  which such branches encode, are LLVM's; on Mach-O they are still in
+  `__text`;
   `.p2align`, `.align` and `.balign` with an optional most padding,
   which pad with nops (`Encoder.alignTo`) and raise `Encoder.alignment`,
   which the function's atom takes, so the padded offset is aligned in
@@ -4905,13 +4905,31 @@ when the section and alignment match. Fixed-size SHF_MERGE sections
 a merged section's middle maps its offset to (the containing entry, the
 offset within it) by binary search.
 
-**Sections with bounds.** ELF linkers define `__start_<name>` and
-`__stop_<name>` around an output section named as a C identifier, which C
-code uses to collect entries from every object. The objects' sections of
-such a name are one atom (`ElfInput.Named`), in input order, and the two
-names its ends. Zig declarations with a `linksection` stay outside it, so
-a program that has both and reads the bounds is an error, not a silent
-omission.
+**Named sections.** A Zig declaration's `linksection`, a string Sema
+evaluates into `Nav.section`, which is part of the declaration's cached
+result, and a C object's section that lld would not merge into a standard
+one (`Sections.isKept`) name an output section. Atoms keep their
+`Atom.Section`; a side table gives the name (`Emit.link_sections`, a
+`link_section` reference in the cache). `Sections.order` puts the named
+atoms last, by section, Zig's before the objects', so that each section is
+a run at the end of its `Atom.Section`, and the linker only cuts the
+header there and defines the ends, `__start_<name>` and `__stop_<name>`
+(`Elf.Options.sections`). An ELF object is made from the image, so it has
+the sections too. The step runs only if there is such a name.
+
+- `.init_array`, `.init_array.<n>` and the others are the arrays, ordered
+  by priority with the objects' entries.
+- The type and flags are LLVM's: constants are read-only (upstream's own
+  backend makes them writable), thread-locals are TLS, a `.bss.<x>`
+  section takes no room in the file and any other does. One writable atom
+  makes the whole section writable. Entries keep their natural alignment;
+  upstream's own backend puts each on 16 bytes, which breaks arrays.
+- A section with both functions and data, which upstream links writable
+  and executable, is an error.
+- A relink of an executable goes by key (`linkWithInputs`). One of an
+  object or an archive falls back to a full build.
+- On Mach-O, `__DATA,__mod_init_func` is the init array, and another
+  section than the standard ones is an error for a variable.
 
 **COMDAT groups.** The first group with a given signature, in input
 order, is kept; a section group without GRP_COMDAT is no such group. Later groups' sections are dropped before conversion,

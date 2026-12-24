@@ -33,6 +33,7 @@ test {
     _ = @import("cpu.zig");
     _ = @import("link/Atom.zig");
     _ = @import("link/Elf.zig");
+    _ = @import("link/Sections.zig");
     _ = @import("link/VersionScript.zig");
     _ = @import("link/ElfObject.zig");
     _ = @import("link/Glibc.zig");

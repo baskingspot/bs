@@ -322,6 +322,27 @@ fn buildLineHeader(arena: Allocator, line: *Io.Writer, files: []const []const u8
 /// programs' headers declare them.
 const standard_opcode_lengths = [_]u8{ 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1 };
 
+/// Cuts `ranges`, .debug_rnglists as `place` and `ChunkWriter` wrote it, off
+/// at `text_len`: a relocatable object's code in other sections than .text
+/// does not stay at its distance from the unit's low_pc, so ranges there
+/// would claim other code.
+pub fn dropRangesPast(ranges: []u8, text_len: u64) void {
+    var at: usize = rnglists_header_len;
+    while (at < ranges.len) {
+        if (ranges[at] == DW.RLE.end_of_list) {
+            at += 1;
+            continue;
+        }
+        var bounds: [2]u64 = @splat(0);
+        for (&bounds, [_]usize{ 1, 6 }) |*b, off| for (ranges[at + off ..][0..5], 0..) |byte, i| {
+            b.* |= @as(u64, byte & 0x7f) << @intCast(7 * i);
+        };
+        ranges[at + 1 .. at + 6][0..5].* = paddedUleb5(@min(bounds[0], text_len));
+        ranges[at + 6 .. at + 11][0..5].* = paddedUleb5(@min(bounds[1], text_len));
+        at += range_len;
+    }
+}
+
 /// What a field that a relocatable object relocates holds: an address in
 /// .text, or an offset in .debug_abbrev, .debug_str, .debug_line, or
 /// .debug_rnglists.
@@ -809,6 +830,11 @@ pub fn layOutChunk(l: anytype, chunk: usize, task: usize, text: u3) void {
         const a = l.input.atom(atom);
         part.info_len += subprogramSize(d, a.name);
         part.line_len += sequenceSize(d);
+        // Other inputs' code may be between two named sections (ELF only).
+        if (@hasField(@TypeOf(l.*), "named")) if (l.named.len != 0 and j > begin and l.startsSection(l.input.debugAtom(j - 1), atom)) {
+            run_unit = no_run;
+            entry_run_unit = no_run;
+        };
         if (unit != entry_run_unit) {
             part.n_entry_runs += 1;
             entry_run_unit = unit;
@@ -1033,9 +1059,12 @@ pub const ChunkWriter = struct {
         if (size > pos) w.piece(k, addr + pos, addr + size);
     }
 
+    /// Ends the current runs.
     pub fn finish(w: *ChunkWriter) void {
         if (w.k != no_run) w.endRun();
         if (w.entry_k != no_run) w.endEntryRun();
+        w.k = no_run;
+        w.entry_k = no_run;
     }
 
     fn endRun(w: *ChunkWriter) void {

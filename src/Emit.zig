@@ -52,6 +52,7 @@ const MachO = @import("link/MachO.zig");
 const MachODylib = @import("link/MachODylib.zig");
 const MachOInput = @import("link/MachOInput.zig");
 const MachOObject = @import("link/MachOObject.zig");
+const Sections = @import("link/Sections.zig");
 const VersionScript = @import("link/VersionScript.zig");
 const RtCode = @import("RtCode.zig");
 const Sema = @import("Sema.zig");
@@ -94,9 +95,16 @@ asm_symbols: std.array_hash_map.String(ExternTarget),
 /// code and C objects know them by (`asmSymbolName`), at offsets in the
 /// functions' atoms (`defineAsmLabel`).
 asm_labels: std.array_hash_map.String(AsmLabel),
-/// The `linksection` of functions that state a literal one, by their
-/// atoms' keys (`placeInSection`), which `groupByOwner` keeps together.
-link_sections: std.AutoHashMapUnmanaged(SymbolKey, LinkSection),
+/// The bounds of named sections that something names (`namedBound`), each
+/// with its section's name.
+named_bounds: std.array_hash_map.Auto(SymbolKey, []const u8),
+/// The sections of the atoms that a `linksection` or an object places, by
+/// their keys (`placeInSection`), which `groupByOwner` keeps together.
+link_sections: Sections.Places,
+/// The atoms and debug entries in the order the link takes them, and the
+/// sections the program names, where `finish` found any
+/// (`orderSections`).
+ordered: ?Ordered,
 /// Whether code reads `error_name_table`.
 uses_error_names: bool,
 /// Compile errors that codegen reports (unsupported constructs), rendered
@@ -647,7 +655,7 @@ pub const UnitRef = struct {
         /// `defineAsmLabel`; the name is owned by the Emit that defined it.
         asm_label: struct { name: []const u8, label: AsmLabel },
         /// `placeInSection`; the strings are owned by the Emit that placed it.
-        link_section: struct { key: SymbolKey, section: LinkSection },
+        link_section: struct { key: SymbolKey, section: Sections.Place },
         /// The code depends on what the compilation exports (`tlsTarget`,
         /// `pcrelTarget`), which is no dependency of the unit.
         exports,
@@ -670,34 +678,16 @@ pub fn asmSymbolName(target: InternPool.Target, name: []const u8) []const u8 {
     return name;
 }
 
-/// A function's `linksection`, and where it is declared, which orders a
-/// section's functions as the source does.
-pub const LinkSection = struct { name: []const u8, path: []const u8, line: u32 };
-
-/// The `linksection` function `nav` states as a string literal, or null.
-/// bs places every function in `.text` (docs/slop/architecture.md,
-/// "Sections"); this only keeps one section's functions together.
-pub fn literalLinkSection(emit: *Emit, nav_index: InternPool.NavIndex) ?LinkSection {
+/// The `linksection` of declaration `nav_index`, or null.
+pub fn linkSection(emit: *Emit, nav_index: InternPool.NavIndex) ?Sections.Place {
     const nav = emit.zcu.ip.getNav(nav_index);
+    if (nav.section == .empty) return null;
     const file = emit.zcu.file(nav.file);
-    const zir = &file.zir;
-    const decl = zir.getDeclaration(nav.zir_inst);
-    const body = decl.linksection_body orelse return null;
-    var name: ?[]const u8 = null;
-    for (body) |inst| switch (zir.instructions.items(.tag)[@backingInt(inst)]) {
-        .str => {
-            if (name != null) return null;
-            const str = zir.instructions.items(.data)[@backingInt(inst)].str;
-            name = str.get(zir.*);
-        },
-        .as_node, .break_inline => {},
-        else => return null,
-    };
-    return .{ .name = name orelse return null, .path = file.display_path, .line = decl.src_line };
+    return .{ .name = emit.zcu.ip.stringSlice(nav.section), .path = file.display_path, .line = file.zir.getDeclaration(nav.zir_inst).src_line };
 }
 
-/// Records that function atom `key` is in section `section`.
-pub fn placeInSection(emit: *Emit, key: SymbolKey, section: LinkSection) !void {
+/// Records that atom `key` is in section `section`.
+pub fn placeInSection(emit: *Emit, key: SymbolKey, section: Sections.Place) !void {
     try emit.link_sections.put(emit.gpa, key, section);
     try emit.addRef(.{ .link_section = .{ .key = key, .section = section } });
 }
@@ -718,7 +708,7 @@ fn putAsmLabel(emit: *Emit, name: []const u8, label: AsmLabel) !void {
 }
 
 pub fn init(gpa: Allocator, zcu: *Zcu) Emit {
-    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .link_sections = .empty, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .inputs_deferred = false, .needs_inputs = false, .has_inputs = false, .imports = .empty, .copies = .empty, .copy_aliases = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
+    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .named_bounds = .empty, .link_sections = .empty, .ordered = null, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .inputs_deferred = false, .needs_inputs = false, .has_inputs = false, .imports = .empty, .copies = .empty, .copy_aliases = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
 }
 
 pub fn deinit(emit: *Emit) void {
@@ -733,6 +723,7 @@ pub fn deinit(emit: *Emit) void {
     emit.asm_symbols.deinit(gpa);
     emit.asm_labels.deinit(gpa);
     emit.link_sections.deinit(gpa);
+    emit.named_bounds.deinit(gpa);
     emit.imports.deinit(gpa);
     emit.copies.deinit(gpa);
     emit.exports.deinit(gpa);
@@ -1313,6 +1304,11 @@ const InputResolver = struct {
     /// A weak name that nothing defines, which a C-only executable
     /// imports for its GOT loads and calls, as lld does; null where it
     /// resolves to 0, as in upstream's own links of Zig code.
+    pub fn sectionBound(r: InputResolver, name: []const u8) !?SymbolKey {
+        const key = try r.emit.namedBound(name);
+        return key;
+    }
+
     pub fn weakImport(r: InputResolver, name: []const u8) !?SymbolKey {
         if (!r.emit.lld or r.emit.shared) return null;
         const result = try r.emit.useImport(name, .{ .weak = true });
@@ -1382,13 +1378,8 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
         emit.version_locals = locals.items;
     };
     const converted = try in.convert(InputResolver{ .emit = emit });
-    // The Zig code's declarations are not in the sections they name, so
-    // the bounds of the objects' would leave them out.
-    if (in.named.?.count() != 0) for (emit.navs.keys()) |nav| {
-        const section = emit.literalLinkSection(nav) orelse continue;
-        const n = in.named.?.get(section.name) orelse continue;
-        if (n.bounded) try in.errors.append(in.arena, try in.arena.print("{0s}:{1d}: bs does not place Zig declarations in section '{2s}' with the objects', whose bounds the program reads (__start_{2s}, __stop_{2s}); declare it in C", .{ section.path, section.line + 1, section.name }));
-    };
+    // Zig's own array entries are ordered with the objects'.
+    for (converted.places) |p| try emit.link_sections.put(emit.gpa, p.key, .{ .name = p.name, .path = "", .line = 0 });
     for (in.errors.items) |msg| try emit.zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "{s}", .{msg});
     if (in.errors.items.len != 0) return false;
     emit.owner = .input;
@@ -1778,6 +1769,7 @@ pub fn finish(emit: *Emit) !bool {
 
     try groupByOwner(emit.gpa, &emit.atoms, &emit.atom_owners, &emit.debug, &emit.link_sections);
     try emit.nameAtoms();
+    if (!try emit.orderSections()) return false;
     // The symbols by name, not in the order analysis or the cache's loading
     // found them, so that the output is a function of its atoms as the link
     // order is (`groupByOwner`).
@@ -1800,6 +1792,46 @@ pub fn finish(emit: *Emit) !bool {
         try emit.error_values.append(emit.gpa, .{ .key = errorKey(ip, name), .value = try ip.errorValue(name) });
     }
     try emit.error_values.append(emit.gpa, .{ .key = errors_len, .value = ip.error_names.items.len - 1 });
+    return true;
+}
+
+const Ordered = struct { atoms: []const Atom, debug: []const Atom.Debug, outputs: []const Sections.Output };
+
+/// Fills `ordered` if the program names sections. Returns false after
+/// reporting a section that cannot be one.
+fn orderSections(emit: *Emit) !bool {
+    // The objects' arrays alone are in order already (`ElfInput.convert`).
+    var it = emit.link_sections.valueIterator();
+    const any = while (it.next()) |p| {
+        if (if (p.path.len == 0) Sections.arrayOf(p.name) == null else !Sections.isStandard(p.name)) break true;
+    } else emit.named_bounds.count() != 0;
+    if (!any or emit.zcu.ip.target == .aarch64_macos) return true;
+    const arena = emit.allocator();
+    const input: Elf.AtomSlice = .{ .atoms = emit.atoms.items, .debug_entries = emit.debug.items };
+    var mixed: []const u8 = "";
+    const o = Sections.order(arena, input, &emit.link_sections, emit.pic != .none or emit.glibc != null, &mixed) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.MixedSection => {
+            try emit.zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "section '{s}' holds both functions and data, or thread-local and other data, which bs does not link", .{mixed});
+            return false;
+        },
+    };
+    const debug_of = try arena.alloc(u32, emit.debug.items.len);
+    for (debug_of, emit.debug.items) |*of, d| of.* = d.atom;
+    const d = try Sections.orderDebug(arena, o.atoms, debug_of);
+    const atoms = try arena.alloc(Atom, o.atoms.len);
+    for (atoms, o.atoms) |*a, i| a.* = o.changed.get(i) orelse emit.atoms.items[i];
+    const debug = try arena.alloc(Atom.Debug, d.debug.len);
+    for (debug, d.debug) |*to, j| {
+        to.* = emit.debug.items[j];
+        to.atom = d.positions[to.atom];
+    }
+    emit.ordered = .{ .atoms = atoms, .debug = debug, .outputs = o.outputs };
+    // A section none of whose declarations the program has is empty.
+    bounds: for (emit.named_bounds.keys(), emit.named_bounds.values()) |key, name| {
+        for (o.outputs) |out| if (std.mem.eql(u8, out.name, name)) continue :bounds;
+        try emit.error_values.append(emit.gpa, .{ .key = key, .value = 0 });
+    }
     return true;
 }
 
@@ -1873,17 +1905,17 @@ pub fn funcDebugName(emit: *Emit, func: Index) ![]const u8 {
 
 /// LLVM's code for the compiler_rt functions among the atoms, for the link
 /// alone: the cache is recording the atoms themselves.
-fn swaps(emit: *Emit, arena: Allocator) !?*const Atom.Swaps {
+fn swaps(emit: *Emit, arena: Allocator, link_atoms: []const Atom, debug: []const Atom.Debug) !?*const Atom.Swaps {
     const rt = emit.rt_code orelse return null;
     var indexes: std.ArrayList(usize) = .empty;
     var atoms: std.ArrayList(Atom) = .empty;
-    for (emit.atoms.items, 0..) |a, i| {
+    for (link_atoms, 0..) |a, i| {
         if (a.section != .text or !std.mem.startsWith(u8, a.name, "compiler_rt.") or !rt.by_symbol.contains(a.key)) continue;
         try indexes.append(arena, i);
         try atoms.append(arena, a);
     }
-    const s = try rt.swaps(arena, emit.atoms.items.len, indexes.items, atoms.items);
-    for (emit.debug.items) |d| if (s.set.isSet(d.atom)) try s.debug.put(arena, d.atom, Atom.Swaps.debugOf(d));
+    const s = try rt.swaps(arena, link_atoms.len, indexes.items, atoms.items);
+    for (debug) |d| if (s.set.isSet(d.atom)) try s.debug.put(arena, d.atom, Atom.Swaps.debugOf(d));
     return s;
 }
 
@@ -1957,7 +1989,9 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
         const a = alias_arena.allocator();
         break :l try std.mem.concat(a, Elf.LocalSymbol, &.{ emit.input_symbols, try aliasSymbols(a, emit.exports.items, try std.mem.concat(a, RtName, &.{ try rtNames(a, emit.atoms.items), try emit.asmLabelNames(a) })) });
     };
-    const options: Elf.Options = .{ .entry = emit.entry, .arch = if (emit.zcu.ip.target.arch() == .aarch64) .aarch64 else .x86_64, .values = emit.error_values.items, .diag = &diag, .debug = emit.debug.items, .comp_dir = cwd, .stack_size = emit.stack_size, .pic = emit.pic != .none, .local_symbols = local_symbols, .input_sections = emit.input_sections, .aliases = emit.aliases.items, .strip = emit.strip, .swaps = try emit.swaps(alias_arena.allocator()) };
+    const atoms = if (emit.ordered) |o| o.atoms else emit.atoms.items;
+    const debug = if (emit.ordered) |o| o.debug else emit.debug.items;
+    const options: Elf.Options = .{ .entry = emit.entry, .arch = if (emit.zcu.ip.target.arch() == .aarch64) .aarch64 else .x86_64, .values = emit.error_values.items, .diag = &diag, .debug = debug, .comp_dir = cwd, .stack_size = emit.stack_size, .pic = emit.pic != .none, .local_symbols = local_symbols, .input_sections = emit.input_sections, .aliases = emit.aliases.items, .strip = emit.strip, .swaps = try emit.swaps(alias_arena.allocator(), atoms, debug), .sections = if (emit.ordered) |o| o.outputs else &.{} };
     const imports = try emit.gpa.alloc(ElfObject.Import, emit.imports.count());
     defer emit.gpa.free(imports);
     for (imports, emit.imports.keys(), emit.imports.values()) |*imp, name, f| imp.* = .{ .key = importKey(name), .name = name, .weak = f.weak, .hidden = f.hidden, .tls = f.tls };
@@ -1983,7 +2017,7 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
         dynamic.runpath = emit.runpath;
         var exe_options = options;
         exe_options.dynamic = &dynamic;
-        break :exe Elf.link(emit.gpa, io, dir, sub_path, emit.atoms.items, exe_options);
+        break :exe Elf.link(emit.gpa, io, dir, sub_path, atoms, exe_options);
     } else if (emit.shared) shared: {
         // With glibc, its libraries are needed and its symbols versioned.
         var arena_state: std.heap.ArenaAllocator = .init(emit.gpa);
@@ -2005,12 +2039,12 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
             const a = alias_arena.allocator();
             shared_options.local_symbols = try std.mem.concat(a, Elf.LocalSymbol, &.{ emit.input_symbols, try aliasSymbols(a, exports, try std.mem.concat(a, RtName, &.{ try rtNames(a, emit.atoms.items), try emit.asmLabelNames(a) })) });
         }
-        break :shared Elf.link(emit.gpa, io, dir, sub_path, emit.atoms.items, shared_options);
+        break :shared Elf.link(emit.gpa, io, dir, sub_path, atoms, shared_options);
     } else if (emit.obj)
-        emit.linkObject(io, dir, sub_path, options, .{ .exports = emit.exports.items, .imports = imports })
+        emit.linkObject(io, dir, sub_path, atoms, options, .{ .exports = emit.exports.items, .imports = imports })
     else if (emit.image) |image| memory: {
-        image.* = Elf.emit(emit.gpa, io, emit.atoms.items, options) catch |err| break :memory err;
-    } else Elf.link(emit.gpa, io, dir, sub_path, emit.atoms.items, options);
+        image.* = Elf.emit(emit.gpa, io, atoms, options) catch |err| break :memory err;
+    } else Elf.link(emit.gpa, io, dir, sub_path, atoms, options);
     result catch |err| {
         try emit.linkFailed(err, diag);
         return false;
@@ -2018,9 +2052,9 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
     return true;
 }
 
-fn linkObject(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8, options: Elf.Options, symbols: ElfObject.Symbols) !void {
-    const image = emit.image orelse return ElfObject.link(emit.gpa, io, dir, sub_path, emit.atoms.items, options, symbols);
-    image.* = try ElfObject.emit(emit.gpa, io, emit.atoms.items, options, symbols);
+fn linkObject(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Elf.Options, symbols: ElfObject.Symbols) !void {
+    const image = emit.image orelse return ElfObject.link(emit.gpa, io, dir, sub_path, atoms, options, symbols);
+    image.* = try ElfObject.emit(emit.gpa, io, atoms, options, symbols);
 }
 
 /// A name compiler_rt exports its function `key` under (`rtNames`), or,
@@ -2545,15 +2579,13 @@ fn externTarget(emit: *Emit, name: []const u8, weak: bool) !?ExternTarget {
     const key = if (emit.shared and emit.zcu.ip.target == .aarch64_macos)
         try emit.exportTarget(name)
     else if (emit.shared)
-        try emit.userExport(name) orelse try emit.rtExport(name) orelse
+        try emit.userExport(name) orelse try emit.rtExport(name) orelse try emit.namedBound(name) orelse
             if (std.mem.eql(u8, name, "_DYNAMIC")) ElfDynamic.dynamic_key else try emit.useImport(name, .{ .weak = weak })
-    else if (emit.inputs != null)
-        try emit.userExport(name) orelse sectionBound(name) orelse arrayBound(name) orelse try emit.exportTarget(name)
-    else if (emit.obj)
+    else if (emit.obj and emit.inputs == null)
         try emit.userExport(name) orelse try emit.useImport(name, .{ .weak = weak })
     else
-        sectionBound(name) orelse try emit.exportTarget(name);
-    return .{ .key = key orelse return null };
+        try emit.userExport(name) orelse sectionBound(name) orelse arrayBound(name) orelse try emit.exportTarget(name);
+    return .{ .key = key orelse try emit.namedBound(name) orelse return null };
 }
 
 /// The relocation target of the address of external symbol `name` in
@@ -2597,10 +2629,20 @@ pub fn sectionBound(name: []const u8) ?SymbolKey {
     return null;
 }
 
+/// The bound of a section the program names, which the linker defines as
+/// `name` (`__start_<section>`, `__stop_<section>`), or null.
+fn namedBound(emit: *Emit, name: []const u8) !?SymbolKey {
+    const bound = Sections.boundOf(name) orelse return null;
+    const ip = &emit.zcu.ip;
+    if (ip.target == .aarch64_macos) return null;
+    const in_object = if (emit.inputs) |in| in.elf.hasSection(bound.name) else false;
+    if (!in_object and !ip.hasSection(bound.name)) return null;
+    try emit.named_bounds.put(emit.gpa, bound.key, bound.name);
+    return bound.key;
+}
+
 /// The bound of an init or fini array the linker defines as `name`
-/// (`__init_array_start` and the others). Only with object inputs, which
-/// are what fill the arrays: without them std.start's weak references
-/// stay null, and its outputs stay as they were.
+/// (`__init_array_start` and the others).
 pub fn arrayBound(name: []const u8) ?SymbolKey {
     inline for (.{ Atom.Section.preinit_array, Atom.Section.init_array, Atom.Section.fini_array }) |s| {
         if (std.mem.eql(u8, name, "__" ++ @tagName(s) ++ "_start")) return .sectionBound(s, .start);
@@ -2748,7 +2790,7 @@ fn appendAtom(emit: *Emit, atom: Atom) !void {
 /// in source order, at the place of the first one, as LLVM keeps them in
 /// one section: their inline assembly may branch to each other's labels,
 /// whose distances depend on that layout.
-pub fn groupByOwner(gpa: Allocator, atoms: *std.ArrayList(Atom), owners: *std.ArrayList(Owner), debug: *std.ArrayList(Atom.Debug), sections: *const std.AutoHashMapUnmanaged(SymbolKey, LinkSection)) !void {
+pub fn groupByOwner(gpa: Allocator, atoms: *std.ArrayList(Atom), owners: *std.ArrayList(Owner), debug: *std.ArrayList(Atom.Debug), sections: *const Sections.Places) !void {
     const Group = union(enum) { unit: Zcu.AnalUnit, content: SymbolKey, link, input };
     const dropped = std.math.maxInt(u32);
     const n = atoms.items.len;
@@ -2790,7 +2832,7 @@ pub fn groupByOwner(gpa: Allocator, atoms: *std.ArrayList(Atom), owners: *std.Ar
     for (order, 0..) |*o, i| o.* = @intCast(i);
     // Each group's section, from its first atom, and each section's
     // place: the least first-atom key of its groups.
-    const group_section = try gpa.alloc(?LinkSection, groups.count());
+    const group_section = try gpa.alloc(?Sections.Place, groups.count());
     defer gpa.free(group_section);
     var anchors: std.StringHashMapUnmanaged(u128) = .empty;
     defer anchors.deinit(gpa);
@@ -2807,7 +2849,7 @@ pub fn groupByOwner(gpa: Allocator, atoms: *std.ArrayList(Atom), owners: *std.Ar
         groups: []const Group,
         starts: []const u32,
         by_group: []const u32,
-        group_section: []const ?LinkSection,
+        group_section: []const ?Sections.Place,
         anchors: *const std.StringHashMapUnmanaged(u128),
 
         const Self = @This();
@@ -3185,13 +3227,21 @@ fn lowerNav(emit: *Emit, nav_index: InternPool.NavIndex) !void {
     // it, rather than bytes in the file (and in every thread's copy of the
     // TLS template): std's 256 KiB signal stack is one. Constants stay in
     // .rodata, as LLVM keeps them.
+    //
+    // One in a section of its own is, as LLVM places it, in the file unless
+    // the section is a `.bss` or `.tbss` one, and an array's entries are the
+    // array's.
+    const section = if (nav.section == .empty) "" else ip.stringSlice(nav.section);
+    const array = if (section.len == 0) null else if (ip.target != .aarch64_macos) Sections.arrayOf(section) else if (Sections.machoSection(section) == .init_array) Atom.Section.init_array else null;
+    if (section.len != 0 and ip.target != .aarch64_macos) try emit.placeInSection(key, emit.linkSection(nav_index).?);
     if (!nav.is_const and refs.relocs.items.len == 0 and
+        (section.len == 0 or Sections.isStandard(section) or std.mem.startsWith(u8, section, if (nav.is_threadlocal) ".tbss." else ".bss.")) and
         (ip.keyTag(nav.val) == .undef or std.mem.allEqual(u8, bytes, 0)))
         return emit.addAtom(.{ .key = key, .name = name_later, .section = if (nav.is_threadlocal) .tbss else .bss, .alignment = alignment, .zero_fill = bytes.len, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none });
     try emit.addAtom(.{
         .key = key,
         .name = name_later,
-        .section = if (nav.is_threadlocal) .tdata else if (nav.is_const) .rodata else .data,
+        .section = array orelse if (nav.is_threadlocal) .tdata else if (std.mem.startsWith(u8, section, ".text.")) .text else if (nav.is_const) .rodata else .data,
         .alignment = alignment,
         .bytes = bytes,
         .zero_fill = 0,

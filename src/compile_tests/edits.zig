@@ -1435,3 +1435,43 @@ test "edit that moves a type to where another one was" {
         }
     }.check);
 }
+
+// The section of a variable or a function is a result of its declaration,
+// whatever file its name comes from.
+test "edits to the name of a linksection" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig",
+                \\const names = @import("names.zig");
+                \\export var a: u8 linksection("first") = 1;
+                \\export var b: u8 linksection(names.data) = 2;
+                \\noinline fn f() linksection(names.code) u8 {
+                \\    return 4;
+                \\}
+                \\extern const __start_first: u8;
+                \\extern const __stop_first: u8;
+                \\extern const __start_code: u8;
+                \\extern const __stop_code: u8;
+                \\pub fn main() u8 {
+                \\    const len: u8 = @truncate(@intFromPtr(&__stop_first) - @intFromPtr(&__start_first));
+                \\    const inside = @intFromPtr(&f) -% @intFromPtr(&__start_code) < @intFromPtr(&__stop_code) - @intFromPtr(&__start_code);
+                \\    return len * 10 + f() + @intFromBool(inside);
+                \\}
+                \\noinline fn g() linksection("code") callconv(.c) void {}
+                \\comptime {
+                \\    @export(&g, .{ .name = "g" });
+                \\}
+                \\
+            );
+            for ([_]struct { []const u8, []const u8, u8 }{
+                .{ "first", "code", 25 },
+                .{ "second", "code", 15 },
+                .{ "second", ".text.other", 14 },
+                .{ "first", "code", 25 },
+            }) |step| {
+                try p.write("names.zig", try p.arena.print("pub const data = \"{s}\";\npub const code = \"{s}\";\n", .{ step[0], step[1] }));
+                try p.expectExit("m.zig", .{}, step[2]);
+            }
+        }
+    }.check);
+}
