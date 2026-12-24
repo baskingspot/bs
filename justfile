@@ -38,7 +38,14 @@ generated case="":
 [doc("The unit tests, the default suite, and what another linker, loader, CPU or build runner must judge")]
 [group("test")]
 test *ARGS:
-    zig build test --summary failures {{ ARGS }}
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ -z "${GITHUB_ACTIONS:-}" ]; then exec zig build test --summary failures {{ ARGS }}; fi
+    # Annotations are what GitHub's API shows of a job without its log.
+    log=$(mktemp)
+    zig build test --summary failures {{ ARGS }} 2>&1 | tee "$log" && exit
+    tail -c 21000 "$log" | tr -d '\r' | split -C 3500 --filter='printf "::error::%s\n" "$(sed "s/%/%25/g" | sed ":a;N;\$!ba;s/\n/%0A/g")"'
+    exit 1
 
 [doc("Some of build.zig's test steps, such as test-link (`zig build --help` describes each)")]
 [group("test")]
