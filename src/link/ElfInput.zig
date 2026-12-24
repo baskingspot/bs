@@ -13,7 +13,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const elf = std.elf;
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 const Archive = @import("Archive.zig");
 const Atom = @import("Atom.zig");
@@ -776,6 +778,44 @@ pub fn dynamicExports(in: *ElfInput, skip: anytype) ![]ElfDynamic.Export {
     return out.items;
 }
 
+/// The contents of SHF_COMPRESSED section `bytes` (`-gz`), or null if they
+/// are not what its header says.
+fn decompress(arena: Allocator, bytes: []const u8) Allocator.Error!?[]const u8 {
+    if (bytes.len < @sizeOf(elf.Elf64_Chdr)) return null;
+    const header = std.mem.bytesToValue(elf.Elf64_Chdr, bytes[0..@sizeOf(elf.Elf64_Chdr)]);
+    // The densest there is: zstd's block of 128 KiB of one byte takes four.
+    if (header.ch_size / (1 << 15) > bytes.len) return null;
+    var in: Io.Reader = .fixed(bytes[@sizeOf(elf.Elf64_Chdr)..]);
+    var out: Io.Writer = .fixed(try arena.alloc(u8, @intCast(header.ch_size)));
+    switch (header.ch_type) {
+        .ZLIB => {
+            var stream: std.compress.flate.Decompress = .init(&in, .zlib, &.{});
+            _ = stream.reader.streamRemaining(&out) catch return null;
+        },
+        .ZSTD => {
+            const zstd = std.compress.zstd;
+            var stream: zstd.Decompress = .init(&in, try arena.alloc(u8, zstd.default_window_len + zstd.block_size_max), .{});
+            _ = stream.reader.streamRemaining(&out) catch return null;
+        },
+        else => return null,
+    }
+    return if (out.end == out.buffer.len) out.buffer else null;
+}
+
+test decompress {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const text = "abcabcabcabcabcabc-end";
+    for ([_]elf.COMPRESS{ .ZLIB, .ZSTD }, [_][]const u8{
+        "\x78\xda\x4b\x4c\x4a\x4e\x44\x45\xba\xa9\x79\x29\x00\x60\x33\x08\x49",
+        "\x28\xb5\x2f\xfd\x24\x16\x6d\x00\x00\x38\x61\x62\x63\x2d\x65\x6e\x64\x01\x00\x76\x6e\x08\x6e\x51\xf5\x91",
+    }) |kind, data| for ([_]u64{ text.len, text.len + 1, text.len - 1 }) |size| {
+        const header: elf.Elf64_Chdr = .{ .ch_type = kind, .ch_size = size, .ch_addralign = 1 };
+        const got = try decompress(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ std.mem.asBytes(&header), data }));
+        try testing.expectEqualDeep(if (size == text.len) @as([]const u8, text) else null, got);
+    };
+}
+
 /// The contents of a `Named` atom, as its sections convert.
 const NamedPart = struct { bytes: []u8, list: Atom.RelocList };
 
@@ -961,12 +1001,13 @@ fn Converter(comptime Ctx: type) type {
                 const kind = Elf.InputKind.fromName(name) orelse continue;
                 // Only an allocated .eh_frame is the unwinder's.
                 if ((kind == .eh_frame) != (sh.sh_flags & elf.SHF_ALLOC != 0)) continue;
-                if (sh.sh_flags & elf.SHF_COMPRESSED != 0) {
-                    try c.fail("{s}: bs does not link compressed debug sections ('{s}') yet; compile without -gz", .{ o.path, name });
+                var bytes = o.sectionBytes(i);
+                if (sh.sh_flags & elf.SHF_COMPRESSED != 0) bytes = try decompress(arena, bytes) orelse {
+                    try c.fail("{s}: section '{s}' is not compressed as its header says", .{ o.path, name });
                     continue;
-                }
+                };
                 c.input_of[i] = @intCast(c.sections.items.len);
-                try c.sections.append(arena, .{ .kind = kind, .name = o.path, .bytes = o.sectionBytes(i) });
+                try c.sections.append(arena, .{ .kind = kind, .name = o.path, .bytes = bytes });
             }
             for (c.input_of, 0..) |n, i| {
                 if (n == no_input) continue;

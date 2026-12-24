@@ -4956,8 +4956,8 @@ through them.
   kinds) get headers and names of their own after .debug_str, only when
   present, so outputs without inputs stay byte-identical. Units of any
   DWARF version mix: each input unit keeps its own header, abbreviations
-  and string offsets. Strings are not merged. Compressed sections (`-gz`)
-  are an error.
+  and string offsets. Strings are not merged. Compressed sections
+  (`-gz`, zlib or zstd) are decompressed first.
 - C++ exceptions: a CIE's personality pointer (indirect pcrel through
   the COMDAT `DW.ref.__gxx_personality_v0`) and an FDE's LSDA pointer
   are ordinary `pc32` relocations; `.gcc_except_table` is a rodata atom
