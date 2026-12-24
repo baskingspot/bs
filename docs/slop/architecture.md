@@ -7774,12 +7774,15 @@ byte-identical for every n.
 - *Debug.* std.start's SafeAllocator also records a 7-frame stack trace
   per allocation in Debug, which was three quarters of a Debug bs's
   time (a link-input build 5.4 → 1.8 s), and `zig build test` runs a
-  Debug bs. `main` gives a Debug bs the same SafeAllocator over the
-  page allocator, so a write after free still faults, without the
-  traces; `BS_ALLOC_TRACES=<frames>` records them again to find where a
-  leaked or doubly freed block came from. Over SmpAllocator, as
-  ReleaseSafe, would save another 13% of `zig build test` (174 → 151 s
-  after an edit, system time 114 → 64 s) at the cost of that fault.
+  Debug bs. `main` gives a Debug bs SafeAllocator over SmpAllocator, as
+  ReleaseSafe, without the traces. Over the page allocator, which it had
+  until 2026-12-24, a write after free faults at once; now SafeAllocator
+  finds it when the memory's bucket is released, by the bytes it fills
+  freed memory with. The unmaps cost half of the wall time by then: a
+  Debug bs compiles test/programs/corpus in 4.6 s instead of 7.8 s, and
+  the build runner in 5.1 s instead of 10.7 s, system time 7.6 → 0.5 s.
+  `BS_ALLOC_TRACES=<frames>` records the traces, to find where a leaked or
+  doubly freed block came from, and takes the page allocator again.
 
 Step 1 orders output by hand-over, not by the node key sort below: with
 one Sema thread, hand-over order is deterministic and keeps the serial
