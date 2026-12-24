@@ -23,7 +23,7 @@ duplicate the compiler in a test harness.
 | Zcu and Sema | Generate 32 eight-function graphs in memory. Shuffle analysis queues and compare emitted bodies with transitive closure from both exports, including duplicates and cycles. | Multi-file imports, std, error rendering and whole-program determinism. |
 | InternPool | Interrupt initialization at each allocation. Successful construction and every partial state must release all owned memory. | Concurrent readers of published buffers. |
 | Incremental | Drive retries through lazy, eager and disabled replay. Name and memory reruns preserve restrictions. | Compare edited, clean and cache-off builds for the same sources. |
-| Replay | `src/compile_tests/edit_model.zig` makes 48 sequences of 16 random edits of a program in three files. A model of the program says its exit code or errors, the functions and variables a fresh traversal finds, and which functions must and which may be analyzed again. | Options, targets, objects, compiler_rt, donors and files that come and go (`edits.zig`). |
+| Replay | `src/compile_tests/edit_model.zig` makes 48 sequences of 16 random edits of a program in three files. A model of the program says its exit code or errors, the functions and variables a fresh traversal finds, and which functions must and which may be analyzed again. `edit_shapes.zig` edits a program that uses far more of the language, without a model: each build must give the errors, symbols, output and cache records of one without the cache. | Objects, link inputs, compiler_rt and shared libraries (`edits.zig`). |
 | IR passes | `src/compile_tests/pass_programs.zig` compiles 400 random cases into one program and compares what each observes, for six inputs, with an evaluator of its syntax tree, and 200 of them for aarch64-linux under qemu. | Atomics, inline assembly, float rounding, vector lanes other than `u8`, `u32`, `f32` and `f64`, and the C ABI (`test/run`, `test/link_input`). |
 | Manifest and Store | Cut a log at each byte, replace damaged tails and corrupt checksums. Compare eviction and merge plans with simple selection and first-writer models. | Locking, atomic replacement, hard links, reopening and mapping packs. |
 | C and translation inputs | Feed header metadata and bytes around the timestamp threshold, including replacement and short reads. | Clang dependency output and actual include search. |
@@ -36,9 +36,9 @@ duplicate the compiler in a test harness.
 
 1. **More of the language in random programs.** Both generators know
    functions, structs, arrays and pointers, and the one for the passes also
-   errors, optionals, unions, slices, floats and vectors. The cache has rules
-   of its own for optionals, unions and slices: add one with its evaluation to
-   the edit model, then check that a deliberate bug in its rule fails.
+   errors, optionals, unions, slices, floats and vectors. For the cache, add
+   the new shape's texts to `edit_shapes.txt`, then check that a deliberate bug
+   in its rule fails.
 2. **Proof and lowering.** Move each remaining `test/run/prove*` case only
    after a direct test distinguishes the relevant mistake. All 50 original
    programs also passed with proving disabled. Keep execution for bad proofs

@@ -159,7 +159,7 @@ pub fn verify(p: *Project, program: []const u8, options: Options) !void {
 
 fn wholly(p: *Project, program: []const u8, options: Options, mode: Mode) !void {
     _ = p.compile(program, options, mode, options.output) catch |err| {
-        print("{s}{s}\n", .{ p.log, p.errors });
+        if (!p.quiet or err != error.CompileErrors) print("{s}{s}\n", .{ p.log, p.errors });
         return err;
     };
 }

@@ -1,0 +1,2221 @@
+=== main.zig
+@@
+pub const panic = @import("std").debug.no_panic;
+|
+const std = @import("std");
+pub const panic = std.debug.simple_panic;
+|
+pub const panic = struct {
+    const no = @import("std").debug.no_panic;
+    pub const call = no.call;
+    pub const sentinelMismatch = no.sentinelMismatch;
+    pub const unwrapError = no.unwrapError;
+    pub const outOfBounds = no.outOfBounds;
+    pub const startGreaterThanEnd = no.startGreaterThanEnd;
+    pub const inactiveUnionField = no.inactiveUnionField;
+    pub const sliceCastLenRemainder = no.sliceCastLenRemainder;
+    pub const reachedUnreachable = no.reachedUnreachable;
+    pub const unwrapNull = no.unwrapNull;
+    pub const castToNull = no.castToNull;
+    pub const incorrectAlignment = no.incorrectAlignment;
+    pub const invalidErrorCode = no.invalidErrorCode;
+    pub const unexpectedErrorCode = no.unexpectedErrorCode;
+    pub const integerOutOfBounds = no.integerOutOfBounds;
+    pub const shlOverflow = no.shlOverflow;
+    pub const shrOverflow = no.shrOverflow;
+    pub const divideByZero = no.divideByZero;
+    pub const exactDivisionRemainder = no.exactDivisionRemainder;
+    pub const integerPartOutOfBounds = no.integerPartOutOfBounds;
+    pub const corruptSwitch = no.corruptSwitch;
+    pub const shiftRhsTooBig = no.shiftRhsTooBig;
+    pub const invalidEnumValue = no.invalidEnumValue;
+    pub const forLenMismatch = no.forLenMismatch;
+    pub const copyLenMismatch = no.copyLenMismatch;
+    pub const memcpyAlias = no.memcpyAlias;
+    pub const noreturnReturned = no.noreturnReturned;
+};
+@@
+const p = @import("rt.zig").p;
+const id = @import("rt.zig").id;
+|
+const rt = @import("rt.zig");
+const p = rt.p;
+const id = rt.id;
+@@
+const a = @import("a.zig");
+@@
+const b = @import("b.zig");
+@@
+const g = @import("g.zig");
+|
+const g = @import("h.zig");
+@@
+const Rec = @import("rec.zig");
+@@
+pub fn main() u8 {
+    optionals();
+    unions();
+    enums();
+    errors();
+    generics();
+    nested();
+    files();
+    reflect();
+    data();
+    lines();
+    layouts();
+    memo();
+    more();
+    calls();
+    @import("link.zig").links();
+    @import("types.zig").types();
+    return 0;
+}
+|
+pub fn main() u8 {
+    calls();
+    more();
+    lines();
+    data();
+    unions();
+    errors();
+    generics();
+    memo();
+    @import("link.zig").links();
+    @import("types.zig").types();
+    return 0;
+}
+|
+pub fn main() u8 {
+    optionals();
+    enums();
+    nested();
+    files();
+    reflect();
+    layouts();
+    @import("types.zig").types();
+    return 1;
+}
+|
+pub fn main() void {
+    errors();
+    unions();
+}
+@@
+
+|
+
+
+@@
+fn optionals() void {
+    p("maybe", a.maybe(id(3)) orelse 77);
+    p("opt", a.opt orelse 9);
+    if (a.opt) |x| p("opt.x", x) else p("opt null", 0);
+    p("optsize", @sizeOf(@TypeOf(a.opt)));
+    if (a.first(&.{ 4, 5 })) |x| p("first", x.*);
+}
+|
+fn optionals() void {
+    if (a.maybe(id(3))) |x| p("maybe", x);
+    if (comptime a.opt) |x| p("opt.x", x);
+}
+@@
+fn unions() void {
+    p("shape", a.area(.{ .square = id(3) }));
+    p("kind", @tagName(a.dflt));
+    p("sum", a.sumAll(a.dflt));
+    p("tag", @backingInt(@as(@typeInfo(a.Shape).@"union".tag_type.?, a.dflt)));
+}
+|
+fn unions() void {
+    p("shape", a.area(.{ .circle = id(3) }));
+    p("usize", @sizeOf(a.Shape));
+}
+|
+fn unions() void {
+    p("shape", a.area(a.dflt));
+    p("isdef", a.dflt == .square);
+}
+@@
+fn enums() void {
+    var col: b.Color = .green;
+    _ = &col;
+    p("color", b.weight(col));
+    p("name", @tagName(col));
+    p("int", @backingInt(col));
+    p("next", col.next().weight2());
+}
+|
+fn enums() void {
+    p("color", b.weight(b.Color.red));
+    p("bits", @bitSizeOf(b.Color));
+}
+@@
+fn errors() void {
+    p("try", b.outer(id(1)) catch |e| switch (e) {
+        error.One => 1,
+        error.Two => 2,
+    });
+    p("name", if (b.outer(id(2))) |_| "ok" else |e| @errorName(e));
+    p("loop", b.even(id(4)) catch 8);
+}
+|
+fn errors() void {
+    p("try", b.outer(id(1)) catch |e| switch (e) {
+        error.One => 1,
+        error.Two => 2,
+        else => 3,
+    });
+}
+|
+fn errors() void {
+    if (b.outer(id(0))) |v| p("v", v) else |e| p("e", @errorName(e));
+    p("two", b.outer(id(1)) catch 99);
+    p("n", @typeInfo(b.Set).error_set.error_names.?.len);
+}
+@@
+fn generics() void {
+    var l: g.List(u8, 3) = .{};
+    l.push(@truncate(id(5)));
+    l.push(6);
+    p("list", l.sum());
+    var m: g.List(a.Pair, 2) = .{};
+    m.push(.{ .x = 1, .y = 2 });
+    p("pairs", m.len);
+    p("cap", g.List(u16, 4).cap);
+    p("tn", @typeName(g.List(u16, 4)));
+    p("max", g.max(u32, id(4), 9));
+}
+|
+fn generics() void {
+    var l: g.List(u32, 3) = .{};
+    l.push(id(5));
+    p("list", l.sum());
+    p("max", g.max(u8, 4, 9));
+}
+@@
+fn nested() void {
+    const o: b.Outer = .{ .in = .{ .v = id(4) } };
+    p("in", o.in.get());
+    p("out", o.total());
+    p("deep", b.Outer.Inner.Deep.k);
+    p("local", b.local(id(2)));
+}
+|
+fn nested() void {
+    const o: b.Outer = .{ .in = .{ .v = id(4) } };
+    p("out", o.total());
+}
+@@
+fn files() void {
+    const r: Rec = .{ .a = 2 };
+    p("rec", r.get());
+    p("embed", @embedFile("data.txt").len);
+    p("byte", @embedFile("data.txt")[0]);
+    p("dyn", @import("rec.zig").size);
+}
+|
+fn files() void {
+    const r: Rec = .{};
+    p("rec", r.get());
+}
+|
+fn files() void {
+    p("byte", @as([]const u8, @embedFile("data.txt"))[0]);
+    p("extra", @import("extra.zig").value());
+}
+|
+fn files() void {
+    p("extra", @import("extra.zig").value());
+    p("zon", @as(u32, @import("conf.zon").n));
+}
+|
+fn files() void {
+    const z: struct { n: u32, s: []const u8 } = @import("conf.zon");
+    p("zon", z.n);
+    p("zons", z.s);
+}
+@@
+fn reflect() void {
+    p("fields", @typeInfo(a.Pair).@"struct".field_names.len);
+    inline for (@typeInfo(a.Pair).@"struct".field_names) |n| p("f", n);
+    inline for (@typeInfo(b.Outer).@"struct".decl_names) |n| p("d", n);
+    p("has", @hasDecl(a, "opt"));
+    p("hasf", @hasField(a.Pair, "z"));
+    p("made", @sizeOf(g.Made));
+    p("def", (g.Made{}).x);
+}
+|
+fn reflect() void {
+    p("has", @hasDecl(a, "hidden"));
+    p("made", @typeInfo(g.Made).@"struct".field_names.len);
+    p("ge", @tagName(@as(g.MadeE, .p)));
+}
+|
+fn reflect() void {
+    inline for (@typeInfo(a).@"struct".decl_names) |n| p("a", n);
+    p("mu", (g.MadeU{ .i = id(4) }).i);
+}
+@@
+fn data() void {
+    p("table", a.table[id(1)]);
+    p("ops", a.ops[id(1)](3));
+    a.counter += 1;
+    p("counter", a.counter);
+    p("ptr", a.ptr.*);
+    p("strs", a.names[id(0)]);
+    p("chain", a.chain.next.?.v);
+}
+|
+fn data() void {
+    p("strs", a.names[id(1)]);
+    p("table", a.table.len);
+    p("ops", a.ops[id(0)](3));
+}
+@@
+fn lines() void {
+    p("line", @src().line);
+    p("fn", @src().fn_name);
+    p("a.line", a.where());
+    p("b.line", b.whereInline());
+    p("exp", exported(id(3)));
+}
+|
+fn lines() void {
+    p("a.line", a.where());
+    p("b.line", b.whereInline());
+}
+@@
+extern fn exported_name(x: u32) u32;
+fn exported(x: u32) u32 {
+    return if (@import("build.zig").exports) exported_name(x) else 0;
+}
+@@
+fn layouts() void {
+    p("psize", @sizeOf(a.Pair));
+    p("bits", @as(u16, @bitCast(b.Bits{ .lo = 3 })));
+    p("ext", @offsetOf(b.Ext, "q"));
+    p("al", @alignOf(b.Ext));
+    var t: b.Tree = .{ .v = id(1) };
+    var u: b.Tree = .{ .v = 2, .left = &t };
+    _ = &u;
+    p("tree", b.depth(&u));
+    p("tup", b.tuple(id(4))[1]);
+}
+|
+fn layouts() void {
+    p("bits", @as(u16, @bitCast(b.Bits{ .lo = 3, .hi = 2 })));
+    p("inv", b.Ext.inv.p);
+}
+@@
+fn memo() void {
+    p("fib", comptime g.fib(9));
+    p("ct", g.scaled(3));
+    p("sw", g.classify(id(12)));
+    p("ctv", g.Counter(1).bump() + g.Counter(2).bump() + g.Counter(1).bump());
+}
+|
+fn memo() void {
+    p("sw", g.classify(id(2)));
+    p("ct", g.scaled(4));
+}
+@@
+comptime {
+    if (@import("build.zig").exports) @export(&a.toExport, .{ .name = "exported_name" });
+}
+|
+comptime {
+    if (@import("build.zig").exports) @export(&b.toExport, .{ .name = "exported_name" });
+}
+|
+comptime {
+    if (@import("build.zig").exports) {
+        @export(&b.toExport, .{ .name = "exported_name" });
+        @export(&a.toExport, .{ .name = "other_name" });
+    }
+}
+@@
+
+|
+comptime {
+    if (@sizeOf(a.Pair) != 8) @compileError("pair is not 8 bytes");
+}
+|
+comptime {
+    _ = @import("extra.zig");
+}
+|
+comptime {
+    if (b.Outer.Inner.Deep.k == 4) @compileError("k is " ++ @typeName(b.Outer));
+}
+@@
+fn more() void {
+    p("shadow", c.Shadow.In.get());
+    p("three", c.three()[id(2)]);
+    p("len", c.three().len);
+    p("rem", c.remainder(id(9)));
+    p("big", c.big(id(1)).b[3]);
+    p("vec", c.vector(id(2)));
+    p("types", c.types());
+    p("init", c.Lit.from(id(3)).v);
+    p("tls", c.bumpTls());
+}
+|
+fn more() void {
+    p("len", c.three().len);
+    p("vec", c.vector(id(3)));
+    p("init", @as(c.Lit, .zero).v);
+    p("max", c.maxOf(c.three()));
+    p("un", c.Un.of(id(7)).both());
+}
+|
+fn more() void {
+    p("rem", c.remainder(id(8)));
+    p("shadow", c.Shadow.In.get());
+    p("types", c.types());
+}
+@@
+fn calls() void {
+    p("small", c.small(id(2)) + c.small(id(3)));
+    p("chain", c.first(id(2)));
+    p("cb", c.apply(id(2), c.twice));
+    p("cbs", c.apply(id(2), struct {
+        fn f(x: u32) u32 {
+            return x + c.small(x);
+        }
+    }.f));
+    c.check(id(1) == 1);
+    p("opt", c.find(id(3)).?.*);
+}
+|
+fn calls() void {
+    p("chain", c.first(id(2)));
+    p("cb", c.apply(id(2), c.small));
+    c.check(id(1) != 9);
+}
+@@
+const c = @import("c.zig");
+@@
+
+|
+test "main" {
+    if (id(1) != 1) return error.Wrong;
+}
+test {
+    _ = @import("a.zig");
+}
+|
+test "main" {
+    if (c.small(id(1)) == 1) return error.Wrong;
+}
+test "other" {
+    lines();
+}
+=== build.zig
+@@
+pub const exports = true;
+|
+pub const exports = false;
+@@
+pub const level = 1;
+|
+pub const level = 2;
+|
+pub const level = 1 + 1;
+|
+pub const level: u8 = 1;
+=== rt.zig
+@@
+const std = @import("std");
+fn spec(comptime T: type) []const u8 {
+    return if (@typeInfo(T) == .pointer) "{s}" else "{}";
+}
+@@
+pub fn p(comptime name: []const u8, v: anytype) void {
+    std.debug.print(name ++ "=" ++ spec(@TypeOf(v)) ++ "\n", .{v});
+}
+|
+pub fn p(name: []const u8, v: anytype) void {
+    std.debug.print("{s}=" ++ spec(@TypeOf(v)) ++ "\n", .{ name, v });
+}
+|
+pub inline fn p(comptime name: []const u8, v: anytype) void {
+    std.debug.print(name ++ ": " ++ spec(@TypeOf(v)) ++ "\n", .{v});
+}
+@@
+pub noinline fn id(x: u32) u32 {
+    return x;
+}
+|
+pub fn id(x: u32) u32 {
+    var y = x;
+    _ = &y;
+    return y;
+}
+=== a.zig
+@@
+const id = @import("rt.zig").id;
+const build = @import("build.zig");
+const main = @import("main.zig");
+@@
+pub const opt: ?u32 = 5;
+|
+pub const opt: ?u32 = null;
+|
+pub const opt: ?u8 = 5;
+|
+pub const opt = if (build.level == 1) @as(?u32, 6) else null;
+|
+pub var opt: ?u32 = 5;
+|
+const opt: ?u32 = 5;
+@@
+pub fn maybe(x: u32) ?u32 {
+    return if (x > limit) x else null;
+}
+|
+pub fn maybe(x: u32) ?u8 {
+    if (x == 0) return null;
+    return @truncate(x + limit);
+}
+|
+pub noinline fn maybe(x: u32) ?*const u32 {
+    return if (x > 0) &limit_storage else null;
+}
+@@
+const limit = 2;
+var limit_storage: u32 = limit;
+|
+const limit = 4;
+var limit_storage: u32 = limit;
+|
+const limit = build.level;
+const limit_storage: u32 = limit;
+@@
+pub fn first(s: []const u32) ?*const u32 {
+    return if (s.len != 0) &s[0] else null;
+}
+|
+pub fn first(s: []const u32) ?*const u32 {
+    for (s) |*x| if (x.* > 4) return x;
+    return null;
+}
+|
+pub fn first(s: []const u16) ?*const u16 {
+    return &s[s.len - 1];
+}
+@@
+pub const Kind = enum { circle, square };
+|
+pub const Kind = enum(u8) { square = 4, circle = 7 };
+|
+pub const Kind = enum { circle, square, line };
+|
+pub const Kind = enum(u8) { circle = limit, square = 20 };
+|
+pub const Kind = @typeInfo(Shape).@"union".tag_type.?;
+@@
+pub const Shape = union(Kind) {
+    circle: u32,
+    square: u32,
+};
+|
+pub const Shape = union(enum) {
+    circle: u32,
+    square: u64,
+    pub const extra = 3;
+};
+|
+pub const Shape = union(enum) {
+    square: u32,
+    circle: u32,
+    line,
+};
+|
+pub const Shape = union(Kind) {
+    circle: u32,
+    square: u32,
+    line: Pair,
+};
+@@
+pub fn area(s: Shape) u64 {
+    return switch (s) {
+        .circle => |r| r * 3,
+        .square => |x| x * x,
+    };
+}
+|
+pub fn area(s: Shape) u64 {
+    return switch (s) {
+        .circle => |r| r * 3,
+        .square => |x| x * x,
+        else => 1,
+    };
+}
+|
+pub noinline fn area(s: Shape) u64 {
+    return switch (s) {
+        .square => |x| x * x,
+        else => |_, t| @backingInt(t),
+    };
+}
+@@
+pub fn sumAll(s: Shape) u64 {
+    switch (s) {
+        inline else => |v, t| {
+            if (@TypeOf(v) == u32 or @TypeOf(v) == u64) return v + @tagName(t).len;
+            return @sizeOf(@TypeOf(v));
+        },
+    }
+}
+@@
+pub const dflt: Shape = .{ .square = 4 };
+|
+pub const dflt: Shape = .{ .circle = limit };
+|
+pub var dflt: Shape = .{ .square = 4 };
+|
+pub const dflt = Shape{ .line = {} };
+@@
+pub const Pair = struct {
+    x: u32,
+    y: u32 = limit,
+};
+|
+pub const Pair = struct {
+    x: u32,
+    y: u32 = limit + 1,
+    z: u8 = 0,
+};
+|
+pub const Pair = struct {
+    y: u32,
+    x: u32,
+};
+|
+pub const Pair = extern struct {
+    x: u32,
+    y: u64 = 1,
+    pub fn sum(s: @This()) u64 {
+        return s.x + s.y;
+    }
+};
+|
+pub const Pair = struct {
+    x: u32,
+    comptime y: u32 = 2,
+};
+|
+pub const Pair = packed struct(u32) {
+    x: u16,
+    y: u16 = limit,
+};
+@@
+pub const table: [4]u32 = .{ 1, 2, 3, limit };
+|
+pub const table = blk: {
+    var t: [6]u32 = undefined;
+    for (&t, 0..) |*e, i| e.* = i * limit;
+    break :blk t;
+};
+|
+pub var table: [4]u32 = @splat(limit);
+|
+pub const table: []const u32 = &.{ 1, @sizeOf(Pair), 3 };
+@@
+fn add(x: u32) u32 {
+    return x + 1;
+}
+fn mul(x: u32) u32 {
+    return x * limit;
+}
+|
+fn mul(x: u32) u32 {
+    return x * 7;
+}
+fn add(x: u32) u32 {
+    return mul(x) + 1;
+}
+|
+const mul = add;
+fn add(x: u32) u32 {
+    return x + limit;
+}
+@@
+pub const ops = [_]*const fn (u32) u32{ &add, &mul };
+|
+pub const ops = [_]*const fn (u32) u32{ &mul, &add };
+|
+pub var ops = [2]*const fn (u32) u32{ add, struct {
+    fn f(x: u32) u32 {
+        return x + 40;
+    }
+}.f };
+|
+pub const ops = .{ add, mul };
+@@
+pub var counter: u32 = 0;
+|
+pub var counter: u32 = limit;
+|
+pub var counter: u64 = 1 << 33;
+|
+pub threadlocal var counter: u32 = 3;
+@@
+pub const ptr = &counter;
+|
+pub const ptr: *const u32 = &table[1];
+|
+pub const ptr: *const u32 = &(Pair{ .x = 1 }).x;
+|
+pub const ptr = &limit_storage;
+@@
+pub const names = [_][]const u8{ "zero", "one" };
+|
+pub const names = [_][]const u8{ "zero", @typeName(Pair) };
+|
+pub const names = [_][:0]const u8{ "one", @tagName(dflt) };
+@@
+const Link = struct { v: u32, next: ?*const Link = null };
+pub const chain: Link = .{ .v = 1, .next = &last };
+const last: Link = .{ .v = 2 };
+|
+const Link = struct { next: ?*const Link = null, v: u32, w: u8 = 1 };
+pub const chain: Link = .{ .v = 1, .next = &last };
+const last: Link = .{ .v = limit, .next = &chain };
+|
+const Link = struct { v: u32, next: ?*const Link = null };
+pub var chain: Link = .{ .v = 1, .next = &.{ .v = 8 } };
+@@
+pub fn where() u32 {
+    return @src().line;
+}
+|
+pub inline fn where() u32 {
+    return @src().line;
+}
+|
+pub fn where() u32 {
+    // Moved.
+
+    return @src().line;
+}
+@@
+pub fn toExport(x: u32) callconv(.c) u32 {
+    return x + limit;
+}
+|
+pub fn toExport(x: u32) callconv(.c) u32 {
+    return x + main.a.opt.?;
+}
+@@
+
+|
+const hidden = 1;
+|
+pub const hidden = 1;
+@@
+
+|
+test "a" {
+    if (maybe(id(3)) == null) return error.Null;
+}
+|
+test "a" {
+    _ = @import("c.zig");
+    if (add(id(3)) == 0) return error.Null;
+}
+test "a2" {}
+=== b.zig
+@@
+const a = @import("a.zig");
+const id = @import("rt.zig").id;
+@@
+pub const Color = enum {
+    red,
+    green,
+    pub fn next(c: Color) Color {
+        return if (c == .red) .green else .red;
+    }
+    pub fn weight2(c: Color) u32 {
+        return weight(c) + 1;
+    }
+};
+|
+pub const Color = enum(u8) {
+    red = 3,
+    green = 9,
+    _,
+    pub fn weight2(c: Color) u32 {
+        return weight(c) + 1;
+    }
+    pub fn next(c: Color) Color {
+        return if (c == .red) .green else .red;
+    }
+};
+|
+pub const Color = enum {
+    green,
+    blue,
+    red,
+    pub fn next(c: Color) Color {
+        return switch (c) {
+            .red => .blue,
+            .blue => .green,
+            .green => .red,
+        };
+    }
+    pub const weight2 = weight;
+};
+|
+pub const Color = enum {
+    green,
+    blue,
+    pub const red: Color = .blue;
+    pub fn next(c: Color) Color {
+        return if (c == .green) .blue else .green;
+    }
+    pub fn weight2(_: Color) u32 {
+        return @typeInfo(Color).@"enum".field_names.len;
+    }
+};
+@@
+pub fn weight(c: Color) u32 {
+    return switch (c) {
+        .red => 10,
+        .green => 20,
+    };
+}
+|
+pub fn weight(c: Color) u32 {
+    return switch (c) {
+        .green => 20,
+        else => @as(u32, @backingInt(c)) + 1,
+    };
+}
+|
+pub inline fn weight(c: Color) u32 {
+    return if (c == .green) 5 else 6;
+}
+@@
+pub const Set = error{ One, Two };
+|
+pub const Set = error{ Two, Three, One };
+|
+pub const Set = error{One} || Other;
+const Other = error{Four};
+|
+pub const Set = @typeInfo(@typeInfo(@TypeOf(inner)).@"fn".return_type.?).error_union.error_set;
+@@
+pub fn outer(x: u32) !u32 {
+    return try inner(x) + 1;
+}
+|
+pub fn outer(x: u32) Set!u32 {
+    return (try inner(x)) + 1;
+}
+|
+pub fn outer(x: u32) !u32 {
+    if (x == 9) return error.Two;
+    return inner(x) catch |e| switch (e) {
+        error.One => 50,
+        else => |f| return f,
+    };
+}
+|
+pub fn outer(x: u32) anyerror!u32 {
+    return inner(x);
+}
+@@
+fn inner(x: u32) !u32 {
+    if (x == 1) return error.One;
+    if (x == 2) return error.Two;
+    return x;
+}
+|
+fn inner(x: u32) !u32 {
+    if (x == 1) return error.Two;
+    return x;
+}
+|
+fn inner(x: u32) Set!u32 {
+    if (x == 1) return error.One;
+    return x + 1;
+}
+|
+inline fn inner(x: u32) !u32 {
+    if (x == 2) return error.Three;
+    if (x == 1) return error.One;
+    return x;
+}
+|
+fn inner(x: u32) error{}!u32 {
+    return x;
+}
+|
+fn inner(x: u32) !u32 {
+    return if (x == 0) outer(4) else error.One;
+}
+@@
+pub fn even(n: u32) error{Odd}!u32 {
+    if (n == 0) return 0;
+    return odd(n - 1);
+}
+fn odd(n: u32) error{Odd}!u32 {
+    if (n == 0) return error.Odd;
+    return even(n - 1);
+}
+|
+pub fn even(n: u32) error{ Odd, Big }!u32 {
+    if (n > 100) return error.Big;
+    if (n == 0) return 1;
+    return odd(n - 1);
+}
+fn odd(n: u32) !u32 {
+    if (n == 0) return error.Odd;
+    return even(n - 1);
+}
+|
+pub fn even(n: u32) !u32 {
+    return n / 2;
+}
+@@
+pub const Outer = struct {
+    in: Inner,
+    pub const Inner = struct {
+        v: u32,
+        pub fn get(i: Inner) u32 {
+            return i.v;
+        }
+        pub const Deep = struct {
+            pub const k = 1;
+        };
+    };
+    pub fn total(o: Outer) u32 {
+        return o.in.get() + Inner.Deep.k;
+    }
+};
+|
+pub const Outer = struct {
+    pub fn total(o: Outer) u32 {
+        return o.in.get() + 2 * Inner.Deep.k;
+    }
+    in: Inner,
+    pub const Inner = struct {
+        pub const Deep = struct {
+            pub const k = 2;
+        };
+        v: u32,
+        pub fn get(i: Inner) u32 {
+            return i.v + Deep.k;
+        }
+    };
+};
+|
+pub const Outer = struct {
+    in: Inner,
+    w: u8 = 1,
+    pub const Inner = struct {
+        v: u32,
+        const Self = @This();
+        pub const get = getter;
+        pub const Deep = struct {
+            pub const k = Inner2.k;
+            const Inner2 = struct {
+                const k = 4;
+            };
+        };
+    };
+    fn getter(i: Inner) u32 {
+        return i.v * 2;
+    }
+    pub fn total(o: Outer) u32 {
+        return getter(o.in) + o.w;
+    }
+};
+|
+pub const Outer = struct {
+    in: Inner,
+    pub const Inner = InnerOf(u32);
+    pub fn total(o: Outer) u32 {
+        return o.in.v;
+    }
+};
+fn InnerOf(comptime T: type) type {
+    return struct {
+        v: T,
+        pub fn get(i: @This()) T {
+            return i.v + Deep.k;
+        }
+        pub const Deep = struct {
+            pub const k: T = @sizeOf(T);
+        };
+    };
+}
+@@
+pub fn local(x: u32) u32 {
+    const S = struct {
+        y: u32,
+        fn f(s: @This()) u32 {
+            return s.y + 1;
+        }
+    };
+    return (S{ .y = x }).f();
+}
+|
+pub fn local(x: u32) u32 {
+    const T = struct {
+        var calls: u32 = 0;
+    };
+    const S = struct {
+        y: u32,
+        z: u8 = 3,
+        fn f(s: @This()) u32 {
+            T.calls += s.z;
+            return s.y + T.calls;
+        }
+    };
+    return (S{ .y = x }).f() + (S{ .y = x }).f();
+}
+|
+pub fn local(x: u32) u32 {
+    const S = struct {
+        fn f(s: @This()) u32 {
+            return s.y + 5;
+        }
+        y: u32,
+    };
+    const s: S = .{ .y = x };
+    return s.f() + @as(u32, @typeName(S).len);
+}
+@@
+pub const Bits = packed struct(u16) {
+    lo: u4,
+    hi: u12 = 1,
+};
+|
+pub const Bits = packed struct(u16) {
+    hi: u12 = 1,
+    lo: u4,
+};
+|
+pub const Bits = packed struct(u16) {
+    lo: u4,
+    mid: enum(u2) { x, y } = .y,
+    hi: u10 = a.table[0],
+};
+@@
+pub const Ext = extern struct {
+    p: u8 = 1,
+    q: u32 = 2,
+    pub const inv: Ext = .{};
+};
+|
+pub const Ext = extern struct {
+    p: u8 = 1,
+    r: u64 = 0,
+    q: u32 = 2,
+    pub const inv: Ext = .{ .p = 3 };
+};
+|
+pub const Ext = extern struct {
+    q: u32 align(8) = 2,
+    p: u8 = 4,
+    pub const inv = Ext{ .q = 3 };
+};
+@@
+pub const Tree = struct {
+    v: u32,
+    left: ?*Tree = null,
+};
+|
+pub const Tree = struct {
+    left: ?*Tree = null,
+    right: ?*const Tree = null,
+    v: u32,
+};
+@@
+pub fn depth(t: ?*const Tree) u32 {
+    const x = t orelse return 0;
+    return depth(x.left) + 1;
+}
+|
+pub fn depth(t: *const Tree) u32 {
+    return if (t.left) |l| depth(l) + t.v else t.v;
+}
+@@
+pub fn tuple(x: u32) struct { u32, u32 } {
+    return .{ x, x + 1 };
+}
+|
+pub fn tuple(x: u32) struct { u8, u32 } {
+    return .{ 1, x };
+}
+|
+pub fn tuple(x: u32) [2]u32 {
+    return .{ x, x };
+}
+@@
+pub inline fn whereInline() u32 {
+    return @src().line + a.where();
+}
+|
+pub inline fn whereInline() u32 {
+    return a.where() + helper();
+}
+inline fn helper() u32 {
+    return @src().line;
+}
+|
+pub fn whereInline() u32 {
+    return helper(u8) + helper(u16);
+}
+fn helper(comptime T: type) u32 {
+    return @src().line + @sizeOf(T);
+}
+@@
+pub fn toExport(x: u32) callconv(.c) u32 {
+    return x * 100;
+}
+|
+pub export fn toExport(x: u32) u32 {
+    return x * 100 + 1;
+}
+=== g.zig
+@@
+const a = @import("a.zig");
+const b = @import("b.zig");
+@@
+pub fn List(comptime T: type, comptime n: usize) type {
+    return struct {
+        items: [n]T = undefined,
+        len: usize = 0,
+        const Self = @This();
+        pub const cap = n;
+        pub fn push(l: *Self, x: T) void {
+            l.items[l.len] = x;
+            l.len += 1;
+        }
+        pub fn sum(l: *const Self) u32 {
+            var s: u32 = 0;
+            for (l.items[0..l.len]) |x| s += x;
+            return s;
+        }
+    };
+}
+|
+pub fn List(comptime T: type, comptime n: usize) type {
+    return struct {
+        const Self = @This();
+        items: [n]T = undefined,
+        len: usize = 0,
+        pub const cap = n + extra;
+        pub fn sum(l: *const Self) u32 {
+            var s: u32 = extra;
+            for (l.items[0..l.len]) |x| s += x;
+            return s;
+        }
+        pub fn push(l: *Self, x: T) void {
+            l.items[l.len] = x;
+            l.len += 1;
+        }
+    };
+}
+|
+pub fn List(comptime T: type, comptime n: usize) type {
+    const Node = struct {
+        x: T,
+        pub fn get(s: @This()) u32 {
+            return s.x;
+        }
+    };
+    return struct {
+        items: [n]Node = undefined,
+        len: u8 = 0,
+        pub const cap = @sizeOf(Node);
+        pub fn push(l: *@This(), x: T) void {
+            l.items[l.len] = .{ .x = x };
+            l.len += 1;
+        }
+        pub fn sum(l: *const @This()) u32 {
+            return l.items[0].get();
+        }
+    };
+}
+|
+pub fn List(comptime T: type, comptime n: usize) type {
+    if (T == a.Pair) return List(u8, n + 1);
+    return struct {
+        items: [n]T = undefined,
+        len: usize = 0,
+        pub const cap = n;
+        pub fn push(l: *@This(), x: T) void {
+            l.items[l.len] = x;
+            l.len += 1;
+        }
+        pub fn sum(l: *const @This()) u32 {
+            return l.items[0];
+        }
+    };
+}
+@@
+const extra = 1;
+|
+const extra = @sizeOf(a.Pair);
+|
+const extra = 0;
+@@
+pub fn max(comptime T: type, x: T, y: T) T {
+    return if (x > y) x else y;
+}
+|
+pub fn max(comptime T: type, x: T, y: T) T {
+    const S = struct {
+        var last: T = extra;
+    };
+    S.last = @max(x, y) - S.last;
+    return S.last;
+}
+|
+pub fn max(T: type, x: anytype, y: T) T {
+    return @max(x, y);
+}
+|
+pub inline fn max(comptime T: type, x: T, y: T) T {
+    return @max(x, y) + extra;
+}
+@@
+pub const Made = @Struct(.auto, null, &.{"x"}, &.{u32}, &.{.{ .default_value_ptr = &@as(u32, 7) }});
+|
+pub const Made = @Struct(.auto, null, @typeInfo(b.Color).@"enum".field_names ++ .{"x"}, &@splat(u32), &@splat(.{ .default_value_ptr = &@as(u32, extra) }));
+|
+pub const Made = @Struct(.@"extern", null, &.{ "x", "y" }, &.{ u32, u64 }, &@splat(.{}));
+@@
+pub const MadeE = @Enum(u8, .exhaustive, &.{ "o", "p" }, &.{ 1, 2 });
+|
+pub const MadeE = @Enum(u16, .nonexhaustive, &.{ "p", "q" }, &.{ 5, extra });
+@@
+pub const MadeU = @Union(.auto, null, &.{ "i", "f" }, &.{ u32, f32 }, &@splat(.{}));
+|
+pub const MadeU = @Union(.auto, b.Color, @typeInfo(b.Color).@"enum".field_names, &@splat(u32), &@splat(.{}));
+@@
+pub fn fib(n: u32) u32 {
+    return if (n < 2) n else fib(n - 1) + fib(n - 2);
+}
+|
+pub fn fib(n: u32) u32 {
+    return if (n < 2) base else fib(n - 1) + fib(n - 2);
+}
+const base = extra;
+|
+pub fn fib(n: u32) u32 {
+    var x: u32 = 0;
+    for (0..n) |i| x += @truncate(i * a.table[i % 3]);
+    return x;
+}
+@@
+pub fn scaled(comptime k: u32) u32 {
+    return k * comptime helper(k);
+}
+|
+pub fn scaled(comptime k: u32) u32 {
+    const t = comptime blk: {
+        var s: [k]u32 = undefined;
+        for (&s, 0..) |*x, i| x.* = helper(i);
+        break :blk s;
+    };
+    return t[k - 1];
+}
+@@
+fn helper(x: u32) u32 {
+    return x + extra;
+}
+|
+fn helper(x: u32) u32 {
+    return x + fib(4);
+}
+|
+fn helper(x: u32) u32 {
+    return if (x > 90) @compileError("too big") else x;
+}
+|
+fn helper(x: u32) u32 {
+    return x - 3;
+}
+@@
+pub fn classify(x: u32) []const u8 {
+    return switch (x) {
+        0...lo => "low",
+        lo + 1...11 => "mid",
+        else => @tagName(b.Color.green),
+    };
+}
+|
+pub fn classify(x: u32) [:0]const u8 {
+    return switch (x) {
+        lo => "eq",
+        2, 3 => "few",
+        else => |y| if (y > lo) "more" else "less",
+    };
+}
+@@
+const lo = 4;
+|
+const lo = 2;
+|
+const lo = extra + 1;
+@@
+pub fn Counter(comptime n: u32) type {
+    return struct {
+        var count: u32 = n;
+        pub fn bump() u32 {
+            count += extra;
+            return count;
+        }
+    };
+}
+|
+pub fn Counter(comptime n: u32) type {
+    _ = n;
+    return struct {
+        var count: u32 = 0;
+        pub fn bump() u32 {
+            count += 1;
+            return count;
+        }
+    };
+}
+=== c.zig
+@@
+const a = @import("a.zig");
+const id = @import("rt.zig").id;
+@@
+const k = 1;
+|
+const k = 2;
+|
+const k: u32 = @sizeOf(Lit);
+@@
+pub const Shadow = struct {
+    pub const In = struct {
+        pub fn get() u32 {
+            return k + 10;
+        }
+    };
+};
+|
+pub const Shadow = struct {
+    const j = 5;
+    pub const In = struct {
+        pub fn get() u32 {
+            return j + 10;
+        }
+    };
+};
+|
+pub const Shadow = struct {
+    pub const In = struct {
+        const j = 7;
+        pub fn get() u32 {
+            return j + 10;
+        }
+    };
+};
+@@
+
+|
+const j = 5;
+@@
+pub fn three() []const u8 {
+    return "abc";
+}
+|
+pub fn three() []const u8 {
+    return "ab";
+}
+|
+pub noinline fn three() []const u8 {
+    return text[0..id(2)];
+}
+|
+pub fn three() []const u8 {
+    return &.{ k, 2, 3, 4 };
+}
+@@
+const text = "abcdef";
+|
+const text: [:0]const u8 = "abc";
+|
+var text: [8]u8 = @splat(65);
+@@
+pub fn remainder(x: u32) u32 {
+    var f: f64 = @floatFromInt(x);
+    _ = &f;
+    return @trunc(@rem(f, 4));
+}
+|
+pub fn remainder(x: u32) u32 {
+    return x % 4;
+}
+|
+pub inline fn remainder(x: u32) u32 {
+    var f: f64 = @floatFromInt(x * k);
+    _ = &f;
+    return @trunc(@rem(f, 5));
+}
+@@
+const Big = struct { b: [200]u32, n: u32 };
+pub noinline fn big(x: u32) Big {
+    var v: Big = .{ .b = @splat(x), .n = k };
+    v.b[3] += v.n;
+    return v;
+}
+|
+const Big = extern struct { n: u32, b: [40]u32 };
+pub noinline fn big(x: u32) Big {
+    var v: Big = undefined;
+    v = .{ .b = @splat(x), .n = 9 };
+    v.b[3] += v.n;
+    const w = v;
+    return w;
+}
+|
+pub fn big(x: u32) struct { b: []const u32 } {
+    _ = x;
+    return .{ .b = &numbers };
+}
+const numbers = [_]u32{ 1, 2, 3, k };
+@@
+pub fn vector(x: u32) u32 {
+    const v: @Vector(lanes, u32) = @splat(x);
+    return @reduce(.Add, v * v);
+}
+@@
+const lanes = 4;
+|
+const lanes = 2 * k;
+@@
+pub fn types() u32 {
+    var n: u32 = 0;
+    inline for (.{ u8, Lit, a.Pair }) |T| n = n * 10 + @sizeOf(T);
+    return n;
+}
+|
+pub fn types() u32 {
+    comptime var n: u32 = 0;
+    inline for (@typeInfo(Lit).@"struct".field_types) |T| n = n * 10 + @sizeOf(T);
+    return n;
+}
+@@
+pub const Lit = struct {
+    v: u32,
+    pub const zero: Lit = .{ .v = 0 };
+    pub fn from(x: u32) Lit {
+        return .{ .v = x };
+    }
+};
+|
+pub const Lit = struct {
+    v: u32,
+    w: u16 = 3,
+    pub const zero = from(k);
+    pub fn from(x: u32) Lit {
+        return .{ .v = x, .w = 2 };
+    }
+};
+|
+pub const Lit = union(enum) {
+    v: u32,
+    w: [k]u8,
+    pub const zero: Lit = .{ .v = 1 };
+    pub fn from(x: u32) @This() {
+        return .{ .v = x + 1 };
+    }
+};
+@@
+pub fn bumpTls() u32 {
+    tls += k;
+    return tls;
+}
+threadlocal var tls: u32 = 1;
+|
+pub fn bumpTls() u32 {
+    tls += k;
+    return tls;
+}
+var tls: u32 = 1;
+|
+pub fn bumpTls() u32 {
+    const s = struct {
+        threadlocal var tls: u64 = 4;
+    };
+    s.tls += 1;
+    return @truncate(s.tls);
+}
+@@
+pub fn maxOf(s: anytype) u32 {
+    var m: u32 = 0;
+    for (s) |x| m = @max(m, x);
+    return m;
+}
+|
+pub fn maxOf(s: []const u8) u8 {
+    return s[0];
+}
+@@
+pub const Un = packed union(u16) {
+    x: u16,
+    y: packed struct(u16) { lo: u8, hi: u8 },
+    pub fn of(x: u32) Un {
+        return .{ .x = @truncate(x * 257) };
+    }
+    pub fn both(u: Un) u32 {
+        return @as(u32, u.y.lo) + u.y.hi;
+    }
+};
+|
+pub const Un = extern union {
+    x: u32,
+    y: [4]u8,
+    pub fn of(x: u32) Un {
+        return .{ .x = x };
+    }
+    pub fn both(u: Un) u32 {
+        return u.y[0];
+    }
+};
+@@
+pub fn small(x: u32) u32 {
+    return x + k;
+}
+|
+pub fn small(x: u32) u32 {
+    var s: u32 = 0;
+    for (0..x) |i| {
+        s += @truncate(i * k);
+        s ^= id(s);
+        s += @truncate(i ^ s);
+        s *%= 3;
+    }
+    return s;
+}
+|
+pub fn small(x: u32) u32 {
+    return if (x == 77) fail() else x;
+}
+@@
+fn fail() noreturn {
+    @trap();
+}
+|
+fn fail() u32 {
+    return 1;
+}
+|
+inline fn fail() noreturn {
+    unreachable;
+}
+@@
+pub fn first(x: u32) u32 {
+    return second(x) + 1;
+}
+fn second(x: u32) u32 {
+    return third(x) + k;
+}
+fn third(x: u32) u32 {
+    return x * 3;
+}
+|
+pub fn first(x: u32) u32 {
+    return second(x) + 1;
+}
+inline fn second(x: u32) u32 {
+    return third(x) + small(x);
+}
+fn third(x: u32) u32 {
+    if (x == 2) {
+        const l = @src();
+        return l.line;
+    }
+    return x;
+}
+|
+pub fn first(x: u32) u32 {
+    return if (x > 90) second(x - 1) else 5;
+}
+fn second(x: u32) u32 {
+    return first(x) + 1;
+}
+@@
+pub fn apply(x: u32, f: anytype) u32 {
+    return f(x) + 1;
+}
+|
+pub fn apply(x: u32, comptime f: fn (u32) u32) u32 {
+    const S = struct {
+        noinline fn call(y: u32) u32 {
+            return f(y);
+        }
+    };
+    return S.call(x);
+}
+|
+pub fn apply(x: u32, f: *const fn (u32) u32) u32 {
+    return f(x) + k;
+}
+@@
+pub fn twice(x: u32) u32 {
+    return x * 2;
+}
+|
+pub const twice = small;
+@@
+pub fn check(ok: bool) void {
+    if (!ok) unreachable;
+}
+|
+pub inline fn check(ok: bool) void {
+    if (!ok) @panic("check");
+}
+|
+pub fn check(ok: bool) void {
+    _ = ok;
+    asm volatile (""
+        :
+        : [k] "r" (@as(u32, k)),
+    );
+}
+@@
+pub fn find(x: u32) ?*const u32 {
+    for (&a.table) |*e| if (e.* >= x) return e;
+    return null;
+}
+|
+pub fn find(x: u32) ?*align(1) const u32 {
+    return if (x == 0) null else &a.table[x - 1];
+}
+@@
+
+|
+comptime {
+    asm (
+        \\.globl extra_asm
+        \\extra_asm:
+        \\ret
+    );
+}
+|
+test "c" {
+    if (small(id(2)) == 0) return error.Zero;
+}
+=== h.zig
+@@
+const g = @import("g.zig");
+pub const max = g.max;
+pub const Made = g.Made;
+pub const MadeE = g.MadeE;
+pub const MadeU = g.MadeU;
+pub const fib = g.fib;
+pub const scaled = g.scaled;
+pub const classify = g.classify;
+pub const Counter = g.Counter;
+@@
+pub const List = g.List;
+|
+pub fn List(comptime T: type, comptime n: usize) type {
+    return struct {
+        inner: g.List(T, n) = .{},
+        len: usize = 0,
+        pub const cap = g.List(T, n).cap;
+        pub fn push(l: *@This(), x: T) void {
+            l.inner.push(x);
+            l.len += 2;
+        }
+        pub fn sum(l: *const @This()) u32 {
+            return l.inner.sum();
+        }
+    };
+}
+=== rec.zig
+@@
+a: u32 = 1,
+b: u8 = 2,
+|
+b: u8 = 2,
+a: u32 = 5,
+c: u64 = size,
+|
+a: u32 = @import("a.zig").table[0],
+@@
+const Rec = @This();
+pub fn get(r: Rec) u32 {
+    return r.a;
+}
+|
+pub fn get(r: *const @This()) u32 {
+    return r.a + @offsetOf(@This(), "a");
+}
+@@
+pub const size = @sizeOf(@This());
+|
+pub const size = 6;
+=== extra.zig
+@@
+pub fn value() u32 {
+    return 1;
+}
+|
+pub fn value() u32 {
+    return @embedFile("data.txt").len;
+}
+|
+pub fn value() u32 {
+    return @import("b.zig").depth(&.{ .v = 4 });
+}
+@@
+
+|
+comptime {
+    @export(&thing, .{ .name = "thing" });
+}
+var thing: u32 = 4;
+|
+export var thing2: u32 = 4;
+=== link.zig
+@@
+const p = @import("rt.zig").p;
+const id = @import("rt.zig").id;
+@@
+pub fn links() void {
+    p("bound", bound());
+    p("lx", lx);
+    p("ly", ly);
+    p("rem", @as(u32, @intFromFloat(@rem(@as(f64, @floatFromInt(id(7))), float))));
+    p("asm", assembled());
+    p("sec", second());
+    p("reg", registered());
+}
+|
+pub fn links() void {
+    p("sec", first() + second());
+    p("bound", bound() + ly);
+    p("asm", assembled() + 1);
+}
+|
+pub fn links() void {
+    p("bound", bound());
+    p("fmod", @as(u32, @intFromFloat(fmod(float, 3))));
+    p("lx", lx);
+}
+@@
+pub export var lx: u32 = 5;
+|
+pub var lx: u32 = 5;
+@@
+pub var ly: u32 = 7;
+|
+pub var ly: u32 = 7;
+comptime {
+    @export(&ly, .{ .name = "lx" });
+}
+|
+pub var ly: u32 = 7;
+comptime {
+    @export(&ly, .{ .name = "lx", .linkage = .weak });
+}
+|
+pub export var ly: u32 = 7;
+|
+pub var ly: u32 = 7;
+comptime {
+    if (@import("build.zig").exports) @export(&ly, .{ .name = "lx" });
+}
+@@
+noinline fn bound() u32 {
+    return @extern(*u32, .{ .name = "lx" }).*;
+}
+|
+noinline fn bound() u32 {
+    return if (@extern(?*u32, .{ .name = "lx", .linkage = .weak })) |x| x.* + 1 else 100;
+}
+|
+noinline fn bound() u32 {
+    return if (@import("builtin").cpu.arch == .x86_64) @extern(*u32, .{ .name = "lx", .relocation = .pcrel, .visibility = .hidden }).* else 3;
+}
+|
+noinline fn bound() u32 {
+    return if (@import("builtin").cpu.arch == .x86_64) (if (@extern(?*u32, .{ .name = "lx", .linkage = .weak, .relocation = .pcrel, .visibility = .hidden })) |x| x.* + 1 else 100) else 3;
+}
+|
+noinline fn bound() u32 {
+    return table[id(1)].*;
+}
+var table = [_]*u32{ @extern(*u32, .{ .name = "ly" }), @extern(*u32, .{ .name = "lx" }) };
+|
+extern var lx_alias: u32;
+fn bound() u32 {
+    return 4;
+}
+@@
+var float: f64 = 4;
+@@
+extern fn fmod(f64, f64) f64;
+|
+export fn fmod(x: f64, y: f64) f64 {
+    return x - y;
+}
+|
+fn fmod(x: f64, y: f64) f64 {
+    return x * y;
+}
+@@
+extern fn seven() u32;
+fn assembled() u32 {
+    return if (@import("builtin").cpu.arch == .x86_64) seven() else 7;
+}
+comptime {
+    if (@import("builtin").cpu.arch == .x86_64) asm (
+        \\.globl seven
+        \\seven:
+        \\  movl $7, %eax
+        \\  ret
+    );
+}
+|
+export fn seven() u32 {
+    return 7;
+}
+fn assembled() u32 {
+    return @extern(*const fn () callconv(.c) u32, .{ .name = "seven" })();
+}
+|
+fn assembled() u32 {
+    return 8;
+}
+@@
+fn first() linksection(".text.links") u32 {
+    return id(1);
+}
+|
+noinline fn first() u32 {
+    return id(1);
+}
+@@
+noinline fn second() linksection(".text.links") u32 {
+    return first() + 1;
+}
+|
+export fn second() u32 {
+    return first() + 1;
+}
+@@
+const one: u32 linksection("reg") = 1;
+|
+const one: u32 linksection("reg") = @import("vals.zig").a;
+|
+var one: u32 linksection(@import("vals.zig").section) = 1;
+|
+const one: u32 = 1;
+@@
+const two: u32 linksection("reg") = 2;
+|
+const two: u32 align(8) linksection("reg") = 5;
+|
+export const two: u32 linksection("reg") = 3;
+@@
+extern const __start_reg: u32;
+extern const __stop_reg: u32;
+fn registered() u32 {
+    const s: [*]const u32 = @ptrCast(&__start_reg);
+    const n = (@intFromPtr(&__stop_reg) - @intFromPtr(&__start_reg)) / 4;
+    var t: u32 = reader(&one) + reader(&two);
+    for (s[0..n]) |x| t = t * 3 + x;
+    return t;
+}
+|
+fn registered() u32 {
+    return id(two);
+}
+|
+fn registered() u32 {
+    const f = if (@import("builtin").cpu.arch == .x86_64) @extern(*const u32, .{ .name = "__stop_reg" }) else &one;
+    return if (@intFromPtr(f) == 0) one else two;
+}
+@@
+fn reader(x: *const u32) u32 {
+    return x.*;
+}
+|
+noinline fn reader(x: *const volatile u32) u32 {
+    return x.*;
+}
+=== types.zig
+@@
+const p = @import("rt.zig").p;
+const id = @import("rt.zig").id;
+const a = @import("a.zig");
+const v = @import("vals.zig");
+@@
+pub fn types() void {
+    var o: Op = .{ .add = @truncate(id(3)) };
+    _ = &o;
+    p("op", eval(o));
+    p("opt", tagOf(&o));
+    p("opv", @backingInt(Op.Tag.mul));
+    p("al", @alignOf(Wide));
+    p("wide", wide(id(2)));
+    p("sent", sent().len);
+    p("handle", Handle.open(id(7)).get());
+    p("vt", dispatch(&vt, id(2)));
+    p("cap", captured(id(1)));
+}
+|
+pub fn types() void {
+    p("op", eval(.{ .mul = .{ 2, @truncate(id(5)) } }));
+    p("name", @tagName(Op.Tag.add));
+    p("off", @offsetOf(Wide, "y"));
+    p("sent", sent()[0]);
+    p("vt", dispatch(&vt, id(2)));
+    p("lits", literal(.b));
+    p("lits", literal(.{ .n = 4 }));
+    p("quota", comptime quota());
+}
+|
+pub fn types() void {
+    p("state", run(id(2)));
+    p("cf", cf(.{ .n = id(4) }));
+    p("fields", inspect(Wide));
+    p("cap", captured(id(1)));
+    p("tail", @backingInt(tagFor(id(1))));
+}
+@@
+pub const Op = union(enum(u8)) {
+    add: u8 = v.a,
+    mul: [2]u8 = 200,
+    pub const Tag = @typeInfo(Op).@"union".tag_type.?;
+};
+|
+pub const Op = union(enum(u8)) {
+    mul: [2]u8 = v.a,
+    none,
+    add: u8 = 201,
+    pub const Tag = @typeInfo(@This()).@"union".tag_type.?;
+};
+|
+pub const Op = union(enum(v.Int)) {
+    add: u8,
+    mul: [2]u8,
+    pub const Tag = @typeInfo(Op).@"union".tag_type.?;
+};
+|
+pub const Op = union(Tag) {
+    add: v.Small,
+    mul: [2]u8,
+    pub const Tag = enum(v.Int) { add = v.a, mul = v.a + 1 };
+};
+|
+pub const Op = union(enum) {
+    add: u8 align(v.a),
+    mul: [2]u8,
+    pub const Tag = @typeInfo(Op).@"union".tag_type.?;
+};
+@@
+fn eval(o: Op) u32 {
+    return switch (o) {
+        .add => |x| @as(u32, x) + 1,
+        .mul => |m| @as(u32, m[0]) * m[1],
+    };
+}
+|
+fn eval(o: Op) u32 {
+    return switch (o) {
+        .mul => |m| @as(u32, m[0]) * m[1],
+        else => @backingInt(o),
+    };
+}
+|
+noinline fn eval(o: Op) u32 {
+    return if (o == .add) 1 else 2;
+}
+@@
+noinline fn tagOf(o: *const Op) u32 {
+    return @backingInt(o.*);
+}
+|
+noinline fn tagOf(o: *const Op) u32 {
+    return if (o.* == .mul) @backingInt(@as(Op.Tag, .add)) else @sizeOf(Op);
+}
+@@
+noinline fn tagFor(x: u32) Op.Tag {
+    return if (x == 1) .add else .mul;
+}
+|
+fn tagFor(x: u32) Op.Tag {
+    return @fromBackingInt(@as(@typeInfo(Op.Tag).@"enum".tag_type, @truncate(x + v.a - 1)));
+}
+@@
+const Wide = struct {
+    x: u8 align(v.al) = 1,
+    y: u32 = v.a,
+    comptime k: u32 = v.a,
+};
+|
+const Wide = extern struct {
+    x: u8 = 1,
+    y: v.Small align(v.al) = 4,
+    z: [v.a]u8 = undefined,
+    const k = 3;
+};
+@@
+noinline fn wide(x: u32) u32 {
+    var w: Wide = .{ .x = @truncate(x) };
+    _ = &w;
+    return w.x + w.y + (if (@hasField(Wide, "k")) w.k else Wide.k);
+}
+|
+fn wide(x: u32) u32 {
+    const w: *const Wide = &.{ .x = 7 };
+    return w.x + x + @as(u32, @alignOf(@TypeOf(&w.x)));
+}
+@@
+fn sent() [:v.a]const u8 {
+    return &[_:v.a]u8{ 1, 2, v.a + 1 };
+}
+|
+fn sent() []const v.Small {
+    return &@as([v.a]v.Small, @splat(3));
+}
+@@
+const Handle = opaque {
+    var slot: u32 = 0;
+    fn open(x: u32) *Handle {
+        slot = x;
+        return @ptrCast(&slot);
+    }
+    fn get(h: *Handle) u32 {
+        return @as(*u32, @ptrCast(@alignCast(h))).*;
+    }
+};
+|
+const Handle = opaque {
+    const Slot = struct { x: u32, y: u32 = v.a };
+    var slot: Slot = .{ .x = 0 };
+    fn get(h: *Handle) u32 {
+        const s: *Slot = @ptrCast(@alignCast(h));
+        return s.x + s.y;
+    }
+    fn open(x: u32) *Handle {
+        slot.x = x;
+        return @ptrCast(&slot);
+    }
+};
+@@
+const VTable = struct { call: *const fn (u32) u32, name: []const u8 };
+|
+const VTable = struct { name: []const u8, call: *const fn (u32) u32, n: v.Small = v.a };
+|
+const VTable = extern struct { name: [*:0]const u8 = "x", call: *const fn (u32) callconv(.c) u32 };
+@@
+const vt: VTable = .{ .call = &impl, .name = "impl" };
+|
+const vt: VTable = makeVt(v);
+fn makeVt(comptime T: type) VTable {
+    return .{ .name = @typeName(T), .call = struct {
+        fn call(x: u32) callconv(@typeInfo(@typeInfo(@FieldType(VTable, "call")).pointer.child).@"fn".attrs.@"callconv") u32 {
+            return x + T.a;
+        }
+    }.call };
+}
+|
+var vt: VTable = .{ .call = &impl, .name = "impl2" };
+@@
+fn impl(x: u32) u32 {
+    return x + v.a;
+}
+|
+fn impl(x: u32) callconv(.c) u32 {
+    return x * v.a;
+}
+@@
+noinline fn dispatch(t: *const VTable, x: u32) u32 {
+    return t.call(x);
+}
+|
+fn dispatch(t: *const VTable, x: u32) u32 {
+    return t.call(x) + @as(u32, t.name[0]);
+}
+@@
+fn captured(x: u32) u32 {
+    comptime var n = v.a;
+    n += 1;
+    const S = Closure(n, impl);
+    return S.go(x);
+}
+|
+fn captured(x: u32) u32 {
+    const n = v.a;
+    const S = struct {
+        const m = n + 2;
+        noinline fn go(y: u32) u32 {
+            return y + n + m;
+        }
+    };
+    return S.go(x);
+}
+@@
+fn Closure(comptime n: comptime_int, comptime f: anytype) type {
+    return struct {
+        noinline fn go(x: u32) u32 {
+            return f(x) + n;
+        }
+    };
+}
+|
+fn Closure(comptime n: anytype, comptime f: anytype) type {
+    const Base = struct {
+        const total = n + v.a;
+        const T = @TypeOf(f);
+    };
+    return struct {
+        const Up = Base;
+        fn go(x: u32) u32 {
+            return f(x) + Up.total + @as(u32, @typeInfo(Base.T).@"fn".param_types.len);
+        }
+    };
+}
+@@
+fn literal(x: anytype) u32 {
+    const T = @TypeOf(x);
+    if (T == @TypeOf(.enum_literal)) return @tagName(x).len + v.a;
+    return @typeInfo(T).@"struct".field_names.len + x.n;
+}
+|
+fn literal(x: union(enum) { a, b, n: u32 }) u32 {
+    return switch (x) {
+        .n => |n| n,
+        else => |t| @backingInt(t),
+    };
+}
+|
+fn literal(x: struct { n: u32 = v.a, m: u32 = 1, pub const b: @This() = .{ .m = v.a }; }) u32 {
+    return x.n * x.m;
+}
+@@
+fn quota() u32 {
+    @setEvalBranchQuota(v.a * 1000);
+    var n: u32 = 0;
+    for (0..2500) |i| n +%= i;
+    return n;
+}
+|
+fn quota() u32 {
+    return @typeName(Op).len;
+}
+@@
+fn run(x: u32) u32 {
+    var n = x;
+    state: switch (State.start) {
+        .start => {
+            n += v.a;
+            continue :state .mid;
+        },
+        .mid => if (n > 100) continue :state .end else {
+            n *= 5;
+            continue :state .mid;
+        },
+        .end => return n,
+    }
+}
+|
+fn run(x: u32) u32 {
+    return for (@typeInfo(State).@"enum".field_names, 0..) |n, i| {
+        if (n.len == x + 1) break @truncate(i);
+    } else v.a;
+}
+@@
+const State = enum { start, mid, end };
+|
+const State = enum(v.Small) { end = v.a, mid = 0, start = 1 };
+@@
+const Conf = struct { n: u32, extra: Extra = .{} };
+const Extra = struct { k: u32 = v.a, list: []const u8 = &.{ 1, v.a } };
+|
+const Conf = struct { n: u32, extra: Extra = .default };
+const Extra = struct {
+    k: u32,
+    list: []const v.Small,
+    const default: Extra = .{ .k = 3, .list = &.{v.a} };
+};
+@@
+fn cf(c: Conf) u32 {
+    var s: u32 = c.n + c.extra.k;
+    for (c.extra.list) |x| s += x;
+    return s;
+}
+@@
+fn inspect(comptime T: type) u32 {
+    comptime var n: u32 = 0;
+    inline for (@typeInfo(T).@"struct".field_types) |F| n += @sizeOf(F);
+    return n;
+}
+|
+fn inspect(comptime T: type) u32 {
+    var n: u32 = 0;
+    inline for (@typeInfo(T).@"struct".field_names) |f| {
+        if (@FieldType(T, f) == v.Small) n += 1;
+        n += @offsetOf(T, f);
+    }
+    return n;
+}
+=== vals.zig
+@@
+pub const a = 4;
+|
+pub const a = 2;
+|
+pub const a: u8 = 8;
+|
+pub const a = @sizeOf(@import("a.zig").Pair);
+|
+pub const a = blk: {
+    const E = @typeInfo(@import("a.zig").Shape).@"union".tag_type.?;
+    break :blk 1 << @typeInfo(E).@"enum".field_names.len;
+};
+@@
+pub const al = 8;
+|
+pub const al = a * 2;
+|
+pub const al = 16;
+@@
+pub const Int = u8;
+|
+pub const Int = u16;
+|
+pub const Int = @typeInfo(@import("b.zig").Color).@"enum".tag_type;
+@@
+pub const section = "reg";
+|
+pub const section = "other";
+|
+pub const section = ".data.x";
+@@
+pub const Small = u8;
+|
+pub const Small = u16;
+|
+pub const Small = u4;
+=== data.txt
+@@
+hello
+|
+world
+|
+hello, world
+=== conf.zon
+@@
+.{ .n = 3, .s = "s" }
+|
+.{ .n = 4, .s = "ss" }
+|
+.{ .n = 3, .s = "s", .t = 1 }
