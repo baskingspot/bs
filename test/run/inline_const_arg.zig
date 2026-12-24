@@ -1,9 +1,10 @@
 //! exit: 0
-//! stdout: "126956\n231\n4\n34\n8160\n123161\n"
+//! stdout: "126956\n231\n4\n34\n8160\n123161\n9\n"
 //! A small callee taking a constant over 16 bytes by value inlines, and
 //! its parameter's copy is the constant's own memory (no copy per call).
 //! The copy stays when the parameter's memory is written through
-//! `@constCast`. A `const` local initialized with a constant (after the
+//! `@constCast`, also a packed struct's, whose fields read back what was
+//! written. A `const` local initialized with a constant (after the
 //! rewrite rules fold `if (flag) table else table`) is the constant's
 //! memory too, also when its address goes to a call: the call's `*const`
 //! parameter is not written either. The constant's address held in a
@@ -33,6 +34,14 @@ const T = struct {
         return self.data[i];
     }
 };
+
+const Bits = packed struct(u16) { a: u3, b: i5, c: u8 };
+
+noinline fn setBits(p: Bits, c: u8) u8 {
+    const q = @constCast(&p);
+    q.c = c;
+    return p.c;
+}
 
 noinline fn readAt(t: *const T, i: usize) u8 {
     return t.data[i];
@@ -82,5 +91,6 @@ pub fn main() noreturn {
     rt.printInt(table.bump(2) +% table.bump(2));
     rt.printInt(withAsm(idx));
     rt.printInt(pressure(idx));
+    rt.printInt(setBits(.{ .a = 1, .b = 2, .c = 200 }, @intCast(idx + 4)));
     rt.exit(0);
 }

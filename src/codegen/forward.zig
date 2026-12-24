@@ -855,11 +855,12 @@ const Walk = struct {
     }
 
     /// The value a load `i` of an integer reads through a pointer cast of
-    /// a `const` local that one whole store before it, and no other
-    /// write, set to a packed struct, packed union or integer of as many
-    /// bits: a packed field read of an inline call's by-value argument
-    /// (`self.tag`) loads the whole backing integer that way. A backing
-    /// integer narrower than its load (`u63` read as `u64`) is left alone.
+    /// a `const` local whose address does not escape and whose last write,
+    /// a whole store before the load, set it to a packed struct, packed
+    /// union or integer of as many bits: a packed field read of an inline
+    /// call's by-value argument (`self.tag`) loads the whole backing
+    /// integer that way. A backing integer narrower than its load (`u63`
+    /// read as `u64`) is left alone.
     fn packedRead(w: *const Walk, i: u32) ?Inst.Ref {
         const ir = w.ir;
         const ip = w.ip;
@@ -868,7 +869,7 @@ const Walk = struct {
         if (Type.class(ip, ty) != .int or Type.intInfo(ip, ty).bits > 64) return null;
         const a = castAlloc(ir, datas[i].ty_op.operand) orelse return null;
         const f = w.flags[a];
-        if (f.multi or f.forwarded or w.store[a] == none) return null;
+        if (f.escaped or f.forwarded or w.store[a] == none) return null;
         const info = Type.ptrInfo(ip, datas[a].ty);
         if (!info.flags.is_const or info.flags.is_volatile) return null;
         if (!Type.isPacked(ip, info.child) and Type.class(ip, info.child) != .int) return null;
