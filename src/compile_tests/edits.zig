@@ -317,6 +317,55 @@ test "edit that only moves the lines of a function inlined two levels down" {
     }.check);
 }
 
+// `pick` calls `changed` only while `failing` has one error, and `main` no
+// longer does. An edit that adds an error to `failing` also changes
+// `changed`, which the first build recorded first: comparing `pick`'s
+// dependencies in that order analyzed and linked it, though nothing calls it.
+test "edit of a function that the same edit makes unused" {
+    try with(struct {
+        fn write(p: *Project, first: []const u8, add: u8, more: []const u8) !void {
+            try p.write("m.zig", try p.arena.print(
+                \\pub fn main() u8 {{
+                \\    var x: u8 = 5;
+                \\    _ = &x;
+                \\    return {s}(x) +% pick(x);
+                \\}}
+                \\noinline fn pick(x: u8) u8 {{
+                \\    if (comptime names(failing) == 1) return changed(x) +% 100;
+                \\    return x;
+                \\}}
+                \\inline fn names(comptime func: anytype) usize {{
+                \\    return @typeInfo(@typeInfo(@typeInfo(@TypeOf(func)).@"fn".return_type.?).error_union.error_set).error_set.error_names.?.len;
+                \\}}
+                \\noinline fn kept(x: u8) u8 {{
+                \\    return x;
+                \\}}
+                \\noinline fn changed(x: u8) u8 {{
+                \\    return x *% 3 +% {d};
+                \\}}
+                \\fn failing(x: u8) !u8 {{
+                \\    if (x == 9) return error.One;
+                \\    {s}
+                \\    return x;
+                \\}}
+                \\
+            , .{ first, add, more }));
+        }
+
+        fn check(p: *Project) !void {
+            try write(p, "changed", 1, "");
+            try p.expectExit("m.zig", .{ .eager = true }, 132);
+            try write(p, "kept", 2, "if (x == 8) return error.Two;");
+            try p.expectExit("m.zig", .{ .eager = true }, 10);
+        }
+    }.check);
+}
+
+// As above with a constant, `read`, that `pick` no longer reads once `k`
+// changes: bringing it up to date to compare it entered `data`, which
+// `main` no longer reads either. A first build that replays a donor linked
+// `data` for that.
+
 // `useAir` takes `thing`'s address, so an edit that breaks `thing` leaves
 // `useAir` as it was, and a lazy build enters `thing` from it. But `create`,
 // its only referrer, now fails first, so a full build never reaches `thing`

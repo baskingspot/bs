@@ -2212,6 +2212,10 @@ pub const Recorder = struct {
         return dep << 1 | @intFromBool(conditional);
     }
 
+    /// Set in the word of a dependency that takes the analysis of a
+    /// function to compare.
+    const analyzes: u32 = 1 << 31;
+
     /// What a unit's or dependee's node gets, and the node once made.
     // ast-grep-ignore: public-struct-field-default -- record: what the unit may not have
     pub const Info = struct {
@@ -2381,7 +2385,13 @@ pub const Recorder = struct {
         pub fn run(c: FillEdges, lo: usize, hi: usize, _: usize) !void {
             for (c.runs[lo..hi]) |x| {
                 const out = c.r.storage[x.at..][0..x.refs.len];
-                for (out, x.refs) |*o, ref| o.* = edge(c.r.nodeOf(ref), false);
+                for (out, x.refs) |*o, ref| o.* = edge(c.r.nodeOf(ref), false) | switch (ref) {
+                    .unit => 0,
+                    .dependee => |i| switch (c.r.dependee_list.items[i]) {
+                        .func_ies, .func_inline => analyzes,
+                        else => 0,
+                    },
+                };
                 for (x.conditional) |i| out[i] |= 1;
             }
         }
@@ -2394,11 +2404,22 @@ pub const Recorder = struct {
         ends: []const u32,
 
         pub fn run(c: SortEdges, lo: usize, hi: usize, _: usize) !void {
+            // The functions' edges, each above its place among them.
+            var functions: std.ArrayList(u64) = .empty;
+            defer functions.deinit(c.r.gpa);
             for (c.r.nodes.items[lo..hi], c.starts[lo..hi], c.ends[lo..hi]) |*node_ptr, start, end| {
                 const words = c.r.storage[start..end];
-                std.mem.sortUnstable(u32, words, {}, std.sort.asc(u32));
+                functions.clearRetainingCapacity();
+                var others: usize = 0;
+                for (words) |word| if (word & analyzes != 0) {
+                    try functions.append(c.r.gpa, @as(u64, word & ~analyzes) << 32 | functions.items.len);
+                } else {
+                    words[others] = word;
+                    others += 1;
+                };
+                std.mem.sortUnstable(u32, words[0..others], {}, std.sort.asc(u32));
                 var len: usize = 0;
-                for (words) |word| {
+                for (words[0..others]) |word| {
                     // A plain edge sorts before a conditional one to
                     // the same node, and wins.
                     const dep = word >> 1;
@@ -2406,15 +2427,33 @@ pub const Recorder = struct {
                     words[len] = Manifest.Edge.init(dep, if (word & 1 != 0) .conditional else .plain);
                     len += 1;
                 }
+                const items = functions.items;
+                if (items.len > 1) std.mem.sortUnstable(u64, items, {}, std.sort.asc(u64));
+                var kept: usize = 0;
+                for (items) |item| {
+                    const word: u32 = @intCast(item >> 32);
+                    if (kept != 0 and @as(u32, @truncate(items[kept - 1])) >> 1 == word >> 1) continue;
+                    // Now the edge, below its place.
+                    items[kept] = item << 32 | word;
+                    kept += 1;
+                }
+                if (kept > 1) std.mem.sortUnstable(u64, items[0..kept], {}, std.sort.asc(u64));
+                for (items[0..kept]) |item| {
+                    const word: u32 = @truncate(item);
+                    words[len] = Manifest.Edge.init(word >> 1, if (word & 1 != 0) .conditional else .plain);
+                    len += 1;
+                }
                 node_ptr.deps = words[0..len];
             }
         }
     };
 
-    /// Sets each node's `deps` (sorted, without repeats, plain over
-    /// conditional) and `atoms` (in order) from `runs` and the pairs: gives
+    /// Sets each node's `deps` and `atoms` from `runs` and the pairs: gives
     /// each node its range of one array, then fills and sorts the ranges on
-    /// every core.
+    /// every core. `atoms` are in order. `deps` have no repeats, a plain
+    /// edge over a conditional one, and are sorted, but for those that
+    /// analyze a function: they come last, in the order they were read, as
+    /// `Replay.greenNode` needs.
     fn group(r: *Recorder, io: Io, runs: []Run) !void {
         const gpa = r.gpa;
         const n = r.nodes.items.len;

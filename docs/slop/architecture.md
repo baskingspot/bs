@@ -7998,7 +7998,10 @@ analysis:
    for atom nodes. After that come the units of `zcu.deps`, then content
    uses, references, roots and inferred-error-set nodes, each sorted by
    key. These follow from the sorted order:
-   - per-node edges, which are sorted by node index;
+   - per-node edges, which are sorted by node index, but for those that
+     analyze a function to compare (`func_ies`, `func_inline`): they come
+     last, in the order the unit read them, so that `greenNode` analyzes
+     none that an earlier one decides against;
    - references, whose values are node indices;
    - the result item table (`unit_list` and `dependee_list`);
    - pack offsets;

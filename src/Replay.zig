@@ -966,11 +966,11 @@ fn greenNode(r: *Replay, unit: Zcu.AnalUnit) !?Green {
     // ones it read.
     if (m.flags(node).stale) return r.red(node);
     errdefer r.deps.shrinkRetainingCapacity(g.deps_start);
-    // Those that analyze a function come last, once the others are found
-    // unchanged: the unit may no longer call a function after a change to
-    // them, and analyzing it here would put it in the program.
-    var functions = false;
-    for ([_]bool{ false, true }) |last| if (!last or functions) for (m.deps(node)) |e| {
+    // Those that analyze a function come last, in the order the unit read
+    // them (`Incremental.Recorder.group`): one is analyzed only once all
+    // that decided whether the unit needs it is found unchanged. Another
+    // would be in the program with nothing calling it.
+    for (m.deps(node)) |e| {
         const edge: Manifest.Edge = @bitCast(e);
         // Conditional edges: the unit does not resolve those itself.
         if (edge.kind != .plain) continue;
@@ -981,11 +981,7 @@ fn greenNode(r: *Replay, unit: Zcu.AnalUnit) !?Green {
             // Constants the function's code uses: from the pack.
             .content => continue,
             .func, .link, .comptime_decl => return r.redAt(g),
-            .func_ies, .func_inline => {
-                functions = true;
-                if (!last) continue;
-            },
-            else => if (last) continue,
+            else => {},
         }
         if (r.lazy and !materialize and !r.outdated.isSet(d)) continue;
         const dep = try r.dependee(d, dtag) orelse {
@@ -1014,7 +1010,7 @@ fn greenNode(r: *Replay, unit: Zcu.AnalUnit) !?Green {
             if (r.state[d] == .unknown) r.state[d] = .green;
         }
         try r.deps.append(r.gpa, dep);
-    };
+    }
     return g;
 }
 
