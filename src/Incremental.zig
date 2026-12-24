@@ -3039,7 +3039,14 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
     errdefer inc.dropDonorBase();
     inc.recordDelta(fe, zcu, emit, r) catch |err| switch (err) {
         error.Fallback => return inc.fallBack(),
-        else => return err,
+        error.OutOfMemory => return err,
+        // A full disk, for one. The eager build's program does not depend
+        // on its record (`finishRecord`).
+        else => {
+            if (inc.timing) print("cache: building again eagerly: the edits could not be recorded: {t}\n", .{err});
+            inc.dropRecord(old_log);
+            return inc.fallBack();
+        },
     };
     if (inc.donor != null) inc.installDonorBase() catch |err| {
         if (inc.timing) print("cache: building again eagerly: the donor's manifest could not be linked: {t}\n", .{err});
@@ -3068,23 +3075,10 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
     };
     inc.noteOutput(out_dir, sub_path);
     const t2 = now(io);
-    var folded: enum { no, yes, compacted } = .no;
-    if (now_m.shouldFold()) {
-        var b: Manifest.Builder = try .initFrom(gpa, &now_m);
-        defer b.deinit();
-        // The edits appended their atoms to the pack; the records they
-        // replaced are dead. Rewrite the pack's own records when those
-        // outgrow the live ones, so that the pack stays bounded by the
-        // folds as the log is.
-        const refs = try b.nodeAtomRefs();
-        defer gpa.free(refs);
-        if (r.pack.shouldCompactOwn(refs)) {
-            try r.pack.compactOwn(gpa, io, inc.dir, refs);
-            try b.setAtomRefs(refs);
-            folded = .compacted;
-        } else folded = .yes;
-        try b.write(io, inc.dir, r.pack.id);
-    }
+    const folded: Folded = if (now_m.shouldFold()) inc.fold(&now_m) catch |err| no: {
+        std.log.warn("the cache did not record this build: {t}", .{err});
+        break :no .no;
+    } else .no;
     if (inc.timing) print("cache: recorded the edits in {d:.2} ms; linked {d} atoms from the manifest in {d:.2} ms (gathered {d:.2}){s}; {d:.2} ms in all\n", .{
         ms(t0, t1),      linked.atoms, ms(t1, t2), ms(t1, linked.gathered),
         switch (folded) {
@@ -3096,6 +3090,29 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
     });
     if (inc.verify == .replay) try inc.verifyReplay();
     return true;
+}
+
+const Folded = enum { no, yes, compacted };
+
+/// Writes manifest `m`, a base and its log, as a new base.
+fn fold(inc: *Incremental, m: *const Manifest) !Folded {
+    const gpa = inc.gpa;
+    const pack = &inc.replay.?.pack;
+    var b: Manifest.Builder = try .initFrom(gpa, m);
+    defer b.deinit();
+    // The edits appended their atoms to the pack; the records they
+    // replaced are dead. Rewrite the pack's own records when those
+    // outgrow the live ones, so that the pack stays bounded by the
+    // folds as the log is.
+    const refs = try b.nodeAtomRefs();
+    defer gpa.free(refs);
+    const compact = pack.shouldCompactOwn(refs);
+    if (compact) {
+        try pack.compactOwn(gpa, inc.io, inc.dir, refs);
+        try b.setAtomRefs(refs);
+    }
+    try b.write(inc.io, inc.dir, pack.id);
+    return if (compact) .compacted else .yes;
 }
 
 /// Whether manifest `m`'s input `in` has file `f`'s path and stat.

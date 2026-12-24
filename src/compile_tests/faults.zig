@@ -168,18 +168,25 @@ test "a build keeps the output only if no other wrote it since" {
 test "an edit that the cache failed to record is undone" {
     try with(struct {
         fn check(p: *Project) !void {
-            const options: Project.Options = .{ .verify = false, .eager = true };
-            try write(p, "m.zig", 1);
-            try expectRuns(p, options, 1);
-            try write(p, "m.zig", 2);
-            var faults: Faults = .init(.fail, 0);
-            faults.only = .{ .op = "dirRename", .path = "manifest" };
-            p.io = faults.install(p.threaded.io());
-            try expectRuns(p, options, 2);
-            try testing.expect(faults.count.raw != 0);
-            p.io = null;
-            try write(p, "m.zig", 1);
-            try expectRuns(p, options, 1);
+            // A record, a log's first record, and a log that became a base.
+            for ([_]bool{ true, false, false }, [_][]const u8{ "manifest", "manifest.log", "manifest" }, [_]u8{ 1, 1, 100 }) |eager, path, edits| {
+                const options: Project.Options = .{ .verify = false, .eager = eager, .donors = false, .local = try p.arena.print("{}{s}{d}", .{ eager, path, edits }) };
+                try write(p, "m.zig", 0);
+                try expectRuns(p, options, 0);
+                var faults: Faults = .init(.fail, 0);
+                faults.only = .{ .op = "dirRename", .path = path };
+                p.io = faults.install(p.threaded.io());
+                var value: u8 = 0;
+                while (faults.count.raw == 0) {
+                    value += 1;
+                    try testing.expect(value <= edits);
+                    try write(p, "m.zig", value);
+                    try expectRuns(p, options, value);
+                }
+                p.io = null;
+                try write(p, "m.zig", value - 1);
+                try expectRuns(p, options, value - 1);
+            }
         }
     }.check);
 }
