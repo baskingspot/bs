@@ -31,12 +31,15 @@ const Program = struct {
     inputs: []const core.Input = &.{},
     target: std.Target.Query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline },
     format: core.diag.Format = .text,
+    /// Another mode's result is LLVM IR.
+    optimize: std.lang.Optimize = .debug,
 };
 
 fn build(arena: Allocator, program: Program) !Built {
     var s: Session = .init(std.heap.smp_allocator);
     defer s.deinit();
     s.target = try std.zig.system.resolveTargetQuery(testing.io, program.target);
+    s.optimize = program.optimize;
     const image = compile(&s, program) catch |err| switch (err) {
         error.AnalysisFailed, error.LinkFailed => {
             var out: Io.Writer.Allocating = .init(arena);
@@ -135,6 +138,45 @@ test "a program compiled from memory runs, and a file nobody supplies is an erro
 
     const missing = try build(arena, .{ .root = files[0].path, .files = files[0..2] });
     try testing.expectStringStartsWith(missing.errors, "none/app.zig:1:63: error[bad-import]: failed opening \"data\": FileNotFound\n");
+}
+
+// The upper half of a YMM register in use slows SSE instructions without VEX
+// encoding a hundredfold, as LLVM vectorizing around std's SHA-256 does.
+test "LLVM does not vectorize a function whose assembly is mostly SSE instructions, on a CPU with AVX" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const source =
+        \\const V = @Vector(4, u32);
+        \\fn rounds(comptime n: usize, comptime name: []const u8, p: *V) void {
+        \\    var x = p.*;
+        \\    inline for (0..n) |_| x = asm (name ++ " %[x], %[y]" : [y] "=x" (-> V) : [x] "x" (x), [_] "0" (x));
+        \\    p.* = x;
+        \\}
+        \\pub const panic = @import("std").debug.no_panic;
+        \\export fn f(p: *V) void { rounds(N, "NAME", p); }
+        \\pub fn main() void {}
+    ;
+    for ([_]struct { cpu: *const std.Target.Cpu.Model, n: []const u8, name: []const u8, sse_only: bool }{
+        .{ .cpu = &std.Target.x86.cpu.x86_64_v3, .n = "16", .name = "paddd", .sse_only = true },
+        // A call would cost too much beside these.
+        .{ .cpu = &std.Target.x86.cpu.x86_64_v3, .n = "15", .name = "paddd", .sse_only = false },
+        .{ .cpu = &std.Target.x86.cpu.x86_64_v3, .n = "16", .name = "vpabsd", .sse_only = false },
+        // No YMM registers.
+        .{ .cpu = &std.Target.x86.cpu.x86_64_v2, .n = "16", .name = "paddd", .sse_only = false },
+    }) |case| {
+        const named = try std.mem.replaceOwned(u8, arena, source, "NAME", case.name);
+        const built = try build(arena, .{
+            .root = main_file,
+            .files = &.{.{ .path = main_file, .bytes = try std.mem.replaceOwned(u8, arena, named, "rounds(N,", try arena.print("rounds({s},", .{case.n})) }},
+            .target = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = case.cpu } },
+            .optimize = .fast,
+        });
+        try testing.expectEqualStrings("", built.errors);
+        const ir = built.image.?;
+        try testing.expect(std.mem.find(u8, ir, case.name) != null);
+        try testing.expectEqual(case.sse_only, std.mem.find(u8, ir, " noinline noimplicitfloat") != null);
+    }
 }
 
 const main_file = "main.zig";

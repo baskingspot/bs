@@ -57,9 +57,12 @@ pub const Options = struct {
     /// `-femit-docs[=path]`: the autodocs directory (Docs.zig).
     emit_docs: union(enum) { default, path: []const u8, none } = .none,
     target: ?[]const u8 = null,
+    /// `target` is native but for its architecture, which was named, and so
+    /// has that architecture's default CPU, as upstream's.
+    names_arch: bool = false,
     /// `-mcpu`, resolved (`cpu.resolve`), as `builtin.cpu` reports it;
-    /// without it the clamped host CPU for the native target, else the
-    /// baseline.
+    /// without it the host's for the native target (`resolveCpu`), else
+    /// the baseline.
     cpu: std.Target.Cpu = cpu_mod.baseline,
     /// The target `target` names (`checkTarget`).
     bs_target: InternPool.Target = .x86_64_linux,
@@ -255,6 +258,15 @@ pub const Options = struct {
     root_name: []const u8 = "root",
     root_deps: []const []const u8 = &.{},
     modules: []const Frontend.ModuleArg = &.{},
+
+    /// Takes `-target`'s argument, with the native target under the names
+    /// `zig build` gives it when a CPU was asked for (`-target
+    /// x86_64-native` for `-Dcpu=x86_64_v2`, with `-mcpu x86_64_v2` but
+    /// for translate-c) as `native`.
+    pub fn setTarget(opts: *Options, text: []const u8) void {
+        opts.names_arch = std.mem.eql(u8, text, @tagName(builtin.cpu.arch) ++ "-native");
+        opts.target = if (opts.names_arch or std.mem.eql(u8, text, "native-native")) "native" else text;
+    }
 
     /// Whether upstream would compile this with LLVM, as its
     /// `Compilation.Config` decides: `-fllvm` or `-fno-llvm`, else LLVM for
@@ -553,7 +565,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
         } else if (std.mem.eql(u8, arg, "--name")) {
             opts.name = nextArg(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "-target")) {
-            opts.target = nativeTarget(nextArg(args, &i, arg));
+            opts.setTarget(nextArg(args, &i, arg));
         } else if (std.mem.eql(u8, arg, "-mcpu") or std.mem.startsWith(u8, arg, "-mcpu=")) {
             // Resolved once the target is known.
             mcpu = if (arg.len > "-mcpu".len) arg["-mcpu=".len..] else nextArg(args, &i, arg);
@@ -588,11 +600,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             mode.strip = arg[2] == 's';
         } else if (std.mem.eql(u8, arg, "-O") or (std.mem.startsWith(u8, arg, "-O") and !std.mem.eql(u8, arg, "-ObjC"))) {
             const v = if (arg.len == 2) nextArg(args, &i, arg) else arg[2..];
-            // The names upstream's deprecated `Optimize.fromString` accepts.
-            const o = std.StaticStringMap(std.lang.Optimize).initComptime(.{
-                .{ "Debug", .debug }, .{ "ReleaseSafe", .safe }, .{ "ReleaseFast", .fast }, .{ "ReleaseSmall", .small },
-                .{ "debug", .debug }, .{ "safe", .safe },        .{ "fast", .fast },        .{ "small", .small },
-            }).get(v) orelse diag.fatal("unrecognized optimization mode: '{s}'", .{v});
+            const o = optimizeMode(v);
             // bs compiles every mode with its one code generation, with
             // upstream's builtin and defaults for the mode.
             mode.optimize = o;
@@ -814,7 +822,6 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     // against libSystem, which is macOS's libc (`-lc` asks for nothing
     // more), with C sources, Mach-O objects and archives.
     if (opts.bs_target == .aarch64_macos) opts.link_libc = false;
-    resolveCpu(&opts, arena, io, mcpu);
     // The last of `-static` and `-dynamic` (upstream's `link_mode`). Shared
     // objects are position-independent; executables stay static unless
     // they link libc.
@@ -1011,6 +1018,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     // Valgrind client requests are on in Debug and off in ReleaseSafe
     // unless asked for.
     opts.optimize = root_mode.optimize orelse .debug;
+    // C files given by position have a mode, but no root module does.
+    resolveCpu(&opts, arena, io, mcpu, root_mode.optimize orelse (root_c_flags orelse CSource.Flags{}).optimize orelse .debug);
     opts.error_tracing = root_mode.error_tracing orelse (opts.optimize == .debug);
     opts.valgrind = root_mode.valgrind orelse (opts.optimize == .debug);
     opts.strip = root_mode.strip orelse false;
@@ -1112,11 +1121,12 @@ fn inheritFlags(modules: []Frontend.ModuleArg, seen: []bool, deps: []const []con
     }
 }
 
-/// `-target`'s argument, with the native target under the names `zig
-/// build` gives it when it passes a CPU (`-target x86_64-native -mcpu
-/// x86_64_v2` for `-Dcpu=x86_64_v2`) as `native`.
-pub fn nativeTarget(target: []const u8) []const u8 {
-    return if (std.mem.eql(u8, target, "native-native") or std.mem.eql(u8, target, @tagName(builtin.cpu.arch) ++ "-native")) "native" else target;
+/// The mode `-O` names, as upstream's deprecated `Optimize.fromString`.
+pub fn optimizeMode(name: []const u8) std.lang.Optimize {
+    return std.StaticStringMap(std.lang.Optimize).initComptime(.{
+        .{ "Debug", .debug }, .{ "ReleaseSafe", .safe }, .{ "ReleaseFast", .fast }, .{ "ReleaseSmall", .small },
+        .{ "debug", .debug }, .{ "safe", .safe },        .{ "fast", .fast },        .{ "small", .small },
+    }).get(name) orelse diag.fatal("unrecognized optimization mode: '{s}'", .{name});
 }
 
 /// Resolves `-target` (`opts.bs_target`), or refuses a target bs does
@@ -1133,20 +1143,23 @@ fn unsupportedTarget(opts: *Options, arena: Allocator, target: []const u8) void 
     setUnsupported(opts, "bs does not support the target '{s}'; it supports x86_64-linux, aarch64-linux, and aarch64-macos", arena, .{target});
 }
 
-/// Sets `opts.cpu` for the checked target from `-mcpu` value `mcpu`: as
-/// upstream, without one the host's CPU (clamped to what bs supports) for
-/// the native target and the target's default for an explicit one
-/// (`cpu.targetDefault`). `zig build` passes `-mcpu baseline` with an
-/// explicit target and `-mcpu native` for `-Dcpu=native`.
-pub fn resolveCpu(opts: *Options, arena: Allocator, io: Io, mcpu: ?[]const u8) void {
-    const native = opts.target == null or std.mem.eql(u8, opts.target.?, "native");
+/// Sets `opts.cpu` for the checked target from `-mcpu` value `mcpu` and
+/// the root module's mode: as upstream, without one the host's CPU for the
+/// native target and the target's default for an explicit one
+/// (`cpu.targetDefault`). The host's is clamped to what bs's own backends
+/// support where they compile the Zig code. C sources without Zig code take
+/// the CPU of their mode too, so that every step of a release build has the
+/// same. `zig build` passes `-mcpu baseline` with an explicit target and
+/// `-mcpu native` for `-Dcpu=native`.
+pub fn resolveCpu(opts: *Options, arena: Allocator, io: Io, mcpu: ?[]const u8, optimize: std.lang.Optimize) void {
+    const native = !opts.names_arch and (opts.target == null or std.mem.eql(u8, opts.target.?, "native"));
     const macos = opts.bs_target == .aarch64_macos;
     if (opts.bs_target == .x86_64_linux) {
         if (mcpu == null and !native) {
             opts.cpu = cpu_mod.baseline;
             return;
         }
-        const r = cpu_mod.resolve(arena, io, mcpu orelse "native");
+        const r = cpu_mod.resolve(arena, io, mcpu orelse "native", if (opts.codegen == .modes and optimize != .debug) .full else .clamped);
         opts.cpu = r.cpu;
         if (r.refused) |msg| setUnsupported(opts, "{s}", arena, .{msg});
     } else if (mcpu) |text| {
@@ -1371,6 +1384,37 @@ test "the root module's mode decides what goes through LLVM, and what bs cannot 
         try testing.expectEqual(case.llvm, opts.throughLlvm());
         try testing.expectEqual(case.backend, opts.zigBackend());
         if (case.refused) |msg| try testing.expectEqualStrings(msg, opts.unsupported.?) else try testing.expectEqual(null, opts.unsupported);
+    }
+}
+
+test "the native CPU is all of the host's in a release mode, of C too, and clamped in Debug" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    const host = (try std.zig.system.resolveTargetQuery(testing.io, .{})).cpu;
+    const clamped = cpu_mod.clamp(host);
+    for ([_]struct { []const []const u8, std.Target.Cpu, Codegen }{
+        .{ &.{"main.zig"}, clamped, .modes },
+        .{ &.{ "-mcpu=native", "main.zig" }, clamped, .modes },
+        .{ &.{ "-Ofast", "main.zig" }, host, .modes },
+        // `zig build`'s order, and its name for the native target.
+        .{ &.{ "-mcpu", "native", "-target", "x86_64-native", "-Osafe", "-Mroot=main.zig" }, host, .modes },
+        .{ &.{ "-Ofast", "-target", "x86_64-native", "main.zig" }, cpu_mod.baseline, .modes },
+        .{ &.{ "-Ofast", "-target", "native-native", "main.zig" }, host, .modes },
+        .{ &.{ "-Ofast", "-target", "x86_64-linux", "main.zig" }, cpu_mod.baseline, .modes },
+        .{ &.{ "-Ofast", "-target", "x86_64-linux", "-mcpu=native", "main.zig" }, host, .modes },
+        // The root module decides.
+        .{ &.{ "--dep", "dep", "-Mroot=main.zig", "-Ofast", "-Mdep=dep.zig" }, clamped, .modes },
+        .{ &.{ "-Ofast", "-fno-emit-bin", "main.c" }, host, .modes },
+        // Upstream's programs, which bs's own backend compiles.
+        .{ &.{ "-Osafe", "main.zig" }, clamped, .own },
+    }) |case| {
+        const args, const cpu, const codegen = case;
+        const opts = try parseOptions(a, testing.io, &env, codegen, .build_obj, args);
+        try testing.expectEqualStrings(cpu.model.name, opts.cpu.model.name);
+        try testing.expect(cpu.features.eql(opts.cpu.features));
     }
 }
 

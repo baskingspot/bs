@@ -119,10 +119,20 @@ test "a new header that hides an included one is used by the next build" {
             for ([_][]const []const u8{ &.{}, &.{"-fPIE"}, &.{"-Ofast"} }) |flags| {
                 try p.write("second/angled.h", "#define ANGLED 1");
                 try p.write("second/quoted.h", "#define QUOTED 10");
-                var listener = try listen(p, .build_exe, try std.mem.concat(p.arena, []const u8, &.{ flags, &.{
-                    "-fno-sanitize-c",  "-I",              try p.at("first"),                                       "-I",
-                    try p.at("second"), try p.at("app.c"), try p.arena.print("-Mroot={s}", .{try p.at("app.zig")}),
-                } }));
+                var listener = try listen(p, .build_exe, try std.mem.concat(p.arena, []const u8, &.{
+                    flags,
+                    &.{
+                        // The stub std has no model for the host's CPU.
+                        "-mcpu=baseline",
+                        "-fno-sanitize-c",
+                        "-I",
+                        try p.at("first"),
+                        "-I",
+                        try p.at("second"),
+                        try p.at("app.c"),
+                        try p.arena.print("-Mroot={s}", .{try p.at("app.zig")}),
+                    },
+                }));
                 const Step = struct { add: ?[]const u8, text: []const u8 = "", exit: u8 };
                 const steps = [_]Step{
                     .{ .add = null, .exit = 11 },

@@ -9147,9 +9147,9 @@ libraries as inputs. To be agreed with that thread.
   `-lc`; the generic CPU), whose output matches upstream's.
 - **Aro's arguments** are upstream's (`Compilation.translateC`, read from
   the argv upstream's zig passes its translate-c binary) for bs's
-  target: `-mcpu` is bs's CPU (`options.resolveCpu`: the clamped host CPU
-  for the native target, else the target's default, unless `-mcpu` says
-  otherwise),
+  target: `-mcpu` is bs's CPU (`options.resolveCpu`: the host's for the
+  native target, clamped without a release `-O`, else the target's
+  default, unless `-mcpu` says otherwise),
   so CPU feature macros are its; the triple is the native
   one without `-target` (glibc's
   ABI and detected version, with or without `-lc`, as upstream's native
@@ -10807,17 +10807,28 @@ the choice instead of failing:
   its SHA-NI assembly. Features no x86 CPU
   model has (`retpoline`, `lvi_cfi`, `seses`), and `soft_float`, change
   how code is generated rather than add instructions and are refused
-  with a message naming them. As upstream, no `-mcpu` means the host's
+  with a message naming them; the four that do add instructions (`rtm`,
+  `sgx`, `cf`, `raoint`: `cpu.unlisted`) are accepted. As upstream, no `-mcpu` means the host's
   CPU for the native target (also what `zig build` passes for its
   native default) and the baseline for an explicit `-target`, which
   tools/conformance and the hunters pass (tools/mchunt pins
-  `-mcpu=baseline` without one). The host's CPU (`-mcpu=native`, or no
-  `-mcpu` natively) is clamped instead: its model becomes `x86_64_v2`
+  `-mcpu=baseline` without one). In a release mode of the root module
+  the host's CPU (`-mcpu=native`, or no `-mcpu` natively) is upstream's
+  too, with every feature the host reports, since LLVM generates the
+  code. What `-mcpu` adds is checked as for a model: `native+retpoline` is
+  refused. `builtin.cpu`, C sources, translate-c, compiler_rt
+  and the cache keys all take that one CPU, C also in a compilation
+  without Zig code. In Debug, and in upstream's programs that bs compiles
+  for itself, the host's CPU is clamped: its model becomes `x86_64_v2`
   when the host has all of its instructions, else `x86_64`, plus the
   host's features bs accepts; std takes its SSE paths, as upstream's on
   a CPU without AVX. Clamping keeps native builds off std's asm paths
   that need YMM registers or instructions the assembler lacks (vaes,
-  sha); nothing asked for that CPU, unlike an explicit one. A build
+  sha); nothing asked for that CPU, unlike an explicit one. So a Debug
+  and a release build of one program differ in `builtin.cpu`, and a
+  Debug build cannot pass vectors of over 16 bytes to C from a release
+  build. `-target x86_64-native` without `-mcpu`, which `zig build
+  -Dcpu=...` gives translate-c, is the baseline, as upstream's. A build
   script that looks at the host's features sees the unclamped CPU;
   fastmem's agrees with its module because it passes its decision in
   an options module rather than recomputing it.

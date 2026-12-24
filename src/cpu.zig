@@ -1,10 +1,10 @@
 //! The CPU bs compiles for (`-mcpu`), which `builtin.cpu` reports: by
-//! default the host's, clamped, for the native target and x86_64's
-//! baseline for an explicit one, as upstream; or an explicit CPU model
-//! and features, as upstream resolves them. bs's own code uses
-//! instructions up to x86-64-v2 (SSE4.2) on any of them; inline assembly
-//! may use what the assembler encodes (docs/slop/architecture.md, "Where
-//! upstream supports more").
+//! default the host's for the native target, clamped in Debug, and
+//! x86_64's baseline for an explicit one, as upstream; or an explicit CPU
+//! model and features, as upstream resolves them. The release modes use all
+//! of it, through LLVM. bs's own code uses instructions up to x86-64-v2
+//! (SSE4.2) on any of them; inline assembly may use what the assembler
+//! encodes (docs/slop/architecture.md, "Where upstream supports more").
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -27,6 +27,14 @@ pub fn accepts(f: x86.Feature) bool {
     return std.mem.findScalar(x86.Feature, &isa, f) != null;
 }
 
+/// Features that only add instructions though no CPU model lists them,
+/// some of which hosts report.
+const unlisted = [_]x86.Feature{ .cf, .raoint, .rtm, .sgx };
+
+/// What `native` means on x86_64: all of the host's CPU for LLVM's code,
+/// what `clamp` leaves of it for bs's own.
+pub const Native = enum { full, clamped };
+
 pub const Resolved = struct {
     cpu: Cpu,
     /// Why the CPU is refused, if it is.
@@ -39,25 +47,31 @@ pub const Resolved = struct {
 /// the program's comptime choices are the ones upstream makes (a kernel
 /// object built for `x86_64_v3` sees AVX2), while bs's own code uses
 /// only the instructions `isa` lists, which every such CPU has.
-/// `native` is the host's CPU, clamped (`clamp`). Features no CPU model
-/// has are refused.
-pub fn resolve(arena: Allocator, io: std.Io, text: []const u8) Resolved {
+/// Features that change how code is generated are refused.
+pub fn resolve(arena: Allocator, io: std.Io, text: []const u8, native: Native) Resolved {
     const query = std.Target.Query.parse(.{ .arch_os_abi = "x86_64-linux", .cpu_features = text }) catch |err|
         return .{ .cpu = baseline, .refused = arena.print("invalid CPU '{s}' ('-mcpu'): {t}", .{ text, err }) catch "out of memory" };
     const target = std.zig.system.resolveTargetQuery(io, query) catch |err|
         return .{ .cpu = baseline, .refused = arena.print("unable to resolve CPU '{s}' ('-mcpu'): {t}", .{ text, err }) catch "out of memory" };
-    if (query.cpu_model == .native) return .{ .cpu = clamp(target.cpu) };
+    // The host reports only instructions, some newer than this list of models.
+    var asked = target.cpu.features;
+    if (query.cpu_model == .native) {
+        if (native == .clamped or target.cpu.arch != .x86_64) return .{ .cpu = clamp(target.cpu) };
+        asked = query.cpu_features_add;
+        asked.populateDependencies(Cpu.Arch.x86_64.allFeaturesList());
+    }
     // Every feature some CPU model has: instruction set extensions and
     // tuning. The others (`retpoline`, `lvi_cfi`, ...) change how code is
     // generated, not which instructions exist, and so does `soft_float`
     // (floats in GPRs), which only the 32-bit Lakemont has.
     var known: Cpu.Feature.Set = .empty;
     for (Cpu.Arch.x86_64.allCpuModels()) |m| known.addFeatureSet(m.features);
+    for (unlisted) |f| known.addFeature(@backingInt(f));
     known.populateDependencies(Cpu.Arch.x86_64.allFeaturesList());
     known.removeFeature(@backingInt(x86.Feature.soft_float));
     var names: std.ArrayList(u8) = .empty;
     for (Cpu.Arch.x86_64.allFeaturesList(), 0..) |f, i| {
-        if (!target.cpu.features.isEnabled(@intCast(i)) or known.isEnabled(@intCast(i))) continue;
+        if (!asked.isEnabled(@intCast(i)) or known.isEnabled(@intCast(i))) continue;
         if (names.items.len != 0) names.appendSlice(arena, ", ") catch {}; // ziglint-ignore: Z026 -- out of memory only shortens the message
         names.appendSlice(arena, f.name) catch {}; // ziglint-ignore: Z026 -- out of memory only shortens the message
     }
@@ -160,24 +174,36 @@ test resolve {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    try testing.expect(resolve(arena, io, "baseline").cpu.model == baseline.model);
+    try testing.expect(resolve(arena, io, "baseline", .clamped).cpu.model == baseline.model);
     // Models and features up to x86-64-v2, with their tuning features.
     for ([_][]const u8{ "x86_64_v2", "nehalem", "penryn", "baseline+sse4_1", "x86_64+popcnt-sse3", "westmere", "x86_64_v2+aes+pclmul", "x86_64_v2+lzcnt+movbe+prfchw+rdrnd+rdseed+clflushopt+rdpid" }) |ok| {
-        try testing.expectEqual(null, resolve(arena, io, ok).refused);
+        try testing.expectEqual(null, resolve(arena, io, ok, .clamped).refused);
     }
-    try testing.expect(resolve(arena, io, "nehalem").cpu.has(.x86, .sse4_2));
+    try testing.expect(resolve(arena, io, "nehalem", .clamped).cpu.has(.x86, .sse4_2));
     // Models and features past v2 are upstream's CPU: a kernel object
     // built for x86_64_v3 sees AVX2 in `builtin.cpu`.
     for ([_][]const u8{ "x86_64_v3", "x86_64_v4", "haswell", "sapphirerapids", "znver5", "x86_64_v2+avx", "x86_64_v2+sha" }) |ok| {
-        try testing.expectEqual(null, resolve(arena, io, ok).refused);
+        try testing.expectEqual(null, resolve(arena, io, ok, .clamped).refused);
     }
-    const v3 = resolve(arena, io, "x86_64_v3").cpu;
+    const v3 = resolve(arena, io, "x86_64_v3", .clamped).cpu;
     try testing.expect(v3.model == &x86.cpu.x86_64_v3 and v3.has(.x86, .avx2) and v3.has(.x86, .fma) and !v3.has(.x86, .avx512f));
-    try testing.expect(resolve(arena, io, "znver4").cpu.has(.x86, .avx512bw));
+    try testing.expect(resolve(arena, io, "znver4", .clamped).cpu.has(.x86, .avx512bw));
     // Features that change code generation, which no CPU model has.
-    try testing.expectEqualStrings("bs does not generate code with x86_64 CPU features that change code generation rather than add instructions; '-mcpu x86_64_v3+soft_float' enables soft_float; build this step with upstream zig", resolve(arena, io, "x86_64_v3+soft_float").refused.?);
-    try testing.expect(std.mem.find(u8, resolve(arena, io, "x86_64+seses").refused.?, "lvi_cfi, seses") != null);
-    try testing.expect(resolve(arena, io, "nosuchcpu").refused != null);
+    try testing.expectEqualStrings("bs does not generate code with x86_64 CPU features that change code generation rather than add instructions; '-mcpu x86_64_v3+soft_float' enables soft_float; build this step with upstream zig", resolve(arena, io, "x86_64_v3+soft_float", .clamped).refused.?);
+    try testing.expect(std.mem.find(u8, resolve(arena, io, "x86_64+seses", .clamped).refused.?, "lvi_cfi, seses") != null);
+    try testing.expect(resolve(arena, io, "nosuchcpu", .clamped).refused != null);
+    // Instructions no CPU model has, which hosts report.
+    try testing.expect(resolve(arena, io, "icelake_server+rtm+sgx", .clamped).cpu.has(.x86, .rtm));
+
+    // `native` for LLVM is all of the host's CPU, as upstream; what it asks
+    // for besides is refused as for a model.
+    if (builtin.cpu.arch != .x86_64) return;
+    const host = (try std.zig.system.resolveTargetQuery(io, .{})).cpu;
+    const full = resolve(arena, io, "native", .full);
+    try testing.expectEqual(null, full.refused);
+    try testing.expect(full.cpu.model == host.model and full.cpu.features.eql(host.features));
+    try testing.expect(resolve(arena, io, "native", .clamped).cpu.features.eql(clamp(host).features));
+    try testing.expect(std.mem.find(u8, resolve(arena, io, "native+seses", .full).refused.?, "enables lvi_cfi, seses;") != null);
 }
 
 test clamp {

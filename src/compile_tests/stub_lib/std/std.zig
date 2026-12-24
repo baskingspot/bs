@@ -41,6 +41,7 @@ pub const Target = struct {
         pub const cpu = struct {
             pub const x86_64: Cpu.Model = .{ .name = "x86_64" };
             pub const x86_64_v2: Cpu.Model = .{ .name = "x86_64_v2" };
+            pub const x86_64_v3: Cpu.Model = .{ .name = "x86_64_v3" };
         };
 
         pub fn featureSet(_: anytype) u0 {

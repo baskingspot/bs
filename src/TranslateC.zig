@@ -78,7 +78,7 @@ const cc_flags_with_arg: std.StaticStringMap(void) = .initComptime(.{
 /// Options of `zig translate-c` that change nothing bs translates.
 const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
     .{"-fno-PIC"},          .{"-fPIC"},                .{"-fno-PIE"},      .{"-fPIE"},            .{"-fsingle-threaded"}, .{"-fno-single-threaded"},
-    .{"-freference-trace"}, .{"-fno-reference-trace"}, .{"-fstack-check"}, .{"-fno-stack-check"},
+    .{"-freference-trace"}, .{"-fno-reference-trace"}, .{"-fstack-check"}, .{"-fno-stack-check"}, .{"-ObjC"},
 });
 const ignored_flags_with_arg: std.StaticStringMap(void) = .initComptime(.{
     .{"--name"}, .{"--color"}, .{"--error-limit"}, .{"--debug-log"},
@@ -92,13 +92,14 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
     var named_libs = false;
     var opts: options.Options = .{ .command = .build_exe, .root_src_path = "" };
     var mcpu: ?[]const u8 = null;
+    var optimize: std.lang.Optimize = .debug;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--listen=-")) {
             opts.listen = true;
         } else if (std.mem.eql(u8, arg, "-target")) {
-            opts.target = options.nativeTarget(next(args, &i));
+            opts.setTarget(next(args, &i));
         } else if (std.mem.eql(u8, arg, "-mcpu") or std.mem.startsWith(u8, arg, "-mcpu=")) {
             mcpu = if (arg.len > "-mcpu".len) arg["-mcpu=".len..] else next(args, &i);
         } else if (std.mem.eql(u8, arg, "--zig-lib-dir")) {
@@ -114,10 +115,9 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
             // (upstream ignores them too).
             while (i + 1 < args.len and !std.mem.eql(u8, args[i + 1], "--")) i += 1;
             i += 1;
-        } else if (std.mem.startsWith(u8, arg, "-O")) {
-            // bs builds only Debug, so headers see Debug's macros (no
-            // NDEBUG), as the code they are compiled into.
-            if (arg.len == 2) i += 1;
+        } else if (std.mem.startsWith(u8, arg, "-O") and !std.mem.eql(u8, arg, "-ObjC")) {
+            // Only for the CPU: headers see Debug's macros (no NDEBUG).
+            optimize = options.optimizeMode(if (arg.len == 2) next(args, &i) else arg[2..]);
         } else if (std.mem.startsWith(u8, arg, "-l")) {
             // glibc's libraries link libc; other libraries (the build
             // runner passes pkg-config's) add the native include
@@ -159,7 +159,7 @@ fn parse(init: std.process.Init, args: []const []const u8) !Request {
     }
     if (opts.link_libc and opts.unsupported == null and opts.bs_target != .aarch64_macos) options.resolveGlibc(&opts, arena);
     // The CPU of the code bs compiles the headers into.
-    options.resolveCpu(&opts, arena, io, mcpu);
+    options.resolveCpu(&opts, arena, io, mcpu, optimize);
     // Darwin always links libc (libSystem), as upstream's
     // `requiresLibC`, so its headers are always on the include path.
     if (opts.bs_target == .aarch64_macos) opts.link_libc = true;

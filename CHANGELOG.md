@@ -24,6 +24,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Changed
 
+- ReleaseSafe, ReleaseFast and ReleaseSmall builds for the native target on x86_64 Linux use all of the host's CPU, as Zig's do, where bs stopped at x86-64-v2 (SSE4.2). On an Ice Lake server std's SHA-256 is 4.6 times as fast, AES-128-GCM 28 times and `std.mem.findScalar` twice. Such a binary may not run on an older CPU: pass `-mcpu=baseline`, `-Dcpu=baseline` or an explicit target for one that does. Debug builds stay at x86-64-v2.
 - In a program that exports its own `memcpy`, `memmove` or `memset` from Zig (fastmem's `exportSymbols`), runtime-length `@memcpy` and `@memmove`, and `@memset` of bytes on aarch64, call that function, as upstream's code does. bs used to inline every one, so the program's function never ran for Zig's copies. A program that exports none keeps the inline copies. Copies of a comptime-known length, `@memset` on x86_64 (`rep stosb`), modules built with `-fno-builtin` and functions that call `@disableIntrinsics()` stay inline. When bs guesses wrong before analysis whether the program exports one (a computed export name), it builds a second time; edit builds of such a program replay the cache eagerly.
 - An edit to a file of the zig lib directory is seen by the next build and by `--watch`, also when it is the default directory.
 - On ELF, a function's .symtab entry keeps its qualified name, such as `x86_64.dispatch.memcpy`. Each export name is listed beside it, as an alias with the export's binding and visibility; a hidden export is listed as a local symbol, as lld lists upstream's. compiler_rt's functions are listed under their C names too (`__udivti3`). bs used to name the function by one of its export names and list it as default. An executable's or shared object's .symtab no longer lists bs's `extern.<name>` slots, which upstream does not have.
@@ -31,6 +32,8 @@ Changes a user of bs notices, newest first, in the
 
 ### Fixed
 
+- `-mcpu` accepts `rtm`, `sgx`, `cf` and `raoint`, which add instructions. bs refused them as features that change code generation.
+- `bs build -Dcpu=baseline` translates C headers for the baseline CPU, as Zig does. The headers saw the host's.
 - Linking a shared library (`libf.so`) into a program for musl is an error that says bs links musl only statically. bs left the library out and reported its functions as undefined symbols.
 - An aarch64 Linux program with more than about 112 MB of constants, such as flow with its tree-sitter tables, links against musl. bs failed with `'.text.__cxa_thread_atexit' calls '…', which is out of range`: a call to a weak function that nothing defines was linked as a branch to address 0. It goes to the next instruction now, as upstream's.
 - On aarch64, Debug builds no longer copy large structs through the stack on their way to where they are stored: a function builds its result in its caller's variable, as on x86_64. A caller of std's `flate.Compress.init` needs 545 KiB of stack where it needed 1242 KiB, and deep calls that overflowed a 1 MiB stack fit.

@@ -82,6 +82,8 @@ ended: bool,
 dispatches: std.AutoHashMapUnmanaged(Inst.Index, Dispatch),
 /// The store just lowered.
 stored: ?@FieldType(Inst.Data, "bin_op"),
+/// SSE instructions without VEX encoding in assembly (`legacySse`).
+legacy_sse: usize,
 
 const Value = union(enum) {
     none,
@@ -151,6 +153,7 @@ pub fn generate(m: *Module, ir: *const Ir) Error!void {
         .ended = false,
         .dispatches = .empty,
         .stored = null,
+        .legacy_sse = 0,
     };
     try f.countUses();
     const subprogram = if (m.options.debug_info) try m.subprogram(ir.func) else 0;
@@ -186,12 +189,29 @@ fn functionAttributes(f: *FuncGen, ty: InternPool.FuncType, func: InternPool.Fun
     const no_inline = zir.instructions.items(.tag)[i] == .func_fancy and
         zir.extraData(std.zig.Zir.Inst.FuncFancy, zir.instructions.items(.data)[i].pl_node.payload_index).data.bits.is_noinline;
     const nav = f.ip.getNav(func.owner_nav);
-    return f.arena.print("{s}{s}{s}", .{
-        if (ty.cc == .naked) " naked noinline" else if (no_inline) " noinline" else "",
+    const sse_only = f.legacy_sse >= sse_only_min and f.m.zcu.cpu.has(.x86, .avx) and ty.cc != .naked and !ty.is_var_args;
+    return f.arena.print("{s}{s}{s}{s}", .{
+        if (ty.cc == .naked) " naked noinline" else if (no_inline or sse_only) " noinline" else "",
+        if (sse_only) " noimplicitfloat" else "",
         if (ty.return_type == .noreturn_type) " noreturn" else "",
         if (nav.alignment != 0) try f.arena.print(" align {d}", .{nav.alignment}) else "",
     });
 }
+
+/// The least number of `legacySse` instructions that make a function
+/// `noimplicitfloat`, which keeps LLVM from vectorizing its scalars.
+///
+/// While the upper half of any YMM register is in use, an Ice Lake CPU
+/// takes over 100 times as long for them. LLVM clears the upper halves
+/// before a call, but not before assembly, and LLVM 23 loads the state of
+/// std's SHA-256 through YMM registers. A `vzeroupper` before the assembly
+/// does not help: LLVM moves other values back with 256-bit copies.
+///
+/// Inlining would give the caller the attribute too, whose own loops would
+/// lose their vectors, and a variadic caller its floating-point arguments.
+/// So the function is `noinline`, and has enough of these instructions
+/// that a call costs little beside them.
+const sse_only_min = 16;
 
 fn unsupported(f: *FuncGen, comptime fmt: []const u8, args: anytype) Error {
     return f.m.unsupported(fmt, args);
@@ -2623,6 +2643,7 @@ fn assembly(f: *FuncGen, inst: Inst.Index, ty: Index, x: anytype) Error!void {
     const Output = struct { ref: Ref, indirect: bool, ty: Index, reads: bool };
     var outputs: std.ArrayList(Output) = .empty;
     var names: std.StringHashMapUnmanaged(usize) = .empty;
+    var vectors: std.StringHashMapUnmanaged(void) = .empty;
     var constraints: Writer.Allocating = .init(f.arena);
     var args: Writer.Allocating = .init(f.arena);
     const cw = &constraints.writer;
@@ -2635,7 +2656,12 @@ fn assembly(f: *FuncGen, inst: Inst.Index, ty: Index, x: anytype) Error!void {
         at = o.end;
         const constraint = ip.stringSlice(o.data.constraint);
         const operand_name = ip.stringSlice(o.data.name);
-        if (!std.mem.eql(u8, operand_name, "_") and operand_name.len != 0) try names.put(f.arena, operand_name, i);
+        if (!std.mem.eql(u8, operand_name, "_") and operand_name.len != 0) {
+            try names.put(f.arena, operand_name, i);
+            // Not the `x` of `{rax}`.
+            const register = if (std.mem.findScalar(u8, constraint, '{') == null) "x" else "xmm";
+            if (std.mem.find(u8, constraint, register) != null) try vectors.put(f.arena, operand_name, {});
+        }
         if (i != 0) try cw.writeByte(',');
         const in_memory = std.mem.findScalar(u8, constraint, 'm') != null and constraint[constraint.len - 1] != '}';
         if (i < x.data.outputs_len) {
@@ -2704,6 +2730,7 @@ fn assembly(f: *FuncGen, inst: Inst.Index, ty: Index, x: anytype) Error!void {
     const result_type = if (count > 1) try f.arena.print("{{ {s} }}", .{results.written()}) else only;
     var template: Writer.Allocating = .init(f.arena);
     try f.asmTemplate(&template.writer, ip.stringSlice(x.data.source), &names);
+    f.legacy_sse += legacySse(ip.stringSlice(x.data.source), &vectors);
     const effect = if (x.data.is_volatile != 0) "sideeffect " else "";
     if (count == 0) return f.put("call void asm {s}\"{s}\", \"{s}\"({s})", .{ effect, template.written(), constraints.written(), args.written() });
     const v = try f.def("call {s} asm {s}\"{s}\", \"{s}\"({s})", .{ result_type, effect, template.written(), constraints.written(), args.written() });
@@ -2725,6 +2752,42 @@ fn assembly(f: *FuncGen, inst: Inst.Index, ty: Index, x: anytype) Error!void {
             try f.put("store {s}{s} {s}, ptr {s}, align {d}", .{ volatileText(a), t, piece, try f.operand(o.ref), a.alignment });
         }
     };
+}
+
+/// How many instructions of assembly `source` name an XMM register, or an
+/// operand in `vectors`, and have no VEX or EVEX encoding: those whose
+/// mnemonics start with `v`.
+fn legacySse(source: []const u8, vectors: *const std.StringHashMapUnmanaged(void)) usize {
+    var n: usize = 0;
+    var statements = std.mem.tokenizeAny(u8, source, "\n;");
+    while (statements.next()) |statement| {
+        const s = std.mem.trim(u8, statement, " \t\r");
+        if (s.len == 0 or s[0] == 'v' or s[0] == '{' or s[0] == '#') continue;
+        var rest = s;
+        const named = while (std.mem.cut(u8, rest, "%[")) |parts| {
+            const name, rest = std.mem.cutScalar(u8, parts[1], ']') orelse break false;
+            if (vectors.contains(name)) break true;
+        } else false;
+        if (named or std.mem.find(u8, s, "%xmm") != null) n += 1;
+    }
+    return n;
+}
+
+test legacySse {
+    var vectors: std.StringHashMapUnmanaged(void) = .empty;
+    defer vectors.deinit(std.testing.allocator);
+    for ([_][]const u8{ "a", "b" }) |name| try vectors.put(std.testing.allocator, name, {});
+    for ([_]struct { usize, []const u8 }{
+        .{ 0, "" },
+        .{ 1, "sha256rnds2 %[a], %[b]" },
+        // Of std's SHA-256.
+        .{ 3, " sha256msg1 %[a], %[b]\n vpalignr $0x4, %[a], %[b], %[b]\n paddd %[a], %[b]\n sha256msg2 %[a], %[b]" },
+        .{ 0, "vaesenc %[a], %[b], %[b]" },
+        .{ 1, "mov %[n], %%eax; pxor %%xmm3, %%xmm3" },
+        .{ 1, "movq %[n], %[a]" },
+        .{ 0, "rep movsb\n  # paddd %[a], %[b]\nadd $1, %[n]" },
+        .{ 0, "addq %[broken" },
+    }) |case| try std.testing.expectEqual(case[0], legacySse(case[1], &vectors));
 }
 
 /// The type of a register that holds a `ty` in assembly.
