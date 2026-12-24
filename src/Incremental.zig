@@ -457,7 +457,8 @@ pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u
     // writes a new base, so that the log stays bounded; but changed
     // objects' new contents are recorded, or every later build would
     // relink again.
-    defer if (restat) |*d| if (!m.shouldFold() or objects_changed != 0) d.append(io, inc.dir) catch {};
+    var recorded = objects_changed == 0;
+    defer if (objects_changed == 0) if (restat) |*d| if (!m.shouldFold()) d.append(io, inc.dir) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     if (objects_changed == 0 and inc.outputUnchanged(out_dir, sub_path)) {
         if (inc.timing) print("cache: no input changed and the output is as the last link left it; not relinking ({d:.2} ms, {d} rehashed)\n", .{ ms(t0, now(io)), changed.items.len });
         return true;
@@ -473,6 +474,14 @@ pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u
     };
     if (objects_changed != 0) {
         inc.noteBaseRebound(.{ m.id, m.pack_id });
+        // The output is noted beside a log that names its objects, or a
+        // build with the old ones again would keep it.
+        if (restat.?.append(io, inc.dir)) |_| {
+            recorded = true;
+        } else |_| {}
+    }
+    if (recorded) inc.noteOutput(out_dir, sub_path);
+    if (objects_changed != 0) {
         if (inc.timing) print("cache: {d} link inputs changed and nothing else; relinked {d} atoms from the manifest in {d:.2} ms\n", .{ objects_changed, linked.atoms, ms(t0, now(io)) });
         return true;
     }
@@ -695,9 +704,9 @@ pub fn isLinkInput(key: []const u8) bool {
     return std.mem.startsWith(u8, key, link_input_prefix);
 }
 
-/// Links manifest `m`'s live atoms from the packs into `sub_path`, and
-/// records the output's stat (`noteOutput`). Returns null, saying why
-/// under `BS_CACHE_TIMING`, if the packs or the manifest are damaged.
+/// Links manifest `m`'s live atoms from the packs into `sub_path`, whose
+/// stat the caller notes (`noteOutput`). Returns null, saying why under
+/// `BS_CACHE_TIMING`, if the packs or the manifest are damaged.
 fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const u8) !?Linked {
     const gpa = inc.gpa;
     const io = inc.io;
@@ -898,7 +907,6 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
             return err;
         },
     };
-    inc.noteOutput(out_dir, sub_path);
     if (input.trusted == null) inc.noteBaseChecked(checked);
     return .{ .atoms = in.refs.len, .gathered = gathered };
 }
@@ -1000,7 +1008,6 @@ fn linkMachO(
             return err;
         },
     };
-    inc.noteOutput(out_dir, sub_path);
     if (input.trusted == null) inc.noteBaseChecked(checked);
     return .{ .atoms = in.refs.len, .gathered = gathered };
 }
@@ -1396,7 +1403,6 @@ fn linkWithObjects(
             .local_symbols = converted.symbols,
             .unwind = converted.unwind,
         }) catch |err| return inc.linkFailed(err, diag);
-        inc.noteOutput(out_dir, sub_path);
         if (pack_atoms.trusted == null) inc.noteBaseChecked(.{ m.id, m.pack_id });
         return .{ .atoms = numbered.len + extra.items.len, .gathered = gathered };
     }
@@ -1432,7 +1438,6 @@ fn linkWithObjects(
         .dynamic = if (glibc != null) &dynamic else null,
     };
     Elf.linkInput(gpa, io, out_dir, sub_path, with_inputs, options) catch |err| return inc.linkFailed(err, diag);
-    inc.noteOutput(out_dir, sub_path);
     if (pack_atoms.trusted == null) inc.noteBaseChecked(.{ m.id, m.pack_id });
     return .{ .atoms = numbered.len + extra.items.len, .gathered = gathered };
 }
@@ -2920,7 +2925,7 @@ fn finishRecordFallible(inc: *Incremental, linked: bool) !void {
         if (inc.verify == .full) {
             print("error: BS_CACHE_VERIFY: the edit build's nodes differ from a full build's\n", .{});
         } else print("error: BS_CACHE_CHECK found gaps in the recorded dependencies or references\n", .{});
-        if (!inc.exits) return;
+        if (!inc.exits) return error.CacheGaps;
         std.process.exit(1);
     }
     const waited = ms(t0, now(inc.io));
@@ -3038,6 +3043,7 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
         inc.dropRecord(old_log);
         return inc.fallBack();
     };
+    inc.noteOutput(out_dir, sub_path);
     const t2 = now(io);
     var folded: enum { no, yes, compacted } = .no;
     if (now_m.shouldFold()) {

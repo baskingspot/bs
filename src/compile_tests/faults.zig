@@ -7,6 +7,7 @@ const Io = std.Io;
 const linux = std.os.linux;
 const testing = std.testing;
 
+const cases = @import("cases");
 const core = @import("core");
 
 const driver = @import("driver.zig");
@@ -29,20 +30,26 @@ fn expectRuns(p: *Project, options: Project.Options, value: u8) !void {
 /// Builds in a child process that is killed at operation `at`. Returns
 /// whether the build was done before.
 fn killed(p: *Project, options: Project.Options, at: u32) !bool {
+    const status = try buildWith(p, options, .init(.kill, at));
+    if (status == 0) return true;
+    try testing.expectEqual(Faults.killed << 8, status);
+    return false;
+}
+
+/// Builds in a child process with `faults`. Returns its exit status.
+fn buildWith(p: *Project, options: Project.Options, with_faults: Faults) !i32 {
     const child: i32 = @intCast(linux.fork());
     if (child == 0) {
         // The parent's threads are not in this process.
         p.threaded = .init(std.heap.smp_allocator, .{ .stack_size = Project.stack_size });
-        var faults: Faults = .init(.kill, at);
+        var faults = with_faults;
         p.io = faults.install(p.threaded.io());
         const errors = p.build("m.zig", options) catch linux.exit_group(1);
         linux.exit_group(@intFromBool(errors != null));
     }
     var status: i32 = undefined;
     while (linux.errno(linux.wait4(child, &status, 0, null)) == .INTR) {}
-    if (status == 0) return true;
-    try testing.expectEqual(Faults.killed << 8, status);
-    return false;
+    return status;
 }
 
 test "after an edit build killed at any operation, the next build is right and leaves nothing of it" {
@@ -87,6 +94,36 @@ test "after a first build killed at any operation, the next build is not the don
                 options.donors = false;
                 try expectRuns(p, options, 2);
                 if (done) break;
+            }
+        }
+    }.check);
+}
+
+test "an object put back after a build that was killed or could not record it is linked again" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig",
+                \\extern var c_y: c_int;
+                \\extern fn c_fn(c_long) c_long;
+                \\pub fn main() u8 {
+                \\    return @intCast(c_y + c_fn(2));
+                \\}
+            );
+            const first: Project.Options = .{ .verify = false, .object = cases.edit };
+            var second = first;
+            second.object = cases.edit_code;
+            const value = (try p.result("m.zig", first)).term.exited;
+            try testing.expect(value != (try p.result("m.zig", second)).term.exited);
+            var operations: u32 = std.math.maxInt(u32);
+            for ([_]Faults.Kind{ .kill, .fail }) |kind| {
+                for (0..operations) |i| {
+                    const at: u32 = @intCast(i);
+                    errdefer print("{t} at operation {d}\n", .{ kind, at });
+                    try expectRuns(p, first, value);
+                    if (try buildWith(p, second, .init(kind, at)) == 0 and kind == .kill) operations = at;
+                    try expectRuns(p, first, value);
+                    if (at >= operations) break;
+                }
             }
         }
     }.check);
