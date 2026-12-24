@@ -17,6 +17,9 @@ Changes a user of bs notices, newest first, in the
 
 - A build that is killed, or that runs out of disk space, no longer makes a later one keep a program that does not match its sources. That took an edit, a build that failed while it wrote its cache, and an undo of the edit; or a changed object file that was put back. Two programs built at once to one `-femit-bin` could also be taken for each other later.
 - `bs build --watch` goes on after an edit that lands while bs compiles, after a warning about a step without a binary, and when another build deletes old cache entries. The step was never built again, or failed with `link failed: FileNotFound`. A session no longer uses more memory with every update.
+- `bs build --watch` builds again when a C source that did not compile, or a header it reads, is repaired.
+- A build that runs out of memory ends with an error. One with a cache could wait forever.
+- Offsets over 2 GiB from a pointer, and elements of types larger than the address space, compile. More than 2 GiB of locals in one function is an error. bs crashed on all of them.
 - What killed builds leave in the caches is deleted, and an incomplete `builtin.zig` in the global cache is written again. It failed every build with that target and options.
 - Types nested in many optionals, error unions or anonymous structs compile at once. The time doubled with each level: 22 optionals took 2.8 s.
 - `for (x) |_| {} else null` and other loops whose `else` alone gives the value, a null `[*c]T` where a `?*T` is expected, `@atomicLoad` through a volatile pointer, `@prefetch` of an optional pointer, and the address of a field of a register block from `@ptrFromInt` compile, where bs refused them.
