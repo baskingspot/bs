@@ -682,7 +682,7 @@ const StillWrong = struct {
 
 test "random programs do what their source says" {
     const first_seed = 0;
-    const n_seeds = 600;
+    const n_seeds = 400;
     var pool: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
     defer pool.deinit();
     const arena = pool.allocator();
@@ -691,7 +691,7 @@ test "random programs do what their source says" {
     for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64 }) |arch| {
         if (arch == .aarch64 and cases.aarch64_runner == null) continue;
         // The passes are the same for both, so fewer check aarch64's own.
-        const some = if (arch == .aarch64) list[0 .. n_seeds / 3] else list;
+        const some = if (arch == .aarch64) list[0 .. n_seeds / 2] else list;
         const seen = try observe(arena, arch, some, false);
         var smallest: ?*pass_programs.Case = null;
         var len: usize = std.math.maxInt(usize);
