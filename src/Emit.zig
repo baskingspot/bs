@@ -1279,9 +1279,9 @@ const InputResolver = struct {
         return r.emit.userExport(name);
     }
 
-    /// compiler_rt's, and the bounds of the init and fini arrays.
+    /// compiler_rt's, and the bounds the linker defines.
     pub fn rtExport(r: InputResolver, name: []const u8) !?SymbolKey {
-        if (arrayBound(name)) |key| return key;
+        if (linkerBound(r.emit.zcu.ip.target == .aarch64_macos, name)) |key| return key;
         if (Zcu.compilerRtExport(name) == null or r.emit.libcFirst(name)) return null;
         return r.emit.rtExport(name);
     }
@@ -2592,7 +2592,7 @@ fn externTarget(emit: *Emit, name: []const u8, weak: bool) !?ExternTarget {
     else if (emit.obj and emit.inputs == null)
         try emit.userExport(name) orelse try emit.useImport(name, .{ .weak = weak })
     else
-        try emit.userExport(name) orelse sectionBound(name) orelse arrayBound(name) orelse try emit.exportTarget(name);
+        try emit.userExport(name) orelse sectionBound(name) orelse linkerBound(emit.zcu.ip.target == .aarch64_macos, name) orelse try emit.exportTarget(name);
     return .{ .key = key orelse try emit.namedBound(name) orelse return null };
 }
 
@@ -2650,13 +2650,14 @@ fn namedBound(emit: *Emit, name: []const u8) !?SymbolKey {
 }
 
 /// The bound of an init or fini array the linker defines as `name`
-/// (`__init_array_start` and the others).
-pub fn arrayBound(name: []const u8) ?SymbolKey {
+/// (`__init_array_start` and the others), or in ELF one of the image
+/// (`_end`).
+pub fn linkerBound(macho: bool, name: []const u8) ?SymbolKey {
     inline for (.{ Atom.Section.preinit_array, Atom.Section.init_array, Atom.Section.fini_array }) |s| {
         if (std.mem.eql(u8, name, "__" ++ @tagName(s) ++ "_start")) return .sectionBound(s, .start);
         if (std.mem.eql(u8, name, "__" ++ @tagName(s) ++ "_end")) return .sectionBound(s, .stop);
     }
-    return null;
+    return if (macho) null else Elf.imageBound(name);
 }
 
 /// The symbol exported as `name`, or null if there is none. In an object,

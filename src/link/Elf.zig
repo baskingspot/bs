@@ -298,9 +298,9 @@ pub const Symbols = struct {
     /// Symbols whose value is a link-time integer (see the `value*`
     /// relocation kinds). An atom with the same number takes precedence.
     values: []const NumberedValue = &.{},
-    /// The numbers of the section bounds the linker defines, in
-    /// `bound_sections` order, or `no_bound` for one nothing references.
-    bounds: [bound_sections.len * 2]u32 = @splat(no_bound),
+    /// The numbers of the bounds the linker defines, in `boundKeys` order,
+    /// or `no_bound` for one nothing references.
+    bounds: [n_bounds]u32 = @splat(no_bound),
     /// With `Options.dynamic`, the numbers its key-based link finds by key:
     /// its imports', parallel to `ElfDynamic.Options.imports`, which
     /// resolve to their PLT stubs (in an executable, to stand-ins); its exports' atoms', parallel to
@@ -336,9 +336,35 @@ pub const NumberedValue = struct { symbol: u32, value: u64 };
 pub const bound_sections = [_]Atom.Section{ .sancov_cntrs, .sancov_pcs, .preinit_array, .init_array, .fini_array };
 pub const no_bound = std.math.maxInt(u32);
 
-/// The keys of the section bounds: each section's start, then its end.
-pub fn boundKeys() [bound_sections.len * 2]SymbolKey {
-    var keys: [bound_sections.len * 2]SymbolKey = undefined;
+/// The places in the image that the linker defines symbols for, as ld and
+/// lld do: its start, and the ends of its code, of what the file holds and
+/// of all of it, and the start of its zero-filled part.
+const ImageBound = enum { start, etext, edata, bss_start, end };
+const n_image_bounds = std.enums.values(ImageBound).len;
+pub const n_bounds = bound_sections.len * 2 + n_image_bounds;
+
+fn imageBoundKey(b: ImageBound) SymbolKey {
+    var buf: [32]u8 = undefined;
+    return .fromName(std.mem.print(&buf, "image.{t}", .{b}) catch unreachable);
+}
+
+/// The key of the place that the linker defines as `name`, or null.
+pub fn imageBound(name: []const u8) ?SymbolKey {
+    const names: std.StaticStringMap(ImageBound) = .initComptime(.{
+        .{ "__ehdr_start", .start },    .{ "__executable_start", .start },
+        .{ "etext", .etext },           .{ "_etext", .etext },
+        .{ "edata", .edata },           .{ "_edata", .edata },
+        .{ "__bss_start", .bss_start }, .{ "end", .end },
+        .{ "_end", .end },
+    });
+    return imageBoundKey(names.get(name) orelse return null);
+}
+
+/// The keys of the bounds: each section's start, then its end, then the
+/// image's.
+pub fn boundKeys() [n_bounds]SymbolKey {
+    var keys: [n_bounds]SymbolKey = undefined;
+    for (std.enums.values(ImageBound), keys[bound_sections.len * 2 ..]) |b, *k| k.* = imageBoundKey(b);
     for (bound_sections, 0..) |sec, i| {
         keys[2 * i] = .sectionBound(sec, .start);
         keys[2 * i + 1] = .sectionBound(sec, .stop);
@@ -1027,7 +1053,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
             diag.* = .{ .target = e };
             return error.UndefinedSymbol;
         };
-        values = try .init(options.values.len + 2 * (bound_sections.len + named.len) + n_imports + 1 + options.aliases.len, 1);
+        values = try .init(options.values.len + n_bounds + 2 * named.len + n_imports + 1 + options.aliases.len, 1);
         for (options.values) |v| values.getOrPut(v.key).* = .{ .key = v.key, .value = v.value, .used = true };
     }
 
@@ -1155,18 +1181,20 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     l.shndx = shndxOf(n_front, has_tls, has_relro, has_arrays);
     l.sym_bias = .{ 0, 0, 0, 0, base + tls_start, base + tls_start, 0, 0, 0, 0, 0, 0, 0 };
     // The section bounds the linker defines.
+    var bounds: [n_bounds]u64 = undefined;
     for (bound_sections, 0..) |sec, i| {
-        const start = starts[@backingInt(sec)];
-        const ends = [2]u64{ start, start + sizes[@backingInt(sec)] };
-        if (numbered) |s| {
-            for (ends, s.bounds[2 * i ..][0..2]) |at, n| {
-                if (n == no_bound) continue;
-                if (n >= addrs.len) return error.InvalidSymbols;
-                addrs[n] = @intCast(at);
-            }
-        } else for (ends, [2]SymbolKey{ .sectionBound(sec, .start), .sectionBound(sec, .stop) }) |at, key| {
-            values.getOrPut(key).* = .{ .key = key, .value = base + at, .used = true };
+        bounds[2 * i] = starts[@backingInt(sec)];
+        bounds[2 * i + 1] = starts[@backingInt(sec)] + sizes[@backingInt(sec)];
+    }
+    bounds[bound_sections.len * 2 ..].* = .{ 0, starts[text] + sizes[text], starts[data] + sizes[data], starts[bss], mem_end };
+    if (numbered) |s| {
+        for (bounds, s.bounds) |at, n| {
+            if (n == no_bound) continue;
+            if (n >= addrs.len) return error.InvalidSymbols;
+            addrs[n] = @intCast(at);
         }
+    } else for (bounds, boundKeys()) |at, key| {
+        values.getOrPut(key).* = .{ .key = key, .value = base + at, .used = true };
     }
     // Variant 2 (x86_64): the thread pointer is the end of the thread's
     // TLS block, whose size is the segment's rounded up to its alignment.

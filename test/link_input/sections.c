@@ -11,3 +11,10 @@ int c_sum(void) {
     for (const int *p = __start_entries; p < __stop_entries; p++) sum += *p;
     return sum;
 }
+/* Whether the linker's symbols for the image bound what they name. */
+extern const char __ehdr_start[], etext[], edata[], __bss_start[], end[];
+int image_bounds(void) {
+    static int data = 1;
+    const char *volatile code = (const char *)image_bounds, *volatile zero = (const char *)&order, *volatile word = (const char *)&data;
+    return __ehdr_start[1] == 'E' && code > __ehdr_start && code < etext && word >= etext && word < edata && zero >= __bss_start && zero < end;
+}
