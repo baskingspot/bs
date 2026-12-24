@@ -115,7 +115,7 @@ pub fn run(init_std: std.process.Init) !void {
             if (std.mem.eql(u8, a, "--listen=-")) break true;
         } else false;
         const d: []const diag.Diagnostic = &.{.{ .code = .unsupported, .loc = null, .msg = msg }};
-        if (listen) return protocol.serveFailure(init, d, .Exe);
+        if (listen) return protocol.serveFailure(init, d);
         diag.printDiagnostics(init.io, d, .text) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
         std.process.exit(1);
     } else diag.fatal("unknown command: {s}", .{cmd});
@@ -308,7 +308,7 @@ fn handToZig(init: std.process.Init, args: []const []const u8, opts: *const opti
 fn refuse(init: std.process.Init, opts: *const options.Options, msg: []const u8) !noreturn {
     const d: []const diag.Diagnostic = &.{.{ .code = .unsupported, .loc = null, .msg = msg }};
     if (opts.listen) {
-        try protocol.serveFailure(init, d, .Exe);
+        try protocol.serveFailure(init, d);
         std.process.exit(0);
     }
     diag.printDiagnostics(init.io, d, opts.error_format) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported

@@ -7491,10 +7491,10 @@ fn atomicElemType(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!
     }
 }
 
-/// The pointer operand of an atomic builtin, as a pointer to `elem_ty`.
 /// The pointer operand (argument 1) of the atomic builtin call at
-/// `call_src`, whose element type argument is argument 0.
-fn atomicPtr(sema: *Sema, block: *Block, call_src: Src, ref: Zir.Inst.Ref, is_const: bool) CompileError!struct { Ref, Index } {
+/// `call_src`, which stores through it, and its element type, which is
+/// argument 0.
+fn atomicPtr(sema: *Sema, block: *Block, call_src: Src, ref: Zir.Inst.Ref) CompileError!struct { Ref, Index } {
     const ip = sema.ip;
     const src = sema.callArgSrc(call_src, false, 1);
     const ptr = sema.resolveInst(ref);
@@ -7502,11 +7502,11 @@ fn atomicPtr(sema: *Sema, block: *Block, call_src: Src, ref: Zir.Inst.Ref, is_co
     if (Type.class(ip, ptr_ty) != .pointer or Type.ptrInfo(ip, ptr_ty).flags.size != .one)
         return sema.fail(block, src, "expected single pointer, found '{f}'", .{sema.fmtType(ptr_ty)});
     const info = Type.ptrInfo(ip, ptr_ty);
-    if (!is_const and info.flags.is_const) return sema.fail(block, src, "cannot assign to constant", .{});
+    if (info.flags.is_const) return sema.fail(block, src, "cannot assign to constant", .{});
     try sema.atomicElemType(block, sema.callArgSrc(call_src, false, 0), info.child);
     // As upstream's checkAtomicPtrOperand: the pointer coerces to one of
     // natural alignment.
-    const want = try sema.ptrType(.{ .child = info.child, .flags = .{ .is_const = is_const, .is_volatile = info.flags.is_volatile, .is_allowzero = info.flags.is_allowzero, .address_space = info.flags.address_space } });
+    const want = try sema.ptrType(.{ .child = info.child, .flags = .{ .is_volatile = info.flags.is_volatile, .is_allowzero = info.flags.is_allowzero, .address_space = info.flags.address_space } });
     return .{ try sema.coerce(block, want, ptr, src), info.child };
 }
 
@@ -7546,7 +7546,7 @@ fn zirAtomicStore(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     const data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const extra = sema.code.extraData(Zir.Inst.AtomicStore, data.payload_index).data;
     const src = block.nodeSrc(data.src_node);
-    const ptr, const elem_ty = try sema.atomicPtr(block, src, extra.ptr, false);
+    const ptr, const elem_ty = try sema.atomicPtr(block, src, extra.ptr);
     const operand = try sema.coerce(block, elem_ty, sema.resolveInst(extra.operand), sema.callArgSrc(src, false, 2));
     switch (try sema.atomicOrder(block, sema.callArgSrc(src, false, 3), extra.ordering)) {
         .acquire, .acq_rel => return sema.fail(block, sema.callArgSrc(src, false, 3), "@atomicStore atomic ordering must not be acquire or acq_rel", .{}),
@@ -7566,7 +7566,7 @@ fn zirAtomicRmw(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
     const data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const extra = sema.code.extraData(Zir.Inst.AtomicRmw, data.payload_index).data;
     const src = block.nodeSrc(data.src_node);
-    const ptr, const elem_ty = try sema.atomicPtr(block, src, extra.ptr, false);
+    const ptr, const elem_ty = try sema.atomicPtr(block, src, extra.ptr);
     const op_ty = try sema.stdLangType(block, src, "AtomicRmwOp");
     const op_src = sema.callArgSrc(src, false, 2);
     const op_val = try sema.resolveConstValue(block, op_src, try sema.coerce(block, op_ty, sema.resolveInst(extra.operation), op_src), "'@atomicRmw' operation must be comptime-known");
@@ -7615,7 +7615,7 @@ fn zirCmpxchg(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
     const ext = sema.code.instructions.items(.data)[@backingInt(inst)].extended;
     const extra = sema.code.extraData(Zir.Inst.Cmpxchg, ext.operand).data;
     const src = block.nodeSrc(extra.node);
-    const ptr, const elem_ty = try sema.atomicPtr(block, src, extra.ptr, false);
+    const ptr, const elem_ty = try sema.atomicPtr(block, src, extra.ptr);
     if (Type.class(ip, elem_ty) == .float) return sema.fail(block, sema.callArgSrc(src, false, 0), "expected bool, integer, enum, packed struct, or pointer type; found '{f}'", .{sema.fmtType(elem_ty)});
     const expected = try sema.coerce(block, elem_ty, sema.resolveInst(extra.expected_value), sema.callArgSrc(src, false, 2));
     const new = try sema.coerce(block, elem_ty, sema.resolveInst(extra.new_value), sema.callArgSrc(src, false, 3));
@@ -12951,7 +12951,7 @@ fn analyzeAlloc(sema: *Sema, block: *Block, src: Src, ty: Index, is_const: bool,
     _ = try sema.localLayout(block, src, ty, .resolve, true);
     if (try sema.localLayout(block, src, ty, .comptime_only, true)) {
         // A constant of a comptime-only type is comptime.
-        if (is_const) return .fromInterned(try sema.createComptimeAlloc(ty, false));
+        if (is_const) return .fromInterned(try sema.createComptimeAlloc(ty));
         return sema.failComptimeVar(block, src.varTy(), ty);
     }
     if (sema.func_is_naked and Type.hasRuntimeBits(sema.ip, ty)) return sema.fail(block, src, "local variable in naked function", .{});
@@ -13039,7 +13039,7 @@ fn foldConstAlloc(sema: *Sema, block: *Block, src: Src, alloc: Ir.Inst.Index) Co
     const ip = sema.ip;
     const ptr_ty = sema.ir_insts.items(.data)[@backingInt(alloc)].ty;
     const child = Type.ptrInfo(ip, ptr_ty).child;
-    const id = ip.keyPayload(.ptr, try sema.createComptimeAlloc(child, false)).base.comptime_alloc;
+    const id = ip.keyPayload(.ptr, try sema.createComptimeAlloc(child)).base.comptime_alloc;
     for (ca.stores.items) |st| {
         const p = try sema.constAllocPtr(st.ptr, alloc, id) orelse return null;
         sema.comptimeStore(block, src, p, st.val) catch |err| switch (err) {
@@ -13700,8 +13700,8 @@ fn checkComptimeVarStore(sema: *Sema, block: *Block, src: Src, ptr: Index) Compi
     return err;
 }
 
-fn createComptimeAlloc(sema: *Sema, ty: Index, is_const: bool) !Index {
-    return sema.createComptimeAllocAt(ty, is_const, std.math.maxInt(u32));
+fn createComptimeAlloc(sema: *Sema, ty: Index) !Index {
+    return sema.createComptimeAllocAt(ty, false, std.math.maxInt(u32));
 }
 
 fn createComptimeAllocAt(sema: *Sema, ty: Index, is_const: bool, runtime_depth: u32) !Index {
@@ -18518,7 +18518,7 @@ fn switchCapture(sema: *Sema, block: *Block, src: Src, c: SwitchCase, operand: R
         // of their pointers' peer type (`*c_int` and `*i32`).
         for (c.items[1..]) |item| {
             if (info.field_types[info.fieldIndex(ip, sema.enumTagName(item).?).?] == info.field_types[i]) continue;
-            _ = try sema.unionCapturePeer(block, src, ty, c, false);
+            _ = try sema.unionCapturePeer(block, src, ty, c);
             const samples = try sema.arena.alloc(Ref, c.items.len);
             for (c.items, samples) |it, *r| {
                 const fi = info.fieldIndex(ip, sema.enumTagName(it).?).?;
@@ -18577,7 +18577,7 @@ fn switchCapture(sema: *Sema, block: *Block, src: Src, c: SwitchCase, operand: R
         const active = info.fieldIndex(ip, sema.enumTagName(ip.keyPayload(.un, v).tag).?).?;
         const val: Ref = .fromInterned(try sema.fieldValue(v, active));
         if (!differing) return val;
-        return sema.coerce(block, try sema.unionCapturePeer(block, src, ty, c, false), val, src);
+        return sema.coerce(block, try sema.unionCapturePeer(block, src, ty, c), val, src);
     }
     if (differing) return sema.peerUnionCapture(block, src, c, operand);
     if (!Type.hasRuntimeBits(ip, info.field_types[i]) and !Type.isComptimeOnly(ip, info.field_types[i]))
@@ -18602,7 +18602,7 @@ fn peerUnionCapture(sema: *Sema, block: *Block, src: Src, c: SwitchCase, operand
     const info = ip.structInfo(ty);
     const fields = try sema.arena.alloc(u32, items.len);
     for (items, fields) |item, *f| f.* = info.fieldIndex(ip, sema.enumTagName(item).?).?;
-    const peer = try sema.unionCapturePeer(block, src, ty, c, false);
+    const peer = try sema.unionCapturePeer(block, src, ty, c);
     try sema.requireRuntime(block, src);
     const tag = try sema.unionTag(block, src, operand);
     const block_inst = try sema.reserveInst();
@@ -18632,12 +18632,12 @@ fn peerUnionCapture(sema: *Sema, block: *Block, src: Src, c: SwitchCase, operand
 }
 
 /// The peer type of union `ty`'s fields named by a prong's `items`.
-fn unionCapturePeer(sema: *Sema, block: *Block, src: Src, ty: Index, c: SwitchCase, by_ref: bool) CompileError!Index {
+fn unionCapturePeer(sema: *Sema, block: *Block, src: Src, ty: Index, c: SwitchCase) CompileError!Index {
     const ip = sema.ip;
     const info = ip.structInfo(ty);
     const samples = try sema.arena.alloc(Ref, c.items.len);
     for (c.items, samples) |item, *r| r.* = .fromInterned(try sema.undefValue(info.field_types[info.fieldIndex(ip, sema.enumTagName(item).?).?]));
-    return sema.capturePeer(block, src, c, samples, by_ref);
+    return sema.capturePeer(block, src, c, samples, false);
 }
 
 /// The peer type of `samples`, values of the types prong `c` of the

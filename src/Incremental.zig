@@ -381,13 +381,13 @@ fn ms(a: Io.Timestamp, b: Io.Timestamp) f64 {
 
 /// If no input changed since the last successful build, links its Atoms
 /// into `sub_path` and returns true. Otherwise returns false, and the
-/// caller builds. With `objects_may_change`, link inputs may have new
-/// contents (C sources compiled again): the link takes them as they are,
-/// resolving them from the manifest as `linkWithInputs` does, and fails,
-/// for an eager build to find out, if they need what the last build did
-/// not generate. The Zig code's output does not depend on them
+/// caller builds. An executable's link inputs may have new contents (C
+/// sources compiled again): the link takes them as they are, resolving
+/// them from the manifest as `linkWithInputs` does, and fails, for an
+/// eager build to find out, if they need what the last build did not
+/// generate. The Zig code's output does not depend on them
 /// (`Emit.exportTarget` does not look at objects).
-pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u8, objects_may_change: bool) !bool {
+pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u8) !bool {
     const gpa = inc.gpa;
     const io = inc.io;
     const t0 = now(io);
@@ -426,7 +426,7 @@ pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u
         const in, const path = m.input(i);
         const same = try inc.sameContents(m, i);
         if (!same) {
-            if (!objects_may_change or inc.output != .exe or !inc.isLinkObject(m.inputKey(i))) {
+            if (inc.output != .exe or !inc.isLinkObject(m.inputKey(i))) {
                 if (inc.timing) print("cache: {d} inputs changed, first {s}\n", .{ changed.items.len, path });
                 return false;
             }
@@ -2191,9 +2191,10 @@ pub const Recorder = struct {
         at: u32 = undefined,
     };
 
-    /// The second word of an `edges` pair.
-    fn edge(dep: u32, conditional: bool) u32 {
-        return dep << 1 | @intFromBool(conditional);
+    /// The second word of an `edges` pair, for a dependency that is not
+    /// conditional.
+    fn edge(dep: u32) u32 {
+        return dep << 1;
     }
 
     /// Set in the word of a dependency that takes the analysis of a
@@ -2338,7 +2339,7 @@ pub const Recorder = struct {
             r.nodes.items[index].source = info.source;
             r.nodes.items[index].source_name = info.source_name;
             const producer = r.dependee_producer.items[i];
-            if (producer != no_node) try r.edges.append(r.gpa, .{ index, edge(try r.unitNode(producer), false) });
+            if (producer != no_node) try r.edges.append(r.gpa, .{ index, edge(try r.unitNode(producer)) });
         }
         return index;
     }
@@ -2369,7 +2370,7 @@ pub const Recorder = struct {
         pub fn run(c: FillEdges, lo: usize, hi: usize, _: usize) !void {
             for (c.runs[lo..hi]) |x| {
                 const out = c.r.storage[x.at..][0..x.refs.len];
-                for (out, x.refs) |*o, ref| o.* = edge(c.r.nodeOf(ref), false) | switch (ref) {
+                for (out, x.refs) |*o, ref| o.* = edge(c.r.nodeOf(ref)) | switch (ref) {
                     .unit => 0,
                     .dependee => |i| switch (c.r.dependee_list.items[i]) {
                         .func_ies, .func_inline => analyzes,
@@ -4179,10 +4180,10 @@ const Graph = struct {
             };
             n_refs += dependees.len;
         }
-        for (g.own_navs.items) |it| try r.edges.append(gpa, .{ try r.unitNode(it[0]), Recorder.edge(try r.dependeeNode(it[1]), false) });
+        for (g.own_navs.items) |it| try r.edges.append(gpa, .{ try r.unitNode(it[0]), Recorder.edge(try r.dependeeNode(it[1])) });
         for (emit.content_uses.items, g.use_units) |use, u| {
             const index = try r.unitNode(u);
-            try r.edges.append(gpa, .{ index, Recorder.edge(r.map.get(@backingInt(use.key)).?, false) });
+            try r.edges.append(gpa, .{ index, Recorder.edge(r.map.get(@backingInt(use.key)).?) });
         }
         for (g.analyze_items.items) |*it| it.* = try r.unitNode(it.*);
         for (g.quota_items.items) |*it| it[0] = try r.unitNode(it[0]);
@@ -4195,7 +4196,7 @@ const Graph = struct {
         }, try r.dependeeNode(it.to) };
         if (emit.link_content_uses.items.len != 0) {
             const index = (try r.node(link_key, .link))[0];
-            for (emit.link_content_uses.items) |key| try r.edges.append(gpa, .{ index, Recorder.edge(r.map.get(@backingInt(key)).?, false) });
+            for (emit.link_content_uses.items) |key| try r.edges.append(gpa, .{ index, Recorder.edge(r.map.get(@backingInt(key)).?) });
         }
         try r.group(io, runs);
         // Grouped into the nodes, and every node made.

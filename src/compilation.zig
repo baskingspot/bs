@@ -674,7 +674,7 @@ const InputsRecord = struct {
                 const e: Entry = .{ .inode = 0, .size = 0, .ctime = missing_ctime, .hash = @splat(0), .path_len = @intCast(path.len), .reported = 1 };
                 try buf.appendSlice(arena, std.mem.asBytes(&e));
                 try buf.appendSlice(arena, path);
-            } else if (!try r.addHashed(arena, io, &buf, path, true)) return;
+            } else if (!try r.addHashed(arena, io, &buf, path)) return;
         };
         const link_hashes = r.link_hashes orelse return;
         const link_inputs = try linkInputs(arena, job);
@@ -713,11 +713,11 @@ const InputsRecord = struct {
     /// as upstream's cache does, rather than costing the whole record. One
     /// that may have changed since the build started does cost it: Clang
     /// may have read other contents.
-    fn addHashed(r: *const InputsRecord, arena: Allocator, io: Io, buf: *std.ArrayList(u8), path: []const u8, reported: bool) !bool {
+    fn addHashed(r: *const InputsRecord, arena: Allocator, io: Io, buf: *std.ArrayList(u8), path: []const u8) !bool {
         const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
         if (ToolRecord.changedSince(stat, r.start.toNanoseconds())) return false;
         const src = Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch return false;
-        return r.add(arena, io, buf, path, Frontend.hashSource(src), reported);
+        return r.add(arena, io, buf, path, Frontend.hashSource(src), true);
     }
 };
 
@@ -962,7 +962,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
         if ((try c_batch.?.wait()).errors.len == 0) c_compiling = false;
     };
     if (inc_opt) |i| i.link_objects_pending = c_compiling;
-    if (inc_opt) |i| if (try i.relinkIfUnchanged(Io.Dir.cwd(), out_path.?, true)) {
+    if (inc_opt) |i| if (try i.relinkIfUnchanged(Io.Dir.cwd(), out_path.?)) {
         // The C objects come after the arguments' link inputs. They are
         // the records' outputs; the build reports the C sources and their
         // headers instead, as a full build does.

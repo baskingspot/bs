@@ -215,7 +215,7 @@ pub const Listener = struct {
 
 /// Answers every update with `diags`, for a command bs does not
 /// implement.
-pub fn serveFailure(init: std.process.Init, diags: []const diag.Diagnostic, output_mode: std.lang.OutputMode) !void {
+pub fn serveFailure(init: std.process.Init, diags: []const diag.Diagnostic) !void {
     const io = init.io;
     var in_buf: [256]u8 = undefined;
     var out_buf: [4096]u8 = undefined;
@@ -223,7 +223,7 @@ pub fn serveFailure(init: std.process.Init, diags: []const diag.Diagnostic, outp
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
     try server.serveStringMessage(.zig_version, toolchain.version);
-    try server.serveConfig(.{ .flags = .{ .output_mode = output_mode, .link_mode = .static, .link_libc = false, .link_libcpp = false, .link_libunwind = false, .pie = false } });
+    try server.serveConfig(.{ .flags = .{ .output_mode = .Exe, .link_mode = .static, .link_libc = false, .link_libcpp = false, .link_libunwind = false, .pie = false } });
     while (try nextUpdate(&server)) try serveErrors(&server, init.gpa, diags, null);
     std.process.exit(0);
 }
