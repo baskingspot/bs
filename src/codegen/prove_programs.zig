@@ -791,6 +791,15 @@ pub const named = cases_ends_and_tags ++ [_]Program{
             add(vc, .{ .mask = .{ vb, 3 } }, .kept),
         } } },
     } },
+    // The index is of a wider type than the count, whose limits say nothing
+    // of it (provehunt's `facts` seed 10015).
+    .{ .name = "a count near a wider index", .types = .{ .u3_, .u3_, .u2_, .u4_ }, .body = &.{
+        set(vd, num(1)),
+        .{ .loop = .{ .cond = lt(val(vd), num(13)), .v = vd, .k = 3, .want = .gone, .body = &.{
+            when(coin, &.{add(vc, num(1), .kept)}),
+            add(vc, num(1), .kept),
+        } } },
+    } },
     .{ .name = "a sum in an inner loop", .types = u4s, .body = &.{
         .{ .loop = .{ .cond = lt(val(vd), num(3)), .v = vd, .k = 1, .want = .gone, .body = &.{
             set(vb, num(0)),

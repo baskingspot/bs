@@ -3878,9 +3878,12 @@ const Walker = struct {
         // A merged value's bounds, and those of the values it is near.
         if (w.phi(t)) |p| {
             r = .{ .lo = @max(r.lo, p.lo), .hi = @min(r.hi, p.hi) };
+            // Those values may be of a wider type than this one (a `u8`
+            // count near the loop's `usize` index), so not by its limits.
+            const wide: Type.IntInfo = .{ .signedness = info.signedness, .bits = 64 };
             if (depth > 0) {
-                for (p.ups[0..p.n_ups]) |u| r.hi = @min(r.hi, w.rangeIn(u.x, info, depth - 1).hi + u.k);
-                if (p.low) |l| r.lo = @max(r.lo, w.rangeIn(l.x, info, depth - 1).lo + l.k);
+                for (p.ups[0..p.n_ups]) |u| r.hi = @min(r.hi, w.rangeIn(u.x, wide, depth - 1).hi + u.k);
+                if (p.low) |l| r.lo = @max(r.lo, w.rangeIn(l.x, wide, depth - 1).lo + l.k);
             }
         }
         // A loop's sum, by how far its index is.
