@@ -69,7 +69,7 @@ lint:
     ziglint fmt --check src build.zig build.zig.zon tools bench
     ruff check
     ruff format --check
-    shellcheck .agents/setup tools/*.sh test/*/*.sh
+    shellcheck .agents/setup test/*/*.sh
     nix fmt -- --ci
     oxfmt --check README.md AGENTS.md CHANGELOG.md .github
     actionlint
