@@ -417,7 +417,10 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
         .err => |d| return .{ .errors = try dupeDiagnostics(init.arena.allocator(), &.{d}) },
     };
     var lint_state: LintState = .of(lint_cfg);
-    if (lint_cfg) |cfg| if (inputs) |list| try appendInput(init.arena.allocator(), list, cfg.path);
+    if (inputs) |list| {
+        if (lint_cfg) |cfg| try appendInput(init.arena.allocator(), list, cfg.path);
+        for (try InputsRecord.linkInputs(init.arena.allocator(), job)) |path| try appendInput(init.arena.allocator(), list, path);
+    }
     if (inc_opt) |i| {
         try lint_state.load(init.arena.allocator(), init.io, i.dir);
         i.lint_changed = !lint_state.same;
@@ -511,10 +514,9 @@ const InputsRecord = struct {
     const Source = struct { path: []const u8, hash: Frontend.Hash };
 
     const file_name = "inputs";
-    const magic = "bsinp3\n";
-    /// One input, followed by its path. `reported`: the build reports it
-    /// as an input (`file_system_inputs`); link inputs are not.
-    const Entry = extern struct { inode: u64, size: u64, ctime: i64, hash: Frontend.Hash, path_len: u32, reported: u32 };
+    const magic = "bsinp4\n";
+    /// One input, followed by its path.
+    const Entry = extern struct { inode: u64, size: u64, ctime: i64, hash: Frontend.Hash, path_len: u64 };
     /// The output, followed by its path.
     const Output = extern struct { inode: u64, size: u64, ctime: i64, path_len: u64 };
     /// The ctime of an input whose stat proves nothing: it changed so
@@ -542,8 +544,7 @@ const InputsRecord = struct {
         return .{ .dir = dir, .lock = lock, .start = start };
     }
 
-    /// The files the build links but does not compile, in record order;
-    /// the version script is reported as an input, the others are not.
+    /// The files the build links but does not compile, in record order.
     fn linkInputs(arena: Allocator, job: *const Job) ![]const []const u8 {
         const script: []const []const u8 = if (job.opts.version_script) |p| &.{p} else &.{};
         return std.mem.concat(arena, []const u8, &.{ job.link_objects, job.link_shared, script });
@@ -578,7 +579,7 @@ const InputsRecord = struct {
     }
 
     /// Whether the record matches: every input has its recorded contents
-    /// and `out_path` its recorded stat. Then appends the reported inputs
+    /// and `out_path` its recorded stat. Then appends the inputs
     /// to `inputs`, and with `renew` (`bs run`'s program and `bs test`'s
     /// binary in the cache, trimmed by mtime) renews the output's mtime.
     fn unchanged(r: *InputsRecord, arena: Allocator, io: Io, job: *const Job, out_path: []const u8, renew: bool, inputs: ?*std.ArrayList(u8)) !bool {
@@ -614,7 +615,7 @@ const InputsRecord = struct {
                 @memcpy(bytes[pos..][0..@sizeOf(Entry)], std.mem.asBytes(&e));
                 dirty = true;
             }
-            if (e.reported != 0) if (inputs) |list| try appendInput(arena, list, path);
+            if (inputs) |list| try appendInput(arena, list, path);
             pos += @sizeOf(Entry) + e.path_len;
         }
         pos += @sizeOf(Entry);
@@ -659,23 +660,20 @@ const InputsRecord = struct {
     fn writeSources(r: *const InputsRecord, arena: Allocator, io: Io, job: *const Job, sources: []const Source, c_inputs: []const u8, out_path: []const u8, out_stat: Io.File.Stat) !void {
         var buf: std.ArrayList(u8) = .empty;
         try buf.appendSlice(arena, magic);
-        for (sources) |s| if (!try r.add(arena, io, &buf, s.path, s.hash, true)) return;
+        for (sources) |s| if (!try r.add(arena, io, &buf, s.path, s.hash)) return;
         // Files the build did not hash itself are hashed now, as upstream's
         // cache hashes a depfile's files after the compile.
         var it = std.mem.splitScalar(u8, c_inputs, 0);
         while (it.next()) |path| if (path.len != 0) {
             if (path[0] == ToolRecord.missing_mark) {
-                const e: Entry = .{ .inode = 0, .size = 0, .ctime = missing_ctime, .hash = @splat(0), .path_len = @intCast(path.len), .reported = 1 };
+                const e: Entry = .{ .inode = 0, .size = 0, .ctime = missing_ctime, .hash = @splat(0), .path_len = path.len };
                 try buf.appendSlice(arena, std.mem.asBytes(&e));
                 try buf.appendSlice(arena, path);
             } else if (!try r.addHashed(arena, io, &buf, path)) return;
         };
         const link_hashes = r.link_hashes orelse return;
         const link_inputs = try linkInputs(arena, job);
-        for (link_inputs, link_hashes, 0..) |path, hash, i| {
-            const reported = job.opts.version_script != null and i == link_inputs.len - 1;
-            if (!try r.add(arena, io, &buf, path, hash, reported)) return;
-        }
+        for (link_inputs, link_hashes) |path, hash| if (!try r.add(arena, io, &buf, path, hash)) return;
         try buf.appendSlice(arena, std.mem.asBytes(&std.mem.zeroes(Entry)));
         const o: Output = .{ .inode = @intCast(out_stat.inode), .size = out_stat.size, .ctime = @intCast(out_stat.ctime.toNanoseconds()), .path_len = out_path.len };
         try buf.appendSlice(arena, std.mem.asBytes(&o));
@@ -685,15 +683,14 @@ const InputsRecord = struct {
 
     /// Appends the entry of `path` with `hash`, its contents when the build
     /// read it; false if it cannot be stat'ed.
-    fn add(r: *const InputsRecord, arena: Allocator, io: Io, buf: *std.ArrayList(u8), path: []const u8, hash: Frontend.Hash, reported: bool) !bool {
+    fn add(r: *const InputsRecord, arena: Allocator, io: Io, buf: *std.ArrayList(u8), path: []const u8, hash: Frontend.Hash) !bool {
         const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
         const e: Entry = .{
             .inode = @intCast(stat.inode),
             .size = stat.size,
             .ctime = if (r.racy(stat)) racy_ctime else @intCast(stat.ctime.toNanoseconds()),
             .hash = hash,
-            .path_len = @intCast(path.len),
-            .reported = @intFromBool(reported),
+            .path_len = path.len,
         };
         try buf.appendSlice(arena, std.mem.asBytes(&e));
         try buf.appendSlice(arena, path);
@@ -710,7 +707,7 @@ const InputsRecord = struct {
         const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
         if (ToolRecord.changedSince(stat, r.start.toNanoseconds())) return false;
         const src = Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch return false;
-        return r.add(arena, io, buf, path, Frontend.hashSource(src), true);
+        return r.add(arena, io, buf, path, Frontend.hashSource(src));
     }
 };
 
@@ -969,15 +966,11 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     };
     if (inc_opt) |i| i.link_objects_pending = c_compiling;
     if (inc_opt) |i| if (try i.relinkIfUnchanged(Io.Dir.cwd(), out_path.?)) {
-        // The C objects come after the arguments' link inputs. They are
-        // the records' outputs; the build reports the C sources and their
-        // headers instead, as a full build does.
-        var link_inputs: usize = 0;
+        // Not the link inputs: `compileJob` reported those of the
+        // arguments, and for the C objects the build reports their sources
+        // and headers.
         if (inputs) |list| if (i.prev) |*m| for (0..m.inputCount()) |n| {
-            if (Incremental.isLinkInput(m.inputKey(@intCast(n)))) {
-                link_inputs += 1;
-                if (link_inputs > job.link_objects.len) continue;
-            }
+            if (Incremental.isLinkInput(m.inputKey(@intCast(n)))) continue;
             _, const path = m.input(@intCast(n));
             try appendInput(arena, list, path);
         };

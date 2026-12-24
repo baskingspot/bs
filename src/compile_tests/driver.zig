@@ -48,7 +48,8 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
             );
             const divide = "pub fn value() u8 { var n: f64 = 90; _ = &n; var d: f64 = 48; _ = &d; return @trunc(@rem(n, d)); }";
             const Step = struct { lib: ?[]const u8, exit: u8 = 0, hit: bool = false, message: ?[]const u8 = null, at: []const u8 = "lib.zig" };
-            for ([_][]const []const u8{ &.{"-fno-emit-bin"}, &.{}, &.{ "-lc", "-target", "x86_64-linux-gnu" } }) |flags| {
+            try p.write("prebuilt.a", "!<arch>\n");
+            for ([_][]const []const u8{ &.{"-fno-emit-bin"}, &.{}, &.{ "-lc", "-target", "x86_64-linux-gnu", "-fno-sanitize-c", try p.at("prebuilt.a") } }) |flags| {
                 var listener = try listen(p, .build_exe, try std.mem.concat(arena, []const u8, &.{ &.{root}, flags }));
                 const only_check = listener.job.check;
                 try testing.expectEqual(flags.len == 1, only_check);
@@ -68,7 +69,8 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
                 }) |step| {
                     if (step.lib) |text| try p.write("lib.zig", text) else try p.delete("lib.zig");
                     const reply = try listener.update(.none);
-                    for ([_][]const u8{ "app.zig", "lib.zig", "bs/compiler" }) |name| {
+                    for ([_][]const u8{ "app.zig", "lib.zig", "bs/compiler", "prebuilt.a" }) |name| {
+                        if (flags.len < 5 and std.mem.eql(u8, name, "prebuilt.a")) continue;
                         var watched = std.mem.splitScalar(u8, reply.inputs, 0);
                         while (watched.next()) |input| {
                             if (std.mem.endsWith(u8, input, name)) break;
