@@ -684,42 +684,65 @@ const prelude =
     \\var entered: usize = 0;
     \\const enter: *const fn (f: *const fn (usize) callconv(.c) void, i: usize, sp: *usize) callconv(.c) void = @ptrCast(&enterCode);
     \\const leave: *const fn (sp: usize) callconv(.c) noreturn = @ptrCast(&leaveCode);
+    \\const arm = @import("builtin").cpu.arch == .aarch64;
     \\fn enterCode() callconv(.naked) void {
-    \\    asm volatile (
-    \\        \\push %%rbx
-    \\        \\push %%rbp
-    \\        \\push %%r12
-    \\        \\push %%r13
-    \\        \\push %%r14
-    \\        \\push %%r15
-    \\        \\subq $8, %%rsp
-    \\        \\movq %%rsp, (%%rdx)
-    \\        \\movq %%rdi, %%rax
-    \\        \\movq %%rsi, %%rdi
-    \\        \\callq *%%rax
-    \\        \\addq $8, %%rsp
-    \\        \\pop %%r15
-    \\        \\pop %%r14
-    \\        \\pop %%r13
-    \\        \\pop %%r12
-    \\        \\pop %%rbp
-    \\        \\pop %%rbx
-    \\        \\retq
-    \\    );
+    \\    asm volatile ((if (arm)
+    \\            \\stp x19, x20, [sp, #-160]!
+    \\            \\stp x21, x22, [sp, #16]
+    \\            \\stp x23, x24, [sp, #32]
+    \\            \\stp x25, x26, [sp, #48]
+    \\            \\stp x27, x28, [sp, #64]
+    \\            \\stp x29, x30, [sp, #80]
+    \\            \\stp d8, d9, [sp, #96]
+    \\            \\stp d10, d11, [sp, #112]
+    \\            \\stp d12, d13, [sp, #128]
+    \\            \\stp d14, d15, [sp, #144]
+    \\            \\mov x9, sp
+    \\            \\str x9, [x2]
+    \\            \\mov x9, x0
+    \\            \\mov x0, x1
+    \\            \\blr x9
+    \\            \\
+    \\        else
+    \\            \\push %%rbx
+    \\            \\push %%rbp
+    \\            \\push %%r12
+    \\            \\push %%r13
+    \\            \\push %%r14
+    \\            \\push %%r15
+    \\            \\subq $8, %%rsp
+    \\            \\movq %%rsp, (%%rdx)
+    \\            \\movq %%rdi, %%rax
+    \\            \\movq %%rsi, %%rdi
+    \\            \\callq *%%rax
+    \\            \\
+    \\        ) ++ restore);
     \\}
     \\fn leaveCode() callconv(.naked) void {
-    \\    asm volatile (
-    \\        \\movq %%rdi, %%rsp
-    \\        \\addq $8, %%rsp
-    \\        \\pop %%r15
-    \\        \\pop %%r14
-    \\        \\pop %%r13
-    \\        \\pop %%r12
-    \\        \\pop %%rbp
-    \\        \\pop %%rbx
-    \\        \\retq
-    \\    );
+    \\    asm volatile ((if (arm) "mov sp, x0\n" else "movq %%rdi, %%rsp\n") ++ restore);
     \\}
+    \\const restore = if (arm)
+    \\    \\ldp x21, x22, [sp, #16]
+    \\    \\ldp x23, x24, [sp, #32]
+    \\    \\ldp x25, x26, [sp, #48]
+    \\    \\ldp x27, x28, [sp, #64]
+    \\    \\ldp x29, x30, [sp, #80]
+    \\    \\ldp d8, d9, [sp, #96]
+    \\    \\ldp d10, d11, [sp, #112]
+    \\    \\ldp d12, d13, [sp, #128]
+    \\    \\ldp d14, d15, [sp, #144]
+    \\    \\ldp x19, x20, [sp], #160
+    \\    \\ret
+    \\else
+    \\    \\addq $8, %%rsp
+    \\    \\pop %%r15
+    \\    \\pop %%r14
+    \\    \\pop %%r13
+    \\    \\pop %%r12
+    \\    \\pop %%rbp
+    \\    \\pop %%rbx
+    \\    \\retq
+    \\;
     \\pub const panic = struct {
     \\    fn stop(code: u64) noreturn {
     \\        note(code);
@@ -755,7 +778,15 @@ const prelude =
     \\    pub fn loadUninstantiableType() noreturn { stop(6); }
     \\};
     \\fn syscall(n: usize, a: usize, b: usize, c: usize) void {
-    \\    _ = asm volatile ("syscall"
+    \\    if (arm) {
+    \\        _ = asm volatile ("svc #0"
+    \\            : [ret] "={x0}" (-> usize),
+    \\            : [n] "{x8}" (n),
+    \\              [a] "{x0}" (a),
+    \\              [b] "{x1}" (b),
+    \\              [c] "{x2}" (c),
+    \\            : .{ .memory = true });
+    \\    } else _ = asm volatile ("syscall"
     \\        : [ret] "={rax}" (-> usize),
     \\        : [n] "{rax}" (n),
     \\          [a] "{rdi}" (a),
@@ -765,7 +796,8 @@ const prelude =
     \\}
     \\pub fn main() u8 {
     \\    // A wrong program may not end.
-    \\    syscall(37, 10, 0, 0);
+    \\    const time_limit = [4]usize{ 0, 0, 10, 0 };
+    \\    syscall(if (arm) 103 else 38, 0, @intFromPtr(&time_limit), 0);
     \\    for (cases) |case| {
     \\        var seen: [inputs.len]u64 = undefined;
     \\        for (0..inputs.len) |i| {
@@ -775,7 +807,7 @@ const prelude =
     \\            dump();
     \\            seen[i] = trace;
     \\        }
-    \\        syscall(1, 1, @intFromPtr(&seen), @sizeOf(@TypeOf(seen)));
+    \\        syscall(if (arm) 64 else 1, 1, @intFromPtr(&seen), @sizeOf(@TypeOf(seen)));
     \\    }
     \\    return 0;
     \\}
