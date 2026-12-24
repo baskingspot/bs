@@ -823,8 +823,11 @@ pub const Src = struct {
             .call_func => |off| {
                 const node = off.toAbsolute(src.base);
                 var buf: [1]Ast.Node.Index = undefined;
-                const call = tree.fullCall(&buf, node) orelse return tree.nodeToSpan(node);
-                return tree.nodeToSpan(call.ast.fn_expr);
+                if (tree.fullCall(&buf, node)) |call| return tree.nodeToSpan(call.ast.fn_expr);
+                // `@call(modifier, function, arguments)`.
+                var params: [2]Ast.Node.Index = undefined;
+                const args = tree.builtinCallParams(&params, node) orelse return tree.nodeToSpan(node);
+                return tree.nodeToSpan(if (args.len == 3) args[1] else node);
             },
             .operand => |o| {
                 const node = o.node.toAbsolute(src.base);
@@ -6763,7 +6766,7 @@ fn analyzeBitOp(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, operand
     }{ .tag = tag });
     if (Type.class(ip, ty) != .int) return sema.fail(block, sema.callArgSrc(src, false, 0), "expected integer or vector, found '{f}'", .{sema.fmtType(ty)});
     const info = Type.intInfo(ip, ty);
-    if (tag == .byte_swap and info.bits % 8 != 0) return sema.fail(block, src, "@byteSwap requires the number of bits to be evenly divisible by 8, but '{f}' has {d} bits", .{ sema.fmtType(ty), info.bits });
+    if (tag == .byte_swap and info.bits % 8 != 0) return sema.fail(block, sema.callArgSrc(src, false, 0), "@byteSwap requires the number of bits to be evenly divisible by 8, but {f} has {d} bits", .{ sema.fmtType(ty), info.bits });
     const result_ty = switch (tag) {
         .byte_swap, .bit_reverse => ty,
         else => try sema.intType(.unsigned, std.math.log2_int_ceil(u17, @as(u17, info.bits) + 1)),
@@ -21728,7 +21731,7 @@ fn analyzeCall(
                 break :blk callee_ty;
             }
             if (sema.isUndef(v)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
-            if (ip.keyTag(v) != .func) return sema.fail(block, src, "type '{f}' not a function", .{sema.fmtType(callee_ty)});
+            if (ip.keyTag(v) != .func) return sema.fail(block, src.callFunc(), "type '{f}' not a function", .{sema.fmtType(callee_ty)});
             func = v;
             declared = try sema.declaredFunc(block, src, v);
             break :blk callee_ty;

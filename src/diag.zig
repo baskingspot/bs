@@ -2161,7 +2161,7 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "@atomicRmw with bool only allowed with .Xchg", .@"bad-operands" },
     .{ "@atomicRmw with enum only allowed with .Xchg", .@"bad-operands" },
     .{ "@atomicRmw with float only allowed with .Xchg, .Add, .Sub, .Max, and .Min", .@"bad-operands" },
-    .{ "@byteSwap requires the number of bits to be evenly divisible by 8, but '{f}' has {d} bits", .@"bad-operands" },
+    .{ "@byteSwap requires the number of bits to be evenly divisible by 8, but {f} has {d} bits", .@"bad-operands" },
     .{ "@reduce operation '{s}' requires integer or boolean operand; found '{f}'", .@"bad-operands" },
     .{ "@reduce operation '{s}' requires integer or float operand; found '{f}'", .@"bad-operands" },
     .{ "@reduce operation '{s}' requires integer or {s} operand; found '{f}'", .@"bad-operands" },
