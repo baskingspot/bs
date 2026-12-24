@@ -6961,19 +6961,19 @@ records only what changed, and links from the manifest.
   Server.zig, 465 of 72,210 nodes are walked. Recording finds what is
   reached now (`Incremental.reachedNow`): what the walk visited, plus
   what the nodes it left to analysis and the written nodes reach over
-  their new edges; then the assumed nodes the cone's nodes reached
-  before but no longer do, and what they reach among the assumed, are
-  candidates, and those that a remaining assumed node or a walked node
-  still reaches stay. The rest are no longer reached and not linked. A
-  build falls back to eager if one that goes offered or read type names
-  (`contributeNames` counted it). A walked node may have been entered
-  only from an assumed node that goes, so the record also finds the
-  walked nodes still reached: from the roots and from the entries an
-  assumed node that stays names, over the edges as they are now. Those
-  it does not reach go too, and the assumed nodes only they reached
-  become candidates; this repeats until nothing more goes, and the build
-  falls back only if the walk analyzed, wrote or took a type name from a
-  node that goes. (On vaxis, an edit in Vaxis.zig makes a struct type
+  their new edges, without the nodes that no path from the roots leads to
+  any more (`unreached`). A node that is no longer reached lost an edge,
+  or only such nodes reach it, so a depth-first search over the reverse
+  edges looks for a node known to be reached from each node that a walked
+  or written one reached before but not now, and then from what a node
+  that goes reaches. That finds loops too: a function whose address is in
+  a table that only the function reads. (Until 2026-12-24 a fixpoint over
+  candidate nodes kept such a loop when it crossed files, so that an edit
+  build linked code a clean build does not have; the random edits of
+  `src/compile_tests/edit_model.zig` found it.) A build falls back to
+  eager if a node that goes offered or read type names
+  (`contributeNames` counted it), or if the walk analyzed or wrote a
+  walked node that goes. (On vaxis, an edit in Vaxis.zig makes a struct type
   declared in the edited function, its function and that function's
   inferred error set new each time, and the old ones go; that had made
   every such edit build eager, 140 against 28 ms.)

@@ -5159,13 +5159,10 @@ const NewGraph = struct {
 /// The nodes a walk from the roots reaches in the graph a lazy build
 /// leaves (`NewGraph`), as the `reached` flags record them: those the
 /// walk visited, and what the nodes it left to analysis and the nodes
-/// written reach now. Assumed nodes (`Replay.assumeReached`) that the
-/// walked ones no longer reach are taken out, of `Replay.visited` too: the
-/// candidates are those the walked nodes reached before but not now, and
-/// what they reach among the assumed; a candidate stays if it is reached
-/// now or another assumed node that stays reaches it. Falls back if one
-/// that goes offered type names, or named a node the walk visited (it may
-/// have been visited for it).
+/// written reach now, without those that no path from the roots leads to
+/// any more (`unreached`), which are taken out of `Replay.visited` too.
+/// Falls back if one of these offered type names, or if the walk decided
+/// something about it, or a full build would not have.
 fn reachedNow(inc: *Incremental, rp: *Replay, nodes: []const Node, final: []const u32, write: []const bool, node_refs: []const NodeRef, ref_starts: []const u32, n_new: u32) !std.bit_set.Dynamic {
     const gpa = inc.gpa;
     const m = rp.m;
@@ -5197,135 +5194,128 @@ fn reachedNow(inc: *Incremental, rp: *Replay, nodes: []const Node, final: []cons
         };
     }
     if (rp.assumed.bit_length == 0) return reached;
-    const assumed = &rp.assumed;
-    // Walked nodes found no longer reached: the walk may have entered one
-    // only from an assumed node that goes.
-    const n_words = (n_all + word_bits - 1) / word_bits;
-    const n_prev_words = (n_prev + word_bits - 1) / word_bits;
-    var excluded: std.bit_set.Dynamic = try .initEmpty(gpa, n_all);
-    defer excluded.deinit(gpa);
-    var entered: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
-    defer entered.deinit(gpa);
-    var walked: std.bit_set.Dynamic = try .initEmpty(gpa, n_all);
-    defer walked.deinit(gpa);
-    var cand: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
-    defer cand.deinit(gpa);
-    var solid: std.bit_set.Dynamic = try .initEmpty(gpa, n_all);
-    defer solid.deinit(gpa);
-    var lost: std.ArrayList(u32) = .empty;
-    defer lost.deinit(gpa);
-    var cands: std.ArrayList(u32) = .empty;
-    defer cands.deinit(gpa);
-    while (true) {
-        // The assumed nodes the walked ones reach now, and those they
-        // reached before (the cone's recorded edges, and those of the
-        // walked nodes no longer reached).
-        entered.unsetAll();
-        for (0..n_words) |k| walked.masks[k] = reached.masks[k] & ~excluded.masks[k];
-        for (0..n_prev_words) |k| walked.masks[k] &= ~assumed.masks[k];
-        var wit = walked.iterator(.{});
-        while (wit.next()) |x| {
-            try g.next(gpa, @intCast(x), &next);
-            for (next.items) |t| if (t < n_prev and assumed.isSet(t)) entered.set(t);
-        }
-        lost.clearRetainingCapacity();
-        for ([_]*const std.bit_set.Dynamic{ &rp.cone, &excluded }) |set| {
-            var it = set.iterator(.{});
-            while (it.next()) |x| if (x < n_prev) {
-                next.clearRetainingCapacity();
-                try reachNext(m.deps(@intCast(x)), m.nodeRefs(@intCast(x)), &next, gpa);
-                for (next.items) |t| if (t < n_prev and assumed.isSet(t) and !entered.isSet(t)) try lost.append(gpa, t);
-            };
-        }
-        if (lost.items.len == 0 and excluded.count() == 0) return reached;
-        // The candidates: what the lost entries reach among the assumed.
-        cand.unsetAll();
-        cands.clearRetainingCapacity();
-        for (lost.items) |t| if (!cand.isSet(t)) {
-            cand.set(t);
-            try stack.append(gpa, t);
-        };
-        while (stack.pop()) |x| {
-            try cands.append(gpa, x);
-            if (g.written_at[x] != NewGraph.none) return inc.lazyFallback("a node taken as reached was written", .{});
-            next.clearRetainingCapacity();
-            try reachNext(m.deps(x), m.nodeRefs(x), &next, gpa);
-            for (next.items) |t| if (assumed.isSet(t) and !cand.isSet(t)) {
-                cand.set(t);
-                try stack.append(gpa, t);
-            };
-        }
-        // Those still reached: entered now, or named by an assumed node
-        // that is not a candidate (reverse edges are a superset: each is
-        // checked), and what they reach among the candidates.
-        for (cands.items) |x| {
-            if (entered.isSet(x) or try namedByAssumed(gpa, m, assumed, &cand, x, &next)) try stack.append(gpa, x);
-        }
-        while (stack.pop()) |x| {
-            if (!cand.isSet(x)) continue;
-            cand.unset(x);
-            next.clearRetainingCapacity();
-            try reachNext(m.deps(x), m.nodeRefs(x), &next, gpa);
-            for (next.items) |t| if (cand.isSet(t)) try stack.append(gpa, t);
-        }
-        // The walked nodes still reached: from the roots, and from the
-        // cone's entries that an assumed node that stays names, over the
-        // edges as they are now.
-        solid.unsetAll();
-        for (rp.roots.items) |x| if (!solid.isSet(x)) {
-            solid.set(x);
-            try stack.append(gpa, x);
-        };
-        for (rp.entries.items) |x| if (!solid.isSet(x) and try namedByAssumed(gpa, m, assumed, &cand, x, &next)) {
-            solid.set(x);
-            try stack.append(gpa, x);
-        };
-        while (stack.pop()) |x| {
-            try g.next(gpa, x, &next);
-            for (next.items) |t| {
-                if (solid.isSet(t) or g.isDead(t) or (t < n_prev and assumed.isSet(t))) continue;
-                solid.set(t);
-                try stack.append(gpa, t);
-            }
-        }
-        // Walked nodes that are not: if they are the ones found before,
-        // done; else find what goes without them.
-        var grew = false;
-        for (0..n_words) |k| {
-            const more = walked.masks[k] & ~solid.masks[k];
-            if (more != 0) grew = true;
-            excluded.masks[k] |= more;
-        }
-        if (!grew) break;
-    }
-    // The rest are no longer reached. The walk decided nothing about a
-    // walked node that goes, or a full build would not have.
-    var xit = excluded.iterator(.{});
-    while (xit.next()) |x| {
-        if (x >= n_prev or g.written_at[x] != NewGraph.none or rp.state[x] != .unknown or m.typeNames(@intCast(x)).len != 0)
+    var gone = try unreached(gpa, rp, &g, &reached);
+    defer gone.deinit(gpa);
+    for (gone.items) |x| {
+        if (x >= n_prev or g.written_at[x] != NewGraph.none or (!rp.assumed.isSet(x) and rp.state[x] != .unknown))
             return inc.lazyFallback("the walk decided a node that is no longer reached", .{});
-        reached.unset(x);
-        rp.visited.unset(x);
-    }
-    var it = cand.iterator(.{});
-    while (it.next()) |x| {
-        if (m.typeNames(@intCast(x)).len != 0) return inc.lazyFallback("a type's name came from a unit no longer reached", .{});
+        if (m.typeNames(x).len != 0) return inc.lazyFallback("a type's name came from a unit no longer reached", .{});
         reached.unset(x);
         rp.visited.unset(x);
     }
     return reached;
 }
 
-/// Whether an assumed node outside `cand` names `x` among the references
-/// reach follows (reverse edges are a superset: each is checked).
-fn namedByAssumed(gpa: Allocator, m: *const Manifest, assumed: *const std.bit_set.Dynamic, cand: *const std.bit_set.Dynamic, x: u32, next: *std.ArrayList(u32)) !bool {
-    for ([_][2][]const u32{ m.rdeps(x), m.rrefs(x) }) |parts| for (parts) |part| for (part) |p| {
-        if (!assumed.isSet(p) or cand.isSet(p)) continue;
+/// The nodes of `reached` that no path from the roots leads to: assumed
+/// ones (`Replay.assumeReached`) that lost their last use, what the walk
+/// entered from those, and all that only they reach in turn. Such a node
+/// lost an edge to it, or is reached from one that did, so a search
+/// backwards from each of these for a node known to be reached finds them
+/// all, also a loop: a function whose address is in a table that only it
+/// reads. Most have another path, which a depth-first search finds soon.
+fn unreached(gpa: Allocator, rp: *const Replay, g: *const NewGraph, reached: *const std.bit_set.Dynamic) !std.ArrayList(u32) {
+    const m = rp.m;
+    const n_prev = m.nodeCount();
+    var next: std.ArrayList(u32) = .empty;
+    defer next.deinit(gpa);
+    var seen: std.bit_set.Dynamic = try .initEmpty(gpa, reached.bit_length);
+    defer seen.deinit(gpa);
+    var suspects: std.ArrayList(u32) = .empty;
+    defer suspects.deinit(gpa);
+    var old: std.ArrayList(u32) = .empty;
+    defer old.deinit(gpa);
+    // What the nodes the walk took, and those written, reached before and
+    // do not now.
+    var changed: std.bit_set.Dynamic = try rp.cone.clone(gpa);
+    defer changed.deinit(gpa);
+    for (g.final, 0..) |f, ni| if (f < n_prev and g.written_at[f] == ni) changed.set(f);
+    var it = changed.iterator(.{});
+    while (it.next()) |x_usize| {
+        const x: u32 = @intCast(x_usize);
+        const stays = reached.isSet(x) and !g.isDead(x);
+        if (stays and g.written_at[x] == NewGraph.none) continue;
         next.clearRetainingCapacity();
-        try reachNext(m.deps(p), m.nodeRefs(p), next, gpa);
-        if (std.mem.findScalar(u32, next.items, x) != null) return true;
+        if (stays) try g.next(gpa, x, &next);
+        for (next.items) |t| seen.set(t);
+        defer for (next.items) |t| seen.unset(t);
+        old.clearRetainingCapacity();
+        try reachNext(m.deps(x), m.nodeRefs(x), &old, gpa);
+        for (old.items) |t| if (!seen.isSet(t) and reached.isSet(t)) try suspects.append(gpa, t);
+    }
+    var gone: std.ArrayList(u32) = .empty;
+    errdefer gone.deinit(gpa);
+    if (suspects.items.len == 0) return gone;
+
+    // The edges of the nodes written, by the node they go to.
+    const Edge = struct { to: u32, from: u32 };
+    var written: std.ArrayList(Edge) = .empty;
+    defer written.deinit(gpa);
+    for (g.final, 0..) |f, ni| if (g.written_at[f] == ni and reached.isSet(f)) {
+        try g.next(gpa, f, &next);
+        for (next.items) |t| try written.append(gpa, .{ .to = t, .from = f });
     };
-    return false;
+    std.mem.sortUnstable(Edge, written.items, {}, struct {
+        fn lessThan(_: void, a: Edge, b: Edge) bool {
+            return if (a.to != b.to) a.to < b.to else a.from < b.from;
+        }
+    }.lessThan);
+
+    // Nodes known to be reached from the roots, and known not to be.
+    var held: std.bit_set.Dynamic = try .initEmpty(gpa, reached.bit_length);
+    defer held.deinit(gpa);
+    for (rp.roots.items) |x| held.set(x);
+    var is_gone: std.bit_set.Dynamic = try .initEmpty(gpa, reached.bit_length);
+    defer is_gone.deinit(gpa);
+    // A node the search found, and the one it was found from, by index.
+    const Step = struct { node: u32, after: u32 };
+    var steps: std.ArrayList(Step) = .empty;
+    defer steps.deinit(gpa);
+    var stack: std.ArrayList(Step) = .empty;
+    defer stack.deinit(gpa);
+    while (suspects.pop()) |t| {
+        if (held.isSet(t) or is_gone.isSet(t)) continue;
+        steps.clearRetainingCapacity();
+        stack.clearRetainingCapacity();
+        try stack.append(gpa, .{ .node = t, .after = 0 });
+        const found: ?Step = while (stack.pop()) |s| {
+            const x = s.node;
+            if (seen.isSet(x)) continue;
+            if (held.isSet(x)) break s;
+            const at: u32 = @intCast(steps.items.len);
+            seen.set(x);
+            try steps.append(gpa, s);
+            if (x < n_prev) for ([_][2][]const u32{ m.rdeps(x), m.rrefs(x) }) |parts| for (parts) |part| for (part) |p| {
+                if (!reached.isSet(p) or seen.isSet(p) or is_gone.isSet(p) or g.isDead(p) or g.written_at[p] != NewGraph.none) continue;
+                // Reverse edges are a superset.
+                try g.next(gpa, p, &next);
+                if (std.mem.findScalar(u32, next.items, x) != null) try stack.append(gpa, .{ .node = p, .after = at });
+            };
+            const first = std.sort.lowerBound(Edge, written.items, x, struct {
+                fn order(to: u32, w: Edge) std.math.Order {
+                    return std.math.order(to, w.to);
+                }
+            }.order);
+            for (written.items[first..]) |w| {
+                if (w.to != x) break;
+                if (!seen.isSet(w.from) and !is_gone.isSet(w.from)) try stack.append(gpa, .{ .node = w.from, .after = at });
+            }
+        } else null;
+        for (steps.items) |s| seen.unset(s.node);
+        if (found) |f| {
+            var at = f.after;
+            while (true) {
+                held.set(steps.items[at].node);
+                if (at == 0) break;
+                at = steps.items[at].after;
+            }
+        } else for (steps.items) |s| {
+            is_gone.set(s.node);
+            try gone.append(gpa, s.node);
+            try g.next(gpa, s.node, &next);
+            for (next.items) |x| if (reached.isSet(x)) try suspects.append(gpa, x);
+        }
+    }
+    return gone;
 }
 
 /// Falls back if a reached node that the build kept names one whose subject
