@@ -6089,7 +6089,7 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             if (oc != .float and oc != .comptime_float) return sema.fail(block, src, "expected float or vector type, found '{f}'", .{sema.fmtType(sema.typeOf(operand))});
             break :blk switch (Type.class(sema.ip, Type.scalarType(sema.ip, dest_ty))) {
                 .float, .comptime_float => sema.analyzeFloatUnary(block, src, op, try sema.coerce(block, dest_ty, operand, src)),
-                .int, .comptime_int => if (sema.vectorLen(dest_ty)) |len|
+                .int, .comptime_int => if (try sema.vectorCastLen(block, src, dest_ty, operand)) |len|
                     sema.vectorMap(block, src, len, dest_ty, &.{operand}, struct {
                         elem_ty: Index,
                         mode: IntFromFloatMode,
@@ -9912,7 +9912,10 @@ fn enumFromInt(sema: *Sema, block: *Block, src: Src, operand_src: Src, ty: Index
         break :operand try sema.addTyOp(block, .intcast, int_ty, uncasted);
     } else try sema.coerce(block, int_ty, uncasted, operand_src);
     if (sema.resolveValue(operand)) |v| {
-        if (sema.isUndef(v)) return sema.fail(block, operand_src, "use of undefined value here causes illegal behavior", .{});
+        if (sema.isUndef(v)) return if (info.nonexhaustive)
+            .fromInterned(try sema.undefValue(ty))
+        else
+            sema.fail(block, operand_src, "use of undefined value here causes illegal behavior", .{});
         const val = try sema.intern(.{ .enum_tag = .{ .ty = ty, .int = v } });
         if (!info.nonexhaustive and sema.enumTagIndex(val) == null)
             return sema.fail(block, src, "enum '{f}' has no tag with value '{f}'", .{ sema.fmtType(ty), sema.fmtValue(v) });
@@ -24374,10 +24377,16 @@ fn vectorMap(sema: *Sema, block: *Block, src: Src, len: u32, result_ty: Index, o
             return err;
         };
     }
-    const ty = if (result_ty != .none) result_ty else if (len == 0)
-        return sema.failUnsupported(block, src, "this operation on zero-length vectors")
-    else
-        try sema.vectorType(len, sema.typeOf(results[0]));
+    const ty = if (result_ty != .none) result_ty else if (len == 0) ty: {
+        // The element type of the result is what `op` gives for a 1.
+        for (operands, scalars) |o, *sc| sc.* = .fromInterned(switch (Type.class(sema.ip, Type.scalarType(sema.ip, sema.typeOf(o)))) {
+            .int => try sema.intValue(Type.scalarType(sema.ip, sema.typeOf(o)), @intFromBool(Type.intInfo(sema.ip, Type.scalarType(sema.ip, sema.typeOf(o))).bits > 1)),
+            .float => try sema.floatValue(Type.scalarType(sema.ip, sema.typeOf(o)), 1),
+            .bool => .bool_true,
+            else => return sema.failUnsupported(block, src, "this operation on zero-length vectors"),
+        });
+        break :ty try sema.vectorType(0, sema.typeOf(try op.call(sema, block, src, scalars)));
+    } else try sema.vectorType(len, sema.typeOf(results[0]));
     return sema.aggregate(block, src, ty, results);
 }
 
@@ -24601,6 +24610,15 @@ fn vectorUnary(sema: *Sema, block: *Block, src: Src, operand: Ref, f: *const fn 
 
 /// The cast `f` to `dest_ty` element by element if either type is a vector.
 fn vectorCast(sema: *Sema, block: *Block, src: Src, dest_ty: Index, operand: Ref, f: *const fn (*Sema, *Block, Src, Index, Ref) CompileError!Ref) CompileError!?Ref {
+    const len = try sema.vectorCastLen(block, src, dest_ty, operand) orelse return null;
+    if (f == &analyzeIntCast or f == &analyzeTruncate) if (try sema.vectorIntCast(block, dest_ty, operand, f == &analyzeTruncate)) |r| return r;
+    const result = try sema.vectorMap(block, src, len, dest_ty, &.{operand}, VectorCast{ .f = f, .elem_ty = Type.childType(sema.ip, dest_ty) });
+    return result;
+}
+
+/// The length of a cast of `operand` to `dest_ty`, or null if neither is a
+/// vector.
+fn vectorCastLen(sema: *Sema, block: *Block, src: Src, dest_ty: Index, operand: Ref) CompileError!?u32 {
     const d_len = sema.vectorLen(dest_ty);
     const s_len = sema.vectorLen(sema.typeOf(operand));
     if (d_len == null and s_len == null) return null;

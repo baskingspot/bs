@@ -7075,3 +7075,18 @@ pub const case_5737 = .{ struct {
         return @atomicLoad(u8, p, .monotonic);
     }
 }.start, 7 };
+/// Operations on vectors without elements, whose results' types no element
+/// gives, and an undefined non-exhaustive enum from its integer.
+pub const case_5738 = .{ struct {
+    const Open = enum(u8) { a, _ };
+    pub fn start() u32 {
+        const v: @Vector(0, i8) = .{};
+        if (@TypeOf(-%v) != @Vector(0, i8)) return 1;
+        if (@TypeOf(@abs(v)) != @Vector(0, u8)) return 2;
+        if (@TypeOf(@popCount(v)) != @Vector(0, u4)) return 3;
+        if (@TypeOf(@sqrt(@as(@Vector(0, f32), .{}))) != @Vector(0, f32)) return 4;
+        comptime var e: Open = @fromBackingInt(undefined);
+        e = .a;
+        return @backingInt(e);
+    }
+}.start, 0 };
