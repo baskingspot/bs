@@ -6896,3 +6896,20 @@ pub const case_5729 = .{ struct {
         return product(3, 4);
     }
 }.start, 42 };
+
+/// Static bytes past the bits of a packed value extend its backing integer,
+/// not the field that wrote them.
+pub const case_5730 = .{ struct {
+    const U = packed union(u5) { a: u5, b: i5 };
+    const S = packed struct(i5) { x: u2, y: i3 };
+    const W = packed union(u24) { a: u24, b: i24 };
+    var u: U = .{ .b = -1 };
+    var s: S = .{ .x = 3, .y = -1 };
+    var w: W = .{ .b = -1 };
+    pub fn start() u32 {
+        const u_byte: *const volatile u8 = @ptrCast(&u);
+        const s_byte: *const volatile u8 = @ptrCast(&s);
+        const w_bytes: [*]const volatile u8 = @ptrCast(&w);
+        return @as(u32, u_byte.*) << 16 | @as(u32, s_byte.*) << 8 | w_bytes[3];
+    }
+}.start, 0x1fff00 };
