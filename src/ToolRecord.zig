@@ -211,6 +211,37 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
     return .{ .hit = .{ .files = inputs.items, .missing = missing } };
 }
 
+/// The absolute path of each file that depfile `dep` names as an input.
+fn depfileInputs(arena: Allocator, dep: []const u8, cwd: []const u8) !std.ArrayList([]const u8) {
+    var paths: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    // The target is the output's path, in which std's tokenizer takes no
+    // colon; a space in it has a backslash before it.
+    const rest = if (std.mem.find(u8, dep, ": ")) |colon| try std.mem.concat(arena, u8, &.{ "x", dep[colon..] }) else dep;
+    var it: std.Build.Cache.DepTokenizer = .{ .bytes = rest };
+    while (it.next()) |tok| switch (tok) {
+        .target, .target_must_resolve => {},
+        .prereq, .prereq_must_resolve => {
+            var buf: std.ArrayList(u8) = .empty;
+            if (tok == .prereq_must_resolve) try tok.resolve(arena, &buf);
+            const p = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, if (tok == .prereq) tok.prereq else buf.items });
+            if (!(try seen.getOrPut(arena, p)).found_existing) try paths.append(arena, p);
+        },
+        else => return error.InvalidDepFile,
+    };
+    return paths;
+}
+
+test "a depfile's inputs, with a colon and a space in the output's path" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "/a/m.o", "/a:b\\ c/m.o" }) |target| {
+        const dep = try arena.allocator().print("{s}: \\\n  m.c \"/a:b c/h.h\" m.c /d\\ e.h\n", .{target});
+        const paths = try depfileInputs(arena.allocator(), dep, "/w");
+        try testing.expectEqualDeep(@as([]const []const u8, &.{ "/w/m.c", "/a:b c/h.h", "/d e.h" }), paths.items);
+    }
+}
+
 test "header edits: a racy stat needs content verification until a later build" {
     var st: Io.File.Stat = undefined;
     st.inode = 12;
@@ -278,20 +309,10 @@ pub fn commit(gpa: Allocator, result_arena: Allocator, io: Io, known: *CInclude.
     // Every file the tool read, from the depfile: the source, then
     // headers. Without one (`dep_path` empty), the source alone.
     const dep = if (c.dep_path.len == 0) "" else try cwd.readFileAlloc(io, c.dep_path, arena, .unlimited);
-    var paths: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var it: std.Build.Cache.DepTokenizer = .{ .bytes = dep };
-    while (it.next()) |tok| switch (tok) {
-        .target, .target_must_resolve => {},
-        .prereq, .prereq_must_resolve => {
-            var buf: std.ArrayList(u8) = .empty;
-            if (tok == .prereq_must_resolve) try tok.resolve(arena, &buf);
-            const p = try Io.Dir.path.resolveAlloc(arena, &.{ cwd_path, if (tok == .prereq) tok.prereq else buf.items });
-            if (!(try seen.getOrPut(arena, p)).found_existing) try paths.append(arena, p);
-        },
-        else => return error.InvalidDepFile,
-    };
-    if (!seen.contains(c.source)) try paths.insert(arena, 0, c.source);
+    var paths = try depfileInputs(arena, dep, cwd_path);
+    for (paths.items) |path| {
+        if (std.mem.eql(u8, path, c.source)) break;
+    } else try paths.insert(arena, 0, c.source);
 
     var entries: std.ArrayList(Entry) = .empty;
     var path_bytes: std.ArrayList(u8) = .empty;
