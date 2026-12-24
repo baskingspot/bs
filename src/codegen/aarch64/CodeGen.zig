@@ -6985,9 +6985,10 @@ fn genFloat(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Erro
                 return cg.setFpResult(inst, ty, d);
             };
             const dst = try cg.resultMem(inst, ty) orelse return;
-            if (info.bits > 128) return cg.fail("@floatFromInt of integers wider than 128 bits", .{});
-            const abbrev = if (info.bits <= 32) "si" else if (info.bits <= 64) "di" else "ti";
+            const abbrev = if (info.bits <= 32) "si" else if (info.bits <= 64) "di" else if (info.bits <= 128) "ti" else "ei";
             const name = try cg.emit.allocator().print("__float{s}{s}{s}", .{ if (info.signedness == .unsigned) "un" else "", abbrev, rtFloatAbbrev(Type.floatBits(ip, ty)) });
+            // `__floateisf(a, bits)` and friends read the integer from memory.
+            if (info.bits > 128) return cg.rtCall("float_from_int.zig", name, &.{ .{ .ty = .usize_type, .loc = .{ .addr = try cg.valMem(operand) } }, .{ .ty = .usize_type, .loc = .{ .imm = info.bits } } }, ty, dst);
             try cg.rtCall("float_from_int.zig", name, &.{operand}, ty, dst);
         },
         .int_from_float => {
@@ -7003,9 +7004,11 @@ fn genFloat(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Erro
                 return cg.setResult(inst, ty, d);
             };
             const dst = try cg.resultMem(inst, ty) orelse return;
-            if (info.bits > 128) return cg.fail("@intFromFloat to integers wider than 128 bits", .{});
-            const abbrev = if (info.bits <= 32) "si" else if (info.bits <= 64) "di" else "ti";
+            const abbrev = if (info.bits <= 32) "si" else if (info.bits <= 64) "di" else if (info.bits <= 128) "ti" else "ei";
             const name = try cg.emit.allocator().print("__fix{s}{s}{s}", .{ if (info.signedness == .unsigned) "uns" else "", rtFloatAbbrev(Type.floatBits(ip, float_ty)), abbrev });
+            // `__fixsfei(r, bits, a)` and friends write the integer, of its ABI
+            // size, to memory.
+            if (info.bits > 128) return cg.rtCall("int_from_float.zig", name, &.{ .{ .ty = .usize_type, .loc = .{ .addr = dst } }, .{ .ty = .usize_type, .loc = .{ .imm = info.bits } }, operand }, .void_type, dst);
             const s = info.signedness == .signed;
             const rt_ty: Index = if (info.bits <= 32) (if (s) .i32_type else .u32_type) else if (info.bits <= 64) (if (s) .i64_type else .u64_type) else if (s) .i128_type else .u128_type;
             if (Type.abiSize(ip, rt_ty) == size) return cg.rtCall("int_from_float.zig", name, &.{operand}, rt_ty, dst);
