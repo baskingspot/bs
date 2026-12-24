@@ -8446,7 +8446,7 @@ state. Built for step 1:
   implemented (`-M`/`--dep`, `--name`, `-femit-bin`, `--cache-dir`,
   `-fsingle-threaded`, `-freference-trace`, `--listen=-`, ...); ignored,
   because it changes nothing bs does (link layout, C-only settings,
-  settings bs always has: `-static`, `-fno-PIE`, ...);
+  settings bs always has: `-fcompiler-rt`, `-fno-lto`, ...);
   refused only where they would change the output (`-iquote`, `--libc`,
   `--dynamic-linker`, `--image-base`, `-z`: `options.LinkSetting`);
   unsupported, which makes the compile fail with an `[unsupported]`
