@@ -14089,6 +14089,14 @@ fn elemTypeOf(sema: *Sema, ty: Index, index: u64) !Index {
 
 const PtrRoot = enum { comptime_alloc, uav, nav, int };
 
+/// The pointer of type `ty` that is `offset` bytes past `ptr`, if `ptr` is
+/// a comptime-known address (`@ptrFromInt`), as a memory-mapped register is.
+fn addressAt(sema: *Sema, ty: Index, ptr: Index, offset: u64) !?Ref {
+    const key = sema.ip.keyAs(.ptr, ptr) orelse return null;
+    if (key.base != .int) return null;
+    return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = ty, .base = .int, .byte_offset = key.byte_offset +% offset } }));
+}
+
 fn comptimePtrRoot(sema: *Sema, ptr: Index) !PtrRoot {
     var p = ptr;
     while (true) {
@@ -16584,6 +16592,8 @@ fn fieldPtrAt(sema: *Sema, block: *Block, src: Src, ptr: Ref, field_ty: Index, i
             if (!sema.isUndef(pv) and try sema.comptimePtrRoot(pv) != .int) {
                 return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = result_ty, .base = .{ .field = .{ .base = pv, .index = i } } } }));
             }
+            // A bit pointer has its struct's address.
+            if (try sema.addressAt(result_ty, pv, 0)) |field_ptr| return field_ptr;
         }
         if (block.is_comptime and !block.discards_runtime) return sema.runtimeDummy(result_ty);
         return sema.packedFieldPtr(block, ptr, result_ty, i);
@@ -16609,6 +16619,7 @@ fn fieldPtrAt(sema: *Sema, block: *Block, src: Src, ptr: Ref, field_ty: Index, i
         if (try sema.comptimePtrRoot(pv) != .int) {
             return .fromInterned(try sema.intern(.{ .ptr = .{ .ty = result_ty, .base = .{ .field = .{ .base = pv, .index = i } } } }));
         }
+        if (try sema.addressAt(result_ty, pv, Type.fieldOffset(ip, p.child, i))) |field_ptr| return field_ptr;
     }
     // As upstream, a field pointer of a runtime pointer in a comptime block
     // is no error of its own: only its type is read (`s.a.len` of an array
@@ -16954,6 +16965,8 @@ fn elemPtrOfArrayPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, index: Ref)
     if (sema.resolveValue(ptr)) |pv| if (sema.resolveValue(index)) |iv| {
         if (try sema.comptimePtrRoot(pv) != .int)
             return .fromInterned(try sema.ptrElemPtrVal(pv, sema.ip.intValue(u64, iv).?));
+        try sema.resolveLayout(block, src, elem_ty);
+        if (try sema.addressAt(result_ty, pv, sema.ip.intValue(u64, iv).? *% Type.abiSize(sema.ip, elem_ty))) |elem_ptr| return elem_ptr;
     };
     try sema.requireRuntime(block, src);
     try sema.runtimeElemAccess(block, src, elem_ty);
@@ -16971,6 +16984,8 @@ fn elemPtrOfManyPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, index: Ref) 
     if (sema.resolveValue(ptr)) |pv| if (sema.resolveValue(index)) |iv| {
         if (sema.ip.keyTag(pv) == .ptr and try sema.comptimePtrRoot(pv) != .int)
             return .fromInterned(try sema.ptrElemPtrVal(pv, sema.ip.intValue(u64, iv).?));
+        try sema.resolveLayout(block, src, p.child);
+        if (try sema.addressAt(result_ty, pv, sema.ip.intValue(u64, iv).? *% Type.abiSize(sema.ip, p.child))) |elem_ptr| return elem_ptr;
     };
     try sema.requireRuntime(block, src);
     // CodeGen scales the index by the element's size.

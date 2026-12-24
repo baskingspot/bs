@@ -7090,3 +7090,21 @@ pub const case_5738 = .{ struct {
         return @backingInt(e);
     }
 }.start, 0 };
+/// The address of a field or an element of a memory-mapped register is
+/// comptime-known, as the register's is.
+pub const case_5739 = .{ struct {
+    const Bits = packed struct(u32) { low: u8, high: u24 };
+    const Registers = extern struct { control: u32, bits: Bits, data: [3]u16, any: extern union { word: u32, bytes: [4]u8 } };
+    const registers: *volatile Registers = @ptrFromInt(0x1000);
+    const high = &registers.bits.high;
+    const data = &registers.data[2];
+    const byte = &registers.any.bytes[3];
+    const third = &@as([*]volatile u32, @ptrFromInt(0x1000))[3];
+    pub fn start() u32 {
+        if (comptime (@intFromPtr(high) != 0x1004)) return 1;
+        if (comptime (@intFromPtr(data) != 0x100c)) return 2;
+        if (comptime (@intFromPtr(byte) != 0x1013)) return 3;
+        if (comptime (@intFromPtr(third) != 0x100c)) return 4;
+        return if (@as(*volatile Registers, @alignCast(@fieldParentPtr("bits", &registers.bits))) == registers) 0 else 5;
+    }
+}.start, 0 };
