@@ -16,7 +16,8 @@
 //! printed.
 
 const std = @import("std");
-const Writer = std.Io.Writer;
+const Io = std.Io;
+const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 
 const Ty = enum {

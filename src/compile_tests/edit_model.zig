@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const print = std.debug.print;
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
 const testing = std.testing;
@@ -381,7 +382,7 @@ fn textDiffers(then: *const State, now: *const State, d: u8) bool {
     return !std.mem.eql(u8, texts[0], texts[1]);
 }
 
-const Writer = std.Io.Writer;
+const Writer = Io.Writer;
 
 fn renderFile(s: *const State, file: u8, w: *Writer) Writer.Error!void {
     try w.splatByteAll('\n', s.blank[file]);
