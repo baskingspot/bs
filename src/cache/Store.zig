@@ -1,20 +1,18 @@
 //! The global store: cache entries shared by every project on the machine,
-//! like Go's build cache. An entry is a unit's result (an opaque payload
-//! for now, serialized by Sema later), the Atoms generated from it, and
-//! the dependencies it was computed from with the result hash each had
-//! then. Entries are named by their key: the key covers everything the
-//! result is computed from except the dependencies, which are checked
-//! against the recorded result hashes on use (`Entry.isValid`).
+//! like Go's build cache. An entry is the Atoms generated from a node of
+//! a build's graph (`Incremental.record`) and the hash of its result.
+//! Entries are named by their key, which covers the node and its source;
+//! a build that computed a result finds the entry that has the same one,
+//! and links its atoms from there instead of writing them again.
 //!
-//! Entries live in immutable packs, git-style. Each worker collects its new
-//! entries in a `Batch`, and `commit` writes a build's batches as one pack:
-//! the entries, then their keys sorted, with a fan-out table on the keys'
-//! top byte. That is one file creation per build; one file per entry cost
-//! ~25-30 µs each to create on the orb, about 0.7 s for a first build of
-//! 30k units. `open`
-//! maps every pack, and `get` searches them newest first without a system
-//! call. When there are more than `max_packs`, `commit` merges the smallest
-//! into one, under a lock that only maintenance takes.
+//! Entries live in immutable packs, git-style: a build writes its new
+//! entries as one pack (`PackWriter`), the entries, then their keys sorted,
+//! with a fan-out table on the keys' top byte. That is one file creation
+//! per build; one file per entry cost ~25-30 µs each to create on the orb,
+//! about 0.7 s for a first build of 30k units. `open` maps every pack, and
+//! `peek` searches them newest first. When there are more than
+//! `max_packs`, `commitPack` merges the smallest into one, under a lock
+//! that only maintenance takes.
 //!
 //! Concurrent builds need no locks: each writes a pack under a new random
 //! name and links it into place. Packs are deleted only by maintenance;
@@ -28,17 +26,17 @@
 //! `max_unused_ns`, and the least recently used ones while the packs total
 //! more than `max_bytes`. So that a pack does not live on for a few of its
 //! entries, a hit in a pack older than `copy_forward_ns` is written again
-//! by the build's `commit`; live entries move to young packs and old packs
+//! by the build's `commitPack`; live entries move to young packs and old packs
 //! fall out of use.
 //!
 //! The global cache's ZIR (`<global cache>/bs/zir/<32 hex>`, every
 //! project's, `Frontend`) counts and goes with the packs: each file is a
 //! candidate by its mtime, which a build that maps it renews daily.
 //!
-//! Pack file: `PackHeader`; entries, each 16-byte aligned (`Header`,
-//! `deps_len` `Dep`s, `atoms_len` atom records (`cache.atoms`,
-//! `atoms_bytes` long), `payload_len` payload bytes); then the index:
-//! `count` sorted keys, `count` `Loc`s, and a 257-entry fan-out table.
+//! Pack file: `PackHeader`; entries, each 16-byte aligned (`Header`, then
+//! `atoms_len` atom records (`cache.atoms`) up to the entry's end); then
+//! the index: `count` sorted keys, `count` `Loc`s, and a 257-entry fan-out
+//! table.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -49,8 +47,6 @@ const testing = std.testing;
 
 const cache = @import("../cache.zig");
 const Hash = cache.Hash;
-const Atom = @import("../link/Atom.zig");
-const atoms_codec = @import("atoms.zig");
 
 const Store = @This();
 
@@ -60,44 +56,32 @@ dir: Io.Dir,
 packs: []PackFile,
 /// When `open` ran, which ages are measured against.
 opened: Io.Timestamp,
-/// Hits in old packs, written again by the next `commit`.
+/// Hits in old packs, written again by the next `commitPack`.
 forward: std.ArrayList(Forward),
-/// `commit` evicts the least recently used packs while they total more.
+/// `commitPack` evicts the least recently used packs while they total more.
 max_bytes: u64,
 /// The size of the packs `open` found but could not read: another bs's
 /// format, or damaged. They count toward `max_bytes` too.
 other_bytes: u64,
 forward_mutex: Io.Mutex,
-/// The id of the pack the next `commit` writes, if `reserveName` chose it.
-next_id: ?Hash = null,
 
 pub const Key = Hash;
 
-/// A dependency of an entry: what it read, and the result hash that had.
-pub const Dep = extern struct {
-    key: Hash,
-    result_hash: Hash,
-};
+const entry_magic = "ZAPUNT03".*;
 
-const entry_magic = "ZAPUNT02".*;
-
-const Header = extern struct {
-    magic: [8]u8 = entry_magic,
-    deps_len: u32,
+/// Starts an entry. Its atom records follow, one after another.
+pub const Header = extern struct {
+    magic: [8]u8,
     atoms_len: u32,
-    atoms_bytes: u64,
-    payload_len: u64,
-    src_hash: Hash,
+    unused: u32,
     result_hash: Hash,
 
-    /// Whether it is an entry's header, of an entry `len` bytes long.
-    fn fits(h: *const Header, len: u64) bool {
-        return std.mem.eql(u8, &h.magic, &entry_magic) and
-            @sizeOf(Header) + @sizeOf(Dep) * @as(u64, h.deps_len) + h.atoms_bytes + h.payload_len == len;
+    pub fn init(atoms_len: usize, result_hash: Hash) Header {
+        return .{ .magic = entry_magic, .atoms_len = @intCast(atoms_len), .unused = 0, .result_hash = result_hash };
     }
 };
 
-const pack_magic = "ZAPSTP07".*;
+const pack_magic = "ZAPSTP08".*;
 const pack_ext = ".zsp";
 /// Donors (`Incremental.publishDonor`): directories each holding a
 /// compilation's manifest and links to the packs it names. `maintain`
@@ -120,7 +104,6 @@ const PackHeader = extern struct {
     /// decreasing `order`.
     order: i64,
     unused2: u64 = 0,
-    id: Hash,
 
     fn indexLen(count: usize) usize {
         return std.mem.alignForward(usize, count * (@sizeOf(Hash) + @sizeOf(Loc)) + fanout_len * 4, 16);
@@ -134,9 +117,8 @@ const Loc = extern struct { offset16: u32, len: u32 };
 const fanout_len = 257;
 
 comptime {
-    assert(@sizeOf(Header) == 64);
-    assert(@sizeOf(Dep) == 32);
-    assert(@sizeOf(PackHeader) == 64);
+    assert(@sizeOf(Header) == 32);
+    assert(@sizeOf(PackHeader) == 48);
 }
 
 pub const max_packs = 16;
@@ -144,7 +126,7 @@ pub const used_refresh_ns = 60 * std.time.ns_per_min;
 pub const max_unused_ns = 5 * std.time.ns_per_day;
 pub const copy_forward_ns = max_unused_ns / 2;
 const trim_interval_ns = 24 * std.time.ns_per_hour;
-/// `maintainStale` and `commit` run `maintain` at least this often, so
+/// `maintainStale` and `commitPack` run `maintain` at least this often, so
 /// that what the packs' sizes do not show (donors, the global ZIR) is
 /// counted against the limit within minutes of being written.
 const scan_interval_ns = 10 * std.time.ns_per_min;
@@ -198,11 +180,6 @@ const Forward = struct { key: Key, bytes: []align(16) const u8 };
 
 pub const pack_header_len = @sizeOf(PackHeader);
 
-/// Where an entry's atom records start, relative to the entry.
-pub fn atomsOffset(deps_len: usize) usize {
-    return @sizeOf(Header) + @sizeOf(Dep) * deps_len;
-}
-
 pub const PackName = [32 + pack_ext.len]u8;
 
 /// The size of pack `i`.
@@ -215,16 +192,10 @@ pub fn packName(store: *const Store, i: u32) []const u8 {
     return &store.packs[i].name;
 }
 
-/// Chooses the name of the pack the next `commit` writes, if it writes one,
-/// so that a manifest can name it before the commit finishes.
-pub fn reserveName(store: *Store, io: Io) PackName {
+/// A name for a new pack.
+pub fn newName(io: Io) PackName {
     var id: Hash = undefined;
     io.random(std.mem.asBytes(&id));
-    store.next_id = id;
-    return nameOf(id);
-}
-
-fn nameOf(id: Hash) PackName {
     var name: PackName = undefined;
     _ = std.mem.print(&name, "{x:0>32}" ++ pack_ext, .{id}) catch unreachable;
     return name;
@@ -320,8 +291,7 @@ fn openPack(io: Io, dir: Io.Dir, name: []const u8) !?PackFile {
     return p;
 }
 
-/// Records which packs this build used, and unmaps them. Entries from
-/// `get` are invalid afterwards.
+/// Records which packs this build used, and unmaps them.
 pub fn close(store: *Store, gpa: Allocator, io: Io) void {
     store.refreshUsed(io);
     for (store.packs) |*p| p.close(io);
@@ -330,7 +300,7 @@ pub fn close(store: *Store, gpa: Allocator, io: Io) void {
     store.dir.close(io);
 }
 
-/// Sets the mtime of the packs `get` found entries in, if it is older than
+/// Sets the mtime of the packs `peek` found entries in, if it is older than
 /// `used_refresh_ns`, so that trimming keeps them.
 fn refreshUsed(store: *Store, io: Io) void {
     for (store.packs) |*p| {
@@ -341,100 +311,11 @@ fn refreshUsed(store: *Store, io: Io) void {
     }
 }
 
-/// An entry in a mapped pack. Its slices, and the atoms it decodes, stay
-/// valid until the store is closed.
-// ast-grep-ignore: public-struct-field-default -- record: written by the store reader
-pub const Entry = struct {
-    bytes: []align(16) const u8,
-    /// Which of the store's packs holds it (`packName`), and where.
-    pack: u32 = 0,
-    offset: u64 = 0,
-
-    fn header(e: Entry) *const Header {
-        return @ptrCast(e.bytes.ptr);
-    }
-
-    pub fn srcHash(e: Entry) Hash {
-        return e.header().src_hash;
-    }
-
-    pub fn resultHash(e: Entry) Hash {
-        return e.header().result_hash;
-    }
-
-    pub fn deps(e: Entry) []const Dep {
-        const h = e.header();
-        return @ptrCast(@alignCast(e.bytes[@sizeOf(Header)..][0 .. @sizeOf(Dep) * h.deps_len]));
-    }
-
-    fn atomBytes(e: Entry) []align(16) const u8 {
-        const h = e.header();
-        return @alignCast(e.bytes[@sizeOf(Header) + @sizeOf(Dep) * h.deps_len ..][0..h.atoms_bytes]);
-    }
-
-    pub fn payload(e: Entry) []const u8 {
-        const h = e.header();
-        return e.bytes[e.bytes.len - h.payload_len ..];
-    }
-
-    pub fn atomCount(e: Entry) u32 {
-        return e.header().atoms_len;
-    }
-
-    /// Decodes the entry's atoms into `out`, which has `atomCount()` items,
-    /// and their debug info into the start of `debug`, which has as many;
-    /// `Debug.atom` is the index in `out`. Returns how many have debug info.
-    /// `arch` is the architecture whose unwind records are valid.
-    pub fn decodeAtoms(e: Entry, arch: Atom.Unwind.Arch, out: []Atom, debug: []Atom.Debug) atoms_codec.DecodeError!usize {
-        const bytes = e.atomBytes();
-        var off: usize = 0;
-        var n_debug: usize = 0;
-        for (out, 0..) |*a, i| {
-            const d = try atoms_codec.decode(@alignCast(bytes[off..]), arch);
-            a.* = d.atom;
-            if (d.debug) |dbg| {
-                debug[n_debug] = dbg;
-                debug[n_debug].atom = @intCast(i);
-                n_debug += 1;
-            }
-            off += d.len;
-        }
-        if (off != bytes.len) return error.CorruptAtom;
-        return n_debug;
-    }
-
-    /// Whether the entry still holds for a unit whose own source hashes to
-    /// `src_hash`: each dependency must still have the result hash it had.
-    /// `context.resultHash(key)` returns a dependency's current result
-    /// hash, or null if it no longer exists.
-    pub fn isValid(e: Entry, src_hash: Hash, context: anytype) bool {
-        if (e.srcHash() != src_hash) return false;
-        for (e.deps()) |d| {
-            if (context.resultHash(d.key) != d.result_hash) return false;
-        }
-        return true;
-    }
-};
-
 /// The newest entry for `key`, or null if there is none or it is damaged.
-/// Thread-safe; makes no system calls.
-pub fn get(store: *Store, gpa: Allocator, io: Io, key: Key) Allocator.Error!?Entry {
-    for (store.packs, 0..) |*p, pack_index| {
-        const i = p.find(key) orelse continue;
-        const bytes = p.entryBytes(i);
-        if (bytes.len < @sizeOf(Header)) return null;
-        const e: Entry = .{ .bytes = bytes, .pack = @intCast(pack_index), .offset = @as(u64, p.locs[i].offset16) * 16 };
-        if (!e.header().fits(bytes.len)) return null;
-        try store.noteUse(gpa, io, p, key, bytes);
-        return e;
-    }
-    return null;
-}
-
-/// What `get` finds for `key`, but with the entry's header read from the
-/// pack file instead of its mapping, so that a lookup of every unit of a
-/// build (`Incremental.record`) maps in no pack page: it made a warm-store
-/// record's resident memory 230 MB larger on the zig workload. Thread-safe.
+/// Reads its header from the pack file instead of the mapping, so that a
+/// lookup of every unit of a build (`Incremental.record`) maps in no pack
+/// page: it made a warm-store record's resident memory 230 MB larger on
+/// the zig workload. Thread-safe.
 pub fn peek(store: *Store, gpa: Allocator, io: Io, key: Key) Allocator.Error!?Peeked {
     for (store.packs, 0..) |*p, pack_index| {
         const i = p.find(key) orelse continue;
@@ -443,9 +324,9 @@ pub fn peek(store: *Store, gpa: Allocator, io: Io, key: Key) Allocator.Error!?Pe
         if (loc.len < @sizeOf(Header)) return null;
         var h: Header = undefined;
         const n = p.file.readPositionalAll(io, std.mem.asBytes(&h), offset) catch return null;
-        if (n != @sizeOf(Header) or !h.fits(loc.len)) return null;
+        if (n != @sizeOf(Header) or !std.mem.eql(u8, &h.magic, &entry_magic)) return null;
         try store.noteUse(gpa, io, p, key, p.entryBytes(i));
-        return .{ .pack = @intCast(pack_index), .offset = offset, .result_hash = h.result_hash, .deps_len = h.deps_len, .atoms_len = h.atoms_len, .atoms_bytes = h.atoms_bytes };
+        return .{ .pack = @intCast(pack_index), .offset = offset, .len = loc.len, .result_hash = h.result_hash, .atoms_len = h.atoms_len };
     }
     return null;
 }
@@ -453,10 +334,10 @@ pub fn peek(store: *Store, gpa: Allocator, io: Io, key: Key) Allocator.Error!?Pe
 pub const Peeked = struct {
     pack: u32,
     offset: u64,
+    /// The entry's length: its header and its atom records.
+    len: u32,
     result_hash: Hash,
-    deps_len: u32,
     atoms_len: u32,
-    atoms_bytes: u64,
 };
 
 /// Marks pack `p` used, and queues the entry to be copied forward if the
@@ -468,107 +349,6 @@ fn noteUse(store: *Store, gpa: Allocator, io: Io, p: *PackFile, key: Key, bytes:
         defer store.forward_mutex.unlock(io);
         try store.forward.append(gpa, .{ .key = key, .bytes = bytes });
     }
-}
-
-// ast-grep-ignore: public-struct-field-default -- record: an item with no payload
-pub const Contents = struct {
-    /// The hash of the unit's own source (`src_hash`), checked on use.
-    src_hash: Hash,
-    /// The hash of the result, which dependents record.
-    result_hash: Hash,
-    deps: []const Dep = &.{},
-    atoms: []const Atom = &.{},
-    /// Sorted by `atom`, an index into `atoms`.
-    debug: []const Atom.Debug = &.{},
-    payload: []const u8 = &.{},
-};
-
-/// New entries, written as one pack by `commit`. Not thread-safe: each
-/// worker fills its own, and `commit` writes them all.
-// ast-grep-ignore: public-struct-field-default -- accumulator: bytes appended by the writer
-pub const Batch = struct {
-    /// The entries, each 16-byte aligned.
-    bytes: std.array_list.Aligned(u8, .@"16") = .empty,
-    /// Offsets are relative to `bytes`.
-    index: std.ArrayList(IndexEntry) = .empty,
-
-    pub fn deinit(b: *Batch, gpa: Allocator) void {
-        b.bytes.deinit(gpa);
-        b.index.deinit(gpa);
-        b.* = undefined;
-    }
-
-    /// Adds an entry and returns its offset in the batch. In the pack
-    /// `commit` writes, batch `i`'s entries start at `pack_header_len` plus
-    /// the bytes of the batches before it; the entry's atom records start
-    /// `atomsOffset(deps.len)` into it, one after another.
-    pub fn put(b: *Batch, gpa: Allocator, key: Key, contents: Contents) Allocator.Error!usize {
-        const start = b.bytes.items.len;
-        encodeEntry(contents, try b.reserve(gpa, key, entryLen(contents)));
-        return start;
-    }
-
-    fn putRaw(b: *Batch, gpa: Allocator, key: Key, bytes: []const u8) Allocator.Error!void {
-        @memcpy(try b.reserve(gpa, key, bytes.len), bytes);
-    }
-
-    /// Appends room for an entry of `len` bytes and indexes it.
-    /// Makes room for `n` entries of `bytes` bytes in all, padding
-    /// included, so that `put` neither grows nor copies the batch.
-    pub fn ensureUnusedCapacity(b: *Batch, gpa: Allocator, n: usize, bytes: usize) Allocator.Error!void {
-        try b.index.ensureUnusedCapacity(gpa, n);
-        try b.bytes.ensureUnusedCapacity(gpa, bytes);
-    }
-
-    fn reserve(b: *Batch, gpa: Allocator, key: Key, len: usize) Allocator.Error![]u8 {
-        const start = b.bytes.items.len;
-        const padded = std.mem.alignForward(usize, len, 16);
-        try b.index.ensureUnusedCapacity(gpa, 1);
-        try b.bytes.resize(gpa, start + padded);
-        @memset(b.bytes.items[start + len ..], 0);
-        b.index.appendAssumeCapacity(.{ .key = key, .loc = .{ .offset16 = @intCast(start / 16), .len = @intCast(len) } });
-        return b.bytes.items[start..][0..len];
-    }
-
-    pub fn clear(b: *Batch) void {
-        b.bytes.clearRetainingCapacity();
-        b.index.clearRetainingCapacity();
-    }
-};
-
-/// The length of the entry of `contents`, before padding to 16 bytes.
-pub fn entryLen(contents: Contents) usize {
-    var len = @sizeOf(Header) + @sizeOf(Dep) * contents.deps.len + contents.payload.len;
-    var cursor: atoms_codec.DebugCursor = .{ .debug = contents.debug };
-    for (contents.atoms, 0..) |*a, i| len += atoms_codec.encodedLen(a, cursor.of(i));
-    return len;
-}
-
-/// Writes the entry of `contents` to `out`, which is `entryLen(contents)`
-/// bytes. Its atom records start `atomsOffset(deps.len)` into it, one after
-/// another.
-pub fn encodeEntry(contents: Contents, out: []u8) void {
-    const atoms_len = out.len - @sizeOf(Header) - @sizeOf(Dep) * contents.deps.len - contents.payload.len;
-    const header: Header = .{
-        .deps_len = @intCast(contents.deps.len),
-        .atoms_len = @intCast(contents.atoms.len),
-        .atoms_bytes = atoms_len,
-        .payload_len = contents.payload.len,
-        .src_hash = contents.src_hash,
-        .result_hash = contents.result_hash,
-    };
-    @memcpy(out[0..@sizeOf(Header)], std.mem.asBytes(&header));
-    var off: usize = @sizeOf(Header);
-    @memcpy(out[off..][0 .. @sizeOf(Dep) * contents.deps.len], @as([]const u8, @ptrCast(contents.deps)));
-    off += @sizeOf(Dep) * contents.deps.len;
-    var cursor: atoms_codec.DebugCursor = .{ .debug = contents.debug };
-    for (contents.atoms, 0..) |*a, i| {
-        const d = cursor.of(i);
-        const n = atoms_codec.encodedLen(a, d);
-        atoms_codec.encode(a, d, out[off..][0..n]);
-        off += n;
-    }
-    @memcpy(out[off..], contents.payload);
 }
 
 /// Where an entry is in a pack: its key, and offset and length.
@@ -585,11 +365,9 @@ pub const IndexEntry = struct {
 /// A pack whose entries the caller writes in place, from several threads
 /// if it likes (`beginPack`, `writeAt`, `commitPack`), so that a build's
 /// entries are never all in memory: the caller lays them out from
-/// `pack_header_len`, each 16-byte aligned, with `entryLen` and
-/// `encodeEntry`.
+/// `pack_header_len`, each 16-byte aligned.
 pub const PackWriter = struct {
     af: Io.File.Atomic,
-    id: Hash,
     /// `af` refers to it, so a `PackWriter` must not move.
     name: PackName,
 
@@ -604,20 +382,21 @@ pub const PackWriter = struct {
     }
 };
 
-/// Starts a pack in `w`, in `keep` if given (see `commit`), named as
-/// `reserveName` chose if it did.
-pub fn beginPack(store: *Store, io: Io, keep: ?Io.Dir, w: *PackWriter) !void {
-    if (store.next_id) |i| w.id = i else io.random(std.mem.asBytes(&w.id));
-    store.next_id = null;
-    w.name = nameOf(w.id);
-    w.af = try (keep orelse store.dir).createFileAtomic(io, &w.name, .{});
+/// Starts pack `name` (`newName`) in `w`, in `dir`: the store's, or the
+/// `keep` that `commitPack` takes.
+pub fn beginPack(io: Io, dir: Io.Dir, name: *const PackName, w: *PackWriter) !void {
+    w.name = name.*;
+    w.af = try dir.createFileAtomic(io, &w.name, .{});
 }
 
 /// Finishes a pack from `beginPack`, whose entries are at `entries` and end
-/// at `end`: adds the entries `get` found in old packs, writes the index
-/// and header, places the pack as `commit` does, and merges or trims packs
-/// if due. Returns the pack's file name.
-pub fn commitPack(store: *Store, gpa: Allocator, io: Io, w: *PackWriter, entries: []const IndexEntry, end: u64, keep: ?Io.Dir) !PackName {
+/// at `end`: adds the entries `peek` found in old packs, writes the index
+/// and header, links (or, across file systems, copies) the pack from
+/// `keep` into the store, and merges or trims packs if due. Another
+/// build's maintenance cannot delete the pack before the caller has it,
+/// since it stays in `keep`. Of entries with the same key, the first is
+/// kept.
+pub fn commitPack(store: *Store, gpa: Allocator, io: Io, w: *PackWriter, entries: []const IndexEntry, end: u64, keep: Io.Dir) !void {
     var all: std.ArrayList(IndexEntry) = try .initCapacity(gpa, entries.len + store.forward.items.len);
     defer all.deinit(gpa);
     all.appendSliceAssumeCapacity(entries);
@@ -629,100 +408,19 @@ pub fn commitPack(store: *Store, gpa: Allocator, io: Io, w: *PackWriter, entries
     }
     store.forward.clearRetainingCapacity();
     const now: i64 = @intCast(store.opened.toNanoseconds());
-    const name = try finishPack(gpa, io, w, all.items, off, now, now);
-    if (keep) |k| try placeInStore(io, k, store.dir, &name);
-    store.refreshUsed(io);
-    store.maintainIfDue(gpa, io, off + PackHeader.indexLen(all.items.len));
-    return name;
-}
-
-fn placeInStore(io: Io, keep: Io.Dir, store_dir: Io.Dir, name: []const u8) !void {
-    keep.hardLink(name, store_dir, name, io, .{}) catch |err| switch (err) {
-        error.CrossDevice, error.OperationUnsupported => try keep.copyFile(name, store_dir, name, io, .{}),
+    try finishPack(gpa, io, w, all.items, off, now, now);
+    keep.hardLink(&w.name, store.dir, &w.name, io, .{}) catch |err| switch (err) {
+        error.CrossDevice, error.OperationUnsupported => try keep.copyFile(&w.name, store.dir, &w.name, io, .{}),
         else => |e| return e,
     };
-}
-
-/// Writes the entries of `batches`, and the entries `get` found in old
-/// packs, as one new pack, then merges or trims packs if due. Empties the
-/// batches. Of entries with the same key, the one in the earliest batch is
-/// kept.
-/// Returns the new pack's file name, or null if there was nothing to
-/// write. With `keep`, the pack is written there first and then
-/// hard-linked (or, across file systems, copied) into the store, so that
-/// another build's maintenance cannot delete it before the caller has it.
-pub fn commit(store: *Store, gpa: Allocator, io: Io, batches: []Batch, keep: ?Io.Dir) !?PackName {
-    const name = try store.write(gpa, io, batches, keep);
     store.refreshUsed(io);
-    var new_bytes: u64 = 0;
-    if (name) |n| new_bytes = if (store.dir.statFile(io, &n, .{})) |st| st.size else |_| 0;
-    store.maintainIfDue(gpa, io, new_bytes);
-    return name;
-}
-
-/// `commit` without the maintenance.
-pub fn write(store: *Store, gpa: Allocator, io: Io, batches: []Batch, keep: ?Io.Dir) !?PackName {
-    var forward: Batch = .{};
-    defer forward.deinit(gpa);
-    for (store.forward.items) |f| try forward.putRaw(gpa, f.key, f.bytes);
-    store.forward.clearRetainingCapacity();
-    defer for (batches) |*b| b.clear();
-    const parts = try gpa.alloc(*const Batch, batches.len + 1);
-    defer gpa.free(parts);
-    var n_parts: usize = 0;
-    for (batches) |*b| if (b.index.items.len > 0) {
-        parts[n_parts] = b;
-        n_parts += 1;
-    };
-    if (forward.index.items.len > 0) {
-        parts[n_parts] = &forward;
-        n_parts += 1;
-    }
-    if (n_parts == 0) return null;
-    const now: i64 = @intCast(store.opened.toNanoseconds());
-    const id = store.next_id;
-    store.next_id = null;
-    const k = keep orelse {
-        const value = try writePack(gpa, io, store.dir, parts[0..n_parts], now, now, id);
-        return value;
-    };
-    const name = try writePack(gpa, io, k, parts[0..n_parts], now, now, id);
-    try placeInStore(io, k, store.dir, &name);
-    return name;
-}
-
-/// Writes the entries of `parts` as a pack with id `id`, or a random one,
-/// with the index sorted by key and, of repeated keys, only the first.
-/// Returns its name.
-fn writePack(gpa: Allocator, io: Io, dir: Io.Dir, parts: []const *const Batch, created: i64, order: i64, id: ?Hash) !PackName {
-    var count: usize = 0;
-    for (parts) |p| count += p.index.items.len;
-    const index = try gpa.alloc(IndexEntry, count);
-    defer gpa.free(index);
-    var end: u64 = @sizeOf(PackHeader);
-    {
-        var i: usize = 0;
-        for (parts) |p| {
-            for (p.index.items) |e| {
-                index[i] = .{ .key = e.key, .loc = .{ .offset16 = @intCast(end / 16 + e.loc.offset16), .len = e.loc.len } };
-                i += 1;
-            }
-            end += p.bytes.items.len;
-        }
-    }
-    var w: PackWriter = undefined;
-    if (id) |i| w.id = i else io.random(std.mem.asBytes(&w.id));
-    w.name = nameOf(w.id);
-    w.af = try dir.createFileAtomic(io, &w.name, .{});
-    defer w.deinit(io);
-    try writeSegments(gpa, io, w.af.file, parts);
-    return finishPack(gpa, io, &w, index, end, created, order);
+    store.maintainIfDue(gpa, io, off + PackHeader.indexLen(all.items.len));
 }
 
 /// Sorts `index` (absolute offsets; of repeated keys, the earliest entry
 /// stays), writes it at `end` and the header at 0, and links the pack under
 /// its name.
-fn finishPack(gpa: Allocator, io: Io, w: *PackWriter, index: []IndexEntry, end: u64, created: i64, order: i64) !PackName {
+fn finishPack(gpa: Allocator, io: Io, w: *PackWriter, index: []IndexEntry, end: u64, created: i64, order: i64) !void {
     std.sort.pdq(IndexEntry, index, {}, struct {
         fn lt(_: void, a: IndexEntry, b: IndexEntry) bool {
             return a.key < b.key or (a.key == b.key and a.loc.offset16 < b.loc.offset16);
@@ -754,50 +452,10 @@ fn finishPack(gpa: Allocator, io: Io, w: *PackWriter, index: []IndexEntry, end: 
         .index_off = end,
         .created = created,
         .order = order,
-        .id = w.id,
     };
     try w.writeAt(io, index_bytes, end);
     try w.writeAt(io, std.mem.asBytes(&header), 0);
     try w.af.link(io);
-    return w.name;
-}
-
-/// Writes the parts' entries to `f`, from `pack_header_len` on. Large packs
-/// are written from several threads: copying into the page cache is most
-/// of the cost of a first build's commit.
-fn writeSegments(gpa: Allocator, io: Io, f: Io.File, parts: []const *const Batch) !void {
-    // Segments of at most 4 MiB, dealt out to the threads in turn.
-    const Segment = struct { bytes: []const u8, off: u64 };
-    var segments: std.ArrayList(Segment) = .empty;
-    defer segments.deinit(gpa);
-    var off: u64 = @sizeOf(PackHeader);
-    for (parts) |p| {
-        var rest: []const u8 = p.bytes.items;
-        while (rest.len > 0) {
-            const len = @min(rest.len, 4 << 20);
-            try segments.append(gpa, .{ .bytes = rest[0..len], .off = off });
-            off += len;
-            rest = rest[len..];
-        }
-    }
-    const Worker = struct {
-        fn run(file: Io.File, io_: Io, segs: []const Segment, first: usize, stride: usize, err: *?Io.File.WritePositionalError) void {
-            var i = first;
-            while (i < segs.len) : (i += stride) {
-                file.writePositionalAll(io_, segs[i].bytes, segs[i].off) catch |e| {
-                    err.* = e;
-                    return;
-                };
-            }
-        }
-    };
-    const n_threads = @max(1, @min(16, std.Thread.getCpuCount() catch 1, segments.items.len));
-    var errs: [16]?Io.File.WritePositionalError = @splat(null);
-    var group: Io.Group = .init;
-    for (1..n_threads) |i| group.async(io, Worker.run, .{ f, io, segments.items, i, n_threads, &errs[i] });
-    Worker.run(f, io, segments.items, 0, n_threads, &errs[0]);
-    try group.await(io);
-    for (errs[0..n_threads]) |e| if (e) |err| return err;
 }
 
 /// After a commit that wrote a pack of `new_bytes`: merges packs when there
@@ -994,17 +652,26 @@ pub fn maintain(gpa: Allocator, io: Io, dir: Io.Dir, options: MaintainOptions) !
     }
     const plan = try planMerge(gpa, live.items) orelse return result;
     defer gpa.free(plan.selected);
-    var merged: Batch = .{};
-    defer merged.deinit(gpa);
-    merged.bytes = try .initCapacity(gpa, @intCast(plan.size));
-    merged.index = try .initCapacity(gpa, plan.entries);
-    // `writePack` keeps the first copy of a key: the newest pack's.
+    var bytes: std.ArrayList(u8) = try .initCapacity(gpa, @intCast(plan.size));
+    defer bytes.deinit(gpa);
+    var index: std.ArrayList(IndexEntry) = try .initCapacity(gpa, plan.entries);
+    defer index.deinit(gpa);
+    // `finishPack` keeps the first copy of a key: the newest pack's.
     for (live.items, plan.selected, 0..) |p, selected, pi| if (selected) {
         for (p.keys, 0..) |k, i| {
-            if (!plan.shadowed(live.items, pi, k)) try merged.putRaw(gpa, k, p.entryBytes(i));
+            if (plan.shadowed(live.items, pi, k)) continue;
+            const entry = p.entryBytes(i);
+            index.appendAssumeCapacity(.init(k, pack_header_len + bytes.items.len, entry.len));
+            try bytes.appendSlice(gpa, entry);
+            try bytes.appendNTimes(gpa, 0, std.mem.alignForward(usize, bytes.items.len, 16) - bytes.items.len);
         }
     };
-    const name = try writePack(gpa, io, dir, &.{&merged}, plan.created, plan.order, null);
+    const name = newName(io);
+    var w: PackWriter = undefined;
+    try beginPack(io, dir, &name, &w);
+    defer w.deinit(io);
+    try w.writeAt(io, bytes.items, pack_header_len);
+    try finishPack(gpa, io, &w, index.items, pack_header_len + bytes.items.len, plan.created, plan.order);
     try dir.setTimestamps(io, &name, .{ .modify_timestamp = .{ .new = plan.mtime } });
     for (live.items, plan.selected) |p, selected| if (selected) dir.deleteFile(io, &p.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     result.merged = plan.count;
@@ -1167,83 +834,89 @@ fn countPacks(io: Io, dir: Io.Dir) !usize {
     return n;
 }
 
-test "entries round-trip through packs, are checked, copied forward, merged, and trimmed" {
+/// An entry of the tests: its key, its result's hash, and what stands for
+/// its atom records.
+const TestEntry = struct { Key, Hash, []const u8 };
+
+/// Writes `entries` as a pack, in reverse order, as threads may.
+fn testCommit(store: *Store, keep: Io.Dir, entries: []const TestEntry) !PackName {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const name = newName(io);
+    var w: PackWriter = undefined;
+    try beginPack(io, keep, &name, &w);
+    defer w.deinit(io);
+    var index: std.ArrayList(IndexEntry) = .empty;
+    defer index.deinit(gpa);
+    var end: u64 = pack_header_len;
+    for (entries) |e| {
+        try index.append(gpa, .init(e[0], end, @sizeOf(Header) + e[2].len));
+        end = std.mem.alignForward(u64, end + @sizeOf(Header) + e[2].len, 16);
+    }
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        const off = @as(u64, index.items[i].loc.offset16) * 16;
+        try w.writeAt(io, entries[i][2], off + @sizeOf(Header));
+        try w.writeAt(io, std.mem.asBytes(&Header.init(3, entries[i][1])), off);
+    }
+    try store.commitPack(gpa, io, &w, index.items, end, keep);
+    return name;
+}
+
+fn testHash(store: *Store, key: Key) !?Hash {
+    return if (try store.peek(testing.allocator, testing.io, key)) |e| e.result_hash else null;
+}
+
+fn expectRecords(expected: []const u8, store: *Store, key: Key) !void {
+    const e = (try store.peek(testing.allocator, testing.io, key)).?;
+    try testing.expectEqual(3, e.atoms_len);
+    try testing.expectEqualStrings(expected, store.packs[e.pack].map.memory[@intCast(e.offset)..][@sizeOf(Header)..e.len]);
+}
+
+test "entries round-trip through packs, are copied forward, merged, and trimmed" {
     const gpa = testing.allocator;
     const io = testing.io;
     const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    const keep = try tmp.dir.createDirPathOpen(io, "c", .{});
+    defer keep.close(io);
 
-    const atoms = [_]Atom{
-        .{ .key = .fromName("c"), .name = "t:c", .section = .rodata, .alignment = .@"8", .bytes = "abcdefgh", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
-        .{ .key = .fromName("f"), .name = "t:f", .section = .text, .bytes = &.{0xc3}, .unwind = .frame_pointer, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
-    };
-    const debug = [_]Atom.Debug{.{ .atom = 1, .file = "t.zig", .name = "f", .base_line = 3, .lines = &.{1} }};
-    const deps = [_]Dep{ .{ .key = 1, .result_hash = 10 }, .{ .key = 2, .result_hash = 20 } };
     // Keys 7 and 7 + 2^127 share no fan-out bucket; 8 shares 7's.
     const k2: Key = 7 + (1 << 127);
     {
         var store: Store = try .open(gpa, io, tmp.dir);
         defer store.close(gpa, io);
-        try t.expectEqual(null, try store.get(gpa, io, 7));
-        var batch: Batch = .{};
-        defer batch.deinit(gpa);
-        _ = try batch.put(gpa, 7, .{ .src_hash = 99, .result_hash = 100, .deps = &deps, .atoms = &atoms, .debug = &debug, .payload = "result" });
-        _ = try batch.put(gpa, k2, .{ .src_hash = 1, .result_hash = 2, .payload = "x" });
-        _ = try batch.put(gpa, 8, .{ .src_hash = 3, .result_hash = 4 });
-        _ = try store.commit(gpa, io, (&batch)[0..1], null);
+        try t.expectEqual(null, try testHash(&store, 7));
+        const name = try testCommit(&store, keep, &.{ .{ 7, 100, "result" }, .{ k2, 2, "x" }, .{ 8, 4, "" } });
+        // In the store, and kept in `keep`.
+        _ = try keep.statFile(io, &name, .{});
     }
     {
         var store: Store = try .open(gpa, io, tmp.dir);
         defer store.close(gpa, io);
         try t.expectEqual(1, store.packs.len);
-        const entry = (try store.get(gpa, io, 7)).?;
-        try t.expectEqual(100, entry.resultHash());
-        try t.expectEqualSlices(u8, @ptrCast(&deps), @ptrCast(entry.deps()));
-        try t.expectEqualStrings("result", entry.payload());
-        var decoded: [2]Atom = undefined;
-        var decoded_debug: [2]Atom.Debug = undefined;
-        try t.expectEqual(2, entry.atomCount());
-        try t.expectEqual(1, try entry.decodeAtoms(.x86_64, &decoded, &decoded_debug));
-        for (atoms, decoded) |e, a| try atoms_codec.expectEqualAtoms(e, a);
-        try t.expectEqual(1, decoded_debug[0].atom);
-        try atoms_codec.expectEqualDebug(&debug[0], &decoded_debug[0]);
-        try t.expectEqualStrings("x", (try store.get(gpa, io, k2)).?.payload());
-        try t.expectEqual(4, (try store.get(gpa, io, 8)).?.resultHash());
-        try t.expectEqual(null, try store.get(gpa, io, 9));
-
-        const Graph = struct {
-            dep2: Hash,
-            const Self = @This();
-            pub fn resultHash(g: Self, key: Hash) ?Hash {
-                return switch (key) {
-                    1 => 10,
-                    2 => g.dep2,
-                    else => null,
-                };
-            }
-        };
-        try t.expect(entry.isValid(99, Graph{ .dep2 = 20 }));
-        try t.expect(!entry.isValid(98, Graph{ .dep2 = 20 }));
-        try t.expect(!entry.isValid(99, Graph{ .dep2 = 21 }));
+        try t.expectEqual(100, try testHash(&store, 7));
+        try expectRecords("result", &store, 7);
+        try expectRecords("x", &store, k2);
+        try t.expectEqual(4, try testHash(&store, 8));
+        try t.expectEqual(null, try testHash(&store, 9));
 
         // A newer entry for key 8 wins. Once the pack is three days old,
         // the entry hit in it (7) is written again.
         store.packs[0].created -= 3 * std.time.ns_per_day;
-        _ = try store.get(gpa, io, 7);
-        var batch: Batch = .{};
-        defer batch.deinit(gpa);
-        _ = try batch.put(gpa, 8, .{ .src_hash = 3, .result_hash = 5 });
-        _ = try store.commit(gpa, io, (&batch)[0..1], null);
+        _ = try testHash(&store, 7);
+        _ = try testCommit(&store, keep, &.{.{ 8, 5, "" }});
     }
     {
         var store: Store = try .open(gpa, io, tmp.dir);
         defer store.close(gpa, io);
         try t.expectEqual(2, store.packs.len);
-        try t.expectEqual(5, (try store.get(gpa, io, 8)).?.resultHash());
+        try t.expectEqual(5, try testHash(&store, 8));
         try t.expectEqual(2, store.packs[0].keys.len);
         try t.expect(store.packs[0].find(7) != null);
-        try t.expectEqualStrings("result", (try store.get(gpa, io, 7)).?.payload());
+        try expectRecords("result", &store, 7);
     }
 
     // Past `max_packs`, the smallest packs are merged; the newest copy of
@@ -1251,11 +924,7 @@ test "entries round-trip through packs, are checked, copied forward, merged, and
     for (0..max_packs - 1) |i| {
         var store: Store = try .open(gpa, io, tmp.dir);
         defer store.close(gpa, io);
-        var batch: Batch = .{};
-        defer batch.deinit(gpa);
-        _ = try batch.put(gpa, 8, .{ .src_hash = 3, .result_hash = 6 + i });
-        _ = try batch.put(gpa, 1000 + i, .{ .src_hash = 0, .result_hash = 0 });
-        _ = try store.commit(gpa, io, (&batch)[0..1], null);
+        _ = try testCommit(&store, keep, &.{ .{ 8, 6 + i, "" }, .{ 1000 + i, 0, "" } });
     }
     var store_dir = try tmp.dir.openDir(io, "bs/store", .{ .iterate = true });
     defer store_dir.close(io);
@@ -1263,9 +932,10 @@ test "entries round-trip through packs, are checked, copied forward, merged, and
     {
         var store: Store = try .open(gpa, io, tmp.dir);
         defer store.close(gpa, io);
-        try t.expectEqual(6 + max_packs - 2, (try store.get(gpa, io, 8)).?.resultHash());
-        for (0..max_packs - 1) |i| try t.expect(try store.get(gpa, io, 1000 + i) != null);
-        try t.expectEqualStrings("x", (try store.get(gpa, io, k2)).?.payload());
+        try t.expectEqual(6 + max_packs - 2, try testHash(&store, 8));
+        for (0..max_packs - 1) |i| try t.expectEqual(0, try testHash(&store, 1000 + i));
+        try expectRecords("result", &store, 7);
+        try expectRecords("x", &store, k2);
     }
 
     // Packs unused for `max_unused_ns` are deleted.
@@ -1281,9 +951,11 @@ test "merges leave large packs alone, and the size limit evicts the least recent
     const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const big_payload = try gpa.alloc(u8, 64 << 10);
-    defer gpa.free(big_payload);
-    @memset(big_payload, 'b');
+    const keep = try tmp.dir.createDirPathOpen(io, "c", .{});
+    defer keep.close(io);
+    const big = try gpa.alloc(u8, 64 << 10);
+    defer gpa.free(big);
+    @memset(big, 'b');
     const start = Io.Clock.real.now(io);
     // Key 5 in the oldest pack, then again in a large one; then small packs
     // until a commit merges. The merge takes the smallest, which include
@@ -1292,18 +964,11 @@ test "merges leave large packs alone, and the size limit evicts the least recent
     for (0..max_packs + 1) |i| {
         var store: Store = try .open(gpa, io, tmp.dir);
         defer store.close(gpa, io);
-        var batch: Batch = .{};
-        defer batch.deinit(gpa);
-        switch (i) {
-            0 => _ = try batch.put(gpa, 5, .{ .src_hash = 0, .result_hash = 1 }),
-            1 => _ = try batch.put(gpa, 5, .{ .src_hash = 0, .result_hash = 2, .payload = big_payload }),
-            else => {},
-        }
-        // The oldest pack is the smallest.
-        _ = try batch.put(gpa, 100 + i, .{ .src_hash = 0, .result_hash = i, .payload = if (i == 0) "" else big_payload[0..256] });
-        // `write` takes the pack's lookup order from the open time.
+        // `commitPack` takes the pack's lookup order from the open time.
         store.opened = start.addDuration(.fromNanoseconds(@intCast(i)));
-        _ = try store.commit(gpa, io, (&batch)[0..1], null);
+        // The oldest pack is the smallest.
+        const entries = [_]TestEntry{ .{ 100 + i, i, if (i == 0) "" else big[0..256] }, .{ 5, i + 1, if (i == 0) "" else big } };
+        _ = try testCommit(&store, keep, entries[0..if (i < 2) 2 else 1]);
     }
     var store_dir = try tmp.dir.openDir(io, "bs/store", .{ .iterate = true });
     defer store_dir.close(io);
@@ -1312,17 +977,17 @@ test "merges leave large packs alone, and the size limit evicts the least recent
     {
         var store: Store = try .open(gpa, io, tmp.dir);
         defer store.close(gpa, io);
-        try t.expectEqual(2, (try store.get(gpa, io, 5)).?.resultHash());
-        for (0..max_packs + 1) |i| try t.expectEqual(i, (try store.get(gpa, io, 100 + i)).?.resultHash());
+        try t.expectEqual(2, try testHash(&store, 5));
+        for (0..max_packs + 1) |i| try t.expectEqual(i, try testHash(&store, 100 + i));
         // The large pack was not rewritten: it still holds one entry
         // besides 5. The oldest pack was merged, without its 5.
-        var big: ?*const PackFile = null;
-        for (store.packs) |*p| if (big == null or p.size > big.?.size) {
-            big = p;
+        var largest: ?*const PackFile = null;
+        for (store.packs) |*p| if (largest == null or p.size > largest.?.size) {
+            largest = p;
         };
-        try t.expectEqual(2, big.?.keys.len);
-        big_name = big.?.name;
-        for (store.packs) |*p| if (p != big) try t.expect(p.find(5) == null);
+        try t.expectEqual(2, largest.?.keys.len);
+        big_name = largest.?.name;
+        for (store.packs) |*p| if (p != largest) try t.expect(p.find(5) == null);
     }
     // Over the limit, the least recently used packs go first: here the
     // large one, after which the rest fit.
@@ -1334,8 +999,8 @@ test "merges leave large packs alone, and the size limit evicts the least recent
     {
         var store: Store = try .open(gpa, io, tmp.dir);
         defer store.close(gpa, io);
-        try t.expectEqual(null, try store.get(gpa, io, 5));
-        try t.expectEqual(0, (try store.get(gpa, io, 100)).?.resultHash());
+        try t.expectEqual(null, try testHash(&store, 5));
+        try t.expectEqual(0, try testHash(&store, 100));
     }
     // A pack in another format stays while it fits, and counts toward the
     // limit like any other.
@@ -1356,7 +1021,7 @@ test "merges leave large packs alone, and the size limit evicts the least recent
     {
         var store: Store = try .open(gpa, io, tmp.dir);
         defer store.close(gpa, io);
-        try t.expectEqual(0, (try store.get(gpa, io, 100)).?.resultHash());
+        try t.expectEqual(0, try testHash(&store, 100));
     }
     // The global cache's ZIR counts and goes with the packs, by mtime: an
     // hour-old file is evicted before the newer packs, and one unused for
@@ -1409,63 +1074,4 @@ test "the store's limit holds for ZIR written by builds that commit nothing" {
     try t.expectEqual(null, maintainStale(gpa, io, store_dir, 3 << 19));
     try store_dir.setTimestamps(io, "scan", .{ .modify_timestamp = .{ .new = now.addDuration(.fromNanoseconds(-scan_interval_ns)) } });
     try t.expectEqual(1, maintainStale(gpa, io, store_dir, 3 << 19).?.evicted);
-}
-
-test "a pack written in place reads back like a committed batch" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const t = testing;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const keep = try tmp.dir.createDirPathOpen(io, "c", .{});
-    defer keep.close(io);
-
-    const atoms = [_]Atom{.{ .key = .fromName("f"), .name = "t:f", .section = .text, .bytes = &.{0xc3}, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none }};
-    const contents = [_]Contents{
-        .{ .src_hash = 1, .result_hash = 2, .atoms = &atoms },
-        .{ .src_hash = 3, .result_hash = 4, .deps = &.{.{ .key = 5, .result_hash = 6 }}, .payload = "xyz" },
-    };
-    const keys = [_]Key{ 11, 10 };
-    var name: PackName = undefined;
-    {
-        var store: Store = try .open(gpa, io, tmp.dir);
-        defer store.close(gpa, io);
-        const reserved = store.reserveName(io);
-        var w: PackWriter = undefined;
-        try store.beginPack(io, keep, &w);
-        defer w.deinit(io);
-        var entries: [2]IndexEntry = undefined;
-        var off: u64 = pack_header_len;
-        // Written in reverse order, as threads may.
-        var offsets: [2]u64 = undefined;
-        for (contents, keys, &entries, &offsets) |c, k, *e, *o| {
-            o.* = off;
-            e.* = .init(k, off, entryLen(c));
-            off += std.mem.alignForward(u64, entryLen(c), 16);
-        }
-        var i: usize = contents.len;
-        while (i > 0) {
-            i -= 1;
-            const buf = try gpa.alloc(u8, entryLen(contents[i]));
-            defer gpa.free(buf);
-            encodeEntry(contents[i], buf);
-            try w.writeAt(io, buf, offsets[i]);
-        }
-        name = try store.commitPack(gpa, io, &w, &entries, off, keep);
-        try t.expectEqualSlices(u8, &reserved, &name);
-    }
-    // In the store, and kept in `keep`.
-    _ = try keep.statFile(io, &name, .{});
-    var store: Store = try .open(gpa, io, tmp.dir);
-    defer store.close(gpa, io);
-    const e0 = (try store.get(gpa, io, 11)).?;
-    try t.expectEqual(2, e0.resultHash());
-    var decoded: [1]Atom = undefined;
-    var decoded_debug: [1]Atom.Debug = undefined;
-    _ = try e0.decodeAtoms(.x86_64, &decoded, &decoded_debug);
-    try atoms_codec.expectEqualAtoms(atoms[0], decoded[0]);
-    const e1 = (try store.get(gpa, io, 10)).?;
-    try t.expectEqual(4, e1.resultHash());
-    try t.expectEqualStrings("xyz", e1.payload());
-    try t.expectEqual(6, e1.deps()[0].result_hash);
 }

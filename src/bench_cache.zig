@@ -11,7 +11,7 @@
 //!   comparison;
 //! - edit rebuild storage work: append a unit's new Atoms, find its
 //!   dependents, write the next manifest;
-//! - compaction, and the global store (a first build's puts and commit,
+//! - compaction, and the global store (a first build's pack written in place,
 //!   lookups as a project's first build would do them, maintenance, and
 //!   concurrent builds).
 //!
@@ -215,7 +215,8 @@ pub fn main(init: std.process.Init) !void {
         const t2 = now(io);
         const new_symbols = try gpa.alloc(Manifest.AtomSymbols, new_atoms.len);
         defer gpa.free(new_symbols);
-        for (new_symbols, new_atoms) |*s, a| s.* = .{ .key = @backingInt(a.key), .targets = @ptrCast(a.targets), .name = a.name };
+        // A decoded atom has no name: the manifest keeps those.
+        for (new_symbols, new_atoms, atoms[node * atoms.len / n_units ..][0..new_atoms.len]) |*s, a, unit| s.* = .{ .key = @backingInt(a.key), .targets = @ptrCast(a.targets), .name = unit.name };
         for (new_debug.items) |dbg| new_symbols[dbg.atom].file = dbg.file;
         var d: Manifest.Delta = .init(gpa, &m);
         try d.update(node, .{ .key = m.node(node).key, .result_hash = rand.int(u128), .src_hash = rand.int(u128), .deps = m.deps(node), .atoms = new_refs, .symbols = new_symbols });
@@ -383,49 +384,85 @@ fn dedupe(arena: Allocator, all: []const Atom, all_debug: []const Atom.Debug) !s
     return .{ kept.items, debug.items };
 }
 
-/// The global store: a first build's 30k puts and commit, lookups with 1,
-/// 8, and 64 packs, maintenance, and concurrent builds writing at once.
+/// The atoms of a build's units, which `writeUnits` puts into the store.
+const Units = struct {
+    atoms: []const Atom,
+    /// Each atom's debug entry, or null.
+    debug_of: []const ?*const Atom.Debug,
+
+    /// Unit `u`'s atoms are `range(u)[0]..range(u)[1]`.
+    fn range(us: Units, u: usize) [2]usize {
+        return .{ u * us.atoms.len / n_units, (u + 1) * us.atoms.len / n_units };
+    }
+
+    fn entryLen(us: Units, u: usize) usize {
+        const lo, const hi = us.range(u);
+        var len: usize = @sizeOf(Store.Header);
+        for (us.atoms[lo..hi], us.debug_of[lo..hi]) |*a, d| len += cache.atoms.encodedLen(a, d);
+        return len;
+    }
+
+    /// Encodes the entries of units `lo..hi` from `entries` on into `w`,
+    /// 1 MiB at a time.
+    fn encode(us: Units, gpa: Allocator, io: Io, w: *Store.PackWriter, entries: []const Store.IndexEntry, lo: usize, hi: usize) void {
+        us.encodeAll(gpa, io, w, entries, lo, hi) catch @panic("encoding a pack failed");
+    }
+
+    fn encodeAll(us: Units, gpa: Allocator, io: Io, w: *Store.PackWriter, entries: []const Store.IndexEntry, lo: usize, hi: usize) !void {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        var buf_off: u64 = 0;
+        for (lo..hi, entries) |u, e| {
+            if (buf.items.len == 0) buf_off = @as(u64, e.loc.offset16) * 16;
+            const first, const end = us.range(u);
+            try buf.appendSlice(gpa, std.mem.asBytes(&Store.Header.init(end - first, 2)));
+            for (us.atoms[first..end], us.debug_of[first..end]) |*a, d| cache.atoms.encode(a, d, try buf.addManyAsSlice(gpa, cache.atoms.encodedLen(a, d)));
+            if (buf.items.len < 1 << 20) continue;
+            try w.writeAt(io, buf.items, buf_off);
+            buf.clearRetainingCapacity();
+        }
+        try w.writeAt(io, buf.items, buf_off);
+    }
+};
+
+/// Writes units `first..first + keys.len` as one pack, as `Incremental.record`
+/// does: laid out first, then encoded in place by `n_threads` threads.
+/// `entries` gets where each is in the pack.
+fn writeUnits(gpa: Allocator, io: Io, store: *Store, keep: Io.Dir, units: Units, keys: []const Store.Key, first: usize, n_threads: usize, entries: []Store.IndexEntry) !Store.PackName {
+    var end: u64 = Store.pack_header_len;
+    for (keys, entries, first..) |k, *e, u| {
+        const len = units.entryLen(u);
+        e.* = .init(k, end, len);
+        end += len;
+    }
+    const name = Store.newName(io);
+    var w: Store.PackWriter = undefined;
+    try Store.beginPack(io, keep, &name, &w);
+    defer w.deinit(io);
+    var group: Io.Group = .init;
+    for (0..n_threads) |i| {
+        const lo = i * keys.len / n_threads;
+        const hi = (i + 1) * keys.len / n_threads;
+        group.async(io, Units.encode, .{ units, gpa, io, &w, entries[lo..hi], first + lo, first + hi });
+    }
+    try group.await(io);
+    try store.commitPack(gpa, io, &w, entries, end, keep);
+    return name;
+}
+
+/// The global store: a first build's 30k entries, lookups with 1, 8, and 64
+/// packs, maintenance, and concurrent builds writing at once.
 fn benchStores(gpa: Allocator, arena: Allocator, io: Io, rand: std.Random, work: Io.Dir, atoms: []const Atom, debug: []const Atom.Debug, entry: Atom.SymbolKey) !void {
     const print = std.debug.print;
     const n_threads = std.Thread.getCpuCount() catch 1;
-    const dep_list = try arena.alloc(Store.Dep, deps_per_unit);
-    for (dep_list) |*d| d.* = .{ .key = rand.int(u128), .result_hash = rand.int(u128) };
-    const payload: [64]u8 = @splat(7);
-    // Each unit's debug entries, renumbered from its first atom.
-    const unit_debug = try arena.alloc([]Atom.Debug, n_units);
-    {
-        var next: usize = 0;
-        for (unit_debug, 0..) |*ud, u| {
-            const lo = u * atoms.len / n_units;
-            const hi = (u + 1) * atoms.len / n_units;
-            const start = next;
-            while (next < debug.len and debug[next].atom < hi) next += 1;
-            ud.* = try arena.dupe(Atom.Debug, debug[start..next]);
-            for (ud.*) |*d| d.atom -= @intCast(lo);
-        }
+    const debug_of = try arena.alloc(?*const Atom.Debug, atoms.len);
+    @memset(debug_of, null);
+    const debug_atoms = try arena.alloc(u32, debug.len);
+    for (debug, debug_atoms) |*d, *a| {
+        debug_of[d.atom] = d;
+        a.* = d.atom;
     }
-    const Units = struct {
-        atoms: []const Atom,
-        debug: []const []Atom.Debug,
-        deps: []const Store.Dep,
-        payload: []const u8,
-
-        const Self = @This();
-        fn contents(us: Self, u: usize) Store.Contents {
-            const lo = u * us.atoms.len / n_units;
-            const hi = (u + 1) * us.atoms.len / n_units;
-            return .{ .src_hash = 1, .result_hash = 2, .deps = us.deps, .atoms = us.atoms[lo..hi], .debug = us.debug[u], .payload = us.payload };
-        }
-    };
-    const units: Units = .{ .atoms = atoms, .debug = unit_debug, .deps = dep_list, .payload = &payload };
-    const AllValid = struct {
-        deps: []const Store.Dep,
-        const Self = @This();
-        pub fn resultHash(c: Self, key: cache.Hash) ?cache.Hash {
-            for (c.deps) |d| if (d.key == key) return d.result_hash;
-            return null;
-        }
-    };
+    const units: Units = .{ .atoms = atoms, .debug_of = debug_of };
     const n_builds = n_threads;
     // keys[b][u]: build b's key for unit u.
     const keys = try arena.alloc([]Store.Key, n_builds + 1);
@@ -433,215 +470,138 @@ fn benchStores(gpa: Allocator, arena: Allocator, io: Io, rand: std.Random, work:
         ks.* = try arena.alloc(Store.Key, n_units);
         for (ks.*) |*k| k.* = rand.int(u128);
     }
-    var entry_atoms: [64]Atom = undefined;
-    var entry_debug: [64]Atom.Debug = undefined;
+    const entries = try arena.alloc(Store.IndexEntry, n_units);
 
-    // ---- Packs.
+    // A first build writes its Atoms once: the store pack is written into
+    // the compilation's directory and hard-linked into the store (copied
+    // when the store is on another file system, as /dev/shm is here), and
+    // the relink reads the Atoms from it.
     {
-        const PutBatch = struct {
-            fn run(b: *Store.Batch, a: Allocator, us: Units, ks: []const Store.Key, first: usize) void {
-                for (ks, first..) |k, u| _ = b.put(a, k, us.contents(u)) catch @panic("put failed");
-            }
-        };
-        const root = try work.createDirPathOpen(io, "packs", .{});
-        var store: Store = try .open(gpa, io, root);
-        var batch: Store.Batch = .{};
-        defer batch.deinit(gpa);
-        var t = now(io);
-        for (keys[0], 0..) |k, u| _ = try batch.put(gpa, k, units.contents(u));
-        const t_put_1 = since(io, t);
-        batch.clear();
-        // One batch per worker, as Sema's workers will have.
-        const batches = try arena.alloc(Store.Batch, n_threads);
-        for (batches) |*b| b.* = .{};
-        defer for (batches) |*b| b.deinit(gpa);
-        t = now(io);
-        {
-            var group: Io.Group = .init;
-            for (batches, 0..) |*b, i| {
-                const lo = i * n_units / n_threads;
-                const hi = (i + 1) * n_units / n_threads;
-                group.async(io, PutBatch.run, .{ b, gpa, units, keys[0][lo..hi], lo });
-            }
-            try group.await(io);
-        }
-        const t_put_n = since(io, t);
-        var pack_bytes: usize = 0;
-        for (batches) |b| pack_bytes += b.bytes.items.len;
-        t = now(io);
-        _ = try store.commit(gpa, io, batches, null);
-        const t_commit = since(io, t);
-        store.close(gpa, io);
-        print("store, packs: first build 30k puts into a batch {d:.0} ms on 1 thread, {d:.0} ms on {d}, then commit ({d:.1} MiB) {d:.0} ms\n", .{
-            ms(t_put_1), ms(t_put_n), n_threads, mib(pack_bytes), ms(t_commit),
-        });
-
-        // A first build that writes its Atoms once: the store pack is
-        // written into the compilation's directory and hard-linked into the
-        // store (copied when the store is on another file system, as
-        // /dev/shm is here), and the relink reads the Atoms from it.
-        {
-            const PutRec = struct {
-                fn run(b: *Store.Batch, a: Allocator, us: Units, ks: []const Store.Key, first: usize, offs: []usize) void {
-                    for (ks, first..) |k, u| offs[u] = b.put(a, k, us.contents(u)) catch @panic("put failed");
-                }
-            };
-            const options: Elf.Options = .{ .entry = entry, .comp_dir = "/bench", .debug = debug };
-            const expected = try Elf.emit(gpa, io, atoms, options);
-            defer gpa.free(expected);
-            const offs = try arena.alloc(usize, n_units);
-            const refs = try arena.alloc(Pack.AtomRef, atoms.len);
-            var debug_atoms: std.ArrayList(u32) = .empty;
-            const shm_ok = if (Io.Dir.cwd().access(io, "/dev/shm", .{})) true else |_| false;
-            for ([_]bool{ false, true }) |cross| {
-                if (cross and !shm_ok) continue;
-                const store_root = if (cross) shm: {
-                    Io.Dir.cwd().deleteTree(io, "/dev/shm/bs-bench-cache") catch {}; // ziglint-ignore: Z026 -- cleanup is best effort
-                    break :shm try Io.Dir.cwd().createDirPathOpen(io, "/dev/shm/bs-bench-cache", .{});
-                } else try work.createDirPathOpen(io, if (cross) "x" else "hl-store", .{});
-                const cdir = try work.createDirPathOpen(io, if (cross) "hl-c-cross" else "hl-c", .{});
-                var st: Store = try .open(gpa, io, store_root);
-                var group: Io.Group = .init;
-                for (batches, 0..) |*b, i| {
-                    const lo = i * n_units / n_threads;
-                    const hi = (i + 1) * n_units / n_threads;
-                    group.async(io, PutRec.run, .{ b, gpa, units, keys[0][lo..hi], lo, offs });
-                }
-                try group.await(io);
-                // Where each batch starts in the pack.
-                const batch_base = try arena.alloc(u64, n_threads);
-                var base_off: u64 = Store.pack_header_len;
-                for (batches, batch_base) |b, *bb| {
-                    bb.* = base_off;
-                    base_off += b.bytes.items.len;
-                }
-                t = now(io);
-                const name = (try st.commit(gpa, io, batches, cdir)).?;
-                const t_keep = since(io, t);
-                st.close(gpa, io);
-                var p: Pack = try .open(io, cdir);
-                defer p.close(gpa, io);
-                const base = try p.addBase(gpa, io, cdir, &name);
-                debug_atoms.clearRetainingCapacity();
-                for (0..n_threads) |i| {
-                    const lo = i * n_units / n_threads;
-                    const hi = (i + 1) * n_units / n_threads;
-                    for (lo..hi) |u| {
-                        const c = units.contents(u);
-                        var off = batch_base[i] + offs[u] + Store.atomsOffset(c.deps.len);
-                        var cursor: cache.atoms.DebugCursor = .{ .debug = c.debug };
-                        const first_atom = u * atoms.len / n_units;
-                        for (c.atoms, 0..) |*a, j| {
-                            const d = cursor.of(j);
-                            if (d != null) try debug_atoms.append(arena, @intCast(first_atom + j));
-                            const len = cache.atoms.encodedLen(a, d);
-                            refs[first_atom + j] = .initIn(base, off, @intCast(len));
-                            off += len;
-                        }
-                    }
-                }
-                var relink: Stats = .{};
-                for (0..5) |_| {
-                    const t0 = now(io);
-                    const input = try p.linkAtoms(gpa, .x86_64, refs, debug_atoms.items, null);
-                    defer input.deinit(gpa);
-                    const t1 = now(io);
-                    const out = try Elf.emitInput(gpa, io, input, options);
-                    const t2 = now(io);
-                    if (!std.mem.eql(u8, out, expected)) @panic("relink from the store pack differs");
-                    gpa.free(out);
-                    relink.add(.{ ns(t0, t1), ns(t1, t2), 0, 0 });
-                }
-                if (cross) Io.Dir.cwd().deleteTree(io, "/dev/shm/bs-bench-cache") catch {}; // ziglint-ignore: Z026 -- cleanup is best effort
-                print("  first build writing Atoms once ({s}): commit into the compilation dir and {s} {d:.0} ms; relink from it: gather {d:.2} ms, Elf.emitInput {d:.2} ms (same output)\n", .{
-                    if (cross) "store on tmpfs" else "same file system", if (cross) "copy to the store" else "hard-link into the store", ms(t_keep), ms(relink.median(0)), ms(relink.median(1)),
-                });
-            }
-        }
-
-        // Lookups with the 30k entries spread over k packs.
-        for ([_]usize{ 1, 8, 64 }) |k| {
-            const sub = try arena.print("packs-{d}", .{k});
-            const kroot = try work.createDirPathOpen(io, sub, .{});
-            {
-                var w: Store = try .open(gpa, io, kroot);
-                defer w.close(gpa, io);
-                for (0..k) |i| {
-                    const lo = i * n_units / k;
-                    const hi = (i + 1) * n_units / k;
-                    for (keys[0][lo..hi], lo..) |key, u| _ = try batch.put(gpa, key, units.contents(u));
-                    _ = try w.write(gpa, io, (&batch)[0..1], null);
+        const options: Elf.Options = .{ .entry = entry, .comp_dir = "/bench", .debug = debug };
+        const expected = try Elf.emit(gpa, io, atoms, options);
+        defer gpa.free(expected);
+        const refs = try arena.alloc(Pack.AtomRef, atoms.len);
+        // As the manifest gives them: the records have none.
+        const names = try arena.alloc([]const u8, atoms.len);
+        for (names, atoms) |*n, a| n.* = a.name;
+        const shm_ok = if (Io.Dir.cwd().access(io, "/dev/shm", .{})) true else |_| false;
+        for ([_]bool{ false, true }) |cross| {
+            if (cross and !shm_ok) continue;
+            const store_root = if (cross) shm: {
+                Io.Dir.cwd().deleteTree(io, "/dev/shm/bs-bench-cache") catch {}; // ziglint-ignore: Z026 -- cleanup is best effort
+                break :shm try Io.Dir.cwd().createDirPathOpen(io, "/dev/shm/bs-bench-cache", .{});
+            } else try work.createDirPathOpen(io, "hl-store", .{});
+            const cdir = try work.createDirPathOpen(io, if (cross) "hl-c-cross" else "hl-c", .{});
+            var st: Store = try .open(gpa, io, store_root);
+            const t = now(io);
+            const name = try writeUnits(gpa, io, &st, cdir, units, keys[0], 0, n_threads, entries);
+            const t_write = since(io, t);
+            st.close(gpa, io);
+            var p: Pack = try .open(io, cdir);
+            defer p.close(gpa, io);
+            const base = try p.addBase(gpa, io, cdir, &name);
+            for (entries, 0..) |e, u| {
+                const lo, const hi = units.range(u);
+                var off = @as(u64, e.loc.offset16) * 16 + @sizeOf(Store.Header);
+                for (atoms[lo..hi], debug_of[lo..hi], refs[lo..hi]) |*a, d, *r| {
+                    const len = cache.atoms.encodedLen(a, d);
+                    r.* = .initIn(base, off, @intCast(len));
+                    off += len;
                 }
             }
-            var open_s: Stats = .{};
-            var get: Stats = .{};
-            var miss: Stats = .{};
+            var relink: Stats = .{};
             for (0..5) |_| {
                 const t0 = now(io);
-                var st: Store = try .open(gpa, io, kroot);
+                var input = try p.linkAtoms(gpa, .x86_64, refs, debug_atoms, null);
+                input.names = names;
+                defer input.deinit(gpa);
                 const t1 = now(io);
-                if (st.packs.len != k) @panic("pack count");
-                for (keys[0]) |key| {
-                    const e = (try st.get(gpa, io, key)).?;
-                    if (!e.isValid(1, AllValid{ .deps = dep_list })) @panic("invalid entry");
-                    _ = try e.decodeAtoms(.x86_64, entry_atoms[0..e.atomCount()], &entry_debug);
-                }
+                const out = try Elf.emitInput(gpa, io, input, options);
                 const t2 = now(io);
-                for (keys[2]) |key| if (try st.get(gpa, io, key) != null) @panic("unexpected hit");
-                const t3 = now(io);
-                st.close(gpa, io);
-                open_s.add(.{ ns(t0, t1), 0, 0, 0 });
-                get.add(.{ ns(t1, t2), 0, 0, 0 });
-                miss.add(.{ ns(t2, t3), 0, 0, 0 });
+                if (!std.mem.eql(u8, out, expected)) @panic("relink from the store pack differs");
+                gpa.free(out);
+                relink.add(.{ ns(t0, t1), ns(t1, t2), 0, 0 });
             }
-            print("  {d:>2} packs: open {d:.3} ms; get+check+decode {d:.2} us, miss {d:.3} us each (medians)\n", .{
-                k, ms(open_s.median(0)), ms(get.median(0)) * 1000 / n_units, ms(miss.median(0)) * 1000 / n_units,
+            const last = entries[entries.len - 1].loc;
+            if (cross) Io.Dir.cwd().deleteTree(io, "/dev/shm/bs-bench-cache") catch {}; // ziglint-ignore: Z026 -- cleanup is best effort
+            print("store, first build ({s}): 30k entries ({d:.1} MiB) on {d} threads into the compilation dir and {s} {d:.0} ms; relink from it: gather {d:.2} ms, Elf.emitInput {d:.2} ms (same output)\n", .{
+                if (cross) "store on tmpfs" else "same file system",                mib(@as(u64, last.offset16) * 16 + last.len), n_threads,
+                if (cross) "copied to the store" else "hard-linked into the store", ms(t_write),                                  ms(relink.median(0)),
+                ms(relink.median(1)),
             });
-            if (k == 8) {
-                const sdir = try kroot.openDir(io, "bs/store", .{ .iterate = true });
-                t = now(io);
-                const r = try Store.maintain(gpa, io, sdir, .{ .trim = true, .now = Io.Clock.real.now(io) });
-                const trim = since(io, t);
-                if (r.deleted != 0 or r.merged != 0) @panic("trimmed");
-                print("  trim scan of 8 packs: {d:.3} ms\n", .{ms(trim)});
-            }
-            if (k == 64) {
-                // Trimming scans the packs; merging 57 of them takes the store
-                // back to 8.
-                const sdir = try kroot.openDir(io, "bs/store", .{ .iterate = true });
-                t = now(io);
-                const r1 = try Store.maintain(gpa, io, sdir, .{ .trim = true, .now = Io.Clock.real.now(io) });
-                const trim = since(io, t);
-                if (r1.deleted != 0) @panic("trimmed");
-                print("  trim scan of 64 packs with merge to {d}: {d:.0} ms ({d} merged)\n", .{ Store.max_packs / 2, ms(trim), r1.merged });
-            }
         }
-
-        // Concurrent builds: each writes its own 30k entries on one thread
-        // and commits.
-        const BuildRun = struct {
-            fn run(a: Allocator, io_: Io, dir: Io.Dir, us: Units, ks: []const Store.Key) void {
-                var st: Store = Store.open(a, io_, dir) catch @panic("open failed");
-                defer st.close(a, io_);
-                var b: Store.Batch = .{};
-                defer b.deinit(a);
-                for (ks, 0..) |k, u| _ = b.put(a, k, us.contents(u)) catch @panic("put failed");
-                _ = st.commit(a, io_, (&b)[0..1], null) catch @panic("commit failed");
-            }
-        };
-        const croot = try work.createDirPathOpen(io, "packs-concurrent", .{});
-        t = now(io);
-        {
-            var group: Io.Group = .init;
-            for (0..n_builds) |b| group.async(io, BuildRun.run, .{ gpa, io, croot, units, keys[b] });
-            try group.await(io);
-        }
-        const concurrent = since(io, t);
-        var st: Store = try .open(gpa, io, croot);
-        defer st.close(gpa, io);
-        for (keys[0..n_builds]) |ks| for (ks) |k| if (try st.get(gpa, io, k) == null) @panic("lost an entry");
-        print("  {d} concurrent builds of 30k puts and a commit: {d:.0} ms\n", .{ n_builds, ms(concurrent) });
     }
+
+    // Lookups with the 30k entries spread over k packs.
+    for ([_]usize{ 1, 8, 64 }) |k| {
+        const kroot = try work.createDirPathOpen(io, try arena.print("packs-{d}", .{k}), .{});
+        const kdir = try work.createDirPathOpen(io, try arena.print("packs-{d}-c", .{k}), .{});
+        {
+            // The packs it commits do not count as this store's, so none
+            // is merged yet.
+            var w: Store = try .open(gpa, io, kroot);
+            defer w.close(gpa, io);
+            for (0..k) |i| {
+                const lo = i * n_units / k;
+                const hi = (i + 1) * n_units / k;
+                _ = try writeUnits(gpa, io, &w, kdir, units, keys[0][lo..hi], lo, n_threads, entries[lo..hi]);
+            }
+        }
+        var open_s: Stats = .{};
+        var hit: Stats = .{};
+        var miss: Stats = .{};
+        for (0..5) |_| {
+            const t0 = now(io);
+            var st: Store = try .open(gpa, io, kroot);
+            const t1 = now(io);
+            if (st.packs.len != k) @panic("pack count");
+            for (keys[0]) |key| if (try st.peek(gpa, io, key) == null) @panic("lost an entry");
+            const t2 = now(io);
+            for (keys[2]) |key| if (try st.peek(gpa, io, key) != null) @panic("unexpected hit");
+            const t3 = now(io);
+            st.close(gpa, io);
+            open_s.add(.{ ns(t0, t1), 0, 0, 0 });
+            hit.add(.{ ns(t1, t2), 0, 0, 0 });
+            miss.add(.{ ns(t2, t3), 0, 0, 0 });
+        }
+        print("  {d:>2} packs: open {d:.3} ms; hit {d:.2} us, miss {d:.3} us each (medians)\n", .{
+            k, ms(open_s.median(0)), ms(hit.median(0)) * 1000 / n_units, ms(miss.median(0)) * 1000 / n_units,
+        });
+        if (k == 1) continue;
+        // Trimming scans the packs; merging 57 of 64 takes the store back
+        // to 8.
+        const sdir = try kroot.openDir(io, "bs/store", .{ .iterate = true });
+        const t = now(io);
+        const r = try Store.maintain(gpa, io, sdir, .{ .trim = true, .now = Io.Clock.real.now(io) });
+        const trim = since(io, t);
+        if (r.deleted != 0 or (r.merged != 0) != (k == 64)) @panic("trimmed");
+        print("  trim scan of {d} packs: {d:.3} ms ({d} merged)\n", .{ k, ms(trim), r.merged });
+    }
+
+    // Concurrent builds: each writes its own 30k entries on one thread
+    // and commits.
+    const BuildRun = struct {
+        fn run(a: Allocator, io_: Io, dir: Io.Dir, keep: Io.Dir, us: Units, ks: []const Store.Key) void {
+            var st: Store = Store.open(a, io_, dir) catch @panic("open failed");
+            defer st.close(a, io_);
+            const es = a.alloc(Store.IndexEntry, ks.len) catch @panic("OOM");
+            defer a.free(es);
+            _ = writeUnits(a, io_, &st, keep, us, ks, 0, 1, es) catch @panic("commit failed");
+        }
+    };
+    const croot = try work.createDirPathOpen(io, "packs-concurrent", .{});
+    const cdir = try work.createDirPathOpen(io, "packs-concurrent-c", .{});
+    const t = now(io);
+    {
+        var group: Io.Group = .init;
+        for (0..n_builds) |b| group.async(io, BuildRun.run, .{ gpa, io, croot, cdir, units, keys[b] });
+        try group.await(io);
+    }
+    const concurrent = since(io, t);
+    var st: Store = try .open(gpa, io, croot);
+    defer st.close(gpa, io);
+    for (keys[0..n_builds]) |ks| for (ks) |k| if (try st.peek(gpa, io, k) == null) @panic("lost an entry");
+    print("  {d} concurrent builds of 30k entries: {d:.0} ms\n", .{ n_builds, ms(concurrent) });
 }
 
 /// Up to `runs` samples of four timings.

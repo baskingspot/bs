@@ -4438,7 +4438,7 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     // the store writes it.
     var new_name: ?Store.PackName = null;
     if (n_put != 0 or store.forward.items.len != 0) {
-        new_name = store.reserveName(io);
+        new_name = Store.newName(io);
         try base_names.append(gpa, &new_name.?);
     }
     const new_base: u32 = @intCast(base_names.items.len);
@@ -4452,7 +4452,7 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     const t2 = now(io);
     try referring.await(io);
     try naming.await(io);
-    var committing = io.async(Putter.writePack, .{ putter, io, entries.items, end, new_name != null });
+    var committing = io.async(Putter.writePack, .{ putter, io, entries.items, end, new_name });
     defer if (committing.cancel(io)) |_| {} else |_| {};
 
     // The manifest.
@@ -4480,7 +4480,7 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
             .put => |p| .{ new_base, p.offset },
         };
         if (loc) |l| {
-            var off = l[1] + Store.atomsOffset(n.deps.len);
+            var off = l[1] + @sizeOf(Store.Header);
             for (n.atoms) |ai| {
                 const a = &emit.atoms.items[ai];
                 const len = atoms_codec.encodedLen(a, debug_of[ai]);
@@ -4596,8 +4596,7 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     var manifest = try b.writeUnplaced(io, inc.dir, if (empty_pack) |id| @bitCast(id) else pack.id);
     errdefer manifest.deinit(io);
     const t5 = now(io);
-    const committed = try committing.await(io);
-    if (new_name) |name| if (!std.mem.eql(u8, &committed.?, &name)) return error.StoreCommitFailed;
+    try committing.await(io);
     const t6 = now(io);
 
     const names = try gpa.alloc([]const u8, base_names.items.len);
@@ -4759,7 +4758,7 @@ fn encodeNames(r: *const Recorder, replay: ?*Replay, words: *std.ArrayList(u32),
     }
 }
 
-/// The local cache's size limit and trimming (`Store.commit` maintains the
+/// The local cache's size limit and trimming (`Store.commitPack` maintains the
 /// store). Best effort.
 fn maintainLocal(inc: *const Incremental) void {
     // A new compilation directory is how the local cache grows.
@@ -4838,9 +4837,9 @@ const Putter = struct {
     debug_of: []const ?*const Atom.Debug,
     where: []Where,
 
-    /// The length of node `n`'s entry, as `Store.entryLen`.
+    /// The length of node `n`'s entry.
     fn entryLen(p: Putter, n: *const Node) usize {
-        var len = Store.atomsOffset(n.deps.len);
+        var len: usize = @sizeOf(Store.Header);
         for (n.atoms) |ai| len += atoms_codec.encodedLen(&p.emit.atoms.items[ai], p.debug_of[ai]);
         return len;
     }
@@ -4854,9 +4853,7 @@ const Putter = struct {
                 if (n.atoms.len == 0) continue;
                 const len = p.entryLen(n);
                 if (try p.store.peek(p.inc.gpa, p.inc.io, storeKey(p.inc.store_seed, n.key, n.src_hash))) |e| {
-                    if (e.result_hash == n.exact_hash and e.atoms_len == n.atoms.len and e.deps_len == n.deps.len and
-                        e.atoms_bytes == len - Store.atomsOffset(n.deps.len))
-                    {
+                    if (e.result_hash == n.exact_hash and e.atoms_len == n.atoms.len and e.len == len) {
                         w.* = .{ .hit = .{ .pack = e.pack, .offset = e.offset } };
                         continue;
                     }
@@ -4867,19 +4864,17 @@ const Putter = struct {
     };
 
     /// Writes the entries `where` puts, laid out as `entries` up to `end`,
-    /// into the pack `Store.reserveName` named, if `any`, and commits it.
+    /// into the pack `name`, if there is one to write, and commits it.
     /// Then, while `record` writes the manifest, applies the local cache's
     /// size limit, so that it counts the new pack; and also when writing
     /// it fails, on a full disk say.
-    fn writePack(p: Putter, io: Io, entries: []const Store.IndexEntry, end: u64, any: bool) !?Store.PackName {
+    fn writePack(p: Putter, io: Io, entries: []const Store.IndexEntry, end: u64, name: ?Store.PackName) !void {
         defer p.inc.maintainLocal();
-        if (!any) return null;
         var w: Store.PackWriter = undefined;
-        try p.store.beginPack(io, p.inc.dir, &w);
+        try Store.beginPack(io, p.inc.dir, &(name orelse return), &w);
         defer w.deinit(io);
         try forChunks(io, p.nodes.len, Writer{ .p = p, .w = &w });
-        const result = try p.store.commitPack(p.inc.gpa, io, &w, entries, end, p.inc.dir);
-        return result;
+        try p.store.commitPack(p.inc.gpa, io, &w, entries, end, p.inc.dir);
     }
 
     /// Encodes a chunk's entries, which are contiguous in the pack, into a
@@ -4896,12 +4891,6 @@ const Putter = struct {
             var buf: std.array_list.Aligned(u8, .@"16") = .empty;
             defer buf.deinit(gpa);
             var buf_off: u64 = 0;
-            var deps: std.ArrayList(Store.Dep) = .empty;
-            defer deps.deinit(gpa);
-            var atoms: std.ArrayList(Atom) = .empty;
-            defer atoms.deinit(gpa);
-            var debug: std.ArrayList(Atom.Debug) = .empty;
-            defer debug.deinit(gpa);
             for (p.nodes[lo..hi], p.where[lo..hi]) |*n, w| {
                 const put = switch (w) {
                     .put => |put| put,
@@ -4914,30 +4903,13 @@ const Putter = struct {
                 }
                 if (buf.items.len == 0) buf_off = put.offset;
                 assert(buf_off + buf.items.len == put.offset);
-                deps.clearRetainingCapacity();
-                for (n.deps) |e| {
-                    const d = Manifest.Edge.nodeOf(e);
-                    try deps.append(gpa, .{ .key = p.nodes[d].key, .result_hash = p.nodes[d].result_hash });
+                try buf.ensureUnusedCapacity(gpa, padded);
+                const header: Store.Header = .init(n.atoms.len, n.exact_hash);
+                buf.appendSliceAssumeCapacity(std.mem.asBytes(&header));
+                for (n.atoms) |ai| {
+                    const atom = &p.emit.atoms.items[ai];
+                    atoms_codec.encode(atom, p.debug_of[ai], buf.addManyAsSliceAssumeCapacity(atoms_codec.encodedLen(atom, p.debug_of[ai])));
                 }
-                atoms.clearRetainingCapacity();
-                debug.clearRetainingCapacity();
-                for (n.atoms, 0..) |ai, j| {
-                    try atoms.append(gpa, p.emit.atoms.items[ai]);
-                    if (p.debug_of[ai]) |d| {
-                        var copy = d.*;
-                        copy.atom = @intCast(j);
-                        try debug.append(gpa, copy);
-                    }
-                }
-                const start = buf.items.len;
-                try buf.appendNTimes(gpa, 0, padded);
-                Store.encodeEntry(.{
-                    .src_hash = n.src_hash,
-                    .result_hash = n.exact_hash,
-                    .deps = deps.items,
-                    .atoms = atoms.items,
-                    .debug = debug.items,
-                }, buf.items[start..][0..put.len]);
             }
             if (buf.items.len != 0) try x.w.writeAt(p.inc.io, buf.items, buf_off);
         }

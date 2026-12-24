@@ -6051,22 +6051,22 @@ compilation (see "Integration" below).
   tail, so an Atom and its debug info are cached and replaced together.
   Nothing decodes records into `Atom` arrays for a link: the linker reads
   them in place through `Pack.LinkAtoms` (below).
-- **Store** (`cache/Store.zig`): each worker fills a `Batch`
-  (`put(key, {src_hash, result_hash, deps, atoms, debug, payload})`), and
-  `commit` writes all of a build's batches as one pack: a 64-byte header,
-  the entries (`Header`, `[]Dep{key, result_hash}`, atom records, payload),
-  then the keys sorted, their locations, and a 257-entry fan-out table on
-  the keys' top byte. Large packs are written from several threads. A
-  caller that lays out its entries itself writes them in place instead
-  (`beginPack`, `PackWriter.writeAt`, `commitPack`, with `entryLen` and
-  `encodeEntry`), so that a build's entries are never in memory at once:
-  `record` does, since a batch holding every Atom again cost 350–400 MB at
-  peak on a 282 MB binary. The
+- **Store** (`cache/Store.zig`): `record` lays out a build's new entries
+  and writes them in place, from several threads, as one pack
+  (`beginPack`, `PackWriter.writeAt`, `commitPack`): a 48-byte header, the
+  entries (`Header{atoms_len, result_hash}`, then atom records), then the
+  keys sorted, their locations, and a 257-entry fan-out table on the
+  keys' top byte. A build's entries are never in memory at once: a batch
+  holding every Atom again cost 350–400 MB at peak on a 282 MB binary. An
+  entry does not say what its result depends on: a key covers the node and
+  its source, and only a build that has computed the result looks it up,
+  so equal result hashes decide. The dependencies are the manifest's
+  alone; entries that listed them too made a hello and std store 285.6 MB
+  instead of 155 MB. The
   file is placed with O_TMPFILE and link under a random name, so concurrent
-  writers never collide. `open` maps every pack; `get` searches them in
-  decreasing `order` (when their newest entry was written) without a
-  system call, so a key's newest entry wins, and `Entry.isValid` is the
-  red-green check. Past 16 packs, `commit` merges, under a non-blocking
+  writers never collide. `open` maps every pack; `peek` searches them in
+  decreasing `order` (when their newest entry was written), so a key's
+  newest entry wins. Past 16 packs, `commitPack` merges, under a non-blocking
   lock, the smallest packs, down to 8, into one that takes the lookup
   position of the newest of them; an entry is dropped where an unmerged
   pack newer than the entry's own holds the same key, so lookups still
@@ -6078,7 +6078,7 @@ compilation (see "Integration" below).
   most hourly) and is deleted after 5 days unused, and while the packs
   total more than the size limit (below) the least recently used are
   deleted down to three quarters of it; a hit in a pack older than 2.5
-  days is written again by the build's `commit`, so live entries move to
+  days is written again by the build's `commitPack`, so live entries move to
   young packs and one used entry does not keep an old pack alive.
 - **Manifest** (`cache/Manifest.zig`): nodes (80 bytes: key, result hash,
   `src_hash`, ranges into the edge, reverse-edge, and atom-reference
@@ -6177,8 +6177,8 @@ relocations): manifest 14.9 MiB, pack 55 MiB.
 | Cold save: pack append, manifest base | 80–120 ms, 70–107 ms (numbering the keys 47–74 of it) |
 | Fold log into a new base (renumbers) | 41–71 ms |
 | Compaction, 164 → 55 MiB; manifest renumbered after it | 156–230 ms; 41–54 ms |
-| Store, first build: 30k puts on 4 threads, then commit (68 MiB) | 17–23 ms, 43–48 ms |
-| Store get, validate, decode, per entry, with 1 / 8 / 64 packs | 0.25 / 0.3–0.5 / 0.7–0.9 µs |
+| Store, first build: 30k entries (56 MiB) on 4 threads, linked / copied into the store | 44–49 / 140–154 ms |
+| Store hit, per entry, with 1 / 8 / 64 packs | 0.6 / 0.7 / 1.1 µs |
 | Store miss, per key, with 1 / 8 / 64 packs | 0.06 / 0.2 / 1.0 µs |
 | Store open with 1 / 8 / 64 packs | 0.02 / 0.08 / 0.5 ms |
 | Store trim scan of 8 packs; of 64 with a merge of 57 | 0.14 ms; 95–109 ms |
@@ -6269,7 +6269,7 @@ it and can flush every CPU's TLB.
   store lookups run on every core, the misses are laid out in node order,
   and their entries are encoded straight into the new pack on other
   threads while this one fills and writes the manifest, which names the
-  pack before it exists (`Store.reserveName`).
+  pack before it exists (`Store.newName`).
 - **Link order**: the linker lays out atoms in chunks of input positions,
   so its output depends on the input order and on duplicates, not just on
   the set of atoms. A fresh build therefore links exactly the list the
