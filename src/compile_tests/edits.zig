@@ -365,6 +365,35 @@ test "edit of a function that the same edit makes unused" {
 // changes: bringing it up to date to compare it entered `data`, which
 // `main` no longer reads either. A first build that replays a donor linked
 // `data` for that.
+test "a constant that the edit since the donor makes unused" {
+    try with(struct {
+        fn write(p: *Project, k: u8, read: []const u8, main: []const u8) !void {
+            try p.write("m.zig", try p.arena.print(
+                \\pub fn main() u8 {{
+                \\    var x: u8 = 1;
+                \\    _ = &x;
+                \\    return {s} +% pick(x);
+                \\}}
+                \\noinline fn pick(x: u8) u8 {{
+                \\    if (k == 1) return read +% x;
+                \\    return x;
+                \\}}
+                \\const k: u8 = {d};
+                \\const read: u8 = {s};
+                \\const data: [3]u8 = .{{ 1, 2, 3 }};
+                \\
+            , .{ main, k, read }));
+        }
+
+        fn check(p: *Project) !void {
+            try write(p, 1, "data[0]", "read +% data[x]");
+            try p.expectExit("m.zig", .{ .local = "la" }, 5);
+            try write(p, 2, "(data[0])", "x");
+            try p.expectExit("m.zig", .{ .local = "lb" }, 2);
+            try p.expectLog("replaying donor");
+        }
+    }.check);
+}
 
 // `useAir` takes `thing`'s address, so an edit that breaks `thing` leaves
 // `useAir` as it was, and a lazy build enters `thing` from it. But `create`,

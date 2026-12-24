@@ -5300,11 +5300,10 @@ fn reachedNow(inc: *Incremental, rp: *Replay, nodes: []const Node, final: []cons
             try stack.append(gpa, t);
         };
     }
-    if (rp.assumed.bit_length == 0) return reached;
     var gone = try unreached(gpa, rp, &g, &reached);
     defer gone.deinit(gpa);
     for (gone.items) |x| {
-        if (x >= n_prev or g.written_at[x] != NewGraph.none or (!rp.assumed.isSet(x) and rp.state[x] != .unknown))
+        if (x >= n_prev or g.written_at[x] != NewGraph.none or ((rp.assumed.bit_length == 0 or !rp.assumed.isSet(x)) and rp.state[x] != .unknown))
             return inc.lazyFallback("the walk decided a node that is no longer reached", .{});
         if (m.typeNames(x).len != 0) return inc.lazyFallback("a type's name came from a unit no longer reached", .{});
         reached.unset(x);
@@ -5315,7 +5314,8 @@ fn reachedNow(inc: *Incremental, rp: *Replay, nodes: []const Node, final: []cons
 
 /// The nodes of `reached` that no path from the roots leads to: assumed
 /// ones (`Replay.assumeReached`) that lost their last use, what the walk
-/// entered from those, and all that only they reach in turn. Such a node
+/// entered from those, what it brought up to date to compare for a unit
+/// that no longer reads it, and all that only they reach in turn. Such a node
 /// lost an edge to it, or is reached from one that did, so a search
 /// backwards from each of these for a node known to be reached finds them
 /// all, also a loop: a function whose address is in a table that only it
@@ -5333,8 +5333,9 @@ fn unreached(gpa: Allocator, rp: *const Replay, g: *const NewGraph, reached: *co
     defer old.deinit(gpa);
     // What the nodes the walk took, and those written, reached before and
     // do not now.
-    var changed: std.bit_set.Dynamic = try rp.cone.clone(gpa);
+    var changed: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
     defer changed.deinit(gpa);
+    if (rp.cone.bit_length != 0) changed.setUnion(rp.cone);
     for (g.final, 0..) |f, ni| if (f < n_prev and g.written_at[f] == ni) changed.set(f);
     var it = changed.iterator(.{});
     while (it.next()) |x_usize| {

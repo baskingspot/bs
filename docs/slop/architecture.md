@@ -7022,7 +7022,9 @@ records only what changed, and links from the manifest.
   a table that only the function reads. (Until 2026-12-24 a fixpoint over
   candidate nodes kept such a loop when it crossed files, so that an edit
   build linked code a clean build does not have; the random edits of
-  `src/compile_tests/edit_model.zig` found it.) A build falls back to
+  `src/compile_tests/edit_model.zig` found it.) A build that replays a
+  donor assumes nothing, and does the same search: a constant that it
+  brought up to date only to compare may be read by nothing now. A build falls back to
   eager if a node that goes offered or read type names
   (`contributeNames` counted it), or if the walk analyzed or wrote a
   walked node that goes. (On vaxis, an edit in Vaxis.zig makes a struct type
