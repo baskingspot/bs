@@ -598,6 +598,38 @@ test "edits of std" {
     }.check);
 }
 
+// `returnError` keeps every register but the scratch ones, which its callers
+// rely on, so its own code must follow that rule also in a build that
+// analyzes none of them.
+test "edit of std.lang.returnError alone" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const path = "lib/std/lang.zig";
+            const source = comptime fileOf("std/lang.zig");
+            const old = "    st.index += 1;\n}";
+            try testing.expectEqual(1, std.mem.count(u8, source, old));
+            try p.write("m.zig",
+                \\const std = @import("std");
+                \\noinline fn f(x: u32) !u32 {
+                \\    return if (x == 3) error.Bad else x + 1;
+                \\}
+                \\noinline fn sum(n: u32) !u32 {
+                \\    return n + try f(n);
+                \\}
+                \\pub fn main() void {
+                \\    std.debug.print("{d} {d}", .{ sum(3) catch 0, sum(5) catch 0 });
+                \\}
+                \\
+            );
+            for ([_][]const u8{ old, "    st.index = 1 + st.index;\n}", "    st.index +%= 1;\n}" }) |new| {
+                try p.write(path, try std.mem.replaceOwned(u8, p.arena, source, old, new));
+                const result = try p.result("m.zig", .{});
+                try testing.expectEqualStrings("0 11", result.stderr);
+            }
+        }
+    }.check);
+}
+
 // Six programs build in turn into one global cache, more than one donor key
 // used to keep. The first one's next first build must replay its own donor,
 // and a new program another program's.

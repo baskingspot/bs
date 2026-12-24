@@ -120,10 +120,9 @@ inline_results: std.AutoHashMapUnmanaged(InternPool.Index, InlineResult),
 /// The `func_inline` result of a function that is not inlinable is this
 /// `^ 1`: the inlining variant (`Emit.inlineSalt`).
 inline_salt: cache.Hash,
-/// `std.lang.returnError` once Sema has emitted a call to it (`.none`
-/// before): a body whose only kept call is to it still inlines
-/// (`codegen/inline.zig`).
-return_error: InternPool.Index,
+/// `returnError()`: `.none` until this build has code that calls it or
+/// generates it. Sema sets it while the CodeGen workers read it.
+return_error: std.atomic.Value(InternPool.Index),
 /// Function bodies analyzed out of queue order (to resolve an inferred
 /// error set), waiting to be passed to the sink.
 ready_irs: std.ArrayList(Ir),
@@ -599,7 +598,7 @@ pub fn init(gpa: Allocator, io: Io, fe: *Frontend, wanted_threads: usize) !Zcu {
         .next_func = 0,
         .inline_results = .empty,
         .inline_salt = 0,
-        .return_error = .none,
+        .return_error = .init(.none),
         .ready_irs = .empty,
         .comptime_decls = .empty,
         .comptime_memo = .empty,
@@ -1978,9 +1977,19 @@ fn resolveCompilerRt(zcu: *Zcu, key: []const u8) !void {
     if (zcu.ip.keyTag(val) == .func) _ = try zcu.queueFunc(val);
 }
 
+/// `std.lang.returnError`, whose code keeps every register but the scratch
+/// ones, as its callers' code assumes. A body whose only kept call is to it
+/// still inlines (`codegen/inline.zig`).
+pub fn returnError(zcu: *const Zcu) InternPool.Index {
+    return zcu.return_error.load(.monotonic);
+}
+
 /// Hands a function's IR to the sink: a sink with `functionOwned` keeps it
 /// (Emit gives it to a CodeGen worker); `function` borrows it.
 fn sinkFunction(zcu: *Zcu, sink: anytype, ir: Ir) !void {
+    // An edit build may generate it and analyze none of its callers.
+    if (std.mem.eql(u8, zcu.ip.stringSlice(zcu.ip.getNav(zcu.ip.keyPayload(.func, ir.func).owner_nav).key), "std:lang.zig:returnError"))
+        zcu.return_error.store(ir.func, .monotonic);
     if (@hasDecl(@TypeOf(sink.*), "functionOwned")) return sink.functionOwned(zcu, ir);
     var owned = ir;
     defer owned.deinit(zcu.gpa);

@@ -2669,7 +2669,7 @@ fn checkWrites(cg: *CodeGen, inst: ?Inst.Index, planned: u16, clobber: bool, own
     if (clobber) allowed |= clobber_mask | scratch_mask;
     // Its callers keep every other register across a call of it
     // (`clobbers`, `call`).
-    if (cg.ir.func == cg.emit.zcu.return_error) allowed = scratch_mask;
+    if (cg.ir.func == cg.emit.zcu.returnError()) allowed = scratch_mask;
     const bad = cg.e.written & checked_mask & ~allowed;
     if (bad == 0) return;
     const r: Reg = @fromBackingInt(@intCast(@ctz(bad)));
@@ -2791,7 +2791,7 @@ pub fn clobbers(cg: *CodeGen, inst: Inst.Index) bool {
         .load => !want and Type.abiSize(cg.ip, data.ty_op.ty) > copy_inline_max,
         // `returnError` writes none of the registers values get but r11
         // (`planRegisters`), which `usesR11` covers.
-        .call => data.pl_op.operand.toInterned() != cg.emit.zcu.return_error,
+        .call => data.pl_op.operand.toInterned() != cg.emit.zcu.returnError(),
         // Inline assembly writes the registers it names and takes its
         // operands' from rax-r11.
         .atomic_rmw, .assembly => true,
@@ -2884,7 +2884,7 @@ fn planRegisters(cg: *CodeGen) Error!void {
     // A value in memory is read and written through the scalar lowerings'
     // rax, rcx, rdx, r10, and r11, so `returnError` keeps every other
     // register its callers' values may hold (`clobbers`).
-    if (ir.func == cg.emit.zcu.return_error) {
+    if (ir.func == cg.emit.zcu.returnError()) {
         f.no_regs = true;
         @memset(reg, Ssa.no_reg);
     }
@@ -7212,7 +7212,7 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             const written = cg.e.written;
             try cg.e.call(.{ .sym = try cg.emit.funcKey(f) });
             // `returnError` writes only these (`planRegisters`).
-            if (f == cg.emit.zcu.return_error) cg.e.written = written | Reg.bit(.rax) | scratch_mask;
+            if (f == cg.emit.zcu.returnError()) cg.e.written = written | Reg.bit(.rax) | scratch_mask;
         }
     } else {
         // r11 is not an argument register in either convention.

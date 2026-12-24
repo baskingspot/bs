@@ -11,6 +11,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Fixed
 
+- After an edit to `std.lang.returnError` alone, functions that return errors keep the values they hold in registers. bs built it as an ordinary function, while its unchanged callers relied on it to leave their registers alone.
 - A C source or header saved while Clang compiles it is compiled again by the next build. bs recorded the new contents beside the object of the old ones and kept that object until another edit; `bs translate-c` did the same.
 
 ## [0.2.0] - 2026-12-24

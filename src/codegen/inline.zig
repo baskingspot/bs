@@ -80,7 +80,7 @@ pub const Scan = struct {
 /// whether `ir`'s function could be inlined.
 pub fn scan(gpa: Allocator, zcu: *const Zcu, ir: *const Ir, sites: *std.ArrayList(Site)) Allocator.Error!Scan {
     const start = sites.items.len;
-    var s: Scanner = .{ .gpa = gpa, .ip = &zcu.ip, .ir = ir, .sites = sites, .return_error = zcu.return_error };
+    var s: Scanner = .{ .gpa = gpa, .ip = &zcu.ip, .ir = ir, .sites = sites, .return_error = zcu.returnError() };
     s.out.inlinable = selfInlinable(zcu, ir.func);
     try s.body(ir.mainBody(), false, false);
     if (sites.items.len != start) {
@@ -123,7 +123,7 @@ const Scanner = struct {
     ip: *const InternPool,
     ir: *const Ir,
     sites: *std.ArrayList(Site),
-    /// `Zcu.return_error`.
+    /// `Zcu.returnError`.
     return_error: Index,
     out: Scan = .{},
     /// `loop`s the scan is inside.

@@ -426,7 +426,7 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
         // A value in memory is read and written through x9-x11 and
         // x16-x17, so `returnError` keeps every register its callers'
         // values may hold (`callFree`).
-        if (ir.func == emit.zcu.return_error) f.no_regs = true;
+        if (ir.func == emit.zcu.returnError()) f.no_regs = true;
         if (!f.no_regs) try cg.planCopies();
         // `clobbers` marks the values that want a register.
         try f.liveness(gpa, ir, &cg);
@@ -914,7 +914,7 @@ fn scratchUse(cg: *CodeGen, inst: Inst.Index) u32 {
         .ptr_elem_val, .slice_elem_val => x12,
         // Functions without the trace in x15 load it there for it
         // (`call`).
-        .call => if (ir.instructions.items(.data)[@backingInt(inst)].pl_op.operand.toInterned() == cg.emit.zcu.return_error)
+        .call => if (ir.instructions.items(.data)[@backingInt(inst)].pl_op.operand.toInterned() == cg.emit.zcu.returnError())
             @as(u32, if (cg.traceInX15()) 0 else 1 << 15)
         else
             scratch_mask,
@@ -1063,7 +1063,7 @@ fn checkWrites(cg: *CodeGen, inst: ?Inst.Index, planned: u32, clobber: bool, own
     if (clobber) allowed |= Encoder.caller_saved;
     // Its callers keep values in every other register across a call of it
     // (`callFree`, `call`).
-    if (cg.ir.func == cg.emit.zcu.return_error) allowed = 0;
+    if (cg.ir.func == cg.emit.zcu.returnError()) allowed = 0;
     const bad = cg.e.written & checked_mask & ~allowed;
     if (bad == 0) return;
     const r: Reg = @fromBackingInt(@intCast(@ctz(bad)));
@@ -1195,7 +1195,7 @@ fn callFree(cg: *CodeGen, inst: Inst.Index) bool {
         .assembly => !asmCalls(cg.ip.stringSlice(ir.extraData(Ir.Asm, data.ty_pl.payload).data.source)),
         // `returnError` writes only x0-x11, x16, x17 and lr
         // (`checkWrites`), and no vector register.
-        .call => data.pl_op.operand.toInterned() == cg.emit.zcu.return_error,
+        .call => data.pl_op.operand.toInterned() == cg.emit.zcu.returnError(),
         // Integers in a register, and f32 and f64, have instructions.
         .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor, .shl, .shr, .div_trunc, .div_floor, .div_ceil => cg.nativeScalar(cg.typeOf(data.bin_op.lhs)),
         // A float remainder calls fmod.
@@ -2809,7 +2809,7 @@ fn genBlock(cg: *CodeGen, block: Ssa.Block.Index, next: Ssa.Block.Index) Error!v
     cg.tmp_next = 0;
     cg.tmp16_next = 0;
     // `returnError` has no registers, but its writes are checked too.
-    const ret_err = cg.ir.func == cg.emit.zcu.return_error;
+    const ret_err = cg.ir.func == cg.emit.zcu.returnError();
     const checked = cg.live and (!cg.ssa.no_regs or ret_err);
     const b = cg.ssa.blocks.items[@backingInt(block)];
     const cl = cg.ssa.clobbers.items;
@@ -4996,7 +4996,7 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             const written = cg.e.written;
             try cg.e.bl(.{ .sym = try cg.emit.funcKey(f) });
             // `returnError` writes none of the registers values get.
-            if (f == cg.emit.zcu.return_error) cg.e.written = written | (Encoder.caller_saved & ~checked_mask);
+            if (f == cg.emit.zcu.returnError()) cg.e.written = written | (Encoder.caller_saved & ~checked_mask);
         }
     } else try cg.e.blr(.x16);
     if (pn_save) |save| for (0..10) |k| try cg.loadMem(@fromBackingInt(@intCast(19 + k)), save.plus(@intCast(8 * k)), .usize_type);
