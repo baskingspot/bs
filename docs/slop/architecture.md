@@ -9303,10 +9303,11 @@ libraries as inputs. To be agreed with that thread.
   PC-relative one overflows. Layout counts and the copy pass write
   .rela.dyn records only for absolute relocations to imports (a sorted
   key list, binary-searched per absolute relocation), and only .rodata
-  atoms with one go to .data.rel.ro. No PLT, no GOT; .interp,
-  .gnu.version and .gnu.version_r get section headers after the shared
-  object's, and their names extend the section name table, whose
-  shorter prefixes the other outputs keep.
+  atoms with one go to .data.rel.ro. No PLT, no GOT; the
+  names of .interp, .gnu.version and .gnu.version_r extend the section
+  name table, whose shorter prefixes the other outputs keep. A dynamic
+  image's tables at the start of the file have the first section
+  headers, in file order, or patchelf adds a program header over .dynsym.
 - **Cached (step 1b).** A `-lc` executable uses the on-disk cache like
   any other; `-lc` objects and libraries are position-independent and
   skip it as other pic builds do. The manifest needs nothing new: it
