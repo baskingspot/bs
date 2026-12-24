@@ -1866,10 +1866,9 @@ pub const Builder = struct {
     symbol_keys: std.ArrayList(Hash) = .empty,
     /// Keys numbered since `base`, or all of them without one.
     symbol_map: SymbolMap = .empty,
-    /// The manifest this one started from: finds its nodes, which keep their
-    /// indices, and its symbols. Nodes added since are in `added`.
+    /// The manifest this one started from: its nodes keep their indices, and
+    /// it finds its symbols.
     base: ?*const Manifest = null,
-    added: std.AutoHashMapUnmanaged(Hash, u32) = .empty,
 
     pub fn deinit(b: *Builder) void {
         const gpa = b.gpa;
@@ -1905,7 +1904,6 @@ pub const Builder = struct {
         b.link_symbols.deinit(gpa);
         b.symbol_keys.deinit(gpa);
         b.symbol_map.deinit(gpa);
-        b.added.deinit(gpa);
         b.* = undefined;
     }
 
@@ -2047,8 +2045,6 @@ pub const Builder = struct {
                 return x.node < y.node;
             }
         }.lessThan);
-        var kit = o.added_keys.iterator();
-        while (kit.next()) |e| try b.added.put(gpa, e.key_ptr.*, e.value_ptr.*);
         try b.inputs.resize(gpa, base.inputCount());
         var iit = o.inputs.iterator();
         while (iit.next()) |e| {
@@ -2065,11 +2061,11 @@ pub const Builder = struct {
         return b;
     }
 
-    /// Adds a node whose key is not in the manifest yet.
+    /// Adds a node whose key is not in the manifest yet, which `write`
+    /// checks.
     pub fn addNode(b: *Builder, n: NodeInit) !u32 {
         const gpa = b.gpa;
         const index: u32 = @intCast(b.nodes.items.len);
-        try b.added.putNoClobber(gpa, n.key, index);
         try b.nodes.append(gpa, .{
             .key = n.key,
             .result_hash = n.result_hash,
@@ -2104,11 +2100,6 @@ pub const Builder = struct {
         const index, const new = try b.ref_name_table.intern(b.gpa, name, @intCast(b.ref_names.items.len));
         if (new) try b.ref_names.append(b.gpa, try b.addString(name));
         return index;
-    }
-
-    pub fn find(b: *const Builder, key: Hash) ?u32 {
-        if (b.base) |m| if (findIn(m.nodes, m.table, key)) |i| return i;
-        return b.added.get(key);
     }
 
     /// Replaces a node's state after it was analyzed again. Its old edges
@@ -2424,80 +2415,43 @@ pub const Builder = struct {
         const entry_symbol = if (entry_old != no_symbol) renumber(new_of, &next, entry_old) else no_symbol;
         const symbols = try gpa.alloc(Symbol, @as(usize, next) + next / 4 + 16);
         defer gpa.free(symbols);
-        @memset(symbols, .{ .key = .{ 0, 0 }, .number = no_symbol });
-        for (b.symbol_keys.items, new_of) |key, n| {
-            if (n == no_symbol) continue;
-            var slot = symbolSlot(key, symbols.len);
-            while (symbols[slot].number != no_symbol) {
-                slot += 1;
-                if (slot == symbols.len) slot = 0;
-            }
-            symbols[slot] = .init(key, n);
-        }
-
-        // Reverse edges: count, prefix sums, fill.
-        for (nodes) |*n| n.rdeps_len = 0;
-        for (edges) |d| nodes[Edge.nodeOf(d)].rdeps_len += 1;
-        var start: u32 = 0;
-        for (nodes) |*n| {
-            n.rdeps_start = start;
-            start += n.rdeps_len;
-            n.rdeps_len = 0;
-        }
         const redges = try gpa.alloc(u32, edges.len);
         defer gpa.free(redges);
-        for (nodes, 0..) |n, i| {
-            for (edges[n.deps_start..][0..n.deps_len]) |d| {
-                const t = &nodes[Edge.nodeOf(d)];
-                redges[t.rdeps_start + t.rdeps_len] = @intCast(i);
-                t.rdeps_len += 1;
-            }
-        }
-
-        // Reverse references, the same way.
         const rref_starts = try gpa.alloc(u32, nodes.len + 1);
         defer gpa.free(rref_starts);
-        @memset(rref_starts, 0);
-        for (node_refs.items) |r| if (reachRef(r.kind)) {
-            rref_starts[r.value + 1] += 1;
-        };
-        for (1..rref_starts.len) |i| rref_starts[i] += rref_starts[i - 1];
-        const rrefs_out = try gpa.alloc(u32, rref_starts[nodes.len]);
+        var rrefs_len: usize = 0;
+        for (node_refs.items) |r| rrefs_len += @intFromBool(reachRef(r.kind));
+        const rrefs_out = try gpa.alloc(u32, rrefs_len);
         defer gpa.free(rrefs_out);
-        {
-            const fill = try gpa.dupe(u32, rref_starts[0..nodes.len]);
-            defer gpa.free(fill);
-            for (0..nodes.len) |i| for (node_refs.items[ref_starts[i]..ref_starts[i + 1]]) |r| if (reachRef(r.kind)) {
-                rrefs_out[fill[r.value]] = @intCast(i);
-                fill[r.value] += 1;
-            };
-        }
+        const table = try gpa.alloc(u32, try std.math.ceilPowerOfTwo(usize, @max(16, 2 * nodes.len)));
+        defer gpa.free(table);
+
+        // The tables no other part of the manifest depends on, at once:
+        // the write waits for them, and a cold build for the write.
+        var tables: Io.Group = .init;
+        defer tables.cancel(io);
+        tables.async(io, symbolTable, .{ symbols, b.symbol_keys.items, new_of });
+        tables.async(io, reverseEdges, .{ nodes, edges, redges });
+        tables.async(io, reverseRefs, .{ ref_starts, node_refs.items, rref_starts, rrefs_out });
+        var node_table = io.async(nodeTable, .{ nodes, table });
+        defer if (node_table.cancel(io)) |_| {} else |_| {};
 
         const reached_bits = try gpa.alloc(u32, (nodes.len + 31) / 32);
         defer gpa.free(reached_bits);
         @memset(reached_bits, 0);
-        for (nodes, 0..) |n, i| if (n.flags.reached) {
+        for (nodes, 0..) |*n, i| if (n.flags.reached) {
             reached_bits[i / 32] |= @as(u32, 1) << @intCast(i % 32);
         };
 
         var stale_nodes: std.ArrayList(u32) = .empty;
         defer stale_nodes.deinit(gpa);
-        for (nodes, 0..) |n, i| if (n.flags.stale) try stale_nodes.append(gpa, @intCast(i));
+        for (nodes, 0..) |*n, i| if (n.flags.stale) try stale_nodes.append(gpa, @intCast(i));
 
         const debug_atoms = try debugAtoms(gpa, debug_files);
         defer gpa.free(debug_atoms);
 
-        const table = try gpa.alloc(u32, try std.math.ceilPowerOfTwo(usize, @max(16, 2 * nodes.len)));
-        defer gpa.free(table);
-        @memset(table, 0);
-        const mask = table.len - 1;
-        for (nodes, 0..) |n, i| {
-            var slot: usize = @as(usize, @truncate(n.key)) & mask;
-            while (table[slot] != 0) : (slot = (slot + 1) & mask) {
-                if (nodes[table[slot] - 1].key == n.key) return error.DuplicateKey;
-            }
-            table[slot] = @intCast(i + 1);
-        }
+        try tables.await(io);
+        try node_table.await(io);
 
         var header: Header = .{
             .id = undefined,
@@ -2575,6 +2529,67 @@ pub const Builder = struct {
         w.interface.writeVecAll(&vecs) catch return w.err.?;
         w.interface.flush() catch return w.err.?;
         return af;
+    }
+
+    /// Fills `table`, open addressing over the keys `new_of` numbers.
+    fn symbolTable(table: []Symbol, keys: []const Hash, new_of: []const u32) void {
+        @memset(table, .{ .key = .{ 0, 0 }, .number = no_symbol });
+        for (keys, new_of) |key, n| {
+            if (n == no_symbol) continue;
+            var slot = symbolSlot(key, table.len);
+            while (table[slot].number != no_symbol) {
+                slot += 1;
+                if (slot == table.len) slot = 0;
+            }
+            table[slot] = .init(key, n);
+        }
+    }
+
+    /// Fills `redges` and the nodes' ranges of it: count, prefix sums, fill.
+    fn reverseEdges(nodes: []Node, edges: []const u32, redges: []u32) void {
+        for (nodes) |*n| n.rdeps_len = 0;
+        for (edges) |d| nodes[Edge.nodeOf(d)].rdeps_len += 1;
+        var start: u32 = 0;
+        for (nodes) |*n| {
+            n.rdeps_start = start;
+            start += n.rdeps_len;
+            n.rdeps_len = 0;
+        }
+        for (nodes, 0..) |*n, i| for (edges[n.deps_start..][0..n.deps_len]) |d| {
+            const to = &nodes[Edge.nodeOf(d)];
+            redges[to.rdeps_start + to.rdeps_len] = @intCast(i);
+            to.rdeps_len += 1;
+        };
+    }
+
+    /// Fills `out`, the nodes that reach each node, and each node's start
+    /// in it.
+    fn reverseRefs(ref_starts: []const u32, refs: []const Ref, starts: []u32, out: []u32) void {
+        // Each start is one place late until the fill has moved it.
+        @memset(starts, 0);
+        const n_nodes = starts.len - 1;
+        for (refs) |r| if (reachRef(r.kind) and r.value + 2 < starts.len) {
+            starts[r.value + 2] += 1;
+        };
+        for (1..starts.len) |i| starts[i] += starts[i - 1];
+        for (0..n_nodes) |i| for (refs[ref_starts[i]..ref_starts[i + 1]]) |r| if (reachRef(r.kind)) {
+            out[starts[r.value + 1]] = @intCast(i);
+            starts[r.value + 1] += 1;
+        };
+    }
+
+    /// Fills `table`, which finds each node by its key (`findIn`). Reads
+    /// only the keys, beside `reverseEdges`.
+    fn nodeTable(nodes: []const Node, table: []u32) error{DuplicateKey}!void {
+        @memset(table, 0);
+        const mask = table.len - 1;
+        for (nodes, 0..) |*n, i| {
+            var slot: usize = @as(usize, @truncate(n.key)) & mask;
+            while (table[slot] != 0) : (slot = (slot + 1) & mask) {
+                if (nodes[table[slot] - 1].key == n.key) return error.DuplicateKey;
+            }
+            table[slot] = @intCast(i + 1);
+        }
     }
 
     /// The words of each node's range of `data`, in node order, with each
@@ -2989,7 +3004,6 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
         try t.expectEqual(9, m4.symbolLen());
         var b: Builder = try .initFrom(gpa, &m4);
         defer b.deinit();
-        try t.expectEqual(4, b.find(104));
         try b.write(io, tmp.dir, 0xabc);
     }
     m4.close(gpa, io);
@@ -3012,4 +3026,10 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
     _ = try b.addNode(.{ .key = 1, .result_hash = 0, .atoms = &.{.init(0, 16)}, .symbols = &.{.{ .key = 0xa1, .targets = &.{} }} });
     _ = try b.addNode(.{ .key = 2, .result_hash = 0, .atoms = &.{.init(16, 16)}, .symbols = &.{.{ .key = 0xa1, .targets = &.{} }} });
     try t.expectError(error.DuplicateSymbol, b.write(io, tmp.dir, 0xabc));
+
+    // As an edit build needs each node.
+    var twice: Builder = .{ .gpa = gpa };
+    defer twice.deinit();
+    for (0..2) |_| _ = try twice.addNode(.{ .key = 1, .result_hash = 0 });
+    try t.expectError(error.DuplicateKey, twice.write(io, tmp.dir, 0xabc));
 }

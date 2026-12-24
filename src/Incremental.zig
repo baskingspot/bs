@@ -2187,7 +2187,8 @@ pub const Recorder = struct {
     /// (node, dependency) and (node, atom index) pairs, grouped into the
     /// nodes' `deps` and `atoms` by `group`: one array each instead of two
     /// small lists per node. A dependency is its node index times two,
-    /// plus one if it is conditional (`edge`).
+    /// plus one if it is conditional (`edge`). What a unit read, nearly
+    /// all edges, is a `Run` instead.
     edges: std.ArrayList([2]u32) = .empty,
     atom_pairs: std.ArrayList([2]u32) = .empty,
     storage: []u32 = &.{},
@@ -2195,6 +2196,16 @@ pub const Recorder = struct {
     const no_node = std.math.maxInt(u32);
 
     const Ref = union(enum) { unit: u32, dependee: u32 };
+
+    /// What node `node` read, in the order it did.
+    const Run = struct {
+        node: u32,
+        refs: []const Ref,
+        /// The conditional ones, as ascending indices into `refs`.
+        conditional: []const u32,
+        /// Where `group` puts them.
+        at: u32 = undefined,
+    };
 
     /// The second word of an `edges` pair.
     fn edge(dep: u32, conditional: bool) u32 {
@@ -2272,6 +2283,9 @@ pub const Recorder = struct {
     /// most of recording the graph, and only reads the Zcu.
     fn prepare(r: *Recorder, io: Io) !void {
         const gpa = r.gpa;
+        // Every item is listed: free the tables that found them.
+        r.units.clearAndFree(gpa);
+        r.dependees.clearAndFree(gpa);
         r.unit_info = try gpa.alloc(Info, r.unit_list.items.len);
         @memset(r.unit_info, .{});
         r.dependee_info = try gpa.alloc(Info, r.dependee_list.items.len);
@@ -2351,57 +2365,97 @@ pub const Recorder = struct {
         };
     }
 
-    /// Sets each node's `deps` (sorted, without repeats, plain over
-    /// conditional) and `atoms` (in order) from the pairs, with stable
-    /// counting sorts: O(pairs + nodes).
-    fn group(r: *Recorder) !void {
-        const gpa = r.gpa;
-        const n = r.nodes.items.len;
-        const tmp = try gpa.alloc([2]u32, @max(r.edges.items.len, r.atom_pairs.items.len));
-        defer gpa.free(tmp);
-        const counts = try gpa.alloc(u32, 2 * n + 1);
-        defer gpa.free(counts);
-        // By dependency, then stably by node: sorted pairs.
-        countingSort(r.edges.items, 1, counts, tmp);
-        countingSort(tmp[0..r.edges.items.len], 0, counts, r.edges.items);
-        countingSort(r.atom_pairs.items, 0, counts, tmp);
-        r.storage = try gpa.alloc(u32, r.edges.items.len + r.atom_pairs.items.len);
-        var at: usize = 0;
-        var i: usize = 0;
-        const edges = r.edges.items;
-        while (i < edges.len) {
-            const node_index = edges[i][0];
-            const start = at;
-            while (i < edges.len and edges[i][0] == node_index) : (i += 1) {
-                // A plain edge sorts before a conditional one to the same
-                // node, and wins.
-                const dep = edges[i][1] >> 1;
-                if (at > start and Manifest.Edge.nodeOf(r.storage[at - 1]) == dep) continue;
-                r.storage[at] = Manifest.Edge.init(dep, if (edges[i][1] & 1 != 0) .conditional else .plain);
-                at += 1;
-            }
-            r.nodes.items[node_index].deps = r.storage[start..at];
-        }
-        const atom_pairs = tmp[0..r.atom_pairs.items.len];
-        i = 0;
-        while (i < atom_pairs.len) {
-            const node_index = atom_pairs[i][0];
-            const start = at;
-            while (i < atom_pairs.len and atom_pairs[i][0] == node_index) : (i += 1) {
-                r.storage[at] = atom_pairs[i][1];
-                at += 1;
-            }
-            r.nodes.items[node_index].atoms = r.storage[start..at];
-        }
+    /// The node of an item that has one.
+    fn nodeOf(r: *const Recorder, ref: Ref) u32 {
+        return switch (ref) {
+            .unit => |i| r.unit_info[i].node,
+            .dependee => |i| r.dependee_info[i].node,
+        };
     }
 
-    fn countingSort(in: []const [2]u32, comptime field: usize, counts: []u32, out: [][2]u32) void {
-        @memset(counts, 0);
-        for (in) |p| counts[p[field] + 1] += 1;
-        for (1..counts.len) |k| counts[k] += counts[k - 1];
-        for (in) |p| {
-            out[counts[p[field]]] = p;
-            counts[p[field]] += 1;
+    /// `group`: writes the runs' edges, as `edge` words.
+    const FillEdges = struct {
+        r: *const Recorder,
+        runs: []const Run,
+
+        pub fn run(c: FillEdges, lo: usize, hi: usize, _: usize) !void {
+            for (c.runs[lo..hi]) |x| {
+                const out = c.r.storage[x.at..][0..x.refs.len];
+                for (out, x.refs) |*o, ref| o.* = edge(c.r.nodeOf(ref), false);
+                for (x.conditional) |i| out[i] |= 1;
+            }
+        }
+    };
+
+    /// `group`: makes each node's words, from `starts` to `ends`, its `deps`.
+    const SortEdges = struct {
+        r: *const Recorder,
+        starts: []const u32,
+        ends: []const u32,
+
+        pub fn run(c: SortEdges, lo: usize, hi: usize, _: usize) !void {
+            for (c.r.nodes.items[lo..hi], c.starts[lo..hi], c.ends[lo..hi]) |*node_ptr, start, end| {
+                const words = c.r.storage[start..end];
+                std.mem.sortUnstable(u32, words, {}, std.sort.asc(u32));
+                var len: usize = 0;
+                for (words) |word| {
+                    // A plain edge sorts before a conditional one to
+                    // the same node, and wins.
+                    const dep = word >> 1;
+                    if (len != 0 and Manifest.Edge.nodeOf(words[len - 1]) == dep) continue;
+                    words[len] = Manifest.Edge.init(dep, if (word & 1 != 0) .conditional else .plain);
+                    len += 1;
+                }
+                node_ptr.deps = words[0..len];
+            }
+        }
+    };
+
+    /// Sets each node's `deps` (sorted, without repeats, plain over
+    /// conditional) and `atoms` (in order) from `runs` and the pairs: gives
+    /// each node its range of one array, then fills and sorts the ranges on
+    /// every core.
+    fn group(r: *Recorder, io: Io, runs: []Run) !void {
+        const gpa = r.gpa;
+        const n = r.nodes.items.len;
+        // Each node's start in `storage`, then, as they fill, its end.
+        const ends = try gpa.alloc(u32, n);
+        defer gpa.free(ends);
+        @memset(ends, 0);
+        for (runs) |run| ends[run.node] += @intCast(run.refs.len);
+        for (r.edges.items) |p| ends[p[0]] += 1;
+        const starts = try gpa.alloc(u32, n);
+        defer gpa.free(starts);
+        var total: u32 = 0;
+        for (starts, ends) |*start, *end| {
+            start.* = total;
+            total += end.*;
+            end.* = start.*;
+        }
+        r.storage = try gpa.alloc(u32, total + r.atom_pairs.items.len);
+        for (r.edges.items) |p| {
+            r.storage[ends[p[0]]] = p[1];
+            ends[p[0]] += 1;
+        }
+        for (runs) |*run| {
+            run.at = ends[run.node];
+            ends[run.node] += @intCast(run.refs.len);
+        }
+        try forChunks(io, runs.len, FillEdges{ .r = r, .runs = runs });
+        try forChunks(io, n, SortEdges{ .r = r, .starts = starts, .ends = ends });
+
+        // The atoms, after the edges.
+        @memset(ends, 0);
+        for (r.atom_pairs.items) |p| ends[p[0]] += 1;
+        for (r.nodes.items, ends) |*node_ptr, *end| {
+            const len = end.*;
+            node_ptr.atoms = r.storage[total..][0..len];
+            end.* = total;
+            total += len;
+        }
+        for (r.atom_pairs.items) |p| {
+            r.storage[ends[p[0]]] = p[1];
+            ends[p[0]] += 1;
         }
     }
 };
@@ -2944,7 +2998,8 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     var g: Graph = .{ .r = .{ .gpa = gpa, .zcu = zcu } };
     defer g.deinit();
     const r = &g.r;
-    try g.collect(io, zcu, emit);
+    try g.collect(zcu, emit);
+    try r.prepare(io);
     try g.makeNodes(io, zcu, emit);
     const nodes = r.nodes.items;
 
@@ -3833,8 +3888,9 @@ fn addRtReach(r: *Recorder, items: *std.ArrayList(ReachItem), from: @FieldType(R
 }
 
 /// The graph of a build's units, dependees, and atoms that `record`
-/// makes from its Zcu and Emit: `collect` adds and keys every item,
-/// `makeNodes` makes the nodes, their edges, and their atoms' hashes.
+/// makes from its Zcu and Emit: `collect` adds every item,
+/// `Recorder.prepare` keys them, and `makeNodes` makes the nodes, their
+/// edges, and their atoms' hashes.
 const Graph = struct {
     r: Recorder,
     atom_units: []u32 = &.{},
@@ -3846,8 +3902,6 @@ const Graph = struct {
     use_units: []u32 = &.{},
     func_ref_items: [][2]u32 = &.{},
     unit_ref_items: [][2]u32 = &.{},
-    /// Dependees that get a node whether or not an edge names them.
-    node_items: std.ArrayList(Recorder.Ref) = .empty,
     analyze_items: std.ArrayList(u32) = .empty,
     reach_items: std.ArrayList(ReachItem) = .empty,
     quota_items: std.ArrayList([2]u32) = .empty,
@@ -3890,7 +3944,6 @@ const Graph = struct {
         gpa.free(g.use_units);
         gpa.free(g.func_ref_items);
         gpa.free(g.unit_ref_items);
-        g.node_items.deinit(gpa);
         g.analyze_items.deinit(gpa);
         g.reach_items.deinit(gpa);
         g.quota_items.deinit(gpa);
@@ -3906,20 +3959,20 @@ const Graph = struct {
         try g.own_navs.append(g.r.gpa, .{ unit, try g.r.addDependee(.{ .nav_val = nav }) });
     }
 
-    fn collect(g: *Graph, io: Io, zcu: *Zcu, emit: *const Emit) !void {
+    fn collect(g: *Graph, zcu: *Zcu, emit: *const Emit) !void {
         const gpa = g.r.gpa;
         const ip = &zcu.ip;
         const r = &g.r;
-        // About one node per atom, unit, and dependee.
-        const expected_nodes: u32 = @intCast(emit.atoms.items.len + 2 * zcu.deps.count());
+        // About one node per atom, unit, and dependee, of which a unit has
+        // two or three that no other unit has (names, namespaces).
+        const n_dependees: u32 = @intCast(3 * zcu.deps.count());
+        const expected_nodes: u32 = @intCast(emit.atoms.items.len + n_dependees);
         try r.nodes.ensureTotalCapacity(gpa, expected_nodes);
         try r.map.ensureTotalCapacity(gpa, expected_nodes);
         try r.units.ensureTotalCapacity(gpa, @intCast(zcu.deps.count()));
-        try r.dependees.ensureTotalCapacity(gpa, @intCast(zcu.deps.count()));
+        try r.dependees.ensureTotalCapacity(gpa, n_dependees);
         try r.atom_pairs.ensureTotalCapacity(gpa, emit.atoms.items.len);
-        var n_edges: usize = emit.content_uses.items.len;
-        for (zcu.deps.values()) |dependees| n_edges += dependees.len;
-        try r.edges.ensureTotalCapacity(gpa, n_edges + n_edges / 4);
+        try r.edges.ensureTotalCapacity(gpa, n_dependees + emit.content_uses.items.len);
 
         // Every distinct unit and dependee, as `Recorder` items, keyed on
         // every core.
@@ -3929,7 +3982,9 @@ const Graph = struct {
             .content, .link, .input => Recorder.no_node,
         };
         g.dep_units = try gpa.alloc(u32, zcu.deps.count());
-        g.dep_refs = try gpa.alloc(Recorder.Ref, n_edges);
+        var n_read: usize = 0;
+        for (zcu.deps.values()) |dependees| n_read += dependees.len;
+        g.dep_refs = try gpa.alloc(Recorder.Ref, n_read);
         var n_refs: usize = 0;
         for (zcu.deps.keys(), zcu.deps.values(), g.dep_units) |unit, dependees, *u| {
             u.* = try r.addUnit(unit);
@@ -3945,7 +4000,7 @@ const Graph = struct {
         // again compares it with the manifest's (`recordDelta`).
         for (zcu.deps.keys()) |unit| if (unit == .type_layout and ip.indexToKey(unit.type_layout) == .union_type) {
             const tag = ip.structInfo(unit.type_layout).tag_type;
-            if (tag != .none and isGeneratedTag(zcu, tag)) try g.node_items.append(gpa, try r.addDependee(.{ .type_layout = tag }));
+            if (tag != .none and isGeneratedTag(zcu, tag)) _ = try r.addDependee(.{ .type_layout = tag });
         };
         // A function depends on its declaration's value, which is the
         // function: a new type makes it another item under the same key,
@@ -3961,22 +4016,22 @@ const Graph = struct {
         {
             var it = zcu.inferred_errors.iterator();
             while (it.next()) |e| if (e.value_ptr.len != 0) {
-                try g.node_items.append(gpa, try r.addDependee(.{ .func_ies = e.key_ptr.* }));
+                _ = try r.addDependee(.{ .func_ies = e.key_ptr.* });
             };
             var it_any = zcu.anyerror_ies.keyIterator();
-            while (it_any.next()) |f| try g.node_items.append(gpa, try r.addDependee(.{ .func_ies = f.* }));
+            while (it_any.next()) |f| _ = try r.addDependee(.{ .func_ies = f.* });
             // Every inlinable function's result too: an edit build loading
             // the function reads no node as not inlinable.
             var it_inline = zcu.inline_results.keyIterator();
-            while (it_inline.next()) |f| try g.node_items.append(gpa, try r.addDependee(.{ .func_inline = f.* }));
+            while (it_inline.next()) |f| _ = try r.addDependee(.{ .func_inline = f.* });
             // And an empty set or no result that replaces one the manifest
             // has: a later build would load the old one.
             if (zcu.replay) |rp| if (rp.lazy) for (emit.atom_owners.items) |owner| switch (owner) {
                 .unit => |unit| if (unit == .func) {
                     const f = unit.func;
                     const names: []const InternPool.String = zcu.inferred_errors.get(f) orelse &.{};
-                    if (names.len == 0 and !zcu.anyerror_ies.contains(f) and try rp.hasResult(.{ .func_ies = f })) try g.node_items.append(gpa, try r.addDependee(.{ .func_ies = f }));
-                    if (!zcu.inline_results.contains(f) and try rp.hasResult(.{ .func_inline = f })) try g.node_items.append(gpa, try r.addDependee(.{ .func_inline = f }));
+                    if (names.len == 0 and !zcu.anyerror_ies.contains(f) and try rp.hasResult(.{ .func_ies = f })) _ = try r.addDependee(.{ .func_ies = f });
+                    if (!zcu.inline_results.contains(f) and try rp.hasResult(.{ .func_inline = f })) _ = try r.addDependee(.{ .func_inline = f });
                 },
                 .content, .link, .input => {},
             };
@@ -4065,12 +4120,8 @@ const Graph = struct {
         };
         // A lazy build's namespaces that an edit reached, decided now.
         if (zcu.replay) |rp| for (rp.made_namespaces.items) |ns| {
-            try g.node_items.append(gpa, try r.addDependee(.{ .namespace = ns }));
+            _ = try r.addDependee(.{ .namespace = ns });
         };
-        try r.prepare(io);
-        // Every item is listed: free the tables that found them.
-        r.units.clearAndFree(gpa);
-        r.dependees.clearAndFree(gpa);
     }
 
     fn makeNodes(g: *Graph, io: Io, zcu: *Zcu, emit: *const Emit) !void {
@@ -4090,17 +4141,19 @@ const Graph = struct {
             };
             r.atom_pairs.appendAssumeCapacity(.{ index, @intCast(i) });
         }
+        // Then every other item's, before the references, the store and the
+        // manifest name them.
+        for (0..r.unit_list.items.len) |i| _ = try r.unitNode(@intCast(i));
+        for (0..r.dependee_list.items.len) |i| _ = try r.dependeeNode(.{ .dependee = @intCast(i) });
+        const runs = try gpa.alloc(Recorder.Run, zcu.deps.count());
+        defer gpa.free(runs);
         var n_refs: usize = 0;
-        for (zcu.deps.keys(), zcu.deps.values(), g.dep_units) |unit, dependees, u| {
-            const index = try r.unitNode(u);
-            // Ascending indices into `dependees`.
-            const conditional = zcu.conditional_deps.get(unit) orelse &.{};
-            var next_conditional: usize = 0;
-            for (g.dep_refs[n_refs..][0..dependees.len], 0..) |ref, j| {
-                const is_conditional = next_conditional < conditional.len and conditional[next_conditional] == j;
-                next_conditional += @intFromBool(is_conditional);
-                try r.edges.append(gpa, .{ index, Recorder.edge(try r.dependeeNode(ref), is_conditional) });
-            }
+        for (zcu.deps.keys(), zcu.deps.values(), g.dep_units, runs) |unit, dependees, u, *run| {
+            run.* = .{
+                .node = try r.unitNode(u),
+                .refs = g.dep_refs[n_refs..][0..dependees.len],
+                .conditional = zcu.conditional_deps.get(unit) orelse &.{},
+            };
             n_refs += dependees.len;
         }
         for (g.own_navs.items) |it| try r.edges.append(gpa, .{ try r.unitNode(it[0]), Recorder.edge(try r.dependeeNode(it[1]), false) });
@@ -4108,21 +4161,10 @@ const Graph = struct {
             const index = try r.unitNode(u);
             try r.edges.append(gpa, .{ index, Recorder.edge(r.map.get(@backingInt(use.key)).?, false) });
         }
-        // Nodes for the references' units, so that every node exists before
-        // the store and manifest passes.
-        for (g.func_ref_items) |it| {
-            _ = try r.unitNode(it[0]);
-            _ = try r.unitNode(it[1]);
-        }
-        for (g.unit_ref_items) |it| {
-            _ = try r.unitNode(it[0]);
-            if (it[1] != Recorder.no_node) _ = try r.unitNode(it[1]);
-        }
         for (g.analyze_items.items) |*it| it.* = try r.unitNode(it.*);
         for (g.quota_items.items) |*it| it[0] = try r.unitNode(it[0]);
         g.root_nodes = try gpa.alloc(u32, g.root_ns_items.items.len);
         for (g.root_ns_items.items, g.root_nodes) |ref, *n| n.* = try r.dependeeNode(ref);
-        for (g.node_items.items) |ref| _ = try r.dependeeNode(ref);
         g.reach_nodes = try gpa.alloc([2]u32, g.reach_items.items.len);
         for (g.reach_items.items, g.reach_nodes) |it, *rn| rn.* = .{ switch (it.from) {
             .ref => |f| try r.dependeeNode(f),
@@ -4132,7 +4174,7 @@ const Graph = struct {
             const index = (try r.node(link_key, .link))[0];
             for (emit.link_content_uses.items) |key| try r.edges.append(gpa, .{ index, Recorder.edge(r.map.get(@backingInt(key)).?, false) });
         }
-        try r.group();
+        try r.group(io, runs);
         // Grouped into the nodes, and every node made.
         r.edges.clearAndFree(gpa);
         r.atom_pairs.clearAndFree(gpa);
@@ -4201,6 +4243,11 @@ const Graph = struct {
         }{ .nodes = r.nodes.items, .atoms = emit.atoms.items, .debug_of = g.debug_of });
     }
 
+    /// `nodeRefs` into `out`, with names from `b`.
+    fn manifestRefs(g: *Graph, emit: *const Emit, b: *Manifest.Builder, out: *std.ArrayList(NodeRef)) anyerror!void {
+        out.* = try g.nodeRefs(emit, b);
+    }
+
     /// Each node's references, sorted by node and then reference; names
     /// come from `namer` (a `Manifest.Builder` or `Manifest.Delta`).
     fn nodeRefs(g: *Graph, emit: *const Emit, namer: anytype) !std.ArrayList(NodeRef) {
@@ -4255,9 +4302,10 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     var g: Graph = .{ .r = .{ .gpa = gpa, .zcu = zcu } };
     defer g.deinit();
     const r = &g.r;
-    try g.collect(io, zcu, emit);
+    try g.collect(zcu, emit);
     const t_collect = now(io);
-    const t_keys = t_collect;
+    try r.prepare(io);
+    const t_keys = now(io);
 
     // The units' results, for an edit build to load, encoded on another
     // thread while this one makes the graph and looks up the store.
@@ -4271,6 +4319,21 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     defer if (encoding.cancel(io)) |_| {} else |_| {};
 
     try g.makeNodes(io, zcu, emit);
+    // Every node exists: their references and names, beside the store
+    // lookups. The references' names go into the manifest, which nothing
+    // else adds to before they are done.
+    var b: Manifest.Builder = .{ .gpa = gpa };
+    defer b.deinit();
+    var node_refs: std.ArrayList(NodeRef) = .empty;
+    defer node_refs.deinit(gpa);
+    var referring = io.async(Graph.manifestRefs, .{ &g, emit, &b, &node_refs });
+    defer if (referring.cancel(io)) |_| {} else |_| {};
+    var name_words: std.ArrayList(u32) = .empty;
+    defer name_words.deinit(gpa);
+    const names_of = try gpa.alloc([2]u32, r.nodes.items.len);
+    defer gpa.free(names_of);
+    var naming = io.async(encodeNames, .{ r, inc.replay, &name_words, names_of });
+    defer if (naming.cancel(io)) |_| {} else |_| {};
     const root_nodes = g.root_nodes;
     const debug_of = g.debug_of;
     const t1 = now(io);
@@ -4364,17 +4427,12 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     for (r.dependee_info, item_results[r.unit_info.len..]) |info, res| result_of[info.node] = res;
     if (inc.check and !checkResults(gpa, zcu, r, &enc, result_words.items, result_of, encoded.unencodable)) inc.check_failed.store(true, .monotonic);
     const t2 = now(io);
-    var name_words: std.ArrayList(u32) = .empty;
-    defer name_words.deinit(gpa);
-    const names_of = try gpa.alloc([2]u32, r.nodes.items.len);
-    defer gpa.free(names_of);
-    try encodeNames(r, inc.replay, &name_words, names_of);
+    try referring.await(io);
+    try naming.await(io);
     var committing = io.async(Putter.writePack, .{ putter, io, entries.items, end, new_name != null });
     defer if (committing.cancel(io)) |_| {} else |_| {};
 
     // The manifest.
-    var b: Manifest.Builder = .{ .gpa = gpa };
-    defer b.deinit();
     var refs: std.ArrayList(Pack.AtomRef) = .empty;
     defer refs.deinit(gpa);
     var symbols: std.ArrayList(Manifest.AtomSymbols) = .empty;
@@ -4382,8 +4440,6 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     var n_targets: usize = 0;
     for (emit.atoms.items) |*a| n_targets += a.targets.len;
     try b.ensureUnusedCapacity(emit.atoms.items.len, n_targets);
-    var node_refs = try g.nodeRefs(emit, &b);
-    defer node_refs.deinit(gpa);
     var refs_of: std.ArrayList(Manifest.Ref) = .empty;
     defer refs_of.deinit(gpa);
     var next_ref: usize = 0;

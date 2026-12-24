@@ -6294,6 +6294,15 @@ it and can flush every CPU's TLB.
   of byte-wise Wyhash, edges and atoms went to two flat arrays grouped by
   counting sort instead of two lists per node, and atom contents were
   hashed with Wyhash instead of SipHash. 630 nodes take 1.3–1.9 ms.
+- **Recording on every core** (2026-12-24): the record holds a build
+  after its link, so what can run side by side does. `Graph.makeNodes`
+  makes every node first; `Recorder.group` then gives each node its range
+  of one array and fills and sorts the ranges in chunks (it was a serial
+  counting sort of (node, dependency) pairs). The nodes' references and
+  type names are encoded beside the store lookups, and
+  `Manifest.Builder` fills the symbol table, the reverse edges, the
+  reverse references and the node table at once. The manifest holds
+  the same graph as before, its nodes in another order.
 - **Memory of recording** (2026-11-04, the `zig` workload, ReleaseFast,
   peak RSS): analysis ends near 990 MB and `BS_CACHE=off` peaks at
   1.04 GB. Recording peaked at 1.46 GB with an empty store and 1.68 GB
@@ -6303,7 +6312,7 @@ it and can flush every CPU's TLB.
   record ended, through the manifest's write. Now `Store.peek` reads the
   headers with `pread` (lookups 38 → 93 ms on a warm store, all 135k
   atoms' nodes hits; an empty store finds no key and reads nothing),
-  `collect` frees its item maps once every item is listed, `makeNodes`
+  `Recorder.prepare` frees `collect`'s item maps, `makeNodes`
   frees the pairs and item arrays `group` consumed, and `freeTables`
   frees the rest but the nodes before the manifest is written: 1.32 GB
   empty, 1.33 GB warm. Build time is unchanged within noise (empty store
