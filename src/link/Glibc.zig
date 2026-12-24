@@ -310,14 +310,14 @@ fn options(g: *const Glibc, arena: Allocator, imports: []ElfObject.Import, copie
     var exports: std.ArrayList(ElfDynamic.Export) = .empty;
     for (copies) |c| {
         const name = c.name;
-        const aliases = if (sharedSymbol(shared, name)) |s| try shared[s.lib].aliases(arena, s.sym.value) else dataAliases(name);
+        const aliases = try objectNames(arena, shared, name);
         // The copy itself first: its relocation names it.
         for ([_][]const []const u8{ &.{name}, aliases }, [_]bool{ false, true }) |list, alias| for (list) |n| {
             if (alias and (std.mem.eql(u8, n, name) or for (imports) |imp| {
                 if (std.mem.eql(u8, imp.name, n)) break true;
             } else false)) continue;
             const p = try place(g, arena, shared, alive, shared_index, &lib_index, n) orelse continue;
-            try exports.append(arena, .{ .key = c.key, .name = n, .copy = .{ .version = p.version, .library = p.library, .alias = alias } });
+            try exports.append(arena, .{ .key = c.key, .name = n, .copy = .{ .version = p.version, .library = p.library, .alias = alias, .stub = !p.object } });
         };
     }
     // The definitions a needed library names, defining or referencing
@@ -333,6 +333,29 @@ fn options(g: *const Glibc, arena: Allocator, imports: []ElfObject.Import, copie
         }
     }
     return .{ .exports = exports.items, .imports = imports, .interp = if (executable) interp(g.arch) else null, .needed = needed.items };
+}
+
+/// The other names of the objects that `copies` (by name, with their
+/// sizes) copies, each with the name the copy keeps: all of them mean the
+/// one copy, so those among `copies` are removed.
+pub fn copyAliases(arena: Allocator, shared: []const ElfShared, copies: *std.array_hash_map.String(u64)) Allocator.Error!std.array_hash_map.String([]const u8) {
+    var out: std.array_hash_map.String([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < copies.count()) : (i += 1) {
+        const name = copies.keys()[i];
+        for (try objectNames(arena, shared, name)) |n| if (!std.mem.eql(u8, n, name)) {
+            _ = copies.orderedRemove(n);
+            try out.put(arena, n, name);
+        };
+    }
+    return out;
+}
+
+/// Every name the library that defines data object `name` gives it; none
+/// for a function.
+fn objectNames(arena: Allocator, shared: []const ElfShared, name: []const u8) Allocator.Error![]const []const u8 {
+    const s = sharedSymbol(shared, name) orelse return dataAliases(name);
+    return if (s.sym.object) shared[s.lib].aliases(arena, s.sym.value) else &.{};
 }
 
 /// The first of `shared` that defines `name`, as the link resolves it.

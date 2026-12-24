@@ -57,6 +57,12 @@ pub const Export = struct {
         /// defines at the same address (`environ` and `__environ`): it
         /// gets a symbol but no relocation of its own.
         alias: bool = false,
+        /// The atom is not a copy but a stub that jumps to the library's
+        /// function, whose address non-PIC code takes: every module uses
+        /// the stub's address as the function's. Its symbol is undefined
+        /// with a value, which the loader binds every reference to but
+        /// the stub's own slot (R_X86_64_JUMP_SLOT).
+        stub: bool = false,
     };
 };
 

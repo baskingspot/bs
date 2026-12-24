@@ -210,9 +210,12 @@ c_batch: ?*CSource.Batch = null,
 /// In an object, the symbols other objects define, by name. On
 /// aarch64-macos, the symbols libSystem defines.
 imports: std.array_hash_map.String(ImportFlags),
-/// The imports the executable copies (R_X86_64_COPY) and their sizes, a
-/// subset of `imports`, for data C objects reach without the GOT.
+/// The imports the executable defines for C objects that reach them
+/// without the GOT, a subset of `imports`: copies of data (R_X86_64_COPY),
+/// with their sizes, and stubs for functions, with 0.
 copies: std.array_hash_map.String(u64),
+/// The copied objects' other names (`Glibc.copyAliases`).
+copy_aliases: std.array_hash_map.String([]const u8),
 /// In an object, its exports, once `finish` found them; in an executable
 /// with link inputs or shared libraries, its Zig exports.
 exports: std.ArrayList(ElfObject.Export),
@@ -715,7 +718,7 @@ fn putAsmLabel(emit: *Emit, name: []const u8, label: AsmLabel) !void {
 }
 
 pub fn init(gpa: Allocator, zcu: *Zcu) Emit {
-    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .link_sections = .empty, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .inputs_deferred = false, .needs_inputs = false, .has_inputs = false, .imports = .empty, .copies = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
+    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .link_sections = .empty, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .inputs_deferred = false, .needs_inputs = false, .has_inputs = false, .imports = .empty, .copies = .empty, .copy_aliases = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
 }
 
 pub fn deinit(emit: *Emit) void {
@@ -1307,9 +1310,6 @@ const InputResolver = struct {
         return result;
     }
 
-    /// The executable's copy of a shared library's data object `name`, an
-    /// import already (`importSym`), or null if it is not one. The copy
-    /// takes the import's key, so every reference to the import uses it.
     /// A weak name that nothing defines, which a C-only executable
     /// imports for its GOT loads and calls, as lld does; null where it
     /// resolves to 0, as in upstream's own links of Zig code.
@@ -1319,7 +1319,12 @@ const InputResolver = struct {
         return result;
     }
 
-    pub fn copySym(r: InputResolver, name: []const u8) !?SymbolKey {
+    /// Makes the executable define `name` itself, an import already
+    /// (`importSym`), under the import's key, so that every reference uses
+    /// the definition: a copy of a shared library's data object, of the
+    /// size returned, or a stub for a function, of size 0
+    /// (`ElfDynamic.Export.Copy`). Null for a shared object.
+    pub fn copySym(r: InputResolver, name: []const u8) !?u64 {
         // A shared object copies nothing: its data references to another
         // module's symbols go through the GOT.
         if (r.emit.shared) return null;
@@ -1329,11 +1334,25 @@ const InputResolver = struct {
             const sym = r.emit.glibc.?.get(name).?;
             break :s if (sym.object) sym.size else 0;
         };
-        if (size == 0) return null;
         try r.emit.copies.put(r.emit.gpa, r.emit.imports.getKey(name).?, size);
-        return importKey(name);
+        return size;
     }
 };
+
+/// Reorders `list` into the imports that stay imports and those the
+/// executable copies, without the other names of a copy.
+pub fn splitImports(list: []ElfObject.Import, copies: *const std.array_hash_map.String(u64), aliases: *const std.array_hash_map.String([]const u8)) struct { imports: []ElfObject.Import, copies: []ElfObject.Import } {
+    var n: [2]usize = .{ 0, 0 };
+    for ([_]bool{ false, true }, 0..) |copied, k| {
+        n[k] = if (k == 0) 0 else n[0];
+        for (list[n[k]..], n[k]..) |imp, i| {
+            if (aliases.contains(imp.name) or copies.contains(imp.name) != copied) continue;
+            std.mem.swap(ElfObject.Import, &list[n[k]], &list[i]);
+            n[k] += 1;
+        }
+    }
+    return .{ .imports = list[0..n[0]], .copies = list[n[0]..n[1]] };
+}
 
 /// Converts the inputs into atoms, after the externs' slots took their
 /// definitions. Returns false after reporting what it could not link.
@@ -1375,7 +1394,9 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
     emit.owner = .input;
     defer emit.owner = .link;
     for (converted.atoms) |atom| try emit.addAtom(atom);
-    for (emit.copies.keys(), emit.copies.values()) |name, size| try emit.addAtom(.{
+    emit.copy_aliases = try Glibc.copyAliases(emit.allocator(), emit.shared_libs, &emit.copies);
+    for (emit.copy_aliases.keys(), emit.copy_aliases.values()) |name, of| try emit.aliases.append(emit.gpa, .{ .key = importKey(name), .target = importKey(of), .addend = 0 });
+    for (emit.copies.keys(), emit.copies.values()) |name, size| if (size != 0) try emit.addAtom(.{
         .key = importKey(name),
         .name = name,
         .section = .bss,
@@ -1941,18 +1962,12 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
     defer emit.gpa.free(imports);
     for (imports, emit.imports.keys(), emit.imports.values()) |*imp, name, f| imp.* = .{ .key = importKey(name), .name = name, .weak = f.weak, .hidden = f.hidden, .tls = f.tls };
     const result = if (if (emit.shared) null else emit.glibc) |g| exe: {
-        // The copied imports, moved to the end, are the executable's own
-        // symbols.
-        var n_imports: usize = 0;
-        for (imports, 0..) |imp, i| if (!emit.copies.contains(imp.name)) {
-            std.mem.swap(ElfObject.Import, &imports[n_imports], &imports[i]);
-            n_imports += 1;
-        };
+        const split = splitImports(imports, &emit.copies, &emit.copy_aliases);
         var arena_state: std.heap.ArenaAllocator = .init(emit.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const defined = try std.mem.concat(arena, ElfDynamic.Export, &.{ emit.exports.items, emit.input_exports });
-        var dynamic = g.dynamicOptions(arena, imports[0..n_imports], imports[n_imports..], defined, emit.shared_libs, emit.lld, emit.rdynamic) catch |err| switch (err) {
+        var dynamic = g.dynamicOptions(arena, split.imports, split.copies, defined, emit.shared_libs, emit.lld, emit.rdynamic) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             // Imports come from the shared libraries and glibc only
             // (`libraryDefines`), but a unit an edit build loaded may

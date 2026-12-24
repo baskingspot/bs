@@ -954,7 +954,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     const n_imports: u64 = if (dyn_opts) |d| d.imports.len else 0;
     var n_copies: u64 = 0;
     if (dyn_opts) |d| for (d.exports) |x| {
-        n_copies += @intFromBool(x.copy != null and !x.copy.?.alias);
+        n_copies += @intFromBool(x.copy != null and !x.copy.?.alias and !x.copy.?.stub);
     };
     var dyn_exports: []u64 = &.{};
     var n_rela: u64 = 0;
@@ -1332,15 +1332,16 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
             def.* = .{
                 .value = l.atomAddr(atom) + x.offset - l.sym_bias[p.section],
                 .size = x.size orelse input.atom(atom).size(),
-                .shndx = l.shndx[p.section],
+                .shndx = if (x.copy != null and x.copy.?.stub) elf.SHN_UNDEF else l.shndx[p.section],
                 .type = sym_types[p.section],
             };
         }
-        if (!exe_dyn) for (dyn_exports, t.exports, 1 + t.n_imports..) |atom, i, k| {
+        for (dyn_exports, t.exports, 1 + t.n_imports..) |atom, i, k| {
             const x = d.exports[i];
             if (x.visibility != .default) continue;
+            if (exe_dyn and (x.copy == null or !x.copy.?.stub)) continue;
             _ = try l.export_syms.getOrPutValue(a, l.atomAddr(atom) + x.offset, @intCast(k));
-        };
+        }
         const dynsym = try a.alloc(u8, t.dynsymSize());
         ElfDynamic.writeSymbols(dynsym, t, d.*, defined);
         try l.put(dynsym_off, dynsym);
@@ -1361,7 +1362,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         // An executable's copies of library data, which the loader fills.
         if (n_copies != 0) for (t.exports, dyn_exports, 0..) |i, atom, pos| {
             const cp = d.exports[i].copy orelse continue;
-            if (cp.alias) continue;
+            if (cp.alias or cp.stub) continue;
             tail[k] = .{ .offset = l.atomAddr(atom), .info = .{ .type = if (l.arch == .aarch64) @backingInt(elf.R_AARCH64.COPY) else @backingInt(elf.R_X86_64.COPY), .sym = @intCast(1 + n_imports + pos) }, .addend = 0 };
             k += 1;
         };
@@ -2115,8 +2116,10 @@ fn LinkOf(comptime Input: type) type {
                 // A shared object's module ID, for `__tls_get_addr`, and
                 // its TLS descriptors.
                 .x86_64_dtpmod64, .x86_64_tlsdesc, .x86_64_dtpmod64_sym, .x86_64_dtpoff64_sym, .x86_64_tlsdesc_sym, .aarch64_tlsdesc, .aarch64_tlsdesc_sym => return l.exe_imports == null,
+                // The slot of an executable's stub (`ElfDynamic.Export.Copy`).
+                .x86_64_abs64_sym, .aarch64_abs64_sym => return true,
                 // A shared object's references to its own exports.
-                .x86_64_abs64_sym, .aarch64_abs64_sym, .x86_64_tpoff64_sym, .aarch64_tprel64_sym => return l.exe_imports == null,
+                .x86_64_tpoff64_sym, .aarch64_tprel64_sym => return l.exe_imports == null,
                 // Every image's indirect functions.
                 .x86_64_irelative, .aarch64_irelative => return true,
                 else => return false,
@@ -2132,6 +2135,7 @@ fn LinkOf(comptime Input: type) type {
             for (a.relocs) |r| {
                 const abs = switch (r.info.kind) {
                     .x86_64_abs64, .x86_64_tpoff64, .aarch64_abs64, .aarch64_tprel64 => true,
+                    .x86_64_abs64_sym, .aarch64_abs64_sym => return true,
                     else => false,
                 };
                 if (abs and isImport(imports, a.targets[r.info.target])) return true;
@@ -2444,7 +2448,7 @@ fn LinkOf(comptime Input: type) type {
                             // bind to another module's definition.
                             const sym = l.export_syms.get(v) orelse return l.fail(chunk, i, error.InvalidRelocation, .{ .atom = a.name, .target = a.targets[r.info.target] });
                             const addend = if (r.info.kind == .x86_64_abs64_sym or r.info.kind == .aarch64_abs64_sym) std.mem.readInt(i64, a.bytes[r.offset..][0..8], .little) else 0;
-                            break :rec .{ .offset = addr + r.offset, .info = .{ .type = ty, .sym = sym }, .addend = addend };
+                            break :rec .{ .offset = addr + r.offset, .info = .{ .type = if (l.exe_imports == null) ty else if (l.arch == .aarch64) @backingInt(elf.R_AARCH64.JUMP_SLOT) else @backingInt(elf.R_X86_64.JUMP_SLOT), .sym = sym }, .addend = addend };
                         } else if (r.info.kind == .x86_64_dtpmod64)
                             .{ .offset = addr + r.offset, .info = .{ .type = @backingInt(elf.R_X86_64.DTPMOD64), .sym = 0 }, .addend = 0 }
                         else if (r.info.kind == .x86_64_tlsdesc)

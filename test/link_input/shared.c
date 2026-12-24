@@ -4,6 +4,7 @@
 int shared_counter = 41;
 extern int shared_counter_alias __attribute__((alias("shared_counter")));
 int shared_get(void) { return ++shared_counter_alias; }
+int (*shared_getter(void))(void) { return shared_get; }
 /* shared_twice, and what it was in the version before. */
 int shared_new(int x) { return 2 * x; }
 int shared_old(int x) { return 3 * x; }

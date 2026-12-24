@@ -4885,9 +4885,16 @@ symbol or a local becomes (section atom, value + addend).
   defines them at the copy too, since glibc's start code sets
   `__environ`. Upstream's link against its abilists stubs (`-target
   x86_64-linux-gnu`) misses those aliases and leaves `environ` null; its
-  native link against the system's libc.so.6 gets them, as bs does. A
-  function's address taken without the GOT (R_X86_64_32 in non-PIC code)
-  would need a canonical PLT entry and is still an error.
+  native link against the system's libc.so.6 gets them, as bs does. Two
+  names of one object that the program uses share its copy
+  (`Glibc.copyAliases`).
+- Function addresses: code that takes an import's address with PC32, 32
+  or 32S makes the executable's stub the function's address for every
+  module, the library included (`ElfDynamic.Export.Copy.stub`, a
+  canonical PLT entry). The stub's atom takes the import's key; its
+  .dynsym entry is undefined with the stub's address as its value, and
+  its own slot has a JUMP_SLOT relocation, the one kind the loader binds
+  past that entry, to the library's function.
 
 **Merged sections.** SHF_MERGE|SHF_STRINGS sections (`.rodata.str1.1`,
 which clang always emits) split into one content-addressed atom per

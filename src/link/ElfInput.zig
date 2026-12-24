@@ -144,13 +144,13 @@ pub const Object = struct {
     }
 };
 
-/// Parses an ELF64 x86_64 ET_REL in place.
 /// Whether a symbol of visibility `vis` (`visibility`'s values) is local
 /// to the output: STV_INTERNAL or STV_HIDDEN.
 fn hidden(vis: u2) bool {
     return vis == 1 or vis == 2;
 }
 
+/// Parses an ELF64 x86_64 ET_REL in place.
 pub fn parseObject(arena: Allocator, path: []const u8, bytes: []const u8) Error!Object {
     return parseObjectFor(arena, path, bytes, .x86_64);
 }
@@ -1525,7 +1525,8 @@ fn Converter(comptime Ctx: type) type {
             const R = elf.R_X86_64;
             const ty: R = @fromBackingInt(@intCast(r.r_type()));
             switch (ty) {
-                .@"64" => try c.add(off, .x86_64_abs64, t, r.r_addend),
+                // Code (movabs) is not the loader's to write.
+                .@"64" => try c.add(off, .x86_64_abs64, if (o.shdrs[index].sh_flags & elf.SHF_EXECINSTR == 0) t else .{ .key = try c.copied(index, sym, t, .x86_64_abs64_sym) orelse return 0, .offset = 0 }, r.r_addend),
                 .GOTPCREL, .GOTPCRELX, .REX_GOTPCRELX => try c.add(off, .x86_64_pc32, .{ .key = try c.slot(t, .x86_64_abs64), .offset = 0 }, r.r_addend),
                 .PLT32, .PC32 => {
                     const op = if (off >= 1) bytes[@intCast(off - 1)] else 0;
@@ -1533,9 +1534,9 @@ fn Converter(comptime Ctx: type) type {
                         try c.add(off, .x86_64_pc32, .{ .key = try c.stub(t, .x86_64_abs64, c.o.symName(c.o.syms[r.r_sym()])), .offset = 0 }, r.r_addend);
                         return 0;
                     }
-                    try c.add(off, .x86_64_pc32, .{ .key = try c.copied(index, sym) orelse return 0, .offset = 0 }, r.r_addend);
+                    try c.add(off, .x86_64_pc32, .{ .key = try c.copied(index, sym, t, .x86_64_abs64_sym) orelse return 0, .offset = 0 }, r.r_addend);
                 },
-                .@"32", .@"32S" => try c.add(off, if (ty == .@"32") .x86_64_abs32 else .x86_64_abs32s, .{ .key = try c.copied(index, sym) orelse return 0, .offset = 0 }, r.r_addend),
+                .@"32", .@"32S" => try c.add(off, if (ty == .@"32") .x86_64_abs32 else .x86_64_abs32s, .{ .key = try c.copied(index, sym, t, .x86_64_abs64_sym) orelse return 0, .offset = 0 }, r.r_addend),
                 // mov or add reg, [rip + x@gottpoff]: the slot is the GOT
                 // entry, as is.
                 .GOTTPOFF => try c.add(off, .x86_64_pc32, .{ .key = try c.slot(t, .x86_64_tpoff64), .offset = 0 }, r.r_addend),
@@ -1558,13 +1559,23 @@ fn Converter(comptime Ctx: type) type {
             return 0;
         }
 
-        /// The executable's copy of the data object `sym` names, or null
-        /// after reporting that it is not one.
-        fn copied(c: *Self, index: u32, sym: elf.Elf64_Sym) !?SymbolKey {
+        /// The executable's copy of the data object `t`, which `sym` names,
+        /// or its stub for the function, whose slot's relocation is of
+        /// `kind`: an atom with the import's own key, so that every
+        /// reference uses it. Null after reporting that a shared object has
+        /// neither.
+        fn copied(c: *Self, index: u32, sym: elf.Elf64_Sym, t: Target, kind: Atom.Reloc.Kind) !?SymbolKey {
             const o = c.o;
-            if (try c.ctx.copySym(o.symName(sym))) |key| return key;
-            try c.fail("{s}: section '{s}' takes the address of {s}, a function a shared library defines, without the GOT (non-PIC code does), which bs does not link yet; compile it with -fPIC", .{ o.path, o.sectionName(index), o.symName(sym) });
-            return null;
+            const name = o.symName(sym);
+            const size = try c.ctx.copySym(name) orelse {
+                try c.fail("{s}: section '{s}' takes the address of {s}, which another module defines, without the GOT (non-PIC code does); compile it with -fPIC", .{ o.path, o.sectionName(index), name });
+                return null;
+            };
+            if (size == 0) {
+                _ = if (kind == .x86_64_abs64_sym) try c.stub(t, kind, name) else try c.stubA64(t, kind);
+                c.atoms.items[c.atoms.items.len - 1].key = t.key;
+            }
+            return t.key;
         }
 
         /// A stub that jumps through `t`'s slot (`jmp [rip + slot]`, the
@@ -1799,7 +1810,7 @@ fn Converter(comptime Ctx: type) type {
                 .aarch64_branch26 => try c.add(r.r_offset, .aarch64_branch26, .{ .key = try c.stubA64(t, .aarch64_abs64), .offset = 0 }, r.r_addend),
                 .aarch64_got_load_page21 => try c.add(r.r_offset, .aarch64_page21, .{ .key = try c.slot(t, .aarch64_abs64), .offset = 0 }, 0),
                 .aarch64_got_load_pageoff12 => try c.add(r.r_offset, .aarch64_pageoff12, .{ .key = try c.slot(t, .aarch64_abs64), .offset = 0 }, 0),
-                .aarch64_page21, .aarch64_pageoff12 => try c.add(r.r_offset, kind, .{ .key = try c.copied(index, sym) orelse return, .offset = 0 }, r.r_addend),
+                .aarch64_page21, .aarch64_pageoff12 => try c.add(r.r_offset, kind, .{ .key = try c.copied(index, sym, t, .aarch64_abs64_sym) orelse return, .offset = 0 }, r.r_addend),
                 else => try c.fail("{s}: bs does not link relocation R_AARCH64_{s} against {s}, which a shared library defines, yet", .{ o.path, @tagName(@as(elf.R_AARCH64, @fromBackingInt(r.r_type()))), o.symName(sym) }),
             }
         }

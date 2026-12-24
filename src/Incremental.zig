@@ -1218,16 +1218,15 @@ fn linkWithObjects(
             return Emit.importKey(name);
         }
 
-        pub fn copySym(r: Self, name: []const u8) !?Atom.SymbolKey {
+        pub fn copySym(r: Self, name: []const u8) !?u64 {
             const size: u64 = if (Glibc.sharedSymbol(r.shared, name)) |s|
                 if (s.sym.object) s.sym.size else 0
             else s: {
                 const sym = r.glibc.?.get(name).?;
                 break :s if (sym.object) sym.size else 0;
             };
-            if (size == 0) return null;
             try r.copies.put(r.arena, try r.arena.dupe(u8, name), size);
-            return Emit.importKey(name);
+            return size;
         }
     };
     var export_keys: std.StringHashMapUnmanaged(Atom.SymbolKey) = .empty;
@@ -1288,7 +1287,8 @@ fn linkWithObjects(
     // key an earlier atom has, as `groupByOwner` drops them.
     var extra: std.ArrayList(Atom) = try .initCapacity(arena, converted.atoms.len + copies.count());
     extra.appendSliceAssumeCapacity(converted.atoms);
-    for (copies.keys(), copies.values()) |name, size| extra.appendAssumeCapacity(.{
+    const copy_aliases = try Glibc.copyAliases(arena, shared, &copies);
+    for (copies.keys(), copies.values()) |name, size| if (size != 0) extra.appendAssumeCapacity(.{
         .key = Emit.importKey(name),
         .name = name,
         .section = .bss,
@@ -1316,23 +1316,20 @@ fn linkWithObjects(
     values.appendAssumeCapacity(.{ .key = Emit.errors_len, .value = m.errorCount() });
     var dynamic: ElfDynamic.Options = .{};
     if (glibc) |g| {
-        // As `Emit.link`: the copied imports go to the end.
-        var n: usize = 0;
-        for (imports, 0..) |imp, i| if (!copies.contains(imp.name)) {
-            std.mem.swap(ElfObject.Import, &imports[n], &imports[i]);
-            n += 1;
-        };
+        const split = Emit.splitImports(imports, &copies, &copy_aliases);
         // The Zig exports and the objects' definitions, which the shared
         // libraries may name, as `Emit.convertInputs` gathers them.
         const defined = if (shared.len == 0 and !inc.rdynamic) exports else try std.mem.concat(arena, ElfObject.Export, &.{ exports, try objects.dynamicExports(resolver) });
-        dynamic = g.dynamicOptions(arena, imports[0..n], imports[n..], defined, shared, inc.lld, inc.rdynamic) catch |err| switch (err) {
+        dynamic = g.dynamicOptions(arena, split.imports, split.copies, defined, shared, inc.lld, inc.rdynamic) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             error.NotInGlibc => return inc.noLink("an import no shared library or glibc defines", .{}),
         };
         dynamic.runpath = inc.runpath;
     }
-    const aliases = try externAliases(arena, m, .{ .pack = pack_atoms, .extra = &.{}, .overrides = &overrides }, numbered) orelse
-        return inc.noLink("an extern slot's atom record is damaged", .{});
+    var aliases: std.ArrayList(Emit.Alias) = .empty;
+    try aliases.appendSlice(arena, try externAliases(arena, m, .{ .pack = pack_atoms, .extra = &.{}, .overrides = &overrides }, numbered) orelse
+        return inc.noLink("an extern slot's atom record is damaged", .{}));
+    for (copy_aliases.keys(), copy_aliases.values()) |name, of| try aliases.append(arena, .{ .key = Emit.importKey(name), .target = Emit.importKey(of), .addend = 0 });
     var diag: Elf.Diagnostic = .{};
     var swapped = pack_atoms.*;
     swapped.swaps = try inc.rtSwaps(arena, m, pack_atoms, numbered);
@@ -1342,9 +1339,9 @@ fn linkWithObjects(
         // An entry C defines inside its section's atom is at an alias
         // (`Emit.finish`).
         const entry: Atom.SymbolKey = @fromBackingInt(m.entry);
-        const all_aliases = if (entry != Emit.entry_alias_key) aliases else a: {
+        const all_aliases = if (entry != Emit.entry_alias_key) aliases.items else a: {
             const t = try objects.lookup(inc.entry_name orelse "main") orelse return inc.noLink("the objects no longer define the entry point", .{});
-            break :a try std.mem.concat(arena, Emit.Alias, &.{ aliases, &.{.{ .key = entry, .target = t.key, .addend = @intCast(t.offset) }} });
+            break :a try std.mem.concat(arena, Emit.Alias, &.{ aliases.items, &.{.{ .key = entry, .target = t.key, .addend = @intCast(t.offset) }} });
         };
         const macos = inc.macos.?;
         MachO.linkInput(gpa, io, out_dir, sub_path, with_inputs, .{
@@ -1377,7 +1374,7 @@ fn linkWithObjects(
         .strip = inc.strip,
         .local_symbols = try std.mem.concat(arena, Elf.LocalSymbol, &.{ converted.symbols, try Emit.aliasSymbols(arena, exports, rt) }),
         .input_sections = converted.sections,
-        .aliases = aliases,
+        .aliases = aliases.items,
         .dynamic = if (glibc != null) &dynamic else null,
     };
     Elf.linkInput(gpa, io, out_dir, sub_path, with_inputs, options) catch |err| return inc.linkFailed(err, diag);
