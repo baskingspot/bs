@@ -1649,7 +1649,9 @@ inline fn itemOf(ip: *const InternPool, index: Index) ItemRef {
 
 /// The `Key` tag of `index`, from its item tag alone.
 pub inline fn keyTag(ip: *const InternPool, index: Index) KeyTag {
-    return keyTagOf(ip.itemOf(index).tag);
+    assert(index != .none);
+    const u = ip.unwrapIndex(@backingInt(index));
+    return keyTagOf(u.local.items.view()[u.index].tag);
 }
 
 fn keyTagOf(tag: Tag) KeyTag {
@@ -2408,7 +2410,7 @@ pub fn intValue(ip: *const InternPool, comptime T: type, index: Index) ?T {
 // ---------------------------------------------------------------------------
 // Static keys
 
-const static_keys = blk: {
+pub const static_keys = blk: {
     const u = std.lang.Signedness.unsigned;
     const s = std.lang.Signedness.signed;
     const vec = struct {

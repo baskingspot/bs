@@ -42,9 +42,22 @@ pub const Class = enum {
     special,
 };
 
-pub fn class(ip: *const InternPool, ty: Index) Class {
-    // Hot: reads the item tag, not the whole key.
-    return switch (ip.keyTag(ty)) {
+/// The classes of the static items that are types: half the types asked
+/// about, answered without reading their items.
+const static_classes: [InternPool.static_len]?Class = blk: {
+    @setEvalBranchQuota(10_000);
+    var classes: [InternPool.static_len]?Class = undefined;
+    for (&classes, InternPool.static_keys) |*c, key| c.* = switch (key) {
+        .simple_type => |t| simpleClass(t),
+        else => keyClass(key),
+    };
+    break :blk classes;
+};
+
+/// The class of a type with a key of tag `tag`, null for a value's. Every
+/// simple type is static.
+fn keyClass(tag: InternPool.KeyTag) ?Class {
+    return switch (tag) {
         .int_type => .int,
         .ptr_type => .pointer,
         .array_type => .array,
@@ -59,24 +72,34 @@ pub fn class(ip: *const InternPool, ty: Index) Class {
         .opaque_type => .@"opaque",
         .tuple_type => .tuple,
         .func_type => .@"fn",
-        .simple_type => switch (ip.simpleType(ty)) {
-            .f16, .f32, .f64, .f80, .f128, .c_longdouble => .float,
-            .usize, .isize, .c_char, .c_short, .c_ushort, .c_int, .c_uint, .c_long, .c_ulong, .c_longlong, .c_ulonglong => .int,
-            .anyopaque => .@"opaque",
-            .bool => .bool,
-            .void => .void,
-            .type => .type,
-            .anyerror, .adhoc_inferred_error_set => .error_set,
-            .comptime_int => .comptime_int,
-            .comptime_float => .comptime_float,
-            .noreturn => .noreturn,
-            .null => .null,
-            .undefined => .undefined,
-            .enum_literal => .enum_literal,
-            .generic_poison, .calling_convention, .clobbers => .special,
-        },
-        else => unreachable, // not a type
+        else => null,
     };
+}
+
+fn simpleClass(t: InternPool.SimpleType) Class {
+    return switch (t) {
+        .f16, .f32, .f64, .f80, .f128, .c_longdouble => .float,
+        .usize, .isize, .c_char, .c_short, .c_ushort, .c_int, .c_uint, .c_long, .c_ulong, .c_longlong, .c_ulonglong => .int,
+        .anyopaque => .@"opaque",
+        .bool => .bool,
+        .void => .void,
+        .type => .type,
+        .anyerror, .adhoc_inferred_error_set => .error_set,
+        .comptime_int => .comptime_int,
+        .comptime_float => .comptime_float,
+        .noreturn => .noreturn,
+        .null => .null,
+        .undefined => .undefined,
+        .enum_literal => .enum_literal,
+        .generic_poison, .calling_convention, .clobbers => .special,
+    };
+}
+
+pub fn class(ip: *const InternPool, ty: Index) Class {
+    // Hot: reads a table or the item tag, not the whole key.
+    const i = @backingInt(ty);
+    if (i < InternPool.static_len) return static_classes[i].?;
+    return keyClass(ip.keyTag(ty)).?;
 }
 
 pub fn isInt(ip: *const InternPool, ty: Index) bool {
