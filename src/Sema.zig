@@ -3885,7 +3885,8 @@ fn ptrType(sema: *Sema, info: InternPool.PtrType) !Index {
     // As upstream, a pointer to all the bits of its host integer is no bit
     // pointer (`&s.x` of `packed struct { x: u32 }`).
     if (p.packed_offset.host_size != 0 and p.flags.vector_index == 0) {
-        if (Type.packedBits(sema.ip, p.child) == p.packed_offset.host_size * 8) p.packed_offset.host_size = 0;
+        const bits = Type.packedBits(sema.ip, p.child) orelse 0;
+        if (bits == @as(u32, p.packed_offset.host_size) * 8) p.packed_offset.host_size = 0;
     }
     return sema.intern(.{ .ptr_type = p });
 }
@@ -4788,17 +4789,9 @@ fn zirLoop(sema: *Sema, parent: *Block, inst: Zir.Inst.Index) CompileError!Ref {
 
     var outer = parent.child();
     defer outer.deinitInsts();
+    outer.branch_src = parent.nodeSrc(data.src_node);
     try outer.instructions.append(gpa, loop_inst);
-    if (label.merges.results.items.len == 0) {
-        try parent.instructions.append(gpa, loop_inst);
-        return .unreachable_value;
-    }
-    const src = parent.nodeSrc(data.src_node);
-    for (label.merges.results.items, label.merges.srcs.items) |result, result_src| try sema.validateRuntimeValue(parent, if (isNoSrc(result_src)) src else result_src, result);
-    const result_ty = try sema.resolvePeerTypesAt(parent, src, label.merges.results.items, label.merges.srcs.items);
-    for (label.merges.brs.items, label.merges.results.items) |br, result| try sema.coerceBrOperand(&outer, br, result_ty, result, src);
-    try sema.addBlock(parent, block_inst, result_ty, outer.instructions.items);
-    return block_inst.toRef();
+    return sema.resolveBlock(parent, parent.nodeSrc(data.src_node), &outer, &label.merges);
 }
 
 /// Returns the body to continue with if the condition is comptime-known.
@@ -6155,7 +6148,9 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const extra = sema.code.extraData(Zir.Inst.BinNode, ext.operand).data;
             const src = block.nodeSrc(extra.node);
             const ptr = sema.resolveInst(extra.lhs);
-            if (Type.class(sema.ip, sema.typeOf(ptr)) != .pointer) return sema.fail(block, src, "expected pointer, found '{f}'", .{sema.fmtType(sema.typeOf(ptr))});
+            const ptr_ty = sema.typeOf(ptr);
+            if (Type.class(sema.ip, ptr_ty) != .pointer and !(Type.class(sema.ip, ptr_ty) == .optional and Type.class(sema.ip, Type.childType(sema.ip, ptr_ty)) == .pointer))
+                return sema.fail(block, sema.callArgSrc(src, false, 0), "expected pointer type, found '{f}'", .{sema.fmtType(sema.typeOf(ptr))});
             const opts_ty = try sema.analyzeAsType(block, src, try sema.stdLangDecl(block, src, "PrefetchOptions"));
             _ = try sema.resolveConstValue(block, src, try sema.coerce(block, opts_ty, sema.resolveInst(extra.rhs), src), "prefetch options must be comptime-known");
             break :blk .void_value;
@@ -7491,22 +7486,22 @@ fn atomicElemType(sema: *Sema, block: *Block, src: Src, ty: Index) CompileError!
 }
 
 /// The pointer operand (argument 1) of the atomic builtin call at
-/// `call_src`, which stores through it, and its element type, which is
-/// argument 0.
-fn atomicPtr(sema: *Sema, block: *Block, call_src: Src, ref: Zir.Inst.Ref) CompileError!struct { Ref, Index } {
+/// `call_src`, as a pointer to `elem_ty`, its element type (argument 0).
+fn atomicPtr(sema: *Sema, block: *Block, call_src: Src, elem_ty: Index, ref: Zir.Inst.Ref, is_const: bool) CompileError!Ref {
     const ip = sema.ip;
-    const src = sema.callArgSrc(call_src, false, 1);
     const ptr = sema.resolveInst(ref);
     const ptr_ty = sema.typeOf(ptr);
-    if (Type.class(ip, ptr_ty) != .pointer or Type.ptrInfo(ip, ptr_ty).flags.size != .one)
-        return sema.fail(block, src, "expected single pointer, found '{f}'", .{sema.fmtType(ptr_ty)});
-    const info = Type.ptrInfo(ip, ptr_ty);
-    if (info.flags.is_const) return sema.fail(block, src, "cannot assign to constant", .{});
-    try sema.atomicElemType(block, sema.callArgSrc(call_src, false, 0), info.child);
+    try sema.atomicElemType(block, sema.callArgSrc(call_src, false, 0), elem_ty);
     // As upstream's checkAtomicPtrOperand: the pointer coerces to one of
     // natural alignment.
-    const want = try sema.ptrType(.{ .child = info.child, .flags = .{ .is_volatile = info.flags.is_volatile, .is_allowzero = info.flags.is_allowzero, .address_space = info.flags.address_space } });
-    return .{ try sema.coerce(block, want, ptr, src), info.child };
+    var want: InternPool.PtrType = .{ .child = elem_ty, .flags = .{ .is_const = is_const } };
+    if (Type.class(ip, ptr_ty) == .pointer) {
+        const flags = Type.ptrInfo(ip, ptr_ty).flags;
+        want.flags.is_volatile = flags.is_volatile;
+        want.flags.is_allowzero = flags.is_allowzero;
+        want.flags.address_space = flags.address_space;
+    }
+    return sema.coerce(block, try sema.ptrType(want), ptr, sema.callArgSrc(call_src, false, 1));
 }
 
 /// `const a, const b = operand;`: the operand must be an array, vector, or
@@ -7531,8 +7526,7 @@ fn zirAtomicLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     const extra = sema.code.extraData(Zir.Inst.AtomicLoad, data.payload_index).data;
     const src = block.nodeSrc(data.src_node);
     const elem_ty = try sema.resolveType(block, sema.callArgSrc(src, false, 0), extra.elem_type);
-    try sema.atomicElemType(block, sema.callArgSrc(src, false, 0), elem_ty);
-    const ptr = try sema.coerce(block, try sema.ptrType(.{ .child = elem_ty, .flags = .{ .is_const = true } }), sema.resolveInst(extra.ptr), sema.callArgSrc(src, false, 1));
+    const ptr = try sema.atomicPtr(block, src, elem_ty, extra.ptr, true);
     switch (try sema.atomicOrder(block, sema.callArgSrc(src, false, 2), extra.ordering)) {
         .release, .acq_rel => return sema.fail(block, sema.callArgSrc(src, false, 2), "@atomicLoad atomic ordering must not be release or acq_rel", .{}),
         else => {},
@@ -7545,8 +7539,9 @@ fn zirAtomicStore(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     const data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const extra = sema.code.extraData(Zir.Inst.AtomicStore, data.payload_index).data;
     const src = block.nodeSrc(data.src_node);
-    const ptr, const elem_ty = try sema.atomicPtr(block, src, extra.ptr);
-    const operand = try sema.coerce(block, elem_ty, sema.resolveInst(extra.operand), sema.callArgSrc(src, false, 2));
+    const operand = sema.resolveInst(extra.operand);
+    const elem_ty = sema.typeOf(operand);
+    const ptr = try sema.atomicPtr(block, src, elem_ty, extra.ptr, false);
     switch (try sema.atomicOrder(block, sema.callArgSrc(src, false, 3), extra.ordering)) {
         .acquire, .acq_rel => return sema.fail(block, sema.callArgSrc(src, false, 3), "@atomicStore atomic ordering must not be acquire or acq_rel", .{}),
         else => {},
@@ -7565,12 +7560,13 @@ fn zirAtomicRmw(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
     const data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const extra = sema.code.extraData(Zir.Inst.AtomicRmw, data.payload_index).data;
     const src = block.nodeSrc(data.src_node);
-    const ptr, const elem_ty = try sema.atomicPtr(block, src, extra.ptr);
+    const operand = sema.resolveInst(extra.operand);
+    const elem_ty = sema.typeOf(operand);
+    const ptr = try sema.atomicPtr(block, src, elem_ty, extra.ptr, false);
     const op_ty = try sema.stdLangType(block, src, "AtomicRmwOp");
     const op_src = sema.callArgSrc(src, false, 2);
     const op_val = try sema.resolveConstValue(block, op_src, try sema.coerce(block, op_ty, sema.resolveInst(extra.operation), op_src), "'@atomicRmw' operation must be comptime-known");
     const op: std.lang.AtomicRmwOp = @fromBackingInt(@intCast(ip.intValue(u64, ip.keyPayload(.enum_tag, op_val).int).?));
-    const operand = try sema.coerce(block, elem_ty, sema.resolveInst(extra.operand), sema.callArgSrc(src, false, 3));
     if (try sema.atomicOrder(block, sema.callArgSrc(src, false, 4), extra.ordering) == .unordered)
         return sema.fail(block, sema.callArgSrc(src, false, 4), "@atomicRmw atomic ordering must not be unordered", .{});
     const class = Type.class(ip, elem_ty);
@@ -7614,9 +7610,10 @@ fn zirCmpxchg(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
     const ext = sema.code.instructions.items(.data)[@backingInt(inst)].extended;
     const extra = sema.code.extraData(Zir.Inst.Cmpxchg, ext.operand).data;
     const src = block.nodeSrc(extra.node);
-    const ptr, const elem_ty = try sema.atomicPtr(block, src, extra.ptr);
+    const expected = sema.resolveInst(extra.expected_value);
+    const elem_ty = sema.typeOf(expected);
     if (Type.class(ip, elem_ty) == .float) return sema.fail(block, sema.callArgSrc(src, false, 0), "expected bool, integer, enum, packed struct, or pointer type; found '{f}'", .{sema.fmtType(elem_ty)});
-    const expected = try sema.coerce(block, elem_ty, sema.resolveInst(extra.expected_value), sema.callArgSrc(src, false, 2));
+    const ptr = try sema.atomicPtr(block, src, elem_ty, extra.ptr, false);
     const new = try sema.coerce(block, elem_ty, sema.resolveInst(extra.new_value), sema.callArgSrc(src, false, 3));
     const success_src = sema.callArgSrc(src, false, 4);
     const failure_src = sema.callArgSrc(src, false, 5);
@@ -9541,6 +9538,10 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
                 if ((s.ptr.flags.size == .c or sc == .optional) and !sema.isDoublePtr(s.ptr.child) and try sema.ptrAttributesCoerce(block, src, d.ptr, s.ptr))
                     return try sema.coerceInMemory(block, src, dest_ty, inst);
             };
+            // As at run time, a null C or allowzero pointer is the null
+            // optional. Upstream makes it one that is not null at comptime.
+            if (Type.optionalReprIsPtr(ip, child)) if (val) |v| if (ip.keyTag(v) == .ptr and isNullPtr(ip, v) and try sema.ptrCastCoercible(block, src, child, src_ty))
+                return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = .none } }));
             try sema.checkIntPayload(block, src, dest_ty, src_ty, child, val);
             const payload = (try sema.coerceInner(block, child, inst, src)) orelse return null;
             if (sema.resolveValue(payload)) |pv| return .fromInterned(try sema.intern(.{ .opt = .{ .ty = dest_ty, .val = pv } }));
@@ -10194,10 +10195,6 @@ fn coerceInMemory(sema: *Sema, block: *Block, src: Src, dest_ty: Index, inst: Re
     const dc = Type.class(ip, dest_ty);
     const plain_ptr = Type.class(ip, src_ty) == .pointer and !(Type.isSlice(ip, src_ty) or AddressType.of(ip, src_ty).?.zero);
     if (sema.resolveValue(inst)) |v| {
-        // Upstream makes a null C or allowzero pointer a non-null optional
-        // here, though a null one at run time.
-        if (dc == .optional and ip.keyTag(v) == .ptr and isNullPtr(ip, v))
-            return sema.fail(block, src, "null pointer casted to type '{f}'", .{sema.fmtType(Type.childType(ip, dest_ty))});
         return .fromInterned(try sema.retypeInMemory(v, dest_ty));
     }
     if (dc == .pointer) {

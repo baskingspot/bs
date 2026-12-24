@@ -10897,6 +10897,11 @@ computes the right one instead of copying the bug:
   so its symbols are undefined at link time; bs assembles it as
   upstream's LLVM backend does ("Container-level assembly").
 
+- *A null C pointer as an optional at comptime.* `@as(?*T, c)` of a null
+  `[*c]T`, or of an allowzero pointer to address 0, is null at run time.
+  Upstream's comptime gives an optional that is not null and holds
+  address 0; bs gives null.
+
 - *`extern threadlocal` that a shared library defines.* Zig 0.17.0's
   self-hosted x86_64 backend reaches every thread-local of a non-PIC
   executable local-exec, and its linker resolves that reference to the

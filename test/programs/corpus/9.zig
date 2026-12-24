@@ -7039,3 +7039,39 @@ pub const case_5735 = .{ struct {
         return if (n == 0) @sizeOf(@TypeOf(x)) else anon(.{ .a = x }, n - 1);
     }
 }.start, 0 };
+/// The value of a loop whose `else` alone gives one is comptime-known.
+pub const case_5736 = .{ struct {
+    fn isNull(x: anytype) bool {
+        return @TypeOf(x) == @TypeOf(null);
+    }
+    noinline fn pass(b: bool) bool {
+        return b;
+    }
+    pub fn start() u32 {
+        if (!isNull(for (0..2) |_| {} else null)) return 1;
+        const n = while (pass(false)) {} else 5;
+        const array: [n]u8 = @splat(1);
+        const T = for ("ab") |_| {} else u16;
+        return array.len + @sizeOf(T);
+    }
+}.start, 7 };
+/// A null C pointer or address zero is a null optional at comptime too, and
+/// an atomic load reads through a volatile pointer.
+pub const case_5737 = .{ struct {
+    noinline fn isNull(p: ?*const u8) bool {
+        return p == null;
+    }
+    pub fn start() u32 {
+        const c: [*c]const u8 = null;
+        const zero: *allowzero const u8 = @ptrFromInt(0);
+        if (!isNull(c)) return 1;
+        if (!isNull(zero)) return 2;
+        if (!comptime (@as(?*const anyopaque, c) == null)) return 3;
+        if (comptime (@as(??*const u8, c) == null)) return 4;
+        if (comptime (@as(?[*c]const u8, c) == null)) return 5;
+        if (comptime (@as(?*const u8, @as([*c]const u8, "a")) == null)) return 6;
+        var v: u8 = 7;
+        const p: *volatile u8 = &v;
+        return @atomicLoad(u8, p, .monotonic);
+    }
+}.start, 7 };
