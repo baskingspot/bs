@@ -101,6 +101,9 @@ pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Opt
 /// A compilation that is built again for each update.
 pub const Listener = struct {
     init: std.process.Init,
+    /// What the last update allocated, its reply included: a session under
+    /// `--watch` has any number of updates.
+    scratch: std.heap.ArenaAllocator,
     job: compilation.Job,
     outs: [2]Output,
     /// Which bs `bs build` last ran with this local cache, an input of
@@ -165,15 +168,20 @@ pub const Listener = struct {
         const id = try Io.Dir.path.join(arena, &.{ job.cache_dirs.local, BuildRunner.compiler_file });
         return .{
             .init = init,
+            .scratch = .init(init.gpa),
             .job = job,
             .outs = outs,
             .compiler_id = if (Io.Dir.cwd().access(io, id, .{})) |_| id else |_| null,
         };
     }
 
+    /// The reply is valid until the next update.
     pub fn update(l: *Listener, node: std.Progress.Node) !Reply {
-        const io = l.init.io;
-        const arena = l.init.arena.allocator();
+        _ = l.scratch.reset(.free_all);
+        var init = l.init;
+        init.arena = &l.scratch;
+        const io = init.io;
+        const arena = l.scratch.allocator();
         const job = &l.job;
         const cwd = Io.Dir.cwd();
         // First, for its lock: another build of this compilation may be
@@ -193,7 +201,7 @@ pub const Listener = struct {
         };
         const out_path = l.outs[current].bin;
         var inputs: std.ArrayList(u8) = .empty;
-        const outcome = try compilation.compile(l.init, job, if (inc) |*i| i else null, out_path, alt_path, node, &inputs);
+        const outcome = try compilation.compile(init, job, if (inc) |*i| i else null, out_path, alt_path, node, &inputs);
         // `finishRecord` ends a verifying child whose nodes are the edit
         // build's, so this one could not build what the edit build did.
         if (inc) |i| if (i.verify == .full) {
@@ -205,7 +213,7 @@ pub const Listener = struct {
         if (outcome == .ok) {
             if (outcome.ok.at_alt) current = 1 - current;
             const o = l.outs[current];
-            if (o.docs) |p| try compilation.emitDocs(l.init, job, p, outcome.ok.cache_hit);
+            if (o.docs) |p| try compilation.emitDocs(init, job, p, outcome.ok.cache_hit);
             output = o;
         }
         return .{
