@@ -63,7 +63,10 @@ given build.
   names nothing else of its file but `std` and `builtin` to another file
   of its directory, imported back under its name; add container-level
   assembly (`comptime { asm (...); }`, a function nothing references),
-  add or remove an extra `ret` in it (bs assembles few instructions), or remove it.
+  add or remove an extra `ret` in it (bs assembles few instructions), or remove it;
+  add a `union(enum(u8))` whose tag has a value from another file, with a
+  function that reads the tag's type through `@typeInfo` and panics on a
+  stale value, or change that value; swap two neighboring tests.
 - No-ops for the program: a blank line (which moves every line below,
   so debug info and source locations change), a comment line, a touch.
 - Breaks: an unused local constant (an AstGen error), a syntax error, or
@@ -98,8 +101,8 @@ Findings, by class (`.work/found/<class>-<project>-<seed>-<time>/`):
   (docs/slop/architecture.md, determinism rule 2), so when the records
   end in a log only the layout may differ: then the symbols and their
   sizes must be the same, and the two binaries must behave the same.
-- `behavior`: the binaries run differently (tests: exit status and
-  summary line; executables: exit status and stdout).
+- `behavior`: the binaries run differently (tests: exit status,
+  summary line and the order of the tests' names; executables: exit status and stdout).
 
 The full build and the build without the cache may differ in bytes but
 not in behavior: the cache keeps the last build's error codes, a build

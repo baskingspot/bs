@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zlib
 from typing import ClassVar
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -295,6 +296,9 @@ class Editor:
         "asm_add": 1,
         "asm_edit": 2,
         "asm_remove": 1,
+        "tag_add": 1,
+        "tag_value": 3,
+        "test_swap": 2,
         # No-ops for the program: they move lines, or nothing.
         "blank_line": 3,
         "comment": 2,
@@ -751,6 +755,60 @@ class Editor:
             if set(d["uses"]) <= {"std", "builtin"} and d["kind"] in ("fn", "const") and d["end"] - d["start"] < 4000
         ]
 
+    # A union whose tag has a value from another file, read through
+    # `@typeInfo`: an edit there changes the enum and no source of its own.
+    TAG_RE = rb"\npub const (bs_eh_tag\w+): u8 = (\d+);\n"
+
+    def e_tag_add(self):
+        rel, info = self.pick_file(lambda i: bool(self._bodies(i)))
+        siblings = [f for f in self.files if f != rel and rel and os.path.dirname(f) == os.path.dirname(rel)]
+        if not siblings:
+            return None
+        dest = self.rng.choice(siblings)
+        n = self.name()
+        call, where = self._insert_stmt(rel, info, f"if (bsEhTag{n}(1) == 255) unreachable;")
+        end, dest_end = len(self.read(rel)), len(self.read(dest))
+        union = f"""
+const BsEhU{n} = union(enum(u8)) {{ a: u8 = @import("{os.path.basename(dest)}").bs_eh_tag{n}, b: u8 = 200 }};
+noinline fn bsEhTag{n}(x: u8) u8 {{
+    const T = @typeInfo(BsEhU{n}).@"union".tag_type.?;
+    const u: BsEhU{n} = if (x == 0) .{{ .b = x }} else .{{ .a = x }};
+    if (@backingInt(@as(T, u)) != @import("{os.path.basename(dest)}").bs_eh_tag{n}) @panic("stale tag");
+    return @backingInt(T.a);
+}}
+"""
+        return [
+            op(rel, end, end, union),
+            call,
+            op(dest, dest_end, dest_end, f"\npub const bs_eh_tag{n}: u8 = {self.rng.randrange(100)};\n"),
+        ], f"{rel}: adds union BsEhU{n}, read in {where}, with a tag value from {dest}"
+
+    def e_tag_value(self):
+        for rel in self.rng.sample(self.files, len(self.files)):
+            ms = list(re.finditer(self.TAG_RE, self.read(rel)))
+            if ms:
+                m = self.rng.choice(ms)
+                value = (int(m.group(2)) + 1 + self.rng.randrange(98)) % 100
+                return [op(rel, m.start(2), m.end(2), str(value))], f"{rel}: {m.group(1).decode()} becomes {value}"
+        return None
+
+    # A top-level test, whose braces stand at the start of a line.
+    TEST_RE = rb"(?m)^test [^\n]*\{\n(?:(?!\}|test )[^\n]*\n)*\}\n"
+
+    def e_test_swap(self):
+        for _ in range(20):
+            rel = self.choose_file()
+            data = self.read(rel)
+            tests = list(re.finditer(self.TEST_RE, data))
+            if len(tests) < 2:
+                continue
+            i = self.rng.randrange(len(tests) - 1)
+            a, b = tests[i : i + 2]
+            return [
+                op(rel, a.start(), b.end(), (b.group(0) + data[a.end() : b.start()] + a.group(0)).decode())
+            ], f"{rel}: swaps tests {i} and {i + 1}"
+        return None
+
     def e_blank_line(self):
         rel = self.choose_file()
         at = self._line_start(rel)
@@ -886,7 +944,9 @@ class Session:
             return "timeout"
         if self.p.is_test:
             m = corpus.TEST_SUMMARY.search(err)
-            return f"exit {code}, " + (m.group(1) if m else "no summary")
+            # The runner names each test as it starts it.
+            order = zlib.crc32("\n".join(re.findall(r"(?m)^\d+/\d+ (.+?)\.\.\.", err)).encode())
+            return f"exit {code}, " + (m.group(1) if m else "no summary") + f", test order {order:08x}"
         # argv[0] and addresses differ between the two paths: compare the
         # exit status and stdout.
         return f"exit {code}\n{out}"
