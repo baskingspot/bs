@@ -1778,7 +1778,6 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
     inc.replay = r;
     zcu.replay = r;
     emit.lazy = r.lazy;
-    emit.inputs_deferred = r.lazy and inc.link_objects.len != 0 and inc.output == .exe;
 }
 
 // ---------------------------------------------------------------------------
@@ -3029,8 +3028,8 @@ fn verifyReplay(inc: *Incremental) !void {
 pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit, out_dir: Io.Dir, sub_path: []const u8) !?bool {
     const r = inc.replay orelse return null;
     if (!r.lazy) return null;
-    if (emit.needs_inputs) {
-        if (inc.timing) print("cache: building again eagerly: a declaration's data takes the address of a link input's symbol\n", .{});
+    if (emit.extern_data) {
+        if (inc.timing) print("cache: building again eagerly: a declaration's data takes the address of an external symbol\n", .{});
         return inc.fallBack();
     }
     if (r.late_unmapped) {

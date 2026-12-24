@@ -5409,9 +5409,9 @@ value model:
   880 bytes ("builds whose builtin differs" in `src/compile_tests/edits.zig`). A
   lazy build keeps the data it does not lower, as the last build bound
   it (its inputs are unchanged, else it is eager, and it falls back when
-  the exports change). It does not load link inputs, so one that lowers
-  data naming an extern symbol builds again eagerly
-  (`Emit.inputs_deferred`). An undefined symbol in data is a compile
+  the exports change). It loads no link inputs and knows only the
+  exports of what it analyzed or loaded, so one that lowers data naming
+  an extern symbol builds again eagerly (`Emit.extern_data`). An undefined symbol in data is a compile
   error (`lowerNav` records it as `Emit.failed`).
 - A variable whose value is wholly undefined, or lowers to zeros with
   no relocations, is a zero-filled atom, as LLVM places it: `.bss`
@@ -7157,8 +7157,8 @@ records only what changed, and links from the manifest.
   `builtin.test_functions`'s data, which names its tests: until
   2026-11-14 such a build failed with an undefined symbol), a
   declaration's data lowered for the first time without its
-  unit being analyzed, data with the address of a link input's symbol
-  (`Emit.inputs_deferred`), or a change in the link's inputs outside the atoms
+  unit being analyzed, data with the address of an external symbol
+  (`Emit.extern_data`), or a change in the link's inputs outside the atoms
   (external symbols, whether the error name table is written, and new
   error names while it is). `BS_CACHE_TIMING` says why.
 - *Failing lazily.* A lazy build that fails prints its errors without

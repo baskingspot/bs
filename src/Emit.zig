@@ -201,12 +201,11 @@ allow_undefined: bool,
 /// An executable's object and archive inputs, which `sync` pulls archive
 /// members for and `finish` converts into atoms.
 inputs: ?Inputs = null,
-/// A lazy edit build with link inputs, whose relink from the manifest
-/// converts them and binds the externs (`Incremental.linkFrom`): a
-/// declaration's data cannot bind to them here, so `externDataTarget` sets
-/// `needs_inputs` and the build goes eager (`Incremental.finishLazy`).
-inputs_deferred: bool,
-needs_inputs: bool,
+/// A lazy edit build lowered a declaration's data that names an external
+/// symbol. It knows only the exports of what it analyzed or loaded, and
+/// not what the link inputs define (`Incremental.linkFrom` converts them),
+/// so it cannot bind the symbol and goes eager (`Incremental.finishLazy`).
+extern_data: bool,
 /// An executable with object, archive or C inputs, eager or lazy, set
 /// before the workers start: an `extern threadlocal` may name one of the
 /// inputs' (`tlsTarget`).
@@ -708,7 +707,7 @@ fn putAsmLabel(emit: *Emit, name: []const u8, label: AsmLabel) !void {
 }
 
 pub fn init(gpa: Allocator, zcu: *Zcu) Emit {
-    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .named_bounds = .empty, .link_sections = .empty, .ordered = null, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .inputs_deferred = false, .needs_inputs = false, .has_inputs = false, .imports = .empty, .copies = .empty, .copy_aliases = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
+    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .named_bounds = .empty, .link_sections = .empty, .ordered = null, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .extern_data = false, .has_inputs = false, .imports = .empty, .copies = .empty, .copy_aliases = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
 }
 
 pub fn deinit(emit: *Emit) void {
@@ -2592,8 +2591,8 @@ fn externTarget(emit: *Emit, name: []const u8, weak: bool) !?ExternTarget {
 /// data. A declaration's data, which `lowerNavs` writes once analysis is
 /// done, binds it directly: a lazy build keeps the data it does not
 /// lower, bound as the last build bound it (its inputs are those, and it
-/// falls back if the exports change); one with link inputs that lowers
-/// such data goes eager (`inputs_deferred`). Constants that functions
+/// falls back if the exports change), and goes eager if it lowers such
+/// data (`extern_data`). Constants that functions
 /// read are written while analysis runs, before the exports and inputs
 /// are complete: they relocate to `externAddrKey`, which the link binds
 /// as the symbol's slot.
@@ -2608,9 +2607,9 @@ pub fn externDataTarget(emit: *Emit, name: []const u8) !ExternTarget {
         _ = try emit.useExtern(name, false);
         return .{ .key = externAddrKey(name) };
     }
-    if (emit.inputs_deferred) {
+    if (emit.lazy) {
         // Any key: the build does not link.
-        emit.needs_inputs = true;
+        emit.extern_data = true;
         return .{ .key = externSlotKey(name) };
     }
     return try emit.externTarget(name, false) orelse {

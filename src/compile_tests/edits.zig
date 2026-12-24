@@ -873,7 +873,7 @@ test "edits of a program whose data names an object's" {
             for ([_][3][]const u8{
                 .{ "fns[i](1)", "fns[i](2)", "from the manifest" },
                 .{ "{ c_msg, c_msg + 7 }", "{ c_msg, c_msg + 8 }", "from the manifest" },
-                .{ ".msg = c_msg + 7", ".msg = c_msg + 6", "a declaration's data takes the address of a link input's symbol" },
+                .{ ".msg = c_msg + 7", ".msg = c_msg + 6", "a declaration's data takes the address of an external symbol" },
                 .{ "{ &c_fn, &c_fn }", "{ &c_fn, @extern(*const fn (c_long) callconv(.c) c_long, .{ .name = \"c_other\" }) }", "external symbols changed" },
             }) |edit| {
                 now = try std.mem.replaceOwned(u8, p.arena, now, edit[0], edit[1]);
@@ -1154,6 +1154,11 @@ test "edits of an export that code reaches without a slot" {
             try p.write("x.zig", "export var x: u8 = 5;\n");
             for ([_][]const u8{ "3", "@extern(*u8, .{ .name = \"x\", .relocation = .pcrel, .visibility = .hidden }).*" }, [_]u8{ 3, 5 }) |value, code| {
                 try p.write("m.zig", try p.arena.print("comptime {{\n    _ = @import(\"x.zig\");\n}}\nnoinline fn get() u8 {{\n    return {s};\n}}\npub fn main() u8 {{\n    return get();\n}}\n", .{value}));
+                try p.expectExit("m.zig", .{ .donors = false, .verify = false }, code);
+            }
+            // The same of data, which binds without a slot too.
+            for ([_][]const u8{ "&y", "@extern(*u8, .{ .name = \"x\" })" }, [_]u8{ 9, 5 }) |value, code| {
+                try p.write("m.zig", try p.arena.print("comptime {{\n    _ = @import(\"x.zig\");\n}}\nvar y: u8 = 9;\nvar ptr: *u8 = {s};\npub fn main() u8 {{\n    return ptr.*;\n}}\n", .{value}));
                 try p.expectExit("m.zig", .{ .donors = false, .verify = false }, code);
             }
         }
