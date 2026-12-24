@@ -473,6 +473,8 @@ pub const AtomSlice = struct {
         prefetchSlice(u8, n.name);
     }
 
+    pub inline fn prefetchHeaders(_: AtomSlice, _: usize, _: usize) void {}
+
     /// Debug entry `j` is written soon.
     pub inline fn prefetchDebug(s: AtomSlice, j: usize) void {
         const n = &s.debug_entries[j];
@@ -2113,6 +2115,7 @@ fn LinkOf(comptime Input: type) type {
             for (l.places[begin..end], begin..) |*p, i| {
                 // The numbered path's first read of each atom; the key
                 // path checked them in `gatherKeys`.
+                if (numbered) l.input.prefetchHeaders(i, end);
                 if (numbered and !l.input.check(i)) {
                     l.fail(chunk, i, error.InvalidInput, .{});
                     continue;
@@ -3007,6 +3010,10 @@ pub const TestInput = struct {
 
     pub fn prefetch(t: TestInput, i: usize, comptime keys: bool) void {
         t.slice.prefetch(i, keys);
+    }
+
+    pub fn prefetchHeaders(t: TestInput, i: usize, end: usize) void {
+        t.slice.prefetchHeaders(i, end);
     }
 
     pub fn prefetchDebug(t: TestInput, j: usize) void {

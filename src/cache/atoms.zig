@@ -282,6 +282,13 @@ fn debugValid(atom_len: usize, d: *const Atom.Debug) bool {
     return true;
 }
 
+/// Where the debug header of the record at `rec` is, if it has one, which
+/// may not have passed `check`: only for a prefetch.
+pub inline fn debugHeaderOf(rec: [*]align(alignment) const u8) [*]const u8 {
+    const h: *const Header = @ptrCast(rec);
+    return @ptrFromInt(@intFromPtr(rec) +% @sizeOf(Header) +% 16 * @as(usize, h.targets_len) +% @sizeOf(Atom.Reloc) * @as(usize, h.relocs_len));
+}
+
 /// The atom and debug info of a record that passed `check`, without
 /// checking it again. The slices point into the record.
 pub inline fn view(rec: [*]align(alignment) const u8) struct { atom: Atom, debug: ?Atom.Debug } {

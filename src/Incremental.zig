@@ -1685,6 +1685,10 @@ const WithInputs = struct {
         if (i < s.pack.len()) s.pack.prefetch(i, keys);
     }
 
+    pub inline fn prefetchHeaders(s: WithInputs, i: usize, end: usize) void {
+        s.pack.prefetchHeaders(i, @min(end, s.pack.len()));
+    }
+
     pub inline fn prefetchDebug(s: WithInputs, j: usize) void {
         s.pack.prefetchDebug(if (s.ordered) |o| o.debug[j] else j);
     }

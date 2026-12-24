@@ -797,6 +797,7 @@ pub fn layOutChunk(l: anytype, chunk: usize, task: usize, text: u3) void {
     for (l.file_of[begin..end], begin..) |*file_of, j| {
         file_of.* = skip;
         const atom = l.input.debugAtom(j);
+        l.input.prefetchHeaders(atom, l.n_atoms);
         if (atom >= l.n_atoms or (j > 0 and l.input.debugAtom(j - 1) >= atom)) {
             return l.fail(task, @min(atom, l.n_atoms), error.InvalidDebugInfo, .{});
         }

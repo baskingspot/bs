@@ -257,6 +257,22 @@ pub const LinkAtoms = struct {
         return @alignCast(in.mems[r.pack].ptr + r.offset());
     }
 
+    /// Starts the cache misses of `check` and of sizing the atom's debug
+    /// info for the atoms after `i` and before `end`: a record's header,
+    /// then its debug header, which the header places.
+    pub inline fn prefetchHeaders(in: LinkAtoms, i: usize, end: usize) void {
+        if (i + 16 < end) if (in.header(i + 16)) |h| @prefetch(h, .{});
+        if (i + 8 < end) if (in.header(i + 8)) |h| @prefetch(atoms_codec.debugHeaderOf(h), .{});
+    }
+
+    inline fn header(in: LinkAtoms, i: usize) ?[*]align(16) const u8 {
+        const r = in.refs[i];
+        if (r.pack >= in.mems.len) return null;
+        const mem = in.mems[r.pack];
+        if (mem.len < 64 or r.offset() > mem.len - 64) return null;
+        return in.rec(i);
+    }
+
     /// Whether atom `i`'s record lies in its pack and is well-formed,
     /// debug info included (`atoms_codec.check`).
     pub inline fn check(in: LinkAtoms, i: usize) bool {
