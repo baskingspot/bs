@@ -7058,7 +7058,15 @@ records only what changed, and links from the manifest.
   declaration now (`Replay.decl_insts`). Node flags record what is linked:
   `unlinked` for nodes with atoms that the walk and this build's nodes do
   not reach. `stale` marks nodes an edit reached that the build left
-  undecided, which the next lazy build seeds again. The link then reads
+  undecided, which the next lazy build seeds again. The build that left
+  it undecided may have written new results of what it depends on, so a
+  build that needs it analyzes it again without comparing any: until
+  2026-12-24 `greenNode` compared, and `const c1 = c2 + 10` that nothing
+  read for one build kept its value from before `c2` changed. A function
+  analyzed again that no longer has an inferred error or an inline result
+  writes the empty one over the manifest's (`Graph.collect`), or a caller
+  added later would read the old one, whose returned length removes bounds
+  checks. The link then reads
   the manifest with the record applied (`linkFrom`, shared with the
   no-edit relink), and a log past a quarter of the base is folded into a
   new base.

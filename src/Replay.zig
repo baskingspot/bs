@@ -961,6 +961,10 @@ fn greenNode(r: *Replay, unit: Zcu.AnalUnit) !?Green {
         else => m.result(node).len != 0,
     };
     if (n.src_hash != r.keyer.unitSrcHash(unit) or !has_result or r.inRebound(node)) return r.red(node);
+    // An edit reached it in an earlier build, which did not need it but may
+    // have recorded new results of what it depends on: those are not the
+    // ones it read.
+    if (m.flags(node).stale) return r.red(node);
     errdefer r.deps.shrinkRetainingCapacity(g.deps_start);
     for (m.deps(node)) |e| {
         const edge: Manifest.Edge = @bitCast(e);
