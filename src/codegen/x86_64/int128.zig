@@ -117,11 +117,16 @@ pub fn plan(cg: *CodeGen) Error!void {
     var n: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer n.deinit(cg.gpa);
     var t: T = .{ .cg = cg, .reg = reg, .n = &n };
-    for (f.values.items(.inst)) |v| {
+    // Few functions have a widening: finding that costs less than asking
+    // every value whether it reads halves.
+    const any = for (f.values.items(.inst)) |v| {
+        if (reg[@backingInt(v)] == Ssa.want_pair and isZext(cg, v)) break true;
+    } else false;
+    if (any) for (f.values.items(.inst)) |v| {
         if (fate[@backingInt(v)] != .normal) continue;
         const halved = lowers(cg, v) != null or (tags[@backingInt(v)] == .mul_wrap and cg.mulWide(v) != null);
         if (halved) Ssa.forEachOperand(cg.ir, v, &t);
-    }
+    };
     if (t.failed) return error.OutOfMemory;
     var it = n.iterator();
     while (it.next()) |e| {
@@ -140,11 +145,11 @@ pub fn plan(cg: *CodeGen) Error!void {
     const cl = f.clobbers.items;
     for (f.values.items(.inst)) |v| {
         const vi = @backingInt(v);
-        if (fate[vi] != .normal or tags[vi] != .trunc or lowers(cg, v) != .gpr) continue;
+        if (fate[vi] != .normal or tags[vi] != .trunc) continue;
         const sh = datas[vi].ty_op.operand.toIndex() orelse continue;
         const si = @backingInt(sh);
         if (tags[si] != .shr or fate[si] != .normal or uses[si] != 1 or cg.homes[si] != .none) continue;
-        if (lowers(cg, sh) != .pair or amount(cg, datas[si].bin_op.rhs).? < 64) continue;
+        if (lowers(cg, v) != .gpr or lowers(cg, sh) != .pair or amount(cg, datas[si].bin_op.rhs).? < 64) continue;
         if (datas[si].bin_op.lhs.toIndex()) |x| {
             // A forwarded load is its value stored (`Live.fwd`).
             var xi = @backingInt(x);

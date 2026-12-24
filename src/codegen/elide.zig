@@ -154,6 +154,7 @@ pub fn blockResults(cg: anytype) Error!void {
         const t = f.blocks.items[@backingInt(block)].term;
         if (t.tag != .jump or tags[@backingInt(t.inst)] != .br) continue;
         const br = datas[@backingInt(t.inst)].br;
+        if (datas[@backingInt(br.block_inst)].ty_pl.ty == .void_type) continue; // Most: no slot.
         const gop = try brs.getOrPut(gpa, @backingInt(br.block_inst));
         gop.value_ptr.* = if (gop.found_existing) no_copy else if (br.operand.toIndex()) |v| @backingInt(v) else no_copy;
     }
