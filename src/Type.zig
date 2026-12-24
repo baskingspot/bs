@@ -357,6 +357,26 @@ pub fn hasRuntimeBits(ip: *const InternPool, ty: Index) bool {
     };
 }
 
+/// The size of `ty`, or null if it has no runtime bits. The layouts below
+/// ask for a child's size once, through this: `hasRuntimeBits` computes the
+/// size too, so asking both made nested tuples, optionals and error unions
+/// cost a power of their depth.
+fn runtimeSize(ip: *const InternPool, ty: Index) ?u64 {
+    switch (class(ip, ty)) {
+        .array => {
+            const len = ip.keyPayload(.array_type, ty).lenIncludingSentinel();
+            if (len == 0) return null;
+            return len * (runtimeSize(ip, childType(ip, ty)) orelse return null);
+        },
+        .optional, .@"struct", .@"union", .tuple => |c| {
+            if (c == .optional and isComptimeOnly(ip, ty)) return null;
+            const size = abiSize(ip, ty);
+            return if (size == 0) null else size;
+        },
+        else => return if (hasRuntimeBits(ip, ty)) abiSize(ip, ty) else null,
+    }
+}
+
 pub fn intAbiSize(bits: u16) u64 {
     if (bits == 0) return 0;
     const bytes: u64 = (@as(u64, bits) + 7) / 8;
@@ -406,8 +426,8 @@ pub fn abiSize(ip: *const InternPool, ty: Index) u64 {
             // As upstream, `?T` of a `T` with no possible value is always
             // null: it has one possible value.
             if (hasNoPossibleValue(ip, child)) break :blk 0;
-            if (!hasRuntimeBits(ip, child)) break :blk 1;
-            break :blk std.mem.alignForward(u64, abiSize(ip, child) + 1, abiAlignment(ip, child));
+            const size = runtimeSize(ip, child) orelse break :blk 1;
+            break :blk std.mem.alignForward(u64, size + 1, abiAlignment(ip, child));
         },
         .error_union => blk: {
             const layout = errorUnionLayout(ip, ty);
@@ -469,7 +489,7 @@ pub fn abiAlignment(ip: *const InternPool, ty: Index) u64 {
             break :blk if (abiSize(ip, v.child) == 0) 1 else 16;
         },
         .optional => abiAlignment(ip, childType(ip, ty)),
-        .error_union => errorUnionLayout(ip, ty).alignment,
+        .error_union => @max(2, abiAlignment(ip, ip.keyPayload(.error_union_type, ty).payload_type)),
         .@"struct", .@"union" => blk: {
             const info = ip.structInfo(ty);
             assert(info.status == .have_layout);
@@ -496,17 +516,17 @@ pub fn errorUnionLayout(ip: *const InternPool, ty: Index) ErrorUnionLayout {
     const payload = ip.keyPayload(.error_union_type, ty).payload_type;
     // As upstream, a payload without bits still aligns the error union
     // (`E!S` of a `struct { x: u64, n: noreturn }` is 8 bytes).
-    if (!hasRuntimeBits(ip, payload)) {
+    const payload_size = runtimeSize(ip, payload) orelse {
         const alignment = @max(2, abiAlignment(ip, payload));
         return .{ .err_offset = 0, .payload_offset = 0, .size = alignment, .alignment = alignment };
-    }
+    };
     const pa = abiAlignment(ip, payload);
     const alignment = @max(pa, 2);
     const payload_offset = std.mem.alignForward(u64, 2, pa);
     return .{
         .err_offset = 0,
         .payload_offset = payload_offset,
-        .size = std.mem.alignForward(u64, payload_offset + abiSize(ip, payload), alignment),
+        .size = std.mem.alignForward(u64, payload_offset + payload_size, alignment),
         .alignment = alignment,
     };
 }
@@ -576,31 +596,29 @@ pub fn tupleAlignment(ip: *const InternPool, ty: Index) u64 {
 /// the same alignment in another order beyond 24 fields.
 pub fn tupleOffset(ip: *const InternPool, ty: Index, field: ?usize) u64 {
     const t = ip.keyPayload(.tuple_type, ty);
-    // The alignments fields have, each a power of two and so its own bit.
-    // A field without bits counts for the alignment, but not here.
-    var aligns: u64 = 0;
-    for (t.types, t.values) |ft, fv| {
-        if (fv == .none and hasRuntimeBits(ip, ft)) aligns |= abiAlignment(ip, ft);
-    }
-    if (aligns == 0) return 0;
-    const max_align = std.math.floorPowerOfTwo(u64, aligns);
-    if (t.names.len == 0) aligns = max_align;
+    const field_align: u64 = if (field) |f| blk: {
+        if (t.values[f] != .none or !hasRuntimeBits(ip, t.types[f])) return 0;
+        break :blk abiAlignment(ip, t.types[f]);
+    } else 0;
+    var max_align: u64 = 1;
     var offset: u64 = 0;
-    while (aligns != 0) {
-        const pass = std.math.floorPowerOfTwo(u64, aligns);
-        aligns ^= pass;
-        for (t.types, t.values, 0..) |ft, fv, i| {
-            if (fv != .none or !hasRuntimeBits(ip, ft)) {
-                if (field == i) return 0;
-                continue;
-            }
-            const a = abiAlignment(ip, ft);
-            if (t.names.len != 0 and a != pass) continue;
+    for (t.types, t.values, 0..) |ft, fv, i| {
+        if (fv != .none) continue;
+        // A field without bits counts for the alignment, but not here.
+        const size = runtimeSize(ip, ft) orelse continue;
+        const a = abiAlignment(ip, ft);
+        max_align = @max(max_align, a);
+        if (t.names.len == 0) {
             offset = std.mem.alignForward(u64, offset, a);
             if (field == i) return offset;
-            offset += abiSize(ip, ft);
+        } else if (field) |f| {
+            if (a < field_align or a == field_align and i >= f) continue;
         }
+        // Sizes are multiples of alignments, so in descending alignment
+        // no field needs padding before it.
+        offset += size;
     }
+    if (field != null) return offset;
     return std.mem.alignForward(u64, offset, max_align);
 }
 

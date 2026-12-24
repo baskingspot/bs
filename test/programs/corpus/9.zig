@@ -7017,3 +7017,25 @@ pub const case_5734 = .{ struct {
         return 0;
     }
 }.start, 0 };
+/// The sizes of types nested many deep, which took time exponential in the
+/// depth.
+pub const case_5735 = .{ struct {
+    fn Nested(comptime kind: enum { optional, error_union, tuple }, comptime n: usize) type {
+        var T = u8;
+        for (0..n) |_| T = switch (kind) {
+            .optional => ?T,
+            .error_union => anyerror!T,
+            .tuple => struct { T },
+        };
+        return T;
+    }
+    pub fn start() u32 {
+        if (@sizeOf(Nested(.optional, 60)) != 61) return 1;
+        if (@sizeOf(Nested(.error_union, 60)) != 122) return 2;
+        if (@sizeOf(Nested(.tuple, 60)) != 1) return 3;
+        return anon(@as(u8, @intCast(@returnAddress() & 1)), 20) - 1;
+    }
+    fn anon(x: anytype, comptime n: usize) u32 {
+        return if (n == 0) @sizeOf(@TypeOf(x)) else anon(.{ .a = x }, n - 1);
+    }
+}.start, 0 };
