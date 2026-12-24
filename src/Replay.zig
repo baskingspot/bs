@@ -926,7 +926,7 @@ fn greenNode(r: *Replay, unit: Zcu.AnalUnit) !?Green {
     if (r.state[node] == .red) return null;
     var analyze = false;
     for (m.nodeRefs(node)) |ref| switch (ref.kind) {
-        .analyze => analyze = true,
+        .analyze, .exports => analyze = true,
         // Before any return: an instance analyzed again keeps the quota
         // its loaded callers gave it.
         .quota => {
@@ -1045,7 +1045,7 @@ fn resolveRefs(r: *Replay, g: Green, is_func: bool) !?[]Ref {
             try out.append(r.gpa, .{ .effects = r.zcu.namespaces.items[dep.namespace].owner_type });
         },
         // `Zcu.ensureStructLayout` queues the defaults again.
-        .analyze, .quota, .root, .defaults => {},
+        .analyze, .exports, .quota, .root, .defaults => {},
         else => if (is_func) try out.append(r.gpa, .{ .other = ref }),
     };
     const result = try out.toOwnedSlice(r.gpa);
@@ -1107,7 +1107,7 @@ fn commit(r: *Replay, unit: Zcu.AnalUnit, g: Green, refs: []const Ref) !void {
                 const a = emit.allocator();
                 try emit.placeInSection(key, .{ .name = try a.dupe(u8, section.name), .path = try a.dupe(u8, section.path), .line = section.line });
             },
-            .func, .nav, .analyze, .quota, .effects, .root, .defaults => unreachable,
+            .func, .nav, .analyze, .exports, .quota, .effects, .root, .defaults => unreachable,
         },
     };
     try r.emit.endLoad();

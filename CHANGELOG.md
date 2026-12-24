@@ -11,6 +11,8 @@ Changes a user of bs notices, newest first, in the
 
 ### Fixed
 
+- After an edit, an unchanged function sees that a declaration whose address it takes became `const`, `threadlocal`, `extern` or differently aligned. bs built a program that wrote to a variable that had become a constant and crashed there.
+- After an edit that takes an `@export` or `export` declaration away, executables link again and objects drop the symbol. A `.relocation = .pcrel` or thread-local `@extern` of that name is an undefined symbol again, or binds to its new definition.
 - After an edit to `std.lang.returnError` alone, functions that return errors keep the values they hold in registers. bs built it as an ordinary function, while its unchanged callers relied on it to leave their registers alone.
 - A C source or header saved while Clang compiles it is compiled again by the next build. bs recorded the new contents beside the object of the old ones and kept that object until another edit; `bs translate-c` did the same.
 - aarch64 converts between floats and integers wider than 128 bits, such as `@as(f64, @floatFromInt(x))` of a `u256`, where bs refused the function with `@floatFromInt of integers wider than 128 bits`. x86_64 did already.

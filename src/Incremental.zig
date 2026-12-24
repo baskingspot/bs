@@ -3178,12 +3178,8 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     // since `Emit.nameAtoms` names functions from this build's exports.
     for (nodes, final, write) |n, f, w| if (w and f < n_prev and n.tag == .func) {
         for (m.rrefs(f)) |part| for (part) |p| {
-            const refs = m.nodeRefs(p);
-            const analyze = for (refs) |ref| {
-                if (ref.kind == .analyze) break true;
-            } else false;
-            if (!analyze) continue;
-            for (refs) |ref| if (ref.kind == .func and ref.value == f)
+            if (!hasRef(m, p, .analyze)) continue;
+            for (m.nodeRefs(p)) |ref| if (ref.kind == .func and ref.value == f)
                 return inc.lazyFallback("a function an @export names was generated again", .{});
         };
     };
@@ -4363,6 +4359,7 @@ const Graph = struct {
             .error_names => .{ .kind = .error_names, .value = 0 },
             .asm_label => |l| .{ .kind = .asm_label, .value = try asmLabelRefName(gpa, namer, l.name, l.label) },
             .link_section => |l| .{ .kind = .link_section, .value = try linkSectionRefName(gpa, namer, l.key, l.section) },
+            .exports => .{ .kind = .exports, .value = 0 },
         } });
         for (g.reach_items.items, g.reach_nodes) |it, rn| if (rn[0] != rn[1]) try node_refs.append(gpa, .{ .node = rn[0], .ref = .{ .kind = it.kind, .value = rn[1] } });
         std.mem.sortUnstable(NodeRef, node_refs.items, {}, NodeRef.lessThan);
@@ -5081,6 +5078,11 @@ fn keyModule(fe: *const Frontend, part: []const u8) ?Frontend.Module.Index {
     return null;
 }
 
+fn hasRef(m: *const Manifest, i: u32, kind: Manifest.Ref.Kind) bool {
+    for (m.nodeRefs(i)) |ref| if (ref.kind == kind) return true;
+    return false;
+}
+
 fn checkPrediction(inc: *Incremental, r: *const Recorder, fe: *const Frontend) void {
     inc.checkPredictionFallible(r, fe) catch |err| {
         print("cache check: could not check the prediction: {t}\n", .{err});
@@ -5183,6 +5185,8 @@ fn checkPredictionFallible(inc: *Incremental, r: *const Recorder, fe: *const Fro
         // analysis, and a lazy build falls back when the tests change.
         if (n.tag == .link or n.key == test_functions_key) continue;
         if (seen.isSet(i)) continue;
+        // Never loaded, whatever reaches it (`Replay.greenNode`).
+        if (hasRef(m, i, .analyze) or hasRef(m, i, .exports)) continue;
         missed += 1;
         if (missed > 10) continue;
         // Name it by its unit, if it is one.
@@ -5833,14 +5837,14 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
             return .{ @backingInt(ref.kind), switch (ref.kind) {
                 .func, .nav, .effects, .root, .defaults => rec.nodes.items[ref.value].key,
                 .ext, .ext_weak, .rt, .import, .asm_label, .link_section => cache.hash(0, bb.strings.items[bb.ref_names.items[ref.value].off..][0..bb.ref_names.items[ref.value].len]),
-                .err, .error_names, .analyze, .quota => ref.value,
+                .err, .error_names, .analyze, .exports, .quota => ref.value,
             } };
         }
         fn prevRefKey(mm: *const Manifest, ref: Manifest.Ref) [2]Hash {
             return .{ @backingInt(ref.kind), switch (ref.kind) {
                 .func, .nav, .effects, .root, .defaults => mm.node(ref.value).key,
                 .ext, .ext_weak, .rt, .import, .asm_label, .link_section => cache.hash(0, mm.refName(ref.value)),
-                .err, .error_names, .analyze, .quota => ref.value,
+                .err, .error_names, .analyze, .exports, .quota => ref.value,
             } };
         }
         fn lessThan(_: void, x: [2]Hash, y: [2]Hash) bool {

@@ -645,6 +645,9 @@ pub const UnitRef = struct {
         asm_label: struct { name: []const u8, label: AsmLabel },
         /// `placeInSection`; the strings are owned by the Emit that placed it.
         link_section: struct { key: SymbolKey, section: LinkSection },
+        /// The code depends on what the compilation exports (`tlsTarget`,
+        /// `pcrelTarget`), which is no dependency of the unit.
+        exports,
     },
 };
 
@@ -1556,6 +1559,7 @@ fn mergeOut(emit: *Emit, w: *const Emit, out: Out) Allocator.Error!void {
         .error_names => emit.uses_error_names = true,
         .asm_label => |x| try emit.putAsmLabel(x.name, x.label),
         .link_section => |x| try emit.link_sections.put(gpa, x.key, x.section),
+        .exports => {},
     };
     for (w.codegen_errors.items[out.start.errors..out.end.errors]) |e| {
         var copy = e;
@@ -2378,6 +2382,7 @@ pub const TlsTarget = struct {
 /// writes (TPOFF64 or TLS_TPREL64; ElfInput's `slot` is the same atom). bs's shared
 /// objects import no thread-locals.
 pub fn tlsTarget(emit: *Emit, name: []const u8) !TlsTarget {
+    try emit.addRef(.exports);
     if (try emit.userExport(name)) |key| return .{ .key = key, .local = true };
     if (emit.obj and !emit.shared) return .{ .key = try emit.useImport(name, .{ .tls = true }), .local = false };
     if (!emit.obj and emit.sharedTls(name)) {
@@ -2404,6 +2409,7 @@ pub fn tlsTarget(emit: *Emit, name: []const u8) !TlsTarget {
 /// shared object defines `_DYNAMIC` itself and cannot reach an import
 /// PC-relative.
 pub fn pcrelTarget(emit: *Emit, name: []const u8, weak: bool) !?SymbolKey {
+    try emit.addRef(.exports);
     if (emit.obj and !emit.shared) return try emit.userExport(name) orelse try emit.useImport(name, .{ .weak = weak, .hidden = true });
     if (emit.shared and std.mem.eql(u8, name, "_DYNAMIC")) return ElfDynamic.dynamic_key;
     // Analyzes the compiler_rt function, for the unit's cached references.

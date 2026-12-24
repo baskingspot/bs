@@ -1118,6 +1118,41 @@ test "edits that take an export away" {
     }.check);
 }
 
+// Code reaches these externs without a slot that the link writes, so it holds
+// the export itself, which no dependency of the function names. Until such a
+// function was analyzed again, it kept a variable that was no longer exported.
+test "edits of an export that code reaches without a slot" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            for ([_][2][]const u8{ .{ "", ".relocation = .pcrel, .visibility = .hidden" }, .{ "threadlocal ", ".is_thread_local = true" } }) |kind| {
+                const program =
+                    \\{s}{s}var x: u8 = 5;
+                    \\var y: u8 = 9;
+                    \\{s}
+                    \\noinline fn get() u8 {{
+                    \\    return @extern(*u8, .{{ .name = "x", {s} }}).*;
+                    \\}}
+                    \\pub fn main() u8 {{
+                    \\    return get() + 2 * x + y;
+                    \\}}
+                    \\
+                ;
+                const options: Project.Options = .{ .local = if (kind[0].len == 0) "pcrel" else "tls", .donors = false, .verify = false };
+                try p.write("m.zig", try p.arena.print(program, .{ "export ", kind[0], "", kind[1] }));
+                try testing.expectEqual(null, try p.build("m.zig", options));
+                try p.write("m.zig", try p.arena.print(program, .{ "", kind[0], "", kind[1] }));
+                try p.expectErrors("m.zig", options, "undefined symbol: x");
+                // A thread-local is not comptime-known, as `@export` wants.
+                if (kind[0].len != 0) continue;
+                try p.write("m.zig", try p.arena.print(program, .{ "export ", kind[0], "", kind[1] }));
+                try p.expectExit("m.zig", options, 24);
+                try p.write("m.zig", try p.arena.print(program, .{ "", kind[0], "comptime { @export(&y, .{ .name = \"x\" }); }", kind[1] }));
+                try p.expectExit("m.zig", options, 28);
+            }
+        }
+    }.check);
+}
+
 // Clang compiles again only what changed, and the build must take the new
 // object, at the old one's path, for a changed link input.
 test "edits of C, assembly and LLVM IR sources and their headers" {

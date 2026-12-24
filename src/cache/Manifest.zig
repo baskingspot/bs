@@ -390,6 +390,11 @@ pub const Ref = extern struct {
         /// NUL, the line, the atom key and the path
         /// (`Incremental.linkSectionRefName`).
         link_section,
+        /// The unit's code depends on what the build exports
+        /// (`Emit.pcrelTarget`, `Emit.tlsTarget`), which no dependency
+        /// names. An eager build analyzes the unit again; a lazy one keeps
+        /// it, since the exports are then the same.
+        exports,
     };
 };
 
@@ -545,7 +550,7 @@ pub const Input = extern struct {
 const Section = enum { nodes, table, edges, redges, rref_starts, rref_nodes, reached_bits, stale_nodes, atom_refs, inputs, error_names, bases, symbols, numbered, targets, error_symbols, debug_files, debug_atoms, files, ref_starts, refs, ref_names, sources, source_names, items, item_starts, results, result_starts, subjects, subject_starts, link_symbols, type_names, type_name_starts, type_name_index, atom_names, atom_name_bytes, strings };
 const SectionRange = extern struct { offset: u64, len: u64 };
 
-const magic = "ZAPMAN21".*;
+const magic = "ZAPMAN22".*;
 const log_magic = "ZAPMLG09".*;
 const record_magic: u32 = 0x5a524543;
 const log_name = "manifest.log";
@@ -2288,7 +2293,7 @@ pub const Builder = struct {
                 switch (r.kind) {
                     .func, .nav, .effects, .root, .defaults => if (r.value >= nodes.len) return error.InvalidNodeIndex,
                     .ext, .ext_weak, .rt, .import, .asm_label, .link_section => if (r.value >= b.ref_names.items.len) return error.InvalidRefName,
-                    .err, .error_names, .analyze, .quota => {},
+                    .err, .error_names, .analyze, .exports, .quota => {},
                 }
                 node_refs.appendAssumeCapacity(r);
             }
