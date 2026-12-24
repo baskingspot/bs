@@ -244,6 +244,44 @@ test "edits after a function's type changed" {
     }.check);
 }
 
+// Callers know that `f`'s result is `n` long, until an edit after which it
+// is not, in a build where no caller of `f` is analyzed. A later build that
+// analyzes one read the old length, and left out the check of `r[at]`.
+test "edits after a function's result length was known" {
+    try with(struct {
+        fn write(p: *Project, len: []const u8, callee: []const u8) !void {
+            try p.write("m.zig", try p.arena.print(
+                \\var lost: usize = 0;
+                \\const all: [*]const u8 = "abcdefgh";
+                \\var t: *const fn (usize) []const u8 = &f;
+                \\pub fn main() u8 {{
+                \\    return get(8, 6);
+                \\}}
+                \\noinline fn get(n: usize, at: usize) u8 {{
+                \\    const r = {s}(n);
+                \\    if (at < n) return r[at];
+                \\    return 1;
+                \\}}
+                \\noinline fn f(n: usize) []const u8 {{
+                \\    return all[0..{s}];
+                \\}}
+                \\
+            , .{ callee, len }));
+        }
+
+        fn check(p: *Project) !void {
+            try write(p, "n", "t");
+            try p.expectExit("m.zig", .{ .verify = false }, 'g');
+            try write(p, "n -% 3 -% lost", "t");
+            const checked = try p.result("m.zig", .{ .verify = false });
+            try testing.expect(!std.meta.eql(checked.term, std.process.Child.Term{ .exited = 'g' }));
+            try write(p, "n -% 3 -% lost", "f");
+            const result = try p.result("m.zig", .{ .verify = false });
+            try testing.expectEqual(checked.term, result.term);
+        }
+    }.check);
+}
+
 // `useAir` takes `thing`'s address, so an edit that breaks `thing` leaves
 // `useAir` as it was, and a lazy build enters `thing` from it. But `create`,
 // its only referrer, now fails first, so a full build never reaches `thing`

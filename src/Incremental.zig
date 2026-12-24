@@ -3968,6 +3968,17 @@ const Graph = struct {
             // the function reads no node as not inlinable.
             var it_inline = zcu.inline_results.keyIterator();
             while (it_inline.next()) |f| try g.node_items.append(gpa, try r.addDependee(.{ .func_inline = f.* }));
+            // And an empty set or no result that replaces one the manifest
+            // has: a later build would load the old one.
+            if (zcu.replay) |rp| if (rp.lazy) for (emit.atom_owners.items) |owner| switch (owner) {
+                .unit => |unit| if (unit == .func) {
+                    const f = unit.func;
+                    const names: []const InternPool.String = zcu.inferred_errors.get(f) orelse &.{};
+                    if (names.len == 0 and !zcu.anyerror_ies.contains(f) and try rp.hasResult(.{ .func_ies = f })) try g.node_items.append(gpa, try r.addDependee(.{ .func_ies = f }));
+                    if (!zcu.inline_results.contains(f) and try rp.hasResult(.{ .func_inline = f })) try g.node_items.append(gpa, try r.addDependee(.{ .func_inline = f }));
+                },
+                .content, .link, .input => {},
+            };
         }
         g.use_units = try gpa.alloc(u32, emit.content_uses.items.len);
         for (emit.content_uses.items, g.use_units) |use, *u| u.* = try r.addUnit(use.unit);

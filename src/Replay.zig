@@ -1244,6 +1244,18 @@ fn isGone(r: *Replay, func: Index) bool {
     return r.zcu.isStaleFunc(func);
 }
 
+/// Whether the manifest has a result for `dep`, a function's inferred error
+/// set or inline result, whose nodes a function without one need not have.
+pub fn hasResult(r: *Replay, dep: Zcu.Dependee) !bool {
+    const tag: Tag, const func = switch (dep) {
+        .func_ies => |f| .{ .func_ies, f },
+        .func_inline => |f| .{ .func_inline, f },
+        else => unreachable,
+    };
+    const n = r.m.find(try r.keyer.keyOf(tag, &.{try r.keyer.unitKeyString(.{ .func = func })})) orelse return false;
+    return r.m.result(n).len != 0;
+}
+
 // ---------------------------------------------------------------------------
 // A lazy build's walk
 
