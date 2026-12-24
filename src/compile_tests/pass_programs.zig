@@ -193,8 +193,10 @@ const Place = struct {
 const Call = struct {
     f: u8,
     args: []const Arg,
-    /// Of a function that may fail.
-    handler: enum { none, @"try", @"catch" },
+    /// Of a function that may fail. All but `catch` leave what the call is
+    /// in, and stand only where a statement or local is one call.
+    handler: enum { none, @"try", @"catch", @"return", @"break" },
+    /// What it is instead for `catch`, or returned for `return`.
     other: ?*Expr,
 
     const Arg = union(enum) { value: *Expr, ptr: Place };
@@ -203,6 +205,8 @@ const Call = struct {
 const Stmt = union(enum) {
     let: struct { local: u16, value: *Expr },
     let_ptr: struct { local: u16, of: Place },
+    /// `var x: T = undefined`, which stores nothing.
+    undef: struct { local: u16, ty: Ty },
     assign: struct { to: Place, op: ?Bin, value: *Expr },
     when: struct { c: *Expr, then: []Stmt, other: []Stmt },
     pick: struct { on: *Expr, bodies: [3][]Stmt },
@@ -236,6 +240,9 @@ const Func = struct {
     fails: bool,
     body: []Stmt,
     result: ?*Expr,
+    /// The result goes through a local error union, which is `first`
+    /// before `result` is computed, or fails if `c`.
+    early: ?struct { first: *Expr, c: *Expr } = null,
 };
 
 pub const n_inputs = 6;
@@ -291,6 +298,8 @@ const Machine = struct {
     };
     const Flow = enum { next, @"break", @"continue", @"return", fail };
     const undeclared = std.math.maxInt(u32);
+    /// No program's value.
+    const undefined_leaf = std.math.maxInt(i128);
 
     fn run(funcs: []const Func, i: usize, panics: *u32) error{Invalid}!u64 {
         var m: Machine = .{ .funcs = funcs, .top = comptime leaves(.G) };
@@ -354,14 +363,19 @@ const Machine = struct {
         defer m.top = top;
         var frame: Frame = .{ .func = func, .at = @splat(undeclared), .result = undefined };
         @memcpy(frame.at[0..args.len], args);
-        const flow = try m.enterBlock(&frame, func.body);
+        var flow = try m.enterBlock(&frame, func.body);
+        if (flow == .next) if (func.early) |e| {
+            try m.eval(&frame, e.first, out);
+            if (try m.scalar(&frame, e.c) != 0) flow = .fail;
+        };
         if (flow == .next) if (func.result) |r| try m.eval(&frame, r, out);
         try m.leaveBlock(&frame, func.body);
         switch (flow) {
             .next => {},
             .@"return" => out.* = frame.result,
             .fail => return true,
-            .@"break", .@"continue" => unreachable,
+            // What `Reducer` moved out of its loop.
+            .@"break", .@"continue" => return error.Invalid,
         }
         return false;
     }
@@ -411,13 +425,15 @@ const Machine = struct {
         var v: Value = undefined;
         switch (s) {
             .let => |x| {
-                // One that is a call may `try` it.
-                if (x.value.op == .call) {
-                    if (try m.callOf(f, x.value.op.call, x.value.ty, &v)) return .fail;
-                } else try m.eval(f, x.value, &v);
+                const flow = try m.evalOrLeave(f, x.value, &v);
+                if (flow != .next) return flow;
                 try m.declare(f, x.local, v[0..leaves(x.value.ty)]);
             },
             .let_ptr => |x| f.at[x.local] = try m.address(f, x.of),
+            .undef => |x| {
+                @memset(v[0..leaves(x.ty)], undefined_leaf);
+                try m.declare(f, x.local, v[0..leaves(x.ty)]);
+            },
             .assign => |x| {
                 const at = try m.address(f, x.to);
                 if (x.op) |op| {
@@ -425,7 +441,8 @@ const Machine = struct {
                     try m.eval(f, x.value, &v);
                     m.mem[at] = try m.binary(op, x.to.ty, old, v[0]);
                 } else {
-                    try m.eval(f, x.value, &v);
+                    const flow = try m.evalOrLeave(f, x.value, &v);
+                    if (flow != .next) return flow;
                     const n = leaves(x.to.ty);
                     @memcpy(m.mem[at..][0..n], v[0..n]);
                 }
@@ -456,7 +473,7 @@ const Machine = struct {
                 .fail => return .fail,
             },
             .note => |e| m.note(e.ty, try m.scalar(f, e)),
-            .call => |x| if (try m.callOf(f, x.call, x.ty, &v)) return .fail,
+            .call => |x| return m.callOf(f, x.call, x.ty, &v),
             .swap => |x| {
                 const a = try m.address(f, x.a);
                 const b = try m.address(f, x.b);
@@ -517,6 +534,7 @@ const Machine = struct {
                 const at = try m.address(f, p);
                 const n = leaves(e.ty);
                 @memcpy(out[0..n], m.mem[at..][0..n]);
+                if (std.mem.findScalar(i128, out[0..n], undefined_leaf) != null) return error.Invalid;
             },
             .bin => |b| {
                 const l = try m.scalar(f, b.l);
@@ -555,8 +573,7 @@ const Machine = struct {
                 out[0] = if (x.bit) @intFromBool(!fits(x.l.ty, exact)) else wrap(x.l.ty, exact);
             },
             .cond => |x| try m.eval(f, if (try m.scalar(f, x.c) != 0) x.t else x.e, out),
-            // `try` stands only where a statement or local is one call.
-            .call => |c| if (try m.callOf(f, c, e.ty, out)) return error.Invalid,
+            .call => |c| if (try m.callOf(f, c, e.ty, out) != .next) return error.Invalid,
             .init => |parts| {
                 var at: usize = 0;
                 for (parts) |part| {
@@ -575,8 +592,14 @@ const Machine = struct {
         }
     }
 
-    /// Whether the caller must return the error it got.
-    fn callOf(m: *Machine, f: *Frame, c: Call, ty: Ty, out: *Value) Stop!bool {
+    fn evalOrLeave(m: *Machine, f: *Frame, e: *const Expr, out: *Value) Stop!Flow {
+        if (e.op == .call) return m.callOf(f, e.op.call, e.ty, out);
+        try m.eval(f, e, out);
+        return .next;
+    }
+
+    /// How the caller goes on.
+    fn callOf(m: *Machine, f: *Frame, c: Call, ty: Ty, out: *Value) Stop!Flow {
         var args: [4]u32 = undefined;
         for (c.args, args[0..c.args.len]) |a, *at| switch (a) {
             .value => |e| {
@@ -590,10 +613,18 @@ const Machine = struct {
             },
             .ptr => |p| at.* = try m.address(f, p),
         };
-        if (!try m.call(c.f, args[0..c.args.len], out)) return false;
-        if (c.handler == .@"try") return true;
-        if (ty != .void) try m.eval(f, c.other.?, out);
-        return false;
+        if (!try m.call(c.f, args[0..c.args.len], out)) return .next;
+        switch (c.handler) {
+            .none => unreachable,
+            .@"try" => return .fail,
+            .@"break" => return .@"break",
+            .@"return" => {
+                try m.eval(f, c.other.?, &f.result);
+                return .@"return";
+            },
+            .@"catch" => if (ty != .void) try m.eval(f, c.other.?, out),
+        }
+        return .next;
     }
 
     fn binary(m: *Machine, tag: Bin, t: Ty, l: i128, r: i128) Stop!i128 {
@@ -655,24 +686,24 @@ const prelude =
     \\const leave: *const fn (sp: usize) callconv(.c) noreturn = @ptrCast(&leaveCode);
     \\fn enterCode() callconv(.naked) void {
     \\    asm volatile (
-    \\        \\push %rbx
-    \\        \\push %rbp
-    \\        \\push %r12
-    \\        \\push %r13
-    \\        \\push %r14
-    \\        \\push %r15
+    \\        \\push %%rbx
+    \\        \\push %%rbp
+    \\        \\push %%r12
+    \\        \\push %%r13
+    \\        \\push %%r14
+    \\        \\push %%r15
     \\        \\subq $8, %%rsp
     \\        \\movq %%rsp, (%%rdx)
     \\        \\movq %%rdi, %%rax
     \\        \\movq %%rsi, %%rdi
     \\        \\callq *%%rax
     \\        \\addq $8, %%rsp
-    \\        \\pop %r15
-    \\        \\pop %r14
-    \\        \\pop %r13
-    \\        \\pop %r12
-    \\        \\pop %rbp
-    \\        \\pop %rbx
+    \\        \\pop %%r15
+    \\        \\pop %%r14
+    \\        \\pop %%r13
+    \\        \\pop %%r12
+    \\        \\pop %%rbp
+    \\        \\pop %%rbx
     \\        \\retq
     \\    );
     \\}
@@ -680,12 +711,12 @@ const prelude =
     \\    asm volatile (
     \\        \\movq %%rdi, %%rsp
     \\        \\addq $8, %%rsp
-    \\        \\pop %r15
-    \\        \\pop %r14
-    \\        \\pop %r13
-    \\        \\pop %r12
-    \\        \\pop %rbp
-    \\        \\pop %rbx
+    \\        \\pop %%r15
+    \\        \\pop %%r14
+    \\        \\pop %%r13
+    \\        \\pop %%r12
+    \\        \\pop %%rbp
+    \\        \\pop %%rbx
     \\        \\retq
     \\    );
     \\}
@@ -842,7 +873,15 @@ const Render = struct {
         try w.print(") {s}{t} {{\n", .{ if (func.fails) "error{Bad}!" else "", func.ret });
         for (0..func.n_params) |i| if (!r.used.isSet(i)) try w.print("_ = v{d};\n", .{i});
         try r.stmts(func.body);
-        if (func.result) |e| {
+        if (func.early) |e| {
+            try w.print("var result: error{{Bad}}!{t} = ", .{func.ret});
+            try r.expr(e.first);
+            try w.writeAll(";\nif (");
+            try r.expr(e.c);
+            try w.writeAll(") result = error.Bad else result = ");
+            try r.expr(func.result.?);
+            try w.writeAll(";\nreturn result;\n");
+        } else if (func.result) |e| {
             try w.writeAll("return ");
             try r.expr(e);
             try w.writeAll(";\n");
@@ -883,6 +922,10 @@ const Render = struct {
                 try w.writeAll(" = ");
                 try r.pointer(x.of, r.func.locals[x.local].kind == .ptr);
                 try w.writeAll(";\n");
+                if (!r.used.isSet(x.local)) try w.print("_ = v{d};\n", .{x.local});
+            },
+            .undef => |x| {
+                try w.print("@setRuntimeSafety(false);\n{s} v{d}: {t} = undefined;\n@setRuntimeSafety(true);\n", .{ if (r.written.isSet(x.local)) "var" else "const", x.local, x.ty });
                 if (!r.used.isSet(x.local)) try w.print("_ = v{d};\n", .{x.local});
             },
             .assign => |x| {
@@ -1023,7 +1066,7 @@ const Render = struct {
         try w.writeAll(switch (c.handler) {
             .none => "",
             .@"try" => "try ",
-            .@"catch" => "(",
+            .@"catch", .@"return", .@"break" => "(",
         });
         try w.print("f{d}_{d}(", .{ r.n, c.f });
         for (c.args, 0..) |a, i| {
@@ -1034,11 +1077,11 @@ const Render = struct {
             }
         }
         try w.writeAll(")");
-        if (c.handler == .@"catch") {
-            try w.writeAll(" catch ");
-            if (c.other) |e| try r.expr(e) else try w.writeAll("{}");
-            try w.writeAll(")");
-        }
+        if (c.handler == .none or c.handler == .@"try") return;
+        try w.writeAll(" catch ");
+        if (c.handler != .@"catch") try w.print("{t} ", .{c.handler});
+        if (c.other) |e| try r.expr(e) else if (c.handler == .@"catch") try w.writeAll("{}");
+        try w.writeAll(")");
     }
 
     fn expr(r: *Render, e: *const Expr) Error!void {
@@ -1219,7 +1262,9 @@ const Generator = struct {
     }
 
     fn case(g: *Generator) Error!Case {
-        g.n_funcs = if (g.chance(10)) 1 else 2 + g.r.uintLessThan(u8, 3);
+        // The first function called returns in memory what the second does.
+        const pair: ?Ty = if (g.chance(30)) g.any(Ty, &.{ .N, .N, .M, .W, .R }) else null;
+        g.n_funcs = if (pair != null) 3 + g.r.uintLessThan(u8, 2) else if (g.chance(10)) 1 else 2 + g.r.uintLessThan(u8, 3);
         for (g.funcs[0..g.n_funcs], 0..) |*f, i| {
             var params: std.ArrayList(Local) = .empty;
             if (i == 0) {
@@ -1227,12 +1272,16 @@ const Generator = struct {
                 for (0..2) |_| try params.append(g.arena, .{ .ty = .N, .kind = .ptr, .fixed = true, .known = false });
             }
             // One that returns one of two small structs.
-            const chooses = i != 0 and g.chance(15);
+            const same: ?Ty = if (i == 1 or i == 2) pair else null;
+            const chooses = i != 0 and same == null and g.chance(15);
             // One that returns in memory what may be another version of what
             // its first parameter points to.
-            const updates: ?Ty = if (i != 0 and !chooses and g.chance(30)) g.any(Ty, &.{ .N, .N, .N, .N, .M, .W }) else null;
-            const mode: @FieldType(Func, "mode") = if (i == 0 or updates != null) .@"noinline" else if (chooses) .@"inline" else if (g.chance(60)) .plain else if (g.chance(40)) .@"inline" else .@"noinline";
+            const updates: ?Ty = if (same != null) (if (i == 2 and g.r.boolean()) same else null) else if (i != 0 and !chooses and g.chance(30)) g.any(Ty, &.{ .N, .N, .N, .N, .M, .W }) else null;
+            const mode: @FieldType(Func, "mode") = if (i == 0 or updates != null or same != null) .@"noinline" else if (chooses) .@"inline" else if (g.chance(60)) .plain else if (g.chance(40)) .@"inline" else .@"noinline";
             if (updates) |ty| try params.append(g.arena, .{ .ty = ty, .kind = if (g.r.boolean()) .ptr else .const_ptr, .fixed = true, .known = false });
+            // Or fails, for some of the numbers it is given.
+            const refuses = updates != null and same == null and g.chance(35);
+            if (refuses) try params.append(g.arena, .{ .ty = .u8, .kind = .value, .fixed = true, .known = false });
             if (i != 0) for (0..g.r.uintAtMost(usize, 4)) |_| {
                 const how = g.r.uintLessThan(u8, 10);
                 // One in memory, then one whose computing may write that.
@@ -1252,8 +1301,8 @@ const Generator = struct {
                 .mode = mode,
                 .n_params = @intCast(params.items.len),
                 .locals = params.items,
-                .ret = if (i == 0) .u32 else if (updates) |ty| ty else if (chooses) g.any(Ty, &.{ .S, .T }) else if (g.chance(10)) .void else if (g.chance(45)) g.any(Ty, &scalars) else g.any(Ty, &aggregates),
-                .fails = i != 0 and !chooses and updates == null and g.chance(35),
+                .ret = if (i == 0) .u32 else if (same orelse updates) |ty| ty else if (chooses) g.any(Ty, &.{ .S, .T }) else if (g.chance(10)) .void else if (g.chance(45)) g.any(Ty, &scalars) else g.any(Ty, &aggregates),
+                .fails = refuses or i != 0 and !chooses and updates == null and same == null and g.chance(35),
                 .body = &.{},
                 .result = null,
             };
@@ -1273,23 +1322,35 @@ const Generator = struct {
         g.seen = .empty;
         g.recent = @splat(null);
         // Small ones fit the inliner's budget.
-        g.leaf = f.mode == .plain and g.chance(70);
+        const relays = f.ret != .void and !isInt(f.ret) and !f.fails and i + 1 < g.n_funcs and g.funcs[i + 1].ret == f.ret and !g.funcs[i + 1].fails;
+        g.leaf = f.mode == .plain and !relays and g.chance(70);
         g.left = if (i == 0) 14 else if (g.leaf) g.any(i32, &.{ 0, 0, 1, 2 }) else g.any(i32, &.{ 0, 1, 1, 2, 3, 6 });
         var first: std.ArrayList(Stmt) = .empty;
         // A local that becomes the result, in the caller's memory.
         const chooses = f.mode == .@"inline" and (f.ret == .S or f.ret == .T) and !f.fails;
         const updates = isUpdate(f);
-        const kept: ?u16 = if (chooses or updates or !isInt(f.ret) and f.ret != .void and g.chance(35)) try g.result(&first) else null;
+        const refuses = isRefusal(f);
+        const kept: ?u16 = if (refuses) null else if (chooses or updates or !isInt(f.ret) and f.ret != .void and g.chance(if (relays) 90 else 35)) try g.result(&first) else null;
         for (g.visible.items[0..f.n_params]) |l| {
             const of = f.locals[l];
             if (i != 0 and of.kind == .value and !isInt(of.ty) and g.r.boolean()) try g.observe(&first, l);
         }
         try first.appendSlice(g.arena, try g.stmts(g.left));
+        if (refuses) {
+            const c = try g.make(.bool, .{ .cmp = .{ .tag = .eq, .l = try g.make(.u8, .{ .read = g.whole(1) }), .r = try g.lit(.u8, g.r.intRangeAtMost(u8, 1, 3)) } });
+            f.early = .{ .first = try g.expr(f.ret, 1), .c = c };
+            f.body = first.items;
+            f.result = try g.shuffled(f.ret, g.whole(0));
+            f.locals = g.locals.items;
+            return;
+        }
         if (updates) {
             // The old version is still what it was.
             try g.observe(&first, 0);
+        }
+        if (updates or relays and kept != null and g.r.boolean()) {
             const callee = for (g.funcs[i + 1 .. g.n_funcs], i + 1..) |*other, k| {
-                if (isUpdate(other) and other.ret == f.ret and other.locals[0].kind == .ptr) break k;
+                if (isUpdate(other) and !other.fails and other.ret == f.ret) break k;
             } else null;
             if (callee) |k| {
                 g.target = g.whole(kept.?);
@@ -1297,20 +1358,32 @@ const Generator = struct {
                 try first.append(g.arena, .{ .leave = .{ .c = try g.compare(0), .how = .@"return", .value = value } });
             }
         }
-        if (kept != null and !chooses and g.chance(35)) {
+        if (i == 0 and g.n_funcs > 2 and partCount(g.funcs[1].ret) != 0 and g.funcs[1].ret == g.funcs[2].ret) {
+            const value = try g.make(g.funcs[1].ret, .{ .call = try g.call(1, false, 1) });
+            const l = try g.local(.{ .ty = value.ty, .kind = .value, .fixed = true, .known = false });
+            try first.append(g.arena, .{ .let = .{ .local = l, .value = value } });
+            for (0..3) |_| try g.observe(&first, l);
+        }
+        if (kept != null and !chooses and !g.locals.items[kept.?].fixed and g.chance(35)) {
             const to = try g.within(g.whole(kept.?));
             const late = try g.arena.dupe(Stmt, &.{.{ .assign = .{ .to = to, .op = null, .value = try g.expr(to.ty, 1) } }});
             try first.append(g.arena, .{ .@"defer" = late });
         }
         // Or one of two.
-        if (kept != null and (chooses or g.chance(40))) {
+        if (kept != null and (chooses or g.chance(if (relays) 70 else 40))) {
             const value = try g.make(f.ret, .{ .read = g.whole(try g.result(&first)) });
-            const c = try g.expr(.bool, 1);
-            if (!known(g, c)) try first.append(g.arena, .{ .leave = .{ .c = c, .how = .@"return", .value = value } });
+            const c = if (relays) try g.odd() else try g.expr(.bool, 1);
+            if (relays or !known(g, c)) try first.append(g.arena, .{ .leave = .{ .c = c, .how = .@"return", .value = value } });
         }
         f.body = first.items;
         f.result = if (f.ret == .void) null else if (kept) |l| try g.make(f.ret, .{ .read = g.whole(l) }) else try g.expr(f.ret, 2);
         f.locals = g.locals.items;
+    }
+
+    /// Whether a number in memory is odd: it is for some inputs.
+    fn odd(g: *Generator) Error!*Expr {
+        const low = try g.make(.u32, .{ .bin = .{ .tag = .bit_and, .l = (try g.read(.u32, 0)).?, .r = try g.lit(.u32, 1) } });
+        return g.make(.bool, .{ .cmp = .{ .tag = .neq, .l = low, .r = try g.lit(.u32, 0) } });
     }
 
     /// Up to `n` statements, in a scope of their own unless it is a
@@ -1326,6 +1399,7 @@ const Generator = struct {
                 3, 4 => try g.choice(&list),
                 5, 15 => try g.unused(&list),
                 16 => try g.restore(&list),
+                17, 18 => try g.peek(&list),
                 7, 8, 9 => try g.lend(&list),
                 12, 13, 14 => try g.update(&list),
                 10, 11 => if (g.calleeOf(null)) |callee| {
@@ -1355,34 +1429,85 @@ const Generator = struct {
         return f.mode == .@"noinline" and f.n_params != 0 and f.locals[0].kind != .value and f.locals[0].ty == f.ret;
     }
 
+    /// An update that fails for some of the numbers it is given.
+    fn isRefusal(f: *const Func) bool {
+        return isUpdate(f) and f.fails and f.n_params > 1 and f.locals[1].kind == .value and f.locals[1].ty == .u8;
+    }
+
     fn update(g: *Generator, out: *std.ArrayList(Stmt)) Error!void {
         if (g.locals.items.len >= 40) return;
         const f = for (g.funcs[g.f + 1 .. g.n_funcs], g.f + 1..) |*f, k| {
-            if (isUpdate(f) and !f.fails) break k;
+            if (isUpdate(f)) break k;
         } else return;
         const ty = g.funcs[f].ret;
+        const fails = g.funcs[f].fails;
+        if (isRefusal(&g.funcs[f]) and g.loops != 2 and g.r.boolean()) return g.repeat(@intCast(f), out);
         const value = try g.expr(ty, 1);
         const l = try g.local(.{ .ty = ty, .kind = .value, .fixed = false, .known = known(g, value) });
         try out.append(g.arena, .{ .let = .{ .local = l, .value = value } });
-        const by = if (g.r.boolean()) by: {
+        const by = if (!fails and g.r.boolean()) by: {
             const p = try g.local(.{ .ty = ty, .kind = .ptr, .fixed = true, .known = false });
             try out.append(g.arena, .{ .let_ptr = .{ .local = p, .of = g.whole(l) } });
             break :by p;
         } else l;
         g.target = g.whole(by);
         const after = try g.make(ty, .{ .call = try g.call(@intCast(f), false, 0) });
+        const ret = g.funcs[g.f].ret;
+        if (fails and ret != .void) {
+            after.op.call.handler = .@"return";
+            after.op.call.other = try g.expr(ret, 0);
+        }
         try out.append(g.arena, .{ .assign = .{ .to = g.whole(l), .op = null, .value = after } });
         try g.observe(out, l);
         try g.observe(out, l);
+    }
+
+    /// Calls `f`, which fails for some iteration, in a loop that then ends:
+    /// the result is still the last call's that did not.
+    fn repeat(g: *Generator, f: u8, out: *std.ArrayList(Stmt)) Error!void {
+        const ty = g.funcs[f].ret;
+        const outer = g.visible.items.len;
+        const counter = try g.local(.{ .ty = .usize, .kind = .value, .fixed = true, .known = false });
+        g.seen.set(counter);
+        g.target = (try g.place(ty, if (g.funcs[f].locals[0].kind == .ptr) .pointer else .const_pointer, 0)).?;
+        const value = try g.make(ty, .{ .call = try g.call(f, false, 0) });
+        g.visible.shrinkRetainingCapacity(outer);
+        const args = try g.arena.dupe(Call.Arg, value.op.call.args);
+        args[1] = .{ .value = try g.make(.u8, .{ .cast = .{ .tag = .truncate, .of = try g.make(.usize, .{ .read = g.whole(counter) }) } }) };
+        value.op.call = .{ .f = f, .args = args, .handler = .@"break", .other = null };
+        const l = try g.local(.{ .ty = ty, .kind = .value, .fixed = false, .known = false });
+        const body = try g.arena.dupe(Stmt, &.{.{ .assign = .{ .to = g.whole(l), .op = null, .value = value } }});
+        try out.append(g.arena, .{ .undef = .{ .local = l, .ty = ty } });
+        try out.append(g.arena, .{ .loop = .{ .local = counter, .trips = g.r.intRangeAtMost(u8, 1, 5), .limit = null, .body = body } });
+        try g.observe(out, l);
+        try g.observe(out, l);
+    }
+
+    /// A `ty` of parts of `p`, which is one, elements in any order.
+    fn shuffled(g: *Generator, ty: Ty, p: Place) Error!*Expr {
+        const parts = try g.arena.alloc(*Expr, partCount(ty));
+        for (parts, 0..) |*part, k| {
+            const from = if (infoOf(ty) == .array) g.r.uintLessThan(usize, parts.len) else k;
+            const step: Place.Step = if (infoOf(ty) == .array) .{ .index = try g.lit(.usize, from) } else .{ .field = @intCast(from) };
+            var q = p;
+            q.ty = partType(ty, k);
+            q.steps = try std.mem.concat(g.arena, Place.Step, &.{ p.steps, &.{step} });
+            part.* = if (g.chance(80)) try g.make(q.ty, .{ .read = q }) else try g.expr(q.ty, 0);
+        }
+        return g.make(ty, .{ .init = parts });
     }
 
     fn result(g: *Generator, out: *std.ArrayList(Stmt)) Error!u16 {
         const ty = g.funcs[g.f].ret;
         // From a call, and then a second one too.
         const before = out.items.len != 0 and out.items[0] == .let and out.items[0].let.value.op == .call;
-        const callee = if (before or g.chance(40)) g.calleeOf(ty) else null;
+        const callee = if (before or g.chance(60)) callee: {
+            // A failing one's result is a block's, not the call's.
+            const f = g.calleeOf(ty) orelse break :callee null;
+            break :callee if (g.funcs[f].fails) g.calleeOf(ty) else f;
+        } else null;
         const value = if (callee) |f| try g.make(ty, .{ .call = try g.call(f, false, 1) }) else try g.expr(ty, 1);
-        const l = try g.local(.{ .ty = ty, .kind = .value, .fixed = false, .known = known(g, value) });
+        const l = try g.local(.{ .ty = ty, .kind = .value, .fixed = callee != null and g.chance(70), .known = known(g, value) });
         g.seen.set(l);
         try out.append(g.arena, .{ .let = .{ .local = l, .value = value } });
         return l;
@@ -1421,6 +1546,19 @@ const Generator = struct {
     /// write it, and looks at both.
     fn reread(g: *Generator, out: *std.ArrayList(Stmt)) Error!void {
         if (g.locals.items.len >= 40) return;
+        if (g.chance(20)) {
+            // A field, around a write of the whole.
+            const of = try g.pointed(&.{ .S, .T, .N });
+            var field = of;
+            const k = if (of.ty == .N) 3 else g.r.uintLessThan(u8, @intCast(partCount(of.ty)));
+            field.ty = partType(of.ty, k);
+            field.steps = try std.mem.concat(g.arena, Place.Step, &.{ of.steps, &.{.{ .field = k }} });
+            try g.note(out, try g.make(field.ty, .{ .read = field }));
+            const parts = try g.arena.alloc(*Expr, partCount(of.ty));
+            for (parts, 0..) |*part, j| part.* = try g.expr(partType(of.ty, j), 1);
+            try out.append(g.arena, .{ .assign = .{ .to = g.alias(of), .op = null, .value = try g.make(of.ty, .{ .init = parts }) } });
+            return g.note(out, try g.make(field.ty, .{ .read = field }));
+        }
         const all = (try g.place(g.any(Ty, &.{ .S, .N, .T, .B, .A, .W, .u32, .u8 }), .write, 0)).?;
         const part = try g.within(all);
         const value = try g.make(all.ty, .{ .read = all });
@@ -1436,6 +1574,44 @@ const Generator = struct {
         g.seen.set(copy);
         try g.note(out, try g.make(part.ty, .{ .read = of_copy }));
         if (g.chance(50)) try g.note(out, try g.make(part.ty, .{ .read = part }));
+    }
+
+    /// Reads some of a copy in a loop that does nothing else, and then
+    /// after it, for something or for nothing.
+    fn peek(g: *Generator, out: *std.ArrayList(Stmt)) Error!void {
+        if (g.locals.items.len >= 39) return;
+        const from = (try g.place(.S, .read, 0)).?;
+        const copy = try g.local(.{ .ty = .S, .kind = .value, .fixed = true, .known = false });
+        g.seen.set(copy);
+        try out.append(g.arena, .{ .let = .{ .local = copy, .value = try g.make(.S, .{ .read = from }) } });
+        const part = try g.within(g.whole(copy));
+        const counter = try g.local(.{ .ty = .usize, .kind = .value, .fixed = true, .known = false });
+        _ = g.visible.pop();
+        const less = try g.make(.bool, .{ .cmp = .{ .tag = .lt, .l = try g.make(part.ty, .{ .read = part }), .r = try g.literal(part.ty) } });
+        const body = try g.arena.dupe(Stmt, &.{.{ .discard = less }});
+        try out.append(g.arena, .{ .loop = .{ .local = counter, .trips = g.r.intRangeAtMost(u8, 1, 2), .limit = null, .body = body } });
+        if (g.r.boolean()) try g.note(out, try g.make(part.ty, .{ .read = part })) else {
+            const parts = try g.arena.alloc(*Expr, partCount(.S));
+            for (parts, 0..) |*e, k| e.* = if (part.ty == partType(.S, k)) try g.make(part.ty, .{ .read = part }) else try g.literal(partType(.S, k));
+            try out.append(g.arena, .{ .discard = try g.make(.S, .{ .init = parts }) });
+        }
+        try out.append(g.arena, .{ .assert = try g.fact() });
+    }
+
+    /// How many times a loop runs, which no pass can tell.
+    fn few(g: *Generator) Error!*Expr {
+        return g.make(.usize, .{ .bin = .{ .tag = .bit_and, .l = try g.expr(.usize, 1), .r = try g.lit(.usize, 7) } });
+    }
+
+    /// What a pointer to one of `tys` points to, if there is one.
+    fn pointed(g: *Generator, tys: []const Ty) Error!Place {
+        for (g.visible.items) |l| {
+            const of = g.locals.items[l];
+            if (of.kind != .ptr or std.mem.findScalar(Ty, tys, of.ty) == null or g.chance(30)) continue;
+            g.seen.set(l);
+            return g.whole(l);
+        }
+        return (try g.place(g.any(Ty, tys), .write, 0)).?;
     }
 
     /// Writes a local, then its old value back: `old` is computed while
@@ -1475,23 +1651,28 @@ const Generator = struct {
     /// after the read, for each iteration or on the way out.
     fn total(g: *Generator, out: *std.ArrayList(Stmt)) Error!void {
         if (g.locals.items.len >= 38 or g.loops == 2) return;
-        const part = try g.within((try g.place(g.any(Ty, &.{ .S, .N, .W, .u32, .u8 }), .write, 0)).?);
+        // Two fields of one struct, or one twice, and no writes.
+        const how = g.r.uintLessThan(u8, 9);
+        const reads = how < 3;
+        const all = if (reads) try g.pointed(&.{ .S, .T }) else (try g.place(g.any(Ty, &.{ .S, .N, .W, .u32, .u8 }), .write, 0)).?;
+        const part = try g.within(all);
         const sum = try g.local(.{ .ty = part.ty, .kind = .value, .fixed = false, .known = false });
         g.seen.set(sum);
         try out.append(g.arena, .{ .let = .{ .local = sum, .value = try g.make(part.ty, .{ .read = part }) } });
         const outer = g.visible.items.len;
         defer g.visible.shrinkRetainingCapacity(outer);
+        const limit: ?*Expr = if (reads) try g.make(.usize, .{ .bin = .{ .tag = .add_wrap, .l = try g.few(), .r = try g.lit(.usize, 1) } }) else null;
         const counter = try g.local(.{ .ty = .usize, .kind = .value, .fixed = true, .known = false });
         g.loops += 1;
         defer g.loops -= 1;
         var body: std.ArrayList(Stmt) = .empty;
         const add: Stmt = .{ .assign = .{ .to = g.whole(sum), .op = .add_wrap, .value = try g.make(part.ty, .{ .read = part }) } };
         const write: Stmt = .{ .assign = .{ .to = g.alias(part), .op = if (g.chance(60)) .add_wrap else null, .value = try g.expr(part.ty, 1) } };
-        switch (g.r.uintLessThan(u8, 7)) {
-            0 => try body.append(g.arena, add),
-            1, 2 => try body.appendSlice(g.arena, &.{ add, write }),
-            3 => try body.appendSlice(g.arena, &.{ write, add }),
-            4, 5 => {
+        switch (how) {
+            0, 1, 2 => try body.append(g.arena, add),
+            3 => try body.appendSlice(g.arena, &.{ add, write }),
+            4 => try body.appendSlice(g.arena, &.{ write, add }),
+            5, 6 => {
                 const on = try g.make(.u8, .{ .cast = .{ .tag = .truncate, .of = try g.make(.usize, .{ .read = g.whole(counter) }) } });
                 g.seen.set(counter);
                 var bodies: [3][]Stmt = undefined;
@@ -1504,7 +1685,13 @@ const Generator = struct {
                 try body.append(g.arena, .{ .when = .{ .c = try g.compare(1), .then = then, .other = &.{} } });
             },
         }
-        try out.append(g.arena, .{ .loop = .{ .local = counter, .trips = g.r.intRangeAtMost(u8, 1, 9), .limit = null, .body = body.items } });
+        if (reads or g.chance(20)) {
+            const other = try g.within(all);
+            const more = try g.make(.bool, .{ .cmp = .{ .tag = .gt, .l = try g.make(other.ty, .{ .read = other }), .r = try g.lit(other.ty, 1) } });
+            const value = try g.make(part.ty, .{ .cond = .{ .c = more, .t = try g.lit(part.ty, 1), .e = try g.lit(part.ty, 0) } });
+            try body.append(g.arena, .{ .assign = .{ .to = g.whole(sum), .op = .add_wrap, .value = value } });
+        }
+        try out.append(g.arena, .{ .loop = .{ .local = counter, .trips = g.r.intRangeAtMost(u8, 1, 9), .limit = limit, .body = body.items } });
         try g.note(out, try g.make(part.ty, .{ .read = g.whole(sum) }));
     }
 
@@ -1535,12 +1722,12 @@ const Generator = struct {
             const value = try g.make(.W, .{ .read = ends[1] });
             return out.append(g.arena, .{ .assign = .{ .to = ends[0], .op = null, .value = value } });
         }
-        const callee = if (g.chance(70)) g.calleeOf(.S) orelse g.calleeOf(.T) orelse g.calleeOf(null) else null;
+        const callee = if (g.chance(60)) g.calleeOf(.S) orelse g.calleeOf(.T) orelse g.calleeOf(null) else null;
         const ty = if (callee) |f| g.funcs[f].ret else g.any(Ty, &.{ .S, .S, .T, .N, .W });
         if (isInt(ty) or ty == .void) return;
         var to = (try g.place(ty, .write, 1)).?;
         // Rather to memory that is no local's.
-        if (to.base == .local) to = (try g.place(ty, .write, 1)).?;
+        if (to.base == .local) to = if (callee == null and (ty == .S or ty == .T)) try g.pointed(&.{ty}) else (try g.place(ty, .write, 1)).?;
         if (callee) |f| {
             const value = try g.make(ty, .{ .call = try g.call(f, false, 1) });
             return out.append(g.arena, .{ .assign = .{ .to = to, .op = null, .value = value } });
@@ -1548,8 +1735,22 @@ const Generator = struct {
         const c = try g.expr(.bool, 1);
         if (c.op == .lit) return;
         g.label += 1;
-        const value = try g.make(ty, .{ .block = .{ .label = g.label, .stmts = &.{}, .c = c, .early = try g.expr(ty, 0), .last = try g.expr(ty, 0) } });
+        const label = g.label;
+        const early = try g.expr(ty, 0);
+        const last = if ((ty == .S or ty == .T) and g.locals.items.len < 40 and g.chance(75)) last: {
+            // A struct whose fields a pass may hold apart.
+            const parts = try g.arena.alloc(*Expr, partCount(ty));
+            for (parts, 0..) |*part, k| part.* = try g.expr(partType(ty, k), 0);
+            const first = try g.make(ty, .{ .init = parts });
+            const l = try g.local(.{ .ty = ty, .kind = .value, .fixed = false, .known = known(g, first) });
+            g.seen.set(l);
+            try out.append(g.arena, .{ .let = .{ .local = l, .value = first } });
+            break :last try g.make(ty, .{ .read = g.whole(l) });
+        } else try g.expr(ty, 0);
+        const value = try g.make(ty, .{ .block = .{ .label = label, .stmts = &.{}, .c = c, .early = early, .last = last } });
         try out.append(g.arena, .{ .assign = .{ .to = to, .op = null, .value = value } });
+        const p = try g.within(to);
+        try g.note(out, try g.make(p.ty, .{ .read = p }));
     }
 
     /// A local whose address a call takes.
@@ -1641,7 +1842,7 @@ const Generator = struct {
                 if (full or g.loops == 2) return;
                 const outer = g.visible.items.len;
                 defer g.visible.shrinkRetainingCapacity(outer);
-                const limit: ?*Expr = if (g.chance(50)) try g.make(.usize, .{ .bin = .{ .tag = .bit_and, .l = try g.expr(.usize, 1), .r = try g.lit(.usize, 7) } }) else null;
+                const limit: ?*Expr = if (g.chance(50)) try g.few() else null;
                 const counter = try g.local(.{ .ty = .usize, .kind = .value, .fixed = true, .known = false });
                 g.loops += 1;
                 defer g.loops -= 1;
@@ -1987,8 +2188,9 @@ const Generator = struct {
     fn mayLeave(s: Stmt) bool {
         const list: []const []Stmt = switch (s) {
             .leave => return true,
-            .call => |x| return x.call.handler == .@"try",
-            .let => |x| return x.value.op == .call and x.value.op.call.handler == .@"try",
+            .call => |x| return callLeaves(x.call),
+            .let => |x| return x.value.op == .call and callLeaves(x.value.op.call),
+            .assign => |x| return x.value.op == .call and callLeaves(x.value.op.call),
             .when => |x| &.{ x.then, x.other },
             .pick => |x| &x.bodies,
             .loop => |x| &.{x.body},
@@ -1997,6 +2199,10 @@ const Generator = struct {
         };
         for (list) |l| for (l) |x| if (mayLeave(x)) return true;
         return false;
+    }
+
+    fn callLeaves(c: Call) bool {
+        return c.handler != .none and c.handler != .@"catch";
     }
 
     /// Whether Sema may know `e`: more often than it does.
@@ -2089,6 +2295,10 @@ const Reducer = struct {
     fn case(r: *Reducer, c: *Case) Error!void {
         for (c.funcs) |*f| {
             try r.stmts(&f.body);
+            if (f.early) |e| {
+                try r.expr(e.first);
+                try r.expr(e.c);
+            }
             if (f.result) |e| try r.expr(e);
             if (f.mode != .@"noinline" and r.now()) {
                 r.undo = .{ .mode = .{ .at = &f.mode, .old = f.mode } };
@@ -2129,6 +2339,7 @@ const Reducer = struct {
             switch (s.*) {
                 .let => |x| try r.expr(x.value),
                 .let_ptr => |x| try r.place(x.of),
+                .undef => {},
                 .assign => |x| {
                     try r.place(x.to);
                     try r.expr(x.value);
@@ -2211,7 +2422,7 @@ const Reducer = struct {
                 break :all parts[0..3];
             },
             .call => |c| {
-                if (c.other) |x| if (r.now()) return r.become(e, x.*);
+                if (c.handler == .@"catch") if (r.now()) return r.become(e, c.other.?.*);
                 return r.call(c);
             },
             .init => |x| x,

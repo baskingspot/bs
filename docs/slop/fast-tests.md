@@ -38,8 +38,8 @@ duplicate the compiler in a test harness.
 ## Where to move more program tests
 
 1. **More of the language in random programs.** Both generators know
-   functions, structs, arrays and pointers. Errors, optionals, unions and
-   slices are where the passes and the cache have rules of their own. Add one
+   functions, structs, arrays and pointers, and the one for the passes
+   errors too. Optionals, unions and slices are where the passes and the cache have rules of their own. Add one
    with its evaluation, then check that a deliberate bug in its rule fails.
 2. **Proof and lowering.** Move each remaining `test/run/prove*` case only
    after a direct test distinguishes the relevant mistake. All 50 original
