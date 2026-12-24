@@ -6951,6 +6951,16 @@ records only what changed, and links from the manifest.
   every such edit build eager, 140 against 28 ms.)
   With the cone past half the
   reached nodes, or in a donor's build, it walks everything as before.
+  A node whose subject does not decode yet is not gone. A container that
+  gained or lost a field maps to no instruction until analysis makes it
+  again, and neither does what captured it. `Replay.settle` tries these
+  nodes again when analysis has nothing left to do, and takes only those
+  that still do not decode for gone (`dead`). Until 2026-12-24 the walk
+  did so at once: a kept caller then named a function that was not linked
+  (`UndefinedSymbol`), and since the record of a failed link was kept,
+  every later build failed too. Now a failed link drops its record, and a
+  build in which a kept node names a gone one falls back to eager
+  (`Incremental.checkGone`).
   `BS_CACHE_CHECK` walks the graph the build leaves in full
   (`checkLiveReach`) and requires the same `reached` flags and linked
   nodes, and fails the build, as for an eager one, if they differ. It

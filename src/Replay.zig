@@ -129,6 +129,11 @@ entries: std.ArrayList(u32),
 /// Nodes the walk reached and left to analysis (`walkNode`), which may
 /// not be visited again.
 unvisited: std.ArrayList(u32),
+/// Nodes the walk reached whose subject did not decode. It may yet: a
+/// container whose number of fields an edit changed has no recorded
+/// instruction to map (`seeds.mapOldZirToNew`), so what names it decodes
+/// only once analysis has made it again. `settle` tries again.
+undecoded: std.ArrayList(u32),
 /// The container types whose layout an edit reached, by stable hash: the
 /// layout's node, or null once it is known to differ from the recorded one
 /// (`layoutHolds`).
@@ -138,7 +143,8 @@ loaded: std.bit_set.Dynamic,
 /// Declarations whose data a live node refers to (`walk`), which a red
 /// one's must be lowered again for.
 data_refs: std.bit_set.Dynamic,
-/// Nodes whose subject is gone: what they were about no longer exists.
+/// Nodes whose subject is gone: what they were about does not exist when
+/// analysis has nothing left to do (`settle`).
 dead: std.bit_set.Dynamic,
 /// Green functions whose line information may have moved: they or a
 /// function they inline are in a changed input (`Incremental.refreshDebug`).
@@ -266,6 +272,7 @@ pub fn create(gpa: Allocator, io: Io, m: *const Manifest, dir: Io.Dir, arch: Ato
         .cone = .{},
         .entries = .empty,
         .unvisited = .empty,
+        .undecoded = .empty,
         .edited_layouts = .empty,
         .decl_insts = .empty,
         .stats = .{},
@@ -506,6 +513,7 @@ pub fn destroy(r: *Replay) void {
     r.assumed.deinit(gpa);
     r.cone.deinit(gpa);
     r.unvisited.deinit(gpa);
+    r.undecoded.deinit(gpa);
     r.edited_layouts.deinit(gpa);
     r.entries.deinit(gpa);
     r.walk_stack.deinit(gpa);
@@ -1302,14 +1310,14 @@ fn walkNode(r: *Replay, n: u32, next: *std.ArrayList(u32)) !void {
         .nav_val, .type_layout, .struct_defaults => {
             r.visited.unset(n);
             try r.unvisited.append(r.gpa, n);
-            const dep = try r.dependee(n, tag) orelse return r.die(n);
+            const dep = try r.dependee(n, tag) orelse return r.undecoded.append(r.gpa, n);
             _ = r.ensure(dep);
             return;
         },
         .func => {
             r.visited.unset(n);
             try r.unvisited.append(r.gpa, n);
-            const dep = try r.dependee(n, tag) orelse return r.die(n);
+            const dep = try r.dependee(n, tag) orelse return r.undecoded.append(r.gpa, n);
             _ = try r.zcu.queueFunc(dep.func_body);
             return;
         },
@@ -1326,7 +1334,7 @@ fn walkNode(r: *Replay, n: u32, next: *std.ArrayList(u32)) !void {
     // it did, is made again: its scan queues the roots as they are now,
     // and analysis decides each.
     if (tag == .namespace and r.namespaceOutdated(n)) {
-        const dep = try r.dependee(n, .namespace) orelse return r.die(n);
+        const dep = try r.dependee(n, .namespace) orelse return r.undecoded.append(r.gpa, n);
         try r.made_namespaces.append(r.gpa, dep.namespace);
     }
     try Incremental.reachNext(m.deps(n), m.nodeRefs(n), next, r.gpa);
@@ -1621,7 +1629,23 @@ pub fn settle(r: *Replay) !bool {
         _ = try emit.navKey(dep.nav_val);
     }
     try emit.lowerNavs();
-    return emit.navs_done != before or r.walking();
+    // Those that decode now, walked again.
+    kept = 0;
+    for (r.undecoded.items) |n| {
+        const tag = std.enums.fromInt(Tag, r.m.node(n).tag) orelse continue;
+        if (try r.dependee(n, tag) == null) {
+            r.undecoded.items[kept] = n;
+            kept += 1;
+        } else if (tag == .namespace or r.state[n] == .unknown) {
+            r.visited.unset(n);
+            try r.visit(n);
+        }
+    }
+    r.undecoded.shrinkRetainingCapacity(kept);
+    if (emit.navs_done != before or r.walking()) return true;
+    for (r.undecoded.items) |n| r.die(n);
+    r.undecoded.clearRetainingCapacity();
+    return false;
 }
 
 /// For `Emit.lowerNavs`: whether declaration `nav`'s data is in the pack

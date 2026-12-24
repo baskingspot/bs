@@ -918,6 +918,57 @@ test "edit builds of programs for aarch64-linux" {
     }.check);
 }
 
+// A field added to a file that is a struct leaves the file's type nothing to
+// be found by until analysis makes it again, and so what captured it. The walk
+// reaches `start` before that, from `spawn`, which stays as it was and takes
+// `start`'s address: it must not take `start` for gone.
+test "edit that adds a field to a type a generic function captured" {
+    try with(struct {
+        fn worker(p: *Project, named: bool, fields: []const u8, add: u8) !void {
+            const body = try p.arena.print("n: u8,\n{s}\npub fn work(w: *const Worker) u8 {{\n    return w.n + {d};\n}}\n", .{ fields, add });
+            try p.write("Worker.zig", if (named)
+                try p.arena.print("pub const Worker = struct {{\n{s}}};\n", .{body})
+            else
+                try p.arena.print("{s}pub const Worker = @This();\n", .{body}));
+        }
+
+        fn check(p: *Project) !void {
+            try p.write("spawn.zig",
+                \\pub fn spawn(function: anytype, context: *const anyopaque) u8 {
+                \\    const Erased = struct {
+                \\        fn start(c: *const anyopaque) u8 {
+                \\            return function(@ptrCast(@alignCast(c)));
+                \\        }
+                \\    };
+                \\    return run(&Erased.start, context);
+                \\}
+                \\noinline fn run(start: *const fn (*const anyopaque) u8, context: *const anyopaque) u8 {
+                \\    return start(context);
+                \\}
+                \\
+            );
+            try p.write("m.zig",
+                \\const Worker = @import("Worker.zig").Worker;
+                \\const spawn = @import("spawn.zig").spawn;
+                \\pub fn main() u8 {
+                \\    const w: *const Worker = &.{ .n = 3 };
+                \\    return spawn(Worker.work, w);
+                \\}
+                \\
+            );
+            for ([_]bool{ false, true }) |named| {
+                try worker(p, named, "", 1);
+                try p.expectExit("m.zig", .{}, 4);
+                try worker(p, named, "extra: u64 = 0,\n", 1);
+                try p.expectExit("m.zig", .{}, 4);
+                try p.expectExit("m.zig", .{}, 4);
+                try worker(p, named, "", 2);
+                try p.expectExit("m.zig", .{}, 5);
+            }
+        }
+    }.check);
+}
+
 // The type of `.{w}` holds `w`'s value, so `spawn`'s recorded instance names a
 // `Worker` with the fields it had. The walk reaches the instance before `main`,
 // the only one that names it, is analyzed again, and must not make that value

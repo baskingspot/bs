@@ -2799,7 +2799,12 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
     // The manifest with the record applied.
     var now_m = (try Manifest.open(gpa, io, inc.dir)) orelse return error.ManifestGone;
     defer now_m.close(gpa, io);
-    const linked = try inc.linkFrom(&now_m, out_dir, sub_path) orelse {
+    // The record is kept only if its link succeeds, as an eager build's
+    // is: later builds would start from it and fail the same way.
+    const linked = inc.linkFrom(&now_m, out_dir, sub_path) catch |err| {
+        inc.dropLog(old_log);
+        return err;
+    } orelse {
         inc.dropLog(old_log);
         return inc.fallBack();
     };
@@ -3152,6 +3157,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     // assumed nodes no longer reached out of the walk's.
     var reached = try inc.reachedNow(rp, nodes, final, write, node_refs.items, ref_starts, n_new);
     defer reached.deinit(gpa);
+    try inc.checkGone(rp, final, write, &reached);
     // A namespace with tests that is no longer reached: the test list
     // changed, which a lazy build does not set (`builtin.test_functions`'s
     // data from the manifest would still list them). A root that is not a
@@ -5304,6 +5310,30 @@ fn namedByAssumed(gpa: Allocator, m: *const Manifest, assumed: *const std.bit_se
         if (std.mem.findScalar(u32, next.items, x) != null) return true;
     };
     return false;
+}
+
+/// Falls back if a reached node that the build kept names one whose subject
+/// is gone (`Replay.dead`): what it recorded cannot hold then, and the
+/// link would miss the gone node's atoms.
+fn checkGone(inc: *const Incremental, rp: *const Replay, final: []const u32, write: []const bool, reached: *const std.bit_set.Dynamic) !void {
+    if (rp.dead.count() == 0) return;
+    const gpa = inc.gpa;
+    const m = rp.m;
+    var kept = try reached.clone(gpa);
+    defer kept.deinit(gpa);
+    for (final, write) |f, w| if (w) kept.unset(f);
+    var next: std.ArrayList(u32) = .empty;
+    defer next.deinit(gpa);
+    var it = rp.dead.iterator(.{});
+    while (it.next()) |x_usize| {
+        const x: u32 = @intCast(x_usize);
+        for ([_][2][]const u32{ m.rdeps(x), m.rrefs(x) }) |parts| for (parts) |part| for (part) |p| {
+            if (!kept.isSet(p)) continue;
+            next.clearRetainingCapacity();
+            try reachNext(m.deps(p), m.nodeRefs(p), &next, gpa);
+            if (std.mem.findScalar(u32, next.items, x) != null) return inc.lazyFallback("node {d} (tag {d}) names node {d} (tag {d}), which is gone", .{ p, m.node(p).tag, x, m.node(x).tag });
+        };
+    }
 }
 
 /// The nodes a walk from the roots reaches in the graph a lazy build
