@@ -372,8 +372,20 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
             try fe.addModule("=main", path, .local);
         }
     }
-    const first_extra = fe.modules.items.len;
-    for (options.modules) |m| try fe.addModule(m.name, m.path, .local);
+    // Where each `-M` module is. As upstream, one named `std` is the std of
+    // the whole compilation, unless std itself is under test.
+    const extra = try gpa.alloc(usize, options.modules.len);
+    defer gpa.free(extra);
+    for (options.modules, extra) |m, *k| {
+        k.* = fe.modules.items.len;
+        try fe.addModule(m.name, m.path, .local);
+        if (fe.main_module == .std or !std.mem.eql(u8, m.name, "std")) continue;
+        k.* = @backingInt(Module.Index.std);
+        const old = fe.modules.swapRemove(k.*);
+        gpa.free(old.root_dir);
+        gpa.free(old.root_file);
+    }
+    const builtins = fe.modules.items.len;
     const resolve = struct {
         fn f(f_fe: *Frontend, root_name: []const u8, specs: []const []const u8) ![]const Dep {
             const deps = try f_fe.gpa.alloc(Dep, specs.len);
@@ -395,23 +407,23 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
     }.f;
     fe.modules.items[@backingInt(fe.main_module)].deps = try resolve(&fe, options.root_name, options.root_deps);
     if (options.custom_test_runner) fe.modules.items[@backingInt(Module.Index.root)].deps = try gpa.dupe(Dep, fe.modules.items[@backingInt(fe.main_module)].deps);
-    for (options.modules, first_extra..) |m, k| fe.modules.items[k].deps = try resolve(&fe, options.root_name, m.deps);
+    for (options.modules, extra) |m, k| fe.modules.items[k].deps = try resolve(&fe, options.root_name, m.deps);
     // `-ffuzz` per module: the main module's flag for it, std, builtin
     // and the test runner; each other module's resolved by `main`.
     for ([_]Module.Index{ .root, .std, .builtin, fe.main_module }) |m| fe.modules.items[@backingInt(m)].fuzz = options.fuzz;
-    for (options.modules, first_extra..) |m, k| fe.modules.items[k].fuzz = m.fuzz orelse options.fuzz;
+    for (options.modules, extra) |m, k| fe.modules.items[k].fuzz = m.fuzz orelse options.fuzz;
     // Error tracing likewise.
     for ([_]Module.Index{ .root, .std, .builtin, fe.main_module }) |m| fe.modules.items[@backingInt(m)].error_tracing = options.error_tracing;
     fe.any_error_tracing = options.error_tracing;
     for ([_]Module.Index{ .root, .std, .builtin, fe.main_module }) |m| fe.modules.items[@backingInt(m)].safety = safeMode(options.optimize);
-    for (options.modules, first_extra..) |m, k| fe.modules.items[k].safety = safeMode(m.optimize orelse options.optimize);
+    for (options.modules, extra) |m, k| fe.modules.items[k].safety = safeMode(m.optimize orelse options.optimize);
     for ([_]Module.Index{ .root, .std, .builtin, fe.main_module }) |m| fe.modules.items[@backingInt(m)].no_builtin = options.no_builtin;
-    for (options.modules, first_extra..) |m, k| fe.modules.items[k].no_builtin = m.no_builtin orelse options.no_builtin;
+    for (options.modules, extra) |m, k| fe.modules.items[k].no_builtin = m.no_builtin orelse options.no_builtin;
     fe.modules.items[@backingInt(Module.Index.compiler_rt)].no_builtin = true;
     for ([_]Module.Index{ .root, .std, .builtin, fe.main_module }) |m| fe.modules.items[@backingInt(m)].code = options.code;
-    for (options.modules, first_extra..) |m, k| fe.modules.items[k].code = m.code.inherit(options.code);
+    for (options.modules, extra) |m, k| fe.modules.items[k].code = m.code.inherit(options.code);
     fe.modules.items[@backingInt(Module.Index.compiler_rt)].code = options.code.runtime();
-    for (options.modules, first_extra..) |m, k| {
+    for (options.modules, extra) |m, k| {
         const et = m.error_tracing orelse options.error_tracing;
         fe.modules.items[k].error_tracing = et;
         fe.any_error_tracing = fe.any_error_tracing or et;
@@ -420,9 +432,9 @@ pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !
     // `=builtin@<n>` module per directory. Its name holds an '=', which no
     // `-M` name can, and follows from the directory, which the builtin's
     // content names, so equal builtins have equal keys in every build.
-    for (options.modules, first_extra..) |m, k| {
+    for (options.modules, extra) |m, k| {
         const dir = m.builtin_dir orelse continue;
-        const existing = for (fe.modules.items[first_extra + options.modules.len ..], first_extra + options.modules.len..) |b, bk| {
+        const existing = for (fe.modules.items[builtins..], builtins..) |b, bk| {
             if (std.mem.eql(u8, b.root_dir, dir)) break bk;
         } else null;
         const b = existing orelse b: {

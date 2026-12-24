@@ -1743,6 +1743,11 @@ fn donorKey(gpa: Allocator, io: Io, store_seed: Hash, zig_lib_dir: []const u8, r
             h.update("\x00filter\x00");
             h.update(args[i + 1]);
         }
+        // Another std for the whole compilation (`Frontend.init`).
+        if (std.mem.startsWith(u8, a, "-Mstd=")) {
+            h.update("\x00std\x00");
+            h.update(a);
+        }
         // -lc and its glibc version (`Job.compile_args`): CodeGen resolves
         // names glibc defines to imports instead of compiler_rt
         // (`Emit.exportTarget`).

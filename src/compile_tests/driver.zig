@@ -6,6 +6,7 @@ const Dir = Io.Dir;
 const testing = std.testing;
 
 const core = @import("core");
+const stub = @import("stub_lib");
 
 const Project = @import("Project.zig");
 const with = Project.with;
@@ -140,6 +141,36 @@ test "a new header that hides an included one is used by the next build" {
                     }
                 }
                 for (steps[1..]) |step| try p.delete(step.add.?);
+            }
+        }
+    }.check);
+}
+
+test "a module named std is the std of the whole compilation" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("app.zig",
+                \\pub fn main() u8 {
+                \\    return @import("std").mine + @import("dep").code();
+                \\}
+                \\
+            );
+            // It does not name std among its own dependencies.
+            try p.write("dep.zig",
+                \\pub fn code() u8 {
+                \\    return @import("std").mine;
+                \\}
+                \\
+            );
+            for ([_]u8{ 3, 5 }) |mine| {
+                for (stub.files) |f| if (std.mem.startsWith(u8, f.path, "std/")) {
+                    const root = std.mem.eql(u8, f.path, "std/std.zig");
+                    try p.write(f.path, if (root) try p.arena.print("{s}\npub const mine = {d};\n", .{ f.bytes, mine }) else f.bytes);
+                };
+                try p.expectExit("app.zig", .{
+                    .deps = &.{ "dep", "std" },
+                    .modules = &.{ .{ .name = "dep", .path = "dep.zig", .deps = &.{} }, .{ .name = "std", .path = "std/std.zig", .deps = &.{} } },
+                }, 2 * mine);
             }
         }
     }.check);
