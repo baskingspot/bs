@@ -1271,11 +1271,6 @@ pub fn cset(e: *Encoder, width: Width, dst: Reg, cond: Cond) !void {
     try e.csel(.csinc, width, dst, .zr, .zr, cond.negate());
 }
 
-/// `csetm dst, cond`: all ones if `cond` holds, else 0.
-pub fn csetm(e: *Encoder, width: Width, dst: Reg, cond: Cond) !void {
-    try e.csel(.csinv, width, dst, .zr, .zr, cond.negate());
-}
-
 pub const CcmpOperand = union(enum) { reg: Reg, imm: u5 };
 
 /// ccmp/ccmn: if `cond` holds, sets the flags from `lhs - rhs` (or `lhs +
@@ -1416,8 +1411,7 @@ pub const System = struct {
     pub const clrex: u32 = 0xd5033f5f;
     /// `dsb <option>`: or in the option (`Barrier`) at bit 8.
     pub const dsb: u32 = 0xd503309f;
-    /// `mrs xt, tpidrro_el0` / `tpidr_el0`: or in the register.
-    pub const mrs_tpidrro_el0: u32 = 0xd53bd060;
+    /// `mrs xt, tpidr_el0`: or in the register.
     pub const mrs_tpidr_el0: u32 = 0xd53bd040;
     /// `msr tpidr_el0, xt`: or in the register.
     pub const msr_tpidr_el0: u32 = 0xd51bd040;
@@ -1461,17 +1455,6 @@ pub const System = struct {
         return null;
     }
 };
-
-/// The stack probe before allocating a frame of `size` bytes, needed when
-/// `size` exceeds the 4 KiB guard page: `mov x9, #size; bl chkstk`, where
-/// `chkstk` is the libSystem import `__chkstk_darwin` (clang emits the
-/// same for frames over 4 KiB). It touches every page from sp down to sp -
-/// size, counting x9 down, and preserves every register but x9, x16, x17,
-/// lr, and the flags; the caller then subtracts `size` from sp.
-pub fn stackProbe(e: *Encoder, size: u32, chkstk: SymbolKey) !void {
-    try e.movImm(.x, .x9, size);
-    try e.bl(.{ .sym = chkstk });
-}
 
 // ---------------------------------------------------------------- scalar floating point
 
@@ -1561,30 +1544,6 @@ pub fn fma(e: *Encoder, op: FmaOp, ty: Float, dst: VReg, n: VReg, m: VReg, a: VR
     e.word(0x1f000000 | ty.ftype() | ((o >> 1) << 21) | (m.enc() << 16) | ((o & 1) << 15) | (a.enc() << 10) | (n.enc() << 5) | dst.enc());
 }
 
-/// The 8-bit immediate of `fmov` that encodes `value`, if any: ±n/16 ×
-/// 2^e for n in 16..31 and e in -3..4 (0.0 is not one).
-pub fn fpImm(value: f64) ?u8 {
-    for (0..256) |i| {
-        const imm: u8 = @intCast(i);
-        if (expandFpImm(imm) == value) return imm;
-    }
-    return null;
-}
-
-fn expandFpImm(imm: u8) f64 {
-    const frac: f64 = @floatFromInt(16 + (imm & 15));
-    const b54: i32 = (imm >> 4) & 3;
-    const exp: i32 = if (imm & 0x40 != 0) b54 - 3 else b54 + 1;
-    const mag = std.math.ldexp(frac / 16, exp);
-    return if (imm & 0x80 != 0) -mag else mag;
-}
-
-/// `fmov dst, #imm`, with `imm` from `fpImm`.
-pub fn fmovImm(e: *Encoder, ty: Float, dst: VReg, imm: u8) !void {
-    try e.reserve();
-    e.word(0x1e201000 | ty.ftype() | (@as(u32, imm) << 13) | dst.enc());
-}
-
 /// `cnt vd.8b, vn.8b`: the number of set bits in each byte. `@popCount`
 /// is `fmov d, x; cnt; addv b; fmov w, s`.
 pub fn cnt(e: *Encoder, dst: VReg, src: VReg) !void {
@@ -1596,12 +1555,6 @@ pub fn cnt(e: *Encoder, dst: VReg, src: VReg) !void {
 pub fn addv(e: *Encoder, dst: VReg, src: VReg) !void {
     try e.reserve();
     e.word(0x0e31b800 | (src.enc() << 5) | dst.enc());
-}
-
-/// fcsel: `dst = cond ? src1 : src2`.
-pub fn fcsel(e: *Encoder, ty: Float, dst: VReg, src1: VReg, src2: VReg, cond: Cond) !void {
-    try e.reserve();
-    e.word(0x1e200c00 | ty.ftype() | (src2.enc() << 16) | (@as(u32, @backingInt(cond)) << 12) | (src1.enc() << 5) | dst.enc());
 }
 
 /// scvtf/ucvtf: converts a w or x integer to floating point.
@@ -1773,7 +1726,6 @@ test "atomics, bit ops, and other step-5 encodings match the system assembler" {
     const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
-    const chkstk: SymbolKey = .fromName("__chkstk_darwin");
     const table = try e.newLabel();
     const case = try e.newLabel();
     try e.ccmp(false, .x, .x1, .{ .imm = 5 }, 0b0100, .ne); // ccmp x1, #5, #4, ne
@@ -1784,8 +1736,6 @@ test "atomics, bit ops, and other step-5 encodings match the system assembler" {
     try e.cnt(.v0, .v0); // cnt v0.8b, v0.8b
     try e.addv(.v0, .v0); // addv b0, v0.8b
     try e.fma(.nmsub, .f64, .v0, .v1, .v2, .v3); // fnmsub d0, d1, d2, d3
-    try e.fmovImm(.f32, .v4, fpImm(-0.125).?); // fmov s4, #-0.125
-    try e.fmovImm(.f64, .v5, fpImm(31.0).?); // fmov d5, #31.0
     try e.cas(.byte, .acq_rel, .x0, .x1, .sp); // casalb w0, w1, [sp]
     try e.casp(.dword, .acquire, .x4, .x6, .x8); // caspa x4, x5, x6, x7, [x8]
     try e.atomic(.swp, .dword, .relaxed, .x1, .x2, .x3); // swp x1, x2, [x3]
@@ -1801,7 +1751,6 @@ test "atomics, bit ops, and other step-5 encodings match the system assembler" {
     try e.carry(.sbc, .w, .x2, .x3, .x4); // sbc w2, w3, w4
     try e.raw(System.isb); // isb
     try e.raw(System.dsb | (@as(u32, @backingInt(Barrier.ish)) << 8)); // dsb ish
-    try e.raw(System.mrs_tpidrro_el0 | 3); // mrs x3, tpidrro_el0
     try e.raw(System.mrs("MIDR_EL1").? | 3); // mrs x3, MIDR_EL1
     try e.raw(System.mrs("id_aa64mmfr2_el1").? | 3); // mrs x3, ID_AA64MMFR2_EL1
     try e.raw(System.msr_tpidr_el0 | 5); // msr tpidr_el0, x5
@@ -1809,18 +1758,16 @@ test "atomics, bit ops, and other step-5 encodings match the system assembler" {
     try e.stlxr(.dword, .x17, .x11, .x12); // stlxr w17, x11, [x12]
     try e.ldaxp(.x10, .x11, .x12); // ldaxp x10, x11, [x12]
     try e.stlxp(.x7, .x2, .x3, .x12); // stlxp w7, x2, x3, [x12]
-    try e.stackProbe(0x186b0, chkstk); // mov x9, #0x86b0; movk x9, #1, lsl #16; bl ___chkstk_darwin
     try e.adr(.x16, table); // adr x16, table
     e.bind(case);
     e.bind(table);
     try e.labelDelta(case, table); // .long case - table
     try e.finish();
     const want = hex("241845fa" ++ "40b0433a" ++ "2008c05a" ++ "2008c0da" ++ "c514c0da" ++ "0058200e" ++ "00b8310e" ++
-        "208c621f" ++ "0410381e" ++ "05f0671e" ++ "e1ffe008" ++ "067d6448" ++ "628021f8" ++ "7f706178" ++ "20fcdf08" ++
-        "ffff9fc8" ++ "bf3b03d5" ++ "e10bc03d" ++ "0280803c" ++ "e827bfad" ++ "34120000" ++ "20001fba" ++ "6200045a" ++ "df3f03d5" ++ "9f3b03d5" ++ "63d03bd5" ++ "030038d5" ++ "430738d5" ++ "45d01bd5" ++ "89fd5f08" ++ "8bfd11c8" ++ "8aad7fc8" ++ "828d27c8" ++ "09d690d2" ++ "2900a0f2" ++
-        "00000094" ++ "30000010" ++ "00000000");
+        "208c621f" ++ "e1ffe008" ++ "067d6448" ++ "628021f8" ++ "7f706178" ++ "20fcdf08" ++
+        "ffff9fc8" ++ "bf3b03d5" ++ "e10bc03d" ++ "0280803c" ++ "e827bfad" ++ "34120000" ++ "20001fba" ++ "6200045a" ++ "df3f03d5" ++ "9f3b03d5" ++ "030038d5" ++ "430738d5" ++ "45d01bd5" ++ "89fd5f08" ++ "8bfd11c8" ++ "8aad7fc8" ++ "828d27c8" ++
+        "30000010" ++ "00000000");
     try testing.expectEqualSlices(u8, &want, e.code.items);
-    try testing.expectEqualDeep(&[_]Atom.Reloc{.init(0x8c, .aarch64_branch26, 0, 0)}, e.refs.relocs.items);
 }
 
 test "bitmask immediates" {
