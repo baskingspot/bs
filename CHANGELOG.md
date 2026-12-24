@@ -18,6 +18,7 @@ Changes a user of bs notices, newest first, in the
 - Inline assembly on x86_64 takes short vectors, such as `@Vector(2, u8)`, and values without bits in general registers. A value of over 8 bytes there is an error. bs crashed on them.
 - On macOS, artifacts that share a C or assembly source build at the same time. At random, one of them failed with `unable to compile 'x.S': FileNotFound`.
 - A comptime loop of over 256 iterations that makes a type late, a declared one or that of a `.{ .a = x }`, compiles. bs crashed.
+- bs no longer crashes on an edit after which it inlines an unchanged function that indexes a comptime slice of structs. Renaming a struct did it in json-zig.
 - A build that is killed, or that runs out of disk space, no longer makes a later one keep a program that does not match its sources. That took an edit, a build that failed while it wrote its cache, and an undo of the edit; or a changed object file that was put back. Two programs built at once to one `-femit-bin` could also be taken for each other later.
 - `bs build --watch` goes on after an edit that lands while bs compiles, after a warning about a step without a binary, and when another build deletes old cache entries. The step was never built again, or failed with `link failed: FileNotFound`. A session no longer uses more memory with every update.
 - `bs build --watch` builds again when a C source that did not compile, or a header it reads, is repaired.

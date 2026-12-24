@@ -1195,6 +1195,37 @@ test "edit that moves an exported function along its line" {
     }.check);
 }
 
+// `sum`'s body is analyzed again to be inlined, and reads the slice that `C`
+// captures. Nothing else in the edit build needs the layout of `R`.
+test "edit that inlines a cached body reading a slice a type captures" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("m.zig",
+                \\const a = @import("a.zig");
+                \\var n: u8 = 3;
+                \\fn g(x: u8) u8 { return a.sum(a.C, x); }
+                \\pub fn main() u8 { return g(n); }
+            );
+            for ([_][]const u8{ "0", "1" }, [_][]const u8{ "no manifest", "replayed" }) |add, how| {
+                try p.write("a.zig", try p.arena.print(
+                    \\const R = struct {{ x: u8, y: []const u8 }};
+                    \\fn Codec(comptime rs: ?[]const R) type {{ return struct {{ const list = rs; }}; }}
+                    \\fn key(comptime Q: type, comptime x: u8) []const u8 {{
+                    \\    comptime {{
+                    \\        for (Q.list.?) |r| if (r.x == x) return r.y;
+                    \\        return "";
+                    \\    }}
+                    \\}}
+                    \\pub const C = Codec(&.{{ .{{ .x = 1, .y = "ab" }}, .{{ .x = 2, .y = "cd" }} }});
+                    \\pub fn sum(comptime Q: type, x: u8) u8 {{ return out(comptime key(Q, 1), x) +% out(comptime key(Q, 2), x); }}
+                    \\fn out(k: []const u8, x: u8) u8 {{ return k[x % 2] + {s}; }}
+                , .{add}));
+                try p.expectFull("m.zig", .{}, how);
+            }
+        }
+    }.check);
+}
+
 // Functions that state one `linksection` are placed in source order, which an
 // edit that analyzes none of them again can change.
 test "edits that move functions of a section" {

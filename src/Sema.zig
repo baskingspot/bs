@@ -17247,6 +17247,8 @@ fn elemVal(sema: *Sema, block: *Block, src: Src, lhs: Ref, uncasted_index: Ref, 
                 // The sentinel of a sentinel-terminated slice can be read.
                 if (safety) try sema.boundsCheck(block, src, index, try sema.sliceLen(block, lhs), p.sentinel != .none, .slice);
                 if (sema.resolveValue(lhs)) |sv| if (sema.resolveValue(index)) |iv| {
+                    // A value from the cache can come before its elements' layout.
+                    try sema.resolveLayoutIfIdle(block, src, p.child);
                     const slice_ptr = ip.keyPayload(.slice, sv).ptr;
                     const e = try sema.ptrElemPtrKey(slice_ptr, ip.intValue(u64, iv).?, false);
                     if (try sema.comptimeLoadKey(block, src, e.key, e.elem_ty, .none)) |v| return .fromInterned(v);
