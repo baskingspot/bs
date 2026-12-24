@@ -116,6 +116,15 @@ pub const Object = struct {
     pieces: []const []const Piece,
 
     pub fn symName(o: *const Object, sym: elf.Elf64_Sym) []const u8 {
+        const name = o.rawName(sym);
+        const at = std.mem.findScalar(u8, name, '@') orelse return name;
+        return if (std.mem.startsWith(u8, name[at..], "@@")) name[0..at] else name;
+    }
+
+    /// `sym`'s name with the version that `.symver` binds it to:
+    /// `name@@version`, the default one, which defines `name` too, or
+    /// `name@version`.
+    pub fn rawName(o: *const Object, sym: elf.Elf64_Sym) []const u8 {
         if (sym.st_name >= o.strtab.len) return "";
         return std.mem.sliceTo(o.strtab[sym.st_name..], 0);
     }
@@ -604,6 +613,14 @@ pub const Converted = struct {
     sections: []const Elf.InputSection,
 };
 
+/// The name and version that `.symver` gives the definition of `name`.
+pub fn boundVersion(in: *const ElfInput, name: []const u8) ?struct { name: []const u8, version: []const u8 } {
+    const d = in.defs.get(name) orelse return null;
+    const o = &in.objects.items[d.object];
+    const base, const version = std.mem.cutScalar(u8, o.rawName(o.syms[d.sym]), '@') orelse return null;
+    return .{ .name = base, .version = std.mem.cutPrefix(u8, version, "@") orelse version };
+}
+
 /// Converts every loaded object into atoms. `ctx` resolves what the
 /// objects leave undefined: `zigExport(name) !?SymbolKey` (the
 /// compilation's exports, which come before the objects') and
@@ -742,7 +759,8 @@ pub fn dynamicExports(in: *ElfInput, skip: anytype) ![]ElfDynamic.Export {
         const vis = in.visibility.get(name) orelse 0;
         if (vis == 1 or vis == 2) continue;
         const t = try in.symTarget(o, d.value_ptr.sym, 0) orelse continue;
-        try out.append(in.arena, .{ .key = t.key, .name = name, .offset = t.offset, .size = sym.st_size, .weak = d.value_ptr.weak, .visibility = if (vis == 3) .protected else .default });
+        const base, const version = std.mem.cutScalar(u8, o.rawName(sym), '@') orelse .{ name, null };
+        try out.append(in.arena, .{ .key = t.key, .name = base, .bound = version, .offset = t.offset, .size = sym.st_size, .weak = d.value_ptr.weak, .visibility = if (vis == 3) .protected else .default });
     }
     for (in.commons.keys(), in.commons.values()) |name, common| {
         if (in.defs.contains(name) or try skip.zigExport(name) != null) continue;

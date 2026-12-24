@@ -4988,9 +4988,13 @@ contributes names, with their versions (`.dynsym`, `.gnu.version`,
 resolution step as abilists. They become imports exactly like the C
 thread's abilists imports. No bytes come from it.
 - `link/ElfShared.zig` reads an ET_DYN: each defined, global or weak,
-  default or protected, non-TLS `.dynsym` entry whose version is not
-  hidden becomes a name with its version (null for the base version, so
-  the import is unversioned, as ld writes zlib's), type, size and value.
+  default or protected, non-TLS `.dynsym` entry
+  becomes a name with its version (null for the base version, so
+  the import is unversioned, as ld writes zlib's), type, size and value;
+  one whose version is hidden is named `name@version`, as assembly's
+  `.symver` names a reference to it. `.symver` binds glibc's symbols the
+  same way (`Glibc.get`), and in a shared library it gives a definition a
+  version of the version script (`ElfDynamic.Export.bound`).
   `aliases` finds the objects at one address. The soname falls back to
   the name options.zig gives (below). A linker script (`libc.so`-style text) is an error.
   compilation.zig and `loadShared` map the library unpopulated, never read it
@@ -9728,14 +9732,14 @@ options, as upstream's.
   gives its C and C++ sources the `std.zig.system.NativePaths` include
   directories after libc's, as it already searched their library
   directories. This was a gap of step 3's C sources too.
-- **`-lc++`**, and `-lstdc++`, `-lc++abi`, `-lsupc++` (upstream's
-  `is_libcpp_lib_name`), imply `-lc` and set `builtin.link_libcpp` and
-  the `--listen=-` configuration's `link_libcpp`/`link_libunwind`. An
-  executable (and `bs test`/`run`) and a shared library (fmt's libfmt.so,
 - **`-lunwind`**, and `-lgcc_s` and `-lgcc_eh`, which Rust's static
   libraries ask for, imply `-lc` and link libunwind.a alone (libSystem's
   on macOS); `-lgcc`, `-latomic`, `-lssp` and `-lcompiler_rt` name what
   compiler_rt has and add nothing (upstream's `classifyCompilerRtLibName`).
+- **`-lc++`**, and `-lstdc++`, `-lc++abi`, `-lsupc++` (upstream's
+  `is_libcpp_lib_name`), imply `-lc` and set `builtin.link_libcpp` and
+  the `--listen=-` configuration's `link_libcpp`/`link_libunwind`. An
+  executable (and `bs test`/`run`) and a shared library (fmt's libfmt.so,
   test/link_input/so_cxx.cpp, 2026-11-04) link libc++.a, libc++abi.a and
   libunwind.a; a static library or object only takes the flags, as
   upstream links the runtime libraries only into executables and shared

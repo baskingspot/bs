@@ -606,7 +606,7 @@ fn addLinkTests(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Ste
     const run_versioned = std.Build.Step.Run.create(b, "run so_version_main (dlvsym in bs's shared library)");
     run_versioned.addFileArg(version_main.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
     run_versioned.addFileArg(versioned.addOutputFileArg2("libso_version.so", .{ .prefix = "-femit-bin=" }));
-    run_versioned.addCheck(.{ .expect_stderr_exact = "ver_old@VER_1.0 1\nver_new@VER_1.1 2\nver_new@VER_1.0 none\nver_c_one@VER_1.0 3\nver_hidden none\nc_local_fn none\nc_local_ptr none\n" });
+    run_versioned.addCheck(.{ .expect_stderr_exact = "ver_old@VER_1.0 1\nver_new@VER_1.1 2\nver_new@VER_1.0 none\nver_c_one@VER_1.0 3\nver_two@VER_1.0 5\nver_two@VER_1.1 6\nver_hidden none\nc_local_fn none\nc_local_ptr none\n" });
     step.dependOn(&run_versioned.step);
     // musl, libc++, libc++abi and libunwind built from the lib directory,
     // linked statically: exceptions, RTTI, constructors and thread_local.

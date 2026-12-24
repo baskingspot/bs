@@ -2,10 +2,11 @@
 VER_1.0 {
   global:
     ver_old;
+    ver_two;
     ver_c_*;
   local:
     *;
 };
 VER_1.1 {
-  global: ver_new;
+  global: ver_new; ver_two;
 } VER_1.0;

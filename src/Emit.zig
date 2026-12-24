@@ -1341,7 +1341,8 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
                 defer commons = commons[1..];
                 break :n commons[0];
             } else break;
-            if (vs.place(name) != VersionScript.local) continue;
+            const place = if (in.boundVersion(name)) |b| vs.placeBound(b.name, b.version) else vs.place(name);
+            if (place != VersionScript.local) continue;
             const v = try in.visibility.getOrPut(in.arena, name);
             if (!v.found_existing or v.value_ptr.* != 1) v.value_ptr.* = 2;
             try locals.append(emit.allocator(), name);
@@ -1378,7 +1379,23 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
     emit.input_symbols = converted.symbols;
     emit.input_sections = converted.sections;
     // A shared object exports the objects' globals too, as upstream's.
-    if (emit.shared) try emit.exports.appendSlice(emit.gpa, try in.dynamicExports(InputResolver{ .emit = emit }));
+    if (emit.shared) {
+        const exports = try in.dynamicExports(InputResolver{ .emit = emit });
+        for (exports) |*x| if (x.bound) |bound| {
+            const version = std.mem.cutPrefix(u8, bound, "@") orelse bound;
+            x.version = if (emit.version_script) |vs| for (try vs.names(emit.allocator()), 2..) |node, i| {
+                if (std.mem.eql(u8, node, version)) break @intCast(i);
+            } else 0 else 0;
+            if (x.version == 0) {
+                try emit.zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "symbol '{s}@{s}' names a version that no version script defines", .{ x.name, bound });
+                return false;
+            }
+            // A version that is not the default is hidden from references
+            // that name none.
+            if (version.len == bound.len) x.version |= 0x8000;
+        };
+        try emit.exports.appendSlice(emit.gpa, exports);
+    }
     if (!emit.shared and (emit.shared_libs.len != 0 or emit.rdynamic)) emit.input_exports = try in.dynamicExports(InputResolver{ .emit = emit });
     return true;
 }
@@ -2082,7 +2099,7 @@ fn applyVersionScript(emit: *Emit, arena: Allocator, vs: *const VersionScript, s
         };
         return null;
     }
-    for (exports, places) |*x, place| switch (place) {
+    for (exports, places) |*x, place| if (x.bound == null) switch (place) {
         VersionScript.local => x.visibility = .hidden,
         else => x.version = place,
     };

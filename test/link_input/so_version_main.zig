@@ -14,6 +14,8 @@ pub fn main(init: std.process.Init) !void {
         .{ "ver_new@VER_1.1", "ver_new", "VER_1.1" },
         .{ "ver_new@VER_1.0", "ver_new", "VER_1.0" },
         .{ "ver_c_one@VER_1.0", "ver_c_one", "VER_1.0" },
+        .{ "ver_two@VER_1.0", "ver_two", "VER_1.0" },
+        .{ "ver_two@VER_1.1", "ver_two", "VER_1.1" },
     };
     for (cases) |c| {
         const label, const name, const version = c;

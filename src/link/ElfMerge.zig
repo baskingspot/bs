@@ -195,7 +195,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
                 if (sym.st_type() == elf.STT_SECTION) continue;
                 if (in_section and place[oi][shndx] == unmapped) continue;
                 var out = sym;
-                out.st_name = try addString(arena, &strtab, o.symName(sym));
+                out.st_name = try addString(arena, &strtab, o.rawName(sym));
                 if (in_section) {
                     out.st_shndx = @intCast(sectionIndex(kept_groups.items.len, place[oi][shndx]));
                     out.st_value += base[oi][shndx];
@@ -204,7 +204,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, arch: Atom
                 try locals.append(arena, out);
                 continue;
             }
-            const name = o.symName(sym);
+            const name = o.rawName(sym);
             const gop = try global_index.getOrPut(arena, name);
             if (!gop.found_existing) {
                 gop.value_ptr.* = @intCast(globals.items.len);

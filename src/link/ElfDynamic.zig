@@ -40,6 +40,9 @@ pub const Export = struct {
     /// Its .gnu.version index: `VER_NDX.GLOBAL` (unversioned), or 2 and
     /// on for `Options.versions.names`.
     version: u16 = @backingInt(elf.VER_NDX.GLOBAL),
+    /// The version an object binds it to with `.symver`: `@` and the name
+    /// for the default one, else the name.
+    bound: ?[]const u8 = null,
     /// In an executable: the atom is a copy of a library's data object,
     /// which the loader fills from the library's (R_X86_64_COPY), and
     /// which every module then uses, the library too. Versioned as the
@@ -209,7 +212,8 @@ pub fn tables(arena: Allocator, o: Options) Allocator.Error!Tables {
     const names = try arena.alloc(u32, n_syms - 1);
     for (o.imports, 0..) |imp, k| {
         names[k] = @intCast(dynstr.items.len);
-        try dynstr.appendSlice(arena, imp.name);
+        // Without the version of one bound to it (`Glibc.get`).
+        try dynstr.appendSlice(arena, std.mem.sliceTo(imp.name, '@'));
         try dynstr.append(arena, 0);
     }
     for (exports.items, n_imports..) |i, k| {

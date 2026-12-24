@@ -115,6 +115,15 @@ pub fn place(vs: *const VersionScript, name: []const u8) u16 {
     return global;
 }
 
+/// The place of `name` that `.symver` binds to `version`: a node of that
+/// name keeps it global, which another node's `local: *` would not.
+pub fn placeBound(vs: *const VersionScript, name: []const u8, version: []const u8) u16 {
+    for (vs.nodes) |node| if (std.mem.eql(u8, node.name, version)) for (node.globals) |pat| {
+        if (if (pat.wildcard) glob(pat.text, name) else std.mem.eql(u8, pat.text, name)) return global;
+    };
+    return vs.place(name);
+}
+
 /// Assigns `exports` their places (`place`) in `out`. Returns the exact
 /// patterns that name neither an export nor one of `also_defined` (names
 /// defined but not exported), which lld refuses without

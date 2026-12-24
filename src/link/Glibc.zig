@@ -337,12 +337,24 @@ fn options(g: *const Glibc, arena: Allocator, imports: []ElfObject.Import, copie
 
 /// The first of `shared` that defines `name`, as the link resolves it.
 pub fn sharedSymbol(shared: []const ElfShared, name: []const u8) ?struct { lib: u32, sym: ElfShared.Symbol } {
-    for (shared, 0..) |lib, i| if (lib.symbols.get(name)) |sym| return .{ .lib = @intCast(i), .sym = sym };
+    for (shared, 0..) |lib, i| if (lib.get(name)) |sym| return .{ .lib = @intCast(i), .sym = sym };
     return null;
 }
 
+/// `name` may end with `@` and one of glibc's versions, which assembly
+/// binds a reference to (`.symver memcpy, memcpy@GLIBC_2.2.5`). Whether that
+/// version has the symbol is for the loader to say.
 pub fn get(g: *const Glibc, name: []const u8) ?Symbol {
-    return g.symbols.get(name);
+    const base, const wanted = std.mem.cutScalar(u8, name, '@') orelse return g.symbols.get(name);
+    var symbol = g.symbols.get(base) orelse return null;
+    const text = std.mem.cutPrefix(u8, wanted, "GLIBC_") orelse return null;
+    for (g.versions, 0..) |v, i| {
+        var buf: [32]u8 = undefined;
+        if (!std.mem.eql(u8, text, if (v.patch == 0) std.mem.print(&buf, "{d}.{d}", .{ v.major, v.minor }) catch continue else std.mem.print(&buf, "{d}.{d}.{d}", .{ v.major, v.minor, v.patch }) catch continue)) continue;
+        symbol.version = @intCast(i);
+        return symbol;
+    }
+    return null;
 }
 
 /// `GLIBC_2.2.5`, `GLIBC_2.34`.
@@ -415,6 +427,9 @@ test load {
     }.f;
     // memcpy has 2.2.5 and 2.14; the default is the newest.
     try expect(&g231, fba.allocator(), "memcpy", "libc.so.6", "GLIBC_2.14");
+    // `.symver` names the older one, or one that glibc does not have.
+    try expect(&g231, fba.allocator(), "memcpy@GLIBC_2.2.5", "libc.so.6", "GLIBC_2.2.5");
+    try testing.expectEqual(null, g231.get("memcpy@GLIBC_1.0"));
     // __libc_start_main gained 2.34, which a 2.31 target must not take.
     try expect(&g231, fba.allocator(), "__libc_start_main", "libc.so.6", "GLIBC_2.2.5");
     try expect(&g236, fba.allocator(), "__libc_start_main", "libc.so.6", "GLIBC_2.34");

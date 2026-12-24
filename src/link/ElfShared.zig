@@ -15,7 +15,7 @@ path: []const u8,
 /// DT_SONAME, or for a library without one the name `parse` was given.
 soname: []const u8,
 /// Its defined dynamic symbols, by name: the default version of each, as
-/// an unversioned reference binds to it.
+/// an unversioned reference binds to it, and the others as `name@version`.
 symbols: std.StringHashMapUnmanaged(Symbol),
 /// The symbols it references and does not define, whose definitions keep
 /// their libraries needed when it is (`Glibc.dynamicOptions`).
@@ -126,14 +126,13 @@ pub fn parse(arena: Allocator, path: []const u8, needed_name: []const u8, bytes:
         // Default or protected visibility.
         if (sym.st_other & 3 != 0 and sym.st_other & 3 != 3) continue;
         var version: ?[]const u8 = null;
-        if (i < versym.len) {
-            // Hidden (non-default) versions and local symbols do not bind
-            // unversioned references.
-            if (versym[i] & 0x8000 != 0 or versym[i] == 0) continue;
-            version = versions.get(versym[i]) orelse null;
-        }
-        const name = str(strtab, sym.st_name);
+        var name = str(strtab, sym.st_name);
         if (name.len == 0) continue;
+        if (i < versym.len) {
+            if (versym[i] == 0) continue; // local
+            version = versions.get(versym[i] & 0x7fff) orelse null;
+            if (versym[i] & 0x8000 != 0) name = try arena.print("{s}@{s}", .{ name, version orelse continue });
+        }
         const gop = try lib.symbols.getOrPut(arena, name);
         if (gop.found_existing) continue;
         gop.value_ptr.* = .{ .version = version, .object = sym.st_type() == elf.STT_OBJECT, .tls = sym.st_type() == elf.STT_TLS, .func = sym.st_type() == elf.STT_FUNC or sym.st_type() == elf.STT_GNU_IFUNC, .size = sym.st_size, .value = sym.st_value };
@@ -142,12 +141,21 @@ pub fn parse(arena: Allocator, path: []const u8, needed_name: []const u8, bytes:
     return lib;
 }
 
+/// The symbol a reference to `name` binds to, which may be
+/// `name@version`.
+pub fn get(lib: *const ElfShared, name: []const u8) ?Symbol {
+    if (lib.symbols.get(name)) |sym| return sym;
+    const base, const version = std.mem.cutScalar(u8, name, '@') orelse return null;
+    const sym = lib.symbols.get(base) orelse return null;
+    return if (std.mem.eql(u8, sym.version orelse return null, version)) sym else null;
+}
+
 /// The library's other data objects at `value`: the aliases of a copied
 /// object, which its own code may use instead.
 pub fn aliases(lib: *const ElfShared, arena: Allocator, value: u64) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var it = lib.symbols.iterator();
-    while (it.next()) |e| if (e.value_ptr.object and e.value_ptr.value == value) try out.append(arena, e.key_ptr.*);
+    while (it.next()) |e| if (e.value_ptr.object and e.value_ptr.value == value and std.mem.findScalar(u8, e.key_ptr.*, '@') == null) try out.append(arena, e.key_ptr.*);
     std.mem.sortUnstable([]const u8, out.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.lessThan(u8, a, b);
