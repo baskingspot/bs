@@ -874,7 +874,8 @@ const Passing = union(enum) {
     pieces: [2][]const u8,
 };
 
-fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Registers) Error!Passing {
+/// `variadic`: the argument has no parameter.
+fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Registers, variadic: bool) Error!Passing {
     const how = f.m.repr(ty);
     if (how == .none) return .none;
     const size = Type.abiSize(f.ip, ty);
@@ -888,6 +889,10 @@ fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Regi
             };
         },
         .c, .x86_64_preserve_none => {
+            if (!variadic and c_abi.inWideRegisters(f.ip, &f.m.zcu.cpu, ty, false)) {
+                if (Type.childType(f.ip, ty) != .bool_type) regs.vector -|= 1;
+                return if (try f.wideWords(ty)) |t| .{ .pieces = .{ t, "" } } else .value;
+            }
             const class = c_abi.classify(f.ip, ty, false);
             const is_vector = Type.class(f.ip, ty) == .vector;
             switch (class) {
@@ -929,6 +934,14 @@ fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Regi
     }
 }
 
+/// The type to pass a wide vector `ty` as, if not its own: LLVM would put
+/// 128-bit integers in general registers.
+fn wideWords(f: *FuncGen, ty: Index) Error!?[]const u8 {
+    const child = Type.childType(f.ip, ty);
+    if (!Type.isInt(f.ip, child) or Type.abiSize(f.ip, child) != 16) return null;
+    return try f.arena.print("<{d} x i64>", .{2 * f.ip.keyPayload(.vector_type, ty).len});
+}
+
 fn pieces(f: *FuncGen, parts: [2]c_abi.Eb, size: u64) Error![2][]const u8 {
     var out: [2][]const u8 = .{ "", "" };
     for (parts, &out, 0..) |p, *o, i| if (p != .none) {
@@ -954,7 +967,9 @@ fn result(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index) Error!Result
             1, 2, 4, 8 => .{ try f.arena.print("i{d}", .{size * 8}), "" },
             else => if (how == .value and size == 16) .{ "<2 x i64>", "" } else return in_memory,
         },
-        .c, .x86_64_preserve_none => switch (c_abi.classify(f.ip, ty, true)) {
+        .c, .x86_64_preserve_none => if (c_abi.inWideRegisters(f.ip, &f.m.zcu.cpu, ty, true))
+            .{ try f.wideWords(ty) orelse return .{ .text = try f.text(ty), .in_memory = false, .coerced = null }, "" }
+        else switch (c_abi.classify(f.ip, ty, true)) {
             .none => unreachable, // it has runtime bits
             .memory => return in_memory,
             .agg => |p| try f.pieces(p, size),
@@ -1049,7 +1064,7 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
         const arg = datas[@backingInt(inst)].arg;
         const no_alias = arg.index < 32 and ty.noalias_bits >> @intCast(arg.index) & 1 != 0;
         const p = try f.newName("a");
-        const how = try f.passing(cc, arg.ty, &regs);
+        const how = try f.passing(cc, arg.ty, &regs, false);
         if (how == .none) continue;
         try separate(w, &first);
         try f.set(inst, switch (how) {
@@ -1128,7 +1143,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
     }
     for (f.ir.refSlice(x.end, x.data.args_len), 0..) |arg, i| {
         const arg_ty = f.typeOf(arg);
-        const how = try f.passing(cc, arg_ty, &regs);
+        const how = try f.passing(cc, arg_ty, &regs, i >= ty.param_types.len);
         if (how == .none) continue;
         const no_alias = i < 32 and ty.noalias_bits >> @intCast(i) & 1 != 0;
         try separate(w, &first);
@@ -1171,7 +1186,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
             try separate(&params.writer, &first_param);
             try params.writer.writeAll("ptr");
         }
-        for (ty.param_types) |p| switch (try f.passing(cc, p, &fixed)) {
+        for (ty.param_types) |p| switch (try f.passing(cc, p, &fixed, false)) {
             .none => {},
             .value => {
                 try separate(&params.writer, &first_param);

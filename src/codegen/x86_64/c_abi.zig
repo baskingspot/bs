@@ -1,6 +1,8 @@
 //! How the x86_64 System V C convention passes a value, by its type
 //! (psABI 3.2.3). bs's own backend and the LLVM emitter both follow it.
 
+const std = @import("std");
+
 const InternPool = @import("../../InternPool.zig");
 const Index = InternPool.Index;
 const Type = @import("../../Type.zig");
@@ -89,6 +91,21 @@ fn vectorClass(ip: *const InternPool, ty: Index, is_ret: bool) Class {
         if (bytes == 32 or bytes == 64) return .{ .xwords = @intCast(bytes / 16) };
     }
     return .memory;
+}
+
+/// Whether the C convention passes, or with `is_ret` returns, a vector of
+/// over 16 bytes in the YMM or ZMM registers of `cpu`, as upstream's
+/// `classifySystemV`; `classify` is for a CPU without them. A vector of
+/// bools goes one element at a time, as a short one does.
+pub fn inWideRegisters(ip: *const InternPool, cpu: *const std.Target.Cpu, ty: Index, is_ret: bool) bool {
+    if (Type.class(ip, ty) != .vector) return false;
+    const register: u64 = if (cpu.has(.x86, .avx512f)) 64 else if (cpu.has(.x86, .avx)) 32 else return false;
+    const v = ip.keyPayload(.vector_type, ty);
+    if (v.child == .bool_type) return !is_ret and v.len > 128 and v.len <= 8 * register;
+    if (Type.class(ip, v.child) == .float and Type.floatBits(ip, v.child) == 80) return false;
+    const bytes = Type.abiSize(ip, v.child) * v.len;
+    if (bytes <= 16) return false;
+    return bytes <= register or (is_ret and (bytes == 2 * register or bytes == 4 * register));
 }
 
 /// Merges the classes of the bytes `ty` covers at offset `off` into
