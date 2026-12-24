@@ -16,8 +16,9 @@ const SymbolKey = Atom.SymbolKey;
 const Elf = @import("Elf.zig");
 
 /// The section an atom is in, and the file and ZIR instruction that declare
-/// it, which order a section's functions ("" and 0 for an object's).
-pub const Place = struct { name: []const u8, path: []const u8, inst: u32 };
+/// it, which order a section's functions ("" and 0 for an object's). `zig`:
+/// whether Zig code declares it, not an object.
+pub const Place = struct { name: []const u8, path: []const u8, inst: u32, zig: bool };
 
 pub const Places = std.AutoHashMapUnmanaged(SymbolKey, Place);
 
@@ -125,7 +126,7 @@ pub fn order(arena: Allocator, input: anytype, places: *const Places, relocated:
         const place = places.get(a.key);
         switch (a.section) {
             .preinit_array, .init_array, .fini_array => {
-                try arrays.append(arena, .{ .atom = i, .priority = if (place) |p| priority(p.name) orelse 1 << 16 else 1 << 16, .zig = place != null and place.?.path.len != 0 });
+                try arrays.append(arena, .{ .atom = i, .priority = if (place) |p| priority(p.name) orelse 1 << 16 else 1 << 16, .zig = place != null and place.?.zig });
                 continue;
             },
             else => {},
@@ -227,7 +228,7 @@ test "the order of named sections" {
     }) |c| {
         const zero_fill: u64 = if (c.section.isZeroFill()) 3 else 0;
         try atoms.append(arena, .{ .key = .fromName(c.name), .name = c.name, .section = c.section, .alignment = .@"1", .bytes = if (zero_fill != 0) "" else c.name, .zero_fill = zero_fill, .targets = &.{}, .relocs = &.{}, .unwind = .none });
-        if (c.at) |at| try places.put(arena, .fromName(c.name), .{ .name = at, .path = "", .inst = 0 });
+        if (c.at) |at| try places.put(arena, .fromName(c.name), .{ .name = at, .path = "", .inst = 0, .zig = false });
     }
     var mixed: []const u8 = "";
     const o = try order(arena, Elf.AtomSlice{ .atoms = atoms.items, .debug_entries = &.{} }, &places, false, &mixed);
@@ -242,7 +243,7 @@ test "the order of named sections" {
     try testing.expectEqual(SymbolKey.fromName("zero"), o.outputs[1].first);
     try testing.expectEqual(SymbolKey.fromName("constant"), o.outputs[1].last);
 
-    try places.put(arena, .fromName("plain"), .{ .name = "mixed", .path = "", .inst = 0 });
+    try places.put(arena, .fromName("plain"), .{ .name = "mixed", .path = "", .inst = 0, .zig = false });
     try testing.expectError(error.MixedSection, order(arena, Elf.AtomSlice{ .atoms = atoms.items, .debug_entries = &.{} }, &places, false, &mixed));
     try testing.expectEqualStrings("mixed", mixed);
 }

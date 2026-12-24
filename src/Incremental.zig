@@ -1153,7 +1153,7 @@ fn sectionPlaces(arena: Allocator, m: *const Manifest) !Sections.Places {
         for (m.nodeRefs(i)) |ref| if (ref.kind == .link_section) {
             const key, const name = parseLinkSectionRef(m.refName(ref.value)) orelse continue;
             // In the order of the last record's atoms.
-            try places.put(arena, key, .{ .name = name, .path = "", .inst = 0 });
+            try places.put(arena, key, .{ .name = name, .path = "", .inst = 0, .zig = true });
         };
     }
     return places;
@@ -1442,7 +1442,7 @@ fn linkWithObjects(
     }
     var outputs: []const Sections.Output = &.{};
     if (places.count() != 0 or converted.named) {
-        for (converted.places) |p| try places.put(arena, p.key, .{ .name = p.name, .path = "", .inst = 0 });
+        for (converted.places) |p| try places.put(arena, p.key, .{ .name = p.name, .path = "", .inst = 0, .zig = false });
         for (0..with_inputs.len()) |i| if (!with_inputs.check(i)) return inc.noLink("a damaged atom record", .{});
         var mixed: []const u8 = "";
         const o = Sections.order(arena, with_inputs, &places, glibc != null, &mixed) catch |err| switch (err) {

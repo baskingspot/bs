@@ -80,3 +80,27 @@ if echo 'fn f() void { const y = 1; }' | "$bs" ast-check --color off >"$work/log
 expect "<stdin>:1:21: error: unused local constant"
 if "$bs" build-exe src/main.zig -femit-bin=nowhere/hello >"$work/log" 2>&1; then fail "bs build-exe writes to a directory that does not exist"; fi
 expect 'error: unable to open output directory "nowhere": FileNotFound'
+
+# C's init entries run before Zig's, also in a build that compiles only the C
+# source again.
+cat >"$work/init.zig" <<'EOF'
+extern var order: c_int;
+fn zig() callconv(.c) void {
+    order = order * 10 + 2;
+}
+const hook: *const fn () callconv(.c) void linksection(".init_array") = &zig;
+comptime {
+    _ = &hook;
+}
+pub fn main() u8 {
+    return @intCast(order);
+}
+EOF
+echo 'int order; __attribute__((constructor)) static void c(void) { order = order * 10 + 1; }' >"$work/init.c"
+for _ in full edit; do
+    "$bs" build-exe "$work/init.zig" "$work/init.c" -femit-bin="$work/init" >"$work/log" 2>&1 || fail "bs build-exe init.zig init.c"
+    code=0
+    "$work/init" || code=$?
+    [ "$code" = 12 ] || fail "Zig's init entry runs before C's"
+    echo 'int added;' >>"$work/init.c"
+done
