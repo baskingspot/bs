@@ -6438,7 +6438,16 @@ fn binOp(cg: *CodeGen, tag: Inst.Tag, ty: Index, lhs: Ref, rhs: Ref) Error!void 
         .xor => try cg.e.alu(.xor, .qword, .{ .reg = .rax }, .{ .reg = .rcx }),
         .shl => try cg.e.shift(.shl, .qword, .{ .reg = .rax }, null),
         .shr => try cg.e.shift(if (s) .sar else .shr, .qword, .{ .reg = .rax }, null),
-        .div_trunc, .div_floor, .div_ceil, .rem, .mod => try cg.divide(tag, s, Type.intInfo(cg.ip, ty).bits),
+        .div_trunc, .div_floor, .div_ceil, .rem, .mod => {
+            const bits = Type.intInfo(cg.ip, ty).bits;
+            if (s and bits == 64 and (tag == .rem or tag == .mod)) {
+                // `idiv` traps on `minInt % -1`, which is 0, as `minInt % 1` is.
+                try cg.e.mov(.dword, .{ .reg = .rdx }, .{ .imm = 1 });
+                try cg.e.alu(.cmp, .qword, .{ .reg = .rcx }, .{ .imm = -1 });
+                try cg.e.cmov(.e, .qword, .rcx, .{ .reg = .rdx });
+            }
+            try cg.divide(tag, s, bits);
+        },
         else => unreachable,
     }
     try cg.normalize(.rax, ty);
