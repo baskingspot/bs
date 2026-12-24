@@ -133,8 +133,16 @@ pub const Inputs = struct {
 
 pub const Check = union(enum) {
     hit: Inputs,
-    /// The output's recorded hash.
-    miss: cache.Hash,
+    miss: Miss,
+};
+
+/// What a record says of the last run that succeeded, after an edit.
+pub const Miss = struct {
+    output_hash: cache.Hash,
+    /// What that run read, zero-separated: the inputs of a run that fails,
+    /// whose tool writes no depfile. `build --watch` waits for the next
+    /// edit of any of them.
+    files: []const u8,
 };
 
 /// What `check` already saw in this build, for records that share headers:
@@ -165,34 +173,39 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
     const entries = try arena.alloc(Entry, header.n);
     @memcpy(std.mem.sliceAsBytes(entries), rec[@sizeOf(Header)..entries_end]);
     const paths = rec[entries_end..dirs_at];
-    const out = cwd.statFile(io, out_path, .{}) catch return .{ .miss = header.output_hash };
-    if (out.inode != header.output_inode) return .{ .miss = header.output_hash };
-    var inputs: std.ArrayList(u8) = .empty;
+    var files: std.ArrayList(u8) = try .initCapacity(arena, paths.len + entries.len);
+    var end: usize = 0;
+    for (entries) |e| {
+        if (end != 0) files.appendAssumeCapacity(0);
+        files.appendSliceAssumeCapacity(paths[end..][0..e.path_len]);
+        end += e.path_len;
+    }
+    const miss: Check = .{ .miss = .{ .output_hash = header.output_hash, .files = files.items } };
+    const out = cwd.statFile(io, out_path, .{}) catch return miss;
+    if (out.inode != header.output_inode) return miss;
     var changed = false;
     var at: usize = 0;
     for (entries) |*e| {
         const p = paths[at..][0..e.path_len];
         at += e.path_len;
-        if (inputs.items.len != 0) try inputs.append(arena, 0);
-        try inputs.appendSlice(arena, p);
         if (stats) |known| {
             const gop = try known.files.getOrPut(stats_gpa, p);
             if (!gop.found_existing) {
                 gop.key_ptr.* = try stats_gpa.dupe(u8, p);
                 gop.value_ptr.* = cwd.statFile(io, p, .{}) catch {
                     known.files.removeByPtr(gop.key_ptr);
-                    return .{ .miss = header.output_hash };
+                    return miss;
                 };
             }
             if (e.matches(gop.value_ptr.*)) continue;
         }
-        const f = cwd.openFile(io, p, .{}) catch return .{ .miss = header.output_hash };
+        const f = cwd.openFile(io, p, .{}) catch return miss;
         defer f.close(io);
-        const st = f.stat(io) catch return .{ .miss = header.output_hash };
+        const st = f.stat(io) catch return miss;
         if (e.matches(st)) continue;
         const bytes = try arena.alloc(u8, st.size);
-        const n = f.readPositionalAll(io, bytes, 0) catch return .{ .miss = header.output_hash };
-        if (!e.refresh(st, bytes[0..n], start_ns)) return .{ .miss = header.output_hash };
+        const n = f.readPositionalAll(io, bytes, 0) catch return miss;
+        if (!e.refresh(st, bytes[0..n], start_ns)) return miss;
         changed = true;
     }
     var seen: CInclude.Missing.Seen = .empty;
@@ -200,7 +213,7 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
     while (it.next() catch return null) |p| if (cwd.statFile(io, p, .{})) |_| {
         // Other records with this path must see it too.
         if (stats) |known| known.missing.clearRetainingCapacity();
-        return .{ .miss = header.output_hash };
+        return miss;
     } else |_| {};
     if (changed) {
         cache.writeReplace(io, cwd, record_path, &.{ rec[0..@sizeOf(Header)], std.mem.sliceAsBytes(entries), rec[entries_end..] }) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
@@ -208,7 +221,7 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
         // The record's mtime is its last use, for trimming the cache.
         cache.setTimestamps(io, cwd, record_path, .{ .access_timestamp = .now, .modify_timestamp = .now }) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     }
-    return .{ .hit = .{ .files = inputs.items, .missing = missing } };
+    return .{ .hit = .{ .files = files.items, .missing = missing } };
 }
 
 /// The absolute path of each file that depfile `dep` names as an input.

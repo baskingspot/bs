@@ -286,10 +286,10 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
     const source = try Io.Dir.path.resolveAlloc(arena, &.{ cwd_path, req.source });
     const out_path = try Io.Dir.path.join(arena, &.{ out_dir, try arena.print("{s}.zig", .{Io.Dir.path.stem(source)}) });
 
-    var old_output: ?cache.Hash = null;
+    var old: ?ToolRecord.Miss = null;
     if (try ToolRecord.check(arena, arena, io, record_path, out_path, start_ns, null)) |c| switch (c) {
         .hit => |inputs| return .{ .digest = digest, .cache_hit = true, .out_path = out_path, .inputs = try listed(arena, inputs) },
-        .miss => |h| old_output = h,
+        .miss => |m| old = m,
     };
 
     // Translate into the local cache's `bs/tmp`, then move the output
@@ -321,7 +321,7 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
         const hdr = reader.takeStruct(std.zig.Server.Message.Header, .little) catch diag.fatal("translate-c wrote an unreadable message", .{});
         const body = reader.take(hdr.bytes_len) catch diag.fatal("translate-c wrote a truncated message", .{});
         if (hdr.tag != .error_bundle) diag.fatal("unexpected message from translate-c: {t}", .{hdr.tag});
-        return .{ .digest = digest, .cache_hit = false, .out_path = out_path, .inputs = source, .errors = body };
+        return .{ .digest = digest, .cache_hit = false, .out_path = out_path, .inputs = if (old) |m| m.files else source, .errors = body };
     }
 
     var known: CInclude.Known = .init(arena);
@@ -332,7 +332,7 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
         .dep_path = dep_path,
         .argv = argv.items,
         .source = source,
-        .old_output = old_output,
+        .old_output = if (old) |m| m.output_hash else null,
         .start_ns = start_ns,
     }) catch |err| diag.fatal("unable to record the translation of '{s}': {t}", .{ source, err });
     return .{ .digest = digest, .cache_hit = false, .out_path = out_path, .inputs = try listed(arena, inputs) };

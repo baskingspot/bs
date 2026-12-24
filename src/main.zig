@@ -26,6 +26,7 @@ test {
     _ = @import("BlockCache.zig");
     _ = @import("ToolRecord.zig");
     _ = @import("TranslateC.zig");
+    _ = @import("CSource.zig");
     _ = @import("RtCode.zig");
     _ = @import("BuildRunner.zig");
     _ = @import("CInclude.zig");

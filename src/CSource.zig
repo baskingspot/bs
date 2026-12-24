@@ -20,6 +20,7 @@ const std = @import("std");
 const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 const cache = @import("cache.zig");
 const CInclude = @import("CInclude.zig");
@@ -268,7 +269,8 @@ pub const Batch = struct {
             /// bs could not run it.
             err: []const u8,
         } = .pending,
-        /// The files Clang read, or would have.
+        /// The files Clang read, or would have; if it failed, those of the
+        /// last time it did not (`ToolRecord.Miss.files`), or the source.
         inputs: ToolRecord.Inputs = .empty,
     };
 
@@ -335,15 +337,16 @@ pub const Batch = struct {
         };
         defer if (turn) |f| f.close(io);
         const start_ns = Io.Clock.real.now(io).toNanoseconds();
-        var old_output: ?cache.Hash = null;
+        var old: ?ToolRecord.Miss = null;
         if (turn != null) if (try ToolRecord.check(arena, arena, io, j.record_path, j.out_path, start_ns, null)) |c| switch (c) {
             .hit => |inputs| {
                 j.inputs = inputs;
                 j.state = .done;
                 return;
             },
-            .miss => |h| old_output = h,
+            .miss => |m| old = m,
         };
+        if (turn != null) j.inputs = .{ .files = if (old) |m| m.files else j.abs_source, .missing = .empty };
         // A runtime library's object goes straight into its build
         // directory; a record's output, once Clang succeeds.
         const dep_path, const tmp_out = if (j.archive != null) .{ try arena.print("{s}.d", .{j.out_path}), j.out_path } else paths: {
@@ -389,7 +392,7 @@ pub const Batch = struct {
             .dep_path = if (j.depfile) dep_path else "",
             .argv = j.argv,
             .source = j.abs_source,
-            .old_output = old_output,
+            .old_output = if (old) |m| m.output_hash else null,
             .start_ns = start_ns,
         });
         j.state = .done;
@@ -1671,4 +1674,35 @@ fn locOf(arena: Allocator, paths: diag.Paths, text: []const u8) ?diag.Loc {
     offset = @min(offset + col - 1, source.len);
     const o: u32 = @intCast(offset);
     return paths.loc(arena, path, source, o, o, o, false) catch null;
+}
+
+test "a compile that fails reports what the last good one read" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var paths: [6][]const u8 = undefined;
+    for ([_][]const u8{ "a.c", "a.h", "record", "o/a.o", "new.o", "new.d" }, &paths) |name, *p| p.* = try arena.print("{s}/{s}", .{ dir, name });
+    const source, const header, const record, const out, const new_out, const new_dep = paths;
+    for ([_][]const u8{ "a.c", "a.h", "new.o" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "new.d", .data = try arena.print("a.o: {s} {s}\n", .{ source, header }) });
+
+    // `false` compiles nothing: without a record, then with one.
+    for ([_][]const u8{ source, try arena.print("{s}\x00{s}", .{ source, header }) }) |want| {
+        const jobs = try testing.allocator.alloc(Batch.Job, 1);
+        jobs[0] = .{ .arena = .init(testing.allocator), .source = "a.c", .abs_source = source, .argv = &.{"zig"}, .dep_at = 1, .record_path = record, .out_path = out };
+        const b = try testing.allocator.create(Batch);
+        b.* = .{ .gpa = testing.allocator, .io = io, .jobs = jobs, .zig = .{ .path = try testing.allocator.dupe(u8, "false") }, .paths = try .init(arena, io, dir), .verbose = false, .result_arena = .init(testing.allocator) };
+        defer destroy(b);
+        const result = try b.wait();
+        try testing.expectEqual(1, result.errors.len);
+        try testing.expectEqualStrings(want, result.inputs);
+
+        var known: CInclude.Known = .init(arena);
+        _ = try ToolRecord.commit(testing.allocator, arena, io, &known, .{ .record_path = record, .out_path = out, .tmp_out = new_out, .dep_path = new_dep, .argv = &.{}, .source = source, .old_output = null, .start_ns = 0 });
+        try tmp.dir.writeFile(io, .{ .sub_path = "new.o", .data = "" });
+    }
 }
