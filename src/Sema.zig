@@ -8502,7 +8502,10 @@ const TypeName = struct {
 /// The names of a new type, following `strategy`. The display name is a
 /// candidate (`Zcu.offerName`), its creator the stable hash of what names
 /// it: the declaration, the call, or what `anonTypeParent` names it after.
-fn typeName(sema: *Sema, block: *Block, strategy: Zir.Inst.NameStrategy, inst: Zir.Inst.Index, kind: Zcu.ContainerKind, captures: []const Index) Allocator.Error!TypeName {
+fn typeName(sema: *Sema, block: *Block, strategy: Zir.Inst.NameStrategy, inst: Zir.Inst.Index, kind: Zcu.ContainerKind, captures: []const Index) CompileError!TypeName {
+    // A loop's lowering (`bcOsr`) has neither the declaration nor the
+    // inline call that the name and the key are made from.
+    try sema.bcRefuse();
     const ip = sema.ip;
     var b: IrPrint.TemplateBuilder = .init(sema.arena);
     const w = &b.aw.writer;
@@ -19333,6 +19336,8 @@ fn structInitTyped(sema: *Sema, block: *Block, src: Src, ty: Index, items: []con
 /// a struct equal by its literal and fields, with comptime-known fields
 /// as comptime fields, named as other anonymous types (`anonTypeNumber`).
 fn anonStructInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index, src_node: Ast.Node.Offset, names: []const InternPool.String, inits: []const Ref) CompileError!Ref {
+    // As in `typeName`.
+    try sema.bcRefuse();
     const ip = sema.ip;
     const src = block.nodeSrc(src_node);
     for (names, 0..) |n, i| for (names[0..i]) |m| if (m == n)

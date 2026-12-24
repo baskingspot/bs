@@ -1,5 +1,5 @@
 //! exit: 0
-//! stdout: "476\n6\n6765\n55\n258\n55\n18\n28739\n1228\n606\n179668\n88\n582\n708\n710\n11200\n0\n0\n0\n1478\n70\n"
+//! stdout: "476\n6\n6765\n55\n258\n55\n18\n28739\n1228\n606\n179668\n88\n582\n708\n710\n11200\n3027\n0\n0\n0\n1478\n70\n"
 // Comptime calls repeated often enough for bs's comptime evaluator to run
 // them from lowered IR instead of the ZIR walker; the results must be the
 // walker's (and upstream's).
@@ -223,6 +223,22 @@ const osr_abort = blk: {
     break :blk count;
 };
 
+/// A long loop whose body makes types late, once the evaluator would run
+/// it: a declared one, and an anonymous struct literal's.
+const osr_types = blk: {
+    @setEvalBranchQuota(100000);
+    var sum: usize = 0;
+    for (0..600) |i| {
+        if (i % 300 == 299) {
+            const T = struct { a: [4]u8, b: u16 };
+            sum += @sizeOf(T);
+            const lit = .{ .a = i, .b = sum };
+            sum += lit.a + lit.b;
+        } else sum += 1;
+    }
+    break :blk sum;
+};
+
 /// @min of comptime-known integers has the type that fits its value, so
 /// `+% 1` wraps there: 0 for every argument of the form 2^k - 1, also
 /// once the evaluator would run the calls.
@@ -367,6 +383,7 @@ fn main() callconv(.c) noreturn {
     rt.printInt(comptime firstAbove(500000));
     rt.printInt(osr_abort);
     rt.printInt(osr_untaken);
+    rt.printInt(osr_types);
     rt.printInt(min_wrap);
     var differ: u32 = 0;
     for (wide_table, wideTable()) |a, b| differ += @intFromBool(a != b);
