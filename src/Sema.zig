@@ -1330,8 +1330,7 @@ fn checkDeclPlacement(sema: *Sema, block: *Block, src: Src, nav: *InternPool.Nav
     if (decl.addrspace_body) |body| {
         const as_src: Src = .{ .base = src.base, .loc = .{ .decl_addrspace = .zero } };
         const as_ty = try sema.stdLangType(block, as_src, "AddressSpace");
-        const val = try sema.resolveConstValue(block, as_src, try sema.coerce(block, as_ty, try sema.resolveInlineBody(block, body, nav.zir_inst), as_src), "address space must be comptime-known");
-        if (sema.isUndef(val)) return sema.fail(block, as_src, "use of undefined value here causes illegal behavior", .{});
+        const val = try sema.resolveConstDefinedValue(block, as_src, try sema.coerce(block, as_ty, try sema.resolveInlineBody(block, body, nav.zir_inst), as_src), "address space must be comptime-known");
         const name = sema.enumTagName(val).?;
         if (!std.mem.eql(u8, name, "generic")) {
             const entity = if (decl.kind == .@"var") "mutable values" else if (Type.class(sema.ip, ty) == .@"fn") "functions" else "constant values";
@@ -1350,7 +1349,7 @@ fn navTypePhase(sema: *Sema, block: *Block, src: Src, nav: *InternPool.Nav, decl
     if (decl.align_body) |body| {
         const align_src: Src = .{ .base = src.base, .loc = .{ .decl_align = .zero } };
         const a_ref = try sema.coerce(block, .u29_type, try sema.resolveInlineBody(block, body, nav.zir_inst), align_src);
-        const a = sema.ip.intValue(u64, try sema.resolveConstValue(block, align_src, a_ref, "alignment must be comptime-known")).?;
+        const a = sema.ip.intValue(u64, try sema.resolveConstDefinedValue(block, align_src, a_ref, "alignment must be comptime-known")).?;
         try sema.validateAlign(block, align_src, a);
         nav.alignment = a;
     }
@@ -1617,7 +1616,7 @@ fn fieldDefault(sema: *Sema, block: *Block, src: Src, struct_inst: Zir.Inst.Inde
 /// A field's `align(n)`: a comptime-known power of two.
 fn resolveFieldAlign(sema: *Sema, block: *Block, src: Src, ref: Ref) CompileError!u64 {
     const a_ref = try sema.coerce(block, .u29_type, ref, src);
-    const a = sema.ip.intValue(u64, try sema.resolveConstValue(block, src, a_ref, "field alignment must be comptime-known")).?;
+    const a = sema.ip.intValue(u64, try sema.resolveConstDefinedValue(block, src, a_ref, "field alignment must be comptime-known")).?;
     try sema.validateAlign(block, src, a);
     return a;
 }
@@ -1851,9 +1850,7 @@ fn enumTagValues(sema: *Sema, block: *Block, cont_src: Src, zir_inst: Zir.Inst.I
         values[i] = if (field.value_body) |body| blk: {
             try sema.inst_map.put(sema.gpa, zir_inst, .fromInterned(tag_ty));
             const ref = try sema.coerce(block, tag_ty, try sema.resolveMemberBody(block, body, zir_inst, 3 * i + 2), val_src);
-            const val = try sema.resolveConstValue(block, val_src, ref, "enum tag value must be comptime-known");
-            // As upstream 0.17.1 (`resolveConstDefinedValue`).
-            if (sema.isUndef(val)) return sema.fail(block, val_src, "use of undefined value here causes illegal behavior", .{});
+            const val = try sema.resolveConstDefinedValue(block, val_src, ref, "enum tag value must be comptime-known");
             break :blk val;
         } else blk: {
             if (!next.toConst().fitsInTwosComp(info.signedness, info.bits))
@@ -5226,8 +5223,7 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const src = block.nodeSrc(data.pl_node.src_node);
             const signedness_src = sema.callArgSrc(src, false, 0);
             const signedness_ty = try sema.stdLangType(block, src, "Signedness");
-            const sv = try sema.resolveConstValue(block, signedness_src, try sema.coerce(block, signedness_ty, sema.resolveInst(extra.lhs), signedness_src), "integer signedness must be comptime-known");
-            if (sema.isUndef(sv)) return sema.fail(block, signedness_src, "use of undefined value here causes illegal behavior", .{});
+            const sv = try sema.resolveConstDefinedValue(block, signedness_src, try sema.coerce(block, signedness_ty, sema.resolveInst(extra.lhs), signedness_src), "integer signedness must be comptime-known");
             const bits_src = sema.callArgSrc(src, false, 1);
             const bits = try sema.resolveInt(block, bits_src, extra.rhs, .u16_type, "integer bit width must be comptime-known");
             const signedness: std.lang.Signedness = if (std.mem.eql(u8, sema.enumTagName(sv).?, "signed")) .signed else .unsigned;
@@ -5586,6 +5582,8 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             if (sema.ip.keyTag(child) == .union_type) {
                 break :blk sema.unionFieldPtr(block, src, ptr, try sema.unionFieldIndex(block, src.fieldName(), child, name), true);
             }
+            // Not a declaration of the type being initialized.
+            if (child == .type_type) return sema.fail(block, src, "type '{f}' does not support struct initialization syntax", .{sema.fmtType(child)});
             const field_ptr = try sema.fieldPtr(block, src, ptr, name);
             sema.init_field = .{ .ptr = field_ptr, .base = ptr };
             break :blk field_ptr;
@@ -5665,7 +5663,7 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
                         .tuple_type => |t| .{ t.types.len, .none },
                         else => return sema.fail(block, src, "expected array of '{f}', found '{f}'", .{ sema.fmtType(p.child), sema.fmtType(operand_ty) }),
                     };
-                    const want = try sema.intern(.{ .array_type = .{ .len = len, .child = p.child, .sentinel = if (sentinel == .none) .none else try sema.resolveConstValue(block, src, try sema.coerce(block, p.child, .fromInterned(sentinel), src), "array sentinel value must be comptime-known") } });
+                    const want = try sema.intern(.{ .array_type = .{ .len = len, .child = p.child, .sentinel = if (sentinel == .none) .none else try sema.resolveConstDefinedValue(block, src, try sema.coerce(block, p.child, .fromInterned(sentinel), src), "array sentinel value must be comptime-known") } });
                     break :blk sema.coerce(block, want, operand, src);
                 },
                 .c => break :blk operand,
@@ -5994,7 +5992,7 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const alignment: u64 = if (small.has_align) blk2: {
                 const align_src: Src = .{ .base = src.base, .loc = .{ .decl_align = extra.data.src_node } };
                 const align_ref = try sema.coerce(block, .u29_type, sema.resolveInst(@fromBackingInt(sema.code.extra[extra.end + @intFromBool(small.has_type)])), align_src);
-                const a = sema.ip.intValue(u64, try sema.resolveConstValue(block, align_src, align_ref, "alignment must be comptime-known")).?;
+                const a = sema.ip.intValue(u64, try sema.resolveConstDefinedValue(block, align_src, align_ref, "alignment must be comptime-known")).?;
                 try sema.validateAlign(block, align_src, a);
                 break :blk2 a;
             } else 0;
@@ -6163,14 +6161,14 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             if (Type.class(sema.ip, ptr_ty) != .pointer and !(Type.class(sema.ip, ptr_ty) == .optional and Type.class(sema.ip, Type.childType(sema.ip, ptr_ty)) == .pointer))
                 return sema.fail(block, sema.callArgSrc(src, false, 0), "expected pointer type, found '{f}'", .{sema.fmtType(sema.typeOf(ptr))});
             const opts_ty = try sema.analyzeAsType(block, src, try sema.stdLangDecl(block, src, "PrefetchOptions"));
-            _ = try sema.resolveConstValue(block, src, try sema.coerce(block, opts_ty, sema.resolveInst(extra.rhs), src), "prefetch options must be comptime-known");
+            _ = try sema.resolveConstDefinedValue(block, src, try sema.coerce(block, opts_ty, sema.resolveInst(extra.rhs), src), "prefetch options must be comptime-known");
             break :blk .void_value;
         },
         // Optimized float mode only licenses an optimizer; without one, as
         // in upstream's Debug backends, float operations are the same.
         .set_float_mode => blk: {
             const extra = sema.code.extraData(Zir.Inst.UnNode, ext.operand).data;
-            const mode = try sema.resolveConstValue(block, block.nodeSrc(extra.node), sema.resolveInst(extra.operand), "operand to '@setFloatMode' must be comptime-known");
+            const mode = try sema.resolveConstDefinedValue(block, sema.callArgSrc(block.nodeSrc(extra.node), false, 0), sema.resolveInst(extra.operand), "operand to '@setFloatMode' must be comptime-known");
             if (sema.ip.keyTag(mode) == .enum_tag) block.float_optimized = std.mem.eql(u8, sema.enumTagName(mode) orelse "", "optimized");
             break :blk .void_value;
         },
@@ -7380,11 +7378,10 @@ fn zirExport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void
     const ptr = sema.resolveInst(extra.exported);
     const ptr_src = sema.callArgSrc(src, false, 0);
     const options_src = sema.callArgSrc(src, false, 1);
-    const ptr_val = try sema.resolveConstValue(block, ptr_src, ptr, "export target must be comptime-known");
+    const ptr_val = try sema.resolveConstDefinedValue(block, ptr_src, ptr, "export target must be comptime-known");
     const ptr_ty = ip.typeOf(ptr_val);
-    if (sema.isUndef(ptr_val)) return sema.fail(block, ptr_src, "use of undefined value here causes illegal behavior", .{});
     const options_ty = try sema.stdLangType(block, src, "ExportOptions");
-    const options = try sema.resolveConstValue(block, options_src, try sema.coerce(block, options_ty, sema.resolveInst(extra.options), options_src), "export options must be comptime-known");
+    const options = try sema.resolveConstDefinedValue(block, options_src, try sema.coerce(block, options_ty, sema.resolveInst(extra.options), options_src), "export options must be comptime-known");
     const name_val = try sema.fieldValue(options, ip.structInfo(options_ty).fieldIndex(ip, "name").?);
     const name = try sema.resolveConstString(block, options_src, .fromInterned(name_val));
     if (name.len == 0) return sema.fail(block, if (src.nodeOffset()) |off| .{ .base = src.base, .loc = .{ .option_name = off } } else src, "exported symbol name cannot be empty", .{});
@@ -7451,7 +7448,7 @@ fn zirBuiltinExtern(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
         return err;
     }
     const options_ty = try sema.stdLangType(block, src, "ExternOptions");
-    const options = try sema.resolveConstValue(block, src, try sema.coerce(block, options_ty, sema.resolveInst(extra.rhs), src), "extern options must be comptime-known");
+    const options = try sema.resolveConstDefinedValue(block, src, try sema.coerce(block, options_ty, sema.resolveInst(extra.rhs), src), "extern options must be comptime-known");
     const info = ip.structInfo(options_ty);
     const name = try sema.resolveConstString(block, src, .fromInterned(try sema.fieldValue(options, info.fieldIndex(ip, "name").?)));
     const linkage = try sema.fieldValue(options, info.fieldIndex(ip, "linkage").?);
@@ -7493,7 +7490,7 @@ fn zirBuiltinExtern(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
 
 fn atomicOrder(sema: *Sema, block: *Block, src: Src, ref: Zir.Inst.Ref) CompileError!std.lang.AtomicOrder {
     const ty = try sema.stdLangType(block, src, "AtomicOrder");
-    const val = try sema.resolveConstValue(block, src, try sema.coerce(block, ty, sema.resolveInst(ref), src), "atomic order must be comptime-known");
+    const val = try sema.resolveConstDefinedValue(block, src, try sema.coerce(block, ty, sema.resolveInst(ref), src), "atomic order must be comptime-known");
     return std.meta.stringToEnum(std.lang.AtomicOrder, sema.enumTagName(val).?).?;
 }
 
@@ -7600,7 +7597,7 @@ fn zirAtomicRmw(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
     const ptr = try sema.atomicPtr(block, src, elem_ty, extra.ptr, false);
     const op_ty = try sema.stdLangType(block, src, "AtomicRmwOp");
     const op_src = sema.callArgSrc(src, false, 2);
-    const op_val = try sema.resolveConstValue(block, op_src, try sema.coerce(block, op_ty, sema.resolveInst(extra.operation), op_src), "'@atomicRmw' operation must be comptime-known");
+    const op_val = try sema.resolveConstDefinedValue(block, op_src, try sema.coerce(block, op_ty, sema.resolveInst(extra.operation), op_src), "'@atomicRmw' operation must be comptime-known");
     const op: std.lang.AtomicRmwOp = @fromBackingInt(@intCast(ip.intValue(u64, ip.keyPayload(.enum_tag, op_val).int).?));
     if (try sema.atomicOrder(block, sema.callArgSrc(src, false, 4), extra.ordering) == .unordered)
         return sema.fail(block, sema.callArgSrc(src, false, 4), "@atomicRmw atomic ordering must not be unordered", .{});
@@ -8792,8 +8789,7 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
 /// for pointers (upstream's `analyzeAsAddressSpace`).
 fn resolveAddressSpace(sema: *Sema, block: *Block, src: Src, ref: Ref) CompileError!std.lang.AddressSpace {
     const as_ty = try sema.stdLangType(block, src, "AddressSpace");
-    const val = try sema.resolveConstValue(block, src, try sema.coerce(block, as_ty, ref, src), "address space must be comptime-known");
-    if (sema.isUndef(val)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
+    const val = try sema.resolveConstDefinedValue(block, src, try sema.coerce(block, as_ty, ref, src), "address space must be comptime-known");
     const name = sema.enumTagName(val).?;
     const as = std.meta.stringToEnum(std.lang.AddressSpace, name).?;
     // As `std.Target.supportsAddressSpace`: segments only on x86_64.
@@ -8834,8 +8830,7 @@ fn resolveConstString(sema: *Sema, block: *Block, src: Src, ref: Ref) CompileErr
         }
     };
     const coerced = try sema.coerce(block, .slice_const_u8_type, ref, src);
-    const val = try sema.resolveConstValue(block, src, coerced, "string must be comptime-known");
-    if (sema.isUndef(val)) return sema.fail(block, src, "use of undefined value here causes illegal behavior", .{});
+    const val = try sema.resolveConstDefinedValue(block, src, coerced, "string must be comptime-known");
     const slice = sema.ip.keyPayload(.slice, val);
     if (sema.isUndef(slice.len)) return sema.fail(block, src, "use of slice with undefined length here causes illegal behavior", .{});
     const len = sema.ip.intValue(u64, slice.len).?;
@@ -12966,18 +12961,18 @@ fn analyzeCmp(sema: *Sema, block: *Block, src: Src, op: std.math.CompareOperator
     if (is_eq and lc == .@"fn" and rc == .pointer) return sema.analyzeCmp(block, src, op, try sema.coerce(block, rt, lhs, src), rhs);
     if (is_eq and rc == .@"fn" and lc == .pointer) return sema.analyzeCmp(block, src, op, lhs, try sema.coerce(block, lt, rhs, src));
     if (lt == .type_type and rt == .type_type and is_eq) {
-        const a = try sema.resolveConstValue(block, src, lhs, "types must be comptime-known");
-        const b = try sema.resolveConstValue(block, src, rhs, "types must be comptime-known");
+        const a = try sema.resolveConstDefinedValue(block, src.operandSrc(0), lhs, "types must be comptime-known");
+        const b = try sema.resolveConstDefinedValue(block, src.operandSrc(1), rhs, "types must be comptime-known");
         return .fromInterned(boolValue((a == b) == (op == .eq)));
     }
     if (lc == .@"fn" and rc == .@"fn" and is_eq) {
-        const a = try sema.resolveConstValue(block, src, lhs, "function bodies are comptime-known");
-        const b = try sema.resolveConstValue(block, src, rhs, "function bodies are comptime-known");
+        const a = try sema.resolveConstDefinedValue(block, src, lhs, "function bodies are comptime-known");
+        const b = try sema.resolveConstDefinedValue(block, src, rhs, "function bodies are comptime-known");
         return .fromInterned(boolValue((a == b) == (op == .eq)));
     }
     if (lc == .enum_literal and rc == .enum_literal and is_eq) {
-        const a = try sema.resolveConstValue(block, src, lhs, "enum literals are comptime-known");
-        const b = try sema.resolveConstValue(block, src, rhs, "enum literals are comptime-known");
+        const a = try sema.resolveConstDefinedValue(block, src, lhs, "enum literals are comptime-known");
+        const b = try sema.resolveConstDefinedValue(block, src, rhs, "enum literals are comptime-known");
         return .fromInterned(boolValue((a == b) == (op == .eq)));
     }
     if (is_eq and (lc == .@"enum" or rc == .@"enum" or lc == .@"union" or rc == .@"union") and
@@ -13931,9 +13926,12 @@ fn derefPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref) CompileError!Ref {
         return err;
     }
     if (Type.ptrInfo(sema.ip, ty).flags.size == .many) return sema.fail(block, src, "index syntax required for unknown-length pointer type '{f}'", .{sema.fmtType(ty)});
+    // In `@TypeOf`, a runtime parameter stands as undefined. As upstream, a
+    // pointee with one possible value needs no pointer.
+    if (!block.is_typeof or Type.isSlice(sema.ip, ty)) if (sema.resolveValue(ptr)) |v| if (sema.isUndef(v) and
+        (Type.isSlice(sema.ip, ty) or try sema.onePossibleValue(Type.childType(sema.ip, ty)) == null)) return sema.fail(block, src, "cannot dereference undefined value", .{});
     if (Type.ptrInfo(sema.ip, ty).flags.size == .slice) {
         const v = sema.resolveValue(ptr) orelse return sema.fail(block, src, "index syntax required to access runtime-known slice", .{});
-        if (sema.isUndef(v)) return sema.fail(block, src, "cannot dereference undefined value", .{});
         return sema.sliceToArrayPtr(block, src, v);
     }
     return sema.cPtrToSingle(block, src, ptr);
@@ -15615,6 +15613,7 @@ fn unionFieldPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, i: u32, initial
     const union_ty = Type.ptrInfo(ip, sema.typeOf(ptr)).child;
     const info = ip.structInfo(union_ty);
     const field_ty = info.field_types[i];
+    if (!block.is_typeof) _ = try sema.resolveDefinedValue(block, src, ptr);
     if (initializing) try sema.checkUnionFieldInstantiable(block, src, union_ty, i);
     // A runtime variable's union gets its tag set and checked at runtime.
     const runtime_var = if (sema.resolveValue(ptr)) |pv| ip.keyTag(pv) == .ptr and !block.is_comptime and switch (sema.ptrRootBase(ip.keyPayload(.ptr, pv))) {
@@ -15736,7 +15735,7 @@ fn fieldVal(sema: *Sema, block: *Block, src: Src, lhs: Ref, name: []const u8) Co
     const ty = sema.typeOf(lhs);
     switch (Type.class(ip, ty)) {
         .type => {
-            const container = try sema.resolveConstValue(block, src, lhs, "types must be comptime-known");
+            const container = try sema.resolveConstDefinedValue(block, src, lhs, "types must be comptime-known");
             return sema.namespaceLookupVal(block, src, container, name, src);
         },
         .pointer => {
@@ -15963,7 +15962,7 @@ fn fieldPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, name: []const u8) Co
     const ptr_ty = sema.typeOf(ptr);
     if (Type.class(ip, ptr_ty) != .pointer) {
         if (ptr_ty == .type_type) {
-            const container = try sema.resolveConstValue(block, src, ptr, "types must be comptime-known");
+            const container = try sema.resolveConstDefinedValue(block, src, ptr, "types must be comptime-known");
             // An enum tag or error is a value, referenced like a constant.
             const nav = (try sema.lookupMember(block, src, container, name)) orelse
                 return sema.analyzeRef(block, src, try sema.namespaceLookupVal(block, src, container, name, src.fieldName()));
@@ -16771,6 +16770,8 @@ fn fieldPtrType(sema: *Sema, block: *Block, src: Src, p: InternPool.PtrType, fie
 fn fieldPtrAt(sema: *Sema, block: *Block, src: Src, ptr: Ref, field_ty: Index, i: u32) CompileError!Ref {
     const ip = sema.ip;
     const p = Type.ptrInfo(ip, sema.typeOf(ptr));
+    // In `@TypeOf`, a runtime parameter stands as undefined.
+    if (!block.is_typeof) _ = try sema.resolveDefinedValue(block, src, ptr);
     if (Type.isPacked(ip, p.child)) {
         const result_ty = try sema.fieldPtrType(block, src, p, field_ty, i);
         if (sema.resolveValue(ptr)) |pv| {
@@ -16927,11 +16928,27 @@ fn loadElem(sema: *Sema, block: *Block, src: Src, ptr: Ref, uncasted_index: Ref)
         if (p.flags.size == .one and ip.keyTag(p.child) == .vector_type)
             if (try sema.comptimeLoadOrNull(block, src, pv)) |v| return sema.elemVal(block, src, .fromInterned(v), uncasted_index, true);
     };
+    // As upstream, only reading an element needs the pointer to its array.
+    if (sema.bc == null and !block.is_typeof) if (sema.resolveValue(ptr)) |pv| if (ip.keyTag(pv) == .ptr) {
+        const child = Type.ptrInfo(ip, sema.typeOf(ptr)).child;
+        if (Type.class(ip, child) == .pointer and Type.ptrInfo(ip, child).flags.size == .one)
+            if (try sema.comptimeLoadOrNull(block, src, pv)) |v| try sema.checkReadArray(block, src, .fromInterned(v));
+    };
     const ep = try sema.elemPtr(block, src, ptr, uncasted_index, true);
     // As upstream's elemVal: an element of a comptime-only type cannot be
     // read at a runtime index.
     if (sema.resolveValue(uncasted_index) == null) try sema.runtimeElemAccess(block, src, Type.ptrInfo(ip, sema.typeOf(ep)).child);
     return sema.analyzeLoad(block, src, ep);
+}
+
+/// Reading an element through an undefined `ptr` to an array is illegal,
+/// unless its type has one possible value.
+fn checkReadArray(sema: *Sema, block: *Block, src: Src, ptr: Ref) CompileError!void {
+    const pv = sema.resolveValue(ptr) orelse return;
+    if (!sema.isUndef(pv)) return;
+    const array_ty = Type.childType(sema.ip, sema.typeOf(ptr));
+    if (sema.ip.keyTag(array_ty) != .array_type or try sema.onePossibleValue(Type.childType(sema.ip, array_ty)) != null) return;
+    return sema.fail(block, indexableSrc(src), "use of undefined value here causes illegal behavior", .{});
 }
 
 /// `index` as a `usize`, which must not be known to be undefined.
@@ -17230,6 +17247,7 @@ fn elemVal(sema: *Sema, block: *Block, src: Src, lhs: Ref, uncasted_index: Ref, 
                     const a = ip.keyPayload(.array_type, p.child);
                     if (a.len == 0 and a.sentinel == .none) return sema.fail(block, src, "cannot index into empty array", .{});
                     if (safety) try sema.boundsCheck(block, src, index, .fromInterned(try sema.intValue(.usize_type, a.len)), a.sentinel != .none, .array);
+                    if (!block.is_typeof) try sema.checkReadArray(block, src, lhs);
                     break :blk try sema.elemPtrOfArrayPtr(block, src, lhs, index);
                 } else blk: {
                     // As upstream's validateRuntimeElemAccess: a pointer to
@@ -21004,7 +21022,8 @@ fn zirAsm(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
 fn validateAsmOutputType(sema: *Sema, block: *Block, asm_src: Src, k: usize, ty: Index) CompileError!void {
     const ip = sema.ip;
     const note: ?[]const u8 = switch (Type.class(ip, ty)) {
-        .int, .float, .bool, .vector, .@"enum" => return,
+        .int, .float, .bool, .vector => return,
+        .@"enum" => if (sema.explicitIntTag(ty)) return else "integer tag type of enum is inferred",
         .pointer => if (Type.isSlice(ip, ty)) "consider separate outputs for 'ptr' and 'len'" else return,
         .optional => if (Type.optionalReprIsPtr(ip, Type.childType(ip, ty))) return else null,
         .@"struct" => if (Type.isPacked(ip, ty)) return else "struct types cannot be passed to inline assembly",
@@ -21017,6 +21036,7 @@ fn validateAsmOutputType(sema: *Sema, block: *Block, asm_src: Src, k: usize, ty:
     if (note) |n| {
         const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
         try sema.zcu.addNote(sema.file, src.span(tree), "{s}", .{n});
+        if (Type.class(ip, ty) == .@"enum") try sema.zcu.addNote(sema.file, src.span(tree), "consider explicitly specifying the integer tag type", .{});
     }
     return err;
 }
@@ -21093,7 +21113,7 @@ fn zirFunc(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
         }
         if (cc_ref != .none) {
             explicit_cc = true;
-            const v = try sema.resolveConstValue(block, cc_src, cc_ref, "calling convention must be comptime-known");
+            const v = try sema.resolveConstDefinedValue(block, cc_src, cc_ref, "calling convention must be comptime-known");
             parsed_cc = switch (ip.indexToKey(v)) {
                 .calling_convention => try sema.callconvOf(block, cc_src, v),
                 // A value of std's own `std.lang.CallingConvention` union
@@ -21219,7 +21239,7 @@ fn zirBuiltinCall(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     const modifier_src = sema.callArgSrc(src, false, 0);
     const func_src = sema.callArgSrc(src, false, 1);
     const modifier_ty = try sema.stdLangType(block, src, "CallModifier");
-    const modifier_val = try sema.resolveConstValue(block, modifier_src, try sema.coerce(block, modifier_ty, sema.resolveInst(extra.modifier), modifier_src), "call modifier must be comptime-known");
+    const modifier_val = try sema.resolveConstDefinedValue(block, modifier_src, try sema.coerce(block, modifier_ty, sema.resolveInst(extra.modifier), modifier_src), "call modifier must be comptime-known");
     const modifier: std.lang.CallModifier = @fromBackingInt(@intCast(ip.intValue(u64, ip.keyPayload(.enum_tag, modifier_val).int).?));
     const callee = sema.resolveInst(extra.callee);
     // As upstream's zirBuiltinCall.
@@ -21702,7 +21722,7 @@ fn analyzeCall(
     var extern_func: Index = .none;
     const fn_ty_index: Index = switch (Type.class(ip, callee_ty)) {
         .@"fn" => blk: {
-            const v = try sema.resolveConstValue(block, src, callee, "function value must be comptime-known");
+            const v = try sema.resolveConstDefinedValue(block, src, callee, "function value must be comptime-known");
             if (ip.keyTag(v) == .extern_func) {
                 extern_func = v;
                 break :blk callee_ty;
@@ -24943,7 +24963,7 @@ fn zirReduce(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
     const data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const extra = sema.code.extraData(Zir.Inst.Bin, data.payload_index).data;
     const src = block.nodeSrc(data.src_node);
-    const op_val = try sema.resolveConstValue(block, src, sema.resolveInst(extra.lhs), "'@reduce' operation must be comptime-known");
+    const op_val = try sema.resolveConstDefinedValue(block, src, sema.resolveInst(extra.lhs), "'@reduce' operation must be comptime-known");
     const op = sema.enumTagName(op_val).?;
     const operand = sema.resolveInst(extra.rhs);
     const ty = sema.typeOf(operand);
