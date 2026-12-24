@@ -3741,7 +3741,11 @@ fn sameSubject(m: *const Manifest, enc: *const results.Encoder, old: []const u32
 
 /// Rewrites the manifest's result items that name instructions of changed
 /// inputs to name them in the new ZIR (or none, if they are gone), so that
-/// the inputs' new contents describe them.
+/// the inputs' new contents describe them. A type or function that this
+/// build has anew under the same hash, though the edit left its old
+/// instruction without a counterpart (a struct with a field more, and the
+/// functions in it), is at its new one: nodes this build writes name the
+/// manifest's item for it.
 fn remapItems(inc: *Incremental, rp: *Replay, d: *Manifest.Delta, changed: *const std.bit_set.Dynamic) !void {
     if (changed.count() == 0) return;
     const gpa = inc.gpa;
@@ -3757,10 +3761,13 @@ fn remapItems(inc: *Incremental, rp: *Replay, d: *Manifest.Delta, changed: *cons
         rp: *Replay,
         changed: *const std.bit_set.Dynamic,
         const Self = @This();
-        pub fn map(c: Self, input: u32, inst: u32) ?u32 {
+        pub fn map(c: Self, input: u32, inst: u32, hash: Hash) Allocator.Error!?u32 {
             if (input >= c.changed.bit_length or !c.changed.isSet(input)) return null;
-            const x = c.rp.mapInst(input, @fromBackingInt(inst)) orelse return Manifest.Source.no_inst;
-            return @backingInt(x);
+            if (c.rp.mapInst(input, @fromBackingInt(inst))) |x| return @backingInt(x);
+            const ip = &c.rp.zcu.ip;
+            const v = try ip.indexOfHash(hash) orelse return Manifest.Source.no_inst;
+            if (ip.containerType(v)) |t| return @backingInt(t.zir_inst);
+            return @backingInt(ip.keyPayload(.func, v).zir_inst);
         }
     };
     for (0..n) |id_usize| {

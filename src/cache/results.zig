@@ -437,8 +437,8 @@ pub const Lookup = struct {
 };
 
 /// Item `at` of `words` with the source instruction it names (a
-/// container type's, or a function's) replaced by `map(file, inst)`, into
-/// `out`, or null if it names none or `map` leaves it as it is. A
+/// container type's, or a function's) replaced by `map(file, inst, hash)`,
+/// of the item's stable hash, into `out`; returns whether it was. A
 /// function's file is its owner type's, from `file_of` (by item id; set
 /// here for container types, which come before the items that use them).
 pub fn remapSource(words: []const u32, at: u32, id: u32, file_of: []u32, out: *std.ArrayList(u32), gpa: Allocator, ctx: anytype) !bool {
@@ -461,7 +461,7 @@ pub fn remapSource(words: []const u32, at: u32, id: u32, file_of: []u32, out: *s
     };
     const file = file_of[id];
     if (file == std.math.maxInt(u32) or len == 0) return false;
-    const inst = ctx.map(file, words[inst_at]) orelse return false;
+    const inst = try ctx.map(file, words[inst_at], @bitCast(words[at..][0..4].*)) orelse return false;
     if (inst == words[inst_at]) return false;
     const start = out.items.len;
     try out.appendSlice(gpa, words[at..][0..len]);
