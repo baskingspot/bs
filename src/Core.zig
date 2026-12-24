@@ -17,6 +17,7 @@ const Sema = @import("Sema.zig");
 const Zcu = @import("Zcu.zig");
 
 pub const Builtin = @import("Builtin.zig");
+pub const cache = @import("cache.zig");
 pub const cli = @import("cli.zig");
 pub const compilation = @import("compilation.zig");
 pub const diag = @import("diag.zig");

@@ -2774,9 +2774,13 @@ pub fn startRecord(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *con
 /// entries stay: they are valid results whichever way the link went.) A
 /// recording that fails, on a full disk for one, costs the next build its
 /// reuse but not this build its success: it is reported as a warning.
-pub fn finishRecord(inc: *Incremental, linked: bool) void {
-    inc.finishRecordFallible(linked) catch |err|
+/// Returns whether the compilation's manifest is now this build's.
+pub fn finishRecord(inc: *Incremental, linked: bool) bool {
+    inc.finishRecordFallible(linked) catch |err| {
         std.log.warn("the cache did not record this build: {t}", .{err});
+        return false;
+    };
+    return linked;
 }
 
 fn finishRecordFallible(inc: *Incremental, linked: bool) !void {

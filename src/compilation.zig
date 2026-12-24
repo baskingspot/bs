@@ -1318,11 +1318,12 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
         };
     }
     stages.mark("link");
-    if (lazy_linked == null) if (inc_opt) |i| {
-        i.finishRecord(linked);
-        if (linked) i.noteOutput(Io.Dir.cwd(), bin_path);
+    // What is noted of a build is read beside its manifest: beside an
+    // older one, it would pass this output for that build's.
+    if (inc_opt) |i| if (lazy_linked orelse i.finishRecord(linked)) {
+        if (lazy_linked == null) i.noteOutput(Io.Dir.cwd(), bin_path);
+        lint_state.record(init.io, i.dir);
     };
-    if (linked) if (inc_opt) |i| lint_state.record(init.io, i.dir);
     if (rec) |r| if (linked) {
         var c_inputs: std.ArrayList(u8) = .empty;
         if (c_batch) |b| try c_inputs.appendSlice(arena, (try b.wait()).inputs);
