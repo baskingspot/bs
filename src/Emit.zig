@@ -843,7 +843,9 @@ fn workerMain(pool: *Pool, index: usize) void {
             if (pool.dispatch.finish(pool.jobs.items.len)) pool.idle.signal(io);
             continue;
         }
+        const wake = pool.sleeping != 0 and pool.dispatch.taken < pool.jobs.items.len;
         pool.mutex.unlock(io);
+        if (wake) pool.work.signal(io);
         if (pool.fuzz != null) fuzzDelay(io, rng.random());
         const out = runJob(w, job.ir, job.exports);
         pool.mutex.lockUncancelable(io);
@@ -1183,13 +1185,18 @@ fn fuzzDelay(io: Io, random: std.Random) void {
 const batch_len = 16;
 
 fn publish(pool: *Pool, gpa: Allocator) !void {
-    pool.mutex.lockUncancelable(pool.io);
-    defer pool.mutex.unlock(pool.io);
-    try pool.jobs.appendSlice(gpa, pool.batch.items);
+    const wake = wake: {
+        pool.mutex.lockUncancelable(pool.io);
+        defer pool.mutex.unlock(pool.io);
+        try pool.jobs.appendSlice(gpa, pool.batch.items);
+        break :wake pool.sleeping != 0;
+    };
     pool.batch.clearRetainingCapacity();
     pool.batch_irs = 0;
     if (pool.fuzz != null) pool.batch_target = 1 + pool.fuzz_rng.random().uintLessThan(usize, 32);
-    if (pool.sleeping != 0) pool.work.broadcast(pool.io);
+    // One worker, which wakes the next if there is work for it: a wake
+    // costs the thread that makes it, and every build waits for this one.
+    if (wake) pool.work.signal(pool.io);
 }
 
 /// Sink callback from `Zcu.analyzeAll` when its function queue is empty:
