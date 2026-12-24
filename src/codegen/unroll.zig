@@ -35,7 +35,7 @@ pub const max_copied = 256;
 ///     store(%ctr, %next)
 ///     repeat(%loop)
 ///   }) })
-/// with `store(%ctr, <start>)` before `%outer` in the same body and no
+/// with `store(%ctr, <0>)` before `%outer` in the same body and no
 /// other use of `%ctr`.
 const Loop = struct {
     outer: Inst.Index,
@@ -44,7 +44,6 @@ const Loop = struct {
     /// The body, in `extra`.
     body_start: usize,
     body_len: u32,
-    start: u64,
     trips: u32,
     /// The body is a byte swap (`std.mem.swap`): done in words instead.
     swap: ?Swap = null,
@@ -132,7 +131,7 @@ pub fn run(gpa: Allocator, ip: *InternPool, tid: InternPool.Tid, ir: *Ir) Alloca
                 .extra = &extra,
                 .map = &map,
                 .subst_from = load,
-                .subst_to = .fromInterned(try ip.getInt(tid, counter_ty, l.start + k)),
+                .subst_to = .fromInterned(try ip.getInt(tid, counter_ty, k)),
             };
             const payload: u32 = @intCast(extra.items.len);
             try extra.append(gpa, l.body_len);
@@ -349,25 +348,26 @@ const Finder = struct {
         const step = datas[@backingInt(lb[3])].bin_op;
         if (step.lhs != counter.toRef() or step.rhs != lb[2].toRef()) return null;
         if (tags[@backingInt(lb[4])] != .repeat) return null;
-        // store(%ctr, <start>) before the loop; the counter's only other
+        // store(%ctr, <0>) before the loop; the counter's only other
         // uses are the loop's load and step.
         if (f.uses[@backingInt(counter)] != 3) return null;
-        const start = for (0..before.len) |j| {
+        for (0..before.len) |j| {
             const s = before[before.len - 1 - j];
             if (tags[@backingInt(s)] != .store or datas[@backingInt(s)].bin_op.lhs != counter.toRef()) continue;
-            break f.int(datas[@backingInt(s)].bin_op.rhs) orelse return null;
+            if (f.int(datas[@backingInt(s)].bin_op.rhs) != 0) return null;
+            break;
         } else return null;
-        if (start >= end) return null;
-        if (start == 0) if (f.swapOf(then_body, load, cont, end)) |sw|
-            return .{ .outer = outer, .counter = counter, .cont = cont, .body_start = x.end, .body_len = x.data.then_body_len, .start = 0, .trips = 0, .swap = sw };
-        if (end - start > max_trips) return null;
-        const trips: u32 = @intCast(end - start);
+        if (end == 0) return null;
+        if (f.swapOf(then_body, load, cont, end)) |sw|
+            return .{ .outer = outer, .counter = counter, .cont = cont, .body_start = x.end, .body_len = x.data.then_body_len, .trips = 0, .swap = sw };
+        if (end > max_trips) return null;
+        const trips: u32 = @intCast(end);
         var n: Nested = .{ .ir = ir, .out = undefined, .count_only = f.ip };
         n.body(then_body) catch unreachable;
         if (!n.ok or n.n * trips > max_copied) return null;
         // Allow at most one extra page, excluding the original iteration.
         if (n.stack_bytes *| (trips - 1) > 4096) return null;
-        return .{ .outer = outer, .counter = counter, .cont = cont, .body_start = x.end, .body_len = x.data.then_body_len, .start = start, .trips = trips };
+        return .{ .outer = outer, .counter = counter, .cont = cont, .body_start = x.end, .body_len = x.data.then_body_len, .trips = trips };
     }
 
     /// The length of a slice that is a constant: `std.mem.swap`'s
