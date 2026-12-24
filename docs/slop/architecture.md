@@ -8892,9 +8892,9 @@ upstream's LLVM build finds a planted out-of-bounds write behind a
 - Finding bugs: `bs build test --fuzz=60M` finds the `key=bs!`
   overflow above in 3 tries out of 3, after 14.0 M, 13.7 M and 3.3 M runs
   (131, 107 and 25 s); upstream LLVM finds it after 6.7 M, 8.5 M and
-  6.2 M runs, 18 to 27 s. A `bs` prefix (test/build/hello,
-  `zig build test-build`) falls after 0.14 M to 1.8 M runs, a few
-  seconds (upstream LLVM: 0.28 M). The test has 9 522 points, against
+  6.2 M runs, 18 to 27 s. (`zig build test-build` plants a crash that needs
+  no coverage; `compile_tests/driver.zig` checks the counters and their
+  addresses in a program of its own.) The test has 9 522 points, against
   upstream's 10 172 (19 787 before Sema marked user branches). bs runs
   about 130 k inputs/s against upstream LLVM's 335 k/s (90 k/s with
   twice the points, 10 k/s before `cmpBytes`). The rest is backend code

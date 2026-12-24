@@ -220,6 +220,49 @@ test "the target decides the code, and a cache keeps each target's apart" {
     }.check);
 }
 
+// What upstream's fuzzer reads: a counter for each point, and its address.
+test "-ffuzz counts the arms that run, in the modules that fuzz" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            // Upstream's, which a program without tests calls nothing of.
+            try p.write("lib/fuzzer.zig", "");
+            try p.write("plain.zig", "pub noinline fn pick(x: u8) u8 { return if (x == 1) 5 else 6; }");
+            try p.write("app.zig",
+                \\const plain = @import("plain");
+                \\pub const panic = @import("std").debug.no_panic;
+                \\noinline fn pick(x: u8) u8 {
+                \\    if (x == 1) return plain.pick(x);
+                \\    return 9;
+                \\}
+                \\fn bound(T: type, comptime name: []const u8) [*]T {
+                \\    return @extern([*]T, .{ .name = name });
+                \\}
+                \\pub fn main() u8 {
+                \\    const counters = bound(u8, "__start___sancov_cntrs");
+                \\    const n = @intFromPtr(bound(u8, "__stop___sancov_cntrs")) - @intFromPtr(counters);
+                \\    const pcs = bound(usize, "__start___sancov_pcs1");
+                \\    if (n < 3 or @intFromPtr(bound(usize, "__stop___sancov_pcs1")) - @intFromPtr(pcs) != n * 8) return 1;
+                \\    var at: usize = n;
+                \\    for (0..n) |i| {
+                \\        counters[i] = 0;
+                \\        if (pcs[i] == @intFromPtr(&plain.pick)) return 2;
+                \\        if (pcs[i] == @intFromPtr(&pick)) at = i;
+                \\    }
+                \\    if (at + 2 >= n) return 3;
+                \\    // The entry, `x == 1`, and the rest.
+                \\    if (pick(0) != 9 or counters[at] != 1 or counters[at + 1] != 0 or counters[at + 2] != 1) return 4;
+                \\    counters[at + 2] = 0;
+                \\    if (pick(1) != 5 or counters[at + 1] != 1 or counters[at + 2] != 0) return 5;
+                \\    if (pcs[at + 1] <= pcs[at] or pcs[at + 2] <= pcs[at]) return 6;
+                \\    return 42;
+                \\}
+                \\
+            );
+            try p.expectExit("app.zig", .{ .flags = &.{"-ffuzz"}, .module_flags = &.{"-fno-fuzz"}, .deps = &.{"plain"}, .modules = &.{.{ .name = "plain", .path = "plain.zig", .deps = &.{} }} }, 42);
+        }
+    }.check);
+}
+
 test "a macOS image names only symbols that something in its link defines" {
     try with(struct {
         fn check(p: *Project) !void {

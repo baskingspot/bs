@@ -22,12 +22,12 @@ expect() { grep -qF -- "$1" "$work/log" || fail "expected '$1'"; }
 refuse() { if grep -qF -- "$1" "$work/log"; then fail "unexpected '$1'"; fi; }
 build() { "$bs" build "$@" >"$work/log" 2>&1 || fail "bs build $*"; }
 
-# The configurer, the executable, which asks for LLVM and so goes to
-# upstream zig, the libraries, the install.
+# The configurer, the static library, which asks for LLVM and so goes to
+# upstream zig, the others, the install.
 build --summary all
 expect "configured"
-expect "hello (-fllvm)"
-refuse "answer ("
+expect "answer (-fllvm)"
+refuse "hello ("
 [ "$(./zig-out/bin/hello x 2>&1)" = "hello 1" ] || fail "zig-out/bin/hello prints 'hello 1'"
 nm -D zig-out/lib/libshared.so | grep -q hello_generated || fail "libshared.so exports hello_generated"
 build --summary all
@@ -51,10 +51,11 @@ echo another >.zig-cache/bs/compiler
 build
 [ "$(cat .zig-cache/bs/compiler)" = "$id" ] || fail "bs names itself after another bs ran"
 
-# The runner rebuilds the tests with -ffuzz, and upstream's fuzzer finds the
-# planted crash by the coverage bs's code reports, after 1M to 2M runs with
-# this seed. On a loaded machine one took more than 5M.
-build test --fuzz=50M --seed=1
+# The runner rebuilds the tests with -ffuzz, and upstream's fuzzer takes the
+# counters and calls the test until it panics. Whether they count is
+# driver.zig's: coverage would find a crash that is harder to reach, but only
+# after 1M runs.
+build test --fuzz=100K --seed=1
 expect "panic: planted crash"
 
 # A compile error travels as upstream's text, without bs's code and notes.

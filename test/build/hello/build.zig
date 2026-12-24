@@ -19,17 +19,14 @@ pub fn build(b: *std.Build) void {
             }),
         }},
     });
-    // A Debug step that asks for LLVM and PIE: upstream zig compiles it
-    // (`options.Options.handOff`), unless BS_FALLBACK=off has bs build it,
-    // with its own backend, static and non-PIE.
-    const exe = b.addExecutable(.{ .name = "hello", .root_module = mod, .use_llvm = true });
-    exe.pie = true;
+    const exe = b.addExecutable(.{ .name = "hello", .root_module = mod });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.addArgs(&.{ "a", "b" });
     b.step("run", "Run hello").dependOn(&run.step);
-    // A static library: its object in an archive.
-    const answer = b.addLibrary(.{ .name = "answer", .root_module = b.createModule(.{
+    // A static library whose step asks for LLVM: upstream zig compiles it
+    // (`options.Options.handOff`). One without std, which takes LLVM 3 s.
+    const answer = b.addLibrary(.{ .name = "answer", .use_llvm = true, .root_module = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,

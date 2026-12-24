@@ -477,7 +477,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-generated", "Check 15,232 generated Zig programs with upstream, then with bs").dependOn(&sweep.step);
     // What only another program can judge: a loader, an unwinder, upstream's
     // linker, an aarch64 CPU, the build runner.
-    const link_step = b.step("test-link", "Programs that other linkers, loaders and CPUs take: aarch64-linux, musl, C++, translate-c");
+    const link_step = b.step("test-link", "Programs that other linkers, loaders and CPUs take: aarch64-linux, musl, C++");
     addLinkTests(b, exe, link_step, &first.step);
     const build_step = b.step("test-build", "Check `bs build` end to end on test/build/hello");
     addBuildTest(b, exe, build_step);
@@ -653,14 +653,6 @@ fn addLinkTests(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Ste
     run_objects.addCheck(.{ .expect_stdout_exact = "argc=2 q=478165905515354922\n" });
     run_objects.addCheck(.{ .expect_term = .{ .exited = 7 } });
     step.dependOn(&run_objects.step);
-    // translate-c, which bs compiles first, with musl's headers.
-    const translate = b.addRunArtifact(bs);
-    translate.step.dependOn(first);
-    translate.addArgs(&.{ "translate-c", "-lc", "-target", "x86_64-linux-musl" });
-    translate.addFileArg(b.path("test/link_input/tc_libc/s.h"));
-    translate.addCheck(.{ .expect_stdout_match = "pub extern fn tcl_bundled() c_int;" });
-    translate.addCheck(.{ .expect_stdout_match = "generic-musl/features.h" });
-    step.dependOn(&translate.step);
 }
 
 /// `bs build` with bs as the build runner's compiler, which compiles the

@@ -21,6 +21,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const builtin = @import("builtin");
 
 const BuildRunner = @import("BuildRunner.zig");
@@ -269,35 +270,7 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
 
     // Upstream's arguments, with the depfile and output paths left for
     // last so that the key does not depend on them.
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{
-        exe,                                      "--zig-integration",
-        try arena.print("--zig-lib={s}", .{lib}), "--",
-        "-x",                                     "c",
-        "-isystem",                               try Io.Dir.path.join(arena, &.{ lib, "compiler", "aro", "include" }),
-    });
-    // Darwin code is always position-independent.
-    const macos = req.target == .aarch64_macos;
-    try argv.appendSlice(arena, &.{
-        if (macos) "-fPIE" else "-fno-PIE", if (req.link_libc and !req.musl) "-fPIC" else "-fno-PIC",
-        "-gdwarf-4",                        "-gdwarf32",
-        "-fno-lto",                         "-fhosted",
-        "-nostdinc",
-    });
-    var target = if (macos) try CSource.macosTarget(io, req.macos_version) else target: {
-        const query_text = if (req.glibc_version) |v| try arena.print("{t}-linux-gnu.{f}", .{ req.cpu.arch, v }) else try arena.print("{t}-linux-{s}", .{ req.cpu.arch, if (req.musl) "musl" else "none" });
-        break :target try std.zig.system.resolveTargetQuery(io, try std.Target.Query.parse(.{ .arch_os_abi = query_text, .cpu_features = "baseline" }));
-    };
-    target.cpu = req.cpu;
-    if (req.link_libc and !macos and !req.musl) try argv.append(arena, try arena.print("-D__GLIBC_MINOR__={d}", .{req.glibc_version.?.minor}));
-    try argv.appendSlice(arena, &.{ "-isystem", try Io.Dir.path.join(arena, &.{ lib, "include" }) });
-    const libc_dirs: CSource.LibcDirs = if (req.link_libc) try CSource.libcIncludeDirs(arena, io, init.environ_map, global, lib, &target, req.native_abi) else .{ .includes = &.{} };
-    for (libc_dirs.includes) |d| try argv.appendSlice(arena, &.{ "-isystem", d });
-    for (req.native_includes) |d| try argv.appendSlice(arena, &.{ "-isystem", d });
-    for (libc_dirs.frameworks) |d| try argv.appendSlice(arena, &.{ "-iframework", d });
-    const mcpu = try mcpuArg(arena, &target);
-    try argv.appendSlice(arena, &.{ "-O0", "-target", try target.zigTriple(arena), mcpu });
-    try argv.appendSlice(arena, req.cc_args);
+    var argv = try arguments(init, req, exe, lib, global);
 
     // The key: the binary's contents, which bs's code generation makes
     // (a new bs that builds the same bytes keeps the records), the working
@@ -363,6 +336,42 @@ fn translate(init: std.process.Init, req: *const Request) !Result {
         .start_ns = start_ns,
     }) catch |err| diag.fatal("unable to record the translation of '{s}': {t}", .{ source, err });
     return .{ .digest = digest, .cache_hit = false, .out_path = out_path, .inputs = try listed(arena, inputs) };
+}
+
+/// Upstream's arguments, but for the depfile, the source and the output.
+fn arguments(init: std.process.Init, req: *const Request, exe: []const u8, lib: []const u8, global: []const u8) !std.ArrayList([]const u8) {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        exe,                                      "--zig-integration",
+        try arena.print("--zig-lib={s}", .{lib}), "--",
+        "-x",                                     "c",
+        "-isystem",                               try Io.Dir.path.join(arena, &.{ lib, "compiler", "aro", "include" }),
+    });
+    // Darwin code is always position-independent.
+    const macos = req.target == .aarch64_macos;
+    try argv.appendSlice(arena, &.{
+        if (macos) "-fPIE" else "-fno-PIE", if (req.link_libc and !req.musl) "-fPIC" else "-fno-PIC",
+        "-gdwarf-4",                        "-gdwarf32",
+        "-fno-lto",                         "-fhosted",
+        "-nostdinc",
+    });
+    var target = if (macos) try CSource.macosTarget(io, req.macos_version) else target: {
+        const query_text = if (req.glibc_version) |v| try arena.print("{t}-linux-gnu.{f}", .{ req.cpu.arch, v }) else try arena.print("{t}-linux-{s}", .{ req.cpu.arch, if (req.musl) "musl" else "none" });
+        break :target try std.zig.system.resolveTargetQuery(io, try std.Target.Query.parse(.{ .arch_os_abi = query_text, .cpu_features = "baseline" }));
+    };
+    target.cpu = req.cpu;
+    if (req.link_libc and !macos and !req.musl) try argv.append(arena, try arena.print("-D__GLIBC_MINOR__={d}", .{req.glibc_version.?.minor}));
+    try argv.appendSlice(arena, &.{ "-isystem", try Io.Dir.path.join(arena, &.{ lib, "include" }) });
+    const libc_dirs: CSource.LibcDirs = if (req.link_libc) try CSource.libcIncludeDirs(arena, io, init.environ_map, global, lib, &target, req.native_abi) else .{ .includes = &.{} };
+    for (libc_dirs.includes) |d| try argv.appendSlice(arena, &.{ "-isystem", d });
+    for (req.native_includes) |d| try argv.appendSlice(arena, &.{ "-isystem", d });
+    for (libc_dirs.frameworks) |d| try argv.appendSlice(arena, &.{ "-iframework", d });
+    const mcpu = try mcpuArg(arena, &target);
+    try argv.appendSlice(arena, &.{ "-O0", "-target", try target.zigTriple(arena), mcpu });
+    try argv.appendSlice(arena, req.cc_args);
+    return argv;
 }
 
 fn listed(arena: Allocator, inputs: ToolRecord.Inputs) ![]const u8 {
@@ -439,4 +448,43 @@ fn readHash(io: Io, path: []const u8) ?cache.Hash {
     const bytes = Io.Dir.cwd().readFile(io, path, &buf) catch return null;
     if (bytes.len != 16) return null;
     return std.mem.readInt(cache.Hash, &buf, .little);
+}
+
+test "libc's headers and position independence follow the target" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    var environ: std.process.Environ.Map = .init(pool.allocator());
+    var init: std.process.Init = undefined;
+    init.arena = &pool;
+    init.io = testing.io;
+    init.environ_map = &environ;
+    // The include directories in their order, below the lib directory.
+    const Case = struct { target: []const u8, flags: []const []const u8 = &.{}, pic: []const u8, dirs: []const u8 };
+    for ([_]Case{
+        .{ .target = "x86_64-linux-musl", .flags = &.{"-lc"}, .pic = "-fno-PIC", .dirs = "compiler/aro/include include libc/include/x86_64-linux-musl libc/include/generic-musl libc/include/x86-linux-any libc/include/any-linux-any" },
+        .{ .target = "aarch64-linux-musl", .flags = &.{"-lc"}, .pic = "-fno-PIC", .dirs = "compiler/aro/include include libc/include/aarch64-linux-musl libc/include/generic-musl libc/include/aarch64-linux-any libc/include/any-linux-any" },
+        .{ .target = "x86_64-linux-gnu", .flags = &.{ "-lc", "-DA=1" }, .pic = "-fPIC", .dirs = "compiler/aro/include include libc/include/x86-linux-gnu libc/include/generic-glibc libc/include/x86-linux-any libc/include/any-linux-any" },
+        .{ .target = "x86_64-linux-musl", .pic = "-fno-PIC", .dirs = "compiler/aro/include include" },
+    }) |case| {
+        const args = try std.mem.concat(pool.allocator(), []const u8, &.{ case.flags, &.{ "--zig-lib-dir", "/lib", "--global-cache-dir", "/global", "-target", case.target, "s.h" } });
+        const req = try parse(init, args);
+        try testing.expectEqualStrings("s.h", req.source);
+        const argv = (try arguments(init, &req, "translate-c", "/lib", "/global")).items;
+        var dirs: std.ArrayList(u8) = .empty;
+        for (argv, 0..) |arg, i| if (std.mem.eql(u8, arg, "-isystem")) {
+            try dirs.print(pool.allocator(), "{s}{s}", .{ if (dirs.items.len == 0) "" else " ", std.mem.cutPrefix(u8, argv[i + 1], "/lib/").? });
+        } else if (std.mem.eql(u8, arg, "-target")) {
+            const dash = std.mem.findScalarLast(u8, case.target, '-').?;
+            try testing.expectStringStartsWith(argv[i + 1], case.target[0..dash]);
+            try testing.expect(std.mem.find(u8, argv[i + 1], case.target[dash..]) != null);
+        };
+        try testing.expectEqualStrings(case.dirs, dirs.items);
+        for ([_][]const u8{ case.pic, "-nostdinc", "-O0" }) |want| {
+            for (argv) |arg| {
+                if (std.mem.eql(u8, arg, want)) break;
+            } else return error.TestMissingArgument;
+        }
+        // The user's flags are last.
+        if (case.flags.len == 2) try testing.expectEqualStrings("-DA=1", argv[argv.len - 1]);
+    }
 }

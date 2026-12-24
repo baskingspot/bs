@@ -29,7 +29,7 @@ test "fuzz" {
             var buf: [8]u8 = undefined;
             const n = smith.slice(&buf);
             _ = greet.pick(n);
-            if (n >= 3 and buf[0] == 'z' and buf[1] == 'a' and buf[2] == 'p') @panic("planted crash");
+            if (n >= 1 and buf[0] == 'z') @panic("planted crash");
         }
     }.testOne, .{});
 }
