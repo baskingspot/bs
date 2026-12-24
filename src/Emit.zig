@@ -63,6 +63,8 @@ const Emit = @This();
 gpa: Allocator,
 /// Owns atom bytes, relocations, and names.
 arena: std.heap.ArenaAllocator,
+/// Scratch for `unitSymbol`.
+key_buf: Io.Writer.Allocating,
 zcu: *Zcu,
 atoms: std.ArrayList(Atom),
 /// Debug info of the function atoms, in atom order.
@@ -710,7 +712,7 @@ fn putAsmLabel(emit: *Emit, name: []const u8, label: AsmLabel) !void {
 }
 
 pub fn init(gpa: Allocator, zcu: *Zcu) Emit {
-    return .{ .gpa = gpa, .arena = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .link_sections = .empty, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .inputs_deferred = false, .needs_inputs = false, .has_inputs = false, .imports = .empty, .copies = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
+    return .{ .gpa = gpa, .arena = .init(gpa), .key_buf = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .link_sections = .empty, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .inputs_deferred = false, .needs_inputs = false, .has_inputs = false, .imports = .empty, .copies = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .tid = Zcu.tid, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
 }
 
 pub fn deinit(emit: *Emit) void {
@@ -766,6 +768,7 @@ pub fn deinit(emit: *Emit) void {
         pool.jobs.deinit(gpa);
         gpa.destroy(pool);
     }
+    emit.key_buf.deinit();
     emit.arena.deinit();
     emit.* = undefined;
 }
@@ -2973,14 +2976,14 @@ pub fn contentAtom(emit: *Emit, alignment: u64, bytes: []const u8, targets: []co
     return key;
 }
 
-pub fn unitName(emit: *Emit, unit: Zcu.AnalUnit) ![]const u8 {
-    var aw: Io.Writer.Allocating = .init(emit.allocator());
-    emit.zcu.unitKey(unit, &aw.writer) catch return error.OutOfMemory;
-    return aw.written();
+fn unitSymbol(emit: *Emit, unit: Zcu.AnalUnit) !SymbolKey {
+    emit.key_buf.clearRetainingCapacity();
+    emit.zcu.unitKey(unit, &emit.key_buf.writer) catch return error.OutOfMemory;
+    return .fromName(emit.key_buf.written());
 }
 
 pub fn funcKey(emit: *Emit, func: Index) !SymbolKey {
-    return .fromName(try emit.unitName(.{ .func = func }));
+    return emit.unitSymbol(.{ .func = func });
 }
 
 /// The key of a declaration's data atom, requesting that it be emitted.
@@ -2988,7 +2991,7 @@ pub fn navKey(emit: *Emit, nav: InternPool.NavIndex) !SymbolKey {
     try emit.syncPending();
     try emit.navs.put(emit.gpa, nav, {});
     try emit.addRef(.{ .nav = nav });
-    return .fromName(try emit.unitName(.{ .nav_val = nav }));
+    return emit.unitSymbol(.{ .nav_val = nav });
 }
 
 /// A link-time value: the number of error codes the compilation assigned,
@@ -3139,7 +3142,7 @@ fn lowerNav(emit: *Emit, nav_index: InternPool.NavIndex) !void {
         else => |e| return e,
     };
     refs.sort();
-    const key: SymbolKey = .fromName(try emit.unitName(.{ .nav_val = nav_index }));
+    const key = try emit.unitSymbol(.{ .nav_val = nav_index });
     const alignment: std.mem.Alignment = .fromByteUnits(if (nav.alignment != 0) nav.alignment else Type.abiAlignment(ip, ty));
     // A variable that is undefined or all zeros is zero-filled, in .bss
     // (__bss) or for a thread-local .tbss (__thread_bss), as LLVM places
