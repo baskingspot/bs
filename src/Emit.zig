@@ -1281,7 +1281,7 @@ const InputResolver = struct {
 
     /// compiler_rt's, and the bounds the linker defines.
     pub fn rtExport(r: InputResolver, name: []const u8) !?SymbolKey {
-        if (linkerBound(r.emit.zcu.ip.target == .aarch64_macos, name)) |key| return key;
+        if (linkerBound(r.emit.zcu.ip.target == .aarch64_macos, r.emit.hasDynamic(), name)) |key| return key;
         if (Zcu.compilerRtExport(name) == null or r.emit.libcFirst(name)) return null;
         return r.emit.rtExport(name);
     }
@@ -1296,7 +1296,6 @@ const InputResolver = struct {
             const result = try r.emit.useImport(name, .{ .weak = weak });
             return result;
         }
-        if (r.emit.shared and std.mem.eql(u8, name, "_DYNAMIC")) return ElfDynamic.dynamic_key;
         if (!r.emit.shared and !r.emit.libraryDefines(name)) return null;
         const result = try r.emit.useImport(name, .{ .weak = weak, .tls = r.emit.sharedTls(name) });
         return result;
@@ -2463,12 +2462,12 @@ pub fn tlsTarget(emit: *Emit, name: []const u8) !TlsTarget {
 /// reaches PC-relative, or null for an undefined weak symbol in an image.
 /// In an object, a symbol it does not export is a hidden import: the
 /// final link must define it, as it defines `_DYNAMIC` for std.pie. A
-/// shared object defines `_DYNAMIC` itself and cannot reach an import
-/// PC-relative.
+/// shared object defines `_DYNAMIC` itself, as a dynamic executable does, and cannot
+/// reach an import PC-relative.
 pub fn pcrelTarget(emit: *Emit, name: []const u8, weak: bool) !?SymbolKey {
     try emit.addRef(.exports);
     if (emit.obj and !emit.shared) return try emit.userExport(name) orelse try emit.useImport(name, .{ .weak = weak, .hidden = true });
-    if (emit.shared and std.mem.eql(u8, name, "_DYNAMIC")) return ElfDynamic.dynamic_key;
+    if (emit.hasDynamic() and std.mem.eql(u8, name, "_DYNAMIC")) return ElfDynamic.dynamic_key;
     // Analyzes the compiler_rt function, for the unit's cached references.
     _ = try emit.requestCompilerRtExport(name);
     if (try emit.userExport(name) orelse try emit.rtExport(name)) |key| return key;
@@ -2592,7 +2591,7 @@ fn externTarget(emit: *Emit, name: []const u8, weak: bool) !?ExternTarget {
     else if (emit.obj and emit.inputs == null)
         try emit.userExport(name) orelse try emit.useImport(name, .{ .weak = weak })
     else
-        try emit.userExport(name) orelse sectionBound(name) orelse linkerBound(emit.zcu.ip.target == .aarch64_macos, name) orelse try emit.exportTarget(name);
+        try emit.userExport(name) orelse sectionBound(name) orelse linkerBound(emit.zcu.ip.target == .aarch64_macos, emit.hasDynamic(), name) orelse try emit.exportTarget(name);
     return .{ .key = key orelse try emit.namedBound(name) orelse return null };
 }
 
@@ -2652,12 +2651,14 @@ fn namedBound(emit: *Emit, name: []const u8) !?SymbolKey {
 /// The bound of an init or fini array the linker defines as `name`
 /// (`__init_array_start` and the others), or in ELF one of the image
 /// (`_end`).
-pub fn linkerBound(macho: bool, name: []const u8) ?SymbolKey {
+pub fn linkerBound(macho: bool, dynamic: bool, name: []const u8) ?SymbolKey {
     inline for (.{ Atom.Section.preinit_array, Atom.Section.init_array, Atom.Section.fini_array }) |s| {
         if (std.mem.eql(u8, name, "__" ++ @tagName(s) ++ "_start")) return .sectionBound(s, .start);
         if (std.mem.eql(u8, name, "__" ++ @tagName(s) ++ "_end")) return .sectionBound(s, .stop);
     }
-    return if (macho) null else Elf.imageBound(name);
+    if (macho) return null;
+    if (dynamic and std.mem.eql(u8, name, "_DYNAMIC")) return ElfDynamic.dynamic_key;
+    return Elf.imageBound(name);
 }
 
 /// The symbol exported as `name`, or null if there is none. In an object,
@@ -2706,6 +2707,12 @@ fn libraryDefines(emit: *const Emit, name: []const u8) bool {
     }
     const g = emit.glibc orelse return false;
     return Glibc.sharedSymbol(emit.shared_libs, name) != null or g.get(name) != null;
+}
+
+/// Whether an ELF image has a .dynamic section, so that the link defines
+/// `_DYNAMIC`.
+fn hasDynamic(emit: *const Emit) bool {
+    return emit.shared or emit.glibc != null;
 }
 
 /// Whether `name` resolves to glibc's before compiler_rt's (`libc_first`).

@@ -4434,8 +4434,9 @@ object (`-fPIC`, `-dynamic`), *pie* code that ends up in an executable.
   crashed. In an object the symbol, unless exported, is an import marked
   STV_HIDDEN and reached with R_X86_64_PC32 (not PLT32), as GNU as
   writes `.weak _DYNAMIC; .hidden _DYNAMIC; lea _DYNAMIC(%rip)`; a
-  shared object resolves `_DYNAMIC` itself; an executable resolves the
-  name to an export or compiler_rt, and an undefined weak one is null.
+  shared object and a dynamic executable resolve `_DYNAMIC` themselves;
+  a static one resolves the name to an export or compiler_rt, and an
+  undefined weak one is null.
   Inline assembly needs no symbol operands for this, so it has none yet.
 - Non-pic code is byte-identical to today's.
 

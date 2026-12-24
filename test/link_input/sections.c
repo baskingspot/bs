@@ -13,8 +13,16 @@ int c_sum(void) {
 }
 /* Whether the linker's symbols for the image bound what they name. */
 extern const char __ehdr_start[], etext[], edata[], __bss_start[], end[];
+/* Whether _DYNAMIC is where PT_DYNAMIC says, or null in a static program. */
+extern const char _DYNAMIC[] __attribute__((weak));
+static int dynamic(void) {
+    const char *ph = __ehdr_start + *(const long *)(__ehdr_start + 32);
+    for (int n = *(const unsigned short *)(__ehdr_start + 56); n > 0; n--, ph += 56)
+        if (*(const int *)ph == 2) return _DYNAMIC == (const char *)*(const long *)(ph + 16);
+    return !_DYNAMIC;
+}
 int image_bounds(void) {
     static int data = 1;
     const char *volatile code = (const char *)image_bounds, *volatile zero = (const char *)&order, *volatile word = (const char *)&data;
-    return __ehdr_start[1] == 'E' && code > __ehdr_start && code < etext && word >= etext && word < edata && zero >= __bss_start && zero < end;
+    return dynamic() && __ehdr_start[1] == 'E' && code > __ehdr_start && code < etext && word >= etext && word < edata && zero >= __bss_start && zero < end;
 }

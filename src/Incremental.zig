@@ -886,6 +886,7 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
             .len = m.symbolLen(),
             .dynamic_imports = dynamic_imports,
             .dynamic_exports = dynamic_exports,
+            .dynamic = m.symbol(@backingInt(ElfDynamic.dynamic_key)) orelse Elf.no_bound,
             .aliases = numbered_aliases,
             .local_symbols = alias_numbers,
         },
@@ -1263,7 +1264,7 @@ fn linkWithObjects(
         }
 
         pub fn rtExport(r: Self, name: []const u8) !?Atom.SymbolKey {
-            if (Emit.linkerBound(r.macho, name)) |key| return key;
+            if (Emit.linkerBound(r.macho, r.glibc != null, name)) |key| return key;
             const e = Zcu.compilerRtExport(name) orelse return null;
             var buf: [128]u8 = undefined;
             return .fromName(Zcu.compilerRtKey(&buf, e.file, e.decl));
@@ -1588,7 +1589,7 @@ fn reboundSlots(
         const in_object = try objects.lookup(name);
         const target: ?Emit.ExternTarget = if (export_keys.get(name)) |k| .{ .key = k } else if (in_object) |t|
             .{ .key = t.key, .addend = @intCast(t.offset) }
-        else if (Emit.sectionBound(name) orelse Emit.linkerBound(@TypeOf(objects.*) == MachOInput, name)) |k| .{ .key = k } else t: {
+        else if (Emit.sectionBound(name) orelse Emit.linkerBound(@TypeOf(objects.*) == MachOInput, glibc != null, name)) |k| .{ .key = k } else t: {
             if (Zcu.compilerRtExport(name)) |e| {
                 var buf: [128]u8 = undefined;
                 break :t .{ .key = .fromName(Zcu.compilerRtKey(&buf, e.file, e.decl)) };
@@ -1613,7 +1614,7 @@ fn reboundSlots(
         // what a full build generates and imports for it.
         if (export_keys.get(name) != null or in_object == null) return null;
         if (recorded) |r| {
-            if (import_keys.contains(r.key) or r.key == Emit.sectionBound(name) or r.key == Emit.linkerBound(@TypeOf(objects.*) == MachOInput, name)) return null;
+            if (import_keys.contains(r.key) or r.key == Emit.sectionBound(name) or r.key == Emit.linkerBound(@TypeOf(objects.*) == MachOInput, glibc != null, name)) return null;
             if (m.symbol(@backingInt(r.key))) |n| if (live.isSet(n)) return null;
         }
         var b = a;
