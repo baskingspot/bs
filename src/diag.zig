@@ -2428,6 +2428,8 @@ const format_codes: std.StaticStringMap(Code) = .initComptime(.{
     .{ "PC-relative reference to imported symbol {s}, which a shared library defines; reach it through an extern slot (drop '.relocation = .pcrel')", .@"undefined-symbol" },
     .{ "cannot dereference slice with undefined length", .@"undefined-value" },
     .{ "type '{f}' too big to fit into stack frame", .@"bad-type" },
+    .{ "error sets '{f}' and '{f}' have no common errors", .@"bad-cast" },
+    .{ "cannot get '{f}' from variadic argument", .@"bad-type" },
     .{ "cannot dereference undefined value", .@"undefined-value" },
     .{ "use of slice with undefined length here causes illegal behavior", .@"undefined-value" },
     .{ "use of undefined value here causes illegal behavior", .@"undefined-value" },

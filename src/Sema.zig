@@ -4519,7 +4519,7 @@ fn analyzeBodyInner(sema: *Sema, block: *Block, start_body: []const Zir.Inst.Ind
             },
             .set_runtime_safety => {
                 const src = block.nodeSrc(data.un_node.src_node);
-                const safety = try sema.resolveBool(block, src, sema.resolveInst(data.un_node.operand), "operand to '@setRuntimeSafety' must be comptime-known");
+                const safety = try sema.resolveBool(block, sema.callArgSrc(src, false, 0), sema.resolveInst(data.un_node.operand), "operand to '@setRuntimeSafety' must be comptime-known");
                 // Comptime code is always checked, so a body lowered for the
                 // comptime evaluator keeps its checks.
                 if (sema.zcu.file(sema.file).module != .compiler_rt and sema.bc == null) block.want_safety = safety;
@@ -6129,7 +6129,7 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             if (ty == .generic_poison_type) break :blk .fromInterned(ty);
             switch (Type.class(sema.ip, Type.scalarType(sema.ip, ty))) {
                 .float, .comptime_float => {},
-                else => return sema.fail(block, src, "expected vector of floats or float type, found '{f}'", .{sema.fmtType(ty)}),
+                else => return sema.fail(block, sema.callArgSrc(src, false, 0), "expected vector of floats or float type, found '{f}'", .{sema.fmtType(ty)}),
             }
             break :blk .fromInterned(ty);
         },
@@ -6288,9 +6288,11 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
         .c_va_arg => blk: {
             const extra = sema.code.extraData(Zir.Inst.BinNode, ext.operand).data;
             const src = block.nodeSrc(extra.node);
-            const list = try sema.vaListPtr(block, src, extra.lhs);
-            const ty = try sema.resolveType(block, src, extra.rhs);
-            try sema.resolveLayout(block, src, ty);
+            const list = try sema.vaListPtr(block, sema.callArgSrc(src, false, 0), extra.lhs);
+            const ty_src = sema.callArgSrc(src, false, 1);
+            const ty = try sema.resolveType(block, ty_src, extra.rhs);
+            try sema.resolveLayout(block, ty_src, ty);
+            try sema.checkExtern(block, ty_src, ty, .param_ty, "cannot get '{f}' from variadic argument", .{FmtType{ .ip = sema.ip, .ty = ty, .decl_note = false }});
             try sema.requireRuntime(block, src);
             break :blk sema.addTyOp(block, .c_va_arg, ty, list);
         },
@@ -6314,7 +6316,7 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const extra = sema.code.extraData(Zir.Inst.UnNode, ext.operand).data;
             const src = block.nodeSrc(extra.node);
             const to_int = ext.opcode == .int_from_error;
-            const operand = try sema.coerce(block, if (to_int) .anyerror_type else .u16_type, sema.resolveInst(extra.operand), src);
+            const operand = try sema.coerce(block, if (to_int) .anyerror_type else .u16_type, sema.resolveInst(extra.operand), sema.callArgSrc(src, false, 0));
             // Comptime-known operands use this compilation's codes, which
             // the manifest keeps stable across rebuilds (see "Error codes"
             // in docs/slop/architecture.md).
@@ -6389,7 +6391,7 @@ fn zirExtended(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
 fn zirEmbedFile(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
     const data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeSrc(data.src_node);
-    const name = try sema.resolveConstString(block, src, sema.resolveInst(data.operand));
+    const name = try sema.resolveConstString(block, sema.callArgSrc(src, false, 0), sema.resolveInst(data.operand));
     if (name.len == 0) return sema.fail(block, sema.callArgSrc(src, false, 0), "file path name cannot be empty", .{});
     const file = sema.zcu.file(sema.file);
     const fe = sema.zcu.fe;
@@ -7753,6 +7755,18 @@ fn zirErrorCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
     const operand_set = if (operand_class == .error_union) ip.keyPayload(.error_union_type, operand_ty).error_set_type else operand_ty;
     const superset = try sema.errorSetCoercible(block, src, operand_set, dest_set);
     const dest_names = try sema.errorSetNames(block, src, dest_set);
+    if (dest_class != .error_union or operand_class != .error_union) disjoint: {
+        const operand_names = try sema.errorSetNames(block, src, operand_set);
+        if (operand_names == null or operand_names.?.len != 0) {
+            if (superset) break :disjoint;
+            const dest = dest_names orelse break :disjoint;
+            if (dest.len != 0) {
+                const names = operand_names orelse break :disjoint;
+                for (names) |n| if (std.mem.findScalar(InternPool.String, dest, n) != null) break :disjoint;
+            }
+        }
+        return sema.fail(block, src, "error sets '{f}' and '{f}' have no common errors", .{ sema.fmtType(operand_set), sema.fmtType(dest_set) });
+    }
 
     if (sema.resolveValue(operand)) |v| if (!sema.isUndef(v)) {
         const name = switch (ip.indexToKey(v)) {
@@ -7792,8 +7806,8 @@ fn zirErrorCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
 /// The bit offset of a struct field, for `@offsetOf` and `@bitOffsetOf`.
 fn bitOffsetOf(sema: *Sema, block: *Block, src: Src, extra: Zir.Inst.Bin) CompileError!u64 {
     const ip = sema.ip;
-    const ty = try sema.resolveType(block, src, extra.lhs);
-    const name = try sema.resolveConstString(block, src, sema.resolveInst(extra.rhs));
+    const ty = try sema.resolveType(block, sema.callArgSrc(src, false, 0), extra.lhs);
+    const name = try sema.resolveConstString(block, sema.callArgSrc(src, false, 1), sema.resolveInst(extra.rhs));
     try sema.resolveLayout(block, src, ty);
     switch (ip.indexToKey(ty)) {
         .struct_type => {
@@ -25067,12 +25081,12 @@ fn zirSelect(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
     const len: u32 = switch (ip.indexToKey(sema.typeOf(uncasted_pred))) {
         .vector_type => |v| v.len,
         .array_type => |a| @intCast(a.len),
-        else => return sema.fail(block, src, "expected vector or array, found '{f}'", .{sema.fmtType(sema.typeOf(uncasted_pred))}),
+        else => return sema.fail(block, sema.callArgSrc(src, false, 1), "expected vector or array, found '{f}'", .{sema.fmtType(sema.typeOf(uncasted_pred))}),
     };
-    const pred = try sema.coerce(block, try sema.vectorType(len, .bool_type), uncasted_pred, src);
+    const pred = try sema.coerce(block, try sema.vectorType(len, .bool_type), uncasted_pred, sema.callArgSrc(src, false, 1));
     const vec_ty = try sema.vectorType(len, elem_ty);
-    const a = try sema.coerce(block, vec_ty, sema.resolveInst(extra.a), src);
-    const b = try sema.coerce(block, vec_ty, sema.resolveInst(extra.b), src);
+    const a = try sema.coerce(block, vec_ty, sema.resolveInst(extra.a), sema.callArgSrc(src, false, 2));
+    const b = try sema.coerce(block, vec_ty, sema.resolveInst(extra.b), sema.callArgSrc(src, false, 3));
     // As `vectorNative`; a runtime predicate selects between comptime-known
     // vectors too.
     const runtime = sema.resolveValue(pred) == null or sema.resolveValue(a) == null or sema.resolveValue(b) == null;
@@ -25103,12 +25117,12 @@ fn zirShuffle(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
     const extra = sema.code.extraData(Zir.Inst.Shuffle, data.payload_index).data;
     const src = block.nodeSrc(data.src_node);
     const elem_ty = try sema.resolveType(block, src, extra.elem_type);
-    const mask_val = try sema.resolveConstValue(block, src, sema.resolveInst(extra.mask), "'@shuffle' mask must be comptime-known");
+    const mask_val = try sema.resolveConstValue(block, sema.callArgSrc(src, false, 3), sema.resolveInst(extra.mask), "'@shuffle' mask must be comptime-known");
     const mask_ty = ip.typeOf(mask_val);
     const mask_len: u32 = switch (ip.indexToKey(mask_ty)) {
         .vector_type => |v| v.len,
         .array_type => |a| @intCast(a.len),
-        else => return sema.fail(block, src, "expected vector or array, found '{f}'", .{sema.fmtType(mask_ty)}),
+        else => return sema.fail(block, sema.callArgSrc(src, false, 3), "expected vector or array, found '{f}'", .{sema.fmtType(mask_ty)}),
     };
     const operand = struct {
         fn f(s: *Sema, blk: *Block, sr: Src, et: Index, ref: Zir.Inst.Ref) CompileError!struct { Ref, u32 } {
@@ -25123,8 +25137,8 @@ fn zirShuffle(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
             return .{ try s.coerce(blk, try s.vectorType(n, et), r, sr), n };
         }
     }.f;
-    const a, const a_len = try operand(sema, block, src, elem_ty, extra.a);
-    const b, const b_len = try operand(sema, block, src, elem_ty, extra.b);
+    const a, const a_len = try operand(sema, block, sema.callArgSrc(src, false, 1), elem_ty, extra.a);
+    const b, const b_len = try operand(sema, block, sema.callArgSrc(src, false, 2), elem_ty, extra.b);
     const res_ty = try sema.vectorType(mask_len, elem_ty);
     // On whole vectors (`vectorNative`) when the operands are vectors the
     // backend handles as the result; an undefined `b` is one of `a`'s type.
