@@ -1062,6 +1062,38 @@ inline fn unwrapIndex(ip: *const InternPool, raw: u32) struct { local: *Local, i
     return .{ .local = &ip.locals[raw >> ip.tid_shift], .index = raw & ip.local_mask };
 }
 
+/// Numbers what the threads interned from 0 without gaps, for a side table
+/// that most of it is in: an index's thread is in its high bits.
+pub const Dense = struct {
+    starts: [256]u32,
+    shift: u5,
+    mask: u32,
+    len: u32,
+
+    pub fn of(d: *const Dense, raw: u32) u32 {
+        return d.starts[raw >> d.shift] + (raw & d.mask);
+    }
+
+    fn init(ip: *const InternPool, comptime list: []const u8) Dense {
+        var d: Dense = .{ .starts = undefined, .shift = ip.tid_shift, .mask = ip.local_mask, .len = 0 };
+        for (ip.locals, d.starts[0..ip.locals.len]) |*l, *start| {
+            start.* = d.len;
+            d.len += @field(l, list).len.load(.acquire);
+        }
+        return d;
+    }
+};
+
+/// A numbering of the items interned so far, by `Index`.
+pub fn denseItems(ip: *const InternPool) Dense {
+    return .init(ip, "items");
+}
+
+/// A numbering of the declarations made so far, by `NavIndex`.
+pub fn denseNavs(ip: *const InternPool) Dense {
+    return .init(ip, "navs");
+}
+
 // ---------------------------------------------------------------------------
 // Strings
 

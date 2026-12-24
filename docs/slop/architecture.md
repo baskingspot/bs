@@ -6313,8 +6313,12 @@ it and can flush every CPU's TLB.
 - **Recording on every core** (2026-12-24): the record holds a build
   after its link, so what can run side by side does. `Graph.makeNodes`
   makes every node first; `Recorder.group` then gives each node its range
-  of one array and fills and sorts the ranges in chunks (it was a serial
-  counting sort of (node, dependency) pairs). The nodes' references and
+  of one array and fills the ranges in chunks (it was a serial
+  counting sort of (node, dependency) pairs), dropping repeats by the
+  place of each target's last edge. The edges stay in the order the unit
+  read them, so nothing sorts them. `Graph.collect` finds a unit's or
+  dependee's place in arrays indexed by declaration and by InternPool
+  item (`Recorder.Table`), not in hash maps. The nodes' references and
   type names are encoded beside the store lookups, and
   `Manifest.Builder` fills the symbol table, the reverse edges, the
   reverse references and the node table at once. The manifest holds
@@ -8002,10 +8006,10 @@ analysis:
    for atom nodes. After that come the units of `zcu.deps`, then content
    uses, references, roots and inferred-error-set nodes, each sorted by
    key. These follow from the sorted order:
-   - per-node edges, which are sorted by node index, but for those that
-     analyze a function to compare (`func_ies`, `func_inline`): they come
-     last, in the order the unit read them, so that `greenNode` analyzes
-     none that an earlier one decides against;
+   - per-node edges, which are in the order the unit read them, but for
+     those that analyze a function to compare (`func_ies`,
+     `func_inline`): they come last, so that `greenNode` analyzes none
+     that an earlier one decides against;
    - references, whose values are node indices;
    - the result item table (`unit_list` and `dependee_list`);
    - pack offsets;

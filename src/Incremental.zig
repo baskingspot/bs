@@ -2072,8 +2072,7 @@ const Node = struct {
     tag: Tag,
     source: Manifest.Source = .none,
     source_name: ?[]const u8 = null,
-    /// `Manifest.Edge` words, by node index ascending and distinct; set by
-    /// `Recorder.group`.
+    /// `Manifest.Edge` words to distinct nodes; set by `Recorder.group`.
     deps: []const u32 = &.{},
     /// Indices into `Emit.atoms`, ascending; set by `Recorder.group`.
     atoms: []const u32 = &.{},
@@ -2160,6 +2159,9 @@ pub const DependeeContext = struct {
 pub const Recorder = struct {
     gpa: Allocator,
     zcu: *Zcu,
+    /// Of `zcu.ip`'s, for the tables of units and dependees.
+    navs: InternPool.Dense,
+    items: InternPool.Dense,
     nodes: std.ArrayList(Node) = .empty,
     map: std.HashMapUnmanaged(Hash, u32, HashContext, std.hash_map.default_max_load_percentage) = .empty,
     /// Each distinct unit and dependee, by index into `unit_list` and
@@ -2167,8 +2169,8 @@ pub const Recorder = struct {
     /// on every core before `unitNode` and `dependeeNode` make nodes of
     /// them. Dependees that are units (`nav_val`, `type_layout`,
     /// `struct_defaults`) are only in `units`.
-    units: std.HashMapUnmanaged(Zcu.AnalUnit, u32, UnitContext, std.hash_map.default_max_load_percentage) = .empty,
-    dependees: std.HashMapUnmanaged(Zcu.Dependee, u32, DependeeContext, std.hash_map.default_max_load_percentage) = .empty,
+    units: Table(Zcu.AnalUnit, UnitContext) = .{},
+    dependees: Table(Zcu.Dependee, DependeeContext) = .{},
     unit_list: std.ArrayList(Zcu.AnalUnit) = .empty,
     dependee_list: std.ArrayList(Zcu.Dependee) = .empty,
     /// The unit item that produces each dependee, or `no_node`.
@@ -2186,12 +2188,61 @@ pub const Recorder = struct {
 
     const no_node = std.math.maxInt(u32);
 
-    const Ref = union(enum) { unit: u32, dependee: u32 };
+    const Ref = union(enum) {
+        unit: u32,
+        dependee: u32,
 
-    /// What node `node` read, in the order it did.
+        /// The index and which list it is in, in a word.
+        fn word(ref: Ref) u32 {
+            return switch (ref) {
+                .unit => |i| i << 1,
+                .dependee => |i| i << 1 | 1,
+            };
+        }
+    };
+
+    /// Each unit's or dependee's place in its list. Nearly all name a
+    /// declaration or an InternPool item, which index an array per kind;
+    /// `Context` hashes the rest. The edges of a build look one up each,
+    /// most of what `Graph.collect` does.
+    fn Table(comptime T: type, comptime Context: type) type {
+        return struct {
+            by_index: std.EnumArray(std.meta.Tag(T), []u32) = .initFill(&.{}),
+            rest: std.HashMapUnmanaged(T, u32, Context, std.hash_map.default_max_load_percentage) = .empty,
+
+            const absent = std.math.maxInt(u32);
+            const Self = @This();
+
+            /// Where the place of `key` is, or goes if it is `absent`.
+            fn slot(t: *Self, gpa: Allocator, navs: *const InternPool.Dense, items: *const InternPool.Dense, key: T) !*u32 {
+                switch (key) {
+                    inline else => |v, tag| if (@TypeOf(v) == InternPool.NavIndex or @TypeOf(v) == InternPool.Index) {
+                        const numbering = if (@TypeOf(v) == InternPool.NavIndex) navs else items;
+                        const array = t.by_index.getPtr(tag);
+                        if (array.len == 0) {
+                            array.* = try gpa.alloc(u32, numbering.len);
+                            @memset(array.*, absent);
+                        }
+                        return &array.*[numbering.of(@backingInt(v))];
+                    },
+                }
+                const gop = try t.rest.getOrPut(gpa, key);
+                if (!gop.found_existing) gop.value_ptr.* = absent;
+                return gop.value_ptr;
+            }
+
+            fn clearAndFree(t: *Self, gpa: Allocator) void {
+                for (&t.by_index.values) |array| gpa.free(array);
+                t.rest.deinit(gpa);
+                t.* = .{};
+            }
+        };
+    }
+
+    /// What node `node` read, in the order it did, as `Ref.word`s.
     const Run = struct {
         node: u32,
-        refs: []const Ref,
+        refs: []const u32,
         /// The conditional ones, as ascending indices into `refs`.
         conditional: []const u32,
         /// Where `group` puts them.
@@ -2219,6 +2270,10 @@ pub const Recorder = struct {
         node: u32 = no_node,
     };
 
+    fn init(gpa: Allocator, zcu: *Zcu) Recorder {
+        return .{ .gpa = gpa, .zcu = zcu, .navs = zcu.ip.denseNavs(), .items = zcu.ip.denseItems() };
+    }
+
     fn deinit(r: *Recorder) void {
         const gpa = r.gpa;
         r.edges.deinit(gpa);
@@ -2226,8 +2281,8 @@ pub const Recorder = struct {
         gpa.free(r.storage);
         r.nodes.deinit(gpa);
         r.map.deinit(gpa);
-        r.units.deinit(gpa);
-        r.dependees.deinit(gpa);
+        r.units.clearAndFree(gpa);
+        r.dependees.clearAndFree(gpa);
         r.unit_list.deinit(gpa);
         r.dependee_list.deinit(gpa);
         r.dependee_producer.deinit(gpa);
@@ -2246,32 +2301,35 @@ pub const Recorder = struct {
 
     /// The unit's index in `unit_list`.
     fn addUnit(r: *Recorder, unit: Zcu.AnalUnit) !u32 {
-        const gop = try r.units.getOrPut(r.gpa, unit);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = @intCast(r.unit_list.items.len);
+        const place = try r.units.slot(r.gpa, &r.navs, &r.items, unit);
+        if (place.* == no_node) {
+            place.* = @intCast(r.unit_list.items.len);
             try r.unit_list.append(r.gpa, unit);
         }
-        return gop.value_ptr.*;
+        return place.*;
     }
 
     /// A `Ref` to the dependee: a unit, or its index in `dependee_list`.
     fn addDependee(r: *Recorder, d: Zcu.Dependee) !Ref {
-        const producer: u32 = switch (d) {
+        switch (d) {
             .nav_val => |nav| return .{ .unit = try r.addUnit(.{ .nav_val = nav }) },
             .type_layout => |ty| return .{ .unit = try r.addUnit(.{ .type_layout = ty }) },
             .struct_defaults => |ty| return .{ .unit = try r.addUnit(.{ .struct_defaults = ty }) },
-            // With an edge to the unit that produces them.
-            .nav_ty => |nav| try r.addUnit(.{ .nav_val = nav }),
-            .func_ies, .func_inline => |func| try r.addUnit(.{ .func = func }),
-            .func_body, .namespace_name, .namespace, .embed_file, .deprecation => no_node,
-        };
-        const gop = try r.dependees.getOrPut(r.gpa, d);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = @intCast(r.dependee_list.items.len);
-            try r.dependee_list.append(r.gpa, d);
-            try r.dependee_producer.append(r.gpa, producer);
+            .nav_ty, .func_ies, .func_inline, .func_body, .namespace_name, .namespace, .embed_file, .deprecation => {},
         }
-        return .{ .dependee = gop.value_ptr.* };
+        const place = try r.dependees.slot(r.gpa, &r.navs, &r.items, d);
+        if (place.* == no_node) {
+            place.* = @intCast(r.dependee_list.items.len);
+            try r.dependee_list.append(r.gpa, d);
+            try r.dependee_producer.append(r.gpa, switch (d) {
+                .nav_val, .type_layout, .struct_defaults => unreachable, // Units.
+                // With an edge to the unit that produces them.
+                .nav_ty => |nav| try r.addUnit(.{ .nav_val = nav }),
+                .func_ies, .func_inline => |func| try r.addUnit(.{ .func = func }),
+                .func_body, .namespace_name, .namespace, .embed_file, .deprecation => no_node,
+            });
+        }
+        return .{ .dependee = place.* };
     }
 
     /// Computes every listed unit's and dependee's `Info`, on every core:
@@ -2361,90 +2419,73 @@ pub const Recorder = struct {
         };
     }
 
-    /// The node of an item that has one.
-    fn nodeOf(r: *const Recorder, ref: Ref) u32 {
-        return switch (ref) {
-            .unit => |i| r.unit_info[i].node,
-            .dependee => |i| r.dependee_info[i].node,
-        };
-    }
-
     /// `group`: writes the runs' edges, as `edge` words.
     const FillEdges = struct {
-        r: *const Recorder,
+        storage: []u32,
         runs: []const Run,
+        /// The plain `edge` word of each unit and of each dependee, with
+        /// `analyzes` for those that do.
+        words: [2][]const u32,
 
         pub fn run(c: FillEdges, lo: usize, hi: usize, _: usize) !void {
             for (c.runs[lo..hi]) |x| {
-                const out = c.r.storage[x.at..][0..x.refs.len];
-                for (out, x.refs) |*o, ref| o.* = edge(c.r.nodeOf(ref)) | switch (ref) {
-                    .unit => 0,
-                    .dependee => |i| switch (c.r.dependee_list.items[i]) {
-                        .func_ies, .func_inline => analyzes,
-                        else => 0,
-                    },
-                };
+                const out = c.storage[x.at..][0..x.refs.len];
+                for (out, x.refs) |*o, ref| o.* = c.words[ref & 1][ref >> 1];
                 for (x.conditional) |i| out[i] |= 1;
             }
         }
     };
 
     /// `group`: makes each node's words, from `starts` to `ends`, its `deps`.
-    const SortEdges = struct {
+    const FinishEdges = struct {
         r: *const Recorder,
         starts: []const u32,
         ends: []const u32,
 
-        pub fn run(c: SortEdges, lo: usize, hi: usize, _: usize) !void {
-            // The functions' edges, each above its place among them.
-            var functions: std.ArrayList(u64) = .empty;
-            defer functions.deinit(c.r.gpa);
-            for (c.r.nodes.items[lo..hi], c.starts[lo..hi], c.ends[lo..hi]) |*node_ptr, start, end| {
-                const words = c.r.storage[start..end];
+        pub fn run(c: FinishEdges, lo: usize, hi: usize, _: usize) !void {
+            const gpa = c.r.gpa;
+            const nodes = c.r.nodes.items;
+            // Where in `storage` a node's last dependent has its edge to it.
+            const last = try gpa.alloc(u32, nodes.len);
+            defer gpa.free(last);
+            @memset(last, 0);
+            var functions: std.ArrayList(u32) = .empty;
+            defer functions.deinit(gpa);
+            for (nodes[lo..hi], c.starts[lo..hi], c.ends[lo..hi]) |*node_ptr, start, end| {
+                const storage = c.r.storage;
                 functions.clearRetainingCapacity();
-                var others: usize = 0;
-                for (words) |word| if (word & analyzes != 0) {
-                    try functions.append(c.r.gpa, @as(u64, word & ~analyzes) << 32 | functions.items.len);
+                var len: u32 = start;
+                for (storage[start..end]) |word| if (word & analyzes != 0) {
+                    try functions.append(gpa, word & ~analyzes);
                 } else {
-                    words[others] = word;
-                    others += 1;
+                    len = addEdge(storage, last, start, len, word);
                 };
-                std.mem.sortUnstable(u32, words[0..others], {}, std.sort.asc(u32));
-                var len: usize = 0;
-                for (words[0..others]) |word| {
-                    // A plain edge sorts before a conditional one to
-                    // the same node, and wins.
-                    const dep = word >> 1;
-                    if (len != 0 and Manifest.Edge.nodeOf(words[len - 1]) == dep) continue;
-                    words[len] = Manifest.Edge.init(dep, if (word & 1 != 0) .conditional else .plain);
-                    len += 1;
-                }
-                const items = functions.items;
-                if (items.len > 1) std.mem.sortUnstable(u64, items, {}, std.sort.asc(u64));
-                var kept: usize = 0;
-                for (items) |item| {
-                    const word: u32 = @intCast(item >> 32);
-                    if (kept != 0 and @as(u32, @truncate(items[kept - 1])) >> 1 == word >> 1) continue;
-                    // Now the edge, below its place.
-                    items[kept] = item << 32 | word;
-                    kept += 1;
-                }
-                if (kept > 1) std.mem.sortUnstable(u64, items[0..kept], {}, std.sort.asc(u64));
-                for (items[0..kept]) |item| {
-                    const word: u32 = @truncate(item);
-                    words[len] = Manifest.Edge.init(word >> 1, if (word & 1 != 0) .conditional else .plain);
-                    len += 1;
-                }
-                node_ptr.deps = words[0..len];
+                for (functions.items) |word| len = addEdge(storage, last, start, len, word);
+                node_ptr.deps = storage[start..len];
             }
+        }
+
+        /// Appends the edge `word` to those in `storage[start..len]`, unless
+        /// one goes to the same node, and returns their new end.
+        fn addEdge(storage: []u32, last: []u32, start: u32, len: u32, word: u32) u32 {
+            const dep = word >> 1;
+            const kind: Manifest.Edge.Kind = if (word & 1 != 0) .conditional else .plain;
+            const at = last[dep];
+            if (at >= start and at < len and Manifest.Edge.nodeOf(storage[at]) == dep) {
+                if (kind == .plain) storage[at] = Manifest.Edge.init(dep, .plain);
+                return len;
+            }
+            last[dep] = len;
+            storage[len] = Manifest.Edge.init(dep, kind);
+            return len + 1;
         }
     };
 
     /// Sets each node's `deps` and `atoms` from `runs` and the pairs: gives
-    /// each node its range of one array, then fills and sorts the ranges on
-    /// every core. `atoms` are in order. `deps` have no repeats, a plain
-    /// edge over a conditional one, and are sorted, but for those that
-    /// analyze a function: they come last, in the order they were read, as
+    /// each node its range of one array, then fills the ranges on every
+    /// core. `atoms` are in order. `deps` have no repeats, a plain edge
+    /// over a conditional one, and are in the order they were read, but
+    /// for those that analyze a function: they come last, as
     /// `Replay.greenNode` needs.
     fn group(r: *Recorder, io: Io, runs: []Run) !void {
         const gpa = r.gpa;
@@ -2472,8 +2513,17 @@ pub const Recorder = struct {
             run.at = ends[run.node];
             ends[run.node] += @intCast(run.refs.len);
         }
-        try forChunks(io, runs.len, FillEdges{ .r = r, .runs = runs });
-        try forChunks(io, n, SortEdges{ .r = r, .starts = starts, .ends = ends });
+        const unit_words = try gpa.alloc(u32, r.unit_list.items.len);
+        defer gpa.free(unit_words);
+        for (unit_words, r.unit_info) |*w, *info| w.* = edge(info.node);
+        const dependee_words = try gpa.alloc(u32, r.dependee_list.items.len);
+        defer gpa.free(dependee_words);
+        for (dependee_words, r.dependee_info, r.dependee_list.items) |*w, *info, d| w.* = edge(info.node) | switch (d) {
+            .func_ies, .func_inline => analyzes,
+            else => 0,
+        };
+        try forChunks(io, runs.len, FillEdges{ .storage = r.storage, .runs = runs, .words = .{ unit_words, dependee_words } });
+        try forChunks(io, n, FinishEdges{ .r = r, .starts = starts, .ends = ends });
 
         // The atoms, after the edges.
         @memset(ends, 0);
@@ -3036,7 +3086,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
 
     rp.dropGoneComptime();
 
-    var g: Graph = .{ .r = .{ .gpa = gpa, .zcu = zcu } };
+    var g: Graph = .{ .r = .init(gpa, zcu) };
     defer g.deinit();
     const r = &g.r;
     try g.collect(zcu, emit);
@@ -3936,7 +3986,8 @@ const Graph = struct {
     r: Recorder,
     atom_units: []u32 = &.{},
     dep_units: []u32 = &.{},
-    dep_refs: []Recorder.Ref = &.{},
+    /// `Recorder.Ref.word`s, for each unit of `Zcu.deps` in turn.
+    dep_refs: []u32 = &.{},
     /// Functions' dependencies on their declarations, where analysis did
     /// not record one.
     own_navs: std.ArrayList(struct { u32, Recorder.Ref }) = .empty,
@@ -4010,8 +4061,6 @@ const Graph = struct {
         const expected_nodes: u32 = @intCast(emit.atoms.items.len + n_dependees);
         try r.nodes.ensureTotalCapacity(gpa, expected_nodes);
         try r.map.ensureTotalCapacity(gpa, expected_nodes);
-        try r.units.ensureTotalCapacity(gpa, @intCast(zcu.deps.count()));
-        try r.dependees.ensureTotalCapacity(gpa, n_dependees);
         try r.atom_pairs.ensureTotalCapacity(gpa, emit.atoms.items.len);
         try r.edges.ensureTotalCapacity(gpa, n_dependees + emit.content_uses.items.len);
 
@@ -4025,12 +4074,12 @@ const Graph = struct {
         g.dep_units = try gpa.alloc(u32, zcu.deps.count());
         var n_read: usize = 0;
         for (zcu.deps.values()) |dependees| n_read += dependees.len;
-        g.dep_refs = try gpa.alloc(Recorder.Ref, n_read);
+        g.dep_refs = try gpa.alloc(u32, n_read);
         var n_refs: usize = 0;
         for (zcu.deps.keys(), zcu.deps.values(), g.dep_units) |unit, dependees, *u| {
             u.* = try r.addUnit(unit);
             for (dependees) |d| {
-                g.dep_refs[n_refs] = try r.addDependee(d);
+                g.dep_refs[n_refs] = (try r.addDependee(d)).word();
                 n_refs += 1;
             }
             if (unit == .func) try g.addOwnNav(zcu, u.*, unit.func, dependees);
@@ -4340,7 +4389,7 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     var trimming = io.async(Frontend.trimCaches, .{fe});
     defer trimming.await(io);
     const ip = &zcu.ip;
-    var g: Graph = .{ .r = .{ .gpa = gpa, .zcu = zcu } };
+    var g: Graph = .{ .r = .init(gpa, zcu) };
     defer g.deinit();
     const r = &g.r;
     try g.collect(zcu, emit);
