@@ -7272,6 +7272,18 @@ fn lookupInType(sema: *Sema, ty: Index, name: []const u8) !?InternPool.NavIndex 
     return sema.zcu.findDecl(ns_index, name_str);
 }
 
+/// `lookupInType` for code that uses the declaration: it is an error if
+/// another file has it and it is not `pub`.
+fn lookupMember(sema: *Sema, block: *Block, src: Src, ty: Index, name: []const u8) CompileError!?InternPool.NavIndex {
+    const nav = try sema.lookupInType(ty, name) orelse return null;
+    const n = sema.ip.getNav(nav);
+    if (n.is_pub or n.file == sema.file) return nav;
+    const err = sema.fail(block, src, "'{s}' is not marked 'pub'", .{name});
+    const tree = try sema.zcu.fe.tree(@fromBackingInt(n.file));
+    try sema.zcu.addDeclNote(n.file, tree.nodeToSpan(sema.zcu.file(n.file).zir.getDeclaration(n.zir_inst).src_node), "declared here", .{});
+    return err;
+}
+
 fn zirDeclVal(sema: *Sema, block: *Block, inst: Zir.Inst.Index, is_ref: bool) CompileError!Ref {
     const data = sema.code.instructions.items(.data)[@backingInt(inst)].str_tok;
     const src = block.tokSrc(data.src_tok);
@@ -8415,7 +8427,7 @@ fn analyzeDeclLiteral(sema: *Sema, block: *Block, src: Src, name: []const u8, or
         const lit: Ref = .fromInterned(try sema.intern(.{ .enum_literal = try sema.getString(name) }));
         return if (do_coerce and orig_ty != .generic_poison_type) sema.coerce(block, orig_ty, lit, src) else lit;
     }
-    const nav = (try sema.lookupInType(ty, name)) orelse {
+    const nav = (try sema.lookupMember(block, src, ty, name)) orelse {
         // Upstream looks the name up as a member of the type: a container
         // with neither such a declaration nor such a tag has no member.
         switch (Type.class(sema.ip, ty)) {
@@ -15899,7 +15911,7 @@ fn namespaceLookupVal(sema: *Sema, block: *Block, src: Src, container: Index, na
             return sema.fail(block, src, "no error named '{s}' in '{f}'", .{ name, sema.fmtType(container) });
         }
     }
-    const nav = (try sema.lookupInType(container, name)) orelse {
+    const nav = (try sema.lookupMember(block, src, container, name)) orelse {
         // `E.field` names an enum tag; `U.field` the tag of a tagged union.
         const tag_ty: Index = switch (ip.keyTag(container)) {
             .enum_type => container,
@@ -15920,13 +15932,6 @@ fn namespaceLookupVal(sema: *Sema, block: *Block, src: Src, container: Index, na
         };
         return sema.failNoMember(block, miss_src, container, name);
     };
-    const n = ip.getNav(nav);
-    if (!n.is_pub and n.file != sema.file) {
-        const err = sema.fail(block, src, "'{s}' is not marked 'pub'", .{name});
-        const tree = try sema.zcu.fe.tree(@fromBackingInt(n.file));
-        try sema.zcu.addDeclNote(n.file, tree.nodeToSpan(sema.zcu.file(n.file).zir.getDeclaration(n.zir_inst).src_node), "declared here", .{});
-        return err;
-    }
     return sema.navVal(block, src, nav);
 }
 
@@ -15961,7 +15966,7 @@ fn fieldPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, name: []const u8) Co
         if (ptr_ty == .type_type) {
             const container = try sema.resolveConstValue(block, src, ptr, "types must be comptime-known");
             // An enum tag or error is a value, referenced like a constant.
-            const nav = (try sema.lookupInType(container, name)) orelse
+            const nav = (try sema.lookupMember(block, src, container, name)) orelse
                 return sema.analyzeRef(block, src, try sema.namespaceLookupVal(block, src, container, name, src.fieldName()));
             return sema.navRef(block, src, nav);
         }
@@ -21335,7 +21340,7 @@ fn fieldCall(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
             return sema.analyzeCall(block, src, callee, .none, args, modifier);
         }
     }
-    const nav = (try sema.lookupInType(container, name)) orelse {
+    const nav = (try sema.lookupMember(block, src.callFunc(), container, name)) orelse {
         const err = sema.withCandidates(sema.fail(block, src.callFunc(), "no field or member function named '{s}' in '{f}'", .{ name, sema.fmtType(container) }), container, name, .fields_and_members);
         try sema.noteUnwrap(block, src.callFunc(), .operand, container);
         return err;
