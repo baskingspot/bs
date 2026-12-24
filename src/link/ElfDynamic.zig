@@ -433,6 +433,9 @@ pub const Addresses = struct {
     versym: u64 = 0,
     verneed: u64 = 0,
     verdef: u64 = 0,
+    /// A shared object whose code reaches thread-locals initial-exec, so
+    /// that they need a place in the static TLS block (DF_STATIC_TLS).
+    static_tls: bool = false,
     /// The address and size of .preinit_array, .init_array and
     /// .fini_array, which the loader runs. Empty ones get no entries.
     arrays: [3]Array = @splat(.{}),
@@ -505,7 +508,7 @@ pub fn writeDynamic(out: []u8, t: *const Tables, o: Options, a: Addresses) void 
         n += 2;
         n_arrays += 1;
     }
-    fixed[n..][0..3].* = .{ .{ elf.DT_FLAGS, elf.DF_BIND_NOW }, .{ elf.DT_FLAGS_1, elf.DF_1_NOW }, .{ elf.DT_NULL, 0 } };
+    fixed[n..][0..3].* = .{ .{ elf.DT_FLAGS, @as(u64, elf.DF_BIND_NOW) | if (a.static_tls) @as(u64, elf.DF_STATIC_TLS) else 0 }, .{ elf.DT_FLAGS_1, elf.DF_1_NOW }, .{ elf.DT_NULL, 0 } };
     n += 3;
     for (fixed[0..n]) |e| put(out, &at, e[0], e[1]);
     assert(at == dynamicCount(t, o, n_arrays) * @sizeOf(elf.Elf64_Dyn));

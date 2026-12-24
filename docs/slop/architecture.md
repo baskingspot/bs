@@ -4683,8 +4683,8 @@ thread-locals change in code (`CodeGen.linuxThreadLocal`):
 - C inputs (`ElfInput.relocA64`) in a shared object: TLS descriptor
   sequences address the variable's descriptor (`tlsPair` with
   `aarch64_tlsdesc`, or `_sym` for an export an executable may preempt)
-  and keep their call; initial-exec and local-exec relocations are
-  refused ("recompile with -fPIC"), as x86_64's; absolute addresses,
+  and keep their call; initial-exec code reads a slot and local-exec
+  code is refused ("recompile with -fPIC"), as x86_64's; absolute addresses,
   calls and GOT loads of exports with default visibility go through the
   loader (`aarch64_abs64_sym`, as `preemptReloc`).
 - Checked under qemu (`addAarch64LinuxSharedTests` in build.zig): the
@@ -4836,8 +4836,10 @@ symbol or a local becomes (section atom, value + addend).
   so its DTPOFF32 offsets become TPOFF32 ones, as after LD. Upstream's
   own linker leaves `_TLS_MODULE_BASE_` undefined; LLD links it. In a
   shared object, GD and LD stay
-  (`x86_64_tlsgd`/`x86_64_tlsld`, the GOT pairs made by ElfDynamic). IE
-  in a shared object is `[unsupported]` until something needs it.
+  (`x86_64_tlsgd`/`x86_64_tlsld`, the GOT pairs made by ElfDynamic), and
+  IE reads a slot whose offset the loader writes (R_X86_64_TPOFF64 or
+  R_AARCH64_TLS_TPREL, against the symbol for an export an executable may
+  preempt); the object then has DF_STATIC_TLS, as lld gives it.
 - GNU indirect functions (STT_GNU_IFUNC, from `__attribute__((ifunc))`
   and `target_clones`; built 2026-11-04), as upstream's: each resolver
   gets an 8-byte slot in .data whose `x86_64_irelative` relocation
@@ -4855,7 +4857,7 @@ symbol or a local becomes (section atom, value + addend).
 - Thread-locals imported from shared libraries (built 2026-11-04;
   ElfShared keeps STT_TLS symbols, and the import is STT_TLS in
   .dynsym): initial-exec through a content-addressed 8-byte slot
-  (`tlsSlot`) whose `x86_64_tpoff64` relocation becomes R_X86_64_TPOFF64
+  (`slot`) whose `x86_64_tpoff64` relocation becomes R_X86_64_TPOFF64
   against the import, so the loader writes the offset (the slot moves
   to .data.rel.ro, as other loader-written slots). IE's `mov/add reg,
   [rip + x@gottpoff]` reads the slot as is; GD's 16 bytes become `mov

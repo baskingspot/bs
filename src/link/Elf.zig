@@ -959,6 +959,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     };
     var dyn_exports: []u64 = &.{};
     var n_rela: u64 = 0;
+    var static_tls = false;
     if (dyn) |*t| {
         dyn_exports = try dyn_arena.allocator().alloc(u64, t.exports.len);
         if (numbered) |s| {
@@ -991,6 +992,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         for (chunks) |*c| {
             c.rela = std.math.cast(u32, n_rela) orelse return error.OutOfMemory;
             n_rela += c.n_rela;
+            static_tls = static_tls or c.static_tls;
         }
     }
     var values: SymbolTable = .empty;
@@ -1389,6 +1391,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
             .versym = base + versym_off,
             .verneed = base + verneed_off,
             .verdef = base + verdef_off,
+            .static_tls = static_tls and !exe_dyn,
             .arrays = .{
                 .{ .addr = base + starts[preinit], .size = sizes[preinit] },
                 .{ .addr = base + starts[init], .size = sizes[init] },
@@ -1666,6 +1669,8 @@ const Chunk = struct {
     /// In a shared object, the atoms' absolute relocations, each of which
     /// is a dynamic relocation.
     n_rela: u32,
+    /// Whether its code reaches thread-locals initial-exec.
+    static_tls: bool,
     // Filled in serially after `Link.layOut`.
     /// Where the chunk's atoms of each section start, within the section.
     bases: [n_sections]u64,
@@ -2030,6 +2035,7 @@ fn LinkOf(comptime Input: type) type {
                 .max_targets = 0,
                 .n_long_fdes = 0,
                 .n_rela = 0,
+                .static_tls = false,
                 .bases = undefined,
                 .lead_gaps = undefined,
                 .sym = undefined,
@@ -2085,7 +2091,13 @@ fn LinkOf(comptime Input: type) type {
                 c.max_targets = @max(c.max_targets, @as(u32, @intCast(a.targets.len)));
                 c.n_long_fdes += @intFromBool(a.unwind.epilogue > 1 or a.unwind.saved & 0xf00 != 0);
                 if (dynamic) {
-                    for (a.relocs) |r| c.n_rela += @intFromBool(l.needsDynamicReloc(a, r));
+                    for (a.relocs) |r| {
+                        c.n_rela += @intFromBool(l.needsDynamicReloc(a, r));
+                        c.static_tls = c.static_tls or switch (r.info.kind) {
+                            .x86_64_tpoff64, .x86_64_tpoff64_sym, .aarch64_tprel64, .aarch64_tprel64_sym => true,
+                            else => false,
+                        };
+                    }
                 }
                 // Non-PIE code (`x86_64_abs32`/`abs32s`) needs a fixed address.
                 if (pic) for (a.relocs) |r| if (r.info.kind == .x86_64_abs32 or r.info.kind == .x86_64_abs32s) {
@@ -2097,16 +2109,16 @@ fn LinkOf(comptime Input: type) type {
 
         /// Whether absolute relocation `r` of `a` needs the loader: in a
         /// shared object every one, in an executable those to imports,
-        /// and an executable's thread-pointer offsets of imports.
+        /// and thread-pointer offsets, in an executable of imports.
         fn needsDynamicReloc(l: *const Self, a: *const Atom, r: Atom.Reloc) bool {
             switch (r.info.kind) {
                 .x86_64_abs64, .aarch64_abs64 => {},
-                .x86_64_tpoff64, .aarch64_tprel64 => return isImport(l.exe_imports orelse return false, a.targets[r.info.target]),
+                .x86_64_tpoff64, .aarch64_tprel64 => return isImport(l.exe_imports orelse return true, a.targets[r.info.target]),
                 // A shared object's module ID, for `__tls_get_addr`, and
                 // its TLS descriptors.
                 .x86_64_dtpmod64, .x86_64_tlsdesc, .x86_64_dtpmod64_sym, .x86_64_dtpoff64_sym, .x86_64_tlsdesc_sym, .aarch64_tlsdesc, .aarch64_tlsdesc_sym => return l.exe_imports == null,
                 // A shared object's references to its own exports.
-                .x86_64_abs64_sym, .aarch64_abs64_sym => return l.exe_imports == null,
+                .x86_64_abs64_sym, .aarch64_abs64_sym, .x86_64_tpoff64_sym, .aarch64_tprel64_sym => return l.exe_imports == null,
                 // Every image's indirect functions.
                 .x86_64_irelative, .aarch64_irelative => return true,
                 else => return false,
@@ -2445,6 +2457,10 @@ fn LinkOf(comptime Input: type) type {
                             .{ .offset = addr + r.offset, .info = .{ .type = @backingInt(elf.R_X86_64.IRELATIVE), .sym = 0 }, .addend = @bitCast(v) }
                         else if (r.info.kind == .aarch64_irelative)
                             .{ .offset = addr + r.offset, .info = .{ .type = @backingInt(elf.R_AARCH64.IRELATIVE), .sym = 0 }, .addend = @bitCast(v) }
+                        else if (r.info.kind == .x86_64_tpoff64 and l.exe_imports == null)
+                            .{ .offset = addr + r.offset, .info = .{ .type = @backingInt(elf.R_X86_64.TPOFF64), .sym = 0 }, .addend = @bitCast(v -% l.tls.start) }
+                        else if (r.info.kind == .aarch64_tprel64 and l.exe_imports == null)
+                            .{ .offset = addr + r.offset, .info = .{ .type = @backingInt(elf.R_AARCH64.TLS_TPREL), .sym = 0 }, .addend = @bitCast(v -% l.tls.start) }
                         else if (t >= l.plt_start and t < l.plt_end)
                             .{ .offset = addr + r.offset, .info = .{ .type = switch (r.info.kind) {
                                 .x86_64_tpoff64 => @backingInt(elf.R_X86_64.TPOFF64),
@@ -2707,7 +2723,7 @@ inline fn applyRelocs(a: *const Atom, dst: []u8, p_base: u64, resolved: []const 
             .x86_64_tpoff32 => try tpoff32(a, r, dst, s, tls, diag),
             .x86_64_tpoff64, .aarch64_tprel64 => try tpoff64(a, r, dst, s, tls, diag),
             // The loader's (`needsDynamicReloc`).
-            .x86_64_dtpmod64, .x86_64_dtpmod64_sym, .x86_64_dtpoff64_sym, .x86_64_abs64_sym, .aarch64_abs64_sym => @memset(try relocField(a, dst, r.offset, 8, diag), 0),
+            .x86_64_dtpmod64, .x86_64_dtpmod64_sym, .x86_64_dtpoff64_sym, .x86_64_tpoff64_sym, .aarch64_tprel64_sym, .x86_64_abs64_sym, .aarch64_abs64_sym => @memset(try relocField(a, dst, r.offset, 8, diag), 0),
             .x86_64_tlsdesc_sym, .aarch64_tlsdesc_sym => @memset(try relocField(a, dst, r.offset, 16, diag), 0),
             .x86_64_tlsdesc, .aarch64_tlsdesc => {
                 if (s < tls.start or s >= tls.end) return invalidReloc(a, diag);
@@ -2831,8 +2847,10 @@ fn symType(kind: Atom.Reloc.Kind) ?u32 {
         .x86_64_dtpmod64_sym => @backingInt(elf.R_X86_64.DTPMOD64),
         .x86_64_dtpoff64_sym => @backingInt(elf.R_X86_64.DTPOFF64),
         .x86_64_tlsdesc_sym => @backingInt(elf.R_X86_64.TLSDESC),
+        .x86_64_tpoff64_sym => @backingInt(elf.R_X86_64.TPOFF64),
         .x86_64_abs64_sym => @backingInt(elf.R_X86_64.@"64"),
         .aarch64_tlsdesc_sym => @backingInt(elf.R_AARCH64.TLSDESC),
+        .aarch64_tprel64_sym => @backingInt(elf.R_AARCH64.TLS_TPREL),
         .aarch64_abs64_sym => @backingInt(elf.R_AARCH64.ABS64),
         else => null,
     };
@@ -2847,7 +2865,7 @@ fn listedAtom(a: *const Atom) bool {
 
 fn hasAbs(a: *const Atom) bool {
     for (a.relocs) |r| switch (r.info.kind) {
-        .x86_64_abs64, .x86_64_abs64_sym, .aarch64_abs64, .aarch64_abs64_sym, .aarch64_tlsdesc, .aarch64_tlsdesc_sym => return true,
+        .x86_64_abs64, .x86_64_abs64_sym, .x86_64_tpoff64, .x86_64_tpoff64_sym, .aarch64_abs64, .aarch64_abs64_sym, .aarch64_tlsdesc, .aarch64_tlsdesc_sym, .aarch64_tprel64, .aarch64_tprel64_sym => return true,
         else => {},
     };
     return false;

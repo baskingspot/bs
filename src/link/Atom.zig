@@ -252,8 +252,8 @@ pub const Reloc = extern struct {
         /// 64-bit offset of thread-local S from the thread pointer, in an
         /// executable's slot for initial-exec code: S + A - TLS end for
         /// the image's own S; for an import (a shared library's
-        /// thread-local, A = 0) the loader writes it (ELF
-        /// R_X86_64_TPOFF64).
+        /// thread-local, A = 0) and in a shared object the loader writes
+        /// it (ELF R_X86_64_TPOFF64).
         x86_64_tpoff64,
         /// 64-bit module ID of S's module, in a shared object's (module,
         /// offset) pair for `__tls_get_addr`: written by the loader (ELF
@@ -355,6 +355,13 @@ pub const Reloc = extern struct {
         /// R_AARCH64_CONDBR19, TSTBR14). S must be in the image.
         aarch64_condbr19,
         aarch64_tstbr14,
+        /// `x86_64_tpoff64` for a shared object's exported thread-local S,
+        /// which an executable may preempt (ELF R_X86_64_TPOFF64 against
+        /// S). S + A must be the address of an export with default
+        /// visibility.
+        x86_64_tpoff64_sym,
+        /// `aarch64_tprel64`, likewise (ELF R_AARCH64_TLS_TPREL against S).
+        aarch64_tprel64_sym,
     };
 };
 

@@ -2341,7 +2341,7 @@ pub const TlsTarget = struct {
 /// binds `name`'s slot to (an input object's), through `externAddrKey`,
 /// as a constant's address of extern data. An executable imports a shared
 /// library's thread-local, through a content-addressed slot the loader
-/// writes (TPOFF64 or TLS_TPREL64; ElfInput's `tlsSlot` is the same atom). bs's shared
+/// writes (TPOFF64 or TLS_TPREL64; ElfInput's `slot` is the same atom). bs's shared
 /// objects import no thread-locals.
 pub fn tlsTarget(emit: *Emit, name: []const u8) !TlsTarget {
     if (try emit.userExport(name)) |key| return .{ .key = key, .local = true };

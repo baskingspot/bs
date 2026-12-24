@@ -1122,7 +1122,7 @@ fn Converter(comptime Ctx: type) type {
             // leaves x's offset from the thread pointer in rax. An
             // executable's own thread-locals are in its static block, so
             // the lea becomes `mov rax, x@tpoff` (local-exec), a shared
-            // library's `mov rax, [rip + slot]` (initial-exec, `tlsSlot`),
+            // library's `mov rax, [rip + slot]` (initial-exec, `slot`),
             // and the call a 2-byte nop, as ld relaxes them.
             // `_TLS_MODULE_BASE_`, the local-dynamic form's base, becomes
             // 0: its DTPOFF32 offsets become TPOFF32 ones, as after a
@@ -1142,7 +1142,16 @@ fn Converter(comptime Ctx: type) type {
                     try c.add(off, .x86_64_pc32, .{ .key = try c.tlsPair(t, .x86_64_tlsdesc, try c.preemptible(r.r_sym())), .offset = 0 }, r.r_addend);
                     return 0;
                 },
-                .GOTTPOFF, .TPOFF32, .@"32", .@"32S" => {
+                // Initial-exec code reads the variable's offset from the
+                // thread pointer, which the loader writes.
+                .GOTTPOFF => {
+                    const t = try c.target(r.r_sym(), 0) orelse return 0;
+                    if (try c.sharedTlsImport(r, t)) return 0;
+                    const kind: Atom.Reloc.Kind = if (try c.preemptible(r.r_sym())) .x86_64_tpoff64_sym else .x86_64_tpoff64;
+                    try c.add(off, .x86_64_pc32, .{ .key = try c.slot(t, kind), .offset = 0 }, r.r_addend);
+                    return 0;
+                },
+                .TPOFF32, .@"32", .@"32S" => {
                     try c.fail("{s}: relocation R_X86_64_{s} in section '{s}' cannot be used in a shared object; recompile with -fPIC", .{
                         o.path, @tagName(@as(R, @fromBackingInt(@intCast(ty)))), o.sectionName(index),
                     });
@@ -1174,7 +1183,7 @@ fn Converter(comptime Ctx: type) type {
                 const t = try c.target(r.r_sym(), 0) orelse return 0;
                 if (t.import) {
                     b[@intCast(off - 2)] = 0x8b; // lea -> mov
-                    try c.add(off, .x86_64_pc32, .{ .key = try c.tlsSlot(t), .offset = 0 }, r.r_addend);
+                    try c.add(off, .x86_64_pc32, .{ .key = try c.slot(t, .x86_64_tpoff64), .offset = 0 }, r.r_addend);
                     return 0;
                 }
                 b[@intCast(off - 3)..][0..3].* = .{ if (rex == 0x4c) 0x49 else 0x48, 0xc7, 0xc0 | (modrm >> 3 & 7) };
@@ -1322,7 +1331,7 @@ fn Converter(comptime Ctx: type) type {
         /// executable (`ctx.copySym`), and every reference then uses the
         /// copy. A thread-local is reached initial-exec, through a slot
         /// the loader writes its offset from the thread pointer into
-        /// (`tlsSlot`): ld's relaxations of general-dynamic to
+        /// (`slot`): ld's relaxations of general-dynamic to
         /// initial-exec. Returns how many relocations after `k` the
         /// rewrite consumed, as `reloc`.
         fn importReloc(c: *Self, index: u32, relas: []align(1) const elf.Elf64_Rela, k: usize, bytes: []const u8, copy: *?[]u8) !usize {
@@ -1347,7 +1356,7 @@ fn Converter(comptime Ctx: type) type {
                 .@"32", .@"32S" => try c.add(off, if (ty == .@"32") .x86_64_abs32 else .x86_64_abs32s, .{ .key = try c.copied(index, sym) orelse return 0, .offset = 0 }, r.r_addend),
                 // mov or add reg, [rip + x@gottpoff]: the slot is the GOT
                 // entry, as is.
-                .GOTTPOFF => try c.add(off, .x86_64_pc32, .{ .key = try c.tlsSlot(t), .offset = 0 }, r.r_addend),
+                .GOTTPOFF => try c.add(off, .x86_64_pc32, .{ .key = try c.slot(t, .x86_64_tpoff64), .offset = 0 }, r.r_addend),
                 .TLSGD => {
                     const gd = [_]u8{ 0x66, 0x48, 0x8d, 0x3d };
                     if (off < 4 or off + 12 > bytes.len or !std.mem.eql(u8, bytes[@intCast(off - 4)..][0..4], &gd) or
@@ -1359,7 +1368,7 @@ fn Converter(comptime Ctx: type) type {
                     const b = try c.writable(bytes, copy);
                     // mov rax, fs:0; add rax, [rip + x@gottpoff]
                     b[@intCast(off - 4)..][0..16].* = .{ 0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0, 0x48, 0x03, 0x05, 0, 0, 0, 0 };
-                    try c.add(off + 8, .x86_64_pc32, .{ .key = try c.tlsSlot(t), .offset = 0 }, -4);
+                    try c.add(off + 8, .x86_64_pc32, .{ .key = try c.slot(t, .x86_64_tpoff64), .offset = 0 }, -4);
                     return 1;
                 },
                 else => try c.fail("{s}: bs does not link relocation R_X86_64_{s} against {s}, which a shared library defines, yet", .{ o.path, @tagName(ty), o.symName(sym) }),
@@ -1501,8 +1510,8 @@ fn Converter(comptime Ctx: type) type {
             const insn = std.mem.readInt(u32, bytes[at..][0..4], .little);
             // In a shared object, as x86_64's (`reloc`): a TLS descriptor
             // sequence addresses the variable's descriptor (`tlsPair`),
-            // which the loader completes, and the call stays; models that
-            // need the executable's static block are refused.
+            // which the loader completes, and the call stays; initial-exec
+            // code reads its offset from a slot; local-exec is refused.
             if (c.in.shared) switch (ty) {
                 .TLSDESC_CALL => return,
                 .TLSDESC_ADR_PAGE21, .TLSDESC_LD64_LO12, .TLSDESC_ADD_LO12 => {
@@ -1511,7 +1520,13 @@ fn Converter(comptime Ctx: type) type {
                     const desc: Target = .{ .key = try c.tlsPair(t, .aarch64_tlsdesc, try c.preemptible(r.r_sym())), .offset = 0 };
                     return c.add(r.r_offset, if (ty == .TLSDESC_ADR_PAGE21) .aarch64_page21 else .aarch64_pageoff12, desc, 0);
                 },
-                .TLSIE_ADR_GOTTPREL_PAGE21, .TLSIE_LD64_GOTTPREL_LO12_NC, .TLSLE_ADD_TPREL_HI12, .TLSLE_ADD_TPREL_LO12, .TLSLE_ADD_TPREL_LO12_NC, .TLSLE_MOVW_TPREL_G1, .TLSLE_MOVW_TPREL_G0_NC => return c.fail("{s}: relocation R_AARCH64_{s} in section '{s}' cannot be used in a shared object; recompile with -fPIC", .{ o.path, @tagName(ty), o.sectionName(index) }),
+                .TLSIE_ADR_GOTTPREL_PAGE21, .TLSIE_LD64_GOTTPREL_LO12_NC => {
+                    const t = try c.target(r.r_sym(), r.r_addend) orelse return;
+                    if (try c.sharedTlsImport(r, t)) return;
+                    const ie = try c.slot(t, if (try c.preemptible(r.r_sym())) .aarch64_tprel64_sym else .aarch64_tprel64);
+                    return c.add(r.r_offset, if (ty == .TLSIE_ADR_GOTTPREL_PAGE21) .aarch64_page21 else .aarch64_pageoff12, .{ .key = ie, .offset = 0 }, 0);
+                },
+                .TLSLE_ADD_TPREL_HI12, .TLSLE_ADD_TPREL_LO12, .TLSLE_ADD_TPREL_LO12_NC, .TLSLE_MOVW_TPREL_G1, .TLSLE_MOVW_TPREL_G0_NC => return c.fail("{s}: relocation R_AARCH64_{s} in section '{s}' cannot be used in a shared object; recompile with -fPIC", .{ o.path, @tagName(ty), o.sectionName(index) }),
                 else => {},
             };
             switch (ty) {
@@ -1609,12 +1624,12 @@ fn Converter(comptime Ctx: type) type {
 
         /// aarch64 TLS descriptor or initial-exec relocation `r` to a
         /// shared library's thread-local `t`: initial-exec through the
-        /// slot the loader writes its offset into (`tlsSlot`), as lld
+        /// slot the loader writes its offset into (`slot`), as lld
         /// relaxes descriptors: `adrp x0, slot; ldr x0, [x0, :lo12:slot];
         /// nop; nop`, and the initial-exec pair reads the slot as is.
         fn tlsImportA64(c: *Self, index: u32, r: elf.Elf64_Rela, ty: elf.R_AARCH64, insn: u32, bytes: []const u8, copy: *?[]u8, t: Target) !void {
             const at: usize = @intCast(r.r_offset);
-            const ie: Target = .{ .key = try c.tlsSlot(t), .offset = 0 };
+            const ie: Target = .{ .key = try c.slot(t, .aarch64_tprel64), .offset = 0 };
             switch (ty) {
                 .TLSDESC_ADR_PAGE21, .TLSIE_ADR_GOTTPREL_PAGE21 => {
                     if (insn & 0x9f000000 != 0x90000000) return c.unsupported(index, r.r_type());
@@ -1652,8 +1667,10 @@ fn Converter(comptime Ctx: type) type {
 
         /// An 8-byte slot holding `t`'s address, for GOT-relative code that
         /// cannot be relaxed: content-addressed, so references to one
-        /// target share it. `kind` is `.x86_64_abs64`, or
-        /// `.x86_64_abs64_sym` for an export the loader may preempt.
+        /// target share it. `kind` is `.x86_64_abs64`, or for initial-exec
+        /// code `.x86_64_tpoff64` or `.aarch64_tprel64`, `t`'s offset from
+        /// the thread pointer; their `_sym` kinds are for an export the
+        /// loader may preempt.
         fn slot(c: *Self, t: Target, kind: Atom.Reloc.Kind) Allocator.Error!SymbolKey {
             const arena = c.in.arena;
             const targets = try arena.dupe(SymbolKey, &.{t.key});
@@ -1662,20 +1679,6 @@ fn Converter(comptime Ctx: type) type {
                 return t.key;
             };
             const relocs = try arena.dupe(Atom.Reloc, &.{.init(0, kind, 0, off)});
-            const zeros: []const u8 = &@as([8]u8, @splat(0));
-            const key: SymbolKey = .fromContents(.rodata, .@"8", zeros, targets, relocs);
-            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .rodata, .alignment = .@"8", .bytes = zeros, .targets = targets, .relocs = relocs, .zero_fill = 0, .unwind = .none });
-            return key;
-        }
-
-        /// An 8-byte slot holding import `t`'s offset from the thread
-        /// pointer, which the loader writes (TPOFF64, or TLS_TPREL64 on
-        /// aarch64): initial-exec code's
-        /// GOT entry, content-addressed as `slot`.
-        fn tlsSlot(c: *Self, t: Target) Allocator.Error!SymbolKey {
-            const arena = c.in.arena;
-            const targets = try arena.dupe(SymbolKey, &.{t.key});
-            const relocs = try arena.dupe(Atom.Reloc, &.{.init(0, if (c.in.arch == .aarch64) .aarch64_tprel64 else .x86_64_tpoff64, 0, 0)});
             const zeros: []const u8 = &@as([8]u8, @splat(0));
             const key: SymbolKey = .fromContents(.rodata, .@"8", zeros, targets, relocs);
             try c.atoms.append(arena, .{ .key = key, .name = "", .section = .rodata, .alignment = .@"8", .bytes = zeros, .targets = targets, .relocs = relocs, .zero_fill = 0, .unwind = .none });
