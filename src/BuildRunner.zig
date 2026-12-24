@@ -105,8 +105,8 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
 
 /// The argument of `bs build` that asks for a release build, if any (owner,
 /// 2026-12-24): the options that `std.Build.standardOptimizeOption` reads. A
-/// step that the build script itself makes in a release mode goes to upstream
-/// zig (`Options.handOff`).
+/// step that the build script itself makes in a release mode fails when it
+/// compiles (`Options.releaseStep`).
 fn releaseRequest(user_args: []const []const u8) ?[]const u8 {
     for (user_args) |arg| {
         if (std.mem.eql(u8, arg, "--")) return null;
@@ -142,7 +142,7 @@ pub fn startHandoffs(arena: Allocator, io: Io, env: *std.process.Environ.Map, gl
 }
 
 /// After the runner: names the steps that upstream zig compiled (`-fllvm`
-/// or a release mode), each with that flag, so that a user sees which of
+/// or `-ffuzz`), each with that flag, so that a user sees which of
 /// the build's binaries bs did not make, and removes the directory.
 pub fn reportHandoffs(arena: Allocator, io: Io, dir_path: []const u8) void {
     defer Io.Dir.cwd().deleteTree(io, dir_path) catch {}; // ziglint-ignore: Z026 -- a leftover temporary directory is harmless

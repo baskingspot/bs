@@ -59,7 +59,7 @@ bs build            # in a project with a build.zig
 zig build -Doptimize=fast   # a release build
 ```
 
-`bs help` lists every command. `bs --version` prints bs's own version; `bs version` prints the Zig version it compiles, as `zig version` does. `bs build` refuses `--release` and `-Doptimize=fast`; use `zig build` for those. A step that `build.zig` itself makes in a release mode goes to upstream `zig`, and so does one with `-fllvm`, which `.use_llvm = true` becomes. A flag that upstream accepts and bs cannot honor yet fails with a message that says so.
+`bs help` lists every command. `bs --version` prints bs's own version; `bs version` prints the Zig version it compiles, as `zig version` does. `bs build` refuses `--release`, `-Doptimize=fast`, and steps that `build.zig` itself makes in a release mode; use `zig build` for those. A step with `-fllvm`, which `.use_llvm = true` becomes, goes to upstream `zig`. A flag that upstream accepts and bs cannot honor yet fails with a message that says so.
 
 ## Work on it
 

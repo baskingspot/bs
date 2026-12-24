@@ -14,7 +14,7 @@ Two things changed for people who used `bs` before:
 
 ## Release modes go to upstream Zig
 
-bs compiles Debug, and upstream Zig every release mode (owner, 2026-12-24; architecture.md, "Hand-off to upstream zig"). `bs build --release` and `bs build -Doptimize=fast` are errors that say to use `zig build`. A Debug program with a release-mode dependency uses bs's backend, which gives each module its mode's safety.
+bs compiles Debug, and upstream Zig every release mode (owner, 2026-12-24; architecture.md, "Hand-off to upstream zig"). `bs build --release` and `bs build -Doptimize=fast` are errors that say to use `zig build`, and so is a step that build.zig itself makes in a release mode. A Debug program with a release-mode dependency uses bs's backend, which gives each module its mode's safety.
 
 For a day bs had an LLVM step of its own on x86_64 Linux: it wrote LLVM IR from the typed IR and ran LLVM 23.1.8's `opt` and `llc` (`src/llvm_ir/`, last in `b48c2798`). It built all 14 real programs with Zig's output, took 5 to 10% less CPU than Zig through the same LLVM, and its programs ran as fast as Zig's: 1.00 of the time in ReleaseFast and 0.97 in ReleaseSafe over 11 programs. That was too little for a second backend, with its own C calling convention, to be worth keeping while the goals are correctness, Debug compile speed and Debug run time.
 

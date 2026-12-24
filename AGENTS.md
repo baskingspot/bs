@@ -54,8 +54,9 @@ until then).
   `-ffuzz` for a target other than x86_64-linux, where bs places no coverage
   points. bs says so: a `note: upstream zig compiles …` on the command line,
   and one `note: upstream zig 0.17.1 compiled N steps: …` after `bs build`.
-  `bs build` itself refuses `--release` and a release `-Doptimize`, and says
-  to use `zig build` (owner, 2026-12-24). bs had its own LLVM step from
+  `bs build` refuses `--release`, a release `-Doptimize`, and a step that
+  build.zig itself makes in a release mode, and says to use `zig build`
+  (owner, 2026-12-24). bs had its own LLVM step from
   2026-12-23 to 2026-12-24.
 - Explicit `@Vector` code is lowered to
   SIMD registers (SSE/NEON), as upstream's Debug backend does, not

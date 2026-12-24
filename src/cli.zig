@@ -123,7 +123,11 @@ pub fn run(init_std: std.process.Init) !void {
     const opts = try options.parseOptions(arena, init.io, init.environ_map, .modes, command, args[2..]);
     // Answer the build runner's request with the embedded web client.
     if (opts.listen and BuildWeb.matches(&opts)) return BuildWeb.serve(init, &opts);
-    if (opts.handOff()) |why| if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) try handToZig(init, args[1..], &opts, why);
+    if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) {
+        if (opts.releaseStep()) |flag|
+            try refuse(init, &opts, try arena.print("bs builds only Debug, and build.zig asks for a release build of this step ('{s}'); run it with upstream zig {s}: zig build", .{ flag, toolchain.version }));
+        if (opts.handOff()) |why| try handToZig(init, args[1..], &opts, why);
+    }
     if (opts.link_error) |msg| diag.fatal("{s}", .{msg});
     if (opts.listen) return protocol.serve(init, args, opts);
     if (opts.unsupported) |msg| {
@@ -269,17 +273,6 @@ fn testBinPath(arena: Allocator, io: Io, cache_dir: []const u8, stem: []const u8
 fn handToZig(init: std.process.Init, args: []const []const u8, opts: *const options.Options, why: []const u8) !noreturn {
     const arena = init.arena.allocator();
     const io = init.io;
-    const refuse = struct {
-        fn f(i: std.process.Init, o: *const options.Options, msg: []const u8) !noreturn {
-            const d: []const diag.Diagnostic = &.{.{ .code = .unsupported, .loc = null, .msg = msg }};
-            if (o.listen) {
-                try protocol.serveFailure(i, d, .Exe);
-                std.process.exit(0);
-            }
-            diag.printDiagnostics(i.io, d, o.error_format) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
-            std.process.exit(1);
-        }
-    }.f;
     const need = try arena.print("{s}, which bs hands to upstream zig {s},", .{ why, toolchain.version });
     const found = toolchain.findZig(arena, io, init.environ_map);
     const zig = found.found orelse
@@ -307,6 +300,17 @@ fn handToZig(init: std.process.Init, args: []const []const u8, opts: *const opti
     }
     const err = std.process.replace(io, .{ .argv = argv.items, .environ_map = init.environ_map });
     diag.fatal("unable to run '{s}': {t}", .{ zig, err });
+}
+
+/// Ends a compilation that bs does not do, with `msg` as its error.
+fn refuse(init: std.process.Init, opts: *const options.Options, msg: []const u8) !noreturn {
+    const d: []const diag.Diagnostic = &.{.{ .code = .unsupported, .loc = null, .msg = msg }};
+    if (opts.listen) {
+        try protocol.serveFailure(init, d, .Exe);
+        std.process.exit(0);
+    }
+    diag.printDiagnostics(init.io, d, opts.error_format) catch {}; // ziglint-ignore: Z026 -- stderr is where it would be reported
+    std.process.exit(1);
 }
 
 fn fatalUsage() noreturn {

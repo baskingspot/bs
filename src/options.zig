@@ -275,6 +275,12 @@ pub const Options = struct {
         return if (opts.fuzz and opts.bs_target != .x86_64_linux) "-ffuzz" else null;
     }
 
+    /// The release mode of a step of `bs build`, as its flag, which bs
+    /// refuses (owner, 2026-12-24): only a build runner uses `--listen=-`.
+    pub fn releaseStep(opts: *const Options) ?[]const u8 {
+        return if (opts.codegen == .modes and opts.listen) releaseFlag(opts.optimize) else null;
+    }
+
     fn releaseFlag(o: std.lang.Optimize) ?[]const u8 {
         return switch (o) {
             .debug => null,
@@ -1319,6 +1325,10 @@ test "upstream zig compiles the release modes and what else bs does not" {
         const args = try std.mem.concat(a, []const u8, &.{ &.{ "-target", "x86_64-linux" }, case.args });
         const opts = try parseOptions(a, testing.io, &env, .modes, .build_exe, args);
         try testing.expectEqualDeep(case.handed, opts.handOff());
+        try testing.expectEqual(null, opts.releaseStep());
+        const step = try parseOptions(a, testing.io, &env, .modes, .build_exe, try std.mem.concat(a, []const u8, &.{ args, &.{"--listen=-"} }));
+        const release = if (case.handed) |flag| std.mem.startsWith(u8, flag, "-O") else false;
+        try testing.expectEqualDeep(if (release) case.handed else null, step.releaseStep());
         try testing.expectEqual(case.backend, opts.zigBackend());
         if (case.refused) |msg| try testing.expectEqualStrings(msg, opts.unsupported.?) else try testing.expectEqual(null, opts.unsupported);
         // The build runner and translate-c, whose mode is a release mode, stay.

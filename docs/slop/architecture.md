@@ -9903,8 +9903,10 @@ and `zig build -Dtarget=aarch64-macos`.
 `bs build` refuses the arguments that ask for a release build, `--release`
 and `-Doptimize=` or `-Drelease` with a release mode, and names the
 `zig build` command to use (`BuildRunner.releaseRequest`; owner, 2026-12-24).
-A step that build.zig makes in a release mode without being asked still goes
-to upstream zig.
+A step that build.zig itself makes in a release mode fails when it compiles,
+with an error that says to run `zig build` (`Options.releaseStep`: a release
+mode under `--listen=-`; owner, 2026-12-24). Steps that nothing asks for do
+not run, so they do not fail a build. `BS_FALLBACK=off` turns this off too.
 
 `cli.handToZig` execs zig of the release (`toolchain.findZig`,
 version-checked by `CSource.checkZig`, as for C) with the same arguments
@@ -9922,7 +9924,7 @@ with the flag in the file, in the directory `BS_HANDOFF_DIR` names, which `bs bu
 the global cache for its runner (`BuildRunner.startHandoffs`; the runner
 is now bs's child instead of its replacement) and
 reads when the runner ends: `note: upstream zig 0.17.1 compiled 3
-steps: a (-fllvm), b (-OReleaseFast), c (-OReleaseSafe)`. upstream's
+steps: a (-fllvm), b (-ffuzz), c (-fllvm)`. upstream's
 `zig build` writes nothing there, so a step that runs a nested build
 (fastmem's two-packages) shows the note as its stderr, which does not
 fail it. With
