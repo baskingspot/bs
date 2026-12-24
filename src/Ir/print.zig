@@ -166,7 +166,6 @@ const Printer = struct {
                 try p.ref(x.expected);
                 try w.writeAll(", ");
                 try p.ref(x.new);
-                try w.print(", {t}, {t}{s}", .{ x.flags.success, x.flags.failure, if (x.flags.weak) ", weak" else "" });
             },
             .cmp_vector => {
                 const x = ir.extraData(Ir.VectorCmp, data.ty_pl.payload).data;
@@ -220,10 +219,8 @@ const Printer = struct {
                 const cb = ir.extraData(Ir.CondBr, data.pl_op.payload);
                 try p.ref(data.pl_op.operand);
                 try w.writeAll(", ");
-                if (cb.data.arms.then_hint != .none) try w.print("{t} ", .{cb.data.arms.then_hint});
                 try p.braced(ir.bodySlice(cb.end, cb.data.then_body_len), indent);
                 try w.writeAll(", ");
-                if (cb.data.arms.else_hint != .none) try w.print("{t} ", .{cb.data.arms.else_hint});
                 try p.braced(ir.bodySlice(cb.end + cb.data.then_body_len, cb.data.else_body_len), indent);
             },
             .switch_br => {
@@ -288,10 +285,6 @@ const Printer = struct {
             },
         }
         try w.writeAll(")");
-        const facts = ir.instructions.items(.facts)[@backingInt(index)];
-        if (facts.exact) try w.writeAll(" exact");
-        if (facts.optimized) try w.writeAll(" optimized");
-        if (facts.order != .seq_cst) try w.print(" {t}", .{facts.order});
     }
 
     fn braced(p: Printer, insts: []const Inst.Index, indent: usize) Writer.Error!void {
@@ -548,7 +541,7 @@ fn printCallconv(f: InternPool.FuncType, w: *Writer) Writer.Error!void {
     switch (f.cc) {
         .auto, .naked, .@"inline" => return w.print("callconv(.{f})", .{std.zig.fmtId(@tagName(f.cc))}),
         .c => if (f.stack_align == 0) return w.writeAll("callconv(.c)"),
-        .x86_64_win, .aarch64_preserve_none, .x86_64_preserve_none => {},
+        .x86_64_win, .aarch64_preserve_none => {},
     }
     try w.print("callconv(.{{ .{s} = .{{ .incoming_stack_alignment = ", .{if (f.cc == .c) "x86_64_sysv" else @tagName(f.cc)});
     if (f.stack_align == 0) try w.writeAll("null") else try w.print("{d}", .{@as(u64, 1) << @intCast(f.stack_align - 1)});

@@ -77,12 +77,11 @@ UP_SAFE = Config("zig-safe", "zig", "ReleaseSafe")
 # optimizer crashes or times out on a program.
 UP_LLVM = Config("zig-llvm", "zig", flags=["-fllvm"])
 BS_DEBUG = Config("bs", "bs")
-BS_SAFE = Config("bs-safe", "bs", "ReleaseSafe")
 BS_NOINLINE = Config("bs-noinline", "bs", env={"BS_INLINE": "0"})
 BS_INLINE_SAFE = Config("bs-inline-safe", "bs", env={"BS_INLINE_SAFE": "1"})
-ALWAYS = [BS_DEBUG, BS_SAFE, BS_NOINLINE]
+ALWAYS = [BS_DEBUG, BS_NOINLINE]
 TRIAGE = [UP_SAFE, BS_INLINE_SAFE]
-BY_NAME = {c.name: c for c in [UP_DEBUG, UP_SAFE, UP_LLVM, BS_DEBUG, BS_SAFE, BS_NOINLINE, BS_INLINE_SAFE]}
+BY_NAME = {c.name: c for c in [UP_DEBUG, UP_SAFE, UP_LLVM, BS_DEBUG, BS_NOINLINE, BS_INLINE_SAFE]}
 # What every configuration is compared with: upstream Debug, or with
 # set_ref_env, bs itself with a pass turned off (no upstream run at all).
 ORACLE = UP_DEBUG

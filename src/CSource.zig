@@ -25,7 +25,6 @@ const cache = @import("cache.zig");
 const CInclude = @import("CInclude.zig");
 const cpu_mod = @import("cpu.zig");
 const diag = @import("diag.zig");
-const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
 const ar = @import("link/Archive.zig");
 const Musl = @import("Musl.zig");
@@ -85,18 +84,17 @@ pub const Lang = enum {
 // ast-grep-ignore: public-struct-field-default -- options bag: unset inherits
 pub const Flags = struct {
     sanitize_c: ?std.zig.SanitizeC = null,
+    red_zone: ?bool = null,
     no_builtin: ?bool = null,
     pic: ?bool = null,
-    code: Frontend.CodeFlags = .{},
+    stack_protector: ?bool = null,
     /// The module's `-O` (`options.parseOptions` sets it): Debug or ReleaseSafe.
     optimize: ?std.lang.Optimize = null,
 
     pub fn inherit(f: Flags, root: Flags) Flags {
         var r = f;
         inline for (@typeInfo(Flags).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "code"))
-                r.code = f.code.inherit(root.code)
-            else if (@field(r, name) == null) @field(r, name) = @field(root, name);
+            if (@field(r, name) == null) @field(r, name) = @field(root, name);
         }
         return r;
     }
@@ -122,25 +120,17 @@ pub const Flags = struct {
         } else if (eql(u8, arg, "-fno-sanitize-c")) {
             f.sanitize_c = .off;
         } else if (eql(u8, arg, "-mred-zone")) {
-            f.code.red_zone = true;
+            f.red_zone = true;
         } else if (eql(u8, arg, "-mno-red-zone")) {
-            f.code.red_zone = false;
+            f.red_zone = false;
         } else if (eql(u8, arg, "-fbuiltin")) {
             f.no_builtin = false;
         } else if (eql(u8, arg, "-fno-builtin")) {
             f.no_builtin = true;
         } else if (eql(u8, arg, "-fstack-protector")) {
-            f.code.stack_protector = true;
+            f.stack_protector = true;
         } else if (eql(u8, arg, "-fno-stack-protector")) {
-            f.code.stack_protector = false;
-        } else if (eql(u8, arg, "-fstack-check")) {
-            f.code.stack_check = true;
-        } else if (eql(u8, arg, "-fno-stack-check")) {
-            f.code.stack_check = false;
-        } else if (eql(u8, arg, "-fomit-frame-pointer")) {
-            f.code.omit_frame_pointer = true;
-        } else if (eql(u8, arg, "-fno-omit-frame-pointer")) {
-            f.code.omit_frame_pointer = false;
+            f.stack_protector = false;
         } else if (eql(u8, arg, "-fPIC")) {
             f.pic = true;
         } else if (eql(u8, arg, "-fno-PIC")) {
@@ -746,11 +736,9 @@ pub fn start(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, so
             // As upstream's `Module.create`: trapping in ReleaseSafe, none
             // in ReleaseFast and ReleaseSmall.
             .sanitize_c = src.flags.sanitizeC(),
-            .red_zone = src.flags.code.red_zone orelse true,
-            // Debug code keeps it, as bs's own does.
-            .omit_frame_pointer = src.flags.code.omit_frame_pointer == true and (src.flags.optimize orelse .debug) != .debug,
+            .red_zone = src.flags.red_zone orelse true,
             .no_builtin = src.flags.no_builtin orelse false,
-            .stack_protector = o.link_libc and (src.flags.code.stack_protector orelse (o.stack_protector and switch (src.flags.optimize orelse .debug) {
+            .stack_protector = o.link_libc and (src.flags.stack_protector orelse (o.stack_protector and switch (src.flags.optimize orelse .debug) {
                 .debug, .safe => true,
                 .fast, .small => false,
             })),
@@ -978,7 +966,6 @@ const Mode = struct {
     optimize: std.lang.Optimize = .debug,
     sanitize_c: std.zig.SanitizeC,
     red_zone: bool,
-    omit_frame_pointer: bool = false,
     no_builtin: bool,
     /// `-fstack-protector-strong` with upstream's buffer size.
     stack_protector: bool = false,
@@ -1056,7 +1043,7 @@ fn appendArgs(arena: Allocator, argv: *std.ArrayList([]const u8), common: Common
             .small => "-Os",
         });
     }
-    try argv.appendSlice(arena, &.{ if (m.red_zone) "-mred-zone" else "-mno-red-zone", if (m.omit_frame_pointer) "-fomit-frame-pointer" else "-fno-omit-frame-pointer" });
+    try argv.appendSlice(arena, &.{ if (m.red_zone) "-mred-zone" else "-mno-red-zone", "-fno-omit-frame-pointer" });
     // Upstream's Debug backend for Zig code has no stack protector, which
     // turns it off for the compilation's C too (`Module.create`); the
     // runtime libraries have none either.

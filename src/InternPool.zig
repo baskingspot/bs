@@ -32,9 +32,6 @@ gpa: Allocator,
 io: Io,
 /// The compilation's target, for the layout queries that differ (`Type`).
 target: Target,
-/// Whether LLVM generates the code: vectors then have the alignment that
-/// upstream's LLVM builds give them, and `@sizeOf` rounds up to it.
-llvm: bool,
 locals: []Local,
 shards: []Shard,
 /// Number of bits of an index that select the owning thread.
@@ -491,8 +488,6 @@ pub const CallingConvention = enum(u8) {
     /// arguments in x20-x28, then x0-x7, and no callee-saved registers
     /// but fp and lr.
     aarch64_preserve_none,
-    /// x86_64's, which only LLVM compiles.
-    x86_64_preserve_none,
 };
 
 // ast-grep-ignore: public-struct-field-default -- record: built once for the pointer kind
@@ -995,7 +990,6 @@ pub fn init(gpa: Allocator, io: Io, thread_count: u32) !InternPool {
         .tid_shift = 31 - tid_width,
         .local_mask = (@as(u32, 1) << (31 - tid_width)) - 1,
         .target = .x86_64_linux,
-        .llvm = false,
         .errors_mutex = .init,
         .error_names = .empty,
         .error_map = .empty,

@@ -25,8 +25,8 @@ test {
     _ = @import("Frontend.zig");
     _ = @import("BlockCache.zig");
     _ = @import("ToolRecord.zig");
-    _ = @import("LlvmTools.zig");
     _ = @import("RtCode.zig");
+    _ = @import("BuildRunner.zig");
     _ = @import("CInclude.zig");
     _ = @import("cache.zig");
     _ = @import("minimum_zig.zig");

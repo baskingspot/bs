@@ -2,7 +2,7 @@
 """Hunter for C ABI bugs in the code bs generates (see README.md).
 
 python3 tools/abihunt/hunt.py                          # bs Debug, 5 programs
-python3 tools/abihunt/hunt.py --mode ReleaseFast --cpu x86_64_v3 --cc var
+python3 tools/abihunt/hunt.py --cpu x86_64_v2 --cc var
 python3 tools/abihunt/hunt.py --bs clang               # Clang against itself
 python3 tools/abihunt/hunt.py --without vector --only 17 --seed 3 --count 1
 """
@@ -26,7 +26,6 @@ CONVENTIONS = {
     # Name -> (C attribute, Zig calling convention).
     "c": ("", ""),
     "var": ("", ""),
-    "none": ("__attribute__((preserve_none))", "callconv(.{ .x86_64_preserve_none = .{} })"),
     "win": ("__attribute__((ms_abi))", "callconv(.{ .x86_64_win = .{} })"),
 }
 SCALARS = {
@@ -335,11 +334,11 @@ def hunt(args, seed):
     control = args.bs == "clang"
     # std has no `@cVaStart` for aarch64-linux, so only C has variadic functions.
     both = control or not (variadic and args.target.startswith("aarch64-linux"))
-    out = os.path.join(args.out, "-".join([args.target, args.cpu, args.mode, args.cc, str(seed)] + ["clang"] * control))
+    out = os.path.join(args.out, "-".join([args.target, args.cpu, args.cc, str(seed)] + ["clang"] * control))
     os.makedirs(out, exist_ok=True)
     path = lambda name: os.path.join(out, name)
     flags = ["-target", args.target, "-mcpu=" + args.cpu]
-    clang = ["zig", "cc", *flags, "-w", "-fno-sanitize=undefined", "-O0" if args.mode == "Debug" else "-O2"]
+    clang = ["zig", "cc", *flags, "-w", "-fno-sanitize=undefined", "-O0"]
     refused = collections.Counter()
     helpers = c_helpers(gen)
     while True:
@@ -367,7 +366,7 @@ def hunt(args, seed):
                     "\n".join(zig_helpers(gen) + [zig_lines(i, s, variadic, args.cc, both) for i, s in sigs.items()])
                 )
                 f.write(f"\npub fn main() void {{\n{calls}\nrep(-1, -1, -1);\n}}\n")
-            build = [args.bs, "build-exe", "-O" + args.mode, "-lc", *flags, path("t.zig"), path("t.c")]
+            build = [args.bs, "build-exe", "-lc", *flags, path("t.zig"), path("t.c")]
             r = run([*build, "-femit-bin=" + path("t")], env={**os.environ, "BS_FALLBACK": "off"})
         if r.returncode == 0:
             break
@@ -412,7 +411,6 @@ def main():
     p.add_argument("--bs", default=os.path.join(REPO_DIR, "zig-out/bin/bs"), help="the bs to test, or clang")
     p.add_argument("--target", default="x86_64-linux-musl")
     p.add_argument("--cpu", default="baseline")
-    p.add_argument("--mode", default="Debug", choices=["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"])
     p.add_argument("--cc", default="c", choices=list(CONVENTIONS))
     p.add_argument("--without", default="", help="comma list of " + ", ".join(FEATURES))
     p.add_argument("--seed", type=int, default=1)

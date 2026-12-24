@@ -1040,7 +1040,6 @@ fn inlineProcess(emit: *Emit, ir_in: Ir, mode: ProcessMode) Allocator.Error!bool
             .disable_instrumentation = false,
             .disable_intrinsics = false,
             .ret_lens = &.{},
-            .cold = ir.cold,
         });
         try emit.inline_fates.put(gpa, func, .{ .yes = .{ .size = size, .hash = hash, .straight = straight, .body = @intCast(emit.inline_bodies.items.len - 1) } });
         try zcu.inline_results.put(gpa, func, .{ .size = size, .hash = hash, .ret_len = ret_len1, .straight = straight });
@@ -1146,7 +1145,6 @@ fn submit(emit: *Emit, ir: Ir, exports: ExportsView) !void {
             .disable_instrumentation = false,
             .disable_intrinsics = false,
             .ret_lens = &.{},
-            .cold = ir.cold,
         });
     }
     const pool = emit.pool orelse {

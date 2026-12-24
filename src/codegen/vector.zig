@@ -139,8 +139,6 @@ pub const max_bools = 64;
 /// Whether the backend for `cpu` lowers `op` natively on vectors of type
 /// `ty` (the operands' type; for `select` and `shuffle` the result's).
 pub fn native(cpu: *const std.Target.Cpu, ip: *const InternPool, op: Op, ty: Index) bool {
-    // LLVM takes every operation on every vector.
-    if (ip.llvm) return Type.abiSize(ip, ty) != 0;
     const neon = switch (cpu.arch) {
         .x86_64 => false,
         // Every ARMv8 core has NEON (Advanced SIMD); lanes of f16, which

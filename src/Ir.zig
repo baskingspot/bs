@@ -39,8 +39,6 @@ disable_intrinsics: bool,
 /// of their arguments (`inline.retLen`), owned. Set by Emit, read by
 /// prove.
 ret_lens: []const RetLen,
-/// The body starts with `@branchHint(.cold)`. For LLVM.
-cold: bool,
 
 pub const RetLen = struct {
     callee: InternPool.Index,
@@ -56,31 +54,9 @@ pub fn deinit(ir: *Ir, gpa: Allocator) void {
     ir.* = undefined;
 }
 
-// ast-grep-ignore: public-struct-field-default -- most instructions have no facts
 pub const Inst = struct {
     tag: Tag,
     data: Data,
-    facts: Facts = .{},
-
-    /// What the program promises about an instruction beyond what its tag
-    /// says. The default promises nothing, so a pass that makes or
-    /// rewrites an instruction may leave it; one that copies an
-    /// instruction copies its facts. bs's own backends read none: they are
-    /// for LLVM.
-    pub const Facts = packed struct(u8) {
-        /// `add_wrap`, `sub_wrap`, `mul_wrap`, `shl`, `shr`, `div_trunc`:
-        /// the result is the exact one (it fits, no nonzero bit is shifted
-        /// out, nothing remains), as `+`, `@shlExact`, and `@divExact`
-        /// promise where no safety check enforces it. In a shift, "fits"
-        /// is as the operand's type reads it.
-        exact: bool = false,
-        /// Float operations and compares: under
-        /// `@setFloatMode(.optimized)`.
-        optimized: bool = false,
-        /// `atomic_load`, `atomic_store`, `atomic_rmw`.
-        order: AtomicOrder = .seq_cst,
-        _: u3 = 0,
-    };
 
     pub const Index = enum(u32) {
         _,
@@ -276,16 +252,14 @@ pub const Inst = struct {
         /// `ty_op`: atomically load a `ty` from pointer `operand`.
         atomic_load,
         /// `bin_op`: atomically store `rhs` through pointer `lhs`
-        /// (bs's own backends use the strongest ordering, which covers
-        /// `facts.order`).
+        /// (sequentially consistent, which covers every ordering).
         atomic_store,
         /// `ty_pl` with `AtomicRmw`: atomically replace `*ptr` with
         /// `op(*ptr, operand)`; the result is the old value, of type `ty`.
         atomic_rmw,
         /// `ty_pl` with `Cmpxchg`: if `*ptr == expected`, store `new`. The
         /// result, of optional type `ty`, is null on success, else the value
-        /// found. bs's own backends make it strong and sequentially
-        /// consistent, whatever `Cmpxchg.flags`.
+        /// found. Strong (x86's cmpxchg never fails spuriously).
         cmpxchg,
         /// `no_op`: `@returnAddress()` and `@frameAddress()` of the
         /// function, as `usize`.
@@ -516,18 +490,17 @@ pub const Block = struct {
 pub const CondBr = struct {
     then_body_len: u32,
     else_body_len: u32,
-    arms: Arms,
+    cover: Cover,
 
-    /// `then` and `else`: which arms `-ffuzz` makes coverage points
-    /// (docs/slop/architecture.md, "Fuzzing"): those of branches the user
-    /// wrote, as upstream's `then_cov`/`else_cov`; none for branches Sema
-    /// adds itself. The hints are the arms' `@branchHint`s, for LLVM.
-    pub const Arms = packed struct(u32) {
+    /// Which arms `-ffuzz` makes coverage points (docs/slop/architecture.md,
+    /// "Fuzzing"): those of branches the user wrote, as upstream's
+    /// `then_cov`/`else_cov`; none for branches Sema adds itself.
+    pub const Cover = packed struct(u32) {
         then: bool = false,
         @"else": bool = false,
-        then_hint: std.lang.BranchHint = .none,
-        else_hint: std.lang.BranchHint = .none,
-        _: u24 = 0,
+        _: u30 = 0,
+
+        pub const both: Cover = .{ .then = true, .@"else" = true };
     };
 };
 
@@ -658,21 +631,10 @@ pub const AtomicRmw = struct {
     }
 };
 
-/// `std.lang.AtomicOrder`, with a tag type to pack.
-pub const AtomicOrder = enum(u3) { unordered, monotonic, acquire, release, acq_rel, seq_cst };
-
 pub const Cmpxchg = struct {
     ptr: Inst.Ref,
     expected: Inst.Ref,
     new: Inst.Ref,
-    flags: Flags,
-
-    pub const Flags = packed struct(u32) {
-        success: AtomicOrder,
-        failure: AtomicOrder,
-        weak: bool,
-        _: u25 = 0,
-    };
 };
 
 pub const StructField = struct {

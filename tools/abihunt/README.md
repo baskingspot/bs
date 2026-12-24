@@ -6,9 +6,8 @@ compiled by Zig 0.17.1's Clang, the reference where upstream differs from it.
 
 ```sh
 zig build
-python3 tools/abihunt/hunt.py                          # Debug, 5 programs of 100 signatures
-python3 tools/abihunt/hunt.py --mode ReleaseFast --cpu x86_64_v3
-python3 tools/abihunt/hunt.py --cc win                 # also var (variadic) and none (preserve_none)
+python3 tools/abihunt/hunt.py                          # 5 programs of 100 signatures
+python3 tools/abihunt/hunt.py --cc win                 # also var (variadic)
 python3 tools/abihunt/hunt.py --target aarch64-linux-musl   # under qemu-aarch64
 python3 tools/abihunt/hunt.py --seed 3 --count 1 --only 17  # one signature
 ```
@@ -31,7 +30,7 @@ disagrees with itself in a few places:
 - A variadic `@Vector(1, u128)` with AVX.
 
 A struct's 16-bit float is a `__fp16` in C, not a `_Float16`, which a Zig `f16`
-field does not match on x86_64 (docs/slop/driver.md, "C vectors").
+field does not match on x86_64 (docs/slop/driver.md, "C functions that bs refuses").
 
 Zig promotes a variadic `f16` to `f64` and Clang does not, so the hunter
 passes none.
@@ -44,6 +43,6 @@ Build here and run on a Mac, then read the output back:
 
 ```sh
 python3 tools/abihunt/hunt.py --target aarch64-macos --no-run --count 4
-# on the Mac, for each seed: .work/aarch64-macos-baseline-Debug-c-SEED/t > SEED.txt
+# on the Mac, for each seed: .work/aarch64-macos-baseline-c-SEED/t > SEED.txt
 python3 tools/abihunt/hunt.py --target aarch64-macos --read DIR --count 4
 ```

@@ -17,7 +17,6 @@ const Doc = @import("Doc.zig");
 const zig_fmt = @import("fmt.zig");
 const Frontend = @import("Frontend.zig");
 const Gpa = @import("Gpa.zig");
-const LlvmTools = @import("LlvmTools.zig");
 const options = @import("options.zig");
 const protocol = @import("protocol.zig");
 const toolchain = @import("toolchain.zig");
@@ -124,7 +123,7 @@ pub fn run(init_std: std.process.Init) !void {
     const opts = try options.parseOptions(arena, init.io, init.environ_map, .modes, command, args[2..]);
     // Answer the build runner's request with the embedded web client.
     if (opts.listen and BuildWeb.matches(&opts)) return BuildWeb.serve(init, &opts);
-    if (opts.handOff(!opts.throughLlvm() or try LlvmTools.installed(arena, init.io, init.environ_map))) |why| if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) try handToZig(init, args[1..], &opts, why);
+    if (opts.handOff()) |why| if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) try handToZig(init, args[1..], &opts, why);
     if (opts.link_error) |msg| diag.fatal("{s}", .{msg});
     if (opts.listen) return protocol.serve(init, args, opts);
     if (opts.unsupported) |msg| {

@@ -25,7 +25,6 @@ const exports = @import("compiler_rt_exports.zig").exports;
 const Atom = @import("link/Atom.zig");
 const ElfInput = @import("link/ElfInput.zig");
 const ElfObject = @import("link/ElfObject.zig");
-const options_mod = @import("options.zig");
 const ToolRecord = @import("ToolRecord.zig");
 const Entry = ToolRecord.Entry;
 const Zcu = @import("Zcu.zig");
@@ -44,7 +43,8 @@ pub fn init(arena: Allocator, io: Io, job: *const compilation.Job) !?RtCode {
     if (opts.bs_target != .x86_64_linux or opts.c_only) return null;
     if (!opts.cpu.hasAll(.x86, &.{ .cmov, .sse2, .x87 })) return null;
     if (!try pristine(arena, io, job.zig_lib_dir, job.cache_dirs.global)) return null;
-    return try fromObject(arena, rt_code.object);
+    const r = try fromObject(arena, rt_code.object);
+    return r;
 }
 
 fn fromObject(arena: Allocator, bytes: []const u8) !RtCode {

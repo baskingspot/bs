@@ -47,17 +47,16 @@ until then).
   inlining within a budget). Output stays debuggable: line tables, frame
   pointers, inlined frames; a request to omit frame pointers
   (`-fomit-frame-pointer`) is accepted and changes nothing in Debug.
-- On x86_64-linux bs compiles ReleaseSafe, ReleaseFast and ReleaseSmall too,
-  through its own LLVM IR and the latest LLVM release (23.1.8), and gives
-  LLVM every fact it has (owner, 2026-12-23). `docs/slop/driver.md`
-  describes it.
-- Upstream zig of the same release compiles the rest: any Debug compilation
-  with `-fllvm` (what `.use_llvm = true` becomes; owner, 2026-11-14), a
-  release mode for another target, with an option bs has no code for, or on a
-  machine without LLVM 23.1.8, and
+- bs compiles Debug only (owner, 2026-12-24). Upstream zig of the same
+  release compiles every release mode (the root module's decides), any Debug
+  compilation with `-fllvm` (what `.use_llvm = true` becomes; owner,
+  2026-11-14), and
   `-ffuzz` for a target other than x86_64-linux, where bs places no coverage
   points. bs says so: a `note: upstream zig compiles …` on the command line,
   and one `note: upstream zig 0.17.1 compiled N steps: …` after `bs build`.
+  `bs build` itself refuses `--release` and a release `-Doptimize`, and says
+  to use `zig build` (owner, 2026-12-24). bs had its own LLVM step from
+  2026-12-23 to 2026-12-24.
 - Explicit `@Vector` code is lowered to
   SIMD registers (SSE/NEON), as upstream's Debug backend does, not
   scalarized. Cheap analyses that remove provably redundant work (bounds
@@ -126,8 +125,7 @@ until then).
 - Frontend: std's tokenizer, Ast, Parse, AstGen and Zir (`std.zig`). Do
   not reimplement or vendor them.
 - Everything after ZIR is bs's own code: semantic analysis and comptime
-  (Sema), the typed IR, the backends, and the linkers. LLVM's `opt` and
-  `llc` take over from the typed IR in the release modes (see Scope).
+  (Sema), the typed IR, the backends, and the linkers.
 - Speed comes from architecture, not micro-tuning:
   - a per-declaration cache persisted on disk across runs, keyed by ZIR
     content and dependencies;

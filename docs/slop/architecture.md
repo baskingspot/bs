@@ -919,19 +919,18 @@ comptime arguments are run-time values in the lowered code (uucode's
   XMM register for it, and none for the pointer to a vector result, and
   LLVM then assigns what is left, so a later struct may be half in a
   register and half on the stack. `c_abi.Free` counts as Clang and
-  `c_abi.Places` assigns as LLVM, for the caller and the callee; the LLVM
-  emitter uses the first. On the stack a vector has C's size and
+  `c_abi.Places` assigns as LLVM, for the caller and the callee. On the stack a vector has C's size and
   alignment (`stackLayout`: 8 for `<1 x double>`), not Zig's. Vectors
   that Clang does not pass consistently are refused in every mode
-  (`unsupportedVector`, driver.md, "C vectors"). `.x86_64_win` (C's ms_abi,
+  (`unsupportedVector`; driver.md, "C functions that bs refuses"). `.x86_64_win` (C's ms_abi,
   `winClass`, after upstream's `classifyWindows`) passes each argument by
   position in rcx, rdx, r8, r9 or xmm0-3, the rest on the stack above
   the caller's 32-byte shadow space; values not of size 1, 2, 4, or 8
   (and f80, f128, 16-byte integers) go by reference to a caller-owned
   copy; results of those sizes come back in rax or xmm0 (f128, 16-byte
   integers and vectors in xmm0, f80 in st0), others through a result
-  pointer in rcx, returned in rax. Clang leaves vectors to LLVM, and so
-  does the LLVM emitter: one element goes as it would alone (a u128 in two
+  pointer in rcx, returned in rax. Clang leaves vectors to LLVM: one
+  element goes as it would alone (a u128 in two
   positions or rax:rdx), others by reference. Here vectors of bools, of
   over 16 bytes, and of numbers of elements that LLVM splits are refused
   (`unsupportedWinVector`). A variadic callee also gets each float argument in
@@ -1617,10 +1616,6 @@ upstream ReleaseSafe's (`bench/runtime.py`, below).
   in their ops: a value's known range, a block that is a failing check's
   cold path (the cold marks below), and that an operation cannot overflow
   after a check. Step 4's cold marks are the first such fact.
-  The IR carries what the source promises and its operations do not say
-  (`Ir.Inst.Facts`, `Ir.CondBr.Arms`, `Ir.Cmpxchg.Flags`, `Ir.cold`):
-  results that are exact, float modes, atomic orders and branch hints.
-  bs's own backends ignore them; they are for LLVM.
 - **Safety checks stay.** Sema's checks are semantics; the backend keeps
   every one. It only makes them cheap: the failing path moves out of line,
   and the check reads the flags its operation set.
@@ -5894,46 +5889,33 @@ The other direction, bs's own relocatable output, is new:
   a direction check for overlap. aarch64 copies of known size are a loop
   of 32-byte `ldp`/`stp` blocks above 128 bytes, and runtime-length ones
   a loop of 8-byte words and a loop of bytes.
-- On x86_64-linux with LLVM 23.1.8 installed, the link of a program that
-  bs's backend compiles swaps LLVM's code in for these functions
+- On x86_64-linux the link swaps in LLVM's code for these functions
   (`RtCode.zig`, 2026-12-24), as upstream builds compiler_rt in ReleaseFast
-  for a Debug program too (`compilerRtOptMode`). Without LLVM, and on
-  aarch64, bs's own code stays, so Debug speed depends on whether LLVM is
-  installed (owner, 2026-12-24).
+  for a Debug program too (`compilerRtOptMode`). Upstream zig compiles
+  compiler_rt when bs is built (`rtCode` in build.zig, 3 s), and bs carries
+  the object (369 KB). It is for the baseline CPU, without a red zone, so
+  every x86_64 program can use it but one for a CPU without SSE2 (a
+  kernel's soft float), which keeps bs's code, as aarch64 does.
   - *Only the link knows.* Analysis, CodeGen, the manifest and the packs go
     on with bs's code, and `Atom.Swaps` replaces atoms by index as the link
     reads them (`Elf.AtomSlice`, `Pack.LinkAtoms`). So what resolves to
     compiler_rt (exports, objects, libc) is decided as before. A swapped
     atom keeps its key and name, and has nothing to relocate.
-  - *One function at a time.* Compiling all of compiler_rt takes LLVM over
-    2 s; a function takes 30 to 200 ms, once per machine. `Emit.sync` asks
-    for each one as CodeGen requests it, a worker loads or compiles it while
-    the build goes on (`Core.Options.rt_root`, then `opt` and `llc`, one
-    function per CPU at a time), and the link waits. Finishing without
-    LLVM's code and swapping it in a later build was rejected: an output
-    would depend on timing. Each function is analyzed and compiled alone:
-    LLVM orders functions and blocks by what else is in its input, and 3 of
-    144 came out different when compiled with others.
-  - *A function's code is one blob* with its constants and the compiler_rt
-    functions it calls, their references resolved. Two blobs may both hold a
-    helper. A function with variables, absolute addresses or a call out of
-    compiler_rt keeps bs's code: 27 of the 423 exported ones, the 16-byte
-    and generic `__atomic_*` (one lock table for all of them) and the
-    `__addvsi3` family, which panics on overflow.
-  - *Cache.* `<global cache>/bs/o/<hash>/rt`, keyed by bs, `opt` and `llc`
-    (path, inode, size, ctime), the CPU, the code flags, the lib directory
-    and the function, with the hashes of the files analysis read. That a
-    function keeps bs's code is recorded too. LLVM's identity is also part of
-    the compilation's key (`--bs-rt=`), so installing, replacing or removing
-    LLVM builds again. An edit of a file only LLVM's version uses relinks
-    too, because every file compiler_rt reaches is an input of the program.
-  - *Cost and gain* (4-core orb, 2026-12-24): per call in ns, bs's code,
-    LLVM's, upstream's: `@exp` f32 23.9, 12.7, 15.0; `@sin` f32 14.2, 4.9,
-    8.0; `@log` f32 12.0, 6.8, 8.3. linuxwave uses 14% less CPU, TinyVG's
-    `render` 13%. The first build with an empty global cache takes about
-    0.2 s longer (0.60 to 0.80 s), an edit that uses a new function up to
-    0.4 s once (the f128 `@cos`), another edit 0.7 ms (17.9 to 18.6 ms), a
-    build with a warm global cache nothing.
+  - *A function's code is one blob* with what it reaches: its constants and
+    the compiler_rt functions it calls, their references resolved. LLVM
+    pools equal-sized constants of all functions, of which a blob takes the
+    ones it reads. Two blobs may both hold a helper. Variables and functions
+    that need them keep bs's: `__cpu_model`, and the 16-byte and generic
+    `__atomic_*`, which share one lock table.
+  - *An edited lib directory* keeps bs's code: `RtCode.pristine` compares
+    compiler_rt's sources, and the parts of std they compute with, with the
+    hashes from when bs was built. `<global cache>/bs/o/<hash>/rt` has their
+    stats, so a build reads none of them.
+  - *Cost and gain* (4-core orb, 2026-12-24): per call in ns, bs's code
+    and LLVM's: `@exp` f32 16.9 and 10.3, `@sin` f32 14.5 and 3.5, `@log`
+    f32 8.8 and 5.4, `@cos` f64 10.3 and 6.1. An edit build of a program
+    that calls these takes 24.8 ms; when each function was a cached object
+    of bs's own LLVM step (until 2026-12-24), it took 24.2 ms.
   - *Debug info.* The whole blob is at the function's declaration line, and
     unwinds by its frame pointer. A crash in `memcpy` names `memcpy`, not
     the line in it.
@@ -8456,8 +8438,8 @@ state. Built for step 1:
   diagnostic naming the option and the way out; and unknown, also
   `[unsupported]`. Response files (`@file`, which the runner writes for
   long command lines) are expanded where an option is expected.
-- **ReleaseSafe.** A root module in a release mode goes through LLVM
-  (driver.md, "Release modes"). What follows is how bs's own backend
+- **ReleaseSafe.** A root module in a release mode goes to upstream
+  zig. What follows is how bs's own backend
   compiles a release-mode module of a Debug program, and bs's own build
   runner. `-O` (`-ODebug`, `-OReleaseSafe`, `-Osafe`, `-O safe`,
   ...), `-ferror-tracing` and `-fvalgrind` with their `-fno-` forms are
@@ -9907,22 +9889,22 @@ and `zig build -Dtarget=aarch64-macos`.
 
 ## Hand-off to upstream zig
 
-`Options.handOff` decides, and upstream zig compiles two kinds of build:
+`Options.handOff` decides, and upstream zig compiles these:
 
+- **A release mode** of the root module, also for a program of C only (owner,
+  2026-12-24). A release-mode dependency of a Debug program stays with bs's
+  backend.
 - **A Debug build with `-fllvm`,** which `.use_llvm = true` becomes, after
   the last of `-fllvm` and `-fno-llvm`. Owner, 2026-11-14: "The rule is
-  simple: any step with -fllvm or use_llvm goes to zig". In a release mode
-  bs uses LLVM itself.
-- **What bs cannot build yet.** A release mode (of the root module) for a
-  target other than x86_64-linux, or with an option bs has no code for
-  there (`-fsanitize-thread`, link-time optimization, `-ffuzz`), and
-  `-ffuzz` in Debug for a target other than x86_64-linux, where bs places
-  no coverage points. Without LLVM's `opt` and `llc` (`LlvmTools`), every
-  release mode goes.
+  simple: any step with -fllvm or use_llvm goes to zig".
+- **`-ffuzz`** for a target other than x86_64-linux, where bs places no
+  coverage points.
 
-From 2026-11-14 to 2026-12-23 every release mode went to upstream. Since
-then bs has its own LLVM step (driver.md, "Release modes"), and a
-release-mode dependency of a Debug program stays with bs's backend.
+`bs build` refuses the arguments that ask for a release build, `--release`
+and `-Doptimize=` or `-Drelease` with a release mode, and names the
+`zig build` command to use (`BuildRunner.releaseRequest`; owner, 2026-12-24).
+A step that build.zig makes in a release mode without being asked still goes
+to upstream zig.
 
 `cli.handToZig` execs zig of the release (`toolchain.findZig`,
 version-checked by `CSource.checkZig`, as for C) with the same arguments
@@ -9961,7 +9943,7 @@ Why the line is `-fllvm` and not what a program does: programs branch on
 operands, LLVM intrinsics as externs) and their tests compare LLVM's
 instructions, and `-fllvm` is how a Debug build says it wants that.
 
-Cost, measured 2026-11-14, when release modes still went to upstream and
+Cost, measured 2026-11-14, when
 `BS_FALLBACK=off` compiled them with bs's backend (bs ReleaseFast, fresh project cache, a warm
 global cache; "edit" appends a comment to the root file):
 

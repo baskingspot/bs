@@ -499,7 +499,7 @@ def property_for(meta, tools):
     up = H.Outcome(**{k: oc["zig"][k] for k in ("status", "lines", "code", "detail")})
     b = H.Outcome(**{k: oc[bad][k] for k in ("status", "lines", "code", "detail")})
     control = None
-    for c in ("bs-noinline", "bs-inline-safe", "bs-safe", "bs"):
+    for c in ("bs-noinline", "bs-inline-safe", "bs"):
         if c in oc and c not in meta["bad"] and c != bad:
             control = c
             break
@@ -571,7 +571,7 @@ def describe(d, text, tools, meta):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target", help="a finding directory, or a .zig file (with --bad)")
-    ap.add_argument("--bad", help="for a .zig file: the failing configuration (bs, bs-safe, bs-noinline, ...)")
+    ap.add_argument("--bad", help="for a .zig file: the failing configuration (bs, bs-noinline, ...)")
     ap.add_argument("--control", help="for a .zig file: a configuration that must keep agreeing with upstream")
     ap.add_argument("--bs")
     ap.add_argument("--zig")

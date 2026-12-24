@@ -34,15 +34,12 @@ const Program = struct {
     inputs: []const core.Input = &.{},
     target: std.Target.Query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline },
     format: core.diag.Format = .text,
-    /// Another mode's result is LLVM IR.
-    optimize: std.lang.Optimize = .debug,
 };
 
 fn build(arena: Allocator, program: Program) !Built {
     var s: Session = .init(std.heap.smp_allocator);
     defer s.deinit();
     s.target = try std.zig.system.resolveTargetQuery(testing.io, program.target);
-    s.optimize = program.optimize;
     var read_again: usize = 0;
     const image = compile(&s, program, &read_again) catch |err| switch (err) {
         error.AnalysisFailed, error.LinkFailed => {
@@ -146,166 +143,28 @@ test "a program compiled from memory runs, and a file nobody supplies is an erro
     try testing.expectStringStartsWith(missing.errors, "none/app.zig:1:63: error[bad-import]: failed opening \"data\": FileNotFound\n");
 }
 
-// The signatures are those that Zig 0.17.1's Clang gives the same C functions.
-test "the release modes pass C vectors of over 16 bytes as Clang does, or refuse them" {
-    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer pool.deinit();
-    const arena = pool.allocator();
-    const Case = struct {
-        type: []const u8,
-        /// What a function that takes and returns the type has: with neither
-        /// AVX nor AVX-512, with AVX, and with both.
-        params: [3][]const u8,
-        result: []const u8,
-    };
-    const models = [_]*const std.Target.Cpu.Model{ &std.Target.x86.cpu.x86_64, &std.Target.x86.cpu.x86_64_v3, &std.Target.x86.cpu.x86_64_v4 };
-    for (models, 0..) |model, level| {
-        const target: std.Target.Query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = model } };
-        for ([_]Case{
-            .{ .type = "@Vector(8, i32)", .params = .{ "ptr byval([32 x i8]) align 32", "<8 x i32>", "<8 x i32>" }, .result = "<8 x i32>" },
-            .{ .type = "@Vector(3, f64)", .params = .{ "ptr byval([32 x i8]) align 32", "<3 x double>", "<3 x double>" }, .result = "<3 x double>" },
-            .{ .type = "@Vector(33, u8)", .params = .{ "ptr byval([64 x i8]) align 64", "ptr byval([64 x i8]) align 64", "<33 x i8>" }, .result = "<33 x i8>" },
-            .{ .type = "@Vector(2, f128)", .params = .{ "ptr byval([32 x i8]) align 32", "<2 x fp128>", "<2 x fp128>" }, .result = "<2 x fp128>" },
-            .{ .type = "@Vector(256, bool)", .params = .{ "ptr byval([32 x i8]) align 32", "<256 x i1>", "<256 x i1>" }, .result = "<256 x i1>" },
-            .{ .type = "@Vector(385, bool)", .params = .{ "ptr byval([64 x i8]) align 64", "ptr byval([64 x i8]) align 64", "<385 x i1>" }, .result = "<385 x i1>" },
-            // In memory with AVX too.
-            .{ .type = "@Vector(2, u128)", .params = @splat("ptr byval([32 x i8]) align 32"), .result = "<2 x i128>" },
-        }) |case| {
-            // Vectors that go in registers leave none for the struct.
-            const built = try build(arena, .{
-                .root = main_file,
-                .files = &.{.{ .path = main_file, .bytes = try arena.print(
-                    \\const V = {s};
-                    \\const D = extern struct {{ a: f64, b: f64 }};
-                    \\pub const panic = @import("std").debug.no_panic;
-                    \\extern fn c(V, V, V, V, V, V, V, D, V) V;
-                    \\export fn z(a: V, b: V, e: V, f: V, g: V, h: V, i: V, d: D, j: V) V {{ return c(a, b, e, f, g, h, i, d, j); }}
-                    \\pub fn main() void {{}}
-                , .{case.type}) }},
-                .target = target,
-                .optimize = .fast,
-            });
-            try testing.expectEqualStrings("", built.errors);
-            const param = case.params[level];
-            const in_memory = param[0] == 'p';
-            for ([_][]const u8{ "define internal ", " = call " }) |start| {
-                const text = line: {
-                    var lines = std.mem.splitScalar(u8, built.image.?, '\n');
-                    while (lines.next()) |line| if (std.mem.cut(u8, line, start)) |parts| if (std.mem.startsWith(u8, parts[1], case.result)) break :line parts[1];
-                    print("{s} on {s}: no '{s}{s}'\n", .{ case.type, model.name, start, case.result });
-                    return error.TestUnexpectedResult;
-                };
-                try testing.expectEqual(8, std.mem.count(u8, std.mem.cutScalar(u8, text, '(').?[1], param));
-                try testing.expectEqual(!in_memory, std.mem.find(u8, text, "ptr byval([16 x i8]) align 8") != null);
-                try testing.expectEqual(null, std.mem.find(u8, text, "sret"));
-            }
-        }
-
-        for ([_]struct { []const u8, []const u8 }{
-            .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(65, bool)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(65, bool)')" },
-            .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(1, f80)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(1, f80)')" },
-            .{ "extern fn c(@Vector(2, f80)) void; export fn z(p: *@Vector(2, f80)) void { c(p.*); }", "of f80 as C does ('@Vector(2, f80)')" },
-            .{ "export fn z(p: *@Vector(3, f80)) @Vector(3, f80) { return p.*; }", "of f80 as C does ('@Vector(3, f80)')" },
-            .{ "export fn z(_: @Vector(257, bool)) void {}", "of this many bools as C does ('@Vector(257, bool)')" },
-            .{ "extern fn c() @Vector(384, bool); export fn z() void { _ = c(); }", "of this many bools as C does ('@Vector(384, bool)')" },
-            .{ "export fn z(_: @Vector(65, bool)) callconv(.{ .x86_64_preserve_none = .{} }) void {}", "of over 64 bools with preserve_none as C does ('@Vector(65, bool)')" },
-            .{ "export fn z(_: i128, _: i128, _: i128, _: i128, _: i128, _: i64, _: i128) callconv(.{ .x86_64_preserve_none = .{} }) void {}", "a 128-bit integer after 11 others with preserve_none" },
-            .{ "export fn z(_: i128, _: i128, _: i128, _: i128, _: i128, _: i64, _: extern struct { a: [3]i64 }) callconv(.{ .x86_64_preserve_none = .{} }) @Vector(2, u128) { return undefined; }", "a value in memory as C does after 11 integers with preserve_none" },
-            .{ "export fn z(_: @Vector(2, f80)) callconv(.{ .x86_64_win = .{} }) void {}", "of f80 as C does ('@Vector(2, f80)')" },
-            .{ "extern fn c() callconv(.{ .x86_64_win = .{} }) @Vector(2, f128); export fn z() void { _ = c(); }", "of f128 in the Windows calling convention as C does ('@Vector(2, f128)')" },
-            .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(2, f128)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(2, f128)')" },
-            .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(129, bool)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(129, bool)')" },
-        }) |case| {
-            // Debug refuses preserve_none, and has its own rule for Win64.
-            const modes: []const std.lang.Optimize = if (std.mem.find(u8, case[0], "callconv") != null) &.{.fast} else &.{ .fast, .debug };
-            for (modes) |mode| {
-                const built = try build(arena, .{
-                    .root = main_file,
-                    .files = &.{.{ .path = main_file, .bytes = try arena.print("{s} pub fn main() void {{}} pub const panic = @import(\"std\").debug.no_panic;", .{case[0]}) }},
-                    .target = target,
-                    .optimize = mode,
-                });
-                testing.expect(std.mem.find(u8, built.errors, case[1]) != null) catch |err| {
-                    print("want '{s}' in '{s}' ({t})\n", .{ case[1], built.errors, mode });
-                    return err;
-                };
-            }
-        }
-    }
-}
-
-// The signatures are those that Zig 0.17.1's Clang gives the same C functions,
-// with `double` for its `<1 x double>` and `<2 x double>` for its `<2 x i64>`.
-// A preserve_none argument in memory is `ptr`, which its LLVM 22 makes of
-// `byval` while a register is left and LLVM 23 does not.
-test "the release modes give C functions Clang's signatures" {
+test "vectors that bs does not pass as Clang does are errors" {
     var pool: std.heap.ArenaAllocator = .init(testing.allocator);
     defer pool.deinit();
     const arena = pool.allocator();
     for ([_][2][]const u8{
-        .{ "(_: V(65, bool), _: L) V(65, bool)", "<65 x i1> (<65 x i1>, i64, i64)" },
-        // Clang counts a register for a vector of bools or an f80, and none
-        // for the pointer to a vector result.
-        .{ "(_: V(65, bool), _: V(1, f80), _: f64, _: f64, _: f64, _: f64, _: f64, _: D) void", "void (<65 x i1>, <1 x x86_fp80>, double, double, double, double, double, ptr byval([16 x i8]) align 8)" },
-        .{ "(_: i64, _: i64, _: i64, _: i64, _: L) V(128, bool)", "<128 x i1> (i64, i64, i64, i64, i64, i64)" },
-        .{ "(_: i64, _: i64, _: i64, _: L) B", "void (ptr sret([24 x i8]) align 8, i64, i64, i64, i64, i64)" },
-        .{ "(_: i64, _: i64, _: i64, _: i64, _: L) B", "void (ptr sret([24 x i8]) align 8, i64, i64, i64, i64, ptr byval([16 x i8]) align 8)" },
-        .{ "(_: V(1, u128)) V(1, u128)", "<2 x double> (<2 x double>)" },
-        .{ "(_: V(1, f64)) V(1, f64)", "double (ptr byval([8 x i8]) align 8)" },
-        .{ "(_: L, _: L, _: L, _: V(1, f64), _: L) void", "void (i64, i64, i64, i64, i64, i64, i64, ptr byval([16 x i8]) align 8)" },
-        .{ "(_: L, _: L, _: L, _: L, _: V(1, f64), _: i64) callconv(.{ .x86_64_preserve_none = .{} }) void", "void (i64, i64, i64, i64, i64, i64, ptr, i64, i64)" },
-        .{ "(_: B) callconv(.{ .x86_64_preserve_none = .{} }) void", "void (ptr)" },
-        // That LLVM has twelve registers for it, but six for narrow integers.
-        .{ "(_: L, _: i128, _: i64, _: i64, _: i64, _: i64, _: i64, _: i32, _: B, _: B) callconv(.{ .x86_64_preserve_none = .{} }) B", "void (ptr sret([24 x i8]) align 8, i64, i64, i128, i64, i64, i64, i64, i64, i32, ptr, ptr byval([24 x i8]) align 8)" },
-        .{ "(_: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: bool, _: i64, _: i64, _: i64, _: i64, _: i64, _: B, _: B) callconv(.{ .x86_64_preserve_none = .{} }) void", "void (i8 zeroext, i8 zeroext, i8 zeroext, i8 zeroext, i8 zeroext, i8 zeroext, i1 zeroext, i64, i64, i64, i64, i64, ptr, ptr byval([24 x i8]) align 8)" },
-        // As a `__fp16` field.
-        .{ "(_: extern struct { a: f32, b: f32, c: f16 }) void", "void (ptr byval([12 x i8]) align 8)" },
-        // An unaligned field puts a struct in memory.
-        .{ "(_: extern struct { a: u8, b: f64 align(1) }) void", "void (ptr byval([9 x i8]) align 8)" },
-        // An i128 is never half on the stack.
-        .{ "(_: extern struct { a: [1]i128 }, _: extern union { a: i64, b: i128 }, _: extern union { a: f128, b: i128 }) void", "void (i128, i128, i64, i64)" },
-        // Clang leaves out the padding, and preserve_none has other
-        // registers for an i32 than for an i64.
-        .{ "(_: extern struct { a: i64, b: i32 }, _: extern struct { a: i64, b: u8, c: u8 }, _: extern union { a: u8 align(8), b: u16 }) callconv(.{ .x86_64_preserve_none = .{} }) void", "void (i64, i32, i64, i64, i16)" },
-        // With AVX, Clang overlooks a union's arrays of over 16 bytes.
-        .{ "(_: extern union { a: f128, b: [3]f64 }, _: extern union { a: f64, b: [3]f64 }) void", "void (<4 x double>, ptr byval([24 x i8]) align 8)" },
-        .{ "(_: V(2, f32), _: V(1, u128), _: V(8, bool), _: V(1, f128)) callconv(.{ .x86_64_win = .{} }) f80", "x86_fp80 (<2 x float>, <1 x i128>, <8 x i1>, <1 x fp128>)" },
-        .{ "() callconv(.{ .x86_64_win = .{} }) V(1, f128)", "<2 x i64> ()" },
+        .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(65, bool)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(65, bool)')" },
+        .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(1, f80)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(1, f80)')" },
+        .{ "extern fn c(@Vector(2, f80)) void; export fn z(p: *@Vector(2, f80)) void { c(p.*); }", "of f80 as C does ('@Vector(2, f80)')" },
+        .{ "export fn z(p: *@Vector(3, f80)) @Vector(3, f80) { return p.*; }", "of f80 as C does ('@Vector(3, f80)')" },
+        .{ "export fn z(_: @Vector(257, bool)) void {}", "of this many bools as C does ('@Vector(257, bool)')" },
+        .{ "extern fn c() @Vector(384, bool); export fn z() void { _ = c(); }", "of this many bools as C does ('@Vector(384, bool)')" },
+        .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(2, f128)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(2, f128)')" },
+        .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(129, bool)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(129, bool)')" },
     }) |case| {
         const built = try build(arena, .{
             .root = main_file,
-            .files = &.{.{ .path = main_file, .bytes = try arena.print(
-                \\fn V(n: comptime_int, T: type) type {{ return @Vector(n, T); }}
-                \\const L = extern struct {{ a: i64, b: i64 }};
-                \\const D = extern struct {{ a: f64, b: f64 }};
-                \\const B = extern struct {{ a: i64, b: i64, c: i64 }};
-                \\pub const panic = @import("std").debug.no_panic;
-                \\export fn z{s} {{ return undefined; }}
-                \\pub fn main() void {{}}
-            , .{case[0]}) }},
-            .target = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 } },
-            .optimize = .fast,
+            .files = &.{.{ .path = main_file, .bytes = try arena.print("{s} pub fn main() void {{}} pub const panic = @import(\"std\").debug.no_panic;", .{case[0]}) }},
         });
-        try testing.expectEqualStrings("", built.errors);
-        // The line that defines what `z` is an alias of, without names and
-        // attributes that say nothing of registers.
-        const image = built.image.?;
-        const name = std.mem.cutScalar(u8, std.mem.cut(u8, image, "@\"z\" = alias i8, ptr ").?[1], '\n').?[0];
-        const line = std.mem.cut(u8, std.mem.cut(u8, image, try arena.print("{s}(", .{name})).?[1], ") unnamed_addr").?[0];
-        const start = std.mem.cutLast(u8, image[0 .. @intFromPtr(line.ptr) - @intFromPtr(image.ptr)], "define internal ").?[1];
-        var got: std.ArrayList(u8) = .empty;
-        const result = start[0 .. start.len - name.len - 1];
-        try got.print(arena, "{s}(", .{std.mem.cutPrefix(u8, result, "preserve_nonecc ") orelse std.mem.cutPrefix(u8, result, "win64cc ") orelse result});
-        var words = std.mem.splitScalar(u8, line, ' ');
-        while (words.next()) |word| {
-            for ([_][]const u8{ "dead_on_unwind", "noalias", "nonnull", "writable" }) |attribute| {
-                if (std.mem.eql(u8, word, attribute)) break;
-            } else if (word.len != 0 and word[0] == '%') {
-                if (std.mem.endsWith(u8, word, ",")) try got.append(arena, ',');
-            } else try got.print(arena, "{s}{s}", .{ if (got.items[got.items.len - 1] == '(') "" else " ", word });
-        }
-        try got.append(arena, ')');
-        try testing.expectEqualStrings(case[1], got.items);
+        testing.expect(std.mem.find(u8, built.errors, case[1]) != null) catch |err| {
+            print("want '{s}' in '{s}'\n", .{ case[1], built.errors });
+            return err;
+        };
     }
 }
 

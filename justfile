@@ -30,11 +30,6 @@ unit *ARGS:
 fast:
     zig build test-fast -j$(({{ num_cpus() }} * 2)) --summary failures
 
-[doc("The release modes, through LLVM: test/programs/corpus and upstream's test/behavior and test/c_abi in ReleaseSafe and ReleaseFast")]
-[group("test")]
-release-modes:
-    zig build test-release --summary failures
-
 [doc("Check generated programs with upstream, then with bs. Pass part of a case's name to run only those")]
 [group("test")]
 generated case="":
@@ -114,7 +109,7 @@ fmt:
 
 [doc("What CI blocks on: the tests, lint, ziglint, and conformance (behavior and std)")]
 [group("ci")]
-ci: test release-modes lint ziglint conformance (conformance "--std")
+ci: test lint ziglint conformance (conformance "--std")
 
 [doc("What the macOS CI job runs: the tests that a Mac can run and both conformance measures, in one job")]
 [group("ci")]

@@ -1,5 +1,5 @@
 //! How the x86_64 System V C convention passes a value, by its type
-//! (psABI 3.2.3). bs's own backend and the LLVM emitter both follow it.
+//! (psABI 3.2.3).
 
 const std = @import("std");
 
@@ -34,7 +34,7 @@ pub const Eb = enum { none, int, sse, sseup, x87, x87up, memory };
 pub const Class = union(enum) { none, int, int_pair, sse, agg: [2]Eb, x87, memory, xwords: u8, qwords3: Eb, elems: u8 };
 
 /// The class of an argument, or of a result, of type `ty` on a CPU without
-/// AVX. The LLVM emitter asks it only about vectors of up to 16 bytes.
+/// AVX.
 pub fn classify(ip: *const InternPool, ty: Index, is_ret: bool) Class {
     if (!Type.hasRuntimeBits(ip, ty)) return .none;
     switch (Type.class(ip, ty)) {
@@ -70,17 +70,6 @@ pub fn classify(ip: *const InternPool, ty: Index, is_ret: bool) Class {
         if (Type.class(ip, scalar) != .float and Type.abiSize(ip, scalar) == 16) return .int_pair;
     };
     return .{ .agg = ebs };
-}
-
-/// The bytes of integer word `offset` of aggregate or vector `ty` that Clang
-/// hands LLVM: those of its first field if the rest is padding. The
-/// preserve_none convention has other registers for 4 bytes than for 8.
-pub fn intWordBytes(ip: *const InternPool, ty: Index, offset: u64) u64 {
-    if (scalarAt(ip, ty, offset)) |scalar| if (Type.class(ip, scalar) != .float and Type.class(ip, scalar) != .vector) {
-        const size = Type.abiSize(ip, scalar);
-        if (size >= 8 or !hasData(ip, ty, offset + size, offset + 8)) return @min(8, size);
-    };
-    return @min(8, Type.abiSize(ip, ty) - offset);
 }
 
 /// The scalar at `offset` of `ty` in the type LLVM gets from Clang, which has
@@ -181,10 +170,6 @@ fn vectorClass(ip: *const InternPool, ty: Index, is_ret: bool) Class {
     return .memory;
 }
 
-pub fn isX87(ip: *const InternPool, ty: Index) bool {
-    return Type.class(ip, ty) == .float and Type.floatBits(ip, ty) == 80;
-}
-
 /// Whether `ty` is a vector of f128.
 pub fn isF128Vector(ip: *const InternPool, ty: Index) bool {
     const v = ip.keyAs(.vector_type, ty) orelse return false;
@@ -196,21 +181,6 @@ pub fn isWideVector(ip: *const InternPool, ty: Index) bool {
     if (Type.class(ip, ty) != .vector) return false;
     const v = ip.keyPayload(.vector_type, ty);
     return if (v.child == .bool_type) v.len > 128 else Type.abiSize(ip, v.child) * v.len > 16;
-}
-
-/// Whether the C convention passes wide vector `ty` in the YMM or ZMM
-/// registers of `cpu` rather than in memory, as Clang does. It counts a
-/// vector of bools so too, and leaves to LLVM where its elements go.
-pub fn inWideRegister(ip: *const InternPool, cpu: *const std.Target.Cpu, ty: Index) bool {
-    const register: u64 = if (cpu.has(.x86, .avx512f)) 64 else if (cpu.has(.x86, .avx)) 32 else return false;
-    const v = ip.keyPayload(.vector_type, ty);
-    if (v.child == .bool_type) return v.len <= 8 * register;
-    if (Type.class(ip, v.child) == .float and Type.floatBits(ip, v.child) == 80) return false;
-    const size = Type.abiSize(ip, v.child);
-    // Those of 128-bit integers are in memory, as GCC has them; upstream's
-    // are not.
-    if (size == 16 and Type.isInt(ip, v.child)) return false;
-    return size * v.len <= register;
 }
 
 /// Whether Clang passes aggregate `ty`, of over 16 bytes, in one YMM or ZMM
@@ -299,28 +269,12 @@ pub fn stackLayout(ip: *const InternPool, ty: Index) struct { size: u32, alignme
 pub const Free = struct {
     int: u8,
     sse: u8,
-    /// The general registers LLVM has left with preserve_none, the first in
-    /// the lowest bit: r12 to r15, the six of the C convention, r11, rax.
-    none: u12,
-    /// LLVM may have taken one of `none` for a pointer to a vector result.
-    none_unsure: bool,
 
     /// Before the arguments of a function that returns `ret_ty`.
     pub fn init(ip: *const InternPool, ret_ty: Index) Free {
         const in_memory = classify(ip, ret_ty, true) == .memory;
         const pointer = in_memory and Type.class(ip, ret_ty) != .vector;
-        var free: Free = .{ .int = if (pointer) 5 else 6, .sse = 8, .none = 0xfff, .none_unsure = in_memory and !pointer };
-        if (pointer) free.takeNone(64);
-        return free;
-    }
-
-    /// Takes the preserve_none registers of an integer of `bits`. One that
-    /// LLVM extends to 32 bits goes as in the C convention.
-    pub fn takeNone(free: *Free, bits: u16) void {
-        for (0..if (bits > 64) 2 else 1) |_| {
-            const usable = if (bits <= 16) free.none & 0b11_1111_0000 else free.none;
-            free.none ^= usable & (0 -% usable);
-        }
+        return .{ .int = if (pointer) 5 else 6, .sse = 8 };
     }
 
     /// Whether the next argument, of type `ty` and class `class`, goes as

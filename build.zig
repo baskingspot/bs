@@ -129,49 +129,6 @@ pub fn build(b: *std.Build) void {
     corpus_step.dependOn(&run_corpus.step);
     // Some of the programs are x86_64's alone.
     if (target.result.cpu.arch == .x86_64) fast_step.dependOn(corpus_step);
-    // LLVM takes a minute per mode, so this is not in the default suite. What
-    // LLVM is told must not change what a program does: the corpus also runs
-    // without it.
-    const release_step = b.step("test-release", "Check test/programs/corpus and upstream's test/behavior and test/c_abi in bs's release modes");
-    for ([_][]const u8{ "-OReleaseSafe", "-OReleaseFast" }) |mode| {
-        const compile = b.addRunArtifact(exe);
-        compile.addArgs(&.{ "build-exe", "-mcpu", "baseline", mode });
-        compile.addFileArg(b.path("test/programs/corpus/run.zig"));
-        for (0..10) |i| compile.addFileInput(b.path(b.fmt("test/programs/corpus/{d}.zig", .{i})));
-        const run = std.Build.Step.Run.create(b, b.fmt("run bs corpus {s}", .{mode}));
-        run.addFileArg(compile.addOutputFileArg2("corpus", .{ .prefix = "-femit-bin=" }));
-        run.expectExitCode(0);
-        release_step.dependOn(&run.step);
-        const trace = b.addRunArtifact(exe);
-        trace.addArgs(&.{ "run", mode, "-ferror-tracing" });
-        trace.addFileArg(b.path("test/programs/release/trace.zig"));
-        trace.expectExitCode(1);
-        for ([_][]const u8{ "error: Low\n", "trace.zig:7:16: ", "trace.zig:12:16: ", "trace.zig:18:16: " }) |line| trace.expectStdErrMatch(line);
-        release_step.dependOn(&trace.step);
-        // Upstream's suites once: ReleaseFast is what LLVM changes most.
-        if (std.mem.eql(u8, mode, "-OReleaseSafe")) continue;
-        const c_args = b.addRunArtifact(exe);
-        c_args.addArgs(&.{ "run", mode });
-        for ([_][]const u8{ "c_args.zig", "c_args.c" }) |path| c_args.addFileArg(b.path(b.fmt("test/link_input/{s}", .{path})));
-        c_args.expectExitCode(42);
-        release_step.dependOn(&c_args.step);
-        const c_abi = b.addRunArtifact(exe);
-        c_abi.addArgs(&.{ "test", mode, "-lc", "-target", "x86_64-linux-musl" });
-        for ([_][]const u8{ "main.zig", "cfuncs.c" }) |path| c_abi.addFileArg(b.path(b.fmt("upstream/test/c_abi/{s}", .{path})));
-        c_abi.expectExitCode(0);
-        release_step.dependOn(&c_abi.step);
-        const behavior = b.addRunArtifact(exe);
-        behavior.addArgs(&.{ "test", mode, "-target", "x86_64-linux" });
-        behavior.addFileArg(b.path("upstream/test/behavior.zig"));
-        behavior.expectExitCode(0);
-        release_step.dependOn(&behavior.step);
-    }
-    const deep = b.addRunArtifact(exe);
-    deep.addArgs(&.{ "run", "-OReleaseSafe" });
-    deep.addFileArg(b.path("test/programs/release/deep.zig"));
-    deep.expectStdErrMatch("Segmentation fault at address ");
-    deep.expectStdErrMatch(" in deep (");
-    release_step.dependOn(&deep.step);
     // Programs whose panics, traces and output are checked, one child each.
     const run_programs_step = b.step("test-programs", "Compile test/run's programs into executables with bs and run each in a child of them");
     for ([_]Programs{ .static, .glibc }) |set| addPrograms(b, exe, run_programs_step, &first.step, set);
@@ -524,7 +481,7 @@ pub fn build(b: *std.Build) void {
     addLinkTests(b, exe, link_step, &first.step);
     const build_step = b.step("test-build", "Check `bs build` end to end on test/build/hello");
     addBuildTest(b, exe, build_step);
-    const test_step = b.step("test", "Run bs's tests, but those of the release modes");
+    const test_step = b.step("test", "Run bs's tests");
     for ([_]*std.Build.Step{ unit_step, fast_step, link_step, build_step }) |part| test_step.dependOn(part);
     unit_step.dependOn(&b.addRunArtifact(unit_tests).step);
     const upstream_step = b.step("test-upstream", "Run the run tests with upstream zig, the oracle");

@@ -380,7 +380,7 @@ pub fn place(f: *Ssa, gpa: Allocator, ir: *const Ir, ip: *const InternPool, cove
             const term = f.blocks.items[@backingInt(block)].term;
             switch (term.tag) {
                 .branch => {
-                    const arms = ir.extraData(Ir.CondBr, datas[@backingInt(term.inst)].pl_op.payload).data.arms;
+                    const arms = ir.extraData(Ir.CondBr, datas[@backingInt(term.inst)].pl_op.payload).data.cover;
                     for (term.succ, [2]bool{ arms.then, arms.@"else" }) |succ, on| {
                         if (on and !f.endsCold(ir, succ)) covered[succ] = true;
                     }
@@ -1736,7 +1736,7 @@ fn brsTo(ir: *const Ir, body: []const Inst.Index, x: Inst.Index) bool {
 }
 
 /// Calls `ctx.visit(ir, body)` for each body instruction `inst` holds.
-pub fn forEachBody(ir: *const Ir, inst: Inst.Index, ctx: anytype) void {
+fn forEachBody(ir: *const Ir, inst: Inst.Index, ctx: anytype) void {
     const data = ir.instructions.items(.data)[@backingInt(inst)];
     switch (ir.instructions.items(.tag)[@backingInt(inst)]) {
         .block, .loop => {
@@ -3151,7 +3151,7 @@ test "blocks follow the structured IR's layout" {
     try insts.append(gpa, .{ .tag = .br, .data = .{ .br = .{ .block_inst = @fromBackingInt(1), .operand = .void_value } } });
     try insts.append(gpa, .{ .tag = .repeat, .data = .{ .repeat = .{ .loop_inst = @fromBackingInt(2) } } });
     try insts.append(gpa, .{ .tag = .ret, .data = .{ .un_op = .void_value } });
-    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 9, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{}, .cold = false };
+    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 9, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
     var f = test_empty;
     defer f.deinit(gpa);
     try f.build(gpa, &ir);
@@ -3187,7 +3187,7 @@ test "an empty body falls through" {
     };
     try insts.append(gpa, .{ .tag = .block, .data = .{ .ty_pl = .{ .ty = .void_type, .payload = 0 } } });
     try insts.append(gpa, .{ .tag = .ret, .data = .{ .un_op = .void_value } });
-    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 1, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{}, .cold = false };
+    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 1, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
     var f = test_empty;
     defer f.deinit(gpa);
     try f.build(gpa, &ir);
@@ -3226,7 +3226,7 @@ test "liveness extends over loops and ignores clobbers on paths that end" {
     try insts.append(gpa, .{ .tag = .breakpoint, .data = .{ .no_op = {} } });
     try insts.append(gpa, .{ .tag = .trap, .data = .{ .no_op = {} } });
     try insts.append(gpa, .{ .tag = .ret, .data = .{ .un_op = .void_value } });
-    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 11, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{}, .cold = false };
+    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 11, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
     var f = test_empty;
     defer f.deinit(gpa);
     try f.build(gpa, &ir);

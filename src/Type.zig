@@ -373,7 +373,7 @@ pub fn abiSize(ip: *const InternPool, ty: Index) u64 {
             var bytes = if (v.child == .bool_type) (v.len + 7) / 8 else v.len * abiSize(ip, v.child);
             // As LLVM on aarch64, a vector rounds up to a power of two
             // bytes, except one of soft floats (`softFloat`).
-            if ((ip.target.arch() == .aarch64 or ip.llvm) and bytes != 0 and !softFloat(ip, v.child))
+            if (ip.target.arch() == .aarch64 and bytes != 0 and !softFloat(ip, v.child))
                 bytes = std.math.ceilPowerOfTwoAssert(u64, bytes);
             break :blk std.mem.alignForward(u64, bytes, abiAlignment(ip, ty));
         },
@@ -425,10 +425,10 @@ pub fn abiAlignment(ip: *const InternPool, ty: Index) u64 {
         .vector => blk: {
             const v = ip.keyPayload(.vector_type, ty);
             if (v.len == 0) break :blk 1;
-            if (ip.target.arch() == .aarch64 or ip.llvm) {
+            if (ip.target.arch() == .aarch64) {
                 // LLVM's, as upstream's builds: the vector's bits in bytes,
-                // rounded up to a power of two and, on aarch64, capped at
-                // the stack alignment; a vector of soft floats is aligned
+                // rounded up to a power of two and capped at the stack
+                // alignment; a vector of soft floats is aligned
                 // as its elements.
                 if (softFloat(ip, v.child)) break :blk abiAlignment(ip, v.child);
                 const elem_bits: u64 = switch (class(ip, v.child)) {
@@ -439,7 +439,7 @@ pub fn abiAlignment(ip: *const InternPool, ty: Index) u64 {
                 };
                 if (elem_bits == 0) break :blk 1;
                 const bytes = (elem_bits * v.len + 7) / 8;
-                break :blk std.math.ceilPowerOfTwoAssert(u64, if (ip.target.arch() == .aarch64) @min(bytes, 16) else bytes);
+                break :blk std.math.ceilPowerOfTwoAssert(u64, @min(bytes, 16));
             }
             // Upstream's stage2_x86_64 rule for a CPU without AVX.
             if (v.child == .bool_type) break :blk if (v.len > 64) 16 else std.math.ceilPowerOfTwoAssert(u64, (v.len + 7) / 8);

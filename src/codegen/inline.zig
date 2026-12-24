@@ -565,7 +565,7 @@ pub const Copier = struct {
                 try c.body(it.elseBody());
             },
         }
-        c.insts.set(@backingInt(c.index(i)), .{ .tag = tag, .data = data, .facts = from.instructions.items(.facts)[@backingInt(i)] });
+        c.insts.set(@backingInt(c.index(i)), .{ .tag = tag, .data = data });
     }
 };
 
@@ -756,7 +756,7 @@ const Hasher = struct {
         const data = ir.instructions.items(.data)[@backingInt(i)];
         const tag = ir.instructions.items(.tag)[@backingInt(i)];
         try h.word(h.number(i));
-        try h.word(@as(u32, @as(u8, @bitCast(ir.instructions.items(.facts)[@backingInt(i)]))) << 8 | @backingInt(tag));
+        try h.word(@backingInt(tag));
         switch (tag) {
             .unreach, .trap, .breakpoint, .dbg_inline_end, .ret_addr, .frame_addr => {},
             .arg => {

@@ -13,6 +13,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const builtin = @import("builtin");
 
 const cache = @import("cache.zig");
@@ -36,6 +37,8 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         lib_override = user_args[0]["--zig-lib=".len..];
         user_args = user_args[1..];
     }
+    if (releaseRequest(user_args)) |flag|
+        diag.fatal("bs builds only Debug, and '{s}' asks for a release build; run it with upstream zig {s}: zig build {s}", .{ flag, toolchain.version, try std.mem.join(arena, " ", args) });
     const cwd = try std.process.currentPathAlloc(io, arena);
     const dirs = Frontend.resolveCacheDirs(arena, io, env, .{ .local_is_global = true });
     const global = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, dirs.global });
@@ -98,6 +101,29 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         .stopped => |sig| diag.fatal("the following build command stopped with signal {t}:\n{s}", .{ sig, cmd }),
         .unknown => diag.fatal("the following build command crashed:\n{s}", .{cmd}),
     }
+}
+
+/// The argument of `bs build` that asks for a release build, if any (owner,
+/// 2026-12-24): the options that `std.Build.standardOptimizeOption` reads. A
+/// step that the build script itself makes in a release mode goes to upstream
+/// zig (`Options.handOff`).
+fn releaseRequest(user_args: []const []const u8) ?[]const u8 {
+    for (user_args) |arg| {
+        if (std.mem.eql(u8, arg, "--")) return null;
+        for ([_][]const u8{ "--release", "-Drelease", "-Drelease=true" }) |flag| if (std.mem.eql(u8, arg, flag)) return arg;
+        if (std.mem.cutPrefix(u8, arg, "--release=")) |mode| if (!std.mem.eql(u8, mode, "off")) return arg;
+        if (std.mem.cutPrefix(u8, arg, "-Doptimize=")) |mode| if (!std.ascii.eqlIgnoreCase(mode, "debug")) return arg;
+    }
+    return null;
+}
+
+test "bs build refuses release builds" {
+    for ([_][]const u8{ "--release", "--release=fast", "-Drelease", "-Drelease=true", "-Doptimize=safe", "-Doptimize=ReleaseSmall" }) |arg| {
+        try testing.expectEqualStrings(arg, releaseRequest(&.{ "test", arg }).?);
+        // The program's.
+        try testing.expectEqual(null, releaseRequest(&.{ "run", "--", arg }));
+    }
+    try testing.expectEqual(null, releaseRequest(&.{ "test", "--release=off", "-Doptimize=debug", "-Doptimize=Debug", "-Drelease=false", "-Drelease-notes=x" }));
 }
 
 /// The environment variable that names the directory where a compile step

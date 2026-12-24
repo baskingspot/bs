@@ -20,12 +20,6 @@ gpa: Allocator,
 target: std.Target,
 single_threaded: bool,
 link_libc: bool,
-/// With a mode other than Debug, `finish` returns LLVM IR, not an image.
-optimize: std.lang.Optimize,
-/// No debug info in a release mode.
-strip: bool,
-/// What LLVM is told about the program.
-facts: core.llvm.Facts,
 run: ?*Run = null,
 /// The failed build's diagnostics, until the next `start` or `deinit`.
 arena: std.heap.ArenaAllocator,
@@ -64,9 +58,6 @@ pub fn init(gpa: Allocator) Session {
         .target = undefined,
         .single_threaded = false,
         .link_libc = false,
-        .optimize = .debug,
-        .strip = false,
-        .facts = .{},
         .arena = .init(gpa),
         .diagnostics = &.{},
         .inputs = .empty,
@@ -79,9 +70,7 @@ pub fn deinit(s: *Session) void {
     s.* = undefined;
 }
 
-/// As upstream's defaults, which take LLVM for a release mode.
 fn backend(s: *const Session) std.lang.CompilerBackend {
-    if (s.optimize != .debug) return .stage2_llvm;
     return core.Target.of(&s.target).?.backend(false);
 }
 
@@ -91,8 +80,7 @@ fn backend(s: *const Session) std.lang.CompilerBackend {
 /// borrowed until `finish` or `cancel`.
 pub fn start(s: *Session, request: Request) !?[]const u8 {
     if (s.run != null) return error.Busy;
-    const target = core.Target.of(&s.target) orelse return error.UnsupportedTarget;
-    if (s.optimize != .debug and target != .x86_64_linux) return error.UnsupportedTarget;
+    if (core.Target.of(&s.target) == null) return error.UnsupportedTarget;
     _ = s.arena.reset(.retain_capacity);
     s.diagnostics = &.{};
     s.inputs = .empty;
@@ -144,18 +132,16 @@ fn next(s: *Session) !?[]const u8 {
     }
 }
 
-/// Links the analyzed program in memory, or returns its LLVM IR in a
-/// release mode. The caller owns the bytes.
+/// Links the analyzed program in memory and returns the image, which
+/// the caller owns.
 pub fn finish(s: *Session) ![]u8 {
     const r = s.run orelse return error.Idle;
     defer s.cancel();
     r.decide(.link);
     assert(r.wait() == .done);
-    const result = try r.result orelse return error.LinkFailed;
-    r.result = @as(?core.Result, null);
-    return switch (result) {
-        .image, .llvm_ir => |bytes| bytes,
-    };
+    const image = try r.result orelse return error.LinkFailed;
+    r.result = @as(?[]u8, null);
+    return image;
 }
 
 pub fn cancel(s: *Session) void {
@@ -163,9 +149,7 @@ pub fn cancel(s: *Session) void {
     r.decide(.stop);
     r.thread.join();
     // `next` or `finish` already returned an error.
-    if (r.result catch null) |result| switch (result) {
-        .image, .llvm_ir => |bytes| s.gpa.free(bytes),
-    };
+    if (r.result catch null) |image| s.gpa.free(image);
     r.destroy();
     s.run = null;
 }
@@ -191,7 +175,7 @@ const Run = struct {
     analyzed_ok: bool = false,
     decision: enum { none, link, stop } = .none,
     finished: bool = false,
-    result: anyerror!?core.Result = @as(?core.Result, null),
+    result: anyerror!?[]u8 = @as(?[]u8, null),
 
     const Answer = union(enum) { wanted, ready: []const u8, failed: ReadError };
     const ReadError = error{ IsDir, AccessDenied, FileNotFound };
@@ -217,7 +201,6 @@ const Run = struct {
         const libc = exe and s.link_libc;
         const real = r.threaded.io();
         r.cwd = try std.process.currentPathAlloc(real, arena);
-        const release = s.optimize != .debug;
         try r.files.put(arena, builtin_dir ++ "builtin.zig", .{
             .ready = try core.Builtin.generate(arena, .{
                 .output_mode = output,
@@ -231,16 +214,16 @@ const Run = struct {
                 .macos = if (s.target.os.tag == .macos) s.target.os.version_range.semver else core.Builtin.macos_default,
                 .cpu = s.target.cpu,
                 .target = core.Target.of(&s.target).?,
-                .optimize = s.optimize,
+                .optimize = .debug,
                 .zig_backend = s.backend(),
-                .error_tracing = !release,
-                .valgrind = !release,
-                .strip = s.strip,
+                .error_tracing = true,
+                .valgrind = true,
+                .strip = false,
             }),
         });
         r.asked += 1;
         const root = r.request.root;
-        const inputs = if (exe and !libc and !r.request.check and !release) r.request.inputs else &.{};
+        const inputs = if (exe and !libc and !r.request.check) r.request.inputs else &.{};
         return .{
             .zig_lib_dir = r.request.zig_lib_dir,
             .frontend = .{
@@ -250,10 +233,9 @@ const Run = struct {
                 .root_deps = r.request.root_deps,
                 .modules = r.request.modules,
                 .c_runtimes = inputs.len != 0,
-                .optimize = s.optimize,
-                .error_tracing = !release,
+                .optimize = .debug,
+                .error_tracing = true,
             },
-            .zir_cache = null,
             .target = s.target,
             .backend = s.backend(),
             .output = output,
@@ -265,20 +247,6 @@ const Run = struct {
             .test_filters = r.request.tests orelse &.{},
             .entry = r.request.entry,
             .inputs = inputs,
-            .release = if (release) .{
-                .safe = s.optimize == .safe,
-                .facts = s.facts,
-                .comp_dir = r.cwd,
-                .executable = exe and !libc,
-                .debug_info = !s.strip,
-                .unwind_tables = true,
-                .merge = true,
-                .thread = true,
-                .prune = true,
-                .forward = true,
-                .in_result = true,
-            } else null,
-            .rt_root = null,
         };
     }
 
