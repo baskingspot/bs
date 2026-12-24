@@ -7434,6 +7434,28 @@ So the target is Sema's function bodies plus CodeGen: 155 of 180 ms on
 hello with ZIR warm, 470 of 720 ms on the generated program, and 10 of 10.8 s
 on binary.zig.
 
+### What cold builds of real programs cost (measured 2026-12-24)
+
+Wall ms, medians of 5 on a 4-core orb, before and after the evaluator's
+unboxed integers, the IR passes on the CodeGen workers, error locations
+found only for errors, and the parallel record. "Local" has an empty
+local cache, a warm global one and no donor.
+
+| Program | Cold | Local |
+|---|---|---|
+| hello | 489 → 514 | 238 → 200 |
+| zf | 730 → 723 | 401 → 332 |
+| vaxis | 800 → 654 | 392 → 374 |
+| zls | 2147 → 2058 | 1523 → 1337 |
+| zx | 4217 → 3367 | 2903 → 2390 |
+| zwasm | 2842 → 2322 | 2055 → 1564 |
+| revo | 3602 → 2898 | 2182 → 1726 |
+
+Edit builds (40 to 75 ms for the last four) and warm ones (2 to 4 ms) did
+not change. Zig 0.17.1's Debug takes 9163 ms cold for zwasm and 8128 for
+revo. The one Sema thread is now the critical path of every one of these,
+with a flat profile.
+
 ### Sema on upstream's compiler (measured 2026-11-03)
 
 bench.py's `zig` workload (upstream's src/main.zig without LLVM) is the
