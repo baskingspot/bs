@@ -16,6 +16,9 @@ pub const Kind = enum {
     kill,
     /// The operation fails.
     fail,
+    /// The operation waits, up to 200 ms, for what another build does after
+    /// the one before it.
+    wait,
     /// The operation, which takes a compilation's lock, waits for it while
     /// maintenance of `local` deletes the compilation.
     evict,
@@ -32,12 +35,14 @@ count: std.atomic.Value(u32),
 /// this name.
 only: ?struct { op: []const u8, path: []const u8 },
 local: ?Io.Dir,
+/// Pipes: written when `Kind.wait` starts to wait, and read for its end.
+wait: [2]Io.File.Handle,
 /// The file of the last write counted: a kill in one of the writes of a
 /// file that is not in place yet is as good as one in any other.
 written: Io.File.Handle,
 
 pub fn init(kind: Kind, at: u32) Faults {
-    return .{ .kind = kind, .at = at, .count = .init(0), .only = null, .local = null, .written = -1 };
+    return .{ .kind = kind, .at = at, .count = .init(0), .only = null, .local = null, .wait = undefined, .written = -1 };
 }
 
 var current: *Faults = undefined;
@@ -98,6 +103,12 @@ fn Hook(comptime name: []const u8) type {
         fn check(args: anytype) ErrorSet!void {
             if (!hit(name, if (path_at) |i| args[i] else "")) return;
             if (current.kind == .kill) die();
+            if (current.kind == .wait) {
+                _ = linux.write(current.wait[0], "x", 1);
+                var fds = [_]linux.pollfd{.{ .fd = current.wait[1], .events = linux.POLL.IN, .revents = 0 }};
+                _ = linux.poll(&fds, 1, 200);
+                return;
+            }
             const members = @typeInfo(ErrorSet).error_set;
             const has = comptime for (members.error_names.?) |n| {
                 if (std.mem.eql(u8, n, "NoSpaceLeft")) break true;

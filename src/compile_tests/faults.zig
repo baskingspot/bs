@@ -129,6 +129,42 @@ test "an object put back after a build that was killed or could not record it is
     }.check);
 }
 
+test "a build keeps the output only if no other wrote it since" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const a: Project.Options = .{ .verify = false, .eager = true, .cwd = "a" };
+            const b: Project.Options = .{ .verify = false, .eager = true, .cwd = "b" };
+            for ([_]Project.Options{ a, b, a, b }, 1..) |o, i| {
+                try write(p, try p.arena.print("{s}/m.zig", .{o.cwd.?}), @intCast(i));
+                try expectRuns(p, o, @intCast(i));
+            }
+            // a's edit build stops once it has linked, for b's to write the
+            // output, or to wait for its turn.
+            try write(p, "a/m.zig", 5);
+            const linked = try Io.Threaded.pipe2(.{});
+            const go = try Io.Threaded.pipe2(.{});
+            var faults: Faults = .init(.wait, 0);
+            faults.only = .{ .op = "dirRename", .path = "manifest" };
+            faults.wait = .{ linked[1], go[0] };
+            const other: i32 = @intCast(linux.fork());
+            if (other == 0) {
+                var byte: [1]u8 = undefined;
+                _ = linux.read(linked[0], &byte, 1);
+                const status = buildWith(p, b, .init(.kill, std.math.maxInt(u32))) catch 1;
+                _ = linux.write(go[1], &byte, 1);
+                linux.exit_group(@intFromBool(status != 0));
+            }
+            try testing.expectEqual(0, try buildWith(p, a, faults));
+            var status: i32 = undefined;
+            while (linux.errno(linux.wait4(other, &status, 0, null)) == .INTR) {}
+            try testing.expectEqual(0, status);
+            for (linked ++ go) |fd| _ = linux.close(fd);
+            try expectRuns(p, a, 5);
+            try expectRuns(p, b, 4);
+        }
+    }.check);
+}
+
 test "an edit that the cache failed to record is undone" {
     try with(struct {
         fn check(p: *Project) !void {

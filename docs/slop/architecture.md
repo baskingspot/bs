@@ -8614,6 +8614,11 @@ state. Built for step 1:
   built yet; nothing scans `o/`, which upstream's outputs share).
   bs also creates `<local cache>/tmp`, which upstream's compiler creates
   and the runner writes into.
+- **An output's writers take turns** (`cache.OutputLock`), from before a link
+  writes the output until its stat is noted, whichever compilation they build:
+  two can have one `-femit-bin`, and the linker writes over the old file. The
+  lock files are in the global cache's `bs/tmp`, named by the output's path.
+  A build that cannot take its turn links but notes nothing.
 - **Every update gets an answer.** The runner forgets a step's inputs before
   it asks for an update, so a step whose bs ends without an answer is never
   built again under `--watch`. bs reads a source again to show its errors;

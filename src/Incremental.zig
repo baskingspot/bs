@@ -60,6 +60,8 @@ io: Io,
 global: Io.Dir,
 /// `<local cache>`, whose compilation directories `record` trims.
 local: Io.Dir,
+/// Held from before a link writes the output until its stat is noted.
+output_lock: ?cache.OutputLock,
 /// The size limit of the store and of the local cache's compilation
 /// directories (`BS_CACHE_MAX_SIZE`).
 max_bytes: u64,
@@ -254,6 +256,7 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .build_start = build_start,
         .timing = timing,
         .local_is_global = local_is_global,
+        .output_lock = null,
         .max_bytes = cache.default_max_bytes,
         .own_mem = .{},
         .donors = true,
@@ -358,6 +361,7 @@ pub fn outputDigests(key: Hash) [2][16]u8 {
 }
 
 pub fn close(inc: *Incremental) void {
+    inc.releaseOutput();
     if (inc.recording) |*f| {
         var r = f.cancel(inc.io) catch null;
         if (r) |*rec| rec.discard(inc);
@@ -470,6 +474,7 @@ pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u
         // build that follows records them itself.
         if (restat) |*d| d.deinit();
         restat = null;
+        inc.releaseOutput();
         return false;
     };
     if (objects_changed != 0) {
@@ -480,7 +485,7 @@ pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u
             recorded = true;
         } else |_| {}
     }
-    if (recorded) inc.noteOutput(out_dir, sub_path);
+    if (recorded) inc.noteOutput(out_dir, sub_path) else inc.releaseOutput();
     if (objects_changed != 0) {
         if (inc.timing) print("cache: {d} link inputs changed and nothing else; relinked {d} atoms from the manifest in {d:.2} ms\n", .{ objects_changed, linked.atoms, ms(t0, now(io)) });
         return true;
@@ -637,6 +642,7 @@ fn outputUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u8) boo
     const bytes = inc.dir.readFile(io, output_name, &buf) catch return false;
     if (bytes.len < @sizeOf(OutputStat) or !std.mem.eql(u8, bytes[@sizeOf(OutputStat)..], sub_path)) return false;
     const want = std.mem.bytesToValue(OutputStat, bytes[0..@sizeOf(OutputStat)]);
+    if (inc.renew_output) inc.takeOutput(out_dir, sub_path);
     const stat = out_dir.statFile(io, sub_path, .{}) catch return false;
     if (stat.inode != want.inode or stat.size != want.size or stat.ctime.toNanoseconds() != want.ctime) return false;
     if (inc.renew_output) {
@@ -646,11 +652,15 @@ fn outputUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u8) boo
     return true;
 }
 
-/// Records the stat of the output a link just wrote. Best effort.
-pub fn noteOutput(inc: *const Incremental, out_dir: Io.Dir, sub_path: []const u8) void {
+/// Records the stat of the output a link just wrote, and ends the build's
+/// turn on it. Best effort.
+pub fn noteOutput(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u8) void {
     const io = inc.io;
+    // Without the turn, the output may be another build's.
+    const l = inc.output_lock orelse return;
+    defer inc.releaseOutput();
     if (sub_path.len > 4096) return;
-    const stat = out_dir.statFile(io, sub_path, .{}) catch return;
+    const stat = l.written(io, out_dir, sub_path) catch return;
     const os: OutputStat = .{ .inode = @intCast(stat.inode), .size = stat.size, .ctime = @intCast(stat.ctime.toNanoseconds()) };
     cache.writeReplace(io, inc.dir, output_name, &.{ std.mem.asBytes(&os), sub_path }) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
 }
@@ -690,9 +700,20 @@ fn noteBaseRebound(inc: *const Incremental, ids: [2]Hash) void {
     cache.writeReplace(inc.io, inc.dir, rebound_name, &.{std.mem.asBytes(&ids)}) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
 }
 
+/// Waits for the build's turn on its output, until `noteOutput`.
+fn takeOutput(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u8) void {
+    if (inc.output_lock == null) inc.output_lock = cache.OutputLock.init(inc.io, inc.global, out_dir, sub_path) catch null;
+}
+
+fn releaseOutput(inc: *Incremental) void {
+    if (inc.output_lock) |*l| l.deinit(inc.io);
+    inc.output_lock = null;
+}
+
 /// Forgets the output's stat before a link replaces the output, so that
 /// a link that fails halfway does not leave it matching.
-fn forgetOutput(inc: *const Incremental) void {
+fn forgetOutput(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u8) void {
+    inc.takeOutput(out_dir, sub_path);
     inc.dir.deleteFile(inc.io, output_name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
 }
 
@@ -710,7 +731,7 @@ pub fn isLinkInput(key: []const u8) bool {
 fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const u8) !?Linked {
     const gpa = inc.gpa;
     const io = inc.io;
-    inc.forgetOutput();
+    inc.forgetOutput(out_dir, sub_path);
     var pack: Pack = try .open(io, inc.dir);
     defer pack.close(gpa, io);
     if (pack.id != m.pack_id) return inc.noLink("the pack is not the manifest's", .{});
@@ -2891,8 +2912,8 @@ fn defaultsResultHash(ip: *const InternPool, ty: InternPool.Index) Hash {
 /// thread: `record` needs only the atoms and the Zcu, which the link does
 /// not change, so it runs alongside the link. `finishRecord` keeps or
 /// discards it. `fe`, `zcu`, and `emit` must not change until then.
-pub fn startRecord(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) void {
-    inc.forgetOutput();
+pub fn startRecord(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit, out_dir: Io.Dir, sub_path: []const u8) void {
+    inc.forgetOutput(out_dir, sub_path);
     inc.donor_tag = inc.donorTag(fe);
     if (inc.timing) if (inc.replay) |r| r.printStats();
     assert(inc.recording == null);
@@ -2964,8 +2985,9 @@ fn verifyReplay(inc: *Incremental) !void {
     const self = try std.process.executablePathAlloc(io, inc.gpa);
     defer inc.gpa.free(self);
     argv[0] = self;
-    // The child takes the compilation's lock.
+    // The child takes the compilation's lock, and writes the output.
     inc.lock.close(io);
+    inc.releaseOutput();
     // Under `--listen=-`, this process's stdin and stdout belong to the
     // build runner: the child gets an update of its own to build, and its
     // answer goes nowhere.
@@ -3011,7 +3033,8 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
     const m = &inc.prev.?;
     const old_log = m.overlay.len;
     // Before the log says that the output is this build's.
-    inc.forgetOutput();
+    inc.forgetOutput(out_dir, sub_path);
+    errdefer inc.releaseOutput();
     inc.dropDonorBase();
     errdefer inc.dropDonorBase();
     inc.recordDelta(fe, zcu, emit, r) catch |err| switch (err) {

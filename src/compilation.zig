@@ -428,7 +428,7 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
     if (rec) |*r| {
         // As `Incremental.renew_output`.
         const renew = job.opts.command == .run or (job.opts.command == .@"test" and job.opts.emit_bin == .default and !job.opts.listen);
-        if (job.environ_map.get("BS_CACHE_VERIFY") == null and try r.unchanged(init.arena.allocator(), init.io, out_path.?, renew, inputs)) return .{ .ok = .{ .cache_hit = true } };
+        if (job.environ_map.get("BS_CACHE_VERIFY") == null and try r.unchanged(init.arena.allocator(), init.io, job, out_path.?, renew, inputs)) return .{ .ok = .{ .cache_hit = true } };
         r.forget(init.io);
         try r.hashLinkInputs(init.arena.allocator(), init.io, job);
     }
@@ -580,7 +580,7 @@ const InputsRecord = struct {
     /// and `out_path` its recorded stat. Then appends the reported inputs
     /// to `inputs`, and with `renew` (`bs run`'s program and `bs test`'s
     /// binary in the cache, trimmed by mtime) renews the output's mtime.
-    fn unchanged(r: *InputsRecord, arena: Allocator, io: Io, out_path: []const u8, renew: bool, inputs: ?*std.ArrayList(u8)) !bool {
+    fn unchanged(r: *InputsRecord, arena: Allocator, io: Io, job: *const Job, out_path: []const u8, renew: bool, inputs: ?*std.ArrayList(u8)) !bool {
         const cwd = Io.Dir.cwd();
         const bytes = r.dir.readFileAlloc(io, file_name, arena, .unlimited) catch return false;
         if (!std.mem.startsWith(u8, bytes, magic)) return false;
@@ -620,6 +620,8 @@ const InputsRecord = struct {
         if (bytes.len - pos < @sizeOf(Output)) return false;
         var o = std.mem.bytesToValue(Output, bytes[pos..][0..@sizeOf(Output)]);
         if (bytes.len - pos - @sizeOf(Output) != o.path_len or !std.mem.eql(u8, bytes[pos + @sizeOf(Output) ..], out_path)) return false;
+        var lock = if (renew) outputLock(io, job, out_path) else null;
+        defer if (lock) |*l| l.deinit(io);
         const stat = cwd.statFile(io, out_path, .{}) catch return false;
         if (stat.inode != o.inode or stat.size != o.size or stat.ctime.toNanoseconds() != o.ctime) return false;
         if (renew) {
@@ -638,7 +640,7 @@ const InputsRecord = struct {
     /// sources `fe` loaded and the files `zcu` embedded, with the contents
     /// the build read; the files the C sources read (`c_inputs`, separated
     /// by zero bytes); and the link inputs. Best effort.
-    fn write(r: *const InputsRecord, arena: Allocator, io: Io, job: *const Job, fe: *const Frontend, zcu: *const Zcu, c_inputs: []const u8, out_path: []const u8) !void {
+    fn write(r: *const InputsRecord, arena: Allocator, io: Io, job: *const Job, fe: *const Frontend, zcu: *const Zcu, c_inputs: []const u8, out_path: []const u8, out_stat: Io.File.Stat) !void {
         var sources: std.ArrayList(Source) = .empty;
         var path_buf: std.ArrayList(u8) = .empty;
         for (fe.files.items) |*f| {
@@ -649,11 +651,11 @@ const InputsRecord = struct {
             try Incremental.inputPath(arena, &path_buf, fe, f.module, f.sub_path);
             try sources.append(arena, .{ .path = try arena.dupe(u8, path_buf.items), .hash = Frontend.hashSource(f.bytes) });
         }
-        return r.writeSources(arena, io, job, sources.items, c_inputs, out_path);
+        return r.writeSources(arena, io, job, sources.items, c_inputs, out_path, out_stat);
     }
 
     /// `write` with the Zig sources and embedded files as `sources`.
-    fn writeSources(r: *const InputsRecord, arena: Allocator, io: Io, job: *const Job, sources: []const Source, c_inputs: []const u8, out_path: []const u8) !void {
+    fn writeSources(r: *const InputsRecord, arena: Allocator, io: Io, job: *const Job, sources: []const Source, c_inputs: []const u8, out_path: []const u8, out_stat: Io.File.Stat) !void {
         var buf: std.ArrayList(u8) = .empty;
         try buf.appendSlice(arena, magic);
         for (sources) |s| if (!try r.add(arena, io, &buf, s.path, s.hash, true)) return;
@@ -674,8 +676,7 @@ const InputsRecord = struct {
             if (!try r.add(arena, io, &buf, path, hash, reported)) return;
         }
         try buf.appendSlice(arena, std.mem.asBytes(&std.mem.zeroes(Entry)));
-        const stat = Io.Dir.cwd().statFile(io, out_path, .{}) catch return;
-        const o: Output = .{ .inode = @intCast(stat.inode), .size = stat.size, .ctime = @intCast(stat.ctime.toNanoseconds()), .path_len = out_path.len };
+        const o: Output = .{ .inode = @intCast(out_stat.inode), .size = out_stat.size, .ctime = @intCast(out_stat.ctime.toNanoseconds()), .path_len = out_path.len };
         try buf.appendSlice(arena, std.mem.asBytes(&o));
         try buf.appendSlice(arena, out_path);
         cache.writeReplace(io, r.dir, file_name, &.{buf.items}) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
@@ -712,6 +713,13 @@ const InputsRecord = struct {
     }
 };
 
+/// The turn on `path` of a build without `Incremental`, which takes its own.
+fn outputLock(io: Io, job: *const Job, path: []const u8) ?cache.OutputLock {
+    const global = Io.Dir.cwd().createDirPathOpen(io, job.cache_dirs.global, .{}) catch return null;
+    defer global.close(io);
+    return cache.OutputLock.init(io, global, Io.Dir.cwd(), path) catch null;
+}
+
 /// A static library of C sources only: their objects in an archive. The
 /// archive stays when no source compiled and neither it nor an object
 /// changed since it was written (`CSource.archiveStamp`, kept under the
@@ -738,6 +746,8 @@ fn compileCOnly(init: std.process.Init, job: *const Job, batch: ?*CSource.Batch,
     if (inputs) |list| try appendCInputs(arena, list, c.inputs);
     if (c.errors.len != 0) return .{ .errors = try dupeDiagnostics(arena, c.errors) };
     const bin_path = alt_path orelse out_path orelse return .{ .ok = .{ .cache_hit = false } };
+    var lock = outputLock(io, job, bin_path);
+    defer if (lock) |*l| l.deinit(io);
     if (job.opts.command.isObj()) {
         if (!try writeMerged(init, bin_path, null, job.opts.link_inputs, c.objects, job.opts.bs_target)) return .failed;
     } else {
@@ -750,7 +760,8 @@ fn compileCOnly(init: std.process.Init, job: *const Job, batch: ?*CSource.Batch,
         };
     }
     // Best effort: without the stamp, the next build writes the archive.
-    if (stamp_path) |sp| if (CSource.archiveStamp(batch.?, arena, bin_path) catch null) |stamp| {
+    const written = if (lock) |l| l.written(io, Io.Dir.cwd(), bin_path) catch null else null;
+    if (written != null) if (stamp_path) |sp| if (CSource.archiveStamp(batch.?, arena, bin_path) catch null) |stamp| {
         var bytes: [16]u8 = undefined;
         std.mem.writeInt(u128, &bytes, stamp, .little);
         Io.Dir.cwd().writeFile(io, .{ .sub_path = sp, .data = &bytes, .flags = .{} }) catch |err| switch (err) {
@@ -1280,7 +1291,9 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     // only if the link succeeds.
     // A lazy edit build links from the manifest it appends to.
     const lazy_linked = if (inc_opt) |i| try i.finishLazy(&fe, &zcu, &emit, Io.Dir.cwd(), bin_path) else null;
-    if (lazy_linked == null) if (inc_opt) |i| i.startRecord(&fe, &zcu, &emit);
+    var lock = if (inc_opt == null) outputLock(init.io, job, bin_path) else null;
+    defer if (lock) |*l| l.deinit(init.io);
+    if (lazy_linked == null) if (inc_opt) |i| i.startRecord(&fe, &zcu, &emit, Io.Dir.cwd(), bin_path);
     // A static library is its object in an archive (link/Archive.zig); an
     // object with object inputs or C sources merges them (`writeMerged`).
     // A lazy edit build writes either itself.
@@ -1315,10 +1328,11 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
         if (lazy_linked == null) i.noteOutput(Io.Dir.cwd(), bin_path);
         lint_state.record(init.io, i.dir);
     };
-    if (rec) |r| if (linked) {
+    const written = if (lock) |l| l.written(init.io, Io.Dir.cwd(), bin_path) catch null else null;
+    if (rec) |r| if (linked) if (written) |stat| {
         var c_inputs: std.ArrayList(u8) = .empty;
         if (c_batch) |b| try c_inputs.appendSlice(arena, (try b.wait()).inputs);
-        try r.write(arena, init.io, job, &fe, &zcu, c_inputs.items, bin_path);
+        try r.write(arena, init.io, job, &fe, &zcu, c_inputs.items, bin_path, stat);
         lint_state.record(init.io, r.dir);
     };
     stages.mark("cache record (after the link)");

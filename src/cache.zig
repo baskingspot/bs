@@ -84,6 +84,89 @@ pub fn lockCompilation(io: Io, local_cache: Io.Dir, key: Hash) !struct { Io.Dir,
     }
 }
 
+/// An output's writers take turns, and a build notes the stat it left its
+/// output with before the next one starts. Two compilations can have one
+/// output, and the linker writes over the old file: a build that took the
+/// other's stat for its own would keep the other's program.
+pub const OutputLock = struct {
+    file: Io.File,
+    /// The output's stat before the holder writes it.
+    before: ?Io.File.Stat,
+
+    /// Waits for the turn on `sub_path`. The lock file is in the global
+    /// cache's `bs/tmp`, as the compilations may have other local ones.
+    pub fn init(io: Io, global_cache: Io.Dir, out_dir: Io.Dir, sub_path: []const u8) !OutputLock {
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = buf[0..try out_dir.realPathFile(io, Io.Dir.path.dirname(sub_path) orelse ".", &buf)];
+        const key = hash(@truncate(hash(0, dir)), Io.Dir.path.basename(sub_path));
+        var name_buf: [64]u8 = undefined;
+        const name = std.mem.print(&name_buf, "bs/tmp/output-{x:0>32}", .{key}) catch unreachable;
+        while (true) {
+            const f = global_cache.createFile(io, name, .{ .truncate = false, .lock = .exclusive }) catch |err| switch (err) {
+                error.FileNotFound => {
+                    try global_cache.createDirPath(io, "bs/tmp");
+                    continue;
+                },
+                else => |e| return e,
+            };
+            errdefer f.close(io);
+            try f.setTimestampsNow(io);
+            // `trimTemporary` deleted it meanwhile.
+            if ((try f.stat(io)).nlink != 0) return .{ .file = f, .before = out_dir.statFile(io, sub_path, .{}) catch null };
+            f.close(io);
+        }
+    }
+
+    /// The stat of the output the holder wrote. The clock behind a ctime
+    /// ticks every few milliseconds, in which two links can write one file:
+    /// a stat that the file had before is made to differ.
+    pub fn written(l: OutputLock, io: Io, out_dir: Io.Dir, sub_path: []const u8) !Io.File.Stat {
+        while (true) {
+            const stat = try out_dir.statFile(io, sub_path, .{});
+            const b = l.before orelse return stat;
+            if (stat.inode != b.inode or stat.size != b.size or stat.ctime.toNanoseconds() != b.ctime.toNanoseconds()) return stat;
+            try io.sleep(.fromMilliseconds(1), .awake);
+            try setTimestamps(io, out_dir, sub_path, .{ .access_timestamp = .now });
+        }
+    }
+
+    pub fn deinit(l: *OutputLock, io: Io) void {
+        l.file.close(io);
+        l.* = undefined;
+    }
+};
+
+test "an output's writers take turns, and leave it with a stat of its own" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "out");
+    try tmp.dir.symLink(io, "out", "link", .{ .is_directory = true });
+    var last: ?Io.File.Stat = null;
+    // Faster than the clock ticks.
+    for (0..20) |_| {
+        var l: OutputLock = try .init(io, tmp.dir, tmp.dir, "out/m");
+        defer l.deinit(io);
+        var entries = try tmp.dir.openDir(io, "bs/tmp", .{ .iterate = true });
+        defer entries.close(io);
+        var it = entries.iterate();
+        const f = try entries.openFile(io, (try it.next(io)).?.name, .{ .mode = .read_write });
+        defer f.close(io);
+        // The one lock file, by whichever path.
+        try testing.expect(!try f.tryLock(io, .exclusive));
+        try testing.expect(try it.next(io) == null);
+        const out = try tmp.dir.createFile(io, "link/m", .{ .truncate = false });
+        try out.writePositionalAll(io, "x", 0);
+        out.close(io);
+        const stat = try l.written(io, tmp.dir, "out/m");
+        if (last) |s| {
+            try testing.expectEqual(s.inode, stat.inode);
+            try testing.expect(s.ctime.toNanoseconds() != stat.ctime.toNanoseconds());
+        }
+        last = stat;
+    }
+}
+
 /// Deletes directory `name` in `parent`, of which the caller holds the lock
 /// file `lock_name`. That goes last, so that no build can lock a directory
 /// of which half is gone, and a manifest first: its log, or the lack of it,
@@ -467,7 +550,12 @@ fn trimTemporary(io: Io, local_cache: Io.Dir, now: Io.Timestamp) void {
     var it = tmp.iterate();
     while (it.next(io) catch null) |e| {
         const stat = tmp.statFile(io, e.name, .{}) catch continue;
-        if (stat.mtime.durationTo(now).toNanoseconds() > max_temporary_ns) tmp.deleteTree(io, e.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+        if (stat.mtime.durationTo(now).toNanoseconds() <= max_temporary_ns) continue;
+        // An `OutputLock`'s, unless a build has just taken it.
+        const f: ?Io.File = if (stat.kind == .file) tmp.openFile(io, e.name, .{ .mode = .read_write }) catch continue else null;
+        defer if (f) |file| file.close(io);
+        if (f) |file| if (!takeForDeletion(io, file)) continue;
+        tmp.deleteTree(io, e.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     }
 }
 
