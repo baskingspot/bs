@@ -5,6 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const Dir = Io.Dir;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 const cache = @import("cache.zig");
 
@@ -120,18 +121,18 @@ test "a canceled build does not say that LLVM is missing" {
             io.sleep(.fromSeconds(60), .awake) catch |err| switch (err) {
                 error.Canceled => io.recancel(),
             };
-            var environ: std.process.Environ.Map = .init(std.testing.allocator);
+            var environ: std.process.Environ.Map = .init(testing.allocator);
             defer environ.deinit();
             try environ.put("BS_LLVM", "no-such-directory");
-            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena.deinit();
             _ = try find(arena.allocator(), io, &environ, &said.writer);
         }
     };
-    const io = std.testing.io;
-    var said: Io.Writer.Allocating = .init(std.testing.allocator);
+    const io = testing.io;
+    var said: Io.Writer.Allocating = .init(testing.allocator);
     defer said.deinit();
     var future = try io.concurrent(S.run, .{ io, &said });
-    try std.testing.expectError(error.Canceled, future.cancel(io));
-    try std.testing.expectEqualStrings("", said.written());
+    try testing.expectError(error.Canceled, future.cancel(io));
+    try testing.expectEqualStrings("", said.written());
 }
