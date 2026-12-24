@@ -128,6 +128,8 @@ pub const Options = struct {
     module_flags: []const []const u8 = &.{},
     /// `BS_THREADS`, or one per core.
     threads: ?[]const u8 = null,
+    /// `BS_SCHED_FUZZ`.
+    schedule: ?[]const u8 = null,
     /// Linked as the file of the same name.
     object: ?[]const u8 = null,
     library: ?[]const u8 = null,
@@ -142,7 +144,17 @@ pub fn addLibc(p: *Project) !void {
 
 /// Builds without the cache.
 pub fn full(p: *Project, program: []const u8, options: Options) !void {
-    _ = p.compile(program, options, .off, options.output) catch |err| {
+    try p.wholly(program, options, .off);
+}
+
+/// Builds in full and compares with the last build, whose error codes it
+/// keeps.
+pub fn verify(p: *Project, program: []const u8, options: Options) !void {
+    try p.wholly(program, options, .full);
+}
+
+fn wholly(p: *Project, program: []const u8, options: Options, mode: Mode) !void {
+    _ = p.compile(program, options, mode, options.output) catch |err| {
         print("{s}{s}\n", .{ p.log, p.errors });
         return err;
     };
@@ -207,6 +219,7 @@ fn compile(p: *Project, program: []const u8, options: Options, mode: Mode, outpu
     if (mode == .off) try env.put("BS_CACHE", "off");
     if (!options.donors) try env.put("BS_CACHE_DONOR", "off");
     if (options.threads) |n| try env.put("BS_THREADS", n);
+    if (options.schedule) |s| try env.put("BS_SCHED_FUZZ", s);
 
     const line = try p.commandLine(options.command, options.local, args.items);
     const captured: Captured = .begin();

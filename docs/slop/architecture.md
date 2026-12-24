@@ -6282,6 +6282,9 @@ it and can flush every CPU's TLB.
   owners, not of the order units were analyzed or loaded in, so a build
   that loads units from the cache (a donor's first build, an eager edit
   build) links the bytes a full build does, given the same error codes.
+  The exports and imports are sorted by name for the same reason; until
+  2026-12-24 only an object's were, and an executable's .symtab listed
+  them as analysis found them.
   Sorting by symbol key rather than by the manifest's node key costs no
   keying (2026-11-03). A relink then reproduces the fresh build byte for
   byte for any alignments; the test in `src/Emit.zig` mixes alignments,

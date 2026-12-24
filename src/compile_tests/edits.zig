@@ -833,6 +833,24 @@ test "one thread and four build the same" {
     }.check);
 }
 
+// The order in which analysis finds exports does not order the symbols.
+test "analysis in another order builds the same" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            var text: Io.Writer.Allocating = .init(p.arena);
+            for (0..8) |n| try text.writer.print("comptime {{\n    @export(&f{0d}, .{{ .name = \"exported{1d}\" }});\n}}\nfn f{0d}() callconv(.c) u8 {{\n    return {0d};\n}}\nexport var x{1d}: u32 = {0d};\n", .{ n, n * 5 % 8 });
+            try text.writer.writeAll("pub fn main() void {}\n");
+            try p.write("m.zig", text.written());
+            try testing.expectEqual(null, try p.build("m.zig", .{}));
+            const in_order = try p.read("out");
+            for ([_][]const u8{ "sema:1", "sema:2", "sema:3" }) |schedule| {
+                try p.verify("m.zig", .{ .schedule = schedule });
+                if (!std.mem.eql(u8, in_order, try p.read("out"))) return error.OutputDiffers;
+            }
+        }
+    }.check);
+}
+
 // A relink parses the library again for the dynamic tables, and another
 // version of it replays the last build eagerly.
 test "edits of a linked shared library" {

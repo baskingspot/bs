@@ -1722,24 +1722,22 @@ pub fn finish(emit: *Emit) !bool {
 
     try groupByOwner(emit.gpa, &emit.atoms, &emit.atom_owners, &emit.debug, &emit.link_sections);
     try emit.nameAtoms();
-    // An object's symbols by name, not in the order analysis or the
-    // cache's loading found them, so that the object is a function of its
-    // atoms as the link order is (`groupByOwner`).
-    if (emit.obj) {
-        std.mem.sortUnstable(ElfObject.Export, emit.exports.items, {}, struct {
-            fn lessThan(_: void, a: ElfObject.Export, b: ElfObject.Export) bool {
-                return std.mem.lessThan(u8, a.name, b.name);
-            }
-        }.lessThan);
-        const Names = struct {
-            keys: []const []const u8,
-            const Self = @This();
-            pub fn lessThan(c: Self, a: usize, b: usize) bool {
-                return std.mem.lessThan(u8, c.keys[a], c.keys[b]);
-            }
-        };
-        emit.imports.sort(Names{ .keys = emit.imports.keys() });
-    }
+    // The symbols by name, not in the order analysis or the cache's loading
+    // found them, so that the output is a function of its atoms as the link
+    // order is (`groupByOwner`).
+    std.mem.sortUnstable(ElfObject.Export, emit.exports.items, {}, struct {
+        fn lessThan(_: void, a: ElfObject.Export, b: ElfObject.Export) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lessThan);
+    const Names = struct {
+        keys: []const []const u8,
+        const Self = @This();
+        pub fn lessThan(c: Self, a: usize, b: usize) bool {
+            return std.mem.lessThan(u8, c.keys[a], c.keys[b]);
+        }
+    };
+    emit.imports.sort(Names{ .keys = emit.imports.keys() });
 
     // Error codes: the order names were first interned, starting at 1.
     for (emit.errors.keys()) |name| {
