@@ -654,8 +654,8 @@ const exe_import_base: u64 = 0xffff_0000_0000_0000;
 /// .fini_array if any is not empty, .data, .bss, then __sancov_pcs1 and
 /// __sancov_cntrs if present (`-ffuzz`; their addresses are after .rodata
 /// and after .bss). Then .eh_frame and .eh_frame_hdr, the debug sections
-/// and a dynamic image's .plt, .dynamic and .got, if present, then
-/// .symtab, .strtab, and .shstrtab.
+/// and a dynamic image's .plt (if it has stubs), .dynamic and .got, if
+/// present, then .symtab, .strtab, and .shstrtab.
 fn shndxOf(front: u16, has_tls: bool, has_relro: bool, has_arrays: bool) [n_sections]u16 {
     const t: u16 = @intFromBool(has_tls);
     const r: u16 = @intFromBool(has_relro);
@@ -1177,7 +1177,8 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     for (&l.section_addrs, starts) |*sa, st| sa.* = base + st;
     l.base = base;
     const n_front: u16 = 5 * @as(u16, @intFromBool(has_dyn)) + @as(u16, @intFromBool(exe_dyn)) + 2 * @as(u16, @intFromBool(has_versions)) + @as(u16, @intFromBool(has_verdef));
-    const n_back: u16 = 3 * @as(u16, @intFromBool(has_dyn));
+    const has_plt = plt_size > 0;
+    const n_back: u16 = 2 * @as(u16, @intFromBool(has_dyn)) + @intFromBool(has_plt);
     l.shndx = shndxOf(n_front, has_tls, has_relro, has_arrays);
     l.sym_bias = .{ 0, 0, 0, 0, base + tls_start, base + tls_start, 0, 0, 0, 0, 0, 0, 0 };
     // The section bounds the linker defines.
@@ -1664,14 +1665,16 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         h[0].entsize = @sizeOf(elf.Elf64.Rela);
         break :blk h;
     };
+    // Only when it holds stubs: an empty one starts where .text does, which
+    // dwz takes for an overlap.
+    const plt_shdrs = [_]elf.Elf64.Shdr{shdr(shName(".plt"), .PROGBITS, .{ .ALLOC = true, .EXECINSTR = true }, base, plt_off, plt_size, .@"16")};
     const back_shdrs = blk: {
         var h = [_]elf.Elf64.Shdr{
-            shdr(shName(".plt"), .PROGBITS, .{ .ALLOC = true, .EXECINSTR = true }, base, plt_off, plt_size, .@"16"),
             shdr(shName(".dynamic"), .DYNAMIC, .{ .ALLOC = true, .WRITE = true }, base, dynamic_off, got_off -% dynamic_off, .@"8"),
             shdr(shName(".got"), .PROGBITS, .{ .ALLOC = true, .WRITE = true }, base, got_off, got_size, .@"8"),
         };
-        h[1].link = dynsym_ndx + 1;
-        h[1].entsize = @sizeOf(elf.Elf64_Dyn);
+        h[0].link = dynsym_ndx + 1;
+        h[0].entsize = @sizeOf(elf.Elf64_Dyn);
         break :blk h;
     };
     const interp_shdrs = [_]elf.Elf64.Shdr{shdr(shName(".interp"), .PROGBITS, .{ .ALLOC = true }, base, interp_off, interp_size, .@"1")};
@@ -1703,7 +1706,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     } ++ array_shdrs ++ [_]elf.Elf64.Shdr{
         shdr(shName(".data"), .PROGBITS, .{ .ALLOC = true, .WRITE = true }, base, starts[data], ends[data] - starts[data], aligns[data]),
         shdr(shName(".bss"), .NOBITS, .{ .ALLOC = true, .WRITE = true }, base, starts[bss], ends[bss] - starts[bss], aligns[bss]),
-    } ++ sancov_shdrs ++ cfi_shdrs ++ debug_shdrs ++ extra_shdrs ++ back_shdrs ++ [_]elf.Elf64.Shdr{
+    } ++ sancov_shdrs ++ cfi_shdrs ++ debug_shdrs ++ extra_shdrs ++ plt_shdrs ++ back_shdrs ++ [_]elf.Elf64.Shdr{
         .{ .name = shName(".symtab"), .type = .SYMTAB, .flags = .{ .shf = .{} }, .addr = 0, .offset = symtab_off, .size = n_syms * @sizeOf(elf.Elf64.Sym), .link = strtab_ndx, .info = n_syms - n_globals, .addralign = 8, .entsize = @sizeOf(elf.Elf64.Sym) },
         nonAlloc(shName(".strtab"), .STRTAB, strtab_off, strtab_len),
         nonAlloc(shName(".shstrtab"), .STRTAB, shstrtab_off, shstr.len),
@@ -1711,7 +1714,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     const sh_buf = try gpa.alloc(u8, shnum * @sizeOf(elf.Elf64.Shdr));
     defer gpa.free(sh_buf);
     var sh_at: usize = 0;
-    const present = [_]Present{ .{ true, 1 }, .{ exe_dyn, interp_shdrs.len }, .{ has_dyn, table_shdrs.len }, .{ has_versions, version_shdrs.len }, .{ has_verdef, verdef_shdrs.len }, .{ has_dyn, rela_shdrs.len }, .{ true, 2 }, .{ has_tls, tls_shdrs.len }, .{ has_relro, 1 }, .{ has_arrays, array_shdrs.len }, .{ true, 2 }, .{ has_sancov, sancov_shdrs.len }, .{ has_cfi, cfi_shdrs.len }, .{ has_debug, debug_shdrs.len } } ++ extra_present ++ [_]Present{ .{ has_dyn, back_shdrs.len }, .{ true, 3 } };
+    const present = [_]Present{ .{ true, 1 }, .{ exe_dyn, interp_shdrs.len }, .{ has_dyn, table_shdrs.len }, .{ has_versions, version_shdrs.len }, .{ has_verdef, verdef_shdrs.len }, .{ has_dyn, rela_shdrs.len }, .{ true, 2 }, .{ has_tls, tls_shdrs.len }, .{ has_relro, 1 }, .{ has_arrays, array_shdrs.len }, .{ true, 2 }, .{ has_sancov, sancov_shdrs.len }, .{ has_cfi, cfi_shdrs.len }, .{ has_debug, debug_shdrs.len } } ++ extra_present ++ [_]Present{ .{ has_plt, plt_shdrs.len }, .{ has_dyn, back_shdrs.len }, .{ true, 3 } };
     var group: usize = 0;
     var group_end: usize = present[0][1];
     for (shdrs, 0..) |s, i| {
@@ -1719,7 +1722,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
             group += 1;
             group_end += present[group][1];
         }
-        if (i == shdrs.len - back_shdrs.len - 3) for (named) |n| {
+        if (i == shdrs.len - plt_shdrs.len - back_shdrs.len - 3) for (named) |n| {
             const kind: Atom.Section = @fromBackingInt(n.section);
             const flags: elf.SHF = .{ .ALLOC = true, .WRITE = kind != .text and kind != .rodata, .EXECINSTR = kind == .text, .TLS = kind == .tdata or kind == .tbss };
             writeStruct(sh_buf[sh_at..], shdr(n.shstr, if (zero_fill[n.section]) .NOBITS else .PROGBITS, flags, base, n.start - base, n.end - n.start, input.atom(n.first).alignment));
@@ -3406,6 +3409,10 @@ test "a dynamically linked executable links the same with numbered symbols and r
     const bytes = try emit(gpa, io, &atoms, options);
     defer gpa.free(bytes);
     try testing.expectEqual(elf.ET.EXEC, @as(elf.ET, @fromBackingInt(@intCast(std.mem.readInt(u16, bytes[16..18], .little)))));
+    // An executable has no stubs, and dwz rejects an empty .plt inside .text.
+    const eh = std.mem.bytesToValue(elf.Elf64.Ehdr, bytes[0..@sizeOf(elf.Elf64.Ehdr)]);
+    const headers: []align(1) const elf.Elf64.Shdr = std.mem.bytesAsSlice(elf.Elf64.Shdr, bytes[eh.shoff..][0 .. eh.shnum * @sizeOf(elf.Elf64.Shdr)]);
+    for (headers) |h| try testing.expect(!h.flags.shf.EXECINSTR or h.size > 0);
 
     // Numbers: the atoms in order, then exit and puts.
     const numbering = [_]SymbolKey{ start, msg, puts_slot, exit_slot, own, exit, puts };
