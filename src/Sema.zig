@@ -24,6 +24,9 @@ const Zir = std.zig.Zir;
 
 const prove = @import("codegen/prove.zig");
 const prove_programs = @import("codegen/prove_programs.zig");
+const rewrite = @import("codegen/rewrite.zig");
+const sroa = @import("codegen/sroa.zig");
+const sroa_programs = @import("codegen/sroa_programs.zig");
 const vector = @import("codegen/vector.zig");
 const diag = @import("diag.zig");
 const OriginKind = @import("diag.zig").OriginKind;
@@ -24851,6 +24854,66 @@ test "prove: an empty range or a field compared with a tag does not crash it" {
     try testAnalyzeWithSink(source, &sink, &errors.writer);
     try testing.expectEqualStrings("", errors.written());
     try testing.expectEqual(3, sink.seen);
+}
+
+test "sroa: random programs over nested structs do the same with no struct in memory" {
+    const gpa = testing.allocator;
+    var source: Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    try source.writer.writeAll(sroa_programs.prelude);
+    var rng: std.Random.DefaultPrng = .init(0);
+    const count = 100;
+    for (0..count) |i| {
+        var name: [16]u8 = undefined;
+        try (sroa_programs.Random{ .r = rng.random(), .w = &source.writer }).program(try std.mem.print(&name, "case{d}", .{i}));
+    }
+    const Sink = struct {
+        seen: usize = 0,
+        split: usize = 0,
+
+        const Self = @This();
+        const inputs = [_]u32{ 0, 1, 2, 5, 10, 15 };
+        const Outcome = struct { u32, [sroa_programs.words]u32 };
+
+        fn outcomes(z: *Zcu, ir: *const Ir) ![inputs.len]Outcome {
+            var all: [inputs.len]Outcome = undefined;
+            for (inputs, &all) |a, *o| {
+                o[1] = .{ 11, 12, 13, 14, 15, 16 };
+                o[0] = try sroa_programs.run(testing.allocator, &z.ip, ir, &o[1], a);
+            }
+            return all;
+        }
+
+        pub fn function(self: *Self, z: *Zcu, ir: *Ir) !void {
+            const nav = z.ip.getNav(z.ip.keyPayload(.func, ir.func).owner_nav);
+            const name = z.ip.stringSlice(nav.name);
+            if (!std.mem.startsWith(u8, name, "case")) return;
+            errdefer print("{s}\n", .{name});
+            self.seen += 1;
+            const before = try outcomes(z, ir);
+            var scratch: sroa.Scratch = .{};
+            defer scratch.deinit(testing.allocator);
+            self.split += try sroa.run(testing.allocator, &z.ip, Zcu.tid, ir, &scratch);
+            var rewritten: rewrite.Scratch = .{};
+            defer rewritten.deinit(testing.allocator);
+            _ = try rewrite.run(testing.allocator, &z.ip, Zcu.tid, ir, &rewritten, scratch.seeds.items);
+            try testing.expectEqual(before, try outcomes(z, ir));
+            for (ir.instructions.items(.tag), ir.instructions.items(.data)) |tag, data| {
+                if (tag == .alloc) try testing.expect(switch (Type.class(&z.ip, Type.ptrInfo(&z.ip, data.ty).child)) {
+                    .int, .pointer => true,
+                    else => false,
+                });
+            }
+        }
+    };
+    var sink: Sink = .{};
+    var errors: Io.Writer.Allocating = .init(gpa);
+    defer errors.deinit();
+    try testAnalyzeWithSink(source.written(), &sink, &errors.writer);
+    try testing.expectEqualStrings("", errors.written());
+    try testing.expectEqual(count, sink.seen);
+    // Each has the three locals `x`, `y` and `z`.
+    try testing.expect(sink.split >= 3 * count);
 }
 
 fn expectAnalysis(source: []const u8, expected: []const u8) !void {

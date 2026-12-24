@@ -1,15 +1,17 @@
 //! Scalar replacement of aggregates (docs/slop/architecture.md, "Rewrite
 //! rules"): a local struct whose address never escapes, used only through
 //! its fields' pointers and whole loads and stores, becomes one local per
-//! field, which CodeGen then keeps in registers. Inlining makes most of
-//! them: a callee's struct parameters and result become the caller's
-//! temporaries (nbody's `Vec` arithmetic).
+//! field, which CodeGen then keeps in registers. A field that is a struct
+//! is split too, so the locals are the leaves of the struct's tree of
+//! fields, in order. Inlining makes most of them: a callee's struct
+//! parameters and result become the caller's temporaries (nbody's `Vec`
+//! arithmetic).
 //!
-//! A field pointer becomes its field's local (through the rewrite walk's
-//! substitutions); a whole load becomes the fields' loads and an
-//! `aggregate_init` of them, which the rewrite rules fold into each field
-//! read; a whole store becomes a store per field. Runs on the Sema thread
-//! before the rewrite rules, and may intern.
+//! A leaf's pointer becomes its local (through the rewrite walk's
+//! substitutions); a load of the struct, or of one in it, becomes the
+//! leaves' loads and an `aggregate_init` of them, which the rewrite rules
+//! fold into each field read; a store of one becomes a store per leaf.
+//! Runs on the Sema thread before the rewrite rules, and may intern.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -21,8 +23,8 @@ const Inst = Ir.Inst;
 const Type = @import("../Type.zig");
 const Ssa = @import("Ssa.zig");
 
-/// The most fields a split struct has.
-const max_fields = 8;
+/// The most leaves a split struct has.
+const max_leaves = 8;
 
 /// An instruction the rewrite walk replaces with another value.
 pub const Seed = struct { inst: Inst.Index, ref: Inst.Ref };
@@ -70,13 +72,13 @@ pub fn run(gpa: Allocator, ip: *InternPool, tid: InternPool.Tid, ir: *Ir, scratc
         .ir = ir,
         .ip = ip,
         .root = scratch.words.items[0..n],
-        .fields = scratch.words.items[n .. 2 * n],
+        .leaves = scratch.words.items[n .. 2 * n],
         .agg = @ptrCast(scratch.words.items[4 * n .. 5 * n]),
         .events = &scratch.events,
         .gpa = gpa,
     };
     @memset(s.root, none);
-    @memset(s.fields, 0);
+    @memset(s.leaves, 0);
     scratch.events.clearRetainingCapacity();
     if (!try s.scan(&scratch.stores)) return 0;
 
@@ -102,100 +104,78 @@ pub fn run(gpa: Allocator, ip: *InternPool, tid: InternPool.Tid, ir: *Ir, scratc
         const data = e.insts.items(.data)[ii];
         switch (tag) {
             .alloc => {
-                if (s.fields[ii] == 0) continue;
+                if (s.leaves[ii] == 0) continue;
                 split += 1;
                 changed = true;
                 const info = Type.ptrInfo(ip, data.ty);
-                const agg = info.child;
-                const k = s.fields[ii];
-                // Field locals 1..k: new allocs before this one, which
-                // becomes field 0's. `fields` then holds the first new one.
+                var buf: [max_leaves]Index = undefined;
+                const tys = leafTypes(ip, info.child, &buf);
+                // Leaf locals from the second on: new allocs before this
+                // one, which becomes the first's. `leaves` then holds the
+                // first new one.
                 const first: u32 = @intCast(e.insts.len);
                 e.begin(inst);
-                for (1..k) |f| _ = try e.add(.{ .tag = .alloc, .data = .{ .ty = try fieldPtr(ip, tid, agg, f, info.flags.is_const) } });
-                e.insts.items(.data)[ii].ty = try fieldPtr(ip, tid, agg, 0, info.flags.is_const);
-                s.fields[ii] = first;
-                s.agg[ii] = agg;
+                for (tys[1..]) |ty| _ = try e.add(.{ .tag = .alloc, .data = .{ .ty = try ptrTo(ip, tid, ty, info.flags.is_const) } });
+                e.insts.items(.data)[ii].ty = try ptrTo(ip, tid, tys[0], info.flags.is_const);
+                s.leaves[ii] = first;
+                s.agg[ii] = info.child;
             },
             .struct_field_ptr => {
                 const r = s.root[ii];
-                if (s.fields[r] == 0) continue;
-                // `StructField.index` follows the operand.
-                const f = e.extra.items[data.ty_pl.payload + 1];
-                try scratch.seeds.append(gpa, .{ .inst = inst, .ref = fieldLocal(&s, r, f).toRef() });
-                // Its uses take the field's local; it would point past it.
+                if (s.leaves[r] == 0) continue;
+                // A leaf's uses take its local, which this would point
+                // past; a struct's are all replaced below.
+                if (!isStruct(ip, Type.ptrInfo(ip, data.ty_pl.ty).child)) {
+                    try scratch.seeds.append(gpa, .{ .inst = inst, .ref = leafLocal(&s, r, s.leaves[ii]).toRef() });
+                }
                 e.group[ii][0] = dropped;
             },
             .load => {
-                const ptr = data.ty_op.operand;
-                var refs: [max_fields]Inst.Ref = undefined;
-                const agg, const k = if (s.root[ii] == ii | load_bit) blk: {
-                    // A load from other memory: its fields' loads.
-                    if (s.fields[ii] == 0) continue;
-                    const agg = data.ty_op.ty;
-                    const k = s.fields[ii];
+                const agg = data.ty_op.ty;
+                var refs: [max_leaves]Inst.Ref = undefined;
+                var next: u32 = 0;
+                if (s.root[ii] == ii | load_bit) {
+                    // A load from other memory.
+                    if (s.leaves[ii] == 0) continue;
                     e.begin(inst);
-                    for (0..k) |f| {
-                        const fp = try e.add(.{ .tag = .struct_field_ptr, .data = .{ .ty_pl = .{ .ty = try fieldPtr(ip, tid, agg, f, true), .payload = try fieldPayload(&e, ptr, f) } } });
-                        refs[f] = (try e.add(.{ .tag = .load, .data = .{ .ty_op = .{ .ty = Type.fieldType(ip, agg, f), .operand = fp.toRef() } } })).toRef();
+                    try e.loadLeaves(ip, tid, data.ty_op.operand, agg, &refs, &next);
+                } else {
+                    const at = s.place(data.ty_op.operand).?;
+                    if (s.leaves[at.root] == 0) continue;
+                    var buf: [max_leaves]Index = undefined;
+                    const tys = leafTypes(ip, agg, &buf);
+                    // For stores of this load's value (`Editor.storeLeaves`).
+                    s.leaves[ii] = @intCast(e.insts.len);
+                    e.begin(inst);
+                    for (tys, refs[0..tys.len], at.leaf..) |ty, *ref, leaf| {
+                        ref.* = (try e.add(.{ .tag = .load, .data = .{ .ty_op = .{ .ty = ty, .operand = leafLocal(&s, at.root, @intCast(leaf)).toRef() } } })).toRef();
                     }
-                    break :blk .{ agg, k };
-                } else blk: {
-                    const r = @backingInt(ptr.toIndex().?);
-                    if (s.fields[r] == 0) continue;
-                    const agg = s.agg[r];
-                    const k = Type.fieldCount(ip, agg);
-                    // The fields' loads, for stores of this load's value
-                    // (`expand`).
-                    s.fields[ii] = @intCast(e.insts.len);
-                    s.agg[ii] = agg;
-                    e.begin(inst);
-                    for (0..k) |f| refs[f] = (try e.add(.{ .tag = .load, .data = .{ .ty_op = .{ .ty = Type.fieldType(ip, agg, f), .operand = fieldLocal(&s, r, @intCast(f)).toRef() } } })).toRef();
-                    break :blk .{ agg, k };
-                };
+                }
                 changed = true;
-                const payload: u32 = @intCast(e.extra.items.len);
-                try e.extra.append(gpa, @intCast(k));
-                try e.extra.appendSlice(gpa, @ptrCast(refs[0..k]));
-                e.insts.set(ii, .{ .tag = .aggregate_init, .data = .{ .ty_pl = .{ .ty = agg, .payload = payload } } });
+                next = 0;
+                e.insts.set(ii, try e.initOf(ip, agg, &refs, &next));
             },
             .store => {
+                const bin = data.bin_op;
                 // A constant address (a global's) is other memory too.
-                const lhs = data.bin_op.lhs.toIndex();
-                if (lhs == null or s.root[@backingInt(lhs.?)] != @backingInt(lhs.?)) {
-                    // A store to other memory of a split struct's load.
-                    const l = s.fields[ii];
-                    // 0 if the struct was not split.
-                    const first = s.fields[l];
-                    if (first == 0) continue;
-                    const agg = s.agg[l];
-                    const k = Type.fieldCount(ip, agg);
+                if (s.place(bin.lhs)) |at| {
+                    if (s.leaves[at.root] == 0) continue;
+                    const ptr = @backingInt(bin.lhs.toIndex().?);
+                    const agg = if (ptr == at.root) s.agg[ptr] else Type.ptrInfo(ip, e.insts.items(.data)[ptr].ty_pl.ty).child;
                     e.begin(inst);
-                    for (0..k) |f| {
-                        const fp = try e.add(.{ .tag = .struct_field_ptr, .data = .{ .ty_pl = .{ .ty = try fieldPtr(ip, tid, agg, f, false), .payload = try fieldPayload(&e, data.bin_op.lhs, f) } } });
-                        const store: Inst = .{ .tag = .store, .data = .{ .bin_op = .{ .lhs = fp.toRef(), .rhs = @as(Inst.Index, @fromBackingInt(first + @as(u32, @intCast(f)))).toRef() } } };
-                        if (f + 1 < k) _ = try e.add(store) else e.insts.set(ii, store);
-                    }
-                    changed = true;
-                    continue;
+                    var leaf = at.leaf;
+                    try e.storeParts(ip, tid, &s, at.root, &leaf, agg, bin.rhs);
+                } else {
+                    // A split struct's load, to other memory.
+                    const l = s.leaves[ii];
+                    // 0 if the struct was not split.
+                    var load = s.leaves[l];
+                    if (load == 0) continue;
+                    e.begin(inst);
+                    try e.storeLeaves(ip, tid, bin.lhs, e.insts.items(.data)[l].ty_pl.ty, &load);
                 }
-                const r = @backingInt(lhs.?);
-                if (s.fields[r] == 0) continue;
+                e.replaceWithLast(inst);
                 changed = true;
-                const agg = s.agg[r];
-                const k = Type.fieldCount(ip, agg);
-                const v = data.bin_op.rhs;
-                const undef = if (v.toInterned()) |c| ip.keyTag(c) == .undef else false;
-                e.begin(inst);
-                for (0..k) |f| {
-                    const fty = Type.fieldType(ip, agg, f);
-                    const fv: Inst.Ref = if (undef)
-                        .fromInterned(try ip.get(tid, .{ .undef = fty }))
-                    else
-                        (try e.add(.{ .tag = .struct_field_val, .data = .{ .ty_pl = .{ .ty = fty, .payload = try fieldPayload(&e, v, f) } } })).toRef();
-                    const store: Inst = .{ .tag = .store, .data = .{ .bin_op = .{ .lhs = fieldLocal(&s, r, @intCast(f)).toRef(), .rhs = fv } } };
-                    if (f + 1 < k) _ = try e.add(store) else e.insts.set(ii, store);
-                }
             },
             else => unreachable,
         }
@@ -205,29 +185,21 @@ pub fn run(gpa: Allocator, ip: *InternPool, tid: InternPool.Tid, ir: *Ir, scratc
     return split;
 }
 
-/// A `StructField` payload for field `f` of `operand`.
-fn fieldPayload(e: *Editor, operand: Inst.Ref, f: usize) Allocator.Error!u32 {
-    const payload: u32 = @intCast(e.extra.items.len);
-    try e.extra.appendSlice(e.gpa, &.{ @backingInt(operand), @intCast(f) });
-    return payload;
+/// Leaf `leaf`'s local of the split struct allocated by `r`.
+fn leafLocal(s: *const Scan, r: u32, leaf: u32) Inst.Index {
+    return @fromBackingInt(if (leaf == 0) r else s.leaves[r] + leaf - 1);
 }
 
-/// Field `f`'s local of the split struct allocated by `r`.
-fn fieldLocal(s: *const Scan, r: u32, f: u32) Inst.Index {
-    return @fromBackingInt(if (f == 0) r else s.fields[r] + f - 1);
+fn ptrTo(ip: *InternPool, tid: InternPool.Tid, child: Index, is_const: bool) Allocator.Error!Index {
+    return ip.get(tid, .{ .ptr_type = .{ .child = child, .flags = .{ .is_const = is_const } } });
 }
 
-fn fieldPtr(ip: *InternPool, tid: InternPool.Tid, agg: Index, f: usize, is_const: bool) Allocator.Error!Index {
-    return ip.get(tid, .{ .ptr_type = .{ .child = Type.fieldType(ip, agg, f), .flags = .{ .is_const = is_const } } });
-}
-
-/// The number of fields of the struct an alloc of type `ptr_ty` holds, if
-/// it may be split, else 0: a struct or tuple of at most `max_fields`
-/// runtime scalar fields (integers and enums up to 64 bits, `f32`, `f64`,
-/// `bool`, pointers, slices), not packed, at their natural alignment.
+/// The number of leaves of the struct an alloc of type `ptr_ty` holds, if
+/// it may be split, else 0.
 fn candidate(ip: *const InternPool, ptr_ty: Index) u32 {
-    if (ptr_ty == .none) return 0;
-    return if (plainPtr(ip, ptr_ty)) candidateType(ip, Type.ptrInfo(ip, ptr_ty).child) else 0;
+    if (ptr_ty == .none or !plainPtr(ip, ptr_ty)) return 0;
+    const ty = Type.ptrInfo(ip, ptr_ty).child;
+    return if (isStruct(ip, ty)) leafCount(ip, ty) else 0;
 }
 
 /// Whether a pointer to a struct also points to each field as a pointer of
@@ -237,33 +209,80 @@ fn plainPtr(ip: *const InternPool, ptr_ty: Index) bool {
     return info.flags.size == .one and !info.flags.is_volatile and !info.flags.is_allowzero and info.flags.alignment == 0 and info.packed_offset.host_size == 0;
 }
 
-fn candidateType(ip: *const InternPool, agg: Index) u32 {
-    switch (ip.keyTag(agg)) {
-        .struct_type => {
-            const si = ip.structInfo(agg);
+/// Whether `ty` is a struct whose fields are in memory of their own, or a
+/// tuple.
+fn isStruct(ip: *const InternPool, ty: Index) bool {
+    return switch (ip.keyTag(ty)) {
+        .struct_type => ip.structInfo(ty).layout != .@"packed",
+        .tuple_type => true,
+        else => false,
+    };
+}
+
+/// The number of locals a local of type `ty` becomes: 1 for a scalar
+/// (integers and enums up to 64 bits, `f32`, `f64`, `bool`, pointers,
+/// slices), the sum of its runtime fields' for a struct or tuple with its
+/// fields at their natural alignment, and 0 for a type that may not be
+/// split or has more than `max_leaves`.
+fn leafCount(ip: *const InternPool, ty: Index) u32 {
+    switch (Type.class(ip, ty)) {
+        .bool => return 1,
+        .int => return @intFromBool(Type.intInfo(ip, ty).bits -% 1 < 64),
+        .@"enum" => return @intFromBool(Type.abiSize(ip, ty) -% 1 < 8),
+        .float => return @intFromBool(ty == .f32_type or ty == .f64_type),
+        .pointer => {
+            const pi = Type.ptrInfo(ip, ty);
+            return @intFromBool(pi.flags.size != .c and pi.packed_offset.host_size == 0);
+        },
+        .@"struct" => {
+            const si = ip.structInfo(ty);
             if (si.layout == .@"packed" or si.status != .have_layout or si.field_aligns.len != 0) return 0;
         },
-        .tuple_type => {},
+        .tuple => {},
         else => return 0,
     }
-    const k = Type.fieldCount(ip, agg);
-    if (k == 0 or k > max_fields) return 0;
+    const k = Type.fieldCount(ip, ty);
+    if (k > max_leaves) return 0;
+    var leaves: u32 = 0;
     for (0..k) |f| {
-        if (Type.comptimeFieldValue(ip, agg, f) != .none) return 0;
-        const fty = Type.fieldType(ip, agg, f);
-        switch (Type.class(ip, fty)) {
-            .bool => {},
-            .int => if (Type.intInfo(ip, fty).bits > 64 or Type.intInfo(ip, fty).bits == 0) return 0,
-            .@"enum" => if (Type.abiSize(ip, fty) == 0 or Type.abiSize(ip, fty) > 8) return 0,
-            .float => if (fty != .f32_type and fty != .f64_type) return 0,
-            .pointer => {
-                const pi = Type.ptrInfo(ip, fty);
-                if (pi.flags.size == .c or pi.packed_offset.host_size != 0) return 0;
-            },
-            else => return 0,
-        }
+        if (Type.comptimeFieldValue(ip, ty, f) != .none) return 0;
+        const n = leafCount(ip, Type.fieldType(ip, ty, f));
+        if (n == 0) return 0;
+        leaves += n;
+        if (leaves > max_leaves) return 0;
     }
-    return @intCast(k);
+    return leaves;
+}
+
+/// The types of the leaves of `ty`, whose `leafCount` is not 0.
+fn leafTypes(ip: *const InternPool, ty: Index, buf: *[max_leaves]Index) []Index {
+    const add = struct {
+        fn f(pool: *const InternPool, t: Index, out: []Index) usize {
+            if (!isStruct(pool, t)) {
+                out[0] = t;
+                return 1;
+            }
+            var len: usize = 0;
+            for (0..Type.fieldCount(pool, t)) |i| len += f(pool, Type.fieldType(pool, t, i), out[len..]);
+            return len;
+        }
+    }.f;
+    return buf[0..add(ip, ty, buf)];
+}
+
+/// Field `f`, of type `ty`, of struct `v` if that is a constant: `undefined`
+/// keeps each leaf's 0xaa bytes.
+fn constPart(ip: *InternPool, tid: InternPool.Tid, v: Inst.Ref, f: usize, ty: Index) Allocator.Error!?Inst.Ref {
+    const c = v.toInterned() orelse return null;
+    return switch (ip.keyTag(c)) {
+        .undef => .fromInterned(try ip.get(tid, .{ .undef = ty })),
+        .aggregate => switch (ip.keyPayload(.aggregate, c).storage) {
+            .elems => |elems| .fromInterned(elems[f]),
+            .repeated_elem => |elem| .fromInterned(elem),
+            .bytes => null,
+        },
+        else => null,
+    };
 }
 
 /// The load whose value `v` is, directly or as an argument of Sema's
@@ -283,7 +302,8 @@ fn wholeLoad(ir: *const Ir, v: Inst.Ref) ?u32 {
     return if (tags[i] == .load) i else null;
 }
 
-/// `Scan.root` of a load from other memory than a candidate's.
+/// `Scan.root` of a load from other memory than a candidate's, with the
+/// load, and of the structs read out of its value.
 const load_bit: u32 = 1 << 31;
 
 /// Finds the candidate structs whose every use allows splitting, the loads
@@ -293,17 +313,17 @@ const Scan = struct {
     ir: *const Ir,
     ip: *const InternPool,
     gpa: Allocator,
-    /// For a candidate alloc, itself; for a field pointer of one, the
-    /// alloc; for another load of a struct, itself with `load_bit`; else
-    /// `none`.
+    /// For a candidate alloc, itself; for a pointer to a field at any depth
+    /// of one, the alloc; for another load of a struct, and a struct field
+    /// of its value, the load with `load_bit`; else `none`.
     root: []u32,
-    /// For a candidate alloc or another load of a struct: its field count,
-    /// or 0 once a use rules it out. For a block: its `br`s. For a store
-    /// of a candidate's load to other memory: the load (`resolve`). Once
-    /// split, for an alloc or its load: the first field's new local or
-    /// load.
-    fields: []u32,
-    /// For a split alloc and its loads: its struct type.
+    /// For a candidate alloc or another load of a struct: its leaf count,
+    /// or 0 once a use rules it out. For a field pointer of a candidate:
+    /// the first leaf it points to. For a block: its `br`s. For a store of
+    /// a candidate's load to other memory: the load (`resolve`). Once
+    /// split, for an alloc or its load: the first leaf's new local or load.
+    leaves: []u32,
+    /// For a split alloc: its struct type.
     agg: []Index,
     events: *std.ArrayList(Inst.Index),
     user: Inst.Tag = undefined,
@@ -319,25 +339,25 @@ const Scan = struct {
         if (i >= s.cur) s.out_of_order = true;
         const r = s.root[i];
         if (r == none) return;
-        if (r == i | load_bit) {
+        if (r & load_bit != 0) {
             // As a stored value, or a field read.
             switch (s.user) {
                 .store => if (s.operand == 1) return,
                 .struct_field_val => return,
                 else => {},
             }
-            s.fields[i] = 0;
+            s.leaves[r & ~load_bit] = 0;
             return;
         }
         const ok = switch (s.user) {
             .load => true,
             // As the destination only.
             .store => s.operand == 0,
-            // Of the struct itself; a field's own fields are not split.
-            .struct_field_ptr => r == i,
+            // Not a slice's `ptr` or `len`.
+            .struct_field_ptr => r == i or isStruct(s.ip, Type.ptrInfo(s.ip, s.ir.instructions.items(.data)[i].ty_pl.ty).child),
             else => false,
         };
-        if (!ok) s.fields[r] = 0;
+        if (!ok) s.leaves[r] = 0;
     }
 
     /// Scans every instruction once, in index order, where each operand
@@ -363,40 +383,52 @@ const Scan = struct {
                     const k = candidate(s.ip, data.ty);
                     if (k == 0) continue;
                     s.root[i] = ii;
-                    s.fields[i] = k;
+                    s.leaves[i] = k;
                     try s.events.append(s.gpa, inst);
                 },
                 .struct_field_ptr => {
-                    const p = @backingInt(@as(Inst.Ref, @fromBackingInt(ir.extra[data.ty_pl.payload])).toIndex() orelse continue);
-                    if (s.root[p] != p) continue;
-                    s.root[i] = p;
+                    const sf = ir.extraData(Ir.StructField, data.ty_pl.payload).data;
+                    const at = s.place(sf.operand) orelse continue;
+                    // Ruled out already, or a slice's `ptr` or `len`.
+                    if (s.leaves[at.root] == 0) continue;
+                    const agg = Type.ptrInfo(s.ip, ir.typeOf(sf.operand, s.ip)).child;
+                    s.root[i] = at.root;
+                    s.leaves[i] = at.leaf;
+                    for (0..sf.index) |f| s.leaves[i] += leafCount(s.ip, Type.fieldType(s.ip, agg, f));
                     try s.events.append(s.gpa, inst);
                 },
-                .load => if (isRoot(s, data.ty_op.operand)) {
-                    try s.events.append(s.gpa, inst);
-                } else if (s.ip.keyTag(data.ty_op.ty) == .struct_type or s.ip.keyTag(data.ty_op.ty) == .tuple_type) {
-                    if (!plainPtr(s.ip, ir.typeOf(data.ty_op.operand, s.ip))) continue;
-                    const k = candidateType(s.ip, data.ty_op.ty);
-                    if (k == 0) continue;
-                    s.root[i] = ii | load_bit;
-                    s.fields[i] = k;
+                .load => {
+                    if (!isStruct(s.ip, data.ty_op.ty)) continue;
+                    if (s.place(data.ty_op.operand) == null) {
+                        if (!plainPtr(s.ip, ir.typeOf(data.ty_op.operand, s.ip))) continue;
+                        const k = leafCount(s.ip, data.ty_op.ty);
+                        if (k == 0) continue;
+                        s.root[i] = ii | load_bit;
+                        s.leaves[i] = k;
+                    }
                     try s.events.append(s.gpa, inst);
                 },
-                .store => if (isRoot(s, data.bin_op.lhs)) {
+                .struct_field_val => {
+                    const v = ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand.toIndex() orelse continue;
+                    const r = s.root[@backingInt(v)];
+                    if (r != none and isStruct(s.ip, data.ty_pl.ty)) s.root[i] = r;
+                },
+                .store => if (s.place(data.bin_op.lhs)) |at| {
+                    if (!isStruct(s.ip, ir.typeOf(data.bin_op.rhs, s.ip))) continue;
+                    try s.events.append(s.gpa, inst);
                     // A `const` copy of other memory than a candidate's is
                     // left whole: when nothing writes that memory while
                     // the copy is read, `forward` reads it there instead.
-                    const r = @backingInt(data.bin_op.lhs.toIndex().?);
-                    if (wholeLoad(ir, data.bin_op.rhs)) |l| if (!isRoot(s, datas[l].ty_op.operand) and Type.ptrInfo(s.ip, datas[r].ty).flags.is_const) {
-                        s.fields[r] = 0;
-                        if (s.root[l] == l | load_bit) s.fields[l] = 0;
-                    };
-                    try s.events.append(s.gpa, inst);
+                    if (@backingInt(data.bin_op.lhs.toIndex().?) != at.root or !Type.ptrInfo(s.ip, datas[at.root].ty).flags.is_const) continue;
+                    const l = wholeLoad(ir, data.bin_op.rhs) orelse continue;
+                    if (s.place(datas[l].ty_op.operand) != null) continue;
+                    s.leaves[at.root] = 0;
+                    if (s.root[l] == l | load_bit) s.leaves[l] = 0;
                 } else if (data.bin_op.rhs.toIndex()) |v| switch (tags[@backingInt(v)]) {
                     .block, .load => try stores.append(s.gpa, inst),
                     else => {},
                 },
-                .br => s.fields[@backingInt(data.br.block_inst)] += 1,
+                .br => s.leaves[@backingInt(data.br.block_inst)] += 1,
                 else => {},
             }
         }
@@ -405,7 +437,7 @@ const Scan = struct {
             const bin = datas[@backingInt(inst)].bin_op;
             const l = s.resolve(bin.rhs) orelse continue;
             if (!plainPtr(s.ip, ir.typeOf(bin.lhs, s.ip))) continue;
-            s.fields[@backingInt(inst)] = l;
+            s.leaves[@backingInt(inst)] = l;
             try s.events.append(s.gpa, inst);
         }
         return true;
@@ -420,9 +452,9 @@ const Scan = struct {
             const i = @backingInt(cur.toIndex() orelse return null);
             const data = ir.instructions.items(.data)[i];
             switch (ir.instructions.items(.tag)[i]) {
-                .load => return if (isRoot(s, data.ty_op.operand)) i else null,
+                .load => return if (s.place(data.ty_op.operand) != null and isStruct(s.ip, data.ty_op.ty)) i else null,
                 .block => {
-                    if (s.fields[i] != 1) return null;
+                    if (s.leaves[i] != 1) return null;
                     const x = ir.extraData(Ir.Block, data.ty_pl.payload);
                     if (x.data.body_len == 0) return null;
                     const last = ir.extra[x.end + x.data.body_len - 1];
@@ -435,10 +467,13 @@ const Scan = struct {
         return null;
     }
 
-    /// Whether `ref` is a candidate alloc itself.
-    fn isRoot(s: *const Scan, ref: Inst.Ref) bool {
-        const i = @backingInt(ref.toIndex() orelse return false);
-        return s.root[i] == i;
+    /// The candidate alloc `ref` points into, and the first leaf it points
+    /// to.
+    fn place(s: *const Scan, ref: Inst.Ref) ?struct { root: u32, leaf: u32 } {
+        const i = @backingInt(ref.toIndex() orelse return null);
+        const r = s.root[i];
+        if (r & load_bit != 0) return null;
+        return .{ .root = r, .leaf = if (r == i) 0 else s.leaves[i] };
     }
 };
 
@@ -468,6 +503,85 @@ const Editor = struct {
         try e.ins.append(e.gpa, i);
         e.group[e.cur][1] += 1;
         return i;
+    }
+
+    /// Makes `inst`, which the last `add`s go before, the last of them.
+    fn replaceWithLast(e: *Editor, inst: Inst.Index) void {
+        _ = e.ins.pop();
+        e.group[e.cur][1] -= 1;
+        e.insts.set(@backingInt(inst), e.insts.pop().?);
+    }
+
+    /// Field `f` of `operand`, a struct's pointer or value (`tag`).
+    fn field(e: *Editor, tag: Inst.Tag, operand: Inst.Ref, f: usize, ty: Index) Allocator.Error!Inst.Ref {
+        const payload: u32 = @intCast(e.extra.items.len);
+        try e.extra.appendSlice(e.gpa, &.{ @backingInt(operand), @intCast(f) });
+        return (try e.add(.{ .tag = tag, .data = .{ .ty_pl = .{ .ty = ty, .payload = payload } } })).toRef();
+    }
+
+    /// Loads the leaves of the struct of type `agg` at `ptr` into
+    /// `refs[next..]`.
+    fn loadLeaves(e: *Editor, ip: *InternPool, tid: InternPool.Tid, ptr: Inst.Ref, agg: Index, refs: *[max_leaves]Inst.Ref, next: *u32) Allocator.Error!void {
+        for (0..Type.fieldCount(ip, agg)) |f| {
+            const ty = Type.fieldType(ip, agg, f);
+            const fp = try e.field(.struct_field_ptr, ptr, f, try ptrTo(ip, tid, ty, true));
+            if (isStruct(ip, ty)) {
+                try e.loadLeaves(ip, tid, fp, ty, refs, next);
+                continue;
+            }
+            refs[next.*] = (try e.add(.{ .tag = .load, .data = .{ .ty_op = .{ .ty = ty, .operand = fp } } })).toRef();
+            next.* += 1;
+        }
+    }
+
+    /// The `aggregate_init` of a struct of type `agg` from its leaves
+    /// `refs[next..]`, once those of the structs in it are added.
+    fn initOf(e: *Editor, ip: *const InternPool, agg: Index, refs: *const [max_leaves]Inst.Ref, next: *u32) Allocator.Error!Inst {
+        var buf: [max_leaves]Inst.Ref = undefined;
+        const parts = buf[0..Type.fieldCount(ip, agg)];
+        for (parts, 0..) |*part, f| {
+            const ty = Type.fieldType(ip, agg, f);
+            if (isStruct(ip, ty)) {
+                part.* = (try e.add(try e.initOf(ip, ty, refs, next))).toRef();
+                continue;
+            }
+            part.* = refs[next.*];
+            next.* += 1;
+        }
+        const payload: u32 = @intCast(e.extra.items.len);
+        try e.extra.append(e.gpa, @intCast(parts.len));
+        try e.extra.appendSlice(e.gpa, @ptrCast(parts));
+        return .{ .tag = .aggregate_init, .data = .{ .ty_pl = .{ .ty = agg, .payload = payload } } };
+    }
+
+    /// Stores the leaves of `v`, of struct type `agg`, to the locals of
+    /// split struct `r` from `leaf` on.
+    fn storeParts(e: *Editor, ip: *InternPool, tid: InternPool.Tid, s: *const Scan, r: u32, leaf: *u32, agg: Index, v: Inst.Ref) Allocator.Error!void {
+        for (0..Type.fieldCount(ip, agg)) |f| {
+            const ty = Type.fieldType(ip, agg, f);
+            const part = try constPart(ip, tid, v, f, ty) orelse try e.field(.struct_field_val, v, f, ty);
+            if (isStruct(ip, ty)) {
+                try e.storeParts(ip, tid, s, r, leaf, ty, part);
+                continue;
+            }
+            _ = try e.add(.{ .tag = .store, .data = .{ .bin_op = .{ .lhs = leafLocal(s, r, leaf.*).toRef(), .rhs = part } } });
+            leaf.* += 1;
+        }
+    }
+
+    /// Stores the values of instructions `load..`, the leaves of a struct
+    /// of type `agg`, to it at `ptr`.
+    fn storeLeaves(e: *Editor, ip: *InternPool, tid: InternPool.Tid, ptr: Inst.Ref, agg: Index, load: *u32) Allocator.Error!void {
+        for (0..Type.fieldCount(ip, agg)) |f| {
+            const ty = Type.fieldType(ip, agg, f);
+            const fp = try e.field(.struct_field_ptr, ptr, f, try ptrTo(ip, tid, ty, false));
+            if (isStruct(ip, ty)) {
+                try e.storeLeaves(ip, tid, fp, ty, load);
+                continue;
+            }
+            _ = try e.add(.{ .tag = .store, .data = .{ .bin_op = .{ .lhs = fp, .rhs = @as(Inst.Index, @fromBackingInt(load.*)).toRef() } } });
+            load.* += 1;
+        }
     }
 
     fn rebuild(e: *Editor, ir: *Ir) Allocator.Error!void {
