@@ -19,10 +19,13 @@ const cache = @import("cache.zig");
 const CInclude = @import("CInclude.zig");
 
 /// A record: `Header`, `n` `Entry`s, their paths, then `Missing`'s fields.
-const record_magic = "ZAPTC005".*;
+const record_magic = "ZAPTC006".*;
 const Header = extern struct {
     magic: [8]u8 = record_magic,
     output_hash: cache.Hash,
+    /// The output's inode: another build of the same source can move its
+    /// output over this one's before this record is written.
+    output_inode: u64,
     n: u32,
     paths_len: u32,
     n_dirs: u32,
@@ -162,7 +165,8 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
     const entries = try arena.alloc(Entry, header.n);
     @memcpy(std.mem.sliceAsBytes(entries), rec[@sizeOf(Header)..entries_end]);
     const paths = rec[entries_end..dirs_at];
-    _ = cwd.statFile(io, out_path, .{}) catch return .{ .miss = header.output_hash };
+    const out = cwd.statFile(io, out_path, .{}) catch return .{ .miss = header.output_hash };
+    if (out.inode != header.output_inode) return .{ .miss = header.output_hash };
     var inputs: std.ArrayList(u8) = .empty;
     var changed = false;
     var at: usize = 0;
@@ -313,6 +317,8 @@ pub fn commit(gpa: Allocator, result_arena: Allocator, io: Io, known: *CInclude.
         const old = cwd.readFileAlloc(io, c.out_path, arena, .unlimited) catch break :same false;
         break :same std.mem.eql(u8, old, output);
     };
+    // A rename keeps the inode.
+    const output_stat = try cwd.statFile(io, if (same) c.out_path else c.tmp_out, .{});
     if (!same) {
         try cwd.createDirPath(io, Io.Dir.path.dirname(c.out_path).?);
         try cwd.rename(c.tmp_out, cwd, c.out_path, io);
@@ -320,10 +326,48 @@ pub fn commit(gpa: Allocator, result_arena: Allocator, io: Io, known: *CInclude.
     // Then the record, so that a record never names an output that is not
     // there.
     try cwd.createDirPath(io, Io.Dir.path.dirname(c.record_path).?);
-    const header: Header = .{ .output_hash = output_hash, .n = @intCast(entries.items.len), .paths_len = @intCast(path_bytes.items.len), .n_dirs = missing.n_dirs, .dirs_len = @intCast(missing.dirs.len), .rows_len = @intCast(missing.rows.len), .missing_len = @intCast(missing.paths.len) };
+    const header: Header = .{ .output_hash = output_hash, .output_inode = @intCast(output_stat.inode), .n = @intCast(entries.items.len), .paths_len = @intCast(path_bytes.items.len), .n_dirs = missing.n_dirs, .dirs_len = @intCast(missing.dirs.len), .rows_len = @intCast(missing.rows.len), .missing_len = @intCast(missing.paths.len) };
     try cache.writeReplace(io, cwd, c.record_path, &.{ std.mem.asBytes(&header), std.mem.sliceAsBytes(entries.items), path_bytes.items, missing.dirs, missing.rows, missing.paths });
     return .{
         .files = try std.mem.join(result_arena, "\x00", paths.items),
         .missing = .{ .n_dirs = missing.n_dirs, .dirs = try result_arena.dupe(u8, missing.dirs), .rows = try result_arena.dupe(u8, missing.rows), .paths = try result_arena.dupe(u8, missing.paths) },
     };
+}
+
+test "a record vouches for the output it was written with" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const source, const record, const out, const tmp_out = .{
+        try arena.print("{s}/a.s", .{dir}),   try arena.print("{s}/record", .{dir}),
+        try arena.print("{s}/o/a.o", .{dir}), try arena.print("{s}/tmp.o", .{dir}),
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.s", .data = "nop" });
+    const written = Io.Clock.real.now(io).toNanoseconds();
+    const later = written + 2 * Entry.racy_window_ns;
+    var known: CInclude.Known = .init(arena);
+    // A tool that started before the source was written, then one after.
+    for ([_]i96{ written - Entry.racy_window_ns, later }) |start| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "tmp.o", .data = "ours" });
+        _ = try commit(testing.allocator, arena, io, &known, .{
+            .record_path = record,
+            .out_path = out,
+            .tmp_out = tmp_out,
+            .dep_path = "",
+            .argv = &.{},
+            .source = source,
+            .old_output = null,
+            .start_ns = start,
+        });
+        const hit = (try check(arena, arena, io, record, out, later, null)).? == .hit;
+        try testing.expectEqual(start == later, hit);
+    }
+    // Another build's output takes its place.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp.o", .data = "theirs" });
+    try Io.Dir.cwd().rename(tmp_out, Io.Dir.cwd(), out, io);
+    try testing.expect((try check(arena, arena, io, record, out, later, null)).? == .miss);
 }

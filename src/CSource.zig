@@ -254,8 +254,6 @@ pub const Batch = struct {
         out_path: []const u8,
         /// The runtime library (`Batch.archives`) the object goes into.
         archive: ?u8 = null,
-        old_output: ?cache.Hash = null,
-        start_ns: i96,
         /// Set by `run`.
         state: union(enum) {
             pending,
@@ -322,6 +320,25 @@ pub const Batch = struct {
                 return;
             },
         };
+        // Builds of the same source take turns: two artifacts of one
+        // project share its object, and one that started before an edit
+        // must not put its object over a newer one.
+        const turn: ?Io.File = if (j.archive != null) null else turn: {
+            var dir = try Io.Dir.cwd().createDirPathOpen(io, Io.Dir.path.dirname(j.out_path).?, .{});
+            defer dir.close(io);
+            break :turn try cache.lock(io, dir);
+        };
+        defer if (turn) |f| f.close(io);
+        const start_ns = Io.Clock.real.now(io).toNanoseconds();
+        var old_output: ?cache.Hash = null;
+        if (turn != null) if (try ToolRecord.check(arena, arena, io, j.record_path, j.out_path, start_ns, null)) |c| switch (c) {
+            .hit => |inputs| {
+                j.inputs = inputs;
+                j.state = .done;
+                return;
+            },
+            .miss => |h| old_output = h,
+        };
         // A runtime library's object goes straight into its build
         // directory; a record's output, once Clang succeeds.
         const dep_path, const tmp_out = if (j.archive != null) .{ try arena.print("{s}.d", .{j.out_path}), j.out_path } else paths: {
@@ -367,8 +384,8 @@ pub const Batch = struct {
             .dep_path = if (j.depfile) dep_path else "",
             .argv = j.argv,
             .source = j.abs_source,
-            .old_output = j.old_output,
-            .start_ns = j.start_ns,
+            .old_output = old_output,
+            .start_ns = start_ns,
         });
         j.state = .done;
     }
@@ -602,7 +619,6 @@ const Summary = struct {
                 .dep_at = 0,
                 .record_path = "",
                 .out_path = paths[at..][0..e.path_len],
-                .start_ns = b.start_ns,
                 .state = .done,
             };
             at += e.path_len;
@@ -773,7 +789,6 @@ pub fn start(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, so
             .depfile = src.lang != .assembly and src.lang != .llvm_ir,
             .record_path = try Io.Dir.path.join(arena, &.{ local, "bs", "tc", &hex }),
             .out_path = try Io.Dir.path.join(arena, &.{ local, "o", &hex, try arena.print("{s}.o", .{Io.Dir.path.stem(src.path)}) }),
-            .start_ns = start_ns,
         };
         if (try ToolRecord.check(arena, s, io, j.record_path, j.out_path, start_ns, &stats)) |c| switch (c) {
             .hit => |inputs| {
@@ -781,7 +796,7 @@ pub fn start(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, so
                 j.state = .done;
                 continue;
             },
-            .miss => |h| j.old_output = h,
+            .miss => {},
         };
         misses += 1;
     };
@@ -806,7 +821,6 @@ pub fn start(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, so
                 .record_path = "",
                 .out_path = try Io.Dir.path.join(ra, &.{ dir, try ra.print("{s}.o", .{stem}) }),
                 .archive = @intCast(ai),
-                .start_ns = start_ns,
             };
             misses += 1;
         }
