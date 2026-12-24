@@ -37,6 +37,7 @@ Changes a user of bs notices, newest first, in the
 - On aarch64-macos, `extern threadlocal var` and `@extern` with `.is_thread_local` work, in the program, a C object or a dylib, where bs refused them with `thread-local externs on aarch64-macos`.
 - On aarch64-macos, C++ objects with the type information of a virtual class link, where bs stopped at `relocation addend -9223372036854775622 out of range`. Clang marks such a type's name pointer in its top bit.
 - `@atomicRmw` with `.Max` or `.Min` on a float keeps the number when the operand is NaN on x86_64 too, as LLVM and bs on aarch64 do; bs stored the NaN. `.Add`, `.Sub`, `.Max` and `.Min` also take f16, and f128 and x86_64's f80 where the target has 16-byte atomics (`-mcpu x86_64_v2` on x86_64), which bs refused.
+- `@call(.always_tail, …)` on aarch64 passes the right arguments when a register argument, or a function pointer to call, is one of the calling function's own stack arguments, as when `f` calls itself with an early and a late parameter swapped. bs wrote the new stack arguments first and then read the others from there.
 
 ## [0.2.0] - 2026-12-24
 

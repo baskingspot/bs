@@ -4930,6 +4930,13 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const vals = try cg.gpa.alloc(Val, args.len);
     defer cg.gpa.free(vals);
     for (args, vals) |arg, *v| v.* = try cg.valOf(arg);
+    var callee: Val = if (callee_val == null) try cg.valOf(callee_ref) else undefined;
+    if (tail) {
+        // The stack arguments are written over the caller's own, which may
+        // hold any of the values the call still needs.
+        for (vals) |*v| v.* = try cg.movedOffArgs(v.*);
+        if (callee_val == null) callee = try cg.movedOffArgs(callee);
+    }
     if (is_c) {
         if (cg.cClass(ret_ty) == .unsupported) return cg.fail("C call returning '{f}'", .{cg.fmtType(ret_ty)});
         if (tail and callee_ty.is_var_args) return cg.fail("tail call to a variadic function", .{});
@@ -4972,7 +4979,7 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             if (ret_ty != .noreturn_type) try cg.saveTrace();
         } else if (!cg.trace_x15 and cg.emit.zcu.fe.any_error_tracing) try cg.loadTrace(.x15);
     }
-    if (callee_val == null) try cg.load(.x16, callee_ref);
+    if (callee_val == null) try cg.loadGprVal(.x16, callee);
     if (tail) {
         try cg.popFrame();
         if (callee_val) |f| try cg.e.b(.{ .sym = try cg.emit.funcKey(f) }) else try cg.e.br(.x16);
@@ -5021,6 +5028,19 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     }
 }
 
+/// `v`, copied to a slot if it is in memory outside the frame's slots, such
+/// as this function's stack arguments.
+fn movedOffArgs(cg: *CodeGen, v: Val) Error!Val {
+    const m = switch (v.loc) {
+        .mem => |m| m,
+        else => return v,
+    };
+    if (m.base != .reg or m.base.reg == .sp) return v;
+    const slot = try cg.allocSlot(Type.abiSize(cg.ip, v.ty), @min(Type.abiAlignment(cg.ip, v.ty), 16));
+    try cg.copyVal(slot, v);
+    return memVal(v.ty, slot);
+}
+
 /// Makes `size` bytes aligned to `alignment`, above 16, in the frame, and
 /// returns the slot that holds their address, which is also in `reg`. sp is
 /// only 16-byte aligned, so the address is aligned at run time within a
@@ -5045,17 +5065,11 @@ fn resultPtrTo(cg: *CodeGen, dst: ?Mem, tail: bool) Error!void {
 /// arguments and v0-v7 are written besides the scratch registers, and each
 /// argument register is written once, after the copies that use scratch
 /// registers. A tail call's stack arguments replace the caller's incoming
-/// ones (at fp + 16), which they may be computed from, so they are copied
-/// to slots first.
+/// ones, at fp + 16.
 fn placeArgs(cg: *CodeGen, vals: []const Val, locs: []const ArgLoc, tail: bool) Error!void {
     const ip = cg.ip;
-    const temps = try cg.gpa.alloc(Mem, if (tail) vals.len else 0);
-    defer cg.gpa.free(temps);
-    for (vals, locs, 0..) |v, l, i| switch (l) {
-        .stack => |off| if (tail) {
-            temps[i] = try cg.allocSlot(Type.abiSize(ip, v.ty), @min(Type.abiAlignment(ip, v.ty), 16));
-            try cg.copyVal(temps[i], v);
-        } else try cg.copyVal(.at(.sp, @intCast(off)), v),
+    for (vals, locs) |v, l| switch (l) {
+        .stack => |off| try cg.copyVal(if (tail) .at(.fp, @intCast(16 + off)) else .at(.sp, @intCast(off)), v),
         .bool_split => |b| if (b.n > b.inRegs()) {
             if (tail) return cg.fail("tail call passing '{f}' on the stack", .{cg.fmtType(v.ty)});
             const m = try cg.valMem(v);
@@ -5090,10 +5104,6 @@ fn placeArgs(cg: *CodeGen, vals: []const Val, locs: []const ArgLoc, tail: bool) 
                 try cg.addrTo(argReg(l.gpr_indirect), copy);
             }
         },
-        else => {},
-    };
-    if (tail) for (vals, locs, 0..) |v, l, i| switch (l) {
-        .stack => |off| try cg.copyVal(.at(.fp, @intCast(16 + off)), memVal(v.ty, temps[i])),
         else => {},
     };
     for (vals, locs) |v, l| switch (l) {
