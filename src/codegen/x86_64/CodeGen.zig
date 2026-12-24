@@ -7235,14 +7235,14 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             } else return cg.fail("asm with too many register operands", .{});
             used |= @as(u16, 1) << @backingInt(reg);
             out_reg.* = reg;
-            try names.put(cg.gpa, ip.stringSlice(out.name), .{ .reg = .{ .reg = reg, .size = sizeOf(Type.abiSize(ip, ty)) } });
+            const out_size = try cg.asmRegSize(ty);
+            if (out_size != 0) try names.put(cg.gpa, ip.stringSlice(out.name), .{ .reg = .{ .reg = reg, .size = sizeOf(out_size) } });
         } else {
             const reg_name = regConstraint(constraint) orelse return cg.fail("asm output constraint '{s}'", .{full});
             out_reg.* = (parseReg(reg_name) orelse return cg.fail("unknown register in asm constraint '{s}'", .{full})).reg;
             // The template may name it too, at the operand's size.
-            const out_size = Type.abiSize(ip, ty);
-            if (out_size == 1 or out_size == 2 or out_size == 4 or out_size == 8)
-                try names.put(cg.gpa, ip.stringSlice(out.name), .{ .reg = .{ .reg = out_reg.*, .size = sizeOf(out_size) } });
+            const out_size = try cg.asmRegSize(ty);
+            if (out_size != 0) try names.put(cg.gpa, ip.stringSlice(out.name), .{ .reg = .{ .reg = out_reg.*, .size = sizeOf(out_size) } });
         }
         if (read) {
             if (out.operand == .none) return cg.fail("asm output constraint '{s}'", .{full});
@@ -7263,13 +7263,13 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         }
         const is_r = std.mem.eql(u8, constraint, "r") or (std.mem.eql(u8, constraint, "rm") and cg.passInRegs(cg.typeOf(in.operand)));
         if (is_r) {
-            const in_size = Type.abiSize(ip, cg.typeOf(in.operand));
+            const in_size = try cg.asmRegSize(cg.typeOf(in.operand));
             const reg = for ([_]Reg{ .r8, .r9, .r10, .r11, .rsi, .rdi, .rcx, .rdx, .rax } ++ asm_fallback) |r| {
                 if (used & (@as(u16, 1) << @backingInt(r)) == 0) break r;
             } else return cg.fail("asm with too many register operands", .{});
             used |= @as(u16, 1) << @backingInt(reg);
             try cg.load(reg, in.operand);
-            try names.put(cg.gpa, ip.stringSlice(in.name), .{ .reg = .{ .reg = reg, .size = sizeOf(in_size) } });
+            if (in_size != 0) try names.put(cg.gpa, ip.stringSlice(in.name), .{ .reg = .{ .reg = reg, .size = sizeOf(in_size) } });
         } else if (std.mem.eql(u8, constraint, "m") or std.mem.eql(u8, constraint, "rm")) {
             // Only for templates that do not name the operand.
         } else if (regConstraint(constraint)) |reg_name| {
@@ -7297,12 +7297,12 @@ fn assembly(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         if (out.operand == .none) {
             const ty = data.ty_pl.ty;
             const dst = try cg.resultMem(inst, ty) orelse continue;
-            try cg.storeReg(dst, reg, Type.abiSize(ip, ty));
+            try cg.storeReg(dst, reg, try cg.asmRegSize(ty));
         } else {
             const ty = Type.ptrInfo(ip, cg.typeOf(out.operand)).child;
             const tmp: Reg = if (reg == .r10) .r11 else .r10;
             try cg.load(tmp, out.operand);
-            try cg.storeReg(Mem.at(tmp, 0), reg, Type.abiSize(ip, ty));
+            try cg.storeReg(Mem.at(tmp, 0), reg, try cg.asmRegSize(ty));
         }
     }
     // After the register outputs: `storeXmm` may use rax.
@@ -7339,6 +7339,20 @@ fn asmNextXmm(cg: *CodeGen, used: *u8) Error!Encoder.Xmm {
 fn asmXmmFits(cg: *CodeGen, ty: Index) Error!void {
     const size = Type.abiSize(cg.ip, ty);
     if (size > 16) return cg.fail("asm 'x' operand of {d} bytes: bs's inline assembly has XMM registers only, not YMM or ZMM", .{size});
+}
+
+/// How many bytes of a general register an operand of type `ty` takes: 0
+/// for a type without runtime bits, and a vector's elements without the
+/// padding to its 16-byte size. Fails for a type no register holds.
+fn asmRegSize(cg: *CodeGen, ty: Index) Error!u64 {
+    const size = if (cg.ip.keyAs(.vector_type, ty)) |v| blk: {
+        const bytes = if (v.child == .bool_type) (v.len + 7) / 8 else v.len * Type.abiSize(cg.ip, v.child);
+        break :blk if (bytes == 0) 0 else std.math.ceilPowerOfTwoAssert(u64, bytes);
+    } else Type.abiSize(cg.ip, ty);
+    return switch (size) {
+        0, 1, 2, 4, 8 => size,
+        else => cg.fail("asm register operand of {d} bytes: a general register holds 1, 2, 4 or 8", .{size}),
+    };
 }
 
 /// The output an input constraint of digits (`"0"`) ties the input to.

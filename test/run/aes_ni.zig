@@ -32,7 +32,26 @@ noinline fn rounds(a: V, b: V) [2]V {
     return .{ x, y };
 }
 
+/// General registers for a short vector, and for values without bits.
+fn regs() !void {
+    const pair = asm ("movl $0x0201, %[r]"
+        : [r] "={eax}" (-> @Vector(2, u8)),
+    );
+    if (pair[0] != 1 or pair[1] != 2) return error.Pair;
+    var three: @Vector(3, u8) = @splat(9);
+    asm volatile ("movl $0x30201, %[r]"
+        : [r] "=r" (three),
+    );
+    if (@reduce(.Add, three) != 6) return error.Three;
+    _ = asm volatile (""
+        : [r] "=r" (-> u0),
+        : [v] "r" ({}),
+          [z] "r" (@as(u0, 0)),
+    );
+}
+
 pub fn main(init: std.process.Init) !void {
+    try regs();
     var buf: [1024]u8 = undefined;
     var w = std.Io.File.stdout().writer(init.io, &buf);
     const out = &w.interface;

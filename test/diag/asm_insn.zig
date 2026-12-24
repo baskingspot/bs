@@ -59,7 +59,14 @@ fn round(b: @Vector(16, u8), k: @Vector(16, u8)) @Vector(16, u8) {
     );
 }
 
+fn wide() u128 {
+    return asm (""
+        : [r] "={rax}" (-> u128),
+    );
+}
+
 pub fn main() void {
+    _ = wide();
     _ = widen(3);
     var x: u8 = 0;
     prefetch(&x);
@@ -73,7 +80,7 @@ pub fn main() void {
 
 // error
 // args: -mcpu=baseline
-// bs-only: upstream assembles inline assembly only when it emits code, which -fno-emit-bin skips; it rejects all seven instructions when it does
+// bs-only: upstream assembles inline assembly only when it emits code, which -fno-emit-bin skips; it rejects the first seven instructions when it does
 // asm_insn.zig:9:9: error[unsupported]: bs codegen: 'movzbl' is GNU as's name for an instruction that upstream zig's assembler calls 'movzx' (it takes Intel mnemonics, with an optional b, w, l or q size suffix): 'movzbl %[b], %[d]'
 //   | \\ movzbl %[b], %[d]
 // asm_insn.zig:17:19: error[unsupported]: bs codegen: asm memory operand 1 has no size: give 'prefetcht0' a size suffix (b, w, l or q), as upstream zig requires: 'prefetcht0 (%%rdi)'
@@ -88,4 +95,6 @@ pub fn main() void {
 //   | return asm ("pshufb %[i], %[o]"
 // asm_insn.zig:55:17: error[unsupported]: bs codegen: 'aesenc' needs the CPU feature aes (-mcpu=native on a CPU that has it, or -mcpu=x86_64_v2+aes): 'aesenc %[k], %[b]'
 //   | return asm ("aesenc %[k], %[b]"
-// 7 errors
+// asm_insn.zig:63:17: error[unsupported]: bs codegen: asm register operand of 16 bytes: a general register holds 1, 2, 4 or 8
+//   | return asm (""
+// 8 errors
