@@ -1963,15 +1963,14 @@ pub fn donorPathsKnown(gpa: Allocator, m: *const Manifest, fe: *const Frontend) 
 /// Makes the donor's manifest this compilation's base, which a lazy donor
 /// build's log follows (`finishLazy`): hard-linked, as `publishDonor`
 /// links a compilation's base into the donors. Bases are replaced, never
-/// written in place.
+/// written in place. The log is there already: the base alone describes
+/// the donor's program, which a build after one killed here would link.
 fn installDonorBase(inc: *Incremental) !void {
     const io = inc.io;
     var buf: [donors_path.len + 1 + donor_name_len]u8 = undefined;
     const path = std.mem.print(&buf, "{s}/{s}", .{ donors_path, &inc.donor.? }) catch unreachable;
     var d = try inc.global.openDir(io, path, .{});
     defer d.close(io);
-    inc.dir.deleteFile(io, "manifest.log") catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
-    inc.dir.deleteFile(io, "manifest") catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     try linkOrCopy(d, "manifest", inc.dir, io);
 }
 
@@ -1980,8 +1979,9 @@ fn installDonorBase(inc: *Incremental) !void {
 /// own (a relink of the donor's output, say).
 fn dropDonorBase(inc: *Incremental) void {
     if (inc.donor == null) return;
-    inc.dir.deleteFile(inc.io, "manifest.log") catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+    // The base first: without its log it is the donor's program.
     inc.dir.deleteFile(inc.io, "manifest") catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+    inc.dir.deleteFile(inc.io, "manifest.log") catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
 }
 
 /// After a full record is placed: publishes the manifest as a donor for
@@ -2878,20 +2878,22 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
     const t0 = now(io);
     const m = &inc.prev.?;
     const old_log = m.overlay.len;
-    if (inc.donor != null) inc.installDonorBase() catch |err| {
-        if (inc.timing) print("cache: building again eagerly: the donor's manifest could not be linked: {t}\n", .{err});
-        return inc.fallBack();
-    };
+    // Before the log says that the output is this build's.
+    inc.forgetOutput();
+    inc.dropDonorBase();
     errdefer inc.dropDonorBase();
     inc.recordDelta(fe, zcu, emit, r) catch |err| switch (err) {
         error.Fallback => return inc.fallBack(),
         else => return err,
     };
+    if (inc.donor != null) inc.installDonorBase() catch |err| {
+        if (inc.timing) print("cache: building again eagerly: the donor's manifest could not be linked: {t}\n", .{err});
+        return inc.fallBack();
+    };
     if (inc.check_failed.load(.monotonic)) {
         // As `finishRecord` does for an eager build; the gaps are printed
         // above.
-        inc.dropLog(old_log);
-        inc.dropDonorBase();
+        inc.dropRecord(old_log);
         print("error: BS_CACHE_CHECK found gaps in the recorded dependencies or references\n", .{});
         if (!inc.exits) return error.CacheGaps;
         std.process.exit(1);
@@ -2903,10 +2905,10 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
     // The record is kept only if its link succeeds, as an eager build's
     // is: later builds would start from it and fail the same way.
     const linked = inc.linkFrom(&now_m, out_dir, sub_path) catch |err| {
-        inc.dropLog(old_log);
+        inc.dropRecord(old_log);
         return err;
     } orelse {
-        inc.dropLog(old_log);
+        inc.dropRecord(old_log);
         return inc.fallBack();
     };
     const t2 = now(io);
@@ -2967,8 +2969,9 @@ fn setFlags(rp: *const Replay, d: *Manifest.Delta, i: u32, live: *const std.bit_
 }
 
 /// Truncates the manifest's log to `len` bytes, dropping the records
-/// appended since (0: no log).
-fn dropLog(inc: *Incremental, len: u64) void {
+/// appended since (0: no log), and a donor's base with it.
+fn dropRecord(inc: *Incremental, len: u64) void {
+    if (inc.donor != null) return inc.dropDonorBase();
     if (len == 0) return inc.dir.deleteFile(inc.io, "manifest.log") catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     const f = inc.dir.openFile(inc.io, "manifest.log", .{ .mode = .write_only }) catch return;
     defer f.close(inc.io);

@@ -4,6 +4,7 @@
 const std = @import("std");
 const print = std.debug.print;
 const Io = std.Io;
+const linux = std.os.linux;
 const testing = std.testing;
 
 const core = @import("core");
@@ -23,6 +24,72 @@ fn write(p: *Project, path: []const u8, value: u8) !void {
 fn expectRuns(p: *Project, options: Project.Options, value: u8) !void {
     errdefer print("{s}\n", .{p.log});
     try testing.expectEqual(value, (try p.result("m.zig", options)).term.exited);
+}
+
+/// Builds in a child process that is killed at operation `at`. Returns
+/// whether the build was done before.
+fn killed(p: *Project, options: Project.Options, at: u32) !bool {
+    const child: i32 = @intCast(linux.fork());
+    if (child == 0) {
+        // The parent's threads are not in this process.
+        p.threaded = .init(std.heap.smp_allocator, .{ .stack_size = Project.stack_size });
+        var faults: Faults = .init(.kill, at);
+        p.io = faults.install(p.threaded.io());
+        const errors = p.build("m.zig", options) catch linux.exit_group(1);
+        linux.exit_group(@intFromBool(errors != null));
+    }
+    var status: i32 = undefined;
+    while (linux.errno(linux.wait4(child, &status, 0, null)) == .INTR) {}
+    if (status == 0) return true;
+    try testing.expectEqual(Faults.killed << 8, status);
+    return false;
+}
+
+test "after an edit build killed at any operation, the next build is right and leaves nothing of it" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const io = p.threaded.io();
+            const options: Project.Options = .{ .verify = false };
+            try write(p, "m.zig", 0);
+            try expectRuns(p, options, 0);
+            var at: u32 = 0;
+            while (true) : (at += 1) {
+                errdefer print("killed at operation {d}\n", .{at});
+                const value: u8 = @intCast(at % 200 + 1);
+                try write(p, "m.zig", value);
+                const done = try killed(p, options, at);
+                try expectRuns(p, options, value);
+                if (done) break;
+            }
+            try write(p, "m.zig", 0);
+            try expectRuns(p, options, 0);
+            try p.expectLazy(true);
+            var dir = try p.tmp.dir.openDir(io, "local/bs/c", .{ .iterate = true });
+            defer dir.close(io);
+            var it = try dir.walk(p.arena);
+            while (try it.next(io)) |e| if (e.kind == .file) try testing.expect(e.basename.len != 16);
+        }
+    }.check);
+}
+
+test "after a first build killed at any operation, the next build is not the donor's program" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try write(p, "a/m.zig", 1);
+            try expectRuns(p, .{ .verify = false, .cwd = "a", .local = "a" }, 1);
+            try write(p, "b/m.zig", 2);
+            var at: u32 = 0;
+            while (true) : (at += 1) {
+                errdefer print("killed at operation {d}\n", .{at});
+                var options: Project.Options = .{ .verify = false, .cwd = "b", .local = try p.arena.print("b{d}", .{at}) };
+                const done = try killed(p, options, at);
+                // The next one has the same program to replay as this one.
+                options.donors = false;
+                try expectRuns(p, options, 2);
+                if (done) break;
+            }
+        }
+    }.check);
 }
 
 test "an edit that the cache failed to record is undone" {
