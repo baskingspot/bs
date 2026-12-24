@@ -14,6 +14,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 const cpu_mod = @import("cpu.zig");
 const InternPool = @import("InternPool.zig");
@@ -212,21 +213,49 @@ const c_main_no_panic = c_main ++
 ;
 
 /// Writes `c_main` (or `c_main_no_panic`) to
-/// `<cache_dir>/c_main/<content hash>/c_main.zig` unless it is already
-/// there, and returns that path.
+/// `<cache_dir>/c_main/<content hash>/c_main.zig` (`place`) and returns
+/// that path.
 pub fn writeCMain(gpa: Allocator, io: Io, cache_dir: []const u8, no_panic: bool) ![]u8 {
     const src = if (no_panic) c_main_no_panic else c_main;
     var hash: [16]u8 = undefined;
     std.crypto.hash.Blake3.hash(src, &hash, .{});
     const path = try gpa.print("{s}/c_main/{x}/c_main.zig", .{ cache_dir, &hash });
     errdefer gpa.free(path);
+    try place(io, path, src);
+    return path;
+}
+
+/// Writes `text` to `path`, whose name has its hash, unless it is already
+/// there. A power cut can leave the name without all of the bytes, which
+/// would break every later build that uses it. Atomic, so concurrent builds
+/// never see a partial file.
+fn place(io: Io, path: []const u8, text: []const u8) !void {
     const cwd = Io.Dir.cwd();
-    if (cwd.access(io, path, .{})) |_| return path else |_| {}
+    if (cwd.statFile(io, path, .{})) |stat| {
+        if (stat.size == text.len) return;
+    } else |_| {}
     var atomic = try cwd.createFileAtomic(io, path, .{ .make_path = true, .replace = true });
     defer atomic.deinit(io);
-    try atomic.file.writeStreamingAll(io, src);
+    try atomic.file.writeStreamingAll(io, text);
     try atomic.replace(io);
-    return path;
+}
+
+test "a file that is cut short is written again" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    const path = try writeCMain(testing.allocator, io, dir, false);
+    defer testing.allocator.free(path);
+    const whole = try Io.Dir.cwd().statFile(io, path, .{});
+    testing.allocator.free(try writeCMain(testing.allocator, io, dir, false));
+    try testing.expectEqual(whole.inode, (try Io.Dir.cwd().statFile(io, path, .{})).inode);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = c_main[0..9] });
+    testing.allocator.free(try writeCMain(testing.allocator, io, dir, false));
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, testing.allocator, .unlimited);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(c_main, text);
 }
 
 pub fn generate(gpa: Allocator, opts: Options) Allocator.Error![]u8 {
@@ -457,7 +486,7 @@ pub fn generate(gpa: Allocator, opts: Options) Allocator.Error![]u8 {
 }
 
 /// Writes the generated source to `<cache_dir>/builtin/<content hash>/builtin.zig`
-/// unless it is already there, and returns that directory.
+/// (`place`) and returns that directory.
 pub fn writeToCache(gpa: Allocator, io: Io, cache_dir: []const u8, opts: Options) ![]u8 {
     const source = try generate(gpa, opts);
     defer gpa.free(source);
@@ -469,24 +498,13 @@ pub fn writeToCache(gpa: Allocator, io: Io, cache_dir: []const u8, opts: Options
     hasher.final(&hash);
     const dir = try gpa.print("{s}/builtin/{x}", .{ cache_dir, &hash });
     errdefer gpa.free(dir);
-    const path = try Io.Dir.path.join(gpa, &.{ dir, "builtin.zig" });
-    defer gpa.free(path);
-    const cwd = Io.Dir.cwd();
-    if (cwd.access(io, path, .{})) |_| return dir else |_| {}
-    // The start file first: builtin.zig's presence says the directory is
-    // complete.
     if (start) {
         const start_path = try Io.Dir.path.join(gpa, &.{ dir, "glibc_start.zig" });
         defer gpa.free(start_path);
-        var atomic = try cwd.createFileAtomic(io, start_path, .{ .make_path = true, .replace = true });
-        defer atomic.deinit(io);
-        try atomic.file.writeStreamingAll(io, glibcStart(opts.cpu.arch));
-        try atomic.replace(io);
+        try place(io, start_path, glibcStart(opts.cpu.arch));
     }
-    // Atomic, so concurrent builds never see a partial file.
-    var atomic = try cwd.createFileAtomic(io, path, .{ .make_path = true, .replace = true });
-    defer atomic.deinit(io);
-    try atomic.file.writeStreamingAll(io, source);
-    try atomic.replace(io);
+    const path = try Io.Dir.path.join(gpa, &.{ dir, "builtin.zig" });
+    defer gpa.free(path);
+    try place(io, path, source);
     return dir;
 }
