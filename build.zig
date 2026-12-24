@@ -78,7 +78,6 @@ pub fn build(b: *std.Build) void {
     test_mod.addOptions("build_options", options);
     test_mod.addImport("rt_code", rt_code);
     addMachOInputs(b, test_mod);
-    const unit_tests = b.addTest(.{ .root_module = test_mod });
     const unit_step = b.step("test-unit", "Run bs's unit tests");
     const fast_step = b.step("test-fast", "The default suite: compile and run test/run, test/diag and test/programs in a few compilations");
     // The compiler and its driver, for tests that compile in their own process.
@@ -101,7 +100,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const compile_step = b.step("test-compile", "Compile programs in this process and check their errors, links and edits, and what the driver replies");
-    compile_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = compile_tests })).step);
+    compile_step.dependOn(addTests(b, compile_tests, "compile tests"));
     // They build and run x86_64-linux programs.
     if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) {
         const verify_listen = b.addSystemCommand(&.{"sh"});
@@ -483,7 +482,7 @@ pub fn build(b: *std.Build) void {
     addBuildTest(b, exe, build_step);
     const test_step = b.step("test", "Run bs's tests");
     for ([_]*std.Build.Step{ unit_step, fast_step, link_step, build_step }) |part| test_step.dependOn(part);
-    unit_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    unit_step.dependOn(addTests(b, test_mod, "unit tests"));
     const upstream_step = b.step("test-upstream", "Run the run tests with upstream zig, the oracle");
     addUpstreamTests(b, exe, upstream_step);
     addStdDiagTest(b, exe, fast_step, &first.step);
@@ -545,6 +544,18 @@ pub fn build(b: *std.Build) void {
             top.step.dependOn(&fail.step);
         }
     }
+}
+
+/// Runs a module's tests, on Linux several at once (test/runner.zig).
+fn addTests(b: *std.Build, module: *std.Build.Module, name: []const u8) *std.Build.Step {
+    const parallel = module.resolved_target.?.result.os.tag == .linux and module.link_libc != true;
+    const run = b.addRunArtifact(b.addTest(.{
+        .root_module = module,
+        .test_runner = if (parallel) .{ .path = b.path("test/runner.zig"), .mode = .simple } else null,
+    }));
+    run.setName(b.fmt("run {s}", .{name}));
+    if (parallel) run.expectExitCode(0);
+    return &run.step;
 }
 
 /// What needs a linker, a loader, an unwinder or a CPU that is not bs's
