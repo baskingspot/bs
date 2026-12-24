@@ -58,7 +58,25 @@ const Term = union(enum) {
     indirect: u8,
     /// `S.get(x)`, a function in the struct.
     method: u8,
+    /// `spawn(S.get, x)`, which calls it from a function in a struct of the
+    /// generic function's own.
+    spawned: u8,
 };
+
+const spawn =
+    \\pub fn spawn(function: anytype, x: u8) u8 {
+    \\    const Erased = struct {
+    \\        fn start(y: u8) u8 {
+    \\            return function(y);
+    \\        }
+    \\    };
+    \\    return run(&Erased.start, x);
+    \\}
+    \\noinline fn run(start: *const fn (u8) u8, x: u8) u8 {
+    \\    return start(x);
+    \\}
+    \\
+;
 
 // ast-grep-ignore: public-struct-field-default -- record: an edit sets what it is about
 const Decl = struct {
@@ -144,7 +162,7 @@ const Model = struct {
             .load => |d| if (x == null) error.Invalid else m.value(d, null),
             .call => |c| m.call(c.f, c.n, x orelse return error.Invalid, false),
             .climb => |c| if ((x orelse return error.Invalid) < 200) m.call(c.f, c.n, x.? + 50, false) else 0,
-            .method => |d| (x orelse return error.Invalid) *% 7 +% m.s.decls[d].terms[0].?.lit.k,
+            .method, .spawned => |d| (x orelse return error.Invalid) *% 7 +% m.s.decls[d].terms[0].?.lit.k,
             .pick => |c| m.call(if (try m.value(c.c, null) % 2 == 0) c.f else c.g, c.n, x orelse return error.Invalid, false),
             .indirect => |d| m.call(tableOf(m.s, d)[(x orelse return error.Invalid) % 2], 0, x.?, false),
         };
@@ -162,11 +180,12 @@ const Model = struct {
     }
 
     /// Whether comptime can run `f`: it, and what it calls, loads nothing.
+    /// Nor does it take a function's address, which would keep that one.
     fn foldable(m: *const Model, f: u8, depth: u8) bool {
         if (depth == 5) return true;
         if (m.s.decls[f].fails != .no) return false;
         for (m.s.decls[f].terms) |t| if (t) |of| switch (of) {
-            .load, .indirect => return false,
+            .load, .indirect, .spawned => return false,
             .call => |c| if (!m.foldable(c.f, depth + 1)) return false,
             .climb => |c| if (!m.foldable(c.f, depth + 1)) return false,
             .pick => |c| if (!m.foldable(c.f, depth + 1) or !m.foldable(c.g, depth + 1)) return false,
@@ -199,7 +218,7 @@ const Model = struct {
                     try m.reach(g, 0);
                 }
             },
-            .method => |d2| m.methods[d2] = true,
+            .method, .spawned => |d2| m.methods[d2] = true,
             .load => |v| {
                 m.data[v] = true;
                 _ = try other.value(v, null);
@@ -216,7 +235,7 @@ const Model = struct {
         var a: Model = .{ .s = then };
         var b: Model = .{ .s = now };
         for (now.decls[f].terms) |t| if (t) |of| switch (of) {
-            .lit, .load, .indirect, .method => {},
+            .lit, .load, .indirect, .method, .spawned => {},
             .constant, .size, .field, .has, .folded => if (try a.term(of, null) != try b.term(of, null)) return true,
             .pick => |c| {
                 const even = try b.value(c.c, null) % 2 == 0;
@@ -247,7 +266,7 @@ const Model = struct {
         for (now.decls[f].terms) |t| if (t) |of| switch (of) {
             .lit, .indirect, .constant, .has => {},
             // Another layout may have the same size.
-            .size, .method => |d| for (then.decls[d].terms, now.decls[d].terms) |x, y| {
+            .size, .method, .spawned => |d| for (then.decls[d].terms, now.decls[d].terms) |x, y| {
                 if ((x == null) != (y == null)) return true;
             },
             // A declaration's result has a variable's initial value.
@@ -503,6 +522,11 @@ fn renderTerm(s: *const State, from: u8, t: Term, w: *Writer) Writer.Error!void 
             try writeRef(s, from, d, w);
             try w.writeAll(".get(x)");
         },
+        .spawned => |d| {
+            try w.writeAll("@import(\"spawn.zig\").spawn(");
+            try writeRef(s, from, d, w);
+            try w.writeAll(".get, x)");
+        },
     }
 }
 
@@ -555,7 +579,7 @@ const Generator = struct {
 
     fn term(g: *Generator, in: Kind) Term {
         const n = g.r.uintLessThan(u8, 3);
-        return switch (g.r.uintLessThan(u8, if (in == .func) 17 else 7)) {
+        return switch (g.r.uintLessThan(u8, if (in == .func) 18 else 7)) {
             0 => g.lit(),
             1, 2 => .{ .constant = g.pickOf(.constant) },
             3 => .{ .size = g.pickOf(.record) },
@@ -567,7 +591,8 @@ const Generator = struct {
             11, 12 => .{ .climb = .{ .f = g.pickOf(.func), .n = n } },
             13, 14 => .{ .pick = .{ .c = g.pickOf(.constant), .f = g.pickOf(.func), .g = g.pickOf(.func), .n = n } },
             15 => .{ .indirect = g.pickOf(.table) },
-            else => .{ .method = g.pickOf(.record) },
+            16 => .{ .method = g.pickOf(.record) },
+            else => .{ .spawned = g.pickOf(.record) },
         };
     }
 
@@ -731,6 +756,7 @@ fn check(states: []const State, eager: bool, counts: *Counts) !void {
     try project.init(arena);
     defer project.deinit();
     project.quiet = true;
+    try project.write("spawn.zig", spawn);
     // The state of the last build that succeeded, which is what the cache
     // has.
     var last: ?*const State = null;
