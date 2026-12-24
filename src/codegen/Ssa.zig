@@ -2,12 +2,9 @@
 //! lowers (docs/slop/architecture.md, "Optimizing backend").
 //!
 //! A function is a list of basic blocks in layout order; a block is a list
-//! of values followed by a terminator. Step 1 of the design builds the
-//! blocks from the structured IR and keeps every IR instruction as one
-//! `fallback` value, which the architecture lowers with its
-//! per-instruction code; a block's result is the IR `block` value's
-//! memory, written by each `br`. Later steps add real ops, type classes,
-//! operands, and phis.
+//! of values followed by a terminator. A value is one IR instruction,
+//! which the architecture lowers with its per-instruction code; a block's
+//! result is the IR `block` value's memory, written by each `br`.
 //!
 //! An `Ssa` is reused for every function a worker compiles: `build` clears
 //! it and keeps its capacity, so building allocates only while it grows.
@@ -193,14 +190,8 @@ pub fn wants(r: u8) bool {
 }
 
 pub const Value = struct {
-    op: Op,
     /// The IR instruction this value comes from.
     inst: Inst.Index,
-};
-
-pub const Op = enum(u8) {
-    /// Lowered by the architecture's per-instruction code for `inst`.
-    fallback,
 };
 
 pub const Block = struct {
@@ -2915,7 +2906,7 @@ const Builder = struct {
 
     fn value(b: *Builder, inst: Inst.Index) Allocator.Error!void {
         if (b.cur == .none) try b.open(try b.newBlock());
-        b.f.values.appendAssumeCapacity(.{ .op = .fallback, .inst = inst });
+        b.f.values.appendAssumeCapacity(.{ .inst = inst });
     }
 
     fn terminate(b: *Builder, term: Term) Allocator.Error!void {
@@ -3065,7 +3056,7 @@ test "allocation: every live position has at most one owner per register without
     defer f.deinit(gpa);
     const n = 12;
     try f.live.resize(gpa, n);
-    for (0..n) |i| try f.values.append(gpa, .{ .op = .fallback, .inst = @fromBackingInt(@intCast(i)) });
+    for (0..n) |i| try f.values.append(gpa, .{ .inst = @fromBackingInt(@intCast(i)) });
     var split: std.bit_set.Dynamic = try .initEmpty(gpa, n);
     defer split.deinit(gpa);
     const classes = [_]u8{ want_reg, want_pair, want_float, want_vec };
