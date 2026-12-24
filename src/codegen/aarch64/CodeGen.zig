@@ -3305,9 +3305,15 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
         },
         .extern_pcrel => return cg.fail("@extern with '.relocation = .pcrel' on aarch64-macos", .{}),
         .extern_tls => {
-            if (cg.ip.target != .aarch64_linux) return cg.fail("thread-local externs on aarch64-macos", .{});
-            try cg.linuxThreadLocal(try cg.emit.tlsTarget(ip.stringSlice(@fromBackingInt(data.ty_pl.payload))));
-            try cg.setResult(inst, data.ty_pl.ty, .x9);
+            const name = ip.stringSlice(@fromBackingInt(data.ty_pl.payload));
+            if (cg.ip.target == .aarch64_linux) {
+                try cg.linuxThreadLocal(try cg.emit.tlsTarget(name));
+                return cg.setResult(inst, data.ty_pl.ty, .x9);
+            }
+            // The symbol's address is its descriptor's, in another image too.
+            try cg.loadMem(.x0, .sym(try cg.emit.useExtern(name, false), 0), .usize_type);
+            try cg.e.threadLocalThunk();
+            try cg.setResult(inst, data.ty_pl.ty, .x0);
         },
         .c_va_start => {
             // Apple's `va_list` is the address of the next variadic

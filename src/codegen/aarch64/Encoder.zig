@@ -882,10 +882,8 @@ pub fn loadGotAddr(e: *Encoder, dst: Reg, sym: SymbolKey) !void {
 }
 
 /// x0 = the address of thread-local `sym` for the calling thread: its
-/// descriptor's address (tlvp relocations), then a call to the
-/// descriptor's thunk, `adrp x0; add x0, x0; ldr x16, [x0]; blr x16`. The
-/// thunk (dyld's tlv_get_addr) clobbers only x0, x16, x17, lr, and the
-/// flags.
+/// descriptor's address (tlvp relocations), `adrp x0; add x0, x0`, for
+/// `threadLocalThunk`.
 pub fn threadLocalAddr(e: *Encoder, sym: SymbolKey) !void {
     try e.reserve();
     try e.reloc(.aarch64_tlvp_page21, sym, 0);
@@ -893,6 +891,14 @@ pub fn threadLocalAddr(e: *Encoder, sym: SymbolKey) !void {
     try e.reserve();
     try e.reloc(.aarch64_tlvp_pageoff12, sym, 0);
     e.word(0x91000000); // add x0, x0, #0
+    e.written |= 1 << 0;
+    try e.threadLocalThunk();
+}
+
+/// Calls the thunk of the thread-local's descriptor at x0, `ldr x16, [x0];
+/// blr x16`, for its address in x0. The thunk (dyld's tlv_get_addr)
+/// clobbers only x0, x16, x17, lr, and the flags.
+pub fn threadLocalThunk(e: *Encoder) !void {
     const written = e.written;
     try e.ldr(.dword, .x16, .at(.x0, 0));
     try e.blr(.x16);
