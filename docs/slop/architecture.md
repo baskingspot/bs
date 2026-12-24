@@ -1073,19 +1073,25 @@ comptime arguments are run-time values in the lowered code (uucode's
   convention puts its own trace, or null, in x15 before each `.auto`
   call; a build without error tracing passes nothing. `.c` is Apple's AAPCS64: aggregates
   over 16 bytes by the address of a caller's copy, stack arguments packed
-  at natural alignment, variadic arguments all on the stack in 8-byte
+  at natural alignment (float aggregates at a member's, others at 8), a
+  16-byte aligned integer from any register on, where Linux takes an even
+  one, variadic arguments all on the stack in 8-byte
   slots (`va_list` is a pointer); f80 and f128, which C lacks here, go in
   two GPRs as compiler_rt's soft-float ABI declares them. Both
-  conventions classify as upstream's `aarch64/abi.zig`: a homogeneous
-  float aggregate (up to four members of one float type or one short
-  vector type, `cHfa`) goes one member per v register, or whole on the
-  stack once v0-v7 run out; a vector of at most 16 bytes goes in one v
-  register, a larger one by reference; a vector of up to 32 bools goes as an
-  integer, and one of 64 or 128 as that many bool arguments
+  conventions classify as Clang: a homogeneous
+  float aggregate (up to four members of one float type, those of arrays
+  included, which upstream leaves out, `cHfa`) goes one member per v
+  register, or whole on the
+  stack once v0-v7 run out; a vector of at most 4 bytes goes as a u32, of
+  at most 16 in one v register, a larger one by reference; one of 64 or
+  128 bools as that many bool arguments
   (`bool_split`: x registers, then stack slots of 8 bytes on Linux and 4
-  on Darwin), as Clang and LLVM lower `<N x i1>`. As results, vectors of
-  9 to 128 bools but 16 are in memory. Those of up to 8 or of 16 are not
-  where Clang returns them yet (a lane or register per bool).
+  on Darwin), as Clang and LLVM lower `<N x i1>`; variadic ones are
+  refused, since Clang's `va_arg` reads the bits. LLVM widens the elements
+  of small vector results (`cRetClass`): 2, 4, 8 or 16 bools, and 2 or 4
+  integers in up to 4 bytes, are a lane of v0 each; 3, 5, 6 or 7 bools and
+  3 bytes a general register each; other vectors of over 8 bools are in
+  memory. `tools/abihunt` checks all of these conventions against Clang.
   `aarch64_preserve_none` passes integers in x20-x28 then x0-x7; its
   callers save and restore x19-x28 around the call, and a function using
   it gets no allocated registers (`Ssa.no_regs`). f16 arithmetic is

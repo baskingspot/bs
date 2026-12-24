@@ -31,6 +31,9 @@ Changes a user of bs notices, newest first, in the
 
 ### Fixed
 
+- On aarch64, a `struct` with an array of floats, such as `extern struct { v: [4]f32 }`, goes to and from C in vector registers, as C has it. bs passed it in general registers or by its address.
+- On aarch64-macos, C functions with an `i128` or a 16-byte aligned `struct` after an odd number of integers, with `bool`s, enums or float `struct`s among their stack arguments, or with variadic arguments passed by address after a smaller one, get their arguments where Clang puts them.
+- On aarch64, C functions get vectors of up to 4 bytes and return ones of up to 16 `bool`s, and other small ones, where Clang does.
 - C functions with vectors of up to 16 bytes, and Debug ones with larger vectors, get their arguments and results where Clang puts them. On x86_64 this was wrong in Debug and the release modes for `struct`s after a vector of 65 to 128 `bool`s, in Debug for `@Vector(1, f64)` and other 8-byte vectors on the stack and for a `@Vector(2, u128)` result, and in the release modes for `@Vector(1, u128)` and for results of 65 to 128 `bool`s. On aarch64 it was wrong for most vectors of 9 to 127 `bool`s, for a `@Vector(1, u128)` result, and on Linux for a vector passed by reference once the registers ran out.
 - Functions with the calling convention `x86_64_preserve_none` get `struct`s and vectors that go in memory, or follow six integers, where the C compiler of Zig 0.17.1 puts them.
 - Debug builds for x86_64 refuse the vectors that Clang itself does not pass consistently, as the release modes do: of `f80`, of 257 to 384 `bool`s and some longer ones, and variadic ones of over 64 `bool`s or of `f128`. bs passed them, and the arguments after them, wrongly.
