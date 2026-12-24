@@ -851,6 +851,17 @@ fn plainC(arena: Allocator, opts: *const options.Options, c_batch: ?*CSource.Bat
     return true;
 }
 
+/// Whether an object or archive of `paths` names a `__ubsan_*` function.
+fn inputsCallUbsan(arena: Allocator, io: Io, paths: []const []const u8) !bool {
+    for (paths) |path| {
+        // One that cannot be read is the link's error.
+        const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch continue;
+        defer arena.free(bytes);
+        if (std.mem.find(u8, bytes, "__ubsan_") != null) return true;
+    }
+    return false;
+}
+
 /// Whether the build links glibc's libc_nonshared.a: an executable or
 /// shared library linking glibc, as upstream links it into both. C and
 /// Zig externs call its functions (`atexit`, `__stack_chk_fail_local`,
@@ -926,7 +937,8 @@ fn frontendOptions(arena: Allocator, io: Io, job: *const Job, plain: bool) !Fron
         // Plain C (`plainC`) against glibc or libSystem links neither, as
         // upstream's, and calls the libc's `__stack_chk_fail`; glibc
         // before 2.4 lacks it, and upstream's then comes from compiler_rt.
-        .c_runtimes = !opts.objects_only and ((!opts.command.isObj() and opts.command != .build_lib) or opts.dynamic) and (opts.link_inputs.len != 0 or opts.c_sources.len != 0 or opts.link_libcpp) and
+        // Objects alone need them only for what UBSan calls.
+        .c_runtimes = (!opts.objects_only or try inputsCallUbsan(arena, io, opts.link_inputs)) and ((!opts.command.isObj() and opts.command != .build_lib) or opts.dynamic) and (opts.link_inputs.len != 0 or opts.c_sources.len != 0 or opts.link_libcpp) and
             !(plain and (opts.bs_target == .aarch64_macos or opts.glibc_version != null and opts.glibc_version.?.order(.{ .major = 2, .minor = 4, .patch = 0 }) != .lt)),
         .ubsan_rt = opts.sanitize_c_full,
         .zigc = linksMusl(opts),
