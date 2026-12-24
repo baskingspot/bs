@@ -6806,6 +6806,10 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
   entered and not recorded again. A `nav_ty` dependency is brought up
   to date with `ensureNavTy`, so loading a unit that took an address
   does not need the declaration's value.
+  A declaration's `nav_val` and `nav_ty` results say whether it states its
+  type, since that decides which of the two its readers depend on: until
+  2026-12-24 a reader stayed green when only the type was stated or
+  dropped, and kept the other dependency.
 - *Subjects* (a `subjects` section beside the results): each node's live
   unit or dependee, so that a green unit's dependencies are made from the
   manifest alone: a declaration, a type, a function, a namespace with the

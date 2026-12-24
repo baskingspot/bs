@@ -1008,3 +1008,17 @@ test "edit that changes a type whose value a generic instance holds" {
         }
     }.check);
 }
+
+// Taking the address of a declaration that states its type reads only the
+// type, and of one that does not its value. A reader's dependencies are then
+// other ones after an edit that only states or drops the type.
+test "edit that states a declaration's type" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            for ([_][]const u8{ "var x = @as(u8, 5);", "var x: u8 = 5;", "var x: u8 = 6;", "var x = @as(u8, 6);", "var x = @as(u8, 7);" }, [_]u8{ 5, 5, 6, 6, 7 }) |decl, code| {
+                try p.write("m.zig", try p.arena.print("{s}\npub fn main() u8 {{\n    return get(&x);\n}}\nnoinline fn get(p: *const u8) u8 {{\n    return p.*;\n}}\n", .{decl}));
+                try p.expectExit("m.zig", .{}, code);
+            }
+        }
+    }.check);
+}

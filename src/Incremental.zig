@@ -2513,7 +2513,7 @@ pub const Keyer = struct {
                 const nav = ip.getNav(nav_index);
                 return .{
                     .key = try k.keyOf(.nav_ty, &.{ip.stringSlice(nav.key)}),
-                    .result_hash = if (nav.status == .resolved) ip.stableHash(ip.typeOf(nav.val)) else if (nav.ty_status == .resolved) ip.stableHash(nav.ty) else 0,
+                    .result_hash = navTyResultHash(ip, nav),
                 };
             },
             .func_body => |func| {
@@ -2591,10 +2591,19 @@ pub const Keyer = struct {
 fn navResultHash(ip: *const InternPool, nav: *const InternPool.Nav) Hash {
     var h: std.hash.Wyhash = .init(8);
     h.update(std.mem.asBytes(&ip.stableHash(nav.val)));
-    h.update(&.{ @intFromBool(nav.is_const), @intFromBool(nav.is_threadlocal), @backingInt(nav.linkage) });
+    h.update(&.{ @intFromBool(nav.is_const), @intFromBool(nav.is_threadlocal), @backingInt(nav.linkage), @intFromBool(nav.has_type) });
     h.update(std.mem.asBytes(&nav.alignment));
     const lo = h.final();
     return @as(Hash, ip.stableHash(nav.val) >> 64 ^ lo) << 64 | lo;
+}
+
+/// The type of a declaration, 0 before it is known, and whether the
+/// declaration states it: code that takes the address depends on the value
+/// too if not (`Sema.ensureNavVal`).
+fn navTyResultHash(ip: *const InternPool, nav: *const InternPool.Nav) Hash {
+    const ty = if (nav.status == .resolved) ip.typeOf(nav.val) else if (nav.ty_status == .resolved) nav.ty else return 0;
+    const id = ip.stableHash(ty);
+    return if (nav.has_type) id else ~id;
 }
 
 /// A container type's layout result: everything its `ContainerInfo` tells
