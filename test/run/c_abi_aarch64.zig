@@ -16,6 +16,15 @@ const FloatPair = extern struct { a: f32, b: f32 };
 const Pair = extern struct { a: u64, b: u64 };
 const I128 = extern struct { a: i128 };
 
+/// A vector of no elements is nowhere, as an argument and as a result.
+fn empty(a: u64, x: V(0, u16), b: u64, _: V(0, f32), _: V(0, bool), c: f32) callconv(.c) V(0, u16) {
+    check(a == 1 and b == 2 and c == 3);
+    return x;
+}
+fn emptyLowered(a: u64, b: u64, c: f32) callconv(.c) void {
+    check(a == 1 and b == 2 and c == 3);
+}
+
 fn check(ok: bool) void {
     if (!ok) @panic("an argument or a result is elsewhere");
 }
@@ -131,6 +140,9 @@ const packed_args = struct {
 };
 
 pub fn main() void {
+    as(@TypeOf(emptyLowered), &empty)(1, 2, 3);
+    _ = as(@TypeOf(empty), &emptyLowered)(1, .{}, 2, .{}, .{}, 3);
+
     const f = as(@TypeOf(floatsLowered), &floats)(1, 2, 3);
     check(f.a == 4 and f.b == 5);
     const g = as(@TypeOf(floats), &floatsLowered)(.{ .a = .{ 1, 2 } }, 3);

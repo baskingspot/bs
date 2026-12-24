@@ -1643,8 +1643,9 @@ const CClass = enum { none, int, int_pair, fpr, fpr_run, bool_split, lanes, gpr_
 
 fn cClass(cg: *CodeGen, ty: Index) CClass {
     const ip = cg.ip;
-    if (!Type.hasRuntimeBits(ip, ty)) return .none;
     const size = Type.abiSize(ip, ty);
+    // `hasRuntimeBits` says yes to a vector of no elements.
+    if (!Type.hasRuntimeBits(ip, ty) or size == 0) return .none;
     switch (Type.class(ip, ty)) {
         .float => return switch (Type.floatBits(ip, ty)) {
             16, 32, 64 => .fpr,
@@ -1672,6 +1673,7 @@ fn cClass(cg: *CodeGen, ty: Index) CClass {
 /// elements of a small one to fill v0, or splits it.
 fn cRetClass(cg: *CodeGen, ty: Index) CClass {
     const v = cg.ip.keyAs(.vector_type, ty) orelse return cg.cClass(ty);
+    if (v.len == 0) return .none;
     if (v.child == .bool_type) return switch (v.len) {
         1 => .int,
         2, 4, 8, 16 => .lanes,
