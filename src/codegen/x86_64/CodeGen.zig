@@ -593,7 +593,7 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
             .kind = .frame_pointer,
             // The `ret`'s distance from the end, past the stubs and probes.
             .epilogue = if (cg.ret_bound) @intCast(cg.e.code.items.len - cg.e.mapOffset(cg.ret_end - 1)) else 0,
-            .probes = @intCast(probes),
+            .probes = if (cg.ret_bound) @intCast(probes) else 0,
             .saved = @intCast(cg.saved),
         },
     }, debug);

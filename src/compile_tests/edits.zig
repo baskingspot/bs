@@ -1629,3 +1629,25 @@ test "edits to the name of a linksection" {
         }
     }.check);
 }
+
+test "an edit beside a function that never returns from a large frame" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            // Its stack probes follow no `ret`.
+            const forever =
+                \\pub const panic = @import("std").debug.no_panic;
+                \\noinline fn forever(x: usize) noreturn {
+                \\    var bytes: [20000]u8 = undefined;
+                \\    @memset(&bytes, @truncate(x));
+                \\    while (true) asm volatile ("" :: [b] "r" (&bytes) : .{ .memory = true });
+                \\}
+                \\
+            ;
+            for ([_]u8{ 3, 4 }) |code| {
+                try p.write("app.zig", try p.arena.print("{s}var n: usize = 0;\npub fn main() u8 {{\n    if (n != 0) forever(n);\n    return {d};\n}}\n", .{ forever, code }));
+                try p.expectExit("app.zig", .{}, code);
+            }
+            try p.expectLazy(true);
+        }
+    }.check);
+}
