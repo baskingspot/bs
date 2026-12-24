@@ -52,8 +52,9 @@ build
 [ "$(cat .zig-cache/bs/compiler)" = "$id" ] || fail "bs names itself after another bs ran"
 
 # The runner rebuilds the tests with -ffuzz, and upstream's fuzzer finds the
-# planted crash by the coverage bs's code reports. The seed fixes its path.
-build test --fuzz=5M --seed=1
+# planted crash by the coverage bs's code reports, after 1M to 2M runs with
+# this seed. On a loaded machine one took more than 5M.
+build test --fuzz=50M --seed=1
 expect "panic: planted crash"
 
 # A compile error travels as upstream's text, without bs's code and notes.
