@@ -7608,10 +7608,62 @@ fn zirAtomicRmw(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
         return old;
     }
     if (Type.abiSize(ip, elem_ty) == 0) return sema.analyzeLoad(block, src, ptr);
-    if (class == .float and op != .Xchg and Type.floatBits(ip, elem_ty) != 32 and Type.floatBits(ip, elem_ty) != 64)
-        return sema.failUnsupported(block, src, "@atomicRmw arithmetic on f16, f80, and f128");
+    if (class == .float and op != .Xchg) return sema.atomicRmwFloat(block, src, ptr, op, operand);
     const payload = try sema.addExtra(Ir.AtomicRmw{ .ptr = ptr, .operand = operand, .op = @backingInt(op) });
     return sema.addInst(block, .{ .tag = .atomic_rmw, .data = .{ .ty_pl = .{ .ty = elem_ty, .payload = payload } } });
+}
+
+/// `@atomicRmw` arithmetic on a float, which no CPU bs targets has an
+/// instruction for in its baseline, as a compare-exchange loop on the bits:
+///
+///     cur: uN = p.*;
+///     while (@cmpxchgWeak(uN, p, cur, @bitCast(op(@bitCast(cur), operand)))) |c| cur = c;
+///
+/// `uN` is as large as the float's memory, f80's padding included. Max and
+/// min are `@max`'s and `@min`'s, which keep the number when the other value
+/// is NaN, as LLVM's `atomicrmw fmax` does.
+fn atomicRmwFloat(sema: *Sema, block: *Block, src: Src, ptr: Ref, op: std.lang.AtomicRmwOp, operand: Ref) CompileError!Ref {
+    const ip = sema.ip;
+    const ty = sema.typeOf(operand);
+    const mem_ty = try sema.intType(.unsigned, @intCast(8 * Type.abiSize(ip, ty)));
+    const bits_ty = try sema.intType(.unsigned, Type.floatBits(ip, ty));
+    if (Type.abiAlignment(ip, ty) < Type.abiAlignment(ip, mem_ty)) return sema.failUnsupported(block, src, "@atomicRmw on a float aligned to less than its size");
+    const mem_ptr = try sema.addTyOp(block, .bitcast, try sema.ptrType(.{ .child = mem_ty }), ptr);
+    const cur_ptr = try sema.analyzeAlloc(block, src, mem_ty, false, false);
+    try sema.analyzeStore(block, src, cur_ptr, try sema.analyzeLoad(block, src, mem_ptr));
+    const block_inst = try sema.reserveInst();
+    const loop_inst = try sema.reserveInst();
+
+    var loop_block = block.child();
+    defer loop_block.deinitInsts();
+    const cur = try sema.analyzeLoad(&loop_block, src, cur_ptr);
+    const old = try sema.bitCast(&loop_block, src, ty, if (bits_ty == mem_ty) cur else try sema.addTyOp(&loop_block, .trunc, bits_ty, cur));
+    const new = try sema.bitCast(&loop_block, src, bits_ty, switch (op) {
+        .Add => try sema.analyzeArithmetic(&loop_block, src, .add, old, operand),
+        .Sub => try sema.analyzeArithmetic(&loop_block, src, .sub, old, operand),
+        .Max => try sema.analyzeMinMax(&loop_block, src, .max, &.{ old, operand }),
+        .Min => try sema.analyzeMinMax(&loop_block, src, .min, &.{ old, operand }),
+        else => unreachable,
+    });
+    const found_ty = try sema.optType(mem_ty);
+    try sema.resolveLayout(block, src, found_ty);
+    const payload = try sema.addExtra(Ir.Cmpxchg{ .ptr = mem_ptr, .expected = cur, .new = try sema.coerce(&loop_block, mem_ty, new, src) });
+    const found = try sema.addInst(&loop_block, .{ .tag = .cmpxchg, .data = .{ .ty_pl = .{ .ty = found_ty, .payload = payload } } });
+
+    var again = block.child();
+    defer again.deinitInsts();
+    try sema.analyzeStore(&again, src, cur_ptr, try sema.addTyOp(&again, .optional_payload, mem_ty, found));
+    _ = try sema.addInst(&again, .{ .tag = .repeat, .data = .{ .repeat = .{ .loop_inst = loop_inst } } });
+    var done = block.child();
+    defer done.deinitInsts();
+    _ = try sema.addInst(&done, .{ .tag = .br, .data = .{ .br = .{ .block_inst = block_inst, .operand = old } } });
+    try sema.addCondBr(&loop_block, try sema.addUnOp(&loop_block, .is_non_null, found), again.instructions.items, done.instructions.items, .{});
+
+    const loop_payload = try sema.addExtra(Ir.Block{ .body_len = @intCast(loop_block.instructions.items.len) });
+    try sema.appendBody(loop_block.instructions.items);
+    sema.ir_insts.set(@backingInt(loop_inst), .{ .tag = .loop, .data = .{ .ty_pl = .{ .ty = .noreturn_type, .payload = loop_payload } } });
+    try sema.addBlock(block, block_inst, ty, &.{loop_inst});
+    return block_inst.toRef();
 }
 
 /// `@cmpxchgStrong` and `@cmpxchgWeak`.

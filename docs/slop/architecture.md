@@ -10925,8 +10925,17 @@ computes the right one instead of copying the bug:
   compile 128-bit `@atomicLoad` and `@atomicStore` (an error and a
   crash). bs gives LLVM ReleaseFast's results for all of them: loads
   are a `cmpxchg16b` of zero with zero and stores a `cmpxchg16b` loop,
-  as LLVM lowers them. `@atomicRmw` arithmetic on f80 and f128, which
-  upstream allows and miscomputes, stays refused.
+  as LLVM lowers them.
+
+- *`@atomicRmw` arithmetic on floats.* Sema lowers it to a
+  compare-exchange loop on the bits (`atomicRmwFloat`), one place for
+  both backends, with `@max` and `@min` for `.Max` and `.Min`: they keep
+  the number when the other value is NaN, as upstream with LLVM does.
+  Upstream's self-hosted x86_64 backend stores the NaN operand
+  (`maxss`), and refuses or crashes on f16, f80 and f128; with LLVM it
+  compiles f16 and f128 (with cx16) and crashes on f80, which bs
+  compiles for x86_64 (on aarch64 f80 is aligned to less than the 16
+  bytes that atomics need).
 
 - *`std.posix.tcgetattr` with glibc overflows its buffer.* With `-lc`
   on x86_64-linux-gnu, `std.c.termios` is `linux.termios` (NCCS 19, 44

@@ -4338,7 +4338,8 @@ fn truncCheck(cg: *CodeGen, ty: Index) Error!Cond {
 }
 
 /// `@atomicRmw` with the LSE instructions, acquire-release, or a cas loop
-/// for nand and floats. The old value goes to x9.
+/// for nand. Floats only exchange (`Sema.atomicRmwFloat`). The old value goes
+/// to x9.
 fn atomicRmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const ip = cg.ip;
     const e = &cg.e;
@@ -4351,29 +4352,14 @@ fn atomicRmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const is_signed = Type.isInt(ip, ty) and Type.intInfo(ip, ty).signedness == .signed;
     try cg.load(.x12, x.ptr);
     try cg.load(.x10, x.operand);
-    const float = x.operation() != .Xchg and cg.isFloat(ty);
-    if (float or x.operation() == .Nand) {
+    if (x.operation() == .Nand) {
         // A cas loop computing the new value in x11 from the old in x9.
-        const ft: Float = if (float) cg.fpType(ty) orelse return cg.fail("atomic float operation on '{f}'", .{cg.fmtType(ty)}) else .f64;
         try e.ldr(size, .x9, .at(.x12, 0));
         const top = try e.newLabel();
         e.bind(top);
-        if (float) {
-            try e.fmovFromGpr(ft, .v0, if (bytes == 8) .x else .w, .x9);
-            try e.fmovFromGpr(ft, .v1, if (bytes == 8) .x else .w, .x10);
-            try e.fp(switch (x.operation()) {
-                .Add => .add,
-                .Sub => .sub,
-                .Max => .maxnm,
-                .Min => .minnm,
-                else => unreachable,
-            }, ft, .v0, .v0, .v1);
-            try e.fmovToGpr(if (bytes == 8) .x else .w, .x11, ft, .v0);
-        } else {
-            try e.logic(.@"and", .x, .x11, .x9, .r(.x10));
-            try e.mvn(.x, .x11, .x11);
-            if (ty == .bool_type) try e.logic(.@"and", .x, .x11, .x11, .{ .imm = 1 });
-        }
+        try e.logic(.@"and", .x, .x11, .x9, .r(.x10));
+        try e.mvn(.x, .x11, .x11);
+        if (ty == .bool_type) try e.logic(.@"and", .x, .x11, .x11, .{ .imm = 1 });
         try e.mov(.x, .x13, .x9);
         try cg.atomicCas(size, .x9, .x11, .x12);
         try e.cmp(if (bytes == 8) .x else .w, .x9, .r(.x13));
@@ -4520,7 +4506,6 @@ fn atomicRmw16(cg: *CodeGen, inst: Inst.Index, ty: Index, x: Ir.AtomicRmw) Error
     const e = &cg.e;
     try cg.atomic16Aligned(ty);
     const op = x.operation();
-    if (op != .Xchg and cg.isFloat(ty)) return cg.fail("atomic float operation on '{f}'", .{cg.fmtType(ty)});
     const operand = try cg.pairVal(x.operand);
     try cg.load(.x12, x.ptr);
     try cg.loadPair(.x8, .x9, operand);

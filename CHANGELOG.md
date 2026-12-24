@@ -18,6 +18,7 @@ Changes a user of bs notices, newest first, in the
 - aarch64 converts between floats and integers wider than 128 bits, such as `@as(f64, @floatFromInt(x))` of a `u256`, where bs refused the function with `@floatFromInt of integers wider than 128 bits`. x86_64 did already.
 - On aarch64-macos, `extern threadlocal var` and `@extern` with `.is_thread_local` work, in the program, a C object or a dylib, where bs refused them with `thread-local externs on aarch64-macos`.
 - On aarch64-macos, C++ objects with the type information of a virtual class link, where bs stopped at `relocation addend -9223372036854775622 out of range`. Clang marks such a type's name pointer in its top bit.
+- `@atomicRmw` with `.Max` or `.Min` on a float keeps the number when the operand is NaN on x86_64 too, as LLVM and bs on aarch64 do; bs stored the NaN. `.Add`, `.Sub`, `.Max` and `.Min` also take f16, and f128 and x86_64's f80 where the target has 16-byte atomics (`-mcpu x86_64_v2` on x86_64), which bs refused.
 
 ## [0.2.0] - 2026-12-24
 

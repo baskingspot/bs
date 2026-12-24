@@ -129,7 +129,7 @@ pub fn rmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
         try e.mov(.qword, .{ .reg = .rbx }, .{ .reg = .rsi });
         try e.mov(.qword, .{ .reg = .rcx }, .{ .reg = .rdi });
     } else {
-        // Arithmetic is on integers (Sema refuses it on f80 and f128).
+        // Arithmetic is on integers (`Sema.atomicRmwFloat`).
         const info = Type.intInfo(ip, ty);
         const signed = info.signedness == .signed;
         try e.mov(.qword, .{ .reg = .rbx }, .{ .reg = .rax });
