@@ -3601,13 +3601,6 @@ pub fn placed(cg: *CodeGen, inst: Inst.Index) bool {
     return cg.homes[@backingInt(inst)] != .none;
 }
 
-pub fn lazy(cg: *CodeGen, inst: Inst.Index) bool {
-    return switch (cg.homes[@backingInt(inst)]) {
-        .deferred, .view => true,
-        else => false,
-    };
-}
-
 pub fn loadsInPlace(cg: *CodeGen, ty: Index) bool {
     return !cg.passInRegs(ty) and !cg.inPair(ty) and !cg.extendsWide(ty);
 }

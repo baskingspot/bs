@@ -15,9 +15,8 @@
 //!   `extendsWide`, about types; `allocAlignment`, `calleeCc`.
 //! - `readResult(load, last)`: `load` of `rvo_alloc` reads the result's
 //!   memory; `last` when only the `ret` right after it reads it.
-//! - `readInPlace(load)` places a load where its pointer points, `placed`
-//!   says whether an instruction has a home already, and `lazy` whether it
-//!   is read from memory other than its own slot.
+//! - `readInPlace(load)` places a load where its pointer points, and
+//!   `placed` says whether an instruction has a home already.
 //! - `loadsInPlace(ty)`: whether a load of `ty` is a copy of memory.
 //! - `keptPointer(p)`: the value that has to stay alive for the memory at
 //!   `p` to be read later, or null if it cannot be: a variable that
@@ -398,13 +397,12 @@ fn rvoEarlyLoad(cg: anytype, l: Inst.Index, a: Inst.Index) bool {
 ///   after it is built in the stored-to memory (`in_place`). The store's
 ///   pointer is live across the aggregate's lowering, which clobbers, so
 ///   it is not in a register the lowering writes. The elements are values
-///   already computed, and none is read from memory lazily (a deferred
-///   load's only user is a call or `ret`, and an aggregate with an element
-///   read in place, `.deferred` or `.view`, is not built in place), so
-///   writing the memory early changes nothing. So is one that a `ret`
-///   right after it returns, in this function's result memory, which
-///   nothing else in the function points to (`planRetCalls` keeps its
-///   values out of it there).
+///   already computed, and none is read from memory lazily (a load is read
+///   in place only by a call, a store, a `ret`, a vector operation or a
+///   read of part of it), so writing the memory early changes nothing. So
+///   is one that a `ret` right after it returns, in this function's result
+///   memory, which nothing else in the function points to (`planRetCalls`
+///   keeps its values out of it there).
 /// - A call that returns in memory, whose only user is a store right after
 ///   it to a fresh `var`, writes its result there: the alloc comes right
 ///   before the call, so nothing has its address yet, the callee included.
@@ -573,21 +571,6 @@ fn storeInPlace(cg: anytype, st: Inst.Index, before: []const Inst.Index) Error!v
     } else if (tags[vi] != .aggregate_init and tags[vi] != .union_init and !unwrap and !(tags[vi] == .bitcast and cg.convertsInPlace(v))) return;
     if (!buildsInPlace(cg, v, before)) return;
     if (Type.ptrInfo(ip, cg.typeOf(bin.lhs)).flags.is_volatile) return;
-    // An element read in place (`view.plan`) would read the memory after
-    // earlier elements wrote it.
-    var one: [1]Ref = undefined;
-    const elems: []const Ref = switch (tags[vi]) {
-        .aggregate_init => elems: {
-            const agg = ir.extraData(Ir.Aggregate, datas[vi].ty_pl.payload);
-            break :elems ir.refSlice(agg.end, agg.data.len);
-        },
-        .union_init => elems: {
-            one[0] = ir.extraData(Ir.StructField, datas[vi].ty_pl.payload).data.operand;
-            break :elems &one;
-        },
-        else => &.{},
-    };
-    for (elems) |e| if (e.toIndex()) |ei| if (cg.lazy(ei)) return;
     try cg.in_place.put(cg.gpa, vi, bin.lhs);
 }
 

@@ -1490,11 +1490,7 @@ pub fn readInPlace(cg: *CodeGen, l: Inst.Index) void {
 }
 
 pub fn placed(cg: *CodeGen, inst: Inst.Index) bool {
-    return cg.homes[@backingInt(inst)] != .none or cg.lazy(inst);
-}
-
-pub fn lazy(cg: *CodeGen, inst: Inst.Index) bool {
-    return cg.views.isSet(@backingInt(inst));
+    return cg.homes[@backingInt(inst)] != .none or cg.views.isSet(@backingInt(inst));
 }
 
 pub fn loadsInPlace(cg: *CodeGen, ty: Index) bool {
