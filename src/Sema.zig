@@ -11492,12 +11492,12 @@ fn analyzePtrDiff(sema: *Sema, block: *Block, src: Src, lhs: Ref, rhs: Ref) Comp
         const lk = ip.keyPayload(.ptr, lv);
         const rk = ip.keyPayload(.ptr, rv);
         if (lk.base == .int and rk.base == .int)
-            return .fromInterned(try sema.intValue(.usize_type, (lk.byte_offset -% rk.byte_offset) / elem_size));
+            return sema.ptrDistance(block, src, lk.byte_offset, rk.byte_offset, elem_size);
         // Pointers into the same comptime memory: their offsets within it.
         if (lk.base != .int and rk.base != .int and std.meta.eql(sema.ptrRootBase(lk), sema.ptrRootBase(rk))) {
             const lo = try sema.comptimePtrOffset(block, src, lv);
             const ro = try sema.comptimePtrOffset(block, src, rv);
-            return .fromInterned(try sema.intValue(.usize_type, (lo -% ro) / elem_size));
+            return sema.ptrDistance(block, src, lo, ro, elem_size);
         }
     };
     try sema.requireRuntime(block, src);
@@ -11506,6 +11506,12 @@ fn analyzePtrDiff(sema: *Sema, block: *Block, src: Src, lhs: Ref, rhs: Ref) Comp
     const bytes = try sema.addBinOp(block, .sub_wrap, li, ri);
     if (elem_size == 1) return bytes;
     return sema.addBinOp(block, .div_trunc, bytes, .fromInterned(try sema.intValue(.usize_type, elem_size)));
+}
+
+/// The elements between comptime-known offsets, the greater one first.
+fn ptrDistance(sema: *Sema, block: *Block, src: Src, lhs: u64, rhs: u64, elem_size: u64) CompileError!Ref {
+    if (lhs < rhs) return sema.fail(block, src, "operation results in overflow", .{});
+    return .fromInterned(try sema.intValue(.usize_type, (lhs - rhs) / elem_size));
 }
 
 fn analyzePtrArithmetic(sema: *Sema, block: *Block, src: Src, is_add: bool, ptr: Ref, uncasted_n: Ref) CompileError!Ref {
