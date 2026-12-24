@@ -93,6 +93,9 @@ output: Output,
 /// `Emit.own_mem` of the build, as its bits: whose memory builtins its
 /// code calls.
 own_mem: u32,
+/// The compilation whose build wrote the base (`Incremental.key`): a
+/// donor's, until the log is folded (`describes`).
+compilation: Hash,
 /// The entry's number, and how many numbers the base uses.
 entry_symbol: u32,
 /// How many base nodes are `unlinked`.
@@ -550,7 +553,7 @@ pub const Input = extern struct {
 const Section = enum { nodes, table, edges, redges, rref_starts, rref_nodes, reached_bits, stale_nodes, atom_refs, inputs, error_names, bases, symbols, numbered, targets, error_symbols, debug_files, debug_atoms, files, ref_starts, refs, ref_names, sources, source_names, items, item_starts, results, result_starts, subjects, subject_starts, link_symbols, type_names, type_name_starts, type_name_index, atom_names, atom_name_bytes, strings };
 const SectionRange = extern struct { offset: u64, len: u64 };
 
-const magic = "ZAPMAN22".*;
+const magic = "ZAPMAN23".*;
 const log_magic = "ZAPMLG09".*;
 const record_magic: u32 = 0x5a524543;
 const log_name = "manifest.log";
@@ -563,6 +566,7 @@ const Header = extern struct {
     unlinked: u32 = 0,
     output: Output = .exe,
     own_mem: u32 = 0,
+    compilation: Hash,
     id: Hash,
     pack_id: Hash,
     entry: Hash,
@@ -779,6 +783,13 @@ fn SectionType(comptime s: Section) type {
     };
 }
 
+/// Whether the manifest is of `compilation`'s program. A donor's base is
+/// only with the log that says what differs, which a crash of the system
+/// can lose.
+pub fn describes(m: *const Manifest, compilation: Hash) bool {
+    return m.compilation == compilation or m.overlay.len > @sizeOf(LogHeader);
+}
+
 /// Maps the manifest in `dir` and applies its log, or returns null if
 /// there is none or it is not one this bs wrote.
 pub fn open(gpa: Allocator, io: Io, dir: Io.Dir) !?Manifest {
@@ -795,6 +806,7 @@ pub fn open(gpa: Allocator, io: Io, dir: Io.Dir) !?Manifest {
     m.entry = h.entry;
     m.output = h.output;
     m.own_mem = h.own_mem;
+    m.compilation = h.compilation;
     m.entry_symbol = h.entry_symbol;
     m.base_unlinked = h.unlinked;
     m.symbol_len = h.symbol_len;
@@ -1859,6 +1871,7 @@ pub const Builder = struct {
     entry: Hash = 0,
     output: Output = .exe,
     own_mem: u32 = 0,
+    compilation: Hash = 0,
     link_symbols: std.ArrayList(LinkSymbol) = .empty,
     /// Each number's key.
     symbol_keys: std.ArrayList(Hash) = .empty,
@@ -1908,7 +1921,7 @@ pub const Builder = struct {
     /// Starts from `base` with its log applied. `base` must stay open while
     /// the builder is used.
     pub fn initFrom(gpa: Allocator, base: *const Manifest) !Builder {
-        var b: Builder = .{ .gpa = gpa, .base = base, .entry = base.entry, .output = base.output, .own_mem = base.own_mem };
+        var b: Builder = .{ .gpa = gpa, .base = base, .entry = base.entry, .output = base.output, .own_mem = base.own_mem, .compilation = base.compilation };
         errdefer b.deinit();
         try b.nodes.appendSlice(gpa, base.nodes);
         try b.edges.appendSlice(gpa, base.edges);
@@ -2455,6 +2468,7 @@ pub const Builder = struct {
             .entry = b.entry,
             .output = b.output,
             .own_mem = b.own_mem,
+            .compilation = b.compilation,
             .symbol_len = next,
             .entry_symbol = entry_symbol,
             .unlinked = n_unlinked: {

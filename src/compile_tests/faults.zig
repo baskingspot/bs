@@ -191,6 +191,34 @@ test "an edit that the cache failed to record is undone" {
     }.check);
 }
 
+// A crash of the system can keep the manifest, a hard link, and lose what was
+// written to the log.
+test "a first build whose log is lost or torn is not the donor's program" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const io = p.threaded.io();
+            try write(p, "a/m.zig", 1);
+            try expectRuns(p, .{ .verify = false, .cwd = "a", .local = "a" }, 1);
+            try write(p, "b/m.zig", 2);
+            for ([_]?u64{ null, 0, 100 }, [_][]const u8{ "lost", "empty", "torn" }) |left, local| {
+                const options: Project.Options = .{ .verify = false, .cwd = "b", .local = local };
+                try expectRuns(p, options, 2);
+                try p.expectLazy(true);
+                try p.delete("out");
+                const log = log: {
+                    var dir = try p.tmp.dir.openDir(io, local, .{ .iterate = true });
+                    defer dir.close(io);
+                    var it = try dir.walk(p.arena);
+                    while (try it.next(io)) |e| if (std.mem.eql(u8, e.basename, "manifest.log")) break :log try p.arena.print("{s}/{s}", .{ local, e.path });
+                    return error.TestUnexpectedResult;
+                };
+                if (left) |n| try p.write(log, (try p.read(log))[0..@intCast(n)]) else try p.delete(log);
+                try expectRuns(p, options, 2);
+            }
+        }
+    }.check);
+}
+
 test "an update whose compilation is evicted while it waits for the lock has its output and a cache" {
     try with(struct {
         fn check(p: *Project) !void {

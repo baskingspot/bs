@@ -72,6 +72,8 @@ local_is_global: bool,
 /// The compilation's directory, locked by `lock` until `close`.
 dir: Io.Dir,
 lock: Io.File,
+/// Of the compilation (`compilationKey`), which names `dir`.
+key: Hash,
 /// Identifies the compiler and target: part of every store key, so store
 /// entries are shared by every project built by the same bs for the same
 /// target.
@@ -247,6 +249,7 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .local = local,
         .dir = dir,
         .lock = lock,
+        .key = key,
         .store_seed = store_seed,
         .base_store_seed = store_seed,
         .donor_key = undefined,
@@ -289,6 +292,10 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
     inc.prev = Manifest.open(gpa, io, dir) catch |err| prev: {
         if (timing) print("cache: unable to open the manifest: {t}\n", .{err});
         break :prev null;
+    };
+    if (inc.prev) |*m| if (!m.describes(key)) {
+        m.close(gpa, io);
+        inc.prev = null;
     };
     return inc;
 }
@@ -3100,6 +3107,7 @@ fn fold(inc: *Incremental, m: *const Manifest) !Folded {
     const pack = &inc.replay.?.pack;
     var b: Manifest.Builder = try .initFrom(gpa, m);
     defer b.deinit();
+    b.compilation = inc.key;
     // The edits appended their atoms to the pack; the records they
     // replaced are dead. Rewrite the pack's own records when those
     // outgrow the live ones, so that the pack stays bounded by the
@@ -4706,6 +4714,7 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     b.entry = if (emit.entry) |e| @backingInt(e) else 0;
     b.output = inc.output;
     b.own_mem = @as(u3, @bitCast(inc.own_mem));
+    b.compilation = inc.key;
     for (emit.exports.items) |x| try b.addLinkSymbol(.@"export", @backingInt(x.key), x.name, @as(u32, @intFromBool(x.visibility == .hidden)) | @as(u32, @intFromBool(x.weak)) << 1 | @as(u32, @intFromBool(x.visibility == .protected)) << 2);
     if (inc.output != .obj) {
         var label_arena: std.heap.ArenaAllocator = .init(gpa);
