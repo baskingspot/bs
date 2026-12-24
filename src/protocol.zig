@@ -173,6 +173,10 @@ pub const Listener = struct {
         const arena = l.init.arena.allocator();
         const job = &l.job;
         const cwd = Io.Dir.cwd();
+        // First, for its lock: another build of this compilation may be
+        // writing the outputs, or maintenance deleting them.
+        var inc = job.openCache(l.outs[0].bin);
+        defer if (inc) |*i| i.close();
         // The last output is the newer one: a build that leaves it
         // as it is does not touch it.
         var current: u1 = 0;
@@ -183,13 +187,9 @@ pub const Listener = struct {
             const tb = if (cwd.statFile(io, b, .{})) |st| st.mtime.toNanoseconds() else |_| null;
             if (tb != null and (ta == null or tb.? > ta.?)) current = 1;
             if (ta != null or tb != null) alt_path = l.outs[1 - current].bin;
-            try cwd.createDirPath(io, Io.Dir.path.dirname(l.outs[current].bin.?).?);
-            if (alt_path) |p| try cwd.createDirPath(io, Io.Dir.path.dirname(p).?);
         };
         const out_path = l.outs[current].bin;
         var inputs: std.ArrayList(u8) = .empty;
-        var inc = job.openCache(out_path);
-        defer if (inc) |*i| i.close();
         const outcome = try compilation.compile(l.init, job, if (inc) |*i| i else null, out_path, alt_path, node, &inputs);
         // `finishRecord` ends a verifying child whose nodes are the edit
         // build's, so this one could not build what the edit build did.

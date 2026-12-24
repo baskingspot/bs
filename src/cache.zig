@@ -64,6 +64,50 @@ pub fn setTimestamps(io: Io, dir: Io.Dir, sub_path: []const u8, options: Io.File
     try f.setTimestamps(io, options);
 }
 
+/// `compilationDir`, and its lock (`lock`). Maintenance deletes a directory
+/// while it holds the lock (`deleteLocked`): a build that waited for it then
+/// has the lock of a file that is gone, in a directory that is gone, and
+/// starts over in a new one.
+pub fn lockCompilation(io: Io, local_cache: Io.Dir, key: Hash) !struct { Io.Dir, Io.File } {
+    while (true) {
+        const dir = try compilationDir(io, local_cache, key);
+        errdefer dir.close(io);
+        if (lock(io, dir)) |f| {
+            errdefer f.close(io);
+            if ((try f.stat(io)).nlink != 0) {
+                return .{ dir, f };
+            }
+            f.close(io);
+        } else |err| if (err != error.FileNotFound) return err;
+        dir.close(io);
+    }
+}
+
+/// Deletes directory `name` in `parent`, of which the caller holds the lock
+/// file `lock_name`. That goes last, so that no build can lock a directory
+/// of which half is gone, and a manifest first: its log, or the lack of it,
+/// says whose it is.
+fn deleteLocked(io: Io, parent: Io.Dir, name: []const u8, lock_name: []const u8) !void {
+    {
+        var dir = try parent.openDir(io, name, .{ .iterate = true });
+        defer dir.close(io);
+        dir.deleteFile(io, "manifest") catch |err| if (err != error.FileNotFound) return err;
+        // Some file systems skip entries when others are deleted meanwhile.
+        var left = true;
+        while (left) {
+            left = false;
+            var it = dir.iterate();
+            while (try it.next(io)) |e| if (!std.mem.eql(u8, e.name, lock_name)) {
+                try dir.deleteTree(io, e.name);
+                left = true;
+            };
+        }
+        try dir.deleteFile(io, lock_name);
+    }
+    // Not empty: a build has just started here.
+    parent.deleteDir(io, name) catch |err| if (err != error.DirNotEmpty) return err;
+}
+
 /// Takes the compilation's lock, held until the returned file is closed.
 /// Builds of one compilation take turns; the manifest and pack are only
 /// changed under it. The global store needs no lock.
@@ -91,8 +135,24 @@ pub fn useTool(io: Io, dir_path: []const u8) !Io.File {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
     const f = try dir.createFile(io, tool_use_name, .{ .truncate = false, .lock = .shared });
+    errdefer f.close(io);
+    // Maintenance held it, and has deleted the directory.
+    if ((try f.stat(io)).nlink == 0) return error.FileNotFound;
     f.setTimestampsNow(io) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     return f;
+}
+
+/// `useTool` on a directory it makes if it is missing. Null if it cannot
+/// be marked.
+pub fn makeTool(io: Io, dir_path: []const u8) !?Io.File {
+    while (true) {
+        try Io.Dir.cwd().createDirPath(io, dir_path);
+        return useTool(io, dir_path) catch |err| switch (err) {
+            // Maintenance has just deleted it.
+            error.FileNotFound => continue,
+            else => null,
+        };
+    }
 }
 
 /// Entries in `bs/o` and translation records used this recently are not
@@ -173,11 +233,12 @@ fn outputDirs(name: []const u8) ?[2][34]u8 {
 /// translation is a miss. Programs and records, which have no lock, are
 /// kept over the limit while used within `in_use_grace_ns`. A
 /// compilation's output directories (`o/<digest>`, both of
-/// `Incremental.outputDigests`) count with it and go after it. Test binaries in `bs/tmp` that a killed build left
-/// go after a day. Runs at most once a minute, so that it costs a build
-/// a few stats, and with `force`, which `Incremental` passes for a build
-/// that started a directory. `Incremental` runs it once the build's new
-/// pack is written, so that it counts. Returns null if it did not run.
+/// `Incremental.outputDigests`) count with it and go before it. What a
+/// killed build left in `bs/tmp` goes after a day. Runs at most once a
+/// minute, so that it costs a build a few stats, and with `force`, which
+/// `Incremental` passes for a build that started a directory. `Incremental`
+/// runs it once the build's new pack is written, so that it counts. Returns
+/// null if it did not run.
 pub fn maintainCompilations(gpa: Allocator, io: Io, local_cache: Io.Dir, max_bytes: u64, force: bool) !?MaintainResult {
     const now = Io.Clock.real.now(io);
     // Made if missing: a global cache whose only entries are tools in
@@ -347,15 +408,16 @@ pub fn maintainCompilations(gpa: Allocator, io: Io, local_cache: Io.Dir, max_byt
                 const f = o.?.openFile(io, use_path, .{ .mode = .read_write }) catch continue;
                 defer f.close(io);
                 if (!(f.tryLock(io, .exclusive) catch false)) continue;
-                o.?.deleteTree(io, e.name()) catch continue;
+                deleteLocked(io, o.?, e.name(), tool_use_name) catch continue;
             },
             .compilation => {
                 const lock_path = std.mem.print(&buf, "{s}/lock", .{e.name()}) catch unreachable;
                 const f = c.openFile(io, lock_path, .{ .mode = .read_write }) catch continue;
                 defer f.close(io);
                 if (!(f.tryLock(io, .exclusive) catch false)) continue;
-                c.deleteTree(io, e.name()) catch continue;
+                // First, while no build can have put its output there.
                 if (outputDirs(e.name())) |outs| for (outs) |out| local_cache.deleteTree(io, &out) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+                deleteLocked(io, c, e.name(), "lock") catch continue;
             },
             .translation => {
                 tc.?.deleteFile(io, e.name()) catch continue;

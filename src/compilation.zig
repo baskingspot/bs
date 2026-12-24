@@ -412,6 +412,9 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
     var rec: ?InputsRecord = if (inc_opt == null and out_path != null and !job.cacheable() and !job.opts.c_only and !job.opts.dump_ir and
         !std.mem.eql(u8, job.environ_map.get("BS_CACHE") orelse "", "off")) InputsRecord.open(init.arena.allocator(), job) else null;
     defer if (rec) |*r| r.close(init.io);
+    // Under the lock, without which maintenance deletes them.
+    if (job.opts.listen and job.opts.emit_bin != .path) for ([_]?[]const u8{ out_path, alt_path }) |path|
+        if (path) |p| try Io.Dir.cwd().createDirPath(init.io, Io.Dir.path.dirname(p).?);
     // ziglint's rules are compile errors in the files the project's lint
     // config covers. A build whose config is not the last successful
     // build's builds (`LintState`).
@@ -542,11 +545,7 @@ const InputsRecord = struct {
         _, const key = Incremental.compilationKey(arena, io, job.compile_args, job.zig_lib_dir, job.cache_target) catch return null;
         const local = Io.Dir.cwd().createDirPathOpen(io, job.cache_dirs.local, .{}) catch return null;
         defer local.close(io);
-        const dir = cache.compilationDir(io, local, key) catch return null;
-        const lock = cache.lock(io, dir) catch {
-            dir.close(io);
-            return null;
-        };
+        const dir, const lock = cache.lockCompilation(io, local, key) catch return null;
         return .{ .dir = dir, .lock = lock, .start = start };
     }
 

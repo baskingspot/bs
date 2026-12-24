@@ -398,8 +398,7 @@ fn ensureBinary(init: std.process.Init, lib: []const u8, global: []const u8) !st
     const exe = try Io.Dir.path.join(arena, &.{ dir, "translate-c" });
     const stamp = try Io.Dir.path.join(arena, &.{ dir, "translate-c.stat" });
     const hash_path = try Io.Dir.path.join(arena, &.{ dir, "translate-c.hash" });
-    try Io.Dir.cwd().createDirPath(io, dir);
-    const use = cache.useTool(io, dir) catch null;
+    const use = try cache.makeTool(io, dir);
     errdefer if (use) |f| f.close(io);
     // Use the build runner's mode for both modules. `-O` applies to the
     // module that follows it.

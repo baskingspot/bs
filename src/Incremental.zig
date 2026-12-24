@@ -232,9 +232,8 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
 
     const local = try Io.Dir.cwd().createDirPathOpen(io, dirs.local, .{});
     errdefer local.close(io);
-    const dir = try cache.compilationDir(io, local, key);
+    const dir, const lock = try cache.lockCompilation(io, local, key);
     errdefer dir.close(io);
-    const lock = try cache.lock(io, dir);
     errdefer lock.close(io);
     const global = try Io.Dir.cwd().createDirPathOpen(io, dirs.global, .{});
     const local_is_global = sameDir(io, local, global);

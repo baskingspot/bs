@@ -473,6 +473,13 @@ pub const Batch = struct {
         try cache.writeReplace(io, Io.Dir.cwd(), b.summary_path, &.{ std.mem.asBytes(&header), std.mem.sliceAsBytes(entries.items), paths.items });
     }
 
+    /// Makes `a`'s directory, marked as a tool that this batch holds.
+    fn makeTool(b: *Batch, a: Archive) !void {
+        const use = try cache.makeTool(b.io, Io.Dir.path.dirname(a.path).?) orelse return;
+        errdefer use.close(b.io);
+        try b.tool_locks.append(b.gpa, use);
+    }
+
     /// Archives a runtime library's objects into the global cache, unless
     /// one of them failed to compile (its error is reported already).
     fn writeArchive(b: *Batch, arena: Allocator, a: Archive) !void {
@@ -481,26 +488,13 @@ pub const Batch = struct {
         const jobs = b.jobs[a.first..][0..a.len];
         for (jobs) |j| if (j.state != .done) return error.CompileFailed;
         if (a.object) {
-            try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(a.path).?);
-            if (cache.useTool(io, Io.Dir.path.dirname(a.path).?)) |use| {
-                b.tool_locks.append(b.gpa, use) catch |err| {
-                    use.close(io);
-                    return err;
-                };
-            } else |_| {}
+            try b.makeTool(a);
             const bytes = try Io.Dir.cwd().readFileAlloc(io, jobs[0].out_path, arena, .unlimited);
             return cache.writeReplace(io, Io.Dir.cwd(), a.path, &.{bytes});
         }
         const members = try arena.alloc(ar.Input, jobs.len);
         for (members, jobs) |*m, j| m.* = .{ .name = Io.Dir.path.basename(j.out_path), .bytes = try Io.Dir.cwd().readFileAlloc(io, j.out_path, arena, .unlimited) };
-        try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(a.path).?);
-        // Marked as a tool, and held until the batch reads it.
-        if (cache.useTool(io, Io.Dir.path.dirname(a.path).?)) |use| {
-            b.tool_locks.append(b.gpa, use) catch |err| {
-                use.close(io);
-                return err;
-            };
-        } else |_| {}
+        try b.makeTool(a);
         try if (b.macos) ar.writeDarwin(b.gpa, io, Io.Dir.cwd(), a.path, members) else ar.write(b.gpa, io, Io.Dir.cwd(), a.path, members);
     }
 };

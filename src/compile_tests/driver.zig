@@ -12,19 +12,19 @@ const Project = @import("Project.zig");
 const with = Project.with;
 
 /// Answers updates of `bs <command> <args> --listen=-`.
-fn listen(p: *Project, command: core.options.Command, args: []const []const u8) !core.protocol.Listener {
+pub fn listen(p: *Project, command: core.options.Command, args: []const []const u8) !core.protocol.Listener {
     const start = try p.process();
     const line = try p.commandLine(command, "local", try std.mem.concat(p.arena, []const u8, &.{ args, &.{"--listen=-"} }));
     return .open(start, line, try Project.parse(&start, command, line));
 }
 
-fn expectNoErrors(reply: core.protocol.Listener.Reply) !void {
+pub fn expectNoErrors(reply: core.protocol.Listener.Reply) !void {
     if (reply.outcome != .errors) return;
     try core.diag.printDiagnostics(testing.io, reply.outcome.errors, .text);
     return error.CompileErrors;
 }
 
-fn exitCode(p: *Project, bin: []const u8) !u8 {
+pub fn exitCode(p: *Project, bin: []const u8) !u8 {
     return (try std.process.run(p.arena, p.threaded.io(), .{ .argv = &.{bin} })).term.exited;
 }
 

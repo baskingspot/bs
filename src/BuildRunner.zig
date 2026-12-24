@@ -49,11 +49,10 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const seed, _ = try Incremental.compilationKey(arena, io, &.{}, zig_lib_dir, "x86_64-linux");
     const runner_hash = cache.hash(2, try std.mem.concat(arena, u8, &.{ std.mem.asBytes(&seed), zig_lib_dir, tool_mode }));
     const runner_dir = try arena.print("{s}/bs/o/{x:0>32}", .{ global, runner_hash });
-    try Io.Dir.cwd().createDirPath(io, runner_dir);
     const runner_path = try Io.Dir.path.join(arena, &.{ runner_dir, "maker" });
-    // Held until the runner replaces this process (the file closes on
-    // exec), so that maintenance keeps the runner it finds.
-    _ = cache.useTool(io, runner_dir) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+    // Held until this process ends, after the runner, so that maintenance
+    // keeps the runner it finds.
+    _ = try cache.makeTool(io, runner_dir);
     {
         const prog = std.Progress.start(io, .{ .root_name = "Compiling build runner" });
         defer prog.end();
