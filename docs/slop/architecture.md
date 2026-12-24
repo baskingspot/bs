@@ -3240,7 +3240,7 @@ Each step keeps conformance at 2170/2170 and `BS_CACHE_CHECK` clean:
    today's in behavior. This lands the data structures and the driver.
    Built: `src/codegen/Ssa.zig` builds blocks from the structured IR (a
    `block`'s exit, a loop header, both sides of a `cond_br`, a switch's
-   else and cases) with every IR instruction as one `fallback` value, and
+   else and cases) with every IR instruction as one value, and
    x86_64 CodeGen emits the blocks in layout order, lowering terminators
    itself. A block's result stays the `block` value's memory, written by
    each `br`, until phis arrive with promotion; a loop's entry is a
@@ -8481,9 +8481,8 @@ state. Built for step 1:
   no safety checks in the module's functions (`Frontend.Module.safety`;
   `@setRuntimeSafety(true)` still adds them) and no hidden safety tag in
   the untagged unions it declares, as upstream's. That changes
-  IR with no dependency recording it, so a root module without them,
-  which only `BS_FALLBACK=off` compiles, salts the store seed with
-  `=nosafety`. Their C sources get `-DNDEBUG`,
+  IR with no dependency recording it, so the module's mode salts the
+  store seed (`compilation.cacheTarget`). Their C sources get `-DNDEBUG`,
   `-O2` or `-Os`, and no UBSan, as upstream's.
 - **Backend flags.** A compilation with `-fllvm` (what `.use_llvm =
   true` in a `build.zig` becomes) in Debug is compiled by
@@ -9908,8 +9907,7 @@ and `-Doptimize=` or `-Drelease` with a release mode, and names the
 `zig build` command to use (`BuildRunner.releaseRequest`; owner, 2026-12-24).
 A step that build.zig itself makes in a release mode fails when it compiles,
 with an error that says to run `zig build`. Steps that nothing asks for do
-not run, so they do not fail a build. `BS_FALLBACK=off` has bs's backend
-compile a release mode.
+not run, so they do not fail a build.
 
 `cli.handToZig` execs zig of the release (`toolchain.findZig`,
 version-checked by `CSource.checkZig`, as for C) with the same arguments

@@ -48,8 +48,7 @@ const Zcu = @import("Zcu.zig");
 /// module whose flag differs from the root module's, as `+name` or
 /// `-name` (`-root` if the root module does not fuzz).
 /// Error tracing off in the root module (`-fno-error-tracing`,
-/// ReleaseSafe's default) likewise, as `=notrace`; safety checks off in
-/// it (ReleaseFast and ReleaseSmall), as `=nosafety`; and each module whose
+/// ReleaseSafe's default) likewise, as `=notrace`; and each module whose
 /// `-O`, `-ferror-tracing` or `-fvalgrind` differs from the root module's,
 /// and so has a builtin of its own that no node key names, as
 /// `=<name>:<mode>` with `t` or `n` for tracing and `v` or `n` for
@@ -80,7 +79,6 @@ fn cacheTarget(arena: Allocator, opts: *const options.Options, env: *const std.p
         }
     }
     if (!opts.error_tracing) try s.appendSlice(arena, "=notrace");
-    if (opts.optimize == .fast or opts.optimize == .small) try s.appendSlice(arena, "=nosafety");
     if (backend != opts.bs_target.backend(false)) try s.print(arena, "={t}", .{backend});
     for (opts.modules) |m| {
         if (sharesBuiltin(opts, m)) continue;
