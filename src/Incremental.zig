@@ -571,9 +571,9 @@ fn linkInputsChanged(inc: *const Incremental, m: *const Manifest) !bool {
     return false;
 }
 
-/// Drops the names of atoms that this link leaves out. The manifest lists
-/// the names of the last full build's compiler_rt functions, and an edit may
-/// have removed the only use of one, such as a 128-bit division.
+/// Drops the names of atoms that this link leaves out. The manifest has a
+/// key for each function some build of the last ones had, and lists the
+/// labels of the last full build's inline assembly.
 fn keepLinkedNames(gpa: Allocator, m: *const Manifest, atoms: []const Manifest.NumberedAtom, names: *std.ArrayList(Emit.RtName)) !void {
     if (names.items.len == 0) return;
     var linked: std.AutoHashMapUnmanaged(u32, bool) = .empty;
@@ -734,13 +734,21 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
     defer values.deinit(gpa);
     for (1..m.errorCount() + 1) |code| values.appendAssumeCapacity(.{ .symbol = m.errorSymbol(@intCast(code)), .value = code });
     if (m.symbol(@backingInt(Emit.errors_len))) |n| values.appendAssumeCapacity(.{ .symbol = n, .value = m.errorCount() });
+    // The names compiler_rt exports its functions under, as `Emit.rtNames`
+    // finds them.
+    if (inc.output == .exe) {
+        var buf: [128]u8 = undefined;
+        for (compiler_rt_exports.exports) |e| {
+            const key: Atom.SymbolKey = .fromName(Zcu.compilerRtKey(&buf, e[1], e[2]));
+            if (m.symbol(@backingInt(key)) != null) try rt_aliases.append(gpa, .{ .key = key, .name = e[0] });
+        }
+    }
     for (m.link_symbols) |ls| {
         const name = m.string(ls.name);
         switch (ls.kind) {
             // Flag 1: hidden, which a shared library binding to the
             // executable's definitions does not see (`Glibc.dynamicOptions`).
             .@"export" => try exports.append(gpa, .{ .key = @fromBackingInt(ls.key), .name = name, .weak = ls.flags & 2 != 0, .visibility = if (ls.flags & 1 != 0) .hidden else if (ls.flags & 4 != 0) .protected else .default }),
-            .rt_alias => try rt_aliases.append(gpa, .{ .key = @fromBackingInt(ls.key), .name = name }),
             .asm_label => try rt_aliases.append(gpa, .{ .key = @fromBackingInt(ls.key), .name = name, .offset = ls.flags >> 8, .label = @bitCast(@as(u8, @truncate(ls.flags))) }),
             .import => {
                 const f: Emit.ImportFlags = .fromBits(@truncate(ls.flags));
@@ -4523,13 +4531,10 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
     b.output = inc.output;
     b.own_mem = @as(u3, @bitCast(inc.own_mem));
     for (emit.exports.items) |x| try b.addLinkSymbol(.@"export", @backingInt(x.key), x.name, @as(u32, @intFromBool(x.visibility == .hidden)) | @as(u32, @intFromBool(x.weak)) << 1 | @as(u32, @intFromBool(x.visibility == .protected)) << 2);
-    // The names compiler_rt exports its linked functions under, which a
-    // relink lists without reading every atom's name (`Emit.aliasSymbols`).
     if (inc.output != .obj) {
-        var rt_arena: std.heap.ArenaAllocator = .init(gpa);
-        defer rt_arena.deinit();
-        for (try Emit.rtNames(rt_arena.allocator(), emit.atoms.items)) |rt| try b.addLinkSymbol(.rt_alias, @backingInt(rt.key), rt.name, 0);
-        for (try emit.asmLabelNames(rt_arena.allocator())) |l| try b.addLinkSymbol(.asm_label, @backingInt(l.key), l.name, l.offset << 8 | @as(u8, @bitCast(l.label.?)));
+        var label_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer label_arena.deinit();
+        for (try emit.asmLabelNames(label_arena.allocator())) |l| try b.addLinkSymbol(.asm_label, @backingInt(l.key), l.name, l.offset << 8 | @as(u8, @bitCast(l.label.?)));
     }
     for (emit.imports.keys(), emit.imports.values()) |name, flags| try b.addLinkSymbol(.import, @backingInt(Emit.importKey(name)), name, flags.bits());
     for (ip.error_names.items[1..]) |name| _ = try b.addErrorName(ip.stringSlice(name), @backingInt(Emit.errorKey(ip, name)));

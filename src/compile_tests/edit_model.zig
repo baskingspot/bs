@@ -835,7 +835,7 @@ fn check(states: []const State, eager: bool, counts: *Counts) !void {
 }
 
 /// The names in an image's symbol table.
-fn symbols(arena: Allocator, image: []const u8, out: *std.StringHashMapUnmanaged(void)) !void {
+pub fn symbols(arena: Allocator, image: []const u8, out: *std.StringHashMapUnmanaged(void)) !void {
     const elf = std.elf;
     const header = std.mem.bytesToValue(elf.Elf64_Ehdr, image[0..@sizeOf(elf.Elf64_Ehdr)]);
     const sections = std.mem.bytesAsSlice(elf.Elf64_Shdr, image[@intCast(header.e_shoff)..][0 .. @as(usize, header.e_shnum) * @sizeOf(elf.Elf64_Shdr)]);

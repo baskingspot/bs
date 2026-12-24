@@ -12,6 +12,7 @@ const cases = @import("cases");
 const core = @import("core");
 const stub = @import("stub_lib");
 
+const symbols = @import("edit_model.zig").symbols;
 const Project = @import("Project.zig");
 const expectContains = Project.expectContains;
 const with = Project.with;
@@ -576,6 +577,21 @@ test "edits of compiler_rt and of a function that calls it" {
             try p.write(fmod, "// moved\n" ++ source);
             try p.expectExit("m.zig", .{}, 2);
             try p.expectLog("no old ZIR to map");
+        }
+    }.check);
+}
+
+test "an edit that calls compiler_rt first gives its function the name of a clean build" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            for ([_][]const u8{ "pub fn main() void {}\n", remainder }) |text| {
+                try p.write("m.zig", text);
+                _ = try p.result("m.zig", .{ .verify = false });
+            }
+            try p.expectLog("recorded the edits");
+            var names: std.StringHashMapUnmanaged(void) = .empty;
+            try symbols(p.arena, try p.read("out"), &names);
+            try testing.expect(names.contains("compiler_rt.fmod.fmod") and names.contains("fmod"));
         }
     }.check);
 }
