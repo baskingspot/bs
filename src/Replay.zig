@@ -129,6 +129,10 @@ entries: std.ArrayList(u32),
 /// Nodes the walk reached and left to analysis (`walkNode`), which may
 /// not be visited again.
 unvisited: std.ArrayList(u32),
+/// The container types whose layout an edit reached, by stable hash: the
+/// layout's node, or null once it is known to differ from the recorded one
+/// (`layoutHolds`).
+edited_layouts: std.AutoHashMapUnmanaged(Hash, ?u32),
 /// Green units whose results are in the Zcu.
 loaded: std.bit_set.Dynamic,
 /// Declarations whose data a live node refers to (`walk`), which a red
@@ -262,6 +266,7 @@ pub fn create(gpa: Allocator, io: Io, m: *const Manifest, dir: Io.Dir, arch: Ato
         .cone = .{},
         .entries = .empty,
         .unvisited = .empty,
+        .edited_layouts = .empty,
         .decl_insts = .empty,
         .stats = .{},
         .check = false,
@@ -356,6 +361,13 @@ pub fn create(gpa: Allocator, io: Io, m: *const Manifest, dir: Io.Dir, arch: Ato
         try stack.append(gpa, d);
     };
     r.stats.outdated = @intCast(r.outdated.count());
+    var outdated_it = r.outdated.iterator(.{});
+    while (outdated_it.next()) |i_usize| {
+        const i: u32 = @intCast(i_usize);
+        if (m.node(i).tag != @backingInt(Tag.type_layout)) continue;
+        const ty = r.decoder.subjectType(m.subject(i)) orelse continue;
+        try r.edited_layouts.put(gpa, ty, i);
+    }
     if (donor) {
         r.debug_paths = .empty;
         const d = &r.debug_paths.?;
@@ -494,6 +506,7 @@ pub fn destroy(r: *Replay) void {
     r.assumed.deinit(gpa);
     r.cone.deinit(gpa);
     r.unvisited.deinit(gpa);
+    r.edited_layouts.deinit(gpa);
     r.entries.deinit(gpa);
     r.walk_stack.deinit(gpa);
     r.loaded.deinit(gpa);
@@ -2009,6 +2022,24 @@ fn lateMap(r: *Replay, input: u32) ?seeds.InstMap {
     return map;
 }
 
+/// Whether container type `ty`'s layout is known to be the recorded one: no
+/// edit reached it, or this build found that it did not change.
+fn layoutHolds(r: *Replay, ty: Index) bool {
+    if (r.edited_layouts.count() == 0) return true;
+    const ip = &r.zcu.ip;
+    const e = r.edited_layouts.getEntry(ip.stableHash(ty)) orelse return true;
+    const node = e.value_ptr.* orelse return false;
+    if (r.state[node] != .green) {
+        if (ip.structInfo(ty).status != .have_layout) return false;
+        if (Incremental.layoutResultHash(ip, ty) != r.m.node(node).result_hash) {
+            e.value_ptr.* = null;
+            return false;
+        }
+    }
+    r.edited_layouts.removeByPtr(e.key_ptr);
+    return true;
+}
+
 /// Creates the items that name source, as analysis would, without
 /// resolving anything (see "Serialized results").
 /// A type made from a result has the name the recording build gave it
@@ -2102,6 +2133,17 @@ const Resolver = struct {
     }
 
     pub fn intern(res: Resolver, key: InternPool.Key) !?Index {
+        const ip = &res.r.zcu.ip;
+        // A recorded value has the fields its type had. Of a type that has
+        // others now, only this build's analysis can make one.
+        const of: Index = switch (key) {
+            .aggregate => |a| a.ty,
+            .un => |u| u.ty,
+            .enum_tag => |t| t.ty,
+            .ptr => |p| if (p.base == .field) ip.keyPayload(.ptr_type, ip.typeOf(p.base.field.base)).child else .none,
+            else => .none,
+        };
+        if (of != .none and !res.r.layoutHolds(of)) return null;
         const result = try res.r.zcu.ip.get(Zcu.tid, key);
         return result;
     }

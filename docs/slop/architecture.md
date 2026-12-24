@@ -6815,6 +6815,9 @@ and manifest are a full build's, which `BS_CACHE_VERIFY` checks.
   union's generated tag enum, whose item carries its fields since no
   unit has it as a result). A function is interned with its instruction
   mapped to the new ZIR.
+  Decoding never makes a value of a container type whose layout an edit
+  changed (`Replay.layoutHolds`): the recorded value has the old fields.
+  Such a value decodes only if this build's analysis made it.
 - Debug info: a green function in a changed file gets `base_line` from the
   new ZIR, and each inlined call's base line is refreshed through its
   callee's key (`inline_callees`) if the callee's file changed.

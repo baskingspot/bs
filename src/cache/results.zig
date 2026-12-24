@@ -536,6 +536,18 @@ pub fn Decoder(comptime Resolver: type) type {
             d.limbs.deinit(d.gpa);
         }
 
+        /// The stable hash of the type that subject `words` is about, which
+        /// need not be in the InternPool yet, or null if it is about none.
+        pub fn subjectType(d: *const Self, words: []const u32) ?Hash {
+            if (words.len == 0) return null;
+            var c: Cursor = .{ .words = words, .at = 0 };
+            if (c.next() != @backingInt(std.meta.Tag(Subject).ty)) return null;
+            const r = c.next();
+            if (r < InternPool.static_len) return null;
+            const item_words, const at = d.items.at(r - InternPool.static_len);
+            return @bitCast(item_words[at..][0..4].*);
+        }
+
         /// The index `r` refers to, or null (`miss` says why).
         pub fn index(d: *Self, r: Ref) anyerror!?Index {
             if (r == none_ref) return .none;

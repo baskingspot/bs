@@ -917,3 +917,43 @@ test "edit builds of programs for aarch64-linux" {
         }
     }.check);
 }
+
+// The type of `.{w}` holds `w`'s value, so `spawn`'s recorded instance names a
+// `Worker` with the fields it had. The walk reaches the instance before `main`,
+// the only one that names it, is analyzed again, and must not make that value
+// of a `Worker` whose field has another type or that has another field.
+test "edit that changes a type whose value a generic instance holds" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            try p.write("spawn.zig",
+                \\pub fn spawn(function: anytype, args: anytype) u8 {
+                \\    const Args = @TypeOf(args);
+                \\    const Erased = struct {
+                \\        fn start(context: *const anyopaque) u8 {
+                \\            const a: *const Args = @ptrCast(@alignCast(context));
+                \\            return function(a.*[0]);
+                \\        }
+                \\    };
+                \\    return run(&Erased.start, @ptrCast(&args));
+                \\}
+                \\noinline fn run(start: *const fn (*const anyopaque) u8, context: *const anyopaque) u8 {
+                \\    return start(context);
+                \\}
+                \\
+            );
+            try p.write("m.zig",
+                \\const Worker = @import("Worker.zig");
+                \\const spawn = @import("spawn.zig").spawn;
+                \\pub fn main() u8 {
+                \\    const w: *const Worker = &.{ .n = 3 };
+                \\    return spawn(Worker.work, .{w});
+                \\}
+                \\
+            );
+            for ([_][]const u8{ "extra: []const u8 = \"\",", "extra: u8 = 0,", "", "extra: u8 = 0,", "extra: [3]u8 = @splat(0),", "" }) |field| {
+                try p.write("Worker.zig", try p.arena.print("n: u8,\n{s}\nconst Worker = @This();\npub fn work(w: *const Worker) u8 {{\n    return w.n + 1;\n}}\n", .{field}));
+                try p.expectExit("m.zig", .{}, 4);
+            }
+        }
+    }.check);
+}
