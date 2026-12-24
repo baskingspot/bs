@@ -22,6 +22,8 @@ const lib_dir = "/bs-stub-lib/";
 const Built = struct {
     image: ?[]const u8,
     errors: []const u8,
+    /// How many files' sources were read more than once, to report an error.
+    read_again: usize,
 };
 
 const Program = struct {
@@ -41,19 +43,20 @@ fn build(arena: Allocator, program: Program) !Built {
     defer s.deinit();
     s.target = try std.zig.system.resolveTargetQuery(testing.io, program.target);
     s.optimize = program.optimize;
-    const image = compile(&s, program) catch |err| switch (err) {
+    var read_again: usize = 0;
+    const image = compile(&s, program, &read_again) catch |err| switch (err) {
         error.AnalysisFailed, error.LinkFailed => {
             var out: Io.Writer.Allocating = .init(arena);
             try core.diag.render(&out.writer, s.diagnostics, program.format);
-            return .{ .image = null, .errors = out.written() };
+            return .{ .image = null, .errors = out.written(), .read_again = read_again };
         },
         else => return err,
     };
     defer s.gpa.free(image);
-    return .{ .image = try arena.dupe(u8, image), .errors = "" };
+    return .{ .image = try arena.dupe(u8, image), .errors = "", .read_again = read_again };
 }
 
-fn compile(s: *Session, program: Program) ![]u8 {
+fn compile(s: *Session, program: Program, read_again: *usize) ![]u8 {
     var wanted = try s.start(.{
         .zig_lib_dir = lib_dir[0 .. lib_dir.len - 1],
         .root = program.root,
@@ -68,6 +71,8 @@ fn compile(s: *Session, program: Program) ![]u8 {
             if (std.mem.eql(u8, f.path, name)) break try s.supply(f.bytes);
         } else try s.fail(error.FileNotFound);
     }
+    const r = s.run.?;
+    read_again.* = r.opened.load(.monotonic) - r.files.count();
     return s.finish();
 }
 
@@ -460,6 +465,57 @@ test "Debug puts the arguments of C functions where Clang does" {
 }
 
 const main_file = "main.zig";
+
+// A location is found in the syntax tree only when an error is reported:
+// parsing std's large files again costs more than analyzing what a program
+// uses of them.
+test "a program without errors is parsed once" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const source =
+        \\const S = extern struct { a: u32, b: u32 };
+        \\export const exported: u32 = 1;
+        \\// Lowered for the comptime evaluator, which drops the lowering's errors.
+        \\const Entry = struct { T: type };
+        \\const entries = [_]Entry{ .{ .T = u8 }, .{ .T = u16 }, .{ .T = u32 } };
+        \\fn sizes(list: []const Entry) usize {
+        \\    var n: usize = 0;
+        \\    for (list) |*e| {
+        \\        const T = e.T;
+        \\        n += @sizeOf(T);
+        \\    }
+        \\    return n;
+        \\}
+        \\const total = sizes(&entries) + sizes(entries[0..2]) + sizes(entries[1..2]) + sizes(entries[1..3]) + sizes(entries[2..3]);
+        \\// Long enough for the evaluator to take the loop over.
+        \\const table = blk: {
+        \\    @setEvalBranchQuota(10_000);
+        \\    var t: [2000]u8 = @splat(1);
+        \\    var i: usize = 1;
+        \\    while (i < t.len) : (i += 1) t[i] +%= t[i - 1];
+        \\    break :blk t;
+        \\};
+        \\noinline fn cast(p: *u32) u32 {
+        \\    const s: *S = @alignCast(@fieldParentPtr("b", p));
+        \\    return s.a;
+        \\}
+        \\noinline fn vector(x: @Vector(4, u32)) u32 {
+        \\    return @intFromBool(@reduce(.And, x +% x == x));
+        \\}
+        \\noinline fn barrier() void {
+        \\    asm volatile ("" ::: .{ .memory = true });
+        \\}
+        \\pub fn main() u8 {
+        \\    var s: S = .{ .a = 1, .b = 2 };
+        \\    barrier();
+        \\    return @truncate(cast(&s.b) + vector(@splat(0)) + total + table[s.b] + exported);
+        \\}
+    ;
+    const built = try build(pool.allocator(), .{ .root = main_file, .files = &.{.{ .path = main_file, .bytes = source }} });
+    try testing.expectEqualStrings("", built.errors);
+    try testing.expectEqual(0, built.read_again);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 + 1 + (7 + 3 + 2 + 6 + 4) + 3 + 1 }, try run(pool.allocator(), built.image.?));
+}
 
 fn link(arena: Allocator, source: []const u8, inputs: []const core.Input) !Built {
     return build(arena, .{ .root = main_file, .files = &.{.{ .path = main_file, .bytes = source }}, .inputs = inputs });

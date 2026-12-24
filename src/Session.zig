@@ -186,6 +186,8 @@ const Run = struct {
     /// answered.
     files: std.array_hash_map.String(Answer) = .empty,
     asked: usize = 0,
+    /// How many times the compiler opened a file, for tests.
+    opened: std.atomic.Value(usize) = .init(0),
     analyzed_ok: bool = false,
     decision: enum { none, link, stop } = .none,
     finished: bool = false,
@@ -406,7 +408,9 @@ const Run = struct {
     }
 
     fn openFile(userdata: ?*anyopaque, _: Dir, path: []const u8, _: Dir.OpenFileOptions) File.OpenError!File {
-        return .{ .handle = first_handle + @as(i32, @intCast(try of(userdata).fetch(path))), .flags = .{ .nonblocking = false } };
+        const r = of(userdata);
+        _ = r.opened.fetchAdd(1, .monotonic);
+        return .{ .handle = first_handle + @as(i32, @intCast(try r.fetch(path))), .flags = .{ .nonblocking = false } };
     }
 
     fn statFile(userdata: ?*anyopaque, _: Dir, path: []const u8, _: Dir.StatFileOptions) Dir.StatFileError!File.Stat {

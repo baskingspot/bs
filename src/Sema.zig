@@ -584,6 +584,11 @@ pub const Src = struct {
         /// The function expression of a call (upstream's
         /// `node_offset_call_func`).
         call_func: Ast.Node.Offset,
+        /// The indexed operand of the element access at the node, or the
+        /// node if it is another expression.
+        indexable: Ast.Node.Offset,
+        /// The clobbers of the `asm` at the node.
+        asm_clobbers: Ast.Node.Offset,
         /// An item of a case of the switch at `node` (upstream's
         /// `switch_case_item` and its range ends).
         switch_item: struct { node: Ast.Node.Offset, item: SwitchItem },
@@ -811,6 +816,15 @@ pub const Src = struct {
                     else => return tree.nodeToSpan(node),
                 };
                 return tree.tokenToSpan(tok);
+            },
+            .indexable => |off| {
+                const node = off.toAbsolute(src.base);
+                return tree.nodeToSpan(if (tree.nodeTag(node) == .array_access) tree.nodeData(node).node_and_node[0] else node);
+            },
+            .asm_clobbers => |off| {
+                const node = off.toAbsolute(src.base);
+                const clobbers = if (tree.fullAsm(node)) |a| a.ast.clobbers.unwrap() else null;
+                return tree.nodeToSpan(clobbers orelse node);
             },
             .call_func => |off| {
                 const node = off.toAbsolute(src.base);
@@ -1292,8 +1306,7 @@ pub fn analyzeNavVal(zcu: *Zcu, nav_index: InternPool.NavIndex) CompileError!voi
         const ty = sema.ip.typeOf(val);
         if (Type.class(sema.ip, ty) != .@"fn") try sema.resolveLayout(&block, src, ty);
         // At the declaration's first token (`export`), as upstream.
-        const first = (try sema.zcu.fe.tree(@fromBackingInt(sema.file))).firstToken(src.base);
-        try sema.checkExtern(&block, .{ .base = src.base, .loc = .{ .token = .init(first, first) } }, ty, .other, "unable to export type '{f}'", .{FmtType{ .ip = sema.ip, .ty = ty, .decl_note = false }});
+        try sema.checkExtern(&block, .{ .base = src.base, .loc = .{ .token = .zero } }, ty, .other, "unable to export type '{f}'", .{FmtType{ .ip = sema.ip, .ty = ty, .decl_note = false }});
     }
     // A container-level `var` exists at runtime, as upstream checks at its
     // initializer.
@@ -2221,6 +2234,13 @@ pub fn fail(sema: *Sema, block: *const Block, src: Src, comptime fmt: []const u8
 /// declared type the message names gets a note at its declaration.
 fn failCode(sema: *Sema, block: *const Block, src: Src, code: diag.Code, comptime fmt: []const u8, args: anytype) CompileError {
     _ = block;
+    // A lowering for the comptime evaluator drops its errors (`bcFinish`,
+    // `bcDeferError`) and the walker makes them again: only that there is
+    // one counts, and it is not worth parsing the file for.
+    if (sema.bc != null) {
+        try sema.zcu.errors.append(sema.gpa, .{ .file = sema.file, .span = .{ .start = 0, .end = 0, .main = 0 }, .msg = "", .code = code, .unit = sema.owner });
+        return error.AnalysisFail;
+    }
     const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
     try sema.zcu.addErrorCode(sema.file, src.span(tree), code, fmt, args);
     sema.zcu.errors.items[sema.zcu.errors.items.len - 1].unit = sema.owner;
@@ -2535,7 +2555,7 @@ fn noteCallSiteIn(sema: *Sema, file: u32, src: Src, n_errors: usize, err: Compil
     // meanwhile on its own (for its inferred error set) reports its errors
     // without the frames that happened to reach it, as upstream.
     const errors = sema.zcu.errors.items;
-    if (err == error.AnalysisFail and errors.len > n_errors and sema.ownError(errors[errors.len - 1])) {
+    if (sema.bc == null and err == error.AnalysisFail and errors.len > n_errors and sema.ownError(errors[errors.len - 1])) {
         const tree = try sema.zcu.fe.tree(@fromBackingInt(file));
         try sema.zcu.addCallFrame(file, src.span(tree), kind);
     }
@@ -2636,16 +2656,11 @@ fn asmOperandSrc(sema: *Sema, src: Src, output: bool, i: usize) Src {
     return .{ .base = src.base, .loc = .{ .token = .init(tree.firstToken(src.base), data[1] - 1) } };
 }
 
-/// The indexed operand of the element access at `src`, or `src`.
-fn indexableSrc(sema: *Sema, src: Src) Src {
-    const tree = sema.zcu.fe.tree(@fromBackingInt(sema.file)) catch return src;
-    const node = switch (src.loc) {
-        .node => |off| off.toAbsolute(src.base),
-        .node_abs => |n| n,
-        else => return src,
-    };
-    if (tree.nodeTag(node) != .array_access) return src;
-    return .{ .base = src.base, .loc = .{ .node_abs = tree.nodeData(node).node_and_node[0] } };
+/// The indexed operand of the element access at `src`, or `src`. Resolved
+/// only when rendered.
+fn indexableSrc(src: Src) Src {
+    const off = src.nodeOffset() orelse return src;
+    return .{ .base = src.base, .loc = .{ .indexable = off } };
 }
 
 /// The stored operand of the assignment or variable declaration at `src`
@@ -3824,6 +3839,7 @@ fn failRuntimeOperand(sema: *Sema, block: *Block, src: Src) CompileError {
 
 fn failNeededComptime(sema: *Sema, block: *Block, src: Src, reason: []const u8) CompileError {
     const err = sema.fail(block, src, "unable to resolve comptime value", .{});
+    if (sema.bc != null) return err; // Dropped (`failCode`).
     const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
     try sema.zcu.addNote(sema.file, src.span(tree), "{s}", .{reason});
     return err;
@@ -16676,7 +16692,7 @@ fn elemPtrOfSlice(sema: *Sema, block: *Block, src: Src, slice: Ref, uncasted_ind
         if (iv) |v| return .fromInterned(try sema.ptrElemPtrVal(sema.ip.keyPayload(.slice, sv).ptr, sema.ip.intValue(u64, v).?));
     }
     try sema.requireRuntime(block, src);
-    if (sema.escapesComptimeVar(slice)) try sema.validateRuntimeValue(block, sema.indexableSrc(src), slice);
+    if (sema.escapesComptimeVar(slice)) try sema.validateRuntimeValue(block, indexableSrc(src), slice);
     return sema.addTyPlBin(block, .slice_elem_ptr, elem_ptr_ty, slice, index);
 }
 
@@ -16703,7 +16719,7 @@ fn vectorElemPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, index: u64) Com
     if (sema.resolveValue(ptr)) |pv| return .fromInterned(try sema.retypePtrValue(pv, result_ty));
     try sema.requireRuntime(block, src);
     try sema.runtimeElemAccess(block, src, v.child);
-    if (sema.escapesComptimeVar(ptr)) try sema.validateRuntimeValue(block, sema.indexableSrc(src), ptr);
+    if (sema.escapesComptimeVar(ptr)) try sema.validateRuntimeValue(block, indexableSrc(src), ptr);
     return sema.addTyOp(block, .bitcast, result_ty, ptr);
 }
 
@@ -16787,7 +16803,7 @@ fn elemPtrOfArrayPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, index: Ref)
     };
     try sema.requireRuntime(block, src);
     try sema.runtimeElemAccess(block, src, elem_ty);
-    if (sema.escapesComptimeVar(ptr)) try sema.validateRuntimeValue(block, sema.indexableSrc(src), ptr);
+    if (sema.escapesComptimeVar(ptr)) try sema.validateRuntimeValue(block, indexableSrc(src), ptr);
     return sema.addTyPlBin(block, .ptr_elem_ptr, result_ty, ptr, index);
 }
 
@@ -16805,7 +16821,7 @@ fn elemPtrOfManyPtr(sema: *Sema, block: *Block, src: Src, ptr: Ref, index: Ref) 
     try sema.requireRuntime(block, src);
     // CodeGen scales the index by the element's size.
     try sema.resolveLayout(block, src, p.child);
-    if (sema.escapesComptimeVar(ptr)) try sema.validateRuntimeValue(block, sema.indexableSrc(src), ptr);
+    if (sema.escapesComptimeVar(ptr)) try sema.validateRuntimeValue(block, indexableSrc(src), ptr);
     return sema.addTyPlBin(block, .ptr_elem_ptr, result_ty, ptr, index);
 }
 
@@ -16907,6 +16923,7 @@ fn runtimeElemAccess(sema: *Sema, block: *Block, src: Src, elem_ty: Index) Compi
     if (sema.bc != null and elem_ty == .comptime_int_type) return;
     if (try sema.isComptimeOnlyResolved(block, src, elem_ty)) {
         const err = sema.fail(block, src.operandSrc(1), "values of type '{f}' must be comptime-known, but index value is runtime-known", .{sema.fmtType(elem_ty)});
+        if (sema.bc != null) return err; // Dropped (`failCode`).
         try sema.explainWhyComptime(sema.file, src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), elem_ty);
         return err;
     }
@@ -20251,11 +20268,10 @@ fn checkCastElem(sema: *Sema, block: *Block, op: PtrCast, s: InternPool.PtrType,
     const ip = sema.ip;
     const array: ?InternPool.ArrayType = if (d.flags.size == .slice and s.flags.size == .one) ip.keyPayload(.array_type, s.child) else null;
     const child = if (array) |a| a.child else s.child;
-    const span = op.src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file)));
     if (!try sema.coercibleInMemory(block, op.src, d.child, child, !d.flags.is_const)) {
         const err = sema.fail(block, op.src, "pointer element type '{f}' cannot coerce into element type '{f}'", .{ sema.fmtType(child), sema.fmtType(d.child) });
         try sema.noteTypeDifference(block, op.src, d.child, child);
-        try sema.zcu.addNote(sema.file, span, "use @ptrCast to cast pointer element type", .{});
+        try sema.zcu.addNote(sema.file, op.src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "use @ptrCast to cast pointer element type", .{});
         return err;
     }
     if (d.sentinel != .none and s.flags.size != .c and !try sema.sentinelsMatch(d.child, d.sentinel, s.sentinel) and
@@ -20265,7 +20281,7 @@ fn checkCastElem(sema: *Sema, block: *Block, op: PtrCast, s: InternPool.PtrType,
             sema.fail(block, op.src, "destination pointer requires '{f}' sentinel", .{sema.fmtValue(d.sentinel)})
         else
             sema.fail(block, op.src, "pointer sentinel '{f}' cannot coerce into pointer sentinel '{f}'", .{ sema.fmtValue(s.sentinel), sema.fmtValue(d.sentinel) });
-        try sema.zcu.addNote(sema.file, span, "use @ptrCast to cast pointer sentinel", .{});
+        try sema.zcu.addNote(sema.file, op.src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "use @ptrCast to cast pointer sentinel", .{});
         return err;
     }
     inline for (.{ "host_size", "bit_offset" }, .{ "host size", "bit offset" }) |field, name| {
@@ -20273,7 +20289,7 @@ fn checkCastElem(sema: *Sema, block: *Block, op: PtrCast, s: InternPool.PtrType,
         const to = @field(d.packed_offset, field);
         if (from != to) {
             const err = sema.fail(block, op.src, "pointer {s} '{d}' cannot coerce into pointer {s} '{d}'", .{ name, from, name, to });
-            try sema.zcu.addNote(sema.file, span, "use @ptrCast to cast pointer " ++ name, .{});
+            try sema.zcu.addNote(sema.file, op.src.span(try sema.zcu.fe.tree(@fromBackingInt(sema.file))), "use @ptrCast to cast pointer " ++ name, .{});
             return err;
         }
     }
@@ -20550,9 +20566,7 @@ fn zirAsm(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
     // a defined value.
     var clobbered: u64 = 0;
     if (extra.data.clobbers != .none) {
-        const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
-        const node = tree.fullAsm(src.loc.node.toAbsolute(src.base)).?.ast.clobbers.unwrap().?;
-        const clobbers_src: Src = .{ .base = src.base, .loc = .{ .node_abs = node } };
+        const clobbers_src: Src = .{ .base = src.base, .loc = .{ .asm_clobbers = src.loc.node } };
         // AstGen evaluates the clobbers at comptime and leaves the
         // coercion to Sema, as upstream.
         // A value of another type must coerce to the target's
@@ -24441,17 +24455,18 @@ fn checkVectorizable(sema: *Sema, block: *Block, src: Src, lt: Index, rt: Index)
     if (lc != .vector and rc != .vector) return;
     const lv = lc == .vector or lc == .array;
     const rv = rc == .vector or rc == .array;
-    const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
     if (lv and rv) {
         const ll: u64 = sema.vectorLen(lt) orelse ip.keyPayload(.array_type, lt).len;
         const rl: u64 = sema.vectorLen(rt) orelse ip.keyPayload(.array_type, rt).len;
         if (ll == rl) return;
+        const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
         const e = sema.fail(block, src, "vector length mismatch", .{});
         try sema.zcu.addNote(sema.file, src.operandSrc(0).span(tree), "length {d} here", .{ll});
         try sema.zcu.addNote(sema.file, src.operandSrc(1).span(tree), "length {d} here", .{rl});
         return e;
     }
     const e = sema.fail(block, src, "mixed scalar and vector operands: '{f}' and '{f}'", .{ sema.fmtType(lt), sema.fmtType(rt) });
+    const tree = try sema.zcu.fe.tree(@fromBackingInt(sema.file));
     try sema.zcu.addNote(sema.file, src.operandSrc(0).span(tree), "{s} here", .{if (lv) "vector" else "scalar"});
     try sema.zcu.addNote(sema.file, src.operandSrc(1).span(tree), "{s} here", .{if (lv) "scalar" else "vector"});
     return e;
