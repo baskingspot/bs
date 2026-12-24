@@ -5393,6 +5393,13 @@ pub fn reachNext(deps: []const u32, refs: []const Manifest.Ref, next: *std.Array
     for (refs) |ref| if (Manifest.reachRef(ref.kind)) try next.append(gpa, ref.value);
 }
 
+/// Whether `reachNext` follows an edge from node `p` to node `x`.
+fn reaches(m: *const Manifest, p: u32, x: u32) bool {
+    if (std.mem.findScalar(u32, m.deps(p), Manifest.Edge.init(x, .plain)) != null) return true;
+    for (m.nodeRefs(p)) |ref| if (ref.value == x and Manifest.reachRef(ref.kind)) return true;
+    return false;
+}
+
 /// `BS_CACHE_CHECK`: that `reach` from the root files' namespaces and the
 /// link's own atoms reaches exactly the nodes with atoms, which is what an
 /// edit build links without loading the units that did not change.
@@ -5561,6 +5568,11 @@ fn unreached(gpa: Allocator, rp: *const Replay, g: *const NewGraph, reached: *co
     defer steps.deinit(gpa);
     var stack: std.ArrayList(Step) = .empty;
     defer stack.deinit(gpa);
+    // The edges the search looked at. Many suspects, each with thousands of
+    // users, can cost more than the walk forwards from the roots, which
+    // looks at every edge once.
+    var work: usize = 0;
+    const most_work = n_prev;
     while (suspects.pop()) |t| {
         if (held.isSet(t) or is_gone.isSet(t)) continue;
         steps.clearRetainingCapacity();
@@ -5570,14 +5582,22 @@ fn unreached(gpa: Allocator, rp: *const Replay, g: *const NewGraph, reached: *co
             const x = s.node;
             if (seen.isSet(x)) continue;
             if (held.isSet(x)) break s;
+            if (work > most_work) {
+                gone.clearRetainingCapacity();
+                var full = try fullReach(gpa, rp, g);
+                defer full.deinit(gpa);
+                var all = reached.iterator(.{});
+                while (all.next()) |i| if (!full.isSet(i)) try gone.append(gpa, @intCast(i));
+                return gone;
+            }
             const at: u32 = @intCast(steps.items.len);
             seen.set(x);
             try steps.append(gpa, s);
             if (x < n_prev) for ([_][2][]const u32{ m.rdeps(x), m.rrefs(x) }) |parts| for (parts) |part| for (part) |p| {
                 if (!reached.isSet(p) or seen.isSet(p) or is_gone.isSet(p) or g.isDead(p) or g.written_at[p] != NewGraph.none) continue;
                 // Reverse edges are a superset.
-                try g.next(gpa, p, &next);
-                if (std.mem.findScalar(u32, next.items, x) != null) try stack.append(gpa, .{ .node = p, .after = at });
+                work += m.deps(p).len + m.nodeRefs(p).len;
+                if (reaches(m, p, x)) try stack.append(gpa, .{ .node = p, .after = at });
             };
             const first = std.sort.lowerBound(Edge, written.items, x, struct {
                 fn order(to: u32, w: Edge) std.math.Order {
@@ -5617,16 +5637,12 @@ fn checkGone(inc: *const Incremental, rp: *const Replay, final: []const u32, wri
     var kept = try reached.clone(gpa);
     defer kept.deinit(gpa);
     for (final, write) |f, w| if (w) kept.unset(f);
-    var next: std.ArrayList(u32) = .empty;
-    defer next.deinit(gpa);
     var it = rp.dead.iterator(.{});
     while (it.next()) |x_usize| {
         const x: u32 = @intCast(x_usize);
         for ([_][2][]const u32{ m.rdeps(x), m.rrefs(x) }) |parts| for (parts) |part| for (part) |p| {
             if (!kept.isSet(p)) continue;
-            next.clearRetainingCapacity();
-            try reachNext(m.deps(p), m.nodeRefs(p), &next, gpa);
-            if (std.mem.findScalar(u32, next.items, x) != null) return inc.lazyFallback("node {d} (tag {d}) names node {d} (tag {d}), which is gone", .{ p, m.node(p).tag, x, m.node(x).tag });
+            if (reaches(m, p, x)) return inc.lazyFallback("node {d} (tag {d}) names node {d} (tag {d}), which is gone", .{ p, m.node(p).tag, x, m.node(x).tag });
         };
     }
 }

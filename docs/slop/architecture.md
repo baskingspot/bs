@@ -7040,8 +7040,12 @@ records only what changed, and links from the manifest.
   or only such nodes reach it, so a depth-first search over the reverse
   edges looks for a node known to be reached from each node that a walked
   or written one reached before but not now, and then from what a node
-  that goes reaches. That finds loops too: a function whose address is in
-  a table that only the function reads. (Until 2026-12-24 a fixpoint over
+  that goes reaches. Once it has looked at as many edges as there are
+  nodes it gives up, and a walk forwards from the roots finds the same
+  nodes: the first edit after a cold build of zls leaves so many such
+  nodes that the search took 185 of its 219 ms (56 ms now). That finds
+  loops too: a function whose address is in a table that only the function
+  reads. (Until 2026-12-24 a fixpoint over
   candidate nodes kept such a loop when it crossed files, so that an edit
   build linked code a clean build does not have; the random edits of
   `src/compile_tests/edit_model.zig` found it.) A build that replays a
