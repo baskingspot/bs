@@ -1215,6 +1215,7 @@ fn shareTies(f: *Ssa, ir: *const Ir, w: Inst.Index, v: Inst.Index, start: u32) v
 /// load of `v`, or a use of a load that shares it), except an operand that
 /// `w`'s lowering reads before writing its result (its tied operand, a
 /// call's arguments, an overflow operation's operands for its fields).
+/// Nor may another store to `v` write it: `const old = x; x = 9; x = old;`.
 /// The terminators on the way are the caller's.
 fn storeShares(f: *const Ssa, ir: *const Ir, w: Inst.Index, v: Inst.Index, store: usize) bool {
     const live = f.live.slice();
@@ -1244,6 +1245,7 @@ fn storeShares(f: *const Ssa, ir: *const Ir, w: Inst.Index, v: Inst.Index, store
         const i = @backingInt(inst);
         if (fate[i] == .dead) continue;
         if (tags[i] == .load and datas[i].ty_op.operand == v.toRef()) return false;
+        if (tags[i] == .store and datas[i].bin_op.lhs == v.toRef()) return false;
         var c: SharedReads = .{ .f = f, .ir = ir, .v = v, .tie = no_tie };
         forEachOperand(ir, inst, &c);
         if (c.other) return false;
