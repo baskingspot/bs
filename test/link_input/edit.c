@@ -6,6 +6,12 @@ int c_w = 3;
 __thread int c_tls0 = 1;
 #endif
 int c_y = 7;
+/* A section whose bounds the program reads, and which grows. */
+#ifdef MOVED
+__attribute__((section("edit_set"), used)) static int c_set[3] = {1, 2, 3};
+#else
+__attribute__((section("edit_set"), used)) static int c_set[2] = {1, 2};
+#endif
 __thread int c_tls = 5;
 const char c_msg[] = "extern data";
 double fmod(double a, double b);

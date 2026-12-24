@@ -796,8 +796,10 @@ test "edits of a linked object" {
             \\extern var c_y: c_int;
             \\extern threadlocal var c_tls: c_int;
             \\extern fn c_fn(c_long) c_long;
+            \\extern const __start_edit_set: c_int;
+            \\extern const __stop_edit_set: c_int;
             \\pub fn main() u8 {
-            \\    return @intCast(c_y + c_tls + c_fn(2));
+            \\    return @intCast(c_y + c_tls + c_fn(2) + @as(c_long, @intCast(@intFromPtr(&__stop_edit_set) - @intFromPtr(&__start_edit_set))));
             \\}
             \\
         ;

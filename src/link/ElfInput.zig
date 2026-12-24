@@ -11,6 +11,7 @@
 //! come first, and compiler_rt, which comes after the inputs.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
 
@@ -25,6 +26,8 @@ const ElfInput = @This();
 
 arena: Allocator,
 objects: std.ArrayList(Object),
+/// The objects' `Object.hash`es, each one's own.
+hashes: std.AutoHashMapUnmanaged(u64, void),
 archives: std.ArrayList(ArchiveInput),
 /// Each global name the loaded objects define, strong over weak, else
 /// the first in input order.
@@ -40,6 +43,9 @@ visibility: std.StringHashMapUnmanaged(u2),
 commons: std.array_hash_map.String(Common),
 /// COMDAT group signatures, each kept in its first object.
 groups: std.StringHashMapUnmanaged(void),
+/// The sections named as C identifiers, whose bounds `__start_<name>` and
+/// `__stop_<name>` are (`namedSections`), once every input is loaded.
+named: ?std.array_hash_map.String(Named),
 /// Names the loaded objects reference without defining, in first-use
 /// order; some may be defined later (by a member pulled after). Not weak
 /// references, which pull no archive member.
@@ -65,6 +71,11 @@ lld: bool,
 /// The architecture of the objects the link takes.
 arch: Atom.Unwind.Arch,
 
+/// A link without inputs yet, for a static x86_64 executable.
+pub fn init(arena: Allocator) ElfInput {
+    return .{ .arena = arena, .objects = .empty, .hashes = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .named = null, .undefs = .empty, .errors = .empty, .shared = false, .dynamic = false, .shared_libs = &.{}, .lld = false, .arch = .x86_64 };
+}
+
 pub const Def = struct { object: u32, sym: u32, weak: bool };
 pub const Common = struct { size: u64, alignment: u64 };
 
@@ -84,11 +95,14 @@ pub const Object = struct {
     path: []const u8,
     bytes: []const u8,
     /// Of the contents, for the atoms' keys: stable across paths and
-    /// worktrees.
+    /// worktrees. `load` tells objects with the same contents apart.
     hash: u64,
     /// Each section's atom key (`sectionKey`), which relocations look up
-    /// often enough that hashing it each time shows.
+    /// often enough that hashing it each time shows; empty until `load`.
     keys: []SymbolKey,
+    /// Each section's offset in its atom, not 0 only for one that shares
+    /// an atom (`Named`); empty if none does.
+    bases: []u64,
     shdrs: []align(1) const elf.Elf64_Shdr,
     syms: []align(1) const elf.Elf64_Sym,
     strtab: []const u8,
@@ -165,7 +179,8 @@ pub fn parseObjectFor(arena: Allocator, path: []const u8, bytes: []const u8, arc
         .bytes = bytes,
         // Wyhash: about 12 GB/s here, where std's XxHash3 does 0.4.
         .hash = std.hash.Wyhash.hash(0, bytes),
-        .keys = try arena.alloc(SymbolKey, shdrs.len),
+        .keys = &.{},
+        .bases = &.{},
         .shdrs = shdrs,
         .syms = &.{},
         .strtab = "",
@@ -177,10 +192,6 @@ pub fn parseObjectFor(arena: Allocator, path: []const u8, bytes: []const u8, arc
     };
     o.shstrtab = o.sectionBytes(eh.e_shstrndx);
     @memset(o.discarded, false);
-    for (o.keys, 0..) |*k, i| {
-        var buf: [64]u8 = undefined;
-        k.* = .fromName(std.mem.print(&buf, "obj:{x:0>16}:{d}", .{ o.hash, i }) catch unreachable);
-    }
     for (shdrs) |sh| {
         if (sh.sh_type != elf.SHT_SYMTAB) continue;
         if (sh.sh_link >= shdrs.len or sh.sh_size % @sizeOf(elf.Elf64_Sym) != 0) return error.InvalidObject;
@@ -226,25 +237,35 @@ pub fn addArchive(in: *ElfInput, path: []const u8, bytes: []const u8, runtime: b
 }
 
 fn load(in: *ElfInput, o: Object) Error!void {
+    assert(in.named == null);
     const index: u32 = @intCast(in.objects.items.len);
     try in.objects.append(in.arena, o);
     const obj = &in.objects.items[index];
+    // Two objects with the same contents, such as two sources that only
+    // register a constructor, are two objects.
+    while ((try in.hashes.getOrPut(in.arena, obj.hash)).found_existing) obj.hash +%= 1;
+    obj.keys = try in.arena.alloc(SymbolKey, obj.shdrs.len);
+    for (obj.keys, 0..) |*k, i| {
+        var buf: [64]u8 = undefined;
+        k.* = .fromName(std.mem.print(&buf, "obj:{x:0>16}:{d}", .{ obj.hash, i }) catch unreachable);
+    }
     // COMDAT: a group whose signature an earlier object kept is dropped,
     // and its symbols resolve to the kept copy by name.
     for (obj.shdrs) |sh| {
         if (sh.sh_type != elf.SHT_GROUP or sh.sh_info >= obj.syms.len) continue;
+        const members = std.mem.bytesAsSlice(u32, obj.bytes[@intCast(sh.sh_offset)..][0..@intCast(sh.sh_size & ~@as(u64, 3))]);
+        // A group without the flag only keeps its members together.
+        if (members.len == 0 or members[0] & elf.GRP_COMDAT == 0) continue;
         const sig = obj.symName(obj.syms[sh.sh_info]);
         const gop = try in.groups.getOrPut(in.arena, sig);
         if (!gop.found_existing) continue;
-        const members = std.mem.bytesAsSlice(u32, obj.bytes[@intCast(sh.sh_offset)..][0..@intCast(sh.sh_size & ~@as(u64, 3))]);
-        if (members.len == 0) continue;
         for (members[1..]) |m| if (m < obj.discarded.len) {
             obj.discarded[m] = true;
         };
     }
     for (obj.syms[obj.first_global..], obj.first_global..) |sym, s| {
+        if (!isGlobal(sym)) continue;
         const bind = sym.st_bind();
-        if (bind != elf.STB_GLOBAL and bind != elf.STB_WEAK) continue;
         const name = obj.symName(sym);
         const vis: u2 = @truncate(sym.st_other);
         if (vis != 0) {
@@ -252,10 +273,14 @@ fn load(in: *ElfInput, o: Object) Error!void {
             if (!v.found_existing or vis < v.value_ptr.*) v.value_ptr.* = vis;
         }
         if (sym.st_shndx == elf.SHN_UNDEF or (sym.st_shndx < elf.SHN_LORESERVE and obj.discarded[sym.st_shndx])) {
-            if (bind == elf.STB_GLOBAL and !in.defs.contains(name)) try in.undefs.put(in.arena, name, {});
+            if (bind != elf.STB_WEAK and !in.defs.contains(name)) try in.undefs.put(in.arena, name, {});
             continue;
         }
+        // A COMMON symbol is a definition that replaces weak ones, as lld's.
         if (sym.st_shndx == elf.SHN_COMMON) {
+            if (in.defs.get(name)) |d| if (d.weak) {
+                _ = in.defs.remove(name);
+            };
             const gop = try in.commons.getOrPut(in.arena, name);
             if (!gop.found_existing) gop.value_ptr.* = .{ .size = 0, .alignment = 1 };
             gop.value_ptr.size = @max(gop.value_ptr.size, sym.st_size);
@@ -263,6 +288,7 @@ fn load(in: *ElfInput, o: Object) Error!void {
             continue;
         }
         const weak = bind == elf.STB_WEAK;
+        if (weak and in.commons.contains(name)) continue;
         const gop = try in.defs.getOrPut(in.arena, name);
         if (gop.found_existing) {
             const prev = gop.value_ptr.*;
@@ -337,7 +363,17 @@ fn isKept(in: *const ElfInput, o: *const Object, s: u32, name: []const u8) bool 
     return &in.objects.items[d.object] == o and d.sym == s;
 }
 
-/// The definition objects give `name`, or null.
+/// Whether `sym` is one that other objects see: GCC gives the statics of
+/// C++ templates and inline functions STB_GNU_UNIQUE.
+fn isGlobal(sym: elf.Elf64_Sym) bool {
+    return switch (sym.st_bind()) {
+        elf.STB_GLOBAL, elf.STB_WEAK, elf.STB_GNU_UNIQUE => true,
+        else => false,
+    };
+}
+
+/// The definition objects give `name`, or null. Once every input is
+/// loaded, for the bounds of a section.
 pub fn lookup(in: *ElfInput, name: []const u8) Allocator.Error!?Target {
     if (in.defs.get(name)) |d| {
         const o = &in.objects.items[d.object];
@@ -347,7 +383,60 @@ pub fn lookup(in: *ElfInput, name: []const u8) Allocator.Error!?Target {
         return result;
     }
     if (in.commons.contains(name)) return .{ .key = commonKey(name), .offset = 0 };
+    for ([_][]const u8{ "__start_", "__stop_" }, [_]bool{ false, true }) |prefix, stop| if (std.mem.cutPrefix(u8, name, prefix)) |section| {
+        const n = (try in.namedSections()).getPtr(section) orelse return null;
+        n.bounded = true;
+        return .{ .key = n.key, .offset = if (stop) n.size else 0 };
+    };
     return null;
+}
+
+/// The objects' sections of one name that is a C identifier, whose start
+/// and end the linker defines as `__start_<name>` and `__stop_<name>`, as
+/// ld's: one atom, which holds them in input order.
+const Named = struct {
+    key: SymbolKey,
+    kind: Atom.Section,
+    alignment: std.mem.Alignment,
+    size: u64,
+    /// Whether something reads its bounds.
+    bounded: bool,
+};
+
+/// `Named` by section name: gives each such section its place, which
+/// `convert` puts it at.
+fn namedSections(in: *ElfInput) Allocator.Error!*std.array_hash_map.String(Named) {
+    if (in.named) |*n| return n;
+    in.named = .empty;
+    const named = &in.named.?;
+    for (in.objects.items) |*o| for (o.shdrs, 0..) |sh, i| {
+        const name = o.sectionName(i);
+        if (!isCIdentifier(name) or o.discarded[i] or sh.sh_flags & (elf.SHF_MERGE | elf.SHF_TLS) != 0) continue;
+        const kind = sectionOf(o, i) orelse continue;
+        const alignment = sectionAlignment(sh);
+        const gop = try named.getOrPut(in.arena, name);
+        const n = gop.value_ptr;
+        if (!gop.found_existing) n.* = .{ .key = .fromName(try in.arena.print("obj:section:{s}", .{name})), .kind = kind, .alignment = alignment, .size = 0, .bounded = false };
+        // Data and code do not share an output section here.
+        if ((n.kind == .text) != (kind == .text)) continue;
+        // Zero-filled only if all of it is, writable if any of it is.
+        if (n.kind != kind) n.kind = .data;
+        n.alignment = n.alignment.max(alignment);
+        if (o.bases.len == 0) {
+            o.bases = try in.arena.alloc(u64, o.shdrs.len);
+            @memset(o.bases, 0);
+        }
+        o.keys[i] = n.key;
+        o.bases[i] = alignment.forward(n.size);
+        n.size = o.bases[i] + sh.sh_size;
+    };
+    return named;
+}
+
+fn isCIdentifier(name: []const u8) bool {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    return true;
 }
 
 /// The key of absolute value `value`, which `convert` lists in its
@@ -362,9 +451,10 @@ fn commonKey(name: []const u8) SymbolKey {
     return .fromName(std.mem.print(&buf, "common.{s}", .{name}) catch name);
 }
 
-/// The key of section `index` of `o`, which is not a merged one.
-fn sectionKey(o: *const Object, index: usize) SymbolKey {
-    return o.keys[index];
+/// The place of offset `at` of section `index` of `o`, which is not a
+/// merged one.
+fn sectionTarget(o: *const Object, index: usize, at: u64) Target {
+    return .{ .key = o.keys[index], .offset = at + if (o.bases.len == 0) 0 else o.bases[index] };
 }
 
 /// The key of the value 0 that an undefined weak symbol resolves to.
@@ -387,7 +477,7 @@ fn symTarget(in: *ElfInput, o: *const Object, s: u32, addend: i64) Allocator.Err
         const piece = mergePiece(o, shndx, at) orelse return null;
         return .{ .key = piece.key, .offset = offset -% piece.start };
     }
-    return .{ .key = sectionKey(o, shndx), .offset = offset };
+    return sectionTarget(o, shndx, offset);
 }
 
 /// GNU indirect function `s` of `o`: an 8-byte slot the loader fills
@@ -404,8 +494,9 @@ fn ifuncAtoms(in: *ElfInput, o: *const Object, s: u32) Allocator.Error!struct { 
         &[_]u8{ 0x10, 0x00, 0x00, 0x90, 0x10, 0x02, 0x40, 0xf9, 0x00, 0x02, 0x1f, 0xd6, 0x00, 0x00, 0x20, 0xd4 } // ... brk #0
     else
         &[_]u8{ 0xff, 0x25, 0, 0, 0, 0, 0xcc, 0xcc };
-    const slot_targets = try in.arena.dupe(SymbolKey, &.{sectionKey(o, sym.st_shndx)});
-    const slot_relocs = try in.arena.dupe(Atom.Reloc, &.{.init(0, if (a64) .aarch64_irelative else .x86_64_irelative, 0, @intCast(sym.st_value))});
+    const resolver = sectionTarget(o, sym.st_shndx, sym.st_value);
+    const slot_targets = try in.arena.dupe(SymbolKey, &.{resolver.key});
+    const slot_relocs = try in.arena.dupe(Atom.Reloc, &.{.init(0, if (a64) .aarch64_irelative else .x86_64_irelative, 0, @intCast(resolver.offset))});
     const slot: Atom = .{ .key = .fromContents(.data, .@"8", zeros, slot_targets, slot_relocs), .name = "", .section = .data, .alignment = .@"8", .bytes = zeros, .targets = slot_targets, .relocs = slot_relocs, .zero_fill = 0, .unwind = .none };
     const stub_targets = try in.arena.dupe(SymbolKey, &.{slot.key});
     const stub_relocs: []const Atom.Reloc = if (a64)
@@ -530,6 +621,12 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
     var weak_used = false;
     var ifuncs: std.AutoHashMapUnmanaged(SymbolKey, void) = .empty;
     var c: Converter(@TypeOf(ctx)) = .{ .in = in, .ctx = ctx, .atoms = &atoms, .sections = &sections, .weak_used = &weak_used };
+    c.named = try in.namedSections();
+    c.named_parts = try arena.alloc(NamedPart, c.named.count());
+    for (c.named_parts, c.named.values()) |*p, n| {
+        p.* = .{ .bytes = if (n.kind.isZeroFill()) &.{} else try arena.alloc(u8, @intCast(n.size)), .list = .{} };
+        @memset(p.bytes, 0);
+    }
     // Two strong definitions of a name, one Zig's, are an error, as ld's.
     var defs = in.defs.iterator();
     while (defs.next()) |d| if (!d.value_ptr.weak) if (try ctx.zigExport(d.key_ptr.*) != null) {
@@ -586,8 +683,23 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
             else
                 .local;
             if (bind == .local and c.names[sym.st_shndx] == s_index) continue;
-            try symbols.append(arena, .{ .name = name, .atom = sectionKey(o, sym.st_shndx), .offset = sym.st_value, .size = sym.st_size, .bind = bind, .visibility = @fromBackingInt(@intCast(vis)) });
+            const at = sectionTarget(o, sym.st_shndx, sym.st_value);
+            try symbols.append(arena, .{ .name = name, .atom = at.key, .offset = at.offset, .size = sym.st_size, .bind = bind, .visibility = @fromBackingInt(@intCast(vis)) });
         }
+    }
+    for (c.named.values(), c.named_parts) |n, *p| {
+        p.list.sort();
+        try atoms.append(arena, .{
+            .key = n.key,
+            .name = "",
+            .section = n.kind,
+            .alignment = n.alignment,
+            .bytes = p.bytes,
+            .zero_fill = if (n.kind.isZeroFill()) n.size else 0,
+            .targets = p.list.targets.keys(),
+            .relocs = p.list.relocs.items,
+            .unwind = .none,
+        });
     }
     for (in.commons.keys(), in.commons.values()) |name, common| {
         if (in.defs.contains(name)) continue;
@@ -650,6 +762,9 @@ pub fn dynamicExports(in: *ElfInput, skip: anytype) ![]ElfDynamic.Export {
     return out.items;
 }
 
+/// The contents of a `Named` atom, as its sections convert.
+const NamedPart = struct { bytes: []u8, list: Atom.RelocList };
+
 const ArrayAtom = struct { atom: u32, priority: u32 };
 
 /// An init or fini array section's priority: `.init_array.<n>` is `n`,
@@ -706,6 +821,9 @@ fn Converter(comptime Ctx: type) type {
         input_of: []u32 = &.{},
         /// How each global name the objects reference resolved.
         resolved: std.StringHashMapUnmanaged(?Target) = .empty,
+        /// `namedSections`, and the contents of each.
+        named: *const std.array_hash_map.String(Named) = undefined,
+        named_parts: []NamedPart = &.{},
         /// The init and fini arrays' atoms, in input order.
         arrays: std.ArrayList(ArrayAtom) = .empty,
         /// The strong names nothing defines, each with the objects that
@@ -791,8 +909,17 @@ fn Converter(comptime Ctx: type) type {
                 else => {},
             }
             c.whole[index] = true;
+            const at = sectionTarget(o, index, 0);
+            if (c.named.getIndex(name)) |n| if (c.named.values()[n].key == at.key) {
+                c.names[index] = 0;
+                const p = &c.named_parts[n];
+                if (p.bytes.len != 0) @memcpy(p.bytes[@intCast(at.offset)..][0..bytes.len], bytes);
+                const base: u32 = std.math.cast(u32, at.offset) orelse return c.fail("{s}: section '{s}' is too large", .{ o.path, name });
+                for (c.list.relocs.items) |r| try p.list.append(arena, base + r.offset, r.info.kind, c.list.targets.keys()[r.info.target], r.addend);
+                return;
+            };
             try c.atoms.append(arena, .{
-                .key = sectionKey(o, index),
+                .key = at.key,
                 .name = c.atomName(index),
                 .section = kind,
                 .alignment = sectionAlignment(sh),
@@ -870,7 +997,7 @@ fn Converter(comptime Ctx: type) type {
             const sym = o.syms[s];
             const bind = sym.st_bind();
             const plus: u64 = @bitCast(addend);
-            if (s >= o.first_global and (bind == elf.STB_GLOBAL or bind == elf.STB_WEAK)) {
+            if (s >= o.first_global and isGlobal(sym)) {
                 const gop = try c.resolved.getOrPut(c.in.arena, o.symName(sym));
                 if (!gop.found_existing) gop.value_ptr.* = try c.resolve(gop.key_ptr.*, bind == elf.STB_WEAK);
                 if (gop.value_ptr.*) |t| return if (t.import) .none else .{ .atom = t };
@@ -1039,7 +1166,7 @@ fn Converter(comptime Ctx: type) type {
             }
             const sym = o.syms[s];
             const bind = sym.st_bind();
-            if (s >= o.first_global and (bind == elf.STB_GLOBAL or bind == elf.STB_WEAK)) {
+            if (s >= o.first_global and isGlobal(sym)) {
                 const name = o.symName(sym);
                 const gop = try c.resolved.getOrPut(c.in.arena, name);
                 if (!gop.found_existing) gop.value_ptr.* = try c.resolve(name, bind == elf.STB_WEAK);

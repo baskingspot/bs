@@ -1349,6 +1349,13 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
         emit.version_locals = locals.items;
     };
     const converted = try in.convert(InputResolver{ .emit = emit });
+    // The Zig code's declarations are not in the sections they name, so
+    // the bounds of the objects' would leave them out.
+    if (in.named.?.count() != 0) for (emit.navs.keys()) |nav| {
+        const section = emit.literalLinkSection(nav) orelse continue;
+        const n = in.named.?.get(section.name) orelse continue;
+        if (n.bounded) try in.errors.append(in.arena, try in.arena.print("{0s}:{1d}: bs does not place Zig declarations in section '{2s}' with the objects', whose bounds the program reads (__start_{2s}, __stop_{2s}); declare it in C", .{ section.path, section.line + 1, section.name }));
+    };
     for (in.errors.items) |msg| try emit.zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "{s}", .{msg});
     if (in.errors.items.len != 0) return false;
     emit.owner = .input;

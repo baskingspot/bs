@@ -883,6 +883,8 @@ fn addLinked(b: *std.Build, bs: *std.Build.Step.Compile, compile: *std.Build.Ste
     if (std.mem.eql(u8, name, "a1.c") or std.mem.eql(u8, name, "a2.c")) {
         compile.addFileArg(ccArchive(b, object, b.fmt("lib{s}.a", .{name[0..2]})));
     } else compile.addFileArg(object);
+    // Objects that share names, and the last again, byte for byte.
+    if (std.mem.eql(u8, name, "rules.S")) for ([_][]const u8{ "2", "3", "4" }) |suffix| compile.addFileArg(ccObject(b, name, suffix, aarch64, &.{if (suffix[0] == '2') "-DSECOND" else "-DSAME"}));
     // Constructors of two objects, which the link orders by priority.
     if (std.mem.eql(u8, name, "ctor.c")) compile.addFileArg(ccObject(b, name, "2", aarch64, &.{"-DSECOND"}));
 }

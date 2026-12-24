@@ -4730,7 +4730,9 @@ which debuggers and profilers read: through a side list in
 `Elf.Options` (name, atom key, offset, size, type), not through `Atom`,
 whose format stays as it is. The key is `fromName("obj:"
 ++ the file's content hash ++ ":" ++ section index)`: stable across paths
-and worktrees, so the store and donors can dedup. Input sections map to
+and worktrees, so the store and donors can dedup. A second object with the
+same contents counts its hash up: it is an object of its own, whose
+constructors run too. Input sections map to
 `Atom.Section` by flags:
 - SHF_EXECINSTR → text;
 - SHF_TLS → tdata, or tbss if NOBITS;
@@ -4758,7 +4760,11 @@ and worktrees, so the store and donors can dedup. Input sections map to
 exports, the loaded objects' globals, then archive members pulled on
 demand. It lives in Emit, next to `userExport`/`rtExport`, which already
 resolve externs by name. Rules, as ld's:
+- STB_GNU_UNIQUE, which GCC gives the statics of C++ templates and inline
+  functions, is a global binding.
 - Two strong definitions of a name are an error that names both inputs.
+- A COMMON symbol beats a weak definition and yields to a strong one, as
+  lld's.
 - A strong definition beats weak ones; among weak ones, the first in
   input order wins.
 - An undefined name pulls the archive member whose symbol index defines
@@ -4898,8 +4904,16 @@ when the section and alignment match. Fixed-size SHF_MERGE sections
 a merged section's middle maps its offset to (the containing entry, the
 offset within it) by binary search.
 
+**Sections with bounds.** ELF linkers define `__start_<name>` and
+`__stop_<name>` around an output section named as a C identifier, which C
+code uses to collect entries from every object. The objects' sections of
+such a name are one atom (`ElfInput.Named`), in input order, and the two
+names its ends. Zig declarations with a `linksection` stay outside it, so
+a program that has both and reads the bounds is an error, not a silent
+omission.
+
 **COMDAT groups.** The first group with a given signature, in input
-order, is kept. Later groups' sections are dropped before conversion,
+order, is kept; a section group without GRP_COMDAT is no such group. Later groups' sections are dropped before conversion,
 and their symbols resolve to the kept group's by name. No "identical
 contents" check is made, as ld makes none.
 

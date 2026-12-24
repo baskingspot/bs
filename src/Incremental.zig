@@ -1119,7 +1119,11 @@ fn linkWithInputs(
         var objects: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
         return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
     }
-    var objects: ElfInput = .{ .arena = arena, .dynamic = glibc != null, .shared_libs = shared, .lld = inc.lld, .arch = inc.arch, .objects = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false };
+    var objects: ElfInput = .init(arena);
+    objects.dynamic = glibc != null;
+    objects.shared_libs = shared;
+    objects.lld = inc.lld;
+    objects.arch = inc.arch;
     return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
 }
 

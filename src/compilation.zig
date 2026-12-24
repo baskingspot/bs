@@ -1166,7 +1166,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     }
     emit.shared_libs = shared_libs;
     if (inc_opt) |i| i.shared = shared_libs;
-    var link_inputs: ElfInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false, .dynamic = false, .shared_libs = &.{}, .lld = false, .arch = .x86_64 };
+    var link_inputs: ElfInput = .init(arena);
     // An executable or shared library links the C objects and the C++
     // runtime libraries; a static library holds the objects as members.
     link_inputs.shared = emit.shared;
