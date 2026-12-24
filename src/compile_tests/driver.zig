@@ -88,6 +88,12 @@ test "a listener rebuilds after edits, reports what it read and leaves the last 
                     if (!only_check) try testing.expectEqual(step.exit, try exitCode(p, output.bin.?));
                 }
             }
+            // Neither cached nor written, so there is no file to name, but a
+            // digest all the same.
+            var listener = try listen(p, .build_obj, &.{ root, "-fno-emit-bin", "-fPIC" });
+            const reply = try listener.update(.none);
+            try expectNoErrors(reply);
+            try testing.expect(reply.output.?.bin == null);
         }
     }.check);
 }

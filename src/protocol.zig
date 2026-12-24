@@ -88,7 +88,7 @@ pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Opt
         if (reply.inputs.len != 0) try server.serveStringMessage(.file_system_inputs, reply.inputs);
         switch (reply.outcome) {
             .ok => |r| {
-                if (reply.output) |o| try server.serveEmitDigest(&o.digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
+                try server.serveEmitDigest(&reply.output.?.digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
                 try server.serveErrorBundle(.error_bundle, .empty);
             },
             .errors => |diags| try serveErrors(&server, init.gpa, diags, opts.reference_trace),
@@ -114,7 +114,10 @@ pub const Listener = struct {
 
     pub const Reply = struct {
         outcome: compilation.Outcome,
-        /// After a build that succeeded and had something to write.
+        /// After a build that succeeded, whether or not it wrote anything:
+        /// the runner takes an update without errors and without a digest
+        /// for a crash if bs warned of something on stderr, and then waits
+        /// for bs to exit.
         output: ?Output,
         /// The body of `file_system_inputs`.
         inputs: []const u8,
@@ -203,7 +206,7 @@ pub const Listener = struct {
             if (outcome.ok.at_alt) current = 1 - current;
             const o = l.outs[current];
             if (o.docs) |p| try compilation.emitDocs(l.init, job, p, outcome.ok.cache_hit);
-            if (o.bin != null or o.docs != null) output = o;
+            output = o;
         }
         return .{
             .outcome = outcome,
