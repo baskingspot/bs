@@ -6985,13 +6985,17 @@ pub const case_5733 = .{ struct {
     }
 }.start, 0 };
 
-/// `@mod` of floats whose signs differ, at comptime: the values Zig's releases
-/// fold to, whichever compiler built bs.
+/// `@mod` of floats whose signs differ. At comptime, the values Zig's releases
+/// fold to, whichever compiler built bs; at run time, those of Zig's Debug
+/// code, which on aarch64 is LLVM's and computes the same.
 pub const case_5734 = .{ struct {
     fn all(comptime T: type, ab: [7][2]T) [7]T {
         var r: [7]T = undefined;
         for (&r, ab) |*x, y| x.* = @mod(y[0], y[1]);
         return r;
+    }
+    noinline fn same(p: anytype) @TypeOf(p) {
+        return p;
     }
     /// Which elements differ, zeros by their signs too.
     fn differ(comptime T: type, a: [7]T, b: [7]T) u32 {
@@ -7007,6 +7011,8 @@ pub const case_5734 = .{ struct {
             const ab = [7][2]T{ .{ -6, 3 }, .{ -5, 3 }, .{ 5, 3 }, .{ 5, -3 }, .{ -5, -3 }, .{ -0.0, 3 }, .{ -@as(T, @floatCast(@as(f128, if (T == f16) 0x1p-24 else 0x1p-126))), 3 } };
             const folded = comptime all(T, ab);
             if (differ(T, folded, .{ 0, 1, 2, 2, -2, -0.0, 0 }) != 0) return i;
+            const ran = all(T, same(&ab).*);
+            if (@import("builtin").cpu.arch == .aarch64 and differ(T, folded, ran) != 0) return 10 + i;
         }
         return 0;
     }

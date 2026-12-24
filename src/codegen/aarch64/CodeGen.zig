@@ -6815,23 +6815,21 @@ fn genFloat(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Erro
         .rem, .mod => {
             const ty = cg.typeOf(data.bin_op.lhs);
             const dst = try cg.resultMem(inst, ty) orelse return;
+            const lhs = try cg.valOf(data.bin_op.lhs);
             const rhs = try cg.valOf(data.bin_op.rhs);
-            try cg.libmCall("fmod", null, ty, &.{ try cg.valOf(data.bin_op.lhs), rhs }, dst);
+            try cg.libmCall("fmod", null, ty, &.{ lhs, rhs }, dst);
             if (tag == .rem) return;
-            // As upstream: a non-zero remainder whose sign differs from the
-            // divisor's gets the divisor added.
+            // As upstream, whose aarch64 code is LLVM's: the remainder of a
+            // negative dividend gets the divisor added and is taken again.
             const done = try e.newLabel();
-            const rhs_m = try cg.valMem(rhs);
+            const lhs_m = try cg.valMem(lhs);
             const bits = Type.floatBits(ip, ty);
-            const top: u64 = (bits - 1) / 8;
-            try cg.loadMem(.x9, dst.plus(top), .u8_type);
-            try cg.loadMem(.x10, rhs_m.plus(top), .u8_type);
-            try e.logic(.eor, .x, .x9, .x9, .r(.x10));
+            try cg.loadMem(.x9, lhs_m.plus((bits - 1) / 8), .u8_type);
             try e.tbz(false, .x9, 7, done);
             // Zero of either sign: every bit but the sign is clear.
             switch (bits) {
                 16, 32, 64 => {
-                    try cg.loadMem(.x9, dst, switch (bits) {
+                    try cg.loadMem(.x9, lhs_m, switch (bits) {
                         16 => .u16_type,
                         32 => .u32_type,
                         else => .u64_type,
@@ -6842,18 +6840,19 @@ fn genFloat(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Erro
                     // f80: the 15 exponent bits above the sign in bytes
                     // 8-9 (padding follows); f128: the high limb's.
                     if (bits == 80) {
-                        try cg.loadMem(.x9, dst.plus(8), .u16_type);
+                        try cg.loadMem(.x9, lhs_m.plus(8), .u16_type);
                         try e.shiftImm(.lsl, .x, .x9, .x9, 49);
                     } else {
-                        try cg.loadMem(.x9, dst.plus(8), .u64_type);
+                        try cg.loadMem(.x9, lhs_m.plus(8), .u64_type);
                         try e.shiftImm(.lsl, .x, .x9, .x9, 1);
                     }
-                    try cg.loadMem(.x10, dst, .u64_type);
+                    try cg.loadMem(.x10, lhs_m, .u64_type);
                     try e.logic(.orr, .x, .x9, .x9, .r(.x10));
                 },
             }
             try e.cbz(false, .x, .x9, done);
-            try cg.floatArith(.add_float, ty, memVal(ty, dst), memVal(ty, rhs_m), dst);
+            try cg.floatArith(.add_float, ty, memVal(ty, dst), rhs, dst);
+            try cg.libmCall("fmod", null, ty, &.{ memVal(ty, dst), rhs }, dst);
             e.bind(done);
         },
         .neg_float, .abs_float => {
