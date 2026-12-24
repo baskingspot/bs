@@ -36,7 +36,7 @@ pub fn compile(init: std.process.Init, job: *const compilation.Job, frontend: Fr
     const opts = &job.opts;
     const exe = !opts.command.isObj() and opts.command != .build_lib;
     const static = exe and !opts.link_libc;
-    var host: Host = .{ .arena = arena };
+    var host: Host = .init(arena);
     const ir = try emit(init, job, &host, .{
         .zig_lib_dir = job.zig_lib_dir,
         .frontend = frontend,
@@ -65,6 +65,7 @@ pub fn compile(init: std.process.Init, job: *const compilation.Job, frontend: Fr
             .forward = true,
             .in_result = true,
         }, init.environ_map.get("BS_LLVM_WITHOUT") orelse ""),
+        .rt_root = null,
     }) orelse return .{ .errors = host.errors, .sources = host.sources.items };
     defer init.gpa.free(ir);
     if (opts.emit_llvm_ir) |path| Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = ir }) catch |err|
@@ -130,12 +131,28 @@ pub fn compilerRt(init: std.process.Init, job: *const compilation.Job) !File {
     const archive = try arena.print("{s}.a", .{object[0 .. object.len - ".o".len]});
     if (cwd.access(io, archive, .{})) |_| return .{ .path = archive } else |_| {}
 
-    var host: Host = .{ .arena = arena };
-    const ir = try emit(init, job, &host, .{
-        .zig_lib_dir = lib,
+    var host: Host = .init(arena);
+    const ir = try emit(init, job, &host, try runtimeOptions(init, job, root)) orelse return .{ .errors = host.errors };
+    defer init.gpa.free(ir);
+    switch (try toObject(init, ir, object, .{ .static = static, .sections = true, .small = false })) {
+        .errors => |e| return .{ .errors = e },
+        .path => {},
+    }
+    const bytes = try cwd.readFileAlloc(io, object, arena, .limited(1 << 30));
+    try Archive.write(init.gpa, io, cwd, archive, &.{.{ .name = "compiler_rt.o", .bytes = bytes }});
+    return .{ .path = archive };
+}
+
+/// How a program's `job` compiles code of compiler_rt's from
+/// `root_src_path`: in ReleaseFast, as upstream, for `job`'s target.
+pub fn runtimeOptions(init: std.process.Init, job: *const compilation.Job, root_src_path: []const u8) !Core.Options {
+    const arena = init.arena.allocator();
+    const opts = &job.opts;
+    return .{
+        .zig_lib_dir = job.zig_lib_dir,
         .frontend = .{
-            .root_src_path = root,
-            .builtin_dir = try Builtin.writeToCache(arena, io, try Io.Dir.path.join(arena, &.{ job.cache_dirs.global, "bs" }), .{
+            .root_src_path = root_src_path,
+            .builtin_dir = try Builtin.writeToCache(arena, init.io, try Io.Dir.path.join(arena, &.{ job.cache_dirs.global, "bs" }), .{
                 .output_mode = .Obj,
                 .is_test = false,
                 .single_threaded = false,
@@ -151,7 +168,7 @@ pub fn compilerRt(init: std.process.Init, job: *const compilation.Job) !File {
             .optimize = .fast,
             .error_tracing = false,
             .no_builtin = true,
-            .code = code,
+            .code = opts.code.runtime(),
         },
         .zir_cache = job.cache_dirs,
         .target = undefined,
@@ -168,7 +185,7 @@ pub fn compilerRt(init: std.process.Init, job: *const compilation.Job) !File {
         .release = .{
             .safe = false,
             .facts = .{},
-            .comp_dir = lib,
+            .comp_dir = job.zig_lib_dir,
             .executable = false,
             .debug_info = false,
             .unwind_tables = false,
@@ -178,22 +195,19 @@ pub fn compilerRt(init: std.process.Init, job: *const compilation.Job) !File {
             .forward = true,
             .in_result = true,
         },
-    }) orelse return .{ .errors = host.errors };
-    defer init.gpa.free(ir);
-    switch (try toObject(init, ir, object, .{ .static = static, .sections = true, .small = false })) {
-        .errors => |e| return .{ .errors = e },
-        .path => {},
-    }
-    const bytes = try cwd.readFileAlloc(io, object, arena, .limited(1 << 30));
-    try Archive.write(init.gpa, io, cwd, archive, &.{.{ .name = "compiler_rt.o", .bytes = bytes }});
-    return .{ .path = archive };
+        .rt_root = null,
+    };
 }
 
 /// `Core.compile`'s host.
-const Host = struct {
+pub const Host = struct {
     arena: Allocator,
-    sources: std.ArrayList(Source) = .empty,
-    errors: []const diag.Diagnostic = &.{},
+    sources: std.ArrayList(Source),
+    errors: []const diag.Diagnostic,
+
+    pub fn init(arena: Allocator) Host {
+        return .{ .arena = arena, .sources = .empty, .errors = &.{} };
+    }
 
     pub fn input(h: *Host, path: []const u8, hash: Frontend.Hash) !void {
         try h.sources.append(h.arena, .{ .path = try h.arena.dupe(u8, path), .hash = hash });
@@ -210,7 +224,7 @@ const Host = struct {
 
 /// The LLVM IR of a compilation for `job`'s target, owned by `init.gpa`, or
 /// null: `host` has the errors.
-fn emit(init: std.process.Init, job: *const compilation.Job, host: *Host, options: Core.Options) !?[]u8 {
+pub fn emit(init: std.process.Init, job: *const compilation.Job, host: *Host, options: Core.Options) !?[]u8 {
     var o = options;
     o.target = job.opts.linux.?;
     o.target.cpu = job.opts.cpu;

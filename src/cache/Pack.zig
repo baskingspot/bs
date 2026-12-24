@@ -244,6 +244,9 @@ pub const LinkAtoms = struct {
     /// Packs are append-only and base packs never change, so a record
     /// that was well-formed stays so.
     trusted: ?std.bit_set.Dynamic = null,
+    /// What this link puts in place of some atoms. Their records keep what
+    /// the build generated.
+    swaps: ?*const Atom.Swaps = null,
 
     pub fn deinit(in: LinkAtoms, gpa: Allocator) void {
         gpa.free(in.mems);
@@ -275,6 +278,7 @@ pub const LinkAtoms = struct {
     }
 
     pub inline fn atom(in: LinkAtoms, i: usize) Atom {
+        if (in.swaps) |s| if (s.atom(i)) |a| return a.*;
         var a = atoms_codec.view(in.rec(i)).atom;
         if (in.names) |ns| a.name = ns[i];
         return a;
@@ -299,6 +303,7 @@ pub const LinkAtoms = struct {
             const f = fs.of[i];
             d.file = if (f < fs.names.len) fs.names[f] else "";
         }
+        if (in.swaps) |s| if (s.set.isSet(i)) return Atom.Swaps.debugOf(d);
         return d;
     }
 

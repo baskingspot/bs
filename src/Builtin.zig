@@ -211,11 +211,15 @@ const c_main_no_panic = c_main ++
     \\
 ;
 
-/// Writes `c_main` (or `c_main_no_panic`) to
+/// Writes `c_main` (or `c_main_no_panic`), as `writeRoot`.
+pub fn writeCMain(gpa: Allocator, io: Io, cache_dir: []const u8, no_panic: bool) ![]u8 {
+    return writeRoot(gpa, io, cache_dir, if (no_panic) c_main_no_panic else c_main);
+}
+
+/// Writes `src`, a root file of bs's, to
 /// `<cache_dir>/c_main/<content hash>/c_main.zig` unless it is already
 /// there, and returns that path.
-pub fn writeCMain(gpa: Allocator, io: Io, cache_dir: []const u8, no_panic: bool) ![]u8 {
-    const src = if (no_panic) c_main_no_panic else c_main;
+pub fn writeRoot(gpa: Allocator, io: Io, cache_dir: []const u8, src: []const u8) ![]u8 {
     var hash: [16]u8 = undefined;
     std.crypto.hash.Blake3.hash(src, &hash, .{});
     const path = try gpa.print("{s}/c_main/{x}/c_main.zig", .{ cache_dir, &hash });

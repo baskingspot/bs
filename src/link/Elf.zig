@@ -141,6 +141,8 @@ pub const Options = struct {
     /// entries) nor the input sections', and so none of bs's FDEs, which
     /// come with its debug entries. The input sections' .eh_frame stays.
     strip: bool = false,
+    /// What `link` and `emit` put in place of some atoms.
+    swaps: ?*const Atom.Swaps = null,
 };
 
 /// A key that resolves as `target` does, `addend` bytes on: to an atom's
@@ -396,7 +398,7 @@ pub const Target = union(enum) {
 /// `ReusedOutput`), which saves the kernel allocating and zeroing every
 /// page again.
 pub fn link(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
-    return linkInput(gpa, io, dir, sub_path, AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options);
+    return linkInput(gpa, io, dir, sub_path, AtomSlice{ .atoms = atoms, .debug_entries = options.debug, .swaps = options.swaps }, options);
 }
 
 /// `link` with the atoms and their debug info read from `input`, which has
@@ -414,9 +416,11 @@ pub fn linkInput(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, inpu
 /// build each `Atom` from its record. Linking reads an atom several times,
 /// so `atom` must be cheap, and everything it returns must stay valid until
 /// the link returns.
+// ast-grep-ignore: public-struct-field-default -- record: most links swap nothing
 pub const AtomSlice = struct {
     atoms: []const Atom,
     debug_entries: []const Atom.Debug,
+    swaps: ?*const Atom.Swaps = null,
 
     pub inline fn len(s: AtomSlice) usize {
         return s.atoms.len;
@@ -433,6 +437,7 @@ pub const AtomSlice = struct {
 
     /// Atom `i`, as an `Atom` or a `*const Atom`.
     pub inline fn atom(s: AtomSlice, i: usize) *const Atom {
+        if (s.swaps) |w| if (w.atom(i)) |a| return a;
         return &s.atoms[i];
     }
 
@@ -449,7 +454,9 @@ pub const AtomSlice = struct {
     /// Debug entry `j`, as an `Atom.Debug` or a `*const Atom.Debug`; its
     /// `atom` field is not used.
     pub inline fn debug(s: AtomSlice, j: usize) *const Atom.Debug {
-        return &s.debug_entries[j];
+        const d = &s.debug_entries[j];
+        if (s.swaps) |w| if (w.set.isSet(d.atom)) return w.debug.getPtr(d.atom).?;
+        return d;
     }
 
     /// Atom `i` is copied soon; `keys` says whether its targets' keys will
@@ -575,7 +582,7 @@ pub const ReusedOutput = struct {
 
 /// Links `atoms` into the bytes of an executable, owned by the caller.
 pub fn emit(gpa: Allocator, io: Io, atoms: []const Atom, options: Options) Error![]u8 {
-    return emitInput(gpa, io, AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options);
+    return emitInput(gpa, io, AtomSlice{ .atoms = atoms, .debug_entries = options.debug, .swaps = options.swaps }, options);
 }
 
 /// `emit` with the atoms and their debug info read from `input` (see
@@ -3288,6 +3295,32 @@ test "a dynamically linked executable links the same with numbered symbols and r
     defer gpa.free(result.stderr);
     try testing.expectEqualStrings("hi from ld.so\n", result.stdout);
     try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, result.term);
+}
+
+test "a swapped atom's code takes the old one's place" {
+    const gpa = testing.allocator;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const old = "old body";
+    const new = "the code swapped in, which is longer";
+    const start: SymbolKey = .fromName("_start");
+    const f: SymbolKey = .fromName("f");
+    const caller = [_]u8{ 0xe8, 0, 0, 0, 0 } ++ "caller";
+    const atoms = [_]Atom{
+        .{ .key = f, .name = "f", .section = .text, .alignment = .@"1", .bytes = old, .targets = &.{start}, .relocs = &.{.init(0, .x86_64_pc32, 0, -4)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = start, .name = "_start", .section = .text, .alignment = .@"1", .bytes = caller, .targets = &.{f}, .relocs = &.{.init(1, .x86_64_pc32, 0, -4)}, .zero_fill = 0, .unwind = .none },
+    };
+    const debug = [_]Atom.Debug{.{ .atom = 0, .file = "f.zig", .name = "f", .base_line = 1, .lines = &.{} }};
+    var swaps: Atom.Swaps = try .init(scratch.allocator(), atoms.len);
+    try swaps.put(scratch.allocator(), 0, atoms[0], .{ .bytes = new, .alignment = .@"64" });
+    try swaps.debug.put(scratch.allocator(), 0, Atom.Swaps.debugOf(debug[0]));
+    const image = try emit(gpa, testing.io, &atoms, .{ .entry = start, .debug = &debug, .swaps = &swaps });
+    defer gpa.free(image);
+    try testing.expectEqual(null, std.mem.find(u8, image, old[4..]));
+    const at = std.mem.find(u8, image, new).?;
+    try testing.expect(std.mem.isAligned(at, 64));
+    const from = std.mem.find(u8, image, "caller").?;
+    try testing.expectEqual(at, @as(usize, @intCast(@as(i64, @intCast(from)) + std.mem.readInt(i32, image[from - 4 ..][0..4], .little))));
 }
 
 test "an alias links as a reference to its target, with numbered symbols too" {

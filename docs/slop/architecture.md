@@ -5831,6 +5831,49 @@ The other direction, bs's own relocatable output, is new:
   a direction check for overlap. aarch64 copies of known size are a loop
   of 32-byte `ldp`/`stp` blocks above 128 bytes, and runtime-length ones
   a loop of 8-byte words and a loop of bytes.
+- On x86_64-linux with LLVM 23.1.8 installed, the link of a program that
+  bs's backend compiles swaps LLVM's code in for these functions
+  (`RtCode.zig`, 2026-12-24), as upstream builds compiler_rt in ReleaseFast
+  for a Debug program too (`compilerRtOptMode`). Without LLVM, and on
+  aarch64, bs's own code stays, so Debug speed depends on whether LLVM is
+  installed (owner, 2026-12-24).
+  - *Only the link knows.* Analysis, CodeGen, the manifest and the packs go
+    on with bs's code, and `Atom.Swaps` replaces atoms by index as the link
+    reads them (`Elf.AtomSlice`, `Pack.LinkAtoms`). So what resolves to
+    compiler_rt (exports, objects, libc) is decided as before. A swapped
+    atom keeps its key and name, and has nothing to relocate.
+  - *One function at a time.* Compiling all of compiler_rt takes LLVM over
+    2 s; a function takes 30 to 200 ms, once per machine. `Emit.sync` asks
+    for each one as CodeGen requests it, a worker loads or compiles it while
+    the build goes on (`Core.Options.rt_root`, then `opt` and `llc`, one
+    function per CPU at a time), and the link waits. Finishing without
+    LLVM's code and swapping it in a later build was rejected: an output
+    would depend on timing. Each function is analyzed and compiled alone:
+    LLVM orders functions and blocks by what else is in its input, and 3 of
+    144 came out different when compiled with others.
+  - *A function's code is one blob* with its constants and the compiler_rt
+    functions it calls, their references resolved. Two blobs may both hold a
+    helper. A function with variables, absolute addresses or a call out of
+    compiler_rt keeps bs's code: 27 of the 423 exported ones, the 16-byte
+    and generic `__atomic_*` (one lock table for all of them) and the
+    `__addvsi3` family, which panics on overflow.
+  - *Cache.* `<global cache>/bs/o/<hash>/rt`, keyed by bs, `opt` and `llc`
+    (path, inode, size, ctime), the CPU, the code flags, the lib directory
+    and the function, with the hashes of the files analysis read. That a
+    function keeps bs's code is recorded too. LLVM's identity is also part of
+    the compilation's key (`--bs-rt=`), so installing, replacing or removing
+    LLVM builds again. An edit of a file only LLVM's version uses relinks
+    too, because every file compiler_rt reaches is an input of the program.
+  - *Cost and gain* (4-core orb, 2026-12-24): per call in ns, bs's code,
+    LLVM's, upstream's: `@exp` f32 23.9, 12.7, 15.0; `@sin` f32 14.2, 4.9,
+    8.0; `@log` f32 12.0, 6.8, 8.3. linuxwave uses 14% less CPU, TinyVG's
+    `render` 13%. The first build with an empty global cache takes about
+    0.2 s longer (0.60 to 0.80 s), an edit that uses a new function up to
+    0.4 s once (the f128 `@cos`), another edit 0.7 ms (17.9 to 18.6 ms), a
+    build with a warm global cache nothing.
+  - *Debug info.* The whole blob is at the function's declaration line, and
+    unwinds by its frame pointer. A crash in `memcpy` names `memcpy`, not
+    the line in it.
 - Consequence: bs binaries contain only the compiler_rt symbols they use.
   Code that calls compiler_rt or `memcpy` by name gets them through the same
   lazy reference, so it still links.

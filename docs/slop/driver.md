@@ -19,6 +19,8 @@ Two things changed for people who used `bs` before:
 
 The root module's mode decides. A Debug program with a release-mode dependency uses bs's backend, which gives each module its mode's safety. A release build that bs cannot do itself, for another target, with an option listed below, or on a machine without LLVM 23.1.8's `opt` and `llc`, goes to upstream Zig (architecture.md, "Hand-off to upstream zig").
 
+A Debug program on x86_64-linux uses LLVM for its compiler_rt functions alone, when LLVM is installed (`src/RtCode.zig`; architecture.md, "compiler_rt").
+
 `-femit-llvm-ir=<path>` writes the IR. `BS_LLVM` names a directory with `opt` and `llc` to use instead of the installed ones.
 
 ### What LLVM gets
