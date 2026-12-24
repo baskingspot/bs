@@ -854,7 +854,6 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
         .n_debug = n_debug,
         .debug_chunks = debug_chunks,
         .file_of = file_of,
-        .n_partitions = n_partitions,
         .n_resolve_tasks = if (numbered == null) n_partitions else n_chunks,
         .numbered = numbered,
         .arch = options.arch,
@@ -1699,7 +1698,6 @@ fn LinkOf(comptime Input: type) type {
         debug_chunks: []Dwarf.Chunk,
         /// Index into its chunk's `files` of each debug entry, or `skip`.
         file_of: []u32,
-        n_partitions: usize,
         /// `resolveAddrs` tasks: partitions of `symbols`, or with numbered
         /// symbols, chunks.
         n_resolve_tasks: usize,

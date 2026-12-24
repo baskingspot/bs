@@ -4622,8 +4622,6 @@ fn record(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const Emit) 
 const Encoded = struct {
     units: usize = 0,
     unencodable: usize = 0,
-    /// Nodes whose subject could not be encoded.
-    no_subject: usize = 0,
     ms: f64 = 0,
 
     /// Where a unit's or dependee's result and subject are in the words.
@@ -4653,7 +4651,7 @@ fn encodeResults(io: Io, r: *const Recorder, enc: *results.Encoder, words: *std.
             const start = words.items.len;
             if (try results.encodeSubject(enc, words, sj)) {
                 range.subject = .{ @intCast(start), @intCast(words.items.len - start) };
-            } else e.no_subject += 1;
+            }
         }
         const start = words.items.len;
         const ok = switch (unit) {
@@ -4685,7 +4683,7 @@ fn encodeResults(io: Io, r: *const Recorder, enc: *results.Encoder, words: *std.
         const sj_start = words.items.len;
         if (try results.encodeSubject(enc, words, subject)) {
             range.subject = .{ @intCast(sj_start), @intCast(words.items.len - sj_start) };
-        } else e.no_subject += 1;
+        }
         if (d == .func_ies) {
             const start = words.items.len;
             try results.encodeIes(gpa, zcu, words, d.func_ies);

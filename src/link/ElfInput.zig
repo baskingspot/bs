@@ -602,8 +602,6 @@ pub const Converted = struct {
     symbols: []const Elf.LocalSymbol,
     /// Their unwind and debug sections, which the link copies.
     sections: []const Elf.InputSection,
-    /// The index in `atoms` of each object's first atom.
-    object_starts: []const usize,
 };
 
 /// Converts every loaded object into atoms. `ctx` resolves what the
@@ -617,7 +615,6 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
     var values: std.ArrayList(Elf.Value) = .empty;
     var symbols: std.ArrayList(Elf.LocalSymbol) = .empty;
     var sections: std.ArrayList(Elf.InputSection) = .empty;
-    const object_starts = try arena.alloc(usize, in.objects.items.len);
     var weak_used = false;
     var ifuncs: std.AutoHashMapUnmanaged(SymbolKey, void) = .empty;
     var c: Converter(@TypeOf(ctx)) = .{ .in = in, .ctx = ctx, .atoms = &atoms, .sections = &sections, .weak_used = &weak_used };
@@ -632,8 +629,7 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
     while (defs.next()) |d| if (!d.value_ptr.weak) if (try ctx.zigExport(d.key_ptr.*) != null) {
         try in.errors.append(arena, try arena.print("duplicate symbol: {s}, defined by the Zig code and in {s}", .{ d.key_ptr.*, in.objects.items[d.value_ptr.object].path }));
     };
-    for (in.objects.items, object_starts) |*o, *first_atom| {
-        first_atom.* = atoms.items.len;
+    for (in.objects.items) |*o| {
         c.o = o;
         c.names = try arena.realloc(c.names, o.shdrs.len);
         @memset(c.names, 0);
@@ -728,7 +724,7 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
     try sortArrays(arena, atoms.items, c.arrays.items);
     if (weak_used) try values.append(arena, .{ .key = undefined_weak_key, .value = 0 });
     try values.appendSlice(arena, c.abs_values.items);
-    return .{ .atoms = atoms.items, .values = values.items, .symbols = symbols.items, .sections = sections.items, .object_starts = object_starts };
+    return .{ .atoms = atoms.items, .values = values.items, .symbols = symbols.items, .sections = sections.items };
 }
 
 /// The objects' globals a shared object exports, after `convert`: those
