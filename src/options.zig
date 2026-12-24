@@ -142,6 +142,10 @@ pub const Options = struct {
     /// libc++abi and libunwind, built from the lib directory (CSource.zig).
     /// Implies `link_libc`.
     link_libcpp: bool = false,
+    /// `-lunwind`, `-lgcc_s` or `-lgcc_eh`, or `-lc++`: libunwind in an
+    /// executable or shared library, as upstream's (macOS's is libSystem's).
+    /// Implies `link_libc`.
+    link_libunwind: bool = false,
     /// `-dynamic` on an executable, which only `-lc` makes one.
     exe_dynamic: bool = false,
     /// `-rdynamic`: a dynamic executable exports all its global
@@ -760,8 +764,12 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
                 opts.link_libc = true;
             } else if (libcpp_names.has(name)) {
                 opts.link_libcpp = true;
+                opts.link_libunwind = true;
                 opts.link_libc = true;
-            } else {
+            } else if (libunwind_names.has(name)) {
+                opts.link_libunwind = true;
+                opts.link_libc = true;
+            } else if (!compiler_rt_names.has(name)) {
                 try libs.append(arena, .{ .name = name, .at = link_inputs.items.len, .search = lib_search });
                 try link_inputs.append(arena, "");
             }
@@ -1274,6 +1282,11 @@ const glibc_libs: std.StaticStringMap(void) = .initComptime(.{ .{"c"}, .{"m"}, .
 /// The names `-l` takes for libc++ (upstream's `target_util.is_libcpp_lib_name`).
 const libcpp_names: std.StaticStringMap(void) = .initComptime(.{ .{"c++"}, .{"stdc++"}, .{"c++abi"}, .{"supc++"} });
 
+/// Those for libunwind, and for what compiler_rt has, which every link
+/// brings (upstream's `target_util.classifyCompilerRtLibName`).
+const libunwind_names: std.StaticStringMap(void) = .initComptime(.{ .{"gcc_s"}, .{"gcc_eh"}, .{"unwind"} });
+const compiler_rt_names: std.StaticStringMap(void) = .initComptime(.{ .{"compiler_rt"}, .{"gcc"}, .{"atomic"}, .{"ssp"} });
+
 pub fn isLibcppLib(name: []const u8) bool {
     return libcpp_names.has(name);
 }
@@ -1393,6 +1406,27 @@ test "an option bs has no code for is refused where it would change the output" 
         }
         const n = case.args.len - @as(usize, if (std.mem.eql(u8, case.args[case.args.len - 1], "-dynamic")) 1 else 0);
         try testing.expectEqualStrings(try a.print("bs does not support the option '{s} {s}'", .{ case.args[n - 2], case.args[n - 1] }), opts.unsupported.?);
+    }
+}
+
+test "the names -l takes for the runtime libraries" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    for ([_]struct { []const u8, bool, bool, bool }{
+        .{ "-lgcc_s", true, false, true },
+        .{ "-lgcc_eh", true, false, true },
+        .{ "-lunwind", true, false, true },
+        .{ "-lstdc++", true, true, true },
+        .{ "-lgcc", false, false, false },
+        .{ "-latomic", false, false, false },
+    }) |case| {
+        const arg, const libc, const libcpp, const libunwind = case;
+        const opts = try parseOptions(a, testing.io, &env, .modes, .build_exe, &.{ "main.zig", arg, "-target", "x86_64-linux-gnu" });
+        try testing.expectEqual(.{ libc, libcpp, libunwind }, .{ opts.link_libc, opts.link_libcpp, opts.link_libunwind });
+        try testing.expectEqual(null, opts.link_error);
+        try testing.expectEqual(@as(usize, 0), opts.link_inputs.len);
     }
 }
 

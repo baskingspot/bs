@@ -72,7 +72,7 @@ pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Opt
         .link_mode = if (opts.dynamic or (opts.link_libc and !opts.musl and !opts.command.isObj() and opts.command != .build_lib)) .dynamic else .static,
         .link_libc = opts.link_libc,
         .link_libcpp = opts.link_libcpp,
-        .link_libunwind = opts.link_libcpp and opts.bs_target != .aarch64_macos,
+        .link_libunwind = opts.link_libunwind and opts.bs_target != .aarch64_macos,
         .pie = false,
     } });
 

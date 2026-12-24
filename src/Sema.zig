@@ -1205,13 +1205,12 @@ fn rootBlock(sema: *Sema, namespace: u32, src_base: Ast.Node.Index, is_comptime:
 /// As upstream's `handleExternLibName`: a declaration from libc needs
 /// `-lc`, and bs links neither libc++ nor libunwind.
 fn checkExternLibName(sema: *Sema, block: *Block, decl_src: Src, name: []const u8) CompileError!void {
-    // `-lc++` also links libunwind, as upstream's executables do.
     const what = if (std.mem.eql(u8, name, "c"))
         (if (sema.zcu.link_libc) return else "libc")
     else if (std.mem.eql(u8, name, "c++") or std.mem.eql(u8, name, "stdc++") or std.mem.eql(u8, name, "c++abi") or std.mem.eql(u8, name, "supc++"))
         (if (sema.zcu.link_libcpp) return else "libc++")
     else if (std.mem.eql(u8, name, "unwind"))
-        (if (sema.zcu.link_libcpp) return else "libunwind")
+        (if (sema.zcu.link_libunwind) return else "libunwind")
     else
         return;
     // The library name is the declaration's first string literal.

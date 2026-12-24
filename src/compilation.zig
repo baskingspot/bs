@@ -448,7 +448,7 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
     // functions than predicted builds again with those (`Emit.own_mem`).
     var own_mem: ?Emit.OwnMem = null;
     // C sources compile while the build analyzes, once for every attempt.
-    const c_batch: ?*CSource.Batch = if (job.opts.c_sources.len != 0 or cxxRuntime(&job.opts) or libcNonshared(&job.opts) or linksMusl(&job.opts)) try startC(init, job) else null;
+    const c_batch: ?*CSource.Batch = if (job.opts.c_sources.len != 0 or linksRuntime(&job.opts) or libcNonshared(&job.opts) or linksMusl(&job.opts)) try startC(init, job) else null;
     defer if (c_batch) |b| CSource.destroy(b);
     if (job.opts.c_only) return compileCOnly(init, job, c_batch, out_path, alt_path, inputs);
     // The C objects are link-only inputs of the cache, after the object
@@ -824,10 +824,11 @@ fn appendCInputs(arena: Allocator, list: *std.ArrayList(u8), c_inputs: []const u
     while (it.next()) |p| if (p.len != 0 and !(try seen.getOrPut(arena, p)).found_existing) try appendInput(arena, list, p);
 }
 
-/// Whether the build links the C++ runtime libraries: an executable with
-/// `-lc++`, as upstream builds them for executables and shared libraries.
-fn cxxRuntime(opts: *const options.Options) bool {
-    return opts.link_libcpp and !opts.command.isObj() and (opts.command != .build_lib or opts.dynamic);
+/// Whether the build links runtime libraries: libc++ and libc++abi with
+/// `-lc++`, and libunwind, as upstream builds them for executables and
+/// shared libraries.
+fn linksRuntime(opts: *const options.Options) bool {
+    return opts.link_libunwind and !opts.command.isObj() and (opts.command != .build_lib or opts.dynamic);
 }
 
 /// Whether the build is C only (`Options.c_root`) and nothing in it calls
@@ -894,7 +895,9 @@ fn startC(init: std.process.Init, job: *const Job) !*CSource.Batch {
         .macos_version = opts.macos_version,
         .link_libc = opts.link_libc or macos,
         .link_libcpp = opts.link_libcpp,
-        .cxx_runtime = cxxRuntime(opts),
+        .cxx_runtime = opts.link_libcpp and linksRuntime(opts),
+        .link_libunwind = opts.link_libunwind and !macos,
+        .unwind_runtime = linksRuntime(opts) and !macos,
         .libc_nonshared = libcNonshared(opts),
         .musl = if (opts.linux) |t| t.abi == .musl else false,
         .musl_libc = linksMusl(opts),
@@ -938,7 +941,7 @@ fn frontendOptions(arena: Allocator, io: Io, job: *const Job, plain: bool) !Fron
         // upstream's, and calls the libc's `__stack_chk_fail`; glibc
         // before 2.4 lacks it, and upstream's then comes from compiler_rt.
         // Objects alone need them only for what UBSan calls.
-        .c_runtimes = (!opts.objects_only or try inputsCallUbsan(arena, io, opts.link_inputs)) and ((!opts.command.isObj() and opts.command != .build_lib) or opts.dynamic) and (opts.link_inputs.len != 0 or opts.c_sources.len != 0 or opts.link_libcpp) and
+        .c_runtimes = (!opts.objects_only or try inputsCallUbsan(arena, io, opts.link_inputs)) and ((!opts.command.isObj() and opts.command != .build_lib) or opts.dynamic) and (opts.link_inputs.len != 0 or opts.c_sources.len != 0 or opts.link_libunwind) and
             !(plain and (opts.bs_target == .aarch64_macos or opts.glibc_version != null and opts.glibc_version.?.order(.{ .major = 2, .minor = 4, .patch = 0 }) != .lt)),
         .ubsan_rt = opts.sanitize_c_full,
         .zigc = linksMusl(opts),
@@ -1048,6 +1051,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     // libSystem, macOS's libc, is linked into every executable.
     zcu.link_libc = opts.link_libc or opts.bs_target == .aarch64_macos;
     zcu.link_libcpp = opts.link_libcpp;
+    zcu.link_libunwind = opts.link_libunwind;
     zcu.test_filters = opts.test_filters;
     // `BS_COMPTIME_EVAL=n`: lower a function for the comptime evaluator
     // after n walker runs (0: never), for testing it.

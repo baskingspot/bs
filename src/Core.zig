@@ -97,6 +97,7 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
     // libSystem, macOS's libc, is linked into every executable.
     zcu.link_libc = opts.link_libc or target == .aarch64_macos;
     zcu.link_libcpp = opts.link_libcpp;
+    zcu.link_libunwind = opts.link_libcpp;
     zcu.test_filters = opts.test_filters;
     const own_mem_now = own_mem.* orelse Emit.predictOwnMem(&fe);
 

@@ -155,9 +155,14 @@ pub const Options = struct {
     /// `-lc++`: libc++'s headers and configuration for every source, as
     /// upstream gives them to C sources too.
     link_libcpp: bool = false,
-    /// An executable with `-lc++`: build (or find) the C++ runtime
-    /// libraries and link them (`Batch.Result.archives`).
+    /// `-lunwind`, which `-lc++` brings: libunwind's headers.
+    link_libunwind: bool = false,
+    /// An executable with `-lc++`: build (or find) libc++ and libc++abi
+    /// and link them (`Batch.Result.archives`).
     cxx_runtime: bool = false,
+    /// Likewise with `-lunwind`; macOS's libunwind is libSystem's
+    /// (`libCxxNeedsLibUnwind`).
+    unwind_runtime: bool = false,
     /// An executable linking glibc with C inputs: build (or find) glibc's
     /// libc_nonshared.a (`atexit` and the others glibc's libc.so lacks)
     /// and link it last, as upstream does.
@@ -684,9 +689,7 @@ pub fn start(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, so
     for ([_]RuntimeLib{musl_crt1} ++ runtime_libs ++ [_]RuntimeLib{ nonshared_lib, musl_libc }) |rl| {
         const is_nonshared = std.mem.eql(u8, rl.name, nonshared_lib.name);
         const is_musl = rl.musl;
-        if (!(if (is_nonshared) o.libc_nonshared and zig.found != null else if (is_musl) o.musl_libc else o.cxx_runtime)) continue;
-        // macOS's libunwind is libSystem's (`libCxxNeedsLibUnwind`).
-        if (o.macos and std.mem.eql(u8, rl.name, "unwind")) continue;
+        if (!(if (is_nonshared) o.libc_nonshared and zig.found != null else if (is_musl) o.musl_libc else if (std.mem.eql(u8, rl.name, "unwind")) o.unwind_runtime else o.cxx_runtime)) continue;
         const first = runtime.items.len;
         if (is_nonshared)
             try nonsharedJobs(ra, &runtime, common, lib, o)
@@ -717,7 +720,7 @@ pub fn start(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, so
         if (found) {
             runtime.shrinkRetainingCapacity(first);
             try archives.append(ra, .{ .path = path, .object = rl.object });
-        } else if (is_nonshared and sources.len == 0 and !o.cxx_runtime and try checkZig(s, io, zig.found.?, "compiling C sources") != null) {
+        } else if (is_nonshared and sources.len == 0 and !o.unwind_runtime and try checkZig(s, io, zig.found.?, "compiling C sources") != null) {
             // A build of Zig only does not fail for want of upstream zig
             // 0.17.1; it links without libc_nonshared.a, as before.
             runtime.shrinkRetainingCapacity(first);
@@ -768,7 +771,7 @@ pub fn start(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, so
             .link_libc = o.link_libc,
             .native = true,
             .libcpp = o.link_libcpp,
-            .libunwind = o.link_libcpp and !o.macos,
+            .libunwind = o.link_libunwind,
         });
         try argv.appendSlice(arena, o.global_cc_argv);
         try argv.appendSlice(arena, src.cc_argv);

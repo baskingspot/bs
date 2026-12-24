@@ -9732,6 +9732,10 @@ options, as upstream's.
   `is_libcpp_lib_name`), imply `-lc` and set `builtin.link_libcpp` and
   the `--listen=-` configuration's `link_libcpp`/`link_libunwind`. An
   executable (and `bs test`/`run`) and a shared library (fmt's libfmt.so,
+- **`-lunwind`**, and `-lgcc_s` and `-lgcc_eh`, which Rust's static
+  libraries ask for, imply `-lc` and link libunwind.a alone (libSystem's
+  on macOS); `-lgcc`, `-latomic`, `-lssp` and `-lcompiler_rt` name what
+  compiler_rt has and add nothing (upstream's `classifyCompilerRtLibName`).
   test/link_input/so_cxx.cpp, 2026-11-04) link libc++.a, libc++abi.a and
   libunwind.a; a static library or object only takes the flags, as
   upstream links the runtime libraries only into executables and shared

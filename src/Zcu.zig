@@ -186,8 +186,10 @@ backend: std.lang.CompilerBackend,
 cpu: std.Target.Cpu,
 /// `-lc`: `extern "c"` declarations may be used (`Sema.checkExternLibName`).
 link_libc: bool,
-/// `-lc++`: `extern "c++"` and `extern "unwind"` declarations may be used.
+/// `-lc++`: `extern "c++"` declarations may be used.
 link_libcpp: bool,
+/// `-lunwind`, which `-lc++` brings: `extern "unwind"` ones may.
+link_libunwind: bool,
 /// `bs test --test-filter`: keep only named tests whose fqn contains one.
 test_filters: []const []const u8,
 /// Test declarations to run, in discovery order.
@@ -620,6 +622,7 @@ pub fn init(gpa: Allocator, io: Io, fe: *Frontend, wanted_threads: usize) !Zcu {
         .cpu = cpu_mod.baseline,
         .link_libc = false,
         .link_libcpp = false,
+        .link_libunwind = false,
         .test_filters = &.{},
         .test_functions = .empty,
         .errors = .empty,
