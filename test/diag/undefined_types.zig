@@ -71,7 +71,7 @@ pub fn main() void {
 }
 
 // error
-// undefined_types.zig:7:25: error[bad-init]: type 'type' does not support struct initialization syntax
+// undefined_types.zig:7:29: error[bad-init]: type 'type' does not support struct initialization syntax
 //   | const t: type = .{ .a = 1 };
 //   ref: main undefined_types.zig:69:13 (+3 std frames)
 // undefined_types.zig:11:12: error[undefined-value]: use of undefined value here causes illegal behavior

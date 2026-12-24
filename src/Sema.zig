@@ -5585,8 +5585,12 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             if (sema.ip.keyTag(child) == .union_type) {
                 break :blk sema.unionFieldPtr(block, src, ptr, try sema.unionFieldIndex(block, src.fieldName(), child, name), true);
             }
-            // Not a declaration of the type being initialized.
-            if (child == .type_type) return sema.fail(block, src, "type '{f}' does not support struct initialization syntax", .{sema.fmtType(child)});
+            // As upstream: not a field of what the result points to, nor a
+            // declaration of the `type` being initialized.
+            switch (Type.class(sema.ip, child)) {
+                .@"struct", .tuple, .@"union", .special => {},
+                else => return sema.fail(block, block.nodeSrc(data.pl_node.src_node), "type '{f}' does not support struct initialization syntax", .{sema.fmtType(child)}),
+            }
             const field_ptr = try sema.fieldPtr(block, src, ptr, name);
             sema.init_field = .{ .ptr = field_ptr, .base = ptr };
             break :blk field_ptr;
@@ -5622,6 +5626,12 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             const src = block.nodeSrc(data.pl_node.src_node);
             const index: Ref = .fromInterned(try sema.intValue(.usize_type, extra.index));
             const ptr = sema.resolveInst(extra.ptr);
+            // Not an element of what the result points to.
+            const child = Type.ptrInfo(sema.ip, sema.typeOf(ptr)).child;
+            switch (Type.class(sema.ip, child)) {
+                .array, .vector, .tuple, .special => {},
+                else => return sema.fail(block, src, "type '{f}' does not support array initialization syntax", .{sema.fmtType(child)}),
+            }
             if (sema.isBoolVectorPtr(sema.typeOf(ptr)) and sema.resolveValue(ptr) == null) {
                 const gop = try sema.bool_vector_inits.getOrPut(sema.arena, ptr);
                 if (!gop.found_existing) {
@@ -13540,7 +13550,7 @@ fn analyzeStore(sema: *Sema, block: *Block, src: Src, ptr: Ref, uncasted: Ref) C
     const operand_src = sema.storeOperandSrc(src);
     const operand = try sema.coerce(block, info.child, uncasted, operand_src);
     if (sema.resolveValue(ptr)) |pv| if (!sema.bcForeign(pv)) {
-        if (sema.isUndef(pv) and !block.is_typeof) return sema.fail(block, ptr_src, "use of undefined value here causes illegal behavior", .{});
+        if (sema.isUndef(pv) and !block.is_typeof and try sema.onePossibleValue(info.child) == null) return sema.fail(block, ptr_src, "use of undefined value here causes illegal behavior", .{});
         if (sema.intoComptimeField(pv)) {
             // A store into a comptime field (or a part of it) only checks
             // that the value matches.
@@ -24986,7 +24996,9 @@ fn zirReduce(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
     const data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const extra = sema.code.extraData(Zir.Inst.Bin, data.payload_index).data;
     const src = block.nodeSrc(data.src_node);
-    const op_val = try sema.resolveConstDefinedValue(block, src, sema.resolveInst(extra.lhs), "'@reduce' operation must be comptime-known");
+    const op_src = sema.callArgSrc(src, false, 0);
+    const op_ty = try sema.stdLangType(block, src, "ReduceOp");
+    const op_val = try sema.resolveConstDefinedValue(block, op_src, try sema.coerce(block, op_ty, sema.resolveInst(extra.lhs), op_src), "'@reduce' operation must be comptime-known");
     const op = sema.enumTagName(op_val).?;
     const operand = sema.resolveInst(extra.rhs);
     const ty = sema.typeOf(operand);
