@@ -276,6 +276,7 @@ const Run = struct {
                 .forward = true,
                 .in_result = true,
             } else null,
+            .rt_root = null,
         };
     }
 

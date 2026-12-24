@@ -30,7 +30,7 @@ const Header = extern struct {
     rows_len: u32,
     missing_len: u32,
 };
-const Entry = extern struct {
+pub const Entry = extern struct {
     inode: u64,
     size: u64,
     /// Nanoseconds, or `racy_ctime` when the file was too new to trust.
@@ -45,20 +45,20 @@ const Entry = extern struct {
     const racy_ctime = std.math.minInt(i64);
     const racy_window_ns = 2 * std.time.ns_per_s;
 
-    fn matches(e: Entry, st: Io.File.Stat) bool {
+    pub fn matches(e: Entry, st: Io.File.Stat) bool {
         return e.ctime != racy_ctime and e.inode == st.inode and e.size == st.size and e.ctime == st.ctime.toNanoseconds();
     }
 
     /// A changed timestamp alone need not start Clang. After a content
     /// hit, the new stamp is trusted only outside this build's racy window.
-    fn refresh(e: *Entry, st: Io.File.Stat, bytes: []const u8, start_ns: i96) bool {
+    pub fn refresh(e: *Entry, st: Io.File.Stat, bytes: []const u8, start_ns: i96) bool {
         if (bytes.len != st.size or cache.hash(0, bytes) != e.hash) return false;
         e.* = entry(st, e.hash, e.path_len, start_ns);
         return true;
     }
 };
 
-fn entry(st: Io.File.Stat, hash: cache.Hash, path_len: usize, start_ns: i96) Entry {
+pub fn entry(st: Io.File.Stat, hash: cache.Hash, path_len: usize, start_ns: i96) Entry {
     const ctime: i64 = @intCast(st.ctime.toNanoseconds());
     return .{
         .inode = @intCast(st.inode),

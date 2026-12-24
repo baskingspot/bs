@@ -53,6 +53,7 @@ const MachODylib = @import("link/MachODylib.zig");
 const MachOInput = @import("link/MachOInput.zig");
 const MachOObject = @import("link/MachOObject.zig");
 const VersionScript = @import("link/VersionScript.zig");
+const RtCode = @import("RtCode.zig");
 const Sema = @import("Sema.zig");
 const Type = @import("Type.zig");
 const Zcu = @import("Zcu.zig");
@@ -293,6 +294,8 @@ inputs_requested: usize,
 /// So the point where Sema learns of them does not depend on when CodeGen
 /// ran.
 rt_pending: std.array_hash_map.String(void),
+/// LLVM's code for them, which `link` swaps in.
+rt_code: ?*RtCode = null,
 /// The exports snapshot last handed to a worker (`exportsSnapshot`), and
 /// how many of its declarations were not resolved yet.
 export_snap: ExportsView,
@@ -1201,6 +1204,7 @@ pub fn sync(emit: *Emit, zcu: *Zcu) !void {
         inline else => |p| try emit.pullInputs(p),
     };
     for (emit.rt_pending.keys()) |key| _ = try zcu.requestCompilerRtKey(key);
+    if (emit.rt_code) |rt| if (!zcu.failed()) try rt.ask(emit.rt_pending.keys());
     emit.rt_pending.clearRetainingCapacity();
 }
 
@@ -1801,6 +1805,23 @@ pub fn funcDebugName(emit: *Emit, func: Index) ![]const u8 {
     return emit.allocator().print("{s}__func_{x:0>8}", .{ name, @as(u32, @truncate(ip.stableHash(func))) });
 }
 
+/// LLVM's code for the compiler_rt functions among the atoms, for the link
+/// alone: the cache is recording the atoms themselves.
+fn swaps(emit: *Emit, arena: Allocator) !?*const Atom.Swaps {
+    const rt = emit.rt_code orelse return null;
+    const known = try rt.known();
+    var indexes: std.ArrayList(usize) = .empty;
+    var atoms: std.ArrayList(Atom) = .empty;
+    for (emit.atoms.items, 0..) |a, i| {
+        if (a.section != .text or !std.mem.startsWith(u8, a.name, "compiler_rt.") or !known.contains(a.key)) continue;
+        try indexes.append(arena, i);
+        try atoms.append(arena, a);
+    }
+    const s = try rt.swaps(arena, emit.atoms.items.len, indexes.items, atoms.items);
+    for (emit.debug.items) |d| if (s.set.isSet(d.atom)) try s.debug.put(arena, d.atom, Atom.Swaps.debugOf(d));
+    return s;
+}
+
 /// Links the atoms `finish` prepared into `sub_path`. Returns false, after
 /// printing the error, if the link failed.
 pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
@@ -1871,7 +1892,7 @@ pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
         const a = alias_arena.allocator();
         break :l try std.mem.concat(a, Elf.LocalSymbol, &.{ emit.input_symbols, try aliasSymbols(a, emit.exports.items, try std.mem.concat(a, RtName, &.{ try rtNames(a, emit.atoms.items), try emit.asmLabelNames(a) })) });
     };
-    const options: Elf.Options = .{ .entry = emit.entry, .arch = if (emit.zcu.ip.target.arch() == .aarch64) .aarch64 else .x86_64, .values = emit.error_values.items, .diag = &diag, .debug = emit.debug.items, .comp_dir = cwd, .stack_size = emit.stack_size, .pic = emit.pic != .none, .local_symbols = local_symbols, .input_sections = emit.input_sections, .aliases = emit.aliases.items, .strip = emit.strip };
+    const options: Elf.Options = .{ .entry = emit.entry, .arch = if (emit.zcu.ip.target.arch() == .aarch64) .aarch64 else .x86_64, .values = emit.error_values.items, .diag = &diag, .debug = emit.debug.items, .comp_dir = cwd, .stack_size = emit.stack_size, .pic = emit.pic != .none, .local_symbols = local_symbols, .input_sections = emit.input_sections, .aliases = emit.aliases.items, .strip = emit.strip, .swaps = try emit.swaps(alias_arena.allocator()) };
     const imports = try emit.gpa.alloc(ElfObject.Import, emit.imports.count());
     defer emit.gpa.free(imports);
     for (imports, emit.imports.keys(), emit.imports.values()) |*imp, name, f| imp.* = .{ .key = importKey(name), .name = name, .weak = f.weak, .hidden = f.hidden, .tls = f.tls };

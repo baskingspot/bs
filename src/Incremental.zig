@@ -48,6 +48,7 @@ const MachO = @import("link/MachO.zig");
 const MachODylib = @import("link/MachODylib.zig");
 const MachOInput = @import("link/MachOInput.zig");
 const Replay = @import("Replay.zig");
+const RtCode = @import("RtCode.zig");
 const Zcu = @import("Zcu.zig");
 
 const Incremental = @This();
@@ -124,6 +125,8 @@ archive_stem: []const u8,
 glibc_version: ?std.SemanticVersion = null,
 glibc_lib_dir: []const u8,
 glibc: ?*const Glibc = null,
+/// LLVM's code for compiler_rt's functions, which the links swap in.
+rt_code: ?*RtCode = null,
 /// An executable's object and archive inputs, absolute, in command-line
 /// order: link-only inputs of the manifest (`link_input_prefix`), which
 /// no node depends on. Their atoms are not recorded: a relink converts
@@ -843,6 +846,7 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
         .strip = inc.strip,
     };
     const symbols: ElfObject.Symbols = .{ .exports = exports.items, .imports = imports.items };
+    input.swaps = try inc.rtSwaps(arena, m, &input, in.numbered);
     const result = switch (inc.output) {
         .exe => Elf.linkInput(gpa, io, out_dir, sub_path, input, options),
         .obj => if (inc.link_objects.len == 0) ElfObject.linkInput(gpa, io, out_dir, sub_path, input, options, symbols) else obj: {
@@ -887,6 +891,27 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
     inc.noteOutput(out_dir, sub_path);
     if (input.trusted == null) inc.noteBaseChecked(checked);
     return .{ .atoms = in.refs.len, .gathered = gathered };
+}
+
+/// LLVM's code for the compiler_rt functions among the atoms, as
+/// `Emit.link` swaps it in.
+fn rtSwaps(inc: *const Incremental, arena: Allocator, m: *const Manifest, input: *const Pack.LinkAtoms, numbered: []const Elf.NumberedAtom) !?*const Atom.Swaps {
+    const rt = inc.rt_code orelse return null;
+    var known: std.bit_set.Dynamic = try .initEmpty(arena, m.symbolLen());
+    var keys = (try rt.known()).keyIterator();
+    while (keys.next()) |key| if (m.symbol(@backingInt(key.*))) |n| known.set(n);
+    var indexes: std.ArrayList(usize) = .empty;
+    var atoms: std.ArrayList(Atom) = .empty;
+    for (numbered, 0..) |na, i| {
+        // The link reports a damaged one.
+        if (!known.isSet(na.symbol) or !input.check(i)) continue;
+        const a = input.atom(i);
+        if (a.section != .text) continue;
+        try indexes.append(arena, i);
+        try atoms.append(arena, a);
+    }
+    const s = try rt.swaps(arena, numbered.len, indexes.items, atoms.items);
+    return s;
 }
 
 const Linked = struct { atoms: usize, gathered: Io.Timestamp };
@@ -1317,7 +1342,9 @@ fn linkWithObjects(
     const aliases = try externAliases(arena, m, .{ .pack = pack_atoms, .extra = &.{}, .overrides = &overrides }, numbered) orelse
         return inc.noLink("an extern slot's atom record is damaged", .{});
     var diag: Elf.Diagnostic = .{};
-    const with_inputs: WithInputs = .{ .pack = pack_atoms, .extra = extra.items, .overrides = &overrides };
+    var swapped = pack_atoms.*;
+    swapped.swaps = try inc.rtSwaps(arena, m, pack_atoms, numbered);
+    const with_inputs: WithInputs = .{ .pack = &swapped, .extra = extra.items, .overrides = &overrides };
     if (macho) {
         const macho_imports, const libs = try inc.machoImports(arena, link_imports) orelse return null;
         // An entry C defines inside its section's atom is at an alias

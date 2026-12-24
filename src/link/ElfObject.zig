@@ -70,7 +70,7 @@ pub const Symbols = struct {
 /// Writes the object of `atoms` to `sub_path` in `dir`, overwriting the
 /// old one in place when that is safe, as `Elf.link` does.
 pub fn link(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Elf.Options, symbols: Symbols) !void {
-    return linkInput(gpa, io, dir, sub_path, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options, symbols);
+    return linkInput(gpa, io, dir, sub_path, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug, .swaps = options.swaps }, options, symbols);
 }
 
 /// `link` with the atoms and their debug info read from `input`, as
@@ -95,7 +95,7 @@ pub fn linkInput(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, inpu
 /// `Elf.emit`'s, without `entry` or `symbols`; an undefined export fails
 /// with `error.UndefinedSymbol`.
 pub fn emit(gpa: Allocator, io: Io, atoms: []const Atom, options: Elf.Options, symbols: Symbols) Elf.Error![]u8 {
-    return emitInput(gpa, io, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options, symbols);
+    return emitInput(gpa, io, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug, .swaps = options.swaps }, options, symbols);
 }
 
 /// `emit` with the atoms read from `input` (see `linkInput`).

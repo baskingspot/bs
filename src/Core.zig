@@ -55,6 +55,10 @@ pub const Options = struct {
     /// The result is LLVM IR (`src/llvm_ir/`), not an image; `inputs` and
     /// `entry` are for the link, which is the caller's. x86_64-linux only.
     release: ?llvm.Options,
+    /// With `release`: a compiler_rt function (`Zcu.compilerRtKey`) to compile
+    /// too, exported under its key. The host then gets only the files that
+    /// analysis used, since nothing else can change its code.
+    rt_root: ?[]const u8,
 };
 
 pub const Result = union(enum) {
@@ -118,7 +122,16 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
         var module: llvm = .init(gpa, &zcu, release);
         defer module.deinit();
         try zcu.lint_covered.resize(gpa, fe.files.items.len, false);
+        if (opts.rt_root) |key| _ = try zcu.requestCompilerRtKey(key);
         try zcu.analyzeAll(&module);
+        if (opts.rt_root) |key| {
+            const nav_index = zcu.rt_helpers.get(key).?;
+            if (nav_index != .none) {
+                const nav = zcu.ip.getNav(nav_index);
+                if (nav.status == .resolved and zcu.ip.keyTag(nav.val) == .func)
+                    try zcu.exports.append(gpa, .{ .target = .{ .nav = nav_index }, .name = try zcu.ip.getString(.main, key), .unit = null, .file = nav.file, .node = .root });
+            }
+        }
         try zcu.checkExportCollisions();
         if (try zcu.finalizeNames(arena)) |p| {
             pins.* = p;
@@ -129,7 +142,12 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
             else => {},
         };
         const text = if (zcu.failed() or diags.items.len != 0) null else try module.finish();
-        try loadedInputs(arena, &fe, &zcu, host);
+        if (opts.rt_root == null) try loadedInputs(arena, &fe, &zcu, host) else for (fe.files.items, 0..) |*f, i| {
+            if (i < zcu.file_root_types.items.len and zcu.file_root_types.items[i] == .none) continue;
+            var path: std.ArrayList(u8) = .empty;
+            try Incremental.inputPath(arena, &path, &fe, f.module, f.sub_path);
+            try host.input(path.items, f.content_hash);
+        }
         if (text) |t| {
             errdefer gpa.free(t);
             if (!try host.analyzed()) {

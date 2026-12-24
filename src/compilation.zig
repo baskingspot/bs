@@ -36,6 +36,7 @@ const Linter = @import("lint/Linter.zig");
 const minimum_zig = @import("minimum_zig.zig");
 const options = @import("options.zig");
 const Release = @import("Release.zig");
+const RtCode = @import("RtCode.zig");
 const Sema = @import("Sema.zig");
 const toolchain = @import("toolchain.zig");
 const ToolRecord = @import("ToolRecord.zig");
@@ -155,6 +156,8 @@ pub const Job = struct {
     /// only its errors matter. The cache keeps it as an object, which may
     /// leave symbols undefined, and nothing links it.
     check: bool,
+    /// `RtCode.identity`, if LLVM's code stands in for compiler_rt's.
+    rt_id: ?cache.Hash,
     environ_map: *std.process.Environ.Map,
     full_args: []const []const u8,
     io: Io,
@@ -269,7 +272,12 @@ pub const Job = struct {
                 }
             }
         }
+        // The link swaps LLVM's code in, so an output is not up to date with
+        // another LLVM's.
+        const rt_id = try RtCode.identity(arena, init_.io, init_.environ_map, &opts);
+        if (rt_id) |id| try compile_args.append(arena, try arena.print("--bs-rt={x}", .{id}));
         return .{
+            .rt_id = rt_id,
             .opts = job_opts,
             .zig_lib_dir = zig_lib_dir,
             .cache_dirs = cache_dirs,
@@ -461,7 +469,13 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
         i.link_runtime_from = job.link_objects.len;
         i.link_archives_from = i.link_objects.len - b.archives.len;
     };
-    while (true) return compileReplaying(init, job, inc_opt, if (rec) |*r| r else null, out_path, alt_path, prog, inputs, replay_mode, &pins, &own_mem, c_batch, lint_cfg, &lint_state) catch |err| {
+    const rt_code: ?*RtCode = if (job.rt_id != null and out_path != null and !job.check) try .create(init, job, job.rt_id.?) else null;
+    defer if (rt_code) |r| r.destroy();
+    if (inc_opt) |i| i.rt_code = rt_code;
+    defer if (inc_opt) |i| {
+        i.rt_code = null;
+    };
+    while (true) return compileReplaying(init, job, rt_code, inc_opt, if (rec) |*r| r else null, out_path, alt_path, prog, inputs, replay_mode, &pins, &own_mem, c_batch, lint_cfg, &lint_state) catch |err| {
         replay_mode = replay_mode.retry(err) orelse return err;
         if (inputs) |list| list.shrinkRetainingCapacity(n_inputs);
         if (err == error.NamesFullBuild) if (inc_opt) |i| i.endReplay();
@@ -1021,7 +1035,7 @@ fn frontendOptions(arena: Allocator, io: Io, job: *const Job, plain: bool) !Fron
     };
 }
 
-fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, rec: ?*InputsRecord, out_path: ?[]const u8, alt_path: ?[]const u8, prog: std.Progress.Node, inputs: ?*std.ArrayList(u8), replay_mode_in: Incremental.ReplayMode, pins: *?*const Zcu.NamePins, own_mem: *?Emit.OwnMem, c_batch: ?*CSource.Batch, lint_cfg: ?*const LintConfig, lint_state: *LintState) !Outcome {
+fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*RtCode, inc_opt: ?*Incremental, rec: ?*InputsRecord, out_path: ?[]const u8, alt_path: ?[]const u8, prog: std.Progress.Node, inputs: ?*std.ArrayList(u8), replay_mode_in: Incremental.ReplayMode, pins: *?*const Zcu.NamePins, own_mem: *?Emit.OwnMem, c_batch: ?*CSource.Batch, lint_cfg: ?*const LintConfig, lint_state: *LintState) !Outcome {
     var replay_mode = replay_mode_in;
     const arena = init.arena.allocator();
     const opts = job.opts;
@@ -1157,6 +1171,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     defer emit.deinit();
     emit.obj = opts.command.isObj() or opts.command == .build_lib or job.check;
     emit.own_mem = own_mem_now;
+    emit.rt_code = rt_code;
     emit.pic = if (opts.pie) .pie else if (opts.pic) .pic else .none;
     emit.shared = opts.dynamic;
     if (opts.dynamic) emit.soname = switch (opts.soname) {

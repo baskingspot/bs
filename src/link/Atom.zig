@@ -358,6 +358,42 @@ pub const Reloc = extern struct {
     };
 };
 
+/// Atoms that a link puts in place of some of its input's, by index
+/// (`RtCode.zig`). They have the same keys, and nothing to relocate.
+pub const Swaps = struct {
+    /// Which indexes `atoms` holds, for the links' loops over every atom.
+    set: std.bit_set.Dynamic,
+    atoms: std.AutoHashMapUnmanaged(usize, Atom),
+    /// The debug info of those that had some (`debugOf`).
+    debug: std.AutoHashMapUnmanaged(usize, Debug),
+
+    /// For an input of `len` atoms.
+    pub fn init(arena: Allocator, len: usize) !Swaps {
+        return .{ .set = try .initEmpty(arena, len), .atoms = .empty, .debug = .empty };
+    }
+
+    /// Puts `code` in place of function `old`, atom `i`.
+    pub fn put(s: *Swaps, arena: Allocator, i: usize, old: Atom, code: Code) !void {
+        s.set.set(i);
+        // LLVM returns from more places than `Unwind` can name, where a trace
+        // may miss the caller. A crash is in the body: at a load or a store.
+        const unwind: Unwind = if (std.mem.startsWith(u8, code.bytes, &.{ 0x55, 0x48, 0x89, 0xe5 })) .frame_pointer else .none;
+        try s.atoms.put(arena, i, .{ .key = old.key, .name = old.name, .section = .text, .alignment = code.alignment, .bytes = code.bytes, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = unwind });
+    }
+
+    pub inline fn atom(s: *const Swaps, i: usize) ?*const Atom {
+        return if (s.set.isSet(i)) s.atoms.getPtr(i).? else null;
+    }
+
+    /// `old`'s function, with all of its code at the line that declares it.
+    pub fn debugOf(old: Debug) Debug {
+        return .{ .atom = old.atom, .file = old.file, .name = old.name, .base_line = old.base_line, .lines = &.{std.dwarf.LNS.copy}, .unit = old.unit };
+    }
+};
+
+/// A function's code with everything it needs, for any address.
+pub const Code = struct { bytes: []const u8, alignment: std.mem.Alignment };
+
 /// Builds an atom's `targets` and `relocs`, adding each target once. Used by
 /// the encoder and by data lowering.
 // ast-grep-ignore: public-struct-field-default -- accumulator: appended by the encoders
