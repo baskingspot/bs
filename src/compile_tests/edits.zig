@@ -520,6 +520,21 @@ test "tests of a file no longer imported" {
     }.check);
 }
 
+// Tests run in their order in the file. A lazy build kept the old one.
+test "edit that swaps two tests" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const counts = "    n += 1;\n";
+            const first = "    if (n != 0) return error.Second;\n";
+            for ([_][4][]const u8{ .{ "b", counts, "a", first }, .{ "a", first, "b", counts } }, [_]u8{ 1, 0 }) |tests, code| {
+                try p.write("t.zig", try p.arena.print("var n: u32 = 0;\ntest \"{s}\" {{\n{s}}}\ntest \"{s}\" {{\n{s}}}\n", .{ tests[0], tests[1], tests[2], tests[3] }));
+                const result = try p.result("t.zig", .{ .command = .@"test" });
+                try testing.expectEqual(std.process.Child.Term{ .exited = code }, result.term);
+            }
+        }
+    }.check);
+}
+
 // The test runner links the error name table through `@errorName`, but no
 // node of the edit refers to it: a lazy build linked the old table.
 test "edit of a test that adds an error name" {

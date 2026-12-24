@@ -684,7 +684,7 @@ pub fn linkSection(emit: *Emit, nav_index: InternPool.NavIndex) ?Sections.Place 
     const nav = emit.zcu.ip.getNav(nav_index);
     if (nav.section == .empty) return null;
     const file = emit.zcu.file(nav.file);
-    return .{ .name = emit.zcu.ip.stringSlice(nav.section), .path = file.display_path, .line = file.zir.getDeclaration(nav.zir_inst).src_line };
+    return .{ .name = emit.zcu.ip.stringSlice(nav.section), .path = file.display_path, .inst = @backingInt(nav.zir_inst) };
 }
 
 /// Records that atom `key` is in section `section`.
@@ -1380,7 +1380,7 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
     };
     const converted = try in.convert(InputResolver{ .emit = emit });
     // Zig's own array entries are ordered with the objects'.
-    for (converted.places) |p| try emit.link_sections.put(emit.gpa, p.key, .{ .name = p.name, .path = "", .line = 0 });
+    for (converted.places) |p| try emit.link_sections.put(emit.gpa, p.key, .{ .name = p.name, .path = "", .inst = 0 });
     for (in.errors.items) |msg| try emit.zcu.addError(0, .{ .start = 0, .end = 0, .main = 0 }, "{s}", .{msg});
     if (in.errors.items.len != 0) return false;
     emit.owner = .input;
@@ -2881,7 +2881,7 @@ pub fn groupByOwner(gpa: Allocator, atoms: *std.ArrayList(Atom), owners: *std.Ar
                     switch (std.mem.order(u8, sx.path, sy.path)) {
                         .lt => return true,
                         .gt => return false,
-                        .eq => if (sx.line != sy.line) return sx.line < sy.line,
+                        .eq => if (sx.inst != sy.inst) return sx.inst < sy.inst,
                     }
                 }
             }

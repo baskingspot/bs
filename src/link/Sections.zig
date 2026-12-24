@@ -15,9 +15,9 @@ const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const Elf = @import("Elf.zig");
 
-/// The section an atom is in, and where it is declared, which orders a
-/// section's functions ("" and 0 for an object's).
-pub const Place = struct { name: []const u8, path: []const u8, line: u32 };
+/// The section an atom is in, and the file and ZIR instruction that declare
+/// it, which order a section's functions ("" and 0 for an object's).
+pub const Place = struct { name: []const u8, path: []const u8, inst: u32 };
 
 pub const Places = std.AutoHashMapUnmanaged(SymbolKey, Place);
 
@@ -227,7 +227,7 @@ test "the order of named sections" {
     }) |c| {
         const zero_fill: u64 = if (c.section.isZeroFill()) 3 else 0;
         try atoms.append(arena, .{ .key = .fromName(c.name), .name = c.name, .section = c.section, .alignment = .@"1", .bytes = if (zero_fill != 0) "" else c.name, .zero_fill = zero_fill, .targets = &.{}, .relocs = &.{}, .unwind = .none });
-        if (c.at) |at| try places.put(arena, .fromName(c.name), .{ .name = at, .path = "", .line = 0 });
+        if (c.at) |at| try places.put(arena, .fromName(c.name), .{ .name = at, .path = "", .inst = 0 });
     }
     var mixed: []const u8 = "";
     const o = try order(arena, Elf.AtomSlice{ .atoms = atoms.items, .debug_entries = &.{} }, &places, false, &mixed);
@@ -242,7 +242,7 @@ test "the order of named sections" {
     try testing.expectEqual(SymbolKey.fromName("zero"), o.outputs[1].first);
     try testing.expectEqual(SymbolKey.fromName("constant"), o.outputs[1].last);
 
-    try places.put(arena, .fromName("plain"), .{ .name = "mixed", .path = "", .line = 0 });
+    try places.put(arena, .fromName("plain"), .{ .name = "mixed", .path = "", .inst = 0 });
     try testing.expectError(error.MixedSection, order(arena, Elf.AtomSlice{ .atoms = atoms.items, .debug_entries = &.{} }, &places, false, &mixed));
     try testing.expectEqualStrings("mixed", mixed);
 }

@@ -1153,7 +1153,7 @@ fn sectionPlaces(arena: Allocator, m: *const Manifest) !Sections.Places {
         for (m.nodeRefs(i)) |ref| if (ref.kind == .link_section) {
             const key, const name = parseLinkSectionRef(m.refName(ref.value)) orelse continue;
             // In the order of the last record's atoms.
-            try places.put(arena, key, .{ .name = name, .path = "", .line = 0 });
+            try places.put(arena, key, .{ .name = name, .path = "", .inst = 0 });
         };
     }
     return places;
@@ -1442,7 +1442,7 @@ fn linkWithObjects(
     }
     var outputs: []const Sections.Output = &.{};
     if (places.count() != 0 or converted.named) {
-        for (converted.places) |p| try places.put(arena, p.key, .{ .name = p.name, .path = "", .line = 0 });
+        for (converted.places) |p| try places.put(arena, p.key, .{ .name = p.name, .path = "", .inst = 0 });
         for (0..with_inputs.len()) |i| if (!with_inputs.check(i)) return inc.noLink("a damaged atom record", .{});
         var mixed: []const u8 = "";
         const o = Sections.order(arena, with_inputs, &places, glibc != null, &mixed) catch |err| switch (err) {
@@ -3590,26 +3590,27 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     // The others' flags, and the sources and lines in changed inputs.
     var check_it = check.iterator(.{});
     while (check_it.next()) |i| if (!written.isSet(i)) try setFlags(rp, &d, @intCast(i), &live, &reached, &in_graph);
-    // The declarations with a `linksection`: input, old and new instruction.
-    var in_sections: std.ArrayList([3]u32) = .empty;
-    defer in_sections.deinit(gpa);
+    // The declarations with a `linksection` and the tests, whose order the
+    // link keeps: input, old and new instruction.
+    var in_order: std.ArrayList([3]u32) = .empty;
+    defer in_order.deinit(gpa);
     for (rp.changed_nodes.items) |i| {
         if (i >= n_prev) continue;
         const src = m.source(i);
         if (src.inst == Manifest.Source.no_inst) continue;
         const inst = rp.mapInst(src.input, @fromBackingInt(src.inst));
         const new_inst: u32 = if (inst) |x| @backingInt(x) else Manifest.Source.no_inst;
-        if (hasRef(m, i, .link_section)) try in_sections.append(gpa, .{ src.input, src.inst, new_inst });
+        if (inst != null and (hasRef(m, i, .link_section) or isTestRoot(m, i))) try in_order.append(gpa, .{ src.input, src.inst, new_inst });
         if (new_inst != src.inst and !written.isSet(i)) try d.setSource(i, .{ .input = src.input, .inst = new_inst });
     }
-    std.mem.sortUnstable([3]u32, in_sections.items, {}, struct {
+    std.mem.sortUnstable([3]u32, in_order.items, {}, struct {
         fn lessThan(_: void, x: [3]u32, y: [3]u32) bool {
             return if (x[0] != y[0]) x[0] < y[0] else x[1] < y[1];
         }
     }.lessThan);
-    for (in_sections.items, 0..) |x, k| if (k != 0) {
-        const before = in_sections.items[k - 1];
-        if (before[0] == x[0] and before[2] > x[2]) return inc.lazyFallback("declarations of a section changed places", .{});
+    for (in_order.items, 0..) |x, k| if (k != 0) {
+        const before = in_order.items[k - 1];
+        if (before[0] == x[0] and before[2] > x[2]) return inc.lazyFallback("declarations of a section, or tests, changed places", .{});
     };
     // Green nodes whose lines moved; and nodes, linked or not, whose
     // atoms are named after a type whose name changed or whose recorded
@@ -3707,6 +3708,16 @@ fn onlyComptimeRootsDiffer(m: *const Manifest, old: []const Manifest.Ref, new: [
         if (a == null and b == null) return true;
         if (a == null or b == null or a.? != b.?) return false;
     }
+}
+
+/// Whether node `i` is a test or an export of a namespace.
+fn isTestRoot(m: *const Manifest, i: u32) bool {
+    if (m.node(i).tag == @backingInt(Tag.comptime_decl)) return false;
+    for (m.rrefs(i)) |part| for (part) |p| {
+        if (m.node(p).tag != @backingInt(Tag.namespace)) continue;
+        for (m.nodeRefs(p)) |ref| if (ref.kind == .root and ref.value == i) return true;
+    };
+    return false;
 }
 
 /// Whether a reference names a symbol outside the build.
