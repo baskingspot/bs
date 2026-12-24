@@ -15,6 +15,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Fixed
 
+- aarch64 inline assembly takes SVE's `add` and `sub` of whole vectors, such as `add z0.b, z0.b, z1.b`.
 - Inline assembly on x86_64 takes short vectors, such as `@Vector(2, u8)`, and values without bits in general registers. A value of over 8 bytes there is an error. bs crashed on them.
 - On macOS, artifacts that share a C or assembly source build at the same time. At random, one of them failed with `unable to compile 'x.S': FileNotFound`.
 - A comptime loop of over 256 iterations that makes a type late, a declared one or that of a `.{ .a = x }`, compiles. bs crashed.

@@ -4,7 +4,7 @@
 //! immediate, widening included), the element counts (`cntb` to `cntd`), the `while`
 //! comparisons (`whilelo`, `whilels`, `whilelt`, `whilele`) and `ptrue`:
 //! those of Arm's optimized-routines string functions, which fastmem
-//! ports. bs's own code generation stays NEON; SVE reaches the output only
+//! ports; and `add` and `sub` of whole vectors. bs's own code generation stays NEON; SVE reaches the output only
 //! through assembly written for it. An instruction here needs the CPU's
 //! `sve` feature or `.arch ...+sve` earlier in the block, as upstream.
 
@@ -18,7 +18,7 @@ pub const Error = error{ AsmInvalid, AsmUnsupported };
 /// SVE's that bs assembles. `sve` says whether SVE is available. On an
 /// error, `msg.*` says why (for `AsmInvalid`).
 pub fn encode(mnemonic: []const u8, text: []const u8, sve: bool, msg: *[]const u8) Error!?u32 {
-    const kind = Kind.of(mnemonic) orelse return null;
+    const kind = Kind.of(mnemonic) orelse Kind.ofVectors(mnemonic, text) orelse return null;
     if (!sve) {
         msg.* = "instruction requires: sve or sme";
         return error.AsmInvalid;
@@ -28,6 +28,18 @@ pub fn encode(mnemonic: []const u8, text: []const u8, sve: bool, msg: *[]const u
     const n = split(text, &ops) orelse return error.AsmUnsupported;
     msg.* = "invalid operand for instruction";
     switch (kind) {
+        .arith => |base| {
+            // The predicated form and the one with an immediate.
+            if (n != 3 or zReg(ops[1]) == null) return error.AsmUnsupported;
+            const zm = zReg(ops[2]) orelse return error.AsmUnsupported;
+            const zd = zReg(ops[0]) orelse return error.AsmInvalid;
+            const zn = zReg(ops[1]).?;
+            if (zd.size != zn.size or zd.size != zm.size) {
+                msg.* = "invalid element width";
+                return error.AsmInvalid;
+            }
+            return base | @as(u32, zd.size.?) << 22 | @as(u32, zm.num) << 16 | @as(u32, zn.num) << 5 | zd.num;
+        },
         .cnt => |size| {
             if (n < 1 or n > 3) return error.AsmInvalid;
             const rd = xReg(ops[0], false) orelse return error.AsmInvalid;
@@ -111,6 +123,15 @@ pub const Kind = union(enum) {
     @"while": u32,
     ptrue,
     ldst: struct { load: bool, size: u2 },
+    arith: u32,
+
+    /// The instructions whose mnemonic is another's too, unless the first
+    /// operand is a Z register.
+    fn ofVectors(m: []const u8, text: []const u8) ?Kind {
+        const base: u32 = if (std.ascii.eqlIgnoreCase(m, "add")) 0x04200000 else if (std.ascii.eqlIgnoreCase(m, "sub")) 0x04200400 else return null;
+        const first = text[0 .. std.mem.findScalar(u8, text, ',') orelse text.len];
+        return if (zReg(std.mem.trim(u8, first, " \t")) != null) .{ .arith = base } else null;
+    }
 
     pub fn of(m: []const u8) ?Kind {
         const map: std.StaticStringMap(Kind) = .initComptime(.{
@@ -263,9 +284,18 @@ test encode {
         .{ .m = "st1b", .ops = "z0.d, p0, [x1]", .word = 0xe460e020 },
         .{ .m = "ptrue", .ops = "p0.b", .word = 0x2518e3e0 },
         .{ .m = "ptrue", .ops = "p1.s, vl4", .word = 0x2598e081 },
+        // As upstream zig 0.17.1 assembles them.
+        .{ .m = "add", .ops = "z0.b, z0.b, z1.b", .word = 0x04210000 },
+        .{ .m = "add", .ops = "z31.d, z17.d, z9.d", .word = 0x04e9023f },
+        .{ .m = "sub", .ops = "z3.h, z4.h, z5.h", .word = 0x04650483 },
+        .{ .m = "sub", .ops = "z6.s, z30.s, z8.s", .word = 0x04a807c6 },
     };
     for (cases) |c| try testing.expectEqual(@as(?u32, c.word), try encode(c.m, c.ops, true, &msg));
     try testing.expectEqual(@as(?u32, null), try encode("ldr", "x0, [x1]", true, &msg));
+    try testing.expectEqual(@as(?u32, null), try encode("add", "x0, x1, x2", true, &msg));
+    try testing.expectEqual(@as(?u32, null), try encode("sub", "v0.16b, v1.16b, v2.16b", false, &msg));
+    try testing.expectError(error.AsmInvalid, encode("add", "z0.b, z1.h, z2.b", true, &msg));
+    try testing.expectError(error.AsmUnsupported, encode("add", "z0.b, p0/m, z0.b, z1.b", true, &msg));
     // Without SVE, elements narrower than memory's, a load without `/z`,
     // p8 governing, and an offset past [-8, 7] are errors, as for llvm-mc.
     try testing.expectError(error.AsmInvalid, encode("cntb", "x0", false, &msg));
