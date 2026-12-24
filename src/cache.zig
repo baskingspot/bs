@@ -423,14 +423,14 @@ pub fn maintainCompilations(gpa: Allocator, io: Io, local_cache: Io.Dir, max_byt
                 const use_path = std.mem.print(&buf, "{s}/" ++ tool_use_name, .{e.name()}) catch unreachable;
                 const f = o.?.openFile(io, use_path, .{ .mode = .read_write }) catch continue;
                 defer f.close(io);
-                if (!(f.tryLock(io, .exclusive) catch false)) continue;
+                if (!takeForDeletion(io, f)) continue;
                 deleteLocked(io, o.?, e.name(), tool_use_name) catch continue;
             },
             .compilation => {
                 const lock_path = std.mem.print(&buf, "{s}/lock", .{e.name()}) catch unreachable;
                 const f = c.openFile(io, lock_path, .{ .mode = .read_write }) catch continue;
                 defer f.close(io);
-                if (!(f.tryLock(io, .exclusive) catch false)) continue;
+                if (!takeForDeletion(io, f)) continue;
                 // First, while no build can have put its output there.
                 if (outputDirs(e.name())) |outs| for (outs) |out| local_cache.deleteTree(io, &out) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
                 deleteLocked(io, c, e.name(), "lock") catch continue;
@@ -445,6 +445,14 @@ pub fn maintainCompilations(gpa: Allocator, io: Io, local_cache: Io.Dir, max_byt
     }
     result.bytes_after = total;
     return result;
+}
+
+/// Takes lock file `f` if no build holds it. It must still be the one of its
+/// directory: another build's maintenance may have deleted that since `f` was
+/// opened, and a build made it again, with a lock of its own.
+fn takeForDeletion(io: Io, f: Io.File) bool {
+    if (!(f.tryLock(io, .exclusive) catch false)) return false;
+    return (f.stat(io) catch return false).nlink != 0;
 }
 
 /// What is in `bs/tmp` (test binaries, deleted once they ran, and the
@@ -624,6 +632,38 @@ test "maintainCompilations counts translate-c records with their outputs and evi
     try t.expectError(error.FileNotFound, tmp.dir.statFile(io, try std.mem.print(&buf, "o/{s}", .{&old}), .{}));
     _ = try tmp.dir.statFile(io, try std.mem.print(&buf, "bs/tc/{s}", .{&new}), .{});
     _ = try tmp.dir.statFile(io, try std.mem.print(&buf, "o/{s}/x.zig", .{&new}), .{});
+}
+
+test "maintainCompilations leaves a compilation made again since it opened the lock" {
+    const real = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Again = struct {
+        var dir: Io.Dir = undefined;
+        var held: ?Io.File = null;
+
+        /// Between the open and the lock, another build's maintenance evicts
+        /// the compilation, and a build of it starts.
+        fn tryLock(u: ?*anyopaque, f: Io.File, l: Io.File.Lock) Io.File.LockError!bool {
+            if (held == null) {
+                dir.deleteTree(real, "bs/c/" ++ std.fmt.hex(@as(Hash, 0xa))) catch return error.Unexpected;
+                const d, held = lockCompilation(real, dir, 0xa) catch return error.Unexpected;
+                d.close(real);
+            }
+            return real.vtable.fileTryLock(u, f, l);
+        }
+    };
+    Again.dir = tmp.dir;
+    const d, const l = try lockCompilation(real, tmp.dir, 0xa);
+    try d.writeFile(real, .{ .sub_path = "manifest", .data = "x" });
+    d.close(real);
+    l.close(real);
+    var vtable = real.vtable.*;
+    vtable.fileTryLock = Again.tryLock;
+    const io: Io = .{ .userdata = real.userdata, .vtable = &vtable };
+    try testing.expectEqual(0, (try maintainCompilations(testing.allocator, io, tmp.dir, 0, true)).?.deleted);
+    defer Again.held.?.close(real);
+    _ = try tmp.dir.statFile(real, "bs/c/" ++ std.fmt.hex(@as(Hash, 0xa)) ++ "/lock", .{});
 }
 
 test "maintainCompilations deletes the files and directories that killed builds left in bs/tmp" {
