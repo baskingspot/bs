@@ -20,6 +20,9 @@ Changes a user of bs notices, newest first, in the
 - `bs build --watch` builds again when a C source that did not compile, or a header it reads, is repaired.
 - A build that runs out of memory ends with an error. One with a cache could wait forever.
 - Offsets over 2 GiB from a pointer, and elements of types larger than the address space, compile. More than 2 GiB of locals in one function is an error. bs crashed on all of them.
+- `bs build --watch` builds again after an edit of an object, archive or library that build.zig names.
+- A variable with a `linksection` is linked when anything in the program names it, so that `comptime { _ = &hook; }` puts a function into `.init_array`. C's entries run before Zig's of the same priority, as upstream.
+- `@rem` and `@mod` of the least `i64` by a run-time `-1` give 0 on x86_64, as at comptime. The program ended with a CPU trap, as Zig's does. A dense `switch` that reaches the last `u64` or `i64` no longer crashes bs.
 - What killed builds leave in the caches is deleted, and an incomplete `builtin.zig` in the global cache is written again. It failed every build with that target and options.
 - Types nested in many optionals, error unions or anonymous structs compile at once. The time doubled with each level: 22 optionals took 2.8 s.
 - `for (x) |_| {} else null` and other loops whose `else` alone gives the value, a null `[*c]T` where a `?*T` is expected, `@atomicLoad` through a volatile pointer, `@prefetch` of an optional pointer, and the address of a field of a register block from `@ptrFromInt` compile, where bs refused them.
