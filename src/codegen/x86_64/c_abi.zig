@@ -36,7 +36,8 @@ pub const Class = union(enum) { none, int, int_pair, sse, agg: [2]Eb, x87, memor
 /// The class of an argument, or of a result, of type `ty` on a CPU without
 /// AVX.
 pub fn classify(ip: *const InternPool, ty: Index, is_ret: bool) Class {
-    if (!Type.hasRuntimeBits(ip, ty)) return .none;
+    // `hasRuntimeBits` says yes to a vector of no elements.
+    if (!Type.hasRuntimeBits(ip, ty) or Type.abiSize(ip, ty) == 0) return .none;
     switch (Type.class(ip, ty)) {
         .float => return if (Type.floatBits(ip, ty) == 80) .x87 else .sse,
         .vector => return vectorClass(ip, ty, is_ret),

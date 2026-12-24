@@ -8710,6 +8710,7 @@ fn cVaArg(cg: *CodeGen, inst: Inst.Index, ty: Index, list: Ref) Error!void {
     }
     try cg.checkCVector(.c, ty, true);
     const class = cg.cClass(ty);
+    if (class == .none) return;
     const on_stack = try cg.e.newLabel();
     const done = try cg.e.newLabel();
     // The register class's offset field, its limit, and its stride.

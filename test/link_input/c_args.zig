@@ -35,7 +35,9 @@ export fn zig_calls_c() c_int {
     const b: A32 = .{ .a = 2 };
     const c: A64 = .{ .a = 3 };
     if (c_fixed(0, 0, 0, 0, 0, 1, 1, b, 4, c) != 34211) return 4;
-    if (c_variadic(2, @as(c_long, 1), b, c, @as(c_long, 4), b, c) != 645) return 5;
+    // A vector of no elements takes no place.
+    const none: @Vector(0, u8) = .{};
+    if (c_variadic(2, none, @as(c_long, 1), b, none, c, @as(c_long, 4), b, c) != 645) return 5;
     if (c_split(1, 0, 1, 3, a) != 532) return 6;
     return 0;
 }
