@@ -1268,6 +1268,27 @@ test "edit that states a declaration's type" {
     }.check);
 }
 
+// Taking a declaration's address reads its type and the rest of what it
+// declares, but not its value. Until that was in what the cache compares, a
+// function wrote to a variable that had become a constant.
+test "edit of how a declaration whose address is taken is declared" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            const Step = struct { decl: []const u8, code: u8 = 0, message: ?[]const u8 = null };
+            for ([_]Step{
+                .{ .decl = "var x: u8 = 5;", .code = 10 },
+                .{ .decl = "const x: u8 = 5;", .message = "cannot assign to constant" },
+                .{ .decl = "threadlocal var x: u8 = 5;", .message = "unable to resolve comptime value" },
+                .{ .decl = "var x: u8 = 5;", .code = 10 },
+                .{ .decl = "var x: u8 align(16) = 5;", .code = 25 },
+            }) |step| {
+                try p.write("m.zig", try p.arena.print("{s}\nconst p = &x;\nnoinline fn set() void {{\n    x = 9;\n}}\nnoinline fn alignment() u8 {{\n    return @typeInfo(@TypeOf(&x)).pointer.attrs.@\"align\" orelse 1;\n}}\npub fn main() u8 {{\n    set();\n    return p.* + alignment();\n}}\n", .{step.decl}));
+                if (step.message) |message| try p.expectErrors("m.zig", .{}, message) else try p.expectExit("m.zig", .{}, step.code);
+            }
+        }
+    }.check);
+}
+
 // An anonymous type's key numbers its instruction from the start of its
 // declaration, or of its field's type. Code put before two such types moves
 // the first onto the second's old key for one of these amounts. Neither the

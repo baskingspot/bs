@@ -2664,24 +2664,27 @@ pub const Keyer = struct {
     }
 };
 
-/// A resolved declaration's result: its value, and what dependents read
-/// besides it.
+/// A resolved declaration's result: its value, and what else of it
+/// dependents read.
 fn navResultHash(ip: *const InternPool, nav: *const InternPool.Nav) Hash {
+    return declHash(nav, ip.stableHash(nav.val));
+}
+
+/// What taking a declaration's address reads (`Sema.navRef`): its type, and
+/// what `navResultHash` adds. 0 before the type is known.
+fn navTyResultHash(ip: *const InternPool, nav: *const InternPool.Nav) Hash {
+    return declHash(nav, ip.stableHash(if (nav.status == .resolved) ip.typeOf(nav.val) else if (nav.ty_status == .resolved) nav.ty else return 0));
+}
+
+/// `of` with the declaration's own properties. Whether it states its type is
+/// one: code that takes the address depends on the value too if not.
+fn declHash(nav: *const InternPool.Nav, of: Hash) Hash {
     var h: std.hash.Wyhash = .init(8);
-    h.update(std.mem.asBytes(&ip.stableHash(nav.val)));
+    h.update(std.mem.asBytes(&of));
     h.update(&.{ @intFromBool(nav.is_const), @intFromBool(nav.is_threadlocal), @backingInt(nav.linkage), @intFromBool(nav.has_type) });
     h.update(std.mem.asBytes(&nav.alignment));
     const lo = h.final();
-    return @as(Hash, ip.stableHash(nav.val) >> 64 ^ lo) << 64 | lo;
-}
-
-/// The type of a declaration, 0 before it is known, and whether the
-/// declaration states it: code that takes the address depends on the value
-/// too if not (`Sema.ensureNavVal`).
-fn navTyResultHash(ip: *const InternPool, nav: *const InternPool.Nav) Hash {
-    const ty = if (nav.status == .resolved) ip.typeOf(nav.val) else if (nav.ty_status == .resolved) nav.ty else return 0;
-    const id = ip.stableHash(ty);
-    return if (nav.has_type) id else ~id;
+    return @as(Hash, of >> 64 ^ lo) << 64 | lo;
 }
 
 /// A container type's layout result: everything its `ContainerInfo` tells
