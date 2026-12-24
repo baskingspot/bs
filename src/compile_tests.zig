@@ -462,6 +462,54 @@ test "aarch64 frames hold no copies of large results" {
     }
 }
 
+// As Clang: 65 bools are the bits in a vector register, a pointer to an
+// argument takes 8 bytes of stack whatever it points to, and the one u128 of a
+// vector is returned in x0 and x1.
+test "aarch64 passes C vectors where Clang does" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const source =
+        \\export fn bools(_: @Vector(65, bool), x: i64) i64 {
+        \\    return x;
+        \\}
+        \\export fn pointer(_: i64, _: i64, _: i64, _: i64, _: i64, _: i64, _: i64, _: i64, a: i64, v: @Vector(8, i32)) i64 {
+        \\    return a + v[7];
+        \\}
+        \\export fn result(p: *const @Vector(1, u128)) @Vector(1, u128) {
+        \\    return p.*;
+        \\}
+        \\pub fn main() void {}
+    ;
+    const built = try build(pool.allocator(), .{
+        .root = main_file,
+        .files = &.{.{ .path = main_file, .bytes = source }},
+        .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .cpu_model = .baseline },
+    });
+    try testing.expectEqualStrings("", built.errors);
+    // The last stack argument each reads, as an offset from the first.
+    for ([_][]const u8{ "bools", "pointer" }, [_]?u32{ null, 8 }) |name, want| {
+        var last: ?u32 = null;
+        for (std.mem.bytesAsSlice(u32, findSymbol(built.image.?, name).?)) |word| {
+            const offset = word >> 10 & 0xfff;
+            // `ldr xT, [x29, #imm]`, `ldrb wT, [x29, #imm]`
+            const from_frame = switch (word & 0xffc0_03e0) {
+                0xf940_03a0 => offset * 8,
+                0x3940_03a0 => offset,
+                else => continue,
+            };
+            if (from_frame >= 16) last = @max(last orelse 0, from_frame - 16);
+        }
+        testing.expectEqual(want, last) catch |err| {
+            print("in {s}\n", .{name});
+            return err;
+        };
+    }
+    for (std.mem.bytesAsSlice(u32, findSymbol(built.image.?, "result").?)) |word| {
+        // `ldr x1, [xN, #imm]`, `ldp xT, x1, [xN, #imm]`
+        if (word & 0xffc0_001f == 0xf940_0001 or word & 0xffc0_7c00 == 0xa940_0400) break;
+    } else return error.TestUnexpectedResult;
+}
+
 // What two objects define in one COMDAT group is the first one's.
 test "COMDAT groups" {
     var pool: std.heap.ArenaAllocator = .init(testing.allocator);

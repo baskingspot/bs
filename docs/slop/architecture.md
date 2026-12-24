@@ -1080,10 +1080,12 @@ comptime arguments are run-time values in the lowered code (uucode's
   float aggregate (up to four members of one float type or one short
   vector type, `cHfa`) goes one member per v register, or whole on the
   stack once v0-v7 run out; a vector of at most 16 bytes goes in one v
-  register, a larger one by reference; a vector of 32 to 128 bools goes
-  as that many bool arguments (`bool_split`: x registers, then stack
-  slots of 8 bytes on Linux and 4 on Darwin) and returns in memory, as
-  LLVM lowers `<N x i1>` and Clang's `ext_vector_type` bools agree.
+  register, a larger one by reference; a vector of up to 32 bools goes as an
+  integer, and one of 64 or 128 as that many bool arguments
+  (`bool_split`: x registers, then stack slots of 8 bytes on Linux and 4
+  on Darwin), as Clang and LLVM lower `<N x i1>`. As results, vectors of
+  9 to 128 bools but 16 are in memory. Those of up to 8 or of 16 are not
+  where Clang returns them yet (a lane or register per bool).
   `aarch64_preserve_none` passes integers in x20-x28 then x0-x7; its
   callers save and restore x19-x28 around the call, and a function using
   it gets no allocated registers (`Ssa.no_regs`). f16 arithmetic is

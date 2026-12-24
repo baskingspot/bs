@@ -1633,10 +1633,9 @@ fn autoArgs(cg: *CodeGen, tys: []const Index, locs: ?[]ArgLoc) u32 {
 /// vector registers, one member each (`fpr_run`), and a vector of at most
 /// 16 bytes in one, as upstream's `aarch64/abi.zig` classifies them; a
 /// larger vector by the address of a copy.
-/// A vector of 32 to 128 bools is passed as that many bools, each as an
-/// argument of its own (`bool_split`), and returned in memory, as LLVM
-/// lowers `<N x i1>` (upstream's c_abi tests and Clang's `ext_vector_type`
-/// bools agree).
+/// A vector of 64 or 128 bools is passed as that many bools, each as an
+/// argument of its own (`bool_split`), as LLVM lowers `<N x i1>`. Clang
+/// makes an integer or a vector of the bits of others.
 const CClass = enum { none, int, int_pair, fpr, fpr_run, bool_split, indirect, unsupported };
 
 fn cClass(cg: *CodeGen, ty: Index) CClass {
@@ -1656,7 +1655,10 @@ fn cClass(cg: *CodeGen, ty: Index) CClass {
         // to 8 bools) goes as an integer.
         .vector => {
             const v = ip.keyPayload(.vector_type, ty);
-            if (v.child == .bool_type and v.len >= 32 and v.len <= 128) return .bool_split;
+            if (v.child == .bool_type) {
+                if (v.len == 64 or v.len == 128) return .bool_split;
+                if (v.len <= 32) return .int;
+            }
             return if (size > 16) .indirect else if (size >= 2) .fpr else .int;
         },
         .@"struct", .@"union" => if (cg.cHfa(ty) != null) return .fpr_run,
@@ -1665,10 +1667,16 @@ fn cClass(cg: *CodeGen, ty: Index) CClass {
     return if (size <= 8) .int else if (size <= 16) .int_pair else .indirect;
 }
 
-/// `cClass` for a result: a split bool vector is returned in memory.
+/// `cClass` for a result. Clang leaves a vector of up to 16 bytes to LLVM,
+/// which returns a 128-bit integer as one outside a vector, and the bools
+/// of `<N x i1>` in memory. It returns a few bools (up to 8, or 16) in a
+/// register or a lane each, which bs does not do yet: it returns the bits.
 fn cRetClass(cg: *CodeGen, ty: Index) CClass {
-    const c = cg.cClass(ty);
-    return if (c == .bool_split) .indirect else c;
+    if (cg.ip.keyAs(.vector_type, ty)) |v| {
+        if (v.child == .bool_type and v.len > 8 and v.len != 16) return .indirect;
+        if (v.len == 1 and Type.isInt(cg.ip, v.child) and Type.abiSize(cg.ip, v.child) == 16) return .int_pair;
+    }
+    return cg.cClass(ty);
 }
 
 /// A homogeneous floating-point aggregate: `n` (1 to 4) floats of `size`
@@ -1732,7 +1740,8 @@ fn cArgs(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var
         const alignment: u32 = @intCast(Type.abiAlignment(ip, ty));
         var l: ArgLoc = .none;
         if (linux) {
-            const slot = std.mem.alignForward(u32, stack, @max(8, @min(alignment, 16)));
+            // By reference, the slot holds an address.
+            const slot = std.mem.alignForward(u32, stack, if (class == .indirect) 8 else @max(8, @min(alignment, 16)));
             switch (class) {
                 .none, .unsupported => {},
                 .int, .indirect => if (gp < n_gpr) {
@@ -1791,10 +1800,11 @@ fn cArgs(cg: *CodeGen, cc: InternPool.CallingConvention, tys: []const Index, var
                 l = .{ .gpr = cGprs(cc)[gp] };
                 gp += 1;
             } else {
-                const a = if (Type.isInt(ip, ty) or Type.class(ip, ty) == .pointer) alignment else 8;
+                // Clang makes a u32 of a vector of bools here.
+                const a = if (Type.class(ip, ty) == .vector) 4 else if (Type.isInt(ip, ty) or Type.class(ip, ty) == .pointer) alignment else 8;
                 stack = std.mem.alignForward(u32, stack, a);
                 l = .{ .stack = stack };
-                stack += if (a == 8) std.mem.alignForward(u32, size, 8) else size;
+                stack += if (Type.class(ip, ty) == .vector) 4 else if (a == 8) std.mem.alignForward(u32, size, 8) else size;
             },
             .int_pair => {
                 // A 16-byte aligned integer starts at an even register; a
