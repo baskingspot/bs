@@ -22558,8 +22558,9 @@ const BcLowered = union(enum) {
     refused,
 };
 
-/// Lowers the body of `func_index` for the comptime evaluator.
-fn bcLower(zcu: *Zcu, func_index: Index, args: []const Index) Allocator.Error!BcLowered {
+/// Lowers the body of `func_index` for the comptime evaluator. Inlined, its
+/// `Sema` would be in the frame of every comptime call a recursion makes.
+noinline fn bcLower(zcu: *Zcu, func_index: Index, args: []const Index) Allocator.Error!BcLowered {
     const ip = &zcu.ip;
     const func = ip.keyPayload(.func, func_index);
     const fn_ty = ip.keyPayload(.func_type, func.ty);
