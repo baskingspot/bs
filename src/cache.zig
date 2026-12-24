@@ -75,6 +75,7 @@ pub fn lockCompilation(io: Io, local_cache: Io.Dir, key: Hash) !struct { Io.Dir,
         if (lock(io, dir)) |f| {
             errdefer f.close(io);
             if ((try f.stat(io)).nlink != 0) {
+                deleteTemporary(io, dir, null);
                 return .{ dir, f };
             }
             f.close(io);
@@ -116,6 +117,21 @@ pub fn lock(io: Io, dir: Io.Dir) !Io.File {
     // Records use for `maintainCompilations`.
     f.setTimestampsNow(io) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     return f;
+}
+
+/// Deletes the files that writers killed halfway left in `dir`: the names
+/// `createFileAtomic` gives a file it will rename into place, 16 hex digits.
+/// Without the lock on all writers of `dir`, only those changed before
+/// `before`.
+pub fn deleteTemporary(io: Io, dir: Io.Dir, before: ?Io.Timestamp) void {
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        if (e.kind != .file or e.name.len != 16) continue;
+        for (e.name) |c| (if (!std.ascii.isHex(c)) break) else {
+            if (before) |t| if ((dir.statFile(io, e.name, .{}) catch continue).mtime.compare(.gt, t)) continue;
+            dir.deleteFile(io, e.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+        }
+    }
 }
 
 /// The file in a global tool directory (`bs/o/<hash>`: the C++ runtime
@@ -431,8 +447,10 @@ pub fn maintainCompilations(gpa: Allocator, io: Io, local_cache: Io.Dir, max_byt
     return result;
 }
 
-/// Temporary files in `bs/tmp` (test binaries, deleted once they ran)
-/// older than this were left by a build that was killed.
+/// What is in `bs/tmp` (test binaries, deleted once they ran, and the
+/// directories where `CSource` compiles the C++ runtime and
+/// `BuildRunner.startHandoffs` collects names) longer than this was left by
+/// a build that was killed.
 const max_temporary_ns = 24 * std.time.ns_per_hour;
 
 fn trimTemporary(io: Io, local_cache: Io.Dir, now: Io.Timestamp) void {
@@ -440,9 +458,8 @@ fn trimTemporary(io: Io, local_cache: Io.Dir, now: Io.Timestamp) void {
     defer tmp.close(io);
     var it = tmp.iterate();
     while (it.next(io) catch null) |e| {
-        if (e.kind != .file) continue;
         const stat = tmp.statFile(io, e.name, .{}) catch continue;
-        if (stat.mtime.durationTo(now).toNanoseconds() > max_temporary_ns) tmp.deleteFile(io, e.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+        if (stat.mtime.durationTo(now).toNanoseconds() > max_temporary_ns) tmp.deleteTree(io, e.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     }
 }
 
@@ -607,6 +624,24 @@ test "maintainCompilations counts translate-c records with their outputs and evi
     try t.expectError(error.FileNotFound, tmp.dir.statFile(io, try std.mem.print(&buf, "o/{s}", .{&old}), .{}));
     _ = try tmp.dir.statFile(io, try std.mem.print(&buf, "bs/tc/{s}", .{&new}), .{});
     _ = try tmp.dir.statFile(io, try std.mem.print(&buf, "o/{s}/x.zig", .{&new}), .{});
+}
+
+test "maintainCompilations deletes the files and directories that killed builds left in bs/tmp" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const old = Io.Clock.real.now(io).addDuration(.fromNanoseconds(-2 * std.time.ns_per_day));
+    for ([_][]const u8{ "old", "new" }) |name| {
+        var buf: [32]u8 = undefined;
+        const path = try std.mem.print(&buf, "bs/tmp/{s}", .{name});
+        try tmp.dir.createDirPath(io, path);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(buf[16..], "bs/tmp/{s}/x", .{name}), .data = "" });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "bs/tmp/test", .data = "" });
+    for ([_][]const u8{ "bs/tmp/old", "bs/tmp/test" }) |path| try tmp.dir.setTimestamps(io, path, .{ .modify_timestamp = .{ .new = old } });
+    _ = try maintainCompilations(testing.allocator, io, tmp.dir, 1 << 30, true);
+    for ([_][]const u8{ "bs/tmp/old", "bs/tmp/test" }) |path| try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, path, .{}));
+    _ = try tmp.dir.statFile(io, "bs/tmp/new/x", .{});
 }
 
 test "setTimestamps takes a file another process deleted as not found" {

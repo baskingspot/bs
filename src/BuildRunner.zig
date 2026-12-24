@@ -130,11 +130,13 @@ test "bs build refuses release builds" {
 pub const handoff_env = "BS_HANDOFF_DIR";
 
 /// Makes the directory of `handoff_env` for one `bs build`, under the
-/// global cache, and puts it in `env` for the runner's compile steps.
+/// global cache's `bs/tmp`, which maintenance clears of what killed builds
+/// left (every `--watch` session ends so), and puts it in `env` for the
+/// runner's compile steps.
 pub fn startHandoffs(arena: Allocator, io: Io, env: *std.process.Environ.Map, global: []const u8) ![]const u8 {
     var nonce: [8]u8 = undefined;
     io.random(&nonce);
-    const dir = try Io.Dir.path.join(arena, &.{ global, "tmp", try arena.print("handoff-{x}", .{&nonce}) });
+    const dir = try Io.Dir.path.join(arena, &.{ global, "bs", "tmp", try arena.print("handoff-{x}", .{&nonce}) });
     try Io.Dir.cwd().createDirPath(io, dir);
     try env.put(handoff_env, dir);
     return dir;

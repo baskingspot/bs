@@ -558,6 +558,8 @@ pub fn maintain(gpa: Allocator, io: Io, dir: Io.Dir, options: MaintainOptions) !
     defer lock_file.close(io);
     if (!try lock_file.tryLock(io, .exclusive)) return .{};
     try dir.writeFile(io, .{ .sub_path = "scan", .data = "" });
+    // Half a merged pack, say. Builds write here without the lock.
+    cache.deleteTemporary(io, dir, options.now.subDuration(.fromNanoseconds(std.time.ns_per_day)));
     var result: MaintainResult = .{};
     // Packs written since this build opened the store count too.
     var others: std.ArrayList(OtherPack) = .empty;
@@ -1066,10 +1068,17 @@ test "the store's limit holds for ZIR written by builds that commit nothing" {
     try zd.writeFile(io, .{ .sub_path = zir_old, .data = bytes });
     try zd.setTimestamps(io, zir_old, .{ .modify_timestamp = .{ .new = now.addDuration(.fromNanoseconds(-std.time.ns_per_hour)) } });
     try zd.writeFile(io, .{ .sub_path = zir_new, .data = bytes });
+    // Half-written packs: one that a killed build left, and one in progress.
+    const half_old = "0123456789abcdef";
+    const half_new = "fedcba9876543210";
+    for ([_][]const u8{ half_old, half_new }) |name| try store_dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    try store_dir.setTimestamps(io, half_old, .{ .modify_timestamp = .{ .new = now.addDuration(.fromNanoseconds(-2 * std.time.ns_per_day)) } });
     // Due on the first build (no scan yet), not again within the interval.
     try t.expectEqual(1, maintainStale(gpa, io, store_dir, 3 << 19).?.evicted);
     try t.expectError(error.FileNotFound, zd.statFile(io, zir_old, .{}));
     _ = try zd.statFile(io, zir_new, .{});
+    try t.expectError(error.FileNotFound, store_dir.statFile(io, half_old, .{}));
+    _ = try store_dir.statFile(io, half_new, .{});
     try zd.writeFile(io, .{ .sub_path = zir_old, .data = bytes });
     try t.expectEqual(null, maintainStale(gpa, io, store_dir, 3 << 19));
     try store_dir.setTimestamps(io, "scan", .{ .modify_timestamp = .{ .new = now.addDuration(.fromNanoseconds(-scan_interval_ns)) } });
