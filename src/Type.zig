@@ -622,6 +622,12 @@ pub fn tupleOffset(ip: *const InternPool, ty: Index, field: ?usize) u64 {
     return std.mem.alignForward(u64, offset, max_align);
 }
 
+/// Whether `ty` is a tuple, not the anonymous struct (a tuple type with
+/// field names) of a literal such as `.{ .a = 1 }`.
+pub fn isTuple(ip: *const InternPool, ty: Index) bool {
+    return ip.keyTag(ty) == .tuple_type and ip.keyPayload(.tuple_type, ty).names.len == 0;
+}
+
 /// The value of field `i` of struct or tuple `ty` if it is a `comptime`
 /// field, else `.none`.
 pub fn comptimeFieldValue(ip: *const InternPool, ty: Index, i: usize) Index {
