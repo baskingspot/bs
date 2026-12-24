@@ -1,5 +1,6 @@
 //! exit: 0
 //! stdout: "f16\nf64\nf64\n?f32\nerror{X}!f64\n97\n1\n1\n1\n1\n1\n1\n0\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\nerror{Foo}!?[*:0]const u8\nerror{Foo}!?[*:0]const u8\n?[*:0]const u8\n[*c]c_int\n[*c]c_int\n[*c]const u8\n[*c]const u8\n[3]*const u8\n[*:0]align(2) const volatile u8\n[3]i32\n[]const u8\n[]const u8\nstruct { u32, i16 }\n*align(4) u32\n?*align(4) u32\n*align(1) anyopaque\n232\n232\n12502050\n1\n1\n1\n1\n1\n2\n"
+//! targets: x86_64-linux
 const rt = @import("rt.zig");
 pub const panic = rt.panic;
 pub export fn _start() callconv(.naked) noreturn { asm volatile ("call %[main:P]" : : [main] "X" (&main)); }

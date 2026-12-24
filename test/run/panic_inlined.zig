@@ -10,7 +10,7 @@
 //! stderr-contains: " in main ("
 //! stderr-contains: " in _start ("
 //! frames: leaf:22:13 middle:25:16 top:31:17 main:36:35
-
+//! targets: x86_64-linux
 // A panic in functions the backend inlines into `main` (`leaf`, `upper`,
 // `top`), through Sema's inline call of `middle`: the stack trace has the
 // frames of the uninlined calls, as upstream's, which `zig build test`

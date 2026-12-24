@@ -1,5 +1,6 @@
 //! exit: 0
 //! stderr: "4 5 6 7 true true\n"
+//! targets: x86_64-linux
 //! `callconv` with a union initializer, as upstream's test/c_abi writes
 //! it (`.{ .x86_64_sysv = .{} }`): the result type is
 //! `std.lang.CallingConvention`, so the literal initializes the union. The

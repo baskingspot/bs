@@ -47,7 +47,7 @@ The former core's tests were 300,000 lines, and moving them one by one would hav
 
 Start a process, or read and write files, only when nothing in memory can catch the bug (owner, 2026-12-23). What is left is what another program judges:
 
-- `zig build test-link` takes about 20 s: programs for aarch64-linux under qemu, compiled as one executable, and links that upstream's linker, glibc's loader, musl or an unwinder must accept.
+- `zig build test-link` takes about 20 s: `test/run`'s programs for aarch64-linux under qemu, compiled as one executable (`//! targets: x86_64-linux` keeps one out: x86 assembly, or a result that differs), and links that upstream's linker, glibc's loader, musl or an unwinder must accept.
 - `zig build test-build` takes about 10 s: one `bs build` project, because upstream's build runner is at the other end of the protocol.
 
 `just test` runs these two, the unit tests and the default suite.

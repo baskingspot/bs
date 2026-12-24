@@ -1,5 +1,6 @@
 //! exit: 0
 //! stdout: "7\n"
+//! targets: x86_64-linux
 const std = @import("std");
 const rt = @import("rt.zig");
 

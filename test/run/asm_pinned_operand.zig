@@ -1,5 +1,6 @@
 //! exit: 0
 //! stderr: "42 7\n"
+//! targets: x86_64-linux
 //! Inline assembly may name an operand pinned to a register (`{rax}`)
 //! in its template, as upstream: an indirect call through the input, and
 //! an output named at its own size.

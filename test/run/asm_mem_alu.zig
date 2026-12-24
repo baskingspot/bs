@@ -1,5 +1,6 @@
 //! exit: 0
 //! stderr: "23 7\n"
+//! targets: x86_64-linux
 //! Inline assembly may operate on memory with an ALU instruction, as
 //! compiler_rt's `__zig_probe_stack` does (`orl $0,16(%rsp)`), with an
 //! immediate or a register source.

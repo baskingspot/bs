@@ -1,5 +1,6 @@
 //! exit: 0
 //! stdout: "1\n1\n1\n1\n7\n6\n"
+//! targets: x86_64-linux
 //! Without runtime safety, `@memset` of `undefined` and a store of
 //! `undefined` write nothing, as upstream's `memset` and `store` (not
 //! their `_safe` forms): memory fresh from mmap stays zero, which code

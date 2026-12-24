@@ -2,6 +2,7 @@
 //! stderr-contains: "Segmentation fault at address 0x"
 //! stderr-contains: " in big ("
 //! stderr-contains: " in thread ("
+//! targets: x86_64-linux
 
 // A frame larger than a page touches each page as it grows the stack, as
 // upstream: a spawned thread whose frame is larger than its whole stack

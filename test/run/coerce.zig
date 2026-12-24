@@ -1,5 +1,6 @@
 //! exit: 0
 //! stdout: "4\nabcd\n7\n9\n0\nB\n3\n10\n3\n6\n8\n14\n44\n5\n"
+//! targets: x86_64-linux
 const rt = @import("rt.zig");
 pub const panic = rt.panic;
 

@@ -1,5 +1,6 @@
 //! exit: 0
 //! stderr: "5105 9009 7 3 7 72340172838076673 9 11 8\n"
+//! targets: x86_64-linux
 //! Variables and loads of them that get no register, among more live
 //! values than callee-saved registers across calls: a load reads the
 //! variable's slot as its own only while nothing stores to the variable,

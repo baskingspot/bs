@@ -785,7 +785,7 @@ fn addPrograms(b: *std.Build, bs: *std.Build.Step.Compile, step: *std.Build.Step
             }
             // A program's own `_start` is called, and is not the image's.
             var text = source;
-            for ([_][2][]const u8{ .{ "pub export fn _start", "pub fn _start" }, .{ ".name = \"_start\"", ".name = \"start\"" } }) |edit| {
+            for ([_][2][]const u8{ .{ "pub export fn _start", "pub fn _start" }, .{ ".name = \"_start\"", ".name = \"start\"" }, .{ "call %[main:P]", if (set == .aarch64) "bl %[main]" else "call %[main:P]" } }) |edit| {
                 text = std.mem.replaceOwned(u8, b.allocator, text, edit[0], edit[1]) catch @panic("OOM");
             }
             _ = files.add(b.fmt("run/{s}", .{path}), text);
@@ -825,8 +825,9 @@ fn inPrograms(file: []const u8, source: []const u8, set: Programs) bool {
     const libc = headerLine(source, "libc") != null;
     const targets = headerLine(source, "targets");
     if (headerLine(source, "flags") != null) return false;
-    // Those that link C for glibc are for both CPUs.
-    if (set == .aarch64) return if (targets) |t| std.mem.find(u8, t, "aarch64-linux") != null else libc and headerLine(source, "link") != null;
+    // Those that link C for glibc are for both CPUs, and those that link
+    // nothing without it.
+    if (set == .aarch64) return !editInMemory(source) and if (targets) |t| std.mem.find(u8, t, "aarch64-linux") != null else libc == (headerLine(source, "link") != null);
     for (needs_cpu) |f| if (std.mem.eql(u8, file, f)) return set == .glibc;
     if (libc != (set == .glibc)) return false;
     // compile_tests/edits.zig builds these from their earlier version.
@@ -1052,7 +1053,12 @@ fn compileCases(b: *std.Build) *std.Build.Module {
     }
     _ = files.addCopyFile(b.path("test/run/rt.zig"), "run/rt.zig");
     _ = files.addCopyFile(b.path("test/obj/lib.zig"), "obj/lib.zig");
-    w.writeAll("pub const obj_lib = @embedFile(\"obj/lib.zig\");\n") catch @panic("OOM");
+    w.writeAll("pub const obj_lib = @embedFile(\"obj/lib.zig\");\npub const aarch64_runner: ?[]const []const u8 = ") catch @panic("OOM");
+    if (aarch64LinuxRunner(b)) |runner| {
+        w.writeAll("&.{") catch @panic("OOM");
+        for (runner) |arg| w.print(" \"{f}\",", .{std.zig.fmtString(arg)}) catch @panic("OOM");
+        w.writeAll(" };\n") catch @panic("OOM");
+    } else w.writeAll("null;\n") catch @panic("OOM");
     return b.createModule(.{ .root_source_file = files.add("cases.zig", root.written()) });
 }
 
@@ -1136,7 +1142,8 @@ fn editInMemory(source: []const u8) bool {
 ///                               miscompiles or whose container-level
 ///                               assembly it drops
 ///   //! targets: <target> ...   the targets the program is for (default
-///                               x86_64-linux). aarch64-linux needs qemu's
+///                               x86_64-linux, and in `addPrograms`
+///                               aarch64-linux too). aarch64-linux needs qemu's
 ///                               user-mode emulator (`qemu-aarch64-static`
 ///                               or `qemu-aarch64` on PATH) on another
 ///                               host; aarch64-macos, a Mac

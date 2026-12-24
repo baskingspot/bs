@@ -1,5 +1,6 @@
 //! exit: 0
 //! stderr: "13 34\nOops 1\n11 7 3\n4 4\n"
+//! targets: x86_64-linux
 //! Results of a few hundred kilobytes returned through an error union
 //! take no frame copies (docs/slop/architecture.md, "Copy elision"):
 //! the callee builds its result in the caller's memory, even though an

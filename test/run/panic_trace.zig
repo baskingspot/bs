@@ -9,7 +9,7 @@
 //! stderr-contains: " in main ("
 //! stderr-contains: " in _start ("
 //! frames: inner:17:16 outer:21:17 main:27:14
-
+//! targets: x86_64-linux
 // Through std.start and std's default panic handler: the message, then a
 // stack trace that unwinds through every frame to `_start`, as upstream.
 const std = @import("std");

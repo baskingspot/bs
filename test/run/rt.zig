@@ -1,13 +1,25 @@
 //! Minimal runtime shared by the run tests: raw Linux syscalls, no std.
 
-pub fn write(fd: usize, buf: []const u8) usize {
-    return asm volatile ("syscall"
+const arm = @import("builtin").cpu.arch == .aarch64;
+
+fn syscall(number: usize, arg1: usize, arg2: usize, arg3: usize) usize {
+    return if (arm) asm volatile ("svc #0"
+        : [ret] "={x0}" (-> usize),
+        : [number] "{x8}" (number),
+          [arg1] "{x0}" (arg1),
+          [arg2] "{x1}" (arg2),
+          [arg3] "{x2}" (arg3),
+        : .{ .memory = true }) else asm volatile ("syscall"
         : [ret] "={rax}" (-> usize),
-        : [number] "{rax}" (1),
-          [arg1] "{rdi}" (fd),
-          [arg2] "{rsi}" (@intFromPtr(buf.ptr)),
-          [arg3] "{rdx}" (buf.len),
+        : [number] "{rax}" (number),
+          [arg1] "{rdi}" (arg1),
+          [arg2] "{rsi}" (arg2),
+          [arg3] "{rdx}" (arg3),
         : .{ .rcx = true, .r11 = true, .memory = true });
+}
+
+pub fn write(fd: usize, buf: []const u8) usize {
+    return syscall(if (arm) 64 else 1, fd, @intFromPtr(buf.ptr), buf.len);
 }
 
 pub fn print(s: []const u8) void {
@@ -31,11 +43,7 @@ pub fn printInt(n: u64) void {
 }
 
 pub fn exit(code: u8) noreturn {
-    asm volatile ("syscall"
-        :
-        : [number] "{rax}" (231),
-          [arg1] "{rdi}" (code),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+    _ = syscall(if (arm) 94 else 231, code, 0, 0);
     unreachable;
 }
 
@@ -157,16 +165,7 @@ pub const panic = struct {
         for (parts) |p| _ = write(2, p);
         _ = write(2, "\n");
         // kill(getpid(), SIGABRT)
-        const pid = asm volatile ("syscall"
-            : [ret] "={rax}" (-> usize),
-            : [number] "{rax}" (39),
-            : .{ .rcx = true, .r11 = true, .memory = true });
-        _ = asm volatile ("syscall"
-            : [ret] "={rax}" (-> usize),
-            : [number] "{rax}" (62),
-              [arg1] "{rdi}" (pid),
-              [arg2] "{rsi}" (6),
-            : .{ .rcx = true, .r11 = true, .memory = true });
+        _ = syscall(if (arm) 129 else 62, syscall(if (arm) 172 else 39, 0, 0, 0), 6, 0);
         exit(134);
     }
 };

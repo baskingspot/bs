@@ -61,7 +61,9 @@ pub fn main(init: std.process.Init) !u8 {
             var wait_status: i32 = undefined;
             while (linux.errno(linux.wait4(@intCast(pid), &wait_status, 0, null)) == .INTR) {}
             const arena = init.arena.allocator();
-            if (!try check(arena, std.Io.Dir.path.stem(p[0]), p[1], @bitCast(wait_status), try contents(arena, out[0]), try contents(arena, out[1]))) failed += 1;
+            // qemu adds a line for each process that aborts.
+            const stderr = try std.mem.replaceOwned(u8, arena, try contents(arena, out[1]), "qemu: uncaught target signal 6 (Aborted) - core dumped\n", "");
+            if (!try check(arena, std.Io.Dir.path.stem(p[0]), p[1], @bitCast(wait_status), try contents(arena, out[0]), stderr)) failed += 1;
         }
     }
     if (failed == 0) return 0;
@@ -73,7 +75,7 @@ pub fn main(init: std.process.Init) !u8 {
 /// as std's `callMain` is, which some programs' traces show.
 inline fn callMain(comptime file: type, init: std.process.Init) u8 {
     if (@hasDecl(file, "_start")) {
-        asm volatile ("jmp *%[start]"
+        asm volatile (if (builtin.cpu.arch == .aarch64) "br %[start]" else "jmp *%[start]"
             :
             : [start] "r" (&file._start),
         );

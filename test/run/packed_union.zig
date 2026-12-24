@@ -1,5 +1,6 @@
 //! exit: 0
 //! stdout: "2\n1\n65534\n-130814\n120\n-1\n4660\n-2147418248\n1\n120\n9\n1451\n171\n3\n17825793\n"
+//! targets: x86_64-linux
 const rt = @import("rt.zig");
 pub const panic = rt.panic;
 
