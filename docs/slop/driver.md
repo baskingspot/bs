@@ -42,6 +42,11 @@ ReleaseSafe also touches each page of a large frame, so that a stack overflow hi
 - `-fsanitize-thread`, `-ffuzz` and link-time optimization: such a build goes to upstream Zig.
 - Debug info has functions, inlined calls and lines, but no variables or types: a debugger cannot print locals.
 - Address spaces other than the generic one, and the calling conventions `x86_64_vectorcall`, `x86_64_regcall_v3_sysv` and `x86_64_interrupt`, fail the build.
+- C functions that pass or return some vectors of over 16 bytes fail the build with an error that names the type, on every CPU: vectors of `f80`; vectors of `bool` whose bytes, rounded up to 16, are fewer than the vector's size, such as those of 257 to 384; vectors in the Windows convention; and vectors of `f128` or `bool` as variadic arguments. Clang sizes a vector of `long double` by 10-byte elements. For those bool lengths its `sizeof` says 64 bytes, while its arrays and stack arguments take 48. Its variadic calls pass vectors of `f128` and `bool` in registers where its own `va_arg` reads memory. The Windows signatures differ from Clang's too.
+
+### C vectors of over 16 bytes
+
+`FuncGen.passing` and `result` give C functions of such vectors the LLVM signatures Clang gives them, and LLVM assigns the registers. With AVX a vector of up to 32 bytes is an argument in a register, with AVX-512 one of up to 64, and others are in memory. Clang is the reference, because upstream Zig passes vectors of 128-bit integers in registers where Clang has them in memory. Clang returns every vector as an LLVM value and does not count the pointer that LLVM may add among the arguments, so bs does the same. bs's own backend refuses all of these with AVX (architecture.md, "Where upstream supports more").
 
 ## `bs build` needs an installed Zig for its files, not to compile
 

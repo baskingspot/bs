@@ -31,12 +31,15 @@ const Program = struct {
     inputs: []const core.Input = &.{},
     target: std.Target.Query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline },
     format: core.diag.Format = .text,
+    /// Another mode's result is LLVM IR.
+    optimize: std.lang.Optimize = .debug,
 };
 
 fn build(arena: Allocator, program: Program) !Built {
     var s: Session = .init(std.heap.smp_allocator);
     defer s.deinit();
     s.target = try std.zig.system.resolveTargetQuery(testing.io, program.target);
+    s.optimize = program.optimize;
     const image = compile(&s, program) catch |err| switch (err) {
         error.AnalysisFailed, error.LinkFailed => {
             var out: Io.Writer.Allocating = .init(arena);
@@ -135,6 +138,84 @@ test "a program compiled from memory runs, and a file nobody supplies is an erro
 
     const missing = try build(arena, .{ .root = files[0].path, .files = files[0..2] });
     try testing.expectStringStartsWith(missing.errors, "none/app.zig:1:63: error[bad-import]: failed opening \"data\": FileNotFound\n");
+}
+
+// The signatures are those that Zig 0.17.1's Clang gives the same C functions.
+test "the release modes pass C vectors of over 16 bytes as Clang does, or refuse them" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const Case = struct {
+        type: []const u8,
+        /// What a function that takes and returns the type has: with neither
+        /// AVX nor AVX-512, with AVX, and with both.
+        params: [3][]const u8,
+        result: []const u8,
+    };
+    const models = [_]*const std.Target.Cpu.Model{ &std.Target.x86.cpu.x86_64, &std.Target.x86.cpu.x86_64_v3, &std.Target.x86.cpu.x86_64_v4 };
+    for (models, 0..) |model, level| {
+        const target: std.Target.Query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = model } };
+        for ([_]Case{
+            .{ .type = "@Vector(8, i32)", .params = .{ "ptr byval([32 x i8]) align 32", "<8 x i32>", "<8 x i32>" }, .result = "<8 x i32>" },
+            .{ .type = "@Vector(3, f64)", .params = .{ "ptr byval([32 x i8]) align 32", "<3 x double>", "<3 x double>" }, .result = "<3 x double>" },
+            .{ .type = "@Vector(33, u8)", .params = .{ "ptr byval([64 x i8]) align 64", "ptr byval([64 x i8]) align 64", "<33 x i8>" }, .result = "<33 x i8>" },
+            .{ .type = "@Vector(2, f128)", .params = .{ "ptr byval([32 x i8]) align 32", "<2 x fp128>", "<2 x fp128>" }, .result = "<2 x fp128>" },
+            .{ .type = "@Vector(256, bool)", .params = .{ "ptr byval([32 x i8]) align 32", "<256 x i1>", "<256 x i1>" }, .result = "<256 x i1>" },
+            .{ .type = "@Vector(385, bool)", .params = .{ "ptr byval([64 x i8]) align 64", "ptr byval([64 x i8]) align 64", "<385 x i1>" }, .result = "<385 x i1>" },
+            // In memory with AVX too.
+            .{ .type = "@Vector(2, u128)", .params = @splat("ptr byval([32 x i8]) align 32"), .result = "<2 x i128>" },
+        }) |case| {
+            // Vectors that go in registers leave none for the struct.
+            const built = try build(arena, .{
+                .root = main_file,
+                .files = &.{.{ .path = main_file, .bytes = try arena.print(
+                    \\const V = {s};
+                    \\const D = extern struct {{ a: f64, b: f64 }};
+                    \\pub const panic = @import("std").debug.no_panic;
+                    \\extern fn c(V, V, V, V, V, V, V, D, V) V;
+                    \\export fn z(a: V, b: V, e: V, f: V, g: V, h: V, i: V, d: D, j: V) V {{ return c(a, b, e, f, g, h, i, d, j); }}
+                    \\pub fn main() void {{}}
+                , .{case.type}) }},
+                .target = target,
+                .optimize = .fast,
+            });
+            try testing.expectEqualStrings("", built.errors);
+            const param = case.params[level];
+            const in_memory = param[0] == 'p';
+            for ([_][]const u8{ "define internal ", " = call " }) |start| {
+                const text = line: {
+                    var lines = std.mem.splitScalar(u8, built.image.?, '\n');
+                    while (lines.next()) |line| if (std.mem.cut(u8, line, start)) |parts| if (std.mem.startsWith(u8, parts[1], case.result)) break :line parts[1];
+                    std.debug.print("{s} on {s}: no '{s}{s}'\n", .{ case.type, model.name, start, case.result });
+                    return error.TestUnexpectedResult;
+                };
+                try testing.expectEqual(8, std.mem.count(u8, std.mem.cutScalar(u8, text, '(').?[1], param));
+                try testing.expectEqual(!in_memory, std.mem.find(u8, text, "ptr byval([16 x i8]) align 8") != null);
+                try testing.expectEqual(null, std.mem.find(u8, text, "sret"));
+            }
+        }
+
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "extern fn c(@Vector(2, f80)) void; export fn z(p: *@Vector(2, f80)) void { c(p.*); }", "of f80 as C does ('@Vector(2, f80)')" },
+            .{ "export fn z(p: *@Vector(3, f80)) @Vector(3, f80) { return p.*; }", "of f80 as C does ('@Vector(3, f80)')" },
+            .{ "export fn z(_: @Vector(257, bool)) void {}", "of this many bools as C does ('@Vector(257, bool)')" },
+            .{ "extern fn c() @Vector(384, bool); export fn z() void { _ = c(); }", "of this many bools as C does ('@Vector(384, bool)')" },
+            .{ "export fn z(_: @Vector(8, i32)) callconv(.{ .x86_64_win = .{} }) void {}", "in the Windows calling convention as C does ('@Vector(8, i32)')" },
+            .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(2, f128)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(2, f128)')" },
+            .{ "extern fn c(c_int, ...) void; export fn z(p: *@Vector(129, bool)) void { c(1, p.*); }", "as a variadic argument as C does ('@Vector(129, bool)')" },
+        }) |case| {
+            const built = try build(arena, .{
+                .root = main_file,
+                .files = &.{.{ .path = main_file, .bytes = try arena.print("{s} pub fn main() void {{}} pub const panic = @import(\"std\").debug.no_panic;", .{case[0]}) }},
+                .target = target,
+                .optimize = .fast,
+            });
+            testing.expect(std.mem.find(u8, built.errors, case[1]) != null) catch |err| {
+                std.debug.print("want '{s}' in '{s}'\n", .{ case[1], built.errors });
+                return err;
+            };
+        }
+    }
 }
 
 const main_file = "main.zig";

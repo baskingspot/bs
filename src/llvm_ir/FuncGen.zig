@@ -15,6 +15,7 @@ const c_abi = @import("../codegen/x86_64/c_abi.zig");
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");
+const IrPrint = @import("../Ir/print.zig");
 const Inst = Ir.Inst;
 const Ref = Inst.Ref;
 const Type = @import("../Type.zig");
@@ -854,10 +855,36 @@ const Passing = union(enum) {
     pieces: [2][]const u8,
 };
 
-fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Registers) Error!Passing {
+/// Refuses a vector of over 16 bytes that C passes or returns otherwise than
+/// bs would. `variadic`: an argument without a parameter.
+fn checkVector(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, variadic: bool) Error!void {
+    if (cc == .auto or cc == .naked or !c_abi.isWideVector(f.ip, ty)) return;
+    const child = Type.childType(f.ip, ty);
+    const why = if (cc == .x86_64_win)
+        "in the Windows calling convention"
+    else if (Type.class(f.ip, child) == .float and Type.floatBits(f.ip, child) == 80)
+        // Its size and alignment in C are of 10-byte elements.
+        "of f80"
+    else if (child == .bool_type and std.mem.alignForward(u64, (f.ip.keyPayload(.vector_type, ty).len + 7) / 8, 16) != Type.abiSize(f.ip, ty))
+        // Clang's `sizeof` has the size bs has, and its arrays and stack
+        // arguments have fewer bytes.
+        "of this many bools"
+    else if (variadic and (child == .bool_type or Type.class(f.ip, child) == .float and Type.floatBits(f.ip, child) == 128))
+        // Clang puts it in registers, and its `va_arg` reads memory.
+        "as a variadic argument"
+    else
+        return;
+    var name: Writer.Allocating = .init(f.arena);
+    try IrPrint.printType(f.ip, ty, &name.writer);
+    return f.unsupported("bs cannot pass or return a vector of over 16 bytes {s} as C does ('{s}'); use a pointer to it", .{ why, name.written() });
+}
+
+/// `variadic`: the argument has no parameter.
+fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Registers, variadic: bool) Error!Passing {
     const how = f.m.repr(ty);
     if (how == .none) return .none;
     const size = Type.abiSize(f.ip, ty);
+    try f.checkVector(cc, ty, variadic);
     switch (cc) {
         .auto => return if (how == .memory) .reference else if (f.m.isSlice(ty)) .slice else .value,
         .x86_64_win => {
@@ -868,6 +895,11 @@ fn passing(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index, regs: *Regi
             };
         },
         .c, .x86_64_preserve_none => {
+            if (c_abi.isWideVector(f.ip, ty)) {
+                if (variadic or !c_abi.inWideRegister(f.ip, &f.m.zcu.cpu, ty)) return .stack;
+                regs.vector -|= 1;
+                return .value;
+            }
             const class = c_abi.classify(f.ip, ty, false);
             const is_vector = Type.class(f.ip, ty) == .vector;
             switch (class) {
@@ -927,6 +959,7 @@ fn result(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index) Error!Result
     if (how == .none) return .{ .text = "void", .in_memory = false, .coerced = null };
     const in_memory: Result = .{ .text = "void", .in_memory = true, .coerced = null };
     const size = Type.abiSize(f.ip, ty);
+    try f.checkVector(cc, ty, false);
     const parts: [2][]const u8 = switch (cc) {
         .auto => return if (how == .memory) in_memory else .{ .text = try f.text(ty), .in_memory = false, .coerced = null },
         .naked => return .{ .text = "void", .in_memory = false, .coerced = null },
@@ -934,7 +967,11 @@ fn result(f: *FuncGen, cc: InternPool.CallingConvention, ty: Index) Error!Result
             1, 2, 4, 8 => .{ try f.arena.print("i{d}", .{size * 8}), "" },
             else => if (how == .value and size == 16) .{ "<2 x i64>", "" } else return in_memory,
         },
-        .c, .x86_64_preserve_none => switch (c_abi.classify(f.ip, ty, true)) {
+        .c, .x86_64_preserve_none => if (c_abi.isWideVector(f.ip, ty))
+            // LLVM chooses the registers, or a pointer that Clang does not
+            // count as an argument.
+            return .{ .text = try f.text(ty), .in_memory = false, .coerced = null }
+        else switch (c_abi.classify(f.ip, ty, true)) {
             .none => unreachable, // it has runtime bits
             .memory => return in_memory,
             .agg => |p| try f.pieces(p, size),
@@ -1029,7 +1066,7 @@ fn signature(f: *FuncGen, w: *Writer, func: InternPool.Func, ty: InternPool.Func
         const arg = datas[@backingInt(inst)].arg;
         const no_alias = arg.index < 32 and ty.noalias_bits >> @intCast(arg.index) & 1 != 0;
         const p = try f.newName("a");
-        const how = try f.passing(cc, arg.ty, &regs);
+        const how = try f.passing(cc, arg.ty, &regs, false);
         if (how == .none) continue;
         try separate(w, &first);
         try f.set(inst, switch (how) {
@@ -1108,7 +1145,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
     }
     for (f.ir.refSlice(x.end, x.data.args_len), 0..) |arg, i| {
         const arg_ty = f.typeOf(arg);
-        const how = try f.passing(cc, arg_ty, &regs);
+        const how = try f.passing(cc, arg_ty, &regs, i >= ty.param_types.len);
         if (how == .none) continue;
         const no_alias = i < 32 and ty.noalias_bits >> @intCast(i) & 1 != 0;
         try separate(w, &first);
@@ -1151,7 +1188,7 @@ fn call(f: *FuncGen, inst: Inst.Index) Error!void {
             try separate(&params.writer, &first_param);
             try params.writer.writeAll("ptr");
         }
-        for (ty.param_types) |p| switch (try f.passing(cc, p, &fixed)) {
+        for (ty.param_types) |p| switch (try f.passing(cc, p, &fixed, false)) {
             .none => {},
             .value => {
                 try separate(&params.writer, &first_param);
@@ -1199,7 +1236,9 @@ fn setLoaded(f: *FuncGen, inst: Inst.Index, ty: Index, ptr: []const u8, a: Acces
 /// so this is the psABI's algorithm (3.5.7).
 fn vaArg(f: *FuncGen, ty: Index, list: []const u8) Error![]const u8 {
     const size = Type.abiSize(f.ip, ty);
-    if (f.ip.keyPayload(.func_type, f.ip.keyPayload(.func, f.ir.func).ty).cc == .x86_64_win) {
+    const cc = f.ip.keyPayload(.func_type, f.ip.keyPayload(.func, f.ir.func).ty).cc;
+    try f.checkVector(cc, ty, true);
+    if (cc == .x86_64_win) {
         // An 8-byte slot, with the address of what is not 1, 2, 4 or 8 bytes.
         const at = try f.def("load ptr, ptr {s}, align 8", .{list});
         try f.put("store ptr {s}, ptr {s}, align 8", .{ try f.offset(at, 8), list });

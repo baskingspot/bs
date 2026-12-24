@@ -30,6 +30,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Fixed
 
+- ReleaseSafe, ReleaseFast and ReleaseSmall builds for a CPU with AVX (`-mcpu=x86_64_v3`, `x86_64_v4`, `+avx` and the like) pass and return vectors of over 16 bytes to and from C as Clang does. bs passed them as on a CPU without AVX, so `@Vector(256, bool)`, `@Vector(8, i32)` and others reached C with the wrong contents. Those that bs cannot pass as Clang does are errors on every CPU: vectors of `f80`, of 257 to 384 `bool`s and some longer ones, those in the Windows calling convention, and variadic ones of `f128` or `bool`.
 - Linking a shared library (`libf.so`) into a program for musl is an error that says bs links musl only statically. bs left the library out and reported its functions as undefined symbols.
 - An aarch64 Linux program with more than about 112 MB of constants, such as flow with its tree-sitter tables, links against musl. bs failed with `'.text.__cxa_thread_atexit' calls '…', which is out of range`: a call to a weak function that nothing defines was linked as a branch to address 0. It goes to the next instruction now, as upstream's.
 - On aarch64, Debug builds no longer copy large structs through the stack on their way to where they are stored: a function builds its result in its caller's variable, as on x86_64. A caller of std's `flate.Compress.init` needs 545 KiB of stack where it needed 1242 KiB, and deep calls that overflowed a 1 MiB stack fit.

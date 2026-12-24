@@ -1,6 +1,8 @@
 //! How the x86_64 System V C convention passes a value, by its type
 //! (psABI 3.2.3). bs's own backend and the LLVM emitter both follow it.
 
+const std = @import("std");
+
 const InternPool = @import("../../InternPool.zig");
 const Index = InternPool.Index;
 const Type = @import("../../Type.zig");
@@ -30,7 +32,8 @@ pub const Eb = enum { none, int, sse, sseup, x87, x87up, memory };
 ///   rest in 8-byte slots of the outgoing area.
 pub const Class = union(enum) { none, int, int_pair, sse, agg: [2]Eb, x87, memory, xwords: u8, qwords3: Eb, elems: u8 };
 
-/// The class of an argument, or of a result, of type `ty`.
+/// The class of an argument, or of a result, of type `ty` on a CPU without
+/// AVX. The LLVM emitter asks it only about vectors of up to 16 bytes.
 pub fn classify(ip: *const InternPool, ty: Index, is_ret: bool) Class {
     if (!Type.hasRuntimeBits(ip, ty)) return .none;
     switch (Type.class(ip, ty)) {
@@ -89,6 +92,28 @@ fn vectorClass(ip: *const InternPool, ty: Index, is_ret: bool) Class {
         if (bytes == 32 or bytes == 64) return .{ .xwords = @intCast(bytes / 16) };
     }
     return .memory;
+}
+
+/// Whether vector `ty` has over 16 bytes, as elements or as one bit each.
+pub fn isWideVector(ip: *const InternPool, ty: Index) bool {
+    if (Type.class(ip, ty) != .vector) return false;
+    const v = ip.keyPayload(.vector_type, ty);
+    return if (v.child == .bool_type) v.len > 128 else Type.abiSize(ip, v.child) * v.len > 16;
+}
+
+/// Whether the C convention passes wide vector `ty` in the YMM or ZMM
+/// registers of `cpu` rather than in memory, as Clang does. It counts a
+/// vector of bools so too, and leaves to LLVM where its elements go.
+pub fn inWideRegister(ip: *const InternPool, cpu: *const std.Target.Cpu, ty: Index) bool {
+    const register: u64 = if (cpu.has(.x86, .avx512f)) 64 else if (cpu.has(.x86, .avx)) 32 else return false;
+    const v = ip.keyPayload(.vector_type, ty);
+    if (v.child == .bool_type) return v.len <= 8 * register;
+    if (Type.class(ip, v.child) == .float and Type.floatBits(ip, v.child) == 80) return false;
+    const size = Type.abiSize(ip, v.child);
+    // Those of 128-bit integers are in memory, as GCC has them; upstream's
+    // are not.
+    if (size == 16 and Type.isInt(ip, v.child)) return false;
+    return size * v.len <= register;
 }
 
 /// Merges the classes of the bytes `ty` covers at offset `off` into
