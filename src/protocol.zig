@@ -49,6 +49,25 @@ test "listen: only complete updates run, and exit leaves later frames unread" {
     }
 }
 
+/// An update of `serve` that met a source that changed since it read it.
+/// `bs build --watch` forgets what a step reads before it asks for an
+/// update, so it would never again update one that ended without an answer.
+const Restart = struct {
+    /// Set for a `serve` that answers an update that another began: the
+    /// input that one had read and not used yet, in hexadecimal.
+    const variable = "BS_LISTEN_RESTART";
+
+    var io: Io = undefined;
+    var argv: []const []const u8 = undefined;
+    var environ: std.process.Environ.Map = undefined;
+
+    /// Replaces this process with one that does the update. Like a build
+    /// that is killed, this one leaves the cache as it was or done.
+    fn startOver() void {
+        std.process.replace(io, .{ .argv = argv, .environ_map = &environ }) catch {}; // ziglint-ignore: Z026 -- the caller reports what changed
+    }
+};
+
 /// Serves std's compiler protocol (std/zig/Server.zig) on stdin and stdout,
 /// as upstream's `--listen=-`: `zig build`'s compile steps send `update`
 /// and then `exit`. Each update builds into `<local cache>/o/<digest>/`
@@ -61,9 +80,25 @@ pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Opt
     var in = Io.File.stdin().readerStreaming(io, &in_buf);
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
+
+    var restarted = false;
+    if (init.environ_map.get(Restart.variable)) |unread| {
+        in.interface.end = (try std.fmt.hexToBytes(&in_buf, unread)).len;
+        restarted = true;
+        // Not for the processes this one starts.
+        _ = init.environ_map.swapRemove(Restart.variable);
+    }
+    const arena = init.arena.allocator();
+    const argv = try arena.dupe([]const u8, args);
+    argv[0] = try std.process.executablePathAlloc(io, arena);
+    Restart.io = io;
+    Restart.argv = argv;
+    Restart.environ = try init.environ_map.clone(arena);
+    Frontend.start_over = Restart.startOver;
+
     // The release whose build runner asks: it fails the step on another.
-    try server.serveStringMessage(.zig_version, toolchain.version);
-    try server.serveConfig(.{ .flags = .{
+    if (!restarted) try server.serveStringMessage(.zig_version, toolchain.version);
+    if (!restarted) try server.serveConfig(.{ .flags = .{
         .output_mode = switch (opts.command) {
             .build_obj, .test_obj => .Obj,
             .build_lib => .Lib,
@@ -83,7 +118,10 @@ pub fn serve(init: std.process.Init, args: []const []const u8, opts: options.Opt
     var listener: Listener = try .open(init, args, opts);
     const root_node = std.Progress.start(io, .{});
     defer root_node.end();
-    while (try nextUpdate(&server)) {
+    while (restarted or try nextUpdate(&server)) {
+        restarted = false;
+        var unread_buf: [2 * in_buf.len]u8 = undefined;
+        try Restart.environ.put(Restart.variable, std.mem.print(&unread_buf, "{x}", .{in.interface.buffered()}) catch unreachable);
         const reply = try listener.update(root_node);
         if (reply.inputs.len != 0) try server.serveStringMessage(.file_system_inputs, reply.inputs);
         switch (reply.outcome) {

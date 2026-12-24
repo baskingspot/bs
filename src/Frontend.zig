@@ -532,10 +532,9 @@ fn mapOrLower(fe: *const Frontend, f: *File) Allocator.Error!void {
     const arena = arena_state.allocator();
     const src = Io.Dir.cwd().readFileAllocOptions(io, f.display_path, arena, .unlimited, .of(u8), 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => fatalFile(f.display_path, err),
+        else => changedFile(f.display_path, err),
     };
-    if (!std.mem.eql(u8, &hashSource(src), &f.content_hash))
-        std.process.fatal("'{s}' changed during compilation", .{f.display_path});
+    if (!std.mem.eql(u8, &hashSource(src), &f.content_hash)) changedFile(f.display_path, null);
     const ast: Ast = try .parse(arena, src, .{ .mode = .zig });
     const zir = try AstGen.generate(arena, ast);
     if (fe.blobCache()) |blobs| blobs.saveZir(gpa, io, f.content_hash, &zir, try .of(arena, &zir)) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
@@ -677,12 +676,11 @@ fn syntaxOf(fe: *const Frontend, index: File.Index) Allocator.Error!*const Synta
     if (f.syntax) |*s| return s;
     const src = Io.Dir.cwd().readFileAllocOptions(fe.io, f.display_path, fe.gpa, .unlimited, .of(u8), 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => fatalFile(f.display_path, err),
+        else => changedFile(f.display_path, err),
     };
     errdefer fe.gpa.free(src);
     // Spans into a different source than the ZIR came from would be wrong.
-    if (!std.mem.eql(u8, &hashSource(src), &f.content_hash))
-        std.process.fatal("'{s}' changed during compilation", .{f.display_path});
+    if (!std.mem.eql(u8, &hashSource(src), &f.content_hash)) changedFile(f.display_path, null);
     f.syntax = .{ .source = src, .tree = try Ast.parse(fe.gpa, src, .{ .mode = .zig }) };
     return &f.syntax.?;
 }
@@ -2181,6 +2179,16 @@ fn tokenLoc(fe: *Frontend, errors: *std.zig.ErrorBundle.Wip, job: *const Job, to
 /// A whole file as an error location, as upstream's (line 1, column 1).
 fn wholeFileLoc(errors: *std.zig.ErrorBundle.Wip, path: []const u8) !std.zig.ErrorBundle.SourceLocationIndex {
     return errors.addSourceLocation(.{ .src_path = try errors.addString(path), .line = 0, .column = 0, .span_start = 0, .span_main = 0, .span_end = 0 });
+}
+
+/// If set, called when a source is not what this build read before: starts
+/// the build over, in place of this process.
+pub var start_over: ?*const fn () void = null;
+
+fn changedFile(path: []const u8, err: ?anyerror) noreturn {
+    if (err == null or err.? == error.FileNotFound) if (start_over) |f| f();
+    if (err) |e| fatalFile(path, e);
+    std.process.fatal("'{s}' changed during compilation", .{path});
 }
 
 fn fatalFile(path: []const u8, err: anyerror) noreturn {

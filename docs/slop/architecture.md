@@ -8590,6 +8590,11 @@ state. Built for step 1:
   built yet; nothing scans `o/`, which upstream's outputs share).
   bs also creates `<local cache>/tmp`, which upstream's compiler creates
   and the runner writes into.
+- **Every update gets an answer.** The runner forgets a step's inputs before
+  it asks for an update, so a step whose bs ends without an answer is never
+  built again under `--watch`. bs reads a source again to show its errors;
+  when it has changed by then, bs replaces itself with a new process
+  (`Restart` in protocol.zig), which does the update from the start.
 - **Every input is reported,** the zig lib directory's files too, so that
   `--watch` sees an edit there, since 2026-12-23. They are about 700 of a
   configure script's 720. The runner records the configure script's inputs in
