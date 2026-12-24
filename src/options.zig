@@ -192,8 +192,8 @@ pub const Options = struct {
     /// of C sources and objects only: its root file is bs's
     /// (`Builtin.c_main`), and in an executable C defines `main`.
     c_root: bool = false,
-    /// An executable linked from objects alone (with `c_root`): as
-    /// upstream's, without the C runtimes, which C sources would bring.
+    /// An executable linked from objects alone (with `c_root`), one of
+    /// which has the entry point.
     objects_only: bool = false,
     c_global_cc_argv: []const []const u8 = &.{},
     /// `std.zig.system.NativePaths`' include directories, which upstream's
@@ -348,19 +348,21 @@ const ignored_flags: std.StaticStringMap(void) = .initComptime(.{
     .{"-dead_strip_dylibs"},             .{"-ObjC"},
     .{"--discard-all"},                  .{"-fubsan-rt"},
     .{"-fno-ubsan-rt"},                  .{"-fdll-export-fns"},
-    .{"--enable-new-dtags"},             .{"--disable-new-dtags"},
     .{"-feach-lib-rpath"},               .{"-fno-each-lib-rpath"},
     .{"-fno-lto"},                       .{"-fno-sanitize-coverage-trace-pc-guard"},
     .{"-fincremental"},                  .{"-fno-incremental"},
     .{"--debug-rt"},                     .{"-femit-bin"},
     .{"--compress-debug-sections=none"}, .{"-fno-dll-export-fns"},
     .{"-fno-sanitize-thread"},           .{"--verbose-cimport"},
+    .{"-fno-emit-implib"},               .{"-fno-emit-llvm-bc"},
+    .{"-fno-emit-llvm-ir"},              .{"-fno-emit-h"},
 });
 
 /// Ignored options that take a parameter.
 const ignored_flags_with_arg: std.StaticStringMap(void) = .initComptime(.{
     .{"--error-limit"},    .{"--debug-log"},
     .{"-current_version"}, .{"-compatibility_version"},
+    .{"--color"},
 });
 
 /// An option with a parameter that bs has no code for. It is accepted where
@@ -369,7 +371,7 @@ const LinkSetting = struct {
     name: Name,
     value: []const u8,
 
-    const Name = enum { @"-iquote", @"--libc", @"--dynamic-linker", @"--image-base", @"-z" };
+    const Name = enum { @"-iquote", @"--libc", @"--dynamic-linker", @"--image-base", @"-z", @"-mcmodel", @"-needed-l", @"-weak-l" };
 
     fn holds(s: LinkSetting, opts: *const Options) bool {
         const macos = opts.bs_target == .aarch64_macos;
@@ -383,8 +385,18 @@ const LinkSetting = struct {
             else
                 !opts.link_libc or opts.musl or std.mem.eql(u8, s.value, Glibc.interp(if (opts.bs_target.arch() == .aarch64) .aarch64 else .x86_64)),
             .@"--image-base" => !executable and !opts.dynamic,
-            // ELF only, and how bs links.
-            .@"-z" => macos or (!executable and !opts.dynamic) or std.mem.eql(u8, s.value, "relro") or std.mem.eql(u8, s.value, "now"),
+            // ELF only, and how bs links: its pages have 4096 bytes, no image
+            // needs text relocations, and an executable leaves no name
+            // undefined.
+            .@"-z" => macos or (!executable and !opts.dynamic) or for ([_][]const u8{ "relro", "now", "notext", "undefs", "max-page-size=4096", "common-page-size=4096" }) |same| {
+                if (std.mem.eql(u8, s.value, same)) break true;
+            } else executable and std.mem.eql(u8, s.value, "defs"),
+            // What bs's code needs of its addresses.
+            .@"-mcmodel" => std.mem.eql(u8, s.value, "default") or std.mem.eql(u8, s.value, "small"),
+            // Upstream's own ELF linker takes them as `-l`; lld, which links
+            // C alone, lists the library even if nothing uses it.
+            .@"-needed-l" => macos or !opts.c_root,
+            .@"-weak-l" => !macos and !opts.c_root,
         };
     }
 };
@@ -418,7 +430,6 @@ const unsupported_flags: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "-fsanitize-coverage-trace-pc-guard", "bs does not instrument coverage ('-fsanitize-coverage-trace-pc-guard')" },
     .{ "-rcflags", "bs does not compile Windows resources ('-rcflags')" },
     .{ "-x", "bs does not compile C sources ('-x'); build this step with upstream zig" },
-    .{ "-mcmodel", "bs only supports the default code model ('-mcmodel')" },
     .{ "--script", "bs does not support linker scripts ('--script'); build this step with upstream zig" },
     .{ "--subsystem", "bs does not target Windows ('--subsystem')" },
     .{ "-municode", "bs does not target Windows ('-municode')" },
@@ -449,6 +460,9 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     var mcpu: ?[]const u8 = null;
     var lib_search: LibQuery.Search = .{};
     var rpaths: std.ArrayList([]const u8) = .empty;
+    // `--disable-new-dtags`: DT_RPATH, which the libraries' own searches
+    // use too.
+    var old_dtags = false;
     var force_undefined: std.ArrayList([]const u8) = .empty;
     var sysroot = false;
     var deps: std.ArrayList([]const u8) = .empty;
@@ -674,7 +688,7 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             try link_inputs.append(arena, "");
         } else if (std.mem.eql(u8, arg, "-weak_framework")) {
             setUnsupported(&opts, "bs does not link weak frameworks yet ('-weak_framework {s}')", arena, .{nextArg(args, &i, arg)});
-        } else if (std.mem.eql(u8, arg, "-L")) {
+        } else if (std.mem.eql(u8, arg, "-L") or std.mem.eql(u8, arg, "--library-directory")) {
             try lib_dirs.append(arena, nextArg(args, &i, arg));
         } else if (std.mem.startsWith(u8, arg, "-L")) {
             try lib_dirs.append(arena, arg[2..]);
@@ -686,6 +700,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             opts.allow_undefined_version = arg[2] == 'u';
         } else if (std.mem.eql(u8, arg, "-rpath")) {
             try rpaths.append(arena, nextArg(args, &i, arg));
+        } else if (std.mem.eql(u8, arg, "--enable-new-dtags") or std.mem.eql(u8, arg, "--disable-new-dtags")) {
+            old_dtags = arg[2] == 'd';
         } else if (std.mem.eql(u8, arg, "-install_name")) {
             // A parameter, not a response file, though it starts with `@`.
             opts.install_name = nextArg(args, &i, arg);
@@ -700,6 +716,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             opts.use_llvm = arg[2] == 'l';
         } else if (std.meta.stringToEnum(LinkSetting.Name, arg)) |name| {
             try link_settings.append(arena, .{ .name = name, .value = nextArg(args, &i, arg) });
+        } else if (std.mem.cutPrefix(u8, arg, "-mcmodel=")) |value| {
+            try link_settings.append(arena, .{ .name = .@"-mcmodel", .value = value });
         } else if (ignored_flags.has(arg)) {
             // Changes nothing bs does.
         } else if (ignored_flags_with_arg.has(arg)) {
@@ -736,13 +754,11 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
             opts.data_sections = true;
         } else if (std.mem.startsWith(u8, arg, "-ofmt=")) {
             if (!std.mem.eql(u8, arg, "-ofmt=elf")) setUnsupported(&opts, "bs emits ELF on Linux only ('{s}')", arena, .{arg});
-        } else if (std.mem.startsWith(u8, arg, "-l") and glibc_libs.has(arg[2..])) {
-            opts.link_libc = true;
-        } else if (std.mem.startsWith(u8, arg, "-l") and libcpp_names.has(arg[2..])) {
-            opts.link_libcpp = true;
-            opts.link_libc = true;
-        } else if (std.mem.startsWith(u8, arg, "-l") or std.mem.eql(u8, arg, "--library")) {
-            const name = if (std.mem.eql(u8, arg, "-l") or std.mem.eql(u8, arg, "--library")) nextArg(args, &i, arg) else arg[2..];
+        } else if (std.mem.startsWith(u8, arg, "-l") or std.mem.eql(u8, arg, "--library") or std.mem.startsWith(u8, arg, "-needed-l") or std.mem.startsWith(u8, arg, "-weak-l")) {
+            const joined = if (arg[1] == '-') "" else arg[std.mem.findScalar(u8, arg, 'l').? + 1 ..];
+            const name = if (joined.len == 0) nextArg(args, &i, arg) else joined;
+            if (arg[1] == 'n') try link_settings.append(arena, .{ .name = .@"-needed-l", .value = name });
+            if (arg[1] == 'w') try link_settings.append(arena, .{ .name = .@"-weak-l", .value = name });
             if (glibc_libs.has(name)) {
                 opts.link_libc = true;
             } else if (libcpp_names.has(name)) {
@@ -752,8 +768,6 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
                 try libs.append(arena, .{ .name = name, .at = link_inputs.items.len, .search = lib_search });
                 try link_inputs.append(arena, "");
             }
-        } else if (std.mem.startsWith(u8, arg, "-needed-l") or std.mem.startsWith(u8, arg, "-weak-l")) {
-            setUnsupported(&opts, "bs does not link libc or system libraries ('{s}'); build this step with upstream zig", arena, .{arg});
         } else if (unsupported_flags.get(arg)) |msg| {
             setUnsupported(&opts, "{s}", arena, .{msg});
             // Their parameters: the C flags up to `--`, the language.
@@ -808,6 +822,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     }
     if (opts.exe_dynamic and !opts.link_libc and command != .build_lib)
         setUnsupported(&opts, "bs links executables statically unless they link libc ('-dynamic'); add -lc or build this step with upstream zig", arena, .{});
+    if (link_mode == .static and opts.link_libc and (opts.linux == null or opts.linux.?.abi != .musl) and opts.bs_target != .aarch64_macos and !command.isObj() and command != .build_lib)
+        setUnsupported(&opts, "bs links glibc only dynamically ('-static'); use a musl target or build this step with upstream zig", arena, .{});
     // ld64, which upstream's Mach-O links follow, has no version scripts.
     if (opts.version_script != null and opts.dynamic and opts.bs_target == .aarch64_macos)
         setUnsupported(&opts, "bs does not support version scripts ('--version-script') on aarch64-macos, whose linkers have none; use symbol visibility instead", arena, .{});
@@ -944,6 +960,8 @@ pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.En
     if (native) try rpaths.appendSlice(arena, search_dirs.items[0..n_explicit_dirs]);
     var unique_rpaths: std.array_hash_map.String(void) = .empty;
     for (rpaths.items) |r| try unique_rpaths.put(arena, r, {});
+    if (unique_rpaths.count() != 0 and old_dtags and opts.bs_target != .aarch64_macos)
+        setUnsupported(&opts, "bs writes library paths only as DT_RUNPATH ('--disable-new-dtags')", arena, .{});
     if (unique_rpaths.count() != 0) opts.runpath = try std.mem.join(arena, ":", unique_rpaths.keys());
     opts.modules = modules.items;
     // A root file given by position owns what no -M took, as upstream's;
@@ -1360,6 +1378,15 @@ test "an option bs has no code for is refused where it would change the output" 
         .{ .args = &.{ "-z", "lazy", "-dynamic" }, .command = .build_lib },
         .{ .args = &.{ "-z", "defs" }, .command = .build_obj, .refused = false },
         .{ .args = &.{ "-z", "lazy" }, .target = &macos, .refused = false },
+        .{ .args = &.{ "-z", "notext", "-z", "defs", "-z", "max-page-size=4096" }, .refused = false },
+        .{ .args = &.{ "-z", "max-page-size=65536" } },
+        .{ .args = &.{ "-z", "defs", "-dynamic" }, .command = .build_lib },
+        .{ .args = &.{ "-mcmodel", "small" }, .refused = false },
+        .{ .args = &.{ "-mcmodel", "large" } },
+        .{ .args = &.{ "-needed-l", "m" }, .target = &gnu, .refused = false },
+        .{ .args = &.{ "-weak-l", "c" }, .target = &gnu, .refused = false },
+        .{ .args = &.{ "-weak-l", "c" }, .target = &macos },
+        .{ .args = &.{ "--color", "off", "-fno-emit-h", "--disable-new-dtags" }, .refused = false },
     }) |case| {
         const args = try std.mem.concat(a, []const u8, &.{ case.args, case.target, &.{"main.zig"} });
         const opts = try parseOptions(a, testing.io, &env, .modes, case.command, args);
@@ -1369,6 +1396,27 @@ test "an option bs has no code for is refused where it would change the output" 
         }
         const n = case.args.len - @as(usize, if (std.mem.eql(u8, case.args[case.args.len - 1], "-dynamic")) 1 else 0);
         try testing.expectEqualStrings(try a.print("bs does not support the option '{s} {s}'", .{ case.args[n - 2], case.args[n - 1] }), opts.unsupported.?);
+    }
+}
+
+test "glibc and library paths that bs links another way are refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    const static = "bs links glibc only dynamically ('-static'); use a musl target or build this step with upstream zig";
+    for ([_]struct { Command, []const u8, []const []const u8, ?[]const u8 }{
+        .{ .build_exe, "x86_64-linux-gnu", &.{"-static"}, static },
+        .{ .build_exe, "x86_64-linux-gnu", &.{ "-static", "-dynamic" }, null },
+        .{ .build_exe, "x86_64-linux-musl", &.{"-static"}, null },
+        .{ .build_lib, "x86_64-linux-gnu", &.{"-static"}, null },
+        .{ .build_exe, "x86_64-linux-gnu", &.{ "-rpath", "/lib", "--disable-new-dtags" }, "bs writes library paths only as DT_RUNPATH ('--disable-new-dtags')" },
+        .{ .build_exe, "x86_64-linux-gnu", &.{ "-rpath", "/lib", "--enable-new-dtags" }, null },
+    }) |case| {
+        const command, const target, const flags, const want = case;
+        const args = try std.mem.concat(a, []const u8, &.{ &.{ "main.zig", "-lc", "-target", target }, flags });
+        const opts = try parseOptions(a, testing.io, &env, .modes, command, args);
+        try testing.expectEqualDeep(want, opts.unsupported);
     }
 }
 
