@@ -208,10 +208,17 @@ fn docAt(table: []const Linter.Deprecation, line: u32) []const u8 {
 /// (`Incremental.Keyer.srcHash`): AstGen's, and for a container the
 /// attributes AstGen 0.17.1 leaves out of its fields hash, though they
 /// change the layout: a struct's `extern` or `packed`, a union's kind
-/// (`union(enum)`), and an enum's `_`.
+/// (`union(enum)`), and an enum's `_`. For a declaration, its column too,
+/// which its code's lines name: AstGen hashes the column where the node
+/// before it ended.
 pub fn srcHash(zir: *const Zir, inst: Zir.Inst.Index) u128 {
     const h: u128 = @bitCast(zir.getAssociatedSrcHash(inst) orelse return 0);
-    if (zir.instructions.items(.tag)[@backingInt(inst)] != .extended) return h;
+    const mix = 0x9e3779b97f4a7c15f39cc0605cedc835;
+    switch (zir.instructions.items(.tag)[@backingInt(inst)]) {
+        .declaration => return h ^ @as(u128, zir.getDeclaration(inst).src_column) *% mix,
+        .extended => {},
+        else => return h,
+    }
     const ext = zir.instructions.items(.data)[@backingInt(inst)].extended;
     const attrs: u8 = switch (ext.opcode) {
         .struct_decl => @backingInt(@as(Zir.Inst.StructDecl.Small, @bitCast(ext.small)).layout),
@@ -220,7 +227,7 @@ pub fn srcHash(zir: *const Zir, inst: Zir.Inst.Index) u128 {
         else => 0,
     };
     // The default attributes keep AstGen's hash.
-    return if (attrs == 0) h else h ^ (@as(u128, attrs) *% 0x9e3779b97f4a7c15f39cc0605cedc835);
+    return if (attrs == 0) h else h ^ (@as(u128, attrs) *% mix);
 }
 
 fn isContainer(zir: *const Zir, inst: Zir.Inst.Index) bool {

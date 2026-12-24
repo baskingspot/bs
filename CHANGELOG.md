@@ -42,6 +42,7 @@ Changes a user of bs notices, newest first, in the
 - An edit build whose cache cannot be written, on a full disk for one, warns and gives its program, as other builds do. It failed.
 - After an edit that changes the fields or tag values of a `union(enum)`, unchanged functions that read its tag are compiled again, also when a value comes from another file, and later edits see the new fields. bs built programs that compared with the old values, or stopped at `no field named` for the new field. The tag values themselves stayed old when they came from another file and code that did not change named the tag type.
 - After an edit to a declaration that holds the address of an `export`, taken with `@extern`, or to PC-relative code that takes one, the program links. bs stopped at `undefined symbol` when no edited code used the file with the export.
+- After an edit that moves a declaration along its line, its line table names its new columns. bs kept the old ones.
 - After an edit that reorders functions with the same `linksection`, they are placed in the new order, as a clean build places them.
 - After an edit that swaps tests, `bs test` runs them in the new order.
 - After an edit, an unchanged function sees that a declaration whose address it takes became `const`, `threadlocal`, `extern` or differently aligned. bs built a program that wrote to a variable that had become a constant and crashed there.

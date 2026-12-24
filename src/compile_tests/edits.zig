@@ -1180,6 +1180,21 @@ test "edits of an export that code reaches without a slot" {
     }.check);
 }
 
+// Its lines name the columns of the declaration's own line.
+test "edit that moves an exported function along its line" {
+    try with(struct {
+        fn check(p: *Project) !void {
+            for ([_]bool{ false, true }) |eager| {
+                const options: Project.Options = .{ .eager = eager, .donors = false, .local = if (eager) "eager" else "lazy" };
+                for ([_][]const u8{ "", "comptime { _ = &entry; } ", "comptime { _ = &entry; }    " }, 0..) |before, n| {
+                    try p.write("m.zig", try p.arena.print("var entry: u8 = 1;\n{s}export fn f() u8 {{ return entry; }}\npub fn main() u8 {{ return f(); }}\n", .{before}));
+                    try p.expectFull("m.zig", options, if (n == 0) "no manifest" else "replayed");
+                }
+            }
+        }
+    }.check);
+}
+
 // Functions that state one `linksection` are placed in source order, which an
 // edit that analyzes none of them again can change.
 test "edits that move functions of a section" {
