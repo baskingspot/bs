@@ -7003,7 +7003,8 @@ const SwitchEmit = struct {
                 try cg.e.labelDelta(@fromBackingInt(c.label), tab);
                 if (k == c.hi) break;
             }
-            k += 1;
+            // Past the last key there may be none.
+            k +%= 1;
         }
     }
 };
