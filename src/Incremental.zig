@@ -1259,32 +1259,13 @@ fn linkWithObjects(
             return inc.noLink("--force_undefined {s}: neither the Zig code nor the objects define it", .{arg});
     };
     var overrides: std.AutoHashMapUnmanaged(usize, Atom) = .empty;
-    // The manifest's imports are in the last build's order (`Emit.finish`):
-    // the Zig code's, then those only the objects ask for, in the order
-    // they asked. Changed objects may ask in another order, which an
-    // aarch64-macos link's import ordinals follow.
-    var link_imports = imports;
     if (inc.objects_changed or inc.baseRebound(.{ m.id, m.pack_id })) {
         // A damaged pack record (`LinkAtoms.check`): build from scratch.
-        const objects_only = sameObjectRequests(arena, m, pack_atoms, &live, objects, &requested_imports) catch |err| switch (err) {
+        const same = sameObjectRequests(arena, m, pack_atoms, &live, objects, &requested_imports) catch |err| switch (err) {
             error.InvalidInput => return inc.noLink("{t}", .{err}),
             else => |e| return e,
-        } orelse return inc.noLink("the changed objects need other compiler_rt functions or imports than the last build's", .{});
-        if (macho) {
-            link_imports = try arena.alloc(ElfObject.Import, imports.len);
-            var n: usize = 0;
-            for (imports) |imp| if (!objects_only.contains(imp.key)) {
-                link_imports[n] = imp;
-                n += 1;
-            };
-            for (requested_imports.keys()) |key| if (objects_only.contains(key)) {
-                for (imports) |imp| if (imp.key == key) {
-                    link_imports[n] = imp;
-                    n += 1;
-                };
-            };
-            if (n != imports.len) return inc.noLink("the manifest's imports do not match the objects' requests", .{});
-        }
+        };
+        if (!same) return inc.noLink("the changed objects need other compiler_rt functions or imports than the last build's", .{});
         const rebound = reboundSlots(arena, m, pack_atoms, numbered, &live, objects, &export_keys, imports, glibc, shared) catch |err| switch (err) {
             error.InvalidInput => return inc.noLink("{t}", .{err}),
             else => |e| return e,
@@ -1346,7 +1327,7 @@ fn linkWithObjects(
     swapped.swaps = try inc.rtSwaps(arena, m, pack_atoms, numbered);
     const with_inputs: WithInputs = .{ .pack = &swapped, .extra = extra.items, .overrides = &overrides };
     if (macho) {
-        const macho_imports, const libs = try inc.machoImports(arena, link_imports) orelse return null;
+        const macho_imports, const libs = try inc.machoImports(arena, imports) orelse return null;
         // An entry C defines inside its section's atom is at an alias
         // (`Emit.finish`).
         const entry: Atom.SymbolKey = @fromBackingInt(m.entry);
@@ -1399,8 +1380,7 @@ fn linkWithObjects(
 /// `Emit.InputResolver`): the manifest's imports and live compiler_rt
 /// functions that no linked Zig atom references, which stay either way. More would need
 /// what the last build did not generate; fewer would keep what a full
-/// build drops, and the manifest would go on recording them. Returns
-/// those, or null if the new objects ask for others.
+/// build drops, and the manifest would go on recording them.
 fn sameObjectRequests(
     arena: Allocator,
     m: *const Manifest,
@@ -1408,7 +1388,7 @@ fn sameObjectRequests(
     live: *const std.bit_set.Dynamic,
     objects: anytype,
     requested_imports: *const std.array_hash_map.Auto(Atom.SymbolKey, void),
-) !?std.array_hash_map.Auto(Atom.SymbolKey, void) {
+) !bool {
     // What the last build's objects asked for: the imports and the live
     // compiler_rt functions, less those the Zig code needs (struck below).
     var old: std.array_hash_map.Auto(Atom.SymbolKey, void) = .empty;
@@ -1456,9 +1436,9 @@ fn sameObjectRequests(
             _ = new.swapRemove(key);
         }
     }
-    if (old.count() != new.count()) return null;
-    for (old.keys()) |key| if (!new.contains(key)) return null;
-    return old;
+    if (old.count() != new.count()) return false;
+    for (old.keys()) |key| if (!new.contains(key)) return false;
+    return true;
 }
 
 /// The Zig code's extern slots bound again against changed link objects,
