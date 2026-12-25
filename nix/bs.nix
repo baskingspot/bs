@@ -2,20 +2,20 @@
 # .agents/setup installs the same one; keep the two in step.
 { pkgs, system }:
 let
-  version = "0.2.0";
+  version = "0.2.1";
   host =
     {
       x86_64-linux = {
         name = "linux-x64";
-        sha256 = "0c9ec94eb7ee26f2a8f889d7d8f81cc888d1e2df8152a3f3532ec009854eba23";
+        sha256 = "66a9e35d25532e68dcf5342b95c9e931340c7d1546b805abe731406ac88033ac";
       };
       aarch64-linux = {
         name = "linux-arm64";
-        sha256 = "6e9f8bc8dfb25e44046b321da9e9d1645ed69108c81858de41bd668560ed8d41";
+        sha256 = "a5d61eb09cf740996cca5fc1939cfd728aa72e76fa9caf496d9248bebf89a516";
       };
       aarch64-darwin = {
         name = "macos-arm64";
-        sha256 = "b95e2a708f508f97efc2a2262325c75c93dadf52dc937f26a504625901f65f6b";
+        sha256 = "e905a6f6167904064f64760989e76ad58ade2318bec4659115e94618f799d933";
       };
     }
     .${system};
