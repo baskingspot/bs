@@ -34,6 +34,7 @@ const Program = struct {
     inputs: []const core.Input = &.{},
     target: std.Target.Query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .baseline },
     format: core.diag.Format = .text,
+    output: std.lang.OutputMode = .Exe,
 };
 
 fn build(arena: Allocator, program: Program) !Built {
@@ -57,7 +58,7 @@ fn compile(s: *Session, program: Program, read_again: *usize) ![]u8 {
     var wanted = try s.start(.{
         .zig_lib_dir = lib_dir[0 .. lib_dir.len - 1],
         .root = program.root,
-        .output = .Exe,
+        .output = program.output,
         .root_deps = program.deps,
         .modules = program.modules,
         .inputs = program.inputs,
@@ -623,6 +624,34 @@ test "weak and strong definitions, by the order of the inputs" {
         try testing.expectEqualStrings("", built.errors);
         try testing.expectEqual(std.process.Child.Term{ .exited = case[1] }, try run(pool.allocator(), built.image.?));
     }
+}
+
+// Another object may define what an object's copies call, as fastmem's does.
+test "an object copies with the memcpy of the program it is linked into" {
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const copy = "export fn copy(to: [*]u8, from: [*]const u8, len: usize) void {\n    @memcpy(to[0..len], from[0..len]);\n}\n";
+    const built_object = try build(pool.allocator(), .{ .root = "copy.zig", .files = &.{.{ .path = "copy.zig", .bytes = copy }}, .output = .Obj });
+    try testing.expectEqualStrings("", built_object.errors);
+    const built = try link(pool.allocator(),
+        \\extern fn copy(to: [*]u8, from: [*]const u8, len: usize) void;
+        \\var calls: u8 = 0;
+        \\export fn memcpy(to: [*]u8, from: [*]const u8, len: usize) callconv(.c) [*]u8 {
+        \\    @disableIntrinsics();
+        \\    for (0..len) |i| to[i] = from[i];
+        \\    calls += 1;
+        \\    return to;
+        \\}
+        \\pub fn main() u8 {
+        \\    var to: [3]u8 = undefined;
+        \\    const from: [3]u8 = .{ 10, 20, 30 };
+        \\    copy(&to, &from, 3);
+        \\    return to[0] + to[2] + calls;
+        \\}
+        \\
+    , &.{object("copy.o", built_object.image.?)});
+    try testing.expectEqualStrings("", built.errors);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 41 }, try run(pool.allocator(), built.image.?));
 }
 
 // Address 0 is out of a branch's range in an image whose code starts more

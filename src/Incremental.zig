@@ -82,6 +82,8 @@ store_seed: Hash,
 /// store's keys do not: mixed into `store_seed` and `donor_key`, and
 /// recorded in the manifest, whose replay needs the same.
 own_mem: Emit.OwnMem,
+/// Whether no export changes `own_mem`: an object's.
+own_mem_fixed: bool,
 /// `store_seed` and `donor_key` without `own_mem` mixed in.
 base_store_seed: Hash,
 base_donor_key: Hash,
@@ -264,6 +266,7 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .output_lock = null,
         .max_bytes = cache.default_max_bytes,
         .own_mem = .{},
+        .own_mem_fixed = false,
         .donors = true,
         .donor_tag = @splat('0'),
         .check = false,
@@ -313,7 +316,8 @@ pub fn prevOwnMem(inc: *const Incremental) ?Emit.OwnMem {
 /// Sets the build's `Emit.own_mem`, before `useDonor` and `beginReplay`:
 /// the store keys and donors it uses are that set's, and a manifest of
 /// another set does not replay. A donor taken for another set is dropped.
-pub fn setOwnMem(inc: *Incremental, m: Emit.OwnMem) void {
+pub fn setOwnMem(inc: *Incremental, m: Emit.OwnMem, fixed: bool) void {
+    inc.own_mem_fixed = fixed;
     if (inc.donor != null and m != inc.own_mem) {
         inc.prev.?.close(inc.gpa, inc.io);
         inc.prev = null;
@@ -1773,7 +1777,7 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
     // Nor does it follow a donor of another kind of output: its log would
     // keep that kind, and an object may leave symbols undefined that an
     // executable's link must report.
-    const lazy = !rebound and mode == .lazy and inc.prev.?.output == inc.output and @as(u2, @bitCast(inc.own_mem)) == 0 and
+    const lazy = !rebound and mode == .lazy and inc.prev.?.output == inc.output and (inc.own_mem_fixed or @as(u2, @bitCast(inc.own_mem)) == 0) and
         (!has_inputs or (!inc.link_objects_pending and if (inc.donor == null) !try inc.linkInputsChanged(m) else try inc.donorSharesLinkInputs(m)));
     const r = Replay.create(inc.gpa, inc.io, m, inc.dir, inc.arch, fe, zcu, emit, lazy, inc.donor != null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

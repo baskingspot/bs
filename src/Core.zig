@@ -100,7 +100,7 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
     zcu.link_libcpp = opts.link_libcpp;
     zcu.link_libunwind = opts.link_libcpp;
     zcu.test_filters = opts.test_filters;
-    const own_mem_now = own_mem.* orelse Emit.predictOwnMem(&fe);
+    const own_mem_now = own_mem.* orelse Emit.predictOwnMem(&fe, opts.object);
 
     var emit: Emit = .init(gpa, &zcu);
     defer emit.deinit();
@@ -130,7 +130,7 @@ fn attempt(gpa: Allocator, arena: Allocator, io: Io, opts: *const Options, host:
     }
     // Once: the second build fixes the set to what the first one found.
     if (own_mem.* == null and !zcu.failed()) {
-        const defined = Emit.ownMemDefined(&zcu);
+        const defined = Emit.ownMemDefined(&zcu, opts.object);
         if (defined != own_mem_now) {
             own_mem.* = defined;
             return error.OwnMemRerun;

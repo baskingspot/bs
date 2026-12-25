@@ -7,6 +7,7 @@ Changes a user of bs notices, newest first, in the
 
 ### Changed
 
+- In an object (`build-obj`) or a static library, `@memcpy` of a slice calls `memcpy`, and `@memset` of bytes calls `memset` on aarch64, as zig's do, so the linked program's own versions run. Executables still copy inline.
 - bs hands release builds to upstream zig of the same release instead of refusing them, so their binaries are zig's: `bs build-exe -OReleaseFast` and the like, `bs build --release`, `bs build -Doptimize=fast`, and a step that `build.zig` itself makes in a release mode, for every target zig has. bs prints `note: upstream zig compiles '<name>' (-OReleaseFast): <zig>`, and `bs build` lists the steps at the end. bs still compiles a Debug program's dependency in a release mode itself.
 - `@memmove` is much faster in Debug programs when the two ranges overlap, as in `ArrayList.insert` and `orderedRemove`. Moving 4 KB up by 8 bytes takes 59 ns instead of 1263 on x86_64 and 92 ns instead of 916 on a Mac.
 

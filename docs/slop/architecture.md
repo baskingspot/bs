@@ -5892,7 +5892,8 @@ The other direction, bs's own relocatable output, is new:
   backward. Moving 4 KB up by 8 bytes went from 1263 to 59 ns on x86_64 and
   from 916 to 92 ns on an M-series Mac; 13 bytes from 70 to 5 ns on x86_64.
 - In a program that defines its own `memcpy` or `memset` in Zig (since
-  2026-11-14; `Emit.own_mem`), a runtime-length `@memcpy` (a slice
+  2026-11-14; `Emit.own_mem`), and in an object or static library, where
+  another object may define them (since 2026-12-25), a runtime-length `@memcpy` (a slice
   destination, not volatile), and on aarch64 a byte
   `@memset`, calls that function, as upstream's code does
   (`CodeGen.memCall`): a direct `bl` or `call` the link binds to the
@@ -5902,12 +5903,12 @@ The other direction, bs's own relocatable output, is new:
   another by the backend) and a `-fno-builtin` module
   (`Frontend.Module.no_builtin`; compiler_rt, ubsan_rt and zigc always)
   keep the inline lowering below, so no memcpy implementation calls
-  itself. Known sizes stay inline. A program that defines none keeps the
-  inline lowering everywhere (owner, 2026-11-14): calling compiler_rt's
+  itself. Known sizes stay inline. An executable that defines none keeps
+  the inline lowering everywhere (owner, 2026-11-14): calling compiler_rt's
   or libSystem's functions for every copy, as upstream does, cost fmt
   13% and hash 8% on x86_64 and fmt 39%, sieve 15% on the Mac for 1% of
-  `.text`, and fastmem's `check_debug.py`, which expects calls in an
-  object that defines none, is left failing.
+  `.text`. A length threshold for the call (256 bytes, tried 2026-12-25)
+  still cost sieve 13% and hash 7% on the Mac.
   - *Deciding it before analysis.* CodeGen runs while Sema does, so the
     set is fixed per compilation, and the store keys and donors mix it in
     (`Incremental.setOwnMem`) and the manifest records it (`own_mem`,

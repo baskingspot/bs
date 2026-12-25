@@ -1065,8 +1065,9 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
         if (i.prev != null and !std.meta.eql(lint_state.prev_sema_sig, sig)) replay_mode = .off;
     };
     // Fixed before the cache picks what to replay, which depends on it.
-    const own_mem_now = own_mem.* orelse (if (inc_opt) |i| i.prevOwnMem() else null) orelse Emit.predictOwnMem(&fe);
-    if (inc_opt) |i| i.setOwnMem(own_mem_now);
+    const object = opts.command.isObj() or (opts.command == .build_lib and !opts.dynamic);
+    const own_mem_now = own_mem.* orelse (if (inc_opt) |i| i.prevOwnMem() else null) orelse Emit.predictOwnMem(&fe, object);
+    if (inc_opt) |i| i.setOwnMem(own_mem_now, object);
     if (inc_opt) |i| if (replay_mode != .off) try i.useDonor(&fe);
     if (inc_opt) |i| try i.seedErrors(&zcu);
     if (opts.dump_ir) {
@@ -1243,7 +1244,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, rt_code: ?*const Rt
     }
     // Once: the second build fixes the set to what the first one found.
     if (own_mem.* == null and !zcu.failed()) {
-        const defined = Emit.ownMemDefined(&zcu);
+        const defined = Emit.ownMemDefined(&zcu, object);
         if (defined != own_mem_now) {
             own_mem.* = defined;
             if (inc_opt) |i| i.endReplay();

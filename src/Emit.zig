@@ -482,6 +482,9 @@ pub const OwnMem = packed struct(u2) {
     memcpy: bool = false,
     memset: bool = false,
 
+    /// An object's: another object it is linked with may define them.
+    const all: OwnMem = .{ .memcpy = true, .memset = true };
+
     pub fn has(m: OwnMem, name: []const u8) bool {
         const b = bit(name) orelse return false;
         return @as(u2, @bitCast(m)) & b != 0;
@@ -501,7 +504,8 @@ pub const OwnMem = packed struct(u2) {
 /// Which of `memcpy` and `memset` the program exports from Zig, under any linkage:
 /// what `own_mem` must be once analysis is done. Exports are effects that
 /// an edit build always analyzes again, so the list is complete then.
-pub fn ownMemDefined(zcu: *const Zcu) OwnMem {
+pub fn ownMemDefined(zcu: *const Zcu, object: bool) OwnMem {
+    if (object) return .all;
     const ip = &zcu.ip;
     var m: OwnMem = .{};
     for (zcu.exports.items) |x| {
@@ -515,7 +519,8 @@ pub fn ownMemDefined(zcu: *const Zcu) OwnMem {
 /// files outside the zig lib directory: an `export` declaration of the
 /// name, or the name as a string literal (`@export(f, .{ .name =
 /// "memcpy" })`). A wrong guess costs a second build, not correctness.
-pub fn predictOwnMem(fe: *const Frontend) OwnMem {
+pub fn predictOwnMem(fe: *const Frontend, object: bool) OwnMem {
+    if (object) return .all;
     var m: OwnMem = .{};
     for (fe.files.items, 0..) |*f, i| {
         if (fe.module(f.module).cache == .global) continue;
